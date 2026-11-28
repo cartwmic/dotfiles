@@ -320,13 +320,17 @@ class PinInTheTools(unittest.TestCase):
     """The pin is data, script 05 carries it into install_t3.sh, and a changed pin changes script 05's text so chezmoi runs it again."""
 
     @staticmethod
-    def render(**t3pin):
+    def render(t3_next_setting=None, t3_pin_next=None, **t3pin):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "c.yaml"
             cfg.write_text("{}\n")
             data = {"profile": "personal", "container": {"enabled": True}, "chezmoi": {"os": "linux", "homeDir": "/home/agent", "sourceDir": str(ROOT)}}
+            if t3_next_setting is not None:
+                data["container"]["t3Next"] = t3_next_setting
             if t3pin:
                 data["t3Pin"] = t3pin
+            if t3_pin_next:
+                data["t3PinNext"] = t3_pin_next
             return subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "execute-template", "--override-data", json.dumps(data)],
                                   input=TEMPLATE.read_text(), text=True, capture_output=True, timeout=60, check=True).stdout
 
@@ -350,6 +354,23 @@ class PinInTheTools(unittest.TestCase):
         base = self.render(**{k: pin[k] for k in pin})
         for key in pin:
             self.assertNotEqual(self.render(**{**pin, key: pin[key] + "x"}), base, key)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is required")
+    def test_container_t3_next_selects_the_second_table(self):
+        default = {"version": "1.0.0", "sha256X64": "a" * 64, "sha256Arm64": "b" * 64}
+        second = {"version": "2.0.0", "sha256X64": "c" * 64, "sha256Arm64": "d" * 64}
+        for setting, want in ((None, default), (False, default), (True, second)):
+            with self.subTest(t3Next=setting):
+                text = self.render(setting, second, **default)
+                self.assertIn(f"T3_PIN_VERSION='{want['version']}' T3_PIN_SHA256_X64='{want['sha256X64']}' T3_PIN_SHA256_ARM64='{want['sha256Arm64']}'", text)
+                self.assertIn(f"# T3 pin: {want['version']} x64 {want['sha256X64']} arm64 {want['sha256Arm64']}", text)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is required")
+    def test_a_bad_t3_next_value_fails_the_render(self):
+        for bad in ("yes", "next", 2):
+            with self.subTest(t3Next=bad), self.assertRaises(subprocess.CalledProcessError) as caught:
+                self.render(bad)
+            self.assertIn("container.t3Next must be true or false", caught.exception.stderr)
 
 
 if __name__ == "__main__":

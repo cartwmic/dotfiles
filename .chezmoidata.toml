@@ -27,7 +27,14 @@ build = "1248"
 # (omarchy's `t3 --version`) and to the pin in the budget-steward Dockerfile. sha256: the linux lines of
 # https://github.com/pingdotgg/t3code/releases/download/v<version>/SHA256SUMS. Changing any value reruns script 05 on the next pod start; a wrong
 # sha256 fails that apply, and the pod does not start. Host installs (script 74) ignore this table.
+# A pod whose local chezmoi data sets `container.t3Next: true` installs [t3PinNext] instead, so one pod can move to a new build ahead of the others;
+# it is equal to [t3Pin] until a pod is meant to move, and the pin check refuses a [t3PinNext] older than [t3Pin].
 [t3Pin]
+version = "0.1.10-nightly.20261116.4800"
+sha256X64 = "b55a3c723a30ea4d16b965c426d1bf87b0bb4cfbbdfed5edf5bcfd2fba632f8a"
+sha256Arm64 = "8567dc1b5756cac178cf6f688d8faf2382e340eefda14e14b7a91a1aef97e866"
+
+[t3PinNext]
 version = "0.1.10-nightly.20261116.4800"
 sha256X64 = "b55a3c723a30ea4d16b965c426d1bf87b0bb4cfbbdfed5edf5bcfd2fba632f8a"
 sha256Arm64 = "8567dc1b5756cac178cf6f688d8faf2382e340eefda14e14b7a91a1aef97e866"

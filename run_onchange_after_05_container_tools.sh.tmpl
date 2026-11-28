@@ -1,3 +1,6 @@
+{{/* The T3 pin is [t3Pin], or [t3PinNext] when container.t3Next is true (docs/container-mode.md). */ -}}
+{{ $pin := .t3Pin -}}
+{{ if (includeTemplate "container" . | fromJson).t3Next }}{{ $pin = .t3PinNext }}{{ end -}}
 #!/bin/sh
 # Container mode only (.chezmoiignore leaves this script out everywhere else; docs/container-mode.md): install the pod's tools.
 #   1. mise install: the lean set in ~/.config/mise/conf.d/container.toml (node, python, gh, jq, chezmoi, loop-engine, lean-change, bookends-check, policy-document, op);
@@ -8,7 +11,7 @@
 # A failure stops the apply, and the next apply runs this script again (chezmoi records a run_onchange script only when it succeeds).
 # Mise pins, the lean set and the claude task: {{ include "dot_config/mise/config.toml" | sha256sum }}
 # Lean set: {{ include "dot_config/mise/conf.d/container.toml.tmpl" | sha256sum }}
-# T3 pin: {{ .t3Pin.version }} x64 {{ .t3Pin.sha256X64 }} arm64 {{ .t3Pin.sha256Arm64 }}
+# T3 pin: {{ $pin.version }} x64 {{ $pin.sha256X64 }} arm64 {{ $pin.sha256Arm64 }}
 # T3 installer: {{ include "dot_local/user_scripts/executable_install_t3.sh" | sha256sum }}
 set -eu
 log() { printf '[container_tools] %s: %s\n' "$1" "$2"; }
@@ -20,7 +23,7 @@ log INFO "mise install"
 mise install || { log ERROR "mise install failed"; exit 1; }
 log INFO "mise run install-claude"
 mise run install-claude || { log ERROR "the Claude Code install failed"; exit 1; }
-T3_PIN_VERSION='{{ .t3Pin.version }}' T3_PIN_SHA256_X64='{{ .t3Pin.sha256X64 }}' T3_PIN_SHA256_ARM64='{{ .t3Pin.sha256Arm64 }}' \
+T3_PIN_VERSION='{{ $pin.version }}' T3_PIN_SHA256_X64='{{ $pin.sha256X64 }}' T3_PIN_SHA256_ARM64='{{ $pin.sha256Arm64 }}' \
   "$HOME/.local/user_scripts/install_t3.sh" || exit 1
 missing=$(mise ls --missing 2>&1)   # stderr too, as the c6 check reads it
 [ -z "$missing" ] || { log ERROR "mise tools are still missing after the install:"; printf '%s\n' "$missing" >&2; exit 1; }

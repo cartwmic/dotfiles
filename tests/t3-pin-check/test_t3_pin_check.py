@@ -239,6 +239,21 @@ class VersionOrder(unittest.TestCase):
             self.mod.compare("latest", OLD)
 
 
+class SecondTable(unittest.TestCase):
+    def test_the_second_table_is_a_pin_not_older_than_the_default(self):
+        import importlib.util
+        import tomllib
+        spec = importlib.util.spec_from_file_location("t3_pin_check", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        data = tomllib.loads((ROOT / ".chezmoidata.toml").read_text())
+        default, second = data["t3Pin"], data["t3PinNext"]
+        mod.check_pin("t3PinNext", second["version"], second["sha256X64"], second["sha256Arm64"])
+        self.assertGreaterEqual(mod.compare(second["version"], default["version"]), 0)
+        if second["version"] == default["version"]:
+            self.assertEqual(second, default)
+
+
 class InStep(Case):
     def test_all_three_equal_is_in_step_and_exits_0(self):
         r = self.run_check()
