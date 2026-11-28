@@ -25,6 +25,7 @@ class CheckVerdictTest(unittest.TestCase):
             ("other bytes", dict(report_bytes=b"the report, edited\n"), "read other bytes"),
             ("the writer read it", dict(reader="Writer-1", writer="writer-1"), "is the file's writer"),
             ("the reader said FAIL", dict(verdict="FAIL"), "verdict is 'FAIL'"),
+            ("no reader named", dict(reader=" "), "names no reader"),
         ]
         self.assertEqual(self.verdict(writer="").returncode, 2)
         for name, kwargs, why in cases:

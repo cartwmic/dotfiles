@@ -9,8 +9,8 @@ The reader writes VERDICT_FILE itself. It starts with these four lines and nothi
   file-sha256: <sha-256 of FILE as the reader read it, from `sha256sum FILE`>
   reader: <the reader's seat and thread or helper name>
   verdict: PASS|FAIL
-Exit 0 only when the check name matches, the hash equals FILE's bytes now, the reader is named and is not --writer, and the verdict is PASS.
-Exit 1 and one line saying why for anything else. Exit 2 for bad usage or an unreadable file.
+Exit codes: 0 only when the check name matches, the hash equals FILE's bytes now, the reader is named and is not --writer, and the verdict is PASS;
+1 and one line saying why for anything else; 2 for bad usage or an unreadable file.
 """
 import argparse
 import hashlib
@@ -26,7 +26,7 @@ CHECKS = ("recall", "precision", "facts")
 
 
 def cli(argv, stats):
-    ap = argparse.ArgumentParser(prog="check_verdict.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, epilog="Exit codes: 0 PASS recorded for these bytes; 1 not passed; 2 bad input.")
+    ap = argparse.ArgumentParser(prog="check_verdict.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("check", choices=CHECKS)
     ap.add_argument("file")
     ap.add_argument("verdict_file")
@@ -41,7 +41,7 @@ def cli(argv, stats):
         return 2
     head = {}
     for line in lines[:12]:
-        m = re.match(r"^(check|file-sha256|reader|verdict):\s*(.+?)\s*$", line)
+        m = re.match(r"^(check|file-sha256|reader|verdict):\s*(\S.*?)\s*$", line)
         if m:
             head.setdefault(m.group(1), m.group(2))
     why = None

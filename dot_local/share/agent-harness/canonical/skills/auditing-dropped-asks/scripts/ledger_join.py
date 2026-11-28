@@ -142,7 +142,7 @@ def join(a, stats):
 
 
 def cli(argv, stats):
-    ap = argparse.ArgumentParser(prog="ledger_join.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, epilog="Exit codes: 0 done; 2 bad or unreadable input.")
+    ap = argparse.ArgumentParser(prog="ledger_join.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     d = sub.add_parser("dump", help="save the ledger's rows and the time they were read")
     d.add_argument("ledger_dir")

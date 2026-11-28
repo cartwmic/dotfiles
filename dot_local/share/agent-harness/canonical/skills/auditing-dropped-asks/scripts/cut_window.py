@@ -5,7 +5,7 @@ Usage: cut_window.py RECORD.jsonl OUT_DIR (--from ISO --to ISO | --hours N [--en
 Times are ISO 8601 in any common spelling (`2026-11-27T13:40Z`, `...13:40:00.000+00:00`); a time with no zone is UTC.
 `--hours N` takes the N hours before `--end` (default: now). The window is from (inclusive) to to (exclusive).
 
-Writes only into OUT_DIR:
+Writes only into OUT_DIR, first removing the files an earlier cut left there (a cut again with a corrected window or prefix replaces it whole):
   user-NNN.md   every user-role text turn: the owner, other agents' reports and notices (a reader tells them apart)
   lead-NNN.md   every text the agent wrote in its thread: what the owner could read
   sent-NNN.md   what the agent sent to others: thread messages, child briefs, helper prompts, and the ledger commands it ran
@@ -17,7 +17,7 @@ reader's line limit cuts nothing. Injected turns (meta turns, compaction summari
 A candidate is a statement of the owner unless an agent wrote it unlabelled: the readers settle that. The markers are structural: a turn
 with an `origin` field, or text starting with `Delegated task`, `Coordinator`, `mcp:` or `<task-notification`, or any `--agent-prefix`.
 Only the Claude Code record format is read. A Codex or Pi record is refused (exit 2) and named.
-Exit codes: 0 cut; 1 nothing in the window; 2 bad input, a record this script cannot read, or an output folder that already holds a cut.
+Exit codes: 0 cut; 1 nothing in the window; 2 bad input or a record this script cannot read.
 """
 import argparse
 import datetime
@@ -145,6 +145,13 @@ def read_record(path, t0, t1, agent_re):
     return streams, statements, seen
 
 
+def clear_earlier_cut(out):
+    if os.path.isdir(out):
+        for name in os.listdir(out):
+            if re.fullmatch(r"(user|lead|sent)-\d{3}\.md|INDEX\.tsv|STATEMENTS\.jsonl|WINDOW\.json", name):
+                os.remove(os.path.join(out, name))
+
+
 def write_chunks(out, streams, t0s, t1s):
     index = []
     for name, turns in streams.items():
@@ -184,7 +191,7 @@ def write_chunks(out, streams, t0s, t1s):
 
 
 def cli(argv, stats):
-    ap = argparse.ArgumentParser(prog="cut_window.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, epilog="Exit codes: 0 cut; 1 nothing in the window; 2 bad input.")
+    ap = argparse.ArgumentParser(prog="cut_window.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("record", help="Claude Code session record (.jsonl)")
     ap.add_argument("out", help="output folder (created; the only place written)")
     ap.add_argument("--from", dest="t0", help="window start, ISO 8601")
@@ -220,10 +227,7 @@ def cli(argv, stats):
         stats["reason"] = f"not a Claude Code record ({name} format)"
         print(f"cut_window.py: {a.record} is not a Claude Code session record (it looks like {name} format). Only the Claude Code format is read; cut that record by hand or extend this script.", file=sys.stderr)
         return 2
-    if os.path.exists(os.path.join(a.out, "INDEX.tsv")):
-        stats["reason"] = "output folder already holds a cut"
-        print(f"cut_window.py: {a.out} already holds a cut (INDEX.tsv); give a new folder so no chunk from another window is left beside the new ones", file=sys.stderr)
-        return 2
+    clear_earlier_cut(a.out)
     os.makedirs(a.out, exist_ok=True)
     t0s, t1s = stamp(t0), stamp(t1)
     chunks = write_chunks(a.out, streams, t0s, t1s)
