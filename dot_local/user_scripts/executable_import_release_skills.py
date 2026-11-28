@@ -63,7 +63,6 @@ CRATE_REFERENCE_DIRS = ("docs", "data")
 ROOT_REFERENCES = {
     "using-loop-engine": (
         "agent-usage.md",
-        "operational-ux-contracts.md",
     ),
 }
 # Bundles the tag ships that dotfiles does not import: the research workflow and the skill that drives it for requirements documents.
