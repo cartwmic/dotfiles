@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Cut one window of a Claude Code session record into small files that a cheap reader agent can read whole. No judgment.
+"""Cut one window of a session record into small files that a cheap reader agent can read whole. No judgment.
 
-Usage: cut_window.py RECORD.jsonl OUT_DIR (--from ISO --to ISO | --hours N [--end ISO]) [--agent-prefix REGEX ...]
+Usage: cut_window.py RECORD.jsonl OUT_DIR (--from ISO --to ISO | --hours N [--end ISO] | --whole-session) [--kind KIND] [--agent-prefix REGEX ...]
+Reads five kinds of record: claude (Claude Code), codex, pi, cursor, antigravity. The kind is found from the record's own lines; `--kind` overrides it.
+A file no reader claims, or two readers claim, is refused (exit 2) with the list of kinds. The readers are in `readers/`, one small module each;
+`references/sources.md` says where each kind's records live and what each reader was proven on.
 Times are ISO 8601 in any common spelling (`2026-11-27T13:40Z`, `...13:40:00.000+00:00`); a time with no zone is UTC.
 `--hours N` takes the N hours before `--end` (default: now). The window is from (inclusive) to to (exclusive).
+`--whole-session` cuts the whole file whatever its times, and is the only way to cut a record that has no times (Cursor's common shape): the headings then say `no time`.
 
 Writes only into OUT_DIR, first removing the files an earlier cut left there (a cut again with a corrected window or prefix replaces it whole):
   user-NNN.md   every user-role text turn: the owner, other agents' reports and notices (a reader tells them apart)
@@ -11,15 +15,17 @@ Writes only into OUT_DIR, first removing the files an earlier cut left there (a 
   sent-NNN.md   what the agent sent to others: thread messages, child briefs, helper prompts, and the ledger commands it ran
   INDEX.tsv     each chunk file with its first and last time and record line
   STATEMENTS.jsonl  the candidate owner statements: user-role turns that no structural marker shows to be an agent's report
-  WINDOW.json   the resolved window and what was counted
+  WINDOW.json   the resolved window, the kind, and what was counted (refused entries per reader, lines left out by label)
+  REFUSED.tsv   only when a reader refused lines: the line number and the reason of each
 Chunks are about 45,000 characters, never split in the middle of a turn unless one turn is larger; lines are wrapped at 1,500 characters so a
 reader's line limit cuts nothing. Injected turns (meta turns, compaction summaries, system reminders, command echoes) are left out and counted.
+A line a reader cannot read is refused by number and reason and the cut goes on; the count of refused lines covers the whole file, not only the window.
 A candidate is a statement of the owner unless an agent wrote it unlabelled: the readers settle that. The markers are structural: a turn
 with an `origin` field, or text starting with `Delegated task`, `Coordinator`, `mcp:` or `<task-notification`, or any `--agent-prefix`.
-Only the Claude Code record format is read. A Codex or Pi record is refused (exit 2) and named.
-Exit codes: 0 cut; 1 nothing in the window; 2 bad input or a record this script cannot read.
+Exit codes: 0 cut; 1 nothing in the window; 2 bad input, a file of no known kind, a record with no times and no --whole-session, or a format no reader understood.
 """
 import argparse
+import collections
 import datetime
 import json
 import os
@@ -29,6 +35,7 @@ import textwrap
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
+import readers  # noqa: E402
 from ledger_join import strings  # noqa: E402
 from logged import logged  # noqa: E402
 
@@ -37,17 +44,10 @@ WRAP = 1500
 NOTICE = re.compile(r"^\s*<(system-reminder|command-name|command-message|command-args|local-command-stdout|local-command-caveat)\b")
 AGENT = [r"Delegated task\b", r"Coordinator\b", r"mcp:", r"<task-notification"]
 LEDGER = re.compile(r"(^|[\s/;&|])ledger\s+(open|decide|owe|owe-done|ask\s+revise|publish-plan|reply|answer|close)\b")
-CODEX_TYPES = {"session_meta", "response_item", "turn_context", "event_msg"}
+NO_TIME = "no time"
 
 
-def parse_time(text):
-    s = text.strip()
-    if s.endswith(("Z", "z")):
-        s = s[:-1] + "+00:00"
-    dt = datetime.datetime.fromisoformat(s)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.timezone.utc)
-    return dt.astimezone(datetime.timezone.utc)
+parse_time = readers.shape.parse_time
 
 
 def stamp(dt):
@@ -58,16 +58,7 @@ def wrap(text):
     return "\n".join(l if len(l) <= WRAP else "\n".join(textwrap.wrap(l, WRAP, break_long_words=True, replace_whitespace=False)) for l in text.split("\n"))
 
 
-def texts_of(content):
-    if isinstance(content, str):
-        return [content]
-    if isinstance(content, list):
-        return [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
-    return []
-
-
-def sent_text(block):
-    name, inp = block.get("name", ""), block.get("input") or {}
+def sent_text(name, inp):
     cmd = inp.get("command", "") if isinstance(inp.get("command", ""), str) else ""
     if name.endswith("t3_thread_send"):
         return f"SENT to thread {inp.get('threadId', '')}:\n{inp.get('message', '')}"
@@ -75,84 +66,64 @@ def sent_text(block):
         return f"STARTED child \"{inp.get('title', '')}\" with this task:\n{inp.get('task', '')}"
     if name.endswith(("t3_thread_launch", "create_threads")) or name == "SendMessage":
         return f"SENT with {name.split('__')[-1]}:\n" + "\n".join(strings(inp))
-    if name == "Agent":
+    if name == "helper":
         return f"STARTED helper \"{inp.get('description', '')}\" with this prompt:\n{inp.get('prompt', '')}"
-    if name == "Bash" and LEDGER.search(cmd):
+    if name == "shell" and LEDGER.search(cmd):
         return "LEDGER command:\n" + cmd
     return None
 
 
-def read_record(path, t0, t1, agent_re):
+def read_record(path, reader, t0, t1, agent_re, whole):
     streams = {"user": [], "lead": [], "sent": []}
+    users = []
+    seen = {"excluded": 0, "agent": 0, "untimed": 0, "read": 0}
+    refused, left_out = [], collections.Counter()
+    for e in reader.read(path):
+        if e.kind == "refused":
+            refused.append((e.line, e.text))
+            continue
+        if e.kind == "other":
+            left_out[e.label] += 1
+            continue
+        seen["read"] += 1
+        if e.time is None:
+            seen["untimed"] += 1
+        if not whole:
+            if e.time is None or not (t0 <= e.time < t1):
+                continue
+        at = stamp(e.time) if e.time else NO_TIME
+        if e.kind == "injected":
+            seen["excluded"] += 1
+        elif e.kind == "user":
+            streams["user"].append((e.line, at, e.text))
+            users.append((e, at))
+        elif e.kind == "agent":
+            streams["lead"].append((e.line, at, e.text))
+        elif e.kind == "tool":
+            sent = sent_text(e.name, e.args)
+            if sent is not None:
+                streams["sent"].append((e.line, at, sent))
     statements = []
-    seen = {"claude": 0, "codex": 0, "pi": 0, "lines": 0, "bad": 0, "excluded": 0, "agent": 0}
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for i, line in enumerate(f, 1):
-            seen["lines"] += 1
-            try:
-                d = json.loads(line)
-            except ValueError:
-                seen["bad"] += 1
-                continue
-            if not isinstance(d, dict):
-                continue
-            kind = d.get("type")
-            if kind in CODEX_TYPES:
-                seen["codex"] += 1
-            elif kind == "session" and "message" not in d:
-                seen["pi"] += 1
-            msg = d.get("message")
-            if kind in ("user", "assistant") and isinstance(msg, dict):
-                seen["claude"] += 1
-            else:
-                continue
-            try:
-                when = parse_time(d.get("timestamp") or "")
-            except ValueError:
-                continue
-            if not (t0 <= when < t1):
-                continue
-            at = stamp(when)
-            content = msg.get("content")
-            if kind == "user":
-                if d.get("isMeta") or d.get("isCompactSummary"):
-                    seen["excluded"] += 1
-                    continue
-                keep = []
-                for x in texts_of(content):
-                    if not x.strip():
-                        continue
-                    if NOTICE.match(x):
-                        seen["excluded"] += 1
-                        continue
-                    keep.append(x)
-                for k, x in enumerate(keep):
-                    streams["user"].append((i, at, x))
-                    if d.get("origin") or agent_re.match(x):
-                        seen["agent"] += 1
-                    else:
-                        statements.append({"id": f"S{i}" if len(keep) == 1 else f"S{i}-{k + 1}", "line": i, "time": at, "text": x})
-            elif isinstance(content, list):
-                for b in content:
-                    if not isinstance(b, dict):
-                        continue
-                    if b.get("type") == "text" and b.get("text", "").strip():
-                        streams["lead"].append((i, at, b["text"]))
-                    elif b.get("type") == "tool_use":
-                        sent = sent_text(b)
-                        if sent is not None:
-                            streams["sent"].append((i, at, sent))
-    return streams, statements, seen
+    per_line = collections.Counter(e.line for e, _ in users)
+    index = collections.Counter()
+    for e, at in users:
+        index[e.line] += 1
+        if e.marked or agent_re.match(e.text):
+            seen["agent"] += 1
+        else:
+            sid = f"S{e.line}" if per_line[e.line] == 1 else f"S{e.line}-{index[e.line]}"
+            statements.append({"id": sid, "line": e.line, "time": at, "text": e.text})
+    return streams, statements, seen, refused, left_out
 
 
 def clear_earlier_cut(out):
     if os.path.isdir(out):
         for name in os.listdir(out):
-            if re.fullmatch(r"(user|lead|sent)-\d{3,}\.md|INDEX\.tsv|STATEMENTS\.jsonl|WINDOW\.json", name):
+            if re.fullmatch(r"(user|lead|sent)-\d{3,}\.md|INDEX\.tsv|STATEMENTS\.jsonl|WINDOW\.json|REFUSED\.tsv", name):
                 os.remove(os.path.join(out, name))
 
 
-def write_chunks(out, streams, t0s, t1s):
+def write_chunks(out, streams, window):
     index = []
     for name, turns in streams.items():
         state = {"n": 1, "buf": [], "size": 0, "first": None, "last": None}
@@ -161,7 +132,7 @@ def write_chunks(out, streams, t0s, t1s):
             if not state["buf"]:
                 return
             fname = f"{name}-{state['n']:03d}.md"
-            head = f"# {name} stream, chunk {state['n']}, window {t0s} to {t1s}\n\nEach turn starts with \"## line <record line> at <time>\".\n\n"
+            head = f"# {name} stream, chunk {state['n']}, window {window}\n\nEach turn starts with \"## line <record line> at <time>\".\n\n"
             with open(os.path.join(out, fname), "w", encoding="utf-8") as fh:
                 fh.write(head + "".join(state["buf"]))
             index.append((fname, state["first"][1], state["last"][1], state["first"][0], state["last"][0], state["size"]))
@@ -190,18 +161,31 @@ def write_chunks(out, streams, t0s, t1s):
     return len(index)
 
 
+def refuse(stats, why, extra=""):
+    stats["reason"] = why
+    print(f"cut_window.py: {why}{extra}", file=sys.stderr)
+    return 2
+
+
 def cli(argv, stats):
     ap = argparse.ArgumentParser(prog="cut_window.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("record", help="Claude Code session record (.jsonl)")
+    ap.add_argument("record", help="session record (.jsonl) of any kind named below")
     ap.add_argument("out", help="output folder (created; the only place written)")
     ap.add_argument("--from", dest="t0", help="window start, ISO 8601")
     ap.add_argument("--to", dest="t1", help="window end (exclusive), ISO 8601")
     ap.add_argument("--hours", type=float, help="window of the N hours before --end")
     ap.add_argument("--end", help="end of an --hours window (default: now)")
+    ap.add_argument("--whole-session", action="store_true", help="cut the whole file, whatever its times (needed for a record with no times)")
+    ap.add_argument("--kind", metavar="KIND", help="read the record as this kind instead of finding it: " + ", ".join(readers.KINDS))
     ap.add_argument("--agent-prefix", action="append", default=[], metavar="REGEX", help="extra start-of-turn pattern that marks an agent's report (repeatable)")
     a = ap.parse_args(argv)
+    stats["whole_session"] = a.whole_session
+    t0 = t1 = None
     try:
-        if a.hours is not None:
+        if a.whole_session:
+            if a.t0 or a.t1 or a.hours is not None:
+                raise ValueError("--whole-session excludes --from, --to and --hours")
+        elif a.hours is not None:
             if a.t0 or a.t1 or a.hours <= 0:
                 raise ValueError("--hours takes a positive number and excludes --from and --to")
             end = parse_time(a.end) if a.end else datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
@@ -209,38 +193,49 @@ def cli(argv, stats):
         elif a.t0 and a.t1:
             t0, t1 = parse_time(a.t0), parse_time(a.t1)
         else:
-            raise ValueError("give --from and --to, or --hours")
-        if t0 >= t1:
+            raise ValueError("give --from and --to, --hours, or --whole-session")
+        if t0 is not None and t0 >= t1:
             raise ValueError("the window is empty: --from is not before --to")
         agent_re = re.compile("|".join(f"(?:{p})" for p in AGENT + a.agent_prefix))
     except (ValueError, re.error) as e:
-        stats["reason"] = str(e)
-        print(f"cut_window.py: {e}", file=sys.stderr)
-        return 2
+        return refuse(stats, str(e))
     if not os.path.isfile(a.record):
-        stats["reason"] = "no such record"
-        print(f"cut_window.py: no such record: {a.record}", file=sys.stderr)
-        return 2
-    streams, statements, seen = read_record(a.record, t0, t1, agent_re)
-    if not seen["claude"]:
-        name = "Codex" if seen["codex"] else "Pi" if seen["pi"] else "an unknown"
-        stats["reason"] = f"not a Claude Code record ({name} format)"
-        print(f"cut_window.py: {a.record} is not a Claude Code session record (it looks like {name} format). Only the Claude Code format is read; cut that record by hand or extend this script.", file=sys.stderr)
-        return 2
+        return refuse(stats, f"no such record: {a.record}")
+    known = f". Known kinds: {', '.join(readers.KINDS)}"
+    try:
+        reader = readers.by_kind(a.kind) if a.kind else readers.detect(a.record)
+    except readers.Unclassified as e:
+        return refuse(stats, str(e), known)
+    stats["kind"] = reader.kind
+    streams, statements, seen, refused, left_out = read_record(a.record, reader, t0, t1, agent_re, a.whole_session)
+    stats["refused"] = len(refused)
+    if not seen["read"] and not left_out:
+        why = f"the format of {a.record} was not understood: every line was refused as a {reader.kind} entry" if refused else f"{a.record} has no lines"
+        return refuse(stats, why, (f" (first: line {refused[0][0]}, {refused[0][1]})" if refused else "") + known)
+    if seen["untimed"] and not a.whole_session:
+        return refuse(stats, f"{a.record} ({reader.kind}) has {seen['untimed']} entries with no time, so a window cannot be cut from it", "; use --whole-session to cut the whole file")
     clear_earlier_cut(a.out)
     os.makedirs(a.out, exist_ok=True)
-    t0s, t1s = stamp(t0), stamp(t1)
-    chunks = write_chunks(a.out, streams, t0s, t1s)
+    t0s, t1s = (stamp(t0), stamp(t1)) if t0 else ("whole session", "")
+    chunks = write_chunks(a.out, streams, f"{t0s} to {t1s}" if t0 else t0s)
     with open(os.path.join(a.out, "STATEMENTS.jsonl"), "w", encoding="utf-8") as f:
         for s in statements:
             f.write(json.dumps(s) + "\n")
+    if refused:
+        with open(os.path.join(a.out, "REFUSED.tsv"), "w", encoding="utf-8") as f:
+            f.write("line\treason\n" + "".join(f"{n}\t{why}\n" for n, why in refused))
+        for n, why in refused[:10]:
+            print(f"cut_window.py: refused line {n} ({reader.kind}): {why}", file=sys.stderr)
+        if len(refused) > 10:
+            print(f"cut_window.py: and {len(refused) - 10} more refused lines, all in REFUSED.tsv", file=sys.stderr)
     counts = {"user": len(streams["user"]), "lead": len(streams["lead"]), "sent": len(streams["sent"]), "candidate_statements": len(statements),
               "agent_reports": seen["agent"], "excluded": seen["excluded"], "chunks": chunks}
     with open(os.path.join(a.out, "WINDOW.json"), "w", encoding="utf-8") as f:
-        json.dump({"from": t0s, "to": t1s, "record": os.path.abspath(a.record), "cut_at": stamp(datetime.datetime.now(datetime.timezone.utc)), **counts}, f, indent=2)
+        json.dump({"from": t0s, "to": t1s or t0s, "record": os.path.abspath(a.record), "cut_at": stamp(datetime.datetime.now(datetime.timezone.utc)), **counts,
+                   "kind": reader.kind, "whole_session": a.whole_session, "refused": {reader.kind: len(refused)}, "left_out": dict(sorted(left_out.items()))}, f, indent=2)
         f.write("\n")
     stats.update(counts)
-    print(f"window {t0s} to {t1s}: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
+    print((f"window {t0s} to {t1s}" if t0 else "window whole session") + f" [{reader.kind}]: " + ", ".join(f"{k} {v}" for k, v in counts.items()) + f", refused {len(refused)}")
     return 0 if sum(counts[k] for k in ("user", "lead", "sent")) else 1
 
 

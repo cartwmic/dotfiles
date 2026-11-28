@@ -78,9 +78,9 @@ class CutWindowTest(unittest.TestCase):
         self.assertLess(max(len(c.read_text()) for c in chunks), 46000)
 
     def test_refusals(self):
-        codex = Path(support.SCRATCH) / "codex.jsonl"
-        codex.write_text(json.dumps({"timestamp": "2030-01-01T10:30:00Z", "type": "response_item", "payload": {"type": "message"}}) + "\n")
-        cases = [("a Codex record", [codex, "--from", START, "--to", END], 2, "Codex"),
+        unknown = Path(support.SCRATCH) / "unknown.jsonl"
+        unknown.write_text(json.dumps({"timestamp": "2030-01-01T10:30:00Z", "kind": "made-up", "payload": {"kind": "message"}}) + "\n")
+        cases = [("a record of no known kind (the Codex record is read now: test_readers.py)", [unknown, "--from", START, "--to", END], 2, "no known kind"),
                  ("an empty window", [self.record, "--from", END, "--to", START], 2, "empty"),
                  ("no window", [self.record], 2, "--from"),
                  ("a window with nothing in it", [self.record, "--from", "2031-01-01T00:00Z", "--to", "2031-01-02T00:00Z"], 1, "")]

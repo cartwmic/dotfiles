@@ -42,6 +42,30 @@ class SkillFolderTest(unittest.TestCase):
         shipped = {f"references/{p.name}" for p in (SKILL / "references").glob("*.md")} | {f"scripts/{n}" for n in CLI}
         self.assertEqual(shipped - linked, set())
 
+    def test_sources_the_reference_names_every_kind_the_code_reads_and_skill_md_links_it_and_no_longer_says_only_claude_code(self):
+        import sys
+        sys.path.insert(0, str(SCRIPTS))
+        import readers
+        sources = (SKILL / "references/sources.md").read_text()
+        self.assertIn("references/sources.md", links())
+        self.assertNotIn("Only Claude Code records are read", MD)
+        rows = {m.group(1): m.group(0) for m in re.finditer(r"^\| `(\w+)` \|.*$", sources, re.M)}
+        self.assertEqual(sorted(rows), sorted(readers.KINDS))
+        for kind, row in rows.items():
+            cells = [c.strip() for c in row.strip("|").split("|")]
+            self.assertEqual(len(cells), 4, kind)
+            self.assertTrue(all(cells), kind)
+            self.assertRegex(cells[3], r"^(fixture only|real sessions)", kind)
+        for word in ("T3", "t3 thread show", "t3_thread_read", "--whole-session", "REFUSED.tsv"):
+            self.assertIn(word, sources + MD)
+
+    def test_modules_every_reader_module_is_in_the_registry(self):
+        import sys
+        sys.path.insert(0, str(SCRIPTS))
+        import readers
+        stems = {p.stem for p in (SCRIPTS / "readers").glob("*.py")}
+        self.assertEqual(stems - {"__init__", "shape"}, set(readers.KINDS))
+
     def test_every_cli_script_prints_help_with_its_exit_codes_and_refuses_no_arguments_with_exit_2_and_a_log_line(self):
         self.assertTrue(CLI)
         for name in CLI:

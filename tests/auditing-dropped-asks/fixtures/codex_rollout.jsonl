@@ -1,0 +1,12 @@
+{"timestamp":"2030-01-01T10:00:00.000Z","type":"session_meta","payload":{"id":"0194d3c0-0000-7000-8000-000000000001","session_id":"0194d3c0-0000-7000-8000-000000000001","timestamp":"2030-01-01T10:00:00.000Z","cwd":"/work/project","originator":"codex_cli_rs","cli_version":"0.0.0-made-up","source":"cli"}}
+{"timestamp":"2030-01-01T10:00:01.000Z","type":"turn_context","payload":{"turn_id":"t1","cwd":"/work/project","model":"made-up-model","effort":"medium"}}
+{"timestamp":"2030-01-01T10:00:02.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1","started_at":1893492002}}
+{"timestamp":"2030-01-01T10:00:03.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>made-up context</environment_context>"}]}}
+{"timestamp":"2030-01-01T10:00:04.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Please add a dark mode toggle to the settings page and keep the light theme as the default"}]}}
+{"timestamp":"2030-01-01T10:00:04.000Z","type":"event_msg","payload":{"type":"user_message","message":"Please add a dark mode toggle to the settings page and keep the light theme as the default","images":null}}
+{"timestamp":"2030-01-01T10:01:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"grep -rn theme src\"}","call_id":"call_1"}}
+{"timestamp":"2030-01-01T10:01:01.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"made-up output"}}
+{"timestamp":"2030-01-01T10:02:00.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"ledger decide \\\"dark mode\\\" --door two-way --why because\"}","call_id":"call_2"}}
+{"timestamp":"2030-01-01T10:03:00.000Z","type":"event_msg","payload":{"type":"agent_message","message":"I added the toggle and kept the light theme as the default.","phase":"final_answer"}}
+{"timestamp":"2030-01-01T10:03:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"I added the toggle and kept the light theme as the default."}]}}
+{"timestamp":"2030-01-01T10:03:01.000Z","type":"event_msg","payload":{"type":"token_count","info":null}}
