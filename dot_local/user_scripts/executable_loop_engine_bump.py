@@ -308,9 +308,6 @@ def publish(source, tag, branch, log):
 
 
 def settings_issue(source, lines):
-    """Keep the one open repo-settings issue for SETTINGS_REPO in step with `lines` (the check's `differs:` and `could not read:` lines; none means every value
-    agrees): open it, update it, or close it. Returns what it did, as `opened #N`, `updated #N`, `unchanged #N`, `closed #N` or `none open`.
-    The titles are the ones ci-main-status --merge-gate reads: "Repo settings: REPO differs (N)" and "Repo settings: REPO could not be read at the last pin bump"."""
     listed = json.loads(run(["gh", "issue", "list", "--repo", ISSUE_REPO, "--label", SETTINGS_LABEL, "--state", "open", "--limit", "100",
                              "--json", "number,title,body"], "settings", cwd=source).stdout)
     open_now = [issue for issue in listed if issue["title"].startswith("Repo settings: %s " % SETTINGS_REPO)]
@@ -335,7 +332,6 @@ def settings_issue(source, lines):
 
 
 def check_settings(source, log):
-    """Run repo-settings-check on Loop Engine and keep its issue in step (settings_issue). Never stops the bump."""
     try:
         result = run(["repo-settings-check", SETTINGS_REPO], "settings", cwd=source, check=False)
         lines = [line for line in result.stdout.splitlines() if line.startswith(("differs: ", "could not read: "))]

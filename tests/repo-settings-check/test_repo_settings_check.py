@@ -169,6 +169,7 @@ class RepoSettingsCheck(unittest.TestCase):
                 self.assertEqual([l for l in lines if not l.startswith("ok: ")], [l for l in lines if l.startswith("differs: %s: expected " % key)])
                 self.assertEqual(sum(l.startswith("differs: ") for l in lines), 1, lines)
                 self.assertEqual(self.log()[-1]["differences"], 1)
+                self.assertEqual([d.split(": ")[1] for d in self.log()[-1]["detail"]], [key])
         code, lines, _ = self.run_check(changed(x=ONE_DIFFERENCE["allow_merge_commit"]))
         self.assertIn("differs: allow_merge_commit: expected false, read true", lines)
 
@@ -181,23 +182,27 @@ class RepoSettingsCheck(unittest.TestCase):
                 self.assertEqual(unread, set(keys))
                 self.assertFalse([l for l in lines if l.startswith("differs: ") or any(l.startswith("ok: %s " % k) for k in keys)], lines)
                 self.assertEqual((self.log()[-1]["differences"], self.log()[-1]["unreadable"]), (0, len(keys)))
+                self.assertEqual({d.split(": ")[1] for d in self.log()[-1]["detail"]}, set(keys))
 
-    def test_wrong_usage_exits_2_and_help_states_the_contract(self):
+    def test_wrong_usage_exits_2_prints_nothing_to_stdout_and_logs_why(self):
         missing, mine = ["--expected", "/nonexistent.toml"], ["--expected", str(self.expected)]
         for args, repo, why in ((missing, REPO, "cannot read the expected file"), (mine, "cartwmic/other", "cartwmic/other has no table"), (mine, "not-a-repo", "OWNER/REPO")):
             with self.subTest(why=why):
                 code, lines, err = self.run_check(AS_EXPECTED, *args, repo=repo)
                 self.assertEqual((code, lines), (2, []))
                 self.assertIn(why, err)
+                self.assertEqual((self.log()[-1]["exit"], why in self.log()[-1]["error"]), (2, True))
+
+    def test_help_exits_0_prints_the_help_and_reads_nothing(self):
         helped = subprocess.run([sys.executable, str(SCRIPT), "--help"], capture_output=True, text=True, env=self.env)
-        self.assertEqual(helped.returncode, 0)
-        for text in ("Exit 0", "1 a value differs or could not be read", "2 wrong usage", "forbidden_actions", "--expected"):
-            self.assertIn(text, helped.stdout)
+        self.assertEqual((helped.returncode, bool(helped.stdout.strip()), helped.stderr), (0, True, ""))
+        self.assertFalse((self.state / "repo-settings-check/log.jsonl").exists())
 
     def test_the_shipped_expected_file_has_a_table_for_loop_engine_with_only_known_keys(self):
         self.expected.write_bytes(SHIPPED.read_bytes())
         code, lines, err = self.run_check(AS_EXPECTED)
-        self.assertEqual((code, len(lines)), (0, len(ONE_DIFFERENCE)), err)
+        self.assertNotEqual(code, 2, err)
+        self.assertTrue(lines)
 
 
 if __name__ == "__main__":

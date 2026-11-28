@@ -13,7 +13,7 @@ another). A repository's table lists the settings to check, and a setting it lea
   private_vulnerability_reporting vulnerability_alerts security_policy               true or false      (the reporting, Dependabot alerts and policy reads)
   main_required_checks                                                               the list of check names `main` requires
   main_allow_force_pushes main_allow_deletions                                       true or false      (main's branch protection)
-  labels                                                                             the list of label names, in any order
+  labels                                                                             the list of label names, in any order (at most 200 are read)
   forbidden_actions                                                                  actions no workflow file on the default branch may use
 
 One line a value on stdout, then the exit code:
@@ -23,10 +23,10 @@ One line a value on stdout, then the exit code:
                                         security_and_analysis block from one without admin rights, so a missing field or block is "could not
                                         read", never ok and never differs
 Exit 0 every value agrees; 1 a value differs or could not be read (the two are counted apart in the log); 2 wrong usage, an unreadable expected
-file, or a repository with no table in it. Nothing is changed on GitHub: every call is a read.
+file, a repository with no table in it, or a setting name it does not know. Nothing is changed on GitHub: every call is a read.
 
 Each run appends one JSON line to ${XDG_STATE_HOME:-~/.local/state}/repo-settings-check/log.jsonl: action ("repo-settings-check"), ts (UTC), repo,
-differences, unreadable, exit and duration_ms. Needs an authenticated gh and Python 3.11 or later.
+differences, unreadable, detail (the differs and could not read lines), error (why a run exited 2), exit and duration_ms. Needs an authenticated gh and Python 3.11 or later.
 """
 
 import argparse
@@ -52,11 +52,10 @@ POLICY_QUERY = 'query($owner:String!,$name:String!){repository(owner:$owner,name
 
 
 class Unreadable(Exception):
-    """A value that could not be read; the message says why."""
+    pass
 
 
 def gh(args):
-    """The stdout of one gh call; Unreadable (with gh's own words) when it fails."""
     try:
         result = subprocess.run(["gh", *args], capture_output=True, text=True, env={**os.environ, "GH_CALLER": NAME})
     except OSError as error:
@@ -83,7 +82,6 @@ def field(data, *path):
 
 
 def readers(repo, forbidden):
-    """{key: a function that reads that key's live value}. An answer is read once however many keys use it, and an answer that fails fails each key that uses it."""
     owner, name = repo.split("/")
     memo = {}
 
@@ -126,7 +124,6 @@ def alerts_enabled(repo):
 
 
 def workflow_uses(repo, forbidden):
-    """The forbidden actions the default branch's workflow files use, as sorted "ACTION in PATH" strings."""
     try:
         listing = gh_json(["api", "repos/%s/contents/.github/workflows" % repo])
     except Unreadable as error:
@@ -149,7 +146,6 @@ def show(value):
 
 
 def compare(repo, entry):
-    """[(kind, text)] in ORDER for each key of `entry`: kind is ok, differs or unread."""
     reads = readers(repo, entry.get("forbidden_actions", []))
     lines = []
     for key in (k for k in ORDER if k in entry):
@@ -202,7 +198,7 @@ def main(argv=None):
         print(__doc__.rstrip())
         return 0
     started = time.time()
-    record = {"action": NAME, "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "repo": None, "differences": 0, "unreadable": 0}
+    record = {"action": NAME, "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "repo": None, "differences": 0, "unreadable": 0, "detail": [], "error": None}
     code = 2
     try:
         args = parse(argv)
@@ -223,8 +219,10 @@ def main(argv=None):
         print("\n".join(text for _, text in lines))
         record["differences"] = sum(kind == "differs" for kind, _ in lines)
         record["unreadable"] = sum(kind == "unread" for kind, _ in lines)
+        record["detail"] = [text for kind, text in lines if kind != "ok"]
         code = 1 if record["differences"] or record["unreadable"] else 0
     except Usage as error:
+        record["error"] = str(error)
         print("%s: %s\nusage: %s [--expected FILE] OWNER/REPO" % (NAME, error, NAME), file=sys.stderr)
     record.update(exit=code, duration_ms=round((time.time() - started) * 1000))
     write_log(record)

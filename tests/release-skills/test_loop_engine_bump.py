@@ -41,7 +41,7 @@ with open(os.environ["FAKE_CALL_LOG"], "a") as call_log:  # one ordered log shar
     call_log.write(" ".join(["gh"] + args) + "\n")
 with open(os.environ["FAKE_GH_ENV_LOG"], "a") as env_log:  # what each gh call's environment said: the urgency test reads it
     env_log.write(json.dumps({"args": args, "urgent": os.environ.get("GH_URGENT"), "caller": os.environ.get("GH_CALLER")}) + "\n")
-if args[0] in ("issue", "label"):  # the repo-settings issue: a label create always works; issue writes fail when state["issue_writes_fail"]
+if args[0] in ("issue", "label"):
     issues = state.setdefault("issues", [])
     if args[1] != "list" and args[0] == "issue" and state.get("issue_writes_fail"):
         print("HTTP 403: Resource not accessible by integration", file=sys.stderr)
@@ -151,14 +151,13 @@ fi
 '''
 
 
-# A scripted `pr-record path [OWNER/]REPO#N`: logs its call and prints the record path under a scratch traces dir, so a test never writes the real agent-traces.
-# A scripted `repo-settings-check REPO`: prints the lines in $FAKE_SETTINGS_OUT and exits with $FAKE_SETTINGS_EXIT (0 when unset).
 FAKE_SETTINGS_CHECK = r'''#!/bin/sh
 echo "repo-settings-check $*" >> "$FAKE_CALL_LOG"
 printf '%s' "${FAKE_SETTINGS_OUT:-}"
 exit "${FAKE_SETTINGS_EXIT:-0}"
 '''
 
+# A scripted `pr-record path [OWNER/]REPO#N`: logs its call and prints the record path under a scratch traces dir, so a test never writes the real agent-traces.
 FAKE_PR_RECORD = r'''#!/bin/sh
 echo "pr-record $*" >> "$FAKE_CALL_LOG"
 [ "$1" = path ] || exit 2
@@ -201,7 +200,7 @@ class BumpTests(Fixture):
         (self.bin / "pr-record").chmod(0o755)
         (self.bin / "repo-settings-check").write_text(FAKE_SETTINGS_CHECK)
         (self.bin / "repo-settings-check").chmod(0o755)
-        self.settings_out, self.settings_exit = "", 0  # what the next run's repo-settings-check prints and exits with
+        self.settings_out, self.settings_exit = "", 0
         self.refuse = ""  # the name of a gate the next run should refuse
         self.home = self.dir / "scratch-home"
         self.origin = self.dir / "origin.git"
@@ -607,10 +606,10 @@ class BumpTests(Fixture):
         (opened,) = self.settings_run(self.DIFFERS)
         self.assertEqual((opened["title"], opened["labels"], opened["state"]), ("Repo settings: cartwmic/loop-engine differs (1)", ["repo-settings"], "OPEN"))
         self.assertIn(self.DIFFERS.strip(), opened["body"])
-        self.assertEqual(len(self.gh_calls("merge")), 1)   # the bump went on to its merge
+        self.assertEqual(len(self.gh_calls("merge")), 1)
         self.assertEqual([l["outcome"] for l in self.log_lines() if l["step"] == "settings"], ["ok"])
         self.assertIn("issue opened #900", [l["detail"] for l in self.log_lines() if l["step"] == "settings"][0])
-        (updated,) = self.settings_run(self.DIFFERS + "differs: delete_branch_on_merge: expected true, read false\n")   # one issue, never two
+        (updated,) = self.settings_run(self.DIFFERS + "differs: delete_branch_on_merge: expected true, read false\n")
         self.assertEqual(updated["title"], "Repo settings: cartwmic/loop-engine differs (2)")
         (retitled,) = self.settings_run(self.UNREAD, 1)
         self.assertEqual(retitled["title"], "Repo settings: cartwmic/loop-engine could not be read at the last pin bump")
@@ -620,14 +619,16 @@ class BumpTests(Fixture):
     def test_an_issue_that_cannot_be_written_or_a_check_that_cannot_run_is_one_logged_line_and_the_bump_goes_on(self):
         self.world()
         self.load()["issue_writes_fail"] = True
-        self.state["issue_writes_fail"] = True
         self.save()
         self.settings_run(self.DIFFERS)
         (line,) = [l for l in self.log_lines() if l["step"] == "settings"]
         self.assertEqual(line["outcome"], "issue_error")
         self.assertIn("1 differ, 0 could not be read", line["detail"])
         self.assertEqual(self.load().get("issues", []), [])
-        self.settings_run("", 2)   # exit 2: wrong usage, so nothing is read as a result
+        self.settings_run("", 2)
+        self.assertEqual([l["outcome"] for l in self.log_lines() if l["step"] == "settings"][-1], "skipped")
+        (self.bin / "repo-settings-check").unlink()
+        self.settings_run(self.DIFFERS)
         self.assertEqual([l["outcome"] for l in self.log_lines() if l["step"] == "settings"][-1], "skipped")
 
     def test_the_title_the_settings_step_writes_is_the_one_the_merge_gate_shows(self):
