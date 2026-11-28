@@ -290,6 +290,7 @@ Done means all of the following that apply:
   test files that name the script; a hunk whose undoing leaves them all passing fails the check, until some commit of the pull request
   adds a test that depends on it. A hunk no test can see (a refactor, a rename) is declared in a commit message of the pull request:
   `Untested-change: <script path>: <why no test can see it>`; it excuses the hunks that commit already holds, so a later change to the script needs its own line. A new script that no test file names fails the same way (add a test that depends on it, or declare it). Each run's record (outcome, counts and the failing, unchecked and declared script paths) is a CI workflow artifact, `check-untested-hunks-log`, and on the run's summary page. Add the test for the rule you rewrote, not only for the case the finding named.
+- An agent session's Bash hook refuses a bare `chezmoi apply`, `chezmoi update`, `chezmoi init --apply`, `dotfiles-update`, a by-hand `run_*` script of the chezmoi source and git `pull`, `merge`, `checkout`, `reset` in that checkout; on `personal` use `dotfiles-apply [--contains SHA] [PATH...]`, which applies only a commit a main run has tested. The logged way past for one command is `DOTFILES_APPLY_OVERRIDE='<why>' <command>`.
 - A real `chezmoi apply` ran only with explicit user approval (on `personal`,
   ledger grant 32 is that approval for a merged PR's own targets). If verification
   requires materializing and approval is absent, name that check as pending.
