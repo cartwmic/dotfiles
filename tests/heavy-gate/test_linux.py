@@ -225,10 +225,11 @@ class LinuxDiskPressure(LinuxGateCase):
     def test_waiting_runs_the_job_once_pressure_falls(self):
         self.set_pressure("9.00")
         job = self.start("--wait", "30", "--", "sh", "-c", "echo ran", env={"HEAVY_GATE_MAX_IO_PRESSURE": "5"})
-        self.assertTrue(self.wait_for(lambda: self.waiters.exists(), 10), "the job is waiting")
+        self.assertTrue(self.wait_for(lambda: self.log_file.exists() and "refused" in self.log_file.read_text(), 10), "the job was refused and is waiting")
         self.set_pressure("1.00")
         out, err = job.communicate(timeout=30)
         self.assertEqual(job.returncode, 0, err)
+        self.assertIn("refused: disk pressure (some avg10) 9.00 is above the 5 limit", err)
         self.assertIn("ran", out)
 
     def test_a_limit_that_cannot_be_used_refuses(self):
