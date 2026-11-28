@@ -173,6 +173,7 @@ python3 scripts/ci-par.py \
   tests/deriving-readable-docs \
   tests/designing-the-smallest-version \
   tests/auditing-dropped-asks \
+  tests/catching-up-the-owner \
   tests/distilling-requirements \
   tests/reviewing-prs \
   tests/triaging-automated-review \
