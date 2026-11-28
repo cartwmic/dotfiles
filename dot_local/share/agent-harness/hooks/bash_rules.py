@@ -1661,6 +1661,7 @@ APPLY_OVERRIDE = "DOTFILES_APPLY_OVERRIDE"  # the way past: `DOTFILES_APPLY_OVER
 CHEZMOI_SOURCE = ".local/share/chezmoi"  # under $HOME: chezmoi's source directory, the checkout `dotfiles-apply` moves to a tested commit
 SOURCE_GIT = {"pull", "merge", "checkout", "reset"}  # the git commands that bring other commits or another tree into that checkout
 SCRIPT_RUNNERS = SHELLS | {".", "source", "python", "python3", "node", "perl", "ruby"}  # a script given to one of these runs by hand
+EXCLUDE_TYPES = {"always", "dirs", "encrypted", "externals", "files", "remove", "scripts", "symlinks", "templates"}  # the plain entry types chezmoi's --exclude takes (without `all` and the `no` forms)
 SCRIPT_SPELLING = "run_* script by hand"  # the name the guard log keeps for a by-hand run of a script of the chezmoi source
 APPLY_REFUSED = (
     "%s is refused in agent sessions: it puts a dotfiles commit on this machine that no main run has tested (a half-landed change once broke `pr-open` for every agent for hours). "
@@ -1679,7 +1680,7 @@ APPLY_REFUSED_WORK = (
 def _flag_on(*argvs, name):
     """Whether the boolean flag `name` is on in these Argvs (the last spelling wins, as chezmoi's flag library reads them): bare or `=true`, not `=false`."""
     value = [v for argv in argvs for n, v, _ in argv.flags if n == name]
-    return bool(value) and value[-1] not in ("false", "0", "f", "False", "FALSE")
+    return bool(value) and value[-1] not in ("0", "f", "F", "false", "False", "FALSE")
 
 
 def _scratch_apply(cmd, argvs, home):
@@ -1695,11 +1696,9 @@ def _scratch_apply(cmd, argvs, home):
             return False
     if _flag_on(*argvs, name="init"):  # it rewrites the real home's chezmoi config from the untested commit's template
         return False
-    given = [v for argv in argvs for v in argv.values("exclude")]
-    excluded = False  # chezmoi keeps the last --exclude and reads its types in order, `noscripts` undoing `scripts`
-    for kind in (given[-1].split(",") if given else []):
-        excluded = {"scripts": True, "noscripts": False}.get(kind, excluded)
-    return excluded
+    given = [v for argv in argvs for v in argv.values("exclude")]  # chezmoi keeps the last one, and reads `no` types and `all` that this does not: only plain type names count
+    kinds = given[-1].split(",") if given else []
+    return "scripts" in kinds and set(kinds) <= EXCLUDE_TYPES
 
 
 def _chezmoi_apply(cmd, home):
