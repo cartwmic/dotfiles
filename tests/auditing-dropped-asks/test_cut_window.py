@@ -47,8 +47,10 @@ class CutWindowTest(unittest.TestCase):
     def test_streams_hold_what_each_names_and_injected_turns_are_counted_and_left_out(self):
         r, out = cut(self.record, "--from", START, "--to", END)
         sent = "".join(p.read_text() for p in out.glob("sent-*.md"))
-        self.assertEqual(lines_in(out, "sent"), [4, 5])
+        self.assertEqual(lines_in(out, "sent"), [4, 4, 4, 5])
         self.assertIn("SENT to thread thread-1", sent)
+        self.assertIn("Child brief: move the export first.", sent)
+        self.assertIn("Helper note: keep the export first.", sent)
         self.assertIn('LEDGER command:\nledger decide "export order"', sent)
         self.assertNotIn("ls -la", sent)
         window = json.loads((out / "WINDOW.json").read_text())

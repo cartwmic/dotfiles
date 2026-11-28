@@ -27,8 +27,8 @@ import re
 import sys
 import textwrap
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves the script's folder off the path
-sys.dont_write_bytecode = True  # the skill folder is deployed; leave no __pycache__ in it
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.dont_write_bytecode = True
 from logged import logged  # noqa: E402
 
 CHUNK = 45000
@@ -65,6 +65,16 @@ def texts_of(content):
     return []
 
 
+def strings_of(value):
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [t for v in value.values() for t in strings_of(v)]
+    if isinstance(value, list):
+        return [t for v in value for t in strings_of(v)]
+    return []
+
+
 def sent_text(block):
     name, inp = block.get("name", ""), block.get("input") or {}
     cmd = inp.get("command", "") if isinstance(inp.get("command", ""), str) else ""
@@ -72,6 +82,8 @@ def sent_text(block):
         return f"SENT to thread {inp.get('threadId', '')}:\n{inp.get('message', '')}"
     if name.endswith("delegate_task"):
         return f"STARTED child \"{inp.get('title', '')}\" with this task:\n{inp.get('task', '')}"
+    if name.endswith(("t3_thread_launch", "create_threads")) or name == "SendMessage":
+        return f"SENT with {name.split('__')[-1]}:\n" + "\n".join(strings_of(inp))
     if name == "Agent":
         return f"STARTED helper \"{inp.get('description', '')}\" with this prompt:\n{inp.get('prompt', '')}"
     if name == "Bash" and LEDGER.search(cmd):

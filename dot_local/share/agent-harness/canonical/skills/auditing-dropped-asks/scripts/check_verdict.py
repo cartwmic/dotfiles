@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The command `vouch run` runs for a check a reader (an agent) made: it turns the reader's written verdict into an exit code, tied to the exact bytes read.
 
-Usage: check_verdict.py CHECK FILE VERDICT_FILE [--writer NAME]
+Usage: check_verdict.py CHECK FILE VERDICT_FILE --writer NAME
 `vouch run` records a command's exit code, so a reader's judgment is recorded by running this as that command:
   vouch run recall REPORT.md --by READER -- python3 -I check_verdict.py recall {file} VERDICT-recall.md --writer WRITER
 The reader writes VERDICT_FILE itself. It starts with these four lines and nothing above them:
@@ -30,7 +30,7 @@ def cli(argv, stats):
     ap.add_argument("check", choices=CHECKS)
     ap.add_argument("file")
     ap.add_argument("verdict_file")
-    ap.add_argument("--writer", default="", help="who wrote FILE: the reader may not be this name")
+    ap.add_argument("--writer", required=True, help="who wrote FILE: the reader may not be this name")
     a = ap.parse_args(argv)
     try:
         lines = open(a.verdict_file, encoding="utf-8").read().splitlines()
@@ -51,7 +51,7 @@ def cli(argv, stats):
         why = f"the reader read other bytes (verdict {str(head.get('file-sha256'))[:12]}, file now {now[:12]})"
     elif not head.get("reader"):
         why = "the verdict names no reader"
-    elif a.writer and head["reader"].strip().lower() == a.writer.strip().lower():
+    elif head["reader"].strip().lower() == a.writer.strip().lower():
         why = f"the reader {head['reader']!r} is the file's writer"
     elif head.get("verdict") != "PASS":
         why = f"the reader's verdict is {head.get('verdict')!r}"

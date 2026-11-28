@@ -56,7 +56,7 @@ def session_record(path):
         turn("user", "2030-01-01T09:59:59.999Z", "Before the window: this must not be cut"),
         turn("user", "2030-01-01T10:00:00.000Z", OWNER_LONG),
         turn("assistant", "2030-01-01T10:05:00.000Z", text("I will move the export before the report job and tell you when it is done.")),
-        turn("assistant", "2030-01-01T10:06:00.000Z", tool("mcp__x__t3_thread_send", threadId="thread-1", message="Please move the export job first.")),
+        turn("assistant", "2030-01-01T10:06:00.000Z", tool("mcp__x__t3_thread_send", threadId="thread-1", message="Please move the export job first.") + tool("mcp__x__t3_thread_launch", title="export child", message="Child brief: move the export first.") + tool("SendMessage", to="helper-1", message="Helper note: keep the export first.")),
         turn("assistant", "2030-01-01T10:07:00.000Z", tool("Bash", command='ledger decide "export order" --door two-way --why because')),
         turn("assistant", "2030-01-01T10:07:30.000Z", tool("Bash", command="ls -la")),
         turn("user", "2030-01-01T10:08:00.000Z", "injected skill text", isMeta=True),

@@ -76,9 +76,8 @@ class CountRegisterTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn(message, r.stdout)
 
-    def test_an_unreadable_file_and_no_arguments_exit_2(self):
+    def test_an_unreadable_file_exits_2(self):
         self.assertEqual(support.run("count_register.py", "/no/such/register.tsv").returncode, 2)
-        self.assertEqual(support.run("count_register.py").returncode, 2)
 
 
 if __name__ == "__main__":

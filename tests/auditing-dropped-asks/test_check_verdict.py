@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 class CheckVerdictTest(unittest.TestCase):
-    def verdict(self, report_bytes=b"the report\n", check="recall", sha=None, reader="reader-1", verdict="PASS", writer=None, ask="recall"):
+    def verdict(self, report_bytes=b"the report\n", check="recall", sha=None, reader="reader-1", verdict="PASS", writer="writer-0", ask="recall"):
         d = Path(tempfile.mkdtemp(dir=support.SCRATCH))
         (d / "REPORT.md").write_bytes(b"the report\n")
         digest = sha or hashlib.sha256(report_bytes).hexdigest()
@@ -26,6 +26,7 @@ class CheckVerdictTest(unittest.TestCase):
             ("the writer read it", dict(reader="Writer-1", writer="writer-1"), "is the file's writer"),
             ("the reader said FAIL", dict(verdict="FAIL"), "verdict is 'FAIL'"),
         ]
+        self.assertEqual(self.verdict(writer="").returncode, 2)
         for name, kwargs, why in cases:
             with self.subTest(name):
                 r = self.verdict(**kwargs)
