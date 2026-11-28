@@ -1,6 +1,6 @@
 """ci-main-status on a computer that does not run the coordinator: it refuses where it would read this computer's old coordinator state, and nowhere else.
 Two things read that state: the coordinator's journal (`ci-main-status coordinator`) and the ledger (`--owner-approved`, tested in tests/ci-main-status). The modes that read
-GitHub alone keep working. The real command, run as a person runs it; there is no `gh` on these computers' PATH, so a run that gets as far as GitHub says so.
+GitHub alone keep working. The real command, run as a person runs it; a stand-in `gh` is first on PATH, so a run that gets as far as GitHub says so.
 """
 import sys
 import unittest
@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from computer import ComputerCase  # noqa: E402
 
-NO_GH = "gh could not start"
+NO_GH = "stand-in gh: GitHub is not reachable"   # what a run that got as far as GitHub prints (computer.py puts a stand-in gh first on PATH)
 
 
 class CiMainStatus(ComputerCase):

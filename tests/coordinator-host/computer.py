@@ -35,6 +35,9 @@ class Computer:
             d.mkdir()
         for name in ("coordinator-state-dir", "agent-refuse", "ci-main-status", "review-intent"):
             (self.bin / name).symlink_to(BIN / ("executable_" + name))
+        gh = self.bin / "gh"   # GitHub is never reached from these tests, whether or not the machine running them has a gh
+        gh.write_text("#!/bin/sh\necho 'stand-in gh: GitHub is not reachable from this test' >&2\nexit 1\n")
+        gh.chmod(0o755)
         self.state = self.home / ".local" / "share" / "coordinator"
         if stale:   # the old copy a computer that no longer runs the coordinator still has
             (self.state / "pane-bin").mkdir(parents=True)
