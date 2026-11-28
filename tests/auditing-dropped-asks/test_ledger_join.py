@@ -54,7 +54,7 @@ class LedgerJoinTest(unittest.TestCase):
         )
         r = support.run("ledger_join.py", "join", "--statements", s, "--ledger-dir", ledger_dir, "--out", out)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "Join: statements=6 joinable=4 linked=3 unlinked=1 short=2")
+        self.assertEqual(r.stdout.strip(), "Join: statements=6 joinable=4 linked=3 unlinked=1 short=2 agent=0 cannot_tell=0 cannot_tell_unlinked=0")
         rows = {c[0]: c[3:5] + c[5:6] for c in (l.split("\t") for l in (out / "JOIN.tsv").read_text().splitlines()[1:])}
         self.assertEqual(rows, {"S1": ["linked", "ask#7", "91"], "S2": ["linked", "decision#3", "40"], "S3": ["linked", "owed#5", "100"], "S4": ["short", "", "0"], "S5": ["unlinked", "", "0"], "S6": ["short", "", "0"]})
         self.assertEqual(json.loads((out / "JOIN-META.json").read_text())["ledger_read_at"], (ledger_dir / "READ-AT.txt").read_text().strip())

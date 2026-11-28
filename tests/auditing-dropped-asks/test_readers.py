@@ -276,7 +276,7 @@ class UntimedTest(unittest.TestCase):
 
 
 class ClaudeUnchangedTest(unittest.TestCase):
-    ONE_SOURCE_DIGEST = "f4928c4c01765ec0cfdb3db0b98dc3fc396449270eb2262afdc3810199e50583"
+    ONE_SOURCE_DIGEST = "dd0585b9b2460ab4e4c4cbcd35b7d549a6045c8e0671c06c889f4ac1d37df7a7"
 
     def test_claude_output_for_the_existing_fixture_is_what_the_one_source_cutter_wrote(self):
         sys.path.insert(0, str(Path(__file__).resolve().parent))

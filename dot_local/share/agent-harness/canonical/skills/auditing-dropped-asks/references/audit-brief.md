@@ -24,7 +24,7 @@ Its order file, notes and replies are claims to test against the things themselv
 
 ## Waves
 
-1. **Ledger first.** Steps 1 and 2 of the skill. Report the first number: owner statements with no ledger row, out of those that could be joined, and how many were too short. These unlinked statements are where the gather reading goes first; a statement with a row still needs its verdict, but its row is a lead.
+1. **Ledger first.** Steps 1 and 2 of the skill. Report the first number: owner statements with no ledger row, out of those that could be joined, and how many were too short. The headline gives the three counts the cut and the join print: owner, agent and cannot tell who wrote it (with how many of those have no ledger row). Never add the cannot-tell statements to the owner's count; read them with the unlinked ones. These unlinked statements are where the gather reading goes first; a statement with a row still needs its verdict, but its row is a lead.
 2. **Gather** (`gather.md`): one helper per chunk, every chunk, no sampling.
 3. **Answers outside the thread.** The owner also answers on pages and in comments. Read each answer and note published or answered in the window with the page tools yourself (or have a helper gather quotes you then open), and treat each as a statement like any other. Add them as a JSON-lines file of statements and join them too.
 4. **Register.** Merge and de-duplicate into `REGISTER.tsv` (`register.md`): one row per part of a statement, both ends. Add the standing directives in force as a second list.

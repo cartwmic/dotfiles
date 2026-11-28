@@ -7,11 +7,12 @@ Each file named after it is checked against the register:
   --table     the items-not-done table (TSV with `id` and `verdict` columns): it holds exactly the register rows whose verdict needs attention, each with its verdict
   --report    the full findings (Markdown): one `Counts:` line equal to the register's, and a `Live state read at: <ISO time>` line
   --one-page  the page for the owner: the same `Counts:` line, and no more than --max-words words (the machine lines are not counted)
-  --join      JOIN.tsv from ledger_join.py: the report and the one-page must also carry its `Join:` line, recounted from the file
+  --join      JOIN.tsv from ledger_join.py: the report and the one-page must also carry its `Join:` line, recounted from the file (only the owner's statements are `statements`; `agent` and `cannot_tell` are counted apart)
 Every count in a report is therefore made by this script, not typed. Run it before handing a report over and in every check.
 Exit codes: 0 consistent; 1 a problem was found (one line each); 2 bad input or an unreadable file.
 """
 import argparse
+import collections
 import datetime
 import os
 import re
@@ -20,6 +21,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 from logged import logged  # noqa: E402
+import ledger_join  # noqa: E402
 import register  # noqa: E402
 
 MACHINE = re.compile(r"^\s*(Counts|Join):.*$", re.M)
@@ -27,14 +29,15 @@ MACHINE = re.compile(r"^\s*(Counts|Join):.*$", re.M)
 
 def join_line(path):
     tally = {"linked": 0, "unlinked": 0, "short": 0}
+    apart = {"agent": collections.Counter(), "cannot_tell": collections.Counter()}
     with open(path, encoding="utf-8") as f:
         next(f, None)
         for line in f:
             cells = line.rstrip("\n").split("\t")
             if len(cells) > 3 and cells[3] in tally:
-                tally[cells[3]] += 1
-    total = sum(tally.values())
-    return f"Join: statements={total} joinable={tally['linked'] + tally['unlinked']} linked={tally['linked']} unlinked={tally['unlinked']} short={tally['short']}", tally
+                author = cells[7] if len(cells) > 7 else "owner"
+                (apart[author] if author in apart else tally)[cells[3]] += 1
+    return ledger_join.join_line(tally, apart), tally
 
 
 def lines_with(text, prefix):

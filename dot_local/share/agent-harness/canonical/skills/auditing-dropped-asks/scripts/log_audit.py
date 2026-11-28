@@ -75,12 +75,14 @@ def cli(argv, stats):
         stats["reason"] = "vouch verify did not pass"
         stats["failed_files"] = len(failed)
         return 1
-    classes = [r[3] for r in join if len(r) > 3]
+    classes = [r[3] for r in join if len(r) > 3 and (r[7] if len(r) > 7 else "owner") == "owner"]
+    apart = [r[7] for r in join if len(r) > 7 and r[7] != "owner"]
     by_side, _ = register.counts(rows)
     stats.update(
         window_from=window.get("from"), window_to=window.get("to"),
         owner_parts=sum(by_side["owner"].values()), agent_parts=sum(by_side["agent"].values()),
         statements=len(classes), joinable=classes.count("linked") + classes.count("unlinked"), unlinked=classes.count("unlinked"),
+        agent_statements=apart.count("agent"), cannot_tell_statements=apart.count("cannot_tell"),
         helpers=a.helpers, rounds=a.rounds,
         wall_minutes=round((datetime.datetime.now(datetime.timezone.utc) - started).total_seconds() / 60, 1),
         reports=len(a.report),
