@@ -11,6 +11,7 @@ U, A = "user", "assistant"
 OWN_EARLY = "Early note from the owner about the report colours"
 OWN_LAST = "Please look at the export timing and tell me what you find"
 OWN_REQUEST = "What moved while I was away"
+FROM_THE_PAGE = "From the page you sent, run the export first"
 UNMARKED = "Reviewer note: this one is an agent's report with no marker"
 
 
@@ -35,6 +36,14 @@ def with_unmarked_report(path):
     return mixed(path, [support.turn(U, "2030-01-01T10:15:00.000Z", UNMARKED)])
 
 
+def owner_starts_with_from_the(path):
+    return support.record(path, [
+        support.turn(U, "2030-01-01T09:00:00.000Z", OWN_EARLY),
+        support.turn(U, "2030-01-01T10:00:00.000Z", FROM_THE_PAGE),
+        support.turn(U, "2030-01-01T10:30:00.000Z", OWN_REQUEST),
+    ])
+
+
 def old_owner_then_only_agents(path):
     return support.record(path, [
         support.turn(U, "2030-01-01T10:00:00.000Z", OWN_LAST),
@@ -57,6 +66,7 @@ CASES = [
     ("his last own message among builder, coordinator and system lines", mixed, "2030-01-01T10:30:00Z", [], 0, ("2030-01-01T10:00:00Z", "owner-message", 1)),
     ("an unmarked agent report is taken for his message", with_unmarked_report, "2030-01-01T10:30:00Z", [], 0, ("2030-01-01T10:15:00Z", "owner-message", 1)),
     ("the caller marks that report and the start moves back", with_unmarked_report, "2030-01-01T10:30:00Z", ["--agent-prefix", "Reviewer note"], 0, ("2030-01-01T10:00:00Z", "owner-message", 1)),
+    ("his own message that starts with From the is still his", owner_starts_with_from_the, "2030-01-01T10:30:00Z", [], 0, ("2030-01-01T10:00:00Z", "owner-message", 1)),
     ("his last message is days back, past the first two tries", old_owner_then_only_agents, "2030-01-04T10:00:00Z", [], 0, ("2030-01-01T10:00:00Z", "owner-message", 1)),
     ("the request is his first message of the session", request_is_first_message, "2030-01-01T10:00:00Z", [], 0, ("2030-01-01T09:00:00Z", "session-start", 0)),
     ("nothing in the record before the request", mixed, "2030-01-01T08:00:00Z", [], 1, None),
@@ -81,7 +91,7 @@ class WindowTest(unittest.TestCase):
                 messages = [json.loads(l) for l in (work / "out" / "OWNER-MESSAGES.jsonl").read_text().splitlines()]
                 self.assertEqual(len(messages), count)
                 self.assertTrue(all(m["time"] >= start and m["time"] < before for m in messages))
-                for secret in (OWN_LAST, OWN_REQUEST, UNMARKED):
+                for secret in (OWN_LAST, OWN_REQUEST, UNMARKED, FROM_THE_PAGE):
                     self.assertNotIn(secret, r.stdout + r.stderr)
                 self.assertFalse((work / "out" / "cut-scratch").exists())
 

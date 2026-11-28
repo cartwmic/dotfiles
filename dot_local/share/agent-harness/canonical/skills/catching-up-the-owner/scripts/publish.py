@@ -29,6 +29,7 @@ def cli(argv, stats):
     ap.add_argument("--kind", default="markdown")
     ap.add_argument("--base", default=BASE)
     a = ap.parse_args(argv)
+    stats["folder"] = os.path.dirname(os.path.abspath(a.page))
     try:
         content = open(a.page, encoding="utf-8").read()
     except OSError as e:
@@ -46,7 +47,7 @@ def cli(argv, stats):
         stats["why"] = type(e).__name__
         print(f"publish.py: not published: {e}", file=sys.stderr)
         return 1
-    stats["bytes"] = len(body)
+    stats.update(bytes=len(body), page=page_id)
     print(f"{base}/view/{page_id}")
     return 0
 

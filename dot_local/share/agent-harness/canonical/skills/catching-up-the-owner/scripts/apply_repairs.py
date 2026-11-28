@@ -22,6 +22,7 @@ def cli(argv, stats):
     ap.add_argument("page")
     ap.add_argument("repairs", nargs="+")
     a = ap.parse_args(argv)
+    stats["folder"] = os.path.dirname(os.path.abspath(a.page))
     try:
         text = open(a.page, encoding="utf-8").read()
         pairs = []

@@ -73,6 +73,7 @@ def cli(argv, stats):
     ap.add_argument("--messages")
     ap.add_argument("--outcomes")
     a = ap.parse_args(argv)
+    stats["folder"] = os.path.dirname(os.path.abspath(a.page))
     if bool(a.messages) != bool(a.outcomes):
         stats["reason"] = "one of messages and outcomes"
         print("page_check.py: give --messages and --outcomes together or not at all", file=sys.stderr)

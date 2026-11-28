@@ -4,9 +4,9 @@
 Usage: ledger_window.py --ledger-dir DIR --workstream NAME --from ISO --to ISO --out FILE.tsv
 DIR is the folder `auditing-dropped-asks/scripts/ledger_join.py dump DIR` saved (`asks.json`, `decisions.json`, `owed.json`, `READ-AT.txt`): the ledger's own
 list commands print every row, so the rows are read from that saved copy. The window includes `--from` and excludes `--to`; a time with no zone is UTC.
-One line per event, oldest first, in FILE.tsv: time, event, kind, id, state, summary (one line, cut at 200 characters). Events:
+One line per event, oldest first, in FILE.tsv: time, kind, event, id, state, summary (one line, cut at 200 characters; state is `voided` for a decision taken back, else the row's own state). Events:
   asks      opened (`at`), answered (`answered_at`), revised (`revised_at`, when it is not the opening time), closed (`closed_at`)
-  decisions decided (`at`)
+  decisions decided (`at`), voided (`voided_at`; the row's decided line then also reads `voided`)
   owed      opened (`at`), closed (`updated_at` of a row whose state is not `open`)
 A row belongs to the workstream when its `workstream` equals NAME exactly. Owed rows with no workstream cannot be assigned: how many of them opened in the
 window is printed, never listed. Prints the counts per event and the time the ledger copy was read.
@@ -38,7 +38,7 @@ def events(kind, row):
             out.append(("revised", row.get("revised_at")))
         return out
     if kind == "decisions":
-        return [("decided", at)]
+        return [("decided", at)] + ([("voided", row["voided_at"])] if row.get("voided_at") else [])
     return [("opened", at)] + ([("closed", row.get("updated_at"))] if row.get("state") != "open" else [])
 
 
@@ -55,6 +55,7 @@ def cli(argv, stats):
     ap.add_argument("--to", dest="t1", required=True)
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
+    stats["folder"] = os.path.dirname(os.path.abspath(a.out))
     try:
         t0, t1 = parse(a.t0), parse(a.t1)
         ledger = {k: json.load(open(os.path.join(a.ledger_dir, f"{k}.json"), encoding="utf-8")) for k in TEXT}
@@ -72,7 +73,7 @@ def cli(argv, stats):
                 if row.get("workstream") != a.workstream:
                     unassigned += kind == "owed" and not row.get("workstream") and event == "opened"
                     continue
-                rows.append((parse(when), kind, event, row.get("id"), row.get("state") or "", line(row, kind), when))
+                rows.append((parse(when), kind, event, row.get("id"), "voided" if row.get("voided_at") else row.get("state") or "", line(row, kind), when))
                 counts[f"{kind} {event}"] = counts.get(f"{kind} {event}", 0) + 1
     rows.sort(key=lambda r: r[:4])
     with open(a.out, "w", encoding="utf-8") as f:

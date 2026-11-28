@@ -21,6 +21,8 @@ LEDGER = {
         {"id": 12, "workstream": WS, "summary": "Too late", "at": AFTER.format("00")},
         {"id": 13, "workstream": "Other work", "summary": "Not ours", "at": IN.format("16")},
         {"id": 14, "workstream": WS, "summary": "Opens on the end second", "at": "2030-01-01T11:00:00.000Z"},
+        {"id": 15, "workstream": WS, "summary": "Taken back in the window", "at": BEFORE.format("20"), "voided_at": IN.format("25")},
+        {"id": 16, "workstream": WS, "summary": "Made and taken back in the window", "at": IN.format("35"), "voided_at": IN.format("45")},
     ],
     "owed": [
         {"id": 21, "workstream": WS, "what": "Tell him the order changed", "state": "open", "at": IN.format("07"), "updated_at": None},
@@ -34,8 +36,11 @@ EXPECT = [
     ("2030-01-01T10:07:00.000Z", "owed", "opened", "21"),
     ("2030-01-01T10:15:00.000Z", "decisions", "decided", "11"),
     ("2030-01-01T10:20:00.000Z", "asks", "answered", "1"),
+    ("2030-01-01T10:25:00.000Z", "decisions", "voided", "15"),
     ("2030-01-01T10:30:00.000Z", "asks", "revised", "2"),
+    ("2030-01-01T10:35:00.000Z", "decisions", "decided", "16"),
     ("2030-01-01T10:40:00.000Z", "asks", "closed", "2"),
+    ("2030-01-01T10:45:00.000Z", "decisions", "voided", "16"),
     ("2030-01-01T10:50:00.000Z", "owed", "closed", "22"),
 ]
 
@@ -57,7 +62,9 @@ class LedgerWindowTest(unittest.TestCase):
         self.assertEqual(rows[0], ["time", "kind", "event", "id", "state", "summary"])
         self.assertEqual([tuple(x[:4]) for x in rows[1:]], EXPECT)
         self.assertEqual(rows[2][5], "Export order")
-        self.assertIn("ledger read at 2030-01-01T11:30:00Z; 8 events", r.stdout)
+        self.assertEqual(next(x[4] for x in rows if x[2:4] == ["decided", "16"]), "voided")
+        self.assertEqual(next(x[4] for x in rows if x[2:4] == ["decided", "11"]), "")
+        self.assertIn("ledger read at 2030-01-01T11:30:00Z; 11 events", r.stdout)
         self.assertIn("owed rows opened with no workstream: 1", r.stdout)
 
     def test_a_ledger_folder_that_was_never_saved_is_refused_with_exit_2(self):

@@ -4,7 +4,7 @@
 Usage: live_state.py CHUNKS_DIR --out FILE.tsv [--max-calls 25] [--default-owner OWNER] [--gh COMMAND]
 Looks in every `*.md` file of CHUNKS_DIR (the folder `auditing-dropped-asks/scripts/cut_window.py` wrote) for a pull request named as
 `https://github.com/OWNER/REPO/pull/N` or, only when `--default-owner OWNER` is given, as `OWNER/REPO#N` or `REPO#N`. Each distinct pull request is read once with
-`gh pr view URL --json state,headRefOid,mergedAt` (`--gh` names another command, for a test). At most `--max-calls` reads are made, oldest-named first; the
+`gh pr view URL --json state,headRefOid,mergedAt` (`--gh` names another command, for a test). At most `--max-calls` reads are made, first-found first, in the order of the chunk files' names; the
 rest are listed as `not read`. A read that fails is listed as `unreadable` with the reason.
 FILE.tsv has one line per pull request: repo, number, state, head commit, merged time, the time of the read, note. Prints how many were read, not read and unreadable.
 It prints no chunk text.
@@ -65,6 +65,7 @@ def cli(argv, stats):
     ap.add_argument("--default-owner")
     ap.add_argument("--gh", default="gh")
     a = ap.parse_args(argv)
+    stats["folder"] = os.path.dirname(os.path.abspath(a.out))
     gh = shutil.which(a.gh) if os.sep not in a.gh else (a.gh if os.access(a.gh, os.X_OK) else None)
     if not os.path.isdir(a.chunks_dir) or not gh:
         stats["reason"] = "no folder" if gh else "no gh"

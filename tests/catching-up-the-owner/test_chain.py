@@ -63,6 +63,7 @@ class ChainTest(unittest.TestCase):
         self.assertIn("asks answered", r.stdout)
 
         messages = [json.loads(l) for l in (out / "OWNER-MESSAGES.jsonl").read_text().splitlines()]
+        self.assertTrue(messages)
         (out / "OUTCOMES.tsv").write_text("".join(f"{m['id']}\tThe export order was answered\n" for m in messages))
         (out / "CATCH-UP.md").write_text(PAGE)
         r = support.run("page_check.py", out / "CATCH-UP.md", "--messages", out / "OWNER-MESSAGES.jsonl", "--outcomes", out / "OUTCOMES.tsv")
@@ -75,6 +76,9 @@ class ChainTest(unittest.TestCase):
             service.close()
         self.assertEqual(r.stdout.strip(), f"{service.base}/view/page42")
         self.assertEqual(len(service.posts), 1)
+        ran = {l["script"]: l for l in support.log_lines() if l.get("folder") == str(out)}
+        self.assertEqual(sorted(ran), ["ledger_window.py", "live_state.py", "page_check.py", "publish.py", "window.py"])
+        self.assertEqual(ran["publish.py"]["page"], "page42")
 
 
 if __name__ == "__main__":
