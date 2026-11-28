@@ -91,8 +91,6 @@ def git(source, *args, check=True):
 
 
 def own_step(hook, source, dest):
-    """True when the hook is the repository's own install script: its path (absolute, or relative to the destination directory, where chezmoi runs
-    hooks) names `.install-password-manager.sh` inside the source checkout, with no arguments and no script entry."""
     command = hook.get("command") or ""
     if "/" not in command or hook.get("args") or hook.get("script"):
         return False
@@ -101,10 +99,9 @@ def own_step(hook, source, dest):
 
 
 def check_profile():
-    """(destination directory, source checkout). Stops unless the profile is personal and the only hook set to run when chezmoi reads the source is the
-    repository's own install script as the `pre` step (AGENTS.md: any other such hook can change the host, so every chezmoi call here would run it).
-    dump-config and a bare source-path read no source state, so they run no hook; the accepted step first runs when the command reads the source, after the
-    checkout has moved to the tested commit."""
+    """The destination directory and the source checkout. Stops unless the profile is personal and no hook but the repository's own install script is set to
+    run when chezmoi reads the source (AGENTS.md: such a hook can change the host, so every chezmoi call here would be an install). dump-config and a bare
+    source-path read no source state, so they run no hook."""
     config = json.loads(chezmoi("dump-config", "--format", "json").stdout)
     profile = (config.get("data") or {}).get("profile")
     if profile != "personal":

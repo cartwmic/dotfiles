@@ -486,12 +486,10 @@ class DotfilesApply(unittest.TestCase):
     STEP = ".install-password-manager.sh"
 
     def step_config(self, command=None, extra=""):
-        """Settings whose source-read step runs the repository's own install script: by absolute path unless `command` says otherwise."""
         command = command or str(self.src / self.STEP)
         self.config(extra="hooks:\n  read-source-state:\n    pre:\n      command: %s\n%s" % (json.dumps(command), extra))
 
     def put_step(self, text):
-        """The install script as the source has it: each time chezmoi runs it, it adds `text` to $HOME/step-ran."""
         (self.author / self.STEP).write_text('#!/bin/sh\necho %s >> "$HOME/step-ran"\n' % text)
         (self.author / self.STEP).chmod(0o755)
 
@@ -501,7 +499,7 @@ class DotfilesApply(unittest.TestCase):
     def test_it_accepts_the_repositorys_own_step(self):
         self.put_step("tested")
         self.commit("the script")
-        for command, text in ((None, "two\n"), ("../src/" + self.STEP, "three\n")):  # an absolute path, and a path relative to the home directory, where chezmoi runs hooks
+        for command, text in ((None, "two\n"), ("../src/" + self.STEP, "three\n")):
             with self.subTest(command or "absolute"):
                 self.step_config(command)
                 self.write("dot_a", text)
@@ -512,6 +510,7 @@ class DotfilesApply(unittest.TestCase):
 
     def test_it_refuses_any_other_step_than_the_repositorys_own(self):
         own = str(self.src / self.STEP)
+        (self.home / self.STEP).symlink_to(own)
         elsewhere = self.tmp / "elsewhere"
         elsewhere.mkdir()
         (elsewhere / self.STEP).write_text("#!/bin/sh\n")

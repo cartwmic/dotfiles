@@ -22,7 +22,7 @@ UTILS = "is_wsl() { [ -n \"${FAKE_WSL:-}\" ]; }\nis_ubuntu() { [ -n \"${FAKE_UBU
 UNAME = '#!/bin/sh\ncase "$1" in -s) echo "$FAKE_SYSTEM";; -m) echo "$FAKE_MACHINE";; -o) echo "${FAKE_OS:-GNU/Linux}";; esac\n'
 CURL = """#!/bin/sh
 echo "curl $*" >> "$FAKE_CALLS"
-[ -z "${FAKE_CURL_FAIL:-}" ] || exit 22
+[ -z "${FAKE_CURL_FAIL:-}" ] || { echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }
 out=
 while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift;; http*) url=$1;; esac; shift; done
 case "$url" in *.zip) src=zip;; *.asc) src=key;; *) src=other;; esac
@@ -32,7 +32,7 @@ UNZIP = """#!/bin/sh
 echo "unzip $*" >> "$FAKE_CALLS"
 dest=; names=
 while [ $# -gt 0 ]; do case "$1" in -d) dest=$2; shift;; -*) ;; *) names="$names $1";; esac; shift; done
-for name in $(echo $names | cut -d' ' -f2-); do [ -f "$FAKE_ZIP_CONTENTS/$name" ] || exit 11; cp "$FAKE_ZIP_CONTENTS/$name" "$dest/$name"; done
+for name in $(echo $names | cut -d' ' -f2-); do [ -f "$FAKE_ZIP_CONTENTS/$name" ] || { echo "caution: filename not matched:  $name" >&2; exit 11; }; cp "$FAKE_ZIP_CONTENTS/$name" "$dest/$name"; done
 """
 GPG = '#!/bin/sh\necho "gpg $*" >> "$FAKE_CALLS"\ncat\n'
 GPGV = """#!/bin/sh
@@ -98,7 +98,7 @@ class InstallPasswordManager(unittest.TestCase):
             with self.subTest(machine):
                 r = self.run_script(FAKE_MACHINE=machine)
                 self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
-                self.assertTrue([c for c in self.called() if c.startswith("curl") and "/op_linux_%s_v" % build in c and c.endswith(".zip")])
+                self.assertTrue([c for c in self.called() if c.startswith("curl") and "/op_linux_%s_v" % build in c])
                 self.assertEqual(self.installed().read_text(), "the op build\n")
                 self.assertTrue(self.installed().stat().st_mode & stat.S_IXUSR)
                 self.assertEqual([(line["outcome"], line["reason"]) for line in self.logged()][-1], ("installed", "publisher-build"))

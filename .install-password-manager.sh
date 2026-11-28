@@ -54,17 +54,17 @@ install_publisher_build() {
   case "$(uname -m)" in
   x86_64) build=amd64 ;;
   aarch64 | arm64) build=arm64 ;;
-  *) refuse unsupported-processor "1Password publishes no build for this processor" ;;
+  *) refuse unsupported-processor "only x86-64 and arm64 are supported" ;;
   esac
   for tool in curl unzip gpg gpgv; do
     command -v "$tool" >/dev/null 2>&1 || refuse missing-tool "$tool is needed and is missing"
   done
   work=$(mktemp -d) || refuse missing-tool "no temporary directory"
   trap 'rm -rf "$work"' EXIT
-  curl -fsSL --proto '=https' --tlsv1.2 -o "$work/op.zip" "$OP_BUILD_URL/op_linux_${build}_v$OP_VERSION.zip" || refuse download "the download of the 1Password build failed"
-  curl -fsSL --proto '=https' --tlsv1.2 -o "$work/key.asc" "$OP_KEY_URL" || refuse download "the download of the 1Password signing key failed"
-  unzip -q -o "$work/op.zip" op op.sig -d "$work" || refuse download "the download is not a zip holding op and op.sig"
-  gpg --dearmor <"$work/key.asc" >"$work/key.gpg" || refuse signature "the signing key file cannot be read"
+  curl -fsSL --proto '=https' --tlsv1.2 -o "$work/op.zip" "$OP_BUILD_URL/op_linux_${build}_v$OP_VERSION.zip" 2>/dev/null || refuse download "the download of the 1Password build failed"
+  curl -fsSL --proto '=https' --tlsv1.2 -o "$work/key.asc" "$OP_KEY_URL" 2>/dev/null || refuse download "the download of the 1Password signing key failed"
+  unzip -q -o "$work/op.zip" op op.sig -d "$work" >/dev/null 2>&1 || refuse download "the download is not a zip holding op and op.sig"
+  gpg --dearmor <"$work/key.asc" >"$work/key.gpg" 2>/dev/null || refuse signature "the signing key file cannot be read"
   checked=$(gpgv --status-fd 1 --keyring "$work/key.gpg" "$work/op.sig" "$work/op" 2>/dev/null) || refuse signature "the signature check of the download failed"
   printf '%s\n' "$checked" | awk -v want="$OP_SIGNING_KEY" '$2 == "VALIDSIG" && $NF == want { found = 1 } END { exit !found }' ||
     refuse signature "the download is signed by a key other than 1Password's"
@@ -78,8 +78,7 @@ if [ -n "${TERMUX_VERSION:-}" ] || [ "$(uname -o 2>/dev/null || true)" = "Androi
   exit 0
 fi
 
-# Check if a real 'op' already exists (not a copy of the dotfiles' own op shim,
-# which stands in for a missing one). Silent on the happy path so chezmoi
+# Check if a real 'op' command already exists. Silent on the happy path so chezmoi
 # diff/apply doesn't print noise on every run.
 if real_op_on_path; then
   exit 0
