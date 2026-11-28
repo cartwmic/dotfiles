@@ -7,6 +7,9 @@ This is playbook rule 7c57de5a as one command. Personal profile only: it refuses
 anything. The steps, and the step a stop names:
 
   profile  chezmoi's profile must be personal (read with dump-config, which runs no hook)
+  settings repo-settings-check cartwmic/loop-engine; keeps one `repo-settings` issue in dotfiles in step with the answer: a difference opens or updates it
+           (a value it could not read has its own title), a clean run closes it. Never stops the bump: a command that is missing, an unexpected exit or an
+           issue that cannot be written is one line in the log and on the screen, and the bump goes on
   pr       find the PR for branch loop-engine-vX.Y.Z; an open or merged one is resumed
   import   fresh worktree from origin/main; import_release_skills.py import TAG --pins --apply; orphans stop it
   publish  commit on loop-engine-vX.Y.Z, push, open the PR, then write its agent record (`pr-record path dotfiles#N`: the principles table
@@ -71,6 +74,9 @@ HARNESS_TOOL = "dot_local/user_scripts/executable_apply_harness_config.sh"
 CONTAINER_TOOLS = "05_container_tools.sh"
 TAG = re.compile(r"^v\d+\.\d+\.\d+$")
 NAME = "loop_engine_bump"
+SETTINGS_REPO = "cartwmic/loop-engine"
+ISSUE_REPO = "cartwmic/dotfiles"
+SETTINGS_LABEL = "repo-settings"
 PIN_FIX_RED = re.compile(r"^  pin-fix-red: ([0-9a-f]{40})$", re.M)  # the line ci-main-status --merge-gate dotfiles --pr N prints for each red the pin fix passes
 
 # The design principles (~/.local/share/agent-harness/design-principles.md), one row each: name, result, evidence.
@@ -299,6 +305,50 @@ def publish(source, tag, branch, log):
     log.record("publish", "ok", "PR #%d %s" % (pr["number"], pr["url"]))
     ensure_record(source, pr["number"], "publish")
     return pr
+
+
+def settings_issue(source, lines):
+    """Keep the one open repo-settings issue for SETTINGS_REPO in step with `lines` (the check's `differs:` and `could not read:` lines; none means every value
+    agrees): open it, update it, or close it. Returns what it did, as `opened #N`, `updated #N`, `unchanged #N`, `closed #N` or `none open`.
+    The titles are the ones ci-main-status --merge-gate reads: "Repo settings: REPO differs (N)" and "Repo settings: REPO could not be read at the last pin bump"."""
+    listed = json.loads(run(["gh", "issue", "list", "--repo", ISSUE_REPO, "--label", SETTINGS_LABEL, "--state", "open", "--limit", "100",
+                             "--json", "number,title,body"], "settings", cwd=source).stdout)
+    open_now = [issue for issue in listed if issue["title"].startswith("Repo settings: %s " % SETTINGS_REPO)]
+    if not lines:
+        for issue in open_now:
+            run(["gh", "issue", "close", str(issue["number"]), "--repo", ISSUE_REPO, "--comment", "Every value agrees with the expected file."], "settings", cwd=source)
+        return "closed " + ", ".join("#%d" % issue["number"] for issue in open_now) if open_now else "none open"
+    unread = any(line.startswith("could not read: ") for line in lines)
+    title = "Repo settings: %s %s" % (SETTINGS_REPO, "could not be read at the last pin bump" if unread else "differs (%d)" % len(lines))
+    body = "\n".join(["These values of %s do not match the expected file, or could not be read:" % SETTINGS_REPO, "", "```", *lines, "```", "",
+                      "Found by `repo-settings-check %s` at a Loop Engine pin bump. The next pin bump that finds every value back closes this issue." % SETTINGS_REPO])
+    if open_now:
+        current = open_now[0]
+        if (current["title"], current["body"]) == (title, body):
+            return "unchanged #%d" % current["number"]
+        run(["gh", "issue", "edit", str(current["number"]), "--repo", ISSUE_REPO, "--title", title, "--body", body], "settings", cwd=source)
+        return "updated #%d" % current["number"]
+    run(["gh", "label", "create", SETTINGS_LABEL, "--repo", ISSUE_REPO, "--force", "--color", "FBCA04",
+         "--description", "A repository's live settings differ from the expected values"], "settings", cwd=source)
+    url = run(["gh", "issue", "create", "--repo", ISSUE_REPO, "--label", SETTINGS_LABEL, "--title", title, "--body", body], "settings", cwd=source).stdout.strip()
+    return "opened #" + url.rsplit("/", 1)[-1]
+
+
+def check_settings(source, log):
+    """Run repo-settings-check on Loop Engine and keep its issue in step (settings_issue). Never stops the bump."""
+    try:
+        result = run(["repo-settings-check", SETTINGS_REPO], "settings", cwd=source, check=False)
+        lines = [line for line in result.stdout.splitlines() if line.startswith(("differs: ", "could not read: "))]
+        if result.returncode not in (0, 1) or bool(result.returncode) != bool(lines):
+            raise Stop("settings", "repo-settings-check exited %d: %s" % (result.returncode, (result.stderr or result.stdout).strip()))
+    except Stop as stop:
+        log.record("settings", "skipped", str(stop))
+        return
+    summary = "%s: %d differ, %d could not be read" % (SETTINGS_REPO, sum(l.startswith("differs: ") for l in lines), sum(l.startswith("could not read: ") for l in lines))
+    try:
+        log.record("settings", "ok", "%s; issue %s" % (summary, settings_issue(source, lines)))
+    except (Stop, ValueError, KeyError) as error:
+        log.record("settings", "issue_error", "%s; the issue was not written: %s" % (summary, error))
 
 
 def wait_for_checks(source, pr, poll, log):
@@ -540,6 +590,7 @@ def bump(args, log):
 def bump_personal(args, dest, log):
     source = Path(args.source)
     version, branch = args.tag[1:], "loop-engine-" + args.tag
+    check_settings(source, log)
     git(source, "fetch", "-q", "origin", step="pr")
     pr = find_pr(source, branch)
     if pr is not None:

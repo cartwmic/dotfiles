@@ -86,6 +86,7 @@ python3 scripts/ci-par.py \
   tests/instructions-profile \
   tests/pi-settings-render \
   tests/release-skills \
+  tests/repo-settings-check \
   tests/pr-body-check \
   tests/pr-open \
   tests/pr-redact \

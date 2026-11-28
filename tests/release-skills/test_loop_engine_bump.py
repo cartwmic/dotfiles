@@ -41,6 +41,29 @@ with open(os.environ["FAKE_CALL_LOG"], "a") as call_log:  # one ordered log shar
     call_log.write(" ".join(["gh"] + args) + "\n")
 with open(os.environ["FAKE_GH_ENV_LOG"], "a") as env_log:  # what each gh call's environment said: the urgency test reads it
     env_log.write(json.dumps({"args": args, "urgent": os.environ.get("GH_URGENT"), "caller": os.environ.get("GH_CALLER")}) + "\n")
+if args[0] in ("issue", "label"):  # the repo-settings issue: a label create always works; issue writes fail when state["issue_writes_fail"]
+    issues = state.setdefault("issues", [])
+    if args[1] != "list" and args[0] == "issue" and state.get("issue_writes_fail"):
+        print("HTTP 403: Resource not accessible by integration", file=sys.stderr)
+        sys.exit(1)
+    def opt(name):
+        return args[args.index(name) + 1]
+    if args[0] == "label":
+        sys.exit(0)
+    if args[1] == "list":
+        out([{k: i[k] for k in ("number", "title", "body")} for i in issues if i["state"] == "OPEN" and opt("--label") in i["labels"]])
+    if args[1] == "create":
+        issues.append({"number": 900 + len(issues), "state": "OPEN", "labels": [opt("--label")], "title": opt("--title"), "body": opt("--body")})
+        save()
+        print("https://example.test/issues/%d" % issues[-1]["number"])
+        sys.exit(0)
+    issue = [i for i in issues if i["number"] == int(args[2])][0]
+    if args[1] == "edit":
+        issue.update(title=opt("--title"), body=opt("--body"))
+    if args[1] == "close":
+        issue.update(state="CLOSED", closed_with=opt("--comment"))
+    save()
+    sys.exit(0)
 if args[0] == "pr":
     prs = state.setdefault("prs", [])
     def opt(name):
@@ -129,6 +152,13 @@ fi
 
 
 # A scripted `pr-record path [OWNER/]REPO#N`: logs its call and prints the record path under a scratch traces dir, so a test never writes the real agent-traces.
+# A scripted `repo-settings-check REPO`: prints the lines in $FAKE_SETTINGS_OUT and exits with $FAKE_SETTINGS_EXIT (0 when unset).
+FAKE_SETTINGS_CHECK = r'''#!/bin/sh
+echo "repo-settings-check $*" >> "$FAKE_CALL_LOG"
+printf '%s' "${FAKE_SETTINGS_OUT:-}"
+exit "${FAKE_SETTINGS_EXIT:-0}"
+'''
+
 FAKE_PR_RECORD = r'''#!/bin/sh
 echo "pr-record $*" >> "$FAKE_CALL_LOG"
 [ "$1" = path ] || exit 2
@@ -169,6 +199,9 @@ class BumpTests(Fixture):
             (self.bin / name).chmod(0o755)
         (self.bin / "pr-record").write_text(FAKE_PR_RECORD)
         (self.bin / "pr-record").chmod(0o755)
+        (self.bin / "repo-settings-check").write_text(FAKE_SETTINGS_CHECK)
+        (self.bin / "repo-settings-check").chmod(0o755)
+        self.settings_out, self.settings_exit = "", 0  # what the next run's repo-settings-check prints and exits with
         self.refuse = ""  # the name of a gate the next run should refuse
         self.home = self.dir / "scratch-home"
         self.origin = self.dir / "origin.git"
@@ -201,7 +234,7 @@ class BumpTests(Fixture):
                 "XDG_STATE_HOME": str(self.home / ".local/state"), "FAKE_GH_STATE": str(self.state_path),
                 "FAKE_MISE_STATE": str(self.dir / "mise.json"), "LOOP_ENGINE_BUMP_POLL_SECONDS": "0",
                 "FAKE_CALL_LOG": str(self.dir / "calls.log"), "FAKE_GH_ENV_LOG": str(self.dir / "gh-env.jsonl"),
-                "FAKE_ORIGIN": str(self.origin), "FAKE_GATE_REFUSE": self.refuse, "FAKE_TRACES_DIR": str(self.dir / "traces"), "TMPDIR": str(self.dir), **self.git_env}
+                "FAKE_ORIGIN": str(self.origin), "FAKE_GATE_REFUSE": self.refuse, "FAKE_SETTINGS_OUT": self.settings_out, "FAKE_SETTINGS_EXIT": str(self.settings_exit), "FAKE_TRACES_DIR": str(self.dir / "traces"), "TMPDIR": str(self.dir), **self.git_env}
 
     def sh(self, *cmd, cwd=None):
         result = subprocess.run([str(c) for c in cmd], cwd=cwd, env=self.env(), capture_output=True, text=True, timeout=120)
@@ -344,7 +377,7 @@ class BumpTests(Fixture):
         lines = self.log_lines()
         self.assertEqual(len({line["id"] for line in lines}), 1)
         self.assertEqual([line["step"] for line in lines],
-                         ["profile", "pr", "import", "publish", "checks", "gates", "merge", "drift", "apply",
+                         ["profile", "settings", "pr", "import", "publish", "checks", "gates", "merge", "drift", "apply",
                           "install", "verify"])
         self.assertTrue(all(line["outcome"] == "ok" and line["utc"].endswith("Z") for line in lines))
         self.assertEqual(len(self.sh("git", "-C", self.checkout, "worktree", "list").splitlines()), 1)
@@ -385,7 +418,7 @@ class BumpTests(Fixture):
         self.assertEqual(self.mise_installs()[-1], ["install", *TOOLS])
         self.assertIn("installed: loop-engine 1.0.0, lean-change 1.0.0, policy-document 1.0.0, bookends-check 1.0.0", result.stdout)
         self.assertEqual([line["step"] for line in self.log_lines()],
-                         ["profile", "pr", "import", "publish", "checks", "gates", "merge", "drift", "apply", "install", "verify"])
+                         ["profile", "settings", "pr", "import", "publish", "checks", "gates", "merge", "drift", "apply", "install", "verify"])
         self.assertIn(str(self.home / container), self.log_lines()[-3]["detail"])  # the apply step's targets
 
     def test_d2_a_live_edit_to_the_pods_container_file_stops_before_apply(self):
@@ -559,6 +592,56 @@ class BumpTests(Fixture):
 
     def test_d2_the_termux_profile_is_refused_before_anything(self):
         self.refused("termux")
+
+    DIFFERS = "differs: allow_merge_commit: expected false, read true\n"
+    UNREAD = "could not read: secret_scanning: GitHub's answer has no security_and_analysis.secret_scanning.status\n"
+
+    def settings_run(self, out, code=1):
+        self.settings_out, self.settings_exit = out, code
+        result = self.bump()
+        self.assertEqual(result.returncode, 0, "a settings difference must not stop the bump: " + result.stdout + result.stderr)
+        return [i for i in self.load().get("issues", [])]
+
+    def test_the_settings_step_keeps_one_issue_in_step_with_the_check_and_never_stops_the_bump(self):
+        self.world()
+        (opened,) = self.settings_run(self.DIFFERS)
+        self.assertEqual((opened["title"], opened["labels"], opened["state"]), ("Repo settings: cartwmic/loop-engine differs (1)", ["repo-settings"], "OPEN"))
+        self.assertIn(self.DIFFERS.strip(), opened["body"])
+        self.assertEqual(len(self.gh_calls("merge")), 1)   # the bump went on to its merge
+        self.assertEqual([l["outcome"] for l in self.log_lines() if l["step"] == "settings"], ["ok"])
+        self.assertIn("issue opened #900", [l["detail"] for l in self.log_lines() if l["step"] == "settings"][0])
+        (updated,) = self.settings_run(self.DIFFERS + "differs: delete_branch_on_merge: expected true, read false\n")   # one issue, never two
+        self.assertEqual(updated["title"], "Repo settings: cartwmic/loop-engine differs (2)")
+        (retitled,) = self.settings_run(self.UNREAD, 1)
+        self.assertEqual(retitled["title"], "Repo settings: cartwmic/loop-engine could not be read at the last pin bump")
+        (closed,) = self.settings_run("", 0)
+        self.assertEqual((closed["state"], closed["closed_with"]), ("CLOSED", "Every value agrees with the expected file."))
+
+    def test_an_issue_that_cannot_be_written_or_a_check_that_cannot_run_is_one_logged_line_and_the_bump_goes_on(self):
+        self.world()
+        self.load()["issue_writes_fail"] = True
+        self.state["issue_writes_fail"] = True
+        self.save()
+        self.settings_run(self.DIFFERS)
+        (line,) = [l for l in self.log_lines() if l["step"] == "settings"]
+        self.assertEqual(line["outcome"], "issue_error")
+        self.assertIn("1 differ, 0 could not be read", line["detail"])
+        self.assertEqual(self.load().get("issues", []), [])
+        self.settings_run("", 2)   # exit 2: wrong usage, so nothing is read as a result
+        self.assertEqual([l["outcome"] for l in self.log_lines() if l["step"] == "settings"][-1], "skipped")
+
+    def test_the_title_the_settings_step_writes_is_the_one_the_merge_gate_shows(self):
+        self.world()
+        (issue,) = self.settings_run(self.DIFFERS)
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("ci_main_status", str(ROOT / "dot_local/bin/executable_ci-main-status"))
+        gate = importlib.util.module_from_spec(importlib.util.spec_from_loader("ci_main_status", loader))
+        loader.exec_module(gate)
+        gate.gh = lambda args, not_found_ok=False: [{"title": issue["title"], "createdAt": "2026-11-28T00:00:00Z", "url": "https://example.test/issues/900"}]
+        line, error = gate.repo_settings_line("cartwmic/loop-engine")
+        self.assertEqual(error, None)
+        self.assertTrue(line.startswith("repo-settings: cartwmic/loop-engine differs (1), open "), line)
 
     def test_d2_a_version_already_pinned_does_nothing(self):
         self.world()
