@@ -1,13 +1,7 @@
-"""Codex session records ("rollouts"): `~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<thread id>.jsonl`, one JSON object per line:
-`{"timestamp": <ISO>, "type": <kind>, "payload": {...}}`.
+"""Codex rollouts: `{"timestamp": <ISO>, "type": <kind>, "payload": {...}}` per line.
 
-Format taken from the Codex source (openai/codex, `codex-rs/history/src/lib.rs` for the line and `RolloutItem`, `codex-rs/protocol/src/protocol.rs`
-for `EventMsg`, `SessionMeta`, `UserMessageEvent` and `AgentMessageEvent`, `codex-rs/rollout/src/policy.rs` for what is persisted). Never run against a real
-session here; the version of a session is `session_meta.payload.cli_version`.
-
-The owner's and the agent's words are read from the `event_msg` lines only (`user_message`, `agent_message`). The `response_item` lines repeat them and
-add context the harness injected (environment, AGENTS text), so reading both would count each statement twice; they are read for tool calls only.
-A `.jsonl.zst` rollout is compressed and is refused by the cutter before any reader sees it.
+The owner's and the agent's words come from the `event_msg` lines only: the `response_item` lines repeat them with injected context, so reading both counts each twice.
+`response_item` is read for tool calls.
 """
 import json
 

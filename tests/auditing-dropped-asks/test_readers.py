@@ -22,7 +22,6 @@ import readers  # noqa: E402
 
 FIX = Path(__file__).resolve().parent / "fixtures"
 WINDOW = ("--from", "2030-01-01T09:00:00Z", "--to", "2030-01-01T11:00:00Z")
-# kind -> (static fixture, counts it must give, lines left out by label)
 STATIC = {
     "claude": (None, dict(user=7, lead=1, sent=4, candidate_statements=5), {}),
     "codex": ("codex_rollout.jsonl", dict(user=1, lead=1, sent=1, candidate_statements=1),
@@ -69,8 +68,6 @@ def shape(out):
 
 
 class ReaderConformanceTest(unittest.TestCase):
-    """One contract, every reader in the registry. A sixth reader added to `readers.READERS` is held to it too."""
-
     def test_conform_every_reader_names_itself_claims_only_its_own_record_and_reads_entries_in_the_shared_shape(self):
         self.assertEqual(readers.KINDS, list(STATIC))
         for r in readers.READERS:
@@ -144,7 +141,6 @@ class CutEveryKindTest(unittest.TestCase):
 
 
 class RefusalTest(unittest.TestCase):
-    # kind -> one line of an unknown shape, written for that format
     UNKNOWN = {
         "claude": json.dumps({"type": "user", "timestamp": "no time", "message": {"role": "user", "content": "made-up words"}}),
         "codex": json.dumps({"timestamp": "2030-01-01T10:30:00Z", "type": "event_msg", "payload": {"type": "user_message"}}),

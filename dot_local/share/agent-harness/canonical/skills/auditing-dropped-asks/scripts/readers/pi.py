@@ -1,12 +1,6 @@
-"""Pi session records: `~/.pi/agent/sessions/--<project path>--/<time>_<session id>.jsonl`. Line one is a header
-`{"type":"session","version":3,"id":...,"timestamp":<ISO>,"cwd":...}`; every other line is an entry with `type`, `id`, `parentId` and an ISO `timestamp`.
+"""Pi session records, version 3: a `session` header, then entries with `type`, `id`, `parentId` and an ISO `timestamp`.
 
-Format taken from Pi's own documentation (packages/coding-agent/docs/session-format.md and message-types.md in badlogic/pi-mono, now
-earendil-works/pi), session version 3 (version 1 and 2 files are migrated by Pi on load; this reader reads their message entries the same way).
-Never run against a real session here.
-
-Entries form a tree by `parentId`, so a file may hold branches the owner abandoned. Every entry is read in file order, so no text is lost; the cut does not
-tell the branches apart. Tool results, system messages, compaction and branch summaries, extension messages and bookkeeping entries are left out and counted.
+Every entry is read in file order, so text on a branch the owner abandoned is kept.
 """
 from .shape import Reader, Refuse, make, other, required_time, text_blocks
 

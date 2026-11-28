@@ -1,8 +1,4 @@
-"""Claude Code session records: JSON lines of type user or assistant, each with a `message` and an ISO `timestamp`.
-
-Written from the first version of this skill, which was proven on real sessions of this machine. Format taken from Claude Code's own records
-(`~/.claude/projects/<folder>/<session>.jsonl`), as of Claude Code 2.x.
-"""
+"""Claude Code session records: JSON lines of type user or assistant, each with a `message` and an ISO `timestamp`."""
 import re
 
 from .shape import Reader, Refuse, make, other, required_time, text_blocks

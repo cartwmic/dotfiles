@@ -1,12 +1,6 @@
-"""Antigravity transcripts: `<data folder>/brain/<conversation id>/.system_generated/logs/transcript.jsonl` (and `transcript_full.jsonl`, which keeps every
-argument whole). The data folder is `~/.gemini/antigravity/` for the App, `~/.gemini/antigravity-ide/` for the IDE and `~/.gemini/antigravity-cli/` for the CLI.
-The `conversations/*.pb` files are encrypted or protobuf and are refused by the cutter.
+"""Antigravity `transcript.jsonl`: one step per line (`step_index`, `type`, `source`, `created_at`, `content`, `tool_calls`).
 
-Format taken from one third-party description (meirka8/volute issue 202, written against Antigravity App 2.29, IDE 2.6 and agy 1.5, 2026-11-08); it gives no
-example lines and no time format, and no Antigravity record has been seen here. Each line is one step:
-`step_index`, `type` (USER_INPUT, PLANNER_RESPONSE, RUN_COMMAND, ...), `source` (USER_EXPLICIT, MODEL, SYSTEM), `status`, `created_at`, `content`, `tool_calls` (a list of
-`{name, args}`). A step with a repeated `step_index` replaces the earlier one (the last line wins); each replaced line is counted, not dropped silently.
-Only an ISO 8601 `created_at` is read; any other time is refused by line.
+A repeated `step_index` keeps the last line and counts each replaced one. Only an ISO `created_at` is read.
 """
 from .shape import Entry, Reader, Refuse, command_text, make, other, required_time
 

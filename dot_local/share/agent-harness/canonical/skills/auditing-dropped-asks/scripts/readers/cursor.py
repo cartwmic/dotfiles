@@ -1,14 +1,7 @@
-"""Cursor agent transcripts: `~/.cursor/projects/<project folder>/agent-transcripts/<id>/<id>.jsonl` (older Cursor wrote `agent-transcripts/<id>.jsonl`;
-on macOS the projects folder can sit under `~/Library/Application Support/Cursor/`). One JSON object per line.
+"""Cursor agent transcripts, in two shapes.
 
-Two shapes are read, both from third-party descriptions, never from a real session here:
-  A  `{"role":"user"|"assistant","message":{"content":[{"type":"text","text":...},{"type":"tool_use","name":...,"input":{...}}]}}` with no time on any line
-     (agentgrep's Cursor CLI page and clickety-clacks/engram issue 19).
-  B  the same plus `"type":"message"`, `"timestamp"` (epoch milliseconds or ISO), `parentMessageId`, `isSidechain` and `tool_result` blocks, taken from Cursor 3.5.38
-     (agitHQ/agit pull request 118, `src/adapters/cursor.ts`).
-A shape-A file has no times, so a windowed cut of it is refused by the cutter; `--whole-session` cuts it whole.
-The user's turn comes wrapped in `<user_query>...</user_query>`; the wrapper is removed. Notices the harness injects are wrapped the same way and cannot be told
-from the owner's words here, so they reach the readers as statements.
+A: `{"role", "message": {"content": [blocks]}}` with no time on any line. B: the same plus `type`, `timestamp` (milliseconds or ISO), `parentMessageId` and `isSidechain`.
+The `<user_query>` wrapper of the owner's turn is removed.
 """
 import re
 
