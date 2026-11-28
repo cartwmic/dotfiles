@@ -1,4 +1,3 @@
-{{/* The T3 pin is [t3Pin], or [t3PinNext] when container.t3Next is true (docs/container-mode.md). */ -}}
 {{ $pin := .t3Pin -}}
 {{ if (includeTemplate "container" . | fromJson).t3Next }}{{ $pin = .t3PinNext }}{{ end -}}
 #!/bin/sh
