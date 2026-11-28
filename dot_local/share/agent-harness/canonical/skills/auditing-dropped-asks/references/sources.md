@@ -31,3 +31,19 @@ T3 runs all five harnesses as providers and keeps every thread's messages, so it
 - The machine this was built on has threads of one provider only, so "the same for a thread of any provider" could not be checked.
 
 If upstream adds an opt-in flag to `thread show` that returns timed items and tool calls, a T3 reader is one more small reader behind the same interface.
+
+## Who wrote a user turn
+
+A session record cannot always say who wrote a user turn. In a session an agent host drives, the owner's turn and an agent's report are both user turns with the same fields. The cutter gives each turn an `author`: `agent` when the record marks it (an `origin` field, or text starting `Delegated task`, `Coordinator`, `mcp:` or `<task-notification`, or an `--agent-prefix`), `owner` or `agent` when a source says so, and otherwise `cannot_tell`. The owner's count holds only `owner`. `cannot_tell` turns are listed, joined to the ledger and counted apart; they are never counted as the owner's.
+
+- **claude**: no field tells. On eight user turns of a real session run through T3 (the owner's and builders' reports), `promptSource`, `turnOrigin`, `userType`, `entrypoint` and `rowSource` were the same on all. A session run in a plain terminal was not seen on the machine this was written on, so it is not assumed to differ.
+- **codex**: the `user_message` event has no author field in the source the reader was written from. Fixture only.
+- **pi**: a `message` entry has `role` and no author field in Pi's session format. Fixture only.
+- **cursor**: a transcript line has `role` and no author field in the descriptions the reader was written from. Fixture only.
+- **antigravity**: `source` `USER_EXPLICIT` says the turn is explicit user input to Antigravity, not who typed it when an agent host drives it. Fixture only.
+
+**T3's store is the one source today.** T3 keeps `createdBy` (`user` or `agent`) and `creationSource` for every message of a thread. No T3 command gives it. `t3 thread show --json` has `role`, `runId` and `text` only at nightly 4800, the build this was written on. In the source of nightly 5399 (the build being moved to) the command takes `role` from `createdBy` but folds an agent's message into `user` and still has no time, so the store is the only source at both. If a build's command carries the field, use it in place of the store.
+
+`--t3-thread ID` reads the table `orchestration_v2_projection_messages` (columns `thread_id`, `role`, `created_at`, `payload_json`; the payload holds `createdBy` and `text`) in `userdata/statev2.sqlite` under T3's home: `--t3-home`, else `$T3CODE_HOME`, else `~/.t3`. The code that knows these names is `read_t3` in `scripts/authors.py`; a T3 layout change touches only it. The read is one query for one thread's user messages, over a read-only connection that is closed straight after, with a time limit (`--t3-timeout`, default 5 seconds), so it never holds T3's store open while the cut runs. If the store, the table or a field is missing, or the query times out, the cut goes on, one line on stderr says what was missing, `WINDOW.json` has it as `authors_error`, and every unmarked turn is `cannot_tell`.
+
+A turn is matched to a message by exact text, after one fixed normalisation: the citation markup T3 stores for an owner's quote of an assistant reply (a link in T3, a numbered marker and a citations block in the Claude record) is removed on both sides and spaces are collapsed. Every user turn of the record is matched in file order, not only those in the window, and a message is used once. A turn takes a message created at or before its own time. If the unused messages with that text disagree on the author, or there is none, the turn is `cannot_tell`. There is no fuzzy match and no age cap.

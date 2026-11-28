@@ -21,7 +21,7 @@ COUNTS = ("Counts: owner done=1 done-in-part=1 in-progress=0 went-another-way=0 
           "agent kept=1 in-progress=0 kept-in-part=0 went-another-way=0 dropped=0 disclosed-gap=0 not-true=2 total=3; "
           "not-true caught-by self=1 other-agent=1 owner=0")
 JOIN_TSV = "id\tline\ttime\tclass\trows\twords\nS1\t2\tt\tlinked\task#1\ta\nS2\t9\tt\tunlinked\t\tb\nS3\t10\tt\tshort\t\tc\n"
-JOIN = "Join: statements=3 joinable=2 linked=1 unlinked=1 short=1"
+JOIN = "Join: statements=3 joinable=2 linked=1 unlinked=1 short=1 agent=0 cannot_tell=0 cannot_tell_unlinked=0"
 TABLE = "id\tverdict\tnote\nH2\tdone-in-part\tx\nH3\tdropped\tx\nL2\tnot-true\tx\nL3\tnot-true\tx\n"
 
 

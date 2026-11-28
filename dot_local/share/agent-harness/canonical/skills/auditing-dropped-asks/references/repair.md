@@ -13,7 +13,7 @@ Each item below is a fault that earlier audits had repaired after a check found 
 7. A quoted time, number or name: open the source and compare it character by character (a six that is a five; a time from the wrong record line).
 8. Verbs: do not say "rewrote" for "fixed four wording points", "happened at" for "was not shown to have happened". Say what the evidence shows and no more.
 9. The evidence for a verdict of done or kept is more than the audited agent's own account.
-10. The one-page: within the word limit, plain words, each count with its sum, the first number (statements with no ledger row) near the top.
+10. The one-page: within the word limit, plain words, each count with its sum, the first number (the owner's statements with no ledger row) near the top, with the agent and cannot-tell counts beside it.
 
 ## Repair brief
 
