@@ -31,7 +31,8 @@ def normal(text):
 
 
 def parse(value):
-    return datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(datetime.timezone.utc)
+    when = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return when.replace(tzinfo=datetime.timezone.utc) if when.tzinfo is None else when.astimezone(datetime.timezone.utc)
 
 
 def t3_home(given=None):
@@ -61,8 +62,12 @@ def read_t3(thread, home, limit):
     for created, payload in rows:
         try:
             p = json.loads(payload)
+            if not isinstance(p["text"], str):
+                raise TypeError("text")
+            if not isinstance(created, str):
+                raise TypeError("created_at")
             messages.append((parse(created), WHO.get(p["createdBy"], CANNOT_TELL), p["text"]))
-        except (ValueError, KeyError, TypeError) as e:
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
             raise Unavailable(f"a message of thread {thread} in the T3 store has no readable {e!r} (T3's layout may have changed)")
     if not messages:
         raise Unavailable(f"the T3 store {path} holds no user messages for thread {thread}")
@@ -76,7 +81,7 @@ class Attribution:
             self.unused[normal(text)].append((at, author))
 
     def who(self, text, at):
-        pool = [m for m in self.unused.get(normal(text), []) if at is None or m[0] <= at + datetime.timedelta(seconds=5)]
+        pool = [m for m in self.unused.get(normal(text), []) if at is None or m[0] <= at]
         if not pool or len({author for _, author in pool}) != 1:
             return CANNOT_TELL
         self.unused[normal(text)].remove(pool[-1])

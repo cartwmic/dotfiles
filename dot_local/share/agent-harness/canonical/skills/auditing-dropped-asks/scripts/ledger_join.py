@@ -93,6 +93,8 @@ def load_statements(paths):
             d = json.loads(line)
             if not all(isinstance(d.get(k), str) for k in ("id", "time", "text")):
                 raise ValueError(f"{p}:{n}: a statement needs string id, time and text")
+            if d.get("author", "owner") not in ("owner", "agent", "cannot_tell"):
+                raise ValueError(f"{p}:{n}: author must be owner, agent or cannot_tell")
             out.append(d)
     return out
 

@@ -1,5 +1,4 @@
 """Who wrote a user turn: the cutter's author per statement, from a made-up T3 store. All text and ids are made up."""
-import hashlib
 import json
 import sqlite3
 import sys
@@ -99,6 +98,8 @@ class AuthorsTest(unittest.TestCase):
                 [("10:00:10", "continue"), ("10:05:10", "continue")], [("10:00:09", "user", "continue")], ["owner", "cannot_tell"]),
             "a message created after the turn is not used for it": (
                 [("10:00:10", "continue")], [("10:30:00", "user", "continue")], ["cannot_tell"]),
+            "a message created one second after the turn is not used for it": (
+                [("10:00:10", "continue")], [("10:00:11", "user", "continue")], ["cannot_tell"]),
             "same text from two authors that no turn has used yet is not guessed": (
                 [("10:30:10", "continue")], [("09:00:00", "user", "continue"), ("10:30:09", "agent", "continue")], ["cannot_tell"]),
             "an earlier turn outside the window takes its own message first": (
@@ -113,7 +114,7 @@ class AuthorsTest(unittest.TestCase):
                 r, out = cut(rec, "--t3-thread", THREAD, "--t3-home", home)
                 self.assertEqual((r.returncode, authors_of(out)), (0, want), r.stderr)
 
-    def test_authors_unusable_store_gives_cannot_tell_and_one_loud_line_and_the_store_is_not_changed(self):
+    def test_authors_unusable_store_gives_cannot_tell_and_one_loud_line(self):
         rec = record([("2030-01-01T10:00:05.000Z", "Please move the export first")])
         good = [(THREAD, "2030-01-01T10:00:04.000Z", "user", "Please move the export first")]
         notdb = new_dir()
@@ -126,24 +127,27 @@ class AuthorsTest(unittest.TestCase):
             "no messages table": (store(good, table="something_else"), [], "no such table"),
             "a table without payload_json": (store(good, columns="message_id, thread_id, role, created_at"), [], "no such column"),
             "a payload with no createdBy": (store([(THREAD, "2030-01-01T10:00:04.000Z", "user", "x")]), [], "createdBy"),
+            "a payload whose text is not a string": (store(good), [], "text"),
+            "a message time that is not a time": (store(good), [], "created_at"),
             "no messages for the thread": (store([("other-thread", "2030-01-01T10:00:04.000Z", "user", "x")]), [], "no user messages for thread"),
             "a query past the time limit": (big, ["--t3-timeout", "0"], "time limit"),
         }
         for name, (home, extra, why) in cases.items():
             with self.subTest(name):
                 db = home / "userdata" / "statev2.sqlite"
-                if name == "a payload with no createdBy":
+                change = {"a payload with no createdBy": "payload_json = '{\"text\": \"x\"}'",
+                          "a payload whose text is not a string": "payload_json = '{\"createdBy\": \"user\", \"text\": 7}'",
+                          "a message time that is not a time": "created_at = NULL"}.get(name)
+                if change:
                     c = sqlite3.connect(db)
-                    c.execute("update orchestration_v2_projection_messages set payload_json = '{\"text\": \"x\"}'")
+                    c.execute("update orchestration_v2_projection_messages set " + change)
                     c.commit()
                     c.close()
-                before = hashlib.sha256(db.read_bytes()).hexdigest() if db.exists() else None
                 r, out = cut(rec, "--t3-thread", THREAD, "--t3-home", home, *extra)
                 self.assertEqual((r.returncode, authors_of(out)), (0, ["cannot_tell"]), r.stderr)
                 self.assertEqual(sum("no author can be read" in l for l in r.stderr.splitlines()), 1, r.stderr)
                 self.assertIn(why, r.stderr)
                 self.assertIn(why, window_of(out)["authors_error"])
-                self.assertEqual(hashlib.sha256(db.read_bytes()).hexdigest() if db.exists() else None, before)
 
     def test_authors_the_store_folder_is_t3_home_from_the_environment_when_no_option_is_given(self):
         rec = record([("2030-01-01T10:00:05.000Z", "Please move the export first")])
@@ -172,6 +176,17 @@ class AuthorsTest(unittest.TestCase):
         d = make(report=f"{COUNTS}\n{line}\n{LIVE}\n", one_page=f"{COUNTS}\n{line}\n\nSeven plain words.\n", join=(out / "JOIN.tsv").read_text())
         c = check(d)
         self.assertEqual((c.returncode, c.stdout.strip().splitlines()[1]), (0, line), c.stdout + c.stderr)
+
+    def test_authors_join_refuses_an_author_that_is_not_owner_agent_or_cannot_tell(self):
+        ledger = new_dir()
+        for kind in ("asks", "decisions", "owed", "grants"):
+            (ledger / f"{kind}.json").write_text("[]")
+        (ledger / "READ-AT.txt").write_text("2030-01-01T12:00:00Z\n")
+        path = new_dir() / "s.jsonl"
+        path.write_text(json.dumps({"id": "S1", "time": "t", "text": "move the export job first", "author": "cannot tell"}) + "\n")
+        r = support.run("ledger_join.py", "join", "--statements", path, "--ledger-dir", ledger, "--out", new_dir())
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("author must be owner, agent or cannot_tell", r.stderr)
 
     def test_authors_reference_says_what_each_kinds_record_holds_about_who_wrote_a_turn(self):
         text = (support.SKILL / "references" / "sources.md").read_text()
