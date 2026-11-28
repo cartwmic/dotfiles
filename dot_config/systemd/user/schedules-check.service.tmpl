@@ -1,7 +1,7 @@
 {{- $repo := includeTemplate "instance_repo" (dict "root" . "name" "coordinator") | replace "%" "%%" -}}
 {{- $home := .chezmoi.homeDir | replace "%" "%%" -}}
 # Daily: `coordinator schedules check` reads every scheduler (kit jobs, T3 tasks, timers, CronJobs, TrueNAS, GitHub Actions) and fails on anything
-# with no approval row. Started by schedules-check.timer. Output goes to the journal: journalctl --user -u schedules-check. Personal Linux only (.chezmoiignore).
+# with no approval row. Started by schedules-check.timer. Output goes to the journal: journalctl --user -u schedules-check. Personal Linux on a coordinator host only (.chezmoiignore; the machines that are not the host get the daemon's daily digest check instead).
 # It runs the coordinator CLI (src/coordinatord/cli.ts) from the coordinator checkout, the same way coordinatord.service runs the daemon.
 [Unit]
 Description=schedules-check (coordinator schedules check: every schedule against the approval list)

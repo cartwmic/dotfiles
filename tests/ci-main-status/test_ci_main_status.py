@@ -1959,6 +1959,7 @@ class CoordinatorJournal(Fixture):
             json.dumps({"tip": self.c3, "verdict": "pass"}) + "\n")
         del self.env["CI_MAIN_STATUS_JOURNAL"]
         self.env["XDG_STATE_HOME"] = str(state)
+        self.env["COORDINATOR_STATE_DIR"] = str(Path(self.tmp.name) / "coordinator")   # the computer that has this journal runs the coordinator (tests/coordinator-host: a computer that does not refuses)
         rc, out = self.status("coordinator")
         self.assertEqual(rc, 0, out)
         self.assertIn("GREEN", out)
@@ -2510,6 +2511,29 @@ class OwnerApproved(AnyRepoFixture):
 
     def bypass_lines(self):
         return [json.loads(line) for line in self.bypass_log.read_text().splitlines()] if self.bypass_log.exists() else []
+
+    def test_on_a_computer_that_does_not_run_the_coordinator_the_old_ledger_is_not_asked(self):
+        """No LEDGER_BIN, no COORDINATOR_STATE_DIR, no `ledger` on PATH: the ledger is whatever `coordinator-state-dir` names. On a remote computer that is a refusal in plain words,
+        and the stale ledger that is sitting in the home folder is never run (it would answer yes to the ask below)."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "coordinator-host"))
+        from computer import Computer
+        self.protected_with_none()
+        remote = Computer("remote")
+        self.addCleanup(remote.cleanup)
+        stale = remote.state / "pane-bin" / "ledger"
+        stale.write_text(LEDGER_FAKE)
+        stale.chmod(0o755)
+        for name in ("LEDGER_BIN", "COORDINATOR_STATE_DIR"):
+            self.env.pop(name, None)
+        self.env.update(HOME=str(remote.home), AGENT_HARNESS_GUARD_LOG=str(remote.guard), FAKE_LEDGER_LOG=str(self.ledger_log),
+                        PATH=str(remote.bin) + os.pathsep + self.env["PATH"])
+        rc, out = self.gate()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the ledger cannot be read here", out)
+        self.assertIn("does not run the coordinator", out)
+        self.assertNotIn("WAIVED", out)
+        self.assertFalse(self.ledger_log.exists(), "the stale ledger was run")
+        self.assertEqual([x["rule"] for x in remote.guard_records()], ["not-coordinator-host"])
 
     def test_without_the_flag_a_protected_main_with_no_required_checks_still_refuses(self):
         self.protected_with_none()

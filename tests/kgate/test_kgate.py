@@ -5237,11 +5237,22 @@ class BrakeHomelab(unittest.TestCase):
         self.assertNotIn("paused", done.stdout)
         self.assertNotIn("brake_wait_s", self.records()[-1])
 
+    def coordinator_computer(self, role):
+        """This test's home and PATH as a computer of that `role` (host or remote): the two real commands that decide it, and the marker file the dotfiles render."""
+        for name in ("coordinator-state-dir", "agent-refuse"):
+            link = self.bin / name
+            if not link.exists():
+                link.symlink_to(ROOT / "dot_local" / "bin" / ("executable_" + name))
+        marker = self.home / ".local" / "share" / "agent-harness" / "coordinator-instance"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("coordinator instance\n\n%s\n" % role)
+
     def test_the_state_dir_defaults_to_the_coordinators_folder_under_home(self):
+        self.coordinator_computer("host")
         folder = self.home / ".local" / "share" / "coordinator" / "brake"
         folder.mkdir(parents=True)
         (folder / "lag").write_text("2026-11-22T10:00:00Z held\n")
-        env = {"COORDINATOR_STATE_DIR": "", "KGATE_BRAKE_POLL_S": "0.2"}
+        env = {"COORDINATOR_STATE_DIR": "", "KGATE_BRAKE_POLL_S": "0.2", "AGENT_HARNESS_GUARD_LOG": str(self.tmp / "guard.log")}
         proc = self.start("--", "true", env=env)
         self.read_until(proc, "lag: held")
         (folder / "lag").unlink()
@@ -5249,8 +5260,9 @@ class BrakeHomelab(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, out)
 
     def test_the_default_folder_is_the_profiles_own_coordinator_state(self):
-        """With COORDINATOR_STATE_DIR unset, each profile reads its own coordinator's folder: personal `~/.local/share/coordinator`, work `~/.local/share/coordinator-work`
-        (the work coordinator's state, README.md "work profile"). The script is rendered for each profile by real chezmoi."""
+        """With COORDINATOR_STATE_DIR unset, each profile reads its own coordinator's folder: personal the one `coordinator-state-dir` prints on the computer that runs the coordinator
+        (`~/.local/share/coordinator`), work `~/.local/share/coordinator-work` (the work coordinator's state, README.md "work profile"). The script is rendered for each profile by real chezmoi."""
+        self.coordinator_computer("host")
         for profile, name in (("personal", "coordinator"), ("work", "coordinator-work")):
             with self.subTest(profile):
                 path = self.tmp / ("kgate-" + profile)
@@ -5259,7 +5271,7 @@ class BrakeHomelab(unittest.TestCase):
                 spec = importlib.util.spec_from_loader("kgate_" + profile, loader)
                 module = importlib.util.module_from_spec(spec)
                 loader.exec_module(module)
-                with mock.patch.dict(os.environ, {"HOME": str(self.home), "COORDINATOR_STATE_DIR": ""}):
+                with mock.patch.dict(os.environ, {"HOME": str(self.home), "COORDINATOR_STATE_DIR": "", "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "AGENT_HARNESS_GUARD_LOG": str(self.tmp / "guard.log")}):
                     self.assertEqual(module.brake_dir(), str(self.home / ".local" / "share" / name / "brake"))
                 with mock.patch.dict(os.environ, {"HOME": str(self.home), "COORDINATOR_STATE_DIR": str(self.tmp / "set")}):
                     self.assertEqual(module.brake_dir(), str(self.tmp / "set" / "brake"), "an explicit folder wins on both profiles")

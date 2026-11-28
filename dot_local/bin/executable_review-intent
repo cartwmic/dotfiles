@@ -46,7 +46,8 @@ The block (one per brief):
     <body: every line between this marker line and the end marker, each ending in a newline>
     <!-- /review-intent -->
 The sha256 is of the body's UTF-8 bytes (LF line ends). Nothing time-dependent is in the body, so the same ledger gives the same sha.
-The ledger is $COORDINATOR_STATE_DIR, else ~/.local/share/coordinator, else ~/.local/share/coordinator-work (the work Mac); --state-dir wins.
+The ledger is --state-dir, else $COORDINATOR_STATE_DIR, else the folder `coordinator-state-dir` prints (~/.local/share/coordinator, or the work Mac's own). On a computer that does not run the coordinator
+it refuses (exit 2) and reads nothing: its ledger is on the agent host and a state folder here is an old copy.
 """
 import hashlib
 import json
@@ -205,15 +206,17 @@ class Ledger:
 
 
 def default_state_dir():
-    home = os.path.expanduser("~")
-    given = os.environ.get("COORDINATOR_STATE_DIR")
-    if given:
-        return given
-    for name in ("coordinator", "coordinator-work"):
-        d = os.path.join(home, ".local/share", name)
-        if os.access(os.path.join(d, "pane-bin", "ledger"), os.X_OK):
-            return d
-    return os.path.join(home, ".local/share/coordinator")
+    """The folder whose ledger is read: COORDINATOR_STATE_DIR, else what `coordinator-state-dir` prints (the one place that knows which computer runs the coordinator).
+    Raises Usage with its message when this computer does not run the coordinator: its ledger is on the agent host and a folder here is an old copy."""
+    try:
+        p = subprocess.run(["coordinator-state-dir"], capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        raise Usage("review-intent: coordinator-state-dir is not installed here: apply the dotfiles (dotfiles-apply), or pass --state-dir or set COORDINATOR_STATE_DIR")
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Usage("review-intent: coordinator-state-dir could not run: %s" % e)
+    if p.returncode != 0:
+        raise Usage("review-intent: " + (p.stderr.strip() or "coordinator-state-dir exited %d" % p.returncode))
+    return p.stdout.strip()
 
 
 def gh(args, what):
@@ -505,6 +508,7 @@ def parse(argv):
 def run(argv):
     try:
         o = parse(argv)
+        state = o["state"] or default_state_dir()   # first: a computer that does not run the coordinator refuses before it reads the PR, the files or the record
         if o["pr"] and not o["skip_record"]:
             for check in (record_precheck, merge_check):  # each prints its warnings before the next runs, so a refusal by the second still shows the first's
                 for w in check(o["pr"]):
@@ -525,7 +529,7 @@ def run(argv):
             if from_record:
                 linked_pr = pr_ref(o["pr"])
         approvals = pr_approvals(o["pr"]) if o["pr"] else []
-        ledger = Ledger(o["state"] or default_state_dir())
+        ledger = Ledger(state)
         linked = ledger.decisions_for_pr(*linked_pr) if linked_pr else []
         block, errors = build(texts, o["asks"], o["decisions"], ledger, approvals, linked, pr_texts)
     except RecordRefused as e:

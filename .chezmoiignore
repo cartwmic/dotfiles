@@ -263,8 +263,8 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 
 {{- $schedulesCheck := eq (includeTemplate "schedules_check_config" .) "true" }}
 {{- if not $schedulesCheck }}
-# schedules-check (the daily `coordinator schedules check`): the timer units. chezmoi data schedulesCheck.enabled, default true on personal Linux only:
-# the coordinator checkout and its approval list live on that host and the work profile has none of it.
+# schedules-check (the daily `coordinator schedules check`): the timer units. chezmoi data schedulesCheck.enabled, default true on a personal Linux coordinator host only (schedules_check_config):
+# the approval list lives in the host's ledger, the work profile has none of it, and the daemon runs the same check in its digest.
 # Disabled: chezmoi leaves the units alone; the load script below stops the timer and removes them.
 .config/systemd/user/schedules-check.service
 .config/systemd/user/schedules-check.timer

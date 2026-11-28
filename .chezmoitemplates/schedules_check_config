@@ -1,8 +1,8 @@
 {{- /* schedules_check_config: "true" or "false": whether the daily schedules-check timer is installed.
-Local chezmoi data schedulesCheck.enabled (true or false). Default: true on the personal profile on Linux, false everywhere else
-(the work profile has no coordinator checkout of this kind and nothing here is asked of it). Used by .chezmoiignore and its load script.
+Local chezmoi data schedulesCheck.enabled (true or false). Default: true on the personal profile on Linux on a coordinator host (see coordinator_host), false everywhere else
+(the work profile has no coordinator checkout of this kind, and a machine that is not the coordinator host has no ledger to check against: the daemon runs the check in its digest). Used by .chezmoiignore and its load script.
 Any other value fails the render, so a typo applies nothing. */ -}}
-{{- $on := and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") -}}
+{{- $on := and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") (eq (includeTemplate "coordinator_host" .) "true") -}}
 {{- $set := printf "%v" (dig "schedulesCheck" "enabled" "" .) -}}
 {{- if ne $set "" -}}
 {{-   if not (has $set (list "true" "false")) -}}

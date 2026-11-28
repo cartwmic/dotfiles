@@ -1679,17 +1679,36 @@ def archive(wt, common, files, extra, history=True, skipped=()):
     return buf.getvalue()
 
 
+class NotCoordinatorHost(Exception):
+    """This computer does not run the coordinator (or cannot say), so the pause folder here is an old copy. The text is coordinator-state-dir's own."""
+
+
 {{ if eq .profile "personal" -}}
-BRAKE_DEFAULT_STATE = "~/.local/share/coordinator"
+def brake_dir():
+    """The coordinator's pause folder: `$COORDINATOR_STATE_DIR/brake/`, else `brake/` in the folder `coordinator-state-dir` prints (`~/.local/share/coordinator` on the computer that runs
+    the coordinator). One file per reason; the pause is on while it holds any file. On a computer that does not run the coordinator the command refuses and this raises NotCoordinatorHost
+    with its message: a pause set on the coordinator's computer cannot be seen from here, and a folder here is a stale copy, so no pod is made (main() refuses the job before it starts)."""
+    given = os.environ.get("COORDINATOR_STATE_DIR")
+    if not given:
+        try:
+            p = subprocess.run(["coordinator-state-dir"], capture_output=True, text=True, timeout=30)
+        except FileNotFoundError:
+            raise NotCoordinatorHost("coordinator-state-dir is not installed here: apply the dotfiles (dotfiles-apply), or set COORDINATOR_STATE_DIR to the state folder you mean to read")
+        except (OSError, subprocess.SubprocessError) as e:
+            raise NotCoordinatorHost("coordinator-state-dir could not run: %s" % e)
+        if p.returncode != 0:
+            raise NotCoordinatorHost(p.stderr.strip() or "coordinator-state-dir exited %d" % p.returncode)
+        given = p.stdout.strip()
+    return os.path.join(given, "brake")
 {{- else -}}
 BRAKE_DEFAULT_STATE = "~/.local/share/coordinator-work"
-{{- end }}
 
 
 def brake_dir():
-    """The coordinator's pause folder: `$COORDINATOR_STATE_DIR/brake/`, else the profile's own coordinator state: `~/.local/share/coordinator/brake/` on personal, `~/.local/share/coordinator-work/brake/`
-    on work (the profile this script was rendered for). One file per reason; the pause is on while it holds any file."""
+    """The coordinator's pause folder: `$COORDINATOR_STATE_DIR/brake/`, else `~/.local/share/coordinator-work/brake/` (the work profile this script was rendered for runs its own coordinator).
+    One file per reason; the pause is on while it holds any file."""
     return os.path.join(os.environ.get("COORDINATOR_STATE_DIR") or os.path.expanduser(BRAKE_DEFAULT_STATE), "brake")
+{{- end }}
 
 
 def brake_reasons():
@@ -3808,6 +3827,11 @@ def main(argv):
         print("kgate: refused: %s is outside the worktree %s; the pod gets only the worktree. Put the script in the worktree or run the command inline (sh -c '...')." % (stray, root),
               file=sys.stderr)
         return USAGE
+    try:   # a pod is made only with the pause readable: a computer that does not run the coordinator cannot see the pause the coordinator's computer sets, so it makes none
+        brake_dir()
+    except NotCoordinatorHost as e:
+        print("kgate: refused: %s; CMD was not run" % e, file=sys.stderr)
+        return UNAVAILABLE
     job = Job(opts)
 
     last_raised = None

@@ -1,7 +1,10 @@
-{{- /* coordinator-instance: where this profile's coordinator runs. Line 1: the checkout the daemon runs from (the PR gates, pr-record and the live-checkout git rule use it). Line 2 (work only): the state dir of the work coordinator, which the gates use when COORDINATOR_STATE_DIR is unset. Personal: its checkout is ~/git/coordinator and its state dir is the coordinator's own default, so line 2 is empty. */ -}}
+{{- /* coordinator-instance: where this profile's coordinator runs. Line 1: the checkout the daemon runs from (the PR gates, pr-record and the live-checkout git rule use it). Line 2 (work only): the state dir of the work coordinator, which the gates use when COORDINATOR_STATE_DIR is unset. Personal: its checkout is ~/git/coordinator and its state dir is the coordinator's own default, so line 2 is empty. Line 3: `host` when this machine runs that coordinator, else `remote` (the coordinator_host template); the command coordinator-state-dir reads it, and the helpers that read the ledger refuse on `remote` instead of falling back to an old local state folder. */ -}}
 {{- if eq .profile "axon-work-computer" -}}
 {{ includeTemplate "instance_repo" (dict "root" . "name" "coordinator") }}
 {{ .chezmoi.homeDir }}/.local/share/coordinator-work
+{{ includeTemplate "coordinator_host" . | eq "true" | ternary "host" "remote" }}
 {{ else -}}
 {{ .chezmoi.homeDir }}/git/coordinator
+
+{{ includeTemplate "coordinator_host" . | eq "true" | ternary "host" "remote" }}
 {{ end -}}

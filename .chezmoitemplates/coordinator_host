@@ -1,0 +1,9 @@
+{{- /* coordinator_host: "true" or "false": whether this machine runs the coordinator whose ledger the agent helper commands read.
+The one definition of that fact. Used by dot_local/share/agent-harness/coordinator-instance.tmpl (its third line, read by the command coordinator-state-dir) and by schedules_check_config.
+  true   container mode (the agent-host pod: container.enabled), or a desktop that runs the daemon itself (instances.coordinator.enabled true), or the axon-work-computer profile (the work coordinator, as before).
+  false  any other machine, for example a laptop that once ran the coordinator and still holds its old state folder. Its helpers refuse instead of reading that folder (docs/profiles.md, "Which machine runs the coordinator").
+Nothing here looks at the state folder, its age or a daemon pid: a stale folder must never make a machine a host. */ -}}
+{{- $host := eq (printf "%v" (dig "profile" "" .)) "axon-work-computer" -}}
+{{- if (includeTemplate "container" . | fromJson).enabled -}}{{- $host = true -}}{{- end -}}
+{{- if eq (printf "%v" (dig "instances" "coordinator" "enabled" "" .)) "true" -}}{{- $host = true -}}{{- end -}}
+{{- $host -}}
