@@ -1760,7 +1760,7 @@ def apply_rule(walk, ctx):
         if not spelling:
             continue
         reason = next((w.partition("=")[2].strip() for w in reversed(cmd.assigns) if w.partition("=")[0] == APPLY_OVERRIDE), "")
-        if reason:  # the way past: this one command, with its reason, written to the guard log
+        if reason:
             walk.notes.append(("apply", spelling, {"reason": "override", "why": reason[:300]}))
             continue
         if unknown:
