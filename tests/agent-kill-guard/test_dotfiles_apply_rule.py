@@ -175,6 +175,7 @@ class StillAllowed(unittest.TestCase):
         for text in ["chezmoi apply -D ~/.cache/scratch", "chezmoi apply -D ~/.cache/scratch -x templates", "chezmoi apply -D $SCRATCH -x scripts", "HOME=$SCRATCH chezmoi apply -x scripts",
                      "HOME=/home/agent/.cache/s chezmoi apply -D ~ -x scripts",
                      "chezmoi apply -D ~/.cache/s -x scripts -x templates", "chezmoi apply -D ~/.cache/s -x scripts,noscripts", "chezmoi apply -D ~/.cache/s -x scripts --exclude=", "chezmoi apply --init -D ~/.cache/s -x scripts",
+                     "chezmoi apply -D /proc/self/cwd -x scripts", "chezmoi apply -D /dev/fd/3 -x scripts", "HOME=/proc/self/cwd chezmoi apply -x scripts",
                      "chezmoi apply -D ~/.cache/s -x scripts,noall", "chezmoi apply -D ~/.cache/s -x all", "chezmoi apply -D ~/.cache/s -x notemplates", "chezmoi apply -D ~/.cache/s -x scripts,bogus"]:
             with self.subTest(text=text):
                 self.assertTrue(refused(text))

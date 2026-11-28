@@ -1661,6 +1661,7 @@ APPLY_OVERRIDE = "DOTFILES_APPLY_OVERRIDE"  # the way past: `DOTFILES_APPLY_OVER
 CHEZMOI_SOURCE = ".local/share/chezmoi"  # under $HOME: chezmoi's source directory, the checkout `dotfiles-apply` moves to a tested commit
 SOURCE_GIT = {"pull", "merge", "checkout", "reset"}  # the git commands that bring other commits or another tree into that checkout
 SCRIPT_RUNNERS = SHELLS | {".", "source", "python", "python3", "node", "perl", "ruby"}  # a script given to one of these runs by hand
+PER_PROCESS = ("/proc/", "/dev/", "/sys/")  # these paths mean something else in chezmoi's process than in the hook's (`/proc/self/cwd`), so a destination under them is never scratch
 EXCLUDE_TYPES = {"always", "dirs", "encrypted", "externals", "files", "remove", "scripts", "symlinks", "templates"}  # the plain entry types chezmoi's --exclude takes (without `all` and the `no` forms)
 SCRIPT_SPELLING = "run_* script by hand"  # the name the guard log keeps for a by-hand run of a script of the chezmoi source
 APPLY_REFUSED = (
@@ -1692,7 +1693,7 @@ def _scratch_apply(cmd, argvs, home):
         return False
     for place in places:
         resolved = _resolve(place, None, home)
-        if not resolved or not os.path.isabs(resolved) or os.path.realpath(resolved) == os.path.realpath(home):
+        if not resolved or not os.path.isabs(resolved) or os.path.normpath(resolved).startswith(PER_PROCESS) or os.path.realpath(resolved) == os.path.realpath(home):
             return False
     if _flag_on(*argvs, name="init"):  # it rewrites the real home's chezmoi config from the untested commit's template
         return False
