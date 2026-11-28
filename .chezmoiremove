@@ -203,3 +203,7 @@ bin/herdr-jump
 # Retired 2026-11-27: the scenario.py proof of the Pi prompt inspector. It drove a private herdr session and pinned Pi 0.87.1, so it could not start
 # on the managed Pi. herdr is dropped as a multiplexer. Prune once every machine has applied.
 .pi/agent/extensions/inspect-prompt/scenario.py
+
+# Retired 2026-11-28: operational-ux-contracts.md in the using-loop-engine skill. It was a stale copy of agent-usage.md, nothing read it, and the release importer no longer lists it.
+# A machine that deployed it still has the file, which chezmoi does not delete by itself.
+.local/share/agent-harness/canonical/skills/using-loop-engine/references/operational-ux-contracts.md
