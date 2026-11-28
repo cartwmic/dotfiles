@@ -20,6 +20,7 @@ def mixed(path, extra=()):
         support.turn(A, "2030-01-01T09:10:00.000Z", support.said("Working on it.")),
         support.turn(U, "2030-01-01T09:20:00.000Z", "Builder finished: the export now runs first."),
         support.turn(U, "2030-01-01T09:30:00.000Z", "From the coordinator: the child has started."),
+        support.turn(U, "2030-01-01T09:35:00.000Z", "From builder export-fix: status report."),
         support.turn(U, "2030-01-01T09:40:00.000Z", "Coordinator note: the check is green."),
         support.turn(U, "2030-01-01T09:50:00.000Z", "<system-reminder>The date is today.</system-reminder>"),
         support.turn(U, "2030-01-01T10:00:00.000Z", OWN_LAST),

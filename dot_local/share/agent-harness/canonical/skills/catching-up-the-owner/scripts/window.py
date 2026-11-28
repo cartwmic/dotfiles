@@ -5,7 +5,7 @@ Usage: window.py RECORD.jsonl --before ISO --out OUT_DIR [--agent-prefix REGEX .
 `--before` is the time of the owner's request for a catch-up (his message is not inside the window). A time with no zone is UTC.
 The record is cut by the auditing-dropped-asks skill's `cut_window.py`, run as a command over the 6 hours before `--before`, then the 48 hours, then the
 whole record before it, stopping at the first cut that holds a message of the owner's. The cutter's STATEMENTS.jsonl lists them; a line that begins
-`Builder` or `From the` is added to the cutter's own markers (`Delegated task`, `Coordinator`, `mcp:`, task notices) as an agent's report; so is a line that
+`Builder`, `From the` or `From` and a seat name (builder, lead, planner, reviewer, coordinator) is added to the cutter's own markers (`Delegated task`, `Coordinator`, `mcp:`, task notices) as an agent's report; so is a line that
 begins like any `--agent-prefix REGEX` (repeatable), for a start that turns out to be an agent's unmarked report.
 Writes into OUT_DIR:
   WINDOW-START.json     start (ISO), basis (`owner-message`, or `session-start` when he has no earlier message), request (ISO), line of the start
@@ -26,7 +26,7 @@ sys.dont_write_bytecode = True
 from logged import logged  # noqa: E402
 
 CUTTER = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), "auditing-dropped-asks", "scripts", "cut_window.py")
-AGENT_PREFIXES = (r"Builder\b", r"From the\b")
+AGENT_PREFIXES = (r"Builder\b", r"From (?:the|builder|lead|planner|reviewer|coordinator)\b")
 WIDTHS = ("6", "48")
 
 
