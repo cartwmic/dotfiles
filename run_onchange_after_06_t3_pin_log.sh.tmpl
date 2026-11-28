@@ -2,7 +2,7 @@
 #!/bin/sh
 export PATH="$HOME/.local/bin:$PATH"
 dir="${XDG_STATE_HOME:-$HOME/.local/state}/t3-pin"
-t3_version=$(t3 --version 2>&1 | head -n 1 | tr -cd 'A-Za-z0-9._+ -')
+t3_version=$(t3 --version 2>/dev/null | head -n 1 | tr -cd 'A-Za-z0-9._+ -')
 line=$(printf '{"time":"%s","table":"%s","pin_version":"%s","t3_version":"%s"}' "$(date -u +%FT%TZ)" '{{ $pin.table }}' '{{ $pin.version }}' "${t3_version:-unavailable}")
 if mkdir -p "$dir" && printf '%s\n' "$line" >> "$dir/log.jsonl"; then
   exit 0
