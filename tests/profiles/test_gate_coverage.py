@@ -202,6 +202,7 @@ class WrapperTest(Base):
         public = self.bin / "public-text-check"
         public.write_text("#!/bin/sh\nexit 0\n")
         public.chmod(public.stat().st_mode | stat.S_IXUSR)
+        (self.bin / "agent-refuse").symlink_to(REPO / "dot_local/bin/executable_agent-refuse")  # the wrappers refuse through it
 
     def install(self, data, repo, state=None, with_instance_file=True):
         """A home for `data`'s profile: the instance file chezmoi renders, a fake checkout with the three scripts, and optionally the state dir's pane-bin/ledger."""

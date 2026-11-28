@@ -30,6 +30,7 @@ class ShimRunsTheScript(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.bin = self.dir / "bin"
         self.bin.mkdir()
+        (self.bin / "agent-refuse").symlink_to(ROOT / "dot_local/bin/executable_agent-refuse")  # the shims refuse through it
         (self.bin / "node").write_text(FAKE_NODE, encoding="utf-8")
         (self.bin / "node").chmod(0o755)
         self.home = self.dir / "home"
