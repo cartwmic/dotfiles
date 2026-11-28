@@ -172,7 +172,7 @@ case $(uname -s) in
     pressure_level() { sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null; }
     mem_free_pct() { memory_pressure 2>/dev/null | awk '/free percentage/ {gsub("%", "", $NF); print $NF}'; }
     load_all() { sysctl -n vm.loadavg 2>/dev/null | awk '{ print $2, $3, $4 }'; }   # "{ 1m 5m 15m }": the figures are fields 2 to 4
-    io_pressure() { :; }   # macOS has no kernel disk-pressure figure
+    io_pressure() { :; }
     ncores() { sysctl -n hw.ncpu 2>/dev/null; }
     ;;
   Linux)
@@ -181,7 +181,7 @@ case $(uname -s) in
     pressure_level() { :; }
     mem_free_pct() { awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { if (t > 0 && a != "") printf "%d\n", a * 100 / t }' "$PROC/meminfo" 2>/dev/null; }
     load_all() { awk '{ print $1, $2, $3 }' "$PROC/loadavg" 2>/dev/null; }   # "1m 5m 15m running/total lastpid": the first three figures
-    io_pressure() { awk '$1 == "some" { for (i = 2; i <= NF; i++) if ($i ~ /^avg10=/) { print substr($i, 7); exit } }' "$PROC/pressure/io" 2>/dev/null; }   # "some avg10=0.00 avg60=0.00 avg300=0.00 total=0"
+    io_pressure() { awk '$1 == "some" { for (i = 2; i <= NF; i++) if ($i ~ /^avg10=/) { print substr($i, 7); exit } }' "$PROC/pressure/io" 2>/dev/null; }
     ncores() { getconf _NPROCESSORS_ONLN 2>/dev/null; }
     ;;
   *) LEVEL_RULE=0 ;;   # refused below, before any figure is read
