@@ -630,7 +630,7 @@ def fake_delete(fake, pods):
 '''
 
 FAKE_SSH = r'''#!/usr/bin/env python3
-import hashlib, json, os, re, shlex, subprocess, sys
+import hashlib, json, os, re, shlex, subprocess, sys, time
 ''' + FAKE_DELETE + r'''
 fake = os.environ["FAKE"]
 # What ssh was asked, apart from the kubectl calls: every argv, and a stand-in for the multiplexed master (ControlMaster=auto makes the ControlPath socket if it
@@ -774,10 +774,11 @@ if a[:2] == ["get", "pod"]:
         side, ended = healthy, os.path.exists(os.path.join(fake, "cmd-ended"))
         if os.environ["FAKE_DOCKER"] == "crash":
             st = {"phase": "Pending", "initContainerStatuses": [{"name": "dind", "started": False, "restartCount": 1, "state": {"terminated": {"exitCode": 127}}}]}
-        elif ended:   # reads of the pod after CMD is over are counted (<fake>/ended-reads); "dies" and "stopped" show the daemon gone, FAKE_DOCKER_LAG reads late, as the kubelet does
+        elif ended:   # reads of the pod after CMD is over are counted (<fake>/ended-reads); "dies" and "stopped" show the daemon gone, FAKE_DOCKER_LAG reads late, as the kubelet does, and each of those reads takes FAKE_READ_S seconds
             reads = os.path.join(fake, "ended-reads")
             n = int(open(reads).read()) + 1 if os.path.exists(reads) else 1
             open(reads, "w").write(str(n))
+            time.sleep(float(os.environ.get("FAKE_READ_S", "0")))
             if os.environ["FAKE_DOCKER"] in ("dies", "stopped") and n > int(os.environ.get("FAKE_DOCKER_LAG", "0")):
                 side = died if os.environ["FAKE_DOCKER"] == "dies" else stopped
         if st.get("phase") == "Running":

@@ -22,8 +22,16 @@ DOCKER_IMG = "docker:29.9.3-dind@sha256:" + "dd" * 32
 DOCKER_TABLE = '[docker]\nimage = "%s"\n' % DOCKER_IMG
 
 # The client with the waits a test would otherwise sit through shortened: the quota retry, the queue's look at the cluster, and the re-read of the sidecar after CMD.
-LAUNCH = ((TK.QUOTA_LAUNCH % 0).replace("@DELAYS@", "0.2, 0.4")
-          .replace("sys.exit(", "K.DOCKER_SETTLE_S, K.DOCKER_SETTLE_POLL_S = 1.5, 0.1\nsys.exit(", 1))
+SHORT_WINDOW = ((TK.QUOTA_LAUNCH % 0).replace("@DELAYS@", "0.2, 0.4")
+                .replace("sys.exit(", "K.DOCKER_SETTLE_S, K.DOCKER_SETTLE_POLL_S = 1.5, 0.1\nsys.exit(", 1))
+# The same client with the re-read window on a clock that moves only when kgate sleeps, so the window counts polls however slow the machine is.
+LAUNCH = SHORT_WINDOW.replace("sys.exit(", (
+    "class Clock:\n"
+    "    now = 0.0\n"
+    "    def time(self): return self.now\n"
+    "    def sleep(self, seconds): self.now += seconds\n"
+    "K.DOCKER_SETTLE_CLOCK = Clock()\n"
+    "sys.exit("), 1)
 
 
 def docker_profile(extra="", table=DOCKER_TABLE):
@@ -320,10 +328,18 @@ class DockerJobs(unittest.TestCase):
     def test_a_death_the_kubelet_shows_a_moment_after_cmd_ended_is_not_missed(self):
         # round-3 review n1: a docker client is cut off the moment the daemon dies, and the pod's status changes about a second later. The status is read again for a few seconds.
         self.use_docker()
-        done = self.kgate("--", "sh", "-c", "exit 125", env={"FAKE_DOCKER": "dies", "FAKE_DOCKER_LAG": "4"})
+        done = self.kgate("--", "sh", "-c", "exit 125", env={"FAKE_DOCKER": "dies", "FAKE_DOCKER_LAG": "4", "FAKE_READ_S": "0.4"})
         self.assertEqual(done.returncode, 125, done.stdout)
         self.assertIn("the docker daemon restarted during the job", done.stdout)
         self.assertEqual(self.reads_after_cmd(), 5, "four reads said nothing, the fifth said restarted")
+
+    def test_a_failed_command_with_a_healthy_daemon_ends_its_rereads_by_the_real_clock(self):
+        self.launcher = lambda: TK.stub_launcher(self.tmp, "docker_launch_real_clock.py", SHORT_WINDOW)
+        self.use_docker()
+        done = self.kgate("--", "sh", "-c", "exit 4", env={"FAKE_DOCKER": "ready", "FAKE_READ_S": "0.2"})
+        self.assertEqual(done.returncode, 4, done.stdout)
+        self.assertNotIn("docker daemon", done.stdout.replace("docker daemon ready", ""))
+        self.assertIn(self.reads_after_cmd(), range(2, 10), "slow reads use up the 1.5 s window in a few reads; a clock that moves only on sleeps would make 16")
 
     def test_a_daemon_that_is_fine_is_read_once_when_cmd_passed_and_a_few_times_when_cmd_failed(self):
         self.use_docker()
