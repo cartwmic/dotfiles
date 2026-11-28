@@ -19,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/user_scripts/executable_install_t3.sh"
 TEMPLATE = ROOT / "run_onchange_after_05_container_tools.sh.tmpl"
+LOG_TEMPLATE = ROOT / "run_onchange_after_06_t3_pin_log.sh.tmpl"
 PIN = "0.1.10-nightly.20261116.4800"
 ARCH = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}[os.uname().machine]
 ARCHIVE = f"t3-{PIN}-linux-{ARCH}.tar.gz"
@@ -320,15 +321,19 @@ class PinInTheTools(unittest.TestCase):
     """The pin is data, script 05 carries it into install_t3.sh, and a changed pin changes script 05's text so chezmoi runs it again."""
 
     @staticmethod
-    def render(**t3pin):
+    def render(t3_next_setting=None, t3_pin_next=None, template=TEMPLATE, **t3pin):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "c.yaml"
             cfg.write_text("{}\n")
             data = {"profile": "personal", "container": {"enabled": True}, "chezmoi": {"os": "linux", "homeDir": "/home/agent", "sourceDir": str(ROOT)}}
+            if t3_next_setting is not None:
+                data["container"]["t3Next"] = t3_next_setting
             if t3pin:
                 data["t3Pin"] = t3pin
+            if t3_pin_next:
+                data["t3PinNext"] = t3_pin_next
             return subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "execute-template", "--override-data", json.dumps(data)],
-                                  input=TEMPLATE.read_text(), text=True, capture_output=True, timeout=60, check=True).stdout
+                                  input=template.read_text(), text=True, capture_output=True, timeout=60, check=True).stdout
 
     def pin(self):
         return tomllib.loads((ROOT / ".chezmoidata.toml").read_text())["t3Pin"]
@@ -350,6 +355,49 @@ class PinInTheTools(unittest.TestCase):
         base = self.render(**{k: pin[k] for k in pin})
         for key in pin:
             self.assertNotEqual(self.render(**{**pin, key: pin[key] + "x"}), base, key)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is required")
+    def test_container_t3_next_selects_the_second_table(self):
+        default = {"version": "1.0.0", "sha256X64": "a" * 64, "sha256Arm64": "b" * 64}
+        second = {"version": "2.0.0", "sha256X64": "c" * 64, "sha256Arm64": "d" * 64}
+        for setting, want in ((None, default), (False, default), (True, second)):
+            with self.subTest(t3Next=setting):
+                text = self.render(setting, second, **default)
+                self.assertIn(f"T3_PIN_VERSION='{want['version']}' T3_PIN_SHA256_X64='{want['sha256X64']}' T3_PIN_SHA256_ARM64='{want['sha256Arm64']}'", text)
+                self.assertIn(f"# T3 pin: {want['version']} x64 {want['sha256X64']} arm64 {want['sha256Arm64']}", text)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is required")
+    def test_a_bad_t3_next_value_fails_the_render(self):
+        for bad in ("yes", "next", 2):
+            with self.subTest(t3Next=bad), self.assertRaises(subprocess.CalledProcessError) as caught:
+                self.render(bad)
+            self.assertIn("container.t3Next must be true or false", caught.exception.stderr)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is required")
+    def test_the_pin_log_line_names_the_table_the_key_chose_and_a_failed_write_changes_nothing(self):
+        default = {"version": "1.0.0", "sha256X64": "a" * 64, "sha256Arm64": "b" * 64}
+        second = {"version": "2.0.0", "sha256X64": "c" * 64, "sha256Arm64": "d" * 64}
+        for name, setting, blocked, table in (("key absent", None, False, default), ("key true", True, False, second), ("log folder unwritable", None, True, default)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                (home / ".local/bin").mkdir(parents=True)
+                (home / ".local/bin/t3").write_text('#!/bin/sh\necho "t3 v9.9.9"\n')
+                (home / ".local/bin/t3").chmod(0o755)
+                if blocked:
+                    (home / ".local/state").mkdir()
+                    (home / ".local/state/t3-pin").write_text("a file where the folder must be")
+                script = home / "log.sh"
+                script.write_text(self.render(setting, second, template=LOG_TEMPLATE, **default))
+                ran = subprocess.run(["sh", str(script)], env={"HOME": str(home), "PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=60)
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                log = home / ".local/state/t3-pin/log.jsonl"
+                if blocked:
+                    self.assertIn("this pin line was not recorded", ran.stderr)
+                    self.assertTrue((home / ".local/state/t3-pin").is_file())
+                else:
+                    self.assertEqual(ran.stderr, "")
+                    line = json.loads(log.read_text())
+                    self.assertEqual((line["table"], line["pin_version"], line["t3_version"]), ("next" if setting else "default", table["version"], "t3 v9.9.9"))
 
 
 if __name__ == "__main__":
