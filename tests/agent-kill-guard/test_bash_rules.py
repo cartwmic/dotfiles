@@ -1197,6 +1197,8 @@ class HeavyOutsideThePod(unittest.TestCase):
                 for profile in ("personal", "axon-work-computer", None):
                     self.assertIsNone(self.outside(text, platform="darwin", profile=profile))
                     self.assertIsNone(self.outside("heavy-gate -- sh -c %s" % shlex.quote(text), platform="darwin", profile=profile))
+                for profile in ("axon-work-computer", None):
+                    self.assertIsNone(self.outside(text, platform="linux", profile=profile))
         for wrap in self.WRAPS:
             with self.subTest(pod=wrap):
                 rule, message, matched = self.outside(wrap % "npm test", container=True)

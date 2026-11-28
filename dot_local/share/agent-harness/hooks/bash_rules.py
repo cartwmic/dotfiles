@@ -55,9 +55,9 @@
               Not refused: anything after `kgate` (it runs on the cluster), `scripts/kgate-journeys.sh`, typecheck, lint (also scripts named `typecheck:test`, `lint:test`),
               other runners (playwright, make), `node script.ts`, git.
               The pod is known by the `container` file beside this script (chezmoi renders it from container mode, true only there) or
-              AGENT_HARNESS_CONTAINER=true. Outside the pod, on Linux (the host's platform; any profile), the same commands are refused unless they run inside
+              AGENT_HARNESS_CONTAINER=true. Outside the pod, on a personal Linux machine (the host's platform), the same commands are refused unless they run inside
               `heavy-gate -- ...` (also `heavy-gate --wait N -- ...`, and under `run-and-wake`); the refusal shows the command rewritten as `heavy-gate --wait 7200 -- <cmd>`.
-              On macOS the rule does nothing.
+              On macOS and on the work profile the rule does nothing.
   docker      (personal, Linux only)  `docker run`, `docker build`, `docker compose up` and their spellings (`docker container run`,
               `docker image build`, `docker buildx build`, `docker builder build`, `docker-compose up`, global options before the
               subcommand such as `docker -H x run` or `docker compose -f f.yml up`): this workstation runs no local Docker; the refusal
@@ -1256,7 +1256,7 @@ class Matched(str):
 
 def heavy_rule(walk, ctx):
     in_pod = bool(ctx.container)
-    if not in_pod and not (ctx.platform or sys.platform).startswith("linux"):
+    if not in_pod and (ctx.profile != "personal" or not (ctx.platform or sys.platform).startswith("linux")):
         return None
     for cmd in walk.cmds:
         spelling = _heavy_spelling(cmd.words)
