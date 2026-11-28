@@ -450,7 +450,7 @@ def check_drift(wt, dest, targets, log):
 def deploy(sha, paths, step, leave=()):
     """Apply these destination paths through `dotfiles-apply --contains SHA`: it asks the gate for a tested main commit that contains the merge, moves the
     chezmoi source checkout to that commit and applies from it, and exits 1 when none does yet (or when anything else is pending, or an apply fails)."""
-    # Under the hook-free config copy, so a configured read-source-state hook never runs here (dotfiles-apply refuses a config that has one).
+    # Under the hook-free config copy, so a configured read-source-state hook never runs here (dotfiles-apply refuses a config that has any other).
     env = {**os.environ, "DOTFILES_APPLY_CHEZMOI_ARGS": "--config %s --config-format json" % shlex.quote(str(HOOKLESS_CONFIG[0]))} if HOOKLESS_CONFIG else None
     result = run(["dotfiles-apply", "--contains", sha, *(a for p in leave for a in ("--leave-pending", str(p))), *sorted(str(p) for p in paths)],
                  step, env=env, check=False)

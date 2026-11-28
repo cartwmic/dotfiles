@@ -52,10 +52,15 @@ profile and hooks, and use the [preview/update path](#usage). Do not overwrite
 it with an example.
 
 The optional [example config](./example.chezmoi.yaml) includes a source-read
-hook. On WSL it needs Windows 1Password CLI `op.exe` on PATH or a working `op`;
-otherwise it stops before apply. Even dry-runs invoke configured source-read
-hooks; see [hook preflight](./AGENTS.md#workflow). The minimal config below
-omits that hook.
+hook, [`.install-password-manager.sh`](./.install-password-manager.sh), which installs
+the 1Password CLI (`op`) when no real `op` is on the path: brew on macOS, apt on Ubuntu,
+and on any other Linux (x86-64 or arm64) 1Password's own build, whose signature is checked
+against 1Password's pinned key before it is put in `~/.local/bin`. On WSL it needs Windows 1Password
+CLI `op.exe` on PATH or a working `op`; Termux skips it. When it cannot install it prints one
+line and stops before apply. Each install or refusal adds one line to
+`~/.local/state/install-password-manager/log.jsonl`. Even dry-runs invoke configured source-read
+hooks; see [hook preflight](./AGENTS.md#workflow). [`dotfiles-apply`](#applying-a-merged-change-dotfiles-apply)
+accepts this one step and no other. The minimal config below omits that hook.
 
 ```bash
 (
