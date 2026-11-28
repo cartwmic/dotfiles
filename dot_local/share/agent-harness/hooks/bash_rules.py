@@ -1693,8 +1693,13 @@ def _scratch_apply(cmd, argvs, home):
         resolved = _resolve(place, None, home)
         if not resolved or not os.path.isabs(resolved) or os.path.realpath(resolved) == os.path.realpath(home):
             return False
-    excluded = [t for argv in argvs for v in argv.values("exclude") for t in v.split(",")]
-    return "scripts" in excluded
+    if _flag_on(*argvs, name="init"):  # it rewrites the real home's chezmoi config from the untested commit's template
+        return False
+    given = [v for argv in argvs for v in argv.values("exclude")]
+    excluded = False  # chezmoi keeps the last --exclude and reads its types in order, `noscripts` undoing `scripts`
+    for kind in (given[-1].split(",") if given else []):
+        excluded = {"scripts": True, "noscripts": False}.get(kind, excluded)
+    return excluded
 
 
 def _chezmoi_apply(cmd, home):

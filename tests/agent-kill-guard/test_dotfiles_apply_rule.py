@@ -38,7 +38,7 @@ class ApplyRefused(unittest.TestCase):
         for text in ["chezmoi apply", "chezmoi apply ~/.zshrc", "chezmoi -v apply", "chezmoi apply -v --force", "chezmoi apply --dry-run=false",
                      "chezmoi update", "chezmoi update --dry-run", "chezmoi init --apply", "chezmoi init -a user/dotfiles", "chezmoi init --branch main -a",
                      "chezmoi --source ~/x --destination ~ apply", "chezmoi -S ~/x apply", "sh -c 'chezmoi apply'", "mise exec -- chezmoi apply", "cd /tmp && chezmoi apply",
-                     "chezmoi apply -D /tmp/scratch", "HOME=/tmp/scratch chezmoi apply", "chezmoi apply -D $SCRATCH -x scripts"]:
+                     "chezmoi apply -D /tmp/scratch", "HOME=/tmp/scratch chezmoi apply"]:
             with self.subTest(text=text):
                 found = verdict(text)
                 self.assertEqual(found[0] if found else None, "apply")
@@ -173,7 +173,8 @@ class StillAllowed(unittest.TestCase):
 
     def test_a_scratch_apply_that_runs_a_script_or_cannot_be_read_is_refused(self):
         for text in ["chezmoi apply -D ~/.cache/scratch", "chezmoi apply -D ~/.cache/scratch -x templates", "chezmoi apply -D $SCRATCH -x scripts", "HOME=$SCRATCH chezmoi apply -x scripts",
-                     "HOME=/home/agent/.cache/s chezmoi apply -D ~ -x scripts"]:
+                     "HOME=/home/agent/.cache/s chezmoi apply -D ~ -x scripts",
+                     "chezmoi apply -D ~/.cache/s -x scripts -x templates", "chezmoi apply -D ~/.cache/s -x scripts,noscripts", "chezmoi apply -D ~/.cache/s -x scripts --exclude=", "chezmoi apply --init -D ~/.cache/s -x scripts"]:
             with self.subTest(text=text):
                 self.assertTrue(refused(text))
 
