@@ -135,6 +135,7 @@ python3 scripts/ci-par.py \
   tests/agent-browser \
   tests/dotfiles-update \
   tests/dotfiles-apply \
+  tests/op-install \
   tests/loop-engine-bump \
   tests/agent-kit-bump \
   tests/agent-kill-guard \

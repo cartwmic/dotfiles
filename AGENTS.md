@@ -178,11 +178,17 @@ does not read the base checkout instead.
 
 Before any chezmoi source read, inspect the effective config file (normally
 `~/.config/chezmoi/chezmoi.yaml`) for `hooks.read-source-state.pre`. The example
-config invokes `.install-password-manager.sh`, which reads `utils.sh` from the
-base checkout and can install `op` or create a WSL symlink when `command -v op`
-fails. A dry-run does not suppress this hook. If that hook would change the
-host, get owner approval before invoking chezmoi, including previews. Rendering
-some work-profile templates can also call `op read`; keep output private.
+config invokes `.install-password-manager.sh`, the repository's own script. It
+reads `utils.sh` from its own directory, and when no real `op` is on the path it
+installs one (brew on macOS, apt on Ubuntu, 1Password's signed build on other
+Linux, a link to `op.exe` on WSL). A chezmoi dry-run does not suppress this hook.
+dotfiles-apply accepts that one step, named by its path inside the source
+checkout with no arguments and no second step, and runs it only after the source
+has moved to the tested commit; `dotfiles-apply --dry-run` runs no step. Any
+other hook, and any chezmoi call outside `dotfiles-apply`, needs owner approval
+before you invoke chezmoi when the hook would change the host, including
+previews. Rendering some work-profile templates can also call `op read`; keep
+output private.
 
 Installation examples are fresh-install-only. Preserve an existing chezmoi
 config; inspect its profile and hooks, and ask before replacing it. A setup
