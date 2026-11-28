@@ -6,6 +6,7 @@ looks for go through the real hook script in a temp copy. Nothing here writes in
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1147,7 +1148,7 @@ class Heavy(unittest.TestCase):
                 self.assertIsNone(check(text, container=True))
 
     def test_only_the_pod_runs_it(self):
-        text = "npx vitest run"
+        text = "heavy-gate -- npx vitest run"
         for profile, container, want in [("personal", True, True), ("axon-work-computer", True, True), (None, True, True),
                                          ("personal", False, False), ("axon-work-computer", False, False), (None, False, False)]:
             with self.subTest(profile=profile, container=container):
@@ -1160,6 +1161,47 @@ class Heavy(unittest.TestCase):
         self.assertIsNone(bash_rules.refusal("git status", full))
         self.assertEqual(bash_rules.refusal("npx vitest run", full)[2], "npx vitest")   # the matched name, for the guard log
         self.assertIsNone(bash_rules.refusal("docker run x", full)[2])
+
+
+class HeavyOutsideThePod(unittest.TestCase):
+    """On a Linux machine that is not the pod, a heavy command must run inside `heavy-gate -- ...`; the pod and macOS answer as they did."""
+    WRAPS = ["heavy-gate -- %s", "heavy-gate --wait 60 -- %s", "run-and-wake -- heavy-gate -- %s", "run-and-wake -- heavy-gate --wait 7200 -- %s"]
+
+    def outside(self, text, platform="linux", **kw):
+        return bash_rules.refusal(text, bash_rules.Context(**dict(ctx(**kw)._asdict(), platform=platform)))
+
+    def test_a_heavy_command_needs_the_gate_outside_the_pod(self):
+        for text, spelling in Heavy.REFUSED:
+            with self.subTest(bare=text):
+                rule, message, matched = self.outside(text)
+                self.assertEqual((rule, matched), ("heavy", spelling))
+                self.assertIn("heavy-gate --wait 7200 -- ", message)
+            for wrap in self.WRAPS[:2]:
+                with self.subTest(wrapped=wrap % text):
+                    self.assertIsNone(self.outside(wrap % ("sh -c " + shlex.quote(text))))
+        for text in ("npm test", "npx vitest run", "stress-ng --cpu 4"):
+            for wrap in self.WRAPS:
+                with self.subTest(wrapped=wrap % text):
+                    self.assertIsNone(self.outside(wrap % text))
+        for text in ("run-and-wake -- npm test", "heavy-gate npm test", "heavy-gate -- true; npm test", "timeout 900 npm test"):
+            with self.subTest(still_bare=text):
+                self.assertEqual(self.outside(text)[0], "heavy")
+        for text in Heavy.ALLOWED:
+            with self.subTest(light=text):
+                self.assertIsNone(self.outside(text))
+        self.assertIn("Run it as `CI=1 heavy-gate --wait 7200 -- npm test`", self.outside("CI=1 npm test")[1])
+
+    def test_the_pod_and_macos_answers_are_unchanged(self):
+        for text, spelling in Heavy.REFUSED:
+            with self.subTest(macos=text):
+                for profile in ("personal", "axon-work-computer", None):
+                    self.assertIsNone(self.outside(text, platform="darwin", profile=profile))
+                    self.assertIsNone(self.outside("heavy-gate -- sh -c %s" % shlex.quote(text), platform="darwin", profile=profile))
+        for wrap in self.WRAPS:
+            with self.subTest(pod=wrap):
+                rule, message, matched = self.outside(wrap % "npm test", container=True)
+                self.assertEqual((rule, matched), ("heavy", "npm test"))
+                self.assertIn("in the agent host pod", message)
 
 
 class LiveGit(unittest.TestCase):
@@ -1874,7 +1916,7 @@ class Hook(unittest.TestCase):
         for text, want in [("true\n", 2), ("false\n", 0), (None, 0), ("", 0)]:
             with self.subTest(container_file=text):
                 self.set_container_file(text)
-                run = self.run_pod_hook("npx vitest run")
+                run = self.run_pod_hook("npx vitest run" if want else "heavy-gate -- npx vitest run")   # outside the pod a wrapped run passes on Linux and macOS alike
                 self.assertEqual(run.returncode, want)
                 if want:
                     self.assertIn("kgate", run.stderr)
@@ -1884,7 +1926,7 @@ class Hook(unittest.TestCase):
         self.set_container_file("false\n")
         self.assertEqual(self.run_pod_hook("npm test", container_env="true").returncode, 2)
         self.set_container_file("true\n")
-        self.assertEqual(self.run_pod_hook("npm test", container_env="false").returncode, 0)
+        self.assertEqual(self.run_pod_hook("heavy-gate -- npm test", container_env="false").returncode, 0)
         self.set_container_file(None)
 
     def test_the_heavy_refusal_carries_the_phrase_the_pi_extension_blocks_on(self):   # refuse-pattern-kill/index.ts REFUSAL_MARK
@@ -1907,7 +1949,7 @@ class Hook(unittest.TestCase):
         log.unlink(missing_ok=True)
         self.assertEqual(self.run_pod_hook("npm test", container_env="true", log=log).returncode, 2)
         self.assertEqual(self.run_pod_hook("git status", container_env="true", log=log).returncode, 0)  # an allowed command writes nothing
-        self.assertEqual(self.run_pod_hook("npm test", container_env="false", log=log).returncode, 0)
+        self.assertEqual(self.run_pod_hook("heavy-gate -- npm test", container_env="false", log=log).returncode, 0)
         records = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual(len(records), 1)
         self.assertEqual((records[0]["action"], records[0]["rule"], records[0]["tool"]), ("refuse", "heavy", "Bash"))
