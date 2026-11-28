@@ -166,6 +166,7 @@ class AuthorsTest(unittest.TestCase):
         r = support.run("ledger_join.py", "join", "--statements", path, "--ledger-dir", ledger, "--out", out)
         self.assertEqual(r.stdout.strip(), "Join: statements=3 joinable=3 linked=1 unlinked=2 short=0 agent=2 cannot_tell=2 cannot_tell_unlinked=1", r.stderr)
         table = [l.split("\t") for l in (out / "JOIN.tsv").read_text().splitlines()]
+        self.assertEqual(table[0][7], "author")
         self.assertEqual([(c[0], c[3], c[7]) for c in table[1:]], [("S1", "linked", "owner"), ("S2", "unlinked", "owner"), ("S3", "linked", "agent"), ("S4", "unlinked", "agent"), ("S5", "unlinked", "cannot_tell"), ("S6", "linked", "cannot_tell"), ("S7", "unlinked", "owner")])
         line = r.stdout.strip()
         d = make(report=f"{COUNTS}\n{line}\n{LIVE}\n", one_page=f"{COUNTS}\n{line}\n\nSeven plain words.\n", join=(out / "JOIN.tsv").read_text())
