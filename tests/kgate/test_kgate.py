@@ -774,7 +774,7 @@ if a[:2] == ["get", "pod"]:
         side, ended = healthy, os.path.exists(os.path.join(fake, "cmd-ended"))
         if os.environ["FAKE_DOCKER"] == "crash":
             st = {"phase": "Pending", "initContainerStatuses": [{"name": "dind", "started": False, "restartCount": 1, "state": {"terminated": {"exitCode": 127}}}]}
-        elif ended:   # reads of the pod after CMD is over are counted (<fake>/ended-reads); "dies" and "stopped" show the daemon gone, FAKE_DOCKER_LAG reads late, as the kubelet does, and each of those reads takes FAKE_READ_S seconds
+        elif ended:   # reads of the pod after CMD is over are counted (<fake>/ended-reads); "dies" and "stopped" show the daemon gone, FAKE_DOCKER_LAG reads late, as the kubelet does
             reads = os.path.join(fake, "ended-reads")
             n = int(open(reads).read()) + 1 if os.path.exists(reads) else 1
             open(reads, "w").write(str(n))

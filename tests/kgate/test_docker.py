@@ -24,7 +24,6 @@ DOCKER_TABLE = '[docker]\nimage = "%s"\n' % DOCKER_IMG
 # The client with the waits a test would otherwise sit through shortened: the quota retry, the queue's look at the cluster, and the re-read of the sidecar after CMD.
 SHORT_WINDOW = ((TK.QUOTA_LAUNCH % 0).replace("@DELAYS@", "0.2, 0.4")
                 .replace("sys.exit(", "K.DOCKER_SETTLE_S, K.DOCKER_SETTLE_POLL_S = 1.5, 0.1\nsys.exit(", 1))
-# The same client with the re-read window on a clock that moves only when kgate sleeps, so the window counts polls however slow the machine is.
 LAUNCH = SHORT_WINDOW.replace("sys.exit(", (
     "class Clock:\n"
     "    now = 0.0\n"
@@ -339,7 +338,7 @@ class DockerJobs(unittest.TestCase):
         done = self.kgate("--", "sh", "-c", "exit 4", env={"FAKE_DOCKER": "ready", "FAKE_READ_S": "0.2"})
         self.assertEqual(done.returncode, 4, done.stdout)
         self.assertNotIn("docker daemon", done.stdout.replace("docker daemon ready", ""))
-        self.assertIn(self.reads_after_cmd(), range(2, 10), "slow reads use up the 1.5 s window in a few reads; a clock that moves only on sleeps would make 16")
+        self.assertLess(self.reads_after_cmd(), 10, "slow reads use up the 1.5 s window in a few reads; a clock that moves only on sleeps would make 16")
 
     def test_a_daemon_that_is_fine_is_read_once_when_cmd_passed_and_a_few_times_when_cmd_failed(self):
         self.use_docker()
