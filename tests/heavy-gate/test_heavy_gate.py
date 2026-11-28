@@ -82,6 +82,7 @@ class HeavyGate(unittest.TestCase):
         self.env = {**env, "PATH": ":".join([str(bin_dir), *host_path]), "FAKE": str(self.fake), "HEAVY_GATE_LOCK": str(root / "heavy-gate.lock"),
                     "HEAVY_GATE_CHECK_WINDOW": "1", "HEAVY_GATE_SWAP_WINDOW": "1", "HEAVY_GATE_POLL": "1", "HEAVY_GATE_PRIORITIES": str(root / "priorities"),
                     "HEAVY_GATE_SLOTS_FILE": str(root / "slots"), "HEAVY_GATE_VOLUMES_FILE": str(root / "volumes"), "HEAVY_GATE_MAX_LOAD_FILE": str(root / "max-load"),
+                    "HEAVY_GATE_MAX_IO_PRESSURE_FILE": str(root / "max-io-pressure"), "HEAVY_GATE_LOG": str(root / "log.jsonl"),
                     "WORKSTREAM_RANK_FILE": str(root / "rank"),
                     # the rank reader walks no real thread tree and writes no real log: no database, a scratch state folder (tests that walk give their own)
                     "WORKSTREAM_RANK_T3_DB": str(root / "no-t3.sqlite"), "WORKSTREAM_RANK_STATE_DIR": str(root / "rank-state")}
@@ -93,6 +94,7 @@ class HeavyGate(unittest.TestCase):
         self.slots_file = root / "slots"
         self.volumes_file = root / "volumes"
         self.max_load_file = root / "max-load"
+        self.log_file = root / "log.jsonl"
         self.waiters = root / "heavy-gate.lock.waiters"
         self.priorities = root / "priorities"
 
