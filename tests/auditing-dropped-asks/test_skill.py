@@ -59,11 +59,10 @@ class SkillFolderTest(unittest.TestCase):
         for word in ("T3", "t3 thread show", "t3_thread_read", "--whole-session", "REFUSED.tsv"):
             self.assertIn(word, sources + MD)
 
-    def test_modules_every_reader_module_is_named_by_the_readers_test_and_is_in_the_registry(self):
+    def test_modules_every_reader_module_is_in_the_registry(self):
         import sys
         sys.path.insert(0, str(SCRIPTS))
         import readers
-        test = (Path(__file__).resolve().parent / "test_readers.py").read_text()
         stems = {p.stem for p in (SCRIPTS / "readers").glob("*.py")}
         self.assertEqual(stems - {"__init__", "shape"}, set(readers.KINDS))
 

@@ -1,7 +1,7 @@
 """Claude Code session records: JSON lines of type user or assistant, each with a `message` and an ISO `timestamp`."""
 import re
 
-from .shape import Reader, Refuse, make, other, required_time, text_blocks
+from .shape import Reader, Refuse, make, other, required_time, blocks, text_blocks
 
 NOTICE = re.compile(r"^\s*<(system-reminder|command-name|command-message|command-args|local-command-stdout|local-command-caveat)\b")
 ALIASES = {"Bash": "shell", "Agent": "helper"}
@@ -37,25 +37,16 @@ class Claude(Reader):
                     yield make(n, when, "injected")
                 else:
                     yield make(n, when, "user", x, marked=bool(d.get("origin")))
-            for b in content if isinstance(content, list) else []:
-                if isinstance(b, dict) and b.get("type") != "text":
+            for b in blocks(content):
+                if b.get("type") != "text":
                     yield other(n, f"claude:{b.get('type')}")
-        elif isinstance(content, str):
-            if content.strip():
-                yield make(n, when, "agent", content)
-        elif isinstance(content, list):
-            for b in content:
-                if isinstance(b, str):
-                    b = {"type": "text", "text": b}
-                if not isinstance(b, dict):
-                    raise Refuse("a content block that is not an object or a string")
+        else:
+            for b in blocks(content):
                 if b.get("type") == "text":
-                    if not isinstance(b.get("text"), str):
-                        raise Refuse("a text block with no string `text`")
                     if b["text"].strip():
                         yield make(n, when, "agent", b["text"])
                 elif b.get("type") == "tool_use":
                     name = b.get("name", "")
                     yield make(n, when, "tool", name=ALIASES.get(name, name), args=b.get("input") or {})
-                elif b.get("type") != "text":
+                else:
                     yield other(n, f"claude:{b.get('type')}")

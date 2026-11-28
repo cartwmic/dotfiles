@@ -59,18 +59,27 @@ def required_time(obj, key="timestamp", epoch_ms=False):
         raise Refuse(f"no readable time in {key!r} ({e})")
 
 
-def text_blocks(content):
+def blocks(content):
+    if content is None:
+        return []
     if isinstance(content, str):
-        return [content]
+        return [{"type": "text", "text": content}]
+    if not isinstance(content, list):
+        raise Refuse("content is neither a string nor a list")
     out = []
-    for b in content if isinstance(content, list) else []:
+    for b in content:
         if isinstance(b, str):
-            out.append(b)
-        elif isinstance(b, dict) and b.get("type") == "text":
-            if not isinstance(b.get("text"), str):
-                raise Refuse("a text block with no string `text`")
-            out.append(b["text"])
+            b = {"type": "text", "text": b}
+        if not isinstance(b, dict):
+            raise Refuse("a content block that is not an object or a string")
+        if b.get("type") == "text" and not isinstance(b.get("text"), str):
+            raise Refuse("a text block with no string `text`")
+        out.append(b)
     return out
+
+
+def text_blocks(content):
+    return [b["text"] for b in blocks(content) if b.get("type") == "text"]
 
 
 def command_text(value):

@@ -2,7 +2,7 @@
 
 Every entry is read in file order, so text on a branch the owner abandoned is kept.
 """
-from .shape import Reader, Refuse, make, other, required_time, text_blocks
+from .shape import Reader, Refuse, make, other, required_time, blocks, text_blocks
 
 KNOWN = {"model_change", "thinking_level_change", "usage", "compaction", "context_edit", "branch_summary", "custom", "custom_message", "label", "session_info"}
 
@@ -48,26 +48,16 @@ class Pi(Reader):
                 return
             when = required_time(d)
             content = msg.get("content")
-            blocks = content if isinstance(content, list) else []
             if role == "user":
                 for x in text_blocks(content):
                     if x.strip():
                         yield make(n, when, "user", x)
-                for b in blocks:
-                    if isinstance(b, dict) and b.get("type") != "text":
+                for b in blocks(content):
+                    if b.get("type") != "text":
                         yield other(n, f"pi:{b.get('type')}")
-            elif isinstance(content, str):
-                if content.strip():
-                    yield make(n, when, "agent", content)
             else:
-                for b in blocks:
-                    if isinstance(b, str):
-                        b = {"type": "text", "text": b}
-                    if not isinstance(b, dict):
-                        raise Refuse("a content block that is not an object or a string")
+                for b in blocks(content):
                     if b.get("type") == "text":
-                        if not isinstance(b.get("text"), str):
-                            raise Refuse("a text block with no string `text`")
                         if b["text"].strip():
                             yield make(n, when, "agent", b["text"])
                     elif b.get("type") == "toolCall":
@@ -76,7 +66,7 @@ class Pi(Reader):
                         if not isinstance(name, str):
                             raise Refuse("a toolCall with no name")
                         yield self.tool(n, when, name, args)
-                    elif b.get("type") != "text":
+                    else:
                         yield other(n, f"pi:{b.get('type')}")
         else:
             raise Refuse(f"unknown entry type {kind!r}")

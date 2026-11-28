@@ -5,7 +5,7 @@ The `<user_query>` wrapper of the owner's turn is removed.
 """
 import re
 
-from .shape import Reader, Refuse, make, other, parse_time, text_blocks
+from .shape import Reader, Refuse, make, other, parse_time, blocks, text_blocks
 
 WRAP = re.compile(r"\A\s*<user_query>\s*(.*?)\s*</user_query>\s*\Z", re.S)
 SHELL = {"Shell", "run_terminal_command", "run_terminal_cmd", "Bash"}
@@ -45,18 +45,12 @@ class Cursor(Reader):
                 x = m.group(1) if m else x
                 if x.strip():
                     yield make(n, when, "user", x)
-            for b in content if isinstance(content, list) else []:
-                if isinstance(b, dict) and b.get("type") != "text":
+            for b in blocks(content):
+                if b.get("type") != "text":
                     yield other(n, f"cursor:{b.get('type')}")
         else:
-            for b in content if isinstance(content, list) else text_blocks(content):
-                if isinstance(b, str):
-                    b = {"type": "text", "text": b}
-                if not isinstance(b, dict):
-                    raise Refuse("a content block that is not an object or a string")
+            for b in blocks(content):
                 if b.get("type") == "text":
-                    if not isinstance(b.get("text"), str):
-                        raise Refuse("a text block with no string `text`")
                     if b["text"].strip():
                         yield make(n, when, "agent", b["text"])
                 elif b.get("type") == "tool_use":
