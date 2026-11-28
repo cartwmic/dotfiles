@@ -1312,6 +1312,16 @@ class RedMainFix(Fixture):
                 self.assertEqual(last["squash_source"], source)
                 Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).unlink()
 
+    def test_a_blank_squash_setting_refuses_a_red_fix_under_its_own_rule(self):
+        self.WF = "cartwmic/agent-kit|unit.yml"
+        self.squash = {"cartwmic/agent-kit": "BLANK"}
+        self.world(self.dispatch(4))
+        self.prs["7"].update(names(self.c3, in_body=True))
+        rc, out, err = self.gate("--pr", "7", repo="agent-kit")
+        self.assertEqual(rc, 1, out + err)
+        last = json.loads(Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).read_text().splitlines()[-1])
+        self.assertEqual([r["rule"] for r in last["refused"]], ["blank-squash"])
+
     def test_a_green_main_still_reads_the_setting_and_logs_it(self):
         self.runs = {"cartwmic/loop-engine|ci.yml": [run(1, self.c3, "success")]}
         self.squash = {"cartwmic/loop-engine": "PR_BODY"}
@@ -1625,10 +1635,14 @@ class ContainsGreen(Fixture):
         self.assertEqual((no["contains"], no["answer"], no["exit"], no["verdict"]), (self.c3, None, 1, "NO"))
 
 
-def lag_issue(title, ago):
-    """What `gh issue list --json title,createdAt,url` prints for the one open pin-lag issue, opened `ago` ago."""
+def open_issue(title, ago, number):
+    """One row of what `gh issue list --json title,createdAt,url` prints, for an issue opened `ago` ago."""
     made = datetime.datetime.now(datetime.timezone.utc) - ago
-    return json.dumps([{"title": title, "createdAt": made.strftime("%Y-%m-%dT%H:%M:%SZ"), "url": "https://github.com/cartwmic/dotfiles/issues/1019"}])
+    return {"title": title, "createdAt": made.strftime("%Y-%m-%dT%H:%M:%SZ"), "url": f"https://github.com/cartwmic/dotfiles/issues/{number}"}
+
+
+def lag_issue(title, ago):
+    return json.dumps([open_issue(title, ago, 1019)])
 
 
 class PinLagLine(Fixture):
@@ -1706,13 +1720,11 @@ class PinLagLine(Fixture):
         self.assertEqual(len(self.lines(self.status("--all", "--merge-gate")[1])), 1)
 
 
-def settings_issue(title, ago=datetime.timedelta(hours=2, seconds=30)):
-    made = datetime.datetime.now(datetime.timezone.utc) - ago
-    return {"title": title, "createdAt": made.strftime("%Y-%m-%dT%H:%M:%SZ"), "url": "https://github.com/cartwmic/dotfiles/issues/1050"}
+def settings_issue(title):
+    return open_issue(title, datetime.timedelta(hours=2, seconds=30), 1050)
 
 
 class RepoSettingsLine(Fixture):
-    """--merge-gate REPO prints one `repo-settings:` warning while an open repo-settings issue of dotfiles names the repo, and never changes the exit code."""
     LABEL_READ = "--label repo-settings"
     DIFFERS = "Repo settings: cartwmic/loop-engine differs (3)"
     UNREAD = "Repo settings: cartwmic/loop-engine could not be read at the last pin bump"
