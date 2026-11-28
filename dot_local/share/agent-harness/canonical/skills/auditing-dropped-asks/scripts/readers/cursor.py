@@ -32,7 +32,7 @@ class Cursor(Reader):
         when = None
         if d.get("timestamp") is not None:
             try:
-                when = parse_time(d["timestamp"])
+                when = parse_time(d["timestamp"], epoch_ms=True)
             except ValueError as e:
                 raise Refuse(f"no readable time in 'timestamp' ({e})")
         if d.get("isSidechain") is True:

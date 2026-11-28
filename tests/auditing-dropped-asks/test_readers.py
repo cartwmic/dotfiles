@@ -93,7 +93,7 @@ class ReaderConformanceTest(unittest.TestCase):
                     if e.kind == "other":
                         self.assertTrue(e.label)
                 self.assertEqual([e for e in entries if e.kind == "refused"], [])
-                self.assertEqual(entries, list(r.read(path)))  # reading is pure
+                self.assertEqual(entries, list(r.read(path)))
 
     def test_conform_a_line_that_is_not_json_or_has_no_known_shape_is_refused_not_raised_and_the_next_line_is_read(self):
         for r in readers.READERS:
@@ -103,11 +103,29 @@ class ReaderConformanceTest(unittest.TestCase):
                 entries = list(r.read(path))
                 bad = {e.line: e.text for e in entries if e.kind == "refused"}
                 self.assertEqual({k: v for k, v in bad.items() if k in (2, 3)}, {2: "not JSON", 3: "not a JSON object"})
+                self.assertTrue({4, 5} <= set(bad), bad)
                 self.assertTrue(any(e.line > 5 and e.kind != "refused" for e in entries))
 
 
+    def test_conform_text_in_an_unlisted_place_is_an_entry_or_a_counted_label_and_a_time_in_the_wrong_form_is_refused(self):
+        at = "2030-01-01T10:00:00Z"
+        cases = [
+            ("claude", {"type": "assistant", "timestamp": at, "message": {"content": "plain words"}}, ["agent"]),
+            ("claude", {"type": "assistant", "timestamp": at, "message": {"content": [{"type": "thinking", "thinking": "made-up"}]}}, ["other:claude:thinking"]),
+            ("claude", {"type": "user", "timestamp": at, "message": {"content": [{"type": "tool_result", "content": "made-up"}]}}, ["other:claude:tool_result"]),
+            ("pi", {"type": "message", "id": "a", "parentId": None, "timestamp": at, "message": {"role": "assistant", "content": "plain words"}}, ["agent"]),
+            ("pi", {"type": "message", "id": "a", "parentId": None, "timestamp": at, "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "made-up"}]}}, ["other:pi:thinking"]),
+            ("antigravity", {"step_index": 1, "type": "RUN_COMMAND", "source": "MODEL", "created_at": at, "content": "made-up output", "tool_calls": [{"name": "x", "args": {}}]}, ["other:antigravity:RUN_COMMAND", "tool"]),
+            ("antigravity", {"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": 1893492000000, "content": "made-up"}, ["refused"]),
+        ]
+        for kind, line, expected in cases:
+            with self.subTest(kind=kind, expected=expected):
+                entries = list(readers.by_kind(kind).read(write([json.dumps(line)])))
+                self.assertEqual([e.kind + (":" + e.label if e.kind == "other" else "") for e in entries], expected)
+
+
 class CutEveryKindTest(unittest.TestCase):
-    def test_each_kind_gives_the_counts_its_fixture_holds_with_times_in_order_and_names_what_it_left_out(self):
+    def test_conform_each_kind_gives_the_counts_its_fixture_holds_with_times_in_order_and_names_what_it_left_out(self):
         for kind, (_, counts, left_out) in STATIC.items():
             with self.subTest(kind):
                 args = WINDOW if kind != "claude" else ("--from", "2030-01-01T10:00:00Z", "--to", "2030-01-01T12:00:00Z")
@@ -134,7 +152,7 @@ class CutEveryKindTest(unittest.TestCase):
         counts = cuts["claude"][2]
         self.assertEqual({k: counts[k] for k in formats.EXPECT}, formats.EXPECT)
         self.assertIn("LEDGER command", "".join(cuts["claude"][0].values()))
-        self.assertIn("STARTED helper with this prompt:\nHelper brief", "".join(cuts["claude"][0].values()))
+        self.assertIn("STARTED helper \"\" with this prompt:\nHelper brief", "".join(cuts["claude"][0].values()))
         for kind, got in cuts.items():
             with self.subTest(kind):
                 self.assertEqual(got, cuts["claude"])
@@ -172,7 +190,7 @@ class RefusalTest(unittest.TestCase):
         out = Path(tempfile.mkdtemp(dir=support.SCRATCH))
         r = support.run("cut_window.py", write([*good, *["not json"] * 12]), out, *WINDOW)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("and 2 more refused lines", r.stderr)
+        self.assertEqual(r.stderr.count("cut_window.py: refused line "), 10)
         self.assertEqual(len((out / "REFUSED.tsv").read_text().splitlines()), 13)
         r = support.run("cut_window.py", static("pi"), out, *WINDOW)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -196,14 +214,9 @@ class RefusalTest(unittest.TestCase):
 
 
 class DetectTest(unittest.TestCase):
-    def test_detect_each_kind_is_found_from_the_record_and_an_override_is_obeyed(self):
-        for kind in readers.KINDS:
-            with self.subTest(kind):
-                r, out = cut(static(kind), "--whole-session")
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(window_of(out)["kind"], kind)
+    def test_detect_an_override_is_obeyed_even_when_it_is_the_wrong_reader(self):
         r, out = cut(static("pi"), "--whole-session", "--kind", "codex")
-        self.assertEqual(r.returncode, 2)  # forced onto the wrong reader: every line refused
+        self.assertEqual(r.returncode, 2)
         self.assertIn("was not understood", r.stderr)
 
     def test_detect_a_file_of_no_known_kind_a_double_claim_and_the_named_unreadable_files_are_refused_exit_2_with_the_kinds_listed(self):

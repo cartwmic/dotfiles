@@ -40,6 +40,8 @@ class Antigravity(Reader):
         if calls is not None and not isinstance(calls, list):
             raise Refuse("tool_calls is not a list")
         when = required_time(d, "created_at")
+        if not isinstance(d.get("created_at"), str):
+            raise Refuse("created_at is not an ISO time string")
         content = d.get("content")
         if source == "SYSTEM":
             yield make(n, when, "injected")
@@ -50,7 +52,7 @@ class Antigravity(Reader):
                 yield make(n, when, "user", content)
         elif kind == "PLANNER_RESPONSE" and isinstance(content, str) and content.strip():
             yield make(n, when, "agent", content)
-        elif not calls:
+        elif not calls or (isinstance(content, str) and content.strip()):
             yield other(n, f"antigravity:{kind}")
         for c in calls or []:
             if not isinstance(c, dict) or not isinstance(c.get("name"), str):

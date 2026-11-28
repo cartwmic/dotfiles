@@ -67,8 +67,7 @@ def sent_text(name, inp):
     if name.endswith(("t3_thread_launch", "create_threads")) or name == "SendMessage":
         return f"SENT with {name.split('__')[-1]}:\n" + "\n".join(strings(inp))
     if name == "helper":
-        named = f" \"{inp['description']}\"" if inp.get("description") else ""
-        return f"STARTED helper{named} with this prompt:\n{inp.get('prompt', '')}"
+        return f"STARTED helper \"{inp.get('description', '')}\" with this prompt:\n{inp.get('prompt', '')}"
     if name == "shell" and LEDGER.search(cmd):
         return "LEDGER command:\n" + cmd
     return None

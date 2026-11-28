@@ -2,7 +2,7 @@
 
 Run: python3 tests/auditing-dropped-asks/claude_digest.py
 The files hashed are the chunks, INDEX.tsv and STATEMENTS.jsonl (WINDOW.json and the summary line carry the cut time and counts the readers added).
-test_cut_window.py pins the digest the one-source cutter gave.
+test_readers.py pins the digest the one-source cutter gave.
 """
 import sys
 from pathlib import Path

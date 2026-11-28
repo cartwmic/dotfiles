@@ -16,6 +16,8 @@ class Claude(Reader):
 
     def entries(self, n, d):
         kind = d.get("type")
+        if not isinstance(kind, str):
+            raise Refuse("a line with no type")
         if kind not in ("user", "assistant"):
             yield other(n, f"claude:{kind}")
             return
@@ -35,6 +37,12 @@ class Claude(Reader):
                     yield make(n, when, "injected")
                 else:
                     yield make(n, when, "user", x, marked=bool(d.get("origin")))
+            for b in content if isinstance(content, list) else []:
+                if isinstance(b, dict) and b.get("type") != "text":
+                    yield other(n, f"claude:{b.get('type')}")
+        elif isinstance(content, str):
+            if content.strip():
+                yield make(n, when, "agent", content)
         elif isinstance(content, list):
             for b in content:
                 if not isinstance(b, dict):
@@ -44,3 +52,5 @@ class Claude(Reader):
                 elif b.get("type") == "tool_use":
                     name = b.get("name", "")
                     yield make(n, when, "tool", name=ALIASES.get(name, name), args=b.get("input") or {})
+                elif b.get("type") != "text":
+                    yield other(n, f"claude:{b.get('type')}")

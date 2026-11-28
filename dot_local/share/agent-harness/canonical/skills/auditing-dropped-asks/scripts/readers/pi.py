@@ -10,7 +10,7 @@ KNOWN = {"model_change", "thinking_level_change", "usage", "compaction", "contex
 def tool_args(name, args):
     if name == "bash":
         return "shell", {"command": args.get("command", "") if isinstance(args.get("command", ""), str) else ""}
-    if name == "subagent":  # the subagent extension of Pi's examples: {agent, task}
+    if name == "subagent":
         return "helper", {"description": str(args.get("agent", "")), "prompt": str(args.get("task", ""))}
     return name, args
 
@@ -48,12 +48,19 @@ class Pi(Reader):
                 return
             when = required_time(d)
             content = msg.get("content")
+            blocks = content if isinstance(content, list) else []
             if role == "user":
                 for x in text_blocks(content):
                     if x.strip():
                         yield make(n, when, "user", x)
+                for b in blocks:
+                    if isinstance(b, dict) and b.get("type") != "text":
+                        yield other(n, f"pi:{b.get('type')}")
+            elif isinstance(content, str):
+                if content.strip():
+                    yield make(n, when, "agent", content)
             else:
-                for b in content if isinstance(content, list) else []:
+                for b in blocks:
                     if not isinstance(b, dict):
                         continue
                     if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
@@ -64,5 +71,7 @@ class Pi(Reader):
                         if not isinstance(name, str):
                             raise Refuse("a toolCall with no name")
                         yield self.tool(n, when, name, args)
+                    elif b.get("type") != "text":
+                        yield other(n, f"pi:{b.get('type')}")
         else:
             raise Refuse(f"unknown entry type {kind!r}")

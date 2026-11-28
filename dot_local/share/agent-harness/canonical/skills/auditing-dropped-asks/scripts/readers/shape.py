@@ -36,11 +36,11 @@ class Refuse(Exception):
     """Raised by a reader for a line it does not know how to read. The reason is shown with the line number."""
 
 
-def parse_time(value):
-    """ISO 8601 text (any common spelling; no zone means UTC) or epoch milliseconds, as a UTC datetime. Raises ValueError on anything else."""
+def parse_time(value, epoch_ms=False):
+    """ISO 8601 text (any common spelling; no zone means UTC), or epoch milliseconds when `epoch_ms`, as a UTC datetime. Raises ValueError on anything else."""
     if isinstance(value, bool):
         raise ValueError("a boolean is not a time")
-    if isinstance(value, int) and value >= 10**11:
+    if epoch_ms and isinstance(value, int) and value >= 10**11:
         return datetime.datetime.fromtimestamp(value / 1000, datetime.timezone.utc)
     if not isinstance(value, str):
         raise ValueError(f"not a time: {value!r}"[:80])
@@ -53,9 +53,9 @@ def parse_time(value):
     return dt.astimezone(datetime.timezone.utc)
 
 
-def required_time(obj, key="timestamp"):
+def required_time(obj, key="timestamp", epoch_ms=False):
     try:
-        return parse_time(obj.get(key))
+        return parse_time(obj.get(key), epoch_ms)
     except ValueError as e:
         raise Refuse(f"no readable time in {key!r} ({e})")
 
@@ -77,8 +77,8 @@ def command_text(value):
 
 
 class Reader:
-    kind = ""        # the name used by --kind and in the log
-    source = ""      # what the format was written from, shown by the skill's sources reference
+    kind = ""
+    source = ""
 
     def claims(self, objs):
         """True when the first parsed objects of a file look like this format. Must not raise."""

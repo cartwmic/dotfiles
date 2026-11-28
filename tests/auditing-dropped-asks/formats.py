@@ -94,11 +94,6 @@ def cursor(events):
     return out
 
 
-def cursor_untimed(events):
-    """The common Cursor shape: no type and no time on any line."""
-    return [json.dumps({k: v for k, v in json.loads(l).items() if k not in ("type", "timestamp")}) for l in cursor(events)]
-
-
 def antigravity(events):
     names = {"shell": ("run_command", lambda a: {"CommandLine": a["command"]}), "helper": ("invoke_subagent", lambda a: {"Prompt": a["prompt"]})}
     out = []

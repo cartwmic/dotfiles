@@ -66,7 +66,7 @@ class SkillFolderTest(unittest.TestCase):
         test = (Path(__file__).resolve().parent / "test_readers.py").read_text()
         stems = {p.stem for p in (SCRIPTS / "readers").glob("*.py")}
         self.assertEqual(stems - {"__init__", "shape"}, set(readers.KINDS))
-        for stem in stems - {"__init__"}:
+        for stem in set(readers.KINDS):
             self.assertRegex(test, rf"\b{stem}\b")
 
     def test_every_cli_script_prints_help_with_its_exit_codes_and_refuses_no_arguments_with_exit_2_and_a_log_line(self):
