@@ -98,8 +98,8 @@
   apply       (both profiles)  a command that puts a dotfiles commit on this machine that no main run has tested: `chezmoi apply`, `chezmoi update`, `chezmoi init --apply`,
               `dotfiles-update`, a `run_*` script of the chezmoi source checkout run by hand (`sh <source>/run_once_...sh`), and git `pull`, `merge`, `checkout`, `reset` in that checkout (`git -C`, `cd`, `--git-dir`,
               `--work-tree`, `chezmoi git -- <one of them>`). The refusal on `personal` names `dotfiles-apply [--contains SHA] [PATH...]`, which moves the checkout to a tested commit and applies; on the work profile,
-              where it is not installed, it says an agent applies there only with the owner's confirmation. Not refused: `dotfiles-apply` itself, `--dry-run`, and a `chezmoi apply` into a scratch destination (any
-              destination that is not the real home, symlinks followed; a variable the hook cannot read is refused) that also excludes scripts (`-x scripts`). The way past is
+              where it is not installed, it says an agent applies there only with the owner's confirmation. Not refused: `dotfiles-apply` itself and `--dry-run`. There is no exemption for a scratch destination: a hook cannot read chezmoi's flags and paths tightly by hand (review found a spelling each round),
+              so a scratch proof takes the way past. The way past is
               `DOTFILES_APPLY_OVERRIDE='<why>'` on the same command (an assignment before the command, or `env` with it; an exported value does not count: one use); the use is logged as `action: "override"` with the why.
 
 Flags are read in one place: FLAG_ROWS (one row per tool and subcommand) and `normalise` / `gh_command`, which accept every spelling the tool's flag
@@ -1661,8 +1661,6 @@ APPLY_OVERRIDE = "DOTFILES_APPLY_OVERRIDE"  # the way past: `DOTFILES_APPLY_OVER
 CHEZMOI_SOURCE = ".local/share/chezmoi"  # under $HOME: chezmoi's source directory, the checkout `dotfiles-apply` moves to a tested commit
 SOURCE_GIT = {"pull", "merge", "checkout", "reset"}  # the git commands that bring other commits or another tree into that checkout
 SCRIPT_RUNNERS = SHELLS | {".", "source", "python", "python3", "node", "perl", "ruby"}  # a script given to one of these runs by hand
-PER_PROCESS = ("/proc/", "/dev/", "/sys/")  # these paths mean something else in chezmoi's process than in the hook's (`/proc/self/cwd`), so a destination under them is never scratch
-EXCLUDE_TYPES = {"always", "dirs", "encrypted", "externals", "files", "remove", "scripts", "symlinks", "templates"}  # the plain entry types chezmoi's --exclude takes (without `all` and the `no` forms)
 SCRIPT_SPELLING = "run_* script by hand"  # the name the guard log keeps for a by-hand run of a script of the chezmoi source
 APPLY_REFUSED = (
     "%s is refused in agent sessions: it puts a dotfiles commit on this machine that no main run has tested (a half-landed change once broke `pr-open` for every agent for hours). "
@@ -1684,25 +1682,7 @@ def _flag_on(*argvs, name):
     return bool(value) and value[-1] not in ("0", "f", "F", "false", "False", "FALSE")
 
 
-def _scratch_apply(cmd, argvs, home):
-    """True for a `chezmoi apply` into a scratch destination that runs no script. Scratch is any destination that is not the real home: every `--destination` and every `HOME=` assignment names a path
-    the hook can read whose real path (symlinks followed, a trailing slash or `..` gone) is not the home's, and the scripts are excluded (chezmoi runs the source's `run_*` scripts on every apply
-    whatever the destination). With neither, the destination is the home."""
-    places = [v for argv in argvs for v in argv.values("destination")] + [w.partition("=")[2] for w in cmd.assigns if w.partition("=")[0] == "HOME"]
-    if not places:
-        return False
-    for place in places:
-        resolved = _resolve(place, None, home)
-        if not resolved or not os.path.isabs(resolved) or os.path.normpath(resolved).startswith(PER_PROCESS) or os.path.realpath(resolved) == os.path.realpath(home):
-            return False
-    if _flag_on(*argvs, name="init"):  # it rewrites the real home's chezmoi config from the untested commit's template
-        return False
-    given = [v for argv in argvs for v in argv.values("exclude")]  # chezmoi keeps the last one, and reads `no` types and `all` that this does not: only plain type names count
-    kinds = given[-1].split(",") if given else []
-    return "scripts" in kinds and set(kinds) <= EXCLUDE_TYPES
-
-
-def _chezmoi_apply(cmd, home):
+def _chezmoi_apply(cmd):
     """(the spelling of a chezmoi command that applies, the first flag the table lacks when that decides it) for `chezmoi`: apply, update, init --apply, `git pull|merge|checkout|reset` through chezmoi; (None, None) for the rest."""
     top = normalise([("chezmoi", "")], cmd.words[1:], until_positional=True)
     if top.unknown:
@@ -1726,7 +1706,7 @@ def _chezmoi_apply(cmd, home):
         return None, None
     if sub == "init":
         return ("chezmoi init --apply", None) if _flag_on(*argvs, name="apply") else (None, None)
-    return (None, None) if _scratch_apply(cmd, argvs, home) else ("chezmoi apply", None)
+    return "chezmoi apply", None
 
 
 def _in_source(path, home):
@@ -1742,7 +1722,7 @@ def _apply_command(cmd, home):
     if name == "dotfiles-update":
         return "dotfiles-update", None
     if name == "chezmoi":
-        return _chezmoi_apply(cmd, home)
+        return _chezmoi_apply(cmd)
     if name == "git":
         top, sub, _ = _git_parts(cmd.words)
         if not any(_in_source(place, home) for place in _git_places(cmd, top, home)):

@@ -165,37 +165,12 @@ class StillAllowed(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(refused(text))
 
-    def test_an_apply_into_a_scratch_destination_that_runs_no_script(self):
-        for text in ["chezmoi apply -D ~/.cache/scratch -x scripts", "chezmoi apply --destination=/home/agent/.cache/s --exclude=scripts", "chezmoi apply --destination /home/agent/.cache/s --exclude=files,scripts",
-                     "HOME=/home/agent/.cache/s chezmoi apply --exclude=scripts", "HOME=/home/agent/.cache/s chezmoi apply -D /home/agent/.cache/s -x scripts ~/.zshrc", "chezmoi --destination /var/tmp/s apply -x scripts"]:
-            with self.subTest(text=text):
-                self.assertFalse(refused(text))
-
-    def test_a_scratch_apply_that_runs_a_script_or_cannot_be_read_is_refused(self):
-        for text in ["chezmoi apply -D ~/.cache/scratch", "chezmoi apply -D ~/.cache/scratch -x templates", "chezmoi apply -D $SCRATCH -x scripts", "HOME=$SCRATCH chezmoi apply -x scripts",
-                     "HOME=/home/agent/.cache/s chezmoi apply -D ~ -x scripts",
-                     "chezmoi apply -D ~/.cache/s -x scripts -x templates", "chezmoi apply -D ~/.cache/s -x scripts,noscripts", "chezmoi apply -D ~/.cache/s -x scripts --exclude=", "chezmoi apply --init -D ~/.cache/s -x scripts",
-                     "chezmoi apply -D /proc/self/cwd -x scripts", "chezmoi apply -D /dev/fd/3 -x scripts", "HOME=/proc/self/cwd chezmoi apply -x scripts",
-                     "chezmoi apply -D ~/.cache/s -x scripts,noall", "chezmoi apply -D ~/.cache/s -x all", "chezmoi apply -D ~/.cache/s -x notemplates", "chezmoi apply -D ~/.cache/s -x scripts,bogus"]:
+    def test_an_apply_is_refused_whatever_its_destination_or_exclusions(self):
+        for text in ["chezmoi apply -D ~/.cache/s -x scripts", "chezmoi apply --destination=/home/agent/.cache/s --exclude=scripts", "HOME=/home/agent/.cache/s chezmoi apply --exclude=scripts",
+                     "chezmoi apply -D /proc/self/cwd -x scripts", "chezmoi apply -D ~/.cache/s -x scripts -x templates", "chezmoi apply -D ~/.cache/s -x scripts,noall", "chezmoi apply --init -D ~/.cache/s -x scripts",
+                     "chezmoi apply -D ~ -x scripts", "chezmoi apply -D /home/agent/ -x scripts"]:
             with self.subTest(text=text):
                 self.assertTrue(refused(text))
-
-    def test_a_destination_that_is_the_real_home_is_refused_in_any_spelling(self):
-        for text in ["chezmoi apply -D /home/agent -x scripts", "chezmoi apply -D /home/agent/ -x scripts", "chezmoi apply -D ~ -x scripts", "chezmoi apply -D $HOME -x scripts",
-                     "chezmoi apply -D /home/agent/.cache/.. -x scripts", "chezmoi apply -D /home/agent/./ -x scripts", "HOME=/home/agent chezmoi apply -x scripts"]:
-            with self.subTest(text=text):
-                self.assertTrue(refused(text))
-
-    def test_a_symlink_to_the_real_home_is_refused_and_one_to_a_scratch_directory_is_not(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            real, scratch = os.path.join(tmp, "home"), os.path.join(tmp, "home", ".cache", "scratch")
-            os.makedirs(scratch)
-            os.symlink(real, os.path.join(tmp, "link-to-home"))
-            os.symlink(scratch, os.path.join(tmp, "link-to-scratch"))
-            for place, expected in [(real + "/", True), (tmp + "/link-to-home", True), (tmp + "/link-to-home/", True), (scratch, False), (tmp + "/link-to-scratch", False)]:
-                with self.subTest(place=place):
-                    found = verdict("chezmoi apply -D %s -x scripts" % place, home=real)
-                    self.assertEqual(bool(found and found[0] == "apply"), expected)
 
 
 class RealHook(unittest.TestCase):
