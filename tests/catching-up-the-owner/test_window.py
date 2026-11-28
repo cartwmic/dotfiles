@@ -51,6 +51,8 @@ def old_owner_then_only_agents(path):
         support.turn(U, "2030-01-03T10:00:00.000Z", "Builder finished: the third step."),
         support.turn(U, "2030-01-03T11:00:00.000Z", "Builder (Haiku) says the export is done."),
         support.turn(U, "2030-01-03T12:00:00.000Z", "Builder reports: the fourth step."),
+        support.turn(U, "2030-01-03T13:00:00.000Z", "Builder x7 (tools): the fifth step."),
+        support.turn(U, "2030-01-03T14:00:00.000Z", "Builder, PR 9 is ready."),
         support.turn(U, "2030-01-04T10:00:00.000Z", OWN_REQUEST),
     ])
 
