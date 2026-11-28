@@ -7,10 +7,11 @@
 # shim write, in their shape: {ts, action "refuse", rule, tool (COMMAND), cwd null, matched null, reason (MESSAGE), exit (CODE), session}. RULE says which refusal this
 # is (script-missing, helper-missing, ...). session is the T3, Codex or Claude Code session id (letters, digits and . _ : % - only), else null. Control characters in
 # MESSAGE become spaces. A log that cannot be written never changes the message or the exit code. A call with fewer than four arguments, or a CODE that is not a
-# number, is refused the same way (exit 2, rule usage).
+# whole number from 1 to 255 without leading zeros (a shell keeps only the low 8 bits of an exit code, so the log and the exit would disagree), is refused the
+# same way (exit 2, rule usage).
 set -u
 
-if [ "$#" -ge 4 ] && case $3 in '' | *[!0-9]*) false ;; esac; then
+if [ "$#" -ge 4 ] && case $3 in [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) [ "$3" -le 255 ] ;; *) false ;; esac; then
   tool=$1 rule=$2 code=$3
   shift 3
   message=$*

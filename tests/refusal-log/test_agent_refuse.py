@@ -67,8 +67,14 @@ class AgentRefuse(unittest.TestCase):
         self.assertEqual(result.returncode, 75)
         self.assertEqual(result.stderr, "cmd: still said\n")
 
+    def test_the_edges_of_the_code_range_are_accepted(self):
+        for code in (1, 9, 10, 99, 100, 255):
+            self.assertEqual(self.run_refuse("a", "r", str(code), "m").returncode, code)
+        self.assertEqual([r["exit"] for r in self.lines()], [1, 9, 10, 99, 100, 255])
+
     def test_a_bad_call_is_refused_the_same_way(self):
-        for args in ((), ("a", "b", "2"), ("a", "b", "two", "m"), ("a", "b", "", "m")):
+        for args in ((), ("a", "b", "2"), ("a", "b", "two", "m"), ("a", "b", "", "m"), ("a", "b", "300", "m"), ("a", "b", "256", "m"), ("a", "b", "0", "m"),
+                     ("a", "b", "007", "m"), ("a", "b", "99999999999999999999", "m")):
             self.log.unlink(missing_ok=True)
             result = self.run_refuse(*args)
             self.assertEqual(result.returncode, 2, args)

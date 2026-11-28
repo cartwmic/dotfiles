@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check-refusal-log.py [--root DIR] [--baseline FILE]: fail when a shell command in dot_local/bin refuses with a literal non-zero `exit` and leaves no record.
+"""check-refusal-log.py [--root DIR] [--baseline FILE] [--base REF]: fail when a shell command in dot_local/bin refuses with a literal non-zero `exit` and leaves no record.
 
 The mistake (design principle 14): a command refuses with `echo "..." >&2; exit 2`. The refusal is on the screen and nowhere else, so no log can say how
 often it happened. Reviewers raised it again and again (dotfiles#898, then #1044). The one way to refuse is `agent-refuse`:
@@ -15,13 +15,17 @@ Python commands are not read: each logs from its own code, and exits before its 
 The commands that already had such exits when this check was written are listed in the baseline (scripts/refusal-log-baseline.txt, `FILE: COUNT`, FILE as named
 in the source tree). The list may only shrink:
   - a command not in the baseline, or one with more literal exits than its count, fails (a new addition);
-  - a command with fewer than its count fails too: lower the number, or delete the line at 0.
+  - a command with fewer than its count fails too: lower the number, or delete the line at 0;
+  - with --base REF (CI passes the pull request's base commit), the baseline file is also compared with its copy at the merge base of REF and HEAD: a new
+    line, or a count above the one it had there, fails. Without that, a change could add an exit and raise the count in the same commit. A base that has no
+    baseline file yet means this change creates it, and every count stands. A REF that does not resolve is an error (exit 2): CI must fetch the history.
 
 Exit 0 clean, 1 a problem, 2 the root or the baseline cannot be read.
 """
 import argparse
 import os
 import re
+import subprocess
 import sys
 
 SHEBANG = re.compile(r"#!\s*(?:/usr/bin/env\s+(?:-S\s+)?|/\S*/)?(?:ba|da|z)?sh\b")
@@ -158,9 +162,54 @@ def read_baseline(path):
     return counts
 
 
-def check(root, baseline_path):
-    base = read_baseline(baseline_path)
+def baseline_at_merge_base(root, ref):
+    """({file: count}, merge base commit) of the baseline as it was at the merge base of REF and HEAD, or (None, commit) when that commit has no baseline file.
+
+    Raises ValueError, with what to do, when REF or the merge base cannot be read."""
+    def git(*args):
+        try:
+            return subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise ValueError("--base %s: cannot run git in %s: %s" % (ref, root, e))
+    merge_base = git("merge-base", ref, "HEAD")
+    if merge_base.returncode:
+        raise ValueError("--base %s: git cannot find a merge base of %s and HEAD in %s (%s). Fetch the base branch and enough history first "
+                         "(CI: actions/checkout with fetch-depth: 0)" % (ref, ref, root, merge_base.stderr.strip() or "no common history"))
+    commit = merge_base.stdout.strip()
+    shown = git("show", "%s:%s" % (commit, BASELINE))
+    if shown.returncode:
+        if git("cat-file", "-e", "%s:%s" % (commit, BASELINE)).returncode:  # the commit exists but the file is not in it
+            return None, commit
+        raise ValueError("--base %s: git show %s:%s failed: %s" % (ref, commit, BASELINE, shown.stderr.strip()))
+    counts = {}
+    for line in shown.stdout.splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            name, sep, count = line.rpartition(": ")
+            if sep and count.strip().isdigit():
+                counts[name.strip()] = int(count)
+    return counts, commit
+
+
+def check_not_raised(baseline_path, ref, root):
+    """Problems for each line the baseline gained, or each count it raised, since the merge base of REF and HEAD."""
+    old, commit = baseline_at_merge_base(root, ref)
+    if old is None:
+        return []
+    new = read_baseline(baseline_path)
     problems = []
+    for name in sorted(new):
+        if name not in old:
+            problems.append("%s: %s is new in the baseline (%d), which has no line for it at %s: the baseline only shrinks. Make the new refusals go through "
+                            "`exec agent-refuse COMMAND RULE CODE MESSAGE...` and leave it out" % (BASELINE, name, new[name], commit[:8]))
+        elif new[name] > old[name]:
+            problems.append("%s: %s was %d at %s and is %d here: the baseline only shrinks. Make the new refusal go through "
+                            "`exec agent-refuse COMMAND RULE CODE MESSAGE...` and put the number back to %d" % (BASELINE, name, old[name], commit[:8], new[name], old[name]))
+    return problems
+
+
+def check(root, baseline_path, base_ref=None):
+    base = read_baseline(baseline_path)
+    problems = check_not_raised(baseline_path, base_ref, root) if base_ref else []
     seen = set()
     bin_dir = os.path.join(root, "dot_local", "bin")
     for name in sorted(os.listdir(bin_dir)):
@@ -190,10 +239,11 @@ def main(argv):
     here = os.path.dirname(os.path.abspath(__file__))
     ap.add_argument("--root", default=os.path.dirname(here))
     ap.add_argument("--baseline", default=None)
+    ap.add_argument("--base", default=None, metavar="REF", help="compare the baseline with its copy at the merge base of REF and HEAD: it may not gain a line or raise a count")
     args = ap.parse_args(argv)
     baseline = args.baseline or os.path.join(args.root, BASELINE)
     try:
-        problems = check(args.root, baseline)
+        problems = check(args.root, baseline, args.base)
     except (OSError, ValueError) as e:
         print("check-refusal-log: %s" % e, file=sys.stderr)
         return 2
@@ -201,7 +251,7 @@ def main(argv):
         print("\n".join(problems))
         print("check-refusal-log: FAIL (%d line(s) above)" % len(problems))
         return 1
-    print("check-refusal-log: OK")
+    print("check-refusal-log: OK" + ("" if args.base else " (the baseline was not compared with a base: pass --base REF)"))
     return 0
 
 
