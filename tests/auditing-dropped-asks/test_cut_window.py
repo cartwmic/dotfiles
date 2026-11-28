@@ -90,11 +90,18 @@ class CutWindowTest(unittest.TestCase):
                 self.assertEqual(r.returncode, code, r.stdout + r.stderr)
                 self.assertIn(word, r.stderr)
 
-    def test_a_cut_again_into_the_same_folder_replaces_the_earlier_cut_whole(self):
+    def test_a_cut_again_into_the_same_folder_replaces_the_earlier_cut_whole_and_keeps_other_files(self):
         _, out = cut(self.record, "--from", START, "--to", END)
+        (out / "REGISTER.tsv").write_text("kept")
         again = support.run("cut_window.py", self.record, out, "--from", "2030-01-01T10:06:00Z", "--to", END)
         self.assertEqual(again.returncode, 0, again.stderr)
         _, fresh = cut(self.record, "--from", "2030-01-01T10:06:00Z", "--to", END)
+        for p in (out, fresh):
+            window = json.loads((p / "WINDOW.json").read_text())
+            window.pop("cut_at")
+            (p / "WINDOW.json").write_text(json.dumps(window))
+        self.assertEqual((out / "REGISTER.tsv").read_text(), "kept")
+        (out / "REGISTER.tsv").unlink()
         self.assertEqual({p.name: p.read_text() for p in out.iterdir()}, {p.name: p.read_text() for p in fresh.iterdir()})
 
 

@@ -148,7 +148,7 @@ def read_record(path, t0, t1, agent_re):
 def clear_earlier_cut(out):
     if os.path.isdir(out):
         for name in os.listdir(out):
-            if re.fullmatch(r"(user|lead|sent)-\d{3}\.md|INDEX\.tsv|STATEMENTS\.jsonl|WINDOW\.json", name):
+            if re.fullmatch(r"(user|lead|sent)-\d{3,}\.md|INDEX\.tsv|STATEMENTS\.jsonl|WINDOW\.json", name):
                 os.remove(os.path.join(out, name))
 
 
