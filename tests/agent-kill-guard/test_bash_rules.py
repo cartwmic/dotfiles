@@ -1178,7 +1178,7 @@ class HeavyOutsideThePod(unittest.TestCase):
             for wrap in self.WRAPS[:2]:
                 with self.subTest(wrapped=wrap % text):
                     self.assertIsNone(self.outside(wrap % ("sh -c " + shlex.quote(text))))
-        for text in ("npm test", "npx vitest run", "stress-ng --cpu 4"):
+        for text in ("npm test", "npx vitest run", "stress-ng --cpu 4", "'npm test'"):
             for wrap in self.WRAPS:
                 with self.subTest(wrapped=wrap % text):
                     self.assertIsNone(self.outside(wrap % text))
