@@ -67,7 +67,7 @@ def read_t3(thread, home, limit):
             if not isinstance(created, str):
                 raise TypeError("created_at")
             messages.append((parse(created), WHO.get(p["createdBy"], CANNOT_TELL), p["text"]))
-        except (ValueError, KeyError, TypeError, AttributeError) as e:
+        except (ValueError, KeyError, TypeError) as e:
             raise Unavailable(f"a message of thread {thread} in the T3 store has no readable {e!r} (T3's layout may have changed)")
     if not messages:
         raise Unavailable(f"the T3 store {path} holds no user messages for thread {thread}")

@@ -96,8 +96,8 @@ class AuthorsTest(unittest.TestCase):
                 [("10:00:10", "continue"), ("10:05:10", "continue")], [("10:00:09", "user", "continue"), ("10:05:09", "user", "continue")], ["owner", "owner"]),
             "a message is never used twice": (
                 [("10:00:10", "continue"), ("10:05:10", "continue")], [("10:00:09", "user", "continue")], ["owner", "cannot_tell"]),
-            "a message created after the turn is not used for it": (
-                [("10:00:10", "continue")], [("10:30:00", "user", "continue")], ["cannot_tell"]),
+            "a message time with no zone is read as UTC": (
+                [("10:00:10", "continue")], [("10:00:09.000", "user", "continue")], ["owner"]),
             "a message created one second after the turn is not used for it": (
                 [("10:00:10", "continue")], [("10:00:11", "user", "continue")], ["cannot_tell"]),
             "same text from two authors that no turn has used yet is not guessed": (
@@ -110,7 +110,7 @@ class AuthorsTest(unittest.TestCase):
         for name, (turns, messages, want) in cases.items():
             with self.subTest(name):
                 rec = record([(f"2030-01-01T{at}.000Z", text) for at, text in turns])
-                home = store([(THREAD, f"2030-01-01T{at}.000Z", by, text) for at, by, text in messages])
+                home = store([(THREAD, f"2030-01-01T{at}" + (".000Z" if len(at) == 8 else ""), by, text) for at, by, text in messages])
                 r, out = cut(rec, "--t3-thread", THREAD, "--t3-home", home)
                 self.assertEqual((r.returncode, authors_of(out)), (0, want), r.stderr)
 
