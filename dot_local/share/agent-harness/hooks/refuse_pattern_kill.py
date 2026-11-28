@@ -11,7 +11,7 @@ Input: JSON on stdin with the command at tool_input.command (Claude's and Pi's s
 Output: exit 2 and the reason on stderr when a simple command in the text is pkill or killall, or a bash_rules check refuses it, else exit 0.
 It fails open: input it cannot read is allowed, and an error inside bash_rules allows the command, so a bug never stops an agent from working.
 The bash_rules checks that depend on the profile read AGENT_HARNESS_PROFILE, else the file `profile` beside this script (rendered by chezmoi).
-The heavy-job check runs only in the agent host pod: AGENT_HARNESS_CONTAINER=true, else the file `container` beside this script reads `true` (rendered by chezmoi from container mode).
+The heavy-job check runs in the agent host pod (AGENT_HARNESS_CONTAINER=true, else the file `container` beside this script reads `true`, rendered by chezmoi from container mode), and on a personal-profile Linux machine outside the pod for a heavy command not run through `heavy-gate`.
 Every bash_rules refusal is also written as one JSON line ({ts, action, rule, tool, cwd, matched}; `matched` is the command name the rule found, from its fixed list such as `npx vitest`, else null; never the command text, which can hold a token) to ~/.local/state/agent-harness/guard.jsonl (AGENT_HARNESS_GUARD_LOG overrides the path); a write that fails is ignored.
 A rule that has a way past (the Loop Engine write rule: `BASH_ENGINE_OVERRIDE='<why>' loop-engine ...`; the apply rule: `DOTFILES_APPLY_OVERRIDE='<why>' chezmoi apply ...`) also writes one line for each use of it, in the same file, with `action: "override"` and the why (300 characters at most).
 

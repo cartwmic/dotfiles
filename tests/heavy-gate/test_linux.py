@@ -280,6 +280,16 @@ class LinuxGateLog(LinuxGateCase):
         self.assertEqual(entry["event"], "refused")
         self.assertEqual(entry["reason"], "memory free 10% (needs >= 30%)")
 
+    def test_a_refusal_before_the_readings_still_logs_them(self):
+        (self.proc / "pressure").mkdir()
+        (self.proc / "pressure" / "io").write_text(pressure("3.50"))
+        self.set_load("2.10", "3.00")
+        self.set_free(1)
+        self.assertEqual(self.gate().returncode, 76)
+        (entry,) = self.entries()
+        self.assertEqual(entry["event"], "refused")
+        self.assertEqual((entry["load5"], entry["mem_free_pct"], entry["io_pressure_some_avg10"]), (3.0, 62, 3.5))
+
     def test_a_watchdog_stop_logs_its_end(self):
         result = self.gate("--", "sh", "-c", 'echo low memory > "$HEAVY_GATE_LOCK.stopped.$PPID"; exit 1')
         self.assertEqual(result.returncode, 137, result.stderr)

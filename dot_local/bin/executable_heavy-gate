@@ -619,6 +619,7 @@ log_end() {
 try_gate() {
   REASONS=; LOAD_ALL=; MEM_SEEN=; IO_SEEN=; FREE_KB=; LOG_TAIL=
   tried=0; attempt "$@" || tried=$?
+  [ -n "$LOAD_ALL$MEM_SEEN$IO_SEEN" ] || snapshot
   if [ "$tried" = 0 ]; then log_event allowed; else log_event refused "$REASONS"; fi
   return "$tried"
 }

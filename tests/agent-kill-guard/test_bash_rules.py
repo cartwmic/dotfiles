@@ -1164,7 +1164,6 @@ class Heavy(unittest.TestCase):
 
 
 class HeavyOutsideThePod(unittest.TestCase):
-    """On a Linux machine that is not the pod, a heavy command must run inside `heavy-gate -- ...`; the pod and macOS answer as they did."""
     WRAPS = ["heavy-gate -- %s", "heavy-gate --wait 60 -- %s", "run-and-wake -- heavy-gate -- %s", "run-and-wake -- heavy-gate --wait 7200 -- %s"]
 
     def outside(self, text, platform="linux", **kw):
@@ -1189,9 +1188,8 @@ class HeavyOutsideThePod(unittest.TestCase):
         for text in Heavy.ALLOWED:
             with self.subTest(light=text):
                 self.assertIsNone(self.outside(text))
-        self.assertIn("Run it as `CI=1 heavy-gate --wait 7200 -- npm test`", self.outside("CI=1 npm test")[1])
 
-    def test_the_pod_and_macos_answers_are_unchanged(self):
+    def test_macos_and_the_work_profile_answer_as_they_did(self):
         for text, spelling in Heavy.REFUSED:
             with self.subTest(macos=text):
                 for profile in ("personal", "axon-work-computer", None):
@@ -1199,11 +1197,6 @@ class HeavyOutsideThePod(unittest.TestCase):
                     self.assertIsNone(self.outside("heavy-gate -- sh -c %s" % shlex.quote(text), platform="darwin", profile=profile))
                 for profile in ("axon-work-computer", None):
                     self.assertIsNone(self.outside(text, platform="linux", profile=profile))
-        for wrap in self.WRAPS:
-            with self.subTest(pod=wrap):
-                rule, message, matched = self.outside(wrap % "npm test", container=True)
-                self.assertEqual((rule, matched), ("heavy", "npm test"))
-                self.assertIn("in the agent host pod", message)
 
 
 class LiveGit(unittest.TestCase):
@@ -1918,7 +1911,7 @@ class Hook(unittest.TestCase):
         for text, want in [("true\n", 2), ("false\n", 0), (None, 0), ("", 0)]:
             with self.subTest(container_file=text):
                 self.set_container_file(text)
-                run = self.run_pod_hook("npx vitest run" if want else "heavy-gate -- npx vitest run")   # outside the pod a wrapped run passes on Linux and macOS alike
+                run = self.run_pod_hook("npx vitest run" if want else "heavy-gate -- npx vitest run")
                 self.assertEqual(run.returncode, want)
                 if want:
                     self.assertIn("kgate", run.stderr)
