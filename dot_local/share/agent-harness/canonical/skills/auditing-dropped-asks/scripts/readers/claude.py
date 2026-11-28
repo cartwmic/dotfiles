@@ -45,10 +45,15 @@ class Claude(Reader):
                 yield make(n, when, "agent", content)
         elif isinstance(content, list):
             for b in content:
+                if isinstance(b, str):
+                    b = {"type": "text", "text": b}
                 if not isinstance(b, dict):
-                    continue
-                if b.get("type") == "text" and b.get("text", "").strip():
-                    yield make(n, when, "agent", b["text"])
+                    raise Refuse("a content block that is not an object or a string")
+                if b.get("type") == "text":
+                    if not isinstance(b.get("text"), str):
+                        raise Refuse("a text block with no string `text`")
+                    if b["text"].strip():
+                        yield make(n, when, "agent", b["text"])
                 elif b.get("type") == "tool_use":
                     name = b.get("name", "")
                     yield make(n, when, "tool", name=ALIASES.get(name, name), args=b.get("input") or {})

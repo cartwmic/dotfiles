@@ -45,16 +45,20 @@ class Cursor(Reader):
                 x = m.group(1) if m else x
                 if x.strip():
                     yield make(n, when, "user", x)
-            if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
-                yield other(n, "cursor:tool_result")
+            for b in content if isinstance(content, list) else []:
+                if isinstance(b, dict) and b.get("type") != "text":
+                    yield other(n, f"cursor:{b.get('type')}")
         else:
             for b in content if isinstance(content, list) else text_blocks(content):
                 if isinstance(b, str):
                     b = {"type": "text", "text": b}
                 if not isinstance(b, dict):
-                    continue
-                if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
-                    yield make(n, when, "agent", b["text"])
+                    raise Refuse("a content block that is not an object or a string")
+                if b.get("type") == "text":
+                    if not isinstance(b.get("text"), str):
+                        raise Refuse("a text block with no string `text`")
+                    if b["text"].strip():
+                        yield make(n, when, "agent", b["text"])
                 elif b.get("type") == "tool_use":
                     name, args = b.get("name"), b.get("input") if isinstance(b.get("input"), dict) else {}
                     if not isinstance(name, str):

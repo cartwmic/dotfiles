@@ -31,7 +31,6 @@ def by_kind(kind):
 
 
 def detect(path):
-    """The one reader whose `claims` holds for the first parsed lines of the file. Raises Unclassified for no reader, two readers, or a file named as unreadable."""
     suffix = os.path.splitext(path)[1]
     if suffix in REFUSED_SUFFIX:
         raise Unclassified(f"{path} is {REFUSED_SUFFIX[suffix]}")

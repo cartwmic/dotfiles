@@ -37,7 +37,6 @@ class Refuse(Exception):
 
 
 def parse_time(value, epoch_ms=False):
-    """ISO 8601 text (any common spelling; no zone means UTC), or epoch milliseconds when `epoch_ms`, as a UTC datetime. Raises ValueError on anything else."""
     if isinstance(value, bool):
         raise ValueError("a boolean is not a time")
     if epoch_ms and isinstance(value, int) and value >= 10**11:
@@ -60,17 +59,21 @@ def required_time(obj, key="timestamp", epoch_ms=False):
         raise Refuse(f"no readable time in {key!r} ({e})")
 
 
-def text_blocks(content, kinds=("text",)):
-    """The text of a content value that is a string or a list of blocks; blocks of other kinds give nothing."""
+def text_blocks(content):
     if isinstance(content, str):
         return [content]
-    if isinstance(content, list):
-        return [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") in kinds and isinstance(b.get("text", ""), str)]
-    return []
+    out = []
+    for b in content if isinstance(content, list) else []:
+        if isinstance(b, str):
+            out.append(b)
+        elif isinstance(b, dict) and b.get("type") == "text":
+            if not isinstance(b.get("text"), str):
+                raise Refuse("a text block with no string `text`")
+            out.append(b["text"])
+    return out
 
 
 def command_text(value):
-    """A shell command given as a string or a list of words, as one string."""
     if isinstance(value, list):
         return " ".join(str(w) for w in value)
     return value if isinstance(value, str) else ""
@@ -89,7 +92,6 @@ class Reader:
         raise NotImplementedError
 
     def parse(self, path):
-        """Yield (line number, object) for each JSON object line, and (line number, refusal Entry) for a line that is not one."""
         with open(path, encoding="utf-8", errors="replace") as f:
             for n, line in enumerate(f, 1):
                 if not line.strip():

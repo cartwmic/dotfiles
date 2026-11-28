@@ -40,8 +40,6 @@ class Antigravity(Reader):
         if calls is not None and not isinstance(calls, list):
             raise Refuse("tool_calls is not a list")
         when = required_time(d, "created_at")
-        if not isinstance(d.get("created_at"), str):
-            raise Refuse("created_at is not an ISO time string")
         content = d.get("content")
         if source == "SYSTEM":
             yield make(n, when, "injected")

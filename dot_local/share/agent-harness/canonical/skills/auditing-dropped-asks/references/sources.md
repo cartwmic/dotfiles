@@ -20,7 +20,7 @@
 - **cursor**: `role` `user` or `assistant`; the owner's turn comes inside `<user_query>`, which is removed. Subagent notices and background-task notices come wrapped the same way and cannot be told from the owner's words, so they reach the readers as statements. Sidechains, thinking and tool results are left out and counted. Time: `timestamp` (milliseconds or ISO) in the newer shape only. The common shape has no times: a window cut is refused, and `--whole-session` cuts the file whole with `no time` in the headings and as every statement's time.
 - **antigravity**: one step per line; `source` `USER_EXPLICIT` is the owner, `MODEL` with type `PLANNER_RESPONSE` is the agent, `SYSTEM` is left out as injected; `tool_calls` are the agent's tool calls. A repeated `step_index` keeps the last line; each replaced line is counted under `left_out`. Time: ISO `created_at`; any other form is refused by line.
 
-The sent stream (what the agent sent to others, and its ledger commands) is built from tool calls: each reader maps its harness's shell tool to `shell` and its helper-start tool to `helper`; thread messages are found by the end of the tool name (`t3_thread_send`, `delegate_task`, `t3_thread_launch`).
+The sent stream (what the agent sent to others, and its ledger commands) is built from tool calls: each reader maps its harness's shell tool to `shell` and its helper-start tool to `helper`; thread messages are found by the end of the tool name (`t3_thread_send`, `delegate_task`, `t3_thread_launch`, `create_threads`, `SendMessage`).
 
 ## T3's own record of a thread
 

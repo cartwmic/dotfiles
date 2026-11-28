@@ -60,7 +60,6 @@ def headings(out, stream):
 
 
 def shape(out):
-    """What the cut holds apart from the references: chunk text with line numbers removed, statements without id and line, the counts."""
     files = {p.name: re.sub(r"^## line \d+ at", "## line N at", p.read_text(), flags=re.M) for p in sorted(out.glob("*-*.md"))}
     statements = [{k: v for k, v in json.loads(l).items() if k not in ("id", "line")} for l in (out / "STATEMENTS.jsonl").read_text().splitlines()]
     w = window_of(out)
@@ -116,6 +115,9 @@ class ReaderConformanceTest(unittest.TestCase):
             ("pi", {"type": "message", "id": "a", "parentId": None, "timestamp": at, "message": {"role": "assistant", "content": "plain words"}}, ["agent"]),
             ("pi", {"type": "message", "id": "a", "parentId": None, "timestamp": at, "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "made-up"}]}}, ["other:pi:thinking"]),
             ("antigravity", {"step_index": 1, "type": "RUN_COMMAND", "source": "MODEL", "created_at": at, "content": "made-up output", "tool_calls": [{"name": "x", "args": {}}]}, ["other:antigravity:RUN_COMMAND", "tool"]),
+            ("claude", {"type": "assistant", "timestamp": at, "message": {"content": [{"type": "text", "text": 5}]}}, ["refused"]),
+            ("pi", {"type": "message", "id": "a", "parentId": None, "timestamp": at, "message": {"role": "assistant", "content": ["bare words"]}}, ["agent"]),
+            ("cursor", {"role": "user", "timestamp": 1893492000000, "message": {"content": [{"type": "image", "source": "made-up"}]}}, ["other:cursor:image"]),
             ("antigravity", {"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": 1893492000000, "content": "made-up"}, ["refused"]),
         ]
         for kind, line, expected in cases:
