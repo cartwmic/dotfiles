@@ -1,4 +1,4 @@
-"""Twelve refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
+"""Thirteen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
 
   sleep-poll  (both profiles)  a `while` or `until` loop whose body runs `sleep`: use `run-and-wake -- <cmd>`. Not refused: anything under
               `run-and-wake`, `for` loops, `while read` loops (they walk items), a lone sleep. Skipped for Claude's Monitor tool.
@@ -94,6 +94,13 @@
               An id the hook cannot read (`$RUN`, a glob) is refused too: write it out. The refusal names the `workflows lead|coordinator` command for the verb; while `workflows lead catch-up` and `workflows lead note` are not built (ENGINE_NOT_BUILT), it says so. The way past
               is `BASH_ENGINE_OVERRIDE='<why>'` on the same command (an assignment before the command, or `env` with it; an exported value does not count: one use); the use is logged
               as `action: "override"` with the why. The rule judges the id and ignores the catalog (`--database`).
+
+  apply       (both profiles)  a command that puts a dotfiles commit on this machine that no main run has tested: `chezmoi apply`, `chezmoi update`, `chezmoi init --apply`,
+              `dotfiles-update`, a `run_*` script of the chezmoi source checkout run by hand (`sh <source>/run_once_...sh`), and git `pull`, `merge`, `checkout`, `reset` in that checkout (`git -C`, `cd`, `--git-dir`,
+              `--work-tree`, `chezmoi git -- <one of them>`). The refusal on `personal` names `dotfiles-apply [--contains SHA] [PATH...]`, which moves the checkout to a tested commit and applies; on the work profile,
+              where it is not installed, it says an agent applies there only with the owner's confirmation. Not refused: `dotfiles-apply` itself and `--dry-run`. There is no exemption for a scratch destination: a hook cannot read chezmoi's flags and paths tightly by hand (review found a spelling each round),
+              so a scratch proof takes the way past. The way past is
+              `DOTFILES_APPLY_OVERRIDE='<why>'` on the same command (an assignment before the command, or `env` with it; an exported value does not count: one use); the use is logged as `action: "override"` with the why.
 
 Flags are read in one place: FLAG_ROWS (one row per tool and subcommand) and `normalise` / `gh_command`, which accept every spelling the tool's flag
 library accepts (`--x v`, `--x=v`, `-x v`, `-xv`, `-x=v`, clusters of short flags, `--` ending the flags). No rule reads a flag itself (the guard in
@@ -559,6 +566,14 @@ FLAG_ROWS = {
     ("loop-engine", ""): ("j:json,machine-readable,human,compact,view=,format=,output=,d:db=,database=,database-path=,c:config=,config-path=,provider-config=,timeout-ms=,provider-timeout-ms=,"
                           "provider-timeout=,h:help,V:version,provider=,input=,initial-input=,lifecycle=,label=,kind=,context-kind=,data=,context-data=,record-id=,event=,advice-exception=,"
                           "override=,run=,run-id=,id="),
+    # chezmoi: the persistent flags (before or after the subcommand) and the local flags of the three subcommands the apply rule reads (`chezmoi <sub> --help`).
+    ("chezmoi", ""): ("age-recipient=,age-recipient-file=,cache=,color=,c:config=,config-format=,debug,D:destination=,n:dry-run,error-on-conflict,force,interactive,k:keep-going,"
+                      "less-interactive,mode=,no-pager,no-tty,o:output=,override-data=,override-data-file=,persistent-state=,progress=,R:refresh-externals?,skip-secrets,"
+                      "S:source=,source-path,use-builtin-age=,use-builtin-diff,use-builtin-git=,v:verbose,W:working-tree=,h:help,version"),
+    ("chezmoi", "apply"): "x:exclude=,i:include=,init,P:parent-dirs,r:recursive",
+    ("chezmoi", "update"): "a:apply,x:exclude=,i:include=,init,P:parent-dirs,recurse-submodules,r:recursive",
+    ("chezmoi", "init"): ("a:apply,branch=,C:config-path=,data,d:depth=,x:exclude=,git-lfs,g:guess-repo-url,i:include=,one-shot,prompt,promptBool=,promptChoice=,promptDefaults,promptInt=,"
+                          "promptMultichoice=,promptString=,p:purge,P:purge-binary,recurse-submodules,revision=,ssh,tag="),
     ("mise", ""): "C:cd=,E:env=,j:jobs=,q:quiet,v:verbose,y:yes,no-config,no-env,no-hooks,raw,locked,silent,h:help",
     ("mise", "exec"): "c:command=,j:jobs=,allow-env=,allow-net=,allow-read=,allow-write=,deny-all,deny-env,deny-net,deny-read,deny-write,fresh-env,no-deps,raw,secrets=,secrets-all,"
                       "h:help,q:quiet,v:verbose,y:yes,locked,silent",
@@ -1642,7 +1657,109 @@ def bash_engine_rule(walk, ctx):
     return None
 
 
-RULES = (poll_rule, heredoc_rule, kube_rule, merge_rule, pr_body_rule, issue_body_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, credential_rule, bash_engine_rule, door_rule)
+APPLY_OVERRIDE = "DOTFILES_APPLY_OVERRIDE"  # the way past: `DOTFILES_APPLY_OVERRIDE='<why>' chezmoi apply ...`, an assignment on the command itself, so one command is one use
+CHEZMOI_SOURCE = ".local/share/chezmoi"  # under $HOME: chezmoi's source directory, the checkout `dotfiles-apply` moves to a tested commit
+SOURCE_GIT = {"pull", "merge", "checkout", "reset"}  # the git commands that bring other commits or another tree into that checkout
+SCRIPT_RUNNERS = SHELLS | {".", "source", "python", "python3", "node", "perl", "ruby"}  # a script given to one of these runs by hand
+SCRIPT_SPELLING = "run_* script by hand"  # the name the guard log keeps for a by-hand run of a script of the chezmoi source
+APPLY_REFUSED = (
+    "%s is refused in agent sessions: it puts a dotfiles commit on this machine that no main run has tested (a half-landed change once broke `pr-open` for every agent for hours). "
+    "Use `dotfiles-apply [--contains SHA] [PATH...]`: it asks `ci-main-status --tip dotfiles --contains SHA` for a tested main commit, moves the chezmoi source checkout to that commit and no other, "
+    "shows the diff, applies, and exits 1 unless what you asked for is applied; `dotfiles-apply --help` says the rest. "
+    "If it cannot make the move, one command takes this refusal with a logged reason: put the reason on that command, "
+    "`" + APPLY_OVERRIDE + "='<why>' <command>` (the use is written to the guard log with the reason and counted; an exported variable does not count, so each command needs its own)."
+)
+APPLY_REFUSED_WORK = (
+    "%s is refused in agent sessions: an agent applies dotfiles on the work Mac only with the owner's confirmation for that action, and the gated apply command is not installed here. "
+    "With that confirmation, one command takes this refusal with a logged reason: put the reason on that command, "
+    "`" + APPLY_OVERRIDE + "='<why>' <command>` (the use is written to the guard log with the reason and counted; an exported variable does not count, so each command needs its own)."
+)
+
+
+def _flag_on(*argvs, name):
+    """Whether the boolean flag `name` is on in these Argvs (the last spelling wins, as chezmoi's flag library reads them): bare or `=true`, not `=false`."""
+    value = [v for argv in argvs for n, v, _ in argv.flags if n == name]
+    return bool(value) and value[-1] not in ("0", "f", "F", "false", "False", "FALSE")
+
+
+def _chezmoi_apply(cmd):
+    """(the spelling of a chezmoi command that applies, the first flag the table lacks when that decides it) for `chezmoi`: apply, update, init --apply, `git pull|merge|checkout|reset` through chezmoi; (None, None) for the rest."""
+    top = normalise([("chezmoi", "")], cmd.words[1:], until_positional=True)
+    if top.unknown:
+        return "chezmoi", top.unknown[0]
+    sub = top.positional[0] if top.positional else None
+    if sub == "git":
+        args = top.tail[1:] if top.tail[:1] == ["--"] else top.tail
+        _, git_sub, read = _git_parts(["git"] + args)
+        if git_sub in SOURCE_GIT:
+            return "chezmoi git " + git_sub, None
+        return None, None
+    if sub not in ("apply", "update", "init"):
+        return None, None
+    read = normalise([("chezmoi", ""), ("chezmoi", sub)], top.tail)
+    if read.unknown:
+        return "chezmoi " + sub, read.unknown[0]
+    argvs = (top, read)
+    if sub == "update":  # it pulls the source checkout first, so a dry run still moves it
+        return "chezmoi update", None
+    if _flag_on(*argvs, name="dry-run"):
+        return None, None
+    if sub == "init":
+        return ("chezmoi init --apply", None) if _flag_on(*argvs, name="apply") else (None, None)
+    return "chezmoi apply", None
+
+
+def _in_source(path, home):
+    root = os.path.normpath(os.path.join(home, CHEZMOI_SOURCE))
+    path = os.path.normpath(path)
+    return path == root or path.startswith(root + os.sep)
+
+
+def _apply_command(cmd, home):
+    """(the spelling of the command, the first flag the table lacks when that decides it) for a command that puts an untested commit on this machine, else (None, None): `chezmoi apply|update|init --apply`,
+    `dotfiles-update`, a `run_*` script of the chezmoi source run by hand, and git `pull|merge|checkout|reset` in that checkout."""
+    name = _base(cmd.words[0])
+    if name == "dotfiles-update":
+        return "dotfiles-update", None
+    if name == "chezmoi":
+        return _chezmoi_apply(cmd)
+    if name == "git":
+        top, sub, _ = _git_parts(cmd.words)
+        if not any(_in_source(place, home) for place in _git_places(cmd, top, home)):
+            return None, None
+        if top.unknown:  # a git option the table does not list: the subcommand cannot be told
+            return "git", top.unknown[0]
+        return ("git " + sub, None) if sub in SOURCE_GIT else (None, None)
+    for word in [cmd.words[0]] + (cmd.words[1:] if name in SCRIPT_RUNNERS else []):
+        path = None if word.startswith("-") else _resolve(word, cmd.cwd, home)
+        if path and _in_source(path, home) and os.path.basename(path).startswith("run_"):
+            return SCRIPT_SPELLING, None
+    return None, None
+
+
+def apply_rule(walk, ctx):
+    if ctx.profile not in GATE_PROFILES:
+        return None
+    for cmd in walk.cmds:
+        spelling, unknown = _apply_command(cmd, walk.home)
+        if not spelling:
+            continue
+        reason = next((w.partition("=")[2].strip() for w in reversed(cmd.assigns) if w.partition("=")[0] == APPLY_OVERRIDE), "")
+        if reason:
+            walk.notes.append(("apply", spelling, {"reason": "override", "why": reason[:300]}))
+            continue
+        if unknown:
+            refused = Matched(UNKNOWN_FLAG % (spelling, unknown, spelling), spelling)
+            refused.log = {"reason": "flag not in FLAG_ROWS", "flag": unknown}
+            return refused
+        said = "a by-hand run of a `run_*` script from the chezmoi source" if spelling == SCRIPT_SPELLING else "`%s`" % spelling
+        refused = Matched((APPLY_REFUSED if ctx.profile == "personal" else APPLY_REFUSED_WORK) % said, spelling)
+        refused.log = {"reason": "applies an untested commit"}
+        return refused
+    return None
+
+
+RULES = (poll_rule, heredoc_rule, kube_rule, merge_rule, pr_body_rule, issue_body_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, credential_rule, bash_engine_rule, apply_rule, door_rule)
 
 
 def refusal(text, ctx):
