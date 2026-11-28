@@ -1,5 +1,4 @@
-{{ $pin := .t3Pin -}}
-{{ if (includeTemplate "container" . | fromJson).t3Next }}{{ $pin = .t3PinNext }}{{ end -}}
+{{ $pin := includeTemplate "t3pin" . | fromJson -}}
 #!/bin/sh
 # Container mode only (.chezmoiignore leaves this script out everywhere else; docs/container-mode.md): install the pod's tools.
 #   1. mise install: the lean set in ~/.config/mise/conf.d/container.toml (node, python, gh, jq, chezmoi, loop-engine, lean-change, bookends-check, policy-document, op);
