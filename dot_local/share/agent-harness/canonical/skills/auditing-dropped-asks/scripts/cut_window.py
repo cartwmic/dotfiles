@@ -17,7 +17,7 @@ reader's line limit cuts nothing. Injected turns (meta turns, compaction summari
 A candidate is a statement of the owner unless an agent wrote it unlabelled: the readers settle that. The markers are structural: a turn
 with an `origin` field, or text starting with `Delegated task`, `Coordinator`, `mcp:` or `<task-notification`, or any `--agent-prefix`.
 Only the Claude Code record format is read. A Codex or Pi record is refused (exit 2) and named.
-Exit codes: 0 cut; 1 nothing in the window; 2 bad input or a record this script cannot read.
+Exit codes: 0 cut; 1 nothing in the window; 2 bad input, a record this script cannot read, or an output folder that already holds a cut.
 """
 import argparse
 import datetime
@@ -29,6 +29,7 @@ import textwrap
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
+from ledger_join import strings  # noqa: E402
 from logged import logged  # noqa: E402
 
 CHUNK = 45000
@@ -65,16 +66,6 @@ def texts_of(content):
     return []
 
 
-def strings_of(value):
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, dict):
-        return [t for v in value.values() for t in strings_of(v)]
-    if isinstance(value, list):
-        return [t for v in value for t in strings_of(v)]
-    return []
-
-
 def sent_text(block):
     name, inp = block.get("name", ""), block.get("input") or {}
     cmd = inp.get("command", "") if isinstance(inp.get("command", ""), str) else ""
@@ -83,7 +74,7 @@ def sent_text(block):
     if name.endswith("delegate_task"):
         return f"STARTED child \"{inp.get('title', '')}\" with this task:\n{inp.get('task', '')}"
     if name.endswith(("t3_thread_launch", "create_threads")) or name == "SendMessage":
-        return f"SENT with {name.split('__')[-1]}:\n" + "\n".join(strings_of(inp))
+        return f"SENT with {name.split('__')[-1]}:\n" + "\n".join(strings(inp))
     if name == "Agent":
         return f"STARTED helper \"{inp.get('description', '')}\" with this prompt:\n{inp.get('prompt', '')}"
     if name == "Bash" and LEDGER.search(cmd):
@@ -92,7 +83,6 @@ def sent_text(block):
 
 
 def read_record(path, t0, t1, agent_re):
-    """One pass over the record. Returns the three streams, the candidate statements, and counts."""
     streams = {"user": [], "lead": [], "sent": []}
     statements = []
     seen = {"claude": 0, "codex": 0, "pi": 0, "lines": 0, "bad": 0, "excluded": 0, "agent": 0}
@@ -194,7 +184,7 @@ def write_chunks(out, streams, t0s, t1s):
 
 
 def cli(argv, stats):
-    ap = argparse.ArgumentParser(prog="cut_window.py", description=__doc__.split("\n\n")[0], epilog="Exit codes: 0 cut; 1 nothing in the window; 2 bad input.")
+    ap = argparse.ArgumentParser(prog="cut_window.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, epilog="Exit codes: 0 cut; 1 nothing in the window; 2 bad input.")
     ap.add_argument("record", help="Claude Code session record (.jsonl)")
     ap.add_argument("out", help="output folder (created; the only place written)")
     ap.add_argument("--from", dest="t0", help="window start, ISO 8601")
@@ -229,6 +219,10 @@ def cli(argv, stats):
         name = "Codex" if seen["codex"] else "Pi" if seen["pi"] else "an unknown"
         stats["reason"] = f"not a Claude Code record ({name} format)"
         print(f"cut_window.py: {a.record} is not a Claude Code session record (it looks like {name} format). Only the Claude Code format is read; cut that record by hand or extend this script.", file=sys.stderr)
+        return 2
+    if os.path.exists(os.path.join(a.out, "INDEX.tsv")):
+        stats["reason"] = "output folder already holds a cut"
+        print(f"cut_window.py: {a.out} already holds a cut (INDEX.tsv); give a new folder so no chunk from another window is left beside the new ones", file=sys.stderr)
         return 2
     os.makedirs(a.out, exist_ok=True)
     t0s, t1s = stamp(t0), stamp(t1)

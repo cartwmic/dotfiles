@@ -34,8 +34,8 @@ class CheckVerdictTest(unittest.TestCase):
                 self.assertIn(why, r.stdout)
 
     def test_a_missing_verdict_file_and_an_unknown_check_exit_2(self):
-        self.assertEqual(support.run("check_verdict.py", "recall", "/no/report", "/no/verdict").returncode, 2)
-        self.assertEqual(support.run("check_verdict.py", "taste", "a", "b").returncode, 2)
+        self.assertEqual(support.run("check_verdict.py", "recall", "/no/report", "/no/verdict", "--writer", "w").returncode, 2)
+        self.assertEqual(support.run("check_verdict.py", "taste", "a", "b", "--writer", "w").returncode, 2)
 
 
 if __name__ == "__main__":

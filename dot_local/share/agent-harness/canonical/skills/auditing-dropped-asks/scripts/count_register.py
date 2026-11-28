@@ -51,7 +51,7 @@ def check_machine_lines(name, text, want, problems):
 
 
 def cli(argv, stats):
-    ap = argparse.ArgumentParser(prog="count_register.py", description=__doc__.split("\n\n")[0], epilog="Exit codes: 0 consistent; 1 problems found; 2 bad input.")
+    ap = argparse.ArgumentParser(prog="count_register.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, epilog="Exit codes: 0 consistent; 1 problems found; 2 bad input.")
     ap.add_argument("register")
     ap.add_argument("--table")
     ap.add_argument("--report")

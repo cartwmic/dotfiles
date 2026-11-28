@@ -1,6 +1,6 @@
 # The three checks
 
-After the writer has run the checklist in `repair.md` and `count_register.py` exits 0, three fresh agents each check one thing. Each has seen none of the work, wrote none of the report, and changes nothing but its own check files in `OUT/checks/`. A reader that wrote or repaired the report cannot be its reader: `check_verdict.py --writer` refuses it.
+After the writer has run the checklist in `repair.md` and `count_register.py` exits 0, three fresh agents each check one thing. Each has seen none of the work, wrote none of the report, and changes nothing but its own check files in `OUT/checks/`. A reader that wrote the report cannot be its reader: `check_verdict.py --writer` refuses a reader whose `reader:` line is the same text as the writer's name, so give the writer and each reader one name each (the thread's title) and use it in both places.
 
 Give each checker: the audit folder (`REGISTER.tsv`, `DROPPED.md`, `DROPPED.tsv`, `ONE-PAGE.md`, `gather/`, the chunks and their `INDEX.tsv`), the owner's request, "What dropped means" from `audit-brief.md`, the evidence places, the shell rules, and its one check. Run `count_register.py` first; it must exit 0. Each check may start read-only helpers for wide reading (at most eight); a helper's word never settles a verdict: open the thing yourself.
 

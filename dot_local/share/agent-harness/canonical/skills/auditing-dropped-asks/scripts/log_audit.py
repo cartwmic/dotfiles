@@ -36,7 +36,7 @@ def vouch_command():
 
 
 def cli(argv, stats):
-    ap = argparse.ArgumentParser(prog="log_audit.py", description=__doc__.split("\n\n")[0], epilog="Exit codes: 0 logged; 1 a report did not pass vouch verify; 2 bad input.")
+    ap = argparse.ArgumentParser(prog="log_audit.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, epilog="Exit codes: 0 logged; 1 a report did not pass vouch verify; 2 bad input.")
     ap.add_argument("--register", required=True)
     ap.add_argument("--join", required=True)
     ap.add_argument("--window", required=True)

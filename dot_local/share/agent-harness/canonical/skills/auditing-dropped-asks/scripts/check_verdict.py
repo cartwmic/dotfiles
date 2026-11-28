@@ -26,7 +26,7 @@ CHECKS = ("recall", "precision", "facts")
 
 
 def cli(argv, stats):
-    ap = argparse.ArgumentParser(prog="check_verdict.py", description=__doc__.split("\n\n")[0], epilog="Exit codes: 0 PASS recorded for these bytes; 1 not passed; 2 bad input.")
+    ap = argparse.ArgumentParser(prog="check_verdict.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, epilog="Exit codes: 0 PASS recorded for these bytes; 1 not passed; 2 bad input.")
     ap.add_argument("check", choices=CHECKS)
     ap.add_argument("file")
     ap.add_argument("verdict_file")

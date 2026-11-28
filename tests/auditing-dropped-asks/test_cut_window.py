@@ -90,6 +90,13 @@ class CutWindowTest(unittest.TestCase):
                 self.assertEqual(r.returncode, code, r.stdout + r.stderr)
                 self.assertIn(word, r.stderr)
 
+    def test_a_folder_that_already_holds_a_cut_is_refused_and_left_alone(self):
+        r, out = cut(self.record, "--from", START, "--to", END)
+        before = sorted((p.name, p.read_text()) for p in out.iterdir())
+        again = support.run("cut_window.py", self.record, out, "--from", "2030-01-01T11:00:00Z", "--to", END)
+        self.assertEqual(again.returncode, 2, again.stderr)
+        self.assertEqual(sorted((p.name, p.read_text()) for p in out.iterdir()), before)
+
 
 if __name__ == "__main__":
     unittest.main()
