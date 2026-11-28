@@ -64,6 +64,7 @@ class ShimGhEnvironment(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.bin = self.dir / "bin"
         self.bin.mkdir()
+        (self.bin / "agent-refuse").symlink_to(ROOT / "dot_local/bin/executable_agent-refuse")  # the shims refuse through it
         for name, text in (("gh", FAKE_GH), ("node", FAKE_NODE), ("public-text-check", FAKE_PUBLIC_TEXT_CHECK)):
             (self.bin / name).write_text(text, encoding="utf-8")
             (self.bin / name).chmod(0o755)

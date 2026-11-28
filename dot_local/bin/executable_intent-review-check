@@ -22,7 +22,6 @@ fi
 [ -n "$repo" ] || repo="$HOME/git/coordinator"
 script="$repo/scripts/intent-review-check.ts"
 if [ ! -f "$script" ]; then
-  echo "intent-review-check: $script is missing: pull ~/git/coordinator (the check ships there; on the work profile, the coordinator checkout named in ~/.local/share/agent-harness/coordinator-instance) and run again" >&2
-  exit 2
+  exec agent-refuse intent-review-check script-missing 2 "$script is missing: pull ~/git/coordinator (the check ships there; on the work profile, the coordinator checkout named in ~/.local/share/agent-harness/coordinator-instance) and run again"
 fi
 exec node --experimental-strip-types --disable-warning=ExperimentalWarning "$script" "$@"

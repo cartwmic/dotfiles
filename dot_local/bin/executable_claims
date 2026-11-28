@@ -17,7 +17,6 @@ fi
 [ -n "$repo" ] || repo="$HOME/git/coordinator"
 script="$repo/src/claims/cli.ts"
 if [ ! -f "$script" ]; then
-  echo "claims: $script is missing: pull ~/git/coordinator (the command ships there; on the work profile, the coordinator checkout named in ~/.local/share/agent-harness/coordinator-instance) and run again" >&2
-  exit 2
+  exec agent-refuse claims script-missing 2 "$script is missing: pull ~/git/coordinator (the command ships there; on the work profile, the coordinator checkout named in ~/.local/share/agent-harness/coordinator-instance) and run again"
 fi
 exec node --experimental-strip-types --disable-warning=ExperimentalWarning "$script" "$@"

@@ -137,6 +137,7 @@ python3 scripts/ci-par.py \
   tests/config-show \
   tests/disposition-check \
   tests/log-probe \
+  tests/refusal-log \
   tests/stop-running-jobs \
   tests/homelab-chat \
   tests/computer-use-seat \

@@ -1,0 +1,90 @@
+#!/bin/sh
+# pr-body-check REPO PR [--body-file F ...]: the coordinator's PR body check (design-principles table, no decision/mockup/task ids,
+# a `Decisions:` line, a `Promises:` line, a Proven section, no unresolved review thread). Exit 0 OK, 1 a rule failed (the output names the rule and the fix), 2 bad arguments or gh failed.
+# A playbook-only PR (no code to check) passes without a principles table when the check is told the changed files: add `--files-file F`, `--pr N [--repo R]` or `--base REF`.
+# Runs the script in the deployed coordinator checkout. The agent-harness Bash hook requires `ci-main-status --merge-gate <repo> && pr-body-check <repo> <pr>`
+# before `gh pr merge` on every repo except cartwmic/coordinator (which uses merge-pr.sh), and `pr-body-check --body-file F --title T && gh pr create|edit --title T ... --body-file F` (--title T lets the check read the title for task ids; leave it out when an edit keeps the title)
+# before a PR body is set, with F made by `F=$(mktemp /tmp/pr-N-body.XXXXXX)` (a fixed name such as /tmp/pr-body.md is refused; an edit needs N in the name). Both desktop profiles (docs/gate-coverage.md).
+# After the body check passes on `pr-body-check REPO PR`, it also runs `ci-main-status --threads REPO PR`: no unresolved review thread may be left (playbook 580f3e02 step 3). So every merge chain
+# that runs this check runs the thread check too, and an unresolved thread is exit 1 like a broken body rule. It is not run for a body-only check (--body-file), a check made before a review round
+# (--skip-intent-review: threads are rarely there yet and a PR owes them only at merge), or the --pr/--repo/--base forms (no REPO PR pair). An unreadable thread state is also exit 1: no silent pass.
+# For a cartwmic/dotfiles PR (`cartwmic/dotfiles` or `dotfiles`), the merge form first runs `stack-map-merge-check REPO PR`: it builds the agent stack map page
+# from the PR merged with main and refuses (exit 1) a PR that would break it, before any body rule is read (docs/stack-map/README.md, "Before a merge"). A missing
+# stack-map-merge-check is a failure too (exit 127), never a skip. It is not run for the same forms the thread check skips.
+# The Known limits section is judged on the form with a REPO PR pair, with or without --skip-intent-review (the builder's check before it reports, and every merge chain): the wrapper fetches the PR's description as it is on GitHub and
+# runs `known-limits-check` on it against the PR's agent record (`pr-record path REPO#PR`; `--record-pending` when there is no record file), first of all, and passes its message and exit code through (1 a rule failed, 2 it could not run: a
+# missing check, an unreadable description). `pr-open` runs the same check when it posts a body, but it cannot read a permanent limit's record then (the record does not exist yet), and a description set any other way never reaches it.
+# This step reads the description as it is, so it catches both. The `--body-file` form and the forms with no REPO PR pair do not run it (docs/gate-coverage.md).
+# The gh calls are made by pr-body-check.ts, started below, so they inherit these. They are merge-chain reads: GH_URGENT=1 keeps the
+# gh budget guard from refusing them, and GH_CALLER names this check in the gh wrapper's log.
+export GH_URGENT=1 GH_CALLER=pr-body-check
+# The merge form is `pr-body-check REPO PR` with no --skip-intent-review or --body-file: both checks that belong to a merge (the stack map build, the thread check) run only then.
+merge_form=0
+if [ -n "${1:-}" ] && [ "${1#-}" = "$1" ]; then
+  case "${2:-}" in ''|*[!0-9]*) ;; *) merge_form=1 ;; esac
+  for arg in "$@"; do
+    case "$arg" in --skip-intent-review|--body-file) merge_form=0 ;; esac
+  done
+fi
+# pair_form: a REPO PR pair and no --body-file (the merge form and the check made before a review round).
+pair_form=0
+if [ -n "${1:-}" ] && [ "${1#-}" = "$1" ]; then
+  case "${2:-}" in ''|*[!0-9]*) ;; *) pair_form=1 ;; esac
+  for arg in "$@"; do
+    case "$arg" in --body-file) pair_form=0 ;; esac
+  done
+fi
+if [ "$pair_form" = 1 ]; then
+  case "$1" in */*) kl_repo=$1 ;; *) kl_repo=cartwmic/$1 ;; esac
+  kl_pr=$2
+  kl_check="$HOME/.local/share/agent-harness/bin/known-limits-check"
+  [ -x "$kl_check" ] || { echo "pr-body-check: known-limits-check is not at $kl_check (it ships with the agent harness, in the dotfiles): apply them" >&2; exit 2; }
+  command -v gh >/dev/null 2>&1 || { echo "pr-body-check: gh is not on PATH, so the description of $kl_repo#$kl_pr cannot be read for the Known limits check" >&2; exit 2; }
+  kl_body=$(mktemp "${TMPDIR:-/tmp}/pr-body-check-limits.XXXXXX") || { echo "pr-body-check: cannot make a temporary file for the Known limits check" >&2; exit 2; }
+  if ! gh api "repos/$kl_repo/pulls/$kl_pr" --jq '.body // ""' > "$kl_body"; then
+    rm -f "$kl_body"; echo "pr-body-check: could not read the description of $kl_repo#$kl_pr, so its Known limits section was not checked" >&2; exit 2
+  fi
+  kl_record=$(pr-record path "$kl_repo#$kl_pr" 2>/dev/null) || kl_record=
+  if [ -n "$kl_record" ] && [ -f "$kl_record" ]; then
+    "$kl_check" --body-file "$kl_body" --record "$kl_record" --context caller=pr-body-check --context "repo=$kl_repo" --context "pr=$kl_pr" && kl_code=0 || kl_code=$?
+  else
+    "$kl_check" --body-file "$kl_body" --record-pending --context caller=pr-body-check --context "repo=$kl_repo" --context "pr=$kl_pr" && kl_code=0 || kl_code=$?
+  fi
+  rm -f "$kl_body"
+  case $kl_code in
+    0) ;;
+    1) echo "pr-body-check: the description of $kl_repo#$kl_pr was refused by known-limits-check (output above): fix the description, with 'pr-open --edit $kl_pr --body-file F', and the agent record's 'Permanent limits: #ID' line, then run this check again" >&2; exit 1 ;;
+    *) echo "pr-body-check: known-limits-check could not run (exit $kl_code, output above)" >&2; exit 2 ;;
+  esac
+fi
+if [ "$merge_form" = 1 ]; then
+  case "$1" in cartwmic/dotfiles|dotfiles) stack-map-merge-check "$1" "$2" || exit $? ;; esac
+fi
+# The merge form also reads the title, the description and the commit messages of the PR for private details (public-text-check, docs/public-text-check.md): they are what a squash merge
+# puts on the main branch. A private repository is not checked (public-text-check decides that). A missing public-text-check is a failure (exit 127), never a skip.
+if [ "$merge_form" = 1 ]; then
+  case "$1" in */*) pt_repo=$1 ;; *) pt_repo=cartwmic/$1 ;; esac
+  command -v public-text-check >/dev/null 2>&1 || { echo "pr-body-check: public-text-check is not on PATH (it ships with the dotfiles): apply them" >&2; exit 127; }
+  public-text-check --repo "$pt_repo" --pr "$2" --caller pr-body-check || exit $?
+fi
+# The coordinator checkout: COORDINATOR_REPO, else line 1 of ~/.local/share/agent-harness/coordinator-instance (chezmoi renders it per profile: personal
+# ~/git/coordinator, work the work coordinator's checkout), else ~/git/coordinator. On the work profile line 2 is the work coordinator's state dir; it is used
+# only when COORDINATOR_STATE_DIR is unset and that dir holds pane-bin/ledger, so the ledger read is the work instance's, never the personal default.
+instance="$HOME/.local/share/agent-harness/coordinator-instance"
+repo="${COORDINATOR_REPO:-}"
+if [ -z "$repo" ] && [ -f "$instance" ]; then
+  repo="$(sed -n 1p "$instance")"
+  if [ -z "${COORDINATOR_STATE_DIR:-}" ]; then
+    state="$(sed -n 2p "$instance")"
+    [ -z "$state" ] || [ ! -e "$state/pane-bin/ledger" ] || export COORDINATOR_STATE_DIR="$state"
+  fi
+fi
+[ -n "$repo" ] || repo="$HOME/git/coordinator"
+script="$repo/scripts/pr-body-check.ts"
+if [ ! -f "$script" ]; then
+  echo "pr-body-check: $script is missing: pull ~/git/coordinator (the check ships there; on the work profile, the coordinator checkout named in ~/.local/share/agent-harness/coordinator-instance) and run again" >&2
+  exit 2
+fi
+node --experimental-strip-types --disable-warning=ExperimentalWarning "$script" "$@" || exit $?
+[ "$merge_form" = 1 ] || exit 0
+exec ci-main-status --threads "$1" "$2"
