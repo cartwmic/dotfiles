@@ -48,12 +48,14 @@ Every call is on the shared storage (`shared: true`, in the page `window.storage
 
 ## Running it
 
-The coordinator daemon runs `feed.py --once` every minute. Until that is live, one detached loop runs it on the pod:
+The coordinator daemon runs `feed.py --once` once a minute. The coordinator setting `status_feed_tick` turns it off (`config set status_feed_tick off`; no restart). The daemon skips, and logs why, while the script is not installed. There is no early run after a ledger write: the page refreshes once a minute. Each run is one `status-feed run` record in the coordinator's `actions.jsonl`.
+
+Before the daemon runs it, or if the daemon is off, one detached loop runs the feed on the pod:
 
 - Start: `python3 -I ~/.local/share/agent-harness/canonical/skills/status-page/scripts/feed.py --loop` (prints its process id; refuses if one is running).
 - Stop: `python3 -I ~/.local/share/agent-harness/canonical/skills/status-page/scripts/feed.py --stop` (ends exactly the process in `loop.pid`, after checking it is the loop).
 
-The loop dies with the pod. Once the daemon's tick is live, stop the loop; the daemon runs the feed.
+The loop dies with the pod. Do not run it beside the daemon: the second run exits at once on the lock, but there is no reason to keep both.
 
 ## Creating and updating the page
 
