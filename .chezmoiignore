@@ -140,6 +140,12 @@ bin/**
 .local/share/agent-harness/canonical/skills/creating-formal-verification/**
 {{- end }}
 
+{{- if ne .profile "personal" }}
+# status-page: personal only (docs/profiles.md). Its feed reads the coordinator ledger and writes to the owner's page service, and the work machine has neither.
+.local/share/agent-harness/canonical/skills/status-page
+.local/share/agent-harness/canonical/skills/status-page/**
+{{- end }}
+
 {{- if and (ne .profile "termux") (ne .profile "personal") }}
 # SSH key provision is termux + personal only; the homelab credential is
 # personal infrastructure and must not land on a work machine.
