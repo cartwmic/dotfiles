@@ -171,7 +171,7 @@ def read_github(kind, value):
         return None
 
 
-def update_reads(refs, stats, started):
+def update_reads(refs, stats, started, newest_done=None):
     path = os.path.join(state_dir(), "gh-reads.json")
     try:
         with open(path, encoding="utf-8") as f:
@@ -179,7 +179,10 @@ def update_reads(refs, stats, started):
     except (OSError, ValueError):
         reads = {}
     now = time.time()
-    due = [k for k in refs if k not in reads or (reads[k]["state"] not in FINAL[k.split(":", 1)[0]] and now - reads[k]["tried_at"] >= GH_REREAD_SECONDS)]
+    newest_done = newest_done or {}
+    # A done line written after our last try must not be judged on an older read: a running line cached the pull request as open.
+    due = [k for k in refs if k not in reads or (reads[k]["state"] not in FINAL[k.split(":", 1)[0]]
+                                                 and (now - reads[k]["tried_at"] >= GH_REREAD_SECONDS or reads[k]["tried_at"] < newest_done.get(k, 0)))]
     for k in sorted(due, key=lambda k: reads.get(k, {"tried_at": 0})["tried_at"])[:GH_CALLS_PER_RUN]:
         if time.monotonic() - started > GH_BUDGET_SECONDS:
             break
@@ -193,7 +196,8 @@ def update_reads(refs, stats, started):
             else:
                 reads[k] = {"state": None, "read_at": 0, "tried_at": time.time()}
         else:
-            reads[k] = {"state": state, "read_at": time.time(), "tried_at": time.time()}
+            read_at = time.time()  # one instant: a later tried_at would read as a failed attempt
+            reads[k] = {"state": state, "read_at": read_at, "tried_at": read_at}
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
@@ -236,7 +240,7 @@ def once():
     rows = ledger(stats, "list", "owner-lines", "--json", "--since", since)
     available = isinstance(rows, list)
     rows = [r for r in rows if parse_ts(r["at"]) >= parse_ts(since)] if available else []
-    reads, github = {}, []
+    reads, github, newest_done = {}, [], {}
     for r in rows:
         ref = r.get("ref") or {}
         key = f"{ref.get('type')}:{ref.get('value')}"
@@ -246,8 +250,10 @@ def once():
         elif ref.get("type") in FINAL and REF[ref["type"]].match(str(ref["value"])):
             if key not in github:  # a running line and its later done line name one pull request: read it once
                 github.append(key)
+            if r.get("kind") == "done":
+                newest_done[key] = max(newest_done.get(key, 0), parse_ts(r["at"]).timestamp())
     reads = {k: v for k, v in reads.items() if v}
-    reads.update(update_reads(github, stats, started))
+    reads.update(update_reads(github, stats, started, newest_done))
     open_asks = sorted((a for a in asks if a.get("state") == "open"), key=lambda a: (a["at"], a["id"]))
     lines = [ask_line(a, now) for a in open_asks]
     lines += [owner_line(r, reads, now) for r in sorted(rows, key=lambda r: (r["at"], r["id"]), reverse=True)]

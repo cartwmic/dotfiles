@@ -13,6 +13,7 @@ const PAGE = readFileSync(join(here, '../../dot_local/share/agent-harness/canoni
 
 // The same stand-in for the page service's storage that the page sees: one shared key space, values are strings.
 const store = new Map();
+let delayList = 0; // makes the marks list arrive late, so it can be stale when it lands
 const server = createServer((req, res) => {
   if (req.method === 'GET') { res.setHeader('content-type', 'text/html'); res.end(PAGE); return; }
   let body = '';
@@ -26,7 +27,8 @@ const server = createServer((req, res) => {
     else if (q.op === 'delete') out = { deleted: store.delete(q.key) };
     else if (q.op === 'list') out = { keys: [...store.keys()].filter((k) => k.startsWith(q.prefix || '')), prefix: q.prefix, shared: true };
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify(out));
+    const send = () => res.end(JSON.stringify(out));
+    if (q.op === 'list' && delayList) setTimeout(send, delayList); else send();
   });
 });
 const STUB = `window.storage = (function(){
@@ -110,6 +112,15 @@ async function main() {
     }, 10000));
     await poke(B);
     check('B shows it as new after bring back', await until(async () => (await count(B, '#new .row[data-key="ol:10"]')) === 1));
+
+    // A tick made while a poll's marks list is on its way is not undone when that stale list lands.
+    delayList = 900;
+    await poke(A);
+    await sleep(150);
+    await A.page.ev(`document.querySelector('#new .row[data-key="ol:12"] .mark').click()`);
+    await sleep(1800);
+    delayList = 0;
+    check('a tick during a poll stays archived when the stale list lands', (await count(A, '#archive .row[data-key="ol:12"]')) === 1 && (await count(A, '#new .row[data-key="ol:12"]')) === 0);
 
     // 4: an ask leaves when it is no longer open.
     const f = JSON.parse(store.get('lines')); f.lines = f.lines.filter((l) => l.key !== 'ask:2'); f.rev = 'without-ask-2'; store.set('lines', JSON.stringify(f));

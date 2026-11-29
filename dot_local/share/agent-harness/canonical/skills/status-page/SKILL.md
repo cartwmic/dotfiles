@@ -35,7 +35,7 @@ Each run:
 
 A reference is `{"type": …, "value": …}`. The value is `OWNER/REPO#N` for `pr` and `issue`, `OWNER/REPO@TAG` for `tag`, and the bare number as a string for `ask` and `decision`. Any other form (a pull request URL, say) is not read: the line shows "Reported only", with no link and no check.
 
-Source tags: **Seen at the source** (an ask, or a reference that was re-read), **Reported only** (an owner line with no reference that can be re-read) and **Check failed** (a `done` line whose reference says otherwise: a pull request not merged, an issue not closed, a tag missing, an ask not answered, a decision voided). An unreadable source keeps the old state, and the line says so.
+Source tags: **Seen at the source** (an ask, or a reference that was re-read), **Reported only** (an owner line with no reference that can be re-read) and **Check failed** (a `done` line whose reference says otherwise: a pull request not merged (a `done` line written after the last try always gets a fresh read first), an issue not closed, a tag missing, an ask not answered, a decision voided). A GitHub reference that cannot be read keeps its last known state, and the line says so. An ask or decision reference that cannot be read for one run shows as "Reported only" for that run.
 
 Order: asks oldest first; owner lines newest first, grouped by kind on the page. `fyi` shows as "You should know".
 

@@ -227,6 +227,7 @@ class FeedTest(unittest.TestCase):
         rig2.once()
         rig2.once()
         self.assertEqual(len(rig2.gh_calls()), 1)
+        self.assertNotIn("could not be read", rig2.lines["ol:1"]["source"], "a good read is not reported as a failed one")
         reads = rig2.state / "status-page" / "gh-reads.json"
         data = json.loads(reads.read_text())
         data["pr:o/r#1"]["tried_at"] -= 290
@@ -250,6 +251,18 @@ class FeedTest(unittest.TestCase):
         rig3.once()
         self.assertEqual(len(rig3.gh_calls()), 1)
         self.assertEqual(rig3.log()[-1]["gh_calls"], 1)
+        # a done line written after the cached read of an open pull request must be judged on a fresh read, not shown as "Check failed"
+        rig4 = Rig()
+        self.addCleanup(rig4.close)
+        rig4.put("gh.json", {"pr view 7": "OPEN"})
+        rig4.put("owner.json", [olrow(1, "running", ref=pr(7))])
+        rig4.once()
+        rig4.put("gh.json", {"pr view 7": "MERGED"})
+        rig4.put("owner.json", [olrow(1, "running", ref=pr(7)), olrow(2, "done", ref=pr(7), days=-1)])
+        rig4.once()
+        self.assertEqual(len(rig4.gh_calls()), 2)
+        self.assertNotIn("check", rig4.lines["ol:2"])
+        self.assertIn("merged", rig4.lines["ol:2"]["source"])
         # never read and unreadable: reported only
         rig2.put("owner.json", [olrow(2, "done", ref=pr(2))])
         rig2.once()

@@ -361,7 +361,7 @@ var GROUPS = [
 var ITEMS = [], BYKEY = {}, lastRev = '', lastSig = null, firstDone = false;
 
 /* ---------- State: the lines come from the feed (key "lines"); one shared mark per line (key "m:" + line key) holds the revision he saw. ---------- */
-var S = {marks:{}}, inflight = {};
+var S = {marks:{}}, inflight = {}, touched = {};
 var last = null, busy = false, input = 'pointer', curKey = null, toastTimer = 0;
 var reduce = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : {matches:false};
 var wide = window.matchMedia ? window.matchMedia('(min-width: 1216px)') : {matches:false};
@@ -379,10 +379,11 @@ function val(r){
 function persist(keys){
   keys.forEach(function(k){
     inflight[k] = (inflight[k] || 0) + 1;
+    touched[k] = Date.now();
     var m = S.marks[k], p;
     try{ p = m ? sset(mkey(k), JSON.stringify({r: m.r, n: m.n})) : sdel(mkey(k)); }catch(e){ p = Promise.reject(e); }
     Promise.resolve(p).catch(function(){ toast('Could not save the mark. It may not show on your other devices.', false); })
-      .then(function(){ inflight[k]--; if(!inflight[k]) delete inflight[k]; });
+      .then(function(){ inflight[k]--; if(!inflight[k]) delete inflight[k]; touched[k] = Date.now(); });
   });
 }
 
@@ -670,8 +671,12 @@ function showAsAt(){
 function readLines(){
   return sget('lines').then(val).then(function(d){ return d && Array.isArray(d.lines) ? d : null; });
 }
-function takeMarks(m){
-  Object.keys(inflight).forEach(function(k){ if(S.marks[k]) m[k] = S.marks[k]; else delete m[k]; });
+function takeMarks(m, since){
+  // A mark changed here while the poll was reading is newer than the poll's list: keep ours.
+  Object.keys(touched).forEach(function(k){
+    if(!inflight[k] && touched[k] < since) delete touched[k];
+    else if(S.marks[k]) m[k] = S.marks[k]; else delete m[k];
+  });
   S.marks = m;
 }
 function takeLines(d){
@@ -705,11 +710,13 @@ function rerender(){
   var el = Array.prototype.filter.call(document.querySelectorAll('.need, .row'), function(x){ return x.getAttribute('data-key') === key; })[0];
   if(el) focusLine(el, part);
 }
-var polling = false, failedOnce = false;
+var polling = false, pollAt = 0, failedOnce = false;
 function poll(){
-  if(polling) return;
+  // A read that never answers must not stop every later poll.
+  if(polling && Date.now() - pollAt < 60000) return;
   polling = true;
-  Promise.all([readLines(), readMarks()]).then(function(got){ takeLines(got[0]); takeMarks(got[1]); failedOnce = false; }, function(){
+  var since = pollAt = Date.now();
+  Promise.all([readLines(), readMarks()]).then(function(got){ takeLines(got[0]); takeMarks(got[1], since); failedOnce = false; }, function(){
     if(!failedOnce) toast('Could not read the page storage. Showing what was last read.', false);
     failedOnce = true;
   }).then(function(){
