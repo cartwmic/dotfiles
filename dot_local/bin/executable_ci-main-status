@@ -29,7 +29,8 @@ reason goes to stderr. A red verdict that is not a GitHub run (the coordinator's
 
   Where the coordinator's state is read. Two reads use it: the coordinator's journal (`ci-main-status coordinator`) and the ledger (`--owner-approved`). Both ask `coordinator-state-dir`, so
   on a computer that does not run the coordinator they refuse in plain words (the journal as `cannot read state`, the waiver as `the ledger cannot be read here`) instead of reading an old
-  copy in the home folder. CI_MAIN_STATUS_JOURNAL, LEDGER_BIN, COORDINATOR_STATE_DIR or a `ledger` on PATH are explicit choices and win. The modes that read GitHub alone (`--tip`, `--threads`,
+  copy in the home folder. CI_MAIN_STATUS_JOURNAL, LEDGER_BIN, COORDINATOR_STATE_DIR or a `ledger` on PATH are explicit choices and win the question of whether to ask (COORDINATOR_STATE_DIR also names the ledger's folder). The journal file
+  is not read from the state folder: it is CI_MAIN_STATUS_JOURNAL, else $XDG_STATE_HOME/coordinator-ci/main-journeys.jsonl, so point CI_MAIN_STATUS_JOURNAL at the copy you mean to read. The modes that read GitHub alone (`--tip`, `--threads`,
   `--merge-gate` without `--owner-approved`, any other repo) never ask.
 
   Every repo: PR N passes when it is tied to the red AND its own full-suite run on its exact head tree succeeded.
