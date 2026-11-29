@@ -1312,8 +1312,8 @@ WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gatew
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 # The skills each seat keeps (restated; the template holds the same lists and the reasons for them).
 KEEP = {
-    "coordinator": {"auditing-dropped-asks", "catching-up-the-owner", "coordinating-loop-engine", "correcting-repeated-mistakes", "deriving-readable-docs", "no-ai-slop", "omarchy", "using-lean-change-provider", "using-loop-engine", "using-shartifacts"},
-    "lead": {"auditing-dropped-asks", "catching-up-the-owner", "coordinating-loop-engine", "correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "no-ai-slop", "omarchy", "research-method", "statechart", "using-lean-change-provider", "using-loop-engine", "using-shartifacts"},
+    "coordinator": {"auditing-dropped-asks", "catching-up-the-owner", "coordinating-loop-engine", "correcting-repeated-mistakes", "deriving-readable-docs", "no-ai-slop", "omarchy", "running-a-design-trial", "using-lean-change-provider", "using-loop-engine", "using-shartifacts"},
+    "lead": {"auditing-dropped-asks", "catching-up-the-owner", "coordinating-loop-engine", "correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "no-ai-slop", "omarchy", "research-method", "running-a-design-trial", "statechart", "using-lean-change-provider", "using-loop-engine", "using-shartifacts"},
     "builder": {"correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "no-ai-slop", "omarchy", "research-method", "statechart", "systematic-debugging", "using-lean-change-provider", "using-loop-engine", "using-policy-document-provider"},
     "planner": {"correcting-repeated-mistakes", "designing-the-smallest-version", "no-ai-slop", "research-method"},
     "reviewer": {"correcting-repeated-mistakes", "designing-the-smallest-version", "review-plans", "reviewing-prs", "using-lean-change-provider", "using-loop-engine"},

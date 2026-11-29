@@ -175,6 +175,7 @@ python3 scripts/ci-par.py \
   tests/designing-the-smallest-version \
   tests/auditing-dropped-asks \
   tests/catching-up-the-owner \
+  tests/running-a-design-trial \
   tests/status-page \
   tests/distilling-requirements \
   tests/reviewing-prs \
