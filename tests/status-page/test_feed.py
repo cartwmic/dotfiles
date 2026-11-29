@@ -313,7 +313,7 @@ class FeedTest(unittest.TestCase):
         rig = self.rig
         names = {"active": "Live work", "parked": "Parked work", "done": "Finished work", "hidden": "Hidden work"}
         rig.put("asks.json", [ask(1, workstream=names["active"]), ask(2, workstream=names["parked"]), ask(3, workstream=names["done"]), ask(4, workstream=names["hidden"]), ask(5, workstream=None, worker="w"), ask(6, workstream="Unknown work")])
-        rig.put("workstreams.json", [{"name": "Live work", "status": "active", "hidden_at": None}, {"name": "Parked work", "status": "parked", "hidden_at": None},
+        rig.put("workstreams.json", [{"name": "Live work", "status": "active", "hidden_at": None}, {"name": "Parked work", "status": "parked", "parked_at": "2026-11-20T00:00:00Z", "hidden_at": None},
                                      {"name": "Finished work", "status": "done", "hidden_at": None}, {"name": "Hidden work", "status": "active", "hidden_at": "2026-11-20T00:00:00Z"}])
         self.assertEqual(rig.once().returncode, 0)
         kinds = {k: rig.lines[k]["kind"] for k in rig.lines}
@@ -321,15 +321,24 @@ class FeedTest(unittest.TestCase):
         self.assertIn("work is paused", rig.lines["ask:2"]["source"])
         self.assertEqual(rig.lines["ask:2"]["tag"], "seen")
         waiting_rev = rig.lines["ask:2"]["rev"]
+        self.assertEqual((rig.log()[-1]["asks_paused"], rig.log()[-1]["workstreams_readable"]), (3, True))
         # the work is live again: the ask goes back to a need by itself
         rig.put("workstreams.json", [{"name": "Live work", "status": "active", "hidden_at": None}, {"name": "Parked work", "status": "active", "hidden_at": None}])
         self.assertEqual(rig.once().returncode, 0)
         self.assertEqual((rig.lines["ask:2"]["kind"], "work is paused" in rig.lines["ask:2"]["source"]), ("need", False))
+        need_rev = rig.lines["ask:2"]["rev"]
+        self.assertNotEqual(need_rev, waiting_rev)
+        # parked again later: a new pause is a new revision, so a line ticked in the first pause comes back flagged
+        rig.put("workstreams.json", [{"name": "Parked work", "status": "parked", "parked_at": "2026-11-28T00:00:00Z", "hidden_at": None}])
+        self.assertEqual(rig.once().returncode, 0)
+        self.assertEqual(rig.lines["ask:2"]["kind"], "waiting")
         self.assertNotEqual(rig.lines["ask:2"]["rev"], waiting_rev)
-        # the workstream list cannot be read: every ask stays a need
+        # the workstream list cannot be read: every ask stays a need, and the log says so
         (rig.fix / "workstreams.json").unlink()
         self.assertEqual(rig.once().returncode, 0)
         self.assertEqual({l["kind"] for l in rig.lines.values()}, {"need"})
+        self.assertEqual((rig.log()[-1]["workstreams_readable"], rig.log()[-1]["asks_paused"]), (False, 0))
+        self.assertIn("workstream list not available", rig.log()[-1]["workstreams_note"])
 
     def test_page_actions_reach_the_log(self):
         rig = self.rig

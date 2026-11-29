@@ -106,15 +106,17 @@ def first_url(*texts):
 
 def paused_workstreams(open_asks, stats):
     if not any(a.get("workstream") for a in open_asks):
-        return set()
+        return {}, True
     rows = ledger(stats, "list", "workstreams", "--json")
-    return {w["name"] for w in rows if w.get("status") != "active" or w.get("hidden_at")} if isinstance(rows, list) else set()
+    if not isinstance(rows, list):
+        return {}, False
+    return {w["name"]: "|".join(str(w.get(k)) for k in ("status", "parked_at", "hidden_at", "closed_at")) for w in rows if w.get("status") != "active" or w.get("hidden_at")}, True
 
 
-def ask_line(a, now, paused=()):
+def ask_line(a, now, paused=None):
     detail = re.sub(r"\s+", " ", re.sub(r"https?://\S+", "", a.get("recommendation") or "")).strip(" :")
     link = a.get("evidence") or first_url(a.get("summary"), a.get("recommendation"))
-    parked = (a.get("workstream") or "") in paused
+    parked = (paused or {}).get(a.get("workstream") or "")
     line = {"key": f"ask:{a['id']}", "kind": "waiting" if parked else "need", "ws": a.get("workstream") or a.get("worker") or "", "time": when(parse_ts(a["at"]), now),
             "title": a.get("question") or (a.get("summary") or "").split("\n")[0], "detail": detail, "tag": "seen",
             "source": f"Ledger, ask {a['id']} open; its work is paused (parked, hidden or finished), read {clock(now)} UTC" if parked else f"Ledger, ask {a['id']} open, read {clock(now)} UTC",
@@ -299,7 +301,7 @@ def once():
     reads = ledger_states(ledger_refs, [a for a in asks if a.get("state") == "open"], stats)
     reads.update(update_reads(github, stats, started, newest_done))
     open_asks = sorted((a for a in asks if a.get("state") == "open"), key=lambda a: (a["at"], a["id"]))
-    paused = paused_workstreams(open_asks, stats)
+    paused, workstreams_readable = paused_workstreams(open_asks, stats)
     lines = [ask_line(a, now, paused) for a in open_asks]
     lines += [owner_line(r, reads, now) for r in sorted(rows, key=lambda r: (r["at"], r["id"]), reverse=True)]
     value = json.dumps({"v": 1, "as_at": iso(now), "rev": digest(lines), "lines": lines}, separators=(",", ":"))
@@ -315,7 +317,8 @@ def once():
     acts = collect_page_actions(base, page)
     by = lambda f: {k: sum(1 for x in lines if f(x) == k) for k in sorted({f(x) for x in lines})}  # noqa: E731
     log_run("feed.py", "once", "ok", exit=0, lines=len(lines), by_kind=by(lambda x: x["kind"]), by_tag=by(lambda x: x["tag"]), check_failed=sum(1 for x in lines if x.get("check")),
-            owner_lines_available=available, marked=marked, page_actions=acts, bytes=len(value), **({} if available else {"note": "owner lines not available"}), **stats)
+            owner_lines_available=available, marked=marked, page_actions=acts, asks_paused=sum(1 for x in lines if x["key"].startswith("ask:") and x["kind"] == "waiting"),
+            workstreams_readable=workstreams_readable, bytes=len(value), **({} if available else {"note": "owner lines not available"}), **({} if workstreams_readable else {"workstreams_note": "workstream list not available, every ask kept as a need"}), **stats)
     return 0
 
 

@@ -65,7 +65,7 @@ Only `page publish` writes the page (a hook refuses anything else). Once: `page 
 
 ## Measures and the way back
 
-One JSON line per run in `${XDG_STATE_HOME:-~/.local/state}/status-page/log.jsonl`: outcome, seconds, lines, lines by kind and tag, `check_failed`, owner lines available, marks, page actions moved, bytes, ledger calls, `gh` calls, unreadable sources. The page's own actions are lines in the same log with `script` `page`. `feed.py --report` prints the three numbers that change course and exits 1 when one is over:
+One JSON line per run in `${XDG_STATE_HOME:-~/.local/state}/status-page/log.jsonl`: outcome, seconds, lines, lines by kind and tag, `check_failed`, owner lines available, marks, page actions moved, asks held back as paused, whether the workstream list was readable, bytes, ledger calls, `gh` calls, unreadable sources. The page's own actions are lines in the same log with `script` `page`. `feed.py --report` prints the three numbers that change course and exits 1 when one is over:
 
 - more than 1 line in 20 tagged "Check failed";
 - a run over 20 seconds;
