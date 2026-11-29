@@ -9,7 +9,8 @@ name: CI
 # scripts/ci-not-run.txt; tests/ci-coverage (scripts/check-ci-coverage.py) fails on one that is neither.
 #
 # Every run (pull request, push to main, and workflow_dispatch to start an untested main by hand) runs `tests`, `release-pins` and
-# `mise-tests`. The macOS job has no path filter: a path list goes stale, and a filtered required check hangs as "expected".
+# `mise-tests`. A pull request's `tests` runs the suites scripts/ci-scope.py selects from its changed files (CI_SCOPE_BASE); main and any
+# selector failure run the whole suite. `mise-tests` is skipped only when job `scope` succeeded and said so; a skipped job passes a required check.
 # Branch protection requires `tests` and `mise-tests`, so a red `mise-tests` blocks a merge. `release-pins` is not required.
 # `~/.local/bin/ci-main-status` (source: dot_local/bin/executable_ci-main-status) reads the main runs.
 
@@ -42,6 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 0 # the two commit-walk steps below read every commit of the PR
       - uses: actions/setup-python@v7
@@ -74,6 +76,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: python3 scripts/check-refusal-log.py --base "$BASE_SHA"
       - name: "Linux checks: scripts/ci-linux.sh (the node tests, then every Linux Python suite via scripts/ci-par.py)"
+        env:
+          CI_SCOPE_BASE: ${{ github.event.pull_request.base.sha }}
         run: scripts/ci-linux.sh
       # A pull request that changes what a Python script does needs a test that notices each changed hunk (dotfiles#641: two fix
       # commits added tests, none for the loop rule they rewrote, and review round 2 found the regression there). It undoes each hunk
@@ -113,6 +117,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 0 # the merge base of a pull request's base and head
       - uses: actions/setup-python@v7
@@ -141,6 +146,25 @@ jobs:
           path: ${{ runner.temp }}/state/check-release-pins/log.jsonl
           if-no-files-found: warn
 
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.pick.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - id: pick
+        name: "Scope: does this change need the macOS job (scripts/ci-scope.py)"
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci-scope.py --base "$BASE_SHA" --github-output "$GITHUB_OUTPUT"
+
   # macOS: the kubectl task test puts /usr/bin first on PATH, and the ubuntu runner image
   # ships /usr/bin/kubectl, which makes the task skip itself.
   mise-tests:
@@ -148,9 +172,12 @@ jobs:
     # jobs queue unassigned and are cancelled. macos-15 still gets runners (probe PR #170). Move back to
     # macos-latest once its jobs are placed again.
     runs-on: macos-15
+    needs: scope
+    if: ${{ always() && (needs.scope.result != 'success' || needs.scope.outputs.macos != 'skip') }}
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v7
         with:

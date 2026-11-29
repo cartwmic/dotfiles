@@ -15,6 +15,9 @@ usage: ci-par.py [--per-test DIR]... [--shards N DIR [--hold ID]... [--hold-file
 SUITE[:PATTERN]  one `python3 -m unittest discover -s SUITE [-p PATTERN] -v` process, one per CPU at a time
                  run from the current directory (the repo root in CI).
 
+CI_PAR_ONLY=FILE the suites to run, one a line, named as on the command line (a line `*`, or a file that cannot be read, means all of them).
+                 A suite, per-test directory or shard directory that FILE does not name is left out, and the count is printed.
+
 Both pools run at once. Prints the wall time and, for each failure, its name and its full output.
 Exits 1 if anything fails, including a per-test directory whose tests cannot be listed or are empty.
 """
@@ -113,6 +116,20 @@ def main():
         ap.error("--hold and --hold-file need --shards")
     if args.shards and not (args.shards[0].isdigit() and int(args.shards[0]) > 0):
         ap.error("--shards N must be a positive integer")
+
+    only = os.environ.get("CI_PAR_ONLY")
+    if only:
+        try:
+            wanted = {line.strip() for line in open(only) if line.strip()}
+        except OSError:
+            wanted = {"*"}
+        if "*" not in wanted:
+            asked = [*args.per_test, *args.suites, *([args.shards[1]] if args.shards else [])]
+            args.per_test = [d for d in args.per_test if d in wanted]
+            args.suites = [s for s in args.suites if s in wanted]
+            if args.shards and args.shards[1] not in wanted:
+                args.shards = None
+            print(f"ci-par: {len(asked) - len(args.per_test) - len(args.suites) - bool(args.shards)} of {len(asked)} not selected by CI_PAR_ONLY", flush=True)
 
     # name, command, cwd, pool
     jobs = []

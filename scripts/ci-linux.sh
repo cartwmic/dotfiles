@@ -37,6 +37,15 @@ CI_OFFLINE_REAL_CHEZMOI="$(command -v chezmoi)"
 PATH="$(pwd)/scripts/ci-offline:$PATH"
 export CI_OFFLINE_REAL_CHEZMOI PATH
 
+# A pull request runs only the suites its changed files can affect: CI_SCOPE_BASE (the pull request's base commit) makes scripts/ci-scope.py write the
+# selection, which scripts/ci-par.py reads from CI_PAR_ONLY and this script reads through `selected`. No base, or a selector that fails: the whole suite.
+if [ -n "${CI_SCOPE_BASE:-}" ]; then
+  CI_PAR_ONLY=$(mktemp "${TMPDIR:-/tmp}/ci-scope.XXXXXX")
+  python3 scripts/ci-scope.py --base "$CI_SCOPE_BASE" --out "$CI_PAR_ONLY" || echo '*' >"$CI_PAR_ONLY"
+  export CI_PAR_ONLY
+fi
+selected() { [ -z "${CI_PAR_ONLY:-}" ] || grep -qxF -e '*' -e "$1" "$CI_PAR_ONLY"; }
+
 # A fresh runner's disk is cold: read Chromium's files while the node tests run, so the shx tests do not wait on it (dotfiles#702).
 scripts/warm-chromium.sh &
 warm_pid=$!
@@ -184,6 +193,7 @@ python3 scripts/ci-par.py \
   tests/tmp-on-disk \
   tests/initramfs-ssh-unlock \
   tests/ci-par \
+  tests/ci-scope \
   tests/ci-install-tool \
   tests/warm-chromium \
   tests/mcp-pins \
@@ -197,6 +207,15 @@ python3 scripts/ci-par.py \
   tests/untested-hunks-check \
   tests/skill-scripts || status=1
 
+# A selected test class or id (a line SUITE#ID of the selection) runs in its suite's folder.
+if [ -n "${CI_PAR_ONLY:-}" ]; then
+  while IFS= read -r pick; do
+    case "$pick" in
+      *'#'*) (cd "${pick%%#*}" && python3 -m unittest -v "${pick#*#}") || status=1 ;;
+    esac
+  done <"$CI_PAR_ONLY"
+fi
+
 # tests/kgate and tests/pi-mcp-lazy run after the pool, not in it: each has timing-bound tests that fail under load (the ones in tests/kgate/timing-bound.txt,
 # which wait on the clock with a deadline of a few seconds; test_second_stop_still_reaches_a_helper_reparented_by_the_first in pi-mcp-lazy).
 # First those two sets, as two processes at once: kgate's timing-bound tests, and all of pi-mcp-lazy. Each streams into its own log file. The
@@ -204,22 +223,32 @@ python3 scripts/ci-par.py \
 # (every fourth test id to each: the slow ones spread), their counts summed in ci-par's "suite counts". kgate's tests start from a
 # script rendered through chezmoi when their module is imported: render it once here and share it through KGATE_SCRIPT, not
 # once per process (test_report and test_prune still render their own copy). A value already set stays. Both logs print in full, kgate's first, once all of it has finished.
-if [ -z "${KGATE_SCRIPT:-}" ]; then
-  KGATE_SCRIPT=$(python3 -c 'import sys; sys.path.insert(0, "tests/kgate"); import test_kgate; print(test_kgate.SCRIPT)')
-  export KGATE_SCRIPT
-  kgate_script_dir=$(dirname "$KGATE_SCRIPT")
-  trap 'rm -rf "$kgate_script_dir"' EXIT
-fi
 kgate_timing=tests/kgate/timing-bound.txt   # test ids, one a line
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")
 echo "[ci-linux] per-suite logs: $logs"
-kgate_timing_ids=$(cat "$kgate_timing")
-(cd tests/kgate && exec python3 -m unittest -v $kgate_timing_ids) >"$logs/kgate.log" 2>&1 &
-kgate_pid=$!
-python3 -m unittest discover -s tests/pi-mcp-lazy -v >"$logs/pi-mcp-lazy.log" 2>&1 &
-lazy_pid=$!
-wait "$kgate_pid" || status=1
-wait "$lazy_pid" || status=1
-python3 scripts/ci-par.py --shards 4 tests/kgate --hold-file "$kgate_timing" || status=1
+: >"$logs/kgate.log"
+: >"$logs/pi-mcp-lazy.log"
+kgate_pid=
+lazy_pid=
+if selected tests/kgate; then
+  if [ -z "${KGATE_SCRIPT:-}" ]; then
+    KGATE_SCRIPT=$(python3 -c 'import sys; sys.path.insert(0, "tests/kgate"); import test_kgate; print(test_kgate.SCRIPT)')
+    export KGATE_SCRIPT
+    kgate_script_dir=$(dirname "$KGATE_SCRIPT")
+    trap 'rm -rf "$kgate_script_dir"' EXIT
+  fi
+  kgate_timing_ids=$(cat "$kgate_timing")
+  (cd tests/kgate && exec python3 -m unittest -v $kgate_timing_ids) >"$logs/kgate.log" 2>&1 &
+  kgate_pid=$!
+fi
+if selected tests/pi-mcp-lazy; then
+  python3 -m unittest discover -s tests/pi-mcp-lazy -v >"$logs/pi-mcp-lazy.log" 2>&1 &
+  lazy_pid=$!
+fi
+if [ -n "$kgate_pid" ]; then wait "$kgate_pid" || status=1; fi
+if [ -n "$lazy_pid" ]; then wait "$lazy_pid" || status=1; fi
+if selected tests/kgate; then
+  python3 scripts/ci-par.py --shards 4 tests/kgate --hold-file "$kgate_timing" || status=1
+fi
 cat "$logs/kgate.log" "$logs/pi-mcp-lazy.log"
 exit "$status"
