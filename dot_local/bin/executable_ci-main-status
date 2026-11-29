@@ -57,8 +57,8 @@ reason goes to stderr. A red verdict that is not a GitHub run (the coordinator's
 
 agent-kit (a table row with a "receipt"): `--merge-gate agent-kit --pr N` passes only when main's own state passes as above AND, for PR N's head
 commit, (1) the `unit` check on that head is green, and (2) kgate's job record (CI_MAIN_STATUS_KGATE_LOG, as for budget-steward) holds a run of the
-kit's whole-suite command (`sh -c 'npm ci && npm run typecheck && npm test'`, with flags on `npm ci` and `&& npm run build` or `&& npm run smoke` after
-allowed) that ran to its end, was not cancelled and exited 0 on that head commit and that head's tree (read from GitHub); the newest such run decides.
+kit's whole-suite command (one `sh -c '...'` job with npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, `npm run build` and `npm run smoke`
+optional; kit_whole_suite says exactly what is accepted) that ran to its end, was not cancelled and exited 0 on that head commit and that head's tree (read from GitHub); the newest such run decides.
 No such run refuses, and the refusal prints the kgate command that makes it pass. Without --pr it refuses: it cannot tell which head to bind. The
 kit's pull request check on GitHub is the fast one, so this record is the whole-suite receipt; pushes to main still run the whole suite on GitHub.
 The merge hook ties the gate's --pr to the PR `gh pr merge` merges. The log is the one on the machine that runs the gate. To go back, revert the
@@ -1830,7 +1830,87 @@ def gitea_check(name, spec, tip_only, pr, gate, rec):
 
 
 # ---- agent-kit: a pull request merges on a kgate whole-suite run of its head (see the docstring).
-KIT_SUITE = re.compile(r"sh -c 'npm ci(?: --[a-z-]+)* && npm run typecheck && npm test(?: && npm run (?:build|smoke))*'")
+KIT_OUTER = re.compile(r"(?:env (?:[A-Za-z_][A-Za-z0-9_]*=[\w.:/-]+ )+)?(?:sh|bash) -c '([^']*)'")
+KIT_SAFE_SCRIPT = re.compile(r"[A-Za-z0-9_ .,:=/@%+&;|>-]*")   # no quotes, $, backticks, brackets, braces, <, *, \ or newline: nothing that can hide a failure
+KIT_REDIRECT = re.compile(r"\d?>&\d|(?:&>>?|\d?>>?) *[\w./-]+")
+KIT_ENV = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*=[\w.:/-]+ +)+")
+KIT_SET = re.compile(r"set(?: -[a-z]*o pipefail| -[a-z]+)+")   # `set -e`, `set -eu`, `set -o pipefail`, `set -eo pipefail`
+KIT_EXPORT = re.compile(r"export [A-Za-z_][A-Za-z0-9_]*=[\w.:/-]+")
+KIT_FLAG = re.compile(r"--[a-z][a-z0-9-]*(?:=[\w.:@/-]+)?")
+KIT_FILTER_FLAGS = ("shard", "filter", "grep", "test-name-pattern", "related", "changed", "project", "dir", "root")
+KIT_CONSUMER = re.compile(r"(?:tail|head)(?: -n ?\d+| -\d+)?|cat")
+KIT_NPM = {"npm ci": "ci", "npm run typecheck": "typecheck", "npm test": "test", "npm run test": "test",
+           "npm run build": "build", "npm run smoke": "smoke"}   # the only commands a receipt run may hold
+
+
+def kit_step(text):
+    """The step name (ci, typecheck, test, build, smoke) of one command of the receipt run, or None when it is any other command, has a
+    word that is not a plain `--flag`, or (for the test) a flag that filters the run. A `--` alone is a word that is not a flag."""
+    text = KIT_ENV.sub("", text.strip(), count=1) if KIT_ENV.match(text.strip()) else text.strip()
+    for head, step in KIT_NPM.items():
+        if text == head or text.startswith(head + " "):
+            flags = text[len(head):].split()
+            if not all(KIT_FLAG.fullmatch(f) for f in flags):
+                return None
+            if step == "test" and any(f[2:].split("=")[0] in KIT_FILTER_FLAGS for f in flags):
+                return None
+            return step
+    return None
+
+
+def kit_whole_suite(cmd):
+    """True when kgate's `cmd` is one `sh -c '...'` (or `bash -c`, after optional `env NAME=value`) job that ran npm ci, `npm run typecheck`
+    and an unfiltered `npm test`, in any order, with `npm run build` and `npm run smoke` optional, and whose exit code is theirs. Only this
+    grammar counts, so a job that exits 0 has run every step and none of them failed:
+    - steps are joined by `&&`, or by `;` after `set -e` (never both: `set -e` ignores a failure before `&&`), never `||`;
+    - a step may carry redirects (`> file`, `2>&1`, `>/dev/null`), `NAME=value` before it and `--flag` words after it, not a word or `--`
+      (so `npm test -- src/x`, `npm test src/x` and `--shard` do not count);
+    - `| tail`, `| head` or `| cat` after a step hides its exit code in `sh`, so it counts only on build and smoke, or after `set -o pipefail`;
+    - `set -e...`, `set -o pipefail` and `export NAME=value` may come first. Any other word (`$`, quotes, braces, `code=$?`) does not count."""
+    outer = KIT_OUTER.fullmatch(cmd) if isinstance(cmd, str) else None
+    if not outer or not KIT_SAFE_SCRIPT.fullmatch(outer.group(1)):
+        return False
+    script = outer.group(1)
+    script = KIT_REDIRECT.sub("", script)                    # `2>&1`, `>/dev/null` and `> file` go; `&` and `>` left over are not in the grammar
+    script = re.sub(r"(?<!&)&(?!&)|\|\||>|<", "\x00", script)       # a lone `&`, `||` or a stray `>` is not in the grammar
+    if "\x00" in script:
+        return False
+    parts = re.split(r"(&&|;|\|)", script)           # item, separator, item, ...
+    items, seps = [parts[i].strip() for i in range(0, len(parts), 2)], parts[1::2]
+    errexit = pipefail = False
+    i = 0
+    while i < len(items) and (KIT_SET.fullmatch(items[i]) or KIT_EXPORT.fullmatch(items[i])):
+        if KIT_SET.fullmatch(items[i]):
+            words = items[i].split()
+            errexit = errexit or any(w.startswith("-") and not w.startswith("-o") and "e" in w[1:] for w in words)
+            pipefail = pipefail or "pipefail" in words
+        if i >= len(seps) or seps[i] not in (";", "&&"):
+            return False
+        i += 1
+    body, body_seps = items[i:], seps[i:]
+    if not body or "" in body:
+        return False
+    main_seps = {s for s in body_seps if s != "|"}
+    if len(main_seps) > 1 or (main_seps == {";"} and not errexit):
+        return False
+    steps, k = [], 0
+    while k < len(body):
+        step = kit_step(body[k])
+        if step is None:
+            return False
+        piped = False
+        while k < len(body_seps) and body_seps[k] == "|":
+            k += 1
+            if not KIT_CONSUMER.fullmatch(body[k]):
+                return False
+            piped = True
+        if piped and not pipefail and step in ("ci", "typecheck", "test"):
+            return False
+        steps.append(step)
+        k += 1
+    return {"ci", "typecheck", "test"} <= set(steps)
+
+
 KIT_SUITE_COMMAND = "sh -c 'npm ci && npm run typecheck && npm test'"
 
 
@@ -1860,13 +1940,14 @@ def receipt_gate(name, spec, pr, rec=None):
         row["result"] = "check-not-green"
         return 1, [f"{name}: RED  {where}: the {check} check is {detail}. Wait for it or fix it; the merge needs it green."]
     tree = row["tree"] = tree_of(repo, head)
-    found = kgate_verdict(rule["kgate"], tree, head, KIT_SUITE.fullmatch)
+    found = kgate_verdict(rule["kgate"], tree, head, kit_whole_suite)
     if found:
         row["kgate_job"] = found[1]
     if not found or found[0] != "pass":
         row["result"] = "kgate-failed" if found else "no-kgate-run"
         return 1, [f"{name}: RED  {where}: " + (f"kgate {found[1]} ran the whole suite on this head and it failed. " if found else "no kgate run of the whole suite on this head and tree. ")
-                   + f"Commit and push everything, then in the PR's checkout run `run-and-wake -- kgate -- {KIT_SUITE_COMMAND}` (kgate's log is read on this machine)."]
+                   + f"Commit and push everything, then in the PR's checkout run `run-and-wake -- kgate -- {KIT_SUITE_COMMAND}` (kgate's log is read on this machine). "
+                   "Another one-job form counts too: npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, joined by `&&`, redirects allowed, no `| tail` on them."]
     row["result"], row["verdict"] = "pass", "GREEN"
     return 0, [f"{name}: GREEN  {where}: the {check} check passed and kgate {found[1]} ran the whole suite and exited 0 on this head and tree {tree[:7]}"]
 
