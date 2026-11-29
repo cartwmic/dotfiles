@@ -127,6 +127,8 @@ GH_FAKE = textwrap.dedent('''\
             shas = [c for c in git(src, "rev-list", "--topo-order", params.get("sha", "main")).split()
                     if (floor is None or when(c) >= floor) and c not in fixture.get("listing_drop", [])]
             print(json.dumps([{"sha": c, "commit": {"message": git(src, "log", "-1", "--format=%B", c).rstrip("\\n")}} for c in shas[(page - 1) * per:page * per]]))
+        elif "/commits/" in path and path.split("/commits/")[1].endswith("/pulls"):   # the pull requests a commit belongs to: fixture["commit_pulls"][sha], none by default
+            print(json.dumps((fixture.get("commit_pulls") or {}).get(path.split("/commits/")[1].split("/")[0], [])))
         elif "/commits/" in path and "/check-runs" in path.split("/commits/")[1]:
             sha = path.split("/commits/")[1].split("/")[0]
             page = int(path.split("&page=")[1]) if "&page=" in path else 1
@@ -312,7 +314,7 @@ class Fixture(unittest.TestCase):
              "fail_once": getattr(self, "fail_once", []), "compare_cap": getattr(self, "compare_cap", 10000),
              "compare_drop": getattr(self, "compare_drop", []), "listing_drop": getattr(self, "listing_drop", []),
              "fail_path": getattr(self, "fail_path", {}), "reply": getattr(self, "reply", {}),
-             "issues": getattr(self, "issues", {}), "squash": getattr(self, "squash", {})}))
+             "issues": getattr(self, "issues", {}), "squash": getattr(self, "squash", {}), "commit_pulls": getattr(self, "commit_pulls", {})}))
 
     def give_kit_receipt(self, head):
         """What the agent-kit gate also reads on PR 7's head (test_kit_receipt.py covers it): an open PR, a green `unit` check and a kgate whole-suite pass."""
@@ -339,7 +341,7 @@ class Fixture(unittest.TestCase):
     def walked_commits(self):
         """The commits API calls the script made, as SHAs."""
         calls = self.log.read_text().splitlines() if self.log.exists() else []
-        return [c.split("/commits/")[1].split()[0] for c in calls if "/commits/" in c]
+        return [c.split("/commits/")[1].split()[0] for c in calls if "/commits/" in c and not c.split("/commits/")[1].split()[0].endswith("/pulls")]
 
     def range_lines(self, out):
         return [line.strip() for line in out.splitlines() if re.match(r"^    [0-9a-f]{7} ", line)]
@@ -634,7 +636,9 @@ class CallerAndCache(Fixture):
         self.dotfiles_runs([run(1, self.c2, "success")])
         self.status("dotfiles")
         calls = self.log.read_text().splitlines()
-        commit_reads = [c for c in calls if "/commits/" in c]
+        pulls = [c for c in calls if c.endswith("/pulls")]
+        self.assertEqual(len(pulls), 2, calls)
+        commit_reads = [c for c in calls if "/commits/" in c and c not in pulls]
         self.assertEqual(len(commit_reads), 4, calls)   # c3, M, c2: the walk stops at the green; then the date of `since` (c3 again)
         for c in commit_reads:
             self.assertRegex(c, r"^api repos/cartwmic/dotfiles/commits/[0-9a-f]{40} --cache 1h$")

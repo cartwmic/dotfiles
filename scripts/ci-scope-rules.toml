@@ -1,0 +1,121 @@
+[always]
+suites = ["tests/ci-coverage", "tests/ci-scope"]
+
+[machinery]
+paths = [
+  ".github/**",
+  "scripts/**",
+  "kgate.toml",
+  "utils.sh",
+  "tests/support/**",
+  "tests/ci-*/**",
+  "tests/dotfiles-apply/**",
+  "dot_local/bin/executable_ci-main-status",
+  "dot_local/bin/executable_dotfiles-apply",
+  "dot_local/bin/executable_dotfiles-update",
+]
+
+[skill_walkers]
+suites = ["tests/t3-hub#test_t3_hub.SkillRequiresTest", "tests/cursor", "tests/sync-harness-skills"]
+
+[skill_code]
+suites = ["tests/skill-scripts", "tests/distilling-requirements", "tests/deriving-readable-docs"]
+
+[skills.adversarial-review-cycle]
+suites = []
+
+[skills.auditing-design-principles]
+suites = ["tests/designing-the-smallest-version"]
+
+[skills.auditing-dropped-asks]
+suites = ["tests/auditing-dropped-asks", "tests/catching-up-the-owner"]
+
+[skills.catching-up-the-owner]
+suites = ["tests/catching-up-the-owner"]
+
+[skills.coordinating-loop-engine]
+suites = ["tests/release-skills", "tests/pr-record", "tests/agent-kit-switch"]
+
+[skills.correcting-repeated-mistakes]
+suites = []
+
+[skills.creating-formal-verification]
+suites = ["tests/profiles"]
+
+[skills.deriving-readable-docs]
+suites = ["tests/deriving-readable-docs", "tests/designing-the-smallest-version", "tests/distilling-requirements", "tests/test-edit-check"]
+
+[skills.designing-the-smallest-version]
+suites = ["tests/designing-the-smallest-version", "tests/distilling-requirements", "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts"]
+
+[skills.desloppify]
+suites = []
+
+[skills.distilling-requirements]
+suites = ["tests/distilling-requirements"]
+
+[skills.forking-for-custom-patches]
+suites = []
+
+[skills.hill-climb]
+suites = ["tests/lead-turn-end", "tests/stack-map", "tests/computer-use-seat", "tests/hill-climb"]
+
+[skills.minimizing-prompt-compat-edits]
+suites = ["dot_local/share/agent-harness/canonical/skills/minimizing-prompt-compat-edits/tests"]
+
+[skills.no-ai-slop]
+suites = ["tests/stack-map", "tests/computer-use-seat", "tests/deriving-readable-docs", "tests/triaging-automated-review"]
+
+[skills.pi-tui-scenario-tests]
+suites = []
+
+[skills.reading-review]
+suites = []
+
+[skills.research-method]
+suites = []
+
+[skills.review-plans]
+suites = ["tests/designing-the-smallest-version"]
+
+[skills.reviewing-prs]
+suites = ["tests/agent-kill-guard", "tests/reviewing-prs", "tests/triaging-automated-review"]
+
+[skills.searching-with-qmd]
+suites = ["tests/qmd"]
+
+[skills.status-page]
+suites = ["tests/status-page"]
+
+[skills.sync-custom-forks]
+suites = []
+
+[skills.systematic-debugging]
+suites = []
+
+[skills.terminal-review-recording]
+suites = []
+
+[skills.triaging-automated-review]
+suites = ["tests/agent-kill-guard", "tests/triaging-automated-review"]
+
+[skills.using-browse]
+suites = ["tests/container-mode", "tests/agent-browser", "tests/computer-use-seat"]
+
+[skills.using-computer]
+suites = ["tests/instructions-profile", "tests/computer-use-seat"]
+
+[skills.using-lean-change-provider]
+suites = ["tests/pr-record", "tests/agent-kit-switch"]
+
+[skills.using-loop-engine]
+suites = ["tests/release-skills", "tests/pr-record", "tests/agent-kit-switch"]
+
+[skills.using-policy-document-provider]
+suites = ["tests/pr-record", "tests/agent-kit-switch"]
+
+[skills.using-shartifacts]
+suites = ["tests/shx"]
+
+[skills.writing-skills]
+suites = []

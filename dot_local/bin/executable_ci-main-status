@@ -22,6 +22,11 @@ green main commit is the answer, and a green commit that comes after SHA contain
 commit (`gh pr view N --json mergeCommit`), never the PR's own head, which main does not contain. Each call, a refused one too, appends one JSON line (action
 "contains", verdict USAGE when refused) to the log below. An --owner-approved ask given with --contains is refused and leaves its line in owner-approved.jsonl.
 
+dotfiles also counts a main commit that has no run of its own as tested by tree: when it is the merge of a pull request whose head has the commit's tree and
+the newest concluded pull_request run of that head passed (a pull request runs only the suites its changed files can affect: scripts/ci-scope.py). The line
+names the pull request. A run of main on the commit itself decides first, so a red one stays RED. The hidden-red log's rows carry `tree_pass` (pr, head, run,
+check_minutes from the head commit to the green run, merge_to_answer_minutes) and, for a red main run on a tree a pull request had passed, `red_on_scoped_green`.
+
 --pr N (only with --merge-gate and one REPO) is for the PR that fixes a red main (fab9b713 lets the revert or fix merge into
 a red main). A red main takes one kind of merge: the change that fixes it. Without --pr nothing changes. With it, a red main passes only under the rule for that repo; then the RED lines print as
 usual, followed by one "merge-gate:" line, and the exit is 0. Anything else exits 1 with the same stdout as without --pr; the
@@ -308,7 +313,7 @@ from urllib.parse import quote, urlparse
 REPOS = {
     # "since": the grandfather commit, one fixed commit per repo (the date after each is its committer date): red runs on it and its ancestors are
     # not held against main. Move it forward to main's tip right before this ships, never back.
-    "dotfiles": {"github": "cartwmic/dotfiles", "workflow": "ci.yml", "since": "c666fb34ef3f24c34cb1b6ab7b79334c09df2ef2", "main_queue": True,   # 2026-11-24
+    "dotfiles": {"github": "cartwmic/dotfiles", "workflow": "ci.yml", "since": "c666fb34ef3f24c34cb1b6ab7b79334c09df2ef2", "main_queue": True, "pr_tree": True,   # 2026-11-24
                  "handles_labels": ("flaky test", "bug")},
     "loop-engine": {"github": "cartwmic/loop-engine", "workflow": "ci.yml", "since": "2995bb8e774f0b8d21c9e825e243f755fe3fc2f0", "squash_body": "the PR body"},   # 2026-11-23
     "agent-kit": {"github": "cartwmic/agent-kit", "workflow": "unit.yml", "since": "9905bd2a3acefe345b8ec2401713d5b16e43ecf6",   # 2026-11-24
@@ -928,6 +933,51 @@ def passing_trees(verdicts):
     return trees
 
 
+class PrTreePasses:
+    """For a repo with "pr_tree": a main commit passes when it is the merge of a pull request whose head tree equals the commit's tree and whose
+    newest concluded pull request run of the head passed. A run of main on the commit itself decides first: this answers only for a commit
+    that has none yet, so a red main run on such a tree stays red."""
+
+    def __init__(self, spec):
+        self.repo, self.workflow = spec["github"], spec["workflow"]
+        self.used = []   # one row per pass given, for the log
+
+    def merged_pull(self, sha, tree):
+        for pull in gh(["api", f"repos/{self.repo}/commits/{sha}/pulls"]):
+            head = pull["head"]["sha"]
+            if pull.get("merge_commit_sha") == sha and pull.get("merged_at") and tree_of(self.repo, head) == tree:
+                return pull["number"], head
+        return None
+
+    def newest_run(self, head):
+        runs = gh(["run", "list", "-R", self.repo, "--workflow", self.workflow, "--event", "pull_request", "--commit", head,
+                   "--limit", "30", "--json", "databaseId,status,conclusion,updatedAt"])
+        done = [r for r in runs if r["status"] == "completed" and r["conclusion"] in ("success", "failure")]
+        return max(done, key=lambda r: r["databaseId"], default=None)
+
+    def minutes(self, start, end):
+        return round((datetime.datetime.fromisoformat(end.replace("Z", "+00:00")) - datetime.datetime.fromisoformat(start.replace("Z", "+00:00"))).total_seconds() / 60, 1)
+
+    def pass_for(self, sha, tree):
+        found = self.merged_pull(sha, tree)
+        run = self.newest_run(found[1]) if found else None
+        if not run or run["conclusion"] != "success":
+            return None
+        number, head = found
+        head_at = gh(["api", f"repos/{self.repo}/commits/{head}", "--cache", "1h"])["commit"]["committer"]["date"]
+        merged_at = gh(["api", f"repos/{self.repo}/commits/{sha}", "--cache", "1h"])["commit"]["committer"]["date"]
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.used.append({"sha": sha, "pr": number, "head": head, "run": run["databaseId"], "tree": tree,
+                          "check_minutes": self.minutes(head_at, run["updatedAt"]), "merge_to_answer_minutes": self.minutes(merged_at, now)})
+        return Record(sha, "pass", f"run {run['databaseId']} on pull request #{number} head {head[:7]} (same tree)", tree=tree, run_id=run["databaseId"])
+
+    def passed_before_red(self, sha):
+        """The row for a commit whose main run failed but whose tree a pull request run had passed, or None."""
+        found = self.merged_pull(sha, tree_of(self.repo, sha))
+        run = self.newest_run(found[1]) if found else None
+        return {"sha": sha, "pr": found[0], "head": found[1], "run": run["databaseId"]} if run and run["conclusion"] == "success" else None
+
+
 def verdict_of(sha, tree, verdicts, trees):
     """A commit's verdict: its own pass; else a same-tree pass that comes after its own line (or any, if it has none);
     else its own fail or flake line; else None.
@@ -937,6 +987,8 @@ def verdict_of(sha, tree, verdicts, trees):
     own = verdicts.get(sha)
     if own and own.verdict == "pass":
         return own
+    if isinstance(trees, PrTreePasses):
+        return (trees.pass_for(sha, tree) if own is None else None) or own
     same_tree = trees.get(tree)
     if same_tree and (own is None or same_tree.line > own.line):
         return same_tree.by_tree(sha)
@@ -1540,6 +1592,8 @@ def assess(name, repo, verdicts, going, noun="run", tip_only=False, trees=None, 
     hits = [i for i, (_, _, rec) in enumerate(walked) if rec and rec.verdict not in UNPROVEN]
     newest = walked[hits[0]] if hits else None
     newest_red = newest[0] if newest and newest[2].verdict == "fail" else None
+    if newest_red and isinstance(trees, PrTreePasses) and log is not None:
+        log["red_on_scoped_green"] = trees.passed_before_red(newest_red)
     hidden = []
     if hidden_since(spec) and log is not None:
         if newest_red and pr is None:
@@ -2094,8 +2148,10 @@ def check(name, tip_only=False, pr=None, gate=False, rec=None):
         verdicts, going = journal_verdicts()
     else:
         verdicts, going = github_verdicts(spec)
-    trees = passing_trees(verdicts) if "journal" in spec else None
+    trees = passing_trees(verdicts) if "journal" in spec else PrTreePasses(spec) if spec.get("pr_tree") else None
     code, lines = assess(name, spec["github"], verdicts, going, "journal line" if "journal" in spec else "run", tip_only, trees, spec, pr, rec)
+    if isinstance(trees, PrTreePasses):
+        rec["tree_pass"] = trees.used
     if "journal" in spec and not verdicts:
         lines.insert(0, f"  (no journal record at {JOURNAL})")
     if gate and spec.get("receipt") and code != 1:   # main's own state comes first; the head's receipt is the one more thing a pull request needs
@@ -2150,7 +2206,8 @@ def log_hidden(name, spec, action, pr, started, code, lines, rec):
                 "verdict": receipt["verdict"] if receipt else m.group(1) if m else "ERROR", "exit": code, "receipt": receipt, "hidden": rec.get("hidden", []), "cache": rec.get("cache"),
                 "reads": READS[0], "skipped": rec.get("skipped"), "passed_by": rec.get("passed_by"), "refused": rec.get("refused"),
                 "quicker": rec.get("quicker"), "handles_issues": rec.get("handles_issues"), "pin_lag": rec.get("pin_lag"), "pin_lag_error": rec.get("pin_lag_error"),
-                "squash_source": rec.get("squash_source"), "repo_settings": rec.get("repo_settings"), "repo_settings_error": rec.get("repo_settings_error")})
+                "squash_source": rec.get("squash_source"), "repo_settings": rec.get("repo_settings"), "repo_settings_error": rec.get("repo_settings_error"),
+                "tree_pass": rec.get("tree_pass"), "red_on_scoped_green": rec.get("red_on_scoped_green")})
 
 
 VERDICT_WORD = re.compile(r"^[^:]+: (GREEN|RED|UNTESTED|ERROR)\b")
@@ -2172,7 +2229,7 @@ def log_gitea(name, spec, action, pr, started, code, lines, rec):
     append_log(gitea_log_path(), row)
 
 
-def green_containing(name, sha):
+def green_containing(name, sha, tree_passes=None):
     """(exit code, lines, answer sha or None): is there a main commit whose own run finished green and that contains `sha`?
 
     Main's newest green commit is the only candidate worth asking about: any older green commit is an ancestor of it and contains less.
@@ -2181,7 +2238,10 @@ def green_containing(name, sha):
     repo = spec["github"]
     try:
         verdicts, going = github_verdicts(spec)
-        walked = first_parent_walk(repo, main_tip(repo), verdicts)
+        trees = PrTreePasses(spec) if spec.get("pr_tree") else None
+        if tree_passes is not None and trees is not None:
+            trees.used = tree_passes
+        walked = first_parent_walk(repo, main_tip(repo), verdicts, trees)
         green = walked[-1] if walked and walked[-1][2] and walked[-1][2].verdict == "pass" else None
         if green is None:
             return 1, [f"{name}: NO  no main commit has a finished green run" + ("; a run is going" if going else "") + f", so none contains {sha[:7]}"], None
@@ -2224,11 +2284,12 @@ def contains_main(argv):
         append_log(hidden_log_path(), {"ts": utc(started), "duration_ms": round((time.time() - started) * 1000), "repo": (spec.get("github") or spec.get("gitea")) if spec else None,
                                        "action": "contains", "contains": " ".join(argv)[:120], "answer": None, "verdict": "USAGE", "exit": 2, "reads": READS[0]})
         return 2
-    code, lines, found = green_containing(name, sha)
+    tree_passes = []
+    code, lines, found = green_containing(name, sha, tree_passes)
     print("\n".join(lines))
     append_log(hidden_log_path(), {"ts": utc(started), "duration_ms": round((time.time() - started) * 1000), "repo": spec["github"], "action": "contains",
                                    "contains": sha, "answer": found, "verdict": "GREEN" if code == 0 else "ERROR" if code == 2 or "ERROR" in lines[0] else "NO",
-                                   "exit": code, "reads": READS[0]})
+                                   "exit": code, "reads": READS[0], "tree_pass": tree_passes})
     return code
 
 
