@@ -1,6 +1,6 @@
 # Template: scout rules and sub-questions
 
-The research itself is the `research-method` skill's job: load it and follow its fan-out (section 7) and its five-claim spot check (section 6). This file only supplies the question, the shared rules and the five sub-questions for finding the skills. Save the filled rules as `SCOUT-RULES.md` in the research folder and tell every scout to read it.
+Used only when the caller asks to refresh the list of skills (step 3); an ordinary trial uses `skills.json` as it is. The research itself is the `research-method` skill's job: load it and follow its fan-out (section 7) and its five-claim spot check (section 6). This file only supplies the question, the shared rules and the five sub-questions for finding the skills. Save the filled rules as `SCOUT-RULES.md` in the research folder and tell every scout to read it. Give the scouts the names already in `skills.json`, so they re-read those measures and look for others.
 
 ## The shared rules (every scout reads these first)
 
@@ -41,4 +41,5 @@ Write `REPORT.md`: one table, one row per candidate, with the three measures sid
 - A candidate needs a measure from at least two of the three columns to rank above one with a single measure.
 - A monorepo's stars are marked as such and are not compared with a single skill's stars.
 - Pick the top {{N}}. Say which pick is the weakest and why (for example "by installs it would be another skill").
+- Turn the picks into rows of `skills.json` (the fields are in the rows already there). A row that is new, or whose commit moved, gets `vetted: no` until the vetting in `vetting.md` is done at the commit the row names; then `vetted: yes` with the date. A listing that is not a skill you could download (no repository) or a skill that is not a design skill stays out, and the report says why. Keep the list's order: the first five rows are a trial's default. Finish with `python3 scripts/pick_skills.py --list`.
 - Hand the frozen report to one fresh reader for the spot check of five claims, as `research-method` section 6 says. Fix what fails. Say in the report what the reader checked.

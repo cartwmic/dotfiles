@@ -9,7 +9,7 @@ One fresh agent per skill, all on the model the owner chose, all with the same b
 - `free`: "How the user does the main action is your choice. Choose it for this skill's idea, not by habit." Designers working apart tend to choose the same interaction (one trial had five designs that all used a tick on each line), so the designs may differ in look only. When they converge, say so in the report; it is a result, not a failure.
 - `assigned`: "Your interaction model is: {{THIS_DESIGNER'S_MODEL}}. Build the whole page around it." Give each designer a different model before the trial starts, written in the per-designer paragraph. For a mark-as-done action, models could be: a tick on the line; a swipe or drag to an archive; select several lines, then one action; a keyboard-first command; a long press that opens a menu. Pick models that suit the page, one per designer, none repeated.
 
-**`{{SKILL_STEPS_TO_SKIP}}`** is the per-skill list from the vetting answers: each thing the skill would have the agent run, fetch, install or write outside the folder. Designers run none of it.
+**`{{SKILL_STEPS_TO_SKIP}}`** is the row's `skip` list from `skills.json` (`pick_skills.py` prints it): each thing the skill would have the agent run, fetch, install or write outside the folder. Designers run none of it. `{{FILES_TO_READ}}` is the row's `read` list, and a row whose `outside_assets` says yes adds "use system fonts and no outside images".
 
 ## The brief (same for every designer)
 

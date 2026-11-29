@@ -23,13 +23,13 @@ class SkillFolderTest(unittest.TestCase):
         linked = set(re.findall(r"\]\(([^)#]+)\)", MD))
         for target in linked:
             self.assertTrue((SKILL / target).is_file(), target)
-        shipped = {f"references/{p.name}" for p in (SKILL / "references").glob("*.md")}
+        shipped = {f"references/{p.name}" for p in (SKILL / "references").iterdir()}
         self.assertEqual(shipped - linked, set())
         for script in CLI:
             self.assertIn(f"scripts/{script}", MD)
 
     def test_every_cli_script_prints_help_with_its_exit_codes_and_refuses_no_arguments_with_exit_2_and_a_log_line_in_its_own_log(self):
-        self.assertEqual(CLI, ["check_design.py", "log_trial.py", "shoot.py"])
+        self.assertEqual(CLI, ["check_design.py", "log_trial.py", "pick_skills.py", "shoot.py"])
         for name in CLI:
             with self.subTest(name):
                 h = support.run(name, "--help")
