@@ -1,0 +1,4 @@
+# Personal only (where the agent kit is enabled; .chezmoiignore): the Rust `lean-change` is not installed or shimmed here. The kit's `change` is the command.
+# The shared pin in config.toml stays for the work profile, which has no kit. Copies already installed stay on disk.
+[settings]
+disable_tools = ["lean-change"]

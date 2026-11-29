@@ -1,7 +1,7 @@
 #!/bin/sh
-# lean-change: the agent-kit change program (the kit's `change` workflow). Started with no argument it answers one protocol request on standard input;
+# change: the agent-kit change program (the kit's `change` workflow). Started with no argument it answers one protocol request on standard input;
 # started with a command word (setup, verify, intent-packet, review-packet, review-check, outcome-map) it runs that command.
-name=lean-change
+name=change
 . "${AGENT_KIT:-$HOME/.local/share/agent-kit}/libexec/kit.sh"
 kit_node
 kit_program workflows/change/main.js

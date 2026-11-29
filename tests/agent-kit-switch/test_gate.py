@@ -1,4 +1,4 @@
-"""The kit's wrappers, their lib and the settings file are managed on the personal profile only: without them the Rust `lean-change` stays first on PATH on the work Mac and on termux.
+"""The kit's wrappers, their lib and the settings file are managed on the personal profile only: without them the work Mac and termux keep the Rust `lean-change` and get no `workflows` or `change` command.
 
 The real chezmoi lists what it manages for each profile (`chezmoi managed`: no files written, no network). The gate is the `agent_kit_config.enabled` block of .chezmoiignore.
 """
@@ -13,19 +13,22 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests/support"))
 import source_tree  # noqa: E402
 
-KIT_FILES = {".local/share/agent-kit/bin/workflows", ".local/share/agent-kit/bin/lean-change", ".local/share/agent-kit/libexec/kit.sh", ".config/workflows/workflows.toml"}
+KIT_FILES = {".local/share/agent-kit/bin/workflows", ".local/share/agent-kit/bin/change", ".local/share/agent-kit/libexec/kit.sh", ".config/workflows/workflows.toml"}
+CHANGE_SKILL = {".local/share/agent-harness/canonical/skills/using-change/SKILL.md", ".local/share/agent-harness/canonical/skills/using-change/references/README.md"}
+OLD_SKILL = {".local/share/agent-harness/canonical/skills/using-lean-change-provider/SKILL.md", ".local/share/agent-harness/canonical/skills/using-lean-change-provider/references/README.md"}
+MISE_OFF = ".config/mise/conf.d/agent-kit.toml"   # the file that tells mise not to install the Rust lean-change: personal only
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 
 
-def managed(profile, extra=""):
+def managed(profile, extra="", kind="files"):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "chezmoi.yaml").write_text("data:\n  profile: %s\n%s" % (profile, extra))
         home = root / "home"
         home.mkdir()
         run = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(root / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(home),
-                              "managed", "--include=files", "--path-style=relative"], capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=300)
+                              "managed", "--include=" + kind, "--path-style=relative"], capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=300)
         assert run.returncode == 0, run.stderr
         return set(run.stdout.split())
 
@@ -34,6 +37,25 @@ def managed(profile, extra=""):
 class ProfileGate(unittest.TestCase):
     def test_personal_manages_the_four_files(self):
         self.assertEqual(KIT_FILES - managed("personal"), set())
+
+    def test_personal_gets_the_change_skill_and_the_mise_file_and_not_the_old_skill_or_the_old_wrapper(self):
+        files = managed("personal")
+        self.assertEqual((CHANGE_SKILL | {MISE_OFF}) - files, set())
+        self.assertEqual((OLD_SKILL | {".local/share/agent-kit/bin/lean-change"}) & files, set())
+
+    def test_the_work_profile_is_unchanged_it_keeps_the_rust_skill_and_gets_no_new_tool(self):
+        """The work profile has no kit: the new tool is installed on the personal profile only, so work keeps the Rust `lean-change`, its skill and the shared pin."""
+        files = managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()))
+        self.assertEqual(OLD_SKILL - files, set())
+        self.assertEqual((CHANGE_SKILL | {MISE_OFF}) & files, set())
+        pins = (REPO / "dot_config/mise/config.toml").read_text()
+        self.assertIn('lean-change = "github:cartwmic/loop-engine"', pins)
+        self.assertNotIn("disable_tools", pins)   # the shared config is not where lean-change is switched off
+
+    def test_the_retirement_script_runs_on_personal_and_not_on_the_work_profile(self):
+        script = "64_retire_rust_lean_change_skill.sh"
+        self.assertIn(script, managed("personal", kind="scripts"))
+        self.assertNotIn(script, managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()), kind="scripts"))
 
     def test_the_work_profile_manages_none_of_them(self):
         self.assertEqual(KIT_FILES & managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items())), set())

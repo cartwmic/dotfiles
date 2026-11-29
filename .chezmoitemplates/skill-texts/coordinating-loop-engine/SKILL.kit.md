@@ -22,7 +22,7 @@ Outcome: each driver finishes or returns a durable blocker independently of chat
 5. Observe each run passively with `workflows show RUN --view status` (the kit has no `monitor`). External execution remains
    the launching driver's responsibility, not a monitor inference. Post meaningful
    source-backed changes and needed owner decisions in the active conversation.
-   Observation authorizes no peer append, event, termination or cancellation. Runs started on the Rust engine are observed with that engine's commands (see the engine skill).
+   Observation authorizes no peer append, event, termination or cancellation.
 6. A blocked driver returns completed outcomes, retained failed outputs, unresolved
    cleanup/ownership, concrete blocker, required decision and resume references.
    Keep successful peers independent; do not restart them to unblock another.

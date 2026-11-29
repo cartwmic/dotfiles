@@ -1,11 +1,11 @@
 ---
-name: using-lean-change-provider
-description: Use when driving a lean-change run with the agent kit's `workflows` command: explore, approved intent, implement, verify with digest-bound checks, and (profile b) one fresh-context intent check and one fresh-context diff review.
+name: using-change
+description: Use when driving a change run with the agent kit's `workflows` and `change` commands: explore, approved intent, implement, verify with digest-bound checks, and (profile b) one fresh-context intent check and one fresh-context diff review.
 ---
 
-# Using the lean-change provider
+# Using the change program
 
-lean-change checks; it does not work. You do the work and append records. The provider refuses
+`change` checks; it does not work. You do the work and append records. The provider refuses
 a transition until the records for it are complete. Load the `using-loop-engine` skill for
 the commands (`start`, `show`, `append`, `event`). The `workflows` command fills in `--database` and `--config`; pass them only to use another catalog or settings file.
 
@@ -21,9 +21,9 @@ sha256, the repository path and base, the provider binary version, and what you 
 Wait for their go. Never swap the profile. A lead holding a delegated approval that covers this run (`using-loop-engine`'s `references/agent-usage.md#delegated-approval`) may start without waiting and cites that approval in the start report. Ask the owner when no delegation covers the step, or the step adds, drops or changes an approved outcome.
 
 ```sh
-lean-change setup --profile b --repo /abs/repo --principles /abs/design-principles.md > /abs/profile.json
-lean-change setup --profile c --repo /abs/repo > /abs/profile.json     # no review
-lean-change setup --profile c --repo /abs/repo --proof-path tests --proof-path ':(glob)**/*_test.go' > /abs/profile.json
+change setup --profile b --repo /abs/repo --principles /abs/design-principles.md > /abs/profile.json
+change setup --profile c --repo /abs/repo > /abs/profile.json     # no review
+change setup --profile c --repo /abs/repo --proof-path tests --proof-path ':(glob)**/*_test.go' > /abs/profile.json
 shasum -a 256 /abs/profile.json
 workflows start change - --run-id RUN --label "label" < /abs/profile.json
 ```
@@ -32,11 +32,11 @@ workflows start change - --run-id RUN --label "label" < /abs/profile.json
 a subdirectory is refused at verify and review. `--proof-path P` (repeatable) names each directory or file that
 holds the tests or journeys: a git pathspec relative to the repository root, such as `tests` or `:(glob)**/*_test.go`.
 With none, the old tree is the bare base; see the old-vs-new check below.
-The settings file (`~/.config/workflows/workflows.toml`) names the program `change` with the `lean-change` wrapper as its command, so a run is started as `start change`. `start lean-change` is refused with `unknown-workflow`.
+The settings file (`~/.config/workflows/workflows.toml`) names the program `change` with the `change` wrapper as its command, so a run is started as `start change`.
 Keep every file the run produces (profile, database, config, verification, packet) in a work directory
 `$WORK` OUTSIDE the repository: a new file inside it is an edit and makes the verification stale.
 Run `workflows show RUN` (the default view, or `--view full`) before every write and after every transition: it gives the state's instructions and the
-events you can request. The kit refuses a write to a run you have not looked at: an `append`, `event` or `terminate` after `start` is `rejected` with `run-not-observed` (exit 1, nothing written) until you have run `show`. Run `show` and send the same call again. `show --view status` is not a look. A completed `event` or `terminate` clears the look, so after each `event` run `show` again before your next write; an `append` does not clear it, so several appends in a row need one look. A `show --view full | lean-change ...` pipe is a look. Any other refusal names what is missing; fix that, do not argue with it.
+events you can request. The kit refuses a write to a run you have not looked at: an `append`, `event` or `terminate` after `start` is `rejected` with `run-not-observed` (exit 1, nothing written) until you have run `show`. Run `show` and send the same call again. `show --view status` is not a look. A completed `event` or `terminate` clears the look, so after each `event` run `show` again before your next write; an `append` does not clear it, so several appends in a row need one look. A `show --view full | change ...` pipe is a look. Any other refusal names what is missing; fix that, do not argue with it.
 
 ## The loop
 
@@ -61,10 +61,10 @@ events you can request. The kit refuses a write to a run you have not looked at:
    (a fresh session or a different model). Give them the packet unchanged:
 
    ```sh
-   workflows show RUN --view full | lean-change intent-packet > "$WORK/intent-packet.md"
+   workflows show RUN --view full | change intent-packet > "$WORK/intent-packet.md"
    ```
 
-   The reviewer returns one JSON object, after piping it through `lean-change review-check --kind intent-check` (the packet says so); append it as kind `intent-check`. `append` refuses an intent check that fails that same check and names the fix, so you never get a record you cannot edit. Each question they could not settle from the
+   The reviewer returns one JSON object, after piping it through `change review-check --kind intent-check` (the packet says so); append it as kind `intent-check`. `append` refuses an intent check that fails that same check and names the fix, so you never get a record you cannot edit. Each question they could not settle from the
    intent fails with a finding whose text is a concrete question for the owner. The kit records one intent check per
    run, the first well-formed one; a later one cannot replace it. The check carries `findings_schema: 1`: each finding has a
    `severity`, and only an effectively-blocking finding needs a disposition (see the review below). For each such finding, either change the intent (`fixed`, and append a new intent record
@@ -125,15 +125,15 @@ events you can request. The kit refuses a write to a run you have not looked at:
    that touch different files, build them at once ([Parallel builders](#parallel-builders)). Request `ready`.
 5. **verify.** Run the checks on the current tree and append what they print:
 
-   Commit before `lean-change verify` if your checkpoint decision lets you commit: the tree fingerprint includes `HEAD`, so a commit after verify makes the result stale even when no file content changed.
+   Commit before `change verify` if your checkpoint decision lets you commit: the tree fingerprint includes `HEAD`, so a commit after verify makes the result stale even when no file content changed.
 
    ```sh
-   workflows show RUN --view full | lean-change verify > "$WORK/v.json"
+   workflows show RUN --view full | change verify > "$WORK/v.json"
    workflows append RUN verification - < "$WORK/v.json"
    ```
 
    **Heavy checks run on kgate.** A check that installs, builds or runs a test suite is a heavy job and belongs on the
-   cluster, not on this machine. Add `--runner kgate`: `lean-change verify --runner kgate`. `verify` then runs each
+   cluster, not on this machine. Add `--runner kgate`: `change verify --runner kgate`. `verify` then runs each
    check, on the current tree and on the old tree, as `kgate --profile <repo>/kgate.toml -- <argv>` from that tree:
    kgate ships the tree to a pod and the check runs there. The repository needs a `kgate.toml` at its root, and the
    same profile is used for the old tree. `--kgate-profile FILE` (a path inside the repository) picks another profile,
@@ -152,7 +152,7 @@ events you can request. The kit refuses a write to a run you have not looked at:
    - The old tree is a full clone rather than a shared one, so that git works inside the pod.
 
    Run it under `run-and-wake` and end the turn, as any long job: `run-and-wake -- sh -c 'workflows show RUN --view full |
-   lean-change verify --runner kgate > "$WORK/v.json"'`. Without `--runner`, checks run on this machine as before.
+   change verify --runner kgate > "$WORK/v.json"'`. Without `--runner`, checks run on this machine as before.
 
    Request `verified`. It is refused if any criterion failed, was not run, its old runs do not meet its `old`
    expectation, or the tree changed after the run (any edit, even a comment, to a tracked or not-ignored file;
@@ -163,11 +163,11 @@ events you can request. The kit refuses a write to a run you have not looked at:
    (a fresh session or a different model), unchanged:
 
    ```sh
-   workflows show RUN --view full | lean-change review-packet > "$WORK/packet.md"
+   workflows show RUN --view full | change review-packet > "$WORK/packet.md"
    ```
 
    The reviewer returns one JSON object with `findings_schema: 1` and answers all seven questions, after piping it through
-   `lean-change review-check --kind review` (the packet says so). Append it as kind `review`. `append` refuses a review that
+   `change review-check --kind review` (the packet says so). Append it as kind `review`. `append` refuses a review that
    fails that same check, names the fix and stores nothing: send the message back to the reviewer, who returns a corrected
    record. A reviewer given as a plain string is read as an agent of that name. The kit records one review per intent, the first well-formed one; a later one cannot replace it. Any
    further review round is driver procedure: it follows `~/.local/share/agent-harness/reviewer-brief.md` and the
@@ -261,14 +261,14 @@ Verify, the old-vs-new check and the review are unchanged: they judge the merged
 A plan too big for one run is split by the driver's proposal; the owner decides by approving the parent's intent. The shapes and procedures are in `using-loop-engine`'s `references/agent-usage.md#nested-runs`. Read it before you write a parent. In short:
 
 1. **Choose the smallest form.** One run; one run with [parallel builders](#parallel-builders); a parent with child runs; or unrelated runs with no parent.
-2. **Write the parent.** A lean-change run with `hard` true: one criterion per part, each naming its approver ("owner's own words" or "delegated allowed") and carrying that approver's check line, with `old` `none`. Add joined criteria for the whole result. Verify the parent on the machine that holds the catalog.
+2. **Write the parent.** A change run with `hard` true: one criterion per part, each naming its approver ("owner's own words" or "delegated allowed") and carrying that approver's check line, with `old` `none`. Add joined criteria for the whole result. Verify the parent on the machine that holds the catalog.
 3. **Write each child.** An ordinary run. Its first constraint quotes the parent criterion word for word. Its intent is approved by the approver the parent names.
 4. **Retry inside a child.** `revise` back to `implement`; no new approval. Replace a child only when it is abandoned, and approve the updated parent intent and the new child's intent by the same approvers.
 5. **Show the owner both sides.** Put the child's intent next to the parent criterion with the read commands in the guide. The parent's outcome map is the owner's map of the whole plan.
 
 ## Outcome map
 
-At the end, make one page for the owner. It is Accountable Review's (AR) page for the run's change, with the section "What was approved and what ran" added at the top. The section comes from the run's records. `lean-change outcome-map` makes it from the show and prints HTML to stdout. It writes no file.
+At the end, make one page for the owner. It is Accountable Review's (AR) page for the run's change, with the section "What was approved and what ran" added at the top. The section comes from the run's records. `change outcome-map` makes it from the show and prints HTML to stdout. It writes no file.
 
 Write the show first: `workflows show RUN --view full > "$WORK/show-full.json"`.
 
@@ -285,7 +285,7 @@ if [ -f "$WORK/ar/index.html" ] && [ -z "$(git -C "$REPO" status --porcelain)" ]
 else
   set --
 fi
-lean-change outcome-map "$@" < "$WORK/show-full.json" > "$WORK/outcome-map.html" && open "$WORK/outcome-map.html"
+change outcome-map "$@" < "$WORK/show-full.json" > "$WORK/outcome-map.html" && open "$WORK/outcome-map.html"
 ```
 
 Run the link block only when the owner asks for a link. It publishes the file to shartifacts and prints the link to give the owner:

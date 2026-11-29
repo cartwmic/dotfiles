@@ -2,5 +2,6 @@
 # These dotfiles run Pi as the managed install in ~/.pi/agent/bin (mise task install-pi), which pi.dev/install.sh refuses to put next to a
 # mise-installed Pi. Disabling the tool keeps mise from reinstalling or updating Omarchy's copy; install-pi removes the copy that is there.
 [settings]
+# lean-change: off where the kit is enabled (agent-kit.toml says so too, but a later file's list replaces an earlier one's, so both name it).
 # Rust: these dotfiles run rustup (task install-rust), never mise's rust. A mise rust leaves shims for cargo, rustc and rustup that shadow ~/.cargo/bin.
-disable_tools = ["pi", "rust"]
+disable_tools = ["pi", "rust"{{ if (includeTemplate "agent_kit_config" . | fromJson).enabled }}, "lean-change"{{ end }}]

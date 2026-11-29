@@ -9,7 +9,7 @@ Two kinds of zsh get two kinds of mise PATH. `private_dot_zshrc.tmpl` tells them
 
 ## Why the second form exists
 
-The agent harness (T3 Code) reads PATH once, at start, by running the login shell as `zsh -ilc <print PATH and __MISE_DIFF>` with no terminal, and gives that PATH to every session and child it opens. Under full activation that PATH names `installs/<tool>/<version>`. After a pin bump the kept PATH still names the old version, so agents ran the old `loop-engine`, `lean-change`, `policy-document` and `bookends-check` until the harness restarted. A shim finds the pinned version when it runs, so a PATH that holds the shims folder stays right across pin bumps.
+The agent harness (T3 Code) reads PATH once, at start, by running the login shell as `zsh -ilc <print PATH and __MISE_DIFF>` with no terminal, and gives that PATH to every session and child it opens. Under full activation that PATH names `installs/<tool>/<version>`. After a pin bump the kept PATH still names the old version, so agents ran the old `loop-engine`, `policy-document` and `bookends-check` until the harness restarted. A shim finds the pinned version when it runs, so a PATH that holds the shims folder stays right across pin bumps.
 
 Full activation also put every tool's real folder ahead of `~/.zshenv`'s `op` shim, so the guard shim never ran in those sessions. In the command form `private_dot_zshrc.tmpl` puts the op shim and the gh wrapper first again, as `~/.zshenv` and `~/.zprofile` do. In a person's terminal `dot_config/mise/conf.d/op-shim.toml` does it (`_.path`, as `~/.config/mise/conf.d/gh-wrapper.toml` does for the wrapper), so an agent started from a terminal inherits the guard first too.
 
