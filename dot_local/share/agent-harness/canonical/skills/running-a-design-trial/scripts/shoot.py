@@ -6,7 +6,8 @@ Usage: shoot.py PAGE.html --out DIR [--size WxH ...] [--scheme light|dark|both] 
 Writes DIR/<page name>-<W>x<H>-<scheme>.png for each size and scheme (default sizes 390x844, 1000x900 and 1440x900; the first `--size`
 replaces the defaults; default scheme both). The window is exactly W x H pixels (device metrics are set, so the picture is that size) and
 `prefers-color-scheme` is emulated, so a page's dark styles show. It prints one line per picture, `ok PATH WxH scheme`, with `sideways
-scroll` added when the page is wider than the window. A page's own script runs: render only a page that `check_design.py` passed.
+scroll` added when the page is wider than the window, and ` outside request URL` for each request the page made for anything but itself, a
+`data:` or `blob:` URL (a page that loads from outside is not self-contained: the request is made even when the network is shut). A page's own script runs: render only a page that `check_design.py` passed.
 The browser is the first that exists of: `--browser`, the SHOOT_BROWSER variable, then on PATH chromium, chromium-browser, google-chrome,
 google-chrome-stable, chrome, chrome-headless-shell, microsoft-edge; then a Playwright or T3 download in the home folder, then a macOS app.
 `--find` prints which one it would use. When there is none it says so, lists where it looked, and exits 2. It drives the browser over its
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import unquote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
@@ -135,6 +137,11 @@ class Cdp:
                     return e
             self._events.append(self._read(deadline))
 
+    def take_events(self, method, session):
+        taken = [e for e in self._events if e.get("method") == method and e.get("sessionId") == session]
+        self._events = [e for e in self._events if e not in taken]
+        return taken
+
     def close(self):
         for fd in (self._to_browser, self._from_browser):
             try:
@@ -158,15 +165,18 @@ def open_session(browser, user_dir, log_path):
             target = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
             session = cdp.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
             cdp.call("Page.enable", session=session)
+            cdp.call("Network.enable", session=session)
             if no_sandbox:
                 print("shoot.py: the browser would not start with its sandbox; started again with --no-sandbox", file=sys.stderr)
             return cdp, session
-        except RuntimeError:
+        except RuntimeError as e:
             if cdp:
                 cdp.close()
             log_file.seek(0)
-            if no_sandbox or b"sandbox" not in log_file.read().lower():
-                raise
+            said = log_file.read().decode(errors="replace")
+            if no_sandbox or "sandbox" not in said.lower():
+                last = [line.strip() for line in said.splitlines() if line.strip()]
+                raise RuntimeError(f"{e}: {last[-1]}" if last else str(e)) from None
         finally:
             log_file.close()
 
@@ -178,9 +188,19 @@ def parse_size(text):
     return int(m.group(1)), int(m.group(2))
 
 
+def outside_requests(cdp, session, url):
+    seen = []
+    for e in cdp.take_events("Network.requestWillBeSent", session):
+        asked = e.get("params", {}).get("request", {}).get("url", "")
+        if asked and unquote(asked.split("#")[0]) != unquote(url) and not asked.startswith(("data:", "blob:", "about:")) and asked not in seen:
+            seen.append(asked)
+    return seen
+
+
 def render(cdp, session, url, shots):
     results = []
     for (w, h), scheme, path in shots:
+        cdp.take_events("Network.requestWillBeSent", session)
         cdp.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False}, session)
         cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": scheme}]}, session)
         cdp.call("Page.navigate", {"url": url}, session)
@@ -190,7 +210,7 @@ def render(cdp, session, url, shots):
         data = cdp.call("Page.captureScreenshot", {"format": "png"}, session)["data"]
         with open(path, "wb") as f:
             f.write(base64.b64decode(data))
-        results.append((path, w, h, scheme, scroll_w > w))
+        results.append((path, w, h, scheme, scroll_w > w, outside_requests(cdp, session, url)))
     return results
 
 
@@ -234,10 +254,11 @@ def cli(argv, stats):
     try:
         cdp, session = open_session(browser, os.path.join(scratch, "profile"), os.path.join(scratch, "browser.log"))
         try:
-            for path, w, h, scheme, sideways in render(cdp, session, url, shots):
+            for path, w, h, scheme, sideways, outside in render(cdp, session, url, shots):
                 stats["shots"] += 1
                 stats["sideways"] += sideways
-                print(f"ok {path} {w}x{h} {scheme}" + (" sideways scroll" if sideways else ""))
+                stats["outside"] = stats.get("outside", 0) + len(outside)
+                print(f"ok {path} {w}x{h} {scheme}" + (" sideways scroll" if sideways else "") + "".join(f" outside request {u[:120]}" for u in outside))
         finally:
             cdp.close()
     except (RuntimeError, OSError, KeyError) as e:

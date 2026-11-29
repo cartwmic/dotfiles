@@ -31,7 +31,7 @@ Set these first. Write them at the top of the trial's folder (`TRIAL`).
 5. **Choose the interaction switch.** Designers working apart tend to pick the same interaction, so the designs differ in look only. Either leave interaction `free` and say in the report when the designs converge, or set it `assigned` and give each designer a different interaction model before they start ([references/designer-brief.md](references/designer-brief.md) says how). Decide now; it changes what the trial can show.
 6. **Start the designers.** One fresh agent per skill, all together, all on the chosen model, each with the same brief plus its own paragraph ([references/designer-brief.md](references/designer-brief.md)). Each designer renders its page with `shoot.py`, LOOKS at every picture and fixes what is wrong before it replies. Note each start and finish time. No designer reads another's folder, an earlier mock-up or the existing product.
 7. **Check what came back.** Run `python3 scripts/check_design.py TRIAL/*/design.html`. It fails a design that is not one self-contained HTML file, loads anything from the network, or lacks the mock-up notice. A failing design goes back to its designer once, with the printed reason.
-8. **Look yourself.** Run `python3 scripts/shoot.py DESIGN --out PICTURES --size WxH ...` for each design (light and dark are both rendered) and look at the pictures. A designer's own look is not yours.
+8. **Look yourself.** Run `python3 scripts/shoot.py DESIGN --out PICTURES --size WxH ...` for each design (light and dark are both rendered) and look at the pictures. Any `outside request` line means the page is not self-contained: send it back. A designer's own look is not yours.
 9. **Put one question to the owner.** Publish each design as a page and fill [references/question-page.md](references/question-page.md): a link to each design, what was not tested, your recommendation. Say plainly that nothing was tried on a real device unless it was.
 10. **Log the numbers, once.** Run `python3 scripts/log_trial.py ...` once per trial: when the owner has answered, with `--picked yes` or `no`; or when you hand the question over unanswered, with `--picked pending`, and then do not log it again. One trial, one line.
 
@@ -40,7 +40,7 @@ Set these first. Write them at the top of the trial's folder (`TRIAL`).
 Run each with `python3 -I scripts/<name>.py --help` first; every one prints its exit codes.
 
 - `scripts/pick_skills.py`: reads the list (`references/skills.json`), refuses a skill that is not vetted, and prints each chosen skill's repository, pinned commit, files to read and things not to run. `--list` checks the whole file.
-- `scripts/check_design.py`: the self-contained check. Static: a URL built at run time is not seen.
+- `scripts/check_design.py`: the self-contained check. Static: a URL built at run time is not seen; `shoot.py` prints `outside request URL` for every request a page makes while it renders, which catches those.
 - `scripts/shoot.py`: finds a headless browser (it says where it looked when there is none; `--find` prints the one it would use), and renders a page at the sizes you give, light and dark. It runs the page's own script, so render only a page that passed the check.
 - `scripts/log_trial.py`: one line of measures for a finished trial.
 - `scripts/runlog.py`, `scripts/logged.py`: the log writer the other four share.

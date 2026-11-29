@@ -71,8 +71,24 @@ class ShootTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         line = support.log_lines()[before:][0]
         self.assertEqual((line["outcome"], line["shots"]), ("failed", 0))
-        self.assertTrue(line["cause"].strip())
+        self.assertIn("cannot start: no display", line["cause"])
         self.assertIn(line["cause"], r.stderr)
+
+    def test_a_request_to_anything_but_the_page_itself_is_reported_and_counted(self):
+        folder, page, browser, env, _ = setup(FAKE_REQUESTS="https://fonts.example.com/css,file:///elsewhere/app.js")
+        before = len(support.log_lines())
+        r = support.run("shoot.py", page, "--out", folder / "pics", "--size", "390x844", "--scheme", "light", "--browser", browser, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("outside request https://fonts.example.com/css", r.stdout)
+        self.assertIn("outside request file:///elsewhere/app.js", r.stdout)
+        self.assertNotIn("data:text", r.stdout)
+        self.assertEqual(r.stdout.count("outside request"), 2)
+        self.assertEqual(support.log_lines()[before:][0]["outside"], 2)
+
+    def test_a_page_that_asks_for_nothing_else_has_no_outside_request(self):
+        folder, page, browser, env, _ = setup()
+        r = support.run("shoot.py", page, "--out", folder / "pics", "--size", "390x844", "--scheme", "light", "--browser", browser, env=env)
+        self.assertNotIn("outside request", r.stdout)
 
     def test_with_no_browser_it_refuses_and_lists_where_it_looked(self):
         folder, page, _, _, _ = setup()
@@ -119,6 +135,21 @@ class ShootTest(unittest.TestCase):
                 r = support.run("shoot.py", *args, env=env)
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertFalse((folder / "p").exists())
+
+    def test_a_real_browser_reports_a_load_that_a_script_makes_at_run_time(self):
+        real = {"HOME": support.REAL_HOME}
+        if support.run("shoot.py", "--find", env=real).returncode != 0:
+            self.skipTest("no headless browser on this machine")
+        folder = support.scratch_dir()
+        page = folder / "design.html"
+        page.write_text("<!doctype html><p>x</p><script>var i = new Image(); i.src = 'https://' + 'assets.invalid/a.png'; document.body.append(i);</script>", encoding="utf-8")
+        r = support.run("shoot.py", page, "--out", folder / "pics", "--size", "390x844", "--scheme", "light", env=real)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("outside request https://assets.invalid/a.png", r.stdout)
+        plain = folder / "plain.html"
+        plain.write_text("<!doctype html><p>x</p>", encoding="utf-8")
+        r = support.run("shoot.py", plain, "--out", folder / "pics", "--size", "390x844", "--scheme", "light", env=real)
+        self.assertNotIn("outside request", r.stdout)
 
     def test_a_real_browser_makes_pictures_of_the_asked_size_and_the_dark_one_differs(self):
         real = {"HOME": support.REAL_HOME}

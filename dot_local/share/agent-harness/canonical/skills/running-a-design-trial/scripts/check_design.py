@@ -8,12 +8,14 @@ Fails a design when it:
     <track>, <input type=image> or an SVG <image>, <use> or <feImage> whose src, href, xlink:href, data or srcset is not a `data:` URL
     (a `#fragment` is inside the file and passes); a <base href>; a CSS @import or url() (in a <style> block or a style attribute) that
     is not a `data:` URL or a `#fragment`; a fetch(), XMLHttpRequest .open(), WebSocket, EventSource, sendBeacon(), import(),
-    importScripts(), a static `import "x"` or `import a from "x"` / `export ... from "x"`, a `.src`, `.srcset` or `.poster` assignment, or a
-    setAttribute("src" | "srcset" | "poster" | "data", ...) whose string argument is not a `data:` or `blob:` URL and not a bare
-    `#fragment`. Plain <a href> links are navigation, not loads, and pass;
+    importScripts(), a static `import "x"` or `import a from "x"` / `export ... from "x"`, a `.src`, `.srcset` or `.poster` assignment, a
+    setAttribute("src" | "srcset" | "poster" | "data", ...), markup written in script (`<img src="...">`), a url() in script, or an
+    attribute holding url() (an SVG `fill`), whose string is not a `data:` or `blob:` URL and not a bare `#fragment`; script in an
+    `on...` attribute is read as script. Plain <a href> links are navigation, not loads, and pass;
   - lacks the mock-up notice: the file must contain TEXT somewhere (default `Mock-up:`, matched as written, anywhere in the file, so a
     notice that a script fills in passes). `--no-notice` skips this check, for a design that is not a mock-up.
-The check is static. A URL built at run time (`"https:" + "//host"`) is not seen: say so when you report. Prints one line per design,
+The check is static. A URL built at run time (`"https:" + "//host"`) is not seen; `shoot.py` reports every outside request the page makes
+while it renders, which catches what runs. Say what you checked when you report. Prints one line per design,
 `PASS path bytes=N` or `FAIL path bytes=N: reason; reason`, and a summary line. The log line names each failing design and its reasons.
 Exit codes: 0 every design passes; 1 at least one fails; 2 bad input (no file given, or an option that does not parse).
 """
@@ -29,7 +31,7 @@ from logged import logged  # noqa: E402
 
 DEFAULT_NOTICE = "Mock-up:"
 LOADING_ATTRS = {
-    "script": ("src",), "link": ("href",), "img": ("src", "srcset"), "source": ("src", "srcset"), "video": ("src", "poster"),
+    "script": ("src", "href", "xlink:href"), "link": ("href",), "img": ("src", "srcset"), "source": ("src", "srcset"), "video": ("src", "poster"),
     "audio": ("src",), "iframe": ("src",), "embed": ("src",), "object": ("data",), "track": ("src",), "base": ("href",),
     "image": ("href", "xlink:href"), "use": ("href", "xlink:href"), "feimage": ("href", "xlink:href"),
 }
@@ -43,8 +45,10 @@ JS_CALLS = [
     ("sendBeacon", re.compile(r"""\bsendBeacon\s*\(\s*(['"`])(.*?)\1""", re.S)),
     ("import()", re.compile(r"""\bimport\s*\(\s*(['"`])(.*?)\1""", re.S)),
     ("importScripts", re.compile(r"""\bimportScripts\s*\(\s*(['"`])(.*?)\1""", re.S)),
-    ("import", re.compile(r"""\bimport\s+(['"`])(.*?)\1""", re.S)),
-    ("import", re.compile(r"""\b(?:import|export)\b[^;"'`]*?\bfrom\s+(['"`])(.*?)\1""", re.S)),
+    ("import", re.compile(r"""\bimport\s*(['"`])(.*?)\1""", re.S)),
+    ("import", re.compile(r"""\b(?:import|export)\b[^;"'`]*?\bfrom\s*(['"`])(.*?)\1""", re.S)),
+    ("url() in script", re.compile(r"""\burl\(\s*(['"]?)((?:https?:)?//[^'")\s]*)""")),
+    ("markup in script", re.compile(r"""<(?:img|script|source|video|audio|iframe|embed|object|track|image|use|input|link)\b[^>]*?\s(?:src|srcset|poster|data|href|xlink:href)\s*=\s*\\?(['"])(.*?)\1""", re.S | re.I)),
     ("assigned src", re.compile(r"""\.(?:src|srcset|poster)\s*=\s*(['"`])(.*?)\1""", re.S)),
     ("setAttribute", re.compile(r"""\.setAttribute\s*\(\s*['"](?:src|srcset|poster|data)['"]\s*,\s*(['"`])(.*?)\1""", re.S)),
 ]
@@ -56,7 +60,7 @@ def inline_ok(url):
 
 
 def srcset_urls(value):
-    return [part.strip().split()[0] for part in value.split(",") if part.strip()]
+    return re.findall(r"""(?:^|,)\s*(data:\S*|[^\s,]+)""", value)
 
 
 class Finder(HTMLParser):
@@ -78,8 +82,11 @@ class Finder(HTMLParser):
                         self.loads.append(f"<{tag} {name}> loads {url.strip()[:60]}")
         if tag == "input" and a.get("type", "").lower() == "image" and a.get("src", "").strip() and not inline_ok(a["src"]):
             self.loads.append(f"<input src> loads {a['src'].strip()[:60]}")
-        if "style" in a:
-            self.css.append(a["style"])
+        for name, value in a.items():
+            if name.startswith("on"):
+                self.js.append(value)
+            elif name == "style" or "url(" in value.lower():
+                self.css.append(value)
         if tag in ("style", "script"):
             self._in = tag
 

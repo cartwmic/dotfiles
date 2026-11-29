@@ -64,6 +64,8 @@ while True:
             result = {{"data": "{png}"}}
         send({{"id": mid, "result": result}})
         if method == "Page.navigate":
+            for asked in [params["url"], "data:text/plain,x"] + [u for u in os.environ.get("FAKE_REQUESTS", "").split(",") if u]:
+                send({{"method": "Network.requestWillBeSent", "sessionId": "S1", "params": {{"request": {{"url": asked}}}}}})
             send({{"method": "Page.loadEventFired", "sessionId": "S1", "params": {{}}}})
 '''
 
