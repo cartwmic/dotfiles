@@ -187,7 +187,7 @@ class FeedTest(unittest.TestCase):
         rig.put("owner.json", [olrow(1, "fyi"), olrow(2, "waiting"), olrow(3, "corrected"), olrow(4, "decided"), olrow(5, "running"), olrow(6, "done"), olrow(7, "done", days=15)])
         self.assertEqual(rig.once().returncode, 0)
         lines = rig.lines
-        self.assertEqual(sorted(lines), ["ask:1", "ask:3", "ol:1", "ol:2", "ol:3", "ol:4", "ol:5", "ol:6"])
+        self.assertEqual(list(lines), ["ask:1", "ask:3", "ol:1", "ol:2", "ol:3", "ol:4", "ol:5", "ol:6"], "asks oldest first, then owner lines newest first")
         self.assertEqual((lines["ask:1"]["kind"], lines["ask:1"]["title"], lines["ask:1"]["link_url"], lines["ask:1"]["detail"]), ("need", "Question 1?", "https://pages.example/a/1", "Recommendation 1. See"))
         self.assertEqual(lines["ask:3"]["link_url"], "https://pages.example/v/3")
         self.assertEqual(lines["ol:1"]["kind"], "know")
@@ -229,7 +229,11 @@ class FeedTest(unittest.TestCase):
         self.assertEqual(len(rig2.gh_calls()), 1)
         reads = rig2.state / "status-page" / "gh-reads.json"
         data = json.loads(reads.read_text())
-        data["pr:o/r#1"]["tried_at"] -= 301
+        data["pr:o/r#1"]["tried_at"] -= 290
+        reads.write_text(json.dumps(data))
+        rig2.once()
+        self.assertEqual(len(rig2.gh_calls()), 1, "not yet five minutes")
+        data["pr:o/r#1"]["tried_at"] -= 11
         reads.write_text(json.dumps(data))
         rig2.put("gh.json", {"pr view 1": "BROKEN"})
         rig2.once()
@@ -238,6 +242,14 @@ class FeedTest(unittest.TestCase):
         self.assertEqual(line["tag"], "seen")
         self.assertIn("could not be read at", line["source"])
         self.assertEqual(rig2.log()[-1]["gh_unreadable"], 1)
+        # a running line and its later done line name one pull request: one read for both
+        rig3 = Rig()
+        self.addCleanup(rig3.close)
+        rig3.put("gh.json", {"pr view 5": "OPEN"})
+        rig3.put("owner.json", [olrow(1, "running", ref=pr(5)), olrow(2, "done", ref=pr(5))])
+        rig3.once()
+        self.assertEqual(len(rig3.gh_calls()), 1)
+        self.assertEqual(rig3.log()[-1]["gh_calls"], 1)
         # never read and unreadable: reported only
         rig2.put("owner.json", [olrow(2, "done", ref=pr(2))])
         rig2.once()
@@ -281,8 +293,16 @@ class FeedTest(unittest.TestCase):
         first = dict(rig.lines)
         rig.once()
         self.assertEqual({k: v["rev"] for k, v in rig.lines.items()}, {k: v["rev"] for k, v in first.items()}, "only the time of a run changed")
-        rig.put("asks.json", [ask(1, revised_at=stamp())])
+        # a brief GitHub failure keeps the last known state, so the line's rev does not flip
         reads = rig.state / "status-page" / "gh-reads.json"
+        data = json.loads(reads.read_text())
+        data["pr:o/r#1"]["tried_at"] -= 301
+        reads.write_text(json.dumps(data))
+        rig.put("gh.json", {"pr view 1": "BROKEN"})
+        rig.once()
+        self.assertEqual(rig.log()[-1]["gh_unreadable"], 1)
+        self.assertEqual(rig.lines["ol:1"]["rev"], first["ol:1"]["rev"])
+        rig.put("asks.json", [ask(1, revised_at=stamp())])
         data = json.loads(reads.read_text())
         data["pr:o/r#1"]["tried_at"] -= 301
         reads.write_text(json.dumps(data))
@@ -290,6 +310,11 @@ class FeedTest(unittest.TestCase):
         rig.once()
         self.assertNotEqual(rig.lines["ask:1"]["rev"], first["ask:1"]["rev"])
         self.assertNotEqual(rig.lines["ol:1"]["rev"], first["ol:1"]["rev"])
+        # a reopened ask changes only updated_at; it must come back
+        before = rig.lines["ask:1"]["rev"]
+        rig.put("asks.json", [ask(1, revised_at=stamp(), updated_at=stamp(datetime.timedelta(minutes=-3)))])
+        rig.once()
+        self.assertNotEqual(rig.lines["ask:1"]["rev"], before)
 
     def test_log_line(self):
         rig = self.rig
@@ -310,14 +335,16 @@ class FeedTest(unittest.TestCase):
         log.parent.mkdir(parents=True)
         ts = (NOW - datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
         rows = [{"ts": ts, "action": "once", "outcome": "ok", "lines": 20, "check_failed": 1, "gh_calls": 10, "duration_s": 3.0}]
-        log.write_text("\n".join(json.dumps(r) for r in rows))
+        log.write_text("".join(json.dumps(r) + "\n" for r in rows))
         r = rig.feed("--report")
         self.assertEqual(r.returncode, 0, r.stdout)
         rows.append({**rows[0], "check_failed": 3, "gh_calls": 55, "duration_s": 21.0})
-        log.write_text("\n".join(json.dumps(r) for r in rows))
+        log.write_text("".join(json.dumps(r) + "\n" for r in rows))
         r = rig.feed("--report")
         self.assertEqual(r.returncode, 1)
         self.assertEqual([l.endswith("OVER") for l in r.stdout.splitlines()], [True, True, True])
+        last = rig.log()[-1]
+        self.assertEqual((last["action"], last["outcome"], last["exit"], last["gh_calls_hour"]), ("report", "failed", 1, 65))
 
     def test_loop_start_stop(self):
         rig = self.rig

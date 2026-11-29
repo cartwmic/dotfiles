@@ -244,7 +244,8 @@ def once():
             if key not in reads:
                 reads[key] = ledger_state(ref["type"], str(ref["value"]), stats)
         elif ref.get("type") in FINAL and REF[ref["type"]].match(str(ref["value"])):
-            github.append(key)
+            if key not in github:  # a running line and its later done line name one pull request: read it once
+                github.append(key)
     reads = {k: v for k, v in reads.items() if v}
     reads.update(update_reads(github, stats, started))
     open_asks = sorted((a for a in asks if a.get("state") == "open"), key=lambda a: (a["at"], a["id"]))
@@ -326,6 +327,7 @@ def report():
     print(f"failed checks: {failed} of {lines} lines in the last 24 hours (limit: 1 in {LIMITS['failed_share']})" + (" OVER" if over[0] else ""))
     print(f"slowest run: {slowest} seconds in the last 24 hours (limit: {LIMITS['run_seconds']})" + (" OVER" if over[1] else ""))
     print(f"gh calls: {calls} in the last hour (limit: {LIMITS['gh_calls_hour']})" + (" OVER" if over[2] else ""))
+    log_run("feed.py", "report", "failed" if any(over) else "ok", exit=1 if any(over) else 0, lines=lines, check_failed=failed, slowest_s=slowest, gh_calls_hour=calls)
     return 1 if any(over) else 0
 
 

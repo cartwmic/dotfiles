@@ -33,6 +33,8 @@ Each run:
 3. Re-reads each `ask` and `decision` reference from the ledger every run. It reads `pr`, `issue` and `tag` references from GitHub at most every 5 minutes, never again for a finished pull request or issue, at most 20 `gh` calls a run and 30 seconds in all. The re-read state is kept in `gh-reads.json` in the state folder.
 4. Writes `lines` on every run, so the page's "as at" time is the feed's last run.
 
+A reference is `{"type": …, "value": …}`. The value is `OWNER/REPO#N` for `pr` and `issue`, `OWNER/REPO@TAG` for `tag`, and the bare number as a string for `ask` and `decision`. Any other form (a pull request URL, say) is not read: the line shows "Reported only", with no link and no check.
+
 Source tags: **Seen at the source** (an ask, or a reference that was re-read), **Reported only** (an owner line with no reference that can be re-read) and **Check failed** (a `done` line whose reference says otherwise: a pull request not merged, an issue not closed, a tag missing, an ask not answered, a decision voided). An unreadable source keeps the old state, and the line says so.
 
 Order: asks oldest first; owner lines newest first, grouped by kind on the page. `fyi` shows as "You should know".

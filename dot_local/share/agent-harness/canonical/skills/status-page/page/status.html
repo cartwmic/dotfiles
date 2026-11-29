@@ -486,7 +486,6 @@ function render(){
   }
   $('archive').innerHTML = a;
 
-  // Legend count.
   var failed = ITEMS.filter(function(it){ return it.check === 'failed'; }).length;
   $('failn').textContent = failed ? plural(failed, 'line', 'lines') + ' today.' : 'None today.';
   if(!document.querySelector('.row[tabindex="0"], .need[tabindex="0"]')){
