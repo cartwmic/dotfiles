@@ -154,7 +154,7 @@ Fix a finding that passes all four. **Name the failed test:** decline a finding 
 
 A plan too big for one run can be split into a parent run and child runs without any change to the kit. The parent is an ordinary run whose per-part checks read each child. Two context records link them. [Nested runs](references/agent-usage.md#nested-runs) owns the record shapes, the two per-part check lines and the procedures; this is the command's side of them.
 
-- Link with `append`: a `child-run` record on the parent and a `parent-run` record on the child. The kit stores and pages them and checks neither.
+- Link with `append`: a `child-run` record on the parent and a `parent-run` record on the child. Run `show` on each run just before you append to it (a new child has not been looked at, and the parent's look is cleared by any `event` on it). The kit stores and pages the records and checks neither.
 - Start each child with `start change - --run-id PARENT.part-N < profile.json`. A run id cannot be reused, so a replacement child gets a new id.
 - End an abandoned child as under Ending a run above: the stop decision, then an `external-close-note` that names the replacement, then `terminate`.
 - Stopping a parent leaves its children as they are. Stop each one.
@@ -190,7 +190,7 @@ Process exit, schema validity and semantic acceptance are separate claims.
 
 ## Runs still on the Rust engine
 
-A run that was started with `loop-engine` stays on it. Keep using its commands, its catalog (`~/.local/share/loop-engine/loop.db`) and its settings file, and the `loop-engine` binary pinned by mise. `lean-change` on this machine is the kit's wrapper now, not the Rust binary; on a Rust run its `verify` printed the same record in the one run that was compared; the kit cannot open that catalog. `policy-document` runs also stay on the Rust engine: the kit's `workflows` refuses that program (`host-invalid-response`, "describe answer `capture` is not supported"). Do not start new change runs on the Rust engine.
+A run that was started with `loop-engine` stays on it. Keep using its commands, its catalog (`~/.local/share/loop-engine/loop.db`) and its settings file, and the `loop-engine` binary pinned by mise. The kit cannot open that catalog. `lean-change` on this machine is the kit's wrapper now, not the Rust binary. For a Rust run keep piping the Rust `loop-engine --json show RUN --view full` into `lean-change intent-packet`, `review-packet` or `verify` as before: the kit's program reads the same record (checked once, for `verify`, on one run). If its answer ever looks wrong for a Rust run, stop and ask the lead. `policy-document` runs also stay on the Rust engine: the kit's `workflows` refuses that program (`host-invalid-response`, "describe answer `capture` is not supported"). Do not start new change runs on the Rust engine.
 
 The differences, once: the Rust engine asked for `--json`, took `@FILE` inputs, took `start --id RUN lean-change @FILE "label"` where the kit takes `start change - --run-id RUN --label "label"`, answered `result.run.id` where the kit answers `result.run_id`, read a record with `read --kind record --id ID` where the kit takes `--record-id ID`, and refused a write on a run you had not observed (the kit does too: see Look before you write). Its words, word for word:
 
