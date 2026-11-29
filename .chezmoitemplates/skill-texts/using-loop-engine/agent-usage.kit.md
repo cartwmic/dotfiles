@@ -4,12 +4,12 @@
 
 Commands: `start`, `list`, `show`, `append`, `event`, `history`, `terminate` and `read`. The kit has no `explore`, `monitor` or `reclaim`. Every call prints one JSON line.
 
-`list` accepts optional `--lifecycle active|final|terminated`, `--label TEXT` and `--workflow NAME` filters; with none, every run is listed. `read` kinds are `history`, `context` and `record`. `read RUN --kind context [--record-kind KIND] [--cursor N] [--limit N]` pages headers of the run's context records (`id`, `kind`, `sequence`, `data_bytes` and top-level scalar fields) without transcripts; `read RUN --kind record --record-id ID [--pointer POINTER]` returns that record exactly as full show lists it, or a JSON Pointer slice of it (for example `/data/findings`). `history` entries that add context carry `context_kind`. A closed pipe (`| head`) ends output quietly.
+`list` accepts optional `--lifecycle active|final|terminated`, `--label TEXT` and `--workflow NAME` filters (a change run's workflow is named `lean-change`, not `change`); with none, every run is listed. `read` kinds are `history`, `context` and `record`. `read RUN --kind context [--record-kind KIND] [--cursor N] [--limit N]` pages headers of the run's context records (`id`, `kind`, `sequence`, `data_bytes` and top-level scalar fields) without transcripts; `read RUN --kind record --record-id ID [--pointer POINTER]` returns that record exactly as full show lists it, or a JSON Pointer slice of it (for example `/data/findings`). `history` entries that add context carry `context_kind`. A closed pipe (`| head`) ends output quietly.
 
 The `workflows` wrapper fills in the catalog and the settings file; pass `--database` and `--config` yourself only for another catalog. Never use a user catalog for tests. `workflows --help` and `workflows COMMAND --help` give exact arguments. The kit does not refuse a write on a run you have not observed: run `show` before every `append`, `event` or `terminate`, and again after each transition.
 ## External-driver loop
 
-The kit stores and evaluates workflow state; it never executes agents, advisors or proof commands. The driver may use any agents or harness. "The driver" is the one agent that drives a run through the CLI and owns progression; checkout-root `AGENTS.md` (External work, Terms) fixes the word for this repository, and there is no separate "run driver".
+The kit stores and evaluates workflow state; it never executes agents, advisors or proof commands. The driver may use any agents or harness. "The driver" is the one agent that drives a run through the CLI and owns progression; there is no separate "run driver".
 
 1. Inspect action/full `show` and provider `commission`. Early commissions return `missing_inputs`; supply those inputs before treating a commission as ready.
 2. Do the work externally. Reviewers return judgments; the driver runs deterministic checks and owns progression.

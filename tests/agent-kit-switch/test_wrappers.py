@@ -90,7 +90,7 @@ class Wrappers(unittest.TestCase):
         link.parent.mkdir()
         link.symlink_to(rig.base / "bin" / "lean-change")
         env = {"HOME": str(rig.home), "AGENT_KIT_NODE": str(rig.node), "FAKE_NODE_LOG": str(rig.log), "PATH": "/usr/bin:/bin"}
-        done = subprocess.run([str(link), "verify"], capture_output=True, text=True, env=env, timeout=60)
+        done = subprocess.run([str(link), "verify"], capture_output=True, text=True, env=env, timeout=60, stdin=subprocess.DEVNULL)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(rig.log.read_text().splitlines()[:3], [FLAG, str(rig.dist / "change/main.js"), "verify"])
 
@@ -100,6 +100,42 @@ class Wrappers(unittest.TestCase):
         done, _ = rig.run("lean-change")
         self.assertEqual(done.returncode, 3)
         self.assertIn("change/main.js", done.stderr)
+
+
+    def test_a_refusal_leaves_one_json_line_in_the_wrapper_log(self):
+        import json
+        rig = Rig(self)
+        (rig.dist / "cli.js").unlink()
+        (rig.dist / "change/main.js").unlink()
+        for name in ("workflows", "lean-change"):
+            rig.run(name, "list")
+        lines = (rig.home / ".local/state/agent-kit/wrapper.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        records = [json.loads(l) for l in lines]
+        self.assertEqual([r["wrapper"] for r in records], ["workflows", "lean-change"])
+        for r in records:
+            self.assertEqual(r["outcome"], "refused")
+            self.assertRegex(r["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertIn("cli.js", records[0]["reason"])
+        self.assertIn("change/main.js", records[1]["reason"])
+
+    def test_an_old_node_is_refused_and_logged(self):
+        import json
+        rig = Rig(self)
+        rig.node.write_text("#!/bin/sh\necho 20.1.0\n")
+        done, _ = rig.run("workflows", "list")
+        self.assertEqual(done.returncode, 3)
+        self.assertIn("too old", json.loads((rig.home / ".local/state/agent-kit/wrapper.jsonl").read_text().splitlines()[0])["reason"])
+
+    def test_a_log_that_cannot_be_written_never_changes_the_exit(self):
+        rig = Rig(self)
+        (rig.dist / "cli.js").unlink()
+        blocker = rig.root / "blocker"
+        blocker.write_text("a file, not a folder")
+        env = {"HOME": str(rig.home), "AGENT_KIT_NODE": str(rig.node), "FAKE_NODE_LOG": str(rig.log), "PATH": "/usr/bin:/bin", "XDG_STATE_HOME": str(blocker)}
+        done = subprocess.run([str(rig.base / "bin" / "workflows"), "list"], capture_output=True, text=True, env=env, timeout=60, stdin=subprocess.DEVNULL)
+        self.assertEqual(done.returncode, 3)
+        self.assertIn("cli.js", done.stderr)
 
 
 if __name__ == "__main__":

@@ -106,7 +106,7 @@ execution information is unknown, not success.
 ## Resuming after compaction or a handoff
 
 Read in this order; stop when you can name the next action.
-1. Find the run: `workflows list --lifecycle active --label PART` (also `--workflow NAME`). A driver's directory name is not the run ID; use `result[].id`.
+1. Find the run: `workflows list --lifecycle active --label PART` (also `--workflow NAME`; a change run's workflow is named `lean-change` there, so `--workflow lean-change`). A driver's directory name is not the run ID; use `result[].id`.
 2. Orient cheaply: `workflows show RUN --view status`.
 3. Read what is owed with `workflows show RUN` (action view).
 4. See what happened: `workflows read RUN --kind history --limit 20`. Context entries carry `context_kind`.
@@ -178,7 +178,7 @@ Process exit, schema validity and semantic acceptance are separate claims.
 
 ## Runs still on the Rust engine
 
-A run that was started with `loop-engine` stays on it. Keep using its commands, its catalog (`~/.local/share/loop-engine/loop.db`) and its settings file, and the `loop-engine` and `lean-change` binaries pinned by mise; the kit cannot open that catalog. `policy-document` runs also stay on the Rust engine: the kit's `workflows` refuses that program (`host-invalid-response`, "describe answer `capture` is not supported"). Do not start new change runs on the Rust engine.
+A run that was started with `loop-engine` stays on it. Keep using its commands, its catalog (`~/.local/share/loop-engine/loop.db`) and its settings file, and the `loop-engine` binary pinned by mise. `lean-change` on this machine is the kit's wrapper now, not the Rust binary; on a Rust run its `verify` printed the same record in the one run that was compared; the kit cannot open that catalog. `policy-document` runs also stay on the Rust engine: the kit's `workflows` refuses that program (`host-invalid-response`, "describe answer `capture` is not supported"). Do not start new change runs on the Rust engine.
 
 The differences, once: the Rust engine asked for `--json`, took `@FILE` inputs, took `start --id RUN lean-change @FILE "label"` where the kit takes `start change - --run-id RUN --label "label"`, answered `result.run.id` where the kit answers `result.run_id`, read a record with `read --kind record --id ID` where the kit takes `--record-id ID`, and refused a write on a run you had not observed. Its words, word for word:
 
