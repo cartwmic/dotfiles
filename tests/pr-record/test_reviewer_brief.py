@@ -71,5 +71,37 @@ class DogfoodFindingTests(unittest.TestCase):
         self.assertIn("a plan, design or brief gates a change on a trial", contract)  # the same documents as the rule's "plan, design and brief"
 
 
+class DeletedChecksReviewerBriefTests(unittest.TestCase):
+    """A change that deletes or replaces a check must name the rule the check held and the test that now holds it; a "nothing weakened" claim is read against the removed text."""
+
+    BRIEF = (HARNESS / "reviewer-brief.md").read_text(encoding="utf-8")
+
+    def test_rule_and_replacement_named_or_blocking(self):
+        self.assertIn("For each check (test, assertion or guard) the diff deletes or replaces, quote the rule that check enforced and name the test that now enforces it.", self.BRIEF)
+        self.assertIn("If you can name neither, that is a blocking finding", self.BRIEF)
+        self.assertIn("the rule can now break with every test green", self.BRIEF)
+
+    def test_claim_checked_against_removed_text(self):
+        self.assertIn('Check any "nothing weakened" or similar claim against the removed test text itself (the diff\'s removed lines), not the author\'s summary.', self.BRIEF)
+
+    def test_design_note_clause(self):
+        self.assertIn("In a design or plan review, the same holds for each check the note says it deletes or replaces.", self.BRIEF)
+
+
+class DeletedChecksPlanReviewTests(unittest.TestCase):
+    """The plan-review skill (the design-review brief) asks the same in Pass 1, which always applies."""
+
+    SKILL = (HARNESS / "canonical/skills/review-plans/SKILL.md").read_text(encoding="utf-8")
+
+    def test_rule_and_replacement_named_or_p1(self):
+        self.assertIn("For each check (test, assertion or guard) the plan deletes or replaces, quote the rule that check enforced and name the test that now enforces it;", self.SKILL)
+        self.assertIn("if you can name neither, that is a P1 finding and the verdict is `needs revision`.", self.SKILL)
+        pass1 = self.SKILL.split("- Pass 1:")[1].split("- Pass 2:")[0]
+        self.assertIn("name the test that now enforces it", pass1)  # in Pass 1, which always applies, not in a skippable checklist section
+
+    def test_claim_checked_against_removed_text(self):
+        self.assertIn('Check any "nothing weakened" or similar claim against the removed test text itself, not the author\'s summary.', self.SKILL)
+
+
 if __name__ == "__main__":
     unittest.main()
