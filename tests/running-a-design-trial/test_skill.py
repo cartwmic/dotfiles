@@ -40,6 +40,16 @@ class SkillFolderTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 2, r.stdout)
                 self.assertEqual([(l["script"], l["outcome"]) for l in support.log_lines()[before:]], [(name, "refused")])
 
+    def test_an_option_the_script_refuses_has_a_reason_in_its_log_line(self):
+        for name in CLI:
+            with self.subTest(name):
+                before = len(support.log_lines())
+                r = support.run(name, "--no-such-option")
+                self.assertEqual(r.returncode, 2, r.stdout)
+                line = support.log_lines()[before:][0]
+                self.assertEqual(line["outcome"], "refused")
+                self.assertTrue(line["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

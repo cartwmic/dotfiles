@@ -19,7 +19,8 @@ Usage: check_design.py DESIGN.html [DESIGN.html ...] [--notice TEXT | --no-notic
   itself, a `data:`, `blob:` or `about:` address fails the design and is named, and so does a WebSocket. A design that hangs, does not
   finish loading in 15 seconds (`--load-seconds N` changes the 15) or navigates away stops its own watch only: what it had asked for before is still reported (and fails it),
   otherwise it is UNCHECKED with that reason, and the next design gets a fresh browser. NOT seen: a load that a timer later than the
-  watch, a click, a scroll or a window size you did not give starts; a connection that is not a request (preconnect, WebRTC). Say so
+  watch, a click, a scroll or a window size you did not give starts; a load only a print, hover or high-resolution (device scale above 1) rule asks
+  for, since only screen media at device scale 1 are tried; a connection that is not a request (preconnect, WebRTC). Say so
   when you report.
 Prints one line per design: `PASS path bytes=N`; `FAIL path bytes=N: reason; reason`; or `UNCHECKED path bytes=N: structure passes; not
 checked at run time: WHY` when no browser could be used (or with --structural-only). UNCHECKED is not a pass. A summary line follows.
@@ -38,6 +39,7 @@ from html.parser import HTMLParser
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 from logged import logged  # noqa: E402
+from refuse import ReasonParser  # noqa: E402
 import shoot  # noqa: E402
 
 DEFAULT_NOTICE = "Mock-up:"
@@ -116,12 +118,14 @@ def problems(text, notice):
 
 
 class Watcher:
-    """One headless browser at a time, started when a design needs it and started again after a design that left it unusable."""
+    """One headless browser at a time, started when a design needs it and started again after a design that left it unusable (hung or gone).
+
+    `why` is set only when no design can be run at all (no browser, or --structural-only)."""
 
     def __init__(self, browser, structural_only, idle_ms, views, step_s):
         self.browser, self.cdp, self.session, self.idle_ms, self.views, self.step_s = browser, None, None, idle_ms, views, step_s
         self.scratch = None
-        self.why = None  # set only when no design can be run at all
+        self.why = None
         if structural_only:
             self.why = "--structural-only was given"
         elif not browser:
@@ -144,7 +148,7 @@ class Watcher:
         except (OSError, KeyError) as e:
             asked, why = [], type(e).__name__
         if why:
-            self.close()  # the page may have left the browser hung or gone: the next design gets a fresh one
+            self.close()
         return asked, why
 
     def close(self):
@@ -156,7 +160,7 @@ class Watcher:
 
 
 def cli(argv, stats):
-    ap = argparse.ArgumentParser(prog="check_design.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = ReasonParser(stats, prog="check_design.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("designs", nargs="+")
     ap.add_argument("--browser")
     ap.add_argument("--structural-only", action="store_true")

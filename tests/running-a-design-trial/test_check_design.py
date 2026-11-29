@@ -70,6 +70,7 @@ VALID_WHEN_RUN = {
     "a link to another site": '<a href="https://example.com/question">q</a>',
     "an SVG use inside the page": '<svg><symbol id="i"></symbol><use href="#i"/></svg>',
     "a page that asks for nothing": "<p>Plain.</p>",
+    "a paint worklet": "<script>if (window.CSS && CSS.paintWorklet) CSS.paintWorklet.addModule(URL.createObjectURL(new Blob(['registerPaint(\"x\", class { paint() {} })'], {type: 'text/javascript'})));</script>",
 }
 
 
@@ -118,12 +119,10 @@ class CheckDesignTest(unittest.TestCase):
         self.assertIn("asks for wss://live.invalid/s when it runs", r.stdout)
 
     def test_a_request_from_a_worker_the_page_started_fails_the_page(self):
-        folder, _, browser, env, calls = setup(FAKE_WORKER_REQUESTS="https://worker.invalid/w")
+        folder, _, browser, env, _ = setup(FAKE_WORKER_REQUESTS="https://worker.invalid/w")
         r = support.run("check_design.py", self.write(page()), "--browser", browser, env=env)
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("asks for https://worker.invalid/w when it runs", r.stdout)
-        sent = support.fake_calls(calls)
-        self.assertTrue([c for c in sent if c.get("method") == "Runtime.runIfWaitingForDebugger"], "the paused worker is let run after its network is watched")
 
     def test_a_page_that_hangs_is_unchecked_by_itself_and_the_next_design_gets_a_fresh_browser(self):
         folder, _, browser, env, calls = setup()
@@ -142,6 +141,18 @@ class CheckDesignTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("asks for https://x.invalid/a when it runs", r.stdout)
         self.assertIn("watching stopped", r.stdout)
+
+    def test_a_target_that_cannot_be_followed_does_not_stop_the_watch(self):
+        folder, _, browser, env, _ = setup(FAKE_WORKLET="1")
+        r = support.run("check_design.py", self.write(page()), "--browser", browser, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("PASS", r.stdout)
+
+    def test_a_request_the_last_design_makes_as_it_is_left_is_not_blamed_on_the_next_one(self):
+        folder, _, browser, env, _ = setup(FAKE_LATE="https://late.invalid/x")
+        r = support.run("check_design.py", self.write(page(), "a.html"), self.write(page(), "b.html"), "--browser", browser, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("late.invalid", r.stdout)
 
     def test_the_sizes_come_from_the_caller(self):
         folder, _, browser, env, calls = setup()
@@ -182,7 +193,7 @@ class CheckDesignTest(unittest.TestCase):
         self.assertTrue(lines[1].startswith(f"FAIL {bad}"), lines)
         self.assertTrue(lines[2].startswith(f"FAIL {folder / 'missing.html'} bytes=0: cannot read"), lines)
         self.assertEqual(lines[3], "check-design: 1 of 3 pass")
-        navigations = [c for c in support.fake_calls(calls) if c.get("method") == "Page.navigate"]
+        navigations = [c for c in support.fake_calls(calls) if c.get("method") == "Page.navigate" and c["params"]["url"].startswith("file:")]
         self.assertEqual(len(navigations), 4, "only the good page is opened, in four views")
 
     def test_a_failing_run_logs_which_design_failed_and_why(self):

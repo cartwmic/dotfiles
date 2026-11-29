@@ -21,6 +21,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 from logged import logged  # noqa: E402
+from refuse import ReasonParser  # noqa: E402
 
 DEFAULT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "references", "skills.json")
 TEXT = ("name", "repository", "path", "commit", "licence", "teaches", "outside_assets", "vetted", "vetted_on", "note")
@@ -72,7 +73,7 @@ def show(n, row):
 
 
 def cli(argv, stats):
-    ap = argparse.ArgumentParser(prog="pick_skills.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = ReasonParser(stats, prog="pick_skills.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--file", default=DEFAULT_FILE)
     what = ap.add_mutually_exclusive_group()
     what.add_argument("--list", action="store_true")

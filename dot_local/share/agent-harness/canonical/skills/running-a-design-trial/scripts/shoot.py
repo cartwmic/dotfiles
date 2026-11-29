@@ -33,6 +33,7 @@ from urllib.parse import unquote
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 from logged import logged  # noqa: E402
+from refuse import ReasonParser  # noqa: E402
 
 DEFAULT_SIZES = ["390x844", "1000x900", "1440x900"]
 PATH_NAMES = ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome", "chrome-headless-shell", "microsoft-edge"]
@@ -51,6 +52,7 @@ ABSOLUTE_PATHS = [
 STEP_TIMEOUT = 60
 WATCH_IDLE_MS = 1500
 WATCH_STEP_S = 15
+BLANK = "data:text/html,"
 
 
 def find_browser(explicit=None, environ=None):
@@ -81,6 +83,10 @@ def find_browser(explicit=None, environ=None):
     return None, looked
 
 
+class BrowserGone(RuntimeError):
+    """The browser stopped answering or exited: nothing more can be asked of it."""
+
+
 class Cdp:
     """The browser's DevTools protocol over a pipe: JSON messages, each ended by a zero byte."""
 
@@ -107,11 +113,11 @@ class Cdp:
         while b"\0" not in self._buf:
             wait = deadline - time.monotonic()
             if wait <= 0 or self.proc.poll() is not None and not select.select([self._from_browser], [], [], 0)[0]:
-                raise RuntimeError("the browser did not answer" if wait <= 0 else "the browser exited")
+                raise BrowserGone("the browser did not answer" if wait <= 0 else "the browser exited")
             if select.select([self._from_browser], [], [], min(wait, 1))[0]:
                 chunk = os.read(self._from_browser, 1 << 20)
                 if not chunk:
-                    raise RuntimeError("the browser exited")
+                    raise BrowserGone("the browser exited")
                 self._buf += chunk
         raw, self._buf = self._buf.split(b"\0", 1)
         return json.loads(raw)
@@ -127,10 +133,15 @@ class Cdp:
             self._events.append(msg)
 
     def _follow(self, session):
-        """A worker or frame the page started is paused at its start: watch its network too, then let it run."""
-        self.call("Network.enable", session=session)
-        self.call("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True}, session=session)
-        self.call("Runtime.runIfWaitingForDebugger", session=session)
+        """A worker or frame the page started is paused at its start: watch its network too, then let it run. A target that lacks a method (a worklet) is still let run."""
+        for method, params in (("Network.enable", None), ("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True}),
+                               ("Runtime.runIfWaitingForDebugger", None)):
+            try:
+                self.call(method, params, session=session)
+            except BrowserGone:
+                raise
+            except RuntimeError:
+                pass
 
     def follow_targets(self, session):
         self.call("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True}, session=session)
@@ -229,9 +240,11 @@ def watch_page(cdp, session, page, views, idle_ms=WATCH_IDLE_MS, step_s=WATCH_ST
     url = "file://" + os.path.abspath(page)
     found, why = [], None
     for (w, h), scheme in views:
-        cdp.take_events("Network.requestWillBeSent")
-        cdp.take_events("Network.webSocketCreated")
         try:
+            cdp.call("Page.navigate", {"url": BLANK}, session, step_s)  # the last design's page is gone before its requests are cleared
+            cdp.wait_event("Page.loadEventFired", session, step_s)
+            cdp.take_events("Network.requestWillBeSent")
+            cdp.take_events("Network.webSocketCreated")
             cdp.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False}, session, step_s)
             cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": scheme}]}, session, step_s)
             cdp.call("Page.navigate", {"url": url}, session, step_s)
@@ -267,7 +280,7 @@ def render(cdp, session, url, shots):
 
 
 def cli(argv, stats):
-    ap = argparse.ArgumentParser(prog="shoot.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = ReasonParser(stats, prog="shoot.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("page", nargs="?")
     ap.add_argument("--out")
     ap.add_argument("--size", action="append")

@@ -18,10 +18,11 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 from logged import logged  # noqa: E402
+from refuse import ReasonParser  # noqa: E402
 
 
 def cli(argv, stats):
-    ap = argparse.ArgumentParser(prog="log_trial.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = ReasonParser(stats, prog="log_trial.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ("skills-found", "designers-started", "designers-finished", "designers-passed"):
         ap.add_argument("--" + name, type=int, required=True)
     ap.add_argument("--interaction", choices=["free", "assigned"], required=True)

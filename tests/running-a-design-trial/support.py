@@ -38,6 +38,7 @@ log.write(json.dumps({{"argv": sys.argv[1:]}}) + "\\n")
 inp, out = os.fdopen(3, "rb"), os.fdopen(4, "wb", buffering=0)
 width = 0
 network = False
+loaded = False
 def send(obj):
     out.write(json.dumps(obj).encode() + b"\\0")
 buf = b""
@@ -63,7 +64,15 @@ while True:
             result = {{"result": {{"value": int(os.environ.get("FAKE_SCROLL_WIDTH") or width)}}}}
         elif method == "Page.captureScreenshot":
             result = {{"data": "{png}"}}
-        send({{"id": mid, "result": result}})
+        if method == "Page.navigate" and network:
+            loaded = not params["url"].startswith("data:")
+        if method == "Emulation.setDeviceMetricsOverride" and loaded:
+            for asked in [u for u in os.environ.get("FAKE_LATE", "").split(",") if u]:
+                send({{"method": "Network.requestWillBeSent", "sessionId": "S1", "params": {{"request": {{"url": asked}}}}}})
+        if method == "Target.setAutoAttach" and msg.get("sessionId") == "K1":
+            send({{"id": mid, "error": {{"message": "'Target.setAutoAttach' wasn't found"}}}})
+        else:
+            send({{"id": mid, "result": result}})
         if method == "Network.enable":
             network = True
         if method == "Network.enable" and msg.get("sessionId") == "W1":
@@ -74,6 +83,8 @@ while True:
             asks = os.environ.get("FAKE_HANG_REQUESTS" if hangs else "FAKE_REQUESTS", "")
             for asked in [params["url"], "data:text/plain,x"] + [u for u in asks.split(",") if u]:
                 send({{"method": "Network.requestWillBeSent", "sessionId": "S1", "params": {{"request": {{"url": asked}}}}}})
+            if os.environ.get("FAKE_WORKLET"):
+                send({{"method": "Target.attachedToTarget", "params": {{"sessionId": "K1", "targetInfo": {{"type": "worklet"}}, "waitingForDebugger": True}}}})
             if os.environ.get("FAKE_WORKER_REQUESTS"):
                 send({{"method": "Target.attachedToTarget", "params": {{"sessionId": "W1", "targetInfo": {{"type": "worker"}}, "waitingForDebugger": True}}}})
             if not hangs:
