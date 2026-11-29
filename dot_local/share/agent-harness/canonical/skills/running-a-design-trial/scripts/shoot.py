@@ -21,6 +21,7 @@ import base64
 import glob
 import json
 import os
+import pathlib
 import re
 import select
 import shutil
@@ -52,6 +53,7 @@ ABSOLUTE_PATHS = [
 STEP_TIMEOUT = 60
 WATCH_IDLE_MS = 1500
 WATCH_STEP_S = 15
+LEAVE_SETTLE_MS = 250
 BLANK = "data:text/html,"
 
 
@@ -233,18 +235,25 @@ def outside_requests(cdp, url):
     return seen
 
 
+def leave_page(cdp, session, url, step_s):
+    """Go to a blank page and return the outside requests made while the page was being left."""
+    cdp.call("Page.navigate", {"url": BLANK}, session, step_s)
+    cdp.wait_event("Page.loadEventFired", session, step_s)
+    cdp.call("Runtime.evaluate", {"expression": f"new Promise(r => setTimeout(r, {LEAVE_SETTLE_MS}))", "awaitPromise": True, "returnByValue": True}, session, step_s)
+    return outside_requests(cdp, url)
+
+
 def watch_page(cdp, session, page, views, idle_ms=WATCH_IDLE_MS, step_s=WATCH_STEP_S):
     """Open one page in each (size, scheme) view. Return (every outside request it made, in order, why the watch stopped early or None).
 
-    The requests seen before a hang, a navigation away or a closed page are kept: a page that asked for something outside has failed whatever happened next."""
-    url = "file://" + os.path.abspath(page)
+    What the page asks for as it is left (a beacon as it unloads) counts for it. The requests seen before a hang, a navigation away or a closed page are kept:
+    a page that asked for something outside has failed whatever happened next."""
+    url = pathlib.Path(page).resolve().as_uri()
     found, why = [], None
-    for (w, h), scheme in views:
+    for number, ((w, h), scheme) in enumerate(views):
         try:
-            cdp.call("Page.navigate", {"url": BLANK}, session, step_s)  # the last design's page is gone before its requests are cleared
-            cdp.wait_event("Page.loadEventFired", session, step_s)
-            cdp.take_events("Network.requestWillBeSent")
-            cdp.take_events("Network.webSocketCreated")
+            left = leave_page(cdp, session, url, step_s)
+            found += [u for u in left if number and u not in found]
             cdp.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False}, session, step_s)
             cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": scheme}]}, session, step_s)
             cdp.call("Page.navigate", {"url": url}, session, step_s)
@@ -258,7 +267,11 @@ def watch_page(cdp, session, page, views, idle_ms=WATCH_IDLE_MS, step_s=WATCH_ST
             why = (str(e).splitlines() or ["the browser stopped"])[0][:200]
         found += [u for u in outside_requests(cdp, url) if u not in found]
         if why:
-            break
+            return found, why
+    try:
+        found += [u for u in leave_page(cdp, session, url, step_s) if u not in found]
+    except RuntimeError as e:
+        why = (str(e).splitlines() or ["the browser stopped"])[0][:200]
     return found, why
 
 
@@ -313,7 +326,7 @@ def cli(argv, stats):
     os.makedirs(a.out, exist_ok=True)
     stem = os.path.splitext(os.path.basename(a.page))[0]
     shots = [((w, h), s, os.path.join(a.out, f"{stem}-{w}x{h}-{s}.png")) for (w, h) in sizes for s in schemes]
-    url = "file://" + os.path.abspath(a.page)
+    url = pathlib.Path(a.page).resolve().as_uri()
     scratch = tempfile.mkdtemp(prefix="shoot-")
     stats.update(shots=0, sideways=0)
     try:

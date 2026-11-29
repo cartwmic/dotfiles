@@ -60,6 +60,7 @@ RUNS_AND_LOADS = {
     "WebSocket": "<script>try { new WebSocket('wss://live.invalid/s'); } catch (e) {}</script>",
     "request from a Web Worker": "<script>new Worker(URL.createObjectURL(new Blob([\"fetch('https://worker.invalid/w').catch(function(){})\"])));</script>",
     "frame written by script": "<script>var f = document.createElement('iframe'); f.src = 'https://frame.invalid/f'; document.body.append(f);</script>",
+    "beacon as the page is left (beforeunload)": "<script>addEventListener('beforeunload', function () { navigator.sendBeacon('https://leave.invalid/b', 'x'); });</script>",
     "navigation away": "<script>location.href = 'https://away.invalid/a';</script>",
 }
 VALID_WHEN_RUN = {
@@ -154,6 +155,15 @@ class CheckDesignTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertNotIn("late.invalid", r.stdout)
 
+    def test_a_request_a_page_makes_as_it_is_left_counts_against_that_page(self):
+        folder, _, browser, env, _ = setup(FAKE_LEAVE="https://leave.invalid/b")
+        a, b = self.write(page(), "a.html"), self.write(page(), "b.html")
+        r = support.run("check_design.py", a, b, "--browser", browser, env=env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        lines = r.stdout.splitlines()
+        self.assertIn("asks for https://leave.invalid/b when it runs", lines[0])
+        self.assertIn("asks for https://leave.invalid/b when it runs", lines[1])
+
     def test_the_sizes_come_from_the_caller(self):
         folder, _, browser, env, calls = setup()
         r = support.run("check_design.py", self.write(page()), "--browser", browser, "--size", "441x328", "--size", "1440x900", env=env)
@@ -237,6 +247,19 @@ class CheckDesignTest(unittest.TestCase):
         for name, path in valid.items():
             with self.subTest(f"passes: {name}"):
                 self.assertTrue(lines[str(path)].startswith("PASS"), lines[str(path)])
+
+    def test_with_a_real_browser_a_folder_with_a_hash_and_a_question_mark_in_its_name_is_still_read(self):
+        real = {"HOME": support.REAL_HOME}
+        if support.run("shoot.py", "--find", env=real).returncode != 0:
+            self.skipTest("no headless browser on this machine")
+        folder = support.scratch_dir() / "trial #1 what?"
+        folder.mkdir()
+        good = folder / "design.html"
+        good.write_text(page(), encoding="utf-8")
+        r = support.run("check_design.py", good, "--idle-ms", "150", env=real)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        shot = support.run("shoot.py", good, "--out", folder / "pics", "--size", "390x844", "--scheme", "light", env=real)
+        self.assertNotIn("outside request", shot.stdout)
 
     def test_with_a_real_browser_a_page_that_never_finishes_does_not_spoil_the_next_design(self):
         real = {"HOME": support.REAL_HOME}

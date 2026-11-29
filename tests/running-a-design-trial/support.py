@@ -65,6 +65,9 @@ while True:
         elif method == "Page.captureScreenshot":
             result = {{"data": "{png}"}}
         if method == "Page.navigate" and network:
+            if params["url"].startswith("data:") and loaded:
+                for asked in [u for u in os.environ.get("FAKE_LEAVE", "").split(",") if u]:
+                    send({{"method": "Network.requestWillBeSent", "sessionId": "S1", "params": {{"request": {{"url": asked}}}}}})
             loaded = not params["url"].startswith("data:")
         if method == "Emulation.setDeviceMetricsOverride" and loaded:
             for asked in [u for u in os.environ.get("FAKE_LATE", "").split(",") if u]:
