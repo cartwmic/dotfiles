@@ -241,6 +241,7 @@ def cli(argv, stats):
         finally:
             cdp.close()
     except (RuntimeError, OSError, KeyError) as e:
+        stats["cause"] = ((str(e) or type(e).__name__).splitlines() or [type(e).__name__])[0][:200]
         print(f"shoot.py: {stats['shots']} of {len(shots)} pictures made; stopped: {e}", file=sys.stderr)
         return 1
     finally:

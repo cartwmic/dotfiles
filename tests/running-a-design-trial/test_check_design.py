@@ -26,6 +26,18 @@ CASES = [
     ("a CSS url() in a style attribute fails", page('<div style="background:url(https://img.example.com/c.png)"></div>'), "CSS url() loads https://img.example.com/c.png"),
     ("a fetch of an outside address fails", page("<script>fetch('https://api.example.com/items')</script>"), "fetch loads https://api.example.com/items"),
     ("a socket to an outside address fails", page("<script>new WebSocket('wss://live.example.com')</script>"), "WebSocket loads wss://live.example.com"),
+    ("a module script that imports from a CDN fails", page(head='<script type="module">import confetti from "https://esm.sh/canvas-confetti";</script>'), "import loads https://esm.sh/canvas-confetti"),
+    ("a module script with a side-effect import fails", page(head='<script type="module">import "https://esm.sh/x.js";</script>'), "import loads https://esm.sh/x.js"),
+    ("a re-export from a CDN fails", page(head='<script type="module">export { a } from "https://esm.sh/a";</script>'), "import loads https://esm.sh/a"),
+    ("a remote SVG image fails", page('<svg><image href="https://img.example.com/b.png" width="10" height="10"/></svg>'), "<image href> loads https://img.example.com/b.png"),
+    ("a remote SVG image by xlink:href fails", page('<svg><image xlink:href="https://img.example.com/c.png"/></svg>'), "<image xlink:href> loads https://img.example.com/c.png"),
+    ("a remote SVG use fails", page('<svg><use href="https://icons.example.com/s.svg#i"/></svg>'), "<use href> loads https://icons.example.com/s.svg#i"),
+    ("a remote SVG use by xlink:href fails", page('<svg><use xlink:href="//icons.example.com/s.svg#i"/></svg>'), "<use xlink:href> loads //icons.example.com/s.svg#i"),
+    ("an image object given an outside address fails", page("<script>var i = new Image(); i.src = 'https://img.example.com/a.png';</script>"), "assigned src loads https://img.example.com/a.png"),
+    ("setAttribute of an outside src fails", page("<script>el.setAttribute('src', 'https://img.example.com/d.png')</script>"), "setAttribute loads https://img.example.com/d.png"),
+    ("an SVG use that points inside the page passes", page('<svg><symbol id="i"></symbol><use href="#i"/></svg>'), None),
+    ("Array.from, a src taken from a variable and a data: src pass",
+     page("<script>var a = Array.from(rows); el.src = next; img.src = 'data:image/png;base64,AAAA'; import('data:text/javascript,1');</script>"), None),
     ("a page with no mock-up notice fails", page(notice=""), "mock-up notice 'Mock-up:' not found"),
     ("an empty file fails", "", "file is empty"),
 ]
@@ -75,6 +87,22 @@ class CheckDesignTest(unittest.TestCase):
         self.check(page(notice=""))
         new = support.log_lines()[before:]
         self.assertEqual([(l["action"], l["outcome"], l["designs"], l["passed"]) for l in new], [("check-design", "ok", 1, 1), ("check-design", "failed", 1, 0)])
+
+
+    def test_a_failing_run_logs_which_design_failed_and_why(self):
+        folder = support.scratch_dir()
+        good, bad = folder / "good.html", folder / "bad.html"
+        good.write_text(page(), encoding="utf-8")
+        bad.write_text(page(head='<script src="https://cdn.example.com/x.js"></script>'), encoding="utf-8")
+        before = len(support.log_lines())
+        support.run("check_design.py", good, bad, folder / "nope.html")
+        line = support.log_lines()[before:][0]
+        self.assertEqual(line["outcome"], "failed")
+        named = {f["design"]: f["why"] for f in line["failures"]}
+        self.assertEqual(sorted(named), sorted([str(bad), str(folder / "nope.html")]))
+        self.assertIn("<script src> loads https://cdn.example.com/x.js", named[str(bad)])
+        self.assertTrue(named[str(folder / "nope.html")][0].startswith("cannot read"))
+        self.assertNotIn(str(good), named)
 
 
 if __name__ == "__main__":

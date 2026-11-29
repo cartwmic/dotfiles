@@ -25,4 +25,4 @@ Write for a reader with no context, in plain short sentences. Put the question f
 **Recommend:** {{LETTER}}, because {{ONE_REASON_FROM_WHAT_YOU_SAW}}. This is taste: yours decides. **Leaves open:** {{WHAT_IS_NOT_DESIGNED_YET}}. **To reverse:** {{HOW_TO_CHANGE_THE_CHOICE_LATER}}.
 ```
 
-After the owner answers, record the pick with `log_trial.py --picked yes` (or `no`).
+Log the trial once, with `log_trial.py`: `--picked yes` or `no` when the owner has answered, `--picked pending` if you hand this page over unanswered (then do not log it again).

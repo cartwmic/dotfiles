@@ -5,14 +5,16 @@ Usage: check_design.py DESIGN.html [DESIGN.html ...] [--notice TEXT | --no-notic
 Fails a design when it:
   - is not a readable file, or is empty, or has no <html> or <!doctype> tag;
   - loads anything from outside the file: a <script>, <link>, <img>, <source>, <video>, <audio>, <iframe>, <embed>, <object>,
-    <track> or <input type=image> whose src, href, data or srcset is not a `data:` URL; a <base href>; a CSS @import or url() (in a
-    <style> block or a style attribute) that is not a `data:` URL or a `#fragment`; a fetch(), XMLHttpRequest .open(), WebSocket,
-    EventSource, sendBeacon(), import() or importScripts() call whose first argument is a string that is not a `data:` or `blob:` URL
-    and not a bare `#fragment`. Plain <a href> links are navigation, not loads, and pass;
+    <track>, <input type=image> or an SVG <image>, <use> or <feImage> whose src, href, xlink:href, data or srcset is not a `data:` URL
+    (a `#fragment` is inside the file and passes); a <base href>; a CSS @import or url() (in a <style> block or a style attribute) that
+    is not a `data:` URL or a `#fragment`; a fetch(), XMLHttpRequest .open(), WebSocket, EventSource, sendBeacon(), import(),
+    importScripts(), a static `import "x"` or `import a from "x"` / `export ... from "x"`, a `.src`, `.srcset` or `.poster` assignment, or a
+    setAttribute("src" | "srcset" | "poster" | "data", ...) whose string argument is not a `data:` or `blob:` URL and not a bare
+    `#fragment`. Plain <a href> links are navigation, not loads, and pass;
   - lacks the mock-up notice: the file must contain TEXT somewhere (default `Mock-up:`, matched as written, anywhere in the file, so a
     notice that a script fills in passes). `--no-notice` skips this check, for a design that is not a mock-up.
 The check is static. A URL built at run time (`"https:" + "//host"`) is not seen: say so when you report. Prints one line per design,
-`PASS path bytes=N` or `FAIL path bytes=N: reason; reason`, and a summary line.
+`PASS path bytes=N` or `FAIL path bytes=N: reason; reason`, and a summary line. The log line names each failing design and its reasons.
 Exit codes: 0 every design passes; 1 at least one fails; 2 bad input (no file given, or an option that does not parse).
 """
 import argparse
@@ -29,6 +31,7 @@ DEFAULT_NOTICE = "Mock-up:"
 LOADING_ATTRS = {
     "script": ("src",), "link": ("href",), "img": ("src", "srcset"), "source": ("src", "srcset"), "video": ("src", "poster"),
     "audio": ("src",), "iframe": ("src",), "embed": ("src",), "object": ("data",), "track": ("src",), "base": ("href",),
+    "image": ("href", "xlink:href"), "use": ("href", "xlink:href"), "feimage": ("href", "xlink:href"),
 }
 CSS_URL = re.compile(r"""url\(\s*(['"]?)(.*?)\1\s*\)""", re.I | re.S)
 CSS_IMPORT = re.compile(r"""@import\s+(?:url\(\s*)?['"]?([^'")\s;]+)""", re.I)
@@ -40,6 +43,10 @@ JS_CALLS = [
     ("sendBeacon", re.compile(r"""\bsendBeacon\s*\(\s*(['"`])(.*?)\1""", re.S)),
     ("import()", re.compile(r"""\bimport\s*\(\s*(['"`])(.*?)\1""", re.S)),
     ("importScripts", re.compile(r"""\bimportScripts\s*\(\s*(['"`])(.*?)\1""", re.S)),
+    ("import", re.compile(r"""\bimport\s+(['"`])(.*?)\1""", re.S)),
+    ("import", re.compile(r"""\b(?:import|export)\b[^;"'`]*?\bfrom\s+(['"`])(.*?)\1""", re.S)),
+    ("assigned src", re.compile(r"""\.(?:src|srcset|poster)\s*=\s*(['"`])(.*?)\1""", re.S)),
+    ("setAttribute", re.compile(r"""\.setAttribute\s*\(\s*['"](?:src|srcset|poster|data)['"]\s*,\s*(['"`])(.*?)\1""", re.S)),
 ]
 
 
@@ -132,6 +139,8 @@ def cli(argv, stats):
         except OSError as e:
             found, size = [f"cannot read: {e.strerror}"], 0
         failed += bool(found)
+        if found:
+            stats.setdefault("failures", []).append({"design": path, "why": found})
         print(f"{'FAIL' if found else 'PASS'} {path} bytes={size}" + (": " + "; ".join(found) if found else ""))
     stats.update(designs=len(a.designs), passed=len(a.designs) - failed, failed=failed)
     print(f"check-design: {len(a.designs) - failed} of {len(a.designs)} pass")

@@ -61,6 +61,19 @@ class ShootTest(unittest.TestCase):
         self.assertIn("--no-sandbox", r.stderr)
         self.assertEqual(len(list((folder / "pics").iterdir())), 1)
 
+    def test_a_browser_that_dies_at_start_fails_the_run_and_the_log_line_says_why(self):
+        folder, page, _, _, _ = setup()
+        dead = folder / "dead-browser"
+        dead.write_text("#!/bin/sh\necho 'cannot start: no display' >&2\nexit 3\n", encoding="utf-8")
+        dead.chmod(0o755)
+        before = len(support.log_lines())
+        r = support.run("shoot.py", page, "--out", folder / "pics", "--size", "390x844", "--scheme", "light", "--browser", dead)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        line = support.log_lines()[before:][0]
+        self.assertEqual((line["outcome"], line["shots"]), ("failed", 0))
+        self.assertTrue(line["cause"].strip())
+        self.assertIn(line["cause"], r.stderr)
+
     def test_with_no_browser_it_refuses_and_lists_where_it_looked(self):
         folder, page, _, _, _ = setup()
         r = support.run("shoot.py", page, "--out", folder / "pics", env={"PATH": str(folder), "HOME": str(folder), "SHOOT_BROWSER": ""})
