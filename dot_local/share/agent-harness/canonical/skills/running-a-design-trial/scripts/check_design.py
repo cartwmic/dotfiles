@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that a delivered design is one self-contained HTML file. Two parts, one verdict per design.
 
-Usage: check_design.py DESIGN.html [DESIGN.html ...] [--notice TEXT | --no-notice] [--browser PATH] [--structural-only] [--idle-ms N]
+Usage: check_design.py DESIGN.html [DESIGN.html ...] [--notice TEXT | --no-notice] [--browser PATH] [--structural-only] [--size WxH ...] [--idle-ms N] [--load-seconds N]
 1. STRUCTURE, read from the file (nothing in it runs). A design fails when it:
   - is not a readable file, or is empty, or has no <html> or <!doctype> tag;
   - DECLARES something from outside the file: a <script>, <link>, <img>, <source>, <video>, <audio>, <iframe>, <embed>, <object>,
@@ -14,9 +14,13 @@ Usage: check_design.py DESIGN.html [DESIGN.html ...] [--notice TEXT | --no-notic
   This part does NOT read script text. A load a script builds (a fetch, an import, an image or link it writes, a url() it sets) is not
   seen here: part 2 sees it.
 2. RUN TIME. Each design that passes part 1 is opened in a headless browser (found as `shoot.py` finds one), in light and dark, at
-  390x844 and 1000x900, and watched for 1.5 seconds after it loads (`--idle-ms N` changes the 1500). Any request that is not the file itself, a `data:`, `blob:` or
-  `about:` address, or a WebSocket, fails the design and is named. A load that a timer later than that, a click or a scroll starts is not
-  seen: say so when you report.
+  390x844 and 1000x900 (`--size WxH`, repeatable, replaces them: give the sizes the trial asks for), and watched for 1.5 seconds after
+  it loads (`--idle-ms N` changes the 1500). Every request the page, a worker it starts or a frame it opens makes that is not the file
+  itself, a `data:`, `blob:` or `about:` address fails the design and is named, and so does a WebSocket. A design that hangs, does not
+  finish loading in 15 seconds (`--load-seconds N` changes the 15) or navigates away stops its own watch only: what it had asked for before is still reported (and fails it),
+  otherwise it is UNCHECKED with that reason, and the next design gets a fresh browser. NOT seen: a load that a timer later than the
+  watch, a click, a scroll or a window size you did not give starts; a connection that is not a request (preconnect, WebRTC). Say so
+  when you report.
 Prints one line per design: `PASS path bytes=N`; `FAIL path bytes=N: reason; reason`; or `UNCHECKED path bytes=N: structure passes; not
 checked at run time: WHY` when no browser could be used (or with --structural-only). UNCHECKED is not a pass. A summary line follows.
 The log line names each failing design and its reasons.
@@ -37,7 +41,7 @@ from logged import logged  # noqa: E402
 import shoot  # noqa: E402
 
 DEFAULT_NOTICE = "Mock-up:"
-VIEWS = [((390, 844), "light"), ((390, 844), "dark"), ((1000, 900), "light"), ((1000, 900), "dark")]
+DEFAULT_SIZES = [(390, 844), (1000, 900)]
 LOADING_ATTRS = {
     "script": ("src", "href", "xlink:href"), "link": ("href",), "img": ("src", "srcset"), "source": ("src", "srcset"), "video": ("src", "poster"),
     "audio": ("src",), "iframe": ("src",), "embed": ("src",), "object": ("data",), "track": ("src",), "base": ("href",),
@@ -112,34 +116,43 @@ def problems(text, notice):
 
 
 class Watcher:
-    """One headless browser for the whole run, started when the first design needs it."""
+    """One headless browser at a time, started when a design needs it and started again after a design that left it unusable."""
 
-    def __init__(self, browser, structural_only, idle_ms):
-        self.browser, self.cdp, self.session, self.why, self.idle_ms = browser, None, None, None, idle_ms
+    def __init__(self, browser, structural_only, idle_ms, views, step_s):
+        self.browser, self.cdp, self.session, self.idle_ms, self.views, self.step_s = browser, None, None, idle_ms, views, step_s
         self.scratch = None
+        self.why = None  # set only when no design can be run at all
         if structural_only:
             self.why = "--structural-only was given"
         elif not browser:
             self.why = "no headless browser found (pass --browser PATH)"
 
     def requests(self, page):
-        """Return the outside requests, or None when the run-time part could not be done (self.why says why)."""
+        """Return (the outside requests, why this design could not be fully watched or None). Never raises."""
         if self.why:
-            return None
+            return [], self.why
         try:
             if not self.cdp:
                 self.scratch = tempfile.mkdtemp(prefix="check-design-")
                 self.cdp, self.session = shoot.open_session(self.browser, os.path.join(self.scratch, "profile"), os.path.join(self.scratch, "browser.log"))
-            return shoot.watch_page(self.cdp, self.session, page, VIEWS, self.idle_ms)
-        except (RuntimeError, OSError, KeyError) as e:
+        except (RuntimeError, OSError) as e:
             self.why = ((str(e) or type(e).__name__).splitlines() or [type(e).__name__])[0][:200]
-            return None
+            self.close()
+            return [], self.why
+        try:
+            asked, why = shoot.watch_page(self.cdp, self.session, page, self.views, self.idle_ms, self.step_s)
+        except (OSError, KeyError) as e:
+            asked, why = [], type(e).__name__
+        if why:
+            self.close()  # the page may have left the browser hung or gone: the next design gets a fresh one
+        return asked, why
 
     def close(self):
         if self.cdp:
             self.cdp.close()
         if self.scratch:
             shutil.rmtree(self.scratch, ignore_errors=True)
+        self.cdp, self.session, self.scratch = None, None, None
 
 
 def cli(argv, stats):
@@ -147,6 +160,8 @@ def cli(argv, stats):
     ap.add_argument("designs", nargs="+")
     ap.add_argument("--browser")
     ap.add_argument("--structural-only", action="store_true")
+    ap.add_argument("--size", action="append")
+    ap.add_argument("--load-seconds", type=int, default=shoot.WATCH_STEP_S)
     ap.add_argument("--idle-ms", type=int, default=shoot.WATCH_IDLE_MS)
     group = ap.add_mutually_exclusive_group()
     group.add_argument("--notice", default=DEFAULT_NOTICE)
@@ -154,7 +169,11 @@ def cli(argv, stats):
     a = ap.parse_args(argv)
     notice = None if a.no_notice else a.notice
     browser, _ = shoot.find_browser(a.browser)
-    watcher = Watcher(browser, a.structural_only, a.idle_ms)
+    try:
+        sizes = [shoot.parse_size(t) for t in a.size] if a.size else DEFAULT_SIZES
+    except ValueError as e:
+        ap.error(str(e))
+    watcher = Watcher(browser, a.structural_only, a.idle_ms, [(sz, scheme) for sz in sizes for scheme in ('light', 'dark')], a.load_seconds)
     failed = unchecked = 0
     try:
         for path in a.designs:
@@ -165,13 +184,14 @@ def cli(argv, stats):
             except OSError as e:
                 found, size = [f"cannot read: {e.strerror}"], 0
             if not found:
-                asked = watcher.requests(path)
+                asked, why = watcher.requests(path)
                 if asked:
-                    found = [f"asks for {u[:100]} when it runs" for u in asked]
-                elif asked is None:
+                    found = [f"asks for {u[:100]} when it runs" for u in asked] + ([f"watching stopped: {why}"] if why else [])
+                elif why:
                     unchecked += 1
-                    stats.setdefault("unchecked_why", watcher.why)
-                    print(f"UNCHECKED {path} bytes={size}: structure passes; not checked at run time: {watcher.why}")
+                    stats.setdefault("unchecked_why", why)
+                    stats.setdefault("unchecked_designs", []).append({"design": path, "why": why})
+                    print(f"UNCHECKED {path} bytes={size}: structure passes; not checked at run time: {why}")
                     continue
             failed += bool(found)
             if found:

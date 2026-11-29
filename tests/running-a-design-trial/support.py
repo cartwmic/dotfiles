@@ -66,10 +66,18 @@ while True:
         send({{"id": mid, "result": result}})
         if method == "Network.enable":
             network = True
+        if method == "Network.enable" and msg.get("sessionId") == "W1":
+            for asked in [u for u in os.environ.get("FAKE_WORKER_REQUESTS", "").split(",") if u]:
+                send({{"method": "Network.requestWillBeSent", "sessionId": "W1", "params": {{"request": {{"url": asked}}}}}})
         if method == "Page.navigate" and network:
-            for asked in [params["url"], "data:text/plain,x"] + [u for u in os.environ.get("FAKE_REQUESTS", "").split(",") if u]:
+            hangs = "hang" in params["url"]
+            asks = os.environ.get("FAKE_HANG_REQUESTS" if hangs else "FAKE_REQUESTS", "")
+            for asked in [params["url"], "data:text/plain,x"] + [u for u in asks.split(",") if u]:
                 send({{"method": "Network.requestWillBeSent", "sessionId": "S1", "params": {{"request": {{"url": asked}}}}}})
-            send({{"method": "Page.loadEventFired", "sessionId": "S1", "params": {{}}}})
+            if os.environ.get("FAKE_WORKER_REQUESTS"):
+                send({{"method": "Target.attachedToTarget", "params": {{"sessionId": "W1", "targetInfo": {{"type": "worker"}}, "waitingForDebugger": True}}}})
+            if not hangs:
+                send({{"method": "Page.loadEventFired", "sessionId": "S1", "params": {{}}}})
 '''
 
 

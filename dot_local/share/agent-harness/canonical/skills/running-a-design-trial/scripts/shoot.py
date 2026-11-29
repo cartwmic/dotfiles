@@ -50,6 +50,7 @@ ABSOLUTE_PATHS = [
 ]
 STEP_TIMEOUT = 60
 WATCH_IDLE_MS = 1500
+WATCH_STEP_S = 15
 
 
 def find_browser(explicit=None, environ=None):
@@ -100,6 +101,7 @@ class Cdp:
         self._buf = b""
         self._next = 0
         self._events = []
+        self._replies = {}
 
     def _read(self, deadline):
         while b"\0" not in self._buf:
@@ -114,32 +116,52 @@ class Cdp:
         raw, self._buf = self._buf.split(b"\0", 1)
         return json.loads(raw)
 
-    def call(self, method, params=None, session=None):
+    def _pump(self, deadline):
+        """Read one message: keep a reply for its caller, answer a new worker or frame, queue any other event."""
+        msg = self._read(deadline)
+        if "id" in msg:
+            self._replies[msg["id"]] = msg
+        elif msg.get("method") == "Target.attachedToTarget":
+            self._follow(msg["params"]["sessionId"])
+        else:
+            self._events.append(msg)
+
+    def _follow(self, session):
+        """A worker or frame the page started is paused at its start: watch its network too, then let it run."""
+        self.call("Network.enable", session=session)
+        self.call("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True}, session=session)
+        self.call("Runtime.runIfWaitingForDebugger", session=session)
+
+    def follow_targets(self, session):
+        self.call("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True}, session=session)
+
+    def call(self, method, params=None, session=None, timeout=STEP_TIMEOUT):
         self._next += 1
-        msg = {"id": self._next, "method": method, "params": params or {}}
+        mine = self._next
+        msg = {"id": mine, "method": method, "params": params or {}}
         if session:
             msg["sessionId"] = session
         os.write(self._to_browser, json.dumps(msg).encode() + b"\0")
-        deadline = time.monotonic() + STEP_TIMEOUT
-        while True:
-            reply = self._read(deadline)
-            if reply.get("id") == self._next:
-                if "error" in reply:
-                    raise RuntimeError(f"{method}: {reply['error'].get('message')}")
-                return reply.get("result", {})
-            self._events.append(reply)
+        deadline = time.monotonic() + timeout
+        while mine not in self._replies:
+            self._pump(deadline)
+        reply = self._replies.pop(mine)
+        if "error" in reply:
+            raise RuntimeError(f"{method}: {reply['error'].get('message')}")
+        return reply.get("result", {})
 
-    def wait_event(self, method, session):
-        deadline = time.monotonic() + STEP_TIMEOUT
+    def wait_event(self, method, session, timeout=STEP_TIMEOUT):
+        deadline = time.monotonic() + timeout
         while True:
             for i, e in enumerate(self._events):
                 if e.get("method") == method and e.get("sessionId") == session:
                     del self._events[i]
                     return e
-            self._events.append(self._read(deadline))
+            self._pump(deadline)
 
-    def take_events(self, method, session):
-        taken = [e for e in self._events if e.get("method") == method and e.get("sessionId") == session]
+    def take_events(self, method):
+        """Every queued event of this method, from the page and from any worker or frame it started."""
+        taken = [e for e in self._events if e.get("method") == method]
         self._events = [e for e in self._events if e not in taken]
         return taken
 
@@ -167,6 +189,7 @@ def open_session(browser, user_dir, log_path):
             session = cdp.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
             cdp.call("Page.enable", session=session)
             cdp.call("Network.enable", session=session)
+            cdp.follow_targets(session)
             if no_sandbox:
                 print("shoot.py: the browser would not start with its sandbox; started again with --no-sandbox", file=sys.stderr)
             return cdp, session
@@ -189,36 +212,47 @@ def parse_size(text):
     return int(m.group(1)), int(m.group(2))
 
 
-def outside_requests(cdp, session, url):
+def outside_requests(cdp, url):
     seen = []
-    asks = [e.get("params", {}).get("request", {}).get("url", "") for e in cdp.take_events("Network.requestWillBeSent", session)]
-    asks += [e.get("params", {}).get("url", "") for e in cdp.take_events("Network.webSocketCreated", session)]
+    asks = [e.get("params", {}).get("request", {}).get("url", "") for e in cdp.take_events("Network.requestWillBeSent")]
+    asks += [e.get("params", {}).get("url", "") for e in cdp.take_events("Network.webSocketCreated")]
     for asked in asks:
         if asked and unquote(asked.split("#")[0]) != unquote(url) and not asked.startswith(("data:", "blob:", "about:")) and asked not in seen:
             seen.append(asked)
     return seen
 
 
-def watch_page(cdp, session, page, views, idle_ms=WATCH_IDLE_MS):
-    """Open one page in each (size, scheme) view and return every outside request it made, in order, without repeats."""
+def watch_page(cdp, session, page, views, idle_ms=WATCH_IDLE_MS, step_s=WATCH_STEP_S):
+    """Open one page in each (size, scheme) view. Return (every outside request it made, in order, why the watch stopped early or None).
+
+    The requests seen before a hang, a navigation away or a closed page are kept: a page that asked for something outside has failed whatever happened next."""
     url = "file://" + os.path.abspath(page)
-    found = []
+    found, why = [], None
     for (w, h), scheme in views:
-        cdp.take_events("Network.requestWillBeSent", session)
-        cdp.take_events("Network.webSocketCreated", session)
-        cdp.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False}, session)
-        cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": scheme}]}, session)
-        cdp.call("Page.navigate", {"url": url}, session)
-        cdp.wait_event("Page.loadEventFired", session)
-        cdp.call("Runtime.evaluate", {"expression": f"new Promise(r => setTimeout(r, {idle_ms}))", "awaitPromise": True, "returnByValue": True}, session)
-        found += [u for u in outside_requests(cdp, session, url) if u not in found]
-    return found
+        cdp.take_events("Network.requestWillBeSent")
+        cdp.take_events("Network.webSocketCreated")
+        try:
+            cdp.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False}, session, step_s)
+            cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": scheme}]}, session, step_s)
+            cdp.call("Page.navigate", {"url": url}, session, step_s)
+            try:
+                cdp.wait_event("Page.loadEventFired", session, step_s)
+            except RuntimeError:
+                why = f"the page did not finish loading in {step_s} seconds"
+            else:
+                cdp.call("Runtime.evaluate", {"expression": f"new Promise(r => setTimeout(r, {idle_ms}))", "awaitPromise": True, "returnByValue": True}, session, step_s + idle_ms / 1000)
+        except RuntimeError as e:
+            why = (str(e).splitlines() or ["the browser stopped"])[0][:200]
+        found += [u for u in outside_requests(cdp, url) if u not in found]
+        if why:
+            break
+    return found, why
 
 
 def render(cdp, session, url, shots):
     results = []
     for (w, h), scheme, path in shots:
-        cdp.take_events("Network.requestWillBeSent", session)
+        cdp.take_events("Network.requestWillBeSent")
         cdp.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False}, session)
         cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": scheme}]}, session)
         cdp.call("Page.navigate", {"url": url}, session)
@@ -228,7 +262,7 @@ def render(cdp, session, url, shots):
         data = cdp.call("Page.captureScreenshot", {"format": "png"}, session)["data"]
         with open(path, "wb") as f:
             f.write(base64.b64decode(data))
-        results.append((path, w, h, scheme, scroll_w > w, outside_requests(cdp, session, url)))
+        results.append((path, w, h, scheme, scroll_w > w, outside_requests(cdp, url)))
     return results
 
 

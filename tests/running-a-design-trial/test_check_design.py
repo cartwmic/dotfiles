@@ -58,6 +58,9 @@ RUNS_AND_LOADS = {
     "address built at run time": "<script>var i = new Image(); i.src = 'https://' + 'assets.invalid/a.png'; document.body.append(i);</script>",
     "fetch": "<script>fetch('https://api.invalid/items').catch(function(){});</script>",
     "WebSocket": "<script>try { new WebSocket('wss://live.invalid/s'); } catch (e) {}</script>",
+    "request from a Web Worker": "<script>new Worker(URL.createObjectURL(new Blob([\"fetch('https://worker.invalid/w').catch(function(){})\"])));</script>",
+    "frame written by script": "<script>var f = document.createElement('iframe'); f.src = 'https://frame.invalid/f'; document.body.append(f);</script>",
+    "navigation away": "<script>location.href = 'https://away.invalid/a';</script>",
 }
 VALID_WHEN_RUN = {
     "the word import in strings": "<script>switch (mode) { case 'import': show('x'); break; } var t = 'Pick a file to import';</script>",
@@ -114,6 +117,41 @@ class CheckDesignTest(unittest.TestCase):
         self.assertIn("asks for https://fonts.invalid/css when it runs", r.stdout)
         self.assertIn("asks for wss://live.invalid/s when it runs", r.stdout)
 
+    def test_a_request_from_a_worker_the_page_started_fails_the_page(self):
+        folder, _, browser, env, calls = setup(FAKE_WORKER_REQUESTS="https://worker.invalid/w")
+        r = support.run("check_design.py", self.write(page()), "--browser", browser, env=env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("asks for https://worker.invalid/w when it runs", r.stdout)
+        sent = support.fake_calls(calls)
+        self.assertTrue([c for c in sent if c.get("method") == "Runtime.runIfWaitingForDebugger"], "the paused worker is let run after its network is watched")
+
+    def test_a_page_that_hangs_is_unchecked_by_itself_and_the_next_design_gets_a_fresh_browser(self):
+        folder, _, browser, env, calls = setup()
+        hang, good = self.write(page(), "hang.html"), self.write(page(), "good.html")
+        r = support.run("check_design.py", hang, good, "--browser", browser, "--load-seconds", "1", env=env)
+        self.assertEqual(r.returncode, 3, r.stdout)
+        lines = r.stdout.splitlines()
+        self.assertTrue(lines[0].startswith(f"UNCHECKED {hang}"), lines)
+        self.assertIn("did not finish loading in 1 seconds", lines[0])
+        self.assertTrue(lines[1].startswith(f"PASS {good}"), lines)
+        self.assertEqual(len([c for c in support.fake_calls(calls) if "argv" in c]), 2, "one browser per design after a hang")
+
+    def test_a_page_that_hangs_after_asking_for_something_outside_still_fails_and_says_so(self):
+        folder, _, browser, env, _ = setup(FAKE_HANG_REQUESTS="https://x.invalid/a")
+        r = support.run("check_design.py", self.write(page(), "hang.html"), "--browser", browser, "--load-seconds", "1", env=env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("asks for https://x.invalid/a when it runs", r.stdout)
+        self.assertIn("watching stopped", r.stdout)
+
+    def test_the_sizes_come_from_the_caller(self):
+        folder, _, browser, env, calls = setup()
+        r = support.run("check_design.py", self.write(page()), "--browser", browser, "--size", "441x328", "--size", "1440x900", env=env)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        widths = [c["params"]["width"] for c in support.fake_calls(calls) if c.get("method") == "Emulation.setDeviceMetricsOverride"]
+        self.assertEqual(widths, [441, 441, 1440, 1440])
+        r = support.run("check_design.py", self.write(page()), "--size", "wide", env=env)
+        self.assertEqual(r.returncode, 2, r.stdout)
+
     def test_with_no_browser_the_verdict_is_not_checked_and_never_a_pass(self):
         folder = support.scratch_dir()
         path = self.write(page())
@@ -166,6 +204,7 @@ class CheckDesignTest(unittest.TestCase):
         line = support.log_lines()[before:][0]
         self.assertEqual((line["outcome"], line["unchecked"], line["exit"]), ("failed", 1, 3))
         self.assertIn("--structural-only", line["unchecked_why"])
+        self.assertEqual(line["unchecked_designs"][0]["why"], line["unchecked_why"])
 
     def test_with_a_real_browser_every_load_found_in_review_fails_and_every_valid_page_passes(self):
         real = {"HOME": support.REAL_HOME}
@@ -187,6 +226,20 @@ class CheckDesignTest(unittest.TestCase):
         for name, path in valid.items():
             with self.subTest(f"passes: {name}"):
                 self.assertTrue(lines[str(path)].startswith("PASS"), lines[str(path)])
+
+    def test_with_a_real_browser_a_page_that_never_finishes_does_not_spoil_the_next_design(self):
+        real = {"HOME": support.REAL_HOME}
+        if support.run("shoot.py", "--find", env=real).returncode != 0:
+            self.skipTest("no headless browser on this machine")
+        hang = self.write(page("<script>while (true) {}</script>"), "hang.html")
+        asks = self.write(page("<script>var i = new Image(); i.src = 'http://192.0.2.1/a.png'; document.body.append(i);</script>"), "asks.html")
+        good = self.write(page(), "good.html")
+        r = support.run("check_design.py", hang, asks, good, "--load-seconds", "3", "--idle-ms", "150", env=real)
+        lines = {line.split()[1]: line for line in r.stdout.splitlines() if line.startswith(("PASS", "FAIL", "UNCHECKED"))}
+        self.assertTrue(lines[str(hang)].startswith("UNCHECKED"), lines[str(hang)])
+        self.assertTrue(lines[str(asks)].startswith("FAIL"), lines[str(asks)])
+        self.assertIn("192.0.2.1/a.png", lines[str(asks)])
+        self.assertTrue(lines[str(good)].startswith("PASS"), lines[str(good)])
 
 
 if __name__ == "__main__":
