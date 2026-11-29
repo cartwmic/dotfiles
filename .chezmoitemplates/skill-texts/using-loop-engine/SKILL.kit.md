@@ -60,7 +60,7 @@ workflows history RUN
 workflows terminate RUN [REASON]
 ```
 
-`start` answers with `result.run_id`; so do `append`, `event` and `terminate`. The Rust engine's `result.run.id` is gone: a script that still reads it gets an empty value with exit 0, so grep your own scripts for it. Initial input and append data are given as inline JSON or as `-`, which reads standard input; `@FILE` is not understood, so write `- < FILE`. Use `--run-id` to name a run (with none, the kit makes one); `--label` names it for `list`. Append stores context, not semantic approval or a transition.
+`start` answers with `result.run_id`; so do `append`, `event` and `terminate`. The Rust engine's `result.run.id` is gone: a script that still reads it gets an empty value with exit 0, so grep your own scripts for it. Initial input and append data are given as inline JSON or as `-`, which reads standard input; `@FILE` is not understood, so write `- < FILE`. On `start` only, `--run-id` names the run (with none, the kit makes one) and `--label` names it for `list`; every other command takes the run id as a bare argument. Append stores context, not semantic approval or a transition.
 Use the same database and settings file for every operation on a run.
 `terminate` changes workflow state, never cancels external work.
 
