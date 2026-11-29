@@ -494,6 +494,7 @@ class HiddenRed(base.Fixture):
         head = commit(self.src, "the fix")
         git(self.src, "switch", "-q", "main")
         self.prs = {"7": {"headRefOid": head, "headRefName": "fix", **base.names(self.c2)}}
+        self.give_kit_receipt(head)
         return head
 
     def test_a_pr_whose_full_suite_run_passed_what_failed_passes_a_hidden_red(self):
