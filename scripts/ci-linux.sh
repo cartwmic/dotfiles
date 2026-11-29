@@ -129,6 +129,7 @@ python3 scripts/ci-par.py \
   tests/container-mode \
   tests/design-principles \
   tests/agent-kit \
+  tests/agent-kit-switch \
   tests/sync-harness-skills \
   tests/codex-merge \
   tests/rustdesk \
