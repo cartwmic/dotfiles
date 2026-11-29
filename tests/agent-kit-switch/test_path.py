@@ -1,7 +1,7 @@
 """The kit's wrappers win on PATH where they are installed, in the shells agents use, and the Rust `lean-change` stays where they are not.
 
 Fresh zsh processes (empty environment) in a throwaway HOME: the source's own dot_zshenv, dot_zprofile and mise config rendered by the real chezmoi, the
-`mise activate zsh` line of the zshrc template and the real mise. A mise-managed lean-change stands in for "the Rust pin that mise puts first". Skipped
+mise block of the zshrc template (the lines from its activation to its end, as the template has them) and the real mise. A mise-managed lean-change stands in for "the Rust pin that mise puts first". Skipped
 where zsh, mise, chezmoi or a mise-managed lean-change is missing.
 """
 import os
@@ -20,6 +20,15 @@ ACTIVATE = 'eval "$(mise activate zsh)"'
 MISE = shutil.which("mise")
 ZSH = shutil.which("zsh")
 CHEZMOI = shutil.which("chezmoi")
+
+
+def mise_block():
+    """The mise part of the real zshrc template: from the activation comment to the line before "General PATH updates"."""
+    text = (ROOT / "private_dot_zshrc.tmpl").read_text()
+    start = text.index("# Activate mise AFTER antidote")
+    block = text[start:text.index("# General PATH updates")]
+    assert "{{" not in block
+    return block
 
 
 def mise_lean_change():
@@ -48,7 +57,7 @@ class KitPath(unittest.TestCase):
         done = subprocess.run([CHEZMOI, "--source", str(source_tree.source()), "--config", str(self.tmp / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(self.home),
                                "apply", "--exclude=scripts,externals", *map(str, targets)], capture_output=True, text=True, env=source_tree.chezmoi_env(self.home), timeout=300)
         self.assertEqual(done.returncode, 0, done.stderr)
-        (self.home / ".zshrc").write_text(ACTIVATE + "\n")
+        (self.home / ".zshrc").write_text(mise_block())
 
     def install(self):
         self.bin.mkdir(parents=True)
@@ -56,9 +65,12 @@ class KitPath(unittest.TestCase):
             (self.bin / name).write_text("#!/bin/sh\n")
             (self.bin / name).chmod(0o755)
 
-    def zsh(self, flags, command):
+    def zsh(self, flags, command, shims_first=False):
+        mise_data = os.environ.get("MISE_DATA_DIR") or os.path.expanduser("~/.local/share/mise")
+        # an agent session's PATH has the mise shims ahead of everything: a shell started from it must still put the wrappers first
+        ahead = "%s/shims:" % mise_data if shims_first else ""
         env = {"HOME": str(self.home), "USER": os.environ.get("USER", "u"), "TERM": "xterm",
-               "PATH": "%s:/usr/bin:/bin:/usr/sbin:/sbin" % Path(MISE).parent,
+               "PATH": "%s%s:/usr/bin:/bin:/usr/sbin:/sbin" % (ahead, Path(MISE).parent),
                "MISE_DATA_DIR": os.environ.get("MISE_DATA_DIR") or os.path.expanduser("~/.local/share/mise"),
                "MISE_TRUSTED_CONFIG_PATHS": str(self.tmp), "MISE_STATE_DIR": str(self.tmp / "state"), "MISE_CACHE_DIR": str(self.tmp / "cache")}
         done = subprocess.run([ZSH, flags, command], capture_output=True, text=True, env=env, timeout=60, cwd=str(self.tmp))
@@ -73,10 +85,17 @@ class KitPath(unittest.TestCase):
                 self.assertEqual(self.zsh(flags, prefix + "command -v workflows; command -v lean-change")[-2:],
                                  [str(self.bin / "workflows"), str(self.bin / "lean-change")])
 
+    def test_the_wrappers_resolve_first_when_the_shell_starts_from_a_path_with_the_mise_shims_first(self):
+        self.install()
+        for flags, prefix in self.SHELLS:
+            with self.subTest(flags=flags, prefix=prefix):
+                self.assertEqual(self.zsh(flags, prefix + "command -v workflows; command -v lean-change", shims_first=True)[-2:],
+                                 [str(self.bin / "workflows"), str(self.bin / "lean-change")])
+
     def test_where_the_wrapper_folder_is_absent_lean_change_is_the_rust_pin_and_workflows_is_not_found(self):
         for flags, prefix in self.SHELLS:
             with self.subTest(flags=flags, prefix=prefix):
-                found = self.zsh(flags, prefix + "command -v lean-change")
+                found = self.zsh(flags, prefix + "command -v lean-change", shims_first=True)
                 self.assertNotIn(str(self.bin), "\n".join(found))
                 if "i" in flags:   # an interactive shell has mise active: the Rust pin resolves
                     self.assertEqual(len(found), 1)

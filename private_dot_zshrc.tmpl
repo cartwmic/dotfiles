@@ -62,6 +62,11 @@ if command -v mise &> /dev/null; then
   else
     eval "$(mise activate zsh)"
   fi
+  # The agent kit's wrappers (`workflows`, `lean-change`) stay ahead of mise's shims and tool folders in every shell: activation above puts them
+  # back in front, and a harness keeps the PATH of `zsh -ilc` for its sessions. The folder exists only where the kit is installed (personal).
+  if [ -d "$HOME/.local/share/agent-kit/bin" ]; then
+    path=("$HOME/.local/share/agent-kit/bin" ${path:#"$HOME/.local/share/agent-kit/bin"})
+  fi
 fi
 
 # General PATH updates
