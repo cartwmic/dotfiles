@@ -154,6 +154,7 @@ HEREDOC = (
     "Quote the delimiter (`<<'EOF'`), or escape each backtick."
 )
 CI_GATE = "ci-main-status --merge-gate"  # the gated entry for a real `ci-main-status --merge-gate <repo> [--pr N]`
+GATE_PR = "ci-main-status --pr "  # prefix of the gated entry for the PR a gate named with `--pr N`: GATE_PR + the PR number
 PR_CHECK = "pr-body-check PR "           # prefix of the gated entry for a real `pr-body-check <repo> <pr>`: PR_CHECK + the PR number
 BODY_FILE = "pr-body-check --body-file "  # prefix of the gated entry that names a file the body check already read
 BODY_TITLE = "pr-body-check --title "  # prefix of the gated entry that names a title a body check already read
@@ -232,6 +233,7 @@ PR_BODY_FILE = (
 MKTEMP_MIN_X = 6
 MKTEMP_LITERAL = re.compile(r"\.(?=[A-Za-z0-9]*[0-9A-Z])[A-Za-z0-9]{%d,}$" % 6)
 MERGE_OTHER_PR = "`pr-body-check` checked PR %s, but `gh pr merge` merges PR %s: the check must name the PR that is merged. "
+MERGE_OTHER_GATE = "`ci-main-status --merge-gate --pr` checked PR %s, but `gh pr merge` merges PR %s: the gate must name the PR that is merged. "
 MERGE_COORDINATOR = (
     "`gh pr merge` on cartwmic/coordinator is refused in agent sessions: " + MERGE_PR + " also runs the red-main gate and the decisions check. "
     "Use `" + MERGE_PR + " PR`."
@@ -424,6 +426,9 @@ class Walk:
                         found.add(PUBLIC_FILE + path + "\0" + (read.value("repo") or "").lower())
         if name == "ci-main-status" and _is_merge_gate(args):
             found.add(CI_GATE)
+            gate_pr = normalise([("ci-main-status", "")], args).value("pr")
+            if gate_pr:
+                found.add(GATE_PR + str(int(gate_pr)))
         elif name == "pr-body-check":
             number = _is_pr_check(args)
             if number:
@@ -907,6 +912,9 @@ def merge_rule(walk, ctx):
         merged = _pr_number(gh)  # None when it names a branch or no PR: the hook cannot see which
         if merged and str(int(merged)) not in checked:
             return _merge_refusal(MERGE_OTHER_PR % (" and ".join(sorted(checked, key=int)), merged) + MERGE_BARE.replace(MERGE_PR, _merge_pr(ctx)), "the check names another pull request")
+        gated_prs = {e[len(GATE_PR):] for e in cmd.gated if e.startswith(GATE_PR)}
+        if merged and gated_prs and str(int(merged)) not in gated_prs:
+            return _merge_refusal(MERGE_OTHER_GATE % (" and ".join(sorted(gated_prs, key=int)), merged) + MERGE_BARE.replace(MERGE_PR, _merge_pr(ctx)), "the gate names another pull request")
         if repo and COORDINATOR.search(repo):
             return _merge_refusal(MERGE_COORDINATOR.replace(MERGE_PR, _merge_pr(ctx)), "coordinator merge goes through its merge script")
     return None

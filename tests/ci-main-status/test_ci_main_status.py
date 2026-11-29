@@ -314,6 +314,15 @@ class Fixture(unittest.TestCase):
              "fail_path": getattr(self, "fail_path", {}), "reply": getattr(self, "reply", {}),
              "issues": getattr(self, "issues", {}), "squash": getattr(self, "squash", {})}))
 
+    def give_kit_receipt(self, head):
+        """What the agent-kit gate also reads on PR 7's head (test_kit_receipt.py covers it): an open PR, a green `unit` check and a kgate whole-suite pass."""
+        self.prs["7"]["state"] = "OPEN"
+        self.check_runs = {"cartwmic/agent-kit": {head: [{"id": 1, "name": "unit", "status": "completed", "conclusion": "success"}]}}
+        log = Path(self.tmp.name) / "kgate.jsonl"
+        log.write_text(json.dumps({"id": "kgate-1", "repo": "agent-kit", "head": head, "tree": git(self.src, "rev-parse", head + "^{tree}"),
+                                   "cmd": "sh -c 'npm ci && npm run typecheck && npm test'", "ran": True, "exit": 0}) + "\n")
+        self.env["CI_MAIN_STATUS_KGATE_LOG"] = str(log)
+
     def dotfiles_runs(self, runs):
         self.runs = {"cartwmic/dotfiles|ci.yml": runs}
         self.write_fixture()
@@ -1057,6 +1066,8 @@ class RedMainFix(Fixture):
         return run(run_id, sha or self.head, conclusion, event="pull_request", age=run_id, branch="fix"), pull_request_jobs()
 
     def gate(self, *extra, repo="agent-kit"):
+        if repo == "agent-kit" and "7" in self.prs:
+            self.give_kit_receipt(self.head)
         self.write_fixture()
         r = subprocess.run([sys.executable, str(SCRIPT), "--merge-gate", repo, *extra], capture_output=True, text=True,
                            env=self.env, timeout=120)
@@ -1155,8 +1166,9 @@ class RedMainFix(Fixture):
         self.assert_stays_red("could not read it")
 
     def test_a_green_main_with_pr_prints_what_it_prints_without_it(self):
+        self.WF = "cartwmic/loop-engine|ci.yml"   # agent-kit's gate also reads the head's receipt, so --pr changes what it prints
         self.runs = {self.WF: [run(1, self.c3, "success")]}
-        self.assertEqual(self.gate("--pr", "7")[:2], self.gate()[:2])
+        self.assertEqual(self.gate("--pr", "7", repo="loop-engine")[:2], self.gate(repo="loop-engine")[:2])
 
     def test_a_run_still_queued_with_no_steps_listed_is_passed_over_and_an_older_green_run_decides(self):
         """Documented behaviour (review note n1): nothing has run yet, so it says nothing; it does not refuse."""

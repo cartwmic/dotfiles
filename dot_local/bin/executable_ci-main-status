@@ -55,6 +55,15 @@ reason goes to stderr. A red verdict that is not a GitHub run (the coordinator's
   The pin bump tools (loop_engine_bump.py, agent_kit_bump.py) call this gate with --pr and stop, PR left open, on a refusal: a pin bump is not the fix for a
   test failure, so on a red main that a test made they stop until main is green.
 
+agent-kit (a table row with a "receipt"): `--merge-gate agent-kit --pr N` passes only when main's own state passes as above AND, for PR N's head
+commit, (1) the `unit` check on that head is green, and (2) kgate's job record (CI_MAIN_STATUS_KGATE_LOG, as for budget-steward) holds a run of the
+kit's whole-suite command (`sh -c 'npm ci && npm run typecheck && npm test'`, with flags on `npm ci` and `&& npm run build` or `&& npm run smoke` after
+allowed) that ran to its end, was not cancelled and exited 0 on that head commit and that head's tree (read from GitHub); the newest such run decides.
+No such run refuses, and the refusal prints the kgate command that makes it pass. Without --pr it refuses: it cannot tell which head to bind. The
+kit's pull request check on GitHub is the fast one, so this record is the whole-suite receipt; pushes to main still run the whole suite on GitHub.
+The merge hook ties the gate's --pr to the PR `gh pr merge` merges. The log is the one on the machine that runs the gate. To go back, revert the
+change that added the "receipt" row.
+
 --owner-approved ASK (only with --merge-gate OWNER/REPO --pr N, a repo outside the table) is the one-time admin merge Michael has approved
 for a repo whose main has no required status check to verify (protected with none, or not protected: without the flag both exit 1,
 "nothing for this gate to verify"). It runs `ledger approves-pr ASK OWNER/REPO#N`: ask ASK must be answered by Michael himself (not an agent)
@@ -302,7 +311,8 @@ REPOS = {
     "dotfiles": {"github": "cartwmic/dotfiles", "workflow": "ci.yml", "since": "c666fb34ef3f24c34cb1b6ab7b79334c09df2ef2", "main_queue": True,   # 2026-11-24
                  "handles_labels": ("flaky test", "bug")},
     "loop-engine": {"github": "cartwmic/loop-engine", "workflow": "ci.yml", "since": "2995bb8e774f0b8d21c9e825e243f755fe3fc2f0", "squash_body": "the PR body"},   # 2026-11-23
-    "agent-kit": {"github": "cartwmic/agent-kit", "workflow": "unit.yml", "since": "9905bd2a3acefe345b8ec2401713d5b16e43ecf6"},   # 2026-11-24
+    "agent-kit": {"github": "cartwmic/agent-kit", "workflow": "unit.yml", "since": "9905bd2a3acefe345b8ec2401713d5b16e43ecf6",   # 2026-11-24
+                  "receipt": {"kgate": "agent-kit", "check": "unit"}},   # a pull request merges on a kgate whole-suite run of its head, not on GitHub's second run of the suite
     "coordinator": {"github": "cartwmic/coordinator", "journal": True},
     "homelab": None,
     "amazon-itemizer": None,
@@ -1699,8 +1709,9 @@ def kgate_log_path():
                 or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "kgate/log.jsonl")
 
 
-def kgate_verdict(name, tree):
-    """The newest full-suite kgate run of repo `name` on git tree `tree`, as ("pass" | "fail", job id), or None."""
+def kgate_verdict(name, tree, head=None, whole_suite=None):
+    """The newest full-suite kgate run of repo `name` on git tree `tree`, as ("pass" | "fail", job id), or None. With `head`, only runs on that
+    commit count. `whole_suite` (a function of the command) says which commands ran the whole suite; by default the command holds GITEA_SUITE."""
     try:
         lines = kgate_log_path().read_text(errors="replace").splitlines()
     except OSError:
@@ -1713,8 +1724,10 @@ def kgate_verdict(name, tree):
             continue   # a torn or foreign line is not a record
         if not isinstance(r, dict) or r.get("repo") != name or r.get("tree") != tree or r.get("ran") is not True or r.get("cancelled"):
             continue
+        if head is not None and r.get("head") != head:
+            continue
         cmd = r.get("cmd")
-        if not isinstance(cmd, str) or not all(w in cmd for w in GITEA_SUITE):
+        if not isinstance(cmd, str) or not (whole_suite(cmd) if whole_suite else all(w in cmd for w in GITEA_SUITE)):
             continue
         code = r.get("exit")
         if isinstance(code, int) and not isinstance(code, bool):
@@ -1814,6 +1827,48 @@ def gitea_check(name, spec, tip_only, pr, gate, rec):
         return 1, [f"{name}: RED  {what} on {tip[:7]}"]
     return 2, [f"{name}: UNTESTED  no Gitea commit status and no full-suite kgate run on main {tip[:7]}'s tree. "
                f"Its merge gate is ci-main-status --merge-gate {name} --pr N."]
+
+
+# ---- agent-kit: a pull request merges on a kgate whole-suite run of its head (see the docstring).
+KIT_SUITE = re.compile(r"sh -c 'npm ci(?: --[a-z-]+)* && npm run typecheck && npm test(?: && npm run (?:build|smoke))*'")
+KIT_SUITE_COMMAND = "sh -c 'npm ci && npm run typecheck && npm test'"
+
+
+def receipt_gate(name, spec, pr, rec=None):
+    """(exit code, lines) for PR `pr` of a repo with a "receipt" row: its check on the head is green and kgate ran the whole suite to a pass
+    on the head commit and its tree. The head and the tree come from GitHub, the run from kgate's own log. `rec["receipt"]` gets what it
+    decided, for hidden-red.jsonl: pr, head, tree, check (its verdict word), kgate_job, result (pass, no-pr, not-open, check-not-green,
+    no-kgate-run or kgate-failed) and verdict (GREEN or RED)."""
+    repo, rule = spec["github"], spec["receipt"]
+    row = {"pr": pr or None, "head": None, "tree": None, "check": None, "kgate_job": None, "result": None, "verdict": "RED"}
+    if rec is not None:
+        rec["receipt"] = row
+    if not pr:
+        row["result"] = "no-pr"
+        return 1, [f"{name}: ERROR  the merge gate for {name} reads the pull request's head, and without --pr it cannot tell which. "
+                   f"Pass --pr N: ci-main-status --merge-gate {repo} --pr N"]
+    pull = gh(["pr", "view", str(pr), "-R", repo, "--json", "headRefOid,state"])
+    head = row["head"] = pull["headRefOid"]
+    where = f"{repo} PR #{pr} head {head[:7]}"
+    if pull.get("state") != "OPEN":
+        row["result"] = "not-open"
+        return 1, [f"{name}: RED  {where} is not open (state {pull.get('state')!r})"]
+    check = rule["check"]
+    verdict, detail = check_verdicts(repo, head, [check])[check]
+    row["check"] = verdict
+    if verdict != "pass":
+        row["result"] = "check-not-green"
+        return 1, [f"{name}: RED  {where}: the {check} check is {detail}. Wait for it or fix it; the merge needs it green."]
+    tree = row["tree"] = tree_of(repo, head)
+    found = kgate_verdict(rule["kgate"], tree, head, KIT_SUITE.fullmatch)
+    if found:
+        row["kgate_job"] = found[1]
+    if not found or found[0] != "pass":
+        row["result"] = "kgate-failed" if found else "no-kgate-run"
+        return 1, [f"{name}: RED  {where}: " + (f"kgate {found[1]} ran the whole suite on this head and it failed. " if found else "no kgate run of the whole suite on this head and tree. ")
+                   + f"Commit and push everything, then in the PR's checkout run `run-and-wake -- kgate -- {KIT_SUITE_COMMAND}` (kgate's log is read on this machine)."]
+    row["result"], row["verdict"] = "pass", "GREEN"
+    return 0, [f"{name}: GREEN  {where}: the {check} check passed and kgate {found[1]} ran the whole suite and exited 0 on this head and tree {tree[:7]}"]
 
 
 THREADS_QUERY = """query($owner: String!, $name: String!, $pr: Int!, $after: String) {
@@ -1965,6 +2020,9 @@ def check(name, tip_only=False, pr=None, gate=False, rec=None):
     code, lines = assess(name, spec["github"], verdicts, going, "journal line" if "journal" in spec else "run", tip_only, trees, spec, pr, rec)
     if "journal" in spec and not verdicts:
         lines.insert(0, f"  (no journal record at {JOURNAL})")
+    if gate and spec.get("receipt") and code != 1:   # main's own state comes first; the head's receipt is the one more thing a pull request needs
+        receipt_code, receipt_lines = receipt_gate(name, spec, pr, rec)
+        return (receipt_code or code), lines + receipt_lines
     return code, lines
 
 
@@ -2005,11 +2063,13 @@ def log_hidden(name, spec, action, pr, started, code, lines, rec):
     Handles line, {red sha: issue number} for each Handles line an issue backed; a refusal for a Handles line with no issue has the rule "handles-no-issue")
     pin_lag (null, or the `pin-lag:` line a --merge-gate dotfiles call printed) and pin_lag_error (null, or why the pin-lag issue could not be read),
     squash_source (null, or what squash_source used: PR_BODY, COMMIT_MESSAGES, BLANK or "fixed:<value>"), repo_settings (null, or the `repo-settings:` line a --merge-gate
-    call printed) and repo_settings_error (null, or why the repo-settings issues could not be read)."""
+    call printed) and repo_settings_error (null, or why the repo-settings issues could not be read), and receipt (null, or for a repo with a "receipt"
+    row on a merge gate that got past main's state, what receipt_gate decided; then `verdict` is the receipt's, not main's)."""
     m = VERDICT_WORD.match(lines[0]) if lines else None
+    receipt = rec.get("receipt")
     append_log(hidden_log_path(),
                {"ts": utc(started), "duration_ms": round((time.time() - started) * 1000), "repo": spec["github"], "action": action, "pr": pr,
-                "verdict": m.group(1) if m else "ERROR", "exit": code, "hidden": rec.get("hidden", []), "cache": rec.get("cache"),
+                "verdict": receipt["verdict"] if receipt else m.group(1) if m else "ERROR", "exit": code, "receipt": receipt, "hidden": rec.get("hidden", []), "cache": rec.get("cache"),
                 "reads": READS[0], "skipped": rec.get("skipped"), "passed_by": rec.get("passed_by"), "refused": rec.get("refused"),
                 "quicker": rec.get("quicker"), "handles_issues": rec.get("handles_issues"), "pin_lag": rec.get("pin_lag"), "pin_lag_error": rec.get("pin_lag_error"),
                 "squash_source": rec.get("squash_source"), "repo_settings": rec.get("repo_settings"), "repo_settings_error": rec.get("repo_settings_error")})
