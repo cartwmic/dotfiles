@@ -23,19 +23,20 @@ Run it as `python3 -I ~/.local/share/agent-harness/canonical/skills/status-page/
 | Exit 1 | failed: the open asks could not be read, or storage could not be written. The old `lines` stays as it was |
 | Exit 2 | refused: the page address or page id setting is missing |
 | Exit 3 | skipped: another run holds the lock (an OS file lock; it frees itself when a run dies). Nothing is written |
-| Timeout | give it 60 seconds. A run takes under 3 seconds; the worst case, 20 GitHub reads, about 35 |
+| Timeout | give it 60 seconds. A run takes a few seconds; the worst case, 20 GitHub reads, about 40 |
 | Guarantees | no standard input, no prompts (`GH_PROMPT_DISABLED`), no model |
 
 Each run:
 
 1. Reads the open asks (`ledger list asks --json --state open`). Each one is a "needs you" line: the question is the sentence, the evidence address is the link. It leaves when the ask is no longer open.
 2. Reads the owner lines of the last 14 days (`ledger list owner-lines --json --since …`). If that command is not there yet, it uses the asks alone and logs `owner lines not available`.
-3. Re-reads each `ask` and `decision` reference from the ledger every run. It reads `pr`, `issue` and `tag` references from GitHub at most every 5 minutes, never again for a finished pull request or issue, at most 20 `gh` calls a run and 30 seconds in all. The re-read state is kept in `gh-reads.json` in the state folder.
+3. Re-reads every `ask` and `decision` reference from the ledger each run, with at most two list calls however many lines there are (`ledger list asks --json` for all states when a referenced ask is not open, and `ledger list decisions --json`). It reads `pr`, `issue` and `tag` references from GitHub at most every 5 minutes, never again for a finished pull request or issue, at most 20 `gh` calls a run and 30 seconds in all. The re-read state is kept in `gh-reads.json` in the state folder.
 4. Writes `lines` on every run, so the page's "as at" time is the feed's last run.
+5. Moves the page's action records (`a:` keys, below) into its log and deletes them, at most 50 a run.
 
 A reference is `{"type": …, "value": …}`. The value is `OWNER/REPO#N` for `pr` and `issue`, `OWNER/REPO@TAG` for `tag`, and the bare number as a string for `ask` and `decision`. Any other form (a pull request URL, say) is not read: the line shows "Reported only", with no link and no check.
 
-Source tags: **Seen at the source** (an ask, or a reference that was re-read), **Reported only** (an owner line with no reference that can be re-read) and **Check failed** (a `done` line whose reference says otherwise: a pull request not merged (a `done` line written after the last try always gets a fresh read first), an issue not closed, a tag missing, an ask not answered, a decision voided). A GitHub reference that cannot be read keeps its last known state, and the line says so. An ask or decision reference that cannot be read for one run shows as "Reported only" for that run.
+Source tags: **Seen at the source** (an ask, or a reference that was re-read), **Reported only** (an owner line with no reference that can be re-read) and **Check failed** (a `done` line whose reference says otherwise: a pull request not merged (a `done` line written after the last try always gets a fresh read first), an issue not closed, a tag missing, an ask not answered, a decision voided). A GitHub reference that cannot be read keeps its last known state, and the line says so. An ask or decision reference that cannot be read, or is not in the ledger's list, shows as "Reported only" for that run.
 
 Order: asks oldest first; owner lines newest first, grouped by kind on the page. `fyi` shows as "You should know".
 
@@ -43,8 +44,9 @@ Order: asks oldest first; owner lines newest first, grouped by kind on the page.
 
 Every call is on the shared storage (`shared: true`, in the page `window.storage.…(…, true)`). A call without it reads another key space, and the page would show nothing.
 
-- `lines` (written by the feed only): `{"v":1,"as_at":"<UTC ISO>","rev":"<digest of the lines>","lines":[…]}`. A line is `{key, kind, ws, time, title, detail, tag, source, rev, link_label?, link_url?, check?}`. `key` is `ask:<id>` or `ol:<id>`. `kind` is `need`, `corrected`, `know`, `decided`, `done`, `running` or `waiting`. `tag` is `seen` or `reported`. `check` is `failed` when a check failed. `rev` changes when the line's content or its re-read state changes; it uses the last known state, so a brief GitHub failure does not flip it.
+- `lines` (written by the feed only): `{"v":1,"as_at":"<UTC ISO>","rev":"<digest of the lines>","lines":[…]}`. A line is `{key, kind, ws, time, title, detail, tag, source, rev, link_label?, link_url?, check?}`. `key` is `ask:<id>` or `ol:<id>`. `kind` is `need`, `corrected`, `know`, `decided`, `done`, `running` or `waiting`. `tag` is `seen` or `reported`. `check` is `failed` when a check failed. An ask's `rev` changes when the ask's state, question, revision time or update time changes. An owner line's `rev` changes when its reference's state changes; owner lines are not edited once written, so their text is not in it. A GitHub reference keeps its last known state, so a brief GitHub failure does not flip the `rev`.
 - `m:<line key>` (written by the page only): `{"r":"<rev the owner saw>","n":<ms>}`. One key per line, so two devices never overwrite one another's marks. A line is archived while its mark's `r` equals the line's `rev`, and comes back flagged when they differ. Bring back deletes the key.
+- `a:<ms>-<id>` (written by the page, read and deleted by the feed): `{"a":"seen|bring_back|undo|save_failed|read_failed","n":<count>,"at":<ms>}`. One record for each tick, bring back, undo, mark that could not be saved, and storage read that failed. The feed writes each as one line in its log (`script` `page`, `action` the name above) so the owner's use can be counted from the log. A record the page could not write stays in the page and is sent on a later poll.
 
 ## Running it
 
@@ -63,13 +65,13 @@ Only `page publish` writes the page (a hook refuses anything else). Once: `page 
 
 ## Measures and the way back
 
-One JSON line per run in `${XDG_STATE_HOME:-~/.local/state}/status-page/log.jsonl`: outcome, seconds, lines, lines by kind and tag, `check_failed`, owner lines available, marks, bytes, ledger calls, `gh` calls, unreadable sources. `feed.py --report` prints the three numbers that change course and exits 1 when one is over:
+One JSON line per run in `${XDG_STATE_HOME:-~/.local/state}/status-page/log.jsonl`: outcome, seconds, lines, lines by kind and tag, `check_failed`, owner lines available, marks, page actions moved, bytes, ledger calls, `gh` calls, unreadable sources. The page's own actions are lines in the same log with `script` `page`. `feed.py --report` prints the three numbers that change course and exits 1 when one is over:
 
 - more than 1 line in 20 tagged "Check failed";
 - a run over 20 seconds;
 - more than 60 `gh` calls in an hour.
 
-The way back is one command: `feed.py --stop`. The page then keeps its last lines and its "as at" time ages (it shows "N min ago" after 3 minutes). To remove the skill, revert the pull request that added it.
+The way back is one command: `config set status_feed_tick off` stops the coordinator daemon's runs (no restart). `feed.py --stop` ends only a `--loop` process started by hand; it refuses when there is none. The page then keeps its last lines and its "as at" time ages (it shows "N min ago" after 3 minutes). To remove the skill, revert the pull request that added it.
 
 Named choices, not rules: the 14-day window for owner lines, the 5-minute GitHub clock, the 20-call cap, the 30-second read budget.
 

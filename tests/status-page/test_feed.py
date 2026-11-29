@@ -40,14 +40,15 @@ def load(name):
 if args[:2] == ["list", "asks"]:
     d = load("asks.json")
     if d is None: sys.exit(1)
+    if args[2:] == ["--json", "--state", "open"]: d = [a for a in d if a["state"] == "open"]
+    print(json.dumps(d)); sys.exit(0)
+if args[:2] == ["list", "decisions"]:
+    d = load("decisions.json")
+    if d is None: sys.exit(1)
     print(json.dumps(d)); sys.exit(0)
 if args[:2] == ["list", "owner-lines"]:
     d = load("owner.json")
     if d is None: print("ledger: expected one of ask|decision", file=sys.stderr); sys.exit(2)
-    print(json.dumps(d)); sys.exit(0)
-if args[0] == "show":
-    d = (load(args[1] + "s.json") or {}).get(args[2])
-    if d is None: sys.exit(1)
     print(json.dumps(d)); sys.exit(0)
 sys.exit(2)
 '''
@@ -88,6 +89,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             out = {"key": body["key"], "shared": True, "value": body["value"]}
         elif body["op"] == "get":
             out = {"key": body["key"], "shared": True, "value": s.data.get(body["key"])}
+        elif body["op"] == "delete":
+            s.data.pop(body["key"], None)
+            out = {"key": body["key"], "shared": True}
         else:
             out = {"keys": sorted(k for k in s.data if k.startswith(body["prefix"])), "prefix": body["prefix"], "shared": True}
         raw = json.dumps(out).encode()
@@ -183,13 +187,14 @@ class FeedTest(unittest.TestCase):
 
     def test_lines_from_asks_and_owner_lines(self):
         rig = self.rig
-        rig.put("asks.json", [ask(1), ask(2, "answered"), ask(3, evidence=None, recommendation="Pick one.", summary="Read https://pages.example/v/3 first.")])
+        rig.put("asks.json", [ask(1), ask(2, "answered"), ask(3, evidence=None, recommendation="Pick one.", summary="Read https://pages.example/v/3 first."), ask(4, evidence="javascript:alert(1)")])
         rig.put("owner.json", [olrow(1, "fyi"), olrow(2, "waiting"), olrow(3, "corrected"), olrow(4, "decided"), olrow(5, "running"), olrow(6, "done"), olrow(7, "done", days=15)])
         self.assertEqual(rig.once().returncode, 0)
         lines = rig.lines
-        self.assertEqual(list(lines), ["ask:1", "ask:3", "ol:1", "ol:2", "ol:3", "ol:4", "ol:5", "ol:6"], "asks oldest first, then owner lines newest first")
+        self.assertEqual(list(lines), ["ask:1", "ask:3", "ask:4", "ol:1", "ol:2", "ol:3", "ol:4", "ol:5", "ol:6"], "asks oldest first, then owner lines newest first")
         self.assertEqual((lines["ask:1"]["kind"], lines["ask:1"]["title"], lines["ask:1"]["link_url"], lines["ask:1"]["detail"]), ("need", "Question 1?", "https://pages.example/a/1", "Recommendation 1. See"))
         self.assertEqual(lines["ask:3"]["link_url"], "https://pages.example/v/3")
+        self.assertNotIn("link_url", lines["ask:4"], "a link that is not http(s) is dropped")
         self.assertEqual(lines["ol:1"]["kind"], "know")
         self.assertTrue(all(l["tag"] in ("seen", "reported") and l["source"] for l in lines.values()))
         self.assertEqual({k: lines[k]["tag"] for k in ("ask:1", "ol:1", "ol:6")}, {"ask:1": "seen", "ol:1": "reported", "ol:6": "reported"})
@@ -283,19 +288,41 @@ class FeedTest(unittest.TestCase):
                 self.assertEqual(rig.lines[f"ol:{i}"].get("check") == "failed", failed)
         rig.put("owner.json", [olrow(20, "done", ref={"type": "ask", "value": "7"}), olrow(21, "done", ref={"type": "ask", "value": "8"}),
                                olrow(22, "decided", ref={"type": "decision", "value": "9"}), olrow(23, "done", ref={"type": "decision", "value": "10"})])
-        rig.put("asks.json", [])
-        shown = {"7": {"id": 7, "state": "open"}, "8": {"id": 8, "state": "answered"}}
-        by_id = {"asks": shown, "decisions": {"9": {"id": 9, "voided_at": None}, "10": {"id": 10, "voided_at": "2026-11-01T00:00:00Z"}}}
-        self.fake_shows(by_id)
+        rig.put("asks.json", [ask(7, at=stamp(datetime.timedelta(hours=1))), ask(8, "answered")])
+        rig.put("decisions.json", [{"id": 9, "voided_at": None}, {"id": 10, "voided_at": "2026-11-01T00:00:00Z"}])
         shutil.rmtree(rig.state, ignore_errors=True)
         self.assertEqual(rig.once().returncode, 0)
         self.assertEqual({k: rig.lines[k].get("check") == "failed" for k in ("ol:20", "ol:21", "ol:22", "ol:23")}, {"ol:20": True, "ol:21": False, "ol:22": False, "ol:23": True})
 
-    def fake_shows(self, by_id):
+    def test_ledger_reads_do_not_grow_with_the_lines(self):
         rig = self.rig
-        script = rig.dir / "coord" / "pane-bin" / "ledger"
-        text = script.read_text().replace('d = (load(args[1] + "s.json") or {}).get(args[2])', "d = %r.get(args[1] + 's', {}).get(args[2])" % by_id)
-        script.write_text(text)
+        refs = [olrow(i, "done", ref={"type": "ask" if i % 2 else "decision", "value": str(i)}) for i in range(1, 41)]
+        rig.put("owner.json", refs)
+        rig.put("asks.json", [ask(i, "answered") for i in range(1, 41)])
+        rig.put("decisions.json", [{"id": i, "voided_at": None} for i in range(1, 41)])
+        self.assertEqual(rig.once().returncode, 0)
+        # the open asks, the owner lines, every ask once, every decision once
+        self.assertEqual(rig.log()[-1]["ledger_calls"], 4)
+        self.assertEqual({rig.lines[f"ol:{i}"].get("check") == "failed" for i in range(1, 41)}, {False})
+
+    def test_page_actions_reach_the_log(self):
+        rig = self.rig
+        rig.put("asks.json", [ask(1)])
+        put = lambda k, v: rig.server.data.__setitem__(k, v if isinstance(v, str) else json.dumps(v))  # noqa: E731
+        put("a:1000-aaa", {"a": "seen", "n": 3, "at": 1764000000000})
+        put("a:2000-bbb", {"a": "save_failed", "n": 1, "at": 1764000001000})
+        put("a:3000-ccc", "not json")
+        put("a:4000-ddd", {"a": "rm -rf", "n": 1, "at": 1})
+        put("m:ask:1", {"r": "x", "n": 1})
+        self.assertEqual(rig.once().returncode, 0)
+        page = [r for r in rig.log() if r["script"] == "page"]
+        self.assertEqual([(r["action"], r["outcome"], r["count"]) for r in page], [("seen", "ok", 3), ("save_failed", "failed", 1), ("unreadable", "failed", 1), ("unreadable", "failed", 1)])
+        self.assertEqual(page[0]["at"], "2025-11-24T16:00:00Z")
+        self.assertEqual(rig.log()[-1]["page_actions"], 4)
+        self.assertEqual([k for k in rig.server.data if k.startswith("a:")], [], "each record is removed once it is logged")
+        self.assertIn("m:ask:1", rig.server.data, "marks are left alone")
+        self.assertEqual(rig.once().returncode, 0)
+        self.assertEqual(len([r for r in rig.log() if r["script"] == "page"]), 4)
 
     def test_revisions(self):
         rig = self.rig

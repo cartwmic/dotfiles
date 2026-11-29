@@ -29,12 +29,14 @@ sys.dont_write_bytecode = True
 from runlog import log_path, log_run  # noqa: E402
 
 GH_CALLS_PER_RUN = 20
+PAGE_ACTIONS_PER_RUN = 50
 GH_REREAD_SECONDS = 300
 GH_CALL_SECONDS = 8
 GH_BUDGET_SECONDS = 30
 OWNER_LINE_DAYS = 14
 LOOP_SECONDS = int(os.environ.get("STATUS_PAGE_LOOP_SECONDS") or 60)
 LIMITS = {"failed_share": 20, "run_seconds": 20, "gh_calls_hour": 60}
+PAGE_ACTIONS = {"seen", "bring_back", "undo", "save_failed", "read_failed"}
 KINDS = {"done": "done", "corrected": "corrected", "fyi": "know", "decided": "decided", "running": "running", "waiting": "waiting"}
 REF = {"pr": re.compile(r"^([\w.-]+/[\w.-]+)#(\d+)$"), "issue": re.compile(r"^([\w.-]+/[\w.-]+)#(\d+)$"), "tag": re.compile(r"^([\w.-]+/[\w.-]+)@(.+)$"),
        "ask": re.compile(r"^(\d+)$"), "decision": re.compile(r"^(\d+)$")}
@@ -109,7 +111,7 @@ def ask_line(a, now):
             "title": a.get("question") or (a.get("summary") or "").split("\n")[0], "detail": detail, "tag": "seen",
             "source": f"Ledger, ask {a['id']} open, read {clock(now)} UTC",
             "rev": digest("ask", a["id"], a.get("state"), a.get("revised_at"), a.get("updated_at"), a.get("question"))}
-    if link:
+    if link and re.match(r"https?://", link):
         line.update(link_label="Open the ask", link_url=link)
     return line
 
@@ -180,7 +182,6 @@ def update_reads(refs, stats, started, newest_done=None):
         reads = {}
     now = time.time()
     newest_done = newest_done or {}
-    # A done line written after our last try must not be judged on an older read: a running line cached the pull request as open.
     due = [k for k in refs if k not in reads or (reads[k]["state"] not in FINAL[k.split(":", 1)[0]]
                                                  and (now - reads[k]["tried_at"] >= GH_REREAD_SECONDS or reads[k]["tried_at"] < newest_done.get(k, 0)))]
     for k in sorted(due, key=lambda k: reads.get(k, {"tried_at": 0})["tried_at"])[:GH_CALLS_PER_RUN]:
@@ -196,7 +197,7 @@ def update_reads(refs, stats, started, newest_done=None):
             else:
                 reads[k] = {"state": None, "read_at": 0, "tried_at": time.time()}
         else:
-            read_at = time.time()  # one instant: a later tried_at would read as a failed attempt
+            read_at = time.time()
             reads[k] = {"state": state, "read_at": read_at, "tried_at": read_at}
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -207,13 +208,49 @@ def update_reads(refs, stats, started, newest_done=None):
     return {k: v for k, v in reads.items() if k in refs and v["state"]}
 
 
-def ledger_state(kind, ident, stats):
-    row = ledger(stats, "show", kind, ident, "--json")
-    if not isinstance(row, dict):
-        return None
+def ledger_states(refs, open_asks, stats):
     now = time.time()
-    state = ("ANSWERED" if row.get("state") != "open" else "OPEN") if kind == "ask" else ("VOIDED" if row.get("voided_at") else "ACTIVE")
-    return {"state": state, "read_at": now, "tried_at": now}
+    out = {}
+    ids = {k: {v for kind, v in (x.split(":", 1) for x in refs) if kind == k} for k in ("ask", "decision")}
+    open_ids = {str(a["id"]) for a in open_asks}
+    for ident in ids["ask"] & open_ids:
+        out[f"ask:{ident}"] = "OPEN"
+    if ids["ask"] - open_ids:
+        rows = ledger(stats, "list", "asks", "--json")
+        for row in rows if isinstance(rows, list) else []:
+            if str(row.get("id")) in ids["ask"]:
+                out[f"ask:{row['id']}"] = "ANSWERED" if row.get("state") != "open" else "OPEN"
+    if ids["decision"]:
+        rows = ledger(stats, "list", "decisions", "--json")
+        for row in rows if isinstance(rows, list) else []:
+            if str(row.get("id")) in ids["decision"]:
+                out[f"decision:{row['id']}"] = "VOIDED" if row.get("voided_at") else "ACTIVE"
+    return {k: {"state": v, "read_at": now, "tried_at": now} for k, v in out.items()}
+
+
+def collect_page_actions(base, page):
+    done = 0
+    try:
+        keys = storage(base, page, op="list", prefix="a:", shared=True)["keys"][:PAGE_ACTIONS_PER_RUN]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    for key in keys:
+        try:
+            raw = storage(base, page, op="get", key=key, shared=True)["value"]
+            rec = json.loads(raw) if isinstance(raw, str) else raw
+            name, count, at = rec["a"], int(rec["n"]), int(rec["at"])
+            if name not in PAGE_ACTIONS:
+                raise ValueError(name)
+        except (OSError, ValueError, KeyError, TypeError):
+            name, count, at = "unreadable", 1, 0
+        log_run("page", name, "failed" if name.endswith("failed") or name == "unreadable" else "ok", count=count,
+                at=iso(datetime.datetime.fromtimestamp(at / 1000, datetime.timezone.utc)) if at else None)
+        try:
+            storage(base, page, op="delete", key=key, shared=True)
+            done += 1
+        except (OSError, ValueError):
+            pass
+    return done
 
 
 def once():
@@ -240,19 +277,18 @@ def once():
     rows = ledger(stats, "list", "owner-lines", "--json", "--since", since)
     available = isinstance(rows, list)
     rows = [r for r in rows if parse_ts(r["at"]) >= parse_ts(since)] if available else []
-    reads, github, newest_done = {}, [], {}
+    ledger_refs, github, newest_done = set(), [], {}
     for r in rows:
         ref = r.get("ref") or {}
         key = f"{ref.get('type')}:{ref.get('value')}"
         if ref.get("type") in ("ask", "decision") and REF[ref["type"]].match(str(ref["value"])):
-            if key not in reads:
-                reads[key] = ledger_state(ref["type"], str(ref["value"]), stats)
+            ledger_refs.add(key)
         elif ref.get("type") in FINAL and REF[ref["type"]].match(str(ref["value"])):
-            if key not in github:  # a running line and its later done line name one pull request: read it once
+            if key not in github:
                 github.append(key)
             if r.get("kind") == "done":
                 newest_done[key] = max(newest_done.get(key, 0), parse_ts(r["at"]).timestamp())
-    reads = {k: v for k, v in reads.items() if v}
+    reads = ledger_states(ledger_refs, [a for a in asks if a.get("state") == "open"], stats)
     reads.update(update_reads(github, stats, started, newest_done))
     open_asks = sorted((a for a in asks if a.get("state") == "open"), key=lambda a: (a["at"], a["id"]))
     lines = [ask_line(a, now) for a in open_asks]
@@ -267,9 +303,10 @@ def once():
         marked = len(storage(base, page, op="list", prefix="m:", shared=True)["keys"])
     except (OSError, ValueError, KeyError, TypeError):
         marked = None
+    acts = collect_page_actions(base, page)
     by = lambda f: {k: sum(1 for x in lines if f(x) == k) for k in sorted({f(x) for x in lines})}  # noqa: E731
     log_run("feed.py", "once", "ok", exit=0, lines=len(lines), by_kind=by(lambda x: x["kind"]), by_tag=by(lambda x: x["tag"]), check_failed=sum(1 for x in lines if x.get("check")),
-            owner_lines_available=available, marked=marked, bytes=len(value), **({} if available else {"note": "owner lines not available"}), **stats)
+            owner_lines_available=available, marked=marked, page_actions=acts, bytes=len(value), **({} if available else {"note": "owner lines not available"}), **stats)
     return 0
 
 

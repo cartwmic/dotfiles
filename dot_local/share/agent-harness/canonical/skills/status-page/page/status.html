@@ -361,7 +361,7 @@ var GROUPS = [
 var ITEMS = [], BYKEY = {}, lastRev = '', lastSig = null, firstDone = false;
 
 /* ---------- State: the lines come from the feed (key "lines"); one shared mark per line (key "m:" + line key) holds the revision he saw. ---------- */
-var S = {marks:{}}, inflight = {}, touched = {};
+var S = {marks:{}}, inflight = {}, touched = {}, ACTS = [];
 var last = null, busy = false, input = 'pointer', curKey = null, toastTimer = 0;
 var reduce = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : {matches:false};
 var wide = window.matchMedia ? window.matchMedia('(min-width: 1216px)') : {matches:false};
@@ -371,6 +371,14 @@ function sget(k){ return window.storage.get(k, true); }
 function sset(k, v){ return window.storage.set(k, v, true); }
 function slist(p){ return window.storage.list(p, true); }
 function sdel(k){ return window.storage.delete(k, true); }
+function act(name, n){ if(ACTS.length < 100) ACTS.push({a: name, n: n || 1, at: Date.now(), id: Math.random().toString(36).slice(2, 8)}); flushActs(); }
+function flushActs(){
+  ACTS.slice(0, 20).forEach(function(r){
+    var p;
+    try{ p = sset('a:' + r.at + '-' + r.id, JSON.stringify({a: r.a, n: r.n, at: r.at})); }catch(e){ return; }
+    Promise.resolve(p).then(function(){ var i = ACTS.indexOf(r); if(i >= 0) ACTS.splice(i, 1); }, function(){});
+  });
+}
 function val(r){
   if(r && typeof r === 'object' && 'value' in r) r = r.value;
   if(typeof r === 'string'){ try{ return JSON.parse(r); }catch(e){ return null; } }
@@ -382,7 +390,7 @@ function persist(keys){
     touched[k] = Date.now();
     var m = S.marks[k], p;
     try{ p = m ? sset(mkey(k), JSON.stringify({r: m.r, n: m.n})) : sdel(mkey(k)); }catch(e){ p = Promise.reject(e); }
-    Promise.resolve(p).catch(function(){ toast('Could not save the mark. It may not show on your other devices.', false); })
+    Promise.resolve(p).catch(function(){ act('save_failed'); toast('Could not save the mark. It may not show on your other devices.', false); })
       .then(function(){ inflight[k]--; if(!inflight[k]) delete inflight[k]; touched[k] = Date.now(); });
   });
 }
@@ -561,7 +569,7 @@ function markSeen(keys, part){
       S.marks[k] = {r: BYKEY[k].rev, n: now + i};
     });
     last = prev;
-    persist(keys); render(); bump();
+    persist(keys); render(); bump(); act('seen', keys.length);
     if(hadFocus){ if(!(next && focusLine(rowFor($('new'), next), part))) $('new').focus({preventScroll:true}); }
     toast(keys.length === 1 ? 'Marked as seen.' : keys.length + ' lines marked as seen.', true);
   });
@@ -574,7 +582,7 @@ function bringBack(key, part){
   leave(row ? [row] : [], function(){
     delete S.marks[key];
     last = null;
-    persist([key]); render();
+    persist([key]); render(); act('bring_back');
     if(hadFocus){ if(!(next && focusLine(rowFor($('archive'), next), part))) $('archive').focus({preventScroll:true}); }
     toast('Brought back to New.', false);
   });
@@ -584,7 +592,7 @@ function undo(){
   var keys = Object.keys(last);
   keys.forEach(function(k){ if(last[k]) S.marks[k] = last[k]; else delete S.marks[k]; });
   last = null;
-  persist(keys); render();
+  persist(keys); render(); act('undo', keys.length);
   toast('Undone.', false);
 }
 function setView(v, moveFocus){
@@ -672,7 +680,6 @@ function readLines(){
   return sget('lines').then(val).then(function(d){ return d && Array.isArray(d.lines) ? d : null; });
 }
 function takeMarks(m, since){
-  // A mark changed here while the poll was reading is newer than the poll's list: keep ours.
   Object.keys(touched).forEach(function(k){
     if(!inflight[k] && touched[k] < since) delete touched[k];
     else if(S.marks[k]) m[k] = S.marks[k]; else delete m[k];
@@ -712,12 +719,11 @@ function rerender(){
 }
 var polling = false, pollAt = 0, failedOnce = false;
 function poll(){
-  // A read that never answers must not stop every later poll.
   if(polling && Date.now() - pollAt < 60000) return;
   polling = true;
   var since = pollAt = Date.now();
-  Promise.all([readLines(), readMarks()]).then(function(got){ takeLines(got[0]); takeMarks(got[1], since); failedOnce = false; }, function(){
-    if(!failedOnce) toast('Could not read the page storage. Showing what was last read.', false);
+  Promise.all([readLines(), readMarks()]).then(function(got){ takeLines(got[0]); takeMarks(got[1], since); failedOnce = false; flushActs(); }, function(){
+    if(!failedOnce){ act('read_failed'); toast('Could not read the page storage. Showing what was last read.', false); }
     failedOnce = true;
   }).then(function(){
     polling = false;

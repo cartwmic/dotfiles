@@ -87,6 +87,8 @@ async function main() {
     await A.page.ev(`document.querySelector('#new .row[data-key="ol:10"] .mark').click()`);
     check('A moves the ticked line to the archive', await until(async () => (await count(A, '#archive .row[data-key="ol:10"]')) === 1));
     check('the mark is stored shared, one key per line', await until(async () => store.has('m:ol:10')));
+    const acts = () => [...store].filter(([k]) => k.startsWith('a:')).map(([, v]) => JSON.parse(v));
+    check('a tick leaves one action record', await until(async () => acts().filter((r) => r.a === 'seen' && r.n === 1).length === 1));
     await poke(B);
     check('B shows the same line archived', await until(async () => (await count(B, '#archive .row[data-key="ol:10"]')) === 1));
     check('B no longer lists it as new', (await count(B, '#new .row[data-key="ol:10"]')) === 0);
@@ -111,6 +113,7 @@ async function main() {
       return !store.has('m:ol:10');
     }, 10000));
     await poke(B);
+    check('a bring back leaves an action record', await until(async () => acts().some((r) => r.a === 'bring_back')));
     check('B shows it as new after bring back', await until(async () => (await count(B, '#new .row[data-key="ol:10"]')) === 1));
 
     // A tick made while a poll's marks list is on its way is not undone when that stale list lands.
