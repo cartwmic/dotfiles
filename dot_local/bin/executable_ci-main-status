@@ -1830,12 +1830,13 @@ def gitea_check(name, spec, tip_only, pr, gate, rec):
 
 
 # ---- agent-kit: a pull request merges on a kgate whole-suite run of its head (see the docstring).
-KIT_OUTER = re.compile(r"(?:env (?:[A-Za-z_][A-Za-z0-9_]*=[\w.:/-]+ )+)?(?:sh|bash) -c '([^']*)'")
+KIT_VAR = r"(?:VITEST_MAX_WORKERS|VITEST_MIN_WORKERS|VITEST_TEST_TIMEOUT|FORCE_COLOR|NO_COLOR|CI)=[\w.:-]+"   # the only variables a receipt run may set: none can skip, narrow or dry-run a step, or change the shell or npm (not npm_config_*, SHELLOPTS, BASH_ENV, PATH)
+KIT_OUTER = re.compile(r"(?:env (?:" + KIT_VAR + r" )+)?(?:sh|bash) -c '([^']*)'")
 KIT_SAFE_SCRIPT = re.compile(r"[A-Za-z0-9_ .,:=/@%+&;|>-]*")   # no quotes, $, backticks, brackets, braces, <, *, \ or newline: nothing that can hide a failure
-KIT_REDIRECT = re.compile(r"\d?>&\d|(?:&>>?|\d?>>?) *[\w./-]+")
-KIT_ENV = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*=[\w.:/-]+ +)+")
-KIT_SET = re.compile(r"set(?: -[a-z]*o pipefail| -[a-z]+)+")   # `set -e`, `set -eu`, `set -o pipefail`, `set -eo pipefail`
-KIT_EXPORT = re.compile(r"export [A-Za-z_][A-Za-z0-9_]*=[\w.:/-]+")
+KIT_REDIRECT = re.compile(r"\d?>&\d|\d?>>? *[\w./-]+")   # `2>&1`, `>/dev/null`, `> file`, `>> file`; not `&>`, which `sh` (dash) reads as "run in the background"
+KIT_ENV = re.compile(r"(?:" + KIT_VAR + r" +)+")
+KIT_SET = re.compile(r"set(?: -[eux]*o pipefail| -[eux]+)+")   # `set -e`, `set -eu`, `set -o pipefail`, `set -eo pipefail`; not `set -n` (reads, runs nothing), `-f`, `+e`
+KIT_EXPORT = re.compile(r"export(?: " + KIT_VAR + r")+")
 KIT_FLAG = re.compile(r"--(?:silent|quiet|no-audit|no-fund|no-progress|prefer-offline|legacy-peer-deps|foreground-scripts|loglevel=[a-z]+)")   # npm's own noise and install flags only: none can skip a step, narrow a run or make it a dry run
 KIT_CONSUMER = re.compile(r"(?:tail|head)(?: -n ?\d+| -\d+)?|cat")
 KIT_NPM = {"npm ci": "ci", "npm run typecheck": "typecheck", "npm test": "test", "npm run test": "test",
@@ -1859,10 +1860,10 @@ def kit_whole_suite(cmd):
     and an unfiltered `npm test`, in any order, with `npm run build` and `npm run smoke` optional, and whose exit code is theirs. Only this
     grammar counts, so a job that exits 0 has run every step and none of them failed:
     - steps are joined by `&&`, or by `;` after `set -e` (never both: `set -e` ignores a failure before `&&`), never `||`;
-    - a step may carry redirects (`> file`, `2>&1`, `>/dev/null`), `NAME=value` before it and the quiet npm flags of KIT_FLAG after it, no
+    - a step may carry redirects (`> file`, `>> file`, `2>&1`, `>/dev/null`; not `&>`, which dash reads as a background run), a KIT_VAR `NAME=value` before it and the quiet npm flags of KIT_FLAG after it, no
       other word (so `npm test -- src/x`, `npm test src/x`, `--shard`, `--if-present` and `--dry-run` do not count);
     - `| tail`, `| head` or `| cat` after a step hides its exit code in `sh`, so it counts only on build and smoke, or after `set -o pipefail`;
-    - `set -e...`, `set -o pipefail` and `export NAME=value` may come first. Any other word (`$`, quotes, braces, `code=$?`) does not count."""
+    - `set -e`, `set -eu`, `set -o pipefail` and `export NAME=value` (KIT_VAR names only) may come first. Any other word (`$`, quotes, braces, `code=$?`) does not count."""
     outer = KIT_OUTER.fullmatch(cmd) if isinstance(cmd, str) else None
     if not outer or not KIT_SAFE_SCRIPT.fullmatch(outer.group(1)):
         return False
