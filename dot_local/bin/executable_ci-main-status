@@ -943,7 +943,6 @@ class PrTreePasses:
         self.repo, self.workflow = spec["github"], spec["workflow"]
         self.used = []   # one row per pass given, for the log
         self.reds = []   # one row per red main run found on a tree a pull request had passed, for the log and the output
-        self.seen_reds = set()
 
     def merged_pull(self, sha, tree):
         for pull in gh(["api", f"repos/{self.repo}/commits/{sha}/pulls"]):
@@ -978,9 +977,6 @@ class PrTreePasses:
 
     def note_red(self, sha, tree):
         """Record a commit whose main run failed when a pull request run had passed its tree."""
-        if sha in self.seen_reds:
-            return
-        self.seen_reds.add(sha)
         found = self.merged_pull(sha, tree)
         run = self.newest_run(found[1]) if found else None
         if run and run["conclusion"] == "success":
@@ -1619,6 +1615,8 @@ def assess(name, repo, verdicts, going, noun="run", tip_only=False, trees=None, 
             hidden = hidden_reds(spec, tip, verdicts.newest_created, newest_red, log)
     code, lines = verdict_lines(name, tip, walked, hits, going, noun, tip_only)
     if isinstance(trees, PrTreePasses):
+        for sha, _, _ in hidden:
+            trees.note_red(sha, tree_of(repo, sha))
         lines += [f"  red on a scoped-green tree: main's run failed on {r['sha'][:7]}, which pull request #{r['pr']} had passed; widen scripts/ci-scope-rules.toml" for r in trees.reds]
     if hidden:
         way, advice = quicker_way(spec, [rec for _, rec, _ in hidden], verdicts.unfinished)

@@ -98,6 +98,15 @@ class TreePass(Fixture):
         self.assertEqual(rc, 1, out)
         self.assertIn(f"red on a scoped-green tree: main's run failed on {self.squash[:7]}, which pull request #{PR} had passed", out)
 
+    def test_a_red_main_run_on_a_scoped_green_tree_that_a_later_green_run_covers_is_still_logged(self):
+        self.env["CI_MAIN_STATUS_SINCE"] = self.c3
+        newer = self.edit("main", "newer")
+        self.main_runs = [run(3, newer, "success", age=1), run(2, self.squash, "failure", age=2), run(1, self.c3, "success", age=3)]
+        rc, out = self.tip()
+        self.assertEqual(rc, 1, out)
+        red = [r for r in self.log_rows() if r.get("red_on_scoped_green")][-1]["red_on_scoped_green"][0]
+        self.assertEqual((red["sha"], red["pr"], red["head"]), (self.squash, PR, self.head))
+
     def test_the_log_carries_the_minutes_and_a_red_main_on_a_scoped_green_tree(self):
         self.contains()
         row = self.log_rows()[-1]["tree_pass"][0]
