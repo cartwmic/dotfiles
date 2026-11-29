@@ -171,6 +171,7 @@ DOCKER_SIDECAR_DISK, DOCKER_SIDECAR_DISK_LIMIT = "512Mi", "1Gi"   # the sidecar'
 # A Docker pod's disk in total, when the profile says nothing (the plan's campaign default): the request, and the limit that is also the data root's sizeLimit. A profile that sets only the request gets the larger of this limit and the request.
 DOCKER_EPHEMERAL, DOCKER_EPHEMERAL_LIMIT = "24Gi", "40Gi"
 DOCKER_SETTLE_S, DOCKER_SETTLE_POLL_S = 5, 1   # after a CMD that failed, how long the pod's status is read again for the daemon's end: a docker client is cut off the moment the daemon dies, and the kubelet shows it about a second later
+DOCKER_SETTLE_CLOCK = time
 # A quota that counts only some pods: its name -> the PriorityClass it counts. A job refused by one holds back only the jobs it counts (queued_behind); any other quota counts every pod.
 # The homelab repo's `k8s/kgate/resource-quota-docker.yaml` is the other end; its test (`k8s/kgate/test_kgate_quota.py`) pins the same name and scope. If the two drift, a Docker ticket holds back everyone, as before.
 SCOPED_QUOTAS = {DOCKER_CLASS: DOCKER_CLASS}
@@ -2695,7 +2696,7 @@ class Job:
         because the daemon died, and the kubelet shows that about a second after the docker client is cut off, so after a failed CMD the status is read again for DOCKER_SETTLE_S.
         Best effort: a status that cannot be read says nothing."""
         end = re.fullmatch(r"\d+ exit (\d+)", seen.get("end", ""))
-        stop = time.time() + (DOCKER_SETTLE_S if not end or end.group(1) != "0" else 0)
+        stop = DOCKER_SETTLE_CLOCK.time() + (DOCKER_SETTLE_S if not end or end.group(1) != "0" else 0)
         while True:
             got = self.cluster.run(["get", "pod", self.pod, "-o", "json"])
             try:
@@ -2706,9 +2707,9 @@ class Job:
             stopped = ((sc or {}).get("state") or {}).get("terminated")
             if restarts or stopped:
                 break
-            if time.time() >= stop:
+            if DOCKER_SETTLE_CLOCK.time() >= stop:
                 return False
-            time.sleep(DOCKER_SETTLE_POLL_S)
+            DOCKER_SETTLE_CLOCK.sleep(DOCKER_SETTLE_POLL_S)
         last = stopped or (sc.get("lastState") or {}).get("terminated") or {}
         self.rec["docker_sidecar"] = {"restarts": restarts, "exit": last.get("exitCode"), "reason": last.get("reason")}
         logs = self.cluster.run(["logs", self.pod, "-c", "dind", "--tail=15"] + (["--previous"] if restarts else []))

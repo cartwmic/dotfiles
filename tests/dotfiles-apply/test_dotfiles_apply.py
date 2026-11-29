@@ -483,17 +483,82 @@ class DotfilesApply(unittest.TestCase):
         self.assertEqual((self.gate_calls(), self.read(".a"), self.checkout()), ([], "one\n", self.base))
         self.assertEqual(self.log()[-1]["outcome"], "profile")
 
-    def test_it_refuses_when_the_config_runs_a_hook_on_reading_the_source(self):
-        self.config(extra="hooks:\n  read-source-state:\n    pre:\n      command: \"true\"\n")
-        r = self.apply("--contains", self.base)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual((self.gate_calls(), self.log()[-1]["outcome"]), ([], "hooks"))
+    STEP = ".install-password-manager.sh"
 
-    def test_it_refuses_a_hook_that_runs_after_the_source_is_read_too(self):
-        self.config(extra="hooks:\n  read-source-state:\n    post:\n      command: \"true\"\n")
-        r = self.apply("--contains", self.base)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual((self.gate_calls(), self.log()[-1]["outcome"]), ([], "hooks"))
+    def step_config(self, command=None, extra=""):
+        command = command or str(self.src / self.STEP)
+        self.config(extra="hooks:\n  read-source-state:\n    pre:\n      command: %s\n%s" % (json.dumps(command), extra))
+
+    def put_step(self, text):
+        (self.author / self.STEP).write_text('#!/bin/sh\necho %s >> "$HOME/step-ran"\n' % text)
+        (self.author / self.STEP).chmod(0o755)
+
+    def ran(self):
+        return (self.home / "step-ran").read_text().split() if (self.home / "step-ran").exists() else []
+
+    def test_it_accepts_the_repositorys_own_step(self):
+        self.put_step("tested")
+        self.commit("the script")
+        for command, text in ((None, "two\n"), ("../src/" + self.STEP, "three\n")):
+            with self.subTest(command or "absolute"):
+                self.step_config(command)
+                self.write("dot_a", text)
+                change = self.commit("a change")
+                self.set_green(change)
+                r = self.apply("--contains", change, ".a")
+                self.assertEqual((r.returncode, self.read(".a"), self.log()[-1]["outcome"]), (0, text, "applied"), r.stdout + r.stderr)
+
+    def test_it_refuses_any_other_step_than_the_repositorys_own(self):
+        own = str(self.src / self.STEP)
+        (self.home / self.STEP).symlink_to(own)
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / self.STEP).write_text("#!/bin/sh\n")
+        (elsewhere / self.STEP).chmod(0o755)
+        rows = {
+            "another command": 'command: "true"',
+            "a copy of the script outside the checkout": "command: %s" % json.dumps(str(elsewhere / self.STEP)),
+            "the script with an argument": 'command: %s\n      args: ["--x"]' % json.dumps(own),
+            "the script as a script entry": "script: %s" % json.dumps(own),
+            "a bare name": "command: %s" % json.dumps(self.STEP),
+        }
+        for name, pre in rows.items():
+            with self.subTest(name):
+                self.config(extra="hooks:\n  read-source-state:\n    pre:\n      %s\n" % pre)
+                r = self.apply("--contains", self.base)
+                self.assertEqual((r.returncode, self.gate_calls(), self.log()[-1]["outcome"]), (1, [], "hooks"), r.stdout + r.stderr)
+        for name, post in (("a second step after it", "true"), ("the script as the second step", own)):
+            with self.subTest(name):
+                self.step_config(extra="    post:\n      command: %s\n" % json.dumps(post))
+                r = self.apply("--contains", self.base)
+                self.assertEqual((r.returncode, self.gate_calls(), self.log()[-1]["outcome"]), (1, [], "hooks"), r.stdout + r.stderr)
+
+    def test_the_accepted_step_runs_after_the_move_and_never_before(self):
+        self.put_step("old")
+        self.commit("the old script")
+        subprocess.run(["git", "-C", str(self.src), "pull", "-q", "--ff-only"], check=True)
+        self.step_config()
+        self.put_step("tested")
+        self.write("dot_a", "two\n")
+        change = self.commit("a tested script and a change")
+        self.set_green(change)
+        r = self.apply("--contains", change, ".a")
+        self.assertEqual((r.returncode, self.read(".a")), (0, "two\n"), r.stdout + r.stderr)
+        self.assertEqual((self.checkout(), sorted(set(self.ran()))), (change, ["tested"]))
+
+    def test_no_step_runs_on_a_refusal_or_a_dry_run(self):
+        self.put_step("old")
+        self.commit("the old script")
+        subprocess.run(["git", "-C", str(self.src), "pull", "-q", "--ff-only"], check=True)
+        self.step_config()
+        self.write("dot_a", "two\n")
+        change = self.commit("a change")
+        for name, outcome in (("a run the gate refuses", "untested"), ("a dry run", "dry-run")):
+            with self.subTest(name):
+                if outcome == "dry-run":
+                    self.set_green(change)
+                r = self.apply("--contains", change, ".a", *(["--dry-run"] if outcome == "dry-run" else []))
+                self.assertEqual((self.log()[-1]["outcome"], self.ran()), (outcome, []), r.stdout + r.stderr)
 
     def test_dry_run_asks_the_gate_and_moves_and_applies_nothing(self):
         self.write("dot_a", "two\n")

@@ -5,17 +5,19 @@ Usage:
   ledger_join.py dump LEDGER_DIR [--ledger COMMAND]
       Read the ledger (`COMMAND list asks|decisions|owed|grants --json`, default COMMAND `ledger`) and save it in LEDGER_DIR, with the time it was read.
   ledger_join.py join --statements FILE [FILE ...] --ledger-dir LEDGER_DIR --out OUT_DIR [--min-words 6]
-      FILE is JSON lines with `id`, `time`, `text` (and optionally `line`): STATEMENTS.jsonl from cut_window.py, plus any file of the same
-      shape for statements made elsewhere (answers on pages). A statement is linked to a ledger row when the row's text holds MIN_WORDS or more
+      FILE is JSON lines with `id`, `time`, `text` (and optionally `line` and `author`): STATEMENTS.jsonl from cut_window.py, plus any file of the
+      same shape for statements made elsewhere (answers on pages; no `author` means the owner). `author` is owner, agent or cannot_tell: only the
+      owner's statements are counted as the owner's. The others are joined and classed in JOIN.tsv too, and counted apart on the Join line. A statement is linked to a ledger row when the row's text holds MIN_WORDS or more
       words of it in a row, ignoring case and punctuation. A statement of fewer words cannot be told from a common phrase: it is counted as
       short, not as unlinked. Every text field of a row counts (summary, question, answer, why, evidence, options and the rest).
-      Writes JOIN.tsv (one line per statement: id, line, time, class, rows, covered, first words) and JOIN-META.json; prints the Join line.
+      Writes JOIN.tsv (one line per statement: id, line, time, class, rows, covered, first words, author) and JOIN-META.json; prints the Join line.
       `covered` is the percent of the statement's words inside a shared run of MIN_WORDS: a statement that quotes the agent's own earlier
       words can link to rows that quote the same words, so a low `covered` on a link is a weak link for a reader to confirm.
 Exit codes: 0 done (unlinked statements are the result, not an error); 2 bad or unreadable input, or no ledger command to read.
 A ledger row that cites a statement by its time or its number and quotes none of its words is not found: the readers settle those.
 """
 import argparse
+import collections
 import datetime
 import json
 import os
@@ -91,8 +93,15 @@ def load_statements(paths):
             d = json.loads(line)
             if not all(isinstance(d.get(k), str) for k in ("id", "time", "text")):
                 raise ValueError(f"{p}:{n}: a statement needs string id, time and text")
+            if d.get("author", "owner") not in ("owner", "agent", "cannot_tell"):
+                raise ValueError(f"{p}:{n}: author must be owner, agent or cannot_tell")
             out.append(d)
     return out
+
+
+def join_line(tally, apart):
+    return (f"Join: statements={sum(tally.values())} joinable={tally['linked'] + tally['unlinked']} linked={tally['linked']} unlinked={tally['unlinked']} short={tally['short']}"
+            f" agent={sum(apart['agent'].values())} cannot_tell={sum(apart['cannot_tell'].values())} cannot_tell_unlinked={apart['cannot_tell']['unlinked']}")
 
 
 def join(a, stats):
@@ -116,8 +125,9 @@ def join(a, stats):
                 index.setdefault(g, set()).add(ref)
     os.makedirs(a.out, exist_ok=True)
     tally = {"linked": 0, "unlinked": 0, "short": 0}
+    apart = {"agent": collections.Counter(), "cannot_tell": collections.Counter()}
     with open(os.path.join(a.out, "JOIN.tsv"), "w", encoding="utf-8") as f:
-        f.write("id\tline\ttime\tclass\trows\tcovered\twords\n")
+        f.write("id\tline\ttime\tclass\trows\tcovered\twords\tauthor\n")
         for s in statements:
             ws = words(s["text"])
             refs, hit = set(), set()
@@ -129,15 +139,18 @@ def join(a, stats):
             refs = sorted(refs)
             covered = round(100 * len(hit) / len(ws)) if ws else 0
             cls = "short" if len(ws) < a.min_words else "linked" if refs else "unlinked"
-            tally[cls] += 1
-            f.write("\t".join([s["id"], str(s.get("line", "")), s["time"], cls, ";".join(refs), str(covered), " ".join(ws[:12])]) + "\n")
-    meta = {"ledger_read_at": read_at, "min_words": a.min_words, "ledger_rows": {k: len(v) for k, v in ledger.items()}, "statements": len(statements), **tally}
+            author = s.get("author", "owner")
+            (apart[author] if author in apart else tally)[cls] += 1
+            f.write("\t".join([s["id"], str(s.get("line", "")), s["time"], cls, ";".join(refs), str(covered), " ".join(ws[:12]), author]) + "\n")
+    owner = sum(tally.values())
+    meta = {"ledger_read_at": read_at, "min_words": a.min_words, "ledger_rows": {k: len(v) for k, v in ledger.items()}, "statements": owner, **tally,
+            "agent": dict(apart["agent"]), "cannot_tell": dict(apart["cannot_tell"])}
     with open(os.path.join(a.out, "JOIN-META.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
         f.write("\n")
     joinable = tally["linked"] + tally["unlinked"]
-    stats.update(statements=len(statements), joinable=joinable, **tally)
-    print(f"Join: statements={len(statements)} joinable={joinable} linked={tally['linked']} unlinked={tally['unlinked']} short={tally['short']}")
+    stats.update(statements=owner, joinable=joinable, **tally, agent=sum(apart["agent"].values()), cannot_tell=sum(apart["cannot_tell"].values()))
+    print(join_line(tally, apart))
     return 0
 
 

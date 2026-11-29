@@ -24,6 +24,9 @@ after a merge, the pin bump tools, and (in a later change) the container start s
 
 Exit 0: applied, or nothing to do. Exit 1: refused or failed (the line before it says why; the outcome below names it). Exit 2: wrong usage.
 It refuses on any profile but personal: no agent applies on the work Mac, and the owner takes the merged commit there with his own `chezmoi update`.
+A chezmoi config may carry one source-read step, the repository's own .install-password-manager.sh (it installs the 1Password command-line tool when that is missing),
+named by its path inside the source checkout, with no argument and no second step. This command accepts that step and no other (outcome hooks). The step first runs when
+this command reads the source, after the checkout has moved to the tested commit, so the script that runs is the tested one; --dry-run reads no source and runs no step.
 
 A stop file holds a run: while ~/.local/state/dotfiles-apply/stop exists (its text is shown), a run stops before it moves or applies anything.
 Create it to hold an apply that a tool is about to make; remove it to let runs go on.
@@ -47,6 +50,7 @@ import subprocess
 import sys
 import time
 
+INSTALL_STEP = ".install-password-manager.sh"
 SHA = re.compile(r"[0-9a-fA-F]{7,40}")
 GATE_LINE = re.compile(r"GREEN\s+(?P<run>.+?) passed on \S+, which contains \S+; commit (?P<commit>[0-9a-f]{40})")
 CALLER_VARIABLES = (("t3", "T3CODE_THREAD_ID"), ("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_CODE_SESSION_ID"))
@@ -86,19 +90,31 @@ def git(source, *args, check=True):
     return result
 
 
+def own_step(hook, source, dest):
+    command = hook.get("command") or ""
+    if "/" not in command or hook.get("args") or hook.get("script"):
+        return False
+    path = command if os.path.isabs(command) else os.path.join(dest, command)
+    return os.path.realpath(path) == os.path.realpath(os.path.join(source, INSTALL_STEP))
+
+
 def check_profile():
-    """The destination directory. Stops unless the profile is personal and no hook is set to run when chezmoi reads the source (AGENTS.md: such a hook can
-    change the host, so every chezmoi call here would be an install). dump-config reads no source state, so it runs no hook."""
+    """The destination directory and the source checkout. Stops unless the profile is personal and no hook but the repository's own install script is set to
+    run when chezmoi reads the source (AGENTS.md: such a hook can change the host, so every chezmoi call here would be an install). dump-config and a bare
+    source-path read no source state, so they run no hook."""
     config = json.loads(chezmoi("dump-config", "--format", "json").stdout)
     profile = (config.get("data") or {}).get("profile")
     if profile != "personal":
         raise Stop("profile", "the profile is %r: this command applies only on personal, and nothing was done. No agent applies on another machine; "
                    "the owner takes the merged commit there with his own `chezmoi update`." % profile)
+    source = chezmoi("source-path").stdout.strip()
     hooks = (config.get("hooks") or {}).get("read-source-state") or {}
-    if any((hooks.get(when) or {}).get("command") or (hooks.get(when) or {}).get("script") for when in ("pre", "post")):
-        raise Stop("hooks", "the chezmoi config runs a hook when the source is read (hooks.read-source-state), which can change this host. "
-                   "Nothing was done; run `chezmoi apply` by hand once the owner has approved that hook.")
-    return config["destDir"]
+    for when in ("pre", "post"):
+        hook = hooks.get(when) or {}
+        if (hook.get("command") or hook.get("script")) and not (when == "pre" and own_step(hook, source, config["destDir"])):
+            raise Stop("hooks", "the chezmoi config runs a hook when the source is read (hooks.read-source-state) that is not the repository's own %s, "
+                       "which can change this host. Nothing was done; run `chezmoi apply` by hand once the owner has approved that hook." % INSTALL_STEP)
+    return config["destDir"], source
 
 
 def check_stop_file():
@@ -223,8 +239,7 @@ def apply_whole(entries):
     return [path for _, path in entries]
 
 
-def apply(args, record, home):
-    source = chezmoi("source-path").stdout.strip()
+def apply(args, record, home, source):
     git(source, "fetch", "--quiet", "origin")
     asked = args.contains or git(source, "merge-base", "HEAD", "origin/main").stdout.strip()
     record["asked"] = asked
@@ -293,7 +308,8 @@ def main(argv):
             raise Usage("--contains takes a commit sha of 7 to 40 hex digits")
         if args.leave_pending and record["whole"]:
             raise Usage("--leave-pending goes with named paths; a whole-commit run takes everything pending")
-        code = apply(args, record, check_profile())
+        home, source = check_profile()
+        code = apply(args, record, home, source)
     except Usage as usage:
         record.update(outcome="usage", reason=str(usage)[:300])
         print("dotfiles-apply: wrong usage: %s (see --help)" % usage, file=sys.stderr)

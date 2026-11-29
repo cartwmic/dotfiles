@@ -48,14 +48,16 @@
               the profile's coordinator checkout (the file `claims` runs), so a machine that has this hook before it has the coordinator pull is not left unable to file an issue.
               Not seen: a `gh api graphql` mutation, or an issue made through another tool.
 
-  heavy       (agent host pod only)  a test, journey or stress run in the pod itself: `npm test` / `npm t` / `npm run test*` (and pnpm, yarn, bun,
+  heavy       (agent host pod; Linux outside the pod)  a test, journey or stress run in the pod itself: `npm test` / `npm t` / `npm run test*` (and pnpm, yarn, bun,
               `yarn workspace <x> test`, `corepack pnpm test`), `vitest` (also `npx`, `bunx`, `pnpx`, `pnpm exec`, `npm exec`, `node .../vitest`),
               `python3 scripts/journeys.py` (also `uv run scripts/journeys.py`), `stress` and `stress-ng`: the pod is shared
               by every agent and the coordinator, so these run on the cluster (playbook 83fbe006); the refusal names `run-and-wake -- kgate -- <cmd>`.
               Not refused: anything after `kgate` (it runs on the cluster), `scripts/kgate-journeys.sh`, typecheck, lint (also scripts named `typecheck:test`, `lint:test`),
               other runners (playwright, make), `node script.ts`, git.
               The pod is known by the `container` file beside this script (chezmoi renders it from container mode, true only there) or
-              AGENT_HARNESS_CONTAINER=true; on every other machine, and on the work profile, the rule does nothing.
+              AGENT_HARNESS_CONTAINER=true. Outside the pod, on a personal Linux machine (the host's platform), the same commands are refused unless they run inside
+              `heavy-gate -- ...` (also `heavy-gate --wait N -- ...`, and under `run-and-wake`); the refusal shows the command rewritten as `heavy-gate --wait 7200 -- <cmd>`.
+              On macOS and on the work profile the rule does nothing.
   docker      (personal, Linux only)  `docker run`, `docker build`, `docker compose up` and their spellings (`docker container run`,
               `docker image build`, `docker buildx build`, `docker builder build`, `docker-compose up`, global options before the
               subcommand such as `docker -H x run` or `docker compose -f f.yml up`): this workstation runs no local Docker; the refusal
@@ -271,6 +273,12 @@ HEAVY = (
 )
 
 
+HEAVY_UNGATED = (
+    "`%s` is refused in agent sessions on this machine unless it runs through the load gate: `heavy-gate` starts a heavy job (tests, journeys, stress runs) only when memory, load and, where the machine sets a limit, the disk are quiet, and logs every job. "
+    "Run it as `%s`."
+)
+
+
 def kube_message(what, fix):
     return (
         "%s is refused in agent sessions: the personal homelab grant (playbook f90b9301) covers only the cluster with context `%s`. %s"
@@ -304,7 +312,7 @@ def origin_of(directory):
         return None
 
 
-Cmd = namedtuple("Cmd", "words assigns loop waking gated cwd seen", defaults=(frozenset(),))  # seen: the checks, in their real form, that stand earlier in the same text, whether or not they guard this command (gated holds only those that do)
+Cmd = namedtuple("Cmd", "words assigns loop under gated cwd seen", defaults=(frozenset(),))  # seen: the checks, in their real form, that stand earlier in the same text, whether or not they guard this command (gated holds only those that do)
 
 
 PIPE_JOINS = ("|", "|&")
@@ -332,9 +340,9 @@ class Walk:
         self.scans = []   # in a polling loop, under run-and-wake, the merge checks run earlier by && (a frozenset), working directory
         self.text = text
         self.mktemps = {}  # variable name -> the mktemp template of the last `VAR=$(mktemp TEMPLATE)` in the text (nested texts included)
-        self._text(text, cwd, False, False, frozenset(), 0)
+        self._text(text, cwd, False, frozenset(), frozenset(), 0)
 
-    def _text(self, text, cwd, loop, waking, gated, depth):
+    def _text(self, text, cwd, loop, under, gated, depth):
         if depth > 8 or not text:
             return
         scan = Scan(text)
@@ -346,7 +354,7 @@ class Walk:
             self.mktemps[name] = _mktemp_template(args)
         loops = []  # one entry per open while/until/for: True when it polls (not a `while read` and not a `for`)
         for index, raw in enumerate(scan.commands):
-            self._nested(scan, lambda at, index=index: at == index, cwd, loop, waking, gated, depth)  # the cwd this command runs in
+            self._nested(scan, lambda at, index=index: at == index, cwd, loop, under, gated, depth)  # the cwd this command runs in
             words = _command_words(raw)
             for word in raw[:len(raw) - len(words)]:
                 if word in ("while", "until"):
@@ -361,17 +369,17 @@ class Walk:
             here = gated | self._and_listed(scan, index)
             polling = loop or any(loops)
             seen = frozenset().union(*(Walk._checks(_command_words(c)) for c in scan.commands[:index]))
-            self._command(words, assigns, polling, waking, here, cwd, depth, scan, index, seen)
+            self._command(words, assigns, polling, under, here, cwd, depth, scan, index, seen)
             if _base(words[0]) in ("cd", "pushd"):
                 target = next((w for w in words[1:] if w != "--" and not w.startswith("-")), None)
                 cwd = _resolve(target, cwd, self.home)
-        self._nested(scan, lambda at: at >= len(scan.commands), cwd, loop, waking, gated, depth)
+        self._nested(scan, lambda at: at >= len(scan.commands), cwd, loop, under, gated, depth)
 
-    def _nested(self, scan, wanted, cwd, loop, waking, gated, depth):
+    def _nested(self, scan, wanted, cwd, loop, under, gated, depth):
         """Scan the $( ) texts whose command index passes `wanted`, in the directory the command around them runs in."""
         for at, inner in zip(scan.nested_at, scan.nested):
             if wanted(at):
-                self._text(inner, cwd, loop, waking, gated, depth + 1)
+                self._text(inner, cwd, loop, under, gated, depth + 1)
 
     @staticmethod
     def _and_listed(scan, index):
@@ -430,8 +438,8 @@ class Walk:
                     found.add(BODY_PAIR + body_file + "\0" + title)  # one check saw both, not a file from one check and a title from another
         return found
 
-    def _command(self, words, assigns, loop, waking, gated, cwd, depth, scan=None, index=None, seen=frozenset()):
-        self.cmds.append(Cmd(words, assigns, loop, waking, gated, cwd, seen))
+    def _command(self, words, assigns, loop, under, gated, cwd, depth, scan=None, index=None, seen=frozenset()):
+        self.cmds.append(Cmd(words, assigns, loop, under, gated, cwd, seen))
         name, rest = _base(words[0]), words[1:]
         if "kgate" in [_base(w) for w in rest]:
             rest = rest[:[_base(w) for w in rest].index("kgate")]  # what follows runs on the cluster, not here
@@ -439,28 +447,28 @@ class Walk:
             return
         if name in WRAPPERS:
             command, strings = unwrap(name, rest)
-            inner_waking = waking or name == "run-and-wake"
+            inner_under = under | {name} if name == "run-and-wake" or (name == "heavy-gate" and "--" in rest[:len(rest) - len(command)]) else under
             for text in strings:
-                self._text(text, cwd, loop, inner_waking, gated, depth + 1)
+                self._text(text, cwd, loop, inner_under, gated, depth + 1)
             if command:
                 if " " in command[0] or "\n" in command[0]:  # watch "sleep 1": the one argument is a whole command line
-                    self._text(command[0], cwd, loop, inner_waking, gated, depth + 1)
+                    self._text(command[0], cwd, loop, inner_under, gated, depth + 1)
                 more = tuple(w for w in rest[:len(rest) - len(command)] if ASSIGN.match(w))
-                self._command(command, assigns + more, loop, inner_waking, gated, cwd, depth + 1)
+                self._command(command, assigns + more, loop, inner_under, gated, cwd, depth + 1)
         if name == "mise":
-            self._mise(rest, assigns, loop, waking, gated, cwd, depth)
+            self._mise(rest, assigns, loop, under, gated, cwd, depth)
         if name in ("find", "fd"):
             for k, w in enumerate(rest):
                 if w in ("-exec", "-execdir", "-ok", "-okdir", "-x", "--exec") and k + 1 < len(rest):
-                    self._command(rest[k + 1:], assigns, loop, waking, gated, cwd, depth + 1)
+                    self._command(rest[k + 1:], assigns, loop, under, gated, cwd, depth + 1)
         if name in SHELLS:
-            self._text(shell_script(words), cwd, loop, waking, gated, depth + 1)
+            self._text(shell_script(words), cwd, loop, under, gated, depth + 1)
             if scan is not None and index in scan.bodies:  # heredoc fed to a shell
-                self._text(scan.bodies[index], cwd, loop, waking, gated, depth + 1)
+                self._text(scan.bodies[index], cwd, loop, under, gated, depth + 1)
         if name == "eval":
-            self._text(" ".join(rest), cwd, loop, waking, gated, depth + 1)
+            self._text(" ".join(rest), cwd, loop, under, gated, depth + 1)
 
-    def _mise(self, rest, assigns, loop, waking, gated, cwd, depth):
+    def _mise(self, rest, assigns, loop, under, gated, cwd, depth):
         """`mise exec [TOOL@VERSION]... -- COMMAND` and `mise exec -c 'SHELL TEXT'` (also `mise x`) run the command that follows: read it like a wrapper's."""
         top = normalise([("mise", "")], rest, until_positional=True)
         if not top.positional or top.positional[0] not in ("exec", "x"):
@@ -468,9 +476,9 @@ class Walk:
         split = top.tail.index("--") if "--" in top.tail else len(top.tail)
         text = normalise([("mise", "exec")], top.tail[:split]).value("command")
         if text:
-            self._text(text, cwd, loop, waking, gated, depth + 1)
+            self._text(text, cwd, loop, under, gated, depth + 1)
         if top.tail[split + 1:]:
-            self._command(top.tail[split + 1:], assigns, loop, waking, gated, cwd, depth + 1)
+            self._command(top.tail[split + 1:], assigns, loop, under, gated, cwd, depth + 1)
 
 
 MKTEMP_ASSIGN = re.compile(r"(?<![\w$])([A-Za-z_]\w*)=[\"']?(?:\$\(|`)\s*mktemp\b([^)`]*)")
@@ -797,7 +805,7 @@ def poll_rule(walk, ctx):
     if ctx.tool == "Monitor":
         return None
     for cmd in walk.cmds:
-        if cmd.loop and not cmd.waking and _base(cmd.words[0]) == "sleep":
+        if cmd.loop and "run-and-wake" not in cmd.under and _base(cmd.words[0]) == "sleep":
             return POLL
     return None
 
@@ -1247,12 +1255,18 @@ class Matched(str):
 
 
 def heavy_rule(walk, ctx):
-    if not ctx.container:
+    in_pod = bool(ctx.container)
+    if not in_pod and (ctx.profile != "personal" or not (ctx.platform or sys.platform).startswith("linux")):
         return None
     for cmd in walk.cmds:
         spelling = _heavy_spelling(cmd.words)
-        if spelling:
+        if not spelling:
+            continue
+        if in_pod:
             return Matched(HEAVY % spelling, spelling)
+        if "heavy-gate" not in cmd.under:
+            gated = " ".join(list(cmd.assigns) + ["heavy-gate --wait 7200 --"] + [shlex.quote(word) for word in cmd.words])
+            return Matched(HEAVY_UNGATED % (spelling, gated), spelling)
     return None
 
 

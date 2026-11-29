@@ -86,6 +86,7 @@ python3 scripts/ci-par.py \
   tests/instructions-profile \
   tests/pi-settings-render \
   tests/release-skills \
+  tests/repo-settings-check \
   tests/pr-body-check \
   tests/pr-open \
   tests/pr-redact \
@@ -135,6 +136,7 @@ python3 scripts/ci-par.py \
   tests/agent-browser \
   tests/dotfiles-update \
   tests/dotfiles-apply \
+  tests/op-install \
   tests/loop-engine-bump \
   tests/agent-kit-bump \
   tests/agent-kill-guard \
@@ -172,6 +174,7 @@ python3 scripts/ci-par.py \
   tests/deriving-readable-docs \
   tests/designing-the-smallest-version \
   tests/auditing-dropped-asks \
+  tests/catching-up-the-owner \
   tests/distilling-requirements \
   tests/reviewing-prs \
   tests/triaging-automated-review \

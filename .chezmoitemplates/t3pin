@@ -1,0 +1,4 @@
+{{- $next := (includeTemplate "container" . | fromJson).t3Next -}}
+{{- $pin := .t3Pin -}}
+{{- if $next }}{{ $pin = .t3PinNext }}{{ end -}}
+{{- dict "table" (ternary "next" "default" $next) "version" $pin.version "sha256X64" $pin.sha256X64 "sha256Arm64" $pin.sha256Arm64 | toJson -}}

@@ -1,0 +1,67 @@
+"""Cursor agent transcripts, in two shapes.
+
+A: `{"role", "message": {"content": [blocks]}}` with no time on any line. B: the same plus `type`, `timestamp` (milliseconds or ISO), `parentMessageId` and `isSidechain`.
+The `<user_query>` wrapper of the owner's turn is removed.
+"""
+import re
+
+from .shape import Reader, Refuse, make, other, parse_time, blocks, text_blocks
+
+WRAP = re.compile(r"\A\s*<user_query>\s*(.*?)\s*</user_query>\s*\Z", re.S)
+SHELL = {"Shell", "run_terminal_command", "run_terminal_cmd", "Bash"}
+HELPER = {"Task", "Subagent"}
+
+
+class Cursor(Reader):
+    kind = "cursor"
+    source = "Cursor agent-transcripts as described by agentgrep, engram and agit (Cursor 3.5.38)"
+
+    def claims(self, objs):
+        return any(o.get("role") in ("user", "assistant") and isinstance(o.get("message"), dict) and "content" in o["message"] and o.get("type") in (None, "message") for o in objs)
+
+    def entries(self, n, d):
+        role = d.get("role")
+        if role is None and d.get("type") == "turn_ended":
+            yield other(n, "cursor:turn_ended")
+            return
+        if role not in ("user", "assistant"):
+            raise Refuse(f"unknown role {role!r}")
+        msg = d.get("message")
+        if not isinstance(msg, dict) or "content" not in msg:
+            raise Refuse("a turn with no message content")
+        when = None
+        if d.get("timestamp") is not None:
+            try:
+                when = parse_time(d["timestamp"], epoch_ms=True)
+            except ValueError as e:
+                raise Refuse(f"no readable time in 'timestamp' ({e})")
+        if d.get("isSidechain") is True:
+            yield other(n, "cursor:sidechain")
+            return
+        content = msg["content"]
+        if role == "user":
+            for x in text_blocks(content):
+                m = WRAP.match(x)
+                x = m.group(1) if m else x
+                if x.strip():
+                    yield make(n, when, "user", x)
+            for b in blocks(content):
+                if b.get("type") != "text":
+                    yield other(n, f"cursor:{b.get('type')}")
+        else:
+            for b in blocks(content):
+                if b.get("type") == "text":
+                    if b["text"].strip():
+                        yield make(n, when, "agent", b["text"])
+                elif b.get("type") == "tool_use":
+                    name, args = b.get("name"), b.get("input") if isinstance(b.get("input"), dict) else {}
+                    if not isinstance(name, str):
+                        raise Refuse("a tool_use with no name")
+                    if name in SHELL:
+                        yield make(n, when, "tool", name="shell", args={"command": args.get("command", "") if isinstance(args.get("command", ""), str) else ""})
+                    elif name in HELPER:
+                        yield make(n, when, "tool", name="helper", args={"description": args.get("description", ""), "prompt": args.get("prompt", "")})
+                    else:
+                        yield make(n, when, "tool", name=name, args=args)
+                else:
+                    yield other(n, f"cursor:{b.get('type')}")

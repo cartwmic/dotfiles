@@ -62,7 +62,6 @@ def blob_sha(data):
 GOOD_TREE = {
     "skills/using-loop-engine/SKILL.md": b"root skill v1\n",
     "docs/agent-usage.md": b"agent usage v1\n",
-    "docs/operational-ux-contracts.md": b"ux\n",
     "docs/PRD.md": b"prd\n",
     "docs/not-a-reference.md": b"stays in the repo\n",
     "crates/foo-provider/README.md": b"foo readme\n",
@@ -143,7 +142,6 @@ class ImportTests(Fixture):
         expected = {
             "using-loop-engine/SKILL.md": b"root skill v1\n",
             "using-loop-engine/references/agent-usage.md": b"agent usage v1\n",
-            "using-loop-engine/references/operational-ux-contracts.md": b"ux\n",
             "using-foo-provider/SKILL.md": b"foo skill v1\n",
             "using-foo-provider/references/README.md": b"foo readme\n",
             "using-foo-provider/references/data/a.json": b'{"a":1}\n',
@@ -312,11 +310,11 @@ class ImportTests(Fixture):
 
     def test_a_missing_root_reference_doc_is_refused(self):
         files = dict(GOOD_TREE)
-        del files["docs/operational-ux-contracts.md"]
+        del files["docs/agent-usage.md"]
         self.release("v1.0.0", files)
         result = self.do_import("--apply")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("docs/operational-ux-contracts.md", result.stderr)
+        self.assertIn("docs/agent-usage.md", result.stderr)
 
     def test_no_bundles_in_the_tag_is_an_error(self):
         self.release("v1.0.0", {"README.md": b"x\n"})
@@ -424,11 +422,11 @@ class CheckTests(Fixture):
 
     def test_a_commit_that_removes_a_file_the_importer_lists_stops_naming_the_file(self):
         files = dict(GOOD_TREE)
-        del files["docs/operational-ux-contracts.md"]
+        del files["docs/agent-usage.md"]
         self.write_repo(files)
         result = self.check("--plan", str(self.plan))
         self.assertEqual(result.returncode, 1)
-        self.assertIn("docs/operational-ux-contracts.md", result.stderr)
+        self.assertIn("docs/agent-usage.md", result.stderr)
         self.assertIn("ROOT_REFERENCES", result.stderr)
 
     def test_a_file_the_bundle_holds_that_the_commit_no_longer_ships_stops_naming_the_file(self):
@@ -442,11 +440,11 @@ class CheckTests(Fixture):
 
     def test_an_empty_file_stops_it(self):
         files = dict(GOOD_TREE)
-        files["docs/operational-ux-contracts.md"] = b""
+        files["docs/agent-usage.md"] = b""
         self.write_repo(files)
         result = self.check()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("docs/operational-ux-contracts.md is empty", result.stderr)
+        self.assertIn("docs/agent-usage.md is empty", result.stderr)
 
     def test_an_unsafe_file_stops_it(self):
         self.write_repo(GOOD_TREE)
@@ -478,13 +476,13 @@ class CheckTests(Fixture):
     def test_each_run_leaves_one_json_line_that_replays_it(self):
         self.assertEqual(self.check("--plan", str(self.plan), XDG_STATE_HOME=str(self.dir / "state")).returncode, 0)
         files = dict(GOOD_TREE)
-        del files["docs/operational-ux-contracts.md"]
+        del files["docs/agent-usage.md"]
         self.write_repo(files)
         self.assertEqual(self.check("--plan", str(self.plan), XDG_STATE_HOME=str(self.dir / "state")).returncode, 1)
         passed, refused = self.log_lines()
         self.assertEqual((passed["action"], passed["outcome"], passed["plan"]), ("check", "pass", True))
         self.assertEqual((refused["outcome"], len(refused["commit"])), ("refused", 40))
-        self.assertIn("docs/operational-ux-contracts.md", refused["reason"])
+        self.assertIn("docs/agent-usage.md", refused["reason"])
         self.assertNotEqual(passed["commit"], refused["commit"])
 
     def test_a_log_that_cannot_be_written_does_not_change_the_result(self):

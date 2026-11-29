@@ -66,6 +66,7 @@ class WatchdogBase(unittest.TestCase):
         self.env = {**env, "PATH": ":".join([str(self.bin), *host_path]), "FAKE": str(self.fake), "HEAVY_GATE_LOCK": str(self.root / "heavy-gate.lock"),
                     "HEAVY_GATE_CHECK_WINDOW": "1", "HEAVY_GATE_POLL": "1", "HEAVY_GATE_PRIORITIES": str(self.root / "priorities"),
                     "HEAVY_GATE_SLOTS_FILE": str(self.root / "slots"), "WORKSTREAM_RANK_FILE": str(self.root / "rank"),
+                    "HEAVY_GATE_MAX_IO_PRESSURE_FILE": str(self.root / "max-io-pressure"), "HEAVY_GATE_LOG": str(self.root / "log.jsonl"),
                     "HEAVY_GATE_WATCH_POLL": "1", "HEAVY_GATE_STOP_GRACE": "3"}
         self.lock = self.root / "heavy-gate.lock"
         self.procs = []

@@ -178,11 +178,17 @@ does not read the base checkout instead.
 
 Before any chezmoi source read, inspect the effective config file (normally
 `~/.config/chezmoi/chezmoi.yaml`) for `hooks.read-source-state.pre`. The example
-config invokes `.install-password-manager.sh`, which reads `utils.sh` from the
-base checkout and can install `op` or create a WSL symlink when `command -v op`
-fails. A dry-run does not suppress this hook. If that hook would change the
-host, get owner approval before invoking chezmoi, including previews. Rendering
-some work-profile templates can also call `op read`; keep output private.
+config invokes `.install-password-manager.sh`, the repository's own script. It
+reads `utils.sh` from its own directory, and when no real `op` is on the path it
+installs one (brew on macOS, apt on Ubuntu, 1Password's signed build on other
+Linux, a link to `op.exe` on WSL). A chezmoi dry-run does not suppress this hook.
+dotfiles-apply accepts that one step, named by its path inside the source
+checkout with no arguments and no second step, and runs it only after the source
+has moved to the tested commit; `dotfiles-apply --dry-run` runs no step. Any
+other hook, and any chezmoi call outside `dotfiles-apply`, needs owner approval
+before you invoke chezmoi when the hook would change the host, including
+previews. Rendering some work-profile templates can also call `op read`; keep
+output private.
 
 Installation examples are fresh-install-only. Preserve an existing chezmoi
 config; inspect its profile and hooks, and ask before replacing it. A setup
@@ -282,6 +288,7 @@ Done means all of the following that apply:
   pending with a reason; do not describe unverified behavior as done. For ignored
   source-only docs, confirm they remain ignored; there is no live target to preview.
 - On the personal Mac (the homelab path is personal only; a machine with its own cluster files uses `kgate` for a second cluster, see `docs/kgate.md`), the heavy suites, `tests/heavy-gate` (about 9 minutes) and `tests/workstream-rank`, run on the cluster, not on this Mac: `run-and-wake -- kgate -- sh -c 'python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank'` (profile `kgate.toml`, moved there 2026-11-05 after a parity run matched; contract in `docs/kgate.md`). Undo: run the same commands under `heavy-gate --wait 7200 --` on the Mac. Other suites run directly.
+- Heavy jobs on a personal Linux machine that is not the agent host pod (a laptop that is also a cluster node, say) run inside `heavy-gate --wait 7200 -- CMD`: the agent hook refuses the heavy commands it lists (`npm test`, `vitest`, journeys, stress runs) when they run bare there (`.local/share/agent-harness/hooks/bash_rules.py`, the heavy rule; the pod, macOS and the work profile are unchanged). The gate refuses a start while memory, the 5-minute load or, when the machine sets a limit, disk pressure is busy. That limit is `HEAVY_GATE_MAX_IO_PRESSURE` or the one-number file `~/.config/heavy-gate/max-io-pressure` (the `some` avg10 of `/proc/pressure/io`; no limit, no rule). Every decision and job is one JSON line in `~/.local/state/heavy-gate/log.jsonl` (`HEAVY_GATE_LOG` moves it): `grep '"event":"refused"'` counts refusals, and the `start` and `end` lines hold a job's load readings, exit code and seconds. Undo: remove the limit file; the hook requirement goes with the commit.
 - No existing test was made to pass by cutting its text. CI step `Test edits` (`scripts/check-test-edits.py`, run on each
   pull request over every commit) fails a commit that removes text from an existing test file unless its message has a
   `Test-edit: <why the removed text was wrong>` line in its message (any paragraph). Fix the code first; the line is for a test that was wrong.

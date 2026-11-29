@@ -4,7 +4,7 @@
 #
 # Ask whether this machine can take a heavy job (cargo, docker, a full test suite) right now,
 # and optionally run the job only when it can. Workers call it instead of each one checking
-# memory by hand. macOS and Linux: macOS reads sysctl and memory_pressure; Linux reads /proc/meminfo and /proc/loadavg
+# memory by hand. macOS and Linux: macOS reads sysctl and memory_pressure; Linux reads /proc/meminfo, /proc/loadavg and /proc/pressure/io
 # (HEAVY_GATE_PROC names another /proc, for tests). Same command line and exit codes on both. Linux has no kernel pressure
 # level, so the level rule below is a macOS rule; on Linux memory free >= 30% is the whole memory rule.
 #
@@ -18,7 +18,7 @@
 #   heavy-gate priorities               print the priorities file, the holders and the waiters with their priority
 #   heavy-gate priority PATTERN NUMBER  set (or update) one rule in the priorities file; a new rule goes first, so it wins
 #
-# The rules, all of which must hold for every start. Memory pressure, free disk space and the 5-minute load average gate a start (memory only until 2026-11-06, owner decision 2026-10-26; load added 2026-11-07, owner decision, ask 724):
+# The rules, all of which must hold for every start. Memory pressure, free disk space and the 5-minute load average gate a start, and so does disk pressure when the machine sets a limit (memory only until 2026-11-06, owner decision 2026-10-26; load added 2026-11-07, owner decision, ask 724):
 #   free disk space >= the floor        the volume that holds $HOME (`df -k "$HOME"`; on macOS /System/Volumes/Data) has at least
 #   HEAVY_GATE_MIN_FREE_GB free (a number, default 15; GB are 1024^3 bytes). Read once per try, first, before anything is taken.
 #   Under it, or unreadable, the try is refused with one line: "REFUSED: 9.8 GB free on /System/Volumes/Data, under the 15 GB floor;
@@ -38,7 +38,13 @@
 #   load average 14.2 is above the 12 limit (8 cores); no new heavy job starts until it falls; running jobs are not stopped". Why: jobs
 #   that each pass the memory rules can still pile CPU work on the Mac and slow every other job and the owner's session. A job with
 #   --wait keeps trying until the deadline: the average falls by itself once the load goes away. Exit 1 in a check, 75 after --wait.
-#   memory and load both hold on two readings 20 seconds apart: read, wait 20 seconds, read again, so the answer is about now, not 20 seconds ago
+#   disk pressure <= the limit          only when the machine sets a limit (HEAVY_GATE_MAX_IO_PRESSURE or the max-io-pressure file; no limit, no rule): on Linux
+#   the `some` line of /proc/pressure/io, its 10-second average (avg10), is at most the limit (a percentage of time some task waited on the disk). Above it
+#   the try is refused with one line: "refused: disk pressure (some avg10) 14.20 is above the 5 limit; no new heavy job starts until it falls; running jobs
+#   are not stopped". A limit that is set but cannot be checked (a value that is not a number, no pressure reading, or macOS, which has none) refuses and
+#   says why; it never allows. A job with --wait keeps trying until the deadline. Exit 1 in a check, 75 after --wait. Why avg10: the two readings are 20
+#   seconds apart, so a 60-second average would be mostly the same window twice and would keep a start blocked a minute after the disk went quiet.
+#   memory, load and disk pressure all hold on two readings 20 seconds apart: read, wait 20 seconds, read again, so the answer is about now, not 20 seconds ago
 #   a free slot: fewer heavy-gate jobs hold the gate than the slot limit (see Slots)
 #   no other job is in its 20-second check: a second start waits until the first has passed it (then it is running)
 #   no waiting job with a lower HEAVY_GATE_PRIORITY number (see below)
@@ -52,6 +58,16 @@
 # environment), then the first number in ${HEAVY_GATE_MAX_LOAD_FILE:-~/.config/heavy-gate/max-load} ('#' lines and blank lines are
 # skipped), then 12. A number above 0, fractions allowed. A value that is not one is ignored for the next source, with one warning. The
 # file is read on every try, so an edit reaches jobs that are already waiting (on this version).
+#
+# Disk pressure limit: the `some` avg10 figure above which no new job starts. It comes from, in order, HEAVY_GATE_MAX_IO_PRESSURE (in the job's environment),
+# then the first line that is not a '#' comment or blank in ${HEAVY_GATE_MAX_IO_PRESSURE_FILE:-~/.config/heavy-gate/max-io-pressure}, then no limit. A number,
+# 0 or more, fractions allowed. The file is read on every try. The figure is read on every try and logged whether or not a limit is set.
+#
+# Log: one JSON line per event in ${HEAVY_GATE_LOG:-~/.local/state/heavy-gate/log.jsonl}: ts (UTC), event (allowed, refused, start or end), reason (when refused),
+# load1, load5, load15, mem_free_pct, io_pressure_some_avg10, free_gb (the volume that holds $HOME), slots_in_use and command (null in a check), and on end
+# exit_code and seconds. Every try is a decision, so a job with --wait writes one refused line per try. A figure that could not be read is null. The readings are
+# those of the try (a fresh set on end). A job the memory watchdog stops gets its end line, with exit code 137. A log write that fails is said once on stderr and
+# changes neither the decision nor the exit code.
 #
 # Running-job memory watchdog (owner decision 2026-11-03): the start check cannot see a job that grows after it (2026-11-02: an
 # admitted, uncapped Jest run, about 14 workers at 2 to 2.7 GB each, outgrew a 24 GB Mac and caused a kernel watchdog panic). A
@@ -102,11 +118,11 @@
 # otherwise), so after the limit is lowered below the number of holders it can still start a job: the limit is exact among jobs of this version. A holder killed with SIGKILL leaves its slot until its pid is seen dead; a
 # recycled pid keeps the slot held until it exits.
 #
-# Exit status: 0 allowed (or CMD's own status), 1 refused (for load too), 75 still refused after --wait (for load too), 2 usage / unsupported system,
+# Exit status: 0 allowed (or CMD's own status), 1 refused (for load and disk pressure too), 75 still refused after --wait (for load and disk pressure too), 2 usage / unsupported system,
 # 137 CMD was stopped by the memory watchdog (a job that had already exited 0 keeps 0),
 # 76 refused for free disk space (the disk floor, or a watched volume that is not mounted; the last try's reason, for a check and for a job whose --wait ran out).
 #
-# Environment: HEAVY_GATE_MIN_FREE_GB the disk floor in GB (15), HEAVY_GATE_VOLUMES_FILE the extra volumes to watch, HEAVY_GATE_SLOTS the slot limit, HEAVY_GATE_SLOTS_FILE its file, HEAVY_GATE_MAX_LOAD the 5-minute load limit (12), HEAVY_GATE_MAX_LOAD_FILE its file, HEAVY_GATE_PRIORITY see above, HEAVY_GATE_PRIORITIES the file.
+# Environment: HEAVY_GATE_MAX_IO_PRESSURE the disk pressure limit (none), HEAVY_GATE_MAX_IO_PRESSURE_FILE its file, HEAVY_GATE_LOG the log file, HEAVY_GATE_MIN_FREE_GB the disk floor in GB (15), HEAVY_GATE_VOLUMES_FILE the extra volumes to watch, HEAVY_GATE_SLOTS the slot limit, HEAVY_GATE_SLOTS_FILE its file, HEAVY_GATE_MAX_LOAD the 5-minute load limit (12), HEAVY_GATE_MAX_LOAD_FILE its file, HEAVY_GATE_PRIORITY see above, HEAVY_GATE_PRIORITIES the file.
 # The central rank file is WORKSTREAM_RANK_FILE (read by workstream-rank), else ~/.local/share/coordinator/rank.
 # For tests: HEAVY_GATE_RANK_TIMEOUT seconds the reader may take (2), HEAVY_GATE_CHECK_WINDOW seconds between the two readings (20), HEAVY_GATE_POLL seconds between tries while waiting
 # (15), HEAVY_GATE_LOCK the slot 1 path (/tmp/heavy-gate-<uid>.lock; the other files are named from it).
@@ -125,6 +141,12 @@ SLOTS_FILE=${HEAVY_GATE_SLOTS_FILE:-$HOME/.config/heavy-gate/slots}
 DEFAULT_MAX_LOAD=12
 MAX_LOAD_FILE=${HEAVY_GATE_MAX_LOAD_FILE:-$HOME/.config/heavy-gate/max-load}
 MAX_LOAD_WARNED=
+MAX_IO_FILE=${HEAVY_GATE_MAX_IO_PRESSURE_FILE:-$HOME/.config/heavy-gate/max-io-pressure}
+LOG=${HEAVY_GATE_LOG:-$HOME/.local/state/heavy-gate/log.jsonl}
+LOG_WARNED=
+START_AT=
+REASONS=
+STARTED=0
 VOLUMES_FILE=${HEAVY_GATE_VOLUMES_FILE:-$HOME/.config/heavy-gate/volumes}
 SLOTS_WARNED=
 DEFAULT_PRIORITY=5
@@ -136,7 +158,9 @@ WAITERS="$LOCK.waiters"  # one file per waiting job, named for its pid, holding 
 
 # log LEVEL message
 log() { level=$1; shift; printf '[heavy-gate] %s: %s\n' "$level" "$*" >&2; }
-refuse() { log WARN "refused: $*"; }
+refuse() { note_reason "$*"; log WARN "refused: $*"; }
+refuse_disk() { note_reason "$*"; log REFUSED "$*"; }
+note_reason() { said=$*; REASONS="$REASONS${REASONS:+; }${said%%;*}"; }
 usage() { sed -n '3,/^$/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 number() { awk -v v="$1" 'BEGIN { exit !(v ~ /^[0-9]+(\.[0-9]+)?$/) }'; }
 
@@ -147,7 +171,8 @@ case $(uname -s) in
     LEVEL_RULE=1
     pressure_level() { sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null; }
     mem_free_pct() { memory_pressure 2>/dev/null | awk '/free percentage/ {gsub("%", "", $NF); print $NF}'; }
-    load5() { sysctl -n vm.loadavg 2>/dev/null | awk '{print $3}'; }   # "{ 1m 5m 15m }": the second figure is field 3
+    load_all() { sysctl -n vm.loadavg 2>/dev/null | awk '{ print $2, $3, $4 }'; }   # "{ 1m 5m 15m }": the figures are fields 2 to 4
+    io_pressure() { :; }
     ncores() { sysctl -n hw.ncpu 2>/dev/null; }
     ;;
   Linux)
@@ -155,7 +180,8 @@ case $(uname -s) in
     PROC=${HEAVY_GATE_PROC:-/proc}
     pressure_level() { :; }
     mem_free_pct() { awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { if (t > 0 && a != "") printf "%d\n", a * 100 / t }' "$PROC/meminfo" 2>/dev/null; }
-    load5() { awk '{ print $2 }' "$PROC/loadavg" 2>/dev/null; }   # "1m 5m 15m running/total lastpid": the second figure
+    load_all() { awk '{ print $1, $2, $3 }' "$PROC/loadavg" 2>/dev/null; }   # "1m 5m 15m running/total lastpid": the first three figures
+    io_pressure() { awk '$1 == "some" { for (i = 2; i <= NF; i++) if ($i ~ /^avg10=/) { print substr($i, 7); exit } }' "$PROC/pressure/io" 2>/dev/null; }
     ncores() { getconf _NPROCESSORS_ONLN 2>/dev/null; }
     ;;
   *) LEVEL_RULE=0 ;;   # refused below, before any figure is read
@@ -180,21 +206,22 @@ disk_rule() {
   floor_kb=$(awk -v g="$MIN_FREE_GB" 'BEGIN { printf "%d", g * 1048576 }')
   broken=0
   v=$(disk_free "$HOME"); kb=${v%% *}; mnt=${v#* }
+  FREE_KB=$kb
   if ! meets "$kb" ge "$floor_kb"; then
     broken=1
-    if number "$kb"; then log REFUSED "$(awk -v k="$kb" 'BEGIN { printf "%.1f", k / 1048576 }') GB free on $mnt, under the $MIN_FREE_GB GB floor; free space and retry"
-    else log REFUSED "free space on the volume that holds $HOME is unreadable; free space and retry"; fi
+    if number "$kb"; then refuse_disk "$(awk -v k="$kb" 'BEGIN { printf "%.1f", k / 1048576 }') GB free on $mnt, under the $MIN_FREE_GB GB floor; free space and retry"
+    else refuse_disk "free space on the volume that holds $HOME is unreadable; free space and retry"; fi
   fi
   volumes=$(watched_volumes)
   while IFS= read -r vol; do
     [ -n "$vol" ] || continue
     v=$(disk_free "$vol"); kb=${v%% *}; mnt=${v#* }
     if [ "$mnt" != "$vol" ]; then   # df could not read the path (v is empty), or answered for another volume
-      broken=1; log REFUSED "$vol is not mounted; mount it and retry"
+      broken=1; refuse_disk "$vol is not mounted; mount it and retry"
     elif ! meets "$kb" ge "$floor_kb"; then
       broken=1
-      if number "$kb"; then log REFUSED "$(awk -v k="$kb" 'BEGIN { printf "%.1f", k / 1048576 }') GB free on $mnt, under the $MIN_FREE_GB GB floor; free space and retry"
-      else log REFUSED "free space on $vol is unreadable; free space and retry"; fi
+      if number "$kb"; then refuse_disk "$(awk -v k="$kb" 'BEGIN { printf "%.1f", k / 1048576 }') GB free on $mnt, under the $MIN_FREE_GB GB floor; free space and retry"
+      else refuse_disk "free space on $vol is unreadable; free space and retry"; fi
     fi
   done <<VOLUMES
 $volumes
@@ -208,7 +235,7 @@ memory_rules() {
   if [ "$LEVEL_RULE" = 1 ]; then
     v=$(pressure_level); level_ok "$v"                    || { refuse "memory pressure level ${v:-unreadable} (needs 1 to $MAX_PRESSURE_LEVEL)"; broken=1; }
   fi
-  v=$(mem_free_pct);   meets "$v" ge "$MEM_FREE_MIN_PCT"  || { refuse "memory free ${v:-unreadable}% (needs >= $MEM_FREE_MIN_PCT%)"; broken=1; }
+  v=$(mem_free_pct); MEM_SEEN=$v;   meets "$v" ge "$MEM_FREE_MIN_PCT"  || { refuse "memory free ${v:-unreadable}% (needs >= $MEM_FREE_MIN_PCT%)"; broken=1; }
   return "$broken"
 }
 
@@ -235,7 +262,8 @@ warn_max_load() {
 }
 # The load rule. Prints one line and returns 1 when the 5-minute load average is above MAX_LOAD or cannot be read as a number.
 load_rule() {
-  v=$(load5)
+  LOAD_ALL=$(load_all) || LOAD_ALL=
+  v=${LOAD_ALL#* }; v=${v%% *}
   if meets "$v" le "$MAX_LOAD"; then return 0; fi
   if number "$v"; then
     c=$(ncores); case $c in '' | *[!0-9]*) c= ;; esac
@@ -246,8 +274,28 @@ load_rule() {
   fi
   return 1
 }
-# Both figure rules; every broken one is reported. These are the only figures read on both readings.
-host_rules() { rc=0; memory_rules || rc=1; load_rule || rc=1; return "$rc"; }
+resolve_max_io() {
+  MAX_IO=; MAX_IO_BAD=
+  if [ -n "${HEAVY_GATE_MAX_IO_PRESSURE:-}" ]; then io_raw=$HEAVY_GATE_MAX_IO_PRESSURE; io_from=HEAVY_GATE_MAX_IO_PRESSURE
+  else
+    io_raw=$(awk '/^[ \t\r]*(#|$)/ { next } { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$MAX_IO_FILE" 2>/dev/null) || io_raw=
+    io_from="the max-io-pressure file"
+  fi
+  [ -n "$io_raw" ] || return 0
+  if number "$io_raw"; then MAX_IO=$io_raw; else MAX_IO_BAD="$io_from is \"$io_raw\", not a number"; fi
+}
+io_rule() {
+  resolve_max_io
+  IO_SEEN=$(io_pressure) || IO_SEEN=
+  if [ -n "$MAX_IO_BAD" ]; then refuse "disk pressure limit: $MAX_IO_BAD; no new heavy job starts until it is fixed"; return 1; fi
+  [ -n "$MAX_IO" ] || return 0
+  if meets "$IO_SEEN" le "$MAX_IO"; then return 0; fi
+  if number "$IO_SEEN"; then refuse "disk pressure (some avg10) $IO_SEEN is above the $MAX_IO limit; no new heavy job starts until it falls; running jobs are not stopped"
+  else refuse "disk pressure (some avg10) is unreadable and a limit of $MAX_IO is set; no new heavy job starts until it can be read; running jobs are not stopped"; fi
+  return 1
+}
+# The figure rules; every broken one is reported. These are the only figures read on both readings.
+host_rules() { rc=0; memory_rules || rc=1; load_rule || rc=1; io_rule || rc=1; return "$rc"; }
 
 # The gap between the two readings. Returns 1 if it could not be waited out.
 wait_window() {
@@ -532,8 +580,50 @@ watchdog_alive() {
   [ "$age" -le $((hb * 3)) ]
 }
 
+json_text() { printf '"%s"' "$(printf '%s' "$1" | tr '\n\t\r' '   ' | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"; }
+json_number() { if number "$1"; then printf '%s' "$1"; else printf null; fi; }
+slots_in_use() ( held_slots; printf '%s' "$nheld" )
+log_event() {
+  free_gb=$(awk -v k="${FREE_KB:-}" 'BEGIN { if (k ~ /^[0-9]+$/) printf "%.1f", k / 1048576; else printf "null" }')
+  l1=; l5=; l15=
+  read -r l1 l5 l15 <<LOADS || true
+${LOAD_ALL:-}
+LOADS
+  set -- "$1" "${2:-}" "$l1" "$l5" "$l15"
+  rec=$(printf '{"ts":"%s","event":"%s","reason":%s,"load1":%s,"load5":%s,"load15":%s,"mem_free_pct":%s,"io_pressure_some_avg10":%s,"free_gb":%s,"slots_in_use":%s,"command":%s' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$(if [ -n "$2" ]; then json_text "$2"; else printf null; fi)" \
+    "$(json_number "${3:-}")" "$(json_number "${4:-}")" "$(json_number "${5:-}")" "$(json_number "${MEM_SEEN:-}")" "$(json_number "${IO_SEEN:-}")" "$free_gb" \
+    "$(slots_in_use)" "$(if [ -n "${JOB:-}" ]; then json_text "$JOB"; else printf null; fi)")
+  rec="$rec${LOG_TAIL:-}}"
+  if ! { mkdir -p "$(dirname "$LOG")" && printf '%s\n' "$rec" >> "$LOG"; } 2>/dev/null; then
+    [ -n "$LOG_WARNED" ] || log WARN "could not write the log $LOG; decisions and jobs are not recorded there"
+    LOG_WARNED=1
+  fi
+  return 0
+}
+
+snapshot() {
+  LOAD_ALL=$(load_all) || LOAD_ALL=
+  MEM_SEEN=$(mem_free_pct) || MEM_SEEN=
+  IO_SEEN=$(io_pressure) || IO_SEEN=
+  v=$(disk_free "$HOME") || v=; FREE_KB=${v%% *}
+}
+log_end() {
+  [ "$STARTED" = 1 ] || return 0
+  STARTED=0; snapshot
+  LOG_TAIL=$(printf ',"exit_code":%s,"seconds":%s' "$1" "$(( $(date +%s) - START_AT ))")
+  log_event end
+}
+
 # One try. With $1 = 1 a slot is held on success and everything taken is dropped on refusal.
 try_gate() {
+  REASONS=; LOAD_ALL=; MEM_SEEN=; IO_SEEN=; FREE_KB=; LOG_TAIL=
+  tried=0; attempt "$@" || tried=$?
+  [ -n "$LOAD_ALL$MEM_SEEN$IO_SEEN" ] || snapshot
+  if [ "$tried" = 0 ]; then log_event allowed; else log_event refused "$REASONS"; fi
+  return "$tried"
+}
+attempt() {
   DISK_REFUSED=0
   disk_rule || { DISK_REFUSED=1; return 1; }
   resolve_slots; warn_slots
@@ -576,7 +666,7 @@ resolve_max_load
 case ${HEAVY_GATE_PRIORITY:-0} in '' | *[!0-9]* | ???????*) log ERROR "HEAVY_GATE_PRIORITY must be a whole number of at most 6 digits (lower is more important)"; exit 2 ;; esac
 case $(uname -s) in Darwin | Linux) ;; *) log ERROR "macOS and Linux only"; exit 2 ;; esac
 if [ $# -eq 0 ]; then
-  log INFO "check: a start is admitted on free disk space, memory pressure and the 5-minute load average: >= $MIN_FREE_GB GB free on the volume that holds \$HOME$(also_watched), $([ "$LEVEL_RULE" = 1 ] && printf 'level 1 to %s, ' "$MAX_PRESSURE_LEVEL")memory free >= $MEM_FREE_MIN_PCT% and a 5-minute load average of at most $MAX_LOAD on two readings ${CHECK_WINDOW}s apart, and a free slot. Not checked: free swap, Swapouts."
+  log INFO "check: a start is admitted on free disk space, memory pressure and the 5-minute load average: >= $MIN_FREE_GB GB free on the volume that holds \$HOME$(also_watched), $([ "$LEVEL_RULE" = 1 ] && printf 'level 1 to %s, ' "$MAX_PRESSURE_LEVEL")memory free >= $MEM_FREE_MIN_PCT% and a 5-minute load average of at most $MAX_LOAD$(resolve_max_io; [ -z "$MAX_IO" ] || printf ' and disk pressure (some avg10) of at most %s' "$MAX_IO") on two readings ${CHECK_WINDOW}s apart, and a free slot. Not checked: free swap, Swapouts."
   if try_gate 0; then log INFO "allowed"; exit 0; fi
   [ "$DISK_REFUSED" = 0 ] || exit "$EXIT_DISK"
   exit 1
@@ -586,7 +676,7 @@ deadline=$(( $(date +%s) + WAIT ))
 JOB=$*
 # C locale and UTC, whatever the caller has: the daemon reads the same string under launchd, which has neither TZ nor a locale
 GATE_START=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$$" 2>/dev/null | awk 'NF >= 5 { print $1 "_" $2 "_" $3 "_" $4 "_" $5; exit }')
-trap 'drop_guard; drop_admit; drop_slot; unregister; rm -f "$LOCK.stopped.$$"' EXIT
+trap 'status=$?; log_end "$status"; drop_guard; drop_admit; drop_slot; unregister; rm -f "$LOCK.stopped.$$"' EXIT
 trap 'exit 143' INT TERM HUP
 until try_gate 1; do
   left=$(( deadline - $(date +%s) ))
@@ -598,6 +688,7 @@ until try_gate 1; do
 done
 write_entry running
 log INFO "allowed; running: $*"
+START_AT=$(date +%s); STARTED=1; LOG_TAIL=; log_event start
 # A marker of an earlier process that had this pid must not turn this job's exit into a false 137.
 rm -f "$LOCK.stopped.$$"
 if ! watchdog_alive; then log WARN "memory watchdog not running; this job is admitted unwatched"; fi
