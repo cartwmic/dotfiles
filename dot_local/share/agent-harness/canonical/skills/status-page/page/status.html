@@ -1,0 +1,731 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Status</title>
+<style>
+/* Tokens. Roles, not values: page = reading surface, rail = second neutral layer,
+   hi = the highlighter (used only where his attention is wanted). */
+:root{
+  color-scheme:light dark;
+  --page:#FBFAF5; --rail:#F0EDE4; --well:#E6E2D6;
+  --ink:#1E1C17; --ink2:#403C34; --muted:#5F5A50;
+  --line:#DDD8CB; --line2:#ADA797; --ring:#8A8474;
+  --hi:#F2C32E; --hi-ink:#1E1C17; --hi-ink2:#463B0A;
+  --btn:#1E1C17; --btn-ink:#FFF6D2; --btn-hover:#3A362C;
+  --danger:#A3241B; --danger-bg:#FBE8E4;
+  --focus:#1E1C17; --rowfocus:#F0EDE4;
+  --toast:#1E1C17; --toast-ink:#F6F3EA;
+  --shadow:0 8px 24px rgba(30,28,23,.22);
+  --pad:16px;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --page:#1B1A16; --rail:#131210; --well:#2A2822;
+    --ink:#F1EEE5; --ink2:#D3CFC4; --muted:#A9A498;
+    --line:#34322B; --line2:#6A665B; --ring:#7C776B;
+    --hi:#EDBF30; --hi-ink:#1B1912; --hi-ink2:#40360A;
+    --btn:#1B1912; --btn-ink:#FFF6D2; --btn-hover:#39352A;
+    --danger:#FF9589; --danger-bg:#3B1E1A;
+    --focus:#F1EEE5; --rowfocus:#26241F;
+    --toast:#34312A; --toast-ink:#F6F3EA;
+    --shadow:0 8px 24px rgba(0,0,0,.5);
+  }
+  body{letter-spacing:.005em}
+}
+@media (max-width:359px){ :root{--pad:12px} }
+
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%;scrollbar-color:var(--line2) transparent}
+body{
+  margin:0;background:var(--page);color:var(--ink);
+  font:400 1rem/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans","Helvetica Neue","Liberation Sans",Arial,system-ui,sans-serif;
+  font-variant-numeric:tabular-nums;overflow-wrap:break-word;
+  -webkit-font-smoothing:antialiased;
+}
+::selection{background:var(--hi);color:var(--hi-ink)}
+h1,h2,p,ul,dl,dd{margin:0}
+ul{padding:0;list-style:none}
+button{font:inherit;color:inherit;cursor:pointer;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+a{color:inherit;text-underline-offset:.2em;text-decoration-thickness:.08em}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.vh{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.i{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+
+/* The first line on the page. */
+
+/* Status: the two counts and the "as at" time. */
+.status{padding:14px var(--pad) 12px;background:var(--page)}
+.status h1{font-size:1.375rem;line-height:1.3;font-weight:700;letter-spacing:-.01em}
+.status h1 mark{background:var(--hi);color:var(--hi-ink);padding:.05em .3em;border-radius:4px}
+.status h1 .sep{color:var(--line2);font-weight:400;padding:0 .15em}
+.asat{margin-top:4px;color:var(--muted);font-size:.875rem}
+.asat b{color:var(--ink);font-weight:600}
+.asat .short{display:none}
+
+/* New / Archive switch: one component, placed by the window's size. */
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:3px;padding:3px;background:var(--well);border-radius:12px}
+.seg button{
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;padding:0 12px;
+  border:1px solid transparent;border-radius:9px;background:transparent;color:var(--ink2);
+  font-size:.9375rem;font-weight:600;white-space:nowrap;
+}
+.seg button b{font-weight:700;border-radius:6px;padding:0 4px;transition:background-color .6s ease-out}
+.seg button[aria-pressed="true"]{background:var(--page);border-color:var(--ring);color:var(--ink)}
+.seg button b.bump{background:var(--hi);color:var(--hi-ink);transition:none}
+
+/* The band: filled only while something needs him. */
+.band:empty{display:none}
+.band{background:var(--hi);color:var(--hi-ink);padding:16px var(--pad) 14px}
+.band ::selection{background:var(--hi-ink);color:var(--hi)}
+.band :focus-visible{outline-color:var(--hi-ink)}
+.need{outline-offset:6px;border-radius:2px}
+.need + .need{margin-top:16px;padding-top:16px;border-top:1px solid var(--hi-ink2)}
+.need .title{font-size:1.1875rem;line-height:1.3;font-weight:700;letter-spacing:-.005em;text-wrap:pretty}
+.need .detail{margin-top:4px;color:var(--hi-ink);text-wrap:pretty}
+.act{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin-top:12px}
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;flex:1 1 100%;
+  min-height:48px;padding:0 20px;border-radius:10px;background:var(--btn);color:var(--btn-ink);
+  font-weight:700;text-decoration:none;transition:background-color .15s ease-out,transform .1s ease-out;
+}
+.btn:active{transform:translateY(1px)}
+.stay{font-size:.875rem;color:var(--hi-ink2)}
+.need .meta{color:var(--hi-ink2)}
+.need .tag.reported{border-color:var(--hi-ink2);color:var(--hi-ink)}
+.need .tag.seen{background:var(--hi-ink);border-color:var(--hi-ink);color:var(--hi)}
+
+/* Lines. */
+main,aside{padding:0 var(--pad) 24px;background:var(--page)}
+main:focus-visible,aside:focus-visible{outline:none}
+.group{margin-top:24px}
+.group:first-child{margin-top:4px}
+.gh{
+  position:sticky;top:0;z-index:1;display:flex;align-items:center;justify-content:space-between;gap:12px;
+  min-height:44px;background:var(--page);border-bottom:1px solid var(--line2);
+}
+.gh h2{font-size:.9375rem;line-height:1.2;font-weight:700}
+.gh .n{margin-left:6px;color:var(--muted);font-weight:400}
+.gh .n.bump{background:var(--hi);color:var(--hi-ink);border-radius:6px;padding:0 4px}
+.all{
+  display:inline-flex;align-items:center;gap:4px;min-height:44px;padding:0 2px;border:0;background:none;
+  color:var(--ink2);font-size:.875rem;font-weight:600;white-space:nowrap;border-radius:8px;
+}
+.row{
+  display:grid;grid-template-columns:minmax(0,1fr) 48px;column-gap:8px;
+  margin:0 -8px;padding:12px 8px;border-bottom:1px solid var(--line);border-radius:0;
+  scroll-margin:56px 0 72px;
+  transition:height .2s cubic-bezier(.16,1,.3,1),padding .2s cubic-bezier(.16,1,.3,1),opacity .14s linear;
+}
+.row:last-child{border-bottom-color:transparent}
+.row:focus-visible{outline-offset:-2px;border-radius:8px;background:var(--rowfocus)}
+.row.leaving{overflow:hidden;opacity:0;padding-top:0;padding-bottom:0;border-bottom-color:transparent}
+.row.arrive{animation:arrive 1.6s ease-out}
+@keyframes arrive{from{background:var(--hi)}to{background:transparent}}
+.row.failed{background:var(--danger-bg);border:1px solid var(--danger);border-radius:8px;margin-top:8px}
+.title{font-weight:600;text-wrap:pretty}
+.detail{margin-top:2px;color:var(--ink2);text-wrap:pretty}
+.meta{display:flow-root;margin-top:8px;color:var(--muted);font-size:.875rem;line-height:1.65}
+.meta .tag{margin-right:8px;vertical-align:middle;position:relative;top:-1px}
+.meta .kind{color:var(--ink2)}
+.meta .where{float:right;margin-left:16px;max-width:100%;overflow-wrap:anywhere}
+/* Right gutter of every line: the tick, then when and where, always in the same place. */
+.side{display:flex;flex-direction:column;align-items:center;color:var(--muted);font-size:.8125rem;line-height:1.35;text-align:center}
+.side .when{color:var(--ink2);font-weight:600}
+.row.arch .side{padding-top:3px}
+
+/* The accuracy vocabulary: solid means seen, dashed means said. */
+.tag{
+  display:inline-flex;align-items:center;gap:4px;padding:1px 8px 1px 5px;border:1px solid;border-radius:999px;
+  font-size:.8125rem;line-height:1.4;font-weight:600;white-space:nowrap;
+}
+.tag .i{width:15px;height:15px}
+.tag.seen{background:var(--ink2);border-color:var(--ink2);color:var(--page)}
+.tag.reported{border:1px dashed var(--muted);color:var(--ink2)}
+.tag.failed{background:var(--danger-bg);border-color:var(--danger);color:var(--danger)}
+.flag{
+  display:inline-flex;align-items:center;gap:4px;margin-bottom:6px;padding:1px 8px 1px 5px;border-radius:6px;
+  background:var(--hi);color:var(--hi-ink);font-size:.8125rem;line-height:1.4;font-weight:700;
+}
+.flag .i{width:15px;height:15px}
+
+.go{display:inline-flex;align-items:center;gap:4px;min-height:44px;font-weight:600}
+.go .i{width:16px;height:16px}
+.acts{display:flex;flex-wrap:wrap;align-items:center;gap:0 16px;margin-top:4px}
+.back{
+  display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 14px 0 10px;border:1px solid var(--ring);
+  border-radius:10px;background:transparent;color:var(--ink);font-size:.875rem;font-weight:600;
+  transition:background-color .15s ease-out;
+}
+.mark{
+  flex:none;margin-top:-10px;width:44px;height:44px;padding:0;border:0;border-radius:50%;background:none;
+  display:grid;place-items:center;color:var(--muted);
+}
+.mark .ring{
+  width:34px;height:34px;display:grid;place-items:center;border:1.5px solid var(--ring);border-radius:50%;
+  transition:background-color .15s ease-out,border-color .15s ease-out,color .15s ease-out,transform .1s ease-out;
+}
+.mark:active .ring{transform:scale(.9);background:var(--ink);border-color:var(--ink);color:var(--page)}
+.lede{padding:10px 0 2px;color:var(--muted);font-size:.875rem}
+.empty{padding:40px 0 24px}
+.empty .big{font-size:1.375rem;line-height:1.3;font-weight:700;letter-spacing:-.01em}
+.empty p + p{margin-top:6px;color:var(--ink2);max-width:34rem}
+.empty .back{margin-top:16px}
+
+@media (hover:hover){
+  .btn:hover{background:var(--btn-hover)}
+  .mark:hover .ring{background:var(--ink);border-color:var(--ink);color:var(--page)}
+  .back:hover{background:var(--well)}
+  .all:hover{color:var(--ink);text-decoration:underline;text-underline-offset:.2em}
+  .seg button:not([aria-pressed="true"]):hover{color:var(--ink)}
+  .go:hover{text-decoration-thickness:.14em}
+}
+
+/* Foot: how to read a line, keys. */
+.foot{padding:24px var(--pad) 32px;background:var(--rail);border-top:1px solid var(--line);color:var(--ink2);font-size:.875rem}
+.foot h2{color:var(--ink);font-size:.9375rem;font-weight:700}
+.foot section + section{margin-top:28px}
+.legend ul{margin-top:6px}
+.legend li{padding:3px 0;line-height:1.65}
+.legend .tag,.legend .flag{margin:0 8px 0 0;vertical-align:middle;position:relative;top:-1px}
+.keys{display:none}
+.keys p{margin-top:8px;line-height:2}
+kbd{
+  display:inline-block;min-width:1.6em;padding:0 .4em;border:1px solid var(--ring);border-bottom-width:2px;border-radius:5px;
+  background:var(--page);color:var(--ink);font:inherit;font-size:.8125rem;font-weight:600;line-height:1.5;text-align:center;
+}
+/* Toast: small, never a dialog. */
+.toast{
+  position:fixed;left:50%;bottom:12px;z-index:9;transform:translate(-50%,8px);
+  display:flex;align-items:center;gap:4px;min-height:48px;max-width:calc(100vw - 24px);padding:0 16px;
+  background:var(--toast);color:var(--toast-ink);border-radius:12px;box-shadow:var(--shadow);
+  font-size:.9375rem;visibility:hidden;opacity:0;
+  transition:opacity .16s linear,transform .2s cubic-bezier(.16,1,.3,1),visibility 0s .2s;
+}
+.toast.show{visibility:visible;opacity:1;transform:translate(-50%,0);transition-delay:0s}
+.toast button{min-height:44px;margin-right:-12px;padding:0 12px;border:0;border-radius:8px;background:none;color:var(--hi);font-weight:700}
+.toast button:focus-visible{outline-color:var(--hi)}
+.toast button[hidden]{display:none}
+
+/* ---------- One pane, tall (a phone): the switch docks under the thumb. ---------- */
+@media (max-width:767px) and (min-height:421px){
+  body{padding-bottom:calc(63px + env(safe-area-inset-bottom))}
+  .views{
+    position:fixed;left:0;right:0;bottom:0;z-index:5;
+    padding:6px max(12px,env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));
+    background:var(--page);border-top:1px solid var(--line);
+  }
+  .toast{bottom:calc(72px + env(safe-area-inset-bottom))}
+}
+/* ---------- One pane, short (a popup window): one row of chrome, kept in view. ---------- */
+@media (max-width:767px) and (max-height:420px){
+  .status{position:sticky;top:0;z-index:4;display:flex;align-items:center;gap:10px;padding:4px var(--pad);min-height:58px;border-bottom:1px solid var(--line)}
+  .status .say{flex:1 1 auto;min-width:0}
+  .seg button{padding:0 8px;font-size:.875rem;gap:4px}
+  .seg button .i{display:none}
+  .gh{position:static}
+  main,aside{scroll-margin-top:58px}
+  .row{scroll-margin-top:66px}
+}
+/* ---------- Any short window: less padding, smaller status. ---------- */
+@media (max-height:420px){
+  .status h1{font-size:1rem;line-height:1.25;letter-spacing:0}
+  .asat{margin-top:0;font-size:.75rem}
+  .asat .long{display:none}
+  .asat .short{display:inline}
+  .band{padding-top:10px;padding-bottom:10px}
+  .need .title{font-size:1.0625rem}
+  .need .detail{margin-top:2px}
+  .act{margin-top:8px}
+  .btn{flex:0 0 auto;min-height:44px}
+  .need .meta{margin-top:6px}
+}
+/* ---------- Two panes (a folding phone unfolded, a square window). ---------- */
+@media (min-width:768px){
+  :root{--pad:20px}
+  body{height:100vh;height:100dvh;overflow:hidden;display:flex;flex-direction:column;background:var(--rail)}
+  .app{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:clamp(320px,38vw,400px) minmax(0,1fr);grid-template-rows:auto minmax(0,auto) minmax(0,1fr)}
+  .status{grid-column:1;grid-row:1;background:var(--rail);padding-top:18px;padding-bottom:16px}
+  .views{margin-top:14px}
+  .band{grid-column:1;grid-row:2;overflow:auto;padding-top:18px;padding-bottom:16px}
+  .foot{grid-column:1;grid-row:3;overflow:auto;border-top:0}
+  main,aside{grid-column:2;grid-row:1 / -1;overflow:auto;border-left:1px solid var(--line);padding:8px 28px 48px;scrollbar-color:var(--line2) transparent}
+  main > *,aside > *{max-width:40rem}
+  .btn{flex:0 0 auto}
+  .toast{left:calc(clamp(320px,38vw,400px) + (100vw - clamp(320px,38vw,400px)) / 2)}
+}
+@media (min-width:768px) and (max-height:420px){
+  .status{padding-top:8px;padding-bottom:8px}
+  .views{margin-top:6px}
+}
+/* The switch shows one list at a time until there is room for both. */
+@media (max-width:1215px){
+  body[data-view="new"] aside{display:none}
+  body[data-view="archive"] main{display:none}
+}
+/* ---------- Three panes (a desktop browser): the archive stays open beside the list. ---------- */
+@media (min-width:1216px){
+  .app{grid-template-columns:minmax(320px,400px) minmax(0,1fr) minmax(320px,420px);width:100%;max-width:1680px;margin:0 auto}
+  .views{display:none}
+  main{padding:8px 40px 48px}
+  main > *{margin-left:auto;margin-right:auto}
+  aside{grid-column:3;background:var(--rail);padding:8px 24px 48px}
+  aside .gh{background:var(--rail)}
+  .empty .back{display:none}
+  .toast{left:50%}
+  .keys{display:block}
+}
+@media (min-width:1216px) and (hover:hover) and (pointer:fine){
+  .all,.back,.go{min-height:36px}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{transition:none !important;animation:none !important}
+}
+</style>
+</head>
+<body data-view="new">
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.75"/></symbol>
+    <symbol id="i-say" viewBox="0 0 24 24"><path d="M4.5 5.5h15v10.5H11l-4.5 3.5V16h-2z"/></symbol>
+    <symbol id="i-out" viewBox="0 0 24 24"><path d="M8 16l8-8M9.5 8H16v6.5"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M9 6.5L4.5 11 9 15.5"/><path d="M4.5 11H14a4.5 4.5 0 0 1 0 9h-3"/></symbol>
+    <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4.5l8.5 15h-17z"/><path d="M12 10.5v4M12 17v.01"/></symbol>
+    <symbol id="i-change" viewBox="0 0 24 24"><path d="M19 12a7 7 0 1 1-2.2-5.1"/><path d="M19 4.5v4.5h-4.5"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="M3.5 5h17v3.5h-17zM5 8.5V19h14V8.5M10 12.5h4"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h9"/></symbol>
+  </defs>
+</svg>
+
+<div class="app">
+  <header class="status">
+    <div class="say">
+      <h1 id="say">&nbsp;</h1>
+      <p class="asat">
+        <span class="long">Lines read from their sources at <b class="asat1"></b>. Counts are of the lines on this page.</span>
+        <span class="short">Read <b class="asat1"></b>. Counts: lines on this page.</span>
+      </p>
+    </div>
+    <nav class="views" aria-label="New lines or archive">
+      <div class="seg">
+        <button type="button" data-act="view" data-view="new" aria-pressed="true"><svg class="i" aria-hidden="true"><use href="#i-list"/></svg>New <b id="n-new">0</b></button>
+        <button type="button" data-act="view" data-view="archive" aria-pressed="false"><svg class="i" aria-hidden="true"><use href="#i-box"/></svg>Archive <b id="n-arch">0</b></button>
+      </div>
+    </nav>
+  </header>
+
+  <section class="band" id="band" aria-label="Needs you"></section>
+
+  <main id="new" tabindex="-1" aria-label="New lines"></main>
+  <aside id="archive" tabindex="-1" aria-label="Archive"></aside>
+
+  <footer class="foot">
+    <section class="legend" aria-labelledby="lg">
+      <h2 id="lg">How to read a line</h2>
+      <ul role="list">
+        <li><span class="tag seen"><svg class="i" aria-hidden="true"><use href="#i-eye"/></svg>Seen at the source</span>An agent or script read the source itself.</li>
+        <li><span class="tag reported"><svg class="i" aria-hidden="true"><use href="#i-say"/></svg>Reported only</span>An agent said so.</li>
+        <li><span class="tag failed"><svg class="i" aria-hidden="true"><use href="#i-warn"/></svg>Check failed</span>The check on that line failed. <span id="failn"></span></li>
+        <li><span class="flag"><svg class="i" aria-hidden="true"><use href="#i-change"/></svg>Changed since you saw it</span>You marked it, then its source changed.</li>
+        <li>Beside each line: its time (UTC) and its work area, as the source gave them.</li>
+      </ul>
+    </section>
+    <section class="keys" aria-labelledby="kg">
+      <h2 id="kg">Keys</h2>
+      <p><kbd>J</kbd> <kbd>K</kbd> or arrows: next, previous line<br><kbd>E</kbd> mark as seen, or bring back<br><kbd>O</kbd> open the line’s link<br><kbd>A</kbd> go to the archive and back<br><kbd>U</kbd> undo</p>
+    </section>
+  </footer>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"><span id="toast-text"></span><button type="button" data-act="undo" id="toast-undo" hidden>Undo</button></div>
+
+<script>
+(function(){
+'use strict';
+
+var DATA = {as_at: '', items: []};
+var ASAT = 'never';
+
+var KIND = {need:'Needs you', corrected:'Went wrong, then corrected', know:'You should know', decided:'Decided without you', done:'Done', waiting:'Waiting', running:'Running'};
+var GROUPS = [
+  {id:'corrected', title:'Went wrong, then corrected', kinds:['corrected']},
+  {id:'know', title:'You should know', kinds:['know']},
+  {id:'decided', title:'Decided without you', kinds:['decided']},
+  {id:'done', title:'Done', kinds:['done']},
+  {id:'moving', title:'Running or waiting', kinds:['waiting','running'], showKind:true}
+];
+var ITEMS = [], BYKEY = {}, lastRev = '', lastSig = null, firstDone = false;
+
+/* ---------- State: the lines come from the feed (key "lines"); one shared mark per line (key "m:" + line key) holds the revision he saw. ---------- */
+var S = {marks:{}}, inflight = {};
+var last = null, busy = false, input = 'pointer', curKey = null, toastTimer = 0;
+var reduce = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : {matches:false};
+var wide = window.matchMedia ? window.matchMedia('(min-width: 1216px)') : {matches:false};
+
+function mkey(k){ return 'm:' + k; }
+function sget(k){ return window.storage.get(k, true); }
+function sset(k, v){ return window.storage.set(k, v, true); }
+function slist(p){ return window.storage.list(p, true); }
+function sdel(k){ return window.storage.delete(k, true); }
+function val(r){
+  if(r && typeof r === 'object' && 'value' in r) r = r.value;
+  if(typeof r === 'string'){ try{ return JSON.parse(r); }catch(e){ return null; } }
+  return r && typeof r === 'object' ? r : null;
+}
+function persist(keys){
+  keys.forEach(function(k){
+    inflight[k] = (inflight[k] || 0) + 1;
+    var m = S.marks[k], p;
+    try{ p = m ? sset(mkey(k), JSON.stringify({r: m.r, n: m.n})) : sdel(mkey(k)); }catch(e){ p = Promise.reject(e); }
+    Promise.resolve(p).catch(function(){ toast('Could not save the mark. It may not show on your other devices.', false); })
+      .then(function(){ inflight[k]--; if(!inflight[k]) delete inflight[k]; });
+  });
+}
+
+function isNeed(it){ return it.kind === 'need'; }
+function marked(it){ return Object.prototype.hasOwnProperty.call(S.marks, it.key); }
+function isChanged(it){ return !isNeed(it) && marked(it) && S.marks[it.key].r !== it.rev; }
+function isNew(it){ return !isNeed(it) && (!marked(it) || S.marks[it.key].r !== it.rev); }
+function isArch(it){ return !isNeed(it) && marked(it) && S.marks[it.key].r === it.rev; }
+function detailOf(it){ return it.detail; }
+
+/* ---------- Rendering. ---------- */
+function $(id){ return document.getElementById(id); }
+function esc(s){ return String(s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+function ico(id){ return '<svg class="i" aria-hidden="true" focusable="false"><use href="#' + id + '"/></svg>'; }
+function plural(n, one, many){ return n + ' ' + (n === 1 ? one : many); }
+
+function tagHTML(it){
+  var failed = it.check === 'failed' ? '<span class="tag failed">' + ico('i-warn') + 'Check failed</span>' : '';
+  var tag = it.tag === 'seen'
+    ? '<span class="tag seen">' + ico('i-eye') + 'Seen at the source</span>'
+    : '<span class="tag reported">' + ico('i-say') + 'Reported only</span>';
+  return failed + tag;
+}
+function metaHTML(it, showKind, where){
+  return '<p class="meta">' + tagHTML(it) + (showKind ? '<span class="kind">' + esc(KIND[it.kind]) + '</span> · ' : '')
+    + '<span class="note">' + esc(it.source) + '</span>' + (where ? '<span class="where">' + esc(it.ws + ' · ' + it.time + ' UTC') + '</span>' : '') + '</p>';
+}
+function sideHTML(it, mode){
+  var k = esc(it.key);
+  return '<div class="side">'
+    + (mode === 'new' ? '<button type="button" class="mark" data-act="mark" data-key="' + k + '" title="Mark as seen" aria-label="Mark as seen: ' + esc(it.title) + '"><span class="ring">' + ico('i-check') + '</span></button>' : '')
+    + '<span class="when"><span class="vh">At </span>' + esc(it.time) + '<span class="vh"> UTC, work area </span></span><span class="ws">' + esc(it.ws) + '</span></div>';
+}
+function linkHTML(it){
+  return it.link_url ? '<a class="go" href="' + esc(it.link_url) + '" target="_blank" rel="noopener noreferrer">' + esc(it.link_label || 'Open') + ico('i-out') + '</a>' : '';
+}
+function rowHTML(it, mode, showKind){
+  var d = detailOf(it), link = linkHTML(it), k = esc(it.key);
+  var h = '<li class="row' + (mode === 'arch' ? ' arch' : '') + (it.check === 'failed' ? ' failed' : '') + '" data-key="' + k + '" tabindex="' + (it.key === curKey ? 0 : -1) + '"><div class="body">';
+  if(mode === 'new' && isChanged(it)) h += '<p class="flag">' + ico('i-change') + 'Changed since you saw it</p>';
+  h += '<p class="title">' + esc(it.title) + '</p>';
+  if(d) h += '<p class="detail">' + esc(d) + '</p>';
+  h += metaHTML(it, showKind, false);
+  if(mode === 'arch') h += '<div class="acts"><button type="button" class="back" data-act="back" data-key="' + k + '">' + ico('i-back') + 'Bring back</button>' + link + '</div>';
+  else if(link) h += '<div class="acts">' + link + '</div>';
+  return h + '</div>' + sideHTML(it, mode) + '</li>';
+}
+function groupHTML(id, title, list, showKind){
+  var h = '<section class="group" data-group="' + id + '"><div class="gh"><h2>' + esc(title) + '<span class="n">' + list.length + '</span></h2>';
+  if(list.length > 1) h += '<button type="button" class="all" data-act="markall" data-group="' + id + '">' + ico('i-check') + 'Mark all ' + list.length + ' seen</button>';
+  h += '</div><ul class="rows" role="list">';
+  list.forEach(function(it){ h += rowHTML(it, 'new', showKind); });
+  return h + '</ul></section>';
+}
+
+function render(){
+  var needs = ITEMS.filter(function(it){ return isNeed(it); });
+  var fresh = ITEMS.filter(isNew);
+  var arch = ITEMS.filter(isArch).sort(function(a, b){ return S.marks[b.key].n - S.marks[a.key].n; });
+  var n = needs.length, u = fresh.length;
+
+  // Status sentence and the tab title carry the two counts.
+  var say;
+  say =(n ? '<mark>' + n + (n === 1 ? ' needs you' : ' need you') + '</mark>' : 'Nothing needs you') + ' <span class="sep">·</span> ' + (u ? u + ' new' : 'nothing new');
+  $('say').innerHTML = say;
+  document.title = (n ? n + (n === 1 ? ' needs you' : ' need you') + ' · ' : '') + (u ? u + ' new' : 'All caught up') + ' · Status';
+  $('n-new').textContent = u;
+  $('n-arch').textContent = arch.length;
+
+  // The band.
+  $('band').innerHTML = needs.map(function(it){
+    var d = detailOf(it);
+    return '<article class="need" data-key="' + esc(it.key) + '" tabindex="-1"><h2 class="title">' + esc(it.title) + '</h2>'
+      + (d ? '<p class="detail">' + esc(d) + '</p>' : '')
+      + '<div class="act">' + (it.link_url ? '<a class="btn" href="' + esc(it.link_url) + '" target="_blank" rel="noopener noreferrer">' + esc(it.link_label || 'Open') + ico('i-out') + '</a>' : '')
+      + '<span class="stay">Leaves when you answer.</span></div>' + metaHTML(it, false, true) + '</article>';
+  }).join('');
+
+  // New lines: changed ones first, then by kind, in the order the sources gave.
+  var h = '';
+  var back = fresh.filter(isChanged);
+  if(back.length) h += groupHTML('back', 'Back again', back, true);
+  GROUPS.forEach(function(g){
+    var list = fresh.filter(function(it){ return g.kinds.indexOf(it.kind) > -1 && !isChanged(it); });
+    if(list.length) h += groupHTML(g.id, g.title, list, g.showKind);
+  });
+  if(!u){
+    h = '<div class="empty"><p class="big">All caught up.</p><p>No new lines as at ' + esc(ASAT) + '. ' + (arch.length ? plural(arch.length, 'line is', 'lines are') + ' in the archive.' : '') + '</p>'
+      + (arch.length ? '<button type="button" class="back" data-act="view" data-view="archive">' + ico('i-box') + 'Open the archive</button>' : '') + '</div>';
+  }
+  $('new').innerHTML = h;
+
+  // Archive.
+  var a = '<div class="gh"><h2>Archive<span class="n" id="n-arch2">' + arch.length + '</span></h2></div>';
+  if(arch.length){
+    a += '<p class="lede">Lines you marked as seen, newest mark first. A line comes back by itself if its source changes.</p><ul class="rows" role="list">';
+    arch.forEach(function(it){ a += rowHTML(it, 'arch', true); });
+    a += '</ul>';
+  }else{
+    a += '<div class="empty"><p class="big">Nothing marked yet.</p><p>Use the tick beside a line when you have seen it. The line moves here, and comes back by itself if its source changes.</p></div>';
+  }
+  $('archive').innerHTML = a;
+
+  // Legend count.
+  var failed = ITEMS.filter(function(it){ return it.check === 'failed'; }).length;
+  $('failn').textContent = failed ? plural(failed, 'line', 'lines') + ' today.' : 'None today.';
+  if(!document.querySelector('.row[tabindex="0"], .need[tabindex="0"]')){
+    var first = document.querySelector('.need, #new .row');
+    if(first) first.tabIndex = 0;
+  }
+}
+
+/* ---------- Actions. ---------- */
+function toast(text, undo){
+  var t = $('toast');
+  $('toast-text').textContent = text;
+  $('toast-undo').hidden = !undo;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(function(){ t.classList.remove('show'); }, undo ? 7000 : 3200);
+}
+function bump(){
+  [$('n-arch'), $('n-arch2')].forEach(function(el){
+    if(!el) return;
+    el.classList.add('bump');
+    setTimeout(function(){ el.classList.remove('bump'); }, 450);
+  });
+}
+function rowFor(scope, key){
+  var all = scope.querySelectorAll('.row');
+  for(var i = 0; i < all.length; i++) if(all[i].getAttribute('data-key') === key) return all[i];
+  return null;
+}
+function visibleLines(scope){
+  return Array.prototype.filter.call((scope || document).querySelectorAll('.need, .row'), function(el){ return el.offsetParent !== null && !el.classList.contains('leaving'); });
+}
+function focusLine(el, part){
+  if(!el) return false;
+  var target = part === 'ctl' ? (el.querySelector('.mark, .back') || el) : el;
+  var all = document.querySelectorAll('.need, .row');
+  for(var i = 0; i < all.length; i++) all[i].tabIndex = -1;
+  el.tabIndex = 0;
+  curKey = el.getAttribute('data-key');
+  target.focus({preventScroll: input !== 'key'});
+  if(input === 'key') el.scrollIntoView({block:'nearest'});
+  return true;
+}
+/* After a line leaves, focus goes to the line that took its place. */
+function neighbour(scope, keys){
+  var lines = visibleLines(scope).filter(function(el){ return el.classList.contains('row'); });
+  var idx = -1;
+  lines.forEach(function(el, i){ if(keys.indexOf(el.getAttribute('data-key')) > -1) idx = i; });
+  for(var i = idx + 1; i < lines.length; i++) if(keys.indexOf(lines[i].getAttribute('data-key')) < 0) return lines[i].getAttribute('data-key');
+  for(var j = idx - 1; j >= 0; j--) if(keys.indexOf(lines[j].getAttribute('data-key')) < 0) return lines[j].getAttribute('data-key');
+  return null;
+}
+function leave(rows, done){
+  if(!rows.length || reduce.matches){ done(); return; }
+  busy = true;
+  rows.forEach(function(r){ r.style.height = r.offsetHeight + 'px'; });
+  void document.body.offsetHeight;
+  rows.forEach(function(r){ r.classList.add('leaving'); r.style.height = '0px'; });
+  setTimeout(function(){ busy = false; done(); }, 210);
+}
+function markSeen(keys, part){
+  if(busy) return;
+  keys = keys.filter(function(k){ return BYKEY[k] && isNew(BYKEY[k]); });
+  if(!keys.length) return;
+  var scope = $('new'), hadFocus = scope.contains(document.activeElement);
+  var next = neighbour(scope, keys);
+  var rows = keys.map(function(k){ return rowFor(scope, k); }).filter(Boolean);
+  leave(rows, function(){
+    var prev = {}, now = Date.now();
+    keys.forEach(function(k, i){
+      prev[k] = marked(BYKEY[k]) ? S.marks[k] : null;
+      S.marks[k] = {r: BYKEY[k].rev, n: now + i};
+    });
+    last = prev;
+    persist(keys); render(); bump();
+    if(hadFocus){ if(!(next && focusLine(rowFor($('new'), next), part))) $('new').focus({preventScroll:true}); }
+    toast(keys.length === 1 ? 'Marked as seen.' : keys.length + ' lines marked as seen.', true);
+  });
+}
+function bringBack(key, part){
+  if(busy || !BYKEY[key] || !isArch(BYKEY[key])) return;
+  var scope = $('archive'), hadFocus = scope.contains(document.activeElement);
+  var next = neighbour(scope, [key]);
+  var row = rowFor(scope, key);
+  leave(row ? [row] : [], function(){
+    delete S.marks[key];
+    last = null;
+    persist([key]); render();
+    if(hadFocus){ if(!(next && focusLine(rowFor($('archive'), next), part))) $('archive').focus({preventScroll:true}); }
+    toast('Brought back to New.', false);
+  });
+}
+function undo(){
+  if(!last) return;
+  var keys = Object.keys(last);
+  keys.forEach(function(k){ if(last[k]) S.marks[k] = last[k]; else delete S.marks[k]; });
+  last = null;
+  persist(keys); render();
+  toast('Undone.', false);
+}
+function setView(v, moveFocus){
+  document.body.setAttribute('data-view', v);
+  var b = document.querySelectorAll('.seg button');
+  for(var i = 0; i < b.length; i++) b[i].setAttribute('aria-pressed', String(b[i].getAttribute('data-view') === v));
+  if(wide.matches) return;
+  var pane = $(v === 'archive' ? 'archive' : 'new');
+  if(window.matchMedia('(max-width: 767px)').matches){
+    // One pane: bring the list he asked for to the top of the window.
+    if(v === 'new') window.scrollTo(0, 0); else pane.scrollIntoView({block:'start'});
+  }else{ pane.scrollTop = 0; }
+  if(moveFocus){ var f = visibleLines(pane)[0]; if(!focusLine(f)) pane.focus({preventScroll:true}); }
+}
+function switchPane(){
+  if(wide.matches){
+    var inArch = $('archive').contains(document.activeElement);
+    var pane = inArch ? $('new') : $('archive');
+    var f = visibleLines(pane)[0];
+    if(!focusLine(f)) pane.focus();
+  }else{
+    setView(document.body.getAttribute('data-view') === 'archive' ? 'new' : 'archive', true);
+  }
+}
+function step(dir, line){
+  var lines = visibleLines();
+  if(!lines.length) return;
+  var i = line ? lines.indexOf(line) : -1;
+  var to = i < 0 ? (dir > 0 ? 0 : lines.length - 1) : Math.max(0, Math.min(lines.length - 1, i + dir));
+  focusLine(lines[to]);
+}
+document.addEventListener('pointerdown', function(){ input = 'pointer'; }, true);
+document.addEventListener('click', function(e){
+  var el = e.target.closest ? e.target.closest('[data-act]') : null;
+  if(!el) return;
+  var act = el.getAttribute('data-act'), key = el.getAttribute('data-key');
+  if(act === 'mark') markSeen([key], 'ctl');
+  else if(act === 'markall'){
+    var rows = el.closest('.group').querySelectorAll('.row');
+    markSeen(Array.prototype.map.call(rows, function(r){ return r.getAttribute('data-key'); }), 'row');
+  }
+  else if(act === 'back') bringBack(key, 'ctl');
+  else if(act === 'undo') undo();
+  else if(act === 'view') setView(el.getAttribute('data-view'), input === 'key');
+});
+document.addEventListener('keydown', function(e){
+  input = 'key';
+  if(e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+  var t = e.target;
+  if(t && t.matches && t.matches('input, textarea, select, [contenteditable]')) return;
+  var k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  var active = document.activeElement;
+  var line = active && active.closest ? active.closest('.need, .row') : null;
+  if(k === 'j' || k === 'ArrowDown'){ step(1, line); e.preventDefault(); }
+  else if(k === 'k' || k === 'ArrowUp'){ step(-1, line); e.preventDefault(); }
+  else if(k === 'e' || k === 'x'){
+    if(!line) return;
+    var key = line.getAttribute('data-key');
+    if(line.classList.contains('need')) toast('This line leaves when you answer it.', false);
+    else if($('archive').contains(line)) bringBack(key, 'row');
+    else markSeen([key], 'row');
+    e.preventDefault();
+  }
+  else if(k === 'o' || (k === 'Enter' && line && active === line)){
+    var a = line ? line.querySelector('a[href]') : null;
+    if(a){ a.click(); e.preventDefault(); }
+  }
+  else if(k === 'a'){ switchPane(); e.preventDefault(); }
+  else if(k === 'u'){ if(last){ undo(); e.preventDefault(); } }
+});
+
+/* ---------- Reading the shared storage: the lines from the feed, the marks from every device. ---------- */
+function pad(n){ return (n < 10 ? '0' : '') + n; }
+function showAsAt(){
+  var t = DATA.as_at ? new Date(DATA.as_at) : null;
+  ASAT = 'never';
+  if(t && !isNaN(t.getTime())){
+    ASAT = pad(t.getUTCHours()) + ':' + pad(t.getUTCMinutes()) + ' UTC';
+    var age = Math.round((Date.now() - t.getTime()) / 60000);
+    if(age >= 3) ASAT += ' (' + age + ' min ago)';
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('.asat1'), function(el){ el.textContent = ASAT; });
+}
+function readLines(){
+  return sget('lines').then(val).then(function(d){ return d && Array.isArray(d.lines) ? d : null; });
+}
+function takeMarks(m){
+  Object.keys(inflight).forEach(function(k){ if(S.marks[k]) m[k] = S.marks[k]; else delete m[k]; });
+  S.marks = m;
+}
+function takeLines(d){
+  if(!d) return;
+  DATA.as_at = d.as_at || '';
+  lastRev = d.rev || '';
+  ITEMS = d.lines;
+  BYKEY = {};
+  ITEMS.forEach(function(it){ BYKEY[it.key] = it; });
+}
+function readMarks(){
+  return slist('m:').then(function(r){
+    var keys = Array.isArray(r) ? r : (r && r.keys) || [];
+    return Promise.all(keys.map(function(k){
+      return sget(k).then(val).then(function(v){ return [k.slice(2), v]; }, function(){ return [k.slice(2), undefined]; });
+    }));
+  }).then(function(pairs){
+    var m = {};
+    pairs.forEach(function(p){
+      if(p[1] && typeof p[1].r === 'string') m[p[0]] = {r: p[1].r, n: Number(p[1].n) || 0};
+      else if(p[1] === undefined && S.marks[p[0]]) m[p[0]] = S.marks[p[0]];
+    });
+    return m;
+  });
+}
+function rerender(){
+  var a = document.activeElement, host = a && a.closest ? a.closest('.need, .row') : null;
+  var key = host ? host.getAttribute('data-key') : null, part = a && a.matches && a.matches('.mark, .back') ? 'ctl' : null;
+  render();
+  if(!key) return;
+  var el = Array.prototype.filter.call(document.querySelectorAll('.need, .row'), function(x){ return x.getAttribute('data-key') === key; })[0];
+  if(el) focusLine(el, part);
+}
+var polling = false, failedOnce = false;
+function poll(){
+  if(polling) return;
+  polling = true;
+  Promise.all([readLines(), readMarks()]).then(function(got){ takeLines(got[0]); takeMarks(got[1]); failedOnce = false; }, function(){
+    if(!failedOnce) toast('Could not read the page storage. Showing what was last read.', false);
+    failedOnce = true;
+  }).then(function(){
+    polling = false;
+    showAsAt();
+    var sig = lastRev + '|' + JSON.stringify(S.marks);
+    if(!firstDone || (sig !== lastSig && !busy)){ firstDone = true; lastSig = sig; rerender(); }
+  });
+}
+showAsAt();
+poll();
+setInterval(poll, 30000);
+setInterval(showAsAt, 15000);
+document.addEventListener('visibilitychange', function(){ if(!document.hidden) poll(); });
+})();
+</script>
+</body>
+</html>
