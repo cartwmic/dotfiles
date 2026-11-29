@@ -6,8 +6,8 @@ Usage: shoot.py PAGE.html --out DIR [--size WxH ...] [--scheme light|dark|both] 
 Writes DIR/<page name>-<W>x<H>-<scheme>.png for each size and scheme (default sizes 390x844, 1000x900 and 1440x900; the first `--size`
 replaces the defaults; default scheme both). The window is exactly W x H pixels (device metrics are set, so the picture is that size) and
 `prefers-color-scheme` is emulated, so a page's dark styles show. It prints one line per picture, `ok PATH WxH scheme`, with `sideways
-scroll` added when the page is wider than the window, and ` outside request URL` for each request the page made while it rendered (up to two frames after it loaded; a load a timer or a
-click starts later is not seen) for anything but itself, a `data:` or `blob:` URL (a page that loads from outside is not self-contained: the request is made even when the network is shut). A page's own script runs: render only a page that `check_design.py` passed.
+scroll` added when the page is wider than the window, and ` outside request URL` for each request the page made while it rendered (up to two frames after it loaded; `check_design.py` watches longer, 1.5 seconds; a load a timer or a
+click starts later is not seen by either) for anything but itself, a `data:` or `blob:` URL (a page that loads from outside is not self-contained: the request is made even when the network is shut). A page's own script runs: render only a page that `check_design.py` passed.
 The browser is the first that exists of: `--browser`, the SHOOT_BROWSER variable, then on PATH chromium, chromium-browser, google-chrome,
 google-chrome-stable, chrome, chrome-headless-shell, microsoft-edge; then a Playwright or T3 download in the home folder, then a macOS app.
 `--find` prints which one it would use. When there is none it says so, lists where it looked, and exits 2. It drives the browser over its
@@ -49,6 +49,7 @@ ABSOLUTE_PATHS = [
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
 ]
 STEP_TIMEOUT = 60
+WATCH_IDLE_MS = 1500
 
 
 def find_browser(explicit=None, environ=None):
@@ -190,11 +191,28 @@ def parse_size(text):
 
 def outside_requests(cdp, session, url):
     seen = []
-    for e in cdp.take_events("Network.requestWillBeSent", session):
-        asked = e.get("params", {}).get("request", {}).get("url", "")
+    asks = [e.get("params", {}).get("request", {}).get("url", "") for e in cdp.take_events("Network.requestWillBeSent", session)]
+    asks += [e.get("params", {}).get("url", "") for e in cdp.take_events("Network.webSocketCreated", session)]
+    for asked in asks:
         if asked and unquote(asked.split("#")[0]) != unquote(url) and not asked.startswith(("data:", "blob:", "about:")) and asked not in seen:
             seen.append(asked)
     return seen
+
+
+def watch_page(cdp, session, page, views, idle_ms=WATCH_IDLE_MS):
+    """Open one page in each (size, scheme) view and return every outside request it made, in order, without repeats."""
+    url = "file://" + os.path.abspath(page)
+    found = []
+    for (w, h), scheme in views:
+        cdp.take_events("Network.requestWillBeSent", session)
+        cdp.take_events("Network.webSocketCreated", session)
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False}, session)
+        cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": scheme}]}, session)
+        cdp.call("Page.navigate", {"url": url}, session)
+        cdp.wait_event("Page.loadEventFired", session)
+        cdp.call("Runtime.evaluate", {"expression": f"new Promise(r => setTimeout(r, {idle_ms}))", "awaitPromise": True, "returnByValue": True}, session)
+        found += [u for u in outside_requests(cdp, session, url) if u not in found]
+    return found
 
 
 def render(cdp, session, url, shots):

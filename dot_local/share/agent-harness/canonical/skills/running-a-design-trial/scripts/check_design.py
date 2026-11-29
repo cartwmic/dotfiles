@@ -1,35 +1,43 @@
 #!/usr/bin/env python3
-"""Check that a delivered design is one self-contained HTML file. Reads the file; runs nothing in it.
+"""Check that a delivered design is one self-contained HTML file. Two parts, one verdict per design.
 
-Usage: check_design.py DESIGN.html [DESIGN.html ...] [--notice TEXT | --no-notice]
-Fails a design when it:
+Usage: check_design.py DESIGN.html [DESIGN.html ...] [--notice TEXT | --no-notice] [--browser PATH] [--structural-only] [--idle-ms N]
+1. STRUCTURE, read from the file (nothing in it runs). A design fails when it:
   - is not a readable file, or is empty, or has no <html> or <!doctype> tag;
-  - loads anything from outside the file: a <script>, <link>, <img>, <source>, <video>, <audio>, <iframe>, <embed>, <object>,
-    <track>, <input type=image> or an SVG <image>, <use> or <feImage> whose src, href, xlink:href, data or srcset is not a `data:` URL
-    (a `#fragment` is inside the file and passes); a <base href>; a CSS @import or url() (in a <style> block or a style attribute) that
-    is not a `data:` URL or a `#fragment`; a fetch(), XMLHttpRequest .open(), WebSocket, EventSource, sendBeacon(), import(),
-    importScripts(), a static `import "x"` or `import a from "x"` / `export ... from "x"`, a `.src`, `.srcset` or `.poster` assignment, a
-    setAttribute("src" | "srcset" | "poster" | "data", ...), markup written in script (`<img src="...">`), a url() in script, or an
-    attribute holding url() (an SVG `fill`), whose string is not a `data:` or `blob:` URL and not a bare `#fragment`; script in an
-    `on...` attribute is read as script. Plain <a href> links are navigation, not loads, and pass;
+  - DECLARES something from outside the file: a <script>, <link>, <img>, <source>, <video>, <audio>, <iframe>, <embed>, <object>,
+    <track>, <input type=image> or an SVG <image>, <use> or <feImage> whose src, href, xlink:href, data or srcset is not a `data:` or
+    `blob:` URL (a `#fragment` is inside the file and passes); a <base href>; a CSS @import or url() (in a <style> block, a style
+    attribute or any other attribute, such as an SVG `fill`) that is not a `data:` URL or a `#fragment`. A relative path fails: the
+    viewer has no folder. Plain <a href> links are navigation, not loads, and pass;
   - lacks the mock-up notice: the file must contain TEXT somewhere (default `Mock-up:`, matched as written, anywhere in the file, so a
     notice that a script fills in passes). `--no-notice` skips this check, for a design that is not a mock-up.
-The check is static. A URL built at run time (`"https:" + "//host"`) is not seen; `shoot.py` reports every outside request the page makes
-while it renders (up to two frames after the page loads; a load a timer or a click starts later is not seen), which catches what runs. Say what you checked when you report. Prints one line per design,
-`PASS path bytes=N` or `FAIL path bytes=N: reason; reason`, and a summary line. The log line names each failing design and its reasons.
-Exit codes: 0 every design passes; 1 at least one fails; 2 bad input (no file given, or an option that does not parse).
+  This part does NOT read script text. A load a script builds (a fetch, an import, an image or link it writes, a url() it sets) is not
+  seen here: part 2 sees it.
+2. RUN TIME. Each design that passes part 1 is opened in a headless browser (found as `shoot.py` finds one), in light and dark, at
+  390x844 and 1000x900, and watched for 1.5 seconds after it loads (`--idle-ms N` changes the 1500). Any request that is not the file itself, a `data:`, `blob:` or
+  `about:` address, or a WebSocket, fails the design and is named. A load that a timer later than that, a click or a scroll starts is not
+  seen: say so when you report.
+Prints one line per design: `PASS path bytes=N`; `FAIL path bytes=N: reason; reason`; or `UNCHECKED path bytes=N: structure passes; not
+checked at run time: WHY` when no browser could be used (or with --structural-only). UNCHECKED is not a pass. A summary line follows.
+The log line names each failing design and its reasons.
+Exit codes: 0 every design passes both parts; 1 at least one design fails; 2 bad input (no file given, or an option that does not parse);
+3 no design failed, but at least one was not checked at run time.
 """
 import argparse
 import os
 import re
 import sys
+import tempfile
+import shutil
 from html.parser import HTMLParser
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 from logged import logged  # noqa: E402
+import shoot  # noqa: E402
 
 DEFAULT_NOTICE = "Mock-up:"
+VIEWS = [((390, 844), "light"), ((390, 844), "dark"), ((1000, 900), "light"), ((1000, 900), "dark")]
 LOADING_ATTRS = {
     "script": ("src", "href", "xlink:href"), "link": ("href",), "img": ("src", "srcset"), "source": ("src", "srcset"), "video": ("src", "poster"),
     "audio": ("src",), "iframe": ("src",), "embed": ("src",), "object": ("data",), "track": ("src",), "base": ("href",),
@@ -37,21 +45,6 @@ LOADING_ATTRS = {
 }
 CSS_URL = re.compile(r"""url\(\s*(['"]?)(.*?)\1\s*\)""", re.I | re.S)
 CSS_IMPORT = re.compile(r"""@import\s+(?:url\(\s*)?['"]?([^'")\s;]+)""", re.I)
-JS_CALLS = [
-    ("fetch", re.compile(r"""\bfetch\s*\(\s*(['"`])(.*?)\1""", re.S)),
-    ("XMLHttpRequest", re.compile(r"""\.open\s*\(\s*['"`]\w+['"`]\s*,\s*(['"`])(.*?)\1""", re.S)),
-    ("WebSocket", re.compile(r"""\bnew\s+WebSocket\s*\(\s*(['"`])(.*?)\1""", re.S)),
-    ("EventSource", re.compile(r"""\bnew\s+EventSource\s*\(\s*(['"`])(.*?)\1""", re.S)),
-    ("sendBeacon", re.compile(r"""\bsendBeacon\s*\(\s*(['"`])(.*?)\1""", re.S)),
-    ("import()", re.compile(r"""\bimport\s*\(\s*(['"`])(.*?)\1""", re.S)),
-    ("importScripts", re.compile(r"""\bimportScripts\s*\(\s*(['"`])(.*?)\1""", re.S)),
-    ("import", re.compile(r"""(?:^|[;{}\n])\s*import\s*(['"`])(.*?)\1""", re.S)),
-    ("import", re.compile(r"""(?:^|[;{}\n])\s*(?:import|export)\b[^;"'`]*?\bfrom\s*(['"`])(.*?)\1""", re.S)),
-    ("url() in script", re.compile(r"""\burl\(\s*(['"]?)((?:https?:)?//[^'")\s]*)""")),
-    ("markup in script", re.compile(r"""<(?:img|script|source|video|audio|iframe|embed|object|track|image|use|input|link)\b[^>]*?\s(?:src|srcset|poster|data|href|xlink:href)\s*=\s*\\?(['"])(.*?)\1""", re.S | re.I)),
-    ("assigned src", re.compile(r"""\.(?:src|srcset|poster)\s*=\s*(['"`])(.*?)\1""", re.S)),
-    ("setAttribute", re.compile(r"""\.setAttribute\s*\(\s*['"](?:src|srcset|poster|data)['"]\s*,\s*(['"`])(.*?)\1""", re.S)),
-]
 
 
 def inline_ok(url):
@@ -68,7 +61,6 @@ class Finder(HTMLParser):
         super().__init__(convert_charrefs=False)
         self.loads = []
         self.css = []
-        self.js = []
         self.tags = set()
         self._in = None
 
@@ -83,11 +75,9 @@ class Finder(HTMLParser):
         if tag == "input" and a.get("type", "").lower() == "image" and a.get("src", "").strip() and not inline_ok(a["src"]):
             self.loads.append(f"<input src> loads {a['src'].strip()[:60]}")
         for name, value in a.items():
-            if name.startswith("on"):
-                self.js.append(value)
-            elif name == "style" or "url(" in value.lower():
+            if name == "style" or "url(" in value.lower():
                 self.css.append(value)
-        if tag in ("style", "script"):
+        if tag == "style":
             self._in = tag
 
     def handle_endtag(self, tag):
@@ -97,8 +87,6 @@ class Finder(HTMLParser):
     def handle_data(self, data):
         if self._in == "style":
             self.css.append(data)
-        elif self._in == "script":
-            self.js.append(data)
 
 
 def problems(text, notice):
@@ -118,40 +106,83 @@ def problems(text, notice):
         for m in CSS_URL.finditer(css):
             if m.group(2).strip() and not inline_ok(m.group(2)):
                 out.append(f"CSS url() loads {m.group(2).strip()[:60]}")
-    for js in finder.js:
-        for label, pattern in JS_CALLS:
-            for m in pattern.finditer(js):
-                if m.group(2).strip() and not m.group(2).strip().startswith("${") and not inline_ok(m.group(2)):
-                    out.append(f"{label} loads {m.group(2).strip()[:60]}")
     if notice and notice not in text:
         out.append(f"mock-up notice {notice!r} not found")
     return list(dict.fromkeys(out))
 
 
+class Watcher:
+    """One headless browser for the whole run, started when the first design needs it."""
+
+    def __init__(self, browser, structural_only, idle_ms):
+        self.browser, self.cdp, self.session, self.why, self.idle_ms = browser, None, None, None, idle_ms
+        self.scratch = None
+        if structural_only:
+            self.why = "--structural-only was given"
+        elif not browser:
+            self.why = "no headless browser found (pass --browser PATH)"
+
+    def requests(self, page):
+        """Return the outside requests, or None when the run-time part could not be done (self.why says why)."""
+        if self.why:
+            return None
+        try:
+            if not self.cdp:
+                self.scratch = tempfile.mkdtemp(prefix="check-design-")
+                self.cdp, self.session = shoot.open_session(self.browser, os.path.join(self.scratch, "profile"), os.path.join(self.scratch, "browser.log"))
+            return shoot.watch_page(self.cdp, self.session, page, VIEWS, self.idle_ms)
+        except (RuntimeError, OSError, KeyError) as e:
+            self.why = ((str(e) or type(e).__name__).splitlines() or [type(e).__name__])[0][:200]
+            return None
+
+    def close(self):
+        if self.cdp:
+            self.cdp.close()
+        if self.scratch:
+            shutil.rmtree(self.scratch, ignore_errors=True)
+
+
 def cli(argv, stats):
     ap = argparse.ArgumentParser(prog="check_design.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("designs", nargs="+")
+    ap.add_argument("--browser")
+    ap.add_argument("--structural-only", action="store_true")
+    ap.add_argument("--idle-ms", type=int, default=shoot.WATCH_IDLE_MS)
     group = ap.add_mutually_exclusive_group()
     group.add_argument("--notice", default=DEFAULT_NOTICE)
     group.add_argument("--no-notice", action="store_true")
     a = ap.parse_args(argv)
     notice = None if a.no_notice else a.notice
-    failed = 0
-    for path in a.designs:
-        try:
-            raw = open(path, "rb").read()
-            text = raw.decode("utf-8", errors="replace")
-            found = problems(text, notice)
-            size = len(raw)
-        except OSError as e:
-            found, size = [f"cannot read: {e.strerror}"], 0
-        failed += bool(found)
-        if found:
-            stats.setdefault("failures", []).append({"design": path, "why": found})
-        print(f"{'FAIL' if found else 'PASS'} {path} bytes={size}" + (": " + "; ".join(found) if found else ""))
-    stats.update(designs=len(a.designs), passed=len(a.designs) - failed, failed=failed)
-    print(f"check-design: {len(a.designs) - failed} of {len(a.designs)} pass")
-    return 1 if failed else 0
+    browser, _ = shoot.find_browser(a.browser)
+    watcher = Watcher(browser, a.structural_only, a.idle_ms)
+    failed = unchecked = 0
+    try:
+        for path in a.designs:
+            try:
+                raw = open(path, "rb").read()
+                found = problems(raw.decode("utf-8", errors="replace"), notice)
+                size = len(raw)
+            except OSError as e:
+                found, size = [f"cannot read: {e.strerror}"], 0
+            if not found:
+                asked = watcher.requests(path)
+                if asked:
+                    found = [f"asks for {u[:100]} when it runs" for u in asked]
+                elif asked is None:
+                    unchecked += 1
+                    stats.setdefault("unchecked_why", watcher.why)
+                    print(f"UNCHECKED {path} bytes={size}: structure passes; not checked at run time: {watcher.why}")
+                    continue
+            failed += bool(found)
+            if found:
+                stats.setdefault("failures", []).append({"design": path, "why": found})
+            print(f"{'FAIL' if found else 'PASS'} {path} bytes={size}" + (": " + "; ".join(found) if found else ""))
+    finally:
+        watcher.close()
+    passed = len(a.designs) - failed - unchecked
+    stats.update(designs=len(a.designs), passed=passed, failed=failed, unchecked=unchecked)
+    print(f"check-design: {passed} of {len(a.designs)} pass" + (f"; {unchecked} not checked at run time" if unchecked else ""))
+    return 1 if failed else 3 if unchecked else 0
 
 
 if __name__ == "__main__":

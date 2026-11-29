@@ -1,9 +1,14 @@
-"""check_design.py as a caller meets it: it reads delivered pages and says which ones are one self-contained file.
+"""check_design.py as a caller meets it: it reads delivered pages, opens each in a headless browser, and gives one verdict per page.
 
+Part 1 (structure) is tested with --structural-only, which can never pass a page. Part 2 (what the page asks for when it runs) is tested with a
+stand-in browser, and with a real one when the machine has one: the real-browser pages are the findings three review rounds raised, and the valid
+pages the earlier fixes wrongly failed.
 Run: python3 -m unittest discover -s tests/running-a-design-trial -p 'test_check_design.py'
 """
 import support  # first: keeps the run out of the real logs
 import unittest
+
+from test_shoot import setup
 
 NOTICE = "<p>Mock-up: the items are real as of 10:00; the page does not update.</p>"
 
@@ -12,7 +17,7 @@ def page(body="", head="", notice=NOTICE):
     return f"<!doctype html><html><head>{head}</head><body>{notice}{body}</body></html>"
 
 
-CASES = [
+STRUCTURE = [
     ("a page with inline style, script, svg namespace and plain links passes",
      page('<a href="https://example.com/question">q</a><svg xmlns="http://www.w3.org/2000/svg"></svg>',
           "<style>body{background:url(data:image/png;base64,AAAA)}</style><script>var link='https://example.com/x';</script>"), None),
@@ -22,103 +27,166 @@ CASES = [
     ("a stylesheet fails", page(head='<link rel="stylesheet" href="//fonts.example.com/css">'), "<link href> loads //fonts.example.com/css"),
     ("a remote image fails", page('<img src="https://img.example.com/a.png">'), "<img src> loads https://img.example.com/a.png"),
     ("a remote image in a srcset fails", page('<img srcset="data:image/png;base64,AA 1x, https://img.example.com/b.png 2x">'), "<img srcset> loads https://img.example.com/b.png"),
+    ("a data: image with a comma in a srcset passes", page('<img srcset="data:image/png;base64,AAAA 1x, data:image/png;base64,BBBB 2x">'), None),
     ("a CSS import fails", page(head="<style>@import url('https://fonts.example.com/f.css');</style>"), "CSS @import loads https://fonts.example.com/f.css"),
     ("a CSS url() in a style attribute fails", page('<div style="background:url(https://img.example.com/c.png)"></div>'), "CSS url() loads https://img.example.com/c.png"),
-    ("a fetch of an outside address fails", page("<script>fetch('https://api.example.com/items')</script>"), "fetch loads https://api.example.com/items"),
-    ("a socket to an outside address fails", page("<script>new WebSocket('wss://live.example.com')</script>"), "WebSocket loads wss://live.example.com"),
-    ("a module script that imports from a CDN fails", page(head='<script type="module">import confetti from "https://esm.sh/canvas-confetti";</script>'), "import loads https://esm.sh/canvas-confetti"),
-    ("a module script with a side-effect import fails", page(head='<script type="module">import "https://esm.sh/x.js";</script>'), "import loads https://esm.sh/x.js"),
-    ("a re-export from a CDN fails", page(head='<script type="module">export { a } from "https://esm.sh/a";</script>'), "import loads https://esm.sh/a"),
     ("a remote SVG image fails", page('<svg><image href="https://img.example.com/b.png" width="10" height="10"/></svg>'), "<image href> loads https://img.example.com/b.png"),
     ("a remote SVG image by xlink:href fails", page('<svg><image xlink:href="https://img.example.com/c.png"/></svg>'), "<image xlink:href> loads https://img.example.com/c.png"),
     ("a remote SVG use fails", page('<svg><use href="https://icons.example.com/s.svg#i"/></svg>'), "<use href> loads https://icons.example.com/s.svg#i"),
     ("a remote SVG use by xlink:href fails", page('<svg><use xlink:href="//icons.example.com/s.svg#i"/></svg>'), "<use xlink:href> loads //icons.example.com/s.svg#i"),
-    ("an image object given an outside address fails", page("<script>var i = new Image(); i.src = 'https://img.example.com/a.png';</script>"), "assigned src loads https://img.example.com/a.png"),
-    ("setAttribute of an outside src fails", page("<script>el.setAttribute('src', 'https://img.example.com/d.png')</script>"), "setAttribute loads https://img.example.com/d.png"),
-    ("an import with no space before the address fails", page(head='<script type="module">import x from"https://esm.sh/x";</script>'), "import loads https://esm.sh/x"),
-    ("an image written into the page by script fails", page("<script>list.innerHTML = `<img src=\"https://img.example.com/e.png\">`;</script>"), "markup in script loads https://img.example.com/e.png"),
-    ("a stylesheet link written by script fails", page("<script>document.head.innerHTML += '<link rel=stylesheet href=\"https://fonts.example.com/css\">';</script>"), "markup in script loads https://fonts.example.com/css"),
-    ("a url() set from script fails", page("<script>el.style.backgroundImage = 'url(https://img.example.com/f.png)';</script>"), "url() in script loads https://img.example.com/f.png"),
-    ("script in an event attribute is read", page('<img src="data:image/png;base64,AAAA" onerror="this.src=\'https://img.example.com/g.png\'">'), "assigned src loads https://img.example.com/g.png"),
+    ("an SVG use that points inside the page passes", page('<svg><symbol id="i"></symbol><use href="#i"/></svg>'), None),
     ("an SVG fill that points outside fails", page('<svg><rect fill="url(https://img.example.com/h.svg#p)"/></svg>'), "CSS url() loads https://img.example.com/h.svg#p"),
     ("an SVG fill that points inside the page passes", page('<svg><defs><linearGradient id="g"/></defs><rect fill="url(#g)"/></svg>'), None),
     ("an SVG script with an outside href fails", page('<svg><script href="https://cdn.example.com/s.js"/></svg>'), "<script href> loads https://cdn.example.com/s.js"),
-    ("a data: image with a comma in a srcset passes", page('<img srcset="data:image/png;base64,AAAA 1x, data:image/png;base64,BBBB 2x">'), None),
-    ("a function named url and a link_url variable in script pass", page("<script>function url(u){return u} var s = url(x) + it.link_url(y);</script>"), None),
-    ("a script that uses the word import in a string passes", page("<script>switch (mode) { case 'import': show('x'); break; } var t = 'Pick a file to import'; var u = 'a' + 'import';</script>"), None),
-    ("a template that fills a src from its own data passes", page("<script>list.innerHTML = rows.map(p => `<img src=\"${p.avatar}\">`).join('');</script>"), None),
-    ("a template src that starts with an outside address still fails", page("<script>list.innerHTML = `<img src=\"https://img.example.com/${p.id}.png\">`;</script>"), "markup in script loads https://img.example.com/${p.id}.png"),
-    ("a side-effect import after other statements still fails", page(head='<script type="module">var a = 1;\nimport "https://esm.sh/late.js";</script>'), "import loads https://esm.sh/late.js"),
-    ("a multi-line named import from outside still fails", page(head='<script type="module">import {\n a,\n b\n} from "https://esm.sh/m";</script>'), "import loads https://esm.sh/m"),
-    ("an <a> link written by script passes", page("<script>list.innerHTML = '<a href=\"https://example.com/q\">q</a>';</script>"), None),
-    ("an SVG use that points inside the page passes", page('<svg><symbol id="i"></symbol><use href="#i"/></svg>'), None),
-    ("Array.from, a src taken from a variable and a data: src pass",
-     page("<script>var a = Array.from(rows); el.src = next; img.src = 'data:image/png;base64,AAAA'; import('data:text/javascript,1');</script>"), None),
     ("a page with no mock-up notice fails", page(notice=""), "mock-up notice 'Mock-up:' not found"),
     ("an empty file fails", "", "file is empty"),
 ]
 
+# What a script builds is not read as text. These pages load from outside only when they run; hosts end in .invalid so no real site is asked.
+RUNS_AND_LOADS = {
+    "static import from a CDN": '<script type="module">import confetti from "https://esm.invalid/canvas-confetti";</script>',
+    "import with no space": '<script type="module">import x from"https://esm.invalid/x";</script>',
+    "side-effect import": '<script type="module">import "https://esm.invalid/y.js";</script>',
+    "SVG image": '<svg><image href="https://img.invalid/b.png" width="10" height="10"/></svg>',
+    "SVG use": '<svg><use href="https://icons.invalid/s.svg#i"/></svg>',
+    "new Image src": "<script>var i = new Image(); i.src = 'https://img.invalid/a.png'; document.body.append(i);</script>",
+    "image written by innerHTML": "<script>document.body.innerHTML += '<img src=\"https://img.invalid/e.png\">';</script>",
+    "stylesheet link written by script": "<script>var l = document.createElement('link'); l.rel = 'stylesheet'; l.href = 'https://fonts.invalid/css'; document.head.append(l);</script>",
+    "url() set from script": "<script>document.body.style.backgroundImage = 'url(https://img.invalid/f.png)';</script>",
+    "onerror handler": "<img src=\"data:image/png;base64,AAAA\" onerror=\"this.onerror=null;this.src='https://img.invalid/g.png'\">",
+    "SVG fill": '<svg width="10" height="10"><rect width="10" height="10" fill="url(https://img.invalid/h.svg#p)"/></svg>',
+    "address built at run time": "<script>var i = new Image(); i.src = 'https://' + 'assets.invalid/a.png'; document.body.append(i);</script>",
+    "fetch": "<script>fetch('https://api.invalid/items').catch(function(){});</script>",
+    "WebSocket": "<script>try { new WebSocket('wss://live.invalid/s'); } catch (e) {}</script>",
+}
+VALID_WHEN_RUN = {
+    "the word import in strings": "<script>switch (mode) { case 'import': show('x'); break; } var t = 'Pick a file to import';</script>",
+    "a src filled from the page's own data": "<script>var rows = [{avatar: 'data:image/png;base64,AAAA'}]; document.body.innerHTML += rows.map(function(p){ return `<img src=\"${p.avatar}\">`; }).join('');</script>",
+    "Array.from, a variable src and a data: src": "<script>var a = Array.from([1]); var el = new Image(); var next = 'data:image/png;base64,AAAA'; el.src = next; import('data:text/javascript,1');</script>",
+    "a function named url": "<script>function url(u){return u} var s = url(1);</script>",
+    "a link to another site": '<a href="https://example.com/question">q</a>',
+    "an SVG use inside the page": '<svg><symbol id="i"></symbol><use href="#i"/></svg>',
+    "a page that asks for nothing": "<p>Plain.</p>",
+}
+
 
 class CheckDesignTest(unittest.TestCase):
-    def check(self, html, *flags):
+    def write(self, html, name="design.html"):
         folder = support.scratch_dir()
-        path = folder / "design.html"
+        path = folder / name
         path.write_text(html, encoding="utf-8")
-        return support.run("check_design.py", path, *flags), path
+        return path
 
-    def test_each_page_passes_or_fails_with_the_reason_named(self):
-        for case, html, reason in CASES:
+    def test_structure_alone_names_each_declared_load_and_can_never_pass_a_page(self):
+        for case, html, reason in STRUCTURE:
             with self.subTest(case):
-                r, path = self.check(html)
+                path = self.write(html)
+                r = support.run("check_design.py", path, "--structural-only")
                 if reason is None:
-                    self.assertEqual(r.returncode, 0, r.stdout)
-                    self.assertIn(f"PASS {path} bytes={len(html.encode())}", r.stdout)
+                    self.assertEqual(r.returncode, 3, r.stdout)
+                    self.assertIn(f"UNCHECKED {path} bytes={len(html.encode())}: structure passes; not checked at run time", r.stdout)
+                    self.assertNotIn("PASS", r.stdout)
                 else:
                     self.assertEqual(r.returncode, 1, r.stdout)
                     self.assertIn(f"FAIL {path} bytes={len(html.encode())}: ", r.stdout)
                     self.assertIn(reason, r.stdout)
 
     def test_the_notice_text_can_be_changed_or_skipped(self):
-        r, _ = self.check(page(notice="<p>Prototype</p>"), "--notice", "Prototype")
-        self.assertEqual(r.returncode, 0, r.stdout)
-        r, _ = self.check(page(notice=""), "--no-notice")
-        self.assertEqual(r.returncode, 0, r.stdout)
+        r = support.run("check_design.py", self.write(page(notice="<p>Prototype</p>")), "--notice", "Prototype", "--structural-only")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        r = support.run("check_design.py", self.write(page(notice="")), "--no-notice", "--structural-only")
+        self.assertEqual(r.returncode, 3, r.stdout)
 
-    def test_several_files_are_judged_one_by_one_and_one_failure_fails_the_run(self):
+    def test_a_page_that_passes_structure_and_asks_for_nothing_else_passes(self):
+        folder, _, browser, env, _ = setup()
+        path = self.write(page())
+        r = support.run("check_design.py", path, "--browser", browser, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"PASS {path} bytes=", r.stdout)
+        self.assertIn("check-design: 1 of 1 pass", r.stdout)
+
+    def test_a_page_that_passes_structure_but_asks_for_something_outside_when_it_runs_fails_and_names_it(self):
+        folder, _, browser, env, _ = setup(FAKE_REQUESTS="https://fonts.invalid/css,wss://live.invalid/s")
+        path = self.write(page())
+        r = support.run("check_design.py", path, "--browser", browser, env=env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("FAIL", r.stdout)
+        self.assertIn("asks for https://fonts.invalid/css when it runs", r.stdout)
+        self.assertIn("asks for wss://live.invalid/s when it runs", r.stdout)
+
+    def test_with_no_browser_the_verdict_is_not_checked_and_never_a_pass(self):
         folder = support.scratch_dir()
-        good, bad = folder / "good.html", folder / "bad.html"
-        good.write_text(page(), encoding="utf-8")
-        bad.write_text(page(head='<script src="https://cdn.example.com/x.js"></script>'), encoding="utf-8")
-        r = support.run("check_design.py", good, bad, folder / "missing.html")
+        path = self.write(page())
+        r = support.run("check_design.py", path, env={"PATH": str(folder), "HOME": str(folder), "SHOOT_BROWSER": ""})
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn(f"UNCHECKED {path} bytes=", r.stdout)
+        self.assertIn("no headless browser found", r.stdout)
+        self.assertNotIn("PASS", r.stdout)
+        self.assertIn("1 not checked at run time", r.stdout)
+
+    def test_a_browser_that_dies_makes_the_page_not_checked_with_the_browsers_own_message(self):
+        folder = support.scratch_dir()
+        dead = folder / "dead-browser"
+        dead.write_text("#!/bin/sh\necho 'cannot start: no display' >&2\nexit 3\n", encoding="utf-8")
+        dead.chmod(0o755)
+        r = support.run("check_design.py", self.write(page()), "--browser", dead)
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("UNCHECKED", r.stdout)
+        self.assertIn("cannot start: no display", r.stdout)
+
+    def test_a_failure_in_structure_is_not_run_in_the_browser_and_one_failure_fails_the_run(self):
+        folder, _, browser, env, calls = setup()
+        good, bad = self.write(page(), "good.html"), self.write(page(head='<script src="https://cdn.example.com/x.js"></script>'), "bad.html")
+        r = support.run("check_design.py", good, bad, folder / "missing.html", "--browser", browser, env=env)
         self.assertEqual(r.returncode, 1)
         lines = r.stdout.splitlines()
         self.assertTrue(lines[0].startswith(f"PASS {good}"), lines)
         self.assertTrue(lines[1].startswith(f"FAIL {bad}"), lines)
         self.assertTrue(lines[2].startswith(f"FAIL {folder / 'missing.html'} bytes=0: cannot read"), lines)
         self.assertEqual(lines[3], "check-design: 1 of 3 pass")
-
-    def test_the_run_leaves_a_log_line_with_the_counts(self):
-        before = len(support.log_lines())
-        self.check(page())
-        self.check(page(notice=""))
-        new = support.log_lines()[before:]
-        self.assertEqual([(l["action"], l["outcome"], l["designs"], l["passed"]) for l in new], [("check-design", "ok", 1, 1), ("check-design", "failed", 1, 0)])
-
+        navigations = [c for c in support.fake_calls(calls) if c.get("method") == "Page.navigate"]
+        self.assertEqual(len(navigations), 4, "only the good page is opened, in four views")
 
     def test_a_failing_run_logs_which_design_failed_and_why(self):
         folder = support.scratch_dir()
-        good, bad = folder / "good.html", folder / "bad.html"
-        good.write_text(page(), encoding="utf-8")
-        bad.write_text(page(head='<script src="https://cdn.example.com/x.js"></script>'), encoding="utf-8")
+        good, bad = self.write(page(), "good.html"), self.write(page(head='<script src="https://cdn.example.com/x.js"></script>'), "bad.html")
         before = len(support.log_lines())
-        support.run("check_design.py", good, bad, folder / "nope.html")
+        support.run("check_design.py", good, bad, folder / "nope.html", "--structural-only")
         line = support.log_lines()[before:][0]
         self.assertEqual(line["outcome"], "failed")
         named = {f["design"]: f["why"] for f in line["failures"]}
         self.assertEqual(sorted(named), sorted([str(bad), str(folder / "nope.html")]))
         self.assertIn("<script src> loads https://cdn.example.com/x.js", named[str(bad)])
         self.assertTrue(named[str(folder / "nope.html")][0].startswith("cannot read"))
-        self.assertNotIn(str(good), named)
+        self.assertEqual((line["passed"], line["failed"], line["unchecked"]), (0, 2, 1))
+
+    def test_a_run_that_could_not_check_at_run_time_logs_why(self):
+        before = len(support.log_lines())
+        support.run("check_design.py", self.write(page()), "--structural-only")
+        line = support.log_lines()[before:][0]
+        self.assertEqual((line["outcome"], line["unchecked"], line["exit"]), ("failed", 1, 3))
+        self.assertIn("--structural-only", line["unchecked_why"])
+
+    def test_with_a_real_browser_every_load_found_in_review_fails_and_every_valid_page_passes(self):
+        real = {"HOME": support.REAL_HOME}
+        if support.run("shoot.py", "--find", env=real).returncode != 0:
+            self.skipTest("no headless browser on this machine")
+        folder = support.scratch_dir()
+        loads, valid = {}, {}
+        for n, (name, body) in enumerate(RUNS_AND_LOADS.items()):
+            loads[name] = folder / f"load-{n}.html"
+            loads[name].write_text(page(body), encoding="utf-8")
+        for n, (name, body) in enumerate(VALID_WHEN_RUN.items()):
+            valid[name] = folder / f"valid-{n}.html"
+            valid[name].write_text(page(body), encoding="utf-8")
+        r = support.run("check_design.py", *loads.values(), *valid.values(), "--idle-ms", "150", env=real)
+        lines = {line.split()[1]: line for line in r.stdout.splitlines() if line.startswith(("PASS", "FAIL", "UNCHECKED"))}
+        for name, path in loads.items():
+            with self.subTest(f"fails: {name}"):
+                self.assertTrue(lines[str(path)].startswith("FAIL"), lines[str(path)])
+        for name, path in valid.items():
+            with self.subTest(f"passes: {name}"):
+                self.assertTrue(lines[str(path)].startswith("PASS"), lines[str(path)])
 
 
 if __name__ == "__main__":
