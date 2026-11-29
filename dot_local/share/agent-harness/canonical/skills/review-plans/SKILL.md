@@ -38,7 +38,7 @@ For other missing inputs (requirements/constraints), state assumptions explicitl
 3. Load [review checklist](references/review-checklist.md) and apply relevant sections.
 
 4. Perform three passes:
-- Pass 1: correctness and completeness (requirements, constraints, edge cases). For each check (test, assertion or guard) the plan deletes or replaces, quote the rule that check enforced and name the test that now enforces it; if you can name neither, that is a P1 finding and the verdict is `needs revision`. Check any "nothing weakened" or similar claim against the removed test text itself, not the author's summary.
+- Pass 1: correctness and completeness (requirements, constraints, edge cases). For each check (test, assertion or guard) the plan deletes or replaces, quote the rule that check enforced and name the test that now enforces it; if you cannot name both, that is a P1 finding and the verdict is `needs revision`. Check any "nothing weakened" or similar claim against the removed test text itself, not the author's summary.
 - Pass 2: adversarial challenge (assumptions, design alternatives, failure scenarios)
 - Pass 3: executability and verification (sequence, commands, tests, rollback)
 

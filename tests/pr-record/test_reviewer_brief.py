@@ -78,7 +78,8 @@ class DeletedChecksReviewerBriefTests(unittest.TestCase):
 
     def test_rule_and_replacement_named_or_blocking(self):
         self.assertIn("For each check (test, assertion or guard) the diff deletes or replaces, quote the rule that check enforced and name the test that now enforces it.", self.BRIEF)
-        self.assertIn("If you can name neither, that is a blocking finding", self.BRIEF)
+        self.assertIn("If you cannot name both (the rule, and the test that now enforces it), that is a blocking finding", self.BRIEF)
+        self.assertNotIn("name neither", self.BRIEF)  # "neither" lets a reviewer who names the rule but finds no replacement test raise nothing
         self.assertIn("the rule can now break with every test green", self.BRIEF)
 
     def test_claim_checked_against_removed_text(self):
@@ -95,7 +96,8 @@ class DeletedChecksPlanReviewTests(unittest.TestCase):
 
     def test_rule_and_replacement_named_or_p1(self):
         self.assertIn("For each check (test, assertion or guard) the plan deletes or replaces, quote the rule that check enforced and name the test that now enforces it;", self.SKILL)
-        self.assertIn("if you can name neither, that is a P1 finding and the verdict is `needs revision`.", self.SKILL)
+        self.assertIn("if you cannot name both, that is a P1 finding and the verdict is `needs revision`.", self.SKILL)
+        self.assertNotIn("name neither", self.SKILL)
         pass1 = self.SKILL.split("- Pass 1:")[1].split("- Pass 2:")[0]
         self.assertIn("name the test that now enforces it", pass1)  # in Pass 1, which always applies, not in a skippable checklist section
 
