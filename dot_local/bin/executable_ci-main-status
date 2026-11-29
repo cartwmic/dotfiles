@@ -1836,25 +1836,21 @@ KIT_REDIRECT = re.compile(r"\d?>&\d|(?:&>>?|\d?>>?) *[\w./-]+")
 KIT_ENV = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*=[\w.:/-]+ +)+")
 KIT_SET = re.compile(r"set(?: -[a-z]*o pipefail| -[a-z]+)+")   # `set -e`, `set -eu`, `set -o pipefail`, `set -eo pipefail`
 KIT_EXPORT = re.compile(r"export [A-Za-z_][A-Za-z0-9_]*=[\w.:/-]+")
-KIT_FLAG = re.compile(r"--[a-z][a-z0-9-]*(?:=[\w.:@/-]+)?")
-KIT_FILTER_FLAGS = ("shard", "filter", "grep", "test-name-pattern", "related", "changed", "project", "dir", "root")
+KIT_FLAG = re.compile(r"--(?:silent|quiet|no-audit|no-fund|no-progress|prefer-offline|legacy-peer-deps|foreground-scripts|loglevel=[a-z]+)")   # npm's own noise and install flags only: none can skip a step, narrow a run or make it a dry run
 KIT_CONSUMER = re.compile(r"(?:tail|head)(?: -n ?\d+| -\d+)?|cat")
 KIT_NPM = {"npm ci": "ci", "npm run typecheck": "typecheck", "npm test": "test", "npm run test": "test",
            "npm run build": "build", "npm run smoke": "smoke"}   # the only commands a receipt run may hold
 
 
 def kit_step(text):
-    """The step name (ci, typecheck, test, build, smoke) of one command of the receipt run, or None when it is any other command, has a
-    word that is not a plain `--flag`, or (for the test) a flag that filters the run. A `--` alone is a word that is not a flag."""
-    text = KIT_ENV.sub("", text.strip(), count=1) if KIT_ENV.match(text.strip()) else text.strip()
+    """The step name (ci, typecheck, test, build, smoke) of one command of the receipt run, or None when it is any other command or has a word
+    that is not one of KIT_FLAG. Those flags only quiet npm or tune the install, so `npm test -- x`, `npm test src/x`, `--shard`, `--filter`,
+    `--if-present`, `--dry-run` and `--ignore-scripts` are not steps."""
+    text = text.strip()
+    text = KIT_ENV.sub("", text, count=1) if KIT_ENV.match(text) else text
     for head, step in KIT_NPM.items():
         if text == head or text.startswith(head + " "):
-            flags = text[len(head):].split()
-            if not all(KIT_FLAG.fullmatch(f) for f in flags):
-                return None
-            if step == "test" and any(f[2:].split("=")[0] in KIT_FILTER_FLAGS for f in flags):
-                return None
-            return step
+            return step if all(KIT_FLAG.fullmatch(f) for f in text[len(head):].split()) else None
     return None
 
 
@@ -1863,8 +1859,8 @@ def kit_whole_suite(cmd):
     and an unfiltered `npm test`, in any order, with `npm run build` and `npm run smoke` optional, and whose exit code is theirs. Only this
     grammar counts, so a job that exits 0 has run every step and none of them failed:
     - steps are joined by `&&`, or by `;` after `set -e` (never both: `set -e` ignores a failure before `&&`), never `||`;
-    - a step may carry redirects (`> file`, `2>&1`, `>/dev/null`), `NAME=value` before it and `--flag` words after it, not a word or `--`
-      (so `npm test -- src/x`, `npm test src/x` and `--shard` do not count);
+    - a step may carry redirects (`> file`, `2>&1`, `>/dev/null`), `NAME=value` before it and the quiet npm flags of KIT_FLAG after it, no
+      other word (so `npm test -- src/x`, `npm test src/x`, `--shard`, `--if-present` and `--dry-run` do not count);
     - `| tail`, `| head` or `| cat` after a step hides its exit code in `sh`, so it counts only on build and smoke, or after `set -o pipefail`;
     - `set -e...`, `set -o pipefail` and `export NAME=value` may come first. Any other word (`$`, quotes, braces, `code=$?`) does not count."""
     outer = KIT_OUTER.fullmatch(cmd) if isinstance(cmd, str) else None
