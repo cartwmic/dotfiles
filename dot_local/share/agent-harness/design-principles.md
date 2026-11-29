@@ -79,6 +79,8 @@ A claim of done or passing that comes from an earlier session, another agent or 
 
 A blocking review finding must identify the violated obligation, supporting evidence and concrete consequence. Reviewers should also identify machinery that can be removed while preserving required behavior. Preferences and hypothetical improvements remain suggestions. Revalidate affected work and preserve applicable evidence.
 
+**Plan from the proof.** Before cutting work into pieces, name what will prove it is done, from the outside. If that proof already exists, as the old system's journeys do for a port, a migration or a rewrite, it is the plan's first piece: run it against the new code, watch it fail, and build until it passes. If none exists, write it first. The pieces are whatever turns it green; none needs its own goal or sign-off. Every plan states what it delivers and its cost in sign-offs, pages and check rounds. Report progress as proof steps passing out of the total, not as activity.
+
 ## 13. Resolve intent tensions and preserve design freedom
 Read intent as a whole before choosing mechanisms. Identify requirements that pull against each other, especially simplicity, autonomy, reliability and delivery time. Explain the concrete trade-off and recommend a resolution before building around an assumption. Clarify the operating conditions behind words such as "always", "never" and "automatic". Owner decisions are needed for changes to promised outcomes or unresolved product trade-offs.
 
