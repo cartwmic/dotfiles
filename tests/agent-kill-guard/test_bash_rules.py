@@ -599,7 +599,7 @@ class IssueBody(unittest.TestCase):
         message = self.issue_check("gh issue create --title t")
         for text in ("pr-body-check --body-file F", "mktemp", "pr-open"):
             self.assertNotIn(text, message)
-        self.assertIn("`claims ran -- <cmd>`", message)
+        self.assertIn("`claims ran --expect-exit N -- <cmd>`", message)
 
     def test_both_desktop_profiles_run_it_and_termux_and_no_profile_do_not(self):
         for profile in ("personal", "axon-work-computer"):
