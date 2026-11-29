@@ -3,6 +3,7 @@
 Runs the real script against the fake gh of test_ci_main_status and a kgate log fixture.
 """
 import json
+from pathlib import Path
 
 from test_ci_main_status import Fixture, git, run
 
@@ -93,3 +94,32 @@ class KitReceipt(Fixture):
             self.check_runs = {KIT: {self.head: []}}
             rc, out = self.gate("--pr", PR)
             self.assertEqual(rc, 1, out)
+
+    def last_row(self):
+        return json.loads(Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).read_text().splitlines()[-1])
+
+    def test_every_call_leaves_a_row_saying_what_the_receipt_decided(self):
+        cases = [
+            ("a pass", [self.record("kgate-pass")], ("completed", "success"), ["--pr", PR], 0,
+             {"result": "pass", "verdict": "GREEN", "kgate_job": "kgate-pass", "check": "pass", "head": self.head, "tree": self.tree}),
+            ("no run", [], ("completed", "success"), ["--pr", PR], 1,
+             {"result": "no-kgate-run", "verdict": "RED", "kgate_job": None, "head": self.head, "tree": self.tree}),
+            ("a failed run", [self.record("kgate-bad", exit=1)], ("completed", "success"), ["--pr", PR], 1,
+             {"result": "kgate-failed", "verdict": "RED", "kgate_job": "kgate-bad"}),
+            ("unit not green", [self.record()], ("completed", "failure"), ["--pr", PR], 1,
+             {"result": "check-not-green", "verdict": "RED", "check": "fail", "head": self.head, "tree": None}),
+            ("no pr", [self.record()], ("completed", "success"), [], 1,
+             {"result": "no-pr", "verdict": "RED", "pr": None, "head": None}),
+        ]
+        for name, records, unit, args, want_exit, want in cases:
+            with self.subTest(name):
+                self.kgate(*records)
+                self.unit(unit)
+                rc, out = self.gate(*args)
+                self.assertEqual(rc, want_exit, out)
+                row = self.last_row()
+                self.assertEqual(row["exit"], want_exit)
+                self.assertEqual(row["action"], "merge-gate")
+                self.assertEqual(row["verdict"], want["verdict"], row)
+                for key, value in want.items():
+                    self.assertEqual(row["receipt"][key], value, (key, row))

@@ -1834,27 +1834,40 @@ KIT_SUITE = re.compile(r"sh -c 'npm ci(?: --[a-z-]+)* && npm run typecheck && np
 KIT_SUITE_COMMAND = "sh -c 'npm ci && npm run typecheck && npm test'"
 
 
-def receipt_gate(name, spec, pr):
+def receipt_gate(name, spec, pr, rec=None):
     """(exit code, lines) for PR `pr` of a repo with a "receipt" row: its check on the head is green and kgate ran the whole suite to a pass
-    on the head commit and its tree. The head and the tree come from GitHub, the run from kgate's own log."""
+    on the head commit and its tree. The head and the tree come from GitHub, the run from kgate's own log. `rec["receipt"]` gets what it
+    decided, for hidden-red.jsonl: pr, head, tree, check (its verdict word), kgate_job, result (pass, no-pr, not-open, check-not-green,
+    no-kgate-run or kgate-failed) and verdict (GREEN or RED)."""
     repo, rule = spec["github"], spec["receipt"]
+    row = {"pr": pr or None, "head": None, "tree": None, "check": None, "kgate_job": None, "result": None, "verdict": "RED"}
+    if rec is not None:
+        rec["receipt"] = row
     if not pr:
+        row["result"] = "no-pr"
         return 1, [f"{name}: ERROR  the merge gate for {name} reads the pull request's head, and without --pr it cannot tell which. "
                    f"Pass --pr N: ci-main-status --merge-gate {repo} --pr N"]
     pull = gh(["pr", "view", str(pr), "-R", repo, "--json", "headRefOid,state"])
-    head = pull["headRefOid"]
+    head = row["head"] = pull["headRefOid"]
     where = f"{repo} PR #{pr} head {head[:7]}"
     if pull.get("state") != "OPEN":
+        row["result"] = "not-open"
         return 1, [f"{name}: RED  {where} is not open (state {pull.get('state')!r})"]
     check = rule["check"]
     verdict, detail = check_verdicts(repo, head, [check])[check]
+    row["check"] = verdict
     if verdict != "pass":
+        row["result"] = "check-not-green"
         return 1, [f"{name}: RED  {where}: the {check} check is {detail}. Wait for it or fix it; the merge needs it green."]
-    tree = tree_of(repo, head)
+    tree = row["tree"] = tree_of(repo, head)
     found = kgate_verdict(rule["kgate"], tree, head, KIT_SUITE.fullmatch)
+    if found:
+        row["kgate_job"] = found[1]
     if not found or found[0] != "pass":
+        row["result"] = "kgate-failed" if found else "no-kgate-run"
         return 1, [f"{name}: RED  {where}: " + (f"kgate {found[1]} ran the whole suite on this head and it failed. " if found else "no kgate run of the whole suite on this head and tree. ")
-                   + f"Commit everything, then in the PR's checkout run `run-and-wake -- kgate -- {KIT_SUITE_COMMAND}` (kgate's log is read on this machine)."]
+                   + f"Commit and push everything, then in the PR's checkout run `run-and-wake -- kgate -- {KIT_SUITE_COMMAND}` (kgate's log is read on this machine)."]
+    row["result"], row["verdict"] = "pass", "GREEN"
     return 0, [f"{name}: GREEN  {where}: the {check} check passed and kgate {found[1]} ran the whole suite and exited 0 on this head and tree {tree[:7]}"]
 
 
@@ -2008,7 +2021,7 @@ def check(name, tip_only=False, pr=None, gate=False, rec=None):
     if "journal" in spec and not verdicts:
         lines.insert(0, f"  (no journal record at {JOURNAL})")
     if gate and spec.get("receipt") and code != 1:   # main's own state comes first; the head's receipt is the one more thing a pull request needs
-        receipt_code, receipt_lines = receipt_gate(name, spec, pr)
+        receipt_code, receipt_lines = receipt_gate(name, spec, pr, rec)
         return (receipt_code or code), lines + receipt_lines
     return code, lines
 
@@ -2050,11 +2063,13 @@ def log_hidden(name, spec, action, pr, started, code, lines, rec):
     Handles line, {red sha: issue number} for each Handles line an issue backed; a refusal for a Handles line with no issue has the rule "handles-no-issue")
     pin_lag (null, or the `pin-lag:` line a --merge-gate dotfiles call printed) and pin_lag_error (null, or why the pin-lag issue could not be read),
     squash_source (null, or what squash_source used: PR_BODY, COMMIT_MESSAGES, BLANK or "fixed:<value>"), repo_settings (null, or the `repo-settings:` line a --merge-gate
-    call printed) and repo_settings_error (null, or why the repo-settings issues could not be read)."""
+    call printed) and repo_settings_error (null, or why the repo-settings issues could not be read), and receipt (null, or for a repo with a "receipt"
+    row on a merge gate that got past main's state, what receipt_gate decided; then `verdict` is the receipt's, not main's)."""
     m = VERDICT_WORD.match(lines[0]) if lines else None
+    receipt = rec.get("receipt")
     append_log(hidden_log_path(),
                {"ts": utc(started), "duration_ms": round((time.time() - started) * 1000), "repo": spec["github"], "action": action, "pr": pr,
-                "verdict": m.group(1) if m else "ERROR", "exit": code, "hidden": rec.get("hidden", []), "cache": rec.get("cache"),
+                "verdict": receipt["verdict"] if receipt else m.group(1) if m else "ERROR", "exit": code, "receipt": receipt, "hidden": rec.get("hidden", []), "cache": rec.get("cache"),
                 "reads": READS[0], "skipped": rec.get("skipped"), "passed_by": rec.get("passed_by"), "refused": rec.get("refused"),
                 "quicker": rec.get("quicker"), "handles_issues": rec.get("handles_issues"), "pin_lag": rec.get("pin_lag"), "pin_lag_error": rec.get("pin_lag_error"),
                 "squash_source": rec.get("squash_source"), "repo_settings": rec.get("repo_settings"), "repo_settings_error": rec.get("repo_settings_error")})
