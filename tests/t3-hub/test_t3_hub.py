@@ -1367,6 +1367,11 @@ def skill_requires():
             needs = sorted(set(LOADS.findall(p.read_text())) - {p.parent.name})
             if needs:
                 out[p.parent.name] = needs
+    # The Loop Engine skills choose between a kit text and a Rust text (.chezmoitemplates/skill-texts): either may name a skill to load.
+    for p in sorted((REPO / ".chezmoitemplates/skill-texts").glob("*/SKILL.*.md")):
+        needs = sorted(set(LOADS.findall(p.read_text())) - {p.parent.name} | set(out.get(p.parent.name, [])))
+        if needs:
+            out[p.parent.name] = needs
     return out
 
 

@@ -5,4 +5,8 @@ path=("$HOME/.local/share/op-shim" ${path:#"$HOME/.local/share/op-shim"})
 if [ -d "$HOME/.local/share/gh-wrapper/bin" ]; then
   path=("$HOME/.local/share/gh-wrapper/bin" ${path:#"$HOME/.local/share/gh-wrapper/bin"})
 fi
+# The kit's wrappers (see ~/.zshenv) go ahead of the Rust `lean-change` shim again after path_helper.
+if [ -d "$HOME/.local/share/agent-kit/bin" ]; then
+  path=("$HOME/.local/share/agent-kit/bin" ${path:#"$HOME/.local/share/agent-kit/bin"})
+fi
 export PATH
