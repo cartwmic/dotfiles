@@ -123,14 +123,33 @@ class KitWords(unittest.TestCase):
         for path, body in self.kit_texts().items():
             # the two lines that say what is gone name the old words on purpose
             kit = "\n".join(l for l in self.outside_rust_section(body).split("\n") if "There is no `monitor`" not in l and "result.run.id` is gone" not in l)
-            for old in ("--json ", "result.run.id", "--compact", "--advice-exception", "--timeout-ms", "--kind delta", "--id RECORD", "@/abs"):
+            for old in ("--json ", "result.run.id", "--compact", "--advice-exception", "--kind delta", "--id RECORD", "@/abs"):
                 with self.subTest(path=path.name, old=old):
                     self.assertNotIn(old, kit)
 
-    def test_the_look_before_you_write_lines_stay(self):
+    def test_the_look_first_rule_is_taught_as_the_installed_kit_enforces_it(self):
+        for name in ("using-loop-engine/SKILL.kit.md", "using-lean-change-provider/SKILL.kit.md", "using-loop-engine/agent-usage.kit.md"):
+            body = (TEXTS / name).read_text()
+            with self.subTest(name):
+                self.assertIn("run-not-observed", body)
+                self.assertNotIn("does not refuse", body)
+                self.assertRegex(body, r"--view status`.{0,80}(is not a look|does not count)")
         loop = (TEXTS / "using-loop-engine/SKILL.kit.md").read_text()
-        self.assertIn("The kit does not refuse an unobserved write: look first.", loop)
-        self.assertIn("The kit does not refuse an unobserved write: look first.", (TEXTS / "using-lean-change-provider/SKILL.kit.md").read_text())
+        self.assertIn("A completed `event` or `terminate` clears the look", loop)
+        self.assertIn("An `append` does not clear it", loop)
+
+    def test_timeout_ms_is_taught_with_its_default_and_its_refusals(self):
+        loop = (TEXTS / "using-loop-engine/SKILL.kit.md").read_text()
+        for word in ("--timeout-ms MS", "30000", "host-timeout", "invalid-timeout"):
+            with self.subTest(word):
+                self.assertIn(word, self.outside_rust_section(loop))
+
+    def test_run_id_is_only_on_start_lines(self):
+        for path, body in self.kit_texts().items():
+            for line in self.outside_rust_section(body).split("\n"):
+                if "--run-id" in line and "workflows" in line:
+                    with self.subTest(path=path.name, line=line[:70]):
+                        self.assertRegex(line, r"workflows (--\S+ \S+ )*start ")
 
     def test_the_rust_section_holds_the_old_commands_word_for_word(self):
         body = (TEXTS / "using-loop-engine/SKILL.kit.md").read_text().split(RUST_HEADING)[1]

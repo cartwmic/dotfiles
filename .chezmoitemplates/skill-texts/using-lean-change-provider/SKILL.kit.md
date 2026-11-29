@@ -35,8 +35,8 @@ With none, the old tree is the bare base; see the old-vs-new check below.
 The settings file (`~/.config/workflows/workflows.toml`) names the program `change` with the `lean-change` wrapper as its command, so a run is started as `start change`. `start lean-change` is refused with `unknown-workflow`.
 Keep every file the run produces (profile, database, config, verification, packet) in a work directory
 `$WORK` OUTSIDE the repository: a new file inside it is an edit and makes the verification stale.
-Run `workflows show RUN` before every write and after every transition: it gives the state's instructions and the
-events you can request. The kit does not refuse an unobserved write: look first. A refusal names what is missing; fix that, do not argue with it.
+Run `workflows show RUN` (the default view, or `--view full`) before every write and after every transition: it gives the state's instructions and the
+events you can request. The kit refuses a write to a run you have not looked at: an `append`, `event` or `terminate` after `start` is `rejected` with `run-not-observed` (exit 1, nothing written) until you have run `show`. Run `show` and send the same call again. `show --view status` is not a look. A completed `event` or `terminate` clears the look, so after each `event` run `show` again before your next write; an `append` does not clear it, so several appends in a row need one look. A `show --view full | lean-change ...` pipe is a look. Any other refusal names what is missing; fix that, do not argue with it.
 
 ## The loop
 

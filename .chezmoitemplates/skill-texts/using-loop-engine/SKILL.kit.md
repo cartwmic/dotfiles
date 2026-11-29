@@ -30,9 +30,11 @@ command = "/absolute/path/lean-change"
 args = []
 ```
 
-`start change` runs the `lean-change` wrapper as the run's program. Later `event` and `append` calls need the same settings file: without it they are refused with `unknown-workflow` and write nothing.
+`start change` runs the `lean-change` wrapper as the run's program, and the run keeps that program: later `event`, `append` and `show` calls ask it again with no settings file. Only `start` needs the file; without it `start change` is refused with `unknown-workflow` and writes nothing.
 
 Every call prints one JSON line on stdout; there is no `--json`. Parse stdout even on a nonzero exit; only `completed` (exit 0) is success. `rejected` (exit 1) means the checked request did not advance. `error` (exit 1) and `invalid-invocation` (exit 2) are not provider approval. Every call that names a database also appends one line to `<database>.log`: read it to see what was refused.
+
+`--timeout-ms MS` (any command, any position) sets how long the run's program may take to answer one call; the default is 30000. Raise it for a slow program, not for externally executed work: external execution limits are separate. A program that does not answer in time is killed and the call is `error` `host-timeout` (exit 1); a `start` that times out writes no run, and any other call leaves the run where it was. A value that is not whole digits is `invalid-invocation` `invalid-timeout` (exit 2) and writes nothing.
 
 ## Exact profile confirmation
 
@@ -54,10 +56,10 @@ Later profile edits do not change a started run's frozen obligations.
 workflows start change - --run-id RUN --label "change" < /absolute/profile.json
 workflows list [--lifecycle active|final|terminated] [--label TEXT] [--workflow NAME]
 workflows show RUN --view full
-workflows append RUN KIND - [--record-id RECORD] < /absolute/data.json
-workflows event RUN EVENT
+workflows append RUN KIND - [--record-id RECORD] < /absolute/data.json   # needs a look first
+workflows event RUN EVENT                                                   # needs a look first
 workflows history RUN
-workflows terminate RUN [REASON]
+workflows terminate RUN [REASON]                                            # needs a look first
 ```
 
 `start` answers with `result.run_id`; so do `append`, `event` and `terminate`. The Rust engine's `result.run.id` is gone: a script that still reads it gets an empty value with exit 0, so grep your own scripts for it. Initial input and append data are given as inline JSON or as `-`, which reads standard input; `@FILE` is not understood, so write `- < FILE`. On `start` only, `--run-id` names the run (with none, the kit makes one) and `--label` names it for `list`; every other command takes the run id as a bare argument. Append stores context, not semantic approval or a transition.
@@ -67,13 +69,13 @@ Use the same database and settings file for every operation on a run.
 Ending a run the owner has decided to stop: `terminate RUN [REASON]` takes the run ID and an
 optional reason, stores the reason on its one history entry and `show` displays it. It still does not verify the
 decision or any cited proof, so put the decision on the run first.
-1. Observe with show. Confirm no owned work is live; cancel and verify cleanup first if any.
+1. Look with `show` (default or full view). Confirm no owned work is live; cancel and verify cleanup first if any.
 2. Append the owner's decision as the provider's owner record (for lean-change,
    `owner-decision`; see references/agent-usage.md), holding the owner's exact words. A lead can instead record a delegated approval ([Delegated approval](references/agent-usage.md#delegated-approval)). Ask the owner when no delegation covers the step, or the step adds, drops or changes an approved outcome.
 3. Append one driver-attributed record of an opaque kind (for example `external-close-note`)
    naming what the driver checked and citing it (merge commits, review verdicts, gate
    output, owner proofs), and listing what was not proven. It is not owner words.
-4. Observe again, then `terminate`.
+4. Look again (`show`; an `append` does not clear the look, so this is for your own check), then `terminate`.
 The run ends `terminated`, never `final`, and nothing claims completion. The kit does not check the
 cited records. Use `event --override` along the remaining edges only if the
 owner wants a completed-with-overrides outcome instead.
@@ -82,13 +84,23 @@ The coordinating assistant must post a concise source-backed owner update in the
 
 ## Look before you write
 
-Run `workflows show RUN` before every `append`, `event` or `terminate`, and again after every transition. The Rust engine refused a write on a run you had not observed. The kit does not refuse an unobserved write: look first. A stale view is how a record lands on a state the run has already left.
+The kit refuses a write to a run you have not looked at. After `start`, an `event`, `append` or `terminate` is refused until you have run `workflows show RUN` in its default (action) or its `--view full`. The refusal is `rejected` with code `run-not-observed` (exit 1) and writes nothing:
+
+```json
+{"operation":"append","status":"rejected","code":"run-not-observed","message":"run `RUN` must be observed with `show` before it can be mutated"}
+```
+
+What to do: run `workflows show RUN`, read it, and send the same call again. Do not argue with it or look for a way round it.
+
+- `show --view status` is not a look. It is for watching a run (it writes nothing); a write after only a status view is refused the same way.
+- A completed `event` or `terminate` clears the look: a caller that writes twice with an `event` between them must `show` between the writes. An `append` does not clear it, so several appends in a row need one look.
+- Look again after every transition anyway: a stale view is how a record lands on a state the run has already left.
 
 ## Choose an observation
 
 - Action show (the default) gives the current state, its instructions and the events you can request.
 - Full show includes the frozen input and every record; use it for provider helpers.
-- Status show is the action view without the state instructions: `show RUN --view status`.
+- Status show is the action view without the state instructions: `show RUN --view status`. It is for watching only. It does not count as a look before a write.
 - `list`, `history` and `read` only read.
 
 ```sh
@@ -99,7 +111,7 @@ workflows read RUN --kind context --record-kind KIND --limit 20
 workflows read RUN --kind record --record-id RECORD [--pointer /data/field]
 ```
 
-There is no `monitor`, no `explore` command, no `reclaim` and no `show --compact`: look with `show --view status`, and watch a run by calling it again. A call that fails or an event that is refused is in `<database>.log`.
+There is no `monitor`, no `explore` command, no `reclaim` and no `show --compact`: watch a run by calling `show --view status` again (it writes nothing and clears nothing; it does not count as a look before a write). A call that fails or an event that is refused is in `<database>.log`.
 Use targeted read for bounded history or one record. `read` takes the kinds `history`, `context` and `record`; missing
 execution information is unknown, not success.
 
@@ -116,14 +128,14 @@ Read in this order; stop when you can name the next action.
 
 ## Canonical loop
 
-1. Observe action/full; read current instructions and artifact locators.
+1. Look with `show` (action or full view, never only status); read current instructions and artifact locators.
 2. Commission through the provider; missing_inputs means supply inputs, not launch-ready.
 3. Perform work externally under confirmed ownership. Preserve request, original return,
    source identity and genuine command results outside the checkout.
 4. Intake review returns through provider review-candidates; inspect candidates and
    diagnostics, triage findings on the four tests (see Triage findings), then append accepted
    provider-shaped context.
-5. Observe and request the shown checked event. Correct the named cause on denial;
+5. Look again, then request the shown checked event. Correct the named cause on denial;
    do not fabricate evidence or use an exception as ordinary clearance.
 6. Repeat until the actual terminal state; report residuals and pending owner decisions.
 
@@ -180,7 +192,7 @@ Process exit, schema validity and semantic acceptance are separate claims.
 
 A run that was started with `loop-engine` stays on it. Keep using its commands, its catalog (`~/.local/share/loop-engine/loop.db`) and its settings file, and the `loop-engine` binary pinned by mise. `lean-change` on this machine is the kit's wrapper now, not the Rust binary; on a Rust run its `verify` printed the same record in the one run that was compared; the kit cannot open that catalog. `policy-document` runs also stay on the Rust engine: the kit's `workflows` refuses that program (`host-invalid-response`, "describe answer `capture` is not supported"). Do not start new change runs on the Rust engine.
 
-The differences, once: the Rust engine asked for `--json`, took `@FILE` inputs, took `start --id RUN lean-change @FILE "label"` where the kit takes `start change - --run-id RUN --label "label"`, answered `result.run.id` where the kit answers `result.run_id`, read a record with `read --kind record --id ID` where the kit takes `--record-id ID`, and refused a write on a run you had not observed. Its words, word for word:
+The differences, once: the Rust engine asked for `--json`, took `@FILE` inputs, took `start --id RUN lean-change @FILE "label"` where the kit takes `start change - --run-id RUN --label "label"`, answered `result.run.id` where the kit answers `result.run_id`, read a record with `read --kind record --id ID` where the kit takes `--record-id ID`, and refused a write on a run you had not observed (the kit does too: see Look before you write). Its words, word for word:
 
 ### Setup (Rust engine)
 
