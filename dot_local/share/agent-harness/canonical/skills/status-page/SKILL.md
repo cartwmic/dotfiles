@@ -28,7 +28,7 @@ Run it as `python3 -I ~/.local/share/agent-harness/canonical/skills/status-page/
 
 Each run:
 
-1. Reads the open asks (`ledger list asks --json --state open`). Each one is a "needs you" line: the question is the sentence, the evidence address is the link. It leaves when the ask is no longer open.
+1. Reads the open asks (`ledger list asks --json --state open`). Each one is a "needs you" line: the question is the sentence, the evidence address is the link. It leaves when the ask is no longer open. An ask whose workstream is not active, or is hidden (`status` other than `active`, or `hidden_at` set in `ledger list workstreams --json`), is a `waiting` line instead, with a source note that its work is paused; it is not counted in "N need you". It goes back to a "needs you" line by itself when the workstream is active again. An ask with no workstream, a workstream the ledger does not list, or a list that cannot be read stays a "needs you" line.
 2. Reads the owner lines of the last 14 days (`ledger list owner-lines --json --since …`). If that command is not there yet, it uses the asks alone and logs `owner lines not available`.
 3. Re-reads every `ask` and `decision` reference from the ledger each run, with at most two list calls however many lines there are (`ledger list asks --json` for all states when a referenced ask is not open, and `ledger list decisions --json`). It reads `pr`, `issue` and `tag` references from GitHub at most every 5 minutes, never again for a finished pull request or issue, at most 20 `gh` calls a run and 30 seconds in all. The re-read state is kept in `gh-reads.json` in the state folder.
 4. Writes `lines` on every run, so the page's "as at" time is the feed's last run.

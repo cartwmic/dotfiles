@@ -42,6 +42,10 @@ if args[:2] == ["list", "asks"]:
     if d is None: sys.exit(1)
     if args[2:] == ["--json", "--state", "open"]: d = [a for a in d if a["state"] == "open"]
     print(json.dumps(d)); sys.exit(0)
+if args[:2] == ["list", "workstreams"]:
+    d = load("workstreams.json")
+    if d is None: sys.exit(1)
+    print(json.dumps(d)); sys.exit(0)
 if args[:2] == ["list", "decisions"]:
     d = load("decisions.json")
     if d is None: sys.exit(1)
@@ -304,6 +308,28 @@ class FeedTest(unittest.TestCase):
         # the open asks, the owner lines, every ask once, every decision once
         self.assertEqual(rig.log()[-1]["ledger_calls"], 4)
         self.assertEqual({rig.lines[f"ol:{i}"].get("check") == "failed" for i in range(1, 41)}, {False})
+
+    def test_asks_of_paused_work_wait(self):
+        rig = self.rig
+        names = {"active": "Live work", "parked": "Parked work", "done": "Finished work", "hidden": "Hidden work"}
+        rig.put("asks.json", [ask(1, workstream=names["active"]), ask(2, workstream=names["parked"]), ask(3, workstream=names["done"]), ask(4, workstream=names["hidden"]), ask(5, workstream=None, worker="w"), ask(6, workstream="Unknown work")])
+        rig.put("workstreams.json", [{"name": "Live work", "status": "active", "hidden_at": None}, {"name": "Parked work", "status": "parked", "hidden_at": None},
+                                     {"name": "Finished work", "status": "done", "hidden_at": None}, {"name": "Hidden work", "status": "active", "hidden_at": "2026-11-20T00:00:00Z"}])
+        self.assertEqual(rig.once().returncode, 0)
+        kinds = {k: rig.lines[k]["kind"] for k in rig.lines}
+        self.assertEqual(kinds, {"ask:1": "need", "ask:2": "waiting", "ask:3": "waiting", "ask:4": "waiting", "ask:5": "need", "ask:6": "need"}, "an ask with no workstream, or one the ledger does not list, stays a need")
+        self.assertIn("work is paused", rig.lines["ask:2"]["source"])
+        self.assertEqual(rig.lines["ask:2"]["tag"], "seen")
+        waiting_rev = rig.lines["ask:2"]["rev"]
+        # the work is live again: the ask goes back to a need by itself
+        rig.put("workstreams.json", [{"name": "Live work", "status": "active", "hidden_at": None}, {"name": "Parked work", "status": "active", "hidden_at": None}])
+        self.assertEqual(rig.once().returncode, 0)
+        self.assertEqual((rig.lines["ask:2"]["kind"], "work is paused" in rig.lines["ask:2"]["source"]), ("need", False))
+        self.assertNotEqual(rig.lines["ask:2"]["rev"], waiting_rev)
+        # the workstream list cannot be read: every ask stays a need
+        (rig.fix / "workstreams.json").unlink()
+        self.assertEqual(rig.once().returncode, 0)
+        self.assertEqual({l["kind"] for l in rig.lines.values()}, {"need"})
 
     def test_page_actions_reach_the_log(self):
         rig = self.rig

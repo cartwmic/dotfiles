@@ -104,13 +104,21 @@ def first_url(*texts):
     return found.group(0).rstrip(".,;") if found else ""
 
 
-def ask_line(a, now):
+def paused_workstreams(open_asks, stats):
+    if not any(a.get("workstream") for a in open_asks):
+        return set()
+    rows = ledger(stats, "list", "workstreams", "--json")
+    return {w["name"] for w in rows if w.get("status") != "active" or w.get("hidden_at")} if isinstance(rows, list) else set()
+
+
+def ask_line(a, now, paused=()):
     detail = re.sub(r"\s+", " ", re.sub(r"https?://\S+", "", a.get("recommendation") or "")).strip(" :")
     link = a.get("evidence") or first_url(a.get("summary"), a.get("recommendation"))
-    line = {"key": f"ask:{a['id']}", "kind": "need", "ws": a.get("workstream") or a.get("worker") or "", "time": when(parse_ts(a["at"]), now),
+    parked = (a.get("workstream") or "") in paused
+    line = {"key": f"ask:{a['id']}", "kind": "waiting" if parked else "need", "ws": a.get("workstream") or a.get("worker") or "", "time": when(parse_ts(a["at"]), now),
             "title": a.get("question") or (a.get("summary") or "").split("\n")[0], "detail": detail, "tag": "seen",
-            "source": f"Ledger, ask {a['id']} open, read {clock(now)} UTC",
-            "rev": digest("ask", a["id"], a.get("state"), a.get("revised_at"), a.get("updated_at"), a.get("question"))}
+            "source": f"Ledger, ask {a['id']} open; its work is paused (parked, hidden or finished), read {clock(now)} UTC" if parked else f"Ledger, ask {a['id']} open, read {clock(now)} UTC",
+            "rev": digest("ask", a["id"], a.get("state"), a.get("revised_at"), a.get("updated_at"), a.get("question"), parked)}
     if link and re.match(r"https?://", link):
         line.update(link_label="Open the ask", link_url=link)
     return line
@@ -291,7 +299,8 @@ def once():
     reads = ledger_states(ledger_refs, [a for a in asks if a.get("state") == "open"], stats)
     reads.update(update_reads(github, stats, started, newest_done))
     open_asks = sorted((a for a in asks if a.get("state") == "open"), key=lambda a: (a["at"], a["id"]))
-    lines = [ask_line(a, now) for a in open_asks]
+    paused = paused_workstreams(open_asks, stats)
+    lines = [ask_line(a, now, paused) for a in open_asks]
     lines += [owner_line(r, reads, now) for r in sorted(rows, key=lambda r: (r["at"], r["id"]), reverse=True)]
     value = json.dumps({"v": 1, "as_at": iso(now), "rev": digest(lines), "lines": lines}, separators=(",", ":"))
     try:
