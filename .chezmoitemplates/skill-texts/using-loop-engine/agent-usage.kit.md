@@ -158,8 +158,12 @@ Two context records tie the runs together. The kit stores and pages them. It doe
 - On the parent, one `child-run` record per child: `{"run": "<child id>", "criterion": "<parent criterion id>"}`, with `"replaces": "<old child id>"` on a replacement.
 - On each child, one `parent-run` record: `{"run": "<parent id>", "intent": "<parent intent id>", "criterion": "<parent criterion id>"}`.
 
+A write to a run needs a look at that run first, so run `show` on each run before the append on it:
+
 ```sh
+workflows show PARENT
 workflows append PARENT child-run '{"run": "PARENT.part-1", "criterion": "part-1"}' --record-id child-1
+workflows show PARENT.part-1
 workflows append PARENT.part-1 parent-run '{"run": "PARENT", "intent": "intent-1", "criterion": "part-1"}' --record-id parent-1
 ```
 
@@ -196,7 +200,7 @@ Whoever approves the child's intent then reads the part it serves first. For a p
 - **Start.** The driver may start a child, and explore and draft its intent, at any time after the parent's proposed split names it, including before the parent's intent is approved. The driver starts each child with `start change - --run-id PARENT.part-N < profile.json`, in its own Git worktree when children run at the same time, then runs `show` on the child and appends the `parent-run` record on it, and runs `show` on the parent and appends the `child-run` record on it (a write to a run needs a look at that run first, and a new child has not been looked at). The child's intent is approved by the approver the parent names for that part. Children that do not depend on each other can run at the same time on one catalog. The one order that matters: the child's parent criterion must be final before the child's intent quotes it, so the parent intent comes first if it may still change.
 - **Report.** A child reports through its own records: `show --view status`, its history and its outcome map. Nothing is copied into the parent. The parent reads each child's state through the part check when it verifies.
 - **Retry.** Most failures stay inside the child. When a check fails, the child goes back with `revise` to `implement`, is fixed, and verifies again. The intent did not change, so nobody approves again and the parent is untouched. A child whose intent turns out wrong goes back to `explore`, gets a new intent and a new approval; the parent is still untouched.
-- **Replace.** When a child is abandoned: follow "Ending a run the owner has decided to stop" for the old child, with an `external-close-note` that carries `"replaced_by": "<new child id>"`, then `terminate` it. A run id cannot be reused, so start the new child under a new id. Then update the parent: `revise` back to `explore`, write a new intent whose part check names the new child, and have it approved by the same approver as before. The new child's intent is approved by the same approver as before too. Append a `child-run` record on the parent with `replaces` naming the old child. Parts that already finished are not redone. A parent intent that changes only a check passes a delegated approval's outcome check, because the goal, the constraints and the criterion ids stay the same.
+- **Replace.** When a child is abandoned: follow "Ending a run the owner has decided to stop" for the old child, with an `external-close-note` that carries `"replaced_by": "<new child id>"`, then `terminate` it. A run id cannot be reused, so start the new child under a new id. Then update the parent: `revise` back to `explore`, write a new intent whose part check names the new child, and have it approved by the same approver as before. The new child's intent is approved by the same approver as before too. Run `show` on the parent (the `event` before it cleared the look), then append a `child-run` record on it with `replaces` naming the old child. Parts that already finished are not redone. A parent intent that changes only a check passes a delegated approval's outcome check, because the goal, the constraints and the criterion ids stay the same.
 
 Stopping a parent leaves its children as they are, because the kit holds no link between runs. Stop each child the same way, one by one.
 

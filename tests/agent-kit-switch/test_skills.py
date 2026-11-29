@@ -138,6 +138,20 @@ class KitWords(unittest.TestCase):
         self.assertIn("A completed `event` or `terminate` clears the look", loop)
         self.assertIn("An `append` does not clear it", loop)
 
+    def test_the_nested_runs_steps_look_at_a_run_before_each_write_to_it(self):
+        body = (TEXTS / "using-loop-engine/agent-usage.kit.md").read_text()
+        block = re.search(r"### Link records.*?```sh\n(.*?)```", body, re.S).group(1).strip().split("\n")
+        seen = set()
+        for line in block:
+            run = line.split()[2]
+            if line.startswith("workflows show "):
+                seen.add(run)
+            else:
+                with self.subTest(line=line[:60]):
+                    self.assertIn(run, seen)
+        replace = re.search(r"- \*\*Replace\.\*\*.*", body).group(0)
+        self.assertRegex(replace, r"[Rr]un `show` on the parent.*then append a `child-run` record")
+
     def test_timeout_ms_is_taught_with_its_default_and_its_refusals(self):
         loop = (TEXTS / "using-loop-engine/SKILL.kit.md").read_text()
         for word in ("--timeout-ms MS", "30000", "host-timeout", "invalid-timeout"):
