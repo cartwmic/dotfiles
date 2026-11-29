@@ -1692,13 +1692,13 @@ def brake_dir():
     given = os.environ.get("COORDINATOR_STATE_DIR")
     if not given:
         try:
-            p = subprocess.run(["coordinator-state-dir"], capture_output=True, text=True, timeout=30)
+            p = subprocess.run(["coordinator-state-dir", "--for", "kgate"], capture_output=True, text=True, timeout=30)
         except FileNotFoundError:
             raise NotCoordinatorHost("coordinator-state-dir is not installed here: apply the dotfiles (dotfiles-apply), or set COORDINATOR_STATE_DIR to the state folder you mean to read")
         except (OSError, subprocess.SubprocessError) as e:
             raise NotCoordinatorHost("coordinator-state-dir could not run: %s" % e)
         if p.returncode != 0:
-            raise NotCoordinatorHost(p.stderr.strip() or "coordinator-state-dir exited %d" % p.returncode)
+            raise NotCoordinatorHost(p.stderr.strip().removeprefix("kgate: ") or "coordinator-state-dir exited %d" % p.returncode)
         given = p.stdout.strip()
     return os.path.join(given, "brake")
 {{- else -}}

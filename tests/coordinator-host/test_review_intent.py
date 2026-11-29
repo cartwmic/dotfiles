@@ -19,7 +19,8 @@ class ReviewIntent(ComputerCase):
         self.assertEqual(r.stdout, "")
         self.assertIn("does not run the coordinator", r.stderr)
         self.assertEqual(c.ledger_calls(), [], "the old ledger was run")
-        self.assertEqual([x["rule"] for x in c.guard_records()], ["not-coordinator-host"])
+        self.assertEqual([(x["tool"], x["rule"]) for x in c.guard_records()], [("review-intent", "not-coordinator-host")], "the record names the tool that was refused")
+        self.assertNotIn("review-intent: review-intent:", r.stderr, "the tool name is said once")
 
     def test_it_refuses_before_it_reads_the_pull_request(self):
         c = self.computer("remote")

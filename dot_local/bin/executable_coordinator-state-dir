@@ -1,7 +1,10 @@
 #!/bin/sh
 # coordinator-state-dir: print the coordinator state folder this machine's helper commands should read, or refuse in plain words.
 #
-#   coordinator-state-dir          prints one folder and exits 0, or says why not and exits 2
+#   coordinator-state-dir [--for TOOL]   prints one folder and exits 0, or says why not and exits 2
+#
+# `--for TOOL` names the command that is asking (kgate, ci-main-status, review-intent, pr-body-check ...): a refusal is then said and logged under that name, so the guard log
+# says which tool a computer refused, not only that the resolver did. The message is the same. Without it the name is coordinator-state-dir.
 #
 # The one place that knows whether this machine runs the coordinator. Callers: ci-main-status, review-intent, kgate (personal profile) and the coordinator's
 # scripts/intent-review-check.ts (ledgerInstance), which `pr-body-check` and `intent-review-check` run. Nothing else decides this; do not copy the rule.
@@ -15,6 +18,9 @@
 # The state folder is never opened: the answer comes from the rendered file alone, so a stale folder can neither make a machine a host nor be touched.
 # A refusal goes through agent-refuse (one line on stderr, one record in the guard log, exit 2). Reproduce: `chezmoi apply` the file and this command.
 set -u
+
+tool=coordinator-state-dir
+if [ "${1:-}" = "--for" ] && [ -n "${2:-}" ]; then tool=$2; fi
 
 if [ -n "${COORDINATOR_STATE_DIR:-}" ]; then
   printf '%s\n' "$COORDINATOR_STATE_DIR"
@@ -36,9 +42,9 @@ case "$role" in
     exit 0
     ;;
   remote)
-    exec agent-refuse coordinator-state-dir not-coordinator-host 2 "this computer does not run the coordinator: its ledger and pause are on the agent host, and any state folder here is an old copy, so it is not read. Run this on the agent host, or set COORDINATOR_STATE_DIR to a state folder you mean to read. (To make this desktop run the coordinator again, set instances.coordinator.enabled in its chezmoi data and apply the dotfiles.)"
+    exec agent-refuse "$tool" not-coordinator-host 2 "this computer does not run the coordinator: its ledger and pause are on the agent host, and any state folder here is an old copy, so it is not read. Run this on the agent host, or set COORDINATOR_STATE_DIR to a state folder you mean to read. (To make this desktop run the coordinator again, set instances.coordinator.enabled in its chezmoi data and apply the dotfiles.)"
     ;;
   *)
-    exec agent-refuse coordinator-state-dir host-unknown 2 "cannot tell whether this computer runs the coordinator: $instance has no host or remote line. Apply the dotfiles (dotfiles-apply), or set COORDINATOR_STATE_DIR to the state folder you mean to read."
+    exec agent-refuse "$tool" host-unknown 2 "cannot tell whether this computer runs the coordinator: $instance has no host or remote line. Apply the dotfiles (dotfiles-apply), or set COORDINATOR_STATE_DIR to the state folder you mean to read."
     ;;
 esac

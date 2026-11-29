@@ -677,13 +677,13 @@ def coordinator_state_dir():
     if os.environ.get("COORDINATOR_STATE_DIR"):
         return os.environ["COORDINATOR_STATE_DIR"]
     try:
-        r = subprocess.run(["coordinator-state-dir"], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(["coordinator-state-dir", "--for", "ci-main-status"], capture_output=True, text=True, timeout=30)
     except FileNotFoundError:
         raise NotCoordinatorHost("coordinator-state-dir is not installed here: apply the dotfiles (dotfiles-apply), or set COORDINATOR_STATE_DIR to the state folder you mean to read")
     except (OSError, subprocess.SubprocessError) as e:
         raise NotCoordinatorHost(f"coordinator-state-dir could not run: {e}")
     if r.returncode != 0:
-        raise NotCoordinatorHost(r.stderr.strip() or f"coordinator-state-dir exited {r.returncode}")
+        raise NotCoordinatorHost(r.stderr.strip().removeprefix("ci-main-status: ") or f"coordinator-state-dir exited {r.returncode}")
     return r.stdout.strip()
 
 

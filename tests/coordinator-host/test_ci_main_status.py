@@ -20,7 +20,8 @@ class CiMainStatus(ComputerCase):
         self.assertIn("coordinator: ERROR  cannot read state", r.stdout)
         self.assertIn("does not run the coordinator", r.stdout)
         self.assertNotIn(NO_GH, r.stdout, "it refused before it looked at GitHub")
-        self.assertEqual([x["rule"] for x in c.guard_records()], ["not-coordinator-host"])
+        self.assertEqual([(x["tool"], x["rule"]) for x in c.guard_records()], [("ci-main-status", "not-coordinator-host")], "the record names the tool that was refused")
+        self.assertNotIn("ci-main-status: ci-main-status:", r.stdout, "the tool name is said once")
 
     def test_a_computer_with_no_marker_refuses_the_journal_too(self):
         c = self.computer(None)

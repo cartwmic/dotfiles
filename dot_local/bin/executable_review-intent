@@ -209,13 +209,13 @@ def default_state_dir():
     """The folder whose ledger is read: COORDINATOR_STATE_DIR, else what `coordinator-state-dir` prints (the one place that knows which computer runs the coordinator).
     Raises Usage with its message when this computer does not run the coordinator: its ledger is on the agent host and a folder here is an old copy."""
     try:
-        p = subprocess.run(["coordinator-state-dir"], capture_output=True, text=True, timeout=30)
+        p = subprocess.run(["coordinator-state-dir", "--for", "review-intent"], capture_output=True, text=True, timeout=30)
     except FileNotFoundError:
         raise Usage("review-intent: coordinator-state-dir is not installed here: apply the dotfiles (dotfiles-apply), or pass --state-dir or set COORDINATOR_STATE_DIR")
     except (OSError, subprocess.SubprocessError) as e:
         raise Usage("review-intent: coordinator-state-dir could not run: %s" % e)
     if p.returncode != 0:
-        raise Usage("review-intent: " + (p.stderr.strip() or "coordinator-state-dir exited %d" % p.returncode))
+        raise Usage("review-intent: " + (p.stderr.strip().removeprefix("review-intent: ") or "coordinator-state-dir exited %d" % p.returncode))
     return p.stdout.strip()
 
 

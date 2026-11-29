@@ -21,6 +21,23 @@ class Resolver(ComputerCase):
         records = c.guard_records()
         self.assertEqual([(x["tool"], x["rule"], x["exit"]) for x in records], [("coordinator-state-dir", "not-coordinator-host", 2)])
 
+    def test_for_names_the_asking_tool_in_the_message_and_the_record(self):
+        c = self.computer("remote")
+        r = c.run(["coordinator-state-dir", "--for", "pr-body-check"])
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("pr-body-check: this computer does not run the coordinator"), r.stderr)
+        self.assertEqual([(x["tool"], x["rule"]) for x in c.guard_records()], [("pr-body-check", "not-coordinator-host")])
+        c2 = self.computer(None)
+        c2.run(["coordinator-state-dir", "--for", "kgate"])
+        self.assertEqual([(x["tool"], x["rule"]) for x in c2.guard_records()], [("kgate", "host-unknown")])
+
+    def test_for_changes_nothing_on_a_host(self):
+        c = self.computer("host")
+        plain = c.run(["coordinator-state-dir"])
+        named = c.run(["coordinator-state-dir", "--for", "kgate"])
+        self.assertEqual((plain.returncode, plain.stdout), (named.returncode, named.stdout))
+        self.assertEqual(c.guard_records(), [])
+
     def test_the_old_state_folder_on_a_remote_computer_is_never_opened(self):
         c = self.computer("remote")
         c.run(["coordinator-state-dir"])

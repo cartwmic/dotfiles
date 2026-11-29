@@ -49,7 +49,8 @@ class KgatePause(ComputerCase):
         self.assertIn("does not run the coordinator", r.stdout + r.stderr)
         self.assertIn("CMD was not run", r.stdout + r.stderr)
         self.assertFalse(marker.exists())
-        self.assertEqual([x["rule"] for x in c.guard_records()], ["not-coordinator-host"])
+        self.assertEqual([(x["tool"], x["rule"]) for x in c.guard_records()], [("kgate", "not-coordinator-host")], "the record names the tool that was refused")
+        self.assertNotIn("kgate: kgate:", r.stdout + r.stderr, "the tool name is said once")
 
     def test_an_explicit_state_folder_lets_a_remote_computer_read_its_own_pause(self):
         c = self.with_kgate("remote")
