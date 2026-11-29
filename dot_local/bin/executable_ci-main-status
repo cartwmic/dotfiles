@@ -57,8 +57,8 @@ reason goes to stderr. A red verdict that is not a GitHub run (the coordinator's
 
 agent-kit (a table row with a "receipt"): `--merge-gate agent-kit --pr N` passes only when main's own state passes as above AND, for PR N's head
 commit, (1) the `unit` check on that head is green, and (2) kgate's job record (CI_MAIN_STATUS_KGATE_LOG, as for budget-steward) holds a run of the
-kit's whole-suite command (`sh -c 'npm ci && npm run typecheck && npm test'`, with flags on `npm ci` and `&& npm run build` or `&& npm run smoke` after
-allowed) that ran to its end, was not cancelled and exited 0 on that head commit and that head's tree (read from GitHub); the newest such run decides.
+kit's whole-suite command (one `sh -c '...'` job with npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, `npm run build` and `npm run smoke`
+optional; kit_whole_suite says exactly what is accepted) that ran to its end, was not cancelled and exited 0 on that head commit and that head's tree (read from GitHub); the newest such run decides.
 No such run refuses, and the refusal prints the kgate command that makes it pass. Without --pr it refuses: it cannot tell which head to bind. The
 kit's pull request check on GitHub is the fast one, so this record is the whole-suite receipt; pushes to main still run the whole suite on GitHub.
 The merge hook ties the gate's --pr to the PR `gh pr merge` merges. The log is the one on the machine that runs the gate. To go back, revert the
@@ -1830,7 +1830,84 @@ def gitea_check(name, spec, tip_only, pr, gate, rec):
 
 
 # ---- agent-kit: a pull request merges on a kgate whole-suite run of its head (see the docstring).
-KIT_SUITE = re.compile(r"sh -c 'npm ci(?: --[a-z-]+)* && npm run typecheck && npm test(?: && npm run (?:build|smoke))*'")
+KIT_VAR = r"(?:VITEST_MAX_WORKERS|VITEST_MIN_WORKERS|VITEST_TEST_TIMEOUT|FORCE_COLOR|NO_COLOR|CI)=[\w.:-]+"   # the only variables a receipt run may set: none can skip, narrow or dry-run a step, or change the shell or npm (not npm_config_*, SHELLOPTS, BASH_ENV, PATH)
+KIT_OUTER = re.compile(r"(?:env (?:" + KIT_VAR + r" )+)?(?:sh|bash) -c '([^']*)'")
+KIT_SAFE_SCRIPT = re.compile(r"[A-Za-z0-9_ .,:=/@%+&;|>-]*")   # no quotes, $, backticks, brackets, braces, <, *, \ or newline: nothing that can hide a failure
+KIT_REDIRECT = re.compile(r"\d?>&\d|\d?>>? *[\w./-]+")   # `2>&1`, `>/dev/null`, `> file`, `>> file`; not `&>`, which `sh` (dash) reads as "run in the background"
+KIT_ENV = re.compile(r"(?:" + KIT_VAR + r" +)+")
+KIT_SET = re.compile(r"set(?: -[eux]*o pipefail| -[eux]+)+")   # `set -e`, `set -eu`, `set -o pipefail`, `set -eo pipefail`; not `set -n` (reads, runs nothing), `-f`, `+e`
+KIT_EXPORT = re.compile(r"export(?: " + KIT_VAR + r")+")
+KIT_FLAG = re.compile(r"--(?:silent|quiet|no-audit|no-fund|no-progress|prefer-offline|legacy-peer-deps|foreground-scripts|loglevel=[a-z]+)")   # npm's own noise and install flags only: none can skip a step, narrow a run or make it a dry run
+KIT_CONSUMER = re.compile(r"(?:tail|head)(?: -n ?\d+| -\d+)?|cat")
+KIT_NPM = {"npm ci": "ci", "npm run typecheck": "typecheck", "npm test": "test", "npm run test": "test",
+           "npm run build": "build", "npm run smoke": "smoke"}   # the only commands a receipt run may hold
+
+
+def kit_step(text):
+    """The step name (ci, typecheck, test, build, smoke) of one command of the receipt run, or None when it is any other command or has a word
+    that is not one of KIT_FLAG. Those flags only quiet npm or tune the install, so `npm test -- x`, `npm test src/x`, `--shard`, `--filter`,
+    `--if-present`, `--dry-run` and `--ignore-scripts` are not steps."""
+    text = text.strip()
+    text = KIT_ENV.sub("", text, count=1) if KIT_ENV.match(text) else text
+    for head, step in KIT_NPM.items():
+        if text == head or text.startswith(head + " "):
+            return step if all(KIT_FLAG.fullmatch(f) for f in text[len(head):].split()) else None
+    return None
+
+
+def kit_whole_suite(cmd):
+    """True when kgate's `cmd` is one `sh -c '...'` (or `bash -c`, after optional `env NAME=value`) job that ran npm ci, `npm run typecheck`
+    and an unfiltered `npm test`, in any order, with `npm run build` and `npm run smoke` optional, and whose exit code is theirs. Only this
+    grammar counts, so a job that exits 0 has run every step and none of them failed:
+    - steps are joined by `&&`, or by `;` after `set -e` (never both: `set -e` ignores a failure before `&&`), never `||`;
+    - a step may carry redirects (`> file`, `>> file`, `2>&1`, `>/dev/null`; not `&>`, which dash reads as a background run), a KIT_VAR `NAME=value` before it and the quiet npm flags of KIT_FLAG after it, no
+      other word (so `npm test -- src/x`, `npm test src/x`, `--shard`, `--if-present` and `--dry-run` do not count);
+    - `| tail`, `| head` or `| cat` after a step hides its exit code in `sh`, so it counts only on build and smoke, or after `set -o pipefail`;
+    - `set -e`, `set -eu`, `set -o pipefail` and `export NAME=value` (KIT_VAR names only) may come first. Any other word (`$`, quotes, braces, `code=$?`) does not count."""
+    outer = KIT_OUTER.fullmatch(cmd) if isinstance(cmd, str) else None
+    if not outer or not KIT_SAFE_SCRIPT.fullmatch(outer.group(1)):
+        return False
+    script = outer.group(1)
+    script = KIT_REDIRECT.sub("", script)                    # `2>&1`, `>/dev/null` and `> file` go; `&` and `>` left over are not in the grammar
+    script = re.sub(r"(?<!&)&(?!&)|\|\||>|<", "\x00", script)       # a lone `&`, `||` or a stray `>` is not in the grammar
+    if "\x00" in script:
+        return False
+    parts = re.split(r"(&&|;|\|)", script)           # item, separator, item, ...
+    items, seps = [parts[i].strip() for i in range(0, len(parts), 2)], parts[1::2]
+    errexit = pipefail = False
+    i = 0
+    while i < len(items) and (KIT_SET.fullmatch(items[i]) or KIT_EXPORT.fullmatch(items[i])):
+        if KIT_SET.fullmatch(items[i]):
+            words = items[i].split()
+            errexit = errexit or any(w.startswith("-") and not w.startswith("-o") and "e" in w[1:] for w in words)
+            pipefail = pipefail or "pipefail" in words
+        if i >= len(seps) or seps[i] not in (";", "&&"):
+            return False
+        i += 1
+    body, body_seps = items[i:], seps[i:]
+    if not body or "" in body:
+        return False
+    main_seps = {s for s in body_seps if s != "|"}
+    if len(main_seps) > 1 or (main_seps == {";"} and not errexit):
+        return False
+    steps, k = [], 0
+    while k < len(body):
+        step = kit_step(body[k])
+        if step is None:
+            return False
+        piped = False
+        while k < len(body_seps) and body_seps[k] == "|":
+            k += 1
+            if not KIT_CONSUMER.fullmatch(body[k]):
+                return False
+            piped = True
+        if piped and not pipefail and step in ("ci", "typecheck", "test"):
+            return False
+        steps.append(step)
+        k += 1
+    return {"ci", "typecheck", "test"} <= set(steps)
+
+
 KIT_SUITE_COMMAND = "sh -c 'npm ci && npm run typecheck && npm test'"
 
 
@@ -1860,13 +1937,14 @@ def receipt_gate(name, spec, pr, rec=None):
         row["result"] = "check-not-green"
         return 1, [f"{name}: RED  {where}: the {check} check is {detail}. Wait for it or fix it; the merge needs it green."]
     tree = row["tree"] = tree_of(repo, head)
-    found = kgate_verdict(rule["kgate"], tree, head, KIT_SUITE.fullmatch)
+    found = kgate_verdict(rule["kgate"], tree, head, kit_whole_suite)
     if found:
         row["kgate_job"] = found[1]
     if not found or found[0] != "pass":
         row["result"] = "kgate-failed" if found else "no-kgate-run"
         return 1, [f"{name}: RED  {where}: " + (f"kgate {found[1]} ran the whole suite on this head and it failed. " if found else "no kgate run of the whole suite on this head and tree. ")
-                   + f"Commit and push everything, then in the PR's checkout run `run-and-wake -- kgate -- {KIT_SUITE_COMMAND}` (kgate's log is read on this machine)."]
+                   + f"Commit and push everything, then in the PR's checkout run `run-and-wake -- kgate -- {KIT_SUITE_COMMAND}` (kgate's log is read on this machine). "
+                   "Another one-job form counts too: npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, joined by `&&`, redirects allowed, no `| tail` on them."]
     row["result"], row["verdict"] = "pass", "GREEN"
     return 0, [f"{name}: GREEN  {where}: the {check} check passed and kgate {found[1]} ran the whole suite and exited 0 on this head and tree {tree[:7]}"]
 

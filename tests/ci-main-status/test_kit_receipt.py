@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from test_ci_main_status import Fixture, git, run
+from test_kit_suite_forms import ACCEPTED, REFUSED
 
 KIT = "cartwmic/agent-kit"
 SUITE = "sh -c 'npm ci && npm run typecheck && npm test'"
@@ -123,3 +124,17 @@ class KitReceipt(Fixture):
                 self.assertEqual(row["verdict"], want["verdict"], row)
                 for key, value in want.items():
                     self.assertEqual(row["receipt"][key], value, (key, row))
+
+    def test_a_widened_form_passes_the_gate(self):
+        self.kgate(self.record("kgate-wide", cmd=ACCEPTED["build before typecheck"]))
+        rc, out = self.gate("--pr", PR)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("kgate-wide", out)
+
+    def test_a_refused_form_is_refused_by_the_gate_with_the_fix_and_the_other_forms(self):
+        self.kgate(self.record("kgate-pipe", cmd=REFUSED["a pipe that hides the exit of npm test"]))
+        rc, out = self.gate("--pr", PR)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no kgate run of the whole suite", out)
+        self.assertIn("no `| tail`", out)
+        self.assertEqual(self.last_row()["receipt"]["result"], "no-kgate-run")
