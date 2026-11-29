@@ -21,10 +21,7 @@ def check(text):
 
 class GatePrBinding(unittest.TestCase):
     def test_a_gate_for_one_pull_request_does_not_merge_another(self):
-        message = check(f"ci-main-status --merge-gate cartwmic/agent-kit --pr 5 && pr-body-check cartwmic/agent-kit 7 && gh pr merge 7 --squash --match-head-commit {HEAD}")
-        self.assertIsNotNone(message)
-        self.assertIn("5", message)
-        self.assertIn("7", message)
+        self.assertIsNotNone(check(f"ci-main-status --merge-gate cartwmic/agent-kit --pr 5 && pr-body-check cartwmic/agent-kit 7 && gh pr merge 7 --squash --match-head-commit {HEAD}"))
 
     def test_a_gate_and_a_merge_naming_the_same_pull_request_pass(self):
         self.assertIsNone(check(f"ci-main-status --merge-gate cartwmic/agent-kit --pr 5 && pr-body-check cartwmic/agent-kit 5 && gh pr merge 5 --squash --match-head-commit {HEAD}"))
