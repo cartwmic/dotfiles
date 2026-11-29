@@ -50,7 +50,7 @@ Every call is on the shared storage (`shared: true`, in the page `window.storage
 
 ## Running it
 
-The coordinator daemon runs `feed.py --once` once a minute. The coordinator setting `status_feed_tick` turns it off (`config set status_feed_tick off`; no restart). The daemon skips, and logs why, while the script is not installed. There is no early run after a ledger write: the page refreshes once a minute. Each run is one `status-feed run` record in the coordinator's `actions.jsonl`.
+The coordinator daemon runs `feed.py --once` once a minute. The coordinator setting `status_feed_tick` turns it off (`coordinator config set status_feed_tick off`; no restart). The daemon skips, and logs why, while the script is not installed. There is no early run after a ledger write: the page refreshes once a minute. Each run is one `status-feed run` record in the coordinator's `actions.jsonl`.
 
 Before the daemon runs it, or if the daemon is off, one detached loop runs the feed on the pod:
 
@@ -71,7 +71,7 @@ One JSON line per run in `${XDG_STATE_HOME:-~/.local/state}/status-page/log.json
 - a run over 20 seconds;
 - more than 60 `gh` calls in an hour.
 
-The way back is one command: `config set status_feed_tick off` stops the coordinator daemon's runs (no restart). `feed.py --stop` ends only a `--loop` process started by hand; it refuses when there is none. The page then keeps its last lines and its "as at" time ages (it shows "N min ago" after 3 minutes). To remove the skill, revert the pull request that added it.
+The way back is one command: `coordinator config set status_feed_tick off` stops the coordinator daemon's runs (no restart). `feed.py --stop` ends only a `--loop` process started by hand; it refuses when there is none. The page then keeps its last lines and its "as at" time ages (it shows "N min ago" after 3 minutes). To remove the skill, revert the pull request that added it.
 
 Named choices, not rules: the 14-day window for owner lines, the 5-minute GitHub clock, the 20-call cap, the 30-second read budget.
 
