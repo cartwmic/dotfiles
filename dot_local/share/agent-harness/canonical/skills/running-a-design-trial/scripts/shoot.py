@@ -154,7 +154,10 @@ class Cdp:
         msg = {"id": mine, "method": method, "params": params or {}}
         if session:
             msg["sessionId"] = session
-        os.write(self._to_browser, json.dumps(msg).encode() + b"\0")
+        try:
+            os.write(self._to_browser, json.dumps(msg).encode() + b"\0")
+        except BrokenPipeError:
+            raise BrowserGone("the browser exited") from None
         deadline = time.monotonic() + timeout
         while mine not in self._replies:
             self._pump(deadline)
