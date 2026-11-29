@@ -152,6 +152,10 @@ class KitWords(unittest.TestCase):
         replace = re.search(r"- \*\*Replace\.\*\*.*", body).group(0)
         self.assertRegex(replace, r"[Rr]un `show` on the parent.*then append a `child-run` record")
 
+    def test_a_revise_is_followed_by_a_look_before_the_new_intent_is_written(self):
+        body = (TEXTS / "using-lean-change-provider/SKILL.kit.md").read_text()
+        self.assertRegex(body, r"request `revise`,\s+run `show`[^.]*, write `intent-2`")
+
     def test_timeout_ms_is_taught_with_its_default_and_its_refusals(self):
         loop = (TEXTS / "using-loop-engine/SKILL.kit.md").read_text()
         for word in ("--timeout-ms MS", "30000", "host-timeout", "invalid-timeout"):

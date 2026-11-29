@@ -100,7 +100,7 @@ events you can request. The kit refuses a write to a run you have not looked at:
    ```
 
    Request `approved` (hard false) or `approved-hard` (hard true). If they want changes, request `revise`,
-   write `intent-2`, and ask again. A rejection is the same record with `"decision": "reject"`, a `target` of `intent` and a `reason`.
+   run `show` (the `revise` cleared the look), write `intent-2`, and ask again. A rejection is the same record with `"decision": "reject"`, a `target` of `intent` and a `reason`.
 
    For an approval in the owner's own words, put the ask id in `reason`, for example `"reason": "ask #1404"`. Never put it in `text`, which holds the owner's exact words. Never add a top-level `source`: the kit rejects it as an unknown field and ignores the record, so `approved` is refused with `owner-decision-missing`, and the refusal's `ignored` list names the field `source`.
 
