@@ -599,7 +599,7 @@ class IssueBody(unittest.TestCase):
         message = self.issue_check("gh issue create --title t")
         for text in ("pr-body-check --body-file F", "mktemp", "pr-open"):
             self.assertNotIn(text, message)
-        self.assertIn("`claims ran -- <cmd>`", message)
+        self.assertIn("`claims ran --expect-exit N -- <cmd>`", message)
 
     def test_both_desktop_profiles_run_it_and_termux_and_no_profile_do_not(self):
         for profile in ("personal", "axon-work-computer"):
@@ -633,6 +633,10 @@ class IssueBody(unittest.TestCase):
         self.assertEqual(found[2], "gh issue create")
         api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=SECRETVALUE", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
         self.assertNotIn("SECRETVALUE", json.dumps(api[1].log))
+
+    def test_the_api_route_refusal_teaches_the_expected_exit_too(self):
+        api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=t", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
+        self.assertIn("`claims ran --expect-exit N -- <cmd>`", api[1])
 
 
 class PublicComment(unittest.TestCase):

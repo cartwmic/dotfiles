@@ -43,7 +43,7 @@
               is checked even when the chain is right; when both are wrong the refusal gives both fixes.
 
   issue-body  (personal and work)  `gh issue create` (`gh issue new`, a `-R` before the verb) and a `gh api` POST on `repos/<o>/<r>/issues` with a field or `--input`: use
-              `issue-open --title T --body-file F`, which expands the `{{claim:ID}}` tokens in F (`claims ran|read|said|none` print them), adds the Sources footer, then runs
+              `issue-open --title T --body-file F`, which expands the `{{claim:ID}}` tokens in F (`claims ran --expect-exit N -- <cmd>`, `claims read`, `claims said` and `claims none` print them), adds the Sources footer, then runs
               `gh issue create` as a child process the hook never sees. `gh issue edit|comment|close|view|list` pass. The rule refuses only where `src/claims/cli.ts` exists in
               the profile's coordinator checkout (the file `claims` runs), so a machine that has this hook before it has the coordinator pull is not left unable to file an issue.
               Not seen: a `gh api graphql` mutation, or an issue made through another tool.
@@ -209,13 +209,13 @@ ISSUE_OPEN_CLI = "src/claims/cli.ts"  # the coordinator file `claims` (so `issue
 ISSUE_BODY = (
     "`gh issue create` is refused in agent sessions: an issue body typed by hand states facts (a count, a state, a line of code) with no source, and nothing checks them before a person reads it. "
     "Use `issue-open --title T --body-file F [--repo OWNER/REPO] [--label L ...]` (F is the body file, `-` reads it from stdin). Put each fact in the body as the token a tool printed: "
-    "`claims ran -- <cmd>` or `claims read <repo>:<path>:<a>-<b>` print `{{claim:ID}}`; where nothing can be observed, `claims said <text>` or `claims none <reason>` print one that shows as unsourced. "
+    "`claims ran --expect-exit N -- <cmd>` (N is the exit the command must give: 0 for a pass, 1 for a control that must fail) or `claims read <repo>:<path>:<a>-<b>` print `{{claim:ID}}`; where nothing can be observed, `claims said <text>` or `claims none <reason>` print one that shows as unsourced. "
     "`issue-open` expands the tokens, refuses an unknown or stale one, adds the Sources footer and then creates the issue. `issue-open --dry-run ...` shows the expanded body and creates nothing. "
     "`gh issue edit|comment|close|view|list` are not affected."
 )
 ISSUE_API_BODY = (
     "`gh api` that creates an issue (POST on `repos/<owner>/<repo>/issues` with a field or `--input`) is refused in agent sessions: it skips the source check that `issue-open` gives an issue body. "
-    "Use `issue-open --title T --body-file F [--repo OWNER/REPO]`: it expands the `{{claim:ID}}` tokens that `claims ran|read|said|none` print, then creates the issue."
+    "Use `issue-open --title T --body-file F [--repo OWNER/REPO]`: it expands the `{{claim:ID}}` tokens that `claims ran --expect-exit N -- <cmd>`, `claims read`, `claims said` and `claims none` print, then creates the issue."
 )
 PR_TITLE = (
     "`gh pr %s --title %s` sets a title that `pr-body-check` was not given: the check reads the title for task ids, which become part of the commit text on main, and it can only read the one it is passed. "
