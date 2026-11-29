@@ -15,7 +15,7 @@ Fails a design when it:
   - lacks the mock-up notice: the file must contain TEXT somewhere (default `Mock-up:`, matched as written, anywhere in the file, so a
     notice that a script fills in passes). `--no-notice` skips this check, for a design that is not a mock-up.
 The check is static. A URL built at run time (`"https:" + "//host"`) is not seen; `shoot.py` reports every outside request the page makes
-while it renders, which catches what runs. Say what you checked when you report. Prints one line per design,
+while it renders (up to two frames after the page loads; a load a timer or a click starts later is not seen), which catches what runs. Say what you checked when you report. Prints one line per design,
 `PASS path bytes=N` or `FAIL path bytes=N: reason; reason`, and a summary line. The log line names each failing design and its reasons.
 Exit codes: 0 every design passes; 1 at least one fails; 2 bad input (no file given, or an option that does not parse).
 """
@@ -45,8 +45,8 @@ JS_CALLS = [
     ("sendBeacon", re.compile(r"""\bsendBeacon\s*\(\s*(['"`])(.*?)\1""", re.S)),
     ("import()", re.compile(r"""\bimport\s*\(\s*(['"`])(.*?)\1""", re.S)),
     ("importScripts", re.compile(r"""\bimportScripts\s*\(\s*(['"`])(.*?)\1""", re.S)),
-    ("import", re.compile(r"""\bimport\s*(['"`])(.*?)\1""", re.S)),
-    ("import", re.compile(r"""\b(?:import|export)\b[^;"'`]*?\bfrom\s*(['"`])(.*?)\1""", re.S)),
+    ("import", re.compile(r"""(?:^|[;{}\n])\s*import\s*(['"`])(.*?)\1""", re.S)),
+    ("import", re.compile(r"""(?:^|[;{}\n])\s*(?:import|export)\b[^;"'`]*?\bfrom\s*(['"`])(.*?)\1""", re.S)),
     ("url() in script", re.compile(r"""\burl\(\s*(['"]?)((?:https?:)?//[^'")\s]*)""")),
     ("markup in script", re.compile(r"""<(?:img|script|source|video|audio|iframe|embed|object|track|image|use|input|link)\b[^>]*?\s(?:src|srcset|poster|data|href|xlink:href)\s*=\s*\\?(['"])(.*?)\1""", re.S | re.I)),
     ("assigned src", re.compile(r"""\.(?:src|srcset|poster)\s*=\s*(['"`])(.*?)\1""", re.S)),
@@ -121,7 +121,7 @@ def problems(text, notice):
     for js in finder.js:
         for label, pattern in JS_CALLS:
             for m in pattern.finditer(js):
-                if m.group(2).strip() and not inline_ok(m.group(2)):
+                if m.group(2).strip() and not m.group(2).strip().startswith("${") and not inline_ok(m.group(2)):
                     out.append(f"{label} loads {m.group(2).strip()[:60]}")
     if notice and notice not in text:
         out.append(f"mock-up notice {notice!r} not found")

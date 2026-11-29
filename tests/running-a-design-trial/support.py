@@ -37,6 +37,7 @@ log = open(os.environ["FAKE_LOG"], "a")
 log.write(json.dumps({{"argv": sys.argv[1:]}}) + "\\n")
 inp, out = os.fdopen(3, "rb"), os.fdopen(4, "wb", buffering=0)
 width = 0
+network = False
 def send(obj):
     out.write(json.dumps(obj).encode() + b"\\0")
 buf = b""
@@ -63,7 +64,9 @@ while True:
         elif method == "Page.captureScreenshot":
             result = {{"data": "{png}"}}
         send({{"id": mid, "result": result}})
-        if method == "Page.navigate":
+        if method == "Network.enable":
+            network = True
+        if method == "Page.navigate" and network:
             for asked in [params["url"], "data:text/plain,x"] + [u for u in os.environ.get("FAKE_REQUESTS", "").split(",") if u]:
                 send({{"method": "Network.requestWillBeSent", "sessionId": "S1", "params": {{"request": {{"url": asked}}}}}})
             send({{"method": "Page.loadEventFired", "sessionId": "S1", "params": {{}}}})

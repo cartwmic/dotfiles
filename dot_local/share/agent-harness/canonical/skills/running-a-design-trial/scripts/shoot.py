@@ -6,8 +6,8 @@ Usage: shoot.py PAGE.html --out DIR [--size WxH ...] [--scheme light|dark|both] 
 Writes DIR/<page name>-<W>x<H>-<scheme>.png for each size and scheme (default sizes 390x844, 1000x900 and 1440x900; the first `--size`
 replaces the defaults; default scheme both). The window is exactly W x H pixels (device metrics are set, so the picture is that size) and
 `prefers-color-scheme` is emulated, so a page's dark styles show. It prints one line per picture, `ok PATH WxH scheme`, with `sideways
-scroll` added when the page is wider than the window, and ` outside request URL` for each request the page made for anything but itself, a
-`data:` or `blob:` URL (a page that loads from outside is not self-contained: the request is made even when the network is shut). A page's own script runs: render only a page that `check_design.py` passed.
+scroll` added when the page is wider than the window, and ` outside request URL` for each request the page made while it rendered (up to two frames after it loaded; a load a timer or a
+click starts later is not seen) for anything but itself, a `data:` or `blob:` URL (a page that loads from outside is not self-contained: the request is made even when the network is shut). A page's own script runs: render only a page that `check_design.py` passed.
 The browser is the first that exists of: `--browser`, the SHOOT_BROWSER variable, then on PATH chromium, chromium-browser, google-chrome,
 google-chrome-stable, chrome, chrome-headless-shell, microsoft-edge; then a Playwright or T3 download in the home folder, then a macOS app.
 `--find` prints which one it would use. When there is none it says so, lists where it looked, and exits 2. It drives the browser over its
