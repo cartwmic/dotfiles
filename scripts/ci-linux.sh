@@ -129,6 +129,7 @@ python3 scripts/ci-par.py \
   tests/container-mode \
   tests/design-principles \
   tests/agent-kit \
+  tests/agent-kit-switch \
   tests/sync-harness-skills \
   tests/codex-merge \
   tests/rustdesk \
@@ -175,6 +176,7 @@ python3 scripts/ci-par.py \
   tests/auditing-dropped-asks \
   tests/catching-up-the-owner \
   tests/running-a-design-trial \
+  tests/status-page \
   tests/distilling-requirements \
   tests/reviewing-prs \
   tests/triaging-automated-review \

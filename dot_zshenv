@@ -9,6 +9,11 @@ export PATH="$HOME/.local/share/op-shim:/opt/homebrew/bin:$HOME/.local/bin:$HOME
 if [ -d "$HOME/.local/share/gh-wrapper/bin" ]; then
   path=("$HOME/.local/share/gh-wrapper/bin" ${path:#"$HOME/.local/share/gh-wrapper/bin"})
 fi
+# The kit's `workflows` and `lean-change` wrappers go ahead of the Rust `lean-change` shim. The directory exists only where the kit's files were applied
+# (agentKit.enabled, personal by default). ~/.zprofile does it again for login shells and the mise config's [env] keeps it first where mise is active.
+if [ -d "$HOME/.local/share/agent-kit/bin" ]; then
+  path=("$HOME/.local/share/agent-kit/bin" ${path:#"$HOME/.local/share/agent-kit/bin"})
+fi
 
 # Pi: 1-hour prompt cache (Anthropic default is 5 minutes). Read by every zsh,
 # so it reaches T3 threads, the coordinator and subagents. Override in

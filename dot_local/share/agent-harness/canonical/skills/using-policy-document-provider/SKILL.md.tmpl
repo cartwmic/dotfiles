@@ -16,6 +16,10 @@ Exact profile confirmation and Choose an observation. Use explicit --config and
 inspect LOOP_/XDG/home redirects. Production isolation requires current owner approval;
 tests always use driver-owned catalogs/artifacts outside the checkout. A lead can instead record a delegated approval (checkout-root `docs/agent-usage.md#delegated-approval`) for production isolation. Ask the owner when no delegation covers the step, or the step adds, drops or changes an approved outcome.
 
+{{ if (includeTemplate "agent_kit_config" . | fromJson).enabled -}}
+policy-document runs stay on the Rust engine: the kit's `workflows` command refuses the program (`host-invalid-response`, "describe answer `capture` is not supported"). Use the commands in the engine skill's section "Runs still on the Rust engine", whatever the engine skill's other sections say.
+
+{{ end -}}
 Action/full show arms mutation; status/compact, monitor, list and history do not.
 Re-observe after each transition. Use full show as helper stdin, not a bounded view.
 Parse workflow envelopes even on failure; only completed means success.

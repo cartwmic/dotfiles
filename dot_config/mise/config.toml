@@ -127,6 +127,9 @@ shellcheck = "latest"
 # =============================================================================
 [env]
 # mise will manage PATH automatically
+# Keeps the kit's wrapper folder (`workflows`, and a `lean-change` that runs the kit's change program) ahead of the Rust `lean-change` shim in shells where
+# mise is active. A folder that does not exist (the kit is not enabled here) is a harmless extra PATH entry; see ~/.zshenv.
+_.path = ["{{ env.HOME }}/.local/share/agent-kit/bin"]
 
 # =============================================================================
 # Custom Installation Tasks

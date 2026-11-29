@@ -1,0 +1,142 @@
+"""The kit's `workflows` and `lean-change` wrappers: what a caller types is what the kit gets, with the catalog and settings file filled in.
+
+The wrappers and their lib are copied from the source into a throwaway HOME and run under `env -i` with a fake node that writes its command line and
+standard input to a file, so nothing here needs the kit or a real node. Needs sh.
+"""
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+KIT = REPO / "dot_local/share/agent-kit"
+FLAG = "--disable-warning=ExperimentalWarning"
+FAKE_NODE = """#!/bin/sh
+if [ "$1" = "-p" ]; then echo 22.19.0; exit 0; fi
+{ for a in "$@"; do echo "$a"; done; echo "stdin: $(cat)"; } > "$FAKE_NODE_LOG"
+"""
+
+
+class Rig:
+    def __init__(self, test):
+        tmp = tempfile.TemporaryDirectory()
+        test.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.home = self.root / "home"
+        base = self.home / ".local/share/agent-kit"
+        (base / "bin").mkdir(parents=True)
+        (base / "libexec").mkdir()
+        shutil.copy(KIT / "libexec/kit.sh", base / "libexec/kit.sh")
+        for name in ("workflows", "lean-change"):
+            shutil.copy(KIT / "bin" / ("executable_" + name), base / "bin" / name)
+            (base / "bin" / name).chmod(0o755)
+        self.dist = base / "node_modules/@cartwmic/agent-kit/dist/workflows"
+        (self.dist / "change").mkdir(parents=True)
+        (self.dist / "cli.js").write_text("// fake\n")
+        (self.dist / "change/main.js").write_text("// fake\n")
+        self.node = self.root / "node"
+        self.node.write_text(FAKE_NODE)
+        self.node.chmod(self.node.stat().st_mode | stat.S_IXUSR)
+        self.log = self.root / "node.log"
+        self.base = base
+
+    def run(self, name, *args, stdin=""):
+        env = {"HOME": str(self.home), "AGENT_KIT_NODE": str(self.node), "FAKE_NODE_LOG": str(self.log), "PATH": "/usr/bin:/bin"}
+        done = subprocess.run([str(self.base / "bin" / name), *args], input=stdin, capture_output=True, text=True, env=env, timeout=60)
+        lines = self.log.read_text().splitlines() if self.log.exists() else []
+        return done, lines
+
+
+class Wrappers(unittest.TestCase):
+    def test_workflows_gives_the_kit_what_the_caller_typed_with_the_catalog_and_settings_filled_in(self):
+        rig = Rig(self)
+        db = str(rig.home / ".local/share/workflows/catalog.db")
+        cfg = str(rig.home / ".config/workflows/workflows.toml")
+        program = str(rig.dist / "cli.js")
+        cases = [
+            ("neither given", ["show", "R1"], ["--database", db, "--config", cfg, "show", "R1"]),
+            ("database given", ["--database", "/x/a.db", "list"], ["--config", cfg, "--database", "/x/a.db", "list"]),
+            ("database given with =", ["list", "--database=/x/a.db"], ["--config", cfg, "list", "--database=/x/a.db"]),
+            ("config given", ["--config", "/x/c.toml", "list"], ["--database", db, "--config", "/x/c.toml", "list"]),
+            ("config given with =", ["list", "--config=/x/c.toml"], ["--database", db, "list", "--config=/x/c.toml"]),
+            ("both given", ["--database", "/x/a.db", "--config", "/x/c.toml", "list"], ["--database", "/x/a.db", "--config", "/x/c.toml", "list"]),
+            ("a flag name after --", ["list", "--", "--database"], ["--database", db, "--config", cfg, "list", "--", "--database"]),
+        ]
+        for label, args, expected in cases:
+            with self.subTest(label):
+                done, lines = rig.run("workflows", *args)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(lines[:-1], [FLAG, program, *expected])
+
+    def test_workflows_makes_the_default_catalog_folder_and_leaves_a_given_one_alone(self):
+        rig = Rig(self)
+        rig.run("workflows", "--database", str(rig.root / "elsewhere/a.db"), "list")
+        self.assertFalse((rig.home / ".local/share/workflows").exists())
+        rig.run("workflows", "list")
+        self.assertTrue((rig.home / ".local/share/workflows").is_dir())
+
+    def test_lean_change_runs_the_kits_change_program_with_its_arguments_and_standard_input(self):
+        rig = Rig(self)
+        done, lines = rig.run("lean-change", "verify", "--runner", "kgate", stdin="{}")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(lines, [FLAG, str(rig.dist / "change/main.js"), "verify", "--runner", "kgate", "stdin: {}"])
+
+    def test_a_wrapper_linked_under_another_path_finds_the_kit(self):
+        rig = Rig(self)
+        link = rig.root / "elsewhere" / "lean-change"
+        link.parent.mkdir()
+        link.symlink_to(rig.base / "bin" / "lean-change")
+        env = {"HOME": str(rig.home), "AGENT_KIT_NODE": str(rig.node), "FAKE_NODE_LOG": str(rig.log), "PATH": "/usr/bin:/bin"}
+        done = subprocess.run([str(link), "verify"], capture_output=True, text=True, env=env, timeout=60, stdin=subprocess.DEVNULL)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(rig.log.read_text().splitlines()[:3], [FLAG, str(rig.dist / "change/main.js"), "verify"])
+
+    def test_a_missing_kit_install_is_exit_3_naming_the_missing_file(self):
+        rig = Rig(self)
+        (rig.dist / "change/main.js").unlink()
+        done, _ = rig.run("lean-change")
+        self.assertEqual(done.returncode, 3)
+        self.assertIn("change/main.js", done.stderr)
+
+
+    def test_a_refusal_leaves_one_json_line_in_the_wrapper_log(self):
+        import json
+        rig = Rig(self)
+        (rig.dist / "cli.js").unlink()
+        (rig.dist / "change/main.js").unlink()
+        for name in ("workflows", "lean-change"):
+            rig.run(name, "list")
+        lines = (rig.home / ".local/state/agent-kit/wrapper.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        records = [json.loads(l) for l in lines]
+        self.assertEqual([r["wrapper"] for r in records], ["workflows", "lean-change"])
+        for r in records:
+            self.assertEqual(r["outcome"], "refused")
+            self.assertRegex(r["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertIn("cli.js", records[0]["reason"])
+        self.assertIn("change/main.js", records[1]["reason"])
+
+    def test_an_old_node_is_refused_and_logged(self):
+        import json
+        rig = Rig(self)
+        rig.node.write_text("#!/bin/sh\necho 20.1.0\n")
+        done, _ = rig.run("workflows", "list")
+        self.assertEqual(done.returncode, 3)
+        self.assertIn("too old", json.loads((rig.home / ".local/state/agent-kit/wrapper.jsonl").read_text().splitlines()[0])["reason"])
+
+    def test_a_log_that_cannot_be_written_never_changes_the_exit(self):
+        rig = Rig(self)
+        (rig.dist / "cli.js").unlink()
+        blocker = rig.root / "blocker"
+        blocker.write_text("a file, not a folder")
+        env = {"HOME": str(rig.home), "AGENT_KIT_NODE": str(rig.node), "FAKE_NODE_LOG": str(rig.log), "PATH": "/usr/bin:/bin", "XDG_STATE_HOME": str(blocker)}
+        done = subprocess.run([str(rig.base / "bin" / "workflows"), "list"], capture_output=True, text=True, env=env, timeout=60, stdin=subprocess.DEVNULL)
+        self.assertEqual(done.returncode, 3)
+        self.assertIn("cli.js", done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

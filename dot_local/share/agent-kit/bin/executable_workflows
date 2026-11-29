@@ -1,0 +1,24 @@
+#!/bin/sh
+# workflows: the agent-kit workflows command. It has no default for its catalog or settings file, so this fills in
+# --database (~/.local/share/workflows/catalog.db) and --config (~/.config/workflows/workflows.toml) unless the caller gave them.
+name=workflows
+. "${AGENT_KIT:-$HOME/.local/share/agent-kit}/libexec/kit.sh"
+kit_node
+kit_program workflows/cli.js
+database=missing
+config=missing
+for arg in "$@"; do
+  case "$arg" in
+    --) break ;;
+    --database | --database=*) database=given ;;
+    --config | --config=*) config=given ;;
+  esac
+done
+if [ "$config" = missing ]; then
+  set -- --config "$HOME/.config/workflows/workflows.toml" "$@"
+fi
+if [ "$database" = missing ]; then
+  mkdir -p "$HOME/.local/share/workflows"
+  set -- --database "$HOME/.local/share/workflows/catalog.db" "$@"
+fi
+exec "$node" --disable-warning=ExperimentalWarning "$program" "$@"

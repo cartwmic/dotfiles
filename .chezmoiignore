@@ -140,6 +140,12 @@ bin/**
 .local/share/agent-harness/canonical/skills/creating-formal-verification/**
 {{- end }}
 
+{{- if ne .profile "personal" }}
+# status-page: personal only (docs/profiles.md). Its feed reads the coordinator ledger and writes to the owner's page service, and the work machine has neither.
+.local/share/agent-harness/canonical/skills/status-page
+.local/share/agent-harness/canonical/skills/status-page/**
+{{- end }}
+
 {{- if and (ne .profile "termux") (ne .profile "personal") }}
 # SSH key provision is termux + personal only; the homelab credential is
 # personal infrastructure and must not land on a work machine.
@@ -185,6 +191,10 @@ Library/LaunchAgents/local.agent-events.plist
 # pin files deploy everywhere; without the setting there is no install, so the wrapper exits 3. A bad agentKit value fails this render.
 65_agent_kit_install.sh
 .local/user_scripts/agent_kit_bump.py
+# The kit's workflows commands (the `workflows` and `lean-change` wrappers, their shared lib and the settings file) need the install too.
+.local/share/agent-kit/bin
+.local/share/agent-kit/libexec
+.config/workflows
 {{- end }}
 
 {{- if and (ne .chezmoi.os "darwin") (ne .chezmoi.os "linux") }}
