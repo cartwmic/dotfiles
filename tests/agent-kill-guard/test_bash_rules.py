@@ -634,6 +634,10 @@ class IssueBody(unittest.TestCase):
         api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=SECRETVALUE", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
         self.assertNotIn("SECRETVALUE", json.dumps(api[1].log))
 
+    def test_the_api_route_refusal_teaches_the_expected_exit_too(self):
+        api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=t", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
+        self.assertIn("`claims ran --expect-exit N -- <cmd>`", api[1])
+
 
 class PublicComment(unittest.TestCase):
     """A comment or review that carries text goes through `public-text-check` first, unless its repository is known to be private."""
