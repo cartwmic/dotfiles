@@ -371,6 +371,7 @@ class Record:
         self.rerun_going = rerun_going   # the verdict is an earlier attempt, and a rerun of its run is going
         self.tree, self.line, self.issue = tree, line, issue   # journal only: the tip's tree, its line number, a flake's issue
         self.run_id, self.attempt = run_id, attempt   # GitHub only: the run and the attempt that gave the verdict
+        self.scoped = False   # a pass given by a pull request's run on the same tree, not by a run of main on the commit
 
     def by_tree(self, sha):
         """This pass, read as the verdict of another commit `sha` with the same tree."""
@@ -941,6 +942,8 @@ class PrTreePasses:
     def __init__(self, spec):
         self.repo, self.workflow = spec["github"], spec["workflow"]
         self.used = []   # one row per pass given, for the log
+        self.reds = []   # one row per red main run found on a tree a pull request had passed, for the log and the output
+        self.seen_reds = set()
 
     def merged_pull(self, sha, tree):
         for pull in gh(["api", f"repos/{self.repo}/commits/{sha}/pulls"]):
@@ -969,13 +972,19 @@ class PrTreePasses:
         now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.used.append({"sha": sha, "pr": number, "head": head, "run": run["databaseId"], "tree": tree,
                           "check_minutes": self.minutes(head_at, run["updatedAt"]), "merge_to_answer_minutes": self.minutes(merged_at, now)})
-        return Record(sha, "pass", f"run {run['databaseId']} on pull request #{number} head {head[:7]} (same tree)", tree=tree, run_id=run["databaseId"])
+        rec = Record(sha, "pass", f"run {run['databaseId']} on pull request #{number} head {head[:7]} (same tree)", tree=tree, run_id=run["databaseId"])
+        rec.scoped = True
+        return rec
 
-    def passed_before_red(self, sha):
-        """The row for a commit whose main run failed but whose tree a pull request run had passed, or None."""
-        found = self.merged_pull(sha, tree_of(self.repo, sha))
+    def note_red(self, sha, tree):
+        """Record a commit whose main run failed when a pull request run had passed its tree."""
+        if sha in self.seen_reds:
+            return
+        self.seen_reds.add(sha)
+        found = self.merged_pull(sha, tree)
         run = self.newest_run(found[1]) if found else None
-        return {"sha": sha, "pr": found[0], "head": found[1], "run": run["databaseId"]} if run and run["conclusion"] == "success" else None
+        if run and run["conclusion"] == "success":
+            self.reds.append({"sha": sha, "pr": found[0], "head": found[1], "run": run["databaseId"]})
 
 
 def verdict_of(sha, tree, verdicts, trees):
@@ -1013,14 +1022,22 @@ def first_parent_walk(repo, tip, verdicts, trees=None):
     commit take the pass of another tip with the same tree.
     """
     trees = trees or {}
-    walked, pending, cur = [], set(verdicts), tip
+    walked, pending, cur, scoped = [], set(verdicts), tip, []
     while pending and cur and len(walked) < WALK_CAP:
         c = gh(["api", f"repos/{repo}/commits/{cur}", "--cache", "1h"])   # a commit never changes, so the 1-hour cache is exact
-        rec = verdict_of(cur, c["commit"].get("tree", {}).get("sha"), verdicts, trees)
+        tree = c["commit"].get("tree", {}).get("sha")
+        rec = verdict_of(cur, tree, verdicts, trees)
         walked.append((cur, c["commit"]["message"].split("\n")[0], rec))
         pending.discard(cur)
+        if rec and rec.verdict == "fail" and isinstance(trees, PrTreePasses):
+            trees.note_red(cur, tree)
+            for i in scoped:
+                walked[i] = (walked[i][0], walked[i][1], None)
+            scoped = []
         if rec and rec.verdict == "pass":
-            return walked
+            if not rec.scoped:
+                return walked
+            scoped.append(len(walked) - 1)
         parents = c.get("parents") or []
         cur = parents[0]["sha"] if parents else None
     if pending:
@@ -1592,8 +1609,8 @@ def assess(name, repo, verdicts, going, noun="run", tip_only=False, trees=None, 
     hits = [i for i, (_, _, rec) in enumerate(walked) if rec and rec.verdict not in UNPROVEN]
     newest = walked[hits[0]] if hits else None
     newest_red = newest[0] if newest and newest[2].verdict == "fail" else None
-    if newest_red and isinstance(trees, PrTreePasses) and log is not None:
-        log["red_on_scoped_green"] = trees.passed_before_red(newest_red)
+    if isinstance(trees, PrTreePasses) and log is not None:
+        log["red_on_scoped_green"] = trees.reds
     hidden = []
     if hidden_since(spec) and log is not None:
         if newest_red and pr is None:
@@ -1601,6 +1618,8 @@ def assess(name, repo, verdicts, going, noun="run", tip_only=False, trees=None, 
         else:
             hidden = hidden_reds(spec, tip, verdicts.newest_created, newest_red, log)
     code, lines = verdict_lines(name, tip, walked, hits, going, noun, tip_only)
+    if isinstance(trees, PrTreePasses):
+        lines += [f"  red on a scoped-green tree: main's run failed on {r['sha'][:7]}, which pull request #{r['pr']} had passed; widen scripts/ci-scope-rules.toml" for r in trees.reds]
     if hidden:
         way, advice = quicker_way(spec, [rec for _, rec, _ in hidden], verdicts.unfinished)
         if log is not None:
@@ -2229,7 +2248,7 @@ def log_gitea(name, spec, action, pr, started, code, lines, rec):
     append_log(gitea_log_path(), row)
 
 
-def green_containing(name, sha, tree_passes=None):
+def green_containing(name, sha, tree_passes=None, scoped_reds=None):
     """(exit code, lines, answer sha or None): is there a main commit whose own run finished green and that contains `sha`?
 
     Main's newest green commit is the only candidate worth asking about: any older green commit is an ancestor of it and contains less.
@@ -2242,7 +2261,9 @@ def green_containing(name, sha, tree_passes=None):
         if tree_passes is not None and trees is not None:
             trees.used = tree_passes
         walked = first_parent_walk(repo, main_tip(repo), verdicts, trees)
-        green = walked[-1] if walked and walked[-1][2] and walked[-1][2].verdict == "pass" else None
+        if scoped_reds is not None and trees is not None:
+            scoped_reds.extend(trees.reds)
+        green = next((w for w in walked if w[2] and w[2].verdict == "pass"), None)
         if green is None:
             return 1, [f"{name}: NO  no main commit has a finished green run" + ("; a run is going" if going else "") + f", so none contains {sha[:7]}"], None
         found, _, rec = green
@@ -2284,12 +2305,12 @@ def contains_main(argv):
         append_log(hidden_log_path(), {"ts": utc(started), "duration_ms": round((time.time() - started) * 1000), "repo": (spec.get("github") or spec.get("gitea")) if spec else None,
                                        "action": "contains", "contains": " ".join(argv)[:120], "answer": None, "verdict": "USAGE", "exit": 2, "reads": READS[0]})
         return 2
-    tree_passes = []
-    code, lines, found = green_containing(name, sha, tree_passes)
+    tree_passes, scoped_reds = [], []
+    code, lines, found = green_containing(name, sha, tree_passes, scoped_reds)
     print("\n".join(lines))
     append_log(hidden_log_path(), {"ts": utc(started), "duration_ms": round((time.time() - started) * 1000), "repo": spec["github"], "action": "contains",
                                    "contains": sha, "answer": found, "verdict": "GREEN" if code == 0 else "ERROR" if code == 2 or "ERROR" in lines[0] else "NO",
-                                   "exit": code, "reads": READS[0], "tree_pass": tree_passes})
+                                   "exit": code, "reads": READS[0], "tree_pass": tree_passes, "red_on_scoped_green": scoped_reds})
     return code
 
 

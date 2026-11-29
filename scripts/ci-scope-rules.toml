@@ -16,7 +16,7 @@ paths = [
 ]
 
 [skill_walkers]
-suites = ["tests/t3-hub#test_t3_hub.SkillRequiresTest", "tests/cursor", "tests/sync-harness-skills"]
+suites = ["tests/t3-hub#test_t3_hub.SkillRequiresTest", "tests/cursor", "tests/sync-harness-skills", "tests/profiles", "tests/design-principles"]
 
 [skill_code]
 suites = ["tests/skill-scripts", "tests/distilling-requirements", "tests/deriving-readable-docs"]

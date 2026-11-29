@@ -72,9 +72,10 @@ def explain(all_suites, chosen, reasons):
     whole = {s.split("#")[0] for s in chosen if "#" not in s}
     run = [s for s in all_suites if s in whole]
     classes = sorted(s for s in chosen if "#" in s)
-    lines = [f"ci-scope: {len(run) + len(classes)} of {len(all_suites)} suites selected, {len(all_suites) - len(run)} skipped"]
+    skipped = [s for s in all_suites if s not in whole and s not in {c.split("#")[0] for c in classes}]
+    lines = [f"ci-scope: {len(run) + len(classes)} of {len(all_suites)} suites selected, {len(skipped)} skipped"]
     lines += [f"  {why}: {', '.join(suites) or 'nothing more'}" for why, suites in reasons]
-    lines.append("  skipped: " + ", ".join(s for s in all_suites if s not in whole))
+    lines.append("  skipped: " + ", ".join(skipped))
     return lines
 
 

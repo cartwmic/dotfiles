@@ -39,6 +39,9 @@ class SelectTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(picked(*diff), want)
 
+    def test_a_skill_text_edit_selects_the_suites_that_scan_every_file_of_the_harness(self):
+        self.assertLessEqual({"tests/profiles", "tests/design-principles"}, picked(("M", SKILLS + "hill-climb/SKILL.md")))
+
     def test_everything_else_selects_the_whole_suite(self):
         cases = {
             "a path no row lists": [("M", "dot_zshenv")],

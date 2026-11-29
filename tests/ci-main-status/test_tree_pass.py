@@ -16,6 +16,7 @@ class TreePass(Fixture):
         git(self.src, "switch", "-q", "-c", "pr", self.c3)
         self.head = self.edit("pr", "same")
         git(self.src, "switch", "-q", "main")
+        self.below = self.edit("main", "below")
         self.squash = self.edit("main", "same")
         self.pull = {"number": PR, "merge_commit_sha": self.squash, "merged_at": "2026-11-11T10:00:00Z", "head": {"sha": self.head}}
         self.commit_pulls = {self.squash: [self.pull]}
@@ -83,12 +84,31 @@ class TreePass(Fixture):
         rc, out = self.contains()
         self.assertEqual(rc, 1, out)
 
+    def test_a_merge_above_a_red_main_run_is_not_tested_by_a_pull_request_that_ran_fewer_suites(self):
+        self.main_runs.insert(0, run(2, self.below, "failure", age=3))
+        rc, out = self.tip()
+        self.assertEqual(rc, 1, out)
+        self.assertIn(self.below[:7], out)
+        rc, out = self.contains()
+        self.assertEqual(rc, 1, out)
+
+    def test_a_red_main_run_on_a_tree_a_pull_request_passed_is_logged_and_said(self):
+        self.main_runs.insert(0, run(2, self.squash, "failure", age=3))
+        rc, out = self.tip()
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"red on a scoped-green tree: main's run failed on {self.squash[:7]}, which pull request #{PR} had passed", out)
+
     def test_the_log_carries_the_minutes_and_a_red_main_on_a_scoped_green_tree(self):
         self.contains()
         row = self.log_rows()[-1]["tree_pass"][0]
         self.assertEqual((row["pr"], row["head"], row["run"], row["check_minutes"]), (PR, self.head, 10, 15000.5))
         self.assertGreater(row["merge_to_answer_minutes"], 0)
+        self.tip()
+        self.assertEqual(self.log_rows()[-1]["tree_pass"][0]["run"], 10)
         self.main_runs.insert(0, run(2, self.squash, "failure", age=3))
         self.tip()
-        red = [r for r in self.log_rows() if r.get("red_on_scoped_green")][-1]["red_on_scoped_green"]
+        red = [r for r in self.log_rows() if r.get("red_on_scoped_green")][-1]["red_on_scoped_green"][0]
         self.assertEqual((red["sha"], red["pr"], red["head"]), (self.squash, PR, self.head))
+        self.assertEqual(self.log_rows()[-1]["red_on_scoped_green"], [red])
+        self.contains()
+        self.assertEqual(self.log_rows()[-1]["red_on_scoped_green"], [red])
