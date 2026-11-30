@@ -21,6 +21,7 @@ class TestChanged(unittest.TestCase):
             (self.root / "scripts").mkdir(exist_ok=True)
             shutil.copy(REPO / "scripts" / name, self.root / "scripts" / name)
         (self.root / "scripts/ci-linux.sh").write_text(RUNNER)
+        (self.root / "scripts/test-changed-seconds.txt").write_text("# comment\ntests/slowpoke 90\ntests/alpha 5\n")
         files = {
             "dot_local/bin/executable_alpha-tool": "#!/usr/bin/env python3\nprint(1)\n",
             "dot_local/bin/executable_orphan": "#!/bin/sh\n:\n",
@@ -76,6 +77,31 @@ class TestChanged(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("tools/gamma", r.stdout)
         self.assertIn("tests/heavy", r.stdout)
+
+    def test_a_selected_suite_over_the_limit_is_skipped_and_named_and_slow_runs_it(self):
+        (self.root / "tests/slowpoke").mkdir()
+        (self.root / "tests/slowpoke/test_slow.py").write_text(FAIL)
+        (self.root / "scripts/ci-linux.sh").write_text(RUNNER.replace("tests/beta", "tests/beta \\\n  tests/slowpoke"))
+        subprocess.run(["git", "add", "-A"], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "slowpoke"], cwd=self.root, check=True)
+        (self.root / "tests/slowpoke/test_slow.py").write_text(FAIL + "# edited\n")
+        skipped = self.run_it("main")
+        self.assertEqual(skipped.returncode, 0, skipped.stdout + skipped.stderr)
+        self.assertIn("skipped, slow (90 s alone): tests/slowpoke; --slow runs it", skipped.stdout)
+        self.assertIn("1 suite(s) selected, 0 run, 1 skipped as slow", skipped.stdout)
+        ran = self.run_it("--slow", "main")
+        self.assertEqual(ran.returncode, 1, ran.stdout + ran.stderr)
+        self.assertIn("marker-from-bad", ran.stdout + ran.stderr)
+
+    def test_every_suite_in_the_seconds_file_is_a_suite_the_ci_runner_runs(self):
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        loader = SourceFileLoader("test_changed", str(REPO / "scripts/test-changed"))
+        mod = module_from_spec(spec_from_loader("test_changed", loader))
+        loader.exec_module(mod)
+        suites = mod.ci_suites((REPO / "scripts/ci-linux.sh").read_text())
+        seconds = mod.suite_seconds((REPO / "scripts/test-changed-seconds.txt").read_text())
+        self.assertEqual(sorted(set(seconds) - set(suites)), [])
 
     def test_the_real_ci_runner_lists_suites_this_script_can_read(self):
         from importlib.machinery import SourceFileLoader

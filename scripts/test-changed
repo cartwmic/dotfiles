@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test-changed [--list] [BASE]: run the Python suites a change can affect. The command to run while iterating; scripts/ci-linux.sh stays the merge check.
+"""test-changed [--list] [--slow] [BASE]: run the Python suites a change can affect. The command to run while iterating; scripts/ci-linux.sh stays the merge check.
 
 The change is what differs from BASE's merge-base with HEAD (BASE defaults to origin/main): committed, staged, unstaged and untracked files. A suite runs when
   - a changed file is inside the suite's folder (a test or a fixture), or
@@ -8,6 +8,7 @@ The change is what differs from BASE's merge-base with HEAD (BASE defaults to or
 The suites and how they run are read from scripts/ci-linux.sh's ci-par call, so a suite added there is picked up without a second list.
 
 A changed file that no suite folder holds and no test names is printed: nothing here can notice it, only scripts/ci-linux.sh may (or nothing does).
+A selected suite that takes over 45 s alone (scripts/test-changed-seconds.txt) is skipped and printed with its seconds; --slow runs it too.
 Not run here, printed when selected: tests/kgate and tests/pi-mcp-lazy (they have a timing-bound set that ci-linux.sh runs apart), and the node tests.
 --list prints the selection and runs nothing. Exit 0 when every selected suite passes (or none is selected), 1 when one fails.
 """
@@ -20,6 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 APART = ("tests/kgate", "tests/pi-mcp-lazy")
+SLOW_OVER = 45
 
 
 def git(*args, cwd=ROOT):
@@ -59,6 +61,12 @@ def ci_suites(runner_text):
     return suites
 
 
+def suite_seconds(text):
+    """{folder: seconds} from scripts/test-changed-seconds.txt; a folder not in it is fast."""
+    rows = [line.split() for line in text.splitlines() if line.strip() and not line.startswith("#")]
+    return {folder: float(seconds) for folder, seconds in rows}
+
+
 def test_files(folder, cwd, cache={}):
     key = (str(cwd), folder)
     if key not in cache:
@@ -87,21 +95,25 @@ def select(changed, suites, cwd=ROOT, name_pattern=name_pattern):
 
 
 def main(argv):
-    listing = "--list" in argv
-    rest = [a for a in argv if a != "--list"]
+    listing, slow = "--list" in argv, "--slow" in argv
+    rest = [a for a in argv if a not in ("--list", "--slow")]
     base = rest[0] if rest else "origin/main"
     suites = ci_suites((ROOT / "scripts/ci-linux.sh").read_text())
     folders, why, unplaced = select(changed_files(base), suites)
-    run = [f for f in folders if f not in APART]
+    seconds = suite_seconds((ROOT / "scripts/test-changed-seconds.txt").read_text())
+    skipped = [f for f in folders if seconds.get(f, 0) > SLOW_OVER and not slow]
+    run = [f for f in folders if f not in APART and f not in skipped]
     for folder in folders:
         paths = sorted(why[folder])
         print("%-44s %s%s" % (folder, ", ".join(paths[:3]), " (+%d)" % (len(paths) - 3) if len(paths) > 3 else ""))
+    for folder in skipped:
+        print("skipped, slow (%d s alone): %s; --slow runs it" % (seconds[folder], folder))
     for folder in folders:
         if folder in APART:
             print("not run here: %s (scripts/ci-linux.sh runs it)" % folder)
     for path in unplaced:
         print("no suite holds or names it: %s" % path)
-    print("test-changed: %d suite(s) selected, %d run" % (len(folders), len(run)))
+    print("test-changed: %d suite(s) selected, %d run, %d skipped as slow" % (len(folders), len(run), len(skipped)))
     if listing or not run:
         return 0
     env = dict(os.environ)
