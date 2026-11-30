@@ -8,11 +8,19 @@ name: CI
 # Every test file (test_*.py, *_test.py, *.test.ts/mjs/js, *.spec.*) is run by this workflow or scripts/ci-linux.sh, or named with its reason in
 # scripts/ci-not-run.txt; tests/ci-coverage (scripts/check-ci-coverage.py) fails on one that is neither.
 #
-# Every pull request run and every workflow_dispatch run runs `tests`, `release-pins` and `mise-tests`. A push to main runs them too, except
+# A pull request runs the suites its change can affect, not the whole suite: the `tests` job runs `scripts/test-changed --ci <base>`, which selects the suites by the
+# rule it prints (scripts/test-changed --list) and prints the suites it left out. Where it cannot map the change (a CI file, tests/support, a file no suite names, a suite only
+# the whole check runs, an empty selection, an unreadable diff) it runs the whole suite, scripts/ci-linux.sh, and says why on a `!! WHOLE SUITE` line. A push to main and every
+# workflow_dispatch run still run the whole suite, so main catches what a selection missed, and a red main blocks merges through `ci-main-status --merge-gate`.
+# This rests on the owner's standing grant: "do not force yourself to slow down because if ci. in fact don't even run it. intelligently run what needs to be ran based off the
+# pr and merge accordingly. this is a standing grant until the tests themselves are all under a minute". While the whole suite takes over a minute, a pull request waits on the
+# selection. When the whole suite and the pull request check are both under a minute, turn the switch off and the whole suite runs on every pull request.
+# THE SWITCH (one command each way): `gh variable set CI_FULL_ON_PR --body true` makes every pull request run the whole suite; `gh variable delete CI_FULL_ON_PR` puts the selection back.
+# Every workflow_dispatch run runs `tests`, `release-pins` and `mise-tests`. A push to main runs them too, except
 # when job `plan` finds that a pull_request run already passed the whole suite on the same git tree (scripts/ci-reuse.py): then `tests` and
-# `mise-tests` are skipped and `release-pins`, which reads outside state, still runs. So one merge costs one full run, not two. Any doubt in
-# `plan` (no record, a gh failure, a re-run attempt) runs the suite. The way back: delete job `plan` and the two `needs`/`if` lines it feeds. The macOS job has
-# no path filter: a path list goes stale, and a filtered required check hangs as "expected".
+# `mise-tests` are skipped and `release-pins`, which reads outside state, still runs. Only a pull request that ran the whole suite (a fallback, or the switch on) leaves that record,
+# so a selected run never lets main skip. Any doubt in `plan` (no record, a gh failure, a re-run attempt) runs the suite. The way back for `plan`: delete job `plan` and the two `needs`/`if` lines it feeds.
+# The macOS job has no path filter: a path list goes stale, and a filtered required check hangs as "expected".
 # Branch protection requires `tests` and `mise-tests`, so a red `mise-tests` blocks a merge. `release-pins` is not required.
 # `~/.local/bin/ci-main-status` (source: dot_local/bin/executable_ci-main-status) reads the main runs.
 
@@ -109,8 +117,21 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: python3 scripts/check-refusal-log.py --base "$BASE_SHA"
-      - name: "Linux checks: scripts/ci-linux.sh (the node tests, then every Linux Python suite via scripts/ci-par.py)"
-        run: scripts/ci-linux.sh
+      # Its name starts with "Linux checks": ci-main-status reads the FAIL lines of a failed step by that name.
+      - name: "Linux checks: the suites a pull request can affect (scripts/test-changed --ci), else the whole suite (scripts/ci-linux.sh: the node tests, then every Linux Python suite via scripts/ci-par.py)"
+        id: checks
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FULL_ON_PR: ${{ vars.CI_FULL_ON_PR }} # the switch: `true` runs the whole suite on every pull request
+        run: |
+          if [ "$EVENT" = pull_request ] && [ "$FULL_ON_PR" != true ]; then
+            python3 scripts/test-changed --ci "$BASE_SHA"
+          else
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+            echo "reason=${EVENT} run, or the switch CI_FULL_ON_PR is on" >> "$GITHUB_OUTPUT"
+            scripts/ci-linux.sh
+          fi
       # A pull request that changes what a Python script does needs a test that notices each changed hunk (dotfiles#641: two fix
       # commits added tests, none for the loop rule they rewrote, and review round 2 found the regression there). It undoes each hunk
       # in a copy of HEAD and runs the tests that name the script. Its own unit suite is tests/untested-hunks-check. After the suites,
@@ -133,16 +154,16 @@ jobs:
           path: ${{ runner.temp }}/state/check-untested-hunks/log.jsonl
           if-no-files-found: warn
       # The record that lets the push to main skip a second run of this tree (job `plan`, scripts/ci-reuse.py): an artifact whose name is the tree this run tested.
-      # It comes last and only after every step passed, on a pull request, so a failed or partial run leaves none. `mise-tests` is checked by `plan` itself.
+      # It comes last and only after every step passed, on a pull request that ran the whole suite (not a selection), so a failed, partial or selected run leaves none. `mise-tests` is checked by `plan` itself.
       - name: "Record the tree this run passed in full"
         id: tested_tree
-        if: ${{ success() && github.event_name == 'pull_request' }}
+        if: ${{ success() && github.event_name == 'pull_request' && steps.checks.outputs.mode == 'full' }}
         run: |
           tree=$(git rev-parse 'HEAD^{tree}')
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
           echo "$tree" > "$RUNNER_TEMP/tested-tree"
       - name: "Keep the record (artifact tested-tree-<tree>)"
-        if: ${{ success() && github.event_name == 'pull_request' }}
+        if: ${{ success() && github.event_name == 'pull_request' && steps.checks.outputs.mode == 'full' }}
         uses: actions/upload-artifact@v7
         with:
           name: tested-tree-${{ steps.tested_tree.outputs.tree }}

@@ -129,6 +129,7 @@ python3 scripts/ci-par.py \
   tests/release-skills \
   tests/repo-settings-check \
   tests/ci-reuse \
+  tests/pr-gate-time \
   tests/pr-body-check \
   tests/pr-open \
   tests/pr-redact \
