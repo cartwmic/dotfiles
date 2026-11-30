@@ -26,7 +26,7 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, d3-probe-base]
   push:
     branches: [main]
   workflow_dispatch:
