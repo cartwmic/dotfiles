@@ -247,16 +247,18 @@ if [ -z "${KGATE_SCRIPT:-}" ]; then
   kgate_script_dir=$(dirname "$KGATE_SCRIPT")
   trap 'rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir"' EXIT
 fi
+. scripts/ci-wait.sh   # ci_wait: a run outside ci-par prints ci-par's FAIL line when it fails, so the merge gate sees it
 kgate_timing=tests/kgate/timing-bound.txt   # test ids, one a line
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")
 echo "[ci-linux] per-suite logs: $logs"
 kgate_timing_ids=$(cat "$kgate_timing")
+started=$(date +%s)
 (cd tests/kgate && exec python3 -m unittest -v $kgate_timing_ids) >"$logs/kgate.log" 2>&1 &
 kgate_pid=$!
 python3 -m unittest discover -s tests/pi-mcp-lazy -v >"$logs/pi-mcp-lazy.log" 2>&1 &
 lazy_pid=$!
-wait "$kgate_pid" || status=1
-wait "$lazy_pid" || status=1
+ci_wait tests/kgate "$kgate_pid" "$started"
+ci_wait tests/pi-mcp-lazy "$lazy_pid" "$started"
 python3 scripts/ci-par.py --shards 4 tests/kgate --hold-file "$kgate_timing" || status=1
 cat "$logs/kgate.log" "$logs/pi-mcp-lazy.log"
 exit "$status"
