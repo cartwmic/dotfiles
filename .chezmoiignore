@@ -196,6 +196,9 @@ Library/LaunchAgents/local.agent-events.plist
 .local/share/agent-kit/bin
 .local/share/agent-kit/libexec
 .config/workflows
+# Their links in ~/.local/bin: that folder is on the PATH the agent harness kept from its own start, which the kit's folder is not (it did not exist then).
+.local/bin/change
+.local/bin/workflows
 # The kit's change skill, and the mise file that keeps the Rust `lean-change` off PATH where the kit is.
 .local/share/agent-harness/canonical/skills/using-change
 .config/mise/conf.d/agent-kit.toml

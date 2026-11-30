@@ -13,6 +13,8 @@ The agent harness (T3 Code) reads PATH once, at start, by running the login shel
 
 Full activation also put every tool's real folder ahead of `~/.zshenv`'s `op` shim, so the guard shim never ran in those sessions. In the command form `private_dot_zshrc.tmpl` puts the op shim and the gh wrapper first again, as `~/.zshenv` and `~/.zprofile` do. In a person's terminal `dot_config/mise/conf.d/op-shim.toml` does it (`_.path`, as `~/.config/mise/conf.d/gh-wrapper.toml` does for the wrapper), so an agent started from a terminal inherits the guard first too.
 
+The kit's `change` and `workflows` wrappers (`~/.local/share/agent-kit/bin`, personal profile) are a different case. The harness reads PATH once, when it starts. If the kit folder did not exist yet, the kept PATH never names it, and no zshrc line fixes that for sessions the running harness opens (measured 30 Nov: `command -v change` printed nothing in a seat's Bash tool). `~/.local/bin` is on the kept PATH, so chezmoi links `change` and `workflows` there (`dot_local/bin/symlink_change.tmpl`, `symlink_workflows.tmpl`; the same place `coordinator` is linked). `tests/agent-kit-switch/test_gate.py` covers the gate and the link targets.
+
 ## What it costs and what it changes
 
 - A call through a shim starts `mise` first. Measured on the agent host over several runs of 30 calls each, the same version run both ways: `bookends-check --version` took 2 to 7 ms from its install folder and 40 to 70 ms through its shim; `node -e 0` took 65 to 80 ms and 95 to 145 ms. A shim adds roughly 30 to 70 ms a call, and the figures move with the load on the host, so a single run will not repeat these numbers exactly.
