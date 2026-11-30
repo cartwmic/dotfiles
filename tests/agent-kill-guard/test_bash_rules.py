@@ -1154,6 +1154,16 @@ class Heavy(unittest.TestCase):
         ("run-and-wake -- scripts/ci-linux.sh", "ci-linux.sh"),
         ("python3 scripts/ci-par.py tests/x", "ci-par.py"), ("scripts/ci-par.py --per-test tests/heavy-gate", "ci-par.py"), ("python3 -u scripts/ci-par.py", "ci-par.py"),
         ("scripts/test-changed", "test-changed"), ("scripts/test-changed --slow origin/main", "test-changed"), ("python3 scripts/test-changed", "test-changed"),
+        # A runner script by its name, and a parallel run over a test folder by any program. 2026-11-30: `python3 tools/linux_check.py --jobs 6` (tests/t3-hub six times at once) took the host load to 42.
+        ("python3 tools/linux_check.py --jobs 6", "linux_check.py"), ("python3 tools/linux_check.py", "linux_check.py"), ("tools/linux_check.py --jobs 6", "linux_check.py"),
+        ("python3 -u tools/linux_check.py --jobs=6", "linux_check.py"), ("timeout 3000 python3 tools/linux_check.py --jobs 6", "linux_check.py"),
+        ("cd tools/.. && python3 tools/linux_check.py --jobs 6", "linux_check.py"), ("run-and-wake -- python3 tools/linux_check.py --jobs 6", "linux_check.py"),
+        ("python3 scripts/run_tests.py", "run_tests.py"), ("sh scripts/run-tests.sh", "run-tests.sh"), ("python3 scripts/ci-check.py --quick", "ci-check.py"),
+        ("python3 scripts/test_all.py", "test_all.py"), ("uv run python3 tools/linux_check.py --jobs 6", "linux_check.py"),
+        ("python3 tools/x.py --jobs 6 tests/t3-hub", "--jobs N over a test folder"), ("python3 tools/x.py --jobs=8 tests", "--jobs N over a test folder"),
+        ("python3 tools/x.py -j 4 tests/t3-hub tests/qmd", "--jobs N over a test folder"), ("./go.sh --jobs 2 tests/t3-hub", "--jobs N over a test folder"),
+        ("python3 tools/x.py tests/t3-hub --jobs 6", "--jobs N over a test folder"), ("node tools/x.js --jobs 6 ./test/unit", "--jobs N over a test folder"),
+        ("run-and-wake -- python3 tools/x.py --jobs 6 tests/t3-hub", "--jobs N over a test folder"),
     ]
     ALLOWED = [
         "kgate -- npm test", "run-and-wake -- kgate -- npx vitest run", "kgate --cpu 4 -- sh -c 'npm ci && npm test'",
@@ -1184,6 +1194,11 @@ class Heavy(unittest.TestCase):
         "run-and-wake -- kgate -- sh -c 'python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank'",
         "run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/ci-linux.sh", "kgate -- python3 scripts/ci-par.py tests/x", "kgate -- pytest tests",
         "kgate -- python3 -m unittest discover", "kgate -- scripts/test-changed", "run-and-wake -- kgate -- python3 -m pytest",
+        "run-and-wake -- kgate -- python3 tools/linux_check.py --jobs 6", "kgate --cpu 6 -- python3 tools/linux_check.py --jobs 6",
+        "kgate -- python3 tools/x.py --jobs 6 tests/t3-hub", "ssh kgate-host python3 tools/linux_check.py --jobs 6",
+        # not a runner and not a parallel run over a test folder
+        "python3 tools/x.py --jobs 1 tests/t3-hub", "python3 tools/x.py --jobs 6", "python3 tools/x.py --jobs 6 src", "python3 tools/other_tool.py", "cat tools/linux_check.py",
+        "git add tools/linux_check.py", "rg -j 6 foo tests/", "rg --threads 4 foo tests/t3-hub", "grep -rn --jobs foo tests", "git grep -n foo tests/", "make -j 6 build", "ls tests/t3-hub",
     ]
 
     def test_refused_with_kgate_named(self):
@@ -1998,13 +2013,14 @@ class Hook(unittest.TestCase):
 
     def test_a_python_suite_is_refused_and_one_test_passes_through_the_real_script(self):
         self.set_container_file("true\n")
-        for command in ("python3 -m unittest discover -s tests/x", "python3 -m unittest", "pytest tests", "scripts/ci-linux.sh"):
+        for command in ("python3 -m unittest discover -s tests/x", "python3 -m unittest", "pytest tests", "scripts/ci-linux.sh", "python3 tools/linux_check.py --jobs 6",
+                        "python3 tools/x.py --jobs 6 tests/t3-hub"):
             with self.subTest(refused=command):
                 run = self.run_pod_hook(command)
                 self.assertEqual(run.returncode, 2)
                 self.assertIn("run-and-wake -- kgate -- <cmd>", run.stderr)
         for command in ("python3 -m unittest pkg.module.Class.test_name", "pytest tests/x/test_y.py::test_z", "pytest -k expr", "python3 tests/x/test_y.py",
-                        "kgate -- python3 -m unittest discover -s tests/x"):
+                        "kgate -- python3 -m unittest discover -s tests/x", "run-and-wake -- kgate -- python3 tools/linux_check.py --jobs 6"):
             with self.subTest(allowed=command):
                 self.assertEqual(self.run_pod_hook(command).returncode, 0)
         self.assertEqual(self.run_pod_hook("heavy-gate -- python3 -m unittest discover -s tests/x", container_env="false").returncode, 0)
