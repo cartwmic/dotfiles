@@ -21,13 +21,15 @@ import time
 import unittest
 from pathlib import Path
 
-from connect_support import FAKE_CONNECT, FAKE_SA, SA_SHIM, SHIM, ShimCase
+from connect_support import FAKE_CONNECT, FAKE_OP, FAKE_SA, SA_SHIM, SHIM, ShimCase
 
 MAX_STARTS = 5  # a stand-in refuses to go on past this many starts, in total
 REENTRY_EXIT = 70
+DEPTH_LIMIT = 3  # REENTRY_LIMIT in both shims: the third nested shim refuses, so the stand-in starts 3 times and no more
 
 # The stand-in real op for (a). $REENTRY_COUNT is the shared counter; $FAKE_NEXT_OP_PATH is the PATH the next start gets.
 REENTRY_OP = r"""#!/bin/sh
+[ -n "$REENTRY_COUNT" ] || exit 98
 echo start >> "$REENTRY_COUNT"
 if [ "$(wc -l < "$REENTRY_COUNT")" -gt %(max)d ]; then
   echo "stand-in op: more than %(max)d starts, refusing to go on" >&2
@@ -54,20 +56,25 @@ class ReentryBase:
         self.zsh_dir.mkdir(parents=True)
         (self.zsh_dir / "op").symlink_to(self.shim)
 
+    def extra_env(self):
+        return {}
+
     def env(self, extra=None):
-        return {"REENTRY_COUNT": str(self.count), "AGENT_HARNESS_GUARD_LOG": str(self.guard_log), **(extra or {})}
+        return {"REENTRY_COUNT": str(self.count), "AGENT_HARNESS_GUARD_LOG": str(self.guard_log), **self.extra_env(), **(extra or {})}
 
     def assert_refused_once(self, result):
-        self.assertLessEqual(starts(self.count), MAX_STARTS + 1, "the stand-in ran past its cap")
-        self.assertEqual(starts(self.count), 1, "the real op was started again and again: %s" % result.stderr)
+        """The re-entry stand-in was refused at depth DEPTH_LIMIT: started DEPTH_LIMIT times, never up to its own cap."""
+        self.assertNotIn("refusing to go on", result.stderr, "the stand-in hit its own cap: " + result.stderr)
+        self.assertEqual(starts(self.count), DEPTH_LIMIT, "the real op was started again and again: %s" % result.stderr)
         self.assertEqual(result.returncode, REENTRY_EXIT, result.stderr)
         lines = [l for l in result.stderr.splitlines() if l.strip()]
         self.assertEqual(len(lines), 1, lines)
         self.assertIn("resolved back to the op shim", lines[0])
+        self.assertIn("depth %d of %d" % (DEPTH_LIMIT, DEPTH_LIMIT), lines[0])
         logged = self.guard_log.read_text().splitlines()
         self.assertEqual(len(logged), 1, logged)
         self.assertIn('"rule": "op-shim"', logged[0])
-        self.assertIn('"reason": "re-entry"', logged[0])
+        self.assertIn('"reason": "re-entry depth %d"' % DEPTH_LIMIT, logged[0])
         self.assertFalse(self.fallback_log.exists(), "a refusal is not a Connect fallback")
         self.assert_no_secret_in_output(result)
 
@@ -94,6 +101,89 @@ class ReentryBase:
         self.assertEqual(result.stdout, "1", "the real op must be started with the marker set")
 
 
+    # A: the marker is a depth count.
+
+    def plain_op_printing_the_count(self):
+        self.write_service_token()
+        (self.real_dir / "op").write_text("#!/bin/sh\n[ -n \"$REENTRY_COUNT\" ] || exit 98\necho start >> \"$REENTRY_COUNT\"\nprintf '%s' \"${OP_SHIM_ACTIVE-unset}\"\n")
+
+    def test_depth_the_count_a_shim_starts_the_real_op_with_is_one_more_than_it_came_in_with(self):
+        self.plain_op_printing_the_count()
+        for incoming, expected in (("1", "2"), ("2", "3")):
+            with self.subTest(incoming=incoming):
+                result = self.run_shim(["whoami"], env=self.env({"OP_SHIM_ACTIVE": incoming}))
+                self.assertEqual((result.returncode, result.stdout), (0, expected), result.stderr)
+
+    def test_depth_a_count_that_is_not_a_number_is_zero(self):
+        self.plain_op_printing_the_count()
+        for garbage in ("", "abc", "1.5", "-1", "2x", "007", " 2"):
+            with self.subTest(garbage=garbage):
+                result = self.run_shim(["whoami"], env=self.env({"OP_SHIM_ACTIVE": garbage}))
+                self.assertEqual((result.returncode, result.stdout), (0, "1"), result.stderr)
+
+    def test_depth_a_huge_count_is_refused_not_overflowed(self):
+        self.plain_op_printing_the_count()
+        result = self.run_shim(["whoami"], env=self.env({"OP_SHIM_ACTIVE": "99999999999999999999"}))
+        self.assertEqual(result.returncode, REENTRY_EXIT, result.stderr)
+        self.assertEqual(starts(self.count), 0)
+
+    def test_depth_a_command_under_op_run_that_calls_op_once_works(self):
+        # A Terraform provider in CLI mode, a script: a working call, not a loop.
+        self.write_service_token()
+        (self.real_dir / "op").write_text(
+            "#!/bin/sh\n[ -n \"$REENTRY_COUNT\" ] || exit 98\necho start >> \"$REENTRY_COUNT\"\n"
+            "if [ \"$1\" = run ]; then shift; [ \"$1\" = -- ] && shift; exec \"$@\"; fi\nprintf 'the-value'\n")
+        result = self.run_shim(["run", "--", "sh", "-c", "op read op://v/i/f"], env=self.env())
+        self.assertEqual((result.returncode, result.stdout), (0, "the-value"), result.stderr)
+        self.assertEqual(starts(self.count), 2, "op run, then the one op the command called")
+        self.assertFalse(self.guard_log.exists(), "no refusal for a working call")
+
+    # B: a source copy run by a template picks the real op, not the deployed shim first on PATH.
+
+    def test_a_source_copy_skips_the_deployed_copy_first_on_path_and_runs_the_real_op_once(self):
+        self.write_service_token()
+        (self.real_dir / "op").write_text(FAKE_OP)
+        source = self.tmp / "source/op-shim-copy"
+        source.parent.mkdir()
+        source.write_text(self.shim_source.read_text())
+        source.chmod(0o755)
+        result = subprocess.run(["sh", str(source), "read", "op://v/i/f"], env=self.shim_env({"FAKE_OP_LOG": str(self.log)}),
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual((result.returncode, result.stdout), (0, "from-service-account"), result.stderr)
+        self.assertEqual(len(self.calls()), 1, "the deployed shim was run as the real op")
+
+    # D: the guard-log line goes to the passwd home, not under the HOME the nested shim runs with.
+
+    def test_the_default_guard_log_is_under_the_passwd_home_not_the_changed_home(self):
+        passwd_home = self.tmp / "passwd-home"
+        passwd_home.mkdir()
+        fakebin = self.tmp / "fakebin"
+        fakebin.mkdir()
+        (fakebin / "perl").write_text("#!/bin/sh\nprintf '%s' \"$FAKE_PASSWD_HOME\"\n")  # the shim's passwd-home lookup
+        (fakebin / "perl").chmod(0o755)
+        changed = self.tmp / "changed-home"
+        changed.mkdir()
+        env = self.shim_env({"OP_SHIM_ACTIVE": str(DEPTH_LIMIT), "HOME": str(changed), "FAKE_PASSWD_HOME": str(passwd_home),
+                             "PATH": f"{fakebin}:{self.bin}:{self.real_dir}:/usr/bin:/bin"})
+        env.pop("AGENT_HARNESS_GUARD_LOG", None)
+        env.pop("XDG_STATE_HOME", None)
+        result = subprocess.run(["op", "whoami"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, REENTRY_EXIT, result.stderr)
+        logged = (passwd_home / ".local/state/agent-harness/guard.jsonl").read_text().splitlines()
+        self.assertEqual(len(logged), 1, logged)
+        self.assertFalse((changed / ".local/state/agent-harness/guard.jsonl").exists())
+
+    # J: a caller's environment cannot put text into the JSON line.
+
+    def test_a_refusal_label_in_the_callers_environment_cannot_change_the_guard_log_line(self):
+        import json
+        result = self.run_shim(["whoami"], env=self.env({"refusal_label": 'x", "evil": "1'}))  # Pi name, no token: refused 69
+        self.assertEqual(result.returncode, 69, result.stderr)
+        line = json.loads(self.guard_log.read_text().splitlines()[0])
+        self.assertEqual(line["reason"], "pi name")
+        self.assertNotIn("evil", line)
+
+
 class ReentryConnect(ReentryBase, ShimCase):
     shim_source = SHIM
 
@@ -111,6 +201,14 @@ class ReentryConnect(ReentryBase, ShimCase):
         self.write_service_token()
         self.assert_refused_once(self.run_shim(["run", "--", "cmd"], env=self.connect_env()))
 
+    def test_depth_a_command_under_op_run_that_calls_op_once_works_on_the_connect_path(self):
+        (self.real_dir / "op").write_text(
+            "#!/bin/sh\n[ -n \"$REENTRY_COUNT\" ] || exit 98\necho start >> \"$REENTRY_COUNT\"\n"
+            "if [ \"$1\" = run ]; then shift; [ \"$1\" = -- ] && shift; exec \"$@\"; fi\nprintf 'the-value'\n")
+        result = self.run_shim(["run", "--", "sh", "-c", "op read op://v/i/f"], env=self.connect_env())
+        self.assertEqual((result.returncode, result.stdout), (0, "the-value"), result.stderr)
+        self.assertEqual(starts(self.count), 2)
+
     # (b) a cut-off Connect attempt kills everything it started.
 
     def hung_op_with_grandchild(self):
@@ -125,14 +223,9 @@ class ReentryConnect(ReentryBase, ShimCase):
             "printf from-service-account\n")
 
     def gone(self, pid):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        try:  # a zombie is dead; its parent has not reaped it yet
-            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
-        except OSError:
-            return True
+        # ps, not /proc: macOS has no /proc. No state means no such process; a zombie is dead, its parent has not reaped it yet.
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        return state == "" or state.startswith("Z")
 
     def tearDown(self):
         self.kill_grandchild()  # before the scratch folder (and the pid file in it) goes
@@ -184,6 +277,38 @@ class ReentryConnect(ReentryBase, ShimCase):
         self.assertTrue(self.gone(grandchild), "op's group was left running after the shim was hung up")
 
 
+    # E: the override may only shorten the limit.
+
+    def test_the_timeout_override_cannot_switch_the_limit_off(self):
+        (self.real_dir / "op").write_text("#!/bin/sh\nsleep 8\n")
+        for value in ("99999", "4294967296", "5"):
+            with self.subTest(value=value):
+                started = time.monotonic()
+                result = self.run_shim(["read", "op://v/i/f"], env=self.connect_env({"OP_CONNECT_TIMEOUT_SECONDS": value}))
+                self.assertEqual(result.returncode, 124, result.stderr)
+                self.assertIn("timed out after 4 s", result.stderr)
+                self.assertLess(time.monotonic() - started, 7)
+
+    # G: a nested runner stays in the outer attempt's process group, so the outer cut-off ends it too.
+
+    def test_a_nested_attempt_dies_with_the_outer_cut_off(self):
+        self.hung_op_with_grandchild()
+        (self.real_dir / "op").write_text(
+            "#!/bin/sh\n"
+            "if [ \"${OP_SHIM_ACTIVE-}\" = 1 ]; then OP_CONNECT_TIMEOUT_SECONDS=4 op read nested; exit $?; fi\n"
+            "sleep 60 >/dev/null 2>&1 </dev/null &\n"
+            "echo $! > \"$GRANDCHILD_PID\"\n"
+            "sleep 30\n")
+        result = self.run_shim(["read", "op://v/i/f"], env=self.connect_env({"GRANDCHILD_PID": str(self.tmp / "grandchild.pid"),
+                                                                              "OP_CONNECT_TIMEOUT_SECONDS": "1"}))
+        self.assertEqual(result.returncode, 124, result.stderr)
+        grandchild = int((self.tmp / "grandchild.pid").read_text())
+        deadline = time.monotonic() + 3
+        while not self.gone(grandchild) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(self.gone(grandchild), "the nested attempt's process group outlived the outer cut-off")
+
+
 class ReentryServiceAccount(ReentryBase, ShimCase):
     shim_source = SA_SHIM
 
@@ -196,10 +321,16 @@ FAKE_MISE = r"""#!/bin/sh
 # shim. Every start is counted and capped, so it cannot run away.
 if [ "$(basename "$0")" = mise ]; then
   [ "$1" = which ] && [ "$2" = op ] || exit 2
+  if [ -n "${FAKE_MISE_WHICH_CALLS_OP-}" ]; then  # a resolver that itself runs op; capped like the stand-ins
+    echo which >> "$WHICH_COUNT"
+    [ "$(wc -l < "$WHICH_COUNT")" -gt %(max)d ] && { echo "stand-in mise which: more than %(max)d starts" >&2; exit 99; }
+    op whoami > /dev/null 2>&1 || true
+  fi
   [ -z "${FAKE_MISE_WHICH_FAILS-}" ] || { echo "mise ERROR: no op" >&2; exit 1; }
   printf '%%s\n' "$FAKE_INSTALLED_OP"
   exit 0
 fi
+[ -n "$REENTRY_COUNT" ] || exit 98
 echo start >> "$REENTRY_COUNT"
 if [ "$(wc -l < "$REENTRY_COUNT")" -gt %(max)d ]; then echo "stand-in mise: more than %(max)d starts" >&2; exit 99; fi
 if [ "$HOME" = "$FAKE_CALLER_HOME" ]; then exec "$FAKE_INSTALLED_OP" "$@"; fi
@@ -228,11 +359,16 @@ class MiseShimAsRealOp(ShimCase):
         (self.shims / "op").symlink_to(mise)
         self.installed = self.real_dir / "op"  # the installed op: the fake from connect_support
         self.count = self.tmp / "starts.txt"
+        self.which_count = self.tmp / "which.txt"
+        self.later_dir = self.tmp / "later-bin"  # a real op after the mise shims folder on PATH
+        self.later_dir.mkdir()
+        (self.later_dir / "op").write_text(FAKE_OP)
+        (self.later_dir / "op").chmod(0o755)
         self.write_service_token()
 
     def env(self, extra=None):
         return {"PATH": f"{self.bin}:{self.shims}:/usr/bin:/bin", "FAKE_INSTALLED_OP": str(self.installed),
-                "FAKE_CALLER_HOME": str(self.home), "REENTRY_COUNT": str(self.count),
+                "FAKE_CALLER_HOME": str(self.home), "REENTRY_COUNT": str(self.count), "WHICH_COUNT": str(self.which_count),
                 "AGENT_HARNESS_GUARD_LOG": str(self.tmp / "guard.jsonl"), **(extra or {})}
 
     def test_the_installed_binary_is_run_not_the_shim_when_the_shim_changes_home(self):
@@ -252,6 +388,21 @@ class MiseShimAsRealOp(ShimCase):
         self.assertIn("the 1Password CLI is not installed", result.stderr)
         self.assertEqual(starts(self.count), 0)
         self.assertEqual(self.calls(), [])
+
+
+    def test_a_resolver_that_calls_op_is_bounded_by_the_depth_count(self):
+        # The count is exported before mise which runs, so a which that starts op again is refused at the limit.
+        result = self.run_shim(["whoami"], env=self.env({"FAKE_MISE_WHICH_CALLS_OP": "1"}))
+        self.assertNotIn("more than", result.stderr, "the stand-in hit its own cap: " + result.stderr)
+        self.assertEqual(len(self.which_count.read_text().splitlines()), DEPTH_LIMIT)
+        self.assertEqual(starts(self.count), 0)
+
+    def test_a_mise_shim_that_cannot_be_resolved_is_skipped_and_a_later_real_op_runs(self):
+        path = f"{self.bin}:{self.shims}:{self.later_dir}:/usr/bin:/bin"
+        result = self.run_shim(["whoami"], env=self.env({"FAKE_MISE_WHICH_FAILS": "1", "PATH": path}))
+        self.assertEqual((result.returncode, result.stdout), (0, "from-service-account"), result.stderr)
+        self.assertEqual(starts(self.count), 0)
+        self.assertEqual(len(self.calls()), 1)
 
 
 class MiseShimAsRealOpConnect(MiseShimAsRealOp):
