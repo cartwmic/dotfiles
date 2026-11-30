@@ -117,3 +117,14 @@ class KitReceiptStatuses(KitReceipt):
         self.assertEqual(rc, 0, out)
         self.assertNotIn("Traceback", out)
         self.assertEqual(self.posts(), [])
+
+    def test_a_refusal_for_a_failed_run_says_which_other_one_job_form_counts(self):
+        """The refusal tells how to get the receipt: the kgate command, and the other forms of the one job that count (npm ci, typecheck and an
+        unfiltered npm test in any order). The posted failure status follows it."""
+        self.kgate(self.record("kgate-7", exit=1))
+        rc, out = self.gate("--pr", PR)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("run-and-wake -- kgate -- sh -c 'npm ci && npm run typecheck && npm test'", out)
+        self.assertIn("Another one-job form counts too: npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, joined by `&&`, redirects allowed, no `| tail` on them.", out)
+        self.assertLess(out.index("Another one-job form counts too"), out.index("posted kgate/whole-suite failure"))
+
