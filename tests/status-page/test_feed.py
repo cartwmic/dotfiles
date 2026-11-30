@@ -1,7 +1,8 @@
-"""The status page's feed, driven the way the scheduler will run it: `feed.py --once` as a process with standard input closed, a fake ledger and a fake `gh` on
-disk, and a local server standing in for the page service's storage. Everything here is made up.
+"""The status page's feed, driven the way the scheduler will run it: `feed.py --once` as a process with standard input closed, a fake ledger (its `view --json`), a fake
+`gh`, a fake /proc and a local server standing in for the page service's storage. Everything here is made up. The ledger's own rules (which ask is a need, which lead is running)
+belong to the ledger view and are tested there; this file tests what the feed does with the lines the views give it.
 
-Run: python3 -m unittest discover -s tests/status-page -p test_feed.py
+Run: python3 -I tests/status-page/test_feed.py
 """
 import atexit
 import datetime
@@ -17,12 +18,16 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRATCH = Path(tempfile.mkdtemp(prefix="status-page-test-"))
 atexit.register(shutil.rmtree, SCRATCH, True)
 SKILL = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/status-page"
-FEED = SKILL / "scripts" / "feed.py"
+sys.path.insert(0, str(SKILL / "scripts"))
+sys.dont_write_bytecode = True
+import views as views_module  # noqa: E402
+
 NOW = datetime.datetime.now(datetime.timezone.utc)
 
 
@@ -30,31 +35,48 @@ def stamp(delta=datetime.timedelta()):
     return (NOW - delta).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
-FAKE_LEDGER = '''#!%(py)s
+def read_stamp(delta=datetime.timedelta()):
+    """The read time of a snapshot made now: a snapshot older than three minutes is stale, and a test can run longer than that."""
+    return (datetime.datetime.now(datetime.timezone.utc) - delta).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# The `ledger` command: `view --json` prints the file view.json (or fails when there is none, or says what view.exit says); every call is noted in calls.
+FAKE_VIEW = '''#!%(py)s
 import json, os, sys
 fix = os.environ["FAKE_FIX"]
-args = sys.argv[1:]
-def load(name):
-    p = os.path.join(fix, name)
-    return json.load(open(p)) if os.path.exists(p) else None
-if args[:2] == ["list", "asks"]:
-    d = load("asks.json")
-    if d is None: sys.exit(1)
-    if args[2:] == ["--json", "--state", "open"]: d = [a for a in d if a["state"] == "open"]
-    print(json.dumps(d)); sys.exit(0)
-if args[:2] == ["list", "workstreams"]:
-    d = load("workstreams.json")
-    if d is None: sys.exit(1)
-    print(json.dumps(d)); sys.exit(0)
-if args[:2] == ["list", "decisions"]:
-    d = load("decisions.json")
-    if d is None: sys.exit(1)
-    print(json.dumps(d)); sys.exit(0)
-if args[:2] == ["list", "owner-lines"]:
-    d = load("owner.json")
-    if d is None: print("ledger: expected one of ask|decision", file=sys.stderr); sys.exit(2)
-    print(json.dumps(d)); sys.exit(0)
-sys.exit(2)
+open(os.path.join(fix, "calls-" + os.path.basename(sys.argv[0])), "a").write(" ".join(sys.argv[1:]) + "\\n")
+name = os.path.basename(sys.argv[0])
+if sys.argv[1:] != ["view", "--json"]:
+    print("unknown command", file=sys.stderr); sys.exit(2)
+path = os.path.join(fix, name + "-view.json")
+if os.path.exists(path + ".sleep"):
+    import time; time.sleep(float(open(path + ".sleep").read()))
+if not os.path.exists(path):
+    print(name + ": cannot open the database", file=sys.stderr); sys.exit(1)
+sys.stdout.write(open(path).read())
+'''
+# The kit's `views` command, as far as the feed uses it: --source command:ID:PROGRAM [ARG ...] ... --timeout-ms N, one JSON document out.
+FAKE_COMPOSER = '''#!%(py)s
+import json, os, subprocess, sys, datetime
+fix = os.environ["FAKE_FIX"]
+open(os.path.join(fix, "composer-calls"), "a").write(json.dumps(sys.argv[1:]) + "\\n")
+mode = open(os.path.join(fix, "composer-mode")).read().strip() if os.path.exists(os.path.join(fix, "composer-mode")) else "ok"
+if mode == "exit": print("views: no --source given", file=sys.stderr); sys.exit(1)
+if mode == "junk": print("not json"); sys.exit(0)
+sources, args = [], sys.argv[1:]
+i = 0
+while i < len(args):
+    if args[i] == "--source": sources.append([args[i + 1].split(":", 2)[1], args[i + 1].split(":", 2)[2]]); i += 2
+    elif args[i] == "--timeout-ms": i += 2
+    else: sources[-1].append(args[i]); i += 1
+out = []
+for id_, *cmd in sources:
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode == 0:
+        out.append(json.loads(r.stdout))
+    else:
+        out.append({"view": id_, "title": id_, "read_at": datetime.datetime.now(datetime.timezone.utc).strftime("%%Y-%%m-%%dT%%H:%%M:%%SZ"), "ok": False, "error": "exit %%d" %% r.returncode, "lines": []})
+print(json.dumps({"read_at": "now", "views": out}))
 '''
 FAKE_GH = '''#!%(py)s
 import json, os, sys
@@ -73,7 +95,11 @@ print(json.dumps({"state": state}))
 class Storage(http.server.ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
-        self.data, self.writes, self.down = {}, 0, False
+        self.pages, self.writes, self.down = {}, 0, set()
+
+    @property
+    def data(self):
+        return self.pages.setdefault("page1", {})
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -82,48 +108,121 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        s = self.server
-        if s.down:
+        s, page = self.server, self.path.split("/")[3]
+        if "all" in s.down or page in s.down:
             self.send_response(500), self.end_headers()
             return
         assert body["shared"] is True, "the feed must use the shared scope"
+        data = s.pages.setdefault(page, {})
         if body["op"] == "set":
-            s.data[body["key"]] = body["value"]
+            data[body["key"]] = body["value"]
             s.writes += 1
             out = {"key": body["key"], "shared": True, "value": body["value"]}
         elif body["op"] == "get":
-            out = {"key": body["key"], "shared": True, "value": s.data.get(body["key"])}
+            out = {"key": body["key"], "shared": True, "value": data.get(body["key"])}
         elif body["op"] == "delete":
-            s.data.pop(body["key"], None)
+            data.pop(body["key"], None)
             out = {"key": body["key"], "shared": True}
         else:
-            out = {"keys": sorted(k for k in s.data if k.startswith(body["prefix"])), "prefix": body["prefix"], "shared": True}
+            out = {"keys": sorted(k for k in data if k.startswith(body["prefix"])), "prefix": body["prefix"], "shared": True}
         raw = json.dumps(out).encode()
         self.send_response(200), self.send_header("Content-Length", str(len(raw))), self.end_headers()
         self.wfile.write(raw)
+
+
+def vline(key, kind="know", **kw):
+    """A line as a view gives it."""
+    return {"key": key, "kind": kind, "ws": "ws", "time": "10:00", "title": f"Title of {key}", "detail": "", "tag": "reported", "source": f"Source of {key}", "rev": f"rev-{key}", **kw}
+
+
+def ask(n, kind="need", **kw):
+    return vline(f"ledger:ask:{n}", kind, **{"title": f"Question {n}?", "detail": f"Recommendation {n}.", "tag": "seen", "link_label": "Open the ask", "link_url": f"https://pages.example/a/{n}", **kw})
+
+
+def pr(n, repo="o/r"):
+    return {"type": "pr", "value": f"{repo}#{n}"}
+
+
+def olrow(i, kind="done", ref=None, view="ledger"):
+    """An owner line as the ledger view gives it: a pull request, issue or tag reference is a link the feed reads from GitHub."""
+    line = vline(f"{view}:ol:{i}", kind, title=f"Sentence {i}.", source="The lead's report; not read from GitHub by this view")
+    if ref and ref["type"] in ("pr", "issue"):
+        repo, n = ref["value"].split("#")
+        line.update(link_label=f"Open {'pull request' if ref['type'] == 'pr' else 'issue'} {n}", link_url=f"https://github.com/{repo}/{'pull' if ref['type'] == 'pr' else 'issues'}/{n}")
+    elif ref and ref["type"] == "tag":
+        repo, tag = ref["value"].split("@")
+        line.update(link_label=f"Open release {tag}", link_url=f"https://github.com/{repo}/releases/tag/{tag}")
+    return line
+
+
+def snap(lines, view="ledger", **kw):
+    return {"view": view, "title": view.capitalize(), "read_at": read_stamp(), "ok": True, "lines": lines, **kw}
 
 
 class Rig:
     def __init__(self):
         self.dir = Path(tempfile.mkdtemp(dir=SCRATCH))
         self.fix, self.state, self.home = self.dir / "fix", self.dir / "state", self.dir / "home"
-        for d in (self.fix, self.home, self.dir / "bin", self.dir / "coord" / "pane-bin"):
+        for d in (self.fix, self.home, self.dir / "bin", self.dir / "coord" / "pane-bin", self.dir / "kit" / "bin", self.dir / "proc"):
             d.mkdir(parents=True)
-        for path, text in ((self.dir / "coord" / "pane-bin" / "ledger", FAKE_LEDGER), (self.dir / "bin" / "gh", FAKE_GH)):
+        # the skill as installed: scripts and views.json, in a folder named status-page (the log folder is named after it)
+        self.skill = self.dir / "status-page"
+        shutil.copytree(SKILL, self.skill, ignore=shutil.ignore_patterns("page", "__pycache__"))
+        self.feed_path = self.skill / "scripts" / "feed.py"
+        for path, text in ((self.dir / "coord" / "pane-bin" / "ledger", FAKE_VIEW), (self.dir / "bin" / "other", FAKE_VIEW), (self.dir / "bin" / "gh", FAKE_GH),
+                           (self.dir / "kit" / "bin" / "views.stub", FAKE_COMPOSER)):
             path.write_text(text % {"py": sys.executable})
             path.chmod(0o755)
         self.server = Storage()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.put("gh.json", {})
-        self.put("asks.json", [])
+        self.view([])
+        self.proc(load=0.5, processes=40)
         self.env = {"PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "HOME": str(self.home), "XDG_STATE_HOME": str(self.state), "FAKE_FIX": str(self.fix),
-                    "COORDINATOR_STATE_DIR": str(self.dir / "coord"), "STATUS_PAGE_BASE": f"http://127.0.0.1:{self.server.server_port}", "STATUS_PAGE_ID": "page1"}
+                    "COORDINATOR_STATE_DIR": str(self.dir / "coord"), "AGENT_KIT": str(self.dir / "kit"), "STATUS_PAGE_PROC": str(self.dir / "proc"),
+                    "STATUS_PAGE_BASE": f"http://127.0.0.1:{self.server.server_port}", "STATUS_PAGE_ID": "page1"}
 
     def put(self, name, value):
         (self.fix / name).write_text(json.dumps(value))
 
+    def view(self, lines, name="ledger", **kw):
+        """What the ledger view answers: these lines in a fresh snapshot, or (None) nothing at all, so the command fails."""
+        path = self.fix / f"{name}-view.json"
+        if lines is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(json.dumps(snap(lines, view=name, **kw)))
+
+    def add_view(self):
+        """A second command view, `other`, read through the same fake program as the ledger, answering what rig.view(..., name="other") says."""
+        path = self.skill / "views.json"
+        data = json.loads(path.read_text())
+        data["views"].insert(1, {"id": "other", "title": "Other", "argv": [str(self.dir / "bin" / "other"), "view", "--json"], "back": "feed --off other"})
+        path.write_text(json.dumps(data))
+        self.view([], name="other")
+
+    def composer(self, mode="ok"):
+        """Install the kit's `views` command (a stand-in for it) with this behaviour, or remove it."""
+        target = self.dir / "kit" / "bin" / "views"
+        target.unlink(missing_ok=True)
+        (self.fix / "composer-mode").write_text(mode or "ok")
+        if mode:
+            shutil.copy(self.dir / "kit" / "bin" / "views.stub", target)
+
+    def proc(self, load, processes):
+        shutil.rmtree(self.dir / "proc")
+        (self.dir / "proc").mkdir()
+        (self.dir / "proc" / "loadavg").write_text(f"{load} {load} {load} 1/{processes} 4242\n")
+        for n in range(1, processes + 1):
+            (self.dir / "proc" / str(n)).mkdir()
+
+    def settings(self, **body):
+        path = self.dir / "settings.json"
+        path.write_text(json.dumps(body))
+        self.env["STATUS_PAGE_SETTINGS"] = str(path)
+
     def feed(self, *args, env=None, timeout=60):
-        return subprocess.run([sys.executable, "-I", str(FEED), *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**self.env, **(env or {})}, timeout=timeout)
+        return subprocess.run([sys.executable, "-I", str(self.feed_path), *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**self.env, **(env or {})}, timeout=timeout)
 
     def once(self, **kw):
         return self.feed("--once", **kw)
@@ -132,30 +231,24 @@ class Rig:
     def lines(self):
         return {l["key"]: l for l in json.loads(self.server.data["lines"])["lines"]}
 
+    def page(self, page, key):
+        return json.loads(self.server.pages[page][key])
+
     def log(self):
         p = self.state / "status-page" / "log.jsonl"
         return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
 
-    def gh_calls(self):
-        p = self.fix / "gh-calls"
+    def calls(self, name):
+        p = self.fix / name
         return p.read_text().splitlines() if p.exists() else []
+
+    def gh_calls(self):
+        return self.calls("gh-calls")
 
     def close(self):
         self.server.shutdown()
         self.server.server_close()
 
-
-def ask(n, state="open", **kw):
-    return {"id": n, "state": state, "question": f"Question {n}?", "recommendation": f"Recommendation {n}. See https://pages.example/a/{n}", "evidence": f"https://pages.example/a/{n}",
-            "workstream": "ws", "at": stamp(datetime.timedelta(hours=2)), "revised_at": None, "updated_at": None, **kw}
-
-
-def olrow(i, kind="done", ref=None, days=0, sentence=None):
-    return {"id": i, "workstream": "ws", "kind": kind, "sentence": sentence or f"Sentence {i}.", "ref": ref, "at": stamp(datetime.timedelta(days=days, minutes=i)), "by": "t3:x"}
-
-
-def pr(n, repo="o/r"):
-    return {"type": "pr", "value": f"{repo}#{n}"}
 
 
 class FeedTest(unittest.TestCase):
@@ -165,14 +258,14 @@ class FeedTest(unittest.TestCase):
 
     def test_exit_codes(self):
         rig = self.rig
-        rig.put("asks.json", [ask(1)])
+        rig.view([ask(1)])
         lock_dir = rig.state / "status-page"
         lock_dir.mkdir(parents=True)
         (lock_dir / "lock").write_text("left by a run that was killed")
         ok = rig.once()
-        self.assertEqual((ok.returncode, rig.server.writes), (0, 1), ok.stderr)
+        self.assertEqual((ok.returncode, rig.server.writes), (0, 2), ok.stderr)
         rig.once()
-        self.assertEqual(rig.server.writes, 2, "a run with nothing changed still writes, so the as-at time moves")
+        self.assertEqual(rig.server.writes, 4, "a run with nothing changed still writes, so the as-at time moves")
         before = rig.server.writes
         held = open(lock_dir / "lock", "w")
         fcntl.flock(held, fcntl.LOCK_EX)
@@ -181,44 +274,192 @@ class FeedTest(unittest.TestCase):
         held.close()
         missing = rig.once(env={"STATUS_PAGE_ID": "", "HOME": str(rig.dir)})
         self.assertEqual((missing.returncode, rig.server.writes), (2, before))
-        rig.put("asks.json", None)
-        (rig.fix / "asks.json").unlink()
+        rig.view(None)
+        unreadable = rig.once()
+        self.assertEqual((unreadable.returncode, list(rig.lines)), (0, ["view:ledger"]), "a view that cannot be read is a red line, not a failed run")
+        rig.view([ask(1)])
+        rig.server.down = {"all"}
         self.assertEqual(rig.once().returncode, 1)
-        rig.put("asks.json", [ask(1)])
-        rig.server.down = True
-        self.assertEqual(rig.once().returncode, 1)
-        self.assertEqual([x["outcome"] for x in rig.log()], ["ok", "ok", "skipped", "refused", "failed", "failed"])
+        self.assertEqual([x["outcome"] for x in rig.log()], ["ok", "ok", "skipped", "refused", "ok", "failed"])
 
-    def test_lines_from_asks_and_owner_lines(self):
+    def test_lines_pass_through_in_the_order_of_the_views(self):
         rig = self.rig
-        rig.put("asks.json", [ask(1), ask(2, "answered"), ask(3, evidence=None, recommendation="Pick one.", summary="Read https://pages.example/v/3 first."), ask(4, evidence="javascript:alert(1)")])
-        rig.put("owner.json", [olrow(1, "fyi"), olrow(2, "waiting"), olrow(3, "corrected"), olrow(4, "decided"), olrow(5, "running"), olrow(6, "done"), olrow(7, "done", days=15)])
+        rig.add_view()
+        given = [ask(1), ask(3, "waiting"), ask(4, link_url="javascript:alert(1)"), olrow(2, "know"), olrow(1, "done")]
+        rig.view(given)
+        rig.view([vline("other:a", "running"), vline("other:b")], name="other")
         self.assertEqual(rig.once().returncode, 0)
-        lines = rig.lines
-        self.assertEqual(list(lines), ["ask:1", "ask:3", "ask:4", "ol:1", "ol:2", "ol:3", "ol:4", "ol:5", "ol:6"], "asks oldest first, then owner lines newest first")
-        self.assertEqual((lines["ask:1"]["kind"], lines["ask:1"]["title"], lines["ask:1"]["link_url"], lines["ask:1"]["detail"]), ("need", "Question 1?", "https://pages.example/a/1", "Recommendation 1. See"))
-        self.assertEqual(lines["ask:3"]["link_url"], "https://pages.example/v/3")
-        self.assertNotIn("link_url", lines["ask:4"], "a link that is not http(s) is dropped")
-        self.assertEqual(lines["ol:1"]["kind"], "know")
-        self.assertTrue(all(l["tag"] in ("seen", "reported") and l["source"] for l in lines.values()))
-        self.assertEqual({k: lines[k]["tag"] for k in ("ask:1", "ol:1", "ol:6")}, {"ask:1": "seen", "ol:1": "reported", "ol:6": "reported"})
-        self.assertIn("not checked live", lines["ol:2"]["source"])
-        rig.put("asks.json", [ask(3, "answered")])
-        self.assertEqual(rig.once().returncode, 0)
-        self.assertEqual([k for k in rig.lines if k.startswith("ask:")], [])
+        self.assertEqual(list(rig.lines), ["ledger:ask:1", "ledger:ask:3", "ledger:ask:4", "ledger:ol:2", "ledger:ol:1", "other:a", "other:b"], "each view's own order, the views in the order of views.json")
+        self.assertEqual(rig.lines["ledger:ask:1"], given[0], "a line reaches the page as the view wrote it")
+        self.assertEqual(rig.lines["ledger:ask:3"]["kind"], "waiting")
+        self.assertNotIn("link_url", rig.lines["ledger:ask:4"], "a link that is not http(s) is dropped")
+        self.assertNotIn("link_label", rig.lines["ledger:ask:4"])
+        self.assertEqual(rig.lines["ledger:ol:2"]["tag"], "reported")
 
-    def test_owner_lines_not_available(self):
+    def test_a_view_that_cannot_be_read_is_one_red_line(self):
+        for composer in (None, "ok"):  # the same answers through the kit's command and through the fallback
+            with self.subTest(composer=composer):
+                rig = Rig()
+                self.addCleanup(rig.close)
+                rig.composer(composer)
+                rig.add_view()
+                rig.view([ask(1), olrow(1)])
+                rig.view([vline("other:a")], name="other")
+                self.assertEqual(rig.once().returncode, 0)
+                self.assertEqual(list(rig.lines), ["ledger:ask:1", "ledger:ol:1", "other:a"])
+                rig.view([ask(1)], ok=False, error="database is locked")  # even a view that says not ok but still sends lines: none of them is shown
+                self.assertEqual(rig.once().returncode, 0)
+                self.assertEqual(list(rig.lines), ["view:ledger", "other:a"], "no ledger line from an earlier read is kept, and the other view is untouched")
+                red = rig.lines["view:ledger"]
+                self.assertEqual((red["kind"], red["check"], red["title"]), ("need", "failed", "The ledger view cannot be read: database is locked"))
+                entries = {v["id"]: v for v in rig.page("page1", "views")["views"]}
+                self.assertEqual((entries["ledger"]["ok"], entries["ledger"]["error"], entries["ledger"]["lines"], entries["other"]["ok"]), (False, "database is locked", 0, True))
+                rig.view(None)  # the command itself fails
+                rig.once()
+                self.assertEqual(list(rig.lines), ["view:ledger", "other:a"])
+                self.assertIn("exit 1", rig.lines["view:ledger"]["title"])
+                rig.view([vline("other:zzz")])  # a line that is not of this view
+                rig.once()
+                self.assertEqual(list(rig.lines), ["view:ledger", "other:a"])
+                self.assertIn("not a line of this view", rig.lines["view:ledger"]["title"])
+                rig.view([vline("ledger:x", "shout")])
+                rig.once()
+                self.assertIn("not a line of this view", rig.lines["view:ledger"]["title"])
+                rig.view([ask(1)])  # it reads again: the lines are back and the red line is gone
+                rig.once()
+                self.assertEqual(list(rig.lines), ["ledger:ask:1", "other:a"])
+
+    def test_a_stale_view_is_not_shown_as_current(self):
         rig = self.rig
-        rig.put("asks.json", [ask(1)])
+        old = read_stamp(datetime.timedelta(minutes=4))
+        rig.view([ask(1)], read_at=old)
         self.assertEqual(rig.once().returncode, 0)
-        self.assertEqual(list(rig.lines), ["ask:1"])
-        self.assertEqual(rig.log()[-1]["note"], "owner lines not available")
+        self.assertEqual(list(rig.lines), ["view:ledger"])
+        self.assertIn("older than 3 minutes", rig.lines["view:ledger"]["title"])
+        entry = rig.page("page1", "views")["views"][0]
+        self.assertEqual((entry["ok"], entry["read_at"], entry["lines"]), (False, old, 0), "the view's own read time is kept, so the page says how old it is")
+        rig.view([ask(1)], read_at=read_stamp(datetime.timedelta(minutes=2)))
+        rig.once()
+        self.assertEqual(list(rig.lines), ["ledger:ask:1"])
+
+    def test_the_kit_command_and_the_fallback(self):
+        rig = self.rig
+        rig.view([ask(1), olrow(1, "know")])
+        self.assertEqual(rig.once().returncode, 0)
+        direct = dict(rig.lines)
+        self.assertEqual(rig.log()[-1]["route"], "direct", "no views command installed: the feed runs the view's own command")
+        rig.composer()
+        rig.once()
+        self.assertEqual((rig.log()[-1]["route"], rig.lines), ("composer", direct), "the same lines either way")
+        sources = json.loads(rig.calls("composer-calls")[-1])
+        self.assertEqual(sources, ["--source", f"command:ledger:{rig.dir / 'coord' / 'pane-bin' / 'ledger'}", "view", "--json", "--timeout-ms", "8000"])
+        for mode in ("exit", "junk"):
+            rig.composer(mode)
+            rig.once()
+            self.assertEqual((rig.log()[-1]["route"], rig.lines), ("direct", direct), f"a views command that {mode}s is not the end of the page")
+        rig.composer(None)
+        rig.settings(programs={"views": str(rig.dir / "kit" / "bin" / "views.stub")})
+        rig.once()
+        self.assertEqual(rig.log()[-1]["route"], "composer", "the path of the views command is a setting")
+        rig.settings(programs={"ledger": [str(rig.dir / "bin" / "other"), "view", "--json"]})
+        (rig.fix / "other-view.json").write_text(json.dumps(snap([vline("ledger:o")])))
+        rig.once()
+        self.assertEqual(list(rig.lines), ["ledger:o"], "so is the command of a view")
+
+    def test_views_are_read_at_once(self):
+        rig = self.rig
+        rig.add_view()
+        for name in ("ledger", "other"):
+            rig.view([vline(f"{name}:a")], name=name)
+            (rig.fix / f"{name}-view.json.sleep").write_text("2")
+        began = time.monotonic()
+        self.assertEqual(rig.once().returncode, 0)
+        self.assertLess(time.monotonic() - began, 3.6, "two views that take 2 s each take about 2 s together")
+        self.assertEqual(list(rig.lines), ["ledger:a", "other:a"])
+
+    def test_pending_views_are_skipped_and_a_view_can_be_switched_off(self):
+        rig = self.rig
+        rig.view([ask(1)])
+        rig.once()
+        log = rig.log()[-1]
+        self.assertEqual(log["views_pending"], ["workflows", "board"], "said in the log, not on the page")
+        self.assertEqual([v["id"] for v in rig.page("page1", "views")["views"]], ["ledger", "host"])
+        self.assertEqual(rig.feed("--off", "ledger").returncode, 0)
+        rig.once()
+        self.assertEqual((list(rig.lines), rig.log()[-1]["views_off"], [v["id"] for v in rig.page("page1", "views")["views"]]), ([], ["ledger"], ["host"]))
+        self.assertEqual(len(rig.calls("calls-ledger")), 1, "a view that is off is not read")
+        self.assertEqual(rig.feed("--off", "nosuch").returncode, 2)
+        self.assertEqual(rig.feed("--on", "ledger").returncode, 0)
+        rig.once()
+        self.assertEqual((list(rig.lines), rig.log()[-1]["views_off"]), (["ledger:ask:1"], []))
+
+    def test_the_views_key_and_each_views_own_page(self):
+        rig = self.rig
+        rig.add_view()
+        rig.settings(views={"ledger": "pageL", "other": "pageO"})
+        rig.view([ask(1), olrow(1)])
+        rig.view([vline("other:a")], name="other")
+        self.assertEqual(rig.once().returncode, 0)
+        main = rig.page("page1", "views")
+        base = f"http://127.0.0.1:{rig.server.server_port}"
+        self.assertEqual((main["v"], [v["id"] for v in main["views"]]), (1, ["ledger", "other", "host"]))
+        ledger = main["views"][0]
+        self.assertEqual({k: ledger[k] for k in ("title", "ok", "lines", "address", "back")},
+                         {"title": "Ledger", "ok": True, "lines": 2, "address": f"{base}/a/pageL", "back": ledger["back"]})
+        self.assertRegex(ledger["back"], r"feed\.py --off ledger$")
+        self.assertIsNone(main["views"][2]["address"])
+        self.assertRegex(ledger["read_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(list(rig.lines), ["ledger:ask:1", "ledger:ol:1", "other:a"])
+        for page, keys, entry in (("pageL", ["ledger:ask:1", "ledger:ol:1"], main["views"][0]), ("pageO", ["other:a"], main["views"][1])):
+            own = rig.page(page, "lines")
+            self.assertEqual(([l["key"] for l in own["lines"]], own["as_at"]), (keys, rig.page("page1", "lines")["as_at"]))
+            self.assertEqual(rig.page(page, "views")["views"], [entry], "its own page holds only its own entry")
+        self.assertEqual(sorted(rig.server.pages["pageL"]), ["lines", "views"], "a view page is written two keys and nothing else, so it has no marks and no actions")
+        # one view page that cannot be written does not stop the others or the main page
+        rig.server.down = {"pageO"}
+        before = rig.page("page1", "lines")["as_at"]
+        time.sleep(1.1)
+        self.assertEqual(rig.once().returncode, 0)
+        self.assertEqual(rig.log()[-1]["view_pages_failed"], ["other"])
+        self.assertNotEqual(rig.page("page1", "lines")["as_at"], before)
+        self.assertEqual(rig.page("pageL", "lines")["as_at"], rig.page("page1", "lines")["as_at"])
+        # an unreadable view: its own page shows the one red line
+        rig.server.down = set()
+        rig.view(None)
+        rig.once()
+        self.assertEqual([l["key"] for l in rig.page("pageL", "lines")["lines"]], ["view:ledger"])
+        self.assertFalse(rig.page("pageL", "views")["views"][0]["ok"])
+
+    def test_host_load(self):
+        rig = self.rig
+        self.assertEqual(rig.once().returncode, 0)
+        host = rig.log()[-1]["host"]
+        self.assertEqual((host["load1"], host["processes"]), (0.5, 40), "the numbers are in the log every run")
+        self.assertNotIn("host:load", rig.lines)
+        cpus = host["cpus"]
+        rig.proc(load=8 * cpus, processes=40)
+        rig.once()
+        self.assertNotIn("host:load", rig.lines, "eight times the CPUs is the limit, not over it")
+        rig.proc(load=8 * cpus + 1, processes=40)
+        rig.once()
+        line = rig.lines["host:load"]
+        self.assertEqual((line["kind"], line["check"], line["title"]), ("need", "failed", f"The agent host is overloaded: load {8 * cpus + 1} on {cpus} CPUs, 40 processes"))
+        self.assertEqual([k for k in rig.lines if k.startswith("host:")], ["host:load"], "one line")
+        rig.proc(load=0.5, processes=5000)
+        rig.once()
+        self.assertNotIn("host:load", rig.lines)
+        rig.proc(load=0.5, processes=5001)
+        rig.once()
+        self.assertIn("0.5 on", rig.lines["host:load"]["title"])
+        self.assertTrue(rig.lines["host:load"]["title"].endswith("5001 processes"))
+        shutil.rmtree(rig.dir / "proc")
+        self.assertEqual(rig.once().returncode, 0)
+        self.assertIn("The host view cannot be read", rig.lines["view:host"]["title"])
 
     def test_github_reads(self):
         rig = self.rig
-        refs = [pr(n) for n in range(1, 26)]
         rig.put("gh.json", {f"pr view {n}": "MERGED" for n in range(1, 26)})
-        rig.put("owner.json", [olrow(n, "done", ref=pr(n)) for n in range(1, 26)])
+        rig.view([olrow(n, "done", ref=pr(n)) for n in range(1, 26)])
         self.assertEqual(rig.once().returncode, 0)
         self.assertEqual(len(rig.gh_calls()), 20)
         self.assertEqual(rig.log()[-1]["gh_calls"], 20)
@@ -226,17 +467,17 @@ class FeedTest(unittest.TestCase):
         self.assertEqual(len(rig.gh_calls()), 25)
         rig.once()
         self.assertEqual(len(rig.gh_calls()), 25, "a merged pull request is never read again")
-        self.assertEqual(rig.lines["ol:3"]["tag"], "seen")
-        self.assertRegex(rig.lines["ol:3"]["source"], r"GitHub, pr o/r#3 merged, read \d\d:\d\d UTC")
+        self.assertEqual(rig.lines["ledger:ol:3"]["tag"], "seen")
+        self.assertRegex(rig.lines["ledger:ol:3"]["source"], r"GitHub, pr o/r#3 merged, read \d\d:\d\d UTC")
         # an open one is read again only after five minutes
         rig2 = Rig()
         self.addCleanup(rig2.close)
         rig2.put("gh.json", {"pr view 1": "OPEN"})
-        rig2.put("owner.json", [olrow(1, "waiting", ref=pr(1))])
+        rig2.view([olrow(1, "waiting", ref=pr(1))])
         rig2.once()
         rig2.once()
         self.assertEqual(len(rig2.gh_calls()), 1)
-        self.assertNotIn("could not be read", rig2.lines["ol:1"]["source"], "a good read is not reported as a failed one")
+        self.assertNotIn("could not be read", rig2.lines["ledger:ol:1"]["source"], "a good read is not reported as a failed one")
         reads = rig2.state / "status-page" / "gh-reads.json"
         data = json.loads(reads.read_text())
         data["pr:o/r#1"]["tried_at"] -= 290
@@ -248,7 +489,7 @@ class FeedTest(unittest.TestCase):
         rig2.put("gh.json", {"pr view 1": "BROKEN"})
         rig2.once()
         self.assertEqual(len(rig2.gh_calls()), 2)
-        line = rig2.lines["ol:1"]
+        line = rig2.lines["ledger:ol:1"]
         self.assertEqual(line["tag"], "seen")
         self.assertIn("could not be read at", line["source"])
         self.assertEqual(rig2.log()[-1]["gh_unreadable"], 1)
@@ -256,26 +497,39 @@ class FeedTest(unittest.TestCase):
         rig3 = Rig()
         self.addCleanup(rig3.close)
         rig3.put("gh.json", {"pr view 5": "OPEN"})
-        rig3.put("owner.json", [olrow(1, "running", ref=pr(5)), olrow(2, "done", ref=pr(5))])
+        rig3.view([olrow(1, "running", ref=pr(5)), olrow(2, "done", ref=pr(5))])
         rig3.once()
         self.assertEqual(len(rig3.gh_calls()), 1)
         self.assertEqual(rig3.log()[-1]["gh_calls"], 1)
-        # a done line written after the cached read of an open pull request must be judged on a fresh read, not shown as "Check failed"
+        # a done line that appears after the cached read of an open pull request is judged on a fresh read, not shown as "Check failed"
         rig4 = Rig()
         self.addCleanup(rig4.close)
         rig4.put("gh.json", {"pr view 7": "OPEN"})
-        rig4.put("owner.json", [olrow(1, "running", ref=pr(7))])
+        rig4.view([olrow(1, "running", ref=pr(7))])
         rig4.once()
         rig4.put("gh.json", {"pr view 7": "MERGED"})
-        rig4.put("owner.json", [olrow(1, "running", ref=pr(7)), olrow(2, "done", ref=pr(7), days=-1)])
+        rig4.view([olrow(1, "running", ref=pr(7)), olrow(2, "done", ref=pr(7))])
         rig4.once()
         self.assertEqual(len(rig4.gh_calls()), 2)
-        self.assertNotIn("check", rig4.lines["ol:2"])
-        self.assertIn("merged", rig4.lines["ol:2"]["source"])
-        # never read and unreadable: reported only
-        rig2.put("owner.json", [olrow(2, "done", ref=pr(2))])
+        self.assertNotIn("check", rig4.lines["ledger:ol:2"])
+        self.assertIn("merged", rig4.lines["ledger:ol:2"]["source"])
+        rig4.once()
+        self.assertEqual(len(rig4.gh_calls()), 2, "and it is not re-read again until the five minutes are up")
+        # never read and unreadable: reported only, with the view's own revision
+        rig2.view([olrow(2, "done", ref=pr(2))])
         rig2.once()
-        self.assertEqual((rig2.lines["ol:2"]["tag"], "check" in rig2.lines["ol:2"]), ("reported", False))
+        self.assertEqual((rig2.lines["ledger:ol:2"]["tag"], "check" in rig2.lines["ledger:ol:2"], rig2.lines["ledger:ol:2"]["rev"]), ("reported", False, "rev-ledger:ol:2"))
+        self.assertIn("could not be read; the lead's report only", rig2.lines["ledger:ol:2"]["source"])
+
+    def test_only_a_link_that_names_a_pull_request_is_read(self):
+        rig = self.rig
+        rig.put("gh.json", {"pr view 99": "OPEN", "pr view 5": "OPEN"})
+        evidence = ask(9, link_url="https://github.com/o/r/pull/99")
+        wrong_label = vline("ledger:x", "done", link_label="Open it", link_url="https://github.com/o/r/pull/99")
+        rig.view([evidence, wrong_label, olrow(5, "done", ref=pr(5))])
+        rig.once()
+        self.assertEqual(rig.gh_calls(), ["pr view 5 --repo o/r --json state"], "an ask's evidence link, even to a pull request, is only a link")
+        self.assertEqual((rig.lines["ledger:ask:9"], rig.lines["ledger:x"]), (evidence, wrong_label), "and the line is left as the view wrote it")
 
     def test_check_failed_table(self):
         rig = self.rig
@@ -287,85 +541,49 @@ class FeedTest(unittest.TestCase):
                 key = "repos/o/r/git/ref/tags/v1" if ref["type"] == "tag" else f"{'pr' if ref['type'] == 'pr' else 'issue'} view {ref['value'].split('#')[1]}"
                 rig.put("gh.json", {key: state} if state else {})
                 shutil.rmtree(rig.state, ignore_errors=True)
-                rig.put("owner.json", [olrow(i, kind, ref=ref)])
+                rig.view([olrow(i, kind, ref=ref)])
                 self.assertEqual(rig.once().returncode, 0)
-                self.assertEqual(rig.lines[f"ol:{i}"].get("check") == "failed", failed)
-        rig.put("owner.json", [olrow(20, "done", ref={"type": "ask", "value": "7"}), olrow(21, "done", ref={"type": "ask", "value": "8"}),
-                               olrow(22, "decided", ref={"type": "decision", "value": "9"}), olrow(23, "done", ref={"type": "decision", "value": "10"})])
-        rig.put("asks.json", [ask(7, at=stamp(datetime.timedelta(hours=1))), ask(8, "answered")])
-        rig.put("decisions.json", [{"id": 9, "voided_at": None}, {"id": 10, "voided_at": "2026-11-01T00:00:00Z"}])
-        shutil.rmtree(rig.state, ignore_errors=True)
-        self.assertEqual(rig.once().returncode, 0)
-        self.assertEqual({k: rig.lines[k].get("check") == "failed" for k in ("ol:20", "ol:21", "ol:22", "ol:23")}, {"ol:20": True, "ol:21": False, "ol:22": False, "ol:23": True})
+                self.assertEqual(rig.lines[f"ledger:ol:{i}"].get("check") == "failed", failed)
+        # a check the view made itself is passed through
+        rig.view([olrow(30, "done", ref=None), {**olrow(31, "done", ref=None), "check": "failed"}])
+        rig.once()
+        self.assertEqual({k: rig.lines[k].get("check") for k in ("ledger:ol:30", "ledger:ol:31")}, {"ledger:ol:30": None, "ledger:ol:31": "failed"})
 
-    def test_ledger_reads_do_not_grow_with_the_lines(self):
+    def test_one_call_to_the_view_a_run_however_many_lines(self):
         rig = self.rig
-        refs = [olrow(i, "done", ref={"type": "ask" if i % 2 else "decision", "value": str(i)}) for i in range(1, 41)]
-        rig.put("owner.json", refs)
-        rig.put("asks.json", [ask(i, "answered") for i in range(1, 41)])
-        rig.put("decisions.json", [{"id": i, "voided_at": None} for i in range(1, 41)])
-        self.assertEqual(rig.once().returncode, 0)
-        # the open asks, the owner lines, the workstreams, every ask once, every decision once
-        self.assertEqual(rig.log()[-1]["ledger_calls"], 5)
-        self.assertEqual({rig.lines[f"ol:{i}"].get("check") == "failed" for i in range(1, 41)}, {False})
-
-    def test_asks_of_paused_work_wait(self):
-        rig = self.rig
-        names = {"active": "Live work", "parked": "Parked work", "done": "Finished work", "hidden": "Hidden work"}
-        rig.put("asks.json", [ask(1, workstream=names["active"]), ask(2, workstream=names["parked"]), ask(3, workstream=names["done"]), ask(4, workstream=names["hidden"]), ask(5, workstream=None, worker="w"), ask(6, workstream="Unknown work")])
-        rig.put("workstreams.json", [{"name": "Live work", "status": "active", "hidden_at": None}, {"name": "Parked work", "status": "parked", "parked_at": "2026-11-20T00:00:00Z", "hidden_at": None},
-                                     {"name": "Finished work", "status": "done", "hidden_at": None}, {"name": "Hidden work", "status": "active", "hidden_at": "2026-11-20T00:00:00Z"}])
-        self.assertEqual(rig.once().returncode, 0)
-        kinds = {k: rig.lines[k]["kind"] for k in rig.lines}
-        self.assertEqual(kinds, {"ask:1": "need", "ask:2": "waiting", "ask:3": "waiting", "ask:4": "waiting", "ask:5": "need", "ask:6": "need"}, "an ask with no workstream, or one the ledger does not list, stays a need")
-        self.assertIn("work is paused", rig.lines["ask:2"]["source"])
-        self.assertEqual(rig.lines["ask:2"]["tag"], "seen")
-        waiting_rev = rig.lines["ask:2"]["rev"]
-        self.assertEqual((rig.log()[-1]["asks_paused"], rig.log()[-1]["workstreams_readable"]), (3, True))
-        # the work is live again: the ask goes back to a need by itself
-        rig.put("workstreams.json", [{"name": "Live work", "status": "active", "hidden_at": None}, {"name": "Parked work", "status": "active", "hidden_at": None}])
-        self.assertEqual(rig.once().returncode, 0)
-        self.assertEqual((rig.lines["ask:2"]["kind"], "work is paused" in rig.lines["ask:2"]["source"]), ("need", False))
-        need_rev = rig.lines["ask:2"]["rev"]
-        self.assertNotEqual(need_rev, waiting_rev)
-        # parked again later: a new pause is a new revision, so a line ticked in the first pause comes back flagged
-        rig.put("workstreams.json", [{"name": "Parked work", "status": "parked", "parked_at": "2026-11-28T00:00:00Z", "hidden_at": None}])
-        self.assertEqual(rig.once().returncode, 0)
-        self.assertEqual(rig.lines["ask:2"]["kind"], "waiting")
-        self.assertNotEqual(rig.lines["ask:2"]["rev"], waiting_rev)
-        # the workstream list cannot be read: every ask stays a need, and the log says so
-        (rig.fix / "workstreams.json").unlink()
-        self.assertEqual(rig.once().returncode, 0)
-        self.assertEqual({l["kind"] for l in rig.lines.values()}, {"need"})
-        self.assertEqual((rig.log()[-1]["workstreams_readable"], rig.log()[-1]["asks_paused"]), (False, 0))
-        self.assertIn("workstream list not available", rig.log()[-1]["workstreams_note"])
+        rig.view([olrow(i, "done", ref={"type": "ask", "value": str(i)}) for i in range(1, 41)])
+        for _ in range(3):
+            self.assertEqual(rig.once().returncode, 0)
+        self.assertEqual(rig.calls("calls-ledger"), ["view --json"] * 3, "the feed asks the ledger one question and keeps no copy of its rules")
+        self.assertEqual(len(rig.lines), 40)
 
     def test_page_actions_reach_the_log(self):
         rig = self.rig
-        rig.put("asks.json", [ask(1)])
+        rig.view([ask(1)])
         put = lambda k, v: rig.server.data.__setitem__(k, v if isinstance(v, str) else json.dumps(v))  # noqa: E731
         put("a:1000-aaa", {"a": "seen", "n": 3, "at": 1764000000000})
         put("a:2000-bbb", {"a": "save_failed", "n": 1, "at": 1764000001000})
         put("a:3000-ccc", "not json")
         put("a:4000-ddd", {"a": "rm -rf", "n": 1, "at": 1})
-        put("m:ask:1", {"r": "x", "n": 1})
+        put("m:ledger:ask:1", {"r": "x", "n": 1})
         self.assertEqual(rig.once().returncode, 0)
         page = [r for r in rig.log() if r["script"] == "page"]
         self.assertEqual([(r["action"], r["outcome"], r["count"]) for r in page], [("seen", "ok", 3), ("save_failed", "failed", 1), ("unreadable", "failed", 1), ("unreadable", "failed", 1)])
         self.assertEqual(page[0]["at"], "2025-11-24T16:00:00Z")
         self.assertEqual(rig.log()[-1]["page_actions"], 4)
         self.assertEqual([k for k in rig.server.data if k.startswith("a:")], [], "each record is removed once it is logged")
-        self.assertIn("m:ask:1", rig.server.data, "marks are left alone")
+        self.assertIn("m:ledger:ask:1", rig.server.data, "marks are left alone")
         self.assertEqual(rig.once().returncode, 0)
         self.assertEqual(len([r for r in rig.log() if r["script"] == "page"]), 4)
 
     def test_revisions(self):
         rig = self.rig
-        rig.put("asks.json", [ask(1)])
-        rig.put("owner.json", [olrow(1, "done", ref=pr(1))])
+        rig.view([ask(1), olrow(1, "done", ref=pr(1))])
         rig.put("gh.json", {"pr view 1": "OPEN"})
         rig.once()
         first = dict(rig.lines)
+        self.assertEqual(first["ledger:ask:1"]["rev"], "rev-ledger:ask:1", "a line the feed adds nothing to keeps the view's revision")
+        self.assertNotEqual(first["ledger:ol:1"]["rev"], "rev-ledger:ol:1", "the state read from GitHub is part of the revision")
         rig.once()
         self.assertEqual({k: v["rev"] for k, v in rig.lines.items()}, {k: v["rev"] for k, v in first.items()}, "only the time of a run changed")
         # a brief GitHub failure keeps the last known state, so the line's rev does not flip
@@ -376,61 +594,69 @@ class FeedTest(unittest.TestCase):
         rig.put("gh.json", {"pr view 1": "BROKEN"})
         rig.once()
         self.assertEqual(rig.log()[-1]["gh_unreadable"], 1)
-        self.assertEqual(rig.lines["ol:1"]["rev"], first["ol:1"]["rev"])
-        rig.put("asks.json", [ask(1, revised_at=stamp())])
+        self.assertEqual(rig.lines["ledger:ol:1"]["rev"], first["ledger:ol:1"]["rev"])
         data = json.loads(reads.read_text())
         data["pr:o/r#1"]["tried_at"] -= 301
         reads.write_text(json.dumps(data))
         rig.put("gh.json", {"pr view 1": "MERGED"})
         rig.once()
-        self.assertNotEqual(rig.lines["ask:1"]["rev"], first["ask:1"]["rev"])
-        self.assertNotEqual(rig.lines["ol:1"]["rev"], first["ol:1"]["rev"])
-        # a reopened ask changes only updated_at; it must come back
-        before = rig.lines["ask:1"]["rev"]
-        rig.put("asks.json", [ask(1, revised_at=stamp(), updated_at=stamp(datetime.timedelta(minutes=-3)))])
+        self.assertNotEqual(rig.lines["ledger:ol:1"]["rev"], first["ledger:ol:1"]["rev"])
+        # the view changed the line: the revision moves with it
+        before = rig.lines["ledger:ask:1"]["rev"]
+        rig.view([{**ask(1), "rev": "changed"}])
         rig.once()
-        self.assertNotEqual(rig.lines["ask:1"]["rev"], before)
-
-    def test_running_leads_show_without_an_owner_line(self):
-        rig = self.rig
-        fresh, old = stamp(datetime.timedelta(minutes=10)), stamp(datetime.timedelta(hours=5))
-        def w(i, name, **kw):
-            return {"id": i, "name": name, "status": "active", "hidden_at": None, "pane": f"t3:{i}", "state": f"State of {name}.", "last_seen": fresh, "updated_at": fresh, **kw}
-        rig.put("asks.json", [])
-        rig.put("workstreams.json", [w(1, "Lead A"), w(2, "Lead B", last_seen=old), w(3, "Lead C", pane=None), w(4, "Lead D", status="parked"), w(5, "Lead E", hidden_at=old),
-                                     w(6, "Lead F", state=""), w(7, "Lead G"), w(8, "Lead H", state="x " * 400),
-                                     w(9, "Lead I", last_seen=old), w(10, "Lead J", pane=None, conversation="t3:j"), w(11, "Lead K")])
-        rig.put("owner.json", [dict(olrow(1, "running", sentence="Lead G's own line."), workstream="Lead G", at=stamp(datetime.timedelta(minutes=1))),
-                               dict(olrow(2, "running", sentence="Lead K's old line."), workstream="Lead K", at=stamp(datetime.timedelta(minutes=50)))])
-        self.assertEqual(rig.once().returncode, 0)
-        self.assertEqual(sorted(k for k in rig.lines if k.startswith("ws:")), ["ws:1", "ws:10", "ws:11", "ws:8"],
-                         "only a live lead (a pane or a conversation) with a fresh report and no owner line since it; a rename or unpark (a fresh updated_at, an old last_seen) shows nothing")
-        line = rig.lines["ws:1"]
-        self.assertEqual((line["kind"], line["tag"], line["ws"], line["title"]), ("running", "reported", "Lead A", "State of Lead A."))
-        self.assertIn("not checked live", line["source"])
-        self.assertLessEqual(len(rig.lines["ws:8"]["title"]), 240)
-        self.assertIn("ol:1", rig.lines)
-        # a new report is a new revision; the list cannot be read: no lead lines, nothing else breaks
-        before = line["rev"]
-        rig.put("workstreams.json", [w(1, "Lead A", last_seen=stamp(datetime.timedelta(minutes=2)))])
-        rig.once()
-        self.assertNotEqual(rig.lines["ws:1"]["rev"], before)
-        (rig.fix / "workstreams.json").unlink()
-        self.assertEqual(rig.once().returncode, 0)
-        self.assertFalse([k for k in rig.lines if k.startswith("ws:")])
+        self.assertNotEqual(rig.lines["ledger:ask:1"]["rev"], before)
 
     def test_log_line(self):
         rig = self.rig
-        rig.put("asks.json", [ask(1), ask(2)])
-        rig.put("owner.json", [olrow(1, "done", ref=pr(1)), olrow(2, "fyi")])
+        rig.view([ask(1), ask(2), olrow(1, "done", ref=pr(1)), olrow(2, "know")])
         rig.put("gh.json", {"pr view 1": "OPEN"})
-        rig.server.data["m:ask:9"] = "x"
+        rig.server.data["m:ledger:ask:9"] = "x"
         rig.once()
         line = rig.log()[-1]
-        self.assertEqual({k: line[k] for k in ("script", "action", "outcome", "exit", "lines", "by_kind", "by_tag", "check_failed", "gh_calls", "marked")},
+        self.assertEqual({k: line[k] for k in ("script", "action", "outcome", "exit", "lines", "by_kind", "by_tag", "check_failed", "gh_calls", "marked", "route", "views", "views_pending", "views_off")},
                          {"script": "feed.py", "action": "once", "outcome": "ok", "exit": 0, "lines": 4, "by_kind": {"done": 1, "know": 1, "need": 2},
-                          "by_tag": {"reported": 1, "seen": 3}, "check_failed": 1, "gh_calls": 1, "marked": 1})
+                          "by_tag": {"reported": 1, "seen": 3}, "check_failed": 1, "gh_calls": 1, "marked": 1, "route": "direct",
+                          "views": {"host": {"ok": True, "lines": 0}, "ledger": {"ok": True, "lines": 4}}, "views_pending": ["workflows", "board"], "views_off": []})
         self.assertIsInstance(line["duration_s"], float)
+
+    def test_views_json_is_the_shape_the_page_and_the_feed_share(self):
+        entries = views_module.load_views(SKILL / "views.json")
+        self.assertEqual([e["id"] for e in entries], ["ledger", "workflows", "board", "host"])
+        self.assertEqual({e["id"] for e in entries if e.get("pending")}, {"workflows", "board"}, "a view whose command does not exist yet is marked pending")
+        self.assertTrue(next(e for e in entries if e["id"] == "host")["builtin"])
+        for e in entries:
+            self.assertRegex(e["back"], rf"feed\.py --off {e['id']}$")
+        with self.assertRaises(ValueError):
+            views_module.load_views(SKILL / "scripts" / "feed.py")
+
+    def test_the_views_module(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        entry = {"id": "v", "title": "V", "argv": ["x"]}
+        good = {"view": "v", "title": "V", "read_at": read_stamp(), "ok": True, "lines": [vline("v:1")]}
+        self.assertTrue(views_module.check_snapshot(entry, good, now)["ok"])
+        for name, bad in (("not an object", []), ("another view", {**good, "view": "w"}), ("no lines", {**good, "lines": None}), ("no time", {**good, "read_at": "soon"}),
+                          ("a time without a zone", {**good, "read_at": "2026-11-30T07:00:00"}), ("a line with no title", {**good, "lines": [{**vline("v:1"), "title": None}]}),
+                          ("a line of another view", {**good, "lines": [vline("w:1")]})):
+            with self.subTest(name):
+                self.assertFalse(views_module.check_snapshot(entry, bad, now)["ok"])
+        self.assertEqual(views_module.check_snapshot(entry, {**good, "ok": False, "error": "no"}, now)["error"], "no")
+        # a view that is too slow times out alone; the fast one is not held up
+        fast = {"id": "f", "argv": [sys.executable, "-c", "import json,datetime; print(json.dumps({'view': 'f', 'title': 'F', 'ok': True, 'lines': [], 'read_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}))"]}
+        slow = {"id": "s", "argv": [sys.executable, "-c", "import time; time.sleep(30)"]}
+        began = time.monotonic()
+        with mock.patch.object(views_module, "VIEW_SECONDS", 1):
+            read, route = views_module.read_views([slow, fast], None, dict(os.environ), now)
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertEqual((route, [(s["view"], s["ok"]) for s in read], read[0]["error"]), ("direct", [("s", False), ("f", True)], "timed out after 1 s"))
+        with self.assertRaises(ValueError):
+            views_module.expand("$NO_SUCH_THING/x", {})
+        # the host: only over the limit is a line
+        cpus = 4
+        over = lambda load, procs: views_module.host_snapshot({"id": "host"}, now, lambda: {"load1": load, "cpus": cpus, "processes": procs})[0]["lines"]  # noqa: E731
+        self.assertEqual((len(over(32, 5000)), len(over(32.1, 5000)), len(over(0, 5001))), (0, 1, 1))
+        self.assertFalse(views_module.host_snapshot({"id": "host"}, now, lambda: (_ for _ in ()).throw(OSError("no /proc")))[0]["ok"])
+
 
     def test_report(self):
         rig = self.rig
@@ -451,7 +677,7 @@ class FeedTest(unittest.TestCase):
 
     def test_loop_start_stop(self):
         rig = self.rig
-        rig.put("asks.json", [ask(1)])
+        rig.view([ask(1)])
         env = {"STATUS_PAGE_LOOP_SECONDS": "1"}
         pid_file = rig.state / "status-page" / "loop.pid"
         started = rig.feed("--loop", env=env, timeout=10)
