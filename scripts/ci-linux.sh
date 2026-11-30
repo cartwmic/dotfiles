@@ -183,6 +183,7 @@ python3 scripts/ci-par.py \
   tests/homelab-chat \
   tests/computer-use-seat \
   tests/pi-settings-modify \
+  dot_local/share/agent-alert/tests \
   tests/chromium-wrapper \
   tests/shx \
   tests/axon-playbook \

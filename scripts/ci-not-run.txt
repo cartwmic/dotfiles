@@ -3,4 +3,3 @@
 # scripts/ci-linux.sh nor .github/workflows/ci.yml runs and that is not named here, and on an entry that names nothing, names a file CI does
 # run, or has no reason. Prefer running a test to listing it: list one only when the CI machines cannot run it, and say why.
 tests/pi-patches/apply_pi_installed.test.mjs: skips itself unless Pi 1.5.0 is installed from the network and a helper path is given (see its header)
-dot_local/share/agent-alert/tests: builds a deployed copy with `chezmoi archive`, which fails on the runner for want of chezmoi profile data (issue 988)
