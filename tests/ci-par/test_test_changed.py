@@ -1,4 +1,6 @@
-"""scripts/test-changed: it picks the suites a change can affect, runs them, and says what nothing covers."""
+"""scripts/test-changed: it picks the suites a change can affect, runs them, never runs fewer without saying so, and logs each run."""
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -9,50 +11,103 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 PASS = "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n"
 FAIL = "import unittest\nclass T(unittest.TestCase):\n    def test_bad(self):\n        self.fail('marker-from-bad')\n"
-RUNNER = "#!/bin/sh\npython3 scripts/ci-par.py \\\n  tests/alpha \\\n  tests/beta \\\n  tests/libs \\\n  tests/support \\\n  --per-test tests/heavy \\\n  'tools/gamma:test_*.py' || status=1\n"
+RUNNER = """#!/bin/sh
+node --test tests/nodes/a.test.mjs
+node --experimental-strip-types --test \\
+  ext/axon/index.test.ts
+python3 scripts/ci-par.py \\
+  tests/alpha \\
+  tests/beta \\
+  tests/libs \\
+  tests/support \\
+  tests/skillish \\
+  --per-test tests/heavy \\
+  'tools/gamma:test_*.py' || status=1
+(cd tests/kgateish && exec python3 -m unittest -v $ids) >"$logs/k.log" 2>&1 &
+python3 -m unittest discover -s tests/lazy -v >"$logs/l.log" 2>&1 &
+python3 scripts/ci-par.py --shards 4 tests/kgateish --hold-file "$timing" || status=1
+"""
+FILES = {
+    "dot_local/bin/executable_alpha-tool": "#!/usr/bin/env python3\nprint(1)\n",
+    "dot_local/bin/executable_orphan": "#!/bin/sh\n:\n",
+    "dot_local/bin/executable_kg": "#!/bin/sh\n:\n",
+    "dot_local/bin/executable_lz": "#!/bin/sh\n:\n",
+    "dot_zsh_plugins.txt": "plugin\n",
+    "tests/support/shared_lib.py": "X = 1\n",
+    "tests/libs/helper_lib.py": "X = 1\n",
+    "tests/libs/test_libs.py": PASS,
+    "tests/alpha/test_alpha.py": PASS + "# covers executable_alpha-tool\n",
+    "tests/beta/test_beta.py": PASS + "import helper_lib\n",
+    "tests/heavy/test_heavy.py": PASS,
+    "tests/skillish/test_skill.py": PASS,
+    "tests/kgateish/test_k.py": PASS + "# covers executable_kg\n",
+    "tests/lazy/test_l.py": PASS + "# covers executable_lz\n",
+    "tests/nodes/a.test.mjs": "// covers pi_thing.mjs\n",
+    "tests/nodes/pi_thing.mjs": "export {}\n",
+    "ext/axon/index.ts": "export {}\n",
+    "ext/axon/index.test.ts": "// covers ext/axon/index.ts\n",
+    "ext/other/index.ts": "export {}\n",
+    "ext/other/index.test.ts": "// covers ext/other/index.ts\n",
+    "tools/gamma/test_gamma.py": PASS,
+    "docs/notes.md": "words\n",
+    "skills/skillish/references/ref.md": "ref\n",
+    "skills/skillish/SKILL.md": "skill\n",
+}
+
+
+def git(root, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=root, check=True, capture_output=True)
 
 
 class TestChanged(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+    template = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.template = Path(cls.tmp.name) / "template"
         for name in ("test-changed", "check-untested-hunks.py", "commit_range.py", "ci-par.py"):
-            (self.root / "scripts").mkdir(exist_ok=True)
-            shutil.copy(REPO / "scripts" / name, self.root / "scripts" / name)
-        (self.root / "scripts/ci-linux.sh").write_text(RUNNER)
-        (self.root / "scripts/test-changed-seconds.txt").write_text("# comment\ntests/slowpoke 90\ntests/alpha 5\n")
-        files = {
-            "dot_local/bin/executable_alpha-tool": "#!/usr/bin/env python3\nprint(1)\n",
-            "dot_local/bin/executable_orphan": "#!/bin/sh\n:\n",
-            "tests/support/shared_lib.py": "X = 1\n",
-            "tests/libs/helper_lib.py": "X = 1\n",
-            "tests/libs/test_libs.py": PASS,
-            "docs/notes.md": "words\n",
-            "tests/alpha/test_alpha.py": PASS + "# covers executable_alpha-tool\n",
-            "tests/beta/test_beta.py": PASS + "import helper_lib\n",
-            "tests/heavy/test_heavy.py": PASS,
-            "tools/gamma/test_gamma.py": PASS,
-        }
-        for name, text in files.items():
-            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
-            (self.root / name).write_text(text)
-        for cmd in (["init", "-q", "-b", "main"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "seed"]):
-            subprocess.run(["git", *cmd], cwd=self.root, check=True, capture_output=True)
+            (cls.template / "scripts").mkdir(parents=True, exist_ok=True)
+            shutil.copy(REPO / "scripts" / name, cls.template / "scripts" / name)
+        (cls.template / "scripts/ci-linux.sh").write_text(RUNNER)
+        (cls.template / "scripts/test-changed-seconds.txt").write_text("# comment\ntests/slowpoke 90\ntests/alpha 5\n")
+        for name, text in FILES.items():
+            (cls.template / name).parent.mkdir(parents=True, exist_ok=True)
+            (cls.template / name).write_text(text)
+        git(cls.template, "init", "-q", "-b", "main")
+        git(cls.template, "add", "-A")
+        git(cls.template, "commit", "-q", "-m", "seed")
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        shutil.rmtree(self.root)
+        shutil.copytree(self.template, self.root, symlinks=True)
+        self.state = Path(tempfile.mkdtemp(dir=self.tmp.name))
 
     def run_it(self, *args):
-        return subprocess.run([sys.executable, "scripts/test-changed", *args], cwd=self.root, capture_output=True, text=True, timeout=120)
+        env = {**os.environ, "XDG_STATE_HOME": str(self.state)}
+        return subprocess.run([sys.executable, "scripts/test-changed", *args], cwd=self.root, capture_output=True, text=True, timeout=120, env=env)
+
+    def log(self):
+        path = self.state / "test-changed/runs.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def edit(self, name, text=None):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text if text is not None else (path.read_text() + "\n# edit\n" if path.exists() else "x\n"))
 
     def test_a_changed_script_selects_only_the_suite_whose_test_names_it(self):
-        (self.root / "dot_local/bin/executable_alpha-tool").write_text("#!/usr/bin/env python3\nprint(2)\n")
+        self.edit("dot_local/bin/executable_alpha-tool")
         r = self.run_it("--list", "main")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("tests/alpha", r.stdout)
         self.assertNotIn("tests/beta", r.stdout)
-        self.assertIn("1 suite(s) selected", r.stdout)
+        self.assertIn("1 suite(s) selected, 1 run, 0 skipped as slow, 0 only in the merge check", r.stdout)
 
     def test_a_changed_file_in_a_suite_folder_selects_that_suite_and_the_suites_that_import_it(self):
-        (self.root / "tests/libs/helper_lib.py").write_text("X = 2\n")
+        self.edit("tests/libs/helper_lib.py")
         r = self.run_it("--list", "main")
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("tests/libs", r.stdout)
@@ -62,61 +117,85 @@ class TestChanged(unittest.TestCase):
     def test_a_shared_file_is_refused_not_answered_with_a_few_suites_and_the_full_command_is_named(self):
         for name in ("tests/support/shared_lib.py", "scripts/ci-linux.sh", "scripts/test-changed", ".github/workflows/ci.yml", ".chezmoiignore"):
             with self.subTest(name):
-                self.setUp() if name != "tests/support/shared_lib.py" else None
-                path = self.root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(path.read_text() + "\n# edit\n" if path.exists() else "x\n")
+                self.setUp()
+                self.edit(name)
                 for args in (("--list", "main"), ("main",)):
                     r = self.run_it(*args)
                     self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                     self.assertIn("shared file changed: " + name, r.stdout)
-                    self.assertIn("REFUSED", r.stdout)
                     self.assertIn("Run the whole check: scripts/ci-linux.sh", r.stdout)
                     self.assertNotIn("suite(s) selected", r.stdout)
 
-    def test_a_script_no_suite_holds_or_names_is_refused_and_a_document_is_only_printed(self):
-        (self.root / "dot_local/bin/executable_orphan").write_text("#!/bin/sh\necho changed\n")
-        r = self.run_it("main")
-        self.assertEqual(r.returncode, 2, r.stdout)
-        self.assertIn("no suite holds or names it: dot_local/bin/executable_orphan", r.stdout)
-        self.assertIn("Run the whole check: scripts/ci-linux.sh", r.stdout)
-        subprocess.run(["git", "checkout", "-q", "--", "."], cwd=self.root, check=True)
-        (self.root / "docs/notes.md").write_text("more words\n")
-        d = self.run_it("main")
-        self.assertEqual(d.returncode, 0, d.stdout)
-        self.assertIn("no suite holds or names it (a document): docs/notes.md", d.stdout)
-        self.assertIn("0 suite(s) selected", d.stdout)
+    def test_a_file_no_suite_holds_names_or_is_named_for_is_refused_whatever_its_type(self):
+        for name in ("dot_local/bin/executable_orphan", "docs/notes.md", "dot_zsh_plugins.txt"):
+            with self.subTest(name):
+                self.setUp()
+                self.edit(name)
+                r = self.run_it("main")
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertIn("no suite holds or names it: " + name, r.stdout)
+                self.assertIn("Run the whole check: scripts/ci-linux.sh", r.stdout)
+
+    def test_a_file_under_a_folder_named_like_a_suite_selects_that_suite_even_when_no_test_names_it(self):
+        self.edit("skills/skillish/references/ref.md")
+        r = self.run_it("--list", "main")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("tests/skillish", r.stdout)
+
+    def test_a_generic_file_name_is_matched_by_its_folder_so_one_index_ts_does_not_select_every_index_test(self):
+        self.edit("ext/axon/index.ts")
+        r = self.run_it("--list", "main")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("ext/axon", r.stdout)
+        self.assertNotIn("ext/other", r.stdout)
+
+    def test_the_suites_that_only_the_merge_check_runs_are_selectable_and_named_not_run_here(self):
+        for name, folder in (("dot_local/bin/executable_kg", "tests/kgateish"), ("dot_local/bin/executable_lz", "tests/lazy"),
+                             ("ext/axon/index.ts", "ext/axon"), ("tests/nodes/pi_thing.mjs", "tests/nodes")):
+            with self.subTest(name):
+                self.setUp()
+                self.edit(name)
+                r = self.run_it("main")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(folder, r.stdout)
+                self.assertEqual(r.stdout.count("!! NOT RUN HERE: " + folder), 1, r.stdout)  # nothing ran, so the banner is already last
+                self.assertIn("!!   the merge check (CI `tests`) runs every suite: scripts/ci-linux.sh", r.stdout)
+                self.assertEqual(r.stdout.rstrip().splitlines()[-1], "!!   the merge check (CI `tests`) runs every suite: scripts/ci-linux.sh")
 
     def test_a_new_untracked_file_counts(self):
-        (self.root / "tests/alpha/test_new.py").write_text(PASS)
+        self.edit("tests/alpha/test_new.py", PASS)
         r = self.run_it("--list", "main")
         self.assertIn("tests/alpha", r.stdout)
         self.assertIn("tests/alpha/test_new.py", r.stdout)
 
     def test_a_passing_selection_exits_0_and_a_failing_one_exits_1_with_the_failure_printed(self):
-        (self.root / "tests/alpha/test_alpha.py").write_text(PASS + "# edited\n")
+        self.edit("tests/alpha/test_alpha.py", PASS + "# edited\n")
         ok = self.run_it("main")
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-        (self.root / "tests/beta/test_beta.py").write_text(FAIL)
+        self.edit("tests/beta/test_beta.py", FAIL)
         bad = self.run_it("main")
         self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
         self.assertIn("marker-from-bad", bad.stdout + bad.stderr)
 
     def test_a_pattern_suite_and_a_per_test_suite_run_with_their_ci_arguments(self):
-        (self.root / "tools/gamma/test_gamma.py").write_text(PASS + "# edited\n")
-        (self.root / "tests/heavy/test_heavy.py").write_text(PASS + "# edited\n")
+        self.edit("tools/gamma/test_gamma.py", PASS + "# edited\n")
+        self.edit("tests/heavy/test_heavy.py", PASS + "# edited\n")
         r = self.run_it("main")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("tools/gamma", r.stdout)
         self.assertIn("tests/heavy", r.stdout)
 
-    def test_a_selected_suite_over_the_limit_is_skipped_and_named_and_slow_runs_it(self):
+    def slowpoke(self, text):
         (self.root / "tests/slowpoke").mkdir()
-        (self.root / "tests/slowpoke/test_slow.py").write_text(FAIL)
-        (self.root / "scripts/ci-linux.sh").write_text(RUNNER.replace("tests/beta", "tests/beta \\\n  tests/slowpoke"))
-        subprocess.run(["git", "add", "-A"], cwd=self.root, check=True)
-        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "slowpoke"], cwd=self.root, check=True)
-        (self.root / "tests/slowpoke/test_slow.py").write_text(FAIL + "# edited\n")
+        (self.root / "tests/slowpoke/test_slow.py").write_text(text)
+        runner = (self.root / "scripts/ci-linux.sh").read_text().replace("  tests/beta \\\n", "  tests/beta \\\n  tests/slowpoke \\\n")
+        (self.root / "scripts/ci-linux.sh").write_text(runner)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "slowpoke")
+
+    def test_a_selected_suite_over_the_limit_is_skipped_and_named_and_slow_runs_it(self):
+        self.slowpoke(FAIL)
+        self.edit("tests/slowpoke/test_slow.py", FAIL + "# edited\n")
         skipped = self.run_it("main")
         self.assertEqual(skipped.returncode, 0, skipped.stdout + skipped.stderr)
         self.assertIn("!! NOT RUN, SLOW: tests/slowpoke (90 s)", skipped.stdout)
@@ -127,40 +206,85 @@ class TestChanged(unittest.TestCase):
         self.assertIn("marker-from-bad", ran.stdout + ran.stderr)
 
     def test_the_skipped_slow_suites_are_a_banner_with_the_slow_command_before_the_run_and_again_as_the_last_lines(self):
-        (self.root / "tests/slowpoke").mkdir()
-        (self.root / "tests/slowpoke/test_slow.py").write_text(PASS + "# covers executable_alpha-tool\n")
-        (self.root / "scripts/ci-linux.sh").write_text(RUNNER.replace("tests/beta", "tests/beta \\\n  tests/slowpoke"))
-        subprocess.run(["git", "add", "-A"], cwd=self.root, check=True)
-        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "slowpoke"], cwd=self.root, check=True)
-        (self.root / "dot_local/bin/executable_alpha-tool").write_text("#!/usr/bin/env python3\nprint(3)\n")
+        self.slowpoke(PASS + "# covers executable_alpha-tool\n")
+        self.edit("dot_local/bin/executable_alpha-tool", "#!/usr/bin/env python3\nprint(3)\n")
         r = self.run_it("main")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         banner = "!! NOT RUN, SLOW: tests/slowpoke (90 s)"
         self.assertEqual(r.stdout.count(banner), 2, r.stdout)
-        lines = r.stdout.rstrip().splitlines()
-        self.assertEqual(lines[-3:], [banner, "!!   run them too:  scripts/test-changed --slow", "!!   the merge check (CI `tests`) runs every suite: scripts/ci-linux.sh"])
+        self.assertEqual(r.stdout.rstrip().splitlines()[-3:], [banner, "!!   run them too:  scripts/test-changed --slow", "!!   the merge check (CI `tests`) runs every suite: scripts/ci-linux.sh"])
         self.assertLess(r.stdout.index(banner), r.stdout.index("tests/alpha:"), "the banner comes before the run as well")
 
+    def test_every_run_appends_one_json_line_whatever_its_outcome(self):
+        self.edit("dot_local/bin/executable_alpha-tool")
+        self.run_it("--list", "main")
+        self.run_it("main")
+        self.edit("dot_local/bin/executable_orphan")
+        self.run_it("main")
+        self.run_it("--slwo")
+        outcomes = [(line["mode"], line.get("outcome")) for line in self.log()]
+        by = {line.get("outcome"): line for line in self.log()}
+        self.assertEqual(sorted(by), ["listed", "passed", "refused"], outcomes)
+        self.assertEqual(by["listed"]["selected"], ["tests/alpha"])
+        self.assertEqual(by["refused"]["unmapped"], ["dot_local/bin/executable_orphan"])
+        self.assertEqual(by["refused"]["exit"], 2)
+        self.assertRegex(by["listed"]["head"], r"^[0-9a-f]{40}$")
+        self.assertIn("ts", by["listed"])
+
+    def test_a_run_that_passes_and_one_that_fails_are_logged_with_their_exit_code_and_seconds(self):
+        self.edit("tests/alpha/test_alpha.py", PASS + "# edited\n")
+        self.run_it("main")
+        self.edit("tests/beta/test_beta.py", FAIL)
+        self.run_it("main")
+        done = [(line["outcome"], line["exit"]) for line in self.log()]
+        self.assertEqual(done, [("passed", 0), ("failed", 1)])
+        self.assertTrue(all(isinstance(line["seconds"], float) for line in self.log()))
+
+    def test_a_mistyped_flag_or_a_second_base_prints_usage_and_exits_2_not_a_traceback(self):
+        for args in (("--slwo",), ("main", "extra"), ("-x",)):
+            r = self.run_it(*args)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("usage: scripts/test-changed [--list] [--slow] [BASE]", r.stdout)
+            self.assertNotIn("Traceback", r.stdout + r.stderr)
+        r = self.run_it("--list", "no-such-ref")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("usage: scripts/test-changed", r.stdout)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+
+    def test_an_unwritable_log_is_said_and_does_not_fail_the_run(self):
+        self.edit("dot_local/bin/executable_alpha-tool")
+        blocker = self.state / "test-changed"
+        blocker.write_text("a file where the folder should be")
+        r = self.run_it("--list", "main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("could not write the run log", r.stderr)
+
     def test_every_suite_in_the_seconds_file_is_a_suite_the_ci_runner_runs(self):
-        from importlib.machinery import SourceFileLoader
-        from importlib.util import module_from_spec, spec_from_loader
-        loader = SourceFileLoader("test_changed", str(REPO / "scripts/test-changed"))
-        mod = module_from_spec(spec_from_loader("test_changed", loader))
-        loader.exec_module(mod)
-        suites = mod.ci_suites((REPO / "scripts/ci-linux.sh").read_text())
+        mod = load_module()
+        suites, apart = mod.ci_commands((REPO / "scripts/ci-linux.sh").read_text())
         seconds = mod.suite_seconds((REPO / "scripts/test-changed-seconds.txt").read_text())
         self.assertEqual(sorted(set(seconds) - set(suites)), [])
 
-    def test_the_real_ci_runner_lists_suites_this_script_can_read(self):
-        from importlib.machinery import SourceFileLoader
-        from importlib.util import module_from_spec, spec_from_loader
-        loader = SourceFileLoader("test_changed", str(REPO / "scripts/test-changed"))
-        mod = module_from_spec(spec_from_loader("test_changed", loader))
-        loader.exec_module(mod)
-        suites = mod.ci_suites((REPO / "scripts/ci-linux.sh").read_text())
+    def test_the_real_ci_runner_lists_every_kind_of_test_command_this_script_can_read(self):
+        mod = load_module()
+        suites, apart = mod.ci_commands((REPO / "scripts/ci-linux.sh").read_text())
         self.assertIn("tests/leak-guard", suites)
         self.assertEqual(suites["tests/heavy-gate"], "--per-test tests/heavy-gate")
         self.assertEqual(suites["dot_local/share/session-recap"], "dot_local/share/session-recap:test_*.py")
+        self.assertEqual(apart["tests/kgate"], "tests that ci-linux.sh deals to shards")
+        self.assertEqual(apart["tests/pi-mcp-lazy"], "a unittest run of its own")
+        self.assertEqual(apart["dot_pi/private_agent/extensions/axon-playbook"], "node or bun tests")
+        self.assertEqual(apart["tests/pi-patches"], "node or bun tests")
+        self.assertEqual(set(suites) & set(apart), set())
+
+
+def load_module():
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+    loader = SourceFileLoader("test_changed", str(REPO / "scripts/test-changed"))
+    mod = module_from_spec(spec_from_loader("test_changed", loader))
+    loader.exec_module(mod)
+    return mod
 
 
 if __name__ == "__main__":
