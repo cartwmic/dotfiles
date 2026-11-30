@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 STATE = tempfile.mkdtemp(prefix="state-")  # the scripts log each run (runlog.py): keep these runs out of the real log
 os.environ["XDG_STATE_HOME"] = STATE
@@ -48,7 +50,7 @@ def setup(d, repo, **over):
 
 
 def run(script, *args):
-    r = subprocess.run([sys.executable, "-I", str(SCRIPTS / script), *args], capture_output=True, text=True)
+    r = inproc.run(str(SCRIPTS / script), *args)
     return r.returncode, r.stdout, r.stderr
 
 

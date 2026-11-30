@@ -6,6 +6,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 STATE = runlog_support.STATE  # runlog_support keeps these runs out of the real log
 
@@ -27,7 +29,7 @@ def check(note, status="proposed", durability="enduring", questions=""):
     text = file_text("R=1 SM=0 I=0 U=0 F=0 Q=%d" % questions.count("- Q-"), row + "\n" + questions)
     with tempfile.TemporaryDirectory() as d:
         Path(d, "REQUIREMENTS.md").write_text(text)
-        r = subprocess.run([sys.executable, "-I", str(SKILL / "scripts/check_shape.py"), str(Path(d, "REQUIREMENTS.md"))], capture_output=True, text=True)
+        r = inproc.run(str(SKILL / "scripts/check_shape.py"), str(Path(d, "REQUIREMENTS.md")))
     return r.stdout + r.stderr
 
 

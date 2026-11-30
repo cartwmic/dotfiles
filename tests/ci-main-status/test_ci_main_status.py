@@ -78,6 +78,13 @@ GH_FAKE = textwrap.dedent('''\
             wanted = args[args.index("--json") + 1].split(",")
             rows = [{k: r[k] for k in wanted if k in r} for r in rows]
         print(json.dumps(rows))
+    elif args[:2] == ["run", "view"] and "--log-failed" in args:   # a job log, as gh prints it: fixture["logs"][run id]
+        log = (fixture.get("logs") or {}).get(args[2])
+        if log is None:
+            fail("fake gh: no log fixture for run " + args[2])
+        print(log)
+    elif args[:2] == ["pr", "list"]:   # the open pull requests: fixture["open_prs"] (number, body, commits)
+        print(json.dumps((fixture.get("open_prs") or {}).get(args[args.index("-R") + 1], [])))
     elif args[:2] == ["run", "view"]:
         attempt = args[args.index("--attempt") + 1] if "--attempt" in args else None
         jobs = fixture.get("jobs", {}).get(args[2] + "/" + str(attempt))   # a jobs fixture for one attempt, else for the run
@@ -147,6 +154,12 @@ GH_FAKE = textwrap.dedent('''\
             page = int(path.split("&page=")[1]) if "&page=" in path else 1
             st = (fixture.get("statuses") or {}).get(repo, {}).get(sha) or []
             print(json.dumps({"state": "pending", "total_count": len(st), "statuses": st[(page - 1) * 100:page * 100]}))
+        elif "/commits/" in path and path.split("/commits/")[1] in (fixture.get("commit_files") or {}):   # a commit with the files it changed
+            sha = path.split("/commits/")[1]
+            parents = git(src, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+            print(json.dumps({"sha": sha, "files": [{"filename": f} for f in fixture["commit_files"][sha]], "parents": [{"sha": p} for p in parents],
+                              "commit": {"message": git(src, "log", "-1", "--format=%B", sha).rstrip("\\n"), "tree": {"sha": git(src, "rev-parse", sha + "^{tree}").strip()},
+                                         "committer": {"date": git(src, "log", "-1", "--format=%cI", sha).strip()}}}))
         elif "/commits/" in path:
             sha = path.split("/commits/")[1]
             parents = git(src, "rev-list", "--parents", "-n", "1", sha).split()[1:]
@@ -1577,10 +1590,10 @@ class RedMainFix(Fixture):
 
     def test_the_log_line_for_a_refusal_says_which_rule_said_no_and_why(self):
         self.flaky_red_with_unrelated_pr()
-        self.gate("--pr", "7", repo="dotfiles")   # refused: the pin rule (more than the pins step failed) and the named-red rule
+        self.gate("--pr", "7", repo="dotfiles")   # refused: the pin rule (more than the pins step failed), the named-red rule, and the unrelated-change route (no open PR handles the red)
         self.gate(repo="dotfiles")                # no --pr: refused for being red, no rule asked
         refused = [json.loads(l)["refused"] for l in Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).read_text().splitlines()]
-        self.assertEqual([r["rule"] for r in refused[0]], ["pin-fix", "named-red+own-run"])
+        self.assertEqual([r["rule"] for r in refused[0]], ["pin-fix", "named-red+own-run", "unrelated"])
         self.assertIn("does not name this red", refused[0][1]["why"])
         self.assertIsNone(refused[1])
 

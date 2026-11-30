@@ -12,6 +12,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402
+
 SCRATCH = tempfile.mkdtemp(prefix="audit-skill-test-")
 STATE = os.path.join(SCRATCH, "state")
 os.environ["HOME"] = SCRATCH
@@ -25,9 +28,16 @@ SCRIPTS = SKILL / "scripts"
 LOG = Path(STATE) / "auditing-dropped-asks" / "log.jsonl"
 
 
+_started = set()
+
+
 def run(script, *args, env=None, cwd=None):
+    """A skill script as `python -I` runs it. Each script is started for real the first time a run uses it; later runs of it call the same file in this process (tests/support/inproc.py)."""
     e = {**os.environ, **(env or {})}
-    return subprocess.run([sys.executable, "-I", str(SCRIPTS / script), *map(str, args)], capture_output=True, text=True, env=e, cwd=cwd)
+    if script not in _started:
+        _started.add(script)
+        return subprocess.run([sys.executable, "-I", str(SCRIPTS / script), *map(str, args)], capture_output=True, text=True, env=e, cwd=cwd, stdin=subprocess.DEVNULL)
+    return inproc.run_script(SCRIPTS / script, *args, env=e, cwd=cwd)
 
 
 def log_lines():

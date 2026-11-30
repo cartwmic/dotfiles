@@ -1,0 +1,34 @@
+{
+  "views": [
+    {
+      "id": "ledger",
+      "title": "Ledger",
+      "argv": ["$COORDINATOR_STATE_DIR/pane-bin/ledger", "view", "--json"],
+      "back": "python3 -I ~/.local/share/agent-harness/canonical/skills/status-page/scripts/feed.py --off ledger",
+      "note": "the coordinator's own command, through the same ledger entry the ledger command uses"
+    },
+    {
+      "id": "workflows",
+      "title": "Workflows",
+      "pending": true,
+      "argv": ["$AGENT_KIT/bin/workflows", "view", "--json"],
+      "back": "python3 -I ~/.local/share/agent-harness/canonical/skills/status-page/scripts/feed.py --off workflows",
+      "note": "pending: `workflows view --json` does not exist yet"
+    },
+    {
+      "id": "board",
+      "title": "Board",
+      "pending": true,
+      "argv": ["board", "view", "--json"],
+      "back": "python3 -I ~/.local/share/agent-harness/canonical/skills/status-page/scripts/feed.py --off board",
+      "note": "pending: the command does not exist yet; fix this program path when it lands"
+    },
+    {
+      "id": "host",
+      "title": "Host load",
+      "builtin": true,
+      "back": "python3 -I ~/.local/share/agent-harness/canonical/skills/status-page/scripts/feed.py --off host",
+      "note": "built in: the feed reads /proc itself (not a kit view)"
+    }
+  ]
+}

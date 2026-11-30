@@ -111,8 +111,14 @@ node --experimental-strip-types --disable-warning=ExperimentalWarning --test \
 wait "$warm_pid"
 
 status=0
+# ci-par starts the suites in list order: the slow ones go first, so a long one near the end cannot lengthen the job.
 python3 scripts/ci-par.py \
   --per-test tests/heavy-gate \
+  dot_local/share/agent-alert/tests:test_core.py \
+  dot_local/share/agent-alert/tests:test_docs.py \
+  dot_local/share/agent-alert/tests:test_doorbell.py \
+  dot_local/share/agent-alert/tests:test_packaging.py \
+  dot_local/share/agent-alert/tests:test_packaging_noadapters.py \
   tests/qmd \
   tests/coordinator-pull-main \
   tests/pi-idle-rss \
@@ -122,6 +128,7 @@ python3 scripts/ci-par.py \
   tests/pi-settings-render \
   tests/release-skills \
   tests/repo-settings-check \
+  tests/ci-reuse \
   tests/pr-body-check \
   tests/pr-open \
   tests/pr-redact \
@@ -184,7 +191,6 @@ python3 scripts/ci-par.py \
   tests/homelab-chat \
   tests/computer-use-seat \
   tests/pi-settings-modify \
-  dot_local/share/agent-alert/tests \
   tests/chromium-wrapper \
   tests/shx \
   tests/axon-playbook \
@@ -247,16 +253,18 @@ if [ -z "${KGATE_SCRIPT:-}" ]; then
   kgate_script_dir=$(dirname "$KGATE_SCRIPT")
   trap 'rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir"' EXIT
 fi
+. scripts/ci-wait.sh   # ci_wait: a run outside ci-par prints ci-par's FAIL line when it fails, so the merge gate sees it
 kgate_timing=tests/kgate/timing-bound.txt   # test ids, one a line
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")
 echo "[ci-linux] per-suite logs: $logs"
 kgate_timing_ids=$(cat "$kgate_timing")
+started=$(date +%s)
 (cd tests/kgate && exec python3 -m unittest -v $kgate_timing_ids) >"$logs/kgate.log" 2>&1 &
 kgate_pid=$!
 python3 -m unittest discover -s tests/pi-mcp-lazy -v >"$logs/pi-mcp-lazy.log" 2>&1 &
 lazy_pid=$!
-wait "$kgate_pid" || status=1
-wait "$lazy_pid" || status=1
+ci_wait tests/kgate "$kgate_pid" "$started"
+ci_wait tests/pi-mcp-lazy "$lazy_pid" "$started"
 python3 scripts/ci-par.py --shards 4 tests/kgate --hold-file "$kgate_timing" || status=1
 cat "$logs/kgate.log" "$logs/pi-mcp-lazy.log"
 exit "$status"

@@ -6,6 +6,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/deriving-readable-docs/scripts"
 
@@ -46,7 +48,7 @@ def make_repo(files):
 
 
 def run(repo, *args):
-    r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "surfaces.py"), repo, *args], capture_output=True, text=True)
+    r = inproc.run(str(SCRIPTS / "surfaces.py"), repo, *args)
     return r.returncode, r.stdout
 
 
@@ -177,7 +179,7 @@ class SurfacesTest(unittest.TestCase):
         self.assertNotIn("--untracked", out)
 
     def test_bad_usage_exits_2(self):
-        r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "surfaces.py")], capture_output=True, text=True)
+        r = inproc.run(str(SCRIPTS / "surfaces.py"))
         self.assertEqual(r.returncode, 2)
         self.assertEqual(run("/no/such/folder")[0], 2)
 

@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/deriving-readable-docs/scripts"
 
@@ -42,7 +44,7 @@ def make_repo(files):
 
 
 def harvest(repo):
-    r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "harvest_points.py"), repo], capture_output=True, text=True)
+    r = inproc.run(str(SCRIPTS / "harvest_points.py"), repo)
     return r.returncode, r.stdout
 
 
@@ -140,7 +142,7 @@ class HarvestTest(unittest.TestCase):
             self.assertEqual(harvest(d), (0, "[]\n"))
 
     def test_bad_usage_exits_2(self):
-        r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "harvest_points.py")], capture_output=True, text=True)
+        r = inproc.run(str(SCRIPTS / "harvest_points.py"))
         self.assertEqual(r.returncode, 2)
 
 
@@ -148,7 +150,7 @@ def check(doc, files, *extra):
     with make_repo(files) as repo, tempfile.TemporaryDirectory() as d:
         docp = Path(d) / "DOC.md"
         docp.write_text(doc)
-        r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "check_citations.py"), str(docp), repo, *extra], capture_output=True, text=True)
+        r = inproc.run(str(SCRIPTS / "check_citations.py"), str(docp), repo, *extra)
     return r.returncode, r.stdout
 
 
@@ -224,7 +226,7 @@ class CitationTest(unittest.TestCase):
         self.assertIn("checked 0 citations", out)
 
     def test_bad_usage_exits_2(self):
-        r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "check_citations.py")], capture_output=True, text=True)
+        r = inproc.run(str(SCRIPTS / "check_citations.py"))
         self.assertEqual(r.returncode, 2)
 
 
@@ -279,8 +281,7 @@ class ClaimTest(unittest.TestCase):
         with make_repo({"repo/src/a.ts": "const a = 1;\n", "outside.txt": "x\n"}) as root, tempfile.TemporaryDirectory() as d:
             docp = Path(d) / "DOC.md"
             docp.write_text("- It reads `../outside.txt`. `src/a.ts:1`\n")
-            r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "check_citations.py"), str(docp), str(Path(root) / "repo")],
-                               capture_output=True, text=True)
+            r = inproc.run(str(SCRIPTS / "check_citations.py"), str(docp), str(Path(root) / "repo"))
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("FAIL string: '../outside.txt'", r.stdout)
 
@@ -741,10 +742,10 @@ class EarlyExitsSheetTest(unittest.TestCase):
 
     def test_the_cli_prints_the_same_list_and_a_bad_call_exits_2(self):
         with make_repo({"src/gate.ts": TS_GATE}) as repo:
-            r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "early_exits.py"), str(Path(repo) / "src/gate.ts"), "12"], capture_output=True, text=True)
+            r = inproc.run(str(SCRIPTS / "early_exits.py"), str(Path(repo) / "src/gate.ts"), "12")
             self.assertEqual(r.returncode, 0)
             self.assertEqual(exit_rows(r.stdout), [(2, "return"), (5, "throw"), (8, "return"), (10, "continue"), (11, "break")])
-        r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "early_exits.py")], capture_output=True, text=True)
+        r = inproc.run(str(SCRIPTS / "early_exits.py"))
         self.assertEqual(r.returncode, 2)
 
 

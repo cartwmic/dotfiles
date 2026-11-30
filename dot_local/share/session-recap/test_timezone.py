@@ -11,6 +11,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 WRAPPER = ROOT / 'dot_local/bin/executable_session-recap'
 CLI = ROOT / 'dot_local/share/session-recap/session_recap.py'
+sys.path.insert(0, str(ROOT / 'tests/support'))
+import inproc  # noqa: E402  (repeats of a command call it in this process: tests/support/inproc.py)
 
 
 class TimeZoneCliTests(unittest.TestCase):
@@ -26,10 +28,20 @@ class TimeZoneCliTests(unittest.TestCase):
             (config / 'group-prompt.md').write_text('[[MEMBERS]]')
             env = {k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL') if k in os.environ}
             env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / 'config'), XDG_DATA_HOME=str(home / 'data'), SESSION_RECAP_IMPLEMENTATION=str(CLI), SESSION_RECAP_PYTHON=sys.executable, TZ='America/Los_Angeles')
+            started = set()
             def run(*args, text=None, success=True):
-                result = subprocess.run([str(WRAPPER), *args], input=text, text=True, capture_output=True, env=env, cwd=home, timeout=20)
-                self.assertEqual(result.returncode == 0, success, result.stderr)
-                return result.stdout
+                # Each command (and each failure path) is started for real through the wrapper once, with its own process;
+                # every repeat of the same shape runs the CLI's script in this process (tests/support/inproc.py) with the same environment.
+                shape = (args[0], success)
+                if shape not in started:
+                    started.add(shape)
+                    result = subprocess.run([str(WRAPPER), *args], input=text, text=True, capture_output=True, env=env, cwd=home, timeout=20)
+                    code, stdout, stderr = result.returncode, result.stdout, result.stderr
+                else:
+                    result = inproc.run_script(CLI, *args, input=text, env=env, cwd=home)
+                    code, stdout, stderr = result.returncode, result.stdout, result.stderr
+                self.assertEqual(code == 0, success, stderr)
+                return stdout
             first = run('create', '--kind', 'single', '--metadata-json', '{"caller":{"opaque":true}}', text='Orchard checks passed').strip()
             second = run('create', '--kind', 'single', text='Harbor review pending').strip()
             # Known-date fixtures are real generated records; only their fixture clocks change.

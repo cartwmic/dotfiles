@@ -5,6 +5,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parents[1] / "dot_local/share/agent-harness/canonical/skills/deriving-readable-docs/scripts"
@@ -19,7 +21,7 @@ def sheet(source, cite):
         Path(d, "src").mkdir()
         Path(d, "src/a.py").write_text(source)
         Path(d, "doc.md").write_text("## A4 x\n\nIt checks values. `src/a.py:%s` [A4.0001]\n" % cite)
-        r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "check_citations.py"), "doc.md", ".", "--sheet"], capture_output=True, text=True, cwd=d)
+        r = inproc.run(str(SCRIPTS / "check_citations.py"), "doc.md", ".", "--sheet", cwd=d)
     return r.stdout
 
 
