@@ -1,17 +1,15 @@
 ---
 name: using-loop-engine
-description: Use when starting, inspecting, resuming, or advancing a durable run with the agent kit's `workflows` command while an external driver performs work and supplies evidence. A run that was started on the Rust `loop-engine` keeps its old commands, in the last section.
+description: Use when starting, inspecting, resuming, or advancing a durable run with the agent kit's `workflows` command while an external driver performs work and supplies evidence.
 ---
 
 # Using the `workflows` command
 
 ## Overview
 
-The kit's `workflows` command stores workflow state and asks a program to judge each checked move (for a change run, the `lean-change` program). It never executes agents, advisors or proof commands. One logical driver
+The kit's `workflows` command stores workflow state and asks a program to judge each checked move (for a change run, the `change` program). It never executes agents, advisors or proof commands. One logical driver
 owns mutations; external workers return work and judgments, not progression authority.
 Load the active provider skill as well as this procedure.
-
-Runs started on the Rust Loop Engine stay on it: the kit cannot open a catalog that engine wrote. The last section, "Runs still on the Rust engine", has those commands word for word.
 
 ## Deterministic setup
 
@@ -26,11 +24,11 @@ The settings file lists the programs a run may be started with, each as an absol
 
 ```toml
 [providers.change]
-command = "/absolute/path/lean-change"
+command = "/absolute/path/change"
 args = []
 ```
 
-`start change` runs the `lean-change` wrapper as the run's program, and the run keeps that program: later `event`, `append` and `show` calls ask it again with no settings file. Only `start` needs the file; without it `start change` is refused with `unknown-workflow` and writes nothing.
+`start change` runs the `change` wrapper as the run's program, and the run keeps that program: later `event`, `append` and `show` calls ask it again with no settings file. Only `start` needs the file; without it `start change` is refused with `unknown-workflow` and writes nothing.
 
 Every call prints one JSON line on stdout; there is no `--json`. Parse stdout even on a nonzero exit; only `completed` (exit 0) is success. `rejected` (exit 1) means the checked request did not advance. `error` (exit 1) and `invalid-invocation` (exit 2) are not provider approval. Every call that names a database also appends one line to `<database>.log`: read it to see what was refused.
 
@@ -62,7 +60,7 @@ workflows history RUN
 workflows terminate RUN [REASON]                                            # needs a look first
 ```
 
-`start` answers with `result.run_id`; so do `append`, `event` and `terminate`. The Rust engine's `result.run.id` is gone: a script that still reads it gets an empty value with exit 0, so grep your own scripts for it. Initial input and append data are given as inline JSON or as `-`, which reads standard input; `@FILE` is not understood, so write `- < FILE`. On `start` only, `--run-id` names the run (with none, the kit makes one) and `--label` names it for `list`; every other command takes the run id as a bare argument. Append stores context, not semantic approval or a transition.
+`start` answers with `result.run_id`; so do `append`, `event` and `terminate`. Initial input and append data are given as inline JSON or as `-`, which reads standard input; `@FILE` is not understood, so write `- < FILE`. On `start` only, `--run-id` names the run (with none, the kit makes one) and `--label` names it for `list`; every other command takes the run id as a bare argument. Append stores context, not semantic approval or a transition.
 Use the same database and settings file for every operation on a run.
 `terminate` changes workflow state, never cancels external work.
 
@@ -70,7 +68,7 @@ Ending a run the owner has decided to stop: `terminate RUN [REASON]` takes the r
 optional reason, stores the reason on its one history entry and `show` displays it. It still does not verify the
 decision or any cited proof, so put the decision on the run first.
 1. Look with `show` (default or full view). Confirm no owned work is live; cancel and verify cleanup first if any.
-2. Append the owner's decision as the provider's owner record (for lean-change,
+2. Append the owner's decision as the provider's owner record (for change,
    `owner-decision`; see references/agent-usage.md), holding the owner's exact words. A lead can instead record a delegated approval ([Delegated approval](references/agent-usage.md#delegated-approval)). Ask the owner when no delegation covers the step, or the step adds, drops or changes an approved outcome.
 3. Append one driver-attributed record of an opaque kind (for example `external-close-note`)
    naming what the driver checked and citing it (merge commits, review verdicts, gate
@@ -118,7 +116,7 @@ execution information is unknown, not success.
 ## Resuming after compaction or a handoff
 
 Read in this order; stop when you can name the next action.
-1. Find the run: `workflows list --lifecycle active --label PART` (also `--workflow NAME`; a change run's workflow is named `lean-change` there, so `--workflow lean-change`). A driver's directory name is not the run ID; use `result[].id`.
+1. Find the run: `workflows list --lifecycle active --label PART` (also `--workflow NAME`; a change run's workflow is named `change`, so `--workflow change`). A driver's directory name is not the run ID; use `result[].id`.
 2. Orient cheaply: `workflows show RUN --view status`.
 3. Read what is owed with `workflows show RUN` (action view).
 4. See what happened: `workflows read RUN --kind history --limit 20`. Context entries carry `context_kind`.
@@ -187,114 +185,3 @@ revision/source identity. A reasoned disposition does not replace review, proof 
 At completion, return run/catalog identity, terminal observation, artifact and proof
 locators, actual review decisions, residual risks and outstanding Git/owner handoff.
 Process exit, schema validity and semantic acceptance are separate claims.
-
-## Runs still on the Rust engine
-
-A run that was started with `loop-engine` stays on it. Keep using its commands, its catalog (`~/.local/share/loop-engine/loop.db`) and its settings file, and the `loop-engine` binary pinned by mise. The kit cannot open that catalog. `lean-change` on this machine is the kit's wrapper now, not the Rust binary. For a Rust run keep piping the Rust `loop-engine --json show RUN --view full` into `lean-change intent-packet`, `review-packet` or `verify` as before: the kit's program reads the same record (checked once, for `verify`, on one run). If its answer ever looks wrong for a Rust run, stop and ask the lead. `policy-document` runs also stay on the Rust engine: the kit's `workflows` refuses that program (`host-invalid-response`, "describe answer `capture` is not supported"). Do not start new change runs on the Rust engine.
-
-The differences, once: the Rust engine asked for `--json`, took `@FILE` inputs, took `start --id RUN lean-change @FILE "label"` where the kit takes `start change - --run-id RUN --label "label"`, answered `result.run.id` where the kit answers `result.run_id`, read a record with `read --kind record --id ID` where the kit takes `--record-id ID`, and refused a write on a run you had not observed (the kit does too: see Look before you write). Its words, word for word:
-
-### Setup (Rust engine)
-
-Inspect flags, profile artifact_root, LOOP_ variables, XDG_DATA_HOME, HOME and
-USERPROFILE before start. Record the actual catalog path; unset unintended redirects
-only for this operation, preserving intentional home configuration.
-Catalog precedence is explicit --database, then the first nonempty value of
-LOOP_ENGINE_DATABASE, LOOP_ENGINE_DATABASE_PATH, LOOP_DATABASE, LOOP_DATABASE_PATH,
-LOOP_DB_PATH, LOOP_ENGINE_DB, LOOP_DB; then LOOP_ENGINE_HOME/loop.db,
-LOOP_HOME/loop.db, XDG_DATA_HOME/loop-engine/loop.db, or
-$HOME/.local/share/loop-engine/loop.db (USERPROFILE if HOME is absent).
-Tilde expansion follows path selection.
-
-Pass explicit --config with machine-local provider TOML, using an absolute command:
-
-```toml
-[providers.lean-change]
-command = "/absolute/path/lean-change"
-args = []
-```
-
-Use --json for workflow envelopes. Parse stdout even on nonzero exit; only completed
-is success. rejected means the checked request did not advance; error and
-invalid-invocation are not provider approval.
-Global --timeout-ms defaults to 30000 per provider describe/evaluate call. Raise it
-for a slow provider, not for externally executed work: external execution limits are separate.
-
-### Commands (Rust engine)
-
-```sh
-loop-engine --json --config /absolute/providers.toml start lean-change @/absolute/profile.json "change"
-loop-engine --json list
-loop-engine --json show RUN --view full
-loop-engine --json append --record-id RECORD RUN KIND @/absolute/data.json
-loop-engine --json event RUN EVENT
-loop-engine --json history RUN
-loop-engine --json terminate RUN [REASON]
-loop-engine --json --database /absolute/loop.db reclaim [--apply]
-```
-
-start returns result.run.id. Initial input and append data accept inline JSON,
-@FILE or stdin (-). Append stores context, not semantic approval or a transition.
-Use the same resolved database for every operation; pass --database explicitly when
-isolation is authorized. terminate changes workflow state, never cancels external work.
-
-Capturing providers retain each artifact's exact bytes when a new run leaves its owning
-phase (approval or override) as a `retained-artifacts` context record; read them from
-full show (`content` utf-8/base64, `same_as` reference, or `absent`), not from files.
-reclaim previews legacy invocation payloads of finished runs; only `--apply` clears them
-and shrinks the catalog. Run it deliberately; other commands may briefly get busy errors.
-
-### Observation (Rust engine)
-
-- Action show (default) reveals current instructions/events and arms mutation.
-- Full show includes frozen input and complete context; use it for provider helpers.
-- Status show and --compact do not arm. Neither do monitor, list, history or read.
-- After every transition, read action/full again before append, event or terminate.
-
-```sh
-loop-engine --json show RUN --view action
-loop-engine --json show RUN --view status
-loop-engine monitor --run RUN --database /absolute/loop.db --json --attention-seconds 300
-loop-engine read RUN --kind history --cursor 1 --limit 20
-loop-engine read RUN --kind context --record-kind KIND --limit 20
-loop-engine read RUN --kind record --id RECORD [--pointer /data/field]
-loop-engine explore RUN
-```
-
-Monitor is passive JSONL durable-state observation: external execution is unknown.
-It does not approve, retry or cancel work. Stop the observer without stopping workers.
-After a meaningful observed change, post a concise source-backed owner update naming
-what changed and the needed action/decision before another wait or inspection.
-Use targeted read for bounded history/delta or retained historical output; missing
-execution information is unknown, not success. Explore is a terminal inspection UI.
-
-### Resuming (Rust engine)
-
-Read in this order; stop when you can name the next action.
-1. Find the run: `loop-engine --json list --lifecycle active --label PART` (also `--provider NAME`). A driver's directory name is not the run ID; use `result[].id`.
-2. Orient cheaply, no arming: `loop-engine show RUN --compact` (about 0.6 KB).
-3. Read what is owed with `loop-engine --json show RUN` (action view). It arms mutation, so do it when you will act.
-4. See what happened: `loop-engine --json read RUN --kind history --limit 20`. Context entries carry `context_kind`.
-5. See what exists without transcripts: `read RUN --kind context [--record-kind KIND]` pages headers (id, kind, sequence, `data_bytes`, top-level scalars). Fetch one record with `read RUN --kind record --id ID`, or a slice with `--pointer /data/findings`.
-6. Use `show --view full` only to feed a provider helper. It can reach 10 MB; write it to a file, never into your context.
-7. Do not pipe JSON through `head` to shorten it; use `--limit` and `--pointer`. Re-read the artifacts on disk before trusting a summary you wrote earlier.
-
-### Advice and record recovery (Rust engine)
-
-On a supporting runtime, inspect `show.result.advice_policy` before departure;
-it is authoritative over frozen start-time advice flags/guidance. A trusted owner
-may append a complete `advice-policy-change` map for the current observed visit:
-addition/removal applies immediately, empty occasions disables new due advice,
-and original input/history remains. Use exact shapes in checkout-root
-`docs/agent-usage.md`, section Running advice and append-only recovery.
-
-Correct driver occasion bookkeeping with `revises` naming the latest declaration
-for that occasion/state/visit/event and `revision_reason`; either trigger direction is legal,
-with no owner ceremony or revise taken only for a new visit. No-admissible-question
-claims remain explicit. Received successful answers still need reasoned dispositions
-after disablement/removal/revision; scoped exceptions do not waive them.
-
-Diagnostics are not clearance. Invalid writes on admission-
-enabled runtimes store nothing; unavailable required validation fails closed.
-Incomplete source builds without admission are not proof of this guarantee.
-Never bypass a refusal or replace/migrate an older run's frozen executable.

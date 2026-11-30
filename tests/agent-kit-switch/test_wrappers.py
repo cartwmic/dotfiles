@@ -1,4 +1,4 @@
-"""The kit's `workflows` and `lean-change` wrappers: what a caller types is what the kit gets, with the catalog and settings file filled in.
+"""The kit's `workflows` and `change` wrappers: what a caller types is what the kit gets, with the catalog and settings file filled in.
 
 The wrappers and their lib are copied from the source into a throwaway HOME and run under `env -i` with a fake node that writes its command line and
 standard input to a file, so nothing here needs the kit or a real node. Needs sh.
@@ -30,7 +30,7 @@ class Rig:
         (base / "bin").mkdir(parents=True)
         (base / "libexec").mkdir()
         shutil.copy(KIT / "libexec/kit.sh", base / "libexec/kit.sh")
-        for name in ("workflows", "lean-change"):
+        for name in ("workflows", "change"):
             shutil.copy(KIT / "bin" / ("executable_" + name), base / "bin" / name)
             (base / "bin" / name).chmod(0o755)
         self.dist = base / "node_modules/@cartwmic/agent-kit/dist/workflows"
@@ -78,17 +78,17 @@ class Wrappers(unittest.TestCase):
         rig.run("workflows", "list")
         self.assertTrue((rig.home / ".local/share/workflows").is_dir())
 
-    def test_lean_change_runs_the_kits_change_program_with_its_arguments_and_standard_input(self):
+    def test_change_runs_the_kits_change_program_with_its_arguments_and_standard_input(self):
         rig = Rig(self)
-        done, lines = rig.run("lean-change", "verify", "--runner", "kgate", stdin="{}")
+        done, lines = rig.run("change", "verify", "--runner", "kgate", stdin="{}")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(lines, [FLAG, str(rig.dist / "change/main.js"), "verify", "--runner", "kgate", "stdin: {}"])
 
     def test_a_wrapper_linked_under_another_path_finds_the_kit(self):
         rig = Rig(self)
-        link = rig.root / "elsewhere" / "lean-change"
+        link = rig.root / "elsewhere" / "change"
         link.parent.mkdir()
-        link.symlink_to(rig.base / "bin" / "lean-change")
+        link.symlink_to(rig.base / "bin" / "change")
         env = {"HOME": str(rig.home), "AGENT_KIT_NODE": str(rig.node), "FAKE_NODE_LOG": str(rig.log), "PATH": "/usr/bin:/bin"}
         done = subprocess.run([str(link), "verify"], capture_output=True, text=True, env=env, timeout=60, stdin=subprocess.DEVNULL)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -97,7 +97,7 @@ class Wrappers(unittest.TestCase):
     def test_a_missing_kit_install_is_exit_3_naming_the_missing_file(self):
         rig = Rig(self)
         (rig.dist / "change/main.js").unlink()
-        done, _ = rig.run("lean-change")
+        done, _ = rig.run("change")
         self.assertEqual(done.returncode, 3)
         self.assertIn("change/main.js", done.stderr)
 
@@ -107,12 +107,12 @@ class Wrappers(unittest.TestCase):
         rig = Rig(self)
         (rig.dist / "cli.js").unlink()
         (rig.dist / "change/main.js").unlink()
-        for name in ("workflows", "lean-change"):
+        for name in ("workflows", "change"):
             rig.run(name, "list")
         lines = (rig.home / ".local/state/agent-kit/wrapper.jsonl").read_text().splitlines()
         self.assertEqual(len(lines), 2)
         records = [json.loads(l) for l in lines]
-        self.assertEqual([r["wrapper"] for r in records], ["workflows", "lean-change"])
+        self.assertEqual([r["wrapper"] for r in records], ["workflows", "change"])
         for r in records:
             self.assertEqual(r["outcome"], "refused")
             self.assertRegex(r["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")

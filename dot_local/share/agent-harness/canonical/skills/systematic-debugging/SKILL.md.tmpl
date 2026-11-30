@@ -62,7 +62,7 @@ Complete each phase before the next.
 
 ### Phase 4: Implementation
 
-1. **Write a failing test first.** Automated if possible, one-off script otherwise. In a Loop Engine run, the lean-change old-versus-new check enforces failing-first (`using-lean-change-provider`, "The old-vs-new check"). Outside a run, write the failing test or script and run it before the fix.
+1. **Write a failing test first.** Automated if possible, one-off script otherwise. In a Loop Engine run, the {{ if (includeTemplate "agent_kit_config" . | fromJson).enabled }}change old-versus-new check enforces failing-first (`using-change`, "The old-vs-new check"){{ else }}lean-change old-versus-new check enforces failing-first (`using-lean-change-provider`, "The old-vs-new check"){{ end }}. Outside a run, write the failing test or script and run it before the fix.
 2. **Make ONE change.** No "while I'm here" cleanups. No bundled refactors.
 3. **Verify:** test passes, nothing else broke, issue actually resolved.
 4. **If the fix did not work:** count attempts. After the first, return to Phase 1 with the new evidence. **After the second, do not write a third fix yet:** state in one sentence the premise both fixes assumed. Make one observation that would come out differently if the premise were false, and record the result. If it refutes the premise, the cause is elsewhere: return to Phase 1 with that evidence. If it confirms the premise, ask the next "why": the earlier fixes may have treated a consequence. **If the premise holds and fixes still fail, STOP — see Phase 4.5.**

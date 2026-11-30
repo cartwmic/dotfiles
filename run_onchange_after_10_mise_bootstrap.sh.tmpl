@@ -16,7 +16,7 @@
 # Hash (Mac mini Spotify task): {{ include "dot_config/mise/conf.d/spotify.toml" | sha256sum }}
 {{- end }}
 {{- if and (eq .chezmoi.os "linux") (ne .profile "termux") }}
-# Hash (Linux-only mise settings): {{ include "dot_config/mise/conf.d/linux.toml" | sha256sum }}
+# Hash (Linux-only mise settings): {{ include "dot_config/mise/conf.d/linux.toml.tmpl" | sha256sum }}
 {{- end }}
 
 set -eu

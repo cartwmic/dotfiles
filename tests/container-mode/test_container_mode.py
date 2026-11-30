@@ -19,8 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
-LEAN = {"node", "python", "gh", "jq", "chezmoi", "loop-engine", "lean-change", "bookends-check", "policy-document", "aqua:1password/cli"}
-SCRIPTS = {"05_container_tools.sh", "06_t3_pin_log.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "65_agent_kit_install.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
+LEAN = {"node", "python", "gh", "jq", "chezmoi", "loop-engine", "bookends-check", "policy-document", "aqua:1password/cli"}
+SCRIPTS = {"05_container_tools.sh", "06_t3_pin_log.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
 URL = "http://cliproxyapi.cliproxyapi.svc.cluster.local"
 KEY_FILE = "/run/secrets/cliproxy/api-key"
 LEFT_OUT = [".codex", ".config/systemd", ".config/hypr", ".config/kitty", ".config/zellij", ".config/nvim", ".local/share/instances", ".ssh", "Library",
@@ -74,7 +74,7 @@ class ContainerHome(Scratch):
         self.assertNotIn("ANTHROPIC_AUTH_TOKEN", self.settings["env"])
         self.assertFalse((self.home / ".claude/.credentials.json").exists())
 
-    def test_only_the_eight_run_scripts_stay_and_none_runs_on_every_apply(self):   # c6: plain `chezmoi verify` has no always-pending script
+    def test_only_the_nine_run_scripts_stay_and_none_runs_on_every_apply(self):   # c6: plain `chezmoi verify` has no always-pending script
         scripts = {p for p in self.managed if p[:2].isdigit() and p.endswith(".sh") and "/" not in p}
         self.assertEqual(scripts, SCRIPTS)
         for name in SCRIPTS:   # run_onchange or run_once: recorded after the first success, so `chezmoi verify` is clean after it

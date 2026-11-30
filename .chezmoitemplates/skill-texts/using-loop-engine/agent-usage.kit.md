@@ -4,7 +4,7 @@
 
 Commands: `start`, `list`, `show`, `append`, `event`, `history`, `terminate` and `read`. The kit has no `explore`, `monitor` or `reclaim`. Every call prints one JSON line.
 
-`list` accepts optional `--lifecycle active|final|terminated`, `--label TEXT` and `--workflow NAME` filters (a change run's workflow is named `lean-change`, not `change`); with none, every run is listed. `read` kinds are `history`, `context` and `record`. `read RUN --kind context [--record-kind KIND] [--cursor N] [--limit N]` pages headers of the run's context records (`id`, `kind`, `sequence`, `data_bytes` and top-level scalar fields) without transcripts; `read RUN --kind record --record-id ID [--pointer POINTER]` returns that record exactly as full show lists it, or a JSON Pointer slice of it (for example `/data/findings`). `history` entries that add context carry `context_kind`. A closed pipe (`| head`) ends output quietly.
+`list` accepts optional `--lifecycle active|final|terminated`, `--label TEXT` and `--workflow NAME` filters (a change run's workflow is named `change`); with none, every run is listed. `read` kinds are `history`, `context` and `record`. `read RUN --kind context [--record-kind KIND] [--cursor N] [--limit N]` pages headers of the run's context records (`id`, `kind`, `sequence`, `data_bytes` and top-level scalar fields) without transcripts; `read RUN --kind record --record-id ID [--pointer POINTER]` returns that record exactly as full show lists it, or a JSON Pointer slice of it (for example `/data/findings`). `history` entries that add context carry `context_kind`. A closed pipe (`| head`) ends output quietly.
 
 The `workflows` wrapper fills in the catalog and the settings file; pass `--database` and `--config` yourself only for another catalog. Never use a user catalog for tests. `workflows --help` and `workflows COMMAND --help` give exact arguments. The kit refuses a write on a run you have not looked at (`rejected`, code `run-not-observed`, exit 1, nothing written): run `show` (default or `--view full`; `--view status` does not count) before an `append`, `event` or `terminate`, and send the call again. A completed `event` or `terminate` clears the look; an `append` does not. Add `--timeout-ms MS` to any call when the run's program is slow (default 30000).
 ## External-driver loop
@@ -97,7 +97,7 @@ This table lists where the owner's words are required, and whether a delegation 
 
 | Place | Enforced by | Delegation |
 |---|---|---|
-| lean-change intent approval and `verified` | the kit (`owner-decision`) | yes: the `delegation` field, checked by the kit |
+| change intent approval and `verified` | the kit (`owner-decision`) | yes: the `delegation` field, checked by the kit |
 | owner override, ending a run | the kit checks only that the owner or actor and a reason are present; the rest is a claim | the guide for that step says when a lead may act under a delegation and points here; the kit does not check it |
 | starting a run, production isolation | skill text | the guide for that step says when a lead may act under a delegation and points here; the kit does not check it |
 | accepting requirement text, commits, pushes, release steps | repository guides | the guide for that step says when a lead may act under a delegation and points here; the kit does not check it |
@@ -111,7 +111,7 @@ verify the decision or any cited proof, so put the decision on the run first:
 
 1. Observe with `show`. Confirm no owned work is live; cancel and verify cleanup first if any.
 2. Append the owner's decision with the owner's exact words, in the record kind the
-   provider's skill names for owner words (lean-change: `owner-decision`; otherwise an
+   provider's skill names for owner words (change: `owner-decision`; otherwise an
    opaque kind such as `owner-stop` carrying the words and an actor). A lead can instead record a delegated approval ([Delegated approval](agent-usage.md#delegated-approval)). Ask the owner when no delegation covers the step, or the step adds, drops or changes an approved outcome.
 3. Append one record of an opaque kind (for example `external-close-note`) authored by the
    driver. It names what the driver checked and cites it (merge commits, review verdicts,
@@ -125,22 +125,22 @@ owner wants a completed-with-overrides outcome instead.
 
 ## Nested runs
 
-A plan that is too big for one run can be split into a parent run and child runs. The kit's `workflows` command does not change and does not know about it. A parent is an ordinary lean-change run whose checks read the state of other runs. Two small records link the runs. A run with no link records and no child check is an ordinary single run.
+A plan that is too big for one run can be split into a parent run and child runs. The kit's `workflows` command does not change and does not know about it. A parent is an ordinary change run whose checks read the state of other runs. Two small records link the runs. A run with no link records and no child check is an ordinary single run.
 
-The parent is a lean-change run, because the gate on each part is a lean-change criterion check; it needs a Git repository. The part checks read the catalog on the machine that runs `lean-change verify`, so verify a parent there, not with `--runner kgate`. They use `jq`, which must be on that machine: without it every part check fails. The link records and the part checks use only engine commands, so a child may be any provider's run. Nothing here has been run for a child that is itself a parent.
+The parent is a change run, because the gate on each part is a change criterion check; it needs a Git repository. The part checks read the catalog on the machine that runs `change verify`, so verify a parent there, not with `--runner kgate`. They use `jq`, which must be on that machine: without it every part check fails. The link records and the part checks use only engine commands, so a child may be any provider's run. Nothing here has been run for a child that is itself a parent.
 
 ### When to split
 
 No number decides. The driver proposes the split while it explores; the owner decides by approving the parent's intent, which is the split. Nothing in code measures size. Pick the smallest form that fits:
 
 1. **One run.** The default. The owner can hold the whole intent in their head, and one review can read the whole diff.
-2. **One run with parallel builders.** The steps touch different files but share one intent and one approval (lean-change skill, Parallel builders).
+2. **One run with parallel builders.** The steps touch different files but share one intent and one approval (change skill, Parallel builders).
 3. **A parent with child runs.** Use it when at least one of these holds: a part needs its own approved intent, because the owner would want to approve or refuse it alone; the criteria fall into groups that can each be built, checked and judged without the others; different drivers or providers will do different parts; one review could not read the joined diff in one pass.
 4. **A series of runs with no parent.** Use it when the parts share no plan and no joined result.
 
 ### The parent intent
 
-The parent is a lean-change run with `hard` true, so it also carries a `plan` record. Its intent holds:
+The parent is a change run with `hard` true, so it also carries a `plan` record. Its intent holds:
 
 - the goal: the whole outcome, in plain words;
 - one criterion per part. The statement says what the part delivers and names who must approve the child's intent: "owner's own words" or "delegated allowed" (see the next subsection). The check is one of the two lines below, naming the child run by id. Its `old` is `{"expect": "none", "reason": "..."}`, because the check reads the state of another run, not the code;
@@ -214,4 +214,4 @@ workflows read CHILD --kind context --record-kind parent-run
 workflows read PARENT --kind record --record-id intent-1 --pointer /data/criteria/0/statement
 ```
 
-The tree is `workflows read PARENT --kind context --record-kind child-run`; each run's state is in `list` and `show --view status`. The owner's map of the whole plan is the parent's outcome map: `lean-change outcome-map` on the finished parent shows one row per part, with its statement, its check and its result.
+The tree is `workflows read PARENT --kind context --record-kind child-run`; each run's state is in `list` and `show --view status`. The owner's map of the whole plan is the parent's outcome map: `change outcome-map` on the finished parent shows one row per part, with its statement, its check and its result.

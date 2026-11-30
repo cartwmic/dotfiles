@@ -1,4 +1,5 @@
-"""The four Loop Engine skills choose their text by `agent_kit_config.enabled`: the kit's words where the kit is on, the Rust engine's where it is not (the work profile; personal with the kit off fails the render, tests/agent-kit).
+"""The Loop Engine skills choose their text by `agent_kit_config.enabled`: the kit's words where the kit is on, the Rust engine's where it is not (the work profile; personal with the kit off fails the render, tests/agent-kit).
+The change program's skill is `using-change` on the kit and `using-lean-change-provider` on the Rust engine; each profile gets only its own.
 
 The real chezmoi renders the real source into a throwaway HOME (files only, no run script, no network). The raw texts are in
 .chezmoitemplates/skill-texts/<skill>/*.kit.md and *.rust.md.
@@ -19,7 +20,14 @@ import source_tree  # noqa: E402  (the source with its archive URLs pointed at l
 SKILLS = ".local/share/agent-harness/canonical/skills"
 TEXTS = REPO / ".chezmoitemplates/skill-texts"
 # deployed file -> (text folder, text name)
-FILES = {
+KIT_FILES = {
+    SKILLS + "/using-loop-engine/SKILL.md": ("using-loop-engine", "SKILL"),
+    SKILLS + "/using-loop-engine/references/agent-usage.md": ("using-loop-engine", "agent-usage"),
+    SKILLS + "/using-change/SKILL.md": ("using-change", "SKILL"),
+    SKILLS + "/using-change/references/README.md": ("using-change", "README"),
+    SKILLS + "/coordinating-loop-engine/SKILL.md": ("coordinating-loop-engine", "SKILL"),
+}
+RUST_FILES = {
     SKILLS + "/using-loop-engine/SKILL.md": ("using-loop-engine", "SKILL"),
     SKILLS + "/using-loop-engine/references/agent-usage.md": ("using-loop-engine", "agent-usage"),
     SKILLS + "/using-lean-change-provider/SKILL.md": ("using-lean-change-provider", "SKILL"),
@@ -27,12 +35,11 @@ FILES = {
     SKILLS + "/coordinating-loop-engine/SKILL.md": ("coordinating-loop-engine", "SKILL"),
 }
 KIT_COMMANDS = {"start", "event", "append", "terminate", "show", "history", "read", "list"}
-RUST_HEADING = "## Runs still on the Rust engine"
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 
 
-def render(profile, enabled=None, extra=""):
+def render(profile, files, enabled=None, extra=""):
     """The five files, rendered for a profile; `enabled` sets agentKit.enabled (None leaves the profile's default)."""
     tmp = tempfile.TemporaryDirectory()
     root = Path(tmp.name)
@@ -41,14 +48,14 @@ def render(profile, enabled=None, extra=""):
         data += "  agentKit:\n    enabled: %s\n" % ("true" if enabled else "false")
     (root / "chezmoi.yaml").write_text(data)
     home = root / "home"
-    targets = [home / rel for rel in FILES]
+    targets = [home / rel for rel in files]
     for t in targets:
         t.parent.mkdir(parents=True, exist_ok=True)
     run = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(root / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(home),
                           "apply", "--exclude=scripts,externals", *map(str, targets)],
                          capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=300)
     assert run.returncode == 0, run.stderr
-    return tmp, {rel: (home / rel).read_text() for rel in FILES}
+    return tmp, {rel: (home / rel).read_text() for rel in files}
 
 
 def text(folder, name, kind):
@@ -56,18 +63,58 @@ def text(folder, name, kind):
 
 
 class Choice(unittest.TestCase):
-    def check(self, profile, enabled, kind, extra=""):
-        tmp, files = render(profile, enabled, extra)
+    def check(self, profile, enabled, kind, expected, extra=""):
+        tmp, files = render(profile, expected, enabled, extra)
         self.addCleanup(tmp.cleanup)
-        for rel, (folder, name) in FILES.items():
+        for rel, (folder, name) in expected.items():
             with self.subTest(rel):
                 self.assertEqual(files[rel], text(folder, name, kind))
 
     def test_personal_gets_the_kits_words(self):
-        self.check("personal", None, "kit")
+        self.check("personal", None, "kit", KIT_FILES)
 
     def test_the_work_profile_gets_the_rust_texts_byte_for_byte(self):
-        self.check("axon-work-computer", None, "rust", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()))
+        self.check("axon-work-computer", None, "rust", RUST_FILES, "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()))
+
+
+class DebuggingSkill(unittest.TestCase):
+    """systematic-debugging points at the change skill that is deployed: `using-change` on the kit profile, `using-lean-change-provider` on work (byte for byte what it was)."""
+    FILE = {SKILLS + "/systematic-debugging/SKILL.md": None}
+
+    def body(self, profile, extra=""):
+        tmp, files = render(profile, self.FILE, None, extra)
+        self.addCleanup(tmp.cleanup)
+        return files[SKILLS + "/systematic-debugging/SKILL.md"]
+
+    def test_personal_names_using_change(self):
+        body = self.body("personal")
+        self.assertIn("the change old-versus-new check enforces failing-first (`using-change`", body)
+        self.assertNotIn("lean-change", body)
+
+    def test_work_names_the_rust_skill(self):
+        body = self.body("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()))
+        self.assertIn("the lean-change old-versus-new check enforces failing-first (`using-lean-change-provider`", body)
+        self.assertNotIn("using-change", body)
+
+
+class SeatFiles(unittest.TestCase):
+    """A seat file lists a skill "off" for every canonical skill dir it does not keep. `using-change` is deployed on the kit profile only, so the work profile's seat files do not mention it (they are byte for byte what they were)."""
+    SEATS = {".claude/fleet/seat-%s.json" % seat: None for seat in ("scout", "planner", "computer", "homelab-chat", "builder", "reviewer", "lead", "coordinator")}
+
+    def test_work_seat_files_do_not_name_using_change(self):
+        tmp, files = render("axon-work-computer", self.SEATS, None, "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()))
+        self.addCleanup(tmp.cleanup)
+        for rel, body in files.items():
+            with self.subTest(rel):
+                self.assertNotIn("using-change", body)
+
+    def test_personal_seat_files_keep_using_change_where_the_seat_uses_it_and_turn_it_off_elsewhere(self):
+        tmp, files = render("personal", self.SEATS)
+        self.addCleanup(tmp.cleanup)
+        for seat in ("coordinator", "lead", "builder", "reviewer"):
+            self.assertNotIn('"using-change": "off"', files[".claude/fleet/seat-%s.json" % seat])
+        for seat in ("scout", "planner", "computer", "homelab-chat"):
+            self.assertIn('"using-change": "off"', files[".claude/fleet/seat-%s.json" % seat])
 
 
 class PolicyDocument(unittest.TestCase):
@@ -101,34 +148,31 @@ class KitWords(unittest.TestCase):
     def kit_texts(self):
         return {p: p.read_text() for p in sorted(TEXTS.glob("*/*.kit.md"))}
 
-    def outside_rust_section(self, body):
-        return body.split(RUST_HEADING)[0]
-
     def test_there_is_a_kit_text_for_each_deployed_file(self):
-        self.assertEqual(sorted(p.name for p in TEXTS.glob("*/*.kit.md")), sorted("%s.kit.md" % n for _, n in FILES.values()))
+        self.assertEqual(sorted(p.name for p in TEXTS.glob("*/*.kit.md")), sorted("%s.kit.md" % n for _, n in KIT_FILES.values()))
 
     def test_every_workflows_command_line_names_a_kit_command(self):
         line = re.compile(r"^\s*(?:run-and-wake -- sh -c ')?workflows(?: --database \S+| --config \S+)* (\S+)", re.M)
         for path, body in self.kit_texts().items():
-            for word in line.findall(self.outside_rust_section(body)):
+            for word in line.findall(body):
                 with self.subTest(path=path.name, word=word):
                     self.assertIn(word, KIT_COMMANDS)
 
     def test_no_loop_engine_command_line_outside_the_rust_section(self):
         for path, body in self.kit_texts().items():
             with self.subTest(path=path.name):
-                self.assertEqual(re.findall(r"^\s*loop-engine .*$", self.outside_rust_section(body), re.M), [])
+                self.assertEqual(re.findall(r"^\s*loop-engine .*$", body, re.M), [])
 
     def test_no_old_flag_or_answer_field_outside_the_rust_section(self):
         for path, body in self.kit_texts().items():
             # the two lines that say what is gone name the old words on purpose
-            kit = "\n".join(l for l in self.outside_rust_section(body).split("\n") if "There is no `monitor`" not in l and "result.run.id` is gone" not in l)
+            kit = "\n".join(l for l in body.split("\n") if "There is no `monitor`" not in l and "result.run.id` is gone" not in l)
             for old in ("--json ", "result.run.id", "--compact", "--advice-exception", "--kind delta", "--id RECORD", "@/abs"):
                 with self.subTest(path=path.name, old=old):
                     self.assertNotIn(old, kit)
 
     def test_the_look_first_rule_is_taught_as_the_installed_kit_enforces_it(self):
-        for name in ("using-loop-engine/SKILL.kit.md", "using-lean-change-provider/SKILL.kit.md", "using-loop-engine/agent-usage.kit.md"):
+        for name in ("using-loop-engine/SKILL.kit.md", "using-change/SKILL.kit.md", "using-loop-engine/agent-usage.kit.md"):
             body = (TEXTS / name).read_text()
             with self.subTest(name):
                 self.assertIn("run-not-observed", body)
@@ -153,29 +197,29 @@ class KitWords(unittest.TestCase):
         self.assertRegex(replace, r"[Rr]un `show` on the parent.*then append a `child-run` record")
 
     def test_a_revise_is_followed_by_a_look_before_the_new_intent_is_written(self):
-        body = (TEXTS / "using-lean-change-provider/SKILL.kit.md").read_text()
+        body = (TEXTS / "using-change/SKILL.kit.md").read_text()
         self.assertRegex(body, r"request `revise`,\s+run `show`[^.]*, write `intent-2`")
 
     def test_timeout_ms_is_taught_with_its_default_and_its_refusals(self):
         loop = (TEXTS / "using-loop-engine/SKILL.kit.md").read_text()
         for word in ("--timeout-ms MS", "30000", "host-timeout", "invalid-timeout"):
             with self.subTest(word):
-                self.assertIn(word, self.outside_rust_section(loop))
+                self.assertIn(word, loop)
 
     def test_run_id_is_only_on_start_lines(self):
         for path, body in self.kit_texts().items():
-            for line in self.outside_rust_section(body).split("\n"):
+            for line in body.split("\n"):
                 if "--run-id" in line and "workflows" in line:
                     with self.subTest(path=path.name, line=line[:70]):
                         self.assertRegex(line, r"workflows (--\S+ \S+ )*start ")
 
-    def test_the_rust_section_holds_the_old_commands_word_for_word(self):
-        body = (TEXTS / "using-loop-engine/SKILL.kit.md").read_text().split(RUST_HEADING)[1]
-        for old in ("loop-engine --json --config /absolute/providers.toml start lean-change @/absolute/profile.json \"change\"",
-                    "loop-engine monitor --run RUN --database /absolute/loop.db --json --attention-seconds 300",
-                    "loop-engine --json show RUN --view full", "loop-engine --json --database /absolute/loop.db reclaim [--apply]"):
-            with self.subTest(old=old):
-                self.assertIn(old, body)
+    def test_no_kit_text_names_the_rust_program_or_engine_runs(self):
+        """The Rust `lean-change` is not installed on personal and old runs are not cared for: no `lean-change` word, no Rust-run section, no `loop-engine` command."""
+        for path, body in self.kit_texts().items():
+            with self.subTest(path=path.name):
+                self.assertNotIn("lean-change", body)
+                self.assertNotIn("Runs still on the Rust engine", body)
+                self.assertNotIn("started on the Rust", body)
 
 
 if __name__ == "__main__":

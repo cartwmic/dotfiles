@@ -3,4 +3,4 @@
 # mise-installed Pi. Disabling the tool keeps mise from reinstalling or updating Omarchy's copy; install-pi removes the copy that is there.
 [settings]
 # Rust: these dotfiles run rustup (task install-rust), never mise's rust. A mise rust leaves shims for cargo, rustc and rustup that shadow ~/.cargo/bin.
-disable_tools = ["pi", "rust"]
+disable_tools = ["pi", "rust"{{ if (includeTemplate "agent_kit_config" . | fromJson).enabled }}, "lean-change"{{ end }}]

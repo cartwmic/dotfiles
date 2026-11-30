@@ -1,6 +1,6 @@
-# lean-change-provider
+# change
 
-The agent kit's `change` program, which runs as the `lean-change` workflow, for software changes. It checks; the driver works.
+The agent kit's `change` program, the `change` workflow, for software changes. It checks; the driver works.
 
 ```text
 explore -> intent-approval -> (plan if hard) -> implement -> verify -> review -> end
@@ -16,8 +16,8 @@ explore -> intent-approval -> (plan if hard) -> implement -> verify -> review ->
   checks, docs, the owner's design principles). Every finding gets a disposition.
 - Profile `c` is the same code with the intent check and the review state absent.
 
-Command: `lean-change`, the kit's wrapper for its `change` program. Commands: `setup`, `verify`, `intent-packet`, `review-packet`,
-`review-check`, `outcome-map`, and the workflows host protocol on stdin when it has no argument. Driving procedure: the `using-lean-change-provider` skill.
+Command: `change`, the kit's wrapper for its change program. Commands: `setup`, `verify`, `intent-packet`, `review-packet`,
+`review-check`, `outcome-map`, and the workflows host protocol on stdin when it has no argument. Driving procedure: the `using-change` skill.
 
 `outcome-map` makes one page for the owner from a finished run. It reads `workflows show RUN --view full` on stdin and prints HTML
 on stdout. It writes no file. The section "What was approved and what ran" shows the goal, each criterion with one

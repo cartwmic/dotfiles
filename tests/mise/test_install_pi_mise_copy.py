@@ -5,6 +5,7 @@ It must also leave `pi` on the login PATH: the installer puts its entry in ~/.pi
 mise, curl and the installer are scripted; HOME is private."""
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -15,6 +16,11 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 MISE = shutil.which("mise")
+
+
+def linux_conf():
+    """conf.d/linux.toml as deployed: the template with its kit condition taken as true (these tests read only the `pi` entry)."""
+    return re.sub(r"\{\{.*?\}\}", "", (ROOT / "dot_config/mise/conf.d/linux.toml.tmpl").read_text())
 
 # The stub stands in for the `mise` the task calls. State: $T/mise-pi exists while Omarchy's copy is installed.
 MISE_STUB = """#!/bin/sh
@@ -64,7 +70,7 @@ class InstallPiMiseCopyTests(unittest.TestCase):
             (t / "config/mise/config.toml").write_text("")
             if deploy_linux_conf:
                 (t / "config/mise/conf.d").mkdir(parents=True)
-                shutil.copy2(ROOT / "dot_config/mise/conf.d/linux.toml", t / "config/mise/conf.d/linux.toml")
+                (t / "config/mise/conf.d/linux.toml").write_text(linux_conf())
             if os_name:
                 (mock / "uname").write_text(f"#!/bin/sh\necho {os_name}\n")
                 (mock / "uname").chmod(0o700)
@@ -154,7 +160,7 @@ class InstallPiMiseCopyTests(unittest.TestCase):
             (t / "data/installs/pi/latest").symlink_to("1.5.2")
             (t / "config/mise/config.toml").write_text("")
             if deploy_linux_conf:
-                shutil.copy2(ROOT / "dot_config/mise/conf.d/linux.toml", t / "config/mise/conf.d/linux.toml")
+                (t / "config/mise/conf.d/linux.toml").write_text(linux_conf())
             (project / "mise.toml").write_text('[tasks.t]\nrun = "command -v pi || echo none"\n')
             env = {"HOME": str(t / "home"), "PATH": "/usr/bin:/bin", "XDG_CONFIG_HOME": str(t / "config"), "MISE_SYSTEM_CONFIG_DIR": str(t / "etc"),
                    "MISE_DATA_DIR": str(t / "data"),

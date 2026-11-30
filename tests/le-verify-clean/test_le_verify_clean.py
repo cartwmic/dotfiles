@@ -1,6 +1,6 @@
 """Black-box tests for dot_local/bin/executable_le-verify-clean.
 
-The real script runs as a real process in a real bwrap. Only `lean-change` is scripted: a fake first on PATH that makes a failed-journey folder
+The real script runs as a real process in a real bwrap. Only `change` is scripted: a fake first on PATH that makes a failed-journey folder
 in /tmp the way the real journeys do (journey.ts hard-codes mkdtempSync("/tmp", "le-journey-<name>-")), records what it was given, and can
 wait, sleep or exit with a chosen status. Everything is checked from outside: the real /tmp, the run folder, the output file and the exit code.
 
@@ -25,7 +25,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPT = Path(os.environ.get("LE_VERIFY_CLEAN") or HERE.parents[1] / "dot_local/bin/executable_le-verify-clean")
 OLD_HELPER = HERE / "old-verify-clean-env.sh"
 
-# The scripted lean-change. FAKE_RUN is the run folder (verify's cwd); FAKE_NAME makes its journey folder name unique to the test.
+# The scripted change. FAKE_RUN is the run folder (verify's cwd); FAKE_NAME makes its journey folder name unique to the test.
 FAKE_LEAN_CHANGE = r'''#!/bin/sh
 d=$(mktemp -d "/tmp/le-journey-$FAKE_NAME-XXXXXX")
 mkdir "$d/state"
@@ -98,7 +98,7 @@ def alive(pid):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        # Not under /tmp: the helper binds its private root over /tmp, which would hide the fake lean-change and the run folder from verify.
+        # Not under /tmp: the helper binds its private root over /tmp, which would hide the fake change and the run folder from verify.
         self.tmp = Path(tempfile.mkdtemp(prefix="le-verify-clean-test-", dir="/var/tmp"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.name = "t" + secrets.token_hex(4)  # this test's journey folders are /tmp/le-journey-<name>-*
@@ -108,9 +108,12 @@ class Base(unittest.TestCase):
         (self.run_dir / "show-full.json").write_text('{"show":"full"}')
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        fake = self.bin / "lean-change"
+        fake = self.bin / "change"
         fake.write_text(FAKE_LEAN_CHANGE)
         fake.chmod(0o755)
+        old = self.bin / "lean-change"   # the old per-run helper (old-verify-clean-env.sh, the 2026-11-17 mistake it demonstrates) runs the Rust program's name
+        old.write_text(FAKE_LEAN_CHANGE)
+        old.chmod(0o755)
         self.env = dict(os.environ, PATH="%s:%s" % (self.bin, os.environ["PATH"]), FAKE_RUN=str(self.run_dir), FAKE_NAME=self.name)
 
     def shared_journey_dirs(self):
@@ -224,12 +227,12 @@ class LeVerifyCleanTest(Base):
 
 class RefusalAndPastMistakeTest(Base):
     def test_missing_bwrap_is_refused_and_verify_never_runs(self):
-        # PATH holds the fake lean-change and the tools the script uses, and no bwrap.
+        # PATH holds the fake change and the tools the script uses, and no bwrap.
         nobwrap = self.tmp / "nobwrap"
         nobwrap.mkdir()
         for tool in ("env", "grep", "tr", "mktemp", "chmod", "mkdir", "cp", "find", "rm", "rmdir"):
             (nobwrap / tool).symlink_to(shutil.which(tool))
-        shutil.copy(self.bin / "lean-change", nobwrap / "lean-change")
+        shutil.copy(self.bin / "change", nobwrap / "change")
         r = subprocess.run([shutil.which("sh"), str(SCRIPT), str(self.run_dir), "verify.json"], capture_output=True, text=True,
                            env=dict(self.env, PATH=str(nobwrap)), timeout=60)
         self.assertNotEqual(r.returncode, 0)
@@ -251,10 +254,10 @@ class RefusalAndPastMistakeTest(Base):
     def test_lean_change_under_tmp_is_refused(self):
         in_tmp = Path(tempfile.mkdtemp(prefix="le-verify-clean-bin-", dir="/tmp"))
         self.addCleanup(shutil.rmtree, in_tmp, True)
-        shutil.copy(self.bin / "lean-change", in_tmp / "lean-change")
+        shutil.copy(self.bin / "change", in_tmp / "change")
         r = self.helper(str(self.run_dir), "verify.json", env={"PATH": "%s:%s" % (in_tmp, os.environ["PATH"])})
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("lean-change is under /tmp", r.stderr)
+        self.assertIn("change is under /tmp", r.stderr)
         self.assertFalse((self.run_dir / "started").exists())
 
     def test_old_helper_deletes_another_runs_folder(self):
