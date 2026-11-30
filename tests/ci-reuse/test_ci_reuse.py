@@ -12,7 +12,9 @@ import textwrap
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "ci-reuse.py"
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "ci-reuse.py"
+WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 REPO = "owner/repo"
 TREE = "a" * 40
 PATH = ".github/workflows/ci.yml"
@@ -55,22 +57,23 @@ class CiReuse(unittest.TestCase):
         gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
         self.fixture = t / "fixture.json"
         self.out = t / "github-output"
-        self.env = {**os.environ, "PATH": f"{t / 'bin'}{os.pathsep}{os.environ['PATH']}", "FAKE_GH_FIXTURE": str(self.fixture)}
+        self.state = t / "state"
+        self.env = {**os.environ, "PATH": f"{t / 'bin'}{os.pathsep}{os.environ['PATH']}", "FAKE_GH_FIXTURE": str(self.fixture), "XDG_STATE_HOME": str(self.state)}
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def ask(self, **fixture):
+    def ask(self, attempt="1", **fixture):
         self.fixture.write_text(json.dumps(fixture))
         self.out.unlink(missing_ok=True)
-        r = subprocess.run([sys.executable, str(SCRIPT), "--repo", REPO, "--tree", TREE, "--github-output", str(self.out)],
+        r = subprocess.run([sys.executable, str(SCRIPT), "--repo", REPO, "--tree", TREE, "--attempt", attempt, "--github-output", str(self.out)],
                            capture_output=True, text=True, env=self.env, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)   # never a failure: a doubt runs the suite, it does not break the run
         return r.stdout, self.out.read_text().strip()
 
     def passed(self, **over):
         return {f"artifacts?name=tested-tree-{TREE}": {"artifacts": [artifact(10, 77)]},
-                "actions/runs/77/jobs": jobs(**{k: v for k, v in over.items() if k in ("tests", "mise")}),
+                "actions/runs/77/jobs?filter=latest": jobs(**{k: v for k, v in over.items() if k in ("tests", "mise")}),
                 "actions/runs/77": run_row(**{k: v for k, v in over.items() if k not in ("tests", "mise")})}
 
     def test_a_pull_request_run_that_passed_both_jobs_on_the_tree_is_reused(self):
@@ -124,12 +127,89 @@ class CiReuse(unittest.TestCase):
     def test_the_newest_qualifying_record_wins_over_an_older_failed_one(self):
         fx = self.passed()
         fx[f"artifacts?name=tested-tree-{TREE}"] = {"artifacts": [artifact(10, 77), artifact(20, 88)]}
-        fx["actions/runs/88/jobs"] = jobs()
+        fx["actions/runs/88/jobs?filter=latest"] = jobs()
         fx["actions/runs/88"] = run_row()
         fx["actions/runs/77"] = run_row(conclusion="failure")
         self.assertEqual(self.ask(**fx)[1], "run=88")
         fx["actions/runs/88"] = run_row(conclusion="failure")
         self.assertEqual(self.ask(**fx)[1], "run=")
+
+    def test_a_re_run_attempt_runs_the_suite_even_when_a_qualifying_record_exists(self):
+        self.assertEqual(self.ask(**self.passed())[1], "run=77")
+        out, written = self.ask(attempt="2", **self.passed())
+        self.assertEqual(written, "run=")
+        self.assertIn("re-run", out)
+
+    def test_the_jobs_of_the_latest_attempt_are_the_ones_read(self):
+        """The fake gh answers by substring and every fixture here keys the jobs by `filter=latest`: a query that drops it finds no jobs and runs the suite, so a reuse
+        (test_a_pull_request_run_that_passed_both_jobs_on_the_tree_is_reused) needs it. A failed latest attempt must win."""
+        fx = self.passed()
+        fx["actions/runs/77/jobs?filter=latest"] = jobs(tests="failure")
+        self.assertEqual(self.ask(**fx)[1], "run=")
+
+    def lines(self):
+        return [json.loads(line) for line in (self.state / "ci-reuse" / "log.jsonl").read_text().splitlines()]
+
+    def test_every_answer_is_one_json_line_in_the_state_folder(self):
+        self.env["GITHUB_RUN_ID"] = "555"
+        self.env["GITHUB_EVENT_NAME"] = "push"
+        self.ask(**self.passed())
+        self.ask(**{f"artifacts?name=tested-tree-{TREE}": {"artifacts": []}})
+        self.ask(attempt="2", **self.passed())
+        self.ask(**{"actions/artifacts": "HTTP 502"})
+        rows = self.lines()
+        self.assertEqual([(r["decision"], r["run"], r["attempt"]) for r in rows], [("reuse", 77, "1"), ("run", None, "1"), ("run", None, "2"), ("run", None, "1")])
+        self.assertTrue(all(r["tree"] == TREE and r["repo"] == REPO and r["workflow_run"] == "555" and r["event"] == "push" and r["ts"].endswith("Z") for r in rows))
+        self.assertIn("no pull_request run recorded", rows[1]["why"][0])
+        self.assertIn("re-run", rows[2]["why"][0])
+        self.assertIn("could not tell", rows[3]["why"][0])
+
+    def test_without_a_tree_the_tree_of_head_here_is_looked_up(self):
+        repo = Path(self.tmp.name) / "repo"
+        repo.mkdir()
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True).stdout.strip()
+        git("init", "-q")
+        (repo / "f").write_text("x")
+        git("add", "f")
+        git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "x")
+        tree = git("rev-parse", "HEAD^{tree}")
+        fixture = {f"artifacts?name=tested-tree-{tree}": {"artifacts": [artifact(10, 77, tree=tree)]},
+                   "actions/runs/77/jobs?filter=latest": jobs(), "actions/runs/77": run_row()}
+        self.fixture.write_text(json.dumps(fixture))
+        r = subprocess.run([sys.executable, str(SCRIPT), "--repo", REPO, "--attempt", "1"], capture_output=True, text=True, env=self.env, cwd=repo, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("reuse 77", r.stdout)
+
+    def test_a_log_that_cannot_be_written_does_not_change_the_answer(self):
+        blocker = Path(self.tmp.name) / "blocker"
+        blocker.write_text("a file, not a folder")
+        self.env["XDG_STATE_HOME"] = str(blocker)
+        out, written = self.ask(**self.passed())
+        self.assertEqual(written, "run=77")
+
+
+class Workflow(unittest.TestCase):
+    """The wiring in ci.yml that the script cannot check for itself."""
+    TEXT = WORKFLOW.read_text()
+
+    def plan_step(self):
+        i = self.TEXT.index("      - id: reuse")
+        return self.TEXT[i:self.TEXT.index("\n      - name:", i + 1)]
+
+    def test_the_step_passes_the_attempt_so_a_re_run_cannot_reuse(self):
+        self.assertIn('--attempt "$GITHUB_RUN_ATTEMPT"', self.plan_step())
+
+    def test_a_crash_of_the_step_runs_the_suite_instead_of_failing_the_run(self):
+        self.assertIn("continue-on-error: true", self.plan_step())
+
+    def test_the_answer_log_is_kept_as_an_artifact(self):
+        self.assertIn("XDG_STATE_HOME", self.plan_step())
+        self.assertIn("name: ci-reuse-log", self.TEXT)
+        self.assertIn("state/ci-reuse/log.jsonl", self.TEXT)
+
+    def test_the_heavy_jobs_wait_for_plan_and_run_only_without_a_found_run(self):
+        self.assertEqual(self.TEXT.count("needs: plan"), 2)
+        self.assertEqual(self.TEXT.count("if: ${{ !cancelled() && needs.plan.outputs.run == '' }}"), 2)
 
 
 if __name__ == "__main__":

@@ -750,7 +750,7 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
   the checkout's base). The gate says no until the main run that covers your merge has passed (a run cancelled by a newer push is covered by the next one). Then nothing is
   applied and the command exits 1: wait, and run it again.
   When a pull request's run already passed the whole suite on the merged tree, main's run of that merge skips the suite (CI job `plan`, `scripts/ci-reuse.py`), so
-  this wait is about a minute, not the length of the suite. A merge onto a main that moved has another tree and gets the full run.
+  this wait is not the length of the suite. A merge onto a main that moved has another tree and gets the full run.
 - It moves the chezmoi source checkout to that tested commit by fast-forward, never to the tip, and stops, leaving the checkout alone, when it is not on `main`, has
   uncommitted changes or has its own commits.
 - With paths it applies those paths only (each as itself, and a named directory also stands for the pending paths under it; the directories above a new one first; a script, named by the path `chezmoi status` shows,
