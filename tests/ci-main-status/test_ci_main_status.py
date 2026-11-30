@@ -1586,10 +1586,10 @@ class RedMainFix(Fixture):
 
     def test_the_log_line_for_a_refusal_says_which_rule_said_no_and_why(self):
         self.flaky_red_with_unrelated_pr()
-        self.gate("--pr", "7", repo="dotfiles")   # refused: the pin rule (more than the pins step failed) and the named-red rule
+        self.gate("--pr", "7", repo="dotfiles")   # refused: the pin rule (more than the pins step failed), the named-red rule, and the unrelated-change route (no open PR handles the red)
         self.gate(repo="dotfiles")                # no --pr: refused for being red, no rule asked
         refused = [json.loads(l)["refused"] for l in Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).read_text().splitlines()]
-        self.assertEqual([r["rule"] for r in refused[0]], ["pin-fix", "named-red+own-run"])
+        self.assertEqual([r["rule"] for r in refused[0]], ["pin-fix", "named-red+own-run", "unrelated"])
         self.assertIn("does not name this red", refused[0][1]["why"])
         self.assertIsNone(refused[1])
 

@@ -1396,6 +1396,19 @@ def judge_run(repo, run, wanted):
     return "good", None
 
 
+_PULLS = {}
+
+
+def pull_read(spec, pr):
+    """The PR as the gate reads it: one `gh pr view` for the whole call, whichever rule asks (the `Handles:` rule, the unrelated route). For a repo with the unrelated
+    route it also lists the files, which only that route uses."""
+    key = (spec["github"], str(pr))
+    if key not in _PULLS:
+        fields = "headRefOid,headRefName,commits,body" + (",files,changedFiles" if spec.get("unrelated_merge") else "")
+        _PULLS[key] = gh(["pr", "view", str(pr), "-R", spec["github"], "--json", fields])
+    return _PULLS[key]
+
+
 def link_texts(spec, pull):
     """The texts a squash merge will carry into main's commit message (squash_source): the PR's commit messages, or its description; none for BLANK."""
     place = squash_source(spec)[0]
@@ -1462,7 +1475,7 @@ def red_fix_reason(name, spec, reds, pr):
         if squash_source(spec)[0] == "blank":
             return refuse(pr, f"{repo} squashes with a blank message (BLANK), so a `Handles:` line cannot reach main: no PR clears a red by naming it. Fix the cause of the red, "
                               "or set squash_merge_commit_message to PR_BODY or COMMIT_MESSAGES.", rule="blank-squash")
-        pull = gh(["pr", "view", str(pr), "-R", repo, "--json", "headRefOid,headRefName,commits,body"])
+        pull = pull_read(spec, pr)
         named, unbacked = named_reds(spec, pull)
         missing = [(sha, rec) for sha, rec in reds if sha not in named]
         if missing and spec.get("unrelated_merge"):   # a red that merged over a named red is named with it (unrelated_reason)
@@ -1615,11 +1628,19 @@ def unrelated_reason(name, spec, reds, pr):
             return refuse(pr, f"{repo} squashes with a blank message, so no `Merged-over:` line can reach main", rule="blank-squash")
         if any(rec.run_id is None for _, rec in reds):
             return refuse(pr, "the red verdict is not a GitHub run", rule="unrelated")
-        pull = gh(["pr", "view", str(pr), "-R", repo, "--json", "headRefOid,headRefName,commits,body,files,changedFiles"])
+        pull = pull_read(spec, pr)
         names = [f["path"] for f in pull["files"]]
         if pull["changedFiles"] != len(names):
             return refuse(pr, f"gh listed {len(names)} of its {pull['changedFiles']} changed files", rule="unrelated")
         head = pull["headRefOid"]
+        # 1. handled
+        handlers = open_handlers(spec, reds, pr)
+        derived = merged_over_reds(spec, reds, set(handlers))
+        loose = [(sha, rec) for sha, rec in reds if sha not in handlers and sha not in derived]
+        if loose:
+            return refuse(pr, "no open pull request handles " + "; ".join(f"{rec.label} on {sha[:7]}" for sha, rec in loose)
+                          + ". A red that nobody handles stops every merge: open the fix with `Handles: <full sha>` (and the issue the repo asks for) first. " + issue_rule(spec),
+                          rule="unrelated")
         # 2. its own checks
         own = [r for r in gh(["run", "list", "-R", repo, "--workflow", spec["workflow"], "--commit", head, "--event", "pull_request",
                               "--limit", "20", "--json", RUN_FIELDS]) if r["headSha"] == head]
@@ -1631,14 +1652,6 @@ def unrelated_reason(name, spec, reds, pr):
         jobs = {j["name"]: j for j in gh(["run", "view", str(newest["databaseId"]), "-R", repo, "--json", "jobs"])["jobs"]}
         if jobs.get("tests", {}).get("conclusion") != "success":
             return refuse(pr, f"its own run {newest['databaseId']} did not pass the `tests` job", rule="unrelated")
-        # 1. handled
-        handlers = open_handlers(spec, reds, pr)
-        derived = merged_over_reds(spec, reds, set(handlers))
-        loose = [(sha, rec) for sha, rec in reds if sha not in handlers and sha not in derived]
-        if loose:
-            return refuse(pr, "no open pull request handles " + "; ".join(f"{rec.label} on {sha[:7]}" for sha, rec in loose)
-                          + ". A red that nobody handles stops every merge: open the fix with `Handles: <full sha>` (and the issue the repo asks for) first. " + issue_rule(spec),
-                          rule="unrelated")
         # 3. files
         suites, red_files = set(), set()
         for sha, rec in reds:
