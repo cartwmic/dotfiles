@@ -5,6 +5,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/deriving-readable-docs/scripts"
 REPO = {"src/a.rs": "one\ntwo\nthree\n", "README.md": "# r\nIt serves every peer.\n"}
@@ -18,7 +20,7 @@ def check(doc, *extra):
             p.write_text(text)
         docp = Path(d) / "DOC.md"
         docp.write_text(doc)
-        r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "check_citations.py"), str(docp), repo, *extra], capture_output=True, text=True)
+        r = inproc.run(str(SCRIPTS / "check_citations.py"), str(docp), repo, *extra)
     return r.returncode, r.stdout
 
 

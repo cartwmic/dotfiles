@@ -22,6 +22,8 @@ SCRIPTS = HERE.parents[1] / "dot_local/share/agent-harness/canonical/skills/deri
 sys.path.insert(0, str(SCRIPTS))
 sys.dont_write_bytecode = True
 from claims import appendix_index, doc_lines, prose_sentences  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 SURFACES = [{"kind": "command", "name": "notes add", "file": "src/cli.py", "line": 3}, {"kind": "flag", "name": "--tag <name>", "file": "src/cli.py", "line": 5}]
 
@@ -67,8 +69,7 @@ def lint(guide, *extra, surfaces=SURFACES, files=None, snapshot=True):
             Path(d, rel).write_text(text)
         Path(d, "GUIDE.md").write_text((SNAP if snapshot else "") + guide)  # a recorded guide keeps its line numbers: snapshot=False
         Path(d, "surfaces.json").write_text(json.dumps(surfaces))
-        r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "lint_main.py"), str(Path(d, "GUIDE.md")), d, "--surfaces", str(Path(d, "surfaces.json")), *extra],
-                           capture_output=True, text=True)
+        r = inproc.run(str(SCRIPTS / "lint_main.py"), str(Path(d, "GUIDE.md")), d, "--surfaces", str(Path(d, "surfaces.json")), *extra)
     return r.returncode, r.stdout
 
 
@@ -117,7 +118,7 @@ class StampTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d, "A4.md")
             p.write_text(text)
-            r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "stamp.py"), str(p)], capture_output=True, text=True)
+            r = inproc.run(str(SCRIPTS / "stamp.py"), str(p))
             return r.returncode, r.stdout + r.stderr, p.read_text()
 
     def test_each_prose_line_without_an_id_gets_one_in_its_sections_name(self):
@@ -160,7 +161,7 @@ class StampTest(unittest.TestCase):
                 Path(d, "src").mkdir()
                 Path(d, "src/a.py").write_text("x\n")
                 Path(d, "doc.md").write_text(doc)
-                r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "check_citations.py"), str(Path(d, "doc.md")), d, "--max-sentence-words", "18"], capture_output=True, text=True)
+                r = inproc.run(str(SCRIPTS / "check_citations.py"), str(Path(d, "doc.md")), d, "--max-sentence-words", "18")
             return r.returncode, r.stdout.replace(d, "")
         plain = "## A4 x\n\nIt always runs. `src/a.py:1`\nIt is inferred. \nEvery job ends. (README)\n"
         stamped = "## A4 x\n\nIt always runs. `src/a.py:1` [A4.0001]\nIt is inferred. [A4.0002]\nEvery job ends. (README) [A4.0003]\n"

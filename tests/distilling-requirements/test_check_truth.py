@@ -17,6 +17,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 STATE = runlog_support.STATE  # runlog_support keeps these runs out of the real log
 
@@ -65,7 +67,7 @@ def register(ids):
 
 
 def run(script, *args):
-    r = subprocess.run([sys.executable, "-I", str(script), *map(str, args)], capture_output=True, text=True)
+    r = inproc.run(str(script), *map(str, args))
     return r.returncode, r.stdout, r.stderr
 
 

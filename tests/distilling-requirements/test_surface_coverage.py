@@ -9,6 +9,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 STATE = runlog_support.STATE  # runlog_support keeps these runs out of the real log
 
@@ -57,7 +59,7 @@ class SurfaceCoverageTest(unittest.TestCase):
     def run_cov(self, text, *args):
         md = self.tmp / "REQUIREMENTS.md"
         md.write_text(text)
-        return subprocess.run([sys.executable, "-I", str(COVERAGE), str(md), str(self.repo), *args], capture_output=True, text=True)
+        return inproc.run(str(COVERAGE), str(md), str(self.repo), *args)
 
     def test_only_the_surface_no_row_cites_is_listed(self):
         rows = [ROW % ("R-1", "The tool shall print more.", "src/cli.py:3", "-"),
@@ -90,12 +92,12 @@ class SurfaceCoverageTest(unittest.TestCase):
         shutil.copytree(COVERAGE.parent, script.parent, ignore=shutil.ignore_patterns("__pycache__"))  # the skill's own scripts, without the sibling skill that holds surfaces.py
         md = self.tmp / "R.md"
         md.write_text(register(self.head, []))
-        res = subprocess.run([sys.executable, "-I", str(script), str(md), str(self.repo)], capture_output=True, text=True)
+        res = inproc.run(str(script), str(md), str(self.repo))
         self.assertEqual(res.returncode, 2)
         self.assertIn("surfaces.py not found", res.stderr)
 
     def test_bad_usage_exits_2(self):
-        res = subprocess.run([sys.executable, "-I", str(COVERAGE)], capture_output=True, text=True)
+        res = inproc.run(str(COVERAGE))
         self.assertEqual(res.returncode, 2)
 
 
