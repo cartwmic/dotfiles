@@ -245,6 +245,17 @@ class Rig:
         for n in range(1, processes + 1):
             (self.dir / "proc" / str(n)).mkdir()
 
+    def daemon(self, started, pid=13, command="node --experimental-strip-types /home/agent/git/coordinator/src/coordinatord/main.ts", name="node (main)"):
+        """The coordinator daemon as the fake /proc shows it: a process `pid` with this command line that started at `started` (a datetime; the fake machine booted at the
+        Unix time 1700000000 and counts 100 ticks a second), and the pid file that names it. Call it after `proc`, which empties the fake /proc."""
+        folder = self.dir / "proc" / str(pid)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "cmdline").write_bytes(command.replace(" ", "\0").encode())
+        ticks = int((started.timestamp() - 1700000000) * 100)
+        (folder / "stat").write_text(f"{pid} ({name}) S 1 {pid} {pid} 0 -1 4194560 100 0 0 0 1 1 0 0 20 0 11 0 {ticks} 123456789 5000 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0\n")
+        (self.dir / "proc" / "stat").write_text("cpu  1 2 3 4\nbtime 1700000000\n")
+        (self.dir / "coord" / "coordinatord.pid").write_text(f"{pid}\n")
+
     def pod(self, ready=True, phase="Running", name="host-1", ended=None, last=None, **restarts):
         """What the cluster says about the agent host's pod: container restart counts as keyword arguments (default none), or nothing (the file is removed) when ready is
         None. `last` is how the containers last stopped ({"daemon": ("Error", 75)}); `ended` is a list of other pods of the app that failed, each (name, reason, message, when)."""
@@ -622,6 +633,62 @@ class FeedTest(unittest.TestCase):
         rig.once()
         self.assertEqual([k for k in rig.lines if k.startswith("host:")], ["host:restarts"], "one line for the restarts however many views")
 
+    def test_the_daemon_restart_needs_no_credential(self):
+        """The daemon's feed runs in a container with no cluster token: a restart shows from the daemon's own process start, kept in host-restarts.json."""
+        rig = self.rig
+        first = datetime.datetime(2026, 11, 30, 10, 0, 0, tzinfo=datetime.timezone.utc)
+        keys = lambda: sorted(k for k in rig.lines if k.startswith("host:"))  # noqa: E731
+        memory = rig.state / "status-page" / "host-restarts.json"
+        rig.daemon(first)
+        rig.once()
+        self.assertEqual((keys(), rig.log()[-1]["host"]["daemon_started"]), ([], "2026-11-30T10:00:00Z"), "the first sight only sets the baseline")
+        self.assertEqual(json.loads(memory.read_text())["daemon"]["started"], "2026-11-30T10:00:00Z")
+        rig.once()
+        self.assertEqual(keys(), [], "the same start is no news")
+        rig.daemon(first + datetime.timedelta(seconds=4))
+        rig.once()
+        self.assertEqual(keys(), [], "a start a few seconds off is the same process (the boot time moves a little)")
+        later = first + datetime.timedelta(minutes=95)
+        rig.daemon(later)
+        rig.once()
+        line = rig.lines["host:restarts"]
+        self.assertEqual((keys(), line["kind"], line["check"], line["title"], line["ws"]), (["host:restarts"], "need", "failed", "The Coordinator daemon restarted at 11:35Z", "Agent host"))
+        self.assertIn("2026-11-30T10:00:00Z", line["detail"])
+        rig.once()
+        self.assertIn("host:restarts", rig.lines, "it stays while the change is less than an hour old")
+        data = json.loads(memory.read_text())
+        data["daemon"]["changed_at"] = "2020-01-01T00:00:00Z"
+        memory.write_text(json.dumps(data))
+        rig.once()
+        self.assertEqual(keys(), [], "an hour later it is gone, and the same start brings it back no more")
+        rig.once()
+        self.assertEqual(keys(), [])
+        # a pid from a sibling container names some other process in this one's list: not the daemon, so no start and no change to the memory
+        rig.proc(load=0.5, processes=40)
+        rig.daemon(later + datetime.timedelta(hours=3), command="t3 serve --host 0.0.0.0")
+        before = memory.read_text()
+        rig.once()
+        self.assertEqual((keys(), rig.log()[-1]["host"]["daemon_started"], memory.read_text()), ([], None, before))
+        # a name with spaces and brackets does not move the start's field
+        self.assertEqual(views_module.read_daemon_start(str(rig.dir / "coord"), str(rig.dir / "proc")), None)
+        rig.daemon(later, name="node (a) b")
+        self.assertEqual(views_module.read_daemon_start(str(rig.dir / "coord"), str(rig.dir / "proc"), ticks=100), later)
+        self.assertIsNone(views_module.read_daemon_start(str(rig.dir / "nowhere"), str(rig.dir / "proc")))
+
+    def test_the_pod_error_says_what_is_missing(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        account = Path(tempfile.mkdtemp(dir=SCRATCH))
+        full = {"KUBERNETES_SERVICE_HOST": "10.0.0.1", "KUBERNETES_SERVICE_PORT": "443", "HOSTNAME": "p"}
+        self.assertEqual(views_module.pod_missing(str(account), {}), "no cluster address, no token, no HOSTNAME")
+        self.assertEqual(views_module.pod_missing(str(account), full), "no token")
+        self.assertEqual(views_module.pod_missing(str(account), {**full, "KUBERNETES_SERVICE_PORT": ""}), "no cluster address, no token")
+        (account / "token").write_text("t")
+        self.assertEqual(views_module.pod_missing(str(account), full), "")
+        self.assertEqual(views_module.pod_missing(str(account), {k: v for k, v in full.items() if k != "HOSTNAME"}), "no HOSTNAME")
+        reason = lambda env: views_module.host_snapshot({"id": "host"}, now, lambda: {"load1": 0, "cpus": 4, "processes": 1}, lambda: None, None, None, 0, None,  # noqa: E731
+                                                       lambda: views_module.pod_missing(str(account / "x"), env))[1]["pod_error"]
+        self.assertEqual(reason(full), "not a pod (no token)")
+
     def test_host_pod_reasons(self):
         rig = self.rig
         rig.pod(daemon=0, t3=0)
@@ -686,7 +753,7 @@ class FeedTest(unittest.TestCase):
                 snapshot, numbers = views_module.host_snapshot({"id": "host"}, now, lambda: {"load1": 0, "cpus": 4, "processes": 1}, lambda: (_ for _ in ()).throw(error))
                 self.assertEqual((snapshot["ok"], snapshot["lines"], numbers["pod_error"]), (True, [], type(error).__name__))
         snapshot, numbers = views_module.host_snapshot({"id": "host"}, now, lambda: {"load1": 0, "cpus": 4, "processes": 1}, lambda: None)
-        self.assertEqual(numbers["pod_error"], "not a pod (no cluster address or token)")
+        self.assertEqual(numbers["pod_error"], "not a pod", "with nothing said about what is missing, the reason is only that")
         # --off with a state folder it cannot write: logged, exit 1, no traceback
         (rig.state / "status-page" / "views-off.json").mkdir()
         done = rig.feed("--off", "ledger")

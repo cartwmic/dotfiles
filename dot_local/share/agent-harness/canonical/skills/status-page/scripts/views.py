@@ -30,6 +30,8 @@ TMP_WARN_BYTES = 8 * 2**30  # the line shows above this much of /tmp
 TMP_LIMIT_GIB = 16  # the pod's limit for the /tmp volume (named in the line; the cluster enforces it)
 TMP_SECONDS = 4  # the most time the walk of /tmp may take
 SERVICE_ACCOUNT = "/var/run/secrets/kubernetes.io/serviceaccount"
+DAEMON_COMMAND = "coordinatord/main.ts"  # the daemon's own command line names this file (the pod's coordinatord container runs `exec node ... coordinatord/main.ts`)
+DAEMON_SAME_SECONDS = 10  # two reads of the daemon's start this close are the same process (the start is boot time plus ticks, and boot time can move a little)
 VIEW_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 KINDS = {"need", "corrected", "know", "decided", "done", "running", "waiting"}
 LINE_TEXT = ("ws", "time", "detail", "source")
@@ -187,6 +189,50 @@ def read_host(proc="/proc"):
     return {"load1": load1, "cpus": len(os.sched_getaffinity(0)), "processes": sum(1 for n in os.listdir(proc) if n.isdigit())}
 
 
+def read_daemon_start(state, proc="/proc", ticks=None):
+    """When the coordinator daemon's process started, as a UTC datetime, or None when this process cannot see it. The daemon names its pid in `<state>/coordinatord.pid`;
+    the pid is only used when that process's command line is the daemon's (DAEMON_COMMAND): the state folder is shared by the pod's containers, and a pid from one
+    container means another process in a sibling's own process list. The start is the machine's boot time plus the process's start in clock ticks, both from `proc`.
+    Needs no credential."""
+    try:
+        with open(os.path.join(state, "coordinatord.pid"), encoding="ascii") as f:
+            pid = int(f.read().split()[0])
+        with open(os.path.join(proc, str(pid), "cmdline"), "rb") as f:
+            if DAEMON_COMMAND not in f.read().replace(b"\0", b" ").decode("utf-8", "replace"):
+                return None
+        with open(os.path.join(proc, str(pid), "stat"), encoding="utf-8", errors="replace") as f:
+            started = int(f.read().rsplit(")", 1)[1].split()[19])  # field 22 of the line; field 2 (the name) may hold spaces, so count from the closing bracket
+        with open(os.path.join(proc, "stat"), encoding="ascii") as f:
+            boot = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+        return datetime.datetime.fromtimestamp(boot + started / (ticks or os.sysconf("SC_CLK_TCK")), datetime.timezone.utc).replace(microsecond=0)
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def daemon_lines(started, seen, now):
+    """The line for a restart of the coordinator daemon (one `need` for an hour after the feed saw its start change) and the memory to keep for the next run:
+    {started, was, changed_at}, all UTC ISO text or None. `started` is the daemon's start as a datetime and `seen` the last run's memory (the whole restart memory;
+    this part is its `daemon` key). The first sight only sets the baseline."""
+    stamp = now.astimezone(datetime.timezone.utc)
+    old = seen.get("daemon") if isinstance(seen, dict) and isinstance(seen.get("daemon"), dict) else {}
+    try:
+        before = parse_ts(old["started"])
+    except (KeyError, ValueError, TypeError, AttributeError):
+        before = None
+    changed = old.get("changed_at") if isinstance(old.get("changed_at"), str) else None
+    kept = {"started": utc_iso(before if before and abs((started - before).total_seconds()) <= DAEMON_SAME_SECONDS else started),
+            "was": old.get("was") if isinstance(old.get("was"), str) else None, "changed_at": changed}
+    if before and abs((started - before).total_seconds()) > DAEMON_SAME_SECONDS:
+        kept.update(was=utc_iso(before), changed_at=utc_iso(now))
+    if not (kept["changed_at"] and stopped_recently(kept["changed_at"], now)):
+        return [], kept
+    at = parse_ts(kept["started"]).strftime("%H:%MZ")
+    return [{"key": "host:restarts", "kind": "need", "ws": "Agent host", "time": stamp.strftime("%H:%M"), "title": f"The Coordinator daemon restarted at {at}",
+             "detail": f"The daemon's process start changed since the feed last looked (it was {kept['was'] or 'not known'}, it is {kept['started']}). The feed reads it from the daemon's own "
+                       "process and has no credential for the cluster, so this line cannot say why, and the page cannot show a pod that is not ready.",
+             "tag": "seen", "source": f"The Coordinator daemon's process start, read {stamp.strftime('%H:%M')} UTC", "rev": "daemon-restart-" + kept["started"], "check": "failed"}], kept
+
+
 def parse_pod(pod):
     """One pod record as the feed uses it: {name, phase, ready, reason, message, stopped_at, containers: {name: {restarts, ready, last}}}. `last` is how the container
     last stopped, as the cluster says ('Error, exit 75'), or ''. `stopped_at` is when the pod last stopped being ready, or ''. Raises ValueError for anything else."""
@@ -336,10 +382,12 @@ def pod_lines(pod, seen, now):
     return lines, kept
 
 
-def host_snapshot(entry, now, reader=read_host, pod_reader=None, seen=None, tmp_reader=None, tmp_limit=TMP_WARN_BYTES):
+def host_snapshot(entry, now, reader=read_host, pod_reader=None, seen=None, tmp_reader=None, tmp_limit=TMP_WARN_BYTES, daemon_reader=None, pod_lacks=None):
     """The built-in view of the host: one `need` line when the agent host is overloaded, one when its pod is not ready and one when a container restarted, else none.
     Returns (snapshot, the numbers it read, or None). The numbers carry `pod` (what the cluster said, or None) and `seen` (the restart memory to keep), and `pod_error`
-    when the cluster could not be asked: the pod lines are then missing, not wrong, and the feed's log says why."""
+    when the cluster could not be asked: the pod lines are then missing, not wrong, and the feed's log says why. `daemon_reader` gives the coordinator daemon's start (a
+    datetime, or None when this process cannot see it); a start that changed since the last run is one `host:restarts` line for an hour, and needs no credential. `pod_lacks`
+    says in words what the pod read lacked, for `pod_error`."""
     try:
         host = reader()
     except (OSError, ValueError, IndexError) as e:
@@ -352,6 +400,13 @@ def host_snapshot(entry, now, reader=read_host, pod_reader=None, seen=None, tmp_
                       "detail": f"It is overloaded above {HOST_LOAD_PER_CPU} times the CPU count in load or above {HOST_PROCESSES} processes.", "tag": "seen",
                       "source": f"The host's /proc, read {stamp.strftime('%H:%M')} UTC", "rev": stamp.strftime("host-%Y%m%d%H"), "check": "failed"})
     host = {**host, "pod": None, "seen": seen}
+    if daemon_reader:
+        started = daemon_reader()
+        host["daemon_started"] = utc_iso(started) if started else None
+        if started:
+            more, kept = daemon_lines(started, seen, now)
+            lines += more
+            host["seen"] = {**(seen if isinstance(seen, dict) else {}), "daemon": kept}
     if tmp_reader:
         used, whole = tmp_reader()
         host.update(tmp_bytes=used, tmp_whole=whole)
@@ -368,17 +423,18 @@ def host_snapshot(entry, now, reader=read_host, pod_reader=None, seen=None, tmp_
             host["pod_error"] = type(e).__name__
         else:
             if not pod:
-                host["pod_error"] = "not a pod (no cluster address or token)"
+                host["pod_error"] = "not a pod" + (f" ({pod_lacks()})" if pod_lacks and pod_lacks() else "")
             else:
-                more, host["seen"] = pod_lines(pod, seen, now)
-                lines += more
+                more, kept = pod_lines(pod, seen, now)
+                lines += [l for l in more if not (l["key"] == "host:restarts" and any(x["key"] == "host:restarts" for x in lines))]
+                host["seen"] = {**kept, **({"daemon": host["seen"]["daemon"]} if isinstance(host["seen"], dict) and "daemon" in host["seen"] else {})}
                 host["pod"] = {"ready": pod["ready"], "phase": pod["phase"], "restarts": {n: c["restarts"] for n, c in pod["containers"].items()},
                                **({"ended": [o["name"] for o in pod.get("failed") or []]} if pod.get("failed") else {})}
     return {"view": entry["id"], "title": entry.get("title") or entry["id"], "read_at": utc_iso(now), "ok": True, "lines": lines}, host
 
 
-def read_builtin(entry, now, proc="/proc", pod_reader=None, seen=None, tmp_reader=None, tmp_limit=TMP_WARN_BYTES):
+def read_builtin(entry, now, proc="/proc", pod_reader=None, seen=None, tmp_reader=None, tmp_limit=TMP_WARN_BYTES, daemon_reader=None, pod_lacks=None):
     """A view this file reads itself: today only `host`. Returns (snapshot, the numbers it read or None)."""
     if entry["id"] == "host":
-        return host_snapshot(entry, now, lambda: read_host(proc), pod_reader, seen, tmp_reader, tmp_limit)
+        return host_snapshot(entry, now, lambda: read_host(proc), pod_reader, seen, tmp_reader, tmp_limit, daemon_reader, pod_lacks)
     return failed(entry, "this program has no built-in view of that name", now), None

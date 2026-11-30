@@ -250,7 +250,8 @@ def read_all(entries, cfg, now, started):
             answers[e["id"]], numbers = views.read_builtin(e, now, os.environ.get("STATUS_PAGE_PROC") or "/proc",
                                                            lambda: views.read_pod(override=os.environ.get("STATUS_PAGE_POD")), restart_memory(),
                                                            lambda: views.read_tmp(os.environ.get("STATUS_PAGE_TMP") or "/tmp"),
-                                                           int(os.environ.get("STATUS_PAGE_TMP_LIMIT") or views.TMP_WARN_BYTES))
+                                                           int(os.environ.get("STATUS_PAGE_TMP_LIMIT") or views.TMP_WARN_BYTES),
+                                                           lambda: views.read_daemon_start(env["COORDINATOR_STATE_DIR"], os.environ.get("STATUS_PAGE_PROC") or "/proc"), views.pod_missing)
             host = numbers or host
     return [answers[e["id"]] for e in entries], route, host, why
 
@@ -319,7 +320,7 @@ def once():
     pending = [e["id"] for e in listed if e.get("pending")]
     entries = [e for e in listed if not e.get("pending") and e["id"] not in off]
     snapshots, route, host, why = read_all(entries, cfg, now, started)
-    if host and host.get("pod"):
+    if host and (host.get("pod") or host.get("daemon_started")):
         keep_restart_memory(host["seen"])
     host = {k: v for k, v in host.items() if k != "seen"} if host else host
     lines, per_view = page_lines(entries, snapshots, now)
