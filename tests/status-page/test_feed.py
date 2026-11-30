@@ -305,8 +305,8 @@ class FeedTest(unittest.TestCase):
         rig.put("asks.json", [ask(i, "answered") for i in range(1, 41)])
         rig.put("decisions.json", [{"id": i, "voided_at": None} for i in range(1, 41)])
         self.assertEqual(rig.once().returncode, 0)
-        # the open asks, the owner lines, every ask once, every decision once
-        self.assertEqual(rig.log()[-1]["ledger_calls"], 4)
+        # the open asks, the owner lines, the workstreams, every ask once, every decision once
+        self.assertEqual(rig.log()[-1]["ledger_calls"], 5)
         self.assertEqual({rig.lines[f"ol:{i}"].get("check") == "failed" for i in range(1, 41)}, {False})
 
     def test_asks_of_paused_work_wait(self):
@@ -390,6 +390,31 @@ class FeedTest(unittest.TestCase):
         rig.put("asks.json", [ask(1, revised_at=stamp(), updated_at=stamp(datetime.timedelta(minutes=-3)))])
         rig.once()
         self.assertNotEqual(rig.lines["ask:1"]["rev"], before)
+
+    def test_running_leads_show_without_an_owner_line(self):
+        rig = self.rig
+        fresh, old = stamp(datetime.timedelta(minutes=10)), stamp(datetime.timedelta(hours=5))
+        def w(i, name, **kw):
+            return {"id": i, "name": name, "status": "active", "hidden_at": None, "pane": f"t3:{i}", "state": f"State of {name}.", "updated_at": fresh, **kw}
+        rig.put("asks.json", [])
+        rig.put("workstreams.json", [w(1, "Lead A"), w(2, "Lead B", updated_at=old), w(3, "Lead C", pane=None), w(4, "Lead D", status="parked"), w(5, "Lead E", hidden_at=old),
+                                     w(6, "Lead F", state=""), w(7, "Lead G"), w(8, "Lead H", state="x " * 400)])
+        rig.put("owner.json", [dict(olrow(1, "running", sentence="Lead G's own line."), workstream="Lead G", at=stamp(datetime.timedelta(minutes=1)))])
+        self.assertEqual(rig.once().returncode, 0)
+        self.assertEqual(sorted(k for k in rig.lines if k.startswith("ws:")), ["ws:1", "ws:8"], "only a live lead with a fresh report and no owner line of its own")
+        line = rig.lines["ws:1"]
+        self.assertEqual((line["kind"], line["tag"], line["ws"], line["title"]), ("running", "reported", "Lead A", "State of Lead A."))
+        self.assertIn("not checked live", line["source"])
+        self.assertLessEqual(len(rig.lines["ws:8"]["title"]), 240)
+        self.assertIn("ol:1", rig.lines)
+        # a new report is a new revision; the list cannot be read: no lead lines, nothing else breaks
+        before = line["rev"]
+        rig.put("workstreams.json", [w(1, "Lead A", updated_at=stamp(datetime.timedelta(minutes=2)))])
+        rig.once()
+        self.assertNotEqual(rig.lines["ws:1"]["rev"], before)
+        (rig.fix / "workstreams.json").unlink()
+        self.assertEqual(rig.once().returncode, 0)
+        self.assertFalse([k for k in rig.lines if k.startswith("ws:")])
 
     def test_log_line(self):
         rig = self.rig
