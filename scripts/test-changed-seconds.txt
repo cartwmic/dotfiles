@@ -1,0 +1,24 @@
+# Seconds one suite takes alone in a 4-CPU kgate pod, for scripts/test-changed: it skips a suite over its limit (45 s) unless asked with --slow.
+# A suite not listed here counts as fast. Update a line when a cut lands (the numbers below are from the pod runs of 30 Nov, before any cut but #1165's).
+# tests/untested-hunks-check: 107 s measured on the agent host (ci-par "slowest"), not in a pod. A per-suite pod table will refresh this file.
+# Format: SUITE SECONDS
+tests/heavy-gate 741
+tests/ci-main-status 486
+tests/release-skills 176
+tests/qmd 147
+tests/deriving-readable-docs 131
+tests/agent-browser 109
+tests/agent-desktop 105
+tests/release-pins 97
+dot_local/share/session-recap 93
+tests/leak-guard 92
+tests/run-and-wake 90
+tests/homelab-chat 67
+tests/designing-the-smallest-version 66
+tests/distilling-requirements 63
+tests/session-keepalive 58
+tests/auditing-dropped-asks 54
+termux/tests 54
+tests/status-page 54
+tests/t3-hub 52
+tests/untested-hunks-check 107
