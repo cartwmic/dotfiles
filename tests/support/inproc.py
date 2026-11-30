@@ -5,8 +5,8 @@ suite's CPU goes there. `run_script` runs the same file with the same argv, stan
 can keep its real start for the first call (or a few that check the process itself) and call the script this way for the rest.
 
 What is the same as a started process:
-  - the script's code runs afresh each call (new globals, `__name__ == "__main__"`), so module-level state and environment reads start clean;
-  - modules the script imported from its own folder (its helpers) are dropped afterwards, so the next call imports them again;
+  - the script's own code runs afresh each call (new globals, `__name__ == "__main__"`), so its module-level state and environment reads start clean;
+  - modules the script imported from its own folder during the call (its helpers) are dropped afterwards; a helper the test had already imported stays loaded and is shared with the test and later calls;
   - sys.path, sys.argv, sys.stdin, sys.stdout, sys.stderr, the environment and the time zone are put back when the call ends;
   - `sys.exit(n)` becomes the return code; an uncaught exception prints its traceback to stderr and returns 1; a string passed to exit goes to stderr, code 1.
 What is not the same: the working folder (pass `cwd` to change it for the call), signals, and anything that replaces the process (`os.execv`, `os._exit`).

@@ -41,7 +41,8 @@ def records(state):
 class RunlogTest(unittest.TestCase):
     def test_a_call_appends_one_json_line_with_the_numbers_it_was_given(self):
         with tempfile.TemporaryDirectory() as state:
-            code = inproc.run("-B", "-c", "import sys; sys.path.insert(0, %r); from runlog import log_run; log_run('x.py', 'act', 'ok', n=3)" % str(SCRIPTS), env=dict(os.environ, XDG_STATE_HOME=state)).returncode
+            code = subprocess.run([sys.executable, "-I", "-B", "-c", "import sys; sys.path.insert(0, %r); from runlog import log_run; log_run('x.py', 'act', 'ok', n=3)" % str(SCRIPTS)],
+                                  env=dict(os.environ, XDG_STATE_HOME=state)).returncode
             self.assertEqual(code, 0)
             (row,) = records(state)
             self.assertEqual({k: row[k] for k in ("script", "action", "outcome", "n")}, {"script": "x.py", "action": "act", "outcome": "ok", "n": 3})
