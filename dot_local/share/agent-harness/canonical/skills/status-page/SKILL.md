@@ -47,7 +47,7 @@ Every call is on the shared storage (`shared: true`, in the page `window.storage
 
 - `lines` (written by the feed only): `{"v":1,"as_at":"<UTC ISO>","rev":"<digest of the lines>","lines":[…]}`. A line is `{key, kind, ws, time, title, detail, tag, source, rev, link_label?, link_url?, check?}`. `key` is `ask:<id>`, `ol:<id>` or `ws:<id>`. `kind` is `need`, `corrected`, `know`, `decided`, `done`, `running` or `waiting`. `tag` is `seen` or `reported`. `check` is `failed` when a check failed. An ask's `rev` changes when the ask's state, question, revision time or update time changes. An owner line's `rev` changes when its reference's state changes; owner lines are not edited once written, so their text is not in it. A GitHub reference keeps its last known state, so a brief GitHub failure does not flip the `rev`.
 - `m:<line key>` (written by the page only): `{"r":"<rev the owner saw>","n":<ms>}`. One key per line, so two devices never overwrite one another's marks. A line is archived while its mark's `r` equals the line's `rev`, and comes back flagged when they differ. Bring back deletes the key.
-- `a:<ms>-<id>` (written by the page, read and deleted by the feed): `{"a":"seen|bring_back|undo|save_failed|read_failed","n":<count>,"at":<ms>}`. One record for each tick, bring back, undo, mark that could not be saved, and storage read that failed. The feed writes each as one line in its log (`script` `page`, `action` the name above) so the owner's use can be counted from the log. A record the page could not write stays in the page and is sent on a later poll.
+- `a:<ms>-<id>` (written by the page, read and deleted by the feed): `{"a":"seen|bring_back|undo|save_failed|read_failed|copy|copy_failed","n":<count>,"at":<ms>}`. One record for each tick, bring back, undo, mark that could not be saved, storage read that failed, way back copied (`copy`) and copy that fell back to selecting the text (`copy_failed`). A view page writes none. The feed writes each as one line in its log (`script` `page`, `action` the name above) so the owner's use can be counted from the log. A record the page could not write stays in the page and is sent on a later poll.
 
 ## Running it
 
@@ -63,6 +63,14 @@ The loop dies with the pod. Do not run it beside the daemon: the second run exit
 ## Creating and updating the page
 
 Only `page publish` writes the page (a hook refuses anything else). Once: `page publish page/status.html --title "Status"`, then put the printed page id in `~/.config/status-page/settings.json`. After a change to the page: `page publish page/status.html --artifact <id>`. The tool adds its Sources footer; that is expected. The feed never publishes: it writes storage only, so an update to the page does not touch marks or lines.
+
+## The views section and the view pages
+
+The page opens with a "Views" section (open on a wide window, folded on a phone). It reads the shared key `views`: `{"v":1,"as_at":…,"views":[{"id","title","read_at","ok","error"?,"lines","address","back"}]}`. Each view shows its title, its own page (the address, opens on its own), how old its read is, its line count and its way back (a command, with a Copy button). A view with `ok:false` shows "unreadable: <error>"; one read more than 3 minutes ago, or one with no readable time, shows "stale, older than 3 minutes". With no `views` key the section says "Views: the feed has not written them yet" and the lines show as before. A line whose key starts with `<view id>:` carries a small badge with that view's title.
+
+A view page is the same file published with the view's id in `<meta name="status-view">`. It shows only that view's lines, writes nothing (no ticks, no bring back, no action records) and says so. `scripts/publish-views.py` makes and publishes one per entry of `views.json` (a `pending` entry is skipped): a view with a page id under `"views"` in the settings file is updated, any other gets a new page and its id is written to the settings file (never printed). `publish-views.py --render ID` prints a view's page file. `views.json` arrives with the feed change; until it is in the skill, a run with no `--views` refuses (exit 2). Each run, each view and each render writes a record in the log (`publish`, `publish_view` with the view id, result and exit, `render`); a settings file that is not valid JSON is refused with a logged message.
+
+Marks written before the views existed (`m:ask:12`, `m:ol:3`, `m:ws:5`) still count for the new keys `ledger:ask:12` and so on while the mark's revision is the line's revision, so a line he ticked stays ticked. Once the line's source changes the old mark stops counting and the line is new. A bring back clears both marks.
 
 ## Measures and the way back
 
