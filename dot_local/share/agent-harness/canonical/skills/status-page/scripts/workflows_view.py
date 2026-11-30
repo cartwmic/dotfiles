@@ -29,6 +29,8 @@ def digest(*parts):
 
 def listing(program, database):
     """The runs the catalog lists, oldest first. Raises ValueError with the reason when they cannot be had."""
+    if not os.path.exists(database):  # `workflows` would make an empty catalog there and answer with no runs: a missing file is a fault, not an empty list
+        raise ValueError(f"there is no workflows catalog at {database}")
     try:
         r = subprocess.run([program, "--database", database, "list"], capture_output=True, text=True, timeout=COMMAND_SECONDS, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:

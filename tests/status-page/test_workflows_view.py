@@ -39,6 +39,7 @@ sys.stdout.write(open(os.path.join(fix, "out")).read())
 
 
 def run_view(fix, out, mode="ok"):
+    (fix / "catalog.db").write_text("")
     (fix / "out").write_text(out if isinstance(out, str) else json.dumps(out))
     (fix / "mode").write_text(mode)
     done = subprocess.run([sys.executable, "-I", str(SCRIPT)], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30,
@@ -115,6 +116,15 @@ class WorkflowsView(unittest.TestCase):
         shutil.rmtree(self.fix / "kit")
         done, snap = run_view(self.fix, REAL)
         self.assertEqual((snap["ok"], "could not start" in snap["error"]), (False, True), "no workflows command")
+        (self.fix / "kit" / "bin").mkdir(parents=True)
+        (self.fix / "kit" / "bin" / "workflows").write_text(FAKE % {"py": sys.executable})
+        (self.fix / "kit" / "bin" / "workflows").chmod(0o755)
+        (self.fix / "catalog.db").unlink()
+        (self.fix / "argv").unlink(missing_ok=True)
+        done = subprocess.run([sys.executable, "-I", str(SCRIPT)], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30,
+                              env={"PATH": os.environ["PATH"], "HOME": str(self.fix / "home"), "AGENT_KIT": str(self.fix / "kit"), "WORKFLOWS_DATABASE": str(self.fix / "catalog.db"), "FAKE_FIX": str(self.fix)})
+        snap = json.loads(done.stdout)
+        self.assertEqual((snap["ok"], snap["lines"], "no workflows catalog" in snap["error"], (self.fix / "argv").exists()), (False, [], True, False), "a missing catalog is a fault, and the command is not run (it would make one)")
 
     def test_a_slow_command_is_cut_off(self):
         import importlib.util
@@ -126,7 +136,8 @@ class WorkflowsView(unittest.TestCase):
         (self.fix / "out").write_text("")
         os.environ["FAKE_FIX"] = str(self.fix)
         import datetime
-        snap = module.snapshot(str(self.fix / "kit" / "bin" / "workflows"), "x.db", datetime.datetime.now(datetime.timezone.utc))
+        (self.fix / "catalog.db").write_text("")
+        snap = module.snapshot(str(self.fix / "kit" / "bin" / "workflows"), str(self.fix / "catalog.db"), datetime.datetime.now(datetime.timezone.utc))
         self.assertEqual((snap["ok"], snap["lines"]), (False, []))
         self.assertIn("took over 1 seconds", snap["error"])
 

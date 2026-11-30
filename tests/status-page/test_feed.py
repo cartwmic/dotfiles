@@ -198,6 +198,7 @@ class Rig:
         self.view([])
         self.proc(load=0.5, processes=40)
         (self.dir / "tmpvol").mkdir()
+        (self.dir / "catalog.db").write_text("")
         self.env = {"PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "HOME": str(self.home), "XDG_STATE_HOME": str(self.state), "FAKE_FIX": str(self.fix),
                     "COORDINATOR_STATE_DIR": str(self.dir / "coord"), "AGENT_KIT": str(self.dir / "kit"), "STATUS_PAGE_PROC": str(self.dir / "proc"),
                     "STATUS_PAGE_POD": str(self.fix / "pod.json"), "STATUS_PAGE_TMP": str(self.dir / "tmpvol"), "WORKFLOWS_DATABASE": str(self.dir / "catalog.db"), "STATUS_PAGE_TMP_LIMIT": "100000",
