@@ -89,13 +89,16 @@
               Not covered: the sign-in code leak (decision #2330): a code reaches the transcript from a browser page or a message tool, not
               from a file or a shell command, so the hook has nothing to match.
 
-  bash-engine (all profiles)  a hand-typed Loop Engine write, `loop-engine start|append|event|terminate`, on a lead's run (`lead-<slug>-<digits>`, the whole shape: `lead-a-b` and
-              `leader-1` are not) or on the coordinator's run (`coordinator-loop-...`): the workflow commands change those runs, and a raw write skips the checks they make.
-              The run id is the first word after the verb (`start`: the `--id` flag), read after every flag spelling and through wrappers, `mise exec`, `sh -c`. Reads (`list`, `show`,
-              `history`, `read`, `explore`, `monitor`, `reclaim`), `change` runs and any other id pass; so does a write whose command names no id (`start` without `--id`).
-              An id the hook cannot read (`$RUN`, a glob) is refused too: write it out. The refusal names the `workflows lead|coordinator` command for the verb; while `workflows lead catch-up` and `workflows lead note` are not built (ENGINE_NOT_BUILT), it says so. The way past
+  bash-engine (all profiles)  a hand-typed write through the agent kit's `workflows` command, `workflows start|append|event|terminate`, on a lead's run (`lead-<slug>-<digits>`, the whole shape: `lead-a-b` and
+              `leader-1` are not) or on the coordinator's run (`coordinator-lead` or `coordinator-lead-<digits>`; any other `coordinator-...` id is not): the coordinator's workflow commands change those runs, and a raw write skips the checks they make. An `event` with
+              `--override JSON` is such a write too and is refused the same way: `--override` is the kit's own way past a check, not this hook's.
+              The run id is the first word after the verb (`start`: the `--run-id` flag), read after every flag spelling and through wrappers, `mise exec`, `sh -c`. Reads (`list`, `show`,
+              `history`, `read`, `view`), `change` runs and any other id pass; so does a write whose command names no id (`start` without `--run-id`). The retired `loop-engine` command is not judged.
+              An id the hook cannot read (`$RUN`, a glob) is refused too: write it out. The refusal names the `coordinator workflow` command for the verb; while `coordinator workflow enrol` and
+              `coordinator workflow retire` are not built (ENGINE_NOT_BUILT), it says so. The way past
               is `BASH_ENGINE_OVERRIDE='<why>'` on the same command (an assignment before the command, or `env` with it; an exported value does not count: one use); the use is logged
-              as `action: "override"` with the why. The rule judges the id and ignores the catalog (`--database`).
+              as `action: "override"` with the why. The rule judges the id and ignores the catalog (`--database`). A harness with no Bash hook, or a call that does not go through the shell, is not covered:
+              `workflows list` shows each run's override count, and the kit's catalog log shows every `terminate`.
 
   apply       (both profiles)  a command that puts a dotfiles commit on this machine that no main run has tested: `chezmoi apply`, `chezmoi update`, `chezmoi init --apply`,
               `dotfiles-update`, a `run_*` script of the chezmoi source checkout run by hand (`sh <source>/run_once_...sh`), and git `pull`, `merge`, `checkout`, `reset` in that checkout (`git -C`, `cd`, `--git-dir`,
@@ -573,12 +576,9 @@ FLAG_ROWS = {
     ("k9s", ""): "context=,kubeconfig=",
     ("helm", ""): "kube-context=,kubeconfig=",
     ("ci-main-status", ""): "merge-gate,pr=,tip,all,owner-approved=",
-    # loop-engine: its parser takes every option in any position, before or after the verb, and takes more than its help lists (read from its source and run on a catalog that does not exist):
-    # `-d`, `--db`, `--database-path` for the catalog, `-c`, `--config-path`, `--provider-config` for the config, and `--run`, `--run-id` or `--id` for the run id. The engine's own
-    # `--override JSON` is not the hook's way past (BASH_ENGINE_OVERRIDE).
-    ("loop-engine", ""): ("j:json,machine-readable,human,compact,view=,format=,output=,d:db=,database=,database-path=,c:config=,config-path=,provider-config=,timeout-ms=,provider-timeout-ms=,"
-                          "provider-timeout=,h:help,V:version,provider=,input=,initial-input=,lifecycle=,label=,kind=,context-kind=,data=,context-data=,record-id=,event=,advice-exception=,"
-                          "override=,run=,run-id=,id="),
+    # workflows (the agent kit's command): one table for every verb (the kit reads it with node's parseArgs, strict, `allowPositionals`: no short flags, `--json` takes no value; `workflows --help`).
+    # The only flag that names a run is `--run-id` (`start`); the other verbs take the run id as the first word after the verb. The kit's own `--override JSON` is not the hook's way past (BASH_ENGINE_OVERRIDE).
+    ("workflows", ""): ("database=,run-id=,record-id=,override=,label=,lifecycle=,workflow=,config=,timeout-ms=,view=,kind=,record-kind=,pointer=,cursor=,limit=,json,help"),
     # chezmoi: the persistent flags (before or after the subcommand) and the local flags of the three subcommands the apply rule reads (`chezmoi <sub> --help`).
     ("chezmoi", ""): ("age-recipient=,age-recipient-file=,cache=,color=,c:config=,config-format=,debug,D:destination=,n:dry-run,error-on-conflict,force,interactive,k:keep-going,"
                       "less-interactive,mode=,no-pager,no-tty,o:output=,override-data=,override-data-file=,persistent-state=,progress=,R:refresh-externals?,skip-secrets,"
@@ -1576,32 +1576,39 @@ def door_rule(walk, ctx):
     return None
 
 
-# --- bash-engine: a hand-typed Loop Engine write on a lead's or the coordinator's run (design step S2h)
-ENGINE_WRITES = ("start", "append", "event", "terminate")  # the four verbs of `loop-engine --help` that change a run; reclaim only trims finished runs' payloads and is not a run write
-LEAD_RUN = re.compile(r"lead-[^/\s]+-[0-9]+")  # the whole shape the workflow commands make: `lead-<slug>-<n>`; `lead-a-b` (no number), `leader-1` and `lead-1` are not it
-COORDINATOR_RUN = re.compile(r"coordinator-loop-[^/\s]+")
+# --- bash-engine: a hand-typed `workflows` write on a lead's or the coordinator's run (design step S2h)
+ENGINE = "workflows"  # the agent kit's command; the retired `loop-engine` it replaced is not judged
+ENGINE_WRITES = ("start", "append", "event", "terminate")  # the four verbs of `workflows --help` that change a run; `show`, `history`, `read`, `list` and `view` only read
+LEAD_RUN = re.compile(r"lead-[^/\s]+-[0-9]+")  # the whole shape the lead program's runs have: `lead-<slug>-<n>`; `lead-a-b` (no number), `leader-1` and `lead-1` are not it
+COORDINATOR_RUN = re.compile(r"coordinator-lead(-[0-9]+)?")  # the Coordinator lead's run, `coordinator-lead` or `coordinator-lead-<n>`; any other `coordinator-...` id (an agent's own run) is not it
 UNREADABLE_ID = re.compile(r"[$`*?\[]")  # a variable, a command substitution or a glob: the shell fills the id in after the hook has read the text
-ENGINE_OVERRIDE = "BASH_ENGINE_OVERRIDE"  # the way past: `BASH_ENGINE_OVERRIDE='<why>' loop-engine ...`, an assignment on the command itself, so one command is one use
-ENGINE_FIX = {  # (kind of run, verb) -> the workflow command that does the move
-    ("lead", "start"): "`workflows lead enrol NAME` starts a workstream's lead run; `workflows lead start-run --provider lean-change --workstream NAME` starts a linked change run",
-    ("lead", "append"): "`workflows lead catch-up NAME` (it replays moves and repairs a claim with no settle); `workflows lead note --did TEXT [--for ITEM]` records a move that has no command",
-    ("lead", "event"): "`workflows lead catch-up NAME` (it replays moves and repairs a claim with no settle); `workflows lead note --did TEXT [--for ITEM]` records a move that has no command",
-    ("lead", "terminate"): "`workflows lead cancel RUN --why TEXT` ends one run, `workflows lead retire NAME` ends a workstream's run",
-    ("coordinator", "start"): "`workflows coordinator enrol` starts the loop, `workflows coordinator roll` replaces it",
-    ("coordinator", "append"): "`workflows coordinator release EVENT --why TEXT` puts a wedged loop back to waiting, `workflows lead catch-up NAME` repairs a claim with no settle",
-    ("coordinator", "event"): "`workflows coordinator release EVENT --why TEXT` puts a wedged loop back to waiting, `workflows lead catch-up NAME` repairs a claim with no settle",
-    ("coordinator", "terminate"): "`workflows coordinator retire` ends the loop, `workflows coordinator roll` replaces it",
+ENGINE_OVERRIDE = "BASH_ENGINE_OVERRIDE"  # the way past: `BASH_ENGINE_OVERRIDE='<why>' workflows ...`, an assignment on the command itself, so one command is one use
+ENGINE_ENROL = "Use `coordinator workflow enrol NAME`, which starts a workstream's %s run."
+ENGINE_RETIRE = "Use `coordinator workflow retire NAME`, which ends a workstream's %s run."
+ENGINE_NO_HAND_MOVE = (
+    "No command makes this move by hand: the run's records come from the coordinator's own commands, so one typed here has no check behind it. "
+    "If the run is wedged, `coordinator workflow retire NAME` ends it."
+)
+ENGINE_FIX = {  # (kind of run, verb) -> the sentence that names the command that does the move
+    ("lead", "start"): ENGINE_ENROL % "lead",
+    ("lead", "append"): ENGINE_NO_HAND_MOVE,
+    ("lead", "event"): ENGINE_NO_HAND_MOVE,
+    ("lead", "terminate"): ENGINE_RETIRE % "lead",
+    ("coordinator", "start"): ENGINE_ENROL % "coordinator",
+    ("coordinator", "append"): ENGINE_NO_HAND_MOVE,
+    ("coordinator", "event"): ENGINE_NO_HAND_MOVE,
+    ("coordinator", "terminate"): ENGINE_RETIRE % "coordinator",
 }
-ENGINE_NOT_BUILT = ("workflows lead catch-up", "workflows lead note")  # commands a refusal names that are not deployed yet; when they are, make this `()` and the sentence is gone
+ENGINE_NOT_BUILT = ("coordinator workflow enrol", "coordinator workflow retire")  # commands a refusal names that are not deployed yet; when they are, make this `()` and the sentence is gone
 BASH_ENGINE = (
-    "`loop-engine %s %s` is refused in agent sessions: that is %s, whose record the workflow commands keep, and a hand-typed engine write on it skips their checks. "
-    "Use %s. If none of them can make the move, one command takes this refusal with a logged reason: put the reason on that command, "
-    "`" + ENGINE_OVERRIDE + "='<why>' loop-engine %s ...` (the use is written to the guard log with the reason and counted; an exported variable does not count, so each command needs its own)."
+    "`workflows %s %s` is refused in agent sessions: that is %s, whose record the coordinator's workflow commands keep, and a hand-typed write on it skips their checks. "
+    "%s If none of that can make the move, one command takes this refusal with a logged reason: put the reason on that command, "
+    "`" + ENGINE_OVERRIDE + "='<why>' workflows %s ...` (the use is written to the guard log with the reason and counted; an exported variable does not count, so each command needs its own)."
 )
 BASH_ENGINE_UNREAD = (
-    "`loop-engine %s` is refused in agent sessions: its run id (`%s`) is filled in by the shell, so the hook cannot tell whether it is a lead's or the coordinator's run (`lead-<slug>-<n>`, `coordinator-loop-...`). "
-    "Write the run id out in the command. For a lead's or the coordinator's run use the `workflows lead|coordinator` commands: `workflows lead catch-up NAME`, `cancel RUN --why TEXT`, `retire NAME`, `workflows coordinator release|retire|roll`. "
-    "If a variable is what the job needs, one command takes this refusal with a logged reason: `" + ENGINE_OVERRIDE + "='<why>' loop-engine %s ...` (logged with the reason and counted)."
+    "`workflows %s` is refused in agent sessions: its run id (`%s`) is filled in by the shell, so the hook cannot tell whether it is a lead's or the coordinator's run (`lead-<slug>-<n>`, `coordinator-lead[-<n>]`). "
+    "Write the run id out in the command. For a lead's or the coordinator's run use `coordinator workflow enrol NAME` or `coordinator workflow retire NAME`. "
+    "If a variable is what the job needs, one command takes this refusal with a logged reason: `" + ENGINE_OVERRIDE + "='<why>' workflows %s ...` (logged with the reason and counted)."
 )
 
 
@@ -1621,31 +1628,30 @@ def _run_kind(word):
 
 
 def _attached(words):
-    """The values of `--run=ID`, `--run-id=ID` and `--id=ID` words (read one word at a time through the flag table): they name the run whatever other flag the table lacks, so the whole-word fallback reads them too."""
+    """The values of `--run-id=ID` words (read one word at a time through the flag table): they name the run whatever other flag the table lacks, so the whole-word fallback reads them too."""
     found = []
     for word in words:
         if word.startswith("-") and "=" in word:
-            one = normalise([("loop-engine", "")], [word])
-            found += [v for name in ("run", "run-id", "id") for v in one.values(name)]
+            found += normalise([(ENGINE, "")], [word]).values("run-id")
     return found
 
 
 def _engine_write(words):
-    """(verb, the words that can be the run id, the words that are exactly the id's place) of a `loop-engine` write, else None. A write names its run by a flag (`--run`, `--run-id`, `--id`, before or after the verb)
-    or else as the first word after the verb (`start` names it only by flag), after every flag the engine takes in any spelling (FLAG_ROWS). A flag the table lacks may take the next word, so the id cannot be
+    """(verb, the words that can be the run id, the words that are exactly the id's place) of a `workflows` write, else None. A write names its run by `--run-id` (`start`, before or after the verb)
+    or else as the first word after the verb, after every flag the command takes in any spelling (FLAG_ROWS). A flag the table lacks may take the next word, so the id cannot be
     placed: then every word of the command is a candidate."""
-    top = normalise([("loop-engine", "")], words[1:], until_positional=True)
+    top = normalise([(ENGINE, "")], words[1:], until_positional=True)
     if top.unknown:
         verb = next((w for w in words[1:] if w in ENGINE_WRITES), None)
         return (verb, words[1:] + _attached(words[1:]), _attached(words[1:])) if verb else None
     verb = top.positional[0] if top.positional else None
     if verb not in ENGINE_WRITES:
         return None
-    tail = top.tail if top.tail or len(top.positional) < 2 else top.positional[1:]  # `loop-engine -- event ID E`: after the dashes everything is a plain word
-    read = normalise([("loop-engine", ""), ("loop-engine", verb)] if ("loop-engine", verb) in FLAG_ROWS else [("loop-engine", "")], tail)
+    tail = top.tail if top.tail or len(top.positional) < 2 else top.positional[1:]  # `workflows -- event ID E`: after the dashes everything is a plain word
+    read = normalise([(ENGINE, "")], tail)
     if read.unknown:
         return verb, tail + _attached(tail), _attached(tail)
-    named = [v for flags in (top, read) for name in ("run", "run-id", "id") for v in flags.values(name)]
+    named = [v for flags in (top, read) for v in flags.values("run-id")]
     if named or verb == "start":
         return verb, named, named
     return verb, read.positional[:1], read.positional[:1]
@@ -1653,7 +1659,7 @@ def _engine_write(words):
 
 def bash_engine_rule(walk, ctx):
     for cmd in walk.cmds:
-        if _base(cmd.words[0]) != "loop-engine":
+        if _base(cmd.words[0]) != ENGINE:
             continue
         write = _engine_write(cmd.words)
         if not write:
@@ -1666,14 +1672,14 @@ def bash_engine_rule(walk, ctx):
             continue
         reason = next((w.partition("=")[2].strip() for w in reversed(cmd.assigns) if w.partition("=")[0] == ENGINE_OVERRIDE), "")
         if reason:  # the way past: this one command, with its reason, written to the guard log
-            walk.notes.append(("bash_engine", "loop-engine " + verb, {"reason": "override", "why": reason[:300], "run_kind": kind or "unread"}))
+            walk.notes.append(("bash_engine", ENGINE + " " + verb, {"reason": "override", "why": reason[:300], "run_kind": kind or "unread"}))
             continue
         if kind:
             run = next(w for w, k in kinds.items() if k)
-            message = Matched(_with_not_built(BASH_ENGINE % (verb, run, "a lead's run" if kind == "lead" else "the coordinator's run", ENGINE_FIX[(kind, verb)], verb)), "loop-engine " + verb)
+            message = Matched(_with_not_built(BASH_ENGINE % (verb, run, "a lead's run" if kind == "lead" else "the coordinator's run", ENGINE_FIX[(kind, verb)], verb)), ENGINE + " " + verb)
             message.log = {"reason": "write on a %s run" % kind, "run_kind": kind}
         else:
-            message = Matched(_with_not_built(BASH_ENGINE_UNREAD % (verb, unread, verb)), "loop-engine " + verb)
+            message = Matched(_with_not_built(BASH_ENGINE_UNREAD % (verb, unread, verb)), ENGINE + " " + verb)
             message.log = {"reason": "run id not readable", "run_kind": "unread"}
         return message
     return None
