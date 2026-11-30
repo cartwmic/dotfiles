@@ -217,6 +217,14 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/chezmoi" --version
           "$HOME/.local/bin/mise" --version
+      # Every test's chezmoi refuses all connections (scripts/ci-offline/chezmoi), as in `tests` (scripts/ci-linux.sh). chezmoi downloads the archives in
+      # .chezmoiexternal.toml whenever it reads the source, so a test that runs it on the real source tree, not on tests/support/source_tree.py's copy, fails
+      # on every run and not when GitHub answers 429 (dotfiles#827). GITHUB_PATH puts this folder before the chezmoi installed above.
+      - name: Make chezmoi refuse every connection
+        run: |
+          set -euo pipefail
+          echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
+          echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
       # Includes one expectedFailure (termux palette extra-keys label).
       - name: Mise task tests
         run: python3 -m unittest discover -s tests/mise -v
