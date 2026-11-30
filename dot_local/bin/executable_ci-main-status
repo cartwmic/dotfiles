@@ -18,10 +18,12 @@ so each PR carries its own curated checks and a red or missing main run no longe
 nothing handled) prints its lines as before and then one "merge-gate: WARNING" line, and the exit is 0, with or without --pr. The `Handles:` rule therefore never blocks: a --pr that does
 not name the red gets a "note:" sentence on stderr, not a refusal. A PR that is the fix still passes by its own "merge-gate:" line, with no warning. For agent-kit the PR's own head is
 read as before after that, except that a red, running or missing `unit` check on the head prints a WARNING line and no longer refuses (GitHub runs nothing there now): the kgate whole-suite
-receipt on the head still decides. Not softened: an unreadable state (ERROR, exit 1), --tip, plain status and --all without --merge-gate, a PR that is not open (both repos), a failed or missing
-kgate receipt, the other repos' rows, and every other pr-body-check and intent-review rule. CI_MAIN_STATUS_STRICT=1 in the environment restores the old gate for one call; to
+receipt on the head still decides, and under soft_main that receipt is whatever the PR's curated set ran on kgate on its head and tree, the whole suite or not (the owner:
+"we run manually curated tests sets per pr in the meantime"): every command's newest run must exit 0 (any failed one refuses, until a rerun of it passes), at least one must exist, and
+the pass line names each command and its kgate job; only a whole-suite pass posts the `kgate/whole-suite` status. Not softened: an unreadable state (ERROR, exit 1), --tip, plain status and --all without --merge-gate, a PR that is not open (both repos), a failed or missing
+kgate run, the other repos' rows, and every other pr-body-check and intent-review rule. CI_MAIN_STATUS_STRICT=1 in the environment restores the old gate for one call; to
 go back for good, revert the change that added soft_main. The measure: a call that exited 0 where the old gate exited 1 carries a `soft_pass` object in its hidden-red.jsonl line
-({"main_red": true when a red main was waved through, "unit_check": the agent-kit head's `unit` check verdict when it was not green, else null}), and every other line has none, so a real fix
+({"main_red": true when a red main was waved through, "unit_check": the agent-kit head's `unit` check verdict when it was not green, else null, "curated": true when no whole-suite run was on the head}), and every other line has none, so a real fix
 (the pin fix, a PR that names the red) is not counted. The count of let-through reds is:
   jq -s '[.[] | select(.soft_pass != null)] | length' ~/.local/state/ci-main-status/hidden-red.jsonl
 (under $XDG_STATE_HOME when it is set; add `and .soft_pass.main_red` to count only the red mains).
@@ -1984,6 +1986,28 @@ def kgate_verdict(name, tree, head=None, whole_suite=None):
     return found
 
 
+def kgate_runs(name, tree, head):
+    """Every command kgate ran for repo `name` on `head` and git tree `tree`, as {cmd: ("pass" | "fail", job id)}: the newest finished run of each command decides,
+    so a rerun that passes clears an earlier failure of the same command. Any command counts, not only a whole-suite one (soft_main: a pull request's curated set)."""
+    try:
+        lines = kgate_log_path().read_text(errors="replace").splitlines()
+    except OSError:
+        return {}
+    found = {}
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict) or r.get("repo") != name or r.get("tree") != tree or r.get("head") != head or r.get("ran") is not True or r.get("cancelled"):
+            continue
+        cmd, code = r.get("cmd"), r.get("exit")
+        if isinstance(cmd, str) and cmd.strip() and isinstance(code, int) and not isinstance(code, bool):
+            found.pop(cmd, None)   # file order is time order: re-insert so the dict stays in order of the newest run
+            found[cmd] = ("pass" if code == 0 else "fail", str(r.get("id")))
+    return found
+
+
 def gitea_tree(repo, sha):
     """The git tree hash of commit `sha`, from a one-commit fetch of it. Gitea's API cannot say it: git/commits/SHA and git/trees/SHA
     both put the commit's own sha where the tree's belongs. kgate hashes the shipped files as `git write-tree` does, so this is the
@@ -2234,10 +2258,30 @@ def receipt_gate(name, spec, pr, rec=None):
     found = kgate_verdict(rule["kgate"], tree, head, kit_whole_suite)
     if found:
         row["kgate_job"] = found[1]
+    if SOFT_MAIN:
+        # The owner's rule while automatic CI is off: "we run manually curated tests sets per pr". Whatever kgate ran on this head and tree counts, the whole suite
+        # included; every command's newest run must pass, and the commands are named in the line so the reviewer reads what was run. Only a whole-suite pass
+        # posts the whole-suite status (a curated set must never tell a release that the suite passed).
+        runs = kgate_runs(rule["kgate"], tree, head)
+        failed = [c for c, (v, _) in runs.items() if v == "fail"]
+        if runs and not failed:
+            named = "; ".join(f"`{c}` (kgate {j})" for c, (_, j) in runs.items())
+            row["result"], row["verdict"] = "pass", "GREEN"
+            row["kgate_job"] = ",".join(j for _, j in runs.values())
+            row["curated"] = [{"cmd": c, "job": j} for c, (_, j) in runs.items()]
+            if not (found and found[0] == "pass"):   # the old gate refused this one: it wanted the whole suite
+                if rec is not None:
+                    rec["soft_pass"] = {**(rec.get("soft_pass") or {"main_red": False, "unit_check": None}), "curated": True}
+            return 0, [*pre, f"{name}: GREEN  {where}: " + (f"the {check} check passed and " if not soft_check else "")
+                       + f"kgate ran {len(runs)} command(s) on this head and tree {tree[:7]} and each exited 0: {named}",
+                       *post_receipt_statuses(name, spec, repo, head, tree, found if found and found[0] == "pass" else None, row)]
+        if failed:
+            row["result"] = "kgate-failed"
+            return 1, [*pre, f"{name}: RED  {where}: kgate ran " + ", ".join(f"`{c}` (kgate {runs[c][1]})" for c in failed) + " on this head and tree and it failed. Fix it and run it again; the newest run of each command decides."]
     if not found or found[0] != "pass":
         row["result"] = "kgate-failed" if found else "no-kgate-run"
         posted = post_receipt_statuses(name, spec, repo, head, tree, found, row) if found else []
-        return 1, [*pre, f"{name}: RED  {where}: " + (f"kgate {found[1]} ran the whole suite on this head and it failed. " if found else "no kgate run of the whole suite on this head and tree. ")
+        return 1, [*pre, f"{name}: RED  {where}: " + (f"kgate {found[1]} ran the whole suite on this head and it failed. " if found else ("no kgate run on this head and tree. Run your curated checks on kgate (`run-and-wake -- kgate -- <command>`), or the whole suite. " if SOFT_MAIN else "no kgate run of the whole suite on this head and tree. "))
                    + f"Commit and push everything, then in the PR's checkout run `run-and-wake -- kgate -- {KIT_SUITE_COMMAND}` (kgate's log is read on this machine). "
                    "Another one-job form counts too: npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, joined by `&&`, redirects allowed, no `| tail` on them.", *posted]
     row["result"], row["verdict"] = "pass", "GREEN"

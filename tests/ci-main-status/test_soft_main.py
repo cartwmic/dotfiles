@@ -182,11 +182,54 @@ class KitReceipt(Soft):
         self.assertEqual(rc, 1, out)
         self.assertIn("unit", out)
 
-    def test_with_no_kgate_whole_suite_run_on_the_head_the_gate_still_refuses(self):
+    def test_with_no_kgate_run_at_all_on_the_head_the_gate_still_refuses(self):
         self.kgate()
         rc, out = self.gate()
         self.assertEqual(rc, 1, out)
-        self.assertIn(SUITE, out)
+        self.assertIn("no kgate run on this head and tree", out)
+
+    CURATED = "npx vitest run src/a.test.ts src/b.test.ts"
+
+    def row(self):
+        return [json.loads(l) for l in Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).read_text().splitlines()][-1]
+
+    def test_a_curated_set_that_passed_on_kgate_is_enough_and_the_line_names_its_commands(self):   # n6: the owner's "curated tests sets per pr"
+        self.kgate(self.record(id="kgate-7", cmd=self.CURATED), self.record(id="kgate-8", cmd="npm run typecheck"))
+        rc, out = self.gate()
+        self.assertEqual(rc, 0, out)
+        for text in (self.CURATED, "kgate-7", "npm run typecheck", "kgate-8"):
+            self.assertIn(text, out)
+        self.assertNotIn("posted kgate/whole-suite", out)   # a curated set never tells a release that the whole suite passed
+        self.assertEqual(self.row()["soft_pass"]["curated"], True)
+        self.assertEqual([c["cmd"] for c in self.row()["receipt"]["curated"]], [self.CURATED, "npm run typecheck"])
+
+    def test_the_strict_gate_still_wants_the_whole_suite(self):   # the RED control for the curated rule
+        self.strict()
+        self.runs = {KIT + "|unit.yml": [run(1, self.c3, "success")]}
+        self.unit("success")
+        self.kgate(self.record(cmd=self.CURATED))
+        rc, out = self.gate()
+        self.assertEqual(rc, 1, out)
+
+    def test_a_curated_command_that_failed_refuses_until_its_rerun_passes(self):
+        self.kgate(self.record(id="kgate-1", cmd=self.CURATED, exit=1), self.record(id="kgate-2", cmd="npm run typecheck"))
+        rc, out = self.gate()
+        self.assertEqual(rc, 1, out)
+        self.assertIn(self.CURATED, out)
+        self.assertIsNone(self.row()["soft_pass"])
+        self.kgate(self.record(id="kgate-1", cmd=self.CURATED, exit=1), self.record(id="kgate-3", cmd=self.CURATED), self.record(id="kgate-2", cmd="npm run typecheck"))
+        rc, out = self.gate()
+        self.assertEqual(rc, 0, out)
+
+    def test_a_curated_run_on_another_head_or_tree_or_that_did_not_run_does_not_count(self):
+        self.kgate(self.record(cmd=self.CURATED, head="b" * 40), self.record(cmd=self.CURATED, tree="c" * 40), self.record(cmd=self.CURATED, ran=False))
+        rc, out = self.gate()
+        self.assertEqual(rc, 1, out)
+
+    def test_a_whole_suite_pass_is_not_marked_curated(self):
+        self.kgate(self.record())
+        self.assertEqual(self.gate()[0], 0)
+        self.assertNotIn("curated", self.row()["soft_pass"])
 
     def test_a_failed_kgate_run_still_refuses(self):
         self.kgate(self.record(exit=1))
