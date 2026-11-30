@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install one pinned tool for CI from its GitHub release file: retried download, sha256 check against scripts/ci-tool-pins.txt, unpack into a bin folder.
+# Install one pinned tool for CI from its GitHub release file (.tar.gz, or .zip as bun's): retried download, sha256 check against scripts/ci-tool-pins.txt, unpack into a bin folder.
 # Usage: scripts/ci-install-tool.sh TOOL [BIN_DIR]   (BIN_DIR defaults to $HOME/.local/bin)
 # Why not the tool's install script (get.chezmoi.io, mise.run): one bad answer from that site (HTTP 504, 2026-11-27) failed both CI jobs before any test ran.
 # CI_TOOL_BASE_URL replaces https://github.com as the download host, CI_TOOL_PINS the pin file, CI_TOOL_RETRY_DELAY (seconds, default 5) the wait between
@@ -38,7 +38,10 @@ fi
 if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$scratch/$file" | cut -d' ' -f1); else got=$(shasum -a 256 "$scratch/$file" | cut -d' ' -f1); fi
 [ "$got" = "$want" ] || fail "checksum mismatch for $file (from $url): pinned $want, got $got"
 
-tar -xzf "$scratch/$file" -C "$scratch" "$member" || fail "cannot unpack $member from $file"
+case $file in
+  *.zip) python3 -I -m zipfile -e "$scratch/$file" "$scratch" && [ -f "$scratch/$member" ] || fail "cannot unpack $member from $file" ;;
+  *) tar -xzf "$scratch/$file" -C "$scratch" "$member" || fail "cannot unpack $member from $file" ;;
+esac
 mkdir -p "$bin"
 cp "$scratch/$member" "$bin/$tool"
 chmod 755 "$bin/$tool"

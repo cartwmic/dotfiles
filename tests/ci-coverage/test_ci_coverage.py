@@ -21,6 +21,9 @@ node --experimental-strip-types --test ext/a/index.test.ts ext/a/other.test.ts
 node --test \\
   ext/c/first.test.mjs \\
   ext/c/second.test.mjs
+bun test \\
+  ext/d/first.test.ts \\
+  ext/d/second.test.ts
 python3 scripts/ci-par.py \\
   --per-test tests/slow \\
   tests/alpha \\
@@ -36,7 +39,7 @@ WORKFLOW = """\
         run: python3 -m unittest discover -s tests/mac2 -p 'mac_*.py' -v
 """
 RUN = [
-    "tests/js/run.test.mjs", "ext/a/index.test.ts", "ext/a/other.test.ts", "ext/c/first.test.mjs", "ext/c/second.test.mjs", "tests/slow/test_x.py", "tests/alpha/test_a.py",
+    "tests/js/run.test.mjs", "ext/a/index.test.ts", "ext/a/other.test.ts", "ext/c/first.test.mjs", "ext/c/second.test.mjs", "ext/d/first.test.ts", "ext/d/second.test.ts", "tests/slow/test_x.py", "tests/alpha/test_a.py",
     "tests/pkg/sub/test_deep.py", "tests/tail/test_t.py", "tests/mac/test_m.py", "tests/sharded/test_s.py",
 ]
 
@@ -176,6 +179,13 @@ class CheckCiCoverage(unittest.TestCase):
         self.assertIn("ext/c/second.test.mjs", out)
         self.assertNotIn("ext/c/first.test.mjs", out)
 
+    def test_a_file_on_a_bun_test_line_is_run_and_one_on_a_commented_out_line_is_not(self):
+        self.write("scripts/ci-linux.sh", CI_LINUX.replace("  ext/d/second.test.ts\n", "  # ext/d/second.test.ts\n"))
+        code, out = self.run_script()
+        self.assertEqual(code, 1, out)
+        self.assertIn("ext/d/second.test.ts", out)
+        self.assertNotIn("ext/d/first.test.ts", out)
+
     def test_a_suite_line_that_is_commented_out_runs_nothing(self):
         self.write("scripts/ci-linux.sh", CI_LINUX.replace("  tests/alpha \\\n", "  # tests/alpha \\\n"))
         code, out = self.run_script()
@@ -211,7 +221,7 @@ class CheckCiCoverage(unittest.TestCase):
         self.write("tests/orphan2/test_p.py", "")
         code, out = self.run_script()
         self.assertEqual(code, 1, out)
-        self.assertIn("13 test files: 11 run by CI, 1 named in scripts/ci-not-run.txt, 1 neither", out)  # the 11 files in RUN, plus the listed one and the orphan
+        self.assertIn("15 test files: 13 run by CI, 1 named in scripts/ci-not-run.txt, 1 neither", out)  # the 13 files in RUN, plus the listed one and the orphan
         self.assertIn("a test file is test_*.py, test-*.py, *_test.py, *.test.{ts,tsx,mjs,js,cjs} or *.spec.{ts,tsx,mjs,js,cjs}", out)
 
     def test_git_and_node_modules_are_not_searched(self):
