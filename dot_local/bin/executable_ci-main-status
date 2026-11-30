@@ -60,9 +60,14 @@ commit, (1) the `unit` check on that head is green, and (2) kgate's job record (
 kit's whole-suite command (one `sh -c '...'` job with npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, `npm run build` and `npm run smoke`
 optional; kit_whole_suite says exactly what is accepted) that ran to its end, was not cancelled and exited 0 on that head commit and that head's tree (read from GitHub); the newest such run decides.
 No such run refuses, and the refusal prints the kgate command that makes it pass. Without --pr it refuses: it cannot tell which head to bind. The
-kit's pull request check on GitHub is the fast one, so this record is the whole-suite receipt; pushes to main still run the whole suite on GitHub.
+kit's pull request check on GitHub is the fast one, so this record is the whole-suite receipt. The gate also posts what kgate's newest run says on the head as commit
+statuses: `kgate/whole-suite` (the whole-suite run) and `kgate/node-floor` (a run of the kit's node-floor command, `sh -c 'npm ci && sh scripts/node-floor-suite.sh'`, on the same
+head and tree), each described `tree=<tree> job=<id>`: state success when that newest run passed, state failure when it failed, so an earlier success cannot let a release skip
+a suite whose newest run failed. A refusal for a failed whole-suite run posts its failure too; no kgate run posts nothing. The kit's release gate and unit.yml read these on GitHub
+(scripts/cluster-receipt.mjs in the kit) and skip the whole suite and the node-floor job for a commit whose tree is the head's. A status that cannot be posted prints a NOTE and does
+not refuse the merge: the release then waits for GitHub's own run. Each post, and each failed post with its error, is a line of `statuses` in the receipt row of hidden-red.jsonl.
 The merge hook ties the gate's --pr to the PR `gh pr merge` merges. The log is the one on the machine that runs the gate. To go back, revert the
-change that added the "receipt" row.
+change that added the "receipt" row; to stop only the statuses, remove "statuses" from the row.
 
 --owner-approved ASK (only with --merge-gate OWNER/REPO --pr N, a repo outside the table) is the one-time admin merge Michael has approved
 for a repo whose main has no required status check to verify (protected with none, or not protected: without the flag both exit 1,
@@ -312,7 +317,7 @@ REPOS = {
                  "handles_labels": ("flaky test", "bug"), "unrelated_merge": True},
     "loop-engine": {"github": "cartwmic/loop-engine", "workflow": "ci.yml", "since": "2995bb8e774f0b8d21c9e825e243f755fe3fc2f0", "squash_body": "the PR body"},   # 2026-11-23
     "agent-kit": {"github": "cartwmic/agent-kit", "workflow": "unit.yml", "since": "9905bd2a3acefe345b8ec2401713d5b16e43ecf6",   # 2026-11-24
-                  "receipt": {"kgate": "agent-kit", "check": "unit"}},   # a pull request merges on a kgate whole-suite run of its head, not on GitHub's second run of the suite
+                  "receipt": {"kgate": "agent-kit", "check": "unit", "statuses": {"suite": "kgate/whole-suite", "floor": "kgate/node-floor"}}},   # a pull request merges on a kgate whole-suite run of its head, not on GitHub's second run of the suite
     "coordinator": {"github": "cartwmic/coordinator", "journal": True},
     "homelab": None,
     "amazon-itemizer": None,
@@ -2136,13 +2141,51 @@ def kit_whole_suite(cmd):
 
 
 KIT_SUITE_COMMAND = "sh -c 'npm ci && npm run typecheck && npm test'"
+# The kit's node floor on the test cluster: the whole suite on Node 22.19.0 (kgate-node-floor.toml in the kit). The script fails on any other Node, so this one command is the floor.
+KIT_FLOOR_COMMAND = "sh -c 'npm ci && sh scripts/node-floor-suite.sh'"
+
+
+def kit_node_floor(cmd):
+    """True for the one command that runs the kit's node floor (KIT_FLOOR_COMMAND), exactly."""
+    return cmd == KIT_FLOOR_COMMAND
+
+
+def post_receipt_statuses(name, spec, repo, head, tree, suite, row):
+    """Posts what kgate's log says about a pull request's head as commit statuses on it, so GitHub's runners can read what only this machine's kgate log
+    says (the kit's release gate and unit.yml, scripts/cluster-receipt.mjs). `suite` is kgate_verdict's answer for the whole-suite run (("pass"|"fail", job) or
+    None); the node floor's is read here. A context is posted for the newest run of its suite on this head and tree: state success for a pass, state failure
+    for a fail, so an earlier success cannot let a release skip a suite whose newest run failed. The description is `tree=<tree> job=<id>`. A row without
+    "statuses" posts nothing (the way back). A status that cannot be posted is a line, not a refusal: the merge is not held. Every post, and every failed post
+    with its error, is a line of row["statuses"] (hidden-red.jsonl). Returns the lines to print."""
+    contexts = spec["receipt"].get("statuses")
+    if not contexts:
+        return []
+    floor = kgate_verdict(spec["receipt"]["kgate"], tree, head, kit_node_floor)
+    lines, row["statuses"] = [], []
+    for key, found in (("suite", suite), ("floor", floor)):
+        if not found:
+            continue
+        verdict, job = found
+        state = "success" if verdict == "pass" else "failure"
+        entry = {"context": contexts[key], "state": state, "job": job, "posted": False, "error": None}
+        row["statuses"].append(entry)
+        try:
+            gh(["api", f"repos/{repo}/statuses/{head}", "-X", "POST", "-f", f"state={state}", "-f", f"context={contexts[key]}", "-f", f"description=tree={tree} job={job}"])
+            entry["posted"] = True
+            lines.append(f"{name}: posted {contexts[key]} {state} on {head[:7]} (kgate {job})")
+        except Unreadable as e:
+            entry["error"] = str(e)
+            lines.append(f"{name}: NOTE  could not post {contexts[key]} {state} on {head[:7]}: {e}; a release of this tree waits for GitHub's own run"
+                         + ("" if state == "success" else ", and a success posted earlier for it may still stand"))
+    return lines
 
 
 def receipt_gate(name, spec, pr, rec=None):
     """(exit code, lines) for PR `pr` of a repo with a "receipt" row: its check on the head is green and kgate ran the whole suite to a pass
     on the head commit and its tree. The head and the tree come from GitHub, the run from kgate's own log. `rec["receipt"]` gets what it
     decided, for hidden-red.jsonl: pr, head, tree, check (its verdict word), kgate_job, result (pass, no-pr, not-open, check-not-green,
-    no-kgate-run or kgate-failed) and verdict (GREEN or RED)."""
+    no-kgate-run or kgate-failed) and verdict (GREEN or RED), and, when the row has "statuses", `statuses`: a line for each status the gate posted or tried to
+    (context, state, job, posted, error)."""
     repo, rule = spec["github"], spec["receipt"]
     row = {"pr": pr or None, "head": None, "tree": None, "check": None, "kgate_job": None, "result": None, "verdict": "RED"}
     if rec is not None:
@@ -2169,11 +2212,13 @@ def receipt_gate(name, spec, pr, rec=None):
         row["kgate_job"] = found[1]
     if not found or found[0] != "pass":
         row["result"] = "kgate-failed" if found else "no-kgate-run"
+        posted = post_receipt_statuses(name, spec, repo, head, tree, found, row) if found else []
         return 1, [f"{name}: RED  {where}: " + (f"kgate {found[1]} ran the whole suite on this head and it failed. " if found else "no kgate run of the whole suite on this head and tree. ")
                    + f"Commit and push everything, then in the PR's checkout run `run-and-wake -- kgate -- {KIT_SUITE_COMMAND}` (kgate's log is read on this machine). "
-                   "Another one-job form counts too: npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, joined by `&&`, redirects allowed, no `| tail` on them."]
+                   "Another one-job form counts too: npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, joined by `&&`, redirects allowed, no `| tail` on them.", *posted]
     row["result"], row["verdict"] = "pass", "GREEN"
-    return 0, [f"{name}: GREEN  {where}: the {check} check passed and kgate {found[1]} ran the whole suite and exited 0 on this head and tree {tree[:7]}"]
+    return 0, [f"{name}: GREEN  {where}: the {check} check passed and kgate {found[1]} ran the whole suite and exited 0 on this head and tree {tree[:7]}",
+               *post_receipt_statuses(name, spec, repo, head, tree, found, row)]
 
 
 THREADS_QUERY = """query($owner: String!, $name: String!, $pr: Int!, $after: String) {
