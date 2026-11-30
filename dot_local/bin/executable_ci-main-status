@@ -991,6 +991,7 @@ REVERT = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?(?i:this reverts commit[ \t]+)([0-9
 # `Merged-over: <sha>`: the line an unrelated pull request carries in the text its squash merge writes when it merges into the red `sha` (unrelated_reason). It
 # ties the merge commit's own red, which the same failure causes, to the red it merged over, so the fix of that red clears both.
 OVER = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?(?i:merged-over:[ \t]*)([0-9a-f]{40})(?![0-9a-f])", re.M)
+FAILED_SUMMARY = re.compile(r"(?:^|\s)FAILED \((?:failures|errors|skipped|expected failures|unexpected successes)=", re.M)   # the line unittest ends a failed run with
 FAIL_LINE = re.compile(r"(?:^|\s)FAIL (\S+)(?: \[part \d+ of \d+\])? \((?:exit \d+, )?\d+\.\d+s\)", re.M)   # scripts/ci-par.py's line for a suite that failed
 ISSUE_REF = re.compile(r"(?<![\w/&])#([0-9]+)\b")   # `#N` in a commit message: `Closes #N`, `Refs #N`, or bare
 RUN_CEILING = 1000    # gh run list returns at most this many runs, whatever the filter
@@ -1555,7 +1556,7 @@ def failing_suites(repo, rec):
     """The suite folders that failed in red record `rec`, read from its job log (scripts/ci-par.py prints one `FAIL <suite> (...)` line a failed suite), or None
     when every failure cannot be named. It is named only when the one thing that failed is the Linux checks step of the `tests` job: a failed `mise-tests`,
     `release-pins` or any other step has no FAIL line, and a suite list that leaves it out would be judged as the whole failure. The log must also hold a
-    FAIL line, and a name must be a folder path (a per-test id is not). A suite name is the folder before `:` (a file pattern) or ` [part N of M]`."""
+    FAIL line, no failed unittest run without one (more `FAILED (...)` summaries than FAIL lines), and a name must be a folder path (a per-test id is not). A suite name is the folder before `:` (a file pattern) or ` [part N of M]`."""
     if rec.run_id is None:
         return None
     key = (repo, rec.run_id, rec.attempt)
@@ -1569,7 +1570,12 @@ def _read_failing_suites(repo, rec):
     if list(failed) != ["tests"] or not failed["tests"] or not all(step.startswith(LINUX_STEP) for step in failed["tests"]):
         return None
     log = gh(["run", "view", str(rec.run_id), "-R", repo, "--attempt", str(rec.attempt), "--log-failed"], text=True)
-    found = {name.partition(":")[0] for name in FAIL_LINE.findall(log)}
+    headers = FAIL_LINE.findall(log)
+    # Every failed unittest run prints one FAIL line (scripts/ci-par.py, or ci_wait in scripts/ci-linux.sh) and ends with one `FAILED (...)` line. More of the second
+    # than the first is a failed run no FAIL line names, so the failure is not fully named.
+    if len(FAILED_SUMMARY.findall(log)) > len(headers):
+        return None
+    found = {name.partition(":")[0] for name in headers}
     return found if found and all("/" in name for name in found) else None
 
 

@@ -16,7 +16,14 @@ from pathlib import Path
 import test_ci_main_status as base
 from test_ci_main_status import SCRIPT, git, commit, run, names, backing
 
-FAIL_PROFILES = "tests\tLinux checks\t2026-11-11T10:00:00Z FAIL tests/profiles (exit 1, 3.0s)"
+FAIL_PROFILES = ("tests\tLinux checks\t2026-11-11T10:00:00Z FAIL tests/profiles (exit 1, 3.0s)\n"
+                 "tests\tLinux checks\t2026-11-11T10:00:00Z FAILED (failures=1)")   # ci-par prints the suite's own output under its FAIL line
+# what an older scripts/ci-linux.sh put in the step log for a test run outside ci-par that failed: its unittest log, with no FAIL line of ci-par's format
+LAZY_LOG = "\n".join("tests\tLinux checks\t2026-11-11T10:00:00Z " + line for line in [
+    "test_second_stop_still_reaches_a_helper_reparented_by_the_first (test_lazy.Stop.test_second_stop_still_reaches_a_helper_reparented_by_the_first) ... FAIL",
+    "FAIL: test_second_stop_still_reaches_a_helper_reparented_by_the_first (test_lazy.Stop.test_second_stop_still_reaches_a_helper_reparented_by_the_first)",
+    "FAILED (failures=1)"])
+LAZY_FAIL_LINE = "tests\tLinux checks\t2026-11-11T10:00:00Z FAIL tests/pi-mcp-lazy (exit 1, 4.0s)"   # what scripts/ci-linux.sh prints now
 PASS_JOBS = [{"databaseId": 1, "name": "tests", "conclusion": "success", "steps": []}]
 FAIL_JOBS = [{"databaseId": 1, "name": "tests", "conclusion": "failure", "steps": [{"name": "Linux checks: scripts/ci-linux.sh", "conclusion": "failure"}]}]
 OVER_LINE = "Merged-over: "
@@ -191,6 +198,41 @@ class UnrelatedMerge(base.Fixture):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         found = {name.partition(":")[0] for name in script.FAIL_LINE.findall(r.stdout)}
         self.assertEqual(found, {"tests/a", "tests/b", "tests/c"}, r.stdout)
+
+    # -- a test run outside ci-par (pi-mcp-lazy, kgate's timing-bound tests): its failure must be named, or the red is not fully named
+    def test_a_red_with_a_failed_run_that_no_fail_line_names_is_refused_even_for_a_change_to_that_suite(self):
+        self.logs["2"] = FAIL_PROFILES + "\n" + LAZY_LOG
+        self.prs["7"]["files"] = [{"path": "tests/pi-mcp-lazy/test_lazy.py"}]
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("cannot be read from its job log", err)
+
+    def test_a_red_whose_failed_run_outside_ci_par_prints_its_fail_line_is_judged_by_it(self):
+        self.logs["2"] = FAIL_PROFILES + "\n" + LAZY_FAIL_LINE + "\n" + LAZY_LOG
+        self.prs["7"]["files"] = [{"path": "tests/pi-mcp-lazy/test_lazy.py"}]
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("it changes tests/pi-mcp-lazy/test_lazy.py", err)
+        self.prs["7"]["files"] = [{"path": "docs/notes.md"}]
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("tests/pi-mcp-lazy", out)
+
+    def test_a_merge_commit_that_also_failed_a_run_no_fail_line_names_stays_red_after_the_fix(self):
+        self.land_unrelated()
+        self.logs["6"] = FAIL_PROFILES + "\n" + LAZY_LOG
+        self.land_fix()
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"failed on {self.merged[:7]}", out)
+
+    def test_a_merge_commit_that_also_failed_a_run_outside_ci_par_stays_red_when_the_red_did_not_fail_it(self):
+        self.land_unrelated()
+        self.logs["6"] = FAIL_PROFILES + "\n" + LAZY_FAIL_LINE + "\n" + LAZY_LOG
+        self.land_fix()
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"failed on {self.merged[:7]}", out)
 
     def test_a_pull_request_whose_own_run_failed_is_refused(self):
         self.runs[self.WF][-1] = run(5, self.head, "failure", event="pull_request", age=6, branch="other")
