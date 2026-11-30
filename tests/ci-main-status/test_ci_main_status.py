@@ -122,6 +122,10 @@ GH_FAKE = textwrap.dedent('''\
             out = {"commit": {"sha": git(src, "rev-parse", "main").strip()}}
             out.update(bp or {})   # protected + protection, as the real branch response carries them
             print(json.dumps(out))
+        elif "/commits/" in path and path.split("?")[0].endswith("/pulls"):   # the pull requests a commit belongs to: fixture["commit_pulls"][sha], as GitHub lists them
+            print(json.dumps((fixture.get("commit_pulls") or {}).get(path.split("/commits/")[1].split("/")[0], [])))
+        elif "/pulls/" in path and path.split("?")[0].endswith("/commits"):   # the commits of a pull request, oldest first: fixture["pull_commits"][number]
+            print(json.dumps([{"sha": c} for c in (fixture.get("pull_commits") or {}).get(path.split("/pulls/")[1].split("/")[0], [])]))
         elif "/compare/" in path:   # status, ahead_by, and the commits oldest first, per_page a page, at most compare_cap of them (GitHub's 10,000)
             spec, _, query = path.split("/compare/")[1].partition("?")
             base, head = spec.split("...")
@@ -555,7 +559,8 @@ class Fixture(unittest.TestCase):
              "fail_once": getattr(self, "fail_once", []), "compare_cap": getattr(self, "compare_cap", 10000),
              "compare_drop": getattr(self, "compare_drop", []), "listing_drop": getattr(self, "listing_drop", []),
              "fail_path": getattr(self, "fail_path", {}), "reply": getattr(self, "reply", {}),
-             "issues": getattr(self, "issues", {}), "squash": getattr(self, "squash", {})}))
+             "issues": getattr(self, "issues", {}), "squash": getattr(self, "squash", {}),
+             "commit_pulls": getattr(self, "commit_pulls", {}), "pull_commits": getattr(self, "pull_commits", {})}))
 
     def give_kit_receipt(self, head):
         """What the agent-kit gate also reads on PR 7's head (test_kit_receipt.py covers it): an open PR, a green `unit` check and a kgate whole-suite pass."""

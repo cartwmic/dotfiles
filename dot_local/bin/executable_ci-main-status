@@ -39,6 +39,14 @@ batched manual run per merge batch (`main-batch-run REPO`, started by whoever me
 that passed: --contains says no for a merge made after it, until the next batched run finishes. Each call, a refused one too, appends one JSON line (action
 "contains", verdict USAGE when refused) to the log below. An --owner-approved ask given with --contains is refused and leaves its line in owner-approved.jsonl.
 
+--tip REPO --contains SHA --curated (`dotfiles-apply` asks it when the plain question said no) answers: may main's head be deployed for SHA though no green
+run of it contains SHA? Yes (exit 0, one line `REPO: CURATED  ... commit <full sha of main's head>`, then a `curated-receipts: {json}` line) when main has a newest
+green commit, SHA is on main, and every pull request merged since that green commit (each first-parent commit above it, found by the commit's merged pull request) has a
+green kgate receipt for the head it merged at: kgate ran commands on that head and its tree and each command's newest run exited 0, the same reader as agent-kit's soft
+gate (receipt_state). No (exit 1, `REPO: NO  curated: ...`) names the first pull request, or the commit that is no merged pull request, that has none, and why: nothing
+ran, the newest run failed, or kgate ran green only on an older head of that pull request. A receipt is for the pull request's head, not for the squash commit main holds:
+the two trees match only when main did not move under the pull request. The call leaves the same log line as --contains, with verdict CURATED when it says yes.
+
 --pr N (only with --merge-gate and one REPO) is for the PR that fixes a red main (fab9b713 lets the revert or fix merge into
 a red main). A red main takes one kind of merge: the change that fixes it. Without --pr nothing changes. With it, a red main passes only under the rule for that repo; then the RED lines print as
 usual, followed by one "merge-gate:" line, and the exit is 0. Anything else exits 1 with the same stdout as without --pr; the
@@ -1353,15 +1361,24 @@ def own_runs(spec, head):
     return runs
 
 
-def own_kgate(spec, head, word=None):
-    """The kgate receipt of PR head `head` in place of a run: {cmd: ("pass", job)} when kgate ran commands on the head and its tree and each one's newest
-    run exited 0, else {}. With `word`, a passing command must also hold it (the pin check names `check-release-pins`). A tree that cannot be read is no receipt."""
+def receipt_state(spec, head):
+    """What kgate holds for PR head `head`: ("pass", runs) when it ran commands on the head and its tree and each one's newest run exited 0, ("fail", runs)
+    when one's newest run failed, ("none", {}) when it ran nothing there, ("unreadable", {}) when the head's tree cannot be read. runs is {cmd: ("pass"|"fail", job)}."""
     repo = spec["github"]
     try:
         runs = kgate_runs(repo.split("/")[-1], tree_of(repo, head), head)
     except (Unreadable, KeyError, TypeError):
-        return {}
-    if not runs or any(v != "pass" for v, _ in runs.values()) or (word and not any(word in c for c in runs)):
+        return "unreadable", {}
+    if not runs:
+        return "none", {}
+    return ("pass" if all(v == "pass" for v, _ in runs.values()) else "fail"), runs
+
+
+def own_kgate(spec, head, word=None):
+    """The kgate receipt of PR head `head` in place of a run: {cmd: ("pass", job)} when kgate ran commands on the head and its tree and each one's newest
+    run exited 0, else {}. With `word`, a passing command must also hold it (the pin check names `check-release-pins`). A tree that cannot be read is no receipt."""
+    state, runs = receipt_state(spec, head)
+    if state != "pass" or (word and not any(word in c for c in runs)):
         return {}
     return runs
 
@@ -2604,13 +2621,73 @@ def green_containing(name, sha):
     return 1, [f"{name}: NO  main's newest green commit {found[:7]} ({rec.label}) does not contain {sha[:7]}" + ("; a run is going" if going else "")], None
 
 
-CONTAINS_USAGE = "usage: ci-main-status --tip REPO --contains SHA   (REPO: a GitHub repo of the table; SHA: 7 to 40 hex digits)"
+def curated_why(spec, number, head, state, runs):
+    """Why PR `number`, merged at head `head`, has no green kgate receipt: the sentence a refusal carries."""
+    if state == "fail":
+        bad = [f"`{c}` (kgate {j})" for c, (v, j) in runs.items() if v == "fail"]
+        return f"kgate's newest run of {', '.join(bad)} on that head failed"
+    if state == "unreadable":
+        return "the head's tree could not be read, so no kgate run can be matched to it"
+    try:   # an older head of the same PR with a green receipt says what went wrong: the PR was pushed to after its checks ran
+        for sha in reversed(gh(["api", f"repos/{spec['github']}/pulls/{number}/commits?per_page=100"])):
+            if sha["sha"] != head and receipt_state(spec, sha["sha"])[0] == "pass":
+                return f"kgate ran green only on an older head {sha['sha'][:7]}, not on the one that merged"
+    except (Unreadable, KeyError, TypeError):
+        pass
+    return "kgate ran nothing on that head and its tree"
+
+
+def curated_containing(name, sha):
+    """(exit code, lines, answer sha or None): may main's head be deployed for `sha` on kgate receipts, though no green run of it contains `sha`?
+
+    Yes when main has a newest green commit and every pull request merged since it (each first-parent commit above it) has a green kgate receipt for the head
+    it merged at: the same reader as the soft kit gate (receipt_state). The answer is main's head. One red pull request names itself and refuses the rest."""
+    spec = REPOS[name]
+    repo = spec["github"]
+    try:
+        verdicts, going = github_verdicts(spec)
+        tip = main_tip(repo)
+        walked = first_parent_walk(repo, tip, verdicts)
+        green = walked[-1] if walked and walked[-1][2] and walked[-1][2].verdict == "pass" else None
+        if green is None:
+            return 1, [f"{name}: NO  curated: no main commit has a finished green run to count the merges from"], None
+        try:
+            status = gh(["api", f"repos/{repo}/compare/{sha}...{tip}?per_page=1"])["status"]
+        except Unreadable as e:
+            if "HTTP 404" in str(e) or "No common ancestor" in str(e):
+                return 2, [f"{name}: ERROR  {sha} is not a commit of {repo}"], None
+            raise
+        if status not in ("ahead", "identical"):
+            return 1, [f"{name}: NO  curated: main's head {tip[:7]} does not contain {sha[:7]}"], None
+        covered = []
+        for commit, subject, _ in reversed(walked[:-1]):   # oldest merge first
+            pulls = [p for p in gh(["api", f"repos/{repo}/commits/{commit}/pulls"]) if p.get("merged_at") and p.get("merge_commit_sha") == commit]
+            if not pulls:
+                return 1, [f"{name}: NO  curated: main commit {commit[:7]} ({subject[:60]}) is no merged pull request, so no receipt covers it"], None
+            number, head = pulls[0]["number"], pulls[0]["head"]["sha"]
+            state, runs = receipt_state(spec, head)
+            if state != "pass":
+                return 1, [f"{name}: NO  curated: PR #{number} (merged as {commit[:7]}) has no green kgate receipt for its merged head {head[:7]}: "
+                           + curated_why(spec, number, head, state, runs)], None
+            covered.append({"pr": number, "commit": commit, "head": head, "receipts": [{"cmd": c, "job": j} for c, (_, j) in runs.items()]})
+    except Unreadable as e:
+        return 1, [f"{name}: ERROR  cannot read state: {e}"], None
+    said = "; ".join(f"#{c['pr']} head {c['head'][:7]} " + ", ".join(f"`{r['cmd']}` (kgate {r['job']})" for r in c["receipts"]) for c in covered)
+    return 0, [f"{name}: CURATED  main {tip[:7]} has no green run that contains {sha[:7]}; each of the {len(covered)} pull request(s) merged since the newest green commit "
+               f"{green[0][:7]} has a green kgate receipt for its merged head: {said}; commit {tip}",
+               "curated-receipts: " + json.dumps({"green": green[0], "prs": covered})], tip
+
+
+CONTAINS_USAGE = "usage: ci-main-status --tip REPO --contains SHA [--curated]   (REPO: a GitHub repo of the table; SHA: 7 to 40 hex digits)"
 
 
 def contains_main(argv):
     """`--tip REPO --contains SHA`, given the whole command line: the exit code is 0 yes, 1 no, 2 wrong usage.
     Any other flag, a repeated flag or a form like --contains=SHA is wrong usage; so is a call that names no table repo. Every call, a refused one too, leaves a log line."""
     started = time.time()
+    curated = argv.count("--curated") == 1   # a second --curated is wrong usage: it stays in `rest`, and the length check below refuses it
+    if curated:
+        argv = [a for a in argv if a != "--curated"]
     k = argv.index("--contains") if argv.count("--contains") == 1 else None
     sha = (argv[k + 1] if k is not None and k + 1 < len(argv) else "").lower()
     rest = [] if k is None else argv[:k] + argv[k + 2:]
@@ -2629,10 +2706,10 @@ def contains_main(argv):
         append_log(hidden_log_path(), {"ts": utc(started), "duration_ms": round((time.time() - started) * 1000), "repo": (spec.get("github") or spec.get("gitea")) if spec else None,
                                        "action": "contains", "contains": " ".join(argv)[:120], "answer": None, "verdict": "USAGE", "exit": 2, "reads": READS[0]})
         return 2
-    code, lines, found = green_containing(name, sha)
+    code, lines, found = (curated_containing if curated else green_containing)(name, sha)
     print("\n".join(lines))
     append_log(hidden_log_path(), {"ts": utc(started), "duration_ms": round((time.time() - started) * 1000), "repo": spec["github"], "action": "contains",
-                                   "contains": sha, "answer": found, "verdict": "GREEN" if code == 0 else "ERROR" if code == 2 or "ERROR" in lines[0] else "NO",
+                                   "contains": sha, "answer": found, "verdict": ("CURATED" if curated else "GREEN") if code == 0 else "ERROR" if code == 2 or "ERROR" in lines[0] else "NO",
                                    "exit": code, "reads": READS[0]})
     return code
 
@@ -2720,7 +2797,7 @@ def describe(name, tip_only=False, pr=None, gate=False, merge_gate=False):
 
 def main(argv):
     global URGENT
-    if any(a == "--contains" or a.startswith("--contains=") for a in argv):
+    if any(a == "--contains" or a.startswith("--contains=") for a in argv):   # --curated rides along: see curated_containing
         URGENT = True   # a deploy's read: the gh budget guard must not refuse it
         return contains_main(argv)
     if "--threads" in argv:

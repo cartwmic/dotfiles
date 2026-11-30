@@ -759,6 +759,12 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
   `dotfiles-apply` already deploys the newest main commit that has a green run, a manual run included (`ci-main-status --tip dotfiles --contains` reads `push` and
   `workflow_dispatch` runs), so a machine is brought to the newest batched run that passed, never to a merge nobody ran. Until that run finishes, `dotfiles-apply`
   says `untested`, names `main-batch-run dotfiles` and exits 1: run it (or wait for the one under way) and run this again.
+  **Curated.** When no green run contains your change, `dotfiles-apply` asks the gate once more (`ci-main-status --tip dotfiles --contains SHA --curated`).
+  Main's head is applied when every pull request merged since the newest green main commit has a green kgate receipt for its merged head (the same reader as agent-kit's soft
+  gate: every command kgate ran on that head and tree, each one's newest run exiting 0). A green main run still wins. If one pull request has none (nothing ran, the newest run failed,
+  or kgate ran green only on an older head), it refuses with the message above and names that pull request. A receipt is for the pull request's head, not for the squash commit
+  main holds. A curated apply leaves a row in the measures file with `"curated": true`, the pull requests and the receipts it relied on; so does a refusal that names a pull request
+  (`"curated": false`, `refused_pr`).
   A red dotfiles main no longer holds a pull request (soft gate), and the routes that let a pull request merge as the pin fix or as unrelated to the red accept a green run
   started by hand on its branch, or a green kgate receipt on its head, as well as a `pull_request` run.
 - It moves the chezmoi source checkout to that tested commit by fast-forward, never to the tip, and stops, leaving the checkout alone, when it is not on `main`, has

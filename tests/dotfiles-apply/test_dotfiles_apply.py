@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "dot_local/bin/executable_dotfiles-apply"
+SCRIPT = Path(os.environ.get("DOTFILES_APPLY_SCRIPT") or ROOT / "dot_local/bin/executable_dotfiles-apply")   # a red control runs these tests against another copy (the one before the curated route)
 UPDATE = ROOT / "dot_local/bin/executable_dotfiles-update"
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
 
@@ -24,6 +24,11 @@ GATE = """#!/bin/sh
 # Stub of `ci-main-status --tip dotfiles --contains SHA`: GATE_GREEN holds the one green main commit; GATE_REMOTE is the repository to ask git about.
 echo "$*" >> "$GATE_LOG"
 [ "$1" = "--tip" ] && [ "$2" = "dotfiles" ] && [ "$3" = "--contains" ] || { echo "usage: ci-main-status --tip REPO --contains SHA" >&2; exit 2; }
+if [ "$5" = "--curated" ]; then   # the curated question: GATE_CURATED holds the exit code on its first line and what the real one prints after it (GATE_TIP stands for main's head)
+  [ -f "$GATE_CURATED" ] || { echo "dotfiles: NO  curated: no main commit has a finished green run to count the merges from"; exit 1; }
+  sed 1d "$GATE_CURATED" | sed "s/@TIP@/$(cat "$GATE_TIP")/g"
+  exit "$(head -n 1 "$GATE_CURATED")"
+fi
 full=$(git -C "$GATE_REMOTE" rev-parse --verify --quiet "$4^{commit}") || { echo "dotfiles: ERROR  $4 is not a commit of cartwmic/dotfiles"; exit 2; }
 green=$(cat "$GATE_GREEN" 2>/dev/null)
 [ -n "$green" ] || { echo "dotfiles: NO  no main commit has a finished green run, so none contains $(echo "$4" | cut -c1-7)"; exit 1; }
@@ -59,6 +64,9 @@ class DotfilesApply(unittest.TestCase):
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         self.green = self.tmp / "green"
+        self.curated = self.tmp / "curated"   # what the stub answers to `--curated`: absent is "no"
+        self.tip = self.tmp / "tip"           # main's head, which a curated yes names
+        self.measures = self.tmp / "measures.jsonl"
         self.gate_log = self.tmp / "gate.log"
         self.state = self.home / ".local/state/dotfiles-apply"
         self.install("ci-main-status", GATE)
@@ -75,7 +83,7 @@ class DotfilesApply(unittest.TestCase):
         self.cfg = self.tmp / "chezmoi.yaml"
         self.config(profile="personal")
         self.env = dict(os.environ, HOME=str(self.home), PATH="%s:%s" % (self.bin, os.environ["PATH"]), CHEZMOI_REAL=shutil.which("chezmoi"),
-                        GATE_GREEN=str(self.green), GATE_LOG=str(self.gate_log), GATE_REMOTE=str(self.bare), XDG_STATE_HOME=str(self.home / ".local/state"),
+                        GATE_GREEN=str(self.green), GATE_CURATED=str(self.curated), GATE_TIP=str(self.tip), MAIN_BATCH_MEASURES=str(self.measures), GATE_LOG=str(self.gate_log), GATE_REMOTE=str(self.bare), XDG_STATE_HOME=str(self.home / ".local/state"),
                         DOTFILES_APPLY_CHEZMOI_ARGS="--config %s --config-format yaml --source %s --destination %s" % (self.cfg, self.src, self.home))
         for name in ("T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
             self.env.pop(name, None)
@@ -157,6 +165,83 @@ class DotfilesApply(unittest.TestCase):
         applied = self.log()[-1]
         self.assertEqual((applied["outcome"], applied["exit"], applied["asked"], applied["commit"], applied["run"]), ("applied", 0, change, later, "run 777"))
         self.assertEqual(sorted(applied["paths"]), ["~/.a", "~/.c"])
+
+    # --- curated: main's head on kgate receipts when no green run contains the change -------------------------------------------
+
+    CURATED_YES = """0
+dotfiles: CURATED  main @TIP@ has no green run that contains it; each of the 2 pull request(s) merged since the newest green commit has a green kgate receipt for its merged head: #11 head aaaaaaa `npm test` (kgate kgate-1), #12 head bbbbbbb `npm test` (kgate kgate-2); commit @TIP@
+curated-receipts: {"green": "GREEN", "prs": [{"pr": 11, "commit": "c11", "head": "aaaaaaa", "receipts": [{"cmd": "npm test", "job": "kgate-1"}]}, {"pr": 12, "commit": "c12", "head": "bbbbbbb", "receipts": [{"cmd": "npm test", "job": "kgate-2"}]}]}
+"""
+    CURATED_NO = """1
+dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its merged head bbbbbbb: kgate ran nothing on that head and its tree
+"""
+
+    def measure_rows(self):
+        return [json.loads(line) for line in self.measures.read_text().splitlines()] if self.measures.exists() else []
+
+    def merged_past_green(self):
+        """A change merged after the only green commit: the plain gate says no. Returns (the change, main's head)."""
+        self.write("dot_a", "two\n")
+        change = self.commit("the change")
+        self.write("dot_b", "two\n")
+        head = self.commit("a later change")
+        self.tip.write_text(head + "\n")
+        return change, head
+
+    def test_curated_receipts_let_main_s_head_be_applied_when_no_green_run_contains_the_change(self):
+        change, head = self.merged_past_green()
+        self.curated.write_text(self.CURATED_YES)
+        r = self.apply("--contains", change, "--whole-commit")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.checkout(), head)   # main's head, not the change
+        self.assertEqual(self.read(".a"), "two\n")
+        self.assertIn("kgate receipts of #11, #12", r.stdout)
+        entry = self.log()[-1]
+        self.assertEqual((entry["outcome"], entry["commit"], entry["curated"], entry["prs"]), ("applied", head, True, [11, 12]))
+        self.assertEqual(self.gate_calls()[-1].split()[-1], "--curated")
+        row = self.measure_rows()[-1]
+        self.assertEqual((row["curated"], row["result"], row["head"], row["prs"]), (True, "applied", head, [11, 12]))
+        self.assertEqual(row["receipts"][0]["receipts"], [{"cmd": "npm test", "job": "kgate-1"}])   # what it relied on
+
+    def test_a_pull_request_with_no_green_receipt_refuses_names_it_and_keeps_today_s_message(self):
+        change, head = self.merged_past_green()
+        self.curated.write_text(self.CURATED_NO)
+        before = self.checkout()
+        r = self.apply("--contains", change, "--whole-commit")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("does not approve a commit that contains", r.stdout)   # today's message about the newest green commit
+        self.assertIn("main-batch-run dotfiles", r.stdout)
+        self.assertIn("PR #12", r.stdout)   # and the pull request without a receipt
+        self.assertEqual(self.checkout(), before)
+        self.assertEqual(self.log()[-1]["outcome"], "untested")
+        row = self.measure_rows()[-1]
+        self.assertEqual((row["curated"], row["result"], row["refused_pr"]), (False, "untested", 12))   # a refusal is a row, but not a curated apply
+
+    def test_a_green_main_run_wins_and_curated_is_not_asked(self):
+        change, head = self.merged_past_green()
+        self.set_green(head)
+        self.curated.write_text(self.CURATED_NO)   # would refuse if asked
+        r = self.apply("--contains", change, "--whole-commit")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("--curated", " ".join(self.gate_calls()))
+        self.assertFalse(self.log()[-1].get("curated"))
+        self.assertEqual(self.measure_rows(), [])
+
+    def test_a_gate_that_cannot_answer_the_curated_question_is_gate_error(self):
+        change, head = self.merged_past_green()
+        self.curated.write_text("1\ndotfiles: ERROR  cannot read state: HTTP 502\n")
+        r = self.apply("--contains", change, "--whole-commit")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.log()[-1]["outcome"], "gate-error")
+
+    def test_a_curated_dry_run_moves_and_applies_nothing_and_is_not_counted_as_an_apply(self):
+        change, head = self.merged_past_green()
+        self.curated.write_text(self.CURATED_YES)
+        before = self.checkout()
+        r = self.apply("--contains", change, "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.checkout(), before)
+        self.assertEqual(self.measure_rows()[-1]["curated"], False)
 
     def test_the_checkout_moves_to_the_tested_commit_and_not_to_the_tip(self):
         self.write("dot_a", "two\n")

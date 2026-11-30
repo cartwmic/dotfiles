@@ -13,6 +13,10 @@ after a merge, the pin bump tools, and (in a later change) the container start s
      This deploys the NEWEST main commit with a green run, and a run started by hand counts (`workflow_dispatch` runs are read as well as `push`). While automatic CI is
      off, that is the newest batched run (`main-batch-run dotfiles`, started by whoever merges a batch's last pull request): a merge made after it is untested, and this
      command says `untested` until the next batched run passes.
+     Curated: when no green run contains your change, it asks the gate once more (`--contains SHA --curated`). Main's head is deployed, on kgate receipts, when
+     every pull request merged since the newest green main commit has a green kgate receipt for its merged head (the receipt reader of agent-kit's soft gate). A green main run
+     still wins. If a pull request has none, it refuses with today's message and names that pull request. A curated apply, and a refusal that names a pull request, leave a row in the measures
+     file main-batch-run writes (`curated` true or false, the pull requests and receipts it relied on, `refused_pr`); the log line below carries `curated` and `prs`.
   2. It moves the chezmoi source checkout to the tested commit it was given, by fast-forward only, and to no other. A checkout with
      uncommitted changes, or one that is not behind that commit, is left as it is and the run stops.
   3. It shows `chezmoi diff` and applies. With PATH arguments (destination paths: absolute, `~/...` or relative to your home; a script is named
@@ -35,7 +39,7 @@ A stop file holds a run: while ~/.local/state/dotfiles-apply/stop exists (its te
 Create it to hold an apply that a tool is about to make; remove it to let runs go on.
 
 Every run, a refused one too, appends one JSON line to ~/.local/state/dotfiles-apply/log.jsonl: ts, duration_ms, action "apply", outcome, exit,
-asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it), paths (what was applied), requested (the paths named),
+asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, or "kgate receipts of #N, #M" for a curated apply), curated, prs, paths (what was applied), requested (the paths named),
 left (the paths --leave-pending named), whole, dry_run, caller
 (the T3, Codex or Claude session id when the environment gives one) and reason. Outcomes: applied, nothing-to-do, dry-run; wrong usage: usage (exit 2); refused: untested, source-not-main,
 profile, hooks, stopped, source-dirty, source-not-behind, other-pending; failed: gate-error, failed, held, still-pending. "Was this applied from a tested
@@ -55,6 +59,9 @@ import time
 
 INSTALL_STEP = ".install-password-manager.sh"
 SHA = re.compile(r"[0-9a-fA-F]{7,40}")
+CURATED_LINE = re.compile(r"CURATED\s.*; commit (?P<commit>[0-9a-f]{40})$")
+REFUSED_PR = re.compile(r"\bPR #(\d+)\b")
+MEASURES = os.environ.get("MAIN_BATCH_MEASURES") or os.path.expanduser("~/.local/share/coordinator/workstreams/setup-design-sweep/fast-tests/m30/measures.jsonl")   # the file main-batch-run writes
 GATE_LINE = re.compile(r"GREEN\s+(?P<run>.+?) passed on \S+, which contains \S+; commit (?P<commit>[0-9a-f]{40})")
 CALLER_VARIABLES = (("t3", "T3CODE_THREAD_ID"), ("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_CODE_SESSION_ID"))
 
@@ -131,8 +138,28 @@ def check_stop_file():
         raise Stop("stopped", "the stop file %s is present%s: nothing was moved or applied. Remove it to let runs go on." % (path, " (" + why + ")" if why else ""))
 
 
-def ask_gate(asked):
-    """(tested commit, the run that tested it) from `ci-main-status --tip dotfiles --contains ASKED`: exit 0 yes, 1 no, 2 wrong usage."""
+def ask_curated(asked):
+    """The second question, asked only after the plain one said no: `ci-main-status --tip dotfiles --contains ASKED --curated`. Returns (main's head, the receipts
+    it relied on, the gate's line) for a yes, or (None, None, the gate's line) for a no. Anything else is a gate error."""
+    try:
+        gate = subprocess.run(["ci-main-status", "--tip", "dotfiles", "--contains", asked, "--curated"], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+    except OSError as error:
+        raise Stop("gate-error", "cannot run ci-main-status: %s" % error)
+    lines = (gate.stdout.strip() or gate.stderr.strip() or "no output").splitlines()
+    if gate.returncode == 0:
+        found = CURATED_LINE.search(lines[0])
+        data = next((json.loads(l.split(": ", 1)[1]) for l in lines if l.startswith("curated-receipts: ")), None)
+        if not found or not isinstance(data, dict):
+            raise Stop("gate-error", "ci-main-status said yes to the curated question but its lines are not the form this command reads: %s" % lines[0])
+        return found["commit"], data["prs"], lines[0]
+    if gate.returncode == 1 and re.match(r"\S+: NO\b", lines[0]):
+        return None, None, lines[0]
+    raise Stop("gate-error", "ci-main-status could not answer the curated question, so nothing was applied (exit %d): %s" % (gate.returncode, lines[0]), code=2 if gate.returncode == 2 else 1)
+
+
+def ask_gate(asked, record):
+    """(tested commit, what tested it) from `ci-main-status --tip dotfiles --contains ASKED`: exit 0 yes, 1 no, 2 wrong usage. A green main run wins. With none that
+    contains ASKED, main's head may go on kgate receipts (ask_curated): then record["curated"] holds the pull requests and receipts relied on."""
     try:
         gate = subprocess.run(["ci-main-status", "--tip", "dotfiles", "--contains", asked], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
     except OSError as error:
@@ -147,9 +174,17 @@ def ask_gate(asked):
     if gate.returncode == 1 and not re.match(r"\S+: NO\b", said[0]):  # the gate could not read main or GitHub: no answer, not a no
         raise Stop("gate-error", "ci-main-status could not answer, so nothing was applied: %s" % said[0])
     if gate.returncode == 1:
+        head, receipts, line = ask_curated(asked)
+        if head:
+            print("dotfiles-apply: " + line)
+            record["curated_used"] = receipts
+            return head, "kgate receipts of " + ", ".join("#%d" % p["pr"] for p in receipts)
+        refused = REFUSED_PR.search(line)
+        record["curated_refused_pr"] = int(refused.group(1)) if refused else 0
         raise Stop("untested", "the gate does not approve a commit that contains %s, so nothing was applied: %s\n"
                    "Wait for the main run that covers your merge (a run cancelled by a newer push is covered by the next one). No run starts by itself while automatic CI is off: "
-                   "if none has been started for your merge, run `main-batch-run dotfiles` (add `--prs N,N` for the pull requests it covers; the last merger of a batch does), then run this again." % (asked, said[0]))
+                   "if none has been started for your merge, run `main-batch-run dotfiles` (add `--prs N,N` for the pull requests it covers; the last merger of a batch does), then run this again.\n"
+                   "Or main's head goes on kgate receipts when every pull request merged since the newest green commit has one for its merged head; it does not: %s" % (asked, said[0], line))
     raise Stop("gate-error", "ci-main-status exited %d: %s" % (gate.returncode, said[0]), code=2 if gate.returncode == 2 else 1)
 
 
@@ -247,7 +282,7 @@ def apply(args, record, home, source):
     git(source, "fetch", "--quiet", "origin")
     asked = args.contains or git(source, "merge-base", "HEAD", "origin/main").stdout.strip()
     record["asked"] = asked
-    commit, run = ask_gate(asked)
+    commit, run = ask_gate(asked, record)
     record.update(commit=commit, run=run)
     if args.dry_run:
         move_checkout(source, commit, True)
@@ -270,6 +305,23 @@ def apply(args, record, home, source):
     record["outcome"] = "applied"
     print("dotfiles-apply: applied %d path(s) from tested commit %s (%s)" % (len(applied), commit[:12], run))
     return 0
+
+
+def write_measure(record):
+    """The curated route leaves a row in the measures file main-batch-run writes: an apply that relied on kgate receipts (`curated` true: the pull requests and
+    the receipts), or a refusal that named a pull request with none (`curated` false, `refused_pr`). Nothing is written when the route was not taken. A failure is said, not fatal."""
+    used, refused = record.get("curated_used"), record.get("curated_refused_pr")
+    if used is None and refused is None:
+        return
+    row = {"ts": record["ts"], "what": "curated apply", "repo": "cartwmic/dotfiles", "head": record.get("commit"), "asked": record.get("asked"),
+           "result": record["outcome"], "curated": used is not None and record["outcome"] == "applied", "prs": [p["pr"] for p in used or []], "receipts": used or [],
+           "refused_pr": refused, "caller": record.get("caller")}
+    try:
+        os.makedirs(os.path.dirname(MEASURES), exist_ok=True)
+        with open(MEASURES, "a") as handle:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError as error:
+        print("dotfiles-apply: could not write the measures row: %s" % error)
 
 
 def write_record(record):
@@ -327,6 +379,11 @@ def main(argv):
         print("dotfiles-apply: unexpected failure: %s: %s" % (type(error).__name__, error))
         code = 1
     record.update(exit=code, duration_ms=round((time.time() - started) * 1000))
+    record["curated"] = record.get("curated_used") is not None and record["outcome"] == "applied"
+    record["prs"] = [p["pr"] for p in record.get("curated_used") or []]
+    write_measure(record)
+    for key in ("curated_used", "curated_refused_pr"):
+        record.pop(key, None)
     write_record(record)
     return code
 
