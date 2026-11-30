@@ -16,12 +16,14 @@ doorbell state whose last ring is 28 seconds old, so the window ends about two s
 later. Every test stops the held-ring process it caused before its scratch directory goes.
 """
 
+import fcntl
 import json
 import os
 import re
 import stat
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -117,8 +119,16 @@ class DoorbellTestCase(unittest.TestCase):
         path.write_text(repr(time.time() - seconds), encoding="utf-8")
 
     def read_state(self):
+        """The doorbell's state file as a dict ({} when there is none).
+
+        The doorbell rewrites the file in place under an exclusive lock (truncate, then write), and a held-ring process does
+        so as soon as it starts. A read in between sees an empty file, which would look like "no state". So this takes the
+        shared lock first and waits for a writer to finish.
+        """
         try:
-            stored = json.loads(self.throttle_file().read_text(encoding="utf-8"))
+            with open(self.throttle_file(), encoding="utf-8") as handle:
+                fcntl.flock(handle, fcntl.LOCK_SH)
+                stored = json.loads(handle.read())
         except (OSError, ValueError):
             return {}
         return stored if isinstance(stored, dict) else {}
@@ -449,6 +459,29 @@ class HeldRingTests(DoorbellTestCase):
         # the delivery opened a new window: a third event is held again, not rung
         self.run_held(self.event_line(9, "pane-5"))
         self.assertEqual(len(self.rings()), 2)
+
+    def test_reading_the_state_waits_for_a_writer_that_is_part_way_through(self):
+        # The doorbell rewrites its state file in place: truncate, then write. A reader that came in between used to get
+        # an empty file and so no state (a held-ring process that looked absent).
+        self.write_state(0, flusher={"pid": 4242, "until": time.time() + 40})
+        truncated = threading.Event()
+
+        def rewrite_slowly():
+            with open(self.throttle_file(), "a+", encoding="utf-8") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                handle.seek(0)
+                text = handle.read()
+                handle.seek(0)
+                handle.truncate()
+                truncated.set()
+                time.sleep(0.5)
+                handle.write(text)
+
+        writer = threading.Thread(target=rewrite_slowly)
+        writer.start()
+        self.addCleanup(writer.join)
+        self.assertTrue(truncated.wait(10))
+        self.assertEqual(self.flusher_pid(), 4242, "the state was read while a writer had emptied the file")
 
     def test_two_held_events_arrive_as_one_combined_ring_with_one_process(self):
         self.run_held(EVENT_LINE)
