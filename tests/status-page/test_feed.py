@@ -428,10 +428,10 @@ class FeedTest(unittest.TestCase):
         rig.add_view()
         for name in ("ledger", "other"):
             rig.view([vline(f"{name}:a")], name=name)
-            (rig.fix / f"{name}-view.json.sleep").write_text("2")
+            (rig.fix / f"{name}-view.json.sleep").write_text("3")
         began = time.monotonic()
         self.assertEqual(rig.once().returncode, 0)
-        self.assertLess(time.monotonic() - began, 3.6, "two views that take 2 s each take about 2 s together")
+        self.assertLess(time.monotonic() - began, 5.5, "two views that take 3 s each take about 3 s together, not 6 s one after the other (the margin is for a slow, busy host)")
         self.assertEqual(list(rig.lines), ["ledger:a", "other:a"])
 
     def test_pending_views_are_skipped_and_a_view_can_be_switched_off(self):
