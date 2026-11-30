@@ -1,6 +1,6 @@
 # Seconds one suite takes alone in a 4-CPU kgate pod, for scripts/test-changed: it skips a suite over its limit (45 s) unless asked with --slow.
 # A suite not listed here counts as fast. Update a line when a cut lands (the numbers below are from the pod runs of 30 Nov, before any cut but #1165's).
-# tests/untested-hunks-check: 107 s measured on the agent host (ci-par "slowest"), not in a pod. D5 will refresh this file from its per-suite pod table.
+# tests/untested-hunks-check: 107 s measured on the agent host (ci-par "slowest"), not in a pod. A per-suite pod table will refresh this file.
 # Format: SUITE SECONDS
 tests/heavy-gate 741
 tests/ci-main-status 486
