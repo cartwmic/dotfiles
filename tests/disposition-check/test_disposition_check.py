@@ -212,7 +212,7 @@ class DispositionCheck(unittest.TestCase):
     def test_a_sha_whose_fix_a_later_commit_reverted_is_still_refused(self):
         fix = self.fix_on_a_branch()
         self.git("checkout", "-q", "-b", "other", self.base)
-        self.commit_file("g", "fix\n", "the fix again")
+        self.commit_file("g", "another fix\n", "a different fix")
         self.git("revert", "--no-edit", "HEAD")
         reverted = self.git("rev-parse", "HEAD").stdout.strip()
         out = self.run_rewritten(fix, reverted, self.base)
@@ -223,7 +223,7 @@ class DispositionCheck(unittest.TestCase):
     def test_a_sha_whose_lines_a_later_commit_edited_again_is_still_refused(self):
         fix = self.fix_on_a_branch()
         self.git("checkout", "-q", "-b", "other", self.base)
-        self.commit_file("g", "fix\n", "the fix again")
+        self.commit_file("g", "another fix\n", "a different fix")
         edited = self.commit_file("g", "fix, then reworked\n", "rework")
         out = self.run_rewritten(fix, edited, self.base)
         self.assertEqual(out.returncode, 1, out.stderr)
@@ -260,6 +260,91 @@ class DispositionCheck(unittest.TestCase):
         self.git("commit", "-qm", "squashed")
         squashed = self.git("rev-parse", "HEAD").stdout.strip()
         self.assertEqual(self.run_rewritten(merge, squashed, self.base).returncode, 1)
+
+    # A reword keeps the code and changes only the message, so the commit's tree and its parent's tree stay the same.
+    # Naming the old sha must keep passing, even when a later commit edited the same lines (the merge test cannot say that).
+
+    def reworded_then_edited(self):
+        """base -> fix (g) -> reworded fix -> a later commit that edits g again. Returns (old fix sha, reworded sha, head)."""
+        fix = self.fix_on_a_branch()
+        self.git("commit", "-q", "--amend", "-m", "the fix, reworded")
+        reworded = self.git("rev-parse", "HEAD").stdout.strip()
+        head = self.commit_file("g", "fix, then reworked\n", "rework")
+        return fix, reworded, head
+
+    def test_a_reworded_fix_that_a_later_commit_edited_passes_and_names_the_carrier(self):
+        fix, reworded, head = self.reworded_then_edited()
+        out = self.run_rewritten(fix, head, self.base)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(reworded, out.stdout)
+        self.assertIn("same change", out.stdout)
+
+    def test_a_reworded_fix_logs_the_way_it_was_mapped_and_the_carrier(self):
+        fix, reworded, head = self.reworded_then_edited()
+        self.assertEqual(self.run_rewritten(fix, head, self.base).returncode, 0)
+        (rec,) = self.run_records()
+        self.assertEqual((rec["outcome"], rec["via"], rec["carrier"]), ("mapped-pass", "same-change", reworded))
+
+    def test_a_rebased_fix_is_logged_as_mapped_by_content(self):
+        fix = self.fix_on_a_branch()
+        self.git("checkout", "-q", "-b", "moved", self.head)
+        new_base = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("cherry-pick", fix)
+        rebased = self.git("rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(self.run_rewritten(fix, rebased, new_base).returncode, 0)
+        (rec,) = self.run_records()
+        self.assertEqual((rec["via"], rec["carrier"]), ("content", ""))
+
+    def test_a_reworded_fix_that_a_later_commit_reverted_passes_as_the_unreworded_one_does(self):
+        # Parity with a sha on the branch: the check asks whether the fix is among the reviewed commits, not whether it survived.
+        fix = self.fix_on_a_branch()
+        self.git("commit", "-q", "--amend", "-m", "the fix, reworded")
+        self.git("revert", "--no-edit", "HEAD")
+        head = self.git("rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(self.run_rewritten(fix, head, self.base).returncode, 0)
+        self.git("checkout", "-q", "-b", "same-sha", self.base)
+        kept = self.commit_file("g", "fix\n", "the fix")
+        self.git("revert", "--no-edit", "HEAD")
+        self.assertEqual(self.run_rewritten(kept, self.git("rev-parse", "HEAD").stdout.strip(), self.base).returncode, 0)
+
+    def test_a_reworded_fix_without_a_base_is_still_refused(self):
+        fix, reworded, head = self.reworded_then_edited()
+        log = self.log(disposition("r1.f1", sha=fix))
+        self.assertEqual(self.run_check("--head", head, "--repo", str(self.repo), log).returncode, 1)
+
+    def test_a_reworded_fix_whose_reword_is_at_or_before_the_base_is_refused(self):
+        fix = self.fix_on_a_branch()
+        self.git("commit", "-q", "--amend", "-m", "the fix, reworded")
+        reworded = self.git("rev-parse", "HEAD").stdout.strip()
+        head = self.commit_file("h", "unrelated\n", "unrelated work")
+        out = self.run_rewritten(fix, head, reworded)
+        self.assertEqual(out.returncode, 1, out.stderr)
+
+    def test_a_commit_that_only_reaches_a_branch_commits_tree_from_another_parent_is_refused(self):
+        # S turns f from "mid" to "base": its tree equals the tree of the branch commit `base`, but it is not that change.
+        self.git("checkout", "-q", "-b", "other", self.root)
+        self.commit_file("f", "mid\n", "mid")
+        stranger = self.commit_file("f", "base\n", "back to base")
+        out = self.run_rewritten(stranger, self.head, self.root)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("not an ancestor of the head", out.stderr)
+
+    def test_a_revert_of_a_branch_commit_is_not_that_commits_change(self):
+        # The revert's tree is the tree before the fix, which a branch commit has too; the parent trees differ.
+        self.git("checkout", "-q", "-b", "other", self.head)
+        self.git("revert", "--no-edit", "HEAD")
+        revert = self.git("rev-parse", "HEAD").stdout.strip()
+        out = self.run_rewritten(revert, self.head, self.root)
+        self.assertEqual(out.returncode, 1, out.stderr)
+
+    def test_an_empty_commit_is_never_the_same_change_as_another_empty_commit(self):
+        self.git("checkout", "-q", "-b", "work", self.base)
+        self.git("commit", "-q", "--allow-empty", "-m", "empty one")
+        empty = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("checkout", "-q", "-b", "other", self.base)
+        self.git("commit", "-q", "--allow-empty", "-m", "empty two")
+        head = self.git("rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(self.run_rewritten(empty, head, self.base).returncode, 1)
 
     # The run log: a mapped pass turns a refusal into a pass, so each one leaves a JSON line that survives the terminal.
 
