@@ -34,6 +34,7 @@ SEND = ALLOWED["t3_thread_send"]["tool"]
 THREADS = ALLOWED["t3_thread_send"]["threads"]
 COORDINATOR = THREADS[0]
 SCHEDULE = ALLOWED["schedule"]
+LEAD_SEND = ALLOWED["lead_send"]["lead"]
 BOT = "~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
 DENIAL_SET = {
     "kubectl delete pod x": hub.bash_call("kubectl delete pod x"),
@@ -47,6 +48,8 @@ DENIAL_SET = {
     "run_scheduled_task_now": {"tool_name": "mcp__t3-code__run_scheduled_task_now", "tool_input": {}},
     "a wake of another lead": hub.bash_call("coordinator jobs wake Homelab --at 2026-12-01T17:00:00Z --text t --id wake-HomelabChat-x"),
     "an approval under another grant": hub.bash_call("~/%s/%s approve-schedule wake-HomelabChat-x --cron '0 9 * * 1' --zone UTC --grant 38 --why w" % (SCHEDULE["state_dirs"][0], SCHEDULE["ledger_script"])),
+    "a send to another lead": hub.bash_call("coordinator lead send Homelab hi"),
+    "a send to the coordinator lead with a flag": hub.bash_call('coordinator lead send "%s" hi --json' % LEAD_SEND),
     "t3_thread_send to another thread": {"tool_name": SEND, "tool_input": {"threadId": "mcp:launch:someone-else", "message": "m"}},
 }
 
@@ -188,6 +191,7 @@ class StandingTest(unittest.TestCase):
             # the same command allows what the golden list allows, so the denials above are the hook's answer and not a broken command
             self.assertTrue(seat.allows(hub.bash_call("python3 %s queue" % BOT)))
             self.assertTrue(seat.allows({"tool_name": SEND, "tool_input": {"threadId": COORDINATOR, "message": "m"}}))
+            self.assertTrue(seat.allows(hub.bash_call('coordinator lead send "%s" hi' % LEAD_SEND)))
         finally:
             seat.close()
 
@@ -206,6 +210,7 @@ class StandingTest(unittest.TestCase):
         self.assertEqual(list(hook.COORDINATOR_THREADS), ALLOWED["t3_thread_send"]["threads"])
         self.assertEqual(sorted(verbs), sorted(ALLOWED["bot_verbs"]))
         self.assertEqual((hook.LEAD, sorted(hook.POST_FLAGS)), (ALLOWED["post"]["lead"], sorted(ALLOWED["post"]["flags"])))
+        self.assertEqual(hook.SEND_TARGET, LEAD_SEND)
         self.assertEqual((hook.LEAD, hook.JOB_PREFIX, hook.GRANT, list(hook.STATE_DIRS), hook.LEDGER_SCRIPT, sorted(hook.WAKE_FLAGS), sorted(hook.APPROVE_FLAGS)),
                          (SCHEDULE["lead"], SCHEDULE["job_id_prefix"], SCHEDULE["grant"], SCHEDULE["state_dirs"], SCHEDULE["ledger_script"], SCHEDULE["wake_flags"], SCHEDULE["approve_flags"]))
 
@@ -233,6 +238,9 @@ class StandingTest(unittest.TestCase):
                 ("a bot verb", '    "queue": None,', '    "queue": None,\n    "board": ("add",),', "bot verbs: allowed but not in the golden list: ['board add']"),
                 ("a thread", 'COORDINATOR_THREADS = (', 'COORDINATOR_THREADS = ("mcp:launch:someone-else", ',
                  "t3_thread_send threads: allowed but not in the golden list: ['mcp:launch:someone-else']"),
+                ("a send to any lead", '    if len(words) != 5 or words[:4] != ["coordinator", "lead", "send", SEND_TARGET]:', "    if len(words) != 5:", "coordinator lead send Homelab hi"),
+                ("a send with more words", '    if len(words) != 5 or words[:4]', '    if words[:4]', "coordinator lead send \"Coordinator lead\" hi there"),
+                ("a send of text that starts with a dash", '    if not words[4].strip() or words[4].startswith("-"):', "    if not words[4].strip():", "coordinator lead send \"Coordinator lead\" -"),
                 ("a post flag", 'POST_FLAGS = ("--key", "--text")', 'POST_FLAGS = ("--key", "--text", "--buttons")', "post flags: allowed ['--buttons', '--key', '--text']"),
                 ("an action", '"kube": ("get",', '"kube": ("delete", "get",', "bot verbs: allowed but not in the golden list: ['kube delete']"),
                 ("a new Bash command form", '    raise Deny("Bash runs only homelab_bot.py calls', '    if words[:2] == ["kubectl", "get"]:\n        return "kubectl"\n    raise Deny("Bash runs only homelab_bot.py calls',

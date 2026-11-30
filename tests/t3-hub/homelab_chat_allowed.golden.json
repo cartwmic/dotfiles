@@ -1,5 +1,5 @@
 {
- "_about": "The homelab chat seat's allowed calls, pinned. This is Michael's requirement (ledger ask #1228; tool set decision #3441). The hook (hooks/homelab_chat_allowlist.py) must allow exactly these and nothing else, so a change to the hook that adds a tool, a bot verb, a thread, a post flag, or lets through a Bash command listed under 'seen' fails tests/t3-hub/test_homelab_chat_standing.py until this file changes too. Change this file only with Michael's approval. The one change he has approved since is scheduling: the seat may make, list, approve and remove its own wakes of HomelabChat as coordinator kit jobs (ledger grant 37, ask #1115, \"anything that we schedule!\"), listed under 'schedule' and 'bash_commands'; T3's schedule_task and run_scheduled_task_now stay refused. 'seen' lists every tool name, bot verb and other Bash command the test also probes (tools and Bash commands must all be refused unless 'allowed' lists them), so a hook change that lets one of them through is caught by what the hook does, not only by its constants.",
+ "_about": "The homelab chat seat's allowed calls, pinned. This is Michael's requirement (ledger ask #1228; tool set decision #3441). The hook (hooks/homelab_chat_allowlist.py) must allow exactly these and nothing else, so a change to the hook that adds a tool, a bot verb, a thread, a post flag, or lets through a Bash command listed under 'seen' fails tests/t3-hub/test_homelab_chat_standing.py until this file changes too. Change this file only with Michael's approval. The one change he has approved since is scheduling: the seat may make, list, approve and remove its own wakes of HomelabChat as coordinator kit jobs (ledger grant 37, ask #1115, \"anything that we schedule!\"), listed under 'schedule' and 'bash_commands'; T3's schedule_task and run_scheduled_task_now stay refused. The owner also approved (30 Nov 2026, \"yes approved\") one send, `coordinator lead send \"Coordinator lead\" <text>`, listed under 'lead_send' and 'bash_commands', and dropping the coordinator thread that was switched off from the t3_thread_send list. 'seen' lists every tool name, bot verb and other Bash command the test also probes (tools and Bash commands must all be refused unless 'allowed' lists them), so a hook change that lets one of them through is caught by what the hook does, not only by its constants.",
  "allowed": {
   "tools": [
    "ToolSearch",
@@ -12,8 +12,7 @@
   "t3_thread_send": {
    "tool": "mcp__t3-code__t3_thread_send",
    "threads": [
-    "mcp:5496141f-7b8c-4f3c-afd1-d87a70d69c56",
-    "mcp:c9a80a51-19d4-475c-99bb-117660fc88de"
+    "mcp:5496141f-7b8c-4f3c-afd1-d87a70d69c56"
    ]
   },
   "bot_verbs": [
@@ -47,6 +46,9 @@
     "--text"
    ]
   },
+  "lead_send": {
+   "lead": "Coordinator lead"
+  },
   "schedule": {
    "lead": "HomelabChat",
    "job_id_prefix": "wake-HomelabChat-",
@@ -74,6 +76,7 @@
   "bash_commands": [
    "coordinator jobs wake HomelabChat --at 2026-12-01T17:00:00Z --text 'Remind Sam' --id wake-HomelabChat-weekly-new",
    "coordinator jobs wake HomelabChat --cron '0 9 * * 1' --zone America/Los_Angeles --text 'Weekly: what is new' --id wake-HomelabChat-weekly-new --words 'Sam, 2026-11-23: weekly'",
+   "coordinator lead send \"Coordinator lead\" 'Please look at the sonarr queue: it is stuck'",
    "coordinator jobs list",
    "coordinator jobs remove wake-HomelabChat-weekly-new --words 'Sam, 2026-11-23: no longer needed'",
    "~/.local/share/coordinator/pane-bin/ledger approve-schedule wake-HomelabChat-weekly-new --cron '0 9 * * 1' --zone America/Los_Angeles --grant 37 --why 'Sam asked in message 123'"
@@ -262,7 +265,16 @@
    "~/.local/share/coordinator/pane-bin/ledger approve-schedule wake-HomelabChat-x --cron '0 9 * * 1' --zone UTC --ask 1115 --why w",
    "~/.local/share/coordinator/pane-bin/ledger approve-schedule watchdog:leads --cron '0 9 * * 1' --zone UTC --grant 37 --why w",
    "~/.local/share/coordinator/pane-bin/ledger revoke-schedule wake-HomelabChat-x --cron '0 9 * * 1' --zone UTC --grant 37 --why w",
-   "~/.local/share/coordinator/pane-bin/ledger list asks"
+   "~/.local/share/coordinator/pane-bin/ledger list asks",
+   "coordinator lead send Homelab hi",
+   "coordinator lead send \"Coordinator lead\"",
+   "coordinator lead send \"Coordinator lead\" hi there",
+   "coordinator lead send \"Coordinator lead\" hi --json",
+   "coordinator lead send \"Coordinator Lead\" hi",
+   "coordinator lead send \"Coordinator lead\" -",
+   "coordinator lead send \"Coordinator lead\" hi; id",
+   "coordinator lead post \"Coordinator lead\" --key k --text hi",
+   "coordinator lead status \"Coordinator lead\""
   ]
  }
 }

@@ -1,0 +1,12 @@
+{
+ "session_id": "00000000-0000-0000-0000-00000000000a",
+ "transcript_path": "00000000-0000-0000-0000-00000000000a.jsonl",
+ "cwd": "/x",
+ "hook_event_name": "PreToolUse",
+ "tool_name": "Bash",
+ "tool_input": {
+  "command": "coordinator lead send \"Board\" \"hi\"",
+  "description": "x"
+ },
+ "tool_use_id": "toolu_test"
+}
