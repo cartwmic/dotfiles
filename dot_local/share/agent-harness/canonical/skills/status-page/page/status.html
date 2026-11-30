@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>Status</title>
+<meta name="status-view" content="">
 <style>
 /* Tokens. Roles, not values: page = reading surface, rail = second neutral layer,
    hi = the highlighter (used only where his attention is wanted). */
@@ -175,6 +176,7 @@ main:focus-visible,aside:focus-visible{outline:none}
 .empty .back{margin-top:16px}
 
 @media (hover:hover){
+  .copy:hover{background:var(--well);color:var(--ink)}
   .btn:hover{background:var(--btn-hover)}
   .mark:hover .ring{background:var(--ink);border-color:var(--ink);color:var(--page)}
   .back:hover{background:var(--well)}
@@ -182,6 +184,39 @@ main:focus-visible,aside:focus-visible{outline:none}
   .seg button:not([aria-pressed="true"]):hover{color:var(--ink)}
   .go:hover{text-decoration-thickness:.14em}
 }
+
+/* Views: the top section. One line per view the page is built from; folded on a phone. */
+.vsum{padding:8px var(--pad) 0;background:var(--page);color:var(--ink2);font-size:.875rem}
+.vsum summary{display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer;list-style:none;border-bottom:1px solid var(--line)}
+.vsum summary::-webkit-details-marker{display:none}
+.vsum summary::before{content:"";flex:none;width:7px;height:7px;margin:0 3px 0 2px;border-right:1.75px solid var(--ink2);border-bottom:1.75px solid var(--ink2);transform:rotate(-45deg);transition:transform .15s ease-out}
+.vsum[open] summary::before{transform:rotate(45deg)}
+.vsum .vs-h{color:var(--ink);font-size:.9375rem;font-weight:700}
+.vsum .vs-short{min-width:0;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vsum .vs-short .bad{color:var(--danger);font-weight:600}
+.vs-lede{padding:8px 0 4px;color:var(--muted)}
+.vs-lede b{color:var(--ink);font-weight:600}
+.vs-item{padding:8px 0;border-bottom:1px solid var(--line);line-height:1.65}
+.vs-item:last-child{border-bottom-color:transparent}
+.vs-top{display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px}
+.vs-top .vs-t{color:var(--ink);font-weight:700}
+.vs-top a.vs-t{display:inline-flex;align-items:center;gap:3px}
+.vs-top a.vs-t .i{width:15px;height:15px}
+.vs-st{display:inline-flex;align-items:center;padding:0 8px;border:1px solid;border-radius:999px;font-size:.8125rem;line-height:1.4;font-weight:600}
+.vs-st.ok{border-color:var(--line2);color:var(--ink2)}
+.vs-st.stale{border:1px dashed var(--muted);color:var(--muted)}
+.vs-st.bad{background:var(--danger-bg);border-color:var(--danger);color:var(--danger);white-space:normal;overflow-wrap:anywhere}
+.vs-meta{display:flex;flex-wrap:wrap;align-items:center;gap:0 10px;color:var(--muted)}
+.vs-back{display:inline-flex;align-items:center;gap:2px;min-width:0;max-width:100%}
+.vs-bl{white-space:nowrap}
+.vs-back code{min-width:0;padding:1px 6px;border-radius:5px;background:var(--well);color:var(--ink);font:500 .8125rem/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+.copy{display:inline-flex;align-items:center;min-height:36px;padding:0 8px;border:0;border-radius:8px;background:none;color:var(--ink2);font-size:.8125rem;font-weight:600}
+.vs-none{padding:10px 0}
+/* The view a line came from: a small label at the start of its meta line. */
+.vb{display:inline-flex;align-items:center;margin-right:8px;padding:0 6px;border:1px solid var(--line2);border-radius:5px;background:var(--well);color:var(--ink2);font-size:.75rem;line-height:1.5;font-weight:600;white-space:nowrap;vertical-align:middle;position:relative;top:-1px}
+.need .vb{border-color:var(--hi-ink2);background:transparent;color:var(--hi-ink)}
+/* A view page: one view's lines, read-only. No switch, no archive, no ticks. */
+body.vmode .views,body.vmode aside,body.vmode .keys,body.vmode .vb-legend{display:none}
 
 /* Foot: how to read a line, keys. */
 .foot{padding:24px var(--pad) 32px;background:var(--rail);border-top:1px solid var(--line);color:var(--ink2);font-size:.875rem}
@@ -218,6 +253,8 @@ kbd{
     background:var(--page);border-top:1px solid var(--line);
   }
   .toast{bottom:calc(72px + env(safe-area-inset-bottom))}
+  body.vmode{padding-bottom:env(safe-area-inset-bottom)}
+  body.vmode .toast{bottom:calc(12px + env(safe-area-inset-bottom))}
 }
 /* ---------- One pane, short (a popup window): one row of chrome, kept in view. ---------- */
 @media (max-width:767px) and (max-height:420px){
@@ -246,17 +283,22 @@ kbd{
 @media (min-width:768px){
   :root{--pad:20px}
   body{height:100vh;height:100dvh;overflow:hidden;display:flex;flex-direction:column;background:var(--rail)}
-  .app{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:clamp(320px,38vw,400px) minmax(0,1fr);grid-template-rows:auto minmax(0,auto) minmax(0,1fr)}
-  .status{grid-column:1;grid-row:1;background:var(--rail);padding-top:18px;padding-bottom:16px}
+  .app{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:clamp(320px,38vw,400px) minmax(0,1fr);grid-template-rows:max-content auto minmax(0,auto) minmax(0,1fr)}
+  .vsum{grid-column:1 / -1;grid-row:1;max-height:56vh;max-height:56dvh;overflow:auto;padding:4px var(--pad) 4px;background:var(--rail);border-bottom:1px solid var(--line)}
+  .vsum summary{border-bottom:0}
+  .vsum[open] summary{border-bottom:1px solid var(--line)}
+  .vs-item{display:flex;flex-wrap:wrap;align-items:center;gap:2px 16px;padding:6px 0}
+  .status{grid-column:1;grid-row:2;background:var(--rail);padding-top:18px;padding-bottom:16px}
   .views{margin-top:14px}
-  .band{grid-column:1;grid-row:2;overflow:auto;padding-top:18px;padding-bottom:16px}
-  .foot{grid-column:1;grid-row:3;overflow:auto;border-top:0}
-  main,aside{grid-column:2;grid-row:1 / -1;overflow:auto;border-left:1px solid var(--line);padding:8px 28px 48px;scrollbar-color:var(--line2) transparent}
+  .band{grid-column:1;grid-row:3;overflow:auto;padding-top:18px;padding-bottom:16px}
+  .foot{grid-column:1;grid-row:4;overflow:auto;border-top:0}
+  main,aside{grid-column:2;grid-row:2 / -1;overflow:auto;border-left:1px solid var(--line);padding:8px 28px 48px;scrollbar-color:var(--line2) transparent}
   main > *,aside > *{max-width:40rem}
   .btn{flex:0 0 auto}
   .toast{left:calc(clamp(320px,38vw,400px) + (100vw - clamp(320px,38vw,400px)) / 2)}
 }
 @media (min-width:768px) and (max-height:420px){
+  .vsum{max-height:30vh}
   .status{padding-top:8px;padding-bottom:8px}
   .views{margin-top:6px}
 }
@@ -276,6 +318,7 @@ kbd{
   .empty .back{display:none}
   .toast{left:50%}
   .keys{display:block}
+  body.vmode .app{grid-template-columns:minmax(320px,400px) minmax(0,1fr)}
 }
 @media (min-width:1216px) and (hover:hover) and (pointer:fine){
   .all,.back,.go{min-height:36px}
@@ -302,6 +345,12 @@ kbd{
 </svg>
 
 <div class="app">
+  <details class="vsum" id="vsum">
+    <summary><span class="vs-h">Views</span><span class="vs-short" id="vs-short"></span></summary>
+    <p class="vs-lede" id="vs-lede"></p>
+    <ul class="vs-list" id="vs-list" role="list"></ul>
+  </details>
+
   <header class="status">
     <div class="say">
       <h1 id="say">&nbsp;</h1>
@@ -331,6 +380,7 @@ kbd{
         <li><span class="tag reported"><svg class="i" aria-hidden="true"><use href="#i-say"/></svg>Reported only</span>An agent said so.</li>
         <li><span class="tag failed"><svg class="i" aria-hidden="true"><use href="#i-warn"/></svg>Check failed</span>The check on that line failed. <span id="failn"></span></li>
         <li><span class="flag"><svg class="i" aria-hidden="true"><use href="#i-change"/></svg>Changed since you saw it</span>You marked it, then its source changed.</li>
+        <li class="vb-legend"><span class="vb">Ledger</span>The view the line came from.</li>
         <li>Beside each line: its time (UTC) and its work area, as the source gave them.</li>
       </ul>
     </section>
@@ -349,6 +399,15 @@ kbd{
 
 var DATA = {as_at: '', items: []};
 var ASAT = 'never';
+
+/* A view page is this file published with the view's id in <meta name="status-view"> (scripts/publish-views.py).
+   It shows only that view's lines and writes nothing: no marks, no action records. */
+var VIEW = (function(){ var m = document.querySelector('meta[name="status-view"]'); var v = m ? (m.getAttribute('content') || '').trim() : ''; return v || null; })();
+var VTITLE = VIEW ? document.title.replace(/^Status:\s*/, '') : '';
+if(VIEW) document.body.classList.add('vmode');
+/* The "views" key from the feed: null until read, false when the feed has not written it. */
+var VDATA = null, VTITLES = {};
+var STALE_MS = 3 * 60000;
 
 var KIND = {need:'Needs you', corrected:'Went wrong, then corrected', know:'You should know', decided:'Decided without you', done:'Done', waiting:'Waiting', running:'Running'};
 var GROUPS = [
@@ -371,8 +430,9 @@ function sget(k){ return window.storage.get(k, true); }
 function sset(k, v){ return window.storage.set(k, v, true); }
 function slist(p){ return window.storage.list(p, true); }
 function sdel(k){ return window.storage.delete(k, true); }
-function act(name, n){ if(ACTS.length < 100) ACTS.push({a: name, n: n || 1, at: Date.now(), id: Math.random().toString(36).slice(2, 8)}); flushActs(); }
+function act(name, n){ if(VIEW) return; if(ACTS.length < 100) ACTS.push({a: name, n: n || 1, at: Date.now(), id: Math.random().toString(36).slice(2, 8)}); flushActs(); }
 function flushActs(){
+  if(VIEW) return;
   ACTS.slice(0, 20).forEach(function(r){
     var p;
     try{ p = sset('a:' + r.at + '-' + r.id, JSON.stringify({a: r.a, n: r.n, at: r.at})); }catch(e){ return; }
@@ -396,10 +456,20 @@ function persist(keys){
 }
 
 function isNeed(it){ return it.kind === 'need'; }
-function marked(it){ return Object.prototype.hasOwnProperty.call(S.marks, it.key); }
-function isChanged(it){ return !isNeed(it) && marked(it) && S.marks[it.key].r !== it.rev; }
-function isNew(it){ return !isNeed(it) && (!marked(it) || S.marks[it.key].r !== it.rev); }
-function isArch(it){ return !isNeed(it) && marked(it) && S.marks[it.key].r === it.rev; }
+/* Ledger lines were keyed ask:N, ol:N and ws:N before the page was built from views; they are now ledger:ask:N and so on.
+   A mark under the old key still counts while its revision is the line's, so a line ticked before the change stays ticked.
+   Once the line's source changes the old mark no longer counts, and the line is new (not flagged: the flag needs a mark under the new key). */
+function oldKey(k){ var m = /^ledger:((?:ask|ol|ws):.+)$/.exec(k); return m ? m[1] : null; }
+function own(k){ return Object.prototype.hasOwnProperty.call(S.marks, k) ? S.marks[k] : null; }
+function markOf(it){
+  var m = own(it.key); if(m) return m;
+  var o = oldKey(it.key), om = o ? own(o) : null;
+  return om && om.r === it.rev ? om : null;
+}
+function marked(it){ return !!markOf(it); }
+function isChanged(it){ return !isNeed(it) && marked(it) && markOf(it).r !== it.rev; }
+function isNew(it){ return !isNeed(it) && (!marked(it) || markOf(it).r !== it.rev); }
+function isArch(it){ return !isNeed(it) && marked(it) && markOf(it).r === it.rev; }
 function detailOf(it){ return it.detail; }
 
 /* ---------- Rendering. ---------- */
@@ -415,8 +485,14 @@ function tagHTML(it){
     : '<span class="tag reported">' + ico('i-say') + 'Reported only</span>';
   return failed + tag;
 }
+/* The view a line came from: its key starts with the id of a view the feed listed. */
+function badgeHTML(it){
+  if(VIEW) return '';
+  var i = it.key.indexOf(':'), id = i > 0 ? it.key.slice(0, i) : '';
+  return Object.prototype.hasOwnProperty.call(VTITLES, id) ? '<span class="vb" title="From the ' + esc(VTITLES[id]) + ' view">' + esc(VTITLES[id]) + '</span>' : '';
+}
 function metaHTML(it, showKind, where){
-  return '<p class="meta">' + tagHTML(it) + (showKind ? '<span class="kind">' + esc(KIND[it.kind]) + '</span> · ' : '')
+  return '<p class="meta">' + badgeHTML(it) + tagHTML(it) + (showKind ? '<span class="kind">' + esc(KIND[it.kind]) + '</span> · ' : '')
     + '<span class="note">' + esc(it.source) + '</span>' + (where ? '<span class="where">' + esc(it.ws + ' · ' + it.time + ' UTC') + '</span>' : '') + '</p>';
 }
 function sideHTML(it, mode){
@@ -441,23 +517,29 @@ function rowHTML(it, mode, showKind){
 }
 function groupHTML(id, title, list, showKind){
   var h = '<section class="group" data-group="' + id + '"><div class="gh"><h2>' + esc(title) + '<span class="n">' + list.length + '</span></h2>';
-  if(list.length > 1) h += '<button type="button" class="all" data-act="markall" data-group="' + id + '">' + ico('i-check') + 'Mark all ' + list.length + ' seen</button>';
+  if(list.length > 1 && !VIEW) h += '<button type="button" class="all" data-act="markall" data-group="' + id + '">' + ico('i-check') + 'Mark all ' + list.length + ' seen</button>';
   h += '</div><ul class="rows" role="list">';
-  list.forEach(function(it){ h += rowHTML(it, 'new', showKind); });
+  list.forEach(function(it){ h += rowHTML(it, VIEW ? 'view' : 'new', showKind); });
   return h + '</ul></section>';
 }
 
 function render(){
   var needs = ITEMS.filter(function(it){ return isNeed(it); });
   var fresh = ITEMS.filter(isNew);
-  var arch = ITEMS.filter(isArch).sort(function(a, b){ return S.marks[b.key].n - S.marks[a.key].n; });
+  var arch = ITEMS.filter(isArch).sort(function(a, b){ return markOf(b).n - markOf(a).n; });
   var n = needs.length, u = fresh.length;
 
   // Status sentence and the tab title carry the two counts.
   var say;
-  say =(n ? '<mark>' + n + (n === 1 ? ' needs you' : ' need you') + '</mark>' : 'Nothing needs you') + ' <span class="sep">·</span> ' + (u ? u + ' new' : 'nothing new');
-  $('say').innerHTML = say;
-  document.title = (n ? n + (n === 1 ? ' needs you' : ' need you') + ' · ' : '') + (u ? u + ' new' : 'All caught up') + ' · Status';
+  if(VIEW){
+    say = esc(VTITLE) + ' <span class="sep">·</span> ' + (n ? '<mark>' + n + (n === 1 ? ' needs you' : ' need you') + '</mark>' : 'Nothing needs you') + ' <span class="sep">·</span> ' + plural(n + u, 'line', 'lines');
+    $('say').innerHTML = say;
+    document.title = (n ? n + (n === 1 ? ' needs you' : ' need you') + ' · ' : '') + VTITLE + ' · Status';
+  }else{
+    say =(n ? '<mark>' + n + (n === 1 ? ' needs you' : ' need you') + '</mark>' : 'Nothing needs you') + ' <span class="sep">·</span> ' + (u ? u + ' new' : 'nothing new');
+    $('say').innerHTML = say;
+    document.title = (n ? n + (n === 1 ? ' needs you' : ' need you') + ' · ' : '') + (u ? u + ' new' : 'All caught up') + ' · Status';
+  }
   $('n-new').textContent = u;
   $('n-arch').textContent = arch.length;
 
@@ -478,7 +560,9 @@ function render(){
     var list = fresh.filter(function(it){ return g.kinds.indexOf(it.kind) > -1 && !isChanged(it); });
     if(list.length) h += groupHTML(g.id, g.title, list, g.showKind);
   });
-  if(!u){
+  if(!u && VIEW){
+    h = '<div class="empty"><p class="big">No lines.</p><p>This view had no lines as at ' + esc(ASAT) + '.</p></div>';
+  }else if(!u){
     h = '<div class="empty"><p class="big">All caught up.</p><p>No new lines as at ' + esc(ASAT) + '. ' + (arch.length ? plural(arch.length, 'line is', 'lines are') + ' in the archive.' : '') + '</p>'
       + (arch.length ? '<button type="button" class="back" data-act="view" data-view="archive">' + ico('i-box') + 'Open the archive</button>' : '') + '</div>';
   }
@@ -580,9 +664,11 @@ function bringBack(key, part){
   var next = neighbour(scope, [key]);
   var row = rowFor(scope, key);
   leave(row ? [row] : [], function(){
-    delete S.marks[key];
+    var keys = [key], o = oldKey(key);
+    if(o && own(o)) keys.push(o);
+    keys.forEach(function(k){ delete S.marks[k]; });
     last = null;
-    persist([key]); render(); act('bring_back');
+    persist(keys); render(); act('bring_back');
     if(hadFocus){ if(!(next && focusLine(rowFor($('archive'), next), part))) $('archive').focus({preventScroll:true}); }
     toast('Brought back to New.', false);
   });
@@ -629,6 +715,8 @@ document.addEventListener('click', function(e){
   var el = e.target.closest ? e.target.closest('[data-act]') : null;
   if(!el) return;
   var act = el.getAttribute('data-act'), key = el.getAttribute('data-key');
+  if(act === 'copy'){ copyText(el); return; }
+  if(VIEW) return;
   if(act === 'mark') markSeen([key], 'ctl');
   else if(act === 'markall'){
     var rows = el.closest('.group').querySelectorAll('.row');
@@ -648,6 +736,9 @@ document.addEventListener('keydown', function(e){
   var line = active && active.closest ? active.closest('.need, .row') : null;
   if(k === 'j' || k === 'ArrowDown'){ step(1, line); e.preventDefault(); }
   else if(k === 'k' || k === 'ArrowUp'){ step(-1, line); e.preventDefault(); }
+  else if(VIEW && (k === 'e' || k === 'x' || k === 'a' || k === 'u')){
+    if(line && (k === 'e' || k === 'x')) toast('This page only shows one view. Mark lines on the main status page.', false);
+  }
   else if(k === 'e' || k === 'x'){
     if(!line) return;
     var key = line.getAttribute('data-key');
@@ -679,6 +770,8 @@ function showAsAt(){
 function readLines(){
   return sget('lines').then(val).then(function(d){ return d && Array.isArray(d.lines) ? d : null; });
 }
+/* A view page keeps only its own lines, and the feed's line about the view itself (view:<id>). */
+function ofView(it){ return !VIEW || it.key.indexOf(VIEW + ':') === 0 || it.key === 'view:' + VIEW; }
 function takeMarks(m, since){
   Object.keys(touched).forEach(function(k){
     if(!inflight[k] && touched[k] < since) delete touched[k];
@@ -690,7 +783,7 @@ function takeLines(d){
   if(!d) return;
   DATA.as_at = d.as_at || '';
   lastRev = d.rev || '';
-  ITEMS = d.lines;
+  ITEMS = d.lines.filter(function(it){ return it && typeof it.key === 'string' && ofView(it); });
   BYKEY = {};
   ITEMS.forEach(function(it){ BYKEY[it.key] = it; });
 }
@@ -717,25 +810,101 @@ function rerender(){
   var el = Array.prototype.filter.call(document.querySelectorAll('.need, .row'), function(x){ return x.getAttribute('data-key') === key; })[0];
   if(el) focusLine(el, part);
 }
+/* ---------- The views section. ---------- */
+function ago(ms){
+  var m = Math.floor(ms / 60000);
+  if(m < 1) return 'under a minute ago';
+  if(m < 60) return m + ' min ago';
+  var h = Math.floor(m / 60);
+  return h < 48 ? h + ' h ago' : Math.floor(h / 24) + ' days ago';
+}
+function utc(t){ return pad(t.getUTCHours()) + ':' + pad(t.getUTCMinutes()) + ' UTC'; }
+function takeViews(d){
+  if(d === undefined) return;
+  VDATA = d && Array.isArray(d.views) ? d : false;
+  VTITLES = {};
+  if(VDATA) VDATA.views.forEach(function(v){ if(v && typeof v.id === 'string') VTITLES[v.id] = String(v.title || v.id); });
+}
+function viewState(v, now){
+  if(v.ok === false) return {cls:'bad', text:'unreadable: ' + (v.error || 'no reason given')};
+  var t = v.read_at ? Date.parse(v.read_at) : NaN;
+  if(isNaN(t) || now - t > STALE_MS) return {cls:'stale', text:'stale, older than 3 minutes'};
+  return {cls:'ok', text:'current'};
+}
+/* Rewrites only what changed, so a timer tick does not drop a selection or a press on a button. */
+function setHTML(el, h){ if(el.vsHTML !== h){ el.innerHTML = h; el.vsHTML = h; } }
+function renderViews(){
+  var now = Date.now(), list = $('vs-list'), short = $('vs-short'), lede = $('vs-lede');
+  if(VDATA === null){ setHTML(short, ''); setHTML(lede, ''); setHTML(list, ''); return; }
+  if(!VDATA){
+    setHTML(short, 'the feed has not written them yet');
+    setHTML(lede, '');
+    setHTML(list, '<li class="vs-none">Views: the feed has not written them yet.</li>');
+    return;
+  }
+  var views = VDATA.views.filter(function(v){ return v && typeof v.id === 'string' && (!VIEW || v.id === VIEW); });
+  var t = VDATA.as_at ? new Date(VDATA.as_at) : null, pageAt = t && !isNaN(t.getTime()) ? utc(t) + ' (' + ago(now - t.getTime()) + ')' : 'never';
+  setHTML(lede, (VIEW ? 'This page shows one view and changes nothing. Each view reads one part of the system; the main status page is the sum of them.'
+    : 'Each view reads one part of the system; this page is the sum of them.') +  ' Page as at <b>' + esc(pageAt) + '</b>.');
+  var bad = 0, stale = 0;
+  setHTML(list, views.length ? views.map(function(v, i){
+    var st = viewState(v, now), at = v.read_at ? Date.parse(v.read_at) : NaN;
+    if(st.cls === 'bad') bad++; else if(st.cls === 'stale') stale++;
+    var title = esc(v.title || v.id);
+    var name = v.address ? '<a class="vs-t" href="' + esc(v.address) + '" target="_blank" rel="noopener noreferrer">' + title + ico('i-out') + '</a>' : '<span class="vs-t">' + title + '</span>';
+    var n = typeof v.lines === 'number' ? plural(v.lines, 'line', 'lines') : 'lines not counted';
+    var back = v.back ? '<span class="vs-back"><span class="vs-bl">Way back</span> <code id="vs-cmd-' + i + '">' + esc(v.back) + '</code><button type="button" class="copy" data-act="copy" data-for="vs-cmd-' + i + '" aria-label="Copy the way back for ' + title + '">Copy</button></span>' : '';
+    return '<li class="vs-item" data-view-id="' + esc(v.id) + '" data-state="' + st.cls + '"><div class="vs-top">' + name + '<span class="vs-st ' + st.cls + '">' + esc(st.text) + '</span></div>'
+      + '<div class="vs-meta"><span title="' + (isNaN(at) ? 'never read' : esc(utc(new Date(at)))) + '">as at ' + (isNaN(at) ? 'never' : esc(ago(now - at))) + '</span><span>' + n + '</span>' + back + '</div></li>';
+  }).join('') : '<li class="vs-none">' + (VIEW ? 'The feed has not listed this view yet.' : 'The feed listed no views.') + '</li>');
+  var parts = [VIEW ? (views.length ? esc(viewState(views[0], now).text) : 'not listed yet') : plural(views.length, 'view', 'views')];
+  if(bad && !VIEW) parts.push('<span class="bad">' + bad + ' unreadable</span>');
+  if(stale && !VIEW) parts.push(stale + ' stale');
+  setHTML(short, parts.join(' · ') + ' · as at ' + esc(pageAt));
+}
+function copyText(btn){
+  var code = $(btn.getAttribute('data-for'));
+  if(!code) return;
+  var text = code.textContent;
+  function selectIt(){
+    var r = document.createRange(); r.selectNodeContents(code);
+    var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+    toast('Selected. Copy it from the menu or keyboard.', false);
+  }
+  try{
+    if(navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(function(){ toast('Copied.', false); }, selectIt);
+    else selectIt();
+  }catch(e){ selectIt(); }
+}
+function readViews(){
+  return sget('views').then(val).then(function(d){ return d; }, function(){ return undefined; });
+}
+
 var polling = false, pollAt = 0, failedOnce = false;
 function poll(){
   if(polling && Date.now() - pollAt < 60000) return;
   polling = true;
   var since = pollAt = Date.now();
-  Promise.all([readLines(), readMarks()]).then(function(got){ takeLines(got[0]); takeMarks(got[1], since); failedOnce = false; flushActs(); }, function(){
+  // The views key is read on its own: a views key that is missing or cannot be read never holds back the lines.
+  var views = readViews();
+  Promise.all([readLines(), VIEW ? {} : readMarks(), views]).then(function(got){ takeViews(got[2]); takeLines(got[0]); if(!VIEW) takeMarks(got[1], since); failedOnce = false; flushActs(); }, function(){
     if(!failedOnce){ act('read_failed'); toast('Could not read the page storage. Showing what was last read.', false); }
     failedOnce = true;
   }).then(function(){
     polling = false;
     showAsAt();
-    var sig = lastRev + '|' + JSON.stringify(S.marks);
+    renderViews();
+    var sig = lastRev + '|' + JSON.stringify(S.marks) + '|' + JSON.stringify(VTITLES);
     if(!firstDone || (sig !== lastSig && !busy)){ firstDone = true; lastSig = sig; rerender(); }
   });
 }
+// The views section starts open where there is room (two panes and up) and folded on a phone; after that it is his to open or fold.
+if(window.matchMedia && window.matchMedia('(min-width: 768px)').matches) $('vsum').open = true;
+if(VIEW) $('vsum').querySelector('.vs-h').textContent = 'View';
 showAsAt();
 poll();
 setInterval(poll, 30000);
-setInterval(showAsAt, 15000);
+setInterval(function(){ showAsAt(); renderViews(); }, 15000);
 document.addEventListener('visibilitychange', function(){ if(!document.hidden) poll(); });
 })();
 </script>

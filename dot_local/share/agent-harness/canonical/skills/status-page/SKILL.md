@@ -64,6 +64,14 @@ The loop dies with the pod. Do not run it beside the daemon: the second run exit
 
 Only `page publish` writes the page (a hook refuses anything else). Once: `page publish page/status.html --title "Status"`, then put the printed page id in `~/.config/status-page/settings.json`. After a change to the page: `page publish page/status.html --artifact <id>`. The tool adds its Sources footer; that is expected. The feed never publishes: it writes storage only, so an update to the page does not touch marks or lines.
 
+## The views section and the view pages
+
+The page opens with a "Views" section (open on a wide window, folded on a phone). It reads the shared key `views`: `{"v":1,"as_at":…,"views":[{"id","title","read_at","ok","error"?,"lines","address","back"}]}`. Each view shows its title, its own page (the address, opens on its own), how old its read is, its line count and its way back (a command, with a Copy button). A view with `ok:false` shows "unreadable: <error>"; one read more than 3 minutes ago, or one with no readable time, shows "stale, older than 3 minutes". With no `views` key the section says "Views: the feed has not written them yet" and the lines show as before. A line whose key starts with `<view id>:` carries a small badge with that view's title.
+
+A view page is the same file published with the view's id in `<meta name="status-view">`. It shows only that view's lines, writes nothing (no ticks, no bring back, no action records) and says so. `scripts/publish-views.py` makes and publishes one per entry of `views.json` (a `pending` entry is skipped): a view with a page id under `"views"` in the settings file is updated, any other gets a new page and its id is written to the settings file (never printed). `publish-views.py --render ID` prints a view's page file.
+
+Marks written before the views existed (`m:ask:12`, `m:ol:3`, `m:ws:5`) still count for the new keys `ledger:ask:12` and so on while the mark's revision is the line's revision, so a line he ticked stays ticked. Once the line's source changes the old mark stops counting and the line is new. A bring back clears both marks.
+
 ## Measures and the way back
 
 One JSON line per run in `${XDG_STATE_HOME:-~/.local/state}/status-page/log.jsonl`: outcome, seconds, lines, lines by kind and tag, `check_failed`, owner lines available, marks, page actions moved, asks held back as paused, whether the workstream list was readable, bytes, ledger calls, `gh` calls, unreadable sources. The page's own actions are lines in the same log with `script` `page`. `feed.py --report` prints the three numbers that change course and exits 1 when one is over:
