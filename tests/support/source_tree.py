@@ -10,6 +10,9 @@ still can.
 
 `chezmoi_env()` also points HTTPS_PROXY at a closed port, so a test that reaches the network anyway fails on every run, with the address
 in the message, instead of once in a while when GitHub is slow.
+
+It also puts a stub `op` first on PATH that refuses, so a template or run script that calls the 1Password CLI during a test cannot reach the real one
+(or a shim for it) on the machine that runs the tests.
 """
 import atexit
 import io
@@ -72,10 +75,26 @@ def source():
     return _source
 
 
+_no_op = None
+
+
+def no_op_dir():
+    """A folder holding an `op` that refuses; made once per process and removed when it ends."""
+    global _no_op
+    if _no_op is None:
+        _no_op = Path(tempfile.mkdtemp(prefix="no-op-"))
+        atexit.register(shutil.rmtree, _no_op, ignore_errors=True)
+        stub = _no_op / "op"
+        stub.write_text("#!/bin/sh\necho 'op: refused: a test must not reach 1Password' >&2\nexit 1\n")
+        stub.chmod(0o755)
+    return _no_op
+
+
 def chezmoi_env(home, **extra):
-    """The environment for a chezmoi subprocess: HOME set, no proxy exemptions, and a proxy that refuses every connection."""
+    """The environment for a chezmoi subprocess: HOME set, no proxy exemptions, a proxy that refuses every connection, and an `op` that refuses."""
     env = {k: v for k, v in os.environ.items() if k.upper() not in ("NO_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")}
     env.update(HOME=str(home), HTTPS_PROXY="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1", **extra)
+    env["PATH"] = "%s%s%s" % (no_op_dir(), os.pathsep, env.get("PATH", ""))
     return env
 
 
