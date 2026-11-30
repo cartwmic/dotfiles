@@ -2,8 +2,6 @@
 the hook JSON on stdin, exit 0 to allow, exit 2 and a reason on stderr to deny. The payloads have the shape of recorded PreToolUse input (tests/agent-kill-guard/fixtures).
 The seat file's hook command (fail-closed on a missing script or python3) is tested in tests/t3-hub, HomelabChatSeatTest. check_payloads.py is the same process run over payloads/.
 """
-import contextlib
-import io
 import json
 import os
 import subprocess
@@ -11,7 +9,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (the hook's later runs call it in this process: tests/support/inproc.py)
 
 HOOK = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py"
 BOT = "~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
@@ -24,20 +24,6 @@ LEDGER = "~/.local/share/coordinator/pane-bin/ledger"
 LEDGER_ABS = "/home/agent/.local/share/coordinator/pane-bin/ledger"
 ID = "wake-HomelabChat-weekly-new-shows"
 MULTILINE = "Done: added it.\nPrice was $5 \\o/ & more; (ok) > fine"  # a chat reply: newline, $, backslash, & ; ( ) >
-
-
-_HOOK_CODE = compile(HOOK.read_text(), str(HOOK), "exec")
-_STARTED = []
-
-
-def run_hook_here(stdin, env):
-    """The hook's own main(), run in this process with the same stdin and environment. Its module code runs afresh each time (it reads HOME when it loads)."""
-    err = io.StringIO()
-    with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "stdin", io.StringIO(stdin)), contextlib.redirect_stderr(err):
-        scope = {"__name__": "homelab_chat_allowlist"}
-        exec(_HOOK_CODE, scope)
-        code = scope["main"]()
-    return code, err.getvalue()
 
 
 def call(tool, **args):
@@ -59,11 +45,8 @@ class HookCase(unittest.TestCase):
         if home:
             env["HOME"] = home  # the hook reads the real home directory from HOME
         stdin = stdin if isinstance(stdin, str) else json.dumps(stdin)
-        if not _STARTED:  # the first call in a run starts the hook for real, as Claude Code does; the rest call its main() here
-            _STARTED.append(True)
-            r = subprocess.run([sys.executable, "-I", str(HOOK)], input=stdin, capture_output=True, text=True, timeout=30, env=env)
-            return r.returncode, r.stderr
-        return run_hook_here(stdin, env)
+        r = inproc.run(HOOK, input=stdin, env=env)  # the first call in a run starts the hook for real, as Claude Code does; the rest run its code here
+        return r.returncode, r.stderr
 
     def allowed(self, payload, home=None):
         rc, err = self.run_hook(payload, home=home)
