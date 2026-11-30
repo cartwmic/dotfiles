@@ -80,6 +80,13 @@ class PublishViewsTest(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", PUBLISH, "--views", self.views, "--settings", self.settings, *args],
                               capture_output=True, text=True, timeout=60, env=env, stdin=subprocess.DEVNULL)
 
+    def runlog(self):
+        path = os.path.join(self.tmp, "state", "status-page", "log.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(x) for x in f]
+
     def calls(self):
         with open(self.log) as f:
             return [json.loads(x) for x in f]
@@ -122,6 +129,38 @@ class PublishViewsTest(unittest.TestCase):
         self.assertIn("<title>Status: Ledger</title>", r.stdout)
         self.assertFalse(os.path.exists(self.log))
         self.assertEqual(self.run_it("--render", "nope").returncode, 2)
+
+    def test_every_run_view_and_render_leaves_a_record(self):
+        # Seeded fault: the stand-in page command refuses the board view. The log alone says which view, and the exit.
+        r = self.run_it(mode="--fail")
+        self.assertEqual(r.returncode, 1)
+        views = {x["view"]: x for x in self.runlog() if x["action"] == "publish_view"}
+        self.assertEqual({k: (v["result"], v["outcome"], v["exit"]) for k, v in views.items()},
+                         {"ledger": ("failed", "failed", 1), "workflows": ("skipped", "ok", 0), "board": ("failed", "failed", 1)})
+        self.assertEqual(views["board"]["publish_exit"], 1)
+        self.assertNotIn("0123456789abcdef0123", json.dumps(self.runlog()))
+        self.assertNotIn("fedcba9876543210fedc", json.dumps(self.runlog()))
+        self.assertEqual([x["outcome"] for x in self.runlog() if x["action"] == "publish"], ["failed"])
+        # A good run: created and updated, each with its view.
+        self.run_it("--only", "ledger", "board")
+        ok = [x for x in self.runlog() if x["action"] == "publish_view"][-2:]
+        self.assertEqual(sorted((x["view"], x["result"]) for x in ok), [("board", "updated"), ("ledger", "created")])
+
+    def test_render_leaves_a_record_for_success_and_for_refusal(self):
+        self.assertEqual(self.run_it("--render", "ledger").returncode, 0)
+        self.assertEqual(self.run_it("--render", "nope").returncode, 2)
+        renders = [(x["view"], x["outcome"], x["exit"]) for x in self.runlog() if x["action"] == "render"]
+        self.assertEqual(renders, [("ledger", "ok", 0), ("nope", "refused", 2)])
+
+    def test_a_settings_file_that_is_not_json_is_refused_cleanly(self):
+        with open(self.settings, "w") as f:
+            f.write("{not json")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("cannot read the settings file", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertFalse(os.path.exists(self.log), "no page was published")
+        self.assertEqual([(x["action"], x["outcome"], x["reason"]) for x in self.runlog()], [("publish", "refused", "settings file")])
 
 
 if __name__ == "__main__":

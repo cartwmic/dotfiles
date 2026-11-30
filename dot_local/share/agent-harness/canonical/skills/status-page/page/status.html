@@ -758,7 +758,10 @@ document.addEventListener('keydown', function(e){
 /* ---------- Reading the shared storage: the lines from the feed, the marks from every device. ---------- */
 function pad(n){ return (n < 10 ? '0' : '') + n; }
 function showAsAt(){
-  var t = DATA.as_at ? new Date(DATA.as_at) : null;
+  // A view page shows its own view's read time (the section above says stale or unreadable); the main page shows the feed's run.
+  var own = VIEW && VDATA ? VDATA.views.filter(function(v){ return v && v.id === VIEW; })[0] : null;
+  var t = own && own.read_at ? new Date(own.read_at) : (DATA.as_at ? new Date(DATA.as_at) : null);
+  if(t && isNaN(t.getTime())) t = DATA.as_at ? new Date(DATA.as_at) : null;
   ASAT = 'never';
   if(t && !isNaN(t.getTime())){
     ASAT = pad(t.getUTCHours()) + ':' + pad(t.getUTCMinutes()) + ' UTC';
@@ -867,12 +870,13 @@ function copyText(btn){
   if(!code) return;
   var text = code.textContent;
   function selectIt(){
+    act('copy_failed');
     var r = document.createRange(); r.selectNodeContents(code);
     var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
     toast('Selected. Copy it from the menu or keyboard.', false);
   }
   try{
-    if(navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(function(){ toast('Copied.', false); }, selectIt);
+    if(navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(function(){ act('copy'); toast('Copied.', false); }, selectIt);
     else selectIt();
   }catch(e){ selectIt(); }
 }

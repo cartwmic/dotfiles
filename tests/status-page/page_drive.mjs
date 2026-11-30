@@ -227,6 +227,12 @@ async function main() {
     check('it is new again', await until(async () => (await count(A, '#new .row[data-key="ledger:ol:13"]')) === 1));
     await A.page.ev(`document.querySelector('#new .row[data-key="ledger:ws:5"] .mark').click()`);
     check('a tick writes the mark under the new key', await until(async () => JSON.parse(storeMain.get('m:ledger:ws:5') || '{}').r === 'v1'));
+    // Copy: a way back copied and a copy that fell back to selecting the text each leave an action record for the feed.
+    const actKeys = () => [...storeMain.keys()].filter((k) => k.startsWith('a:')).map((k) => JSON.parse(storeMain.get(k)).a);
+    await A.page.ev(`navigator.clipboard.writeText = function(){ return Promise.resolve(); }; document.querySelector('[data-act="copy"]').click()`);
+    check('a copy writes a copy record', await until(async () => actKeys().includes('copy')));
+    await A.page.ev(`navigator.clipboard.writeText = function(){ return Promise.reject(new Error('refused')); }; document.querySelector('[data-act="copy"]').click()`);
+    check('a refused copy writes a copy_failed record', await until(async () => actKeys().includes('copy_failed')));
     check('a view going stale shows without a new read', await (async () => {
       const k = viewsKey(); k.views[0].read_at = ago(3.5); storeMain.set('views', JSON.stringify(k)); await poke(A);
       return until(async () => (await vs('.vs-st')).startsWith('ledger=stale'));
@@ -266,6 +272,11 @@ async function main() {
       if (shots) await B.shot(join(shots, `view-${w}x${h}.png`));
     }
     check('the view page still wrote nothing', [...vstore.keys()].sort().join(',') === 'lines,views');
+    // Its headline shows its own view's read time, not the feed's run: the view was read five minutes ago, the lines a moment ago.
+    const own = { v: 1, as_at: ago(0), views: [{ ...viewsKey().views[0], read_at: ago(5) }] };
+    vstore.set('views', JSON.stringify(own));
+    await B.resize(1100, 800); await B.goto(vurl);
+    check('the view page headline shows the view read time', await until(async () => /\(5 min ago\)/.test(await B.page.ev(`document.querySelector('.asat1').textContent`))), await B.page.ev(`document.querySelector('.asat1').textContent`));
   } finally {
     A.close(); B.close(); server.close();
     rmSync(root, { recursive: true, force: true });

@@ -37,7 +37,7 @@ OWNER_LINE_DAYS = 14
 LEAD_FRESH_MINUTES = 120
 LOOP_SECONDS = int(os.environ.get("STATUS_PAGE_LOOP_SECONDS") or 60)
 LIMITS = {"failed_share": 20, "run_seconds": 20, "gh_calls_hour": 60}
-PAGE_ACTIONS = {"seen", "bring_back", "undo", "save_failed", "read_failed"}
+PAGE_ACTIONS = {"seen", "bring_back", "undo", "save_failed", "read_failed", "copy", "copy_failed"}
 KINDS = {"done": "done", "corrected": "corrected", "fyi": "know", "decided": "decided", "running": "running", "waiting": "waiting"}
 REF = {"pr": re.compile(r"^([\w.-]+/[\w.-]+)#(\d+)$"), "issue": re.compile(r"^([\w.-]+/[\w.-]+)#(\d+)$"), "tag": re.compile(r"^([\w.-]+/[\w.-]+)@(.+)$"),
        "ask": re.compile(r"^(\d+)$"), "decision": re.compile(r"^(\d+)$")}

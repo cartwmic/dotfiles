@@ -6,10 +6,12 @@ Usage: publish-views.py [--views FILE] [--settings FILE] [--only ID ...]
   (default)  for each view in views.json that is not `pending`, write the page file with that view's id in
              <meta name="status-view"> and run `page publish`: an update (--artifact) when the settings name a page for
              the view under "views", else a new page, whose id is then written into the settings file under "views".
-             Page ids are never printed. Exit 0 all published; 1 one or more failed; 2 refused (no views file, no `page` command).
+             Page ids are never printed. Exit 0 all published; 1 one or more failed; 2 refused (no views file, unreadable
+             settings file, no `page` command). views.json arrives with the feed change: until it is there, a run with no
+             --views refuses with exit 2.
   --render   print that view's page to standard output and publish nothing (the page tests use it).
 views.json is the skill's own (next to scripts/). Settings: ~/.config/status-page/settings.json (never committed).
-The `page` command: $PAGE_BIN, else `page` on PATH, else $COORDINATOR_STATE_DIR/pane-bin/page. One log line per run, in the feed's log.
+The `page` command: $PAGE_BIN, else `page` on PATH, else $COORDINATOR_STATE_DIR/pane-bin/page. One log line per run and one per view (action `publish_view`: view id, result, exit), and one per `--render`, in the feed's log.
 """
 import argparse
 import html
@@ -72,9 +74,12 @@ def page_bin():
 def read_settings(path):
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            saved = json.load(f)
     except FileNotFoundError:
         return {}
+    if not isinstance(saved, dict):
+        raise ValueError("the settings file is not a JSON object")
+    return saved
 
 
 def write_settings(path, saved):
@@ -94,6 +99,11 @@ def hide_ids(text):
     return re.sub(r"\b[0-9a-f]{16,}\b", "<id>", text)
 
 
+def log_view(vid, result, code, **more):
+    """One record per view for a publish run: which view, what happened, the exit it caused. Never a page id."""
+    log_run("publish-views.py", "publish_view", "failed" if result == "failed" else "ok", view=vid, result=result, exit=code, **more)
+
+
 def publish(views, settings_path, only):
     pb = page_bin()
     if not pb:
@@ -109,6 +119,7 @@ def publish(views, settings_path, only):
             if v.get("pending"):
                 print(f"{vid}: skipped, pending (its command does not exist yet)")
                 counts["skipped"] += 1
+                log_view(vid, "skipped", 0, reason="pending")
                 continue
             path = os.path.join(tmp, f"{vid}.html")
             with open(path, "w", encoding="utf-8") as f:
@@ -124,22 +135,26 @@ def publish(views, settings_path, only):
                 tail = hide_ids(out.strip().splitlines()[-1] if out.strip() else "no output")
                 print(f"{vid}: failed (exit {code}): {tail}")
                 counts["failed"] += 1
+                log_view(vid, "failed", 1, reason="page publish", publish_exit=code)
                 continue
             if known:
                 print(f"{vid}: updated")
                 counts["updated"] += 1
+                log_view(vid, "updated", 0)
                 continue
             lines = (r.stdout or "").strip().splitlines()
             m = ADDRESS.search(lines[-1]) if lines else None
             if not m:
                 print(f"{vid}: published, but its page id could not be read from `page publish`; add it to the settings under \"views\" by hand")
                 counts["failed"] += 1
+                log_view(vid, "failed", 1, reason="no page id in the output")
                 continue
             saved = read_settings(settings_path)  # read again: another writer may have changed it meanwhile
             saved.setdefault("views", {})[vid] = m.group(1)
             write_settings(settings_path, saved)
             print(f'{vid}: created; its page id is now in the settings file under "views" (not shown)')
             counts["created"] += 1
+            log_view(vid, "created", 0)
     return (1 if counts["failed"] else 0), {"outcome": "failed" if counts["failed"] else "ok", **counts}
 
 
@@ -160,9 +175,17 @@ def main(argv):
         view = next((v for v in views if v["id"] == a.render), None)
         if not view:
             print(f"publish-views: no view {a.render!r} in the views file", file=sys.stderr)
+            log_run("publish-views.py", "render", "refused", view=a.render, exit=2, reason="no such view")
             return 2
         sys.stdout.write(render(view))
+        log_run("publish-views.py", "render", "ok", view=a.render, exit=0)
         return 0
+    try:
+        read_settings(a.settings)
+    except (ValueError, OSError) as e:
+        print(f"publish-views: cannot read the settings file: {e}", file=sys.stderr)
+        log_run("publish-views.py", "publish", "refused", exit=2, reason="settings file")
+        return 2
     code, numbers = publish(views, a.settings, set(a.only or ()))
     log_run("publish-views.py", "publish", numbers.pop("outcome"), exit=code, views=len(views), **numbers)
     return code
