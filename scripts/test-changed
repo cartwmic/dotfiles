@@ -15,6 +15,8 @@ This command never runs fewer suites without saying so. It REFUSES (exit 2, nami
 its type. Slow suites it skips (over 45 s alone, scripts/test-changed-seconds.txt; --slow runs them) and suites only ci-linux.sh runs (tests/kgate, tests/pi-mcp-lazy,
 the node and bun tests) are printed by name in a banner before the run and again as its last lines.
 --list prints the selection and runs nothing. Exit 0 when every selected suite passes (or none is selected), 1 when one fails, 2 when it refuses or is misused.
+--ci BASE is the pull request run: the slow suites run too, and where the command above would refuse, find a suite that only ci-linux.sh runs, select nothing or fail to read the change, it runs the whole check
+(scripts/ci-linux.sh) and says why with a `!! WHOLE SUITE` line. It also writes `mode` (selected or full) and `reason` to $GITHUB_OUTPUT and the suites left out to the step summary.
 Every call appends one JSON line, a misused one too (time, base, head, changed files, outcome, suites, seconds, exit code) to $XDG_STATE_HOME/test-changed/runs.jsonl (default
 ~/.local/state/test-changed/runs.jsonl), so "this passed here and failed the merge check" can be counted.
 """
@@ -35,7 +37,7 @@ RULE = """selection rule: a suite is selected when a changed file
   2. is named by a test file of the suite (whole word, chezmoi prefixes, .tmpl and .py ignored; a generic name such as index or SKILL is matched with its folder), or
   3. sits under a folder named for the suite (a path under a folder `x` selects tests/x), always, even when another suite also names the file.
 a shared file, or a file none of these places, makes the command refuse (exit 2) and name the full check"""
-USAGE = "usage: scripts/test-changed [--list] [--slow] [BASE]"
+USAGE = "usage: scripts/test-changed [--list] [--slow] [BASE]\n       scripts/test-changed --ci [--list] BASE"
 GENERIC = {"index", "SKILL", "README", "main", "utils", "config", "setup", "init"}
 FULL = "scripts/ci-linux.sh"
 # Files every suite may lean on, or that decide how suites run: a change to one is never answered with a few suites.
@@ -181,23 +183,58 @@ def log_run(record):
         print("test-changed: could not write the run log: %s" % e, file=sys.stderr)
 
 
+def ci_outputs(mode, reason, summary):
+    """The step's outputs (mode, reason) for the workflow and its summary page, when GitHub's files are there."""
+    out, page = os.environ.get("GITHUB_OUTPUT"), os.environ.get("GITHUB_STEP_SUMMARY")
+    try:
+        if out:
+            with open(out, "a") as f:
+                f.write("mode=%s\nreason=%s\n" % (mode, reason.replace("\n", " ")))
+        if page:
+            with open(page, "a") as f:
+                f.write("### test-changed: %s\n%s\n" % (mode, summary))
+    except OSError as e:
+        print("test-changed: could not write the step outputs: %s" % e, file=sys.stderr)
+
+
+def whole_suite(reason, listing, record, started):
+    """CI mode could not answer with a few suites: say why, and run the whole check (scripts/ci-linux.sh)."""
+    print("!! WHOLE SUITE: %s" % reason)
+    print("!!   scripts/test-changed cannot stand for this change, so the pull request runs %s." % FULL)
+    record.update(outcome="whole-suite", reason=reason)
+    if listing:
+        record.update(exit=0, seconds=round(time.time() - started, 1))
+        log_run(record)
+        return 0
+    ci_outputs("full", reason, "The whole suite ran (%s) because: %s\n" % (FULL, reason))
+    sys.stdout.flush()
+    code = subprocess.run(["sh", str(ROOT / FULL)], cwd=ROOT).returncode
+    record.update(exit=code, seconds=round(time.time() - started, 1))
+    log_run(record)
+    return code
+
+
 def main(argv):
     flags = [a for a in argv if a.startswith("-")]
     positional = [a for a in argv if not a.startswith("-")]
-    if set(flags) - {"--list", "--slow"} or len(positional) > 1:
-        print("test-changed: %s" % (("unknown option " + sorted(set(flags) - {"--list", "--slow"})[0]) if set(flags) - {"--list", "--slow"} else "one BASE at most"))
+    known = {"--list", "--slow", "--ci"}
+    if set(flags) - known or len(positional) > 1 or ("--ci" in flags and (not positional or "--slow" in flags)):
+        print("test-changed: %s" % (("unknown option " + sorted(set(flags) - known)[0]) if set(flags) - known else "one BASE at most" if len(positional) > 1 else "--ci needs the pull request's base and takes no --slow"))
         print(USAGE)
         log_run({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "mode": "misuse", "args": argv, "outcome": "misused", "exit": 2, "seconds": 0.0})
         return 2
-    listing, slow = "--list" in flags, "--slow" in flags
+    listing, ci = "--list" in flags, "--ci" in flags
+    slow = "--slow" in flags or ci   # a CI run has no one iterating: the slow suites run too
     base = positional[0] if positional else "origin/main"
     started = time.time()
-    record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "mode": "list" if listing else "run", "slow": slow, "base": base}
+    record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "mode": "list" if listing else "ci" if ci else "run", "slow": slow, "base": base}
     try:
         record["head"] = git("rev-parse", "HEAD").strip()
         changed = changed_files(base)
     except subprocess.CalledProcessError as e:
         print("test-changed: cannot read the change against %s: %s" % (base, (e.stderr or "").strip() or e))
+        if ci:
+            return whole_suite("the change against %s cannot be read" % base, listing, record, started)
         print(USAGE)
         record.update(outcome="error", exit=2, seconds=round(time.time() - started, 1))
         log_run(record)
@@ -207,6 +244,12 @@ def main(argv):
     shared, unmapped = refusals(changed, unplaced)
     seconds = suite_seconds((ROOT / "scripts/test-changed-seconds.txt").read_text())
     record.update(changed=changed)
+    if ci:
+        apart_hit = [f for f in folders if f in apart]
+        why_whole = ("shared file changed: " + ", ".join(shared)) if shared else ("no suite holds or names it: " + ", ".join(unmapped)) if unmapped else \
+            ("suites that only the whole check runs: " + ", ".join(apart_hit)) if apart_hit else "" if folders else "no suite is selected for this change"
+        if why_whole:
+            return whole_suite(why_whole, listing, record, started)
     if shared or unmapped:
         for path in shared:
             print("shared file changed: %s" % path)
@@ -229,6 +272,15 @@ def main(argv):
     if note:
         print(note)
     record.update(selected=folders, ran=run, skipped_slow=skipped, apart=apart_hit)
+    if ci:
+        left_out = sorted(set(suites) - set(folders))
+        text = "test-changed (CI): %d suite(s) run, %d left out because no changed file maps to them (the whole suite runs on main after the merge)." % (len(run), len(left_out))
+        print(text)
+        print("::group::the %d suites left out" % len(left_out))
+        print("\n".join(left_out))
+        print("::endgroup::")
+        if not listing:
+            ci_outputs("selected", "%d suites" % len(run), "%s\n\nRan: %s\n\nLeft out (%d): %s\n" % (text, ", ".join(run), len(left_out), ", ".join(left_out)))
     if listing or not run:
         record.update(outcome="listed" if listing else "nothing-to-run", exit=0, seconds=round(time.time() - started, 1))
         log_run(record)

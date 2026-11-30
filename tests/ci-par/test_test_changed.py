@@ -12,6 +12,9 @@ REPO = Path(__file__).resolve().parents[2]
 PASS = "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n"
 FAIL = "import unittest\nclass T(unittest.TestCase):\n    def test_bad(self):\n        self.fail('marker-from-bad')\n"
 RUNNER = """#!/bin/sh
+echo FULL-SUITE-RAN
+exit "${FULL_EXIT:-0}"
+: <<'NOTRUN'
 node --test tests/nodes/a.test.mjs
 node --experimental-strip-types --test \\
   ext/axon/index.test.ts ext/other/index.test.ts
@@ -26,6 +29,7 @@ python3 scripts/ci-par.py \\
 (cd tests/kgateish && exec python3 -m unittest -v $ids) >"$logs/k.log" 2>&1 &
 python3 -m unittest discover -s tests/lazy -v >"$logs/l.log" 2>&1 &
 python3 scripts/ci-par.py --shards 4 tests/kgateish --hold-file "$timing" || status=1
+NOTRUN
 """
 FILES = {
     "dot_local/bin/executable_alpha-tool": "#!/usr/bin/env python3\nprint(1)\n",
@@ -271,6 +275,88 @@ class TestChanged(unittest.TestCase):
         r = self.run_it("--list", "main")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("could not write the run log", r.stderr)
+
+    def run_ci(self, *args, env=None):
+        out = self.state / "gh-output"
+        page = self.state / "gh-summary"
+        extra = {"GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(page), **(env or {})}
+        r = subprocess.run([sys.executable, "scripts/test-changed", "--ci", *args], cwd=self.root, capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "XDG_STATE_HOME": str(self.state), **extra})
+        return r, (out.read_text() if out.exists() else ""), (page.read_text() if page.exists() else "")
+
+    def test_ci_runs_only_the_suites_the_change_selects_prints_the_rest_as_left_out_and_does_not_run_the_whole_suite(self):
+        self.edit("dot_local/bin/executable_alpha-tool")
+        r, out, page = self.run_ci("main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("FULL-SUITE-RAN", r.stdout)
+        self.assertIn("1 suite(s) run,", r.stdout)
+        self.assertIn("left out because no changed file maps to them", r.stdout)
+        self.assertIn("::group::the", r.stdout)
+        self.assertIn("tests/beta", r.stdout.split("::group::")[1], "the left-out suites are named")
+        self.assertIn("mode=selected\n", out)
+        self.assertIn("Left out (", page)
+        self.assertIn("tests/beta", page)
+        self.assertEqual(self.log()[-1]["mode"], "ci")
+
+    def test_ci_runs_a_slow_suite_too_and_fails_when_it_fails(self):
+        self.slowpoke(FAIL)
+        self.edit("tests/slowpoke/test_slow.py", FAIL + "# edited\n")
+        r, out, _ = self.run_ci("main")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("marker-from-bad", r.stdout + r.stderr)
+        self.assertNotIn("NOT RUN, SLOW", r.stdout)
+
+    def test_ci_runs_the_whole_suite_and_says_why_when_it_cannot_map_the_change(self):
+        cases = {
+            "shared file": (lambda: self.edit(".github/workflows/ci.yml"), "!! WHOLE SUITE: shared file changed: .github/workflows/ci.yml"),
+            "tests/support": (lambda: self.edit("tests/support/shared_lib.py"), "!! WHOLE SUITE: shared file changed: tests/support/shared_lib.py"),
+            "no suite names it": (lambda: self.edit("dot_local/bin/executable_orphan"), "!! WHOLE SUITE: no suite holds or names it: dot_local/bin/executable_orphan"),
+            "a suite only the whole check runs": (lambda: self.edit("dot_local/bin/executable_kg"), "!! WHOLE SUITE: suites that only the whole check runs: tests/kgateish"),
+            "an empty selection": (lambda: None, "!! WHOLE SUITE: no suite is selected for this change"),
+        }
+        for name, (make, line) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                make()
+                r, out, page = self.run_ci("main")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(line, r.stdout)
+                self.assertIn("FULL-SUITE-RAN", r.stdout)
+                self.assertIn("mode=full\n", out)
+                self.assertIn("The whole suite ran", page)
+                self.assertEqual(self.log()[-1]["outcome"], "whole-suite")
+
+    def test_ci_passes_on_the_whole_suites_result_and_never_on_an_empty_selection(self):
+        self.edit(".github/workflows/ci.yml")
+        r, _, _ = self.run_ci("main", env={"FULL_EXIT": "1"})
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("FULL-SUITE-RAN", r.stdout)
+        r, _, _ = self.run_ci("no-such-ref")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("!! WHOLE SUITE: the change against no-such-ref cannot be read", r.stdout)
+        self.assertIn("FULL-SUITE-RAN", r.stdout)
+
+    def test_ci_list_says_what_it_would_do_and_runs_nothing(self):
+        self.edit(".github/workflows/ci.yml")
+        r, out, _ = self.run_ci("--list", "main")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("!! WHOLE SUITE: shared file changed", r.stdout)
+        self.assertNotIn("FULL-SUITE-RAN", r.stdout)
+        self.assertEqual(out, "")
+
+    def test_ci_says_when_it_cannot_write_the_step_outputs_and_still_runs_the_suites(self):
+        self.edit("dot_local/bin/executable_alpha-tool")
+        r, _, _ = self.run_ci("main", env={"GITHUB_OUTPUT": str(self.state), "GITHUB_STEP_SUMMARY": str(self.state)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("could not write the step outputs", r.stderr)
+
+    def test_ci_needs_a_base_and_takes_no_slow(self):
+        for args in ((), ("--slow", "main")):
+            r, _, _ = self.run_ci(*args)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("--ci needs the pull request's base and takes no --slow", r.stdout)
+            self.assertIn("usage:", r.stdout)
+        self.assertEqual([line["outcome"] for line in self.log()], ["misused", "misused"])
 
     def test_every_suite_in_the_seconds_file_is_a_suite_the_ci_runner_runs(self):
         mod = load_module()
