@@ -180,6 +180,7 @@ class Rig:
         self.proc(load=0.5, processes=40)
         self.env = {"PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "HOME": str(self.home), "XDG_STATE_HOME": str(self.state), "FAKE_FIX": str(self.fix),
                     "COORDINATOR_STATE_DIR": str(self.dir / "coord"), "AGENT_KIT": str(self.dir / "kit"), "STATUS_PAGE_PROC": str(self.dir / "proc"),
+                    "STATUS_PAGE_POD": str(self.fix / "pod.json"),
                     "STATUS_PAGE_BASE": f"http://127.0.0.1:{self.server.server_port}", "STATUS_PAGE_ID": "page1"}
 
     def put(self, name, value):
@@ -215,6 +216,16 @@ class Rig:
         (self.dir / "proc" / "loadavg").write_text(f"{load} {load} {load} 1/{processes} 4242\n")
         for n in range(1, processes + 1):
             (self.dir / "proc" / str(n)).mkdir()
+
+    def pod(self, ready=True, phase="Running", name="host-1", **restarts):
+        """What the cluster says about the agent host's pod: container restart counts as keyword arguments (default none), or nothing (the file is removed) when ready is None."""
+        path = self.fix / "pod.json"
+        if ready is None:
+            path.unlink(missing_ok=True)
+            return
+        counts = restarts or {"daemon": 0, "t3": 0}
+        path.write_text(json.dumps({"metadata": {"name": name}, "status": {"phase": phase, "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
+                                    "containerStatuses": [{"name": n, "restartCount": c, "ready": ready or n != "daemon"} for n, c in counts.items()]}}))
 
     def settings(self, **body):
         path = self.dir / "settings.json"
@@ -456,6 +467,56 @@ class FeedTest(unittest.TestCase):
         self.assertEqual(rig.once().returncode, 0)
         self.assertIn("The host view cannot be read", rig.lines["view:host"]["title"])
 
+    def test_host_pod(self):
+        rig = self.rig
+        host_keys = lambda: sorted(k for k in rig.lines if k.startswith("host:"))  # noqa: E731
+        rig.once()
+        self.assertEqual((host_keys(), rig.log()[-1]["host"]["pod_error"]), ([], "FileNotFoundError"), "no answer from the cluster: no pod lines, and the log says why")
+        rig.pod(daemon=13, t3=0)
+        rig.once()
+        self.assertEqual((host_keys(), rig.log()[-1]["host"]["pod"]), ([], {"ready": True, "phase": "Running", "restarts": {"daemon": 13, "t3": 0}}),
+                         "the first sight of a pod sets the baseline: old restarts are not news")
+        rig.pod(daemon=13, t3=0)
+        rig.once()
+        self.assertEqual(host_keys(), [])
+        rig.pod(daemon=14, t3=0)
+        rig.once()
+        line = rig.lines["host:restarts"]
+        self.assertEqual((host_keys(), line["kind"], line["check"], line["title"]), (["host:restarts"], "need", "failed", "The agent host restarted daemon (restart 14 in all)"))
+        rig.once()
+        self.assertIn("host:restarts", rig.lines, "it stays while the rise is less than an hour old")
+        memory = rig.state / "status-page" / "host-restarts.json"
+        data = json.loads(memory.read_text())
+        data["containers"]["daemon"]["rose_at"] = "2020-01-01T00:00:00Z"
+        memory.write_text(json.dumps(data))
+        rig.once()
+        self.assertEqual(host_keys(), [], "an hour later it is gone")
+        rig.pod(ready=False, daemon=14, t3=0)
+        rig.once()
+        line = rig.lines["host:pod"]
+        self.assertEqual((host_keys(), line["kind"], line["check"], line["title"]), (["host:pod"], "need", "failed", "The agent host pod is not ready: daemon not ready"))
+        rig.pod(phase="Pending", daemon=14, t3=0)
+        rig.once()
+        self.assertEqual((host_keys(), rig.lines["host:pod"]["title"]), (["host:pod"], "The agent host pod is not ready: Pending"))
+        rig.pod(daemon=14, t3=0)
+        rig.once()
+        self.assertEqual(host_keys(), [], "ready again: the line goes")
+        rig.pod(name="host-2", daemon=0, t3=0)
+        rig.once()
+        self.assertEqual(host_keys(), [], "a replaced pod starts a new baseline, and a count that fell is not a rise")
+        rig.pod(ready=None)
+        rig.once()
+        self.assertEqual(host_keys(), [])
+        rig.pod(daemon=1, t3=0)
+        rig.once()
+        self.assertEqual(host_keys(), [], "a pod that could not be read leaves the memory alone")
+        rig.pod(daemon=2, t3=0)
+        rig.once()
+        self.assertEqual(host_keys(), ["host:restarts"])
+        rig.add_view()
+        rig.once()
+        self.assertEqual([k for k in rig.lines if k.startswith("host:")], ["host:restarts"], "one line for the restarts however many views")
+
     def test_github_reads(self):
         rig = self.rig
         rig.put("gh.json", {f"pr view {n}": "MERGED" for n in range(1, 26)})
@@ -656,6 +717,14 @@ class FeedTest(unittest.TestCase):
         over = lambda load, procs: views_module.host_snapshot({"id": "host"}, now, lambda: {"load1": load, "cpus": cpus, "processes": procs})[0]["lines"]  # noqa: E731
         self.assertEqual((len(over(32, 5000)), len(over(32.1, 5000)), len(over(0, 5001))), (0, 1, 1))
         self.assertFalse(views_module.host_snapshot({"id": "host"}, now, lambda: (_ for _ in ()).throw(OSError("no /proc")))[0]["ok"])
+        # the pod: not a pod is no answer; a pod answer that is not a pod is an error, and the host view still answers
+        self.assertIsNone(views_module.read_pod(account="/nonexistent", env={}))
+        junk = Path(tempfile.mkdtemp(dir=SCRATCH)) / "junk.json"
+        junk.write_text('{"status": {}}')
+        with self.assertRaises(ValueError):
+            views_module.read_pod(override=str(junk))
+        snapshot, numbers = views_module.host_snapshot({"id": "host"}, now, lambda: {"load1": 0, "cpus": cpus, "processes": 1}, lambda: views_module.read_pod(override=str(junk)))
+        self.assertEqual((snapshot["ok"], snapshot["lines"], numbers["pod_error"]), (True, [], "ValueError"))
 
 
     def test_report(self):

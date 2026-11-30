@@ -242,9 +242,27 @@ def read_all(entries, cfg, now, started):
     answers, host = {s["view"]: s for s in read}, None
     for e in entries:
         if e.get("builtin"):
-            answers[e["id"]], numbers = views.read_builtin(e, now, os.environ.get("STATUS_PAGE_PROC") or "/proc")
+            answers[e["id"]], numbers = views.read_builtin(e, now, os.environ.get("STATUS_PAGE_PROC") or "/proc",
+                                                           lambda: views.read_pod(override=os.environ.get("STATUS_PAGE_POD")), restart_memory())
             host = numbers or host
     return [answers[e["id"]] for e in entries], route, host
+
+
+def restart_memory():
+    """The restart counts the last run saw, or None."""
+    try:
+        with open(os.path.join(state_dir(), "host-restarts.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def keep_restart_memory(seen):
+    try:
+        with open(os.path.join(state_dir(), "host-restarts.json"), "w", encoding="utf-8") as f:
+            json.dump(seen, f)
+    except OSError:
+        pass  # the next run sets a new baseline; no restart is shown in the meantime
 
 
 def page_lines(entries, snapshots, now):
@@ -294,6 +312,9 @@ def once():
     pending = [e["id"] for e in listed if e.get("pending")]
     entries = [e for e in listed if not e.get("pending") and e["id"] not in off]
     snapshots, route, host = read_all(entries, cfg, now, started)
+    if host and host.get("pod"):
+        keep_restart_memory(host["seen"])
+    host = {k: v for k, v in host.items() if k != "seen"} if host else host
     lines, per_view = page_lines(entries, snapshots, now)
     refs, wanted = {}, []
     for line in lines:

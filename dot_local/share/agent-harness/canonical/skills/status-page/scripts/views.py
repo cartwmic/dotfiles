@@ -11,8 +11,11 @@ import datetime
 import json
 import os
 import re
+import ssl
 import subprocess
 import time
+import urllib.error
+import urllib.request
 
 VIEW_SECONDS = 8  # each view's own time to answer
 COMPOSER_SLACK_SECONDS = 3  # the composer's own start-up and output on top of that
@@ -20,6 +23,9 @@ PHASE_SECONDS = 18  # the whole read of the views, a composer that hangs include
 STALE_SECONDS = 180
 HOST_LOAD_PER_CPU = 8
 HOST_PROCESSES = 5000
+POD_SECONDS = 3  # the pod read's own time to answer
+RESTART_WINDOW_SECONDS = 3600  # a restart is shown for this long after the feed saw the count rise
+SERVICE_ACCOUNT = "/var/run/secrets/kubernetes.io/serviceaccount"
 VIEW_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 KINDS = {"need", "corrected", "know", "decided", "done", "running", "waiting"}
 LINE_TEXT = ("ws", "time", "detail", "source")
@@ -170,8 +176,75 @@ def read_host(proc="/proc"):
     return {"load1": load1, "cpus": len(os.sched_getaffinity(0)), "processes": sum(1 for n in os.listdir(proc) if n.isdigit())}
 
 
-def host_snapshot(entry, now, reader=read_host):
-    """The built-in view of the host: one `need` line when the agent host is overloaded, else none. Returns (snapshot, the numbers it read, or None)."""
+def read_pod(account=SERVICE_ACCOUNT, env=None, override=None):
+    """The agent host's own pod as the cluster reports it, read with the pod's own service-account token: {name, phase, ready, containers: {name: {restarts, ready}}}.
+    None when this is not a pod (no token or no cluster address). Raises OSError or ValueError when it is a pod and the cluster does not answer. `override` is a file
+    holding the pod's JSON, for tests and proof."""
+    env = os.environ if env is None else env
+    if override:
+        with open(override, encoding="utf-8") as f:
+            pod = json.load(f)
+    else:
+        host, port = env.get("KUBERNETES_SERVICE_HOST"), env.get("KUBERNETES_SERVICE_PORT")
+        if not (host and port and env.get("HOSTNAME") and os.path.exists(os.path.join(account, "token"))):
+            return None
+        with open(os.path.join(account, "token"), encoding="ascii") as f:
+            token = f.read().strip()
+        with open(os.path.join(account, "namespace"), encoding="ascii") as f:
+            namespace = f.read().strip()
+        url = f"https://{host if ':' not in host else '[' + host + ']'}:{port}/api/v1/namespaces/{namespace}/pods/{env['HOSTNAME']}"
+        ctx = ssl.create_default_context(cafile=os.path.join(account, "ca.crt"))
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Authorization": "Bearer " + token}), timeout=POD_SECONDS, context=ctx) as r:
+            pod = json.load(r)
+    try:
+        status = pod["status"]
+        ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in status.get("conditions") or [])
+        containers = {c["name"]: {"restarts": int(c["restartCount"]), "ready": bool(c.get("ready"))} for c in status.get("containerStatuses") or []}
+        return {"name": str(pod["metadata"]["name"]), "phase": str(status["phase"]), "ready": ready, "containers": containers}
+    except (KeyError, TypeError, ValueError) as e:
+        raise ValueError(f"the pod's answer is not a pod: {type(e).__name__}") from e
+
+
+def pod_lines(pod, seen, now):
+    """The lines for the pod (one red `need` for a pod that is not ready, one for a container that restarted within the last hour) and the memory to keep for the next
+    run: {pod name, containers: {name: {count, rose_at}}}. `seen` is that memory from the last run, or None. The first sight of a pod, or of a replaced pod, only sets
+    the baseline: the feed cannot know how many restarts came before it looked."""
+    stamp = now.astimezone(datetime.timezone.utc)
+    lines, kept = [], {"pod": pod["name"], "containers": {}}
+    before = seen.get("containers") if isinstance(seen, dict) and seen.get("pod") == pod["name"] and isinstance(seen.get("containers"), dict) else None
+    for name, c in sorted(pod["containers"].items()):
+        old = before.get(name) if before is not None else None
+        rose = old.get("rose_at") if isinstance(old, dict) else None
+        if isinstance(old, dict) and isinstance(old.get("count"), int) and c["restarts"] > old["count"]:
+            rose = utc_iso(now)
+        kept["containers"][name] = {"count": c["restarts"], "rose_at": rose}
+    if not pod["ready"] or pod["phase"] != "Running":
+        off = sorted(n for n, c in pod["containers"].items() if not c["ready"])
+        lines.append({"key": "host:pod", "kind": "need", "ws": "Agent host", "time": stamp.strftime("%H:%M"),
+                      "title": "The agent host pod is not ready" + (f": {', '.join(off)} not ready" if off else f": {pod['phase']}"),
+                      "detail": f"The cluster reports the pod as {pod['phase']} and not ready.", "tag": "seen",
+                      "source": f"The cluster's record of pod {pod['name']}, read {stamp.strftime('%H:%M')} UTC", "rev": stamp.strftime("pod-%Y%m%d%H"), "check": "failed"})
+    recent = []
+    for name, c in kept["containers"].items():
+        try:
+            fresh = c["rose_at"] and (now - parse_ts(c["rose_at"])).total_seconds() <= RESTART_WINDOW_SECONDS
+        except ValueError:
+            fresh = False
+        if fresh:
+            recent.append((name, c["count"]))
+    if recent:
+        lines.append({"key": "host:restarts", "kind": "need", "ws": "Agent host", "time": stamp.strftime("%H:%M"),
+                      "title": "The agent host restarted " + ", ".join(f"{n} (restart {c} in all)" for n, c in recent),
+                      "detail": f"The restart count of a container rose within the last {RESTART_WINDOW_SECONDS // 60} minutes.", "tag": "seen",
+                      "source": f"The cluster's record of pod {pod['name']}, read {stamp.strftime('%H:%M')} UTC",
+                      "rev": "restarts-" + ",".join(f"{n}{c}" for n, c in recent), "check": "failed"})
+    return lines, kept
+
+
+def host_snapshot(entry, now, reader=read_host, pod_reader=None, seen=None):
+    """The built-in view of the host: one `need` line when the agent host is overloaded, one when its pod is not ready and one when a container restarted, else none.
+    Returns (snapshot, the numbers it read, or None). The numbers carry `pod` (what the cluster said, or None) and `seen` (the restart memory to keep), and `pod_error`
+    when the cluster could not be asked: the pod lines are then missing, not wrong, and the feed's log says why."""
     try:
         host = reader()
     except (OSError, ValueError, IndexError) as e:
@@ -183,11 +256,22 @@ def host_snapshot(entry, now, reader=read_host):
                       "title": f"The agent host is overloaded: load {host['load1']:g} on {host['cpus']} CPUs, {host['processes']} processes",
                       "detail": f"It is overloaded above {HOST_LOAD_PER_CPU} times the CPU count in load or above {HOST_PROCESSES} processes.", "tag": "seen",
                       "source": f"The host's /proc, read {stamp.strftime('%H:%M')} UTC", "rev": stamp.strftime("host-%Y%m%d%H"), "check": "failed"})
+    host = {**host, "pod": None, "seen": seen}
+    if pod_reader:
+        try:
+            pod = pod_reader()
+        except (OSError, ValueError, urllib.error.URLError) as e:
+            host["pod_error"] = type(e).__name__
+        else:
+            if pod:
+                more, host["seen"] = pod_lines(pod, seen, now)
+                lines += more
+                host["pod"] = {"ready": pod["ready"], "phase": pod["phase"], "restarts": {n: c["restarts"] for n, c in pod["containers"].items()}}
     return {"view": entry["id"], "title": entry.get("title") or entry["id"], "read_at": utc_iso(now), "ok": True, "lines": lines}, host
 
 
-def read_builtin(entry, now, proc="/proc"):
+def read_builtin(entry, now, proc="/proc", pod_reader=None, seen=None):
     """A view this file reads itself: today only `host`. Returns (snapshot, the numbers it read or None)."""
     if entry["id"] == "host":
-        return host_snapshot(entry, now, lambda: read_host(proc))
+        return host_snapshot(entry, now, lambda: read_host(proc), pod_reader, seen)
     return failed(entry, "this program has no built-in view of that name", now), None
