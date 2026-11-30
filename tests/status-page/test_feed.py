@@ -31,6 +31,10 @@ import views as views_module  # noqa: E402
 NOW = datetime.datetime.now(datetime.timezone.utc)
 
 
+def iso(moment):
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def stamp(delta=datetime.timedelta()):
     return (NOW - delta).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
@@ -178,9 +182,10 @@ class Rig:
         self.put("gh.json", {})
         self.view([])
         self.proc(load=0.5, processes=40)
+        (self.dir / "tmpvol").mkdir()
         self.env = {"PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "HOME": str(self.home), "XDG_STATE_HOME": str(self.state), "FAKE_FIX": str(self.fix),
                     "COORDINATOR_STATE_DIR": str(self.dir / "coord"), "AGENT_KIT": str(self.dir / "kit"), "STATUS_PAGE_PROC": str(self.dir / "proc"),
-                    "STATUS_PAGE_POD": str(self.fix / "pod.json"),
+                    "STATUS_PAGE_POD": str(self.fix / "pod.json"), "STATUS_PAGE_TMP": str(self.dir / "tmpvol"), "STATUS_PAGE_TMP_LIMIT": "100000",
                     "STATUS_PAGE_BASE": f"http://127.0.0.1:{self.server.server_port}", "STATUS_PAGE_ID": "page1"}
 
     def put(self, name, value):
@@ -217,15 +222,24 @@ class Rig:
         for n in range(1, processes + 1):
             (self.dir / "proc" / str(n)).mkdir()
 
-    def pod(self, ready=True, phase="Running", name="host-1", **restarts):
-        """What the cluster says about the agent host's pod: container restart counts as keyword arguments (default none), or nothing (the file is removed) when ready is None."""
+    def pod(self, ready=True, phase="Running", name="host-1", ended=None, last=None, **restarts):
+        """What the cluster says about the agent host's pod: container restart counts as keyword arguments (default none), or nothing (the file is removed) when ready is
+        None. `last` is how the containers last stopped ({"daemon": ("Error", 75)}); `ended` is a list of other pods of the app that failed, each (name, reason, message, when)."""
         path = self.fix / "pod.json"
         if ready is None:
             path.unlink(missing_ok=True)
             return
         counts = restarts or {"daemon": 0, "t3": 0}
-        path.write_text(json.dumps({"metadata": {"name": name}, "status": {"phase": phase, "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
-                                    "containerStatuses": [{"name": n, "restartCount": c, "ready": ready or n != "daemon"} for n, c in counts.items()]}}))
+        statuses = []
+        for n, c in counts.items():
+            status = {"name": n, "restartCount": c, "ready": ready or n != "daemon"}
+            if last and n in last:
+                status["lastState"] = {"terminated": {"reason": last[n][0], "exitCode": last[n][1]}}
+            statuses.append(status)
+        pod = {"metadata": {"name": name}, "status": {"phase": phase, "conditions": [{"type": "Ready", "status": "True" if ready else "False"}], "containerStatuses": statuses}}
+        gone = [{"metadata": {"name": n}, "status": {"phase": "Failed", "reason": r, "message": m, "conditions": [{"type": "Ready", "status": "False", "lastTransitionTime": w}], "containerStatuses": []}}
+                for n, r, m, w in ended or []]
+        path.write_text(json.dumps({"pod": pod, "others": gone} if gone else pod))
 
     def settings(self, **body):
         path = self.dir / "settings.json"
@@ -517,6 +531,48 @@ class FeedTest(unittest.TestCase):
         rig.once()
         self.assertEqual([k for k in rig.lines if k.startswith("host:")], ["host:restarts"], "one line for the restarts however many views")
 
+    def test_host_pod_reasons(self):
+        rig = self.rig
+        rig.pod(daemon=0, t3=0)
+        rig.once()
+        rig.pod(daemon=1, t3=0, last={"daemon": ("Error", 75)})
+        rig.once()
+        line = rig.lines["host:restarts"]
+        self.assertEqual((line["title"], line["detail"]), ("The agent host restarted daemon (restart 1 in all)", "daemon last stopped: Error, exit 75."))
+        rig.pod(name="host-2", daemon=0, t3=0, ended=[("host-1", "Evicted", 'Usage of EmptyDir volume "tmp"  exceeds the limit "16Gi".', iso(NOW - datetime.timedelta(minutes=5)))])
+        rig.once()
+        line = rig.lines["host:restarts"]
+        self.assertEqual(line["title"], "The agent host pod was evicted and replaced")
+        self.assertIn('Pod host-1 ended at ', line["detail"])
+        self.assertIn('Evicted. Usage of EmptyDir volume "tmp" exceeds the limit "16Gi".', line["detail"], "the cluster's own words, spaces folded")
+        self.assertEqual(rig.log()[-1]["host"]["pod"]["ended"], ["host-1"])
+        rig.pod(name="host-2", daemon=0, t3=0, ended=[("host-1", "Evicted", "old", iso(NOW - datetime.timedelta(hours=2)))])
+        rig.once()
+        self.assertNotIn("host:restarts", rig.lines, "an eviction older than an hour is not news")
+        rig.pod(name="host-2", daemon=0, t3=0, ended=[("host-1", "Evicted", "old", "not a time")])
+        self.assertEqual(rig.once().returncode, 0)
+        self.assertNotIn("host:restarts", rig.lines)
+
+    def test_host_tmp(self):
+        rig = self.rig
+        rig.once()
+        host = rig.log()[-1]["host"]
+        self.assertEqual((host["tmp_bytes"], host["tmp_whole"], "host:tmp" in rig.lines), (0, True, False), "the number is in the log every run")
+        (rig.dir / "tmpvol" / "a" / "b").mkdir(parents=True)
+        (rig.dir / "tmpvol" / "a" / "b" / "big").write_bytes(b"x" * 90000)
+        rig.once()
+        self.assertNotIn("host:tmp", rig.lines, "under the limit")
+        self.assertGreater(rig.log()[-1]["host"]["tmp_bytes"], 0)
+        (rig.dir / "tmpvol" / "more").write_bytes(b"x" * 200000)
+        rig.once()
+        line = rig.lines["host:tmp"]
+        self.assertEqual((line["kind"], line["check"]), ("need", "failed"))
+        self.assertTrue(line["title"].startswith("The agent host's /tmp is filling up: 0.0 GiB of its 16 GiB limit"))
+        self.assertEqual([k for k in rig.lines if k.startswith("host:")], ["host:tmp"], "one line")
+        shutil.rmtree(rig.dir / "tmpvol")
+        self.assertEqual(rig.once().returncode, 0, "no /tmp to read: no line, no failure")
+        self.assertEqual(rig.log()[-1]["host"]["tmp_whole"], False)
+
     def test_github_reads(self):
         rig = self.rig
         rig.put("gh.json", {f"pr view {n}": "MERGED" for n in range(1, 26)})
@@ -725,6 +781,16 @@ class FeedTest(unittest.TestCase):
             views_module.read_pod(override=str(junk))
         snapshot, numbers = views_module.host_snapshot({"id": "host"}, now, lambda: {"load1": 0, "cpus": cpus, "processes": 1}, lambda: views_module.read_pod(override=str(junk)))
         self.assertEqual((snapshot["ok"], snapshot["lines"], numbers["pod_error"]), (True, [], "ValueError"))
+        # /tmp: the tree is walked (the file system's own numbers are the node's), stops over the limit, stops at its time, stays out of links
+        tree = Path(tempfile.mkdtemp(dir=SCRATCH))
+        (tree / "d").mkdir()
+        (tree / "d" / "f").write_bytes(b"x" * 50000)
+        (tree / "link").symlink_to(tree / "d")
+        used, whole = views_module.read_tmp(str(tree))
+        self.assertEqual((whole, 50000 <= used < 120000), (True, True))
+        self.assertEqual(views_module.read_tmp(str(tree), limit=1000)[1], True)
+        self.assertEqual(views_module.read_tmp(str(tree), seconds=-1)[1], False)
+        self.assertEqual(views_module.read_tmp(str(tree / "none")), (0, False))
 
 
     def test_report(self):

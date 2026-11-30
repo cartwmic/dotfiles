@@ -243,7 +243,9 @@ def read_all(entries, cfg, now, started):
     for e in entries:
         if e.get("builtin"):
             answers[e["id"]], numbers = views.read_builtin(e, now, os.environ.get("STATUS_PAGE_PROC") or "/proc",
-                                                           lambda: views.read_pod(override=os.environ.get("STATUS_PAGE_POD")), restart_memory())
+                                                           lambda: views.read_pod(override=os.environ.get("STATUS_PAGE_POD")), restart_memory(),
+                                                           lambda: views.read_tmp(os.environ.get("STATUS_PAGE_TMP") or "/tmp"),
+                                                           int(os.environ.get("STATUS_PAGE_TMP_LIMIT") or views.TMP_WARN_BYTES))
             host = numbers or host
     return [answers[e["id"]] for e in entries], route, host
 

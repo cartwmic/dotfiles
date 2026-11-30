@@ -25,6 +25,9 @@ HOST_LOAD_PER_CPU = 8
 HOST_PROCESSES = 5000
 POD_SECONDS = 3  # the pod read's own time to answer
 RESTART_WINDOW_SECONDS = 3600  # a restart is shown for this long after the feed saw the count rise
+TMP_WARN_BYTES = 8 * 2**30  # the line shows above this much of /tmp
+TMP_LIMIT_GIB = 16  # the pod's limit for the /tmp volume (named in the line; the cluster enforces it)
+TMP_SECONDS = 4  # the most time the walk of /tmp may take
 SERVICE_ACCOUNT = "/var/run/secrets/kubernetes.io/serviceaccount"
 VIEW_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 KINDS = {"need", "corrected", "know", "decided", "done", "running", "waiting"}
@@ -176,39 +179,114 @@ def read_host(proc="/proc"):
     return {"load1": load1, "cpus": len(os.sched_getaffinity(0)), "processes": sum(1 for n in os.listdir(proc) if n.isdigit())}
 
 
+def parse_pod(pod):
+    """One pod record as the feed uses it: {name, phase, ready, reason, message, stopped_at, containers: {name: {restarts, ready, last}}}. `last` is how the container
+    last stopped, as the cluster says ('Error, exit 75'), or ''. `stopped_at` is when the pod last stopped being ready, or ''. Raises ValueError for anything else."""
+    try:
+        status = pod["status"]
+        conditions = status.get("conditions") or []
+        ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions)
+        stopped = next((str(c.get("lastTransitionTime") or "") for c in conditions if c.get("type") == "Ready" and c.get("status") != "True"), "")
+        containers = {}
+        for c in status.get("containerStatuses") or []:
+            end = ((c.get("lastState") or {}).get("terminated")) or {}
+            containers[c["name"]] = {"restarts": int(c["restartCount"]), "ready": bool(c.get("ready")),
+                                     "last": ", ".join(x for x in (str(end.get("reason") or ""), f"exit {end['exitCode']}" if "exitCode" in end else "") if x)}
+        return {"name": str(pod["metadata"]["name"]), "phase": str(status["phase"]), "ready": ready, "reason": str(status.get("reason") or ""),
+                "message": re.sub(r"\s+", " ", str(status.get("message") or "")).strip(), "stopped_at": stopped, "containers": containers}
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise ValueError(f"the pod's answer is not a pod: {type(e).__name__}") from e
+
+
 def read_pod(account=SERVICE_ACCOUNT, env=None, override=None):
-    """The agent host's own pod as the cluster reports it, read with the pod's own service-account token: {name, phase, ready, containers: {name: {restarts, ready}}}.
-    None when this is not a pod (no token or no cluster address). Raises OSError or ValueError when it is a pod and the cluster does not answer. `override` is a file
-    holding the pod's JSON, for tests and proof."""
+    """The agent host's own pod as the cluster reports it (see parse_pod), read with the pod's own service-account token, plus `failed`: the other pods of the same
+    app that ended (an evicted pod stays in the cluster's record and is the only place the reason is kept). None when this is not a pod (no token or no cluster
+    address). Raises OSError or ValueError when it is a pod and the cluster does not answer; a failure to list the other pods only leaves `failed` empty.
+    `override` is a file holding the pod's JSON, or {"pod": ..., "others": [...]}, for tests and proof."""
     env = os.environ if env is None else env
+    others = []
     if override:
         with open(override, encoding="utf-8") as f:
             pod = json.load(f)
+        if "pod" in pod:
+            pod, others = pod["pod"], pod.get("others") or []
     else:
         host, port = env.get("KUBERNETES_SERVICE_HOST"), env.get("KUBERNETES_SERVICE_PORT")
-        if not (host and port and env.get("HOSTNAME") and os.path.exists(os.path.join(account, "token"))):
+        if not (host and port and os.path.exists(os.path.join(account, "token"))):
             return None
         with open(os.path.join(account, "token"), encoding="ascii") as f:
             token = f.read().strip()
         with open(os.path.join(account, "namespace"), encoding="ascii") as f:
             namespace = f.read().strip()
-        url = f"https://{host if ':' not in host else '[' + host + ']'}:{port}/api/v1/namespaces/{namespace}/pods/{env['HOSTNAME']}"
         ctx = ssl.create_default_context(cafile=os.path.join(account, "ca.crt"))
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"Authorization": "Bearer " + token}), timeout=POD_SECONDS, context=ctx) as r:
-            pod = json.load(r)
+        root = f"https://{host if ':' not in host else '[' + host + ']'}:{port}/api/v1/namespaces/{namespace}/pods"
+
+        def get(url):
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"Authorization": "Bearer " + token}), timeout=POD_SECONDS, context=ctx) as r:
+                return json.load(r)
+        if not env.get("HOSTNAME"):
+            return None
+        pod = get(f"{root}/{env['HOSTNAME']}")
+        app = ((pod.get("metadata") or {}).get("labels") or {}).get("app")
+        if isinstance(app, str) and re.match(r"^[\w.-]+$", app):
+            try:
+                others = get(f"{root}?labelSelector=app%3D{app}")["items"]
+            except (OSError, ValueError, KeyError, TypeError):
+                others = []
+    mine = parse_pod(pod)
+    failed = []
+    for o in others if isinstance(others, list) else []:
+        try:
+            other = parse_pod(o)
+        except ValueError:
+            continue
+        if other["name"] != mine["name"] and other["phase"] == "Failed":
+            failed.append(other)
+    return {**mine, "failed": failed}
+
+
+def read_tmp(path="/tmp", seconds=TMP_SECONDS, limit=TMP_WARN_BYTES):
+    """The disk /tmp's tree uses, in bytes, and whether the count is whole: (bytes, complete). The volume is not its own file system's only tenant, so the
+    file system's own numbers (statvfs) are the node's, not the volume's, and the tree is walked. The walk stops at once when it is over `limit` (the answer is then
+    'over', which is all that is asked) and after `seconds`; then it is not whole and the count is what was seen. Stays on the one file system, follows no links."""
+    deadline = time.monotonic() + seconds
     try:
-        status = pod["status"]
-        ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in status.get("conditions") or [])
-        containers = {c["name"]: {"restarts": int(c["restartCount"]), "ready": bool(c.get("ready"))} for c in status.get("containerStatuses") or []}
-        return {"name": str(pod["metadata"]["name"]), "phase": str(status["phase"]), "ready": ready, "containers": containers}
-    except (KeyError, TypeError, ValueError) as e:
-        raise ValueError(f"the pod's answer is not a pod: {type(e).__name__}") from e
+        device = os.stat(path).st_dev
+    except OSError:
+        return 0, False
+    total, stack = 0, [path]
+    while stack:
+        if total > limit:
+            return total, True
+        if time.monotonic() > deadline:
+            return total, False
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    total += st.st_blocks * 512
+                    if e.is_dir(follow_symlinks=False) and st.st_dev == device:
+                        stack.append(e.path)
+        except OSError:
+            continue
+    return total, True
+
+
+def stopped_recently(text, now):
+    try:
+        return (now - parse_ts(text)).total_seconds() <= RESTART_WINDOW_SECONDS
+    except (ValueError, TypeError):
+        return False
 
 
 def pod_lines(pod, seen, now):
-    """The lines for the pod (one red `need` for a pod that is not ready, one for a container that restarted within the last hour) and the memory to keep for the next
-    run: {pod name, containers: {name: {count, rose_at}}}. `seen` is that memory from the last run, or None. The first sight of a pod, or of a replaced pod, only sets
-    the baseline: the feed cannot know how many restarts came before it looked."""
+    """The lines for the pod (one red `need` for a pod that is not ready, one for a restart within the last hour) and the memory to keep for the next run: {pod name,
+    containers: {name: {count, rose_at}}}. `seen` is that memory from the last run, or None. A restart is a container whose count rose since the last run, or another pod
+    of the app that ended (an eviction) within the hour; the cluster's reason for each goes in the line's detail. The first sight of a pod, or of a replaced pod, only
+    sets the baseline for the counts: the feed cannot know how many restarts came before it looked."""
     stamp = now.astimezone(datetime.timezone.utc)
     lines, kept = [], {"pod": pod["name"], "containers": {}}
     before = seen.get("containers") if isinstance(seen, dict) and seen.get("pod") == pod["name"] and isinstance(seen.get("containers"), dict) else None
@@ -218,30 +296,27 @@ def pod_lines(pod, seen, now):
         if isinstance(old, dict) and isinstance(old.get("count"), int) and c["restarts"] > old["count"]:
             rose = utc_iso(now)
         kept["containers"][name] = {"count": c["restarts"], "rose_at": rose}
+    source = f"The cluster's record of pod {pod['name']}, read {stamp.strftime('%H:%M')} UTC"
     if not pod["ready"] or pod["phase"] != "Running":
         off = sorted(n for n, c in pod["containers"].items() if not c["ready"])
         lines.append({"key": "host:pod", "kind": "need", "ws": "Agent host", "time": stamp.strftime("%H:%M"),
                       "title": "The agent host pod is not ready" + (f": {', '.join(off)} not ready" if off else f": {pod['phase']}"),
-                      "detail": f"The cluster reports the pod as {pod['phase']} and not ready.", "tag": "seen",
-                      "source": f"The cluster's record of pod {pod['name']}, read {stamp.strftime('%H:%M')} UTC", "rev": stamp.strftime("pod-%Y%m%d%H"), "check": "failed"})
-    recent = []
-    for name, c in kept["containers"].items():
-        try:
-            fresh = c["rose_at"] and (now - parse_ts(c["rose_at"])).total_seconds() <= RESTART_WINDOW_SECONDS
-        except ValueError:
-            fresh = False
-        if fresh:
-            recent.append((name, c["count"]))
-    if recent:
-        lines.append({"key": "host:restarts", "kind": "need", "ws": "Agent host", "time": stamp.strftime("%H:%M"),
-                      "title": "The agent host restarted " + ", ".join(f"{n} (restart {c} in all)" for n, c in recent),
-                      "detail": f"The restart count of a container rose within the last {RESTART_WINDOW_SECONDS // 60} minutes.", "tag": "seen",
-                      "source": f"The cluster's record of pod {pod['name']}, read {stamp.strftime('%H:%M')} UTC",
-                      "rev": "restarts-" + ",".join(f"{n}{c}" for n, c in recent), "check": "failed"})
+                      "detail": f"The cluster reports the pod as {pod['phase']} and not ready." + (f" Reason: {pod['reason']}. {pod['message']}".rstrip() if pod["reason"] else ""),
+                      "tag": "seen", "source": source, "rev": stamp.strftime("pod-%Y%m%d%H"), "check": "failed"})
+    recent = [(n, c["count"]) for n, c in kept["containers"].items() if c["rose_at"] and stopped_recently(c["rose_at"], now)]
+    gone = [o for o in pod.get("failed") or [] if stopped_recently(o["stopped_at"], now)]
+    if recent or gone:
+        why = [f"Pod {o['name']} ended at {o['stopped_at'][11:16]} UTC: {o['reason'] or o['phase']}. {o['message']}".rstrip() for o in gone]
+        why += [f"{n} last stopped: {pod['containers'][n]['last']}." for n, _ in recent if pod["containers"][n]["last"]]
+        title = ("The agent host pod was " + (gone[0]["reason"].lower() or "stopped") + " and replaced" if gone else "The agent host restarted") \
+            + ("; " if gone and recent else " " if recent else "") + ", ".join(f"{n} (restart {c} in all)" for n, c in recent)
+        lines.append({"key": "host:restarts", "kind": "need", "ws": "Agent host", "time": stamp.strftime("%H:%M"), "title": title,
+                      "detail": " ".join(why) or f"The restart count of a container rose within the last {RESTART_WINDOW_SECONDS // 60} minutes.", "tag": "seen", "source": source,
+                      "rev": "restarts-" + ",".join(f"{n}{c}" for n, c in recent) + "".join("-" + o["name"] for o in gone), "check": "failed"})
     return lines, kept
 
 
-def host_snapshot(entry, now, reader=read_host, pod_reader=None, seen=None):
+def host_snapshot(entry, now, reader=read_host, pod_reader=None, seen=None, tmp_reader=None, tmp_limit=TMP_WARN_BYTES):
     """The built-in view of the host: one `need` line when the agent host is overloaded, one when its pod is not ready and one when a container restarted, else none.
     Returns (snapshot, the numbers it read, or None). The numbers carry `pod` (what the cluster said, or None) and `seen` (the restart memory to keep), and `pod_error`
     when the cluster could not be asked: the pod lines are then missing, not wrong, and the feed's log says why."""
@@ -257,6 +332,15 @@ def host_snapshot(entry, now, reader=read_host, pod_reader=None, seen=None):
                       "detail": f"It is overloaded above {HOST_LOAD_PER_CPU} times the CPU count in load or above {HOST_PROCESSES} processes.", "tag": "seen",
                       "source": f"The host's /proc, read {stamp.strftime('%H:%M')} UTC", "rev": stamp.strftime("host-%Y%m%d%H"), "check": "failed"})
     host = {**host, "pod": None, "seen": seen}
+    if tmp_reader:
+        used, whole = tmp_reader()
+        host.update(tmp_bytes=used, tmp_whole=whole)
+        if used > tmp_limit:
+            stamp = now.astimezone(datetime.timezone.utc)
+            lines.append({"key": "host:tmp", "kind": "need", "ws": "Agent host", "time": stamp.strftime("%H:%M"),
+                          "title": f"The agent host's /tmp is filling up: {used / 2**30:.1f} GiB of its {TMP_LIMIT_GIB} GiB limit",
+                          "detail": f"Going over the limit evicts the pod and ends every session. This line shows above {tmp_limit / 2**30:g} GiB.", "tag": "seen",
+                          "source": f"The disk use of /tmp, read {stamp.strftime('%H:%M')} UTC", "rev": stamp.strftime("tmp-%Y%m%d%H"), "check": "failed"})
     if pod_reader:
         try:
             pod = pod_reader()
@@ -266,12 +350,13 @@ def host_snapshot(entry, now, reader=read_host, pod_reader=None, seen=None):
             if pod:
                 more, host["seen"] = pod_lines(pod, seen, now)
                 lines += more
-                host["pod"] = {"ready": pod["ready"], "phase": pod["phase"], "restarts": {n: c["restarts"] for n, c in pod["containers"].items()}}
+                host["pod"] = {"ready": pod["ready"], "phase": pod["phase"], "restarts": {n: c["restarts"] for n, c in pod["containers"].items()},
+                               **({"ended": [o["name"] for o in pod.get("failed") or []]} if pod.get("failed") else {})}
     return {"view": entry["id"], "title": entry.get("title") or entry["id"], "read_at": utc_iso(now), "ok": True, "lines": lines}, host
 
 
-def read_builtin(entry, now, proc="/proc", pod_reader=None, seen=None):
+def read_builtin(entry, now, proc="/proc", pod_reader=None, seen=None, tmp_reader=None, tmp_limit=TMP_WARN_BYTES):
     """A view this file reads itself: today only `host`. Returns (snapshot, the numbers it read or None)."""
     if entry["id"] == "host":
-        return host_snapshot(entry, now, lambda: read_host(proc), pod_reader, seen)
+        return host_snapshot(entry, now, lambda: read_host(proc), pod_reader, seen, tmp_reader, tmp_limit)
     return failed(entry, "this program has no built-in view of that name", now), None
