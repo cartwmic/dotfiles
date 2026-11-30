@@ -619,13 +619,22 @@ class SignalTest(Base):
                     (self.e.fake / n).unlink(missing_ok=True)
                 self.e.stamp.unlink(missing_ok=True)
 
+    def kill_leftover_job(self):
+        """Whatever a failed subtest left of the job: a TERM-deaf process holds the lock and the pipes for the rest of its 60 s, and every later
+        subtest then fails on it (a busy lock, exit 75, and a survivor) instead of on its own account."""
+        subprocess.run(["pkill", "-KILL", "-f", str(self.e.bin / "qmd")], check=False)
+        until(lambda: subprocess.run(["pgrep", "-f", str(self.e.bin / "qmd")], capture_output=True).returncode != 0, 5)
+
     def test_a_signal_at_any_moment_of_startup_leaves_nothing_running(self):
         for delay in (0, 0.02, 0.05, 0.1, 0.2, 0.4):
             with self.subTest(delay=delay):
                 p = self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_DEAF="1", QMD_REFRESH_GRACE="1")
                 time.sleep(delay)
                 p.send_signal(signal.SIGTERM)
-                p.communicate(timeout=30)
+                try:
+                    p.communicate(timeout=30)
+                finally:
+                    self.kill_leftover_job()   # a survivor holds the pipes: free them, or the next subtest starts on a busy lock
                 self.assertIn(p.returncode, (143, -signal.SIGTERM))
                 self.assertTrue(until(lambda: subprocess.run(["pgrep", "-f", str(self.e.bin / "qmd")], capture_output=True).returncode != 0, 8),
                                 "a job process survived")
@@ -633,6 +642,22 @@ class SignalTest(Base):
                 for n in ("calls", "qmd.pid"):
                     (self.e.fake / n).unlink(missing_ok=True)
                 self.e.stamp.unlink(missing_ok=True)
+
+    def test_a_ps_that_lists_nothing_does_not_end_the_stop_before_the_kill(self):
+        """The stop asks ps whether the job still runs. A ps that failed (no fork to run it, a signal) lists nothing, which read as "nothing runs":
+        the stop ended with no KILL, exited, and a TERM-deaf job went on holding the pipes and the lock (the CI flake of this test)."""
+        ps = subprocess.run(["sh", "-c", "command -v ps"], capture_output=True, text=True).stdout.strip()
+        (self.e.bin / "ps").write_text('#!/bin/sh\n[ -e "$FAKE/failps" ] && exit 1\nexec %s "$@"\n' % ps)
+        (self.e.bin / "ps").chmod(0o755)
+        p, qpid = self.start_embed(FAKE_QMD_DEAF="1")
+        (self.e.fake / "failps").write_text("x")   # from here every ps lists nothing
+        p.send_signal(signal.SIGTERM)
+        try:
+            p.communicate(timeout=20)
+        finally:
+            self.kill_leftover_job()
+        self.assertEqual(p.returncode, 143)
+        self.assertFalse(alive(qpid), "the TERM-deaf job survived the stop")
 
     def test_a_stop_runs_few_commands(self):
         """Every ps and pgrep the stop runs is a fork, and on a loaded machine a fork is slow, so the stop must not run many. It once ran
