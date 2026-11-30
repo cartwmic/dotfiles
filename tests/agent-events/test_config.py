@@ -12,11 +12,14 @@ import re
 import shutil
 import subprocess
 import tempfile
+import sys
 import unittest
 import urllib.parse
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 PLIST = REPO / "Library/LaunchAgents/local.agent-events.plist.tmpl"
 LOADER = REPO / "run_onchange_after_70_agent_events_launchd.sh.tmpl"
 IGNORE = REPO / ".chezmoiignore"
@@ -31,7 +34,7 @@ WORK = "axon-work-computer"
 
 
 class Chezmoi:
-    """chezmoi against the repo with a minimal config (no hooks), extra local data as YAML lines, and a throwaway HOME."""
+    """chezmoi against the repo's source copy (tests/support/source_tree.py: downloads nothing) with a minimal config (no hooks), extra local data as YAML lines, and a throwaway HOME."""
 
     def __init__(self, profile="personal", data=""):
         self.tmp = tempfile.TemporaryDirectory()
@@ -39,13 +42,13 @@ class Chezmoi:
         (self.home / "Library/LaunchAgents").mkdir(parents=True)
         self.cfg = Path(self.tmp.name) / "chezmoi.yaml"
         self.set(profile, data)
-        self.env = dict(os.environ, HOME=str(self.home))
+        self.env = source_tree.chezmoi_env(self.home)
 
     def set(self, profile="personal", data=""):
         self.cfg.write_text("data:\n  profile: %s\n%s" % (profile, "".join("  %s\n" % l for l in data.splitlines())))
 
     def run(self, *args, stdin=None, check=True):
-        r = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(self.cfg), "--config-format", "yaml",
+        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(self.cfg), "--config-format", "yaml",
                             "--destination", str(self.home), "--no-tty", *args],
                            input=stdin, capture_output=True, text=True, env=self.env, timeout=120)
         if check and r.returncode:

@@ -17,6 +17,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 ZSHENV = ROOT / "dot_zshenv"
 CONFIG = ROOT / "dot_config/agent-docker/config.json"
 ZSH = shutil.which("zsh")
@@ -105,9 +107,9 @@ class ApplyTest(unittest.TestCase):
         (home / ".docker/contexts/meta/abc/meta.json").write_text('{"Name":"desktop-linux"}')
         cfg = tmp / "chezmoi.yaml"
         cfg.write_text("data:\n  profile: %s\n" % profile)
-        subprocess.run([CHEZMOI, "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
+        subprocess.run([CHEZMOI, "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
                         "apply", "--exclude=scripts", "--no-tty", *[str(home / t) for t in targets]],
-                       env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=120, check=True)
+                       env=source_tree.chezmoi_env(home), capture_output=True, text=True, timeout=120, check=True)
         return home
 
     def test_personal_gets_the_config_and_links_that_resolve(self):
@@ -127,8 +129,8 @@ class ApplyTest(unittest.TestCase):
         home = self.apply("axon-work-computer", ".zshenv")
         self.assertFalse((home / ".config/agent-docker").exists())
         cfg = home.parent / "chezmoi.yaml"
-        managed = subprocess.run([CHEZMOI, "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
-                                  "managed"], env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=120, check=True).stdout
+        managed = subprocess.run([CHEZMOI, "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
+                                  "managed"], env=source_tree.chezmoi_env(home), capture_output=True, text=True, timeout=120, check=True).stdout
         self.assertNotIn("agent-docker", managed)
         env = {"HOME": str(home), "PATH": os.environ["PATH"], "T3CODE_THREAD_ID": "t"}
         out = subprocess.run([ZSH, "-c", 'printf "%s" "${DOCKER_CONFIG-unset}"'], env=env, capture_output=True, text=True, timeout=30).stdout

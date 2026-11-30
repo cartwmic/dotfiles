@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 XDG_FILE = ".config/pnpm/config.yaml"
 LIB_FILE = "Library/Preferences/pnpm/config.yaml"
 STORE = "/Volumes/Workshop/macbook/pnpm-store"
@@ -25,9 +27,9 @@ def managed(profile):
         home.mkdir()
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text("data:\n  profile: %s\n" % profile)
-        r = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml",
+        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml",
                             "--destination", str(home), "managed"],
-                           capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), timeout=120)
+                           capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
     if r.returncode:
         raise AssertionError("chezmoi managed (%s) failed: %s" % (profile, r.stderr))
     return set(r.stdout.split())
