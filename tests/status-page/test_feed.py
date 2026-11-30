@@ -395,13 +395,16 @@ class FeedTest(unittest.TestCase):
         rig = self.rig
         fresh, old = stamp(datetime.timedelta(minutes=10)), stamp(datetime.timedelta(hours=5))
         def w(i, name, **kw):
-            return {"id": i, "name": name, "status": "active", "hidden_at": None, "pane": f"t3:{i}", "state": f"State of {name}.", "updated_at": fresh, **kw}
+            return {"id": i, "name": name, "status": "active", "hidden_at": None, "pane": f"t3:{i}", "state": f"State of {name}.", "last_seen": fresh, "updated_at": fresh, **kw}
         rig.put("asks.json", [])
-        rig.put("workstreams.json", [w(1, "Lead A"), w(2, "Lead B", updated_at=old), w(3, "Lead C", pane=None), w(4, "Lead D", status="parked"), w(5, "Lead E", hidden_at=old),
-                                     w(6, "Lead F", state=""), w(7, "Lead G"), w(8, "Lead H", state="x " * 400)])
-        rig.put("owner.json", [dict(olrow(1, "running", sentence="Lead G's own line."), workstream="Lead G", at=stamp(datetime.timedelta(minutes=1)))])
+        rig.put("workstreams.json", [w(1, "Lead A"), w(2, "Lead B", last_seen=old), w(3, "Lead C", pane=None), w(4, "Lead D", status="parked"), w(5, "Lead E", hidden_at=old),
+                                     w(6, "Lead F", state=""), w(7, "Lead G"), w(8, "Lead H", state="x " * 400),
+                                     w(9, "Lead I", last_seen=old), w(10, "Lead J", pane=None, conversation="t3:j"), w(11, "Lead K")])
+        rig.put("owner.json", [dict(olrow(1, "running", sentence="Lead G's own line."), workstream="Lead G", at=stamp(datetime.timedelta(minutes=1))),
+                               dict(olrow(2, "running", sentence="Lead K's old line."), workstream="Lead K", at=stamp(datetime.timedelta(minutes=50)))])
         self.assertEqual(rig.once().returncode, 0)
-        self.assertEqual(sorted(k for k in rig.lines if k.startswith("ws:")), ["ws:1", "ws:8"], "only a live lead with a fresh report and no owner line of its own")
+        self.assertEqual(sorted(k for k in rig.lines if k.startswith("ws:")), ["ws:1", "ws:10", "ws:11", "ws:8"],
+                         "only a live lead (a pane or a conversation) with a fresh report and no owner line since it; a rename or unpark (a fresh updated_at, an old last_seen) shows nothing")
         line = rig.lines["ws:1"]
         self.assertEqual((line["kind"], line["tag"], line["ws"], line["title"]), ("running", "reported", "Lead A", "State of Lead A."))
         self.assertIn("not checked live", line["source"])
@@ -409,7 +412,7 @@ class FeedTest(unittest.TestCase):
         self.assertIn("ol:1", rig.lines)
         # a new report is a new revision; the list cannot be read: no lead lines, nothing else breaks
         before = line["rev"]
-        rig.put("workstreams.json", [w(1, "Lead A", updated_at=stamp(datetime.timedelta(minutes=2)))])
+        rig.put("workstreams.json", [w(1, "Lead A", last_seen=stamp(datetime.timedelta(minutes=2)))])
         rig.once()
         self.assertNotEqual(rig.lines["ws:1"]["rev"], before)
         (rig.fix / "workstreams.json").unlink()

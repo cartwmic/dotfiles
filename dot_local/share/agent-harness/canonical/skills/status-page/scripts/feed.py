@@ -111,7 +111,7 @@ def paused_workstreams(rows):
 
 def lead_line(w, owner_rows, now):
     """A running lead with no owner line of its own: its last state report in the ledger is where it stands. Silent when the report is older than LEAD_FRESH_MINUTES."""
-    stamp = w.get("updated_at") or w.get("last_seen")
+    stamp = w.get("last_seen")  # set only by a state report or an upsert; updated_at also moves on rename, unpark and reopen
     state, reported = re.sub(r"\s+", " ", w.get("state") or "").strip(), parse_ts(stamp) if stamp else None
     if w.get("status") != "active" or w.get("hidden_at") or not (w.get("pane") or w.get("conversation")) or not state or not reported:
         return None
@@ -120,7 +120,7 @@ def lead_line(w, owner_rows, now):
     if any(r.get("workstream") == w["name"] and r.get("kind") in ("running", "waiting") and parse_ts(r["at"]) >= reported for r in owner_rows):
         return None
     return {"key": f"ws:{w['id']}", "kind": "running", "ws": w["name"], "time": when(reported, now), "title": state if len(state) <= 240 else state[:237] + "...", "detail": "", "tag": "reported",
-            "source": f"The lead's last state report in the ledger, {clock(reported)} UTC; not checked live", "rev": digest("ws", w["id"], w.get("updated_at"))}
+            "source": f"The lead's last state report in the ledger, {clock(reported)} UTC; not checked live", "rev": digest("ws", w["id"], w.get("last_seen"))}
 
 
 def ask_line(a, now, paused=None):
