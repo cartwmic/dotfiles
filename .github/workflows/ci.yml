@@ -219,28 +219,125 @@ jobs:
           "$HOME/.local/bin/mise" --version
       # Includes one expectedFailure (termux palette extra-keys label).
       - name: Mise task tests
-        run: python3 -m unittest discover -s tests/mise -v
+        run: python3 -m unittest discover --durations 40 -s tests/mise -v
       - name: Instances scratch-HOME apply proof (stub launchctl, exact call lists)
-        run: python3 -m unittest discover -s tests/instances -v
+        run: python3 -m unittest discover --durations 40 -s tests/instances -v
       - name: Work-Mac adoption script (scratch HOME, real chezmoi and git, stub launchctl)
-        run: python3 -m unittest discover -s tests/work-mac-instances -v
+        run: python3 -m unittest discover --durations 40 -s tests/work-mac-instances -v
       - name: LaunchAgent reload helper (wait for the bootout, retry the bootstrap; fake launchctl, real chezmoi)
-        run: python3 -m unittest discover -s tests/launchd-reload -v
+        run: python3 -m unittest discover --durations 40 -s tests/launchd-reload -v
       - name: Spotlight-off script (fake mdutil)
-        run: python3 -m unittest discover -s tests/spotlight-workshop -v
+        run: python3 -m unittest discover --durations 40 -s tests/spotlight-workshop -v
       - name: Agent scratch on Workshop (create script included; the rest as on Linux)
-        run: python3 -m unittest discover -s tests/agent-scratch -v
+        run: python3 -m unittest discover --durations 40 -s tests/agent-scratch -v
       - name: agent-events gates and load script on macOS (managed sets per profile, stub launchctl)
-        run: python3 -m unittest discover -s tests/agent-events -v
+        run: python3 -m unittest discover --durations 40 -s tests/agent-events -v
       - name: Profile coverage table, macOS-only rows included
-        run: python3 -m unittest discover -s tests/profiles -v
+        run: python3 -m unittest discover --durations 40 -s tests/profiles -v
       - name: T3 hub provider instances, apply on and off in a scratch HOME (real chezmoi and jq)
-        run: python3 -m unittest discover -s tests/t3-hub -v
+        run: python3 -m unittest discover --durations 40 -s tests/t3-hub -v
       - name: CLIProxy hub as the default, real apply of the three targets in a scratch HOME (real chezmoi and jq)
-        run: python3 -m unittest discover -s tests/hub -v
+        run: python3 -m unittest discover --durations 40 -s tests/hub -v
       - name: pnpm store-dir on Workshop (managed sets per profile; real pnpm is not installed here)
-        run: python3 -m unittest discover -s tests/pnpm-store -v
+        run: python3 -m unittest discover --durations 40 -s tests/pnpm-store -v
       - name: Agent browser render on macOS (MCP entry and launcher present on both profiles)
-        run: python3 -m unittest discover -s tests/agent-browser -v
+        run: python3 -m unittest discover --durations 40 -s tests/agent-browser -v
       - name: Agent docker config on macOS (real apply in a scratch HOME on both profiles, real chezmoi)
-        run: python3 -m unittest discover -s tests/agent-docker -v
+        run: python3 -m unittest discover --durations 40 -s tests/agent-docker -v
+
+  mise-coverage:
+    runs-on: macos-15
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.run == '' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install chezmoi and mise (pinned to the dev-machine versions)
+        run: |
+          set -euo pipefail
+          scripts/ci-install-tool.sh chezmoi
+          scripts/ci-install-tool.sh mise
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/chezmoi" --version
+          "$HOME/.local/bin/mise" --version
+      - name: Python coverage over every mise-tests suite (subprocesses included)
+        run: |
+          python3 -m pip install -q coverage
+          mkdir -p "$GITHUB_WORKSPACE/.cov"
+          cat > "$GITHUB_WORKSPACE/.coveragerc" <<EOF
+          [run]
+          branch = True
+          parallel = True
+          data_file = $GITHUB_WORKSPACE/.cov/.coverage
+          source = $GITHUB_WORKSPACE
+          omit =
+              */tests/*
+              */.hill-climb/*
+              */.cov/*
+          EOF
+          sp=$(python3 -c 'import site;print(site.getsitepackages()[0])')
+          echo 'import coverage; coverage.process_startup()' > "$sp/zz_cov.pth"
+          export COVERAGE_PROCESS_START="$GITHUB_WORKSPACE/.coveragerc"
+          for d in mise instances work-mac-instances launchd-reload spotlight-workshop agent-scratch agent-events profiles t3-hub hub pnpm-store agent-browser agent-docker; do
+            echo "=== suite tests/$d"
+            python3 -m coverage run -m unittest discover -s tests/$d || echo "SUITE-FAILED tests/$d"
+          done
+          python3 -m coverage combine
+          python3 -m coverage json -o "$GITHUB_WORKSPACE/cov.json"
+          python3 - <<'PY'
+          import json
+          d=json.load(open("cov.json"))
+          print("COVERAGE-TOTAL", d["totals"]["covered_lines"], d["totals"]["num_statements"], d["totals"]["covered_branches"], d["totals"]["num_branches"])
+          for f,v in sorted(d["files"].items()):
+              t=v["summary"]
+              print("COV %s %d %d %d %d"%(f,t["covered_lines"],t["num_statements"],t["covered_branches"],t["num_branches"]))
+          for f,v in sorted(d["files"].items()):
+              print("MISSING %s %s"%(f,",".join(map(str,v["missing_lines"]))))
+          PY
+      - name: Keep coverage json
+        uses: actions/upload-artifact@v7
+        with:
+          name: baseline-coverage
+          path: cov.json
+
+  mise-holdout:
+    runs-on: macos-15
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.run == '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - "tests/t3-hub"
+          - "tests/agent-browser"
+          - "tests/work-mac-instances"
+          - "tests/instances|tests/mise|tests/launchd-reload|tests/spotlight-workshop|tests/pnpm-store"
+          - "tests/agent-events|tests/profiles|tests/agent-scratch|tests/hub|tests/agent-docker"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install chezmoi and mise (pinned to the dev-machine versions)
+        run: |
+          set -euo pipefail
+          scripts/ci-install-tool.sh chezmoi
+          scripts/ci-install-tool.sh mise
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/chezmoi" --version
+          "$HOME/.local/bin/mise" --version
+      - name: Mutant holdout on macOS (baseline kill set)
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          cd .hill-climb/mac-tests/holdout
+          ids=$(awk -F'\t' -v re="$GROUP" '$3 ~ re {print $1}' index.tsv | tr '\n' ' ')
+          echo "IDS: $ids"
+          HOLDOUT_TIMEOUT=600 HOLDOUT_OUT="$RUNNER_TEMP/holdout.txt" bash run.sh $ids || true
+          cat "$RUNNER_TEMP/holdout.txt"

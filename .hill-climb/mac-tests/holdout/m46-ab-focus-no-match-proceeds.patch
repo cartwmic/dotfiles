@@ -1,0 +1,12 @@
+diff --git a/dot_local/bin/executable_agent-chrome b/dot_local/bin/executable_agent-chrome
+--- a/dot_local/bin/executable_agent-chrome
++++ b/dot_local/bin/executable_agent-chrome
+@@ -181,7 +181,7 @@
+     if t.get("type") == "page" and part in t.get("url", ""):
+         print("%s\t%s" % (t["id"], t["url"]))' "$PART") || { log ERROR "could not read the target list from port $PORT"; exit 1; }
+   count=$(printf '%s' "$matches" | grep -c . || true)
+-  if [ "$count" -ne 1 ]; then
++  if [ "$count" -gt 1 ]; then
+     log ERROR "$count pages contain \"$PART\" (need exactly one); open pages:"
+     printf '%s' "$list" | python3 -c '
+ import json, sys
