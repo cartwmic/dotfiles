@@ -400,12 +400,12 @@ def host_snapshot(entry, now, reader=read_host, pod_reader=None, seen=None, tmp_
                       "detail": f"It is overloaded above {HOST_LOAD_PER_CPU} times the CPU count in load or above {HOST_PROCESSES} processes.", "tag": "seen",
                       "source": f"The host's /proc, read {stamp.strftime('%H:%M')} UTC", "rev": stamp.strftime("host-%Y%m%d%H"), "check": "failed"})
     host = {**host, "pod": None, "seen": seen}
+    about_daemon = []
     if daemon_reader:
         started = daemon_reader()
         host["daemon_started"] = utc_iso(started) if started else None
         if started:
-            more, kept = daemon_lines(started, seen, now)
-            lines += more
+            about_daemon, kept = daemon_lines(started, seen, now)
             host["seen"] = {**(seen if isinstance(seen, dict) else {}), "daemon": kept}
     if tmp_reader:
         used, whole = tmp_reader()
@@ -426,10 +426,11 @@ def host_snapshot(entry, now, reader=read_host, pod_reader=None, seen=None, tmp_
                 host["pod_error"] = "not a pod" + (f" ({pod_lacks()})" if pod_lacks and pod_lacks() else "")
             else:
                 more, kept = pod_lines(pod, seen, now)
-                lines += [l for l in more if not (l["key"] == "host:restarts" and any(x["key"] == "host:restarts" for x in lines))]
+                lines += more
                 host["seen"] = {**kept, **({"daemon": host["seen"]["daemon"]} if isinstance(host["seen"], dict) and "daemon" in host["seen"] else {})}
                 host["pod"] = {"ready": pod["ready"], "phase": pod["phase"], "restarts": {n: c["restarts"] for n, c in pod["containers"].items()},
                                **({"ended": [o["name"] for o in pod.get("failed") or []]} if pod.get("failed") else {})}
+    lines += [l for l in about_daemon if all(x["key"] != l["key"] for x in lines)]  # one `host:restarts` line: the pod's, which knows the container and why, wins
     return {"view": entry["id"], "title": entry.get("title") or entry["id"], "read_at": utc_iso(now), "ok": True, "lines": lines}, host
 
 

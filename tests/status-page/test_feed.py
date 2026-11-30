@@ -675,6 +675,24 @@ class FeedTest(unittest.TestCase):
         self.assertEqual(views_module.read_daemon_start(str(rig.dir / "coord"), str(rig.dir / "proc"), ticks=100), later)
         self.assertIsNone(views_module.read_daemon_start(str(rig.dir / "nowhere"), str(rig.dir / "proc")))
 
+    def test_the_daemon_restart_and_the_pod_read_in_one_run(self):
+        """Where a process can read both (a container with the token that also sees the daemon), the two restart memories live in one file and one line is shown."""
+        rig = self.rig
+        first = datetime.datetime(2026, 11, 30, 10, 0, 0, tzinfo=datetime.timezone.utc)
+        memory = rig.state / "status-page" / "host-restarts.json"
+        rig.daemon(first)
+        rig.pod(daemon=1, t3=0)
+        rig.once()
+        data = json.loads(memory.read_text())
+        self.assertEqual((data["daemon"]["started"], data["pod"], data["containers"]["daemon"]["count"]), ("2026-11-30T10:00:00Z", "host-1", 1), "the first run keeps both baselines")
+        rig.daemon(first + datetime.timedelta(hours=2))
+        rig.pod(daemon=2, t3=0)
+        rig.once()
+        host = sorted(k for k in rig.lines if k.startswith("host:"))
+        self.assertEqual((host, rig.lines["host:restarts"]["title"]), (["host:restarts"], "The agent host restarted daemon (restart 2 in all)"), "one restart line, the pod's")
+        data = json.loads(memory.read_text())
+        self.assertEqual((data["daemon"]["started"], data["daemon"]["was"], data["containers"]["daemon"]["count"]), ("2026-11-30T12:00:00Z", "2026-11-30T10:00:00Z", 2), "both memories moved on")
+
     def test_the_pod_error_says_what_is_missing(self):
         now = datetime.datetime.now(datetime.timezone.utc)
         account = Path(tempfile.mkdtemp(dir=SCRATCH))
