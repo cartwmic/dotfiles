@@ -7,7 +7,10 @@ The change is what differs from BASE's merge-base with HEAD (BASE defaults to or
     scripts/check-untested-hunks.py uses to pick tests for a script; an import of tests/support/source_tree.py names it too).
 The suites and how they run are read from scripts/ci-linux.sh's ci-par call, so a suite added there is picked up without a second list.
 
-A changed file that no suite folder holds and no test names is printed: nothing here can notice it, only scripts/ci-linux.sh may (or nothing does).
+This command never runs fewer suites without saying so. It REFUSES (exit 2, naming scripts/ci-linux.sh, the merge check) when a changed file
+is shared (tests/support, the CI scripts and workflows, the chezmoi source settings, this script) or when no suite holds or names a changed file that is
+not a document; run scripts/ci-linux.sh then. Slow suites it skips, and suites only ci-linux.sh runs, are printed by name in a banner before the
+run and again as its last lines.
 A selected suite that takes over 45 s alone (scripts/test-changed-seconds.txt) is skipped and printed with its seconds; --slow runs it too.
 Not run here, printed when selected: tests/kgate and tests/pi-mcp-lazy (they have a timing-bound set that ci-linux.sh runs apart), and the node tests.
 --list prints the selection and runs nothing. Exit 0 when every selected suite passes (or none is selected), 1 when one fails.
@@ -22,6 +25,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 APART = ("tests/kgate", "tests/pi-mcp-lazy")
 SLOW_OVER = 45
+FULL = "scripts/ci-linux.sh"
+# Files every suite may lean on, or that decide how suites run: a change to one is never answered with a few suites.
+SHARED = ("tests/support/", "scripts/ci-", ".github/", "scripts/test-changed", ".chezmoi", "scripts/commit_range.py", "scripts/check-ci-coverage.py")
+DOCUMENTS = (".md", ".txt", ".png", ".svg")
 
 
 def git(*args, cwd=ROOT):
@@ -44,7 +51,7 @@ def changed_files(base, cwd=ROOT):
     merge_base = git("merge-base", base, "HEAD", cwd=cwd).strip()
     tracked = git("diff", "--name-only", merge_base, cwd=cwd).split("\n")
     untracked = git("ls-files", "--others", "--exclude-standard", cwd=cwd).split("\n")
-    return sorted({p for p in tracked + untracked if p})
+    return sorted({p for p in tracked + untracked if p and "__pycache__" not in p})
 
 
 def ci_suites(runner_text):
@@ -94,26 +101,53 @@ def select(changed, suites, cwd=ROOT, name_pattern=name_pattern):
     return sorted(why), why, unplaced
 
 
+def banner(skipped, seconds, apart):
+    lines = []
+    if skipped:
+        lines.append("!! NOT RUN, SLOW: " + ", ".join("%s (%d s)" % (f, seconds[f]) for f in skipped))
+        lines.append("!!   run them too:  scripts/test-changed --slow")
+    if apart:
+        lines.append("!! NOT RUN HERE: %s (only %s runs them)" % (", ".join(apart), FULL))
+    if lines:
+        lines.append("!!   the merge check (CI `tests`) runs every suite: %s" % FULL)
+    return "\n".join(lines)
+
+
+def refusals(changed, unplaced):
+    """Why this change cannot be answered with a few suites: the shared files in it, and the files no suite holds or names that are not documents."""
+    shared = [p for p in changed if p.startswith(SHARED)]
+    unmapped = [p for p in unplaced if p not in shared and not p.endswith(DOCUMENTS)]
+    return shared, unmapped
+
+
 def main(argv):
     listing, slow = "--list" in argv, "--slow" in argv
     rest = [a for a in argv if a not in ("--list", "--slow")]
     base = rest[0] if rest else "origin/main"
     suites = ci_suites((ROOT / "scripts/ci-linux.sh").read_text())
-    folders, why, unplaced = select(changed_files(base), suites)
+    changed = changed_files(base)
+    folders, why, unplaced = select(changed, suites)
+    shared, unmapped = refusals(changed, unplaced)
     seconds = suite_seconds((ROOT / "scripts/test-changed-seconds.txt").read_text())
+    if shared or unmapped:
+        for path in shared:
+            print("shared file changed: %s" % path)
+        for path in unmapped:
+            print("no suite holds or names it: %s" % path)
+        print("test-changed: REFUSED, a few suites cannot stand for this change. Run the whole check: %s" % FULL)
+        return 2
     skipped = [f for f in folders if seconds.get(f, 0) > SLOW_OVER and not slow]
     run = [f for f in folders if f not in APART and f not in skipped]
+    apart = [f for f in folders if f in APART]
+    note = banner(skipped, seconds, apart)
     for folder in folders:
         paths = sorted(why[folder])
         print("%-44s %s%s" % (folder, ", ".join(paths[:3]), " (+%d)" % (len(paths) - 3) if len(paths) > 3 else ""))
-    for folder in skipped:
-        print("skipped, slow (%d s alone): %s; --slow runs it" % (seconds[folder], folder))
-    for folder in folders:
-        if folder in APART:
-            print("not run here: %s (scripts/ci-linux.sh runs it)" % folder)
     for path in unplaced:
-        print("no suite holds or names it: %s" % path)
+        print("no suite holds or names it (a document): %s" % path)
     print("test-changed: %d suite(s) selected, %d run, %d skipped as slow" % (len(folders), len(run), len(skipped)))
+    if note:
+        print(note)
     if listing or not run:
         return 0
     env = dict(os.environ)
@@ -124,7 +158,11 @@ def main(argv):
         env["CI_OFFLINE_REAL_CHEZMOI"] = env.get("CI_OFFLINE_REAL_CHEZMOI", real)
         env["PATH"] = offline + ":" + env["PATH"]
     args = [part for folder in run for part in suites[folder].split()]
-    return subprocess.run([sys.executable, str(ROOT / "scripts/ci-par.py"), *args], cwd=ROOT, env=env).returncode
+    sys.stdout.flush()
+    code = subprocess.run([sys.executable, str(ROOT / "scripts/ci-par.py"), *args], cwd=ROOT, env=env).returncode
+    if note:
+        print(note)
+    return code
 
 
 if __name__ == "__main__":
