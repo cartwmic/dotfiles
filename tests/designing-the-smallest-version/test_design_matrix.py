@@ -16,7 +16,20 @@ os.environ["XDG_STATE_HOME"] = STATE
 atexit.register(shutil.rmtree, STATE, True)
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[0] / "support"))
+import inproc  # noqa: E402
 SCRIPT = HERE.parents[1] / "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/design_matrix.py"
+
+
+_started = []
+
+
+def cli(*args):
+    """design_matrix.py as `python -I` runs it. The first call in a run starts a real process; the rest run the same file in this process (tests/support/inproc.py)."""
+    if not _started:
+        _started.append(True)
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True)
+    return inproc.run_script(SCRIPT, *args)
 
 
 def dec(n):
@@ -28,7 +41,7 @@ def run(text, *extra, name="m.md"):
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / name
         path.write_text(text, encoding="utf-8")
-        done = subprocess.run([sys.executable, "-I", str(SCRIPT), str(path), *extra], capture_output=True, text=True)
+        done = cli(str(path), *extra)
     return done
 
 
@@ -297,7 +310,7 @@ class AsFoundVersusTarget(unittest.TestCase):
 
     def go(self, target_text):
         found, target = pair_files(self.found, target_text)
-        return subprocess.run([sys.executable, "-I", str(SCRIPT), target, "--as-found", found], capture_output=True, text=True)
+        return cli(target, "--as-found", found)
 
     def test_removed_x_without_a_decision_is_refused(self):
         done = self.go(self.target)
@@ -319,7 +332,7 @@ class AsFoundVersusTarget(unittest.TestCase):
     def test_added_x_is_listed_and_may_cite_a_decision(self):
         found, target = pair_files(build(self.frs, ["DP1", "DP2"], [("FR2", "DP1")]),
                                    build(self.frs, ["DP1", "DP2"], [("FR2", "DP1")], ev=dec(1)) + "| FR1 | DP2 | %s moves the check into DP2 | %s |\n" % (dec(5), dec(5)))
-        done = subprocess.run([sys.executable, "-I", str(SCRIPT), target, "--as-found", found], capture_output=True, text=True)
+        done = cli(target, "--as-found", found)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("added X (FR1, DP2): %s moves the check into DP2 [%s]" % (dec(5), dec(5)), done.stdout)
 
@@ -347,7 +360,7 @@ class RunLog(unittest.TestCase):
 
     def test_unreadable_input_logs_refused(self):
         before = self.records()
-        done = subprocess.run([sys.executable, "-I", str(SCRIPT), "/nonexistent/m.md"], capture_output=True, text=True)
+        done = cli("/nonexistent/m.md")
         self.assertEqual(done.returncode, 1)
         rec, n = self.last_record(done)
         self.assertEqual((n, rec["outcome"], rec["reason"]), (before + 1, "refused", "unreadable input"))
@@ -357,14 +370,14 @@ class RunLog(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             target = Path(d) / "t.md"
             target.write_text(build(self.frs, ["DP1", "DP2"], ev=dec(1)), encoding="utf-8")
-            done = subprocess.run([sys.executable, "-I", str(SCRIPT), str(target), "--as-found", str(Path(d) / "missing.md")], capture_output=True, text=True)
+            done = cli(str(target), "--as-found", str(Path(d) / "missing.md"))
         self.assertEqual(done.returncode, 1)
         rec, n = self.last_record(done)
         self.assertEqual((n, rec["outcome"], rec["reason"]), (before + 1, "refused", "unreadable as-found input"))
 
     def test_usage_error_logs_refused(self):
         before = self.records()
-        done = subprocess.run([sys.executable, "-I", str(SCRIPT), "--bogus"], capture_output=True, text=True)
+        done = cli("--bogus")
         self.assertEqual(done.returncode, 2)
         rec, n = self.last_record(done)
         self.assertEqual((n, rec["outcome"], rec["exit"]), (before + 1, "refused", 2))
@@ -455,7 +468,7 @@ class LoopEngineExample(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             rendered = Path(d) / "target.md"
             rendered.write_text(re.sub(r"<dec-(\d+)>", lambda m: dec(m.group(1)), self.target.read_text()), encoding="utf-8")
-            done = subprocess.run([sys.executable, "-I", str(SCRIPT), str(rendered), "--as-found", str(self.found), "--json"], capture_output=True, text=True)
+            done = cli(str(rendered), "--as-found", str(self.found), "--json")
         self.assertEqual(done.returncode, 0, done.stderr)
         t = json.loads(done.stdout)
         self.assertEqual((a["class"], a["blocks"]), ("coupled", [["DP2", "DP6"]]))

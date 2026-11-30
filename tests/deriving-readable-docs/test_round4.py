@@ -22,10 +22,12 @@ FIX = HERE / "fixtures/round4"
 sys.path.insert(0, str(SCRIPTS))
 sys.dont_write_bytecode = True
 import early_exits  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 
 def script(name, *args):
-    r = subprocess.run([sys.executable, "-I", str(SCRIPTS / name), *map(str, args)], capture_output=True, text=True)
+    r = inproc.run(str(SCRIPTS / name), *map(str, args))
     return r.returncode, r.stdout, r.stderr
 
 

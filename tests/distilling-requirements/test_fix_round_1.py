@@ -9,6 +9,9 @@ from pathlib import Path
 
 import runlog_support  # first: keeps the run out of the real log
 import test_requirements_v2 as T
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 SKILL = T.SKILLS / "distilling-requirements"
 
@@ -106,7 +109,7 @@ class NoCutTest(unittest.TestCase):
         lone = Path(self.tmp, "skills", "distilling-requirements")
         shutil.copytree(SKILL / "scripts", lone / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
         import subprocess, sys
-        p = subprocess.run([sys.executable, "-I", str(lone / "scripts/history_signals.py"), str(self.repo), "--no-gh"], capture_output=True, text=True)
+        p = inproc.run(str(lone / "scripts/history_signals.py"), str(self.repo), "--no-gh")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("## Signal commits (45)", p.stdout)
         self.assertNotIn("repo_facts", (SKILL / "scripts/history_signals.py").read_text())

@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/deriving-readable-docs/scripts"
 
@@ -34,7 +36,7 @@ def make(files):
 def run(doc, repo, *args):
     with tempfile.TemporaryDirectory() as d:
         Path(d, "doc.md").write_text(doc)
-        r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "check_citations.py"), str(Path(d, "doc.md")), repo, *args], capture_output=True, text=True)
+        r = inproc.run(str(SCRIPTS / "check_citations.py"), str(Path(d, "doc.md")), repo, *args)
     return r.returncode, r.stdout.replace(d + "/", "")
 
 
@@ -84,8 +86,7 @@ class AuditFilesTest(unittest.TestCase):
                 Path(d, "evidence.md").write_text(evidence)
             Path(d, "choice.md").write_text("- the behaviours kept\n")
             Path(d, "doc.md").write_text(doc)
-            r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "check_citations.py"), str(Path(d, "doc.md")), self.repo.name, "--audit", str(Path(d, "audit.md")), *extra],
-                               capture_output=True, text=True)
+            r = inproc.run(str(SCRIPTS / "check_citations.py"), str(Path(d, "doc.md")), self.repo.name, "--audit", str(Path(d, "audit.md")), *extra)
         return r.returncode, r.stdout
 
     def test_a_draft_with_every_file_in_place_passes(self):

@@ -10,6 +10,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 STATE = runlog_support.STATE  # runlog_support keeps these runs out of the real log
 
@@ -22,7 +24,7 @@ HEADER = "```text\nshape: requirements/2\nrepo: x\ncommit: " + "a" * 40 + "\nsna
 def check(machine):
     with tempfile.TemporaryDirectory() as d:
         Path(d, "REQUIREMENTS.md").write_text(HEADER + "### SM-1: job\n\n" + machine)
-        r = subprocess.run([sys.executable, "-I", str(SKILL / "scripts/check_shape.py"), str(Path(d, "REQUIREMENTS.md"))], capture_output=True, text=True)
+        r = inproc.run(str(SKILL / "scripts/check_shape.py"), str(Path(d, "REQUIREMENTS.md")))
     return r.stdout + r.stderr
 
 
