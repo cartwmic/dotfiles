@@ -89,6 +89,7 @@ class ShimCase(unittest.TestCase):
         self.log = self.tmp / "calls.txt"
         self.tmpdir = self.tmp / "tmpdir"
         self.tmpdir.mkdir()
+        self.tmpdir.chmod(0o755)  # a mkdtemp folder under a setgid /tmp is setgid, and so is every folder made in it: the op home must be 0700 whatever the machine's /tmp is
         self.caller = self.tmp / "caller"
         self.caller.mkdir()
         self.absent_connect_file = self.tmp / "no-connect-token-here"

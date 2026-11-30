@@ -98,6 +98,35 @@ def chezmoi_env(home, **extra):
     return env
 
 
+class ScratchChezmoi:
+    """chezmoi that reads nothing of this machine: the copy of the source, a config of its own that names only the profile (so no
+    `hooks.read-source-state` and none of the machine's data), an empty destination, and `chezmoi_env()` with HOME set to it.
+    A test run on a machine this repo manages therefore sees what a bare CI runner sees.
+
+    No template can reach 1Password from here: a fake `op` that exits 99 at once is first on PATH, and the `op` shim in
+    .chezmoitemplates runs the first `op` on PATH that is not itself. (Under `personal` no template calls `op` at all; the one that
+    does, dot_pi/private_agent/private_models.json.tmpl, renders only under the work profile. This holds for any profile a test names.)"""
+
+    def __init__(self, profile="personal"):
+        self.root = Path(tempfile.mkdtemp(prefix="dotfiles-chezmoi-"))
+        atexit.register(shutil.rmtree, self.root, ignore_errors=True)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.config = self.root / "chezmoi.yaml"
+        self.config.write_text("data:\n  profile: %s\n" % profile)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        fake_op = self.bin / "op"
+        fake_op.write_text("#!/bin/sh\necho 'op: refused: this is the fake op of tests/support/source_tree.py ScratchChezmoi' >&2\nexit 99\n")
+        fake_op.chmod(0o755)
+
+    def run(self, *args, **options):
+        """chezmoi ARGS as subprocess.run runs it: stdin closed, stdout and stderr captured, 180 seconds, OPTIONS (text=True, ...) added."""
+        options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "timeout": 180, **options}
+        return subprocess.run(["chezmoi", "--source", str(source()), "--config", str(self.config), "--config-format", "yaml", "--destination", str(self.home),
+                               *[str(a) for a in args]], env=chezmoi_env(self.home, PATH=str(self.bin) + os.pathsep + os.environ.get("PATH", "")), **options)
+
+
 def main(argv):
     """For a test that is not Python: `python3 tests/support/source_tree.py CHEZMOI-ARGS...` runs chezmoi with `{source}` in the arguments replaced
     by the copy, in `chezmoi_env()` with a throwaway HOME (so an empty cache), and passes its output and exit code through."""
