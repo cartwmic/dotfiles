@@ -896,6 +896,22 @@ console.log(JSON.stringify({ firsts: blocks.map((b) => b.split('\\n')[0]), skipp
         self.assertFalse((self.dir / "sargs").exists())
         self.assertEqual(self.log_rows()[-1]["decisions_scan"], "skipped-flag")
 
+    def test_a_run_starts_with_the_scan_marked_not_run_whatever_the_run_before_it_did(self):
+        # main() can be called twice in one process (a test, a caller that imports it): the second run must not log the first run's scan state.
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("review_intent_under_test", str(SCRIPT))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        mod.RUN["decisions_scan"] = "flagged"
+        old = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_STATE_HOME"] = str(self.dir / "state")
+        try:
+            self.assertEqual(mod.main(["--nope"]), 2)
+        finally:
+            os.environ.pop("XDG_STATE_HOME") if old is None else os.environ.update(XDG_STATE_HOME=old)
+        self.assertEqual(self.log_rows()[-1]["decisions_scan"], "not-run")
+
     def test_a_missing_ledger_is_a_usage_error(self):
         r = subprocess.run(["python3", str(SCRIPT), "--state-dir", str(self.dir / "nope")], capture_output=True, text=True, timeout=60, env=dict(os.environ, XDG_STATE_HOME=str(self.dir / "state")))
         self.assertEqual(r.returncode, 2)
