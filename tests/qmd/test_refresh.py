@@ -101,9 +101,11 @@ class Env:
             self.env.pop(k, None)
         self.procs = []
 
-    def popen(self, *args, new_session=False, **env):
+    def popen(self, *args, new_session=False, quiet=False, **env):
+        """quiet: the output goes nowhere, for a test that only waits for the exit and never reads it (a full pipe would block the wrapper)."""
+        out = subprocess.DEVNULL if quiet else subprocess.PIPE
         p = subprocess.Popen(["/bin/sh", str(SCRIPT), *args], env=dict(self.env, **env), text=True,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=new_session)
+                             stdout=out, stderr=out, start_new_session=new_session)
         self.procs.append(p)
         return p
 
@@ -620,23 +622,23 @@ class SignalTest(Base):
                 self.e.stamp.unlink(missing_ok=True)
 
     def job_pids(self):
-        """Every process of the job a test started, whatever its parent or process group: the ones whose environment carries this test's FAKE folder."""
-        marker = ("FAKE=%s" % self.e.fake).encode()
+        """Every process of the job a test started, whatever its parent or process group: the ones whose environment carries this test's FAKE folder.
+        `ps eww` prints a process's environment after its command on Linux and on macOS, where there is no /proc."""
+        marker = "FAKE=%s" % self.e.fake
+        out = subprocess.run(["ps", "axeww", "-o", "pid=,command="], capture_output=True, text=True).stdout
         found = []
-        for d in os.listdir("/proc"):
-            if d.isdigit():
-                try:
-                    with open("/proc/%s/environ" % d, "rb") as f:
-                        if marker in f.read().split(b"\0"):
-                            found.append(int(d))
-                except OSError:
-                    pass
+        for line in out.splitlines():
+            pid, _, rest = line.strip().partition(" ")
+            if pid.isdigit() and int(pid) != os.getpid() and marker in (rest + " ").split(" "):
+                found.append(int(pid))
         return found
 
     def kill_leftover_job(self):
         """Clears what a failed subtest left of the job: a TERM-deaf process holds the lock and the pipes for the rest of its 60 s, and every later
         subtest would then fail on it (a busy lock, exit 75, and a survivor) instead of on its own account. It kills every process of the job, the
-        TERM-deaf sleep it started too, and returns when none is left. It runs after a subtest's assertions, so it cannot make one pass."""
+        TERM-deaf sleep it started too, and returns when none is left. It runs after a subtest's assertions, so it cannot make one pass, and it
+        asserts nothing: it runs in a `finally`, where a failed assertion would hide the one that is being raised. A job it could not clear fails
+        the next run's lock check."""
         def clear():
             for pid in self.job_pids():
                 try:
@@ -644,13 +646,13 @@ class SignalTest(Base):
                 except ProcessLookupError:
                     pass
             return not self.job_pids()
-        self.assertTrue(until(clear, 5), "a process of the job could not be killed: %s" % self.job_pids())
+        until(clear, 5)
 
     def test_a_signal_at_any_moment_of_startup_leaves_nothing_running(self):
         for delay in (0, 0.02, 0.05, 0.1, 0.2, 0.4):
             with self.subTest(delay=delay):
                 try:
-                    p = self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_DEAF="1", QMD_REFRESH_GRACE="1")
+                    p = self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_DEAF="1", QMD_REFRESH_GRACE="1", quiet=True)
                     time.sleep(delay)
                     p.send_signal(signal.SIGTERM)
                     p.wait(timeout=30)   # the wrapper's exit, not the end of its pipes: a survivor that holds them must fail the assertion below, not a timeout
@@ -670,7 +672,7 @@ class SignalTest(Base):
         (self.e.bin / "ps").write_text('#!/bin/sh\n[ -e "$FAKE/failps" ] && exit 1\nexec %s "$@"\n' % ps)
         (self.e.bin / "ps").chmod(0o755)
         try:
-            p, qpid = self.start_embed(FAKE_QMD_DEAF="1")
+            p, qpid = self.start_embed(FAKE_QMD_DEAF="1", quiet=True)
             (self.e.fake / "failps").write_text("x")   # from here every ps lists nothing
             p.send_signal(signal.SIGTERM)
             p.wait(timeout=20)
