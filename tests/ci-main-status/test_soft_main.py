@@ -66,7 +66,7 @@ class DotfilesRedMain(Soft):
     def test_the_soft_note_names_no_route_to_pass_and_no_handles_advice(self):
         rc, out = self.status("--merge-gate", "dotfiles", "--pr", "7")
         self.assertEqual(rc, 0, out)
-        self.assertIn("note: --pr 7 is not", out)
+        self.assertIn("note: --pr 7 is no fix for this red", out)
         self.assertNotIn("Merged-over", out)
         self.assertNotIn("Handles:", out)
 
@@ -134,6 +134,24 @@ class DotfilesRedMain(Soft):
         rc, out = self.status("--merge-gate", "dotfiles", "--pr", "7")
         self.assertEqual(rc, 1, out)
 
+    def test_a_hidden_red_that_is_not_the_newest_run_prints_no_handles_or_issue_advice_and_one_note(self):
+        self.env["CI_MAIN_STATUS_SINCE"] = self.c1
+        self.dotfiles_runs([run(3, self.c3, "success", age=3), run(2, self.c2, "failure", age=2), run(1, self.c1, "success", age=1)])
+        rc, out = self.status("--merge-gate", "dotfiles", "--pr", "7")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1 unhandled red(s) on main", out)   # the red is still named
+        for advice in ("Handles:", "gh issue create", "to clear it", "short sha", "Quicker", "rerun:", "Merged-over"):
+            self.assertNotIn(advice, out)
+        self.assertEqual(out.count("note: --pr 7"), 1, out)   # one line for the call, not one per rule tried
+
+    def test_the_strict_gate_still_prints_the_handles_advice_for_that_hidden_red(self):   # the RED control for the case above
+        self.env["CI_MAIN_STATUS_SINCE"] = self.c1
+        self.dotfiles_runs([run(3, self.c3, "success", age=3), run(2, self.c2, "failure", age=2), run(1, self.c1, "success", age=1)])
+        self.strict()
+        rc, out = self.status("--merge-gate", "dotfiles", "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("Handles:", out)
+
 
 class KitReceipt(Soft):
     def setUp(self):
@@ -167,6 +185,41 @@ class KitReceipt(Soft):
         self.assertIn("kgate-1", out)
         row = [json.loads(l) for l in Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).read_text().splitlines()][-1]
         self.assertEqual(row["soft_pass"], {"main_red": True, "unit_check": "pending"})   # no check on the head reads as pending   # the receipt's verdict in the row is GREEN; this field is what counts
+
+    def pass_rows(self):
+        """Every soft path, by construction: the row's soft_pass is set exactly when the strict gate's exit differs from the final one."""
+        rows = [json.loads(l) for l in Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).read_text().splitlines()]
+        return rows[-1]
+
+    def both_exits(self):
+        rc, out = self.gate()
+        soft = self.pass_rows()
+        self.strict()
+        strict_rc, strict_out = self.gate()
+        return rc, out, soft, strict_rc, strict_out
+
+    def test_an_untested_main_and_no_unit_check_is_a_counted_soft_pass(self):   # r2.F1: check() returns 2 here and the merge gate turns it into 0 after the row
+        self.runs = {KIT + "|unit.yml": [run(1, self.c2, "success")]}   # the tip has no run
+        self.kgate(self.record())
+        rc, out, row, strict_rc, strict_out = self.both_exits()
+        self.assertEqual((rc, strict_rc), (0, 1), out + strict_out)
+        self.assertEqual(row["exit"], 0)   # the row says what the call exited with
+        self.assertEqual(row["soft_pass"], {"main_red": False, "unit_check": "pending"})
+
+    def test_a_green_main_and_no_unit_check_is_a_counted_soft_pass(self):
+        self.runs = {KIT + "|unit.yml": [run(1, self.c3, "success")]}
+        self.kgate(self.record())
+        rc, out, row, strict_rc, strict_out = self.both_exits()
+        self.assertEqual((rc, strict_rc), (0, 1), out + strict_out)
+        self.assertEqual(row["soft_pass"], {"main_red": False, "unit_check": "pending"})
+
+    def test_an_untested_main_with_a_green_unit_check_passes_in_both_gates_and_is_not_counted(self):
+        self.runs = {KIT + "|unit.yml": [run(1, self.c2, "success")]}
+        self.unit("success")
+        self.kgate(self.record())
+        rc, out, row, strict_rc, strict_out = self.both_exits()
+        self.assertEqual((rc, strict_rc), (0, 0), out + strict_out)
+        self.assertIsNone(row["soft_pass"])   # the strict gate exits 0 too: nothing was let through
 
     def test_a_red_unit_check_on_the_head_warns_instead_of_refusing(self):
         self.kgate(self.record())
