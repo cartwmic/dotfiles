@@ -1,4 +1,4 @@
-"""main-batch-run: one manual run on main per merge batch, and a line of its result on EVERY outcome.
+"""main-batch-run: one manual run on main, started on demand only, and a line of its result on EVERY outcome.
 
 A fake `gh` on PATH answers from a state file; every call is logged. The promise under test: it starts the workflow on main, finds the run that dispatch made,
 waits for it, and writes a result line for a green run, a red run, a refused dispatch, no run, a timeout, an unreadable result and a crash, and the
@@ -6,6 +6,8 @@ measures folder is made when it is missing; a "started" line goes down first.
 """
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -160,12 +162,24 @@ class MainBatchRun(unittest.TestCase):
         self.assertEqual(row["result"], "error")
         self.assertIn("JSONDecodeError", row["error"])
 
-    def test_every_non_green_result_is_counted_by_the_query_in_the_docstring(self):
-        for fields in ({"conclusion": "failure"}, {"refuse": True}, {"no_run": True}, {}):
+    def queries(self):
+        """The two jq queries the docstring gives for the change-course number, as written there."""
+        found = re.findall(r"^  jq -s '(.*)' <measures file>$", SCRIPT.read_text(), re.M)
+        self.assertEqual(len(found), 2, found)   # the reds, then the merges
+        return found
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
+    def test_the_docstring_queries_count_the_reds_of_on_demand_runs_and_the_merges_curated_applies_covered(self):
+        for fields in ({"conclusion": "failure"}, {"conclusion": "cancelled"}, {"refuse": True}, {"no_run": True}, {}):
             self.set(**fields)
             self.go("dotfiles")
-        rows = [r for r in self.rows() if r["what"] == "batched main run" and r["result"] != "success"]
-        self.assertEqual(len(rows), 3)
+        with open(self.measures, "a") as handle:   # what dotfiles-apply writes for a curated apply: two merged pull requests, and a refusal that names a third
+            handle.write(json.dumps({"what": "curated apply", "curated": True, "prs": [11, 12]}) + "\n")
+            handle.write(json.dumps({"what": "curated apply", "curated": True, "prs": [12, 13]}) + "\n")
+            handle.write(json.dumps({"what": "curated apply", "curated": False, "prs": [], "refused_pr": 14}) + "\n")
+        reds, merges = (subprocess.run(["jq", "-s", q, str(self.measures)], capture_output=True, text=True, check=True).stdout.strip() for q in self.queries())
+        self.assertEqual(reds, "1")     # one run came back red; a cancelled run, a refused start and no run are not reds found
+        self.assertEqual(merges, "3")   # pull requests 11, 12 and 13 once each
 
     def test_a_repo_it_does_not_know_is_wrong_usage(self):
         self.assertEqual(self.go("loop-engine").returncode, 2)

@@ -18,6 +18,8 @@ The steps, and the step a stop names (the same shape as loop_engine_bump.py):
   gates    ci-main-status --merge-gate dotfiles --pr <pr>, then pr-body-check dotfiles <pr> (which reads the agent record; one is written first
            if the PR has none, and an existing one is never overwritten); either one stops the merge.
            --pr lets this pin-fix PR merge into a main that is red only because this pin lags (ci-main-status docstring)
+  receipt  kgate runs RECEIPT_SUITES (the suites this PR touches: tests/release-pins) on the PR head, one job each, from a clean worktree of it; a red one stops it with the PR
+           open. kgate's log of them is the PR's receipt, which `dotfiles-apply` needs when no green main run contains the merge (nothing starts a main run after a merge)
   merge    gh pr merge --squash --match-head-commit <the head read before the checks>; read the merge SHA
   drift    the PR changes both pin files and, at most, the Loop Engine's pins and skills (a combined bump; loop_engine_bump.py
            applies those); any other file stops it. Only the two pin files are targets. Stop on any live change the PR
@@ -491,19 +493,26 @@ def installed_version(dest):
     return json.loads(path.read_text(encoding="utf-8")).get("version", "(no version)") if path.is_file() else "(not installed)"
 
 
-def batch_run(source, pr, log):
-    """The batched run on main for this merge, before it is applied. Automatic CI is off, so nothing tests main on its own: whoever merges starts the run
-    (`main-batch-run dotfiles --prs N`: it starts ci.yml on main by hand, waits, and records the result), and `dotfiles-apply` deploys only a commit with a
-    green run. This tool merged the PR, so it is the merger. A red or missing run stops here with the PR merged and nothing applied."""
-    result = run(["main-batch-run", "dotfiles", "--prs", str(pr["number"])], "batch", cwd=source, check=False)
-    print(result.stdout, end="", flush=True)
-    print(result.stderr, end="", file=sys.stderr, flush=True)
-    if result.returncode != 0:
-        said = (result.stderr or result.stdout).strip()
-        raise Stop("batch", "main-batch-run dotfiles --prs %d exited %d: %s. The PR is merged and nothing was applied: main is not shown green. "
-                   "Fix main, run `main-batch-run dotfiles --prs %d` again, then run this script again."
-                   % (pr["number"], result.returncode, said.splitlines()[-1] if said else "no output", pr["number"]))
-    log.record("batch", "ok", "main-batch-run dotfiles --prs %d: main's run passed" % pr["number"])
+# What this tool's PR touches, run on kgate on the PR head before the merge, one job per suite. kgate's log of these runs is the PR's receipt: with no main run
+# after a merge, `dotfiles-apply` takes main's head when every PR merged since the newest green commit has a green receipt for its merged head.
+RECEIPT_SUITES = ("python3 -m unittest discover -s tests/release-pins",)
+
+
+def receipt(source, pr, log):
+    """Run RECEIPT_SUITES on kgate in a clean worktree of the PR head, so kgate's log holds a receipt for this head and tree. A red suite stops here with the PR
+    open and nothing merged. Nothing starts a main run after the merge: `dotfiles-apply` asks for a green main run, and then for a receipt on each merged PR."""
+    head = pr["headRefOid"]
+    git(source, "fetch", "-q", "origin", step="receipt")
+    with Worktree(source, head, "receipt") as wt:
+        for suite in RECEIPT_SUITES:
+            result = run(["kgate", "--", *shlex.split(suite)], "receipt", cwd=wt.path, check=False)
+            print(result.stdout, end="", flush=True)
+            print(result.stderr, end="", file=sys.stderr, flush=True)
+            if result.returncode != 0:
+                said = (result.stderr or result.stdout).strip()
+                raise Stop("receipt", "kgate `%s` on PR #%d head %s exited %d: %s. The PR is open and nothing was merged. Fix it, then run this script again."
+                           % (suite, pr["number"], head[:7], result.returncode, said.splitlines()[-1] if said else "no output"))
+    log.record("receipt", "ok", "kgate ran %d suite(s) on PR #%d head %s and each exited 0: %s" % (len(RECEIPT_SUITES), pr["number"], head[:7], "; ".join(RECEIPT_SUITES)))
 
 
 def apply(source, dest, sha, pr, version, log):
@@ -576,8 +585,8 @@ def bump_personal(args, dest, log):
     if pr["state"] == "OPEN":
         wait_for_checks(source, pr, args.poll, log)
         pinned = gates(source, pr, version, log)
+        receipt(source, pr, log)
         pr = merge(source, pr, pinned, log)
-        batch_run(source, pr, log)
     apply(source, dest, pr["mergeCommit"]["oid"], pr, version, log)
     return 0
 

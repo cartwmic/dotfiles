@@ -9,10 +9,10 @@ after a merge, the pin bump tools, and (in a later change) the container start s
   1. It asks the gate: `ci-main-status --tip dotfiles --contains SHA`, for a tested main commit that contains the change you are deploying
      (SHA: the commit as it sits on main; after a squash merge, the merge commit). With no --contains it asks for the newest tested commit that
      contains this checkout's base. If the gate says no (nothing tested contains it yet, or the newest tested commit does not), it applies
-     nothing, says so, and exits 1: wait for the main run that covers your merge (while automatic CI is off, start it with `main-batch-run dotfiles`) and run it again.
+     nothing, says so, and exits 1: wait for the main run that covers your merge, or take the curated route below, and run it again. While automatic CI is off no run starts by itself, and no merge starts one: a whole-suite run of main is on demand only (`main-batch-run dotfiles`, started when someone asks for it).
      This deploys the NEWEST main commit with a green run, and a run started by hand counts (`workflow_dispatch` runs are read as well as `push`). While automatic CI is
-     off, that is the newest batched run (`main-batch-run dotfiles`, started by whoever merges a batch's last pull request): a merge made after it is untested, and this
-     command says `untested` until the next batched run passes.
+     off, that is the newest run someone started on demand: a merge made after it is untested, and this
+     command says `untested` unless the curated route below takes it.
      Curated: when no green run contains your change, it asks the gate once more (`--contains SHA --curated`). Main's head is deployed, on kgate receipts, when
      every pull request merged since the newest green main commit has a green kgate receipt for its merged head (the receipt reader of agent-kit's soft gate). A green main run
      still wins. If a pull request has none, it refuses with today's message and names that pull request. A curated apply, and a refusal that names a pull request, leave a row in the measures
@@ -182,9 +182,9 @@ def ask_gate(asked, record):
         refused = REFUSED_PR.search(line)
         record["curated_refused_pr"] = int(refused.group(1)) if refused else 0
         raise Stop("untested", "the gate does not approve a commit that contains %s, so nothing was applied: %s\n"
-                   "Wait for the main run that covers your merge (a run cancelled by a newer push is covered by the next one). No run starts by itself while automatic CI is off: "
-                   "if none has been started for your merge, run `main-batch-run dotfiles` (add `--prs N,N` for the pull requests it covers; the last merger of a batch does), then run this again.\n"
-                   "Or main's head goes on kgate receipts when every pull request merged since the newest green commit has one for its merged head; it does not: %s" % (asked, said[0], line))
+                   "No run starts by itself while automatic CI is off, and no merge starts one. Main's head goes on kgate receipts when every pull request merged since the newest green commit has one "
+                   "for its merged head (run the PR's curated checks on kgate from a clean checkout of that head: `run-and-wake -- kgate -- <command>`); it does not: %s\n"
+                   "Or ask for a whole-suite run of main yourself (on demand only: `main-batch-run dotfiles`), wait for it to pass, then run this again." % (asked, said[0], line))
     raise Stop("gate-error", "ci-main-status exited %d: %s" % (gate.returncode, said[0]), code=2 if gate.returncode == 2 else 1)
 
 

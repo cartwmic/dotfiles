@@ -146,8 +146,10 @@ class DotfilesApply(unittest.TestCase):
         r = self.apply("--contains", change, ".a")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("does not approve", r.stdout)
-        self.assertIn("Wait for the main run", r.stdout)
-        self.assertIn("main-batch-run dotfiles", r.stdout)   # no run starts by itself while automatic CI is off: the message names the command that starts one
+        self.assertIn("No run starts by itself while automatic CI is off, and no merge starts one", r.stdout)
+        self.assertIn("on demand only: `main-batch-run dotfiles`", r.stdout)   # the command is named as something to ask for, not as the merger's next step
+        self.assertNotIn("the last merger of a batch", r.stdout)               # the old message told every merger to start a whole-suite run
+        self.assertNotIn("Wait for the main run", r.stdout)
         self.assertEqual(self.read(".a"), "one\n")
         self.assertEqual(self.checkout(), self.base)
         refused = self.log()[-1]
@@ -210,7 +212,8 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         r = self.apply("--contains", change, "--whole-commit")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("does not approve a commit that contains", r.stdout)   # today's message about the newest green commit
-        self.assertIn("main-batch-run dotfiles", r.stdout)
+        self.assertIn("on demand only: `main-batch-run dotfiles`", r.stdout)
+        self.assertNotIn("the last merger of a batch", r.stdout)
         self.assertIn("PR #12", r.stdout)   # and the pull request without a receipt
         self.assertEqual(self.checkout(), before)
         self.assertEqual(self.log()[-1]["outcome"], "untested")
