@@ -60,7 +60,10 @@ commit, (1) the `unit` check on that head is green, and (2) kgate's job record (
 kit's whole-suite command (one `sh -c '...'` job with npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, `npm run build` and `npm run smoke`
 optional; kit_whole_suite says exactly what is accepted) that ran to its end, was not cancelled and exited 0 on that head commit and that head's tree (read from GitHub); the newest such run decides.
 No such run refuses, and the refusal prints the kgate command that makes it pass. Without --pr it refuses: it cannot tell which head to bind. The
-kit's pull request check on GitHub is the fast one, so this record is the whole-suite receipt; pushes to main still run the whole suite on GitHub.
+kit's pull request check on GitHub is the fast one, so this record is the whole-suite receipt. When it passes, the gate also posts it on the head as a commit status,
+`kgate/whole-suite`, and, when kgate holds a passing run of the kit's node-floor command (`sh -c 'npm ci && sh scripts/node-floor-suite.sh'`) on the same head and tree,
+`kgate/node-floor` (description `tree=<tree> job=<id>`). The kit's release gate and unit.yml read these on GitHub (scripts/cluster-receipt.mjs in the kit) and skip the
+whole suite and the node-floor job for a commit whose tree is the head's. A status that cannot be posted prints a NOTE and does not refuse the merge: the release then waits for GitHub's own run.
 The merge hook ties the gate's --pr to the PR `gh pr merge` merges. The log is the one on the machine that runs the gate. To go back, revert the
 change that added the "receipt" row.
 
@@ -312,7 +315,7 @@ REPOS = {
                  "handles_labels": ("flaky test", "bug")},
     "loop-engine": {"github": "cartwmic/loop-engine", "workflow": "ci.yml", "since": "2995bb8e774f0b8d21c9e825e243f755fe3fc2f0", "squash_body": "the PR body"},   # 2026-11-23
     "agent-kit": {"github": "cartwmic/agent-kit", "workflow": "unit.yml", "since": "9905bd2a3acefe345b8ec2401713d5b16e43ecf6",   # 2026-11-24
-                  "receipt": {"kgate": "agent-kit", "check": "unit"}},   # a pull request merges on a kgate whole-suite run of its head, not on GitHub's second run of the suite
+                  "receipt": {"kgate": "agent-kit", "check": "unit", "statuses": {"suite": "kgate/whole-suite", "floor": "kgate/node-floor"}}},   # a pull request merges on a kgate whole-suite run of its head, not on GitHub's second run of the suite
     "coordinator": {"github": "cartwmic/coordinator", "journal": True},
     "homelab": None,
     "amazon-itemizer": None,
@@ -1909,6 +1912,32 @@ def kit_whole_suite(cmd):
 
 
 KIT_SUITE_COMMAND = "sh -c 'npm ci && npm run typecheck && npm test'"
+# The kit's node floor on the test cluster: the whole suite on Node 22.19.0 (kgate-node-floor.toml in the kit). The script fails on any other Node, so this one command is the floor.
+KIT_FLOOR_COMMAND = "sh -c 'npm ci && sh scripts/node-floor-suite.sh'"
+
+
+def kit_node_floor(cmd):
+    """True for the one command that runs the kit's node floor (KIT_FLOOR_COMMAND), exactly."""
+    return cmd == KIT_FLOOR_COMMAND
+
+
+def post_receipt_statuses(name, spec, repo, head, tree, suite_job):
+    """Posts the receipts a pull request's head earned as commit statuses on it, so GitHub's runners can read what only this machine's kgate log says (the kit's
+    release gate and unit.yml, scripts/cluster-receipt.mjs). `kgate/whole-suite` for the whole-suite run the gate just accepted, and `kgate/node-floor` when kgate also
+    ran the node floor to a pass on this head and tree. The description is `tree=<tree> job=<id>`. A status that cannot be posted is a line, not a refusal: the merge
+    is not held, and the release then waits for GitHub's own run as it did before. Returns the lines to print."""
+    contexts = spec["receipt"]["statuses"]
+    lines = []
+    floor = kgate_verdict(spec["receipt"]["kgate"], tree, head, kit_node_floor)
+    for key, job in (("suite", suite_job), ("floor", floor[1] if floor and floor[0] == "pass" else None)):
+        if job is None:
+            continue
+        try:
+            gh(["api", f"repos/{repo}/statuses/{head}", "-X", "POST", "-f", "state=success", "-f", f"context={contexts[key]}", "-f", f"description=tree={tree} job={job}"])
+            lines.append(f"{name}: posted {contexts[key]} on {head[:7]} (kgate {job})")
+        except Unreadable as e:
+            lines.append(f"{name}: NOTE  could not post {contexts[key]} on {head[:7]}: {e}; a release of this tree waits for GitHub's own run")
+    return lines
 
 
 def receipt_gate(name, spec, pr, rec=None):
@@ -1946,7 +1975,8 @@ def receipt_gate(name, spec, pr, rec=None):
                    + f"Commit and push everything, then in the PR's checkout run `run-and-wake -- kgate -- {KIT_SUITE_COMMAND}` (kgate's log is read on this machine). "
                    "Another one-job form counts too: npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, joined by `&&`, redirects allowed, no `| tail` on them."]
     row["result"], row["verdict"] = "pass", "GREEN"
-    return 0, [f"{name}: GREEN  {where}: the {check} check passed and kgate {found[1]} ran the whole suite and exited 0 on this head and tree {tree[:7]}"]
+    return 0, [f"{name}: GREEN  {where}: the {check} check passed and kgate {found[1]} ran the whole suite and exited 0 on this head and tree {tree[:7]}",
+               *post_receipt_statuses(name, spec, repo, head, tree, found[1])]
 
 
 THREADS_QUERY = """query($owner: String!, $name: String!, $pr: Int!, $after: String) {
