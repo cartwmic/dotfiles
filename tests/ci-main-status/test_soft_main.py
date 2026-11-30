@@ -35,7 +35,7 @@ class DotfilesRedMain(Soft):
         super().setUp()
         self.dotfiles_runs([run(2, self.c3, "failure", age=5), run(1, self.c2, "success", age=1)])
         self.prs = {"7": {"files": [{"path": "docs/notes.md"}], "changedFiles": 1, "headRefOid": self.c2, "headRefName": "other",
-                          "commits": [{"messageHeadline": "docs", "messageBody": ""}], "body": "a description"}}   # PR 7 names no red
+                          "commits": [{"messageHeadline": "docs", "messageBody": ""}], "body": "a description", "state": "OPEN"}}   # PR 7 names no red
 
     def test_a_red_main_warns_in_one_line_and_exits_0_for_a_pull_request_that_does_not_name_it(self):
         rc, out = self.status("--merge-gate", "dotfiles", "--pr", "7")
@@ -43,6 +43,32 @@ class DotfilesRedMain(Soft):
         self.assertIn("dotfiles: RED", out)   # the verdict is still printed
         self.assertEqual(len([l for l in out.splitlines() if WARNING in l]), 1, out)
         self.assertNotIn("is not a fix for this red:", out)   # the old refusal sentence; the stderr line now says "note:"
+
+    def hidden_rows(self):
+        return [json.loads(l) for l in Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).read_text().splitlines()]
+
+    def test_a_waved_through_red_is_one_countable_line_with_soft_pass_and_a_refused_call_is_not(self):
+        self.status("--merge-gate", "dotfiles", "--pr", "7")
+        self.assertEqual(self.hidden_rows()[-1]["soft_pass"], {"main_red": True, "unit_check": None})
+        self.strict()
+        self.status("--merge-gate", "dotfiles", "--pr", "7")
+        self.assertIsNone(self.hidden_rows()[-1]["soft_pass"])   # exit 1: nothing was let through
+        count = [r for r in self.hidden_rows() if r["soft_pass"] is not None]   # the usage text's jq query counts exactly these
+        self.assertEqual(len(count), 1)
+
+    def test_a_pull_request_that_is_not_open_is_not_let_through_a_red_main(self):
+        self.prs["7"]["state"] = "MERGED"
+        rc, out = self.status("--merge-gate", "dotfiles", "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("PR #7 is not open", out)
+        self.assertNotIn(WARNING, out)
+
+    def test_the_soft_note_names_no_route_to_pass_and_no_handles_advice(self):
+        rc, out = self.status("--merge-gate", "dotfiles", "--pr", "7")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("note: --pr 7 is not", out)
+        self.assertNotIn("Merged-over", out)
+        self.assertNotIn("Handles:", out)
 
     def test_the_same_call_with_the_strict_gate_still_refuses(self):   # the RED control: what the code did before
         self.strict()
@@ -79,11 +105,12 @@ class DotfilesRedMain(Soft):
         self.dotfiles_runs([run(2, self.c3, "failure", age=5), run(1, self.c2, "success", age=1), own])
         self.jobs = {"2": [*ci_jobs(steps(pins="failure", linux="skipped")), {"name": "mise-tests", "conclusion": "success", "steps": []}],
                      "3": [*ci_jobs(steps()), {"name": "mise-tests", "conclusion": "skipped", "steps": []}]}
-        self.prs = {"7": {"files": [{"path": f} for f in KIT_FILES], "changedFiles": len(KIT_FILES), "headRefOid": head, "headRefName": "fix", **names(self.c3)}}
+        self.prs = {"7": {"files": [{"path": f} for f in KIT_FILES], "changedFiles": len(KIT_FILES), "headRefOid": head, "headRefName": "fix", "state": "OPEN", **names(self.c3)}}
         rc, out = self.status("--merge-gate", "dotfiles", "--pr", "7")
         self.assertEqual(rc, 0, out)
         self.assertIn("merge-gate: PR #7 is the pin fix for this red", out)
         self.assertNotIn(WARNING, out)
+        self.assertIsNone(self.hidden_rows()[-1]["soft_pass"])   # a real fix is not a let-through red
 
     def test_a_repo_without_soft_main_still_refuses_a_red_main(self):
         self.runs = {"cartwmic/loop-engine|ci.yml": [run(2, self.c3, "failure", age=5), run(1, self.c2, "success", age=1)]}
@@ -138,6 +165,8 @@ class KitReceipt(Soft):
         self.assertEqual(rc, 0, out)
         self.assertEqual(len([l for l in out.splitlines() if WARNING in l]), 2, out)   # the red main, and the missing check on the head
         self.assertIn("kgate-1", out)
+        row = [json.loads(l) for l in Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).read_text().splitlines()][-1]
+        self.assertEqual(row["soft_pass"], {"main_red": True, "unit_check": "pending"})   # no check on the head reads as pending   # the receipt's verdict in the row is GREEN; this field is what counts
 
     def test_a_red_unit_check_on_the_head_warns_instead_of_refusing(self):
         self.kgate(self.record())
@@ -163,6 +192,8 @@ class KitReceipt(Soft):
         self.kgate(self.record(exit=1))
         rc, out = self.gate()
         self.assertEqual(rc, 1, out)
+        row = [json.loads(l) for l in Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).read_text().splitlines()][-1]
+        self.assertIsNone(row["soft_pass"])   # refused: nothing was let through
 
 
 if __name__ == "__main__":

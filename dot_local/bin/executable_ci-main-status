@@ -18,9 +18,13 @@ so each PR carries its own curated checks and a red or missing main run no longe
 nothing handled) prints its lines as before and then one "merge-gate: WARNING" line, and the exit is 0, with or without --pr. The `Handles:` rule therefore never blocks: a --pr that does
 not name the red gets a "note:" sentence on stderr, not a refusal. A PR that is the fix still passes by its own "merge-gate:" line, with no warning. For agent-kit the PR's own head is
 read as before after that, except that a red, running or missing `unit` check on the head prints a WARNING line and no longer refuses (GitHub runs nothing there now): the kgate whole-suite
-receipt on the head still decides. Not softened: an unreadable state (ERROR, exit 1), --tip, plain status and --all without --merge-gate, a PR that is not open, a failed or missing
+receipt on the head still decides. Not softened: an unreadable state (ERROR, exit 1), --tip, plain status and --all without --merge-gate, a PR that is not open (both repos), a failed or missing
 kgate receipt, the other repos' rows, and every other pr-body-check and intent-review rule. CI_MAIN_STATUS_STRICT=1 in the environment restores the old gate for one call; to
-go back for good, revert the change that added soft_main. The measure: each call is a line of hidden-red.jsonl whose verdict is RED and exit 0 (the red waved through).
+go back for good, revert the change that added soft_main. The measure: a call that exited 0 where the old gate exited 1 carries a `soft_pass` object in its hidden-red.jsonl line
+({"main_red": true when a red main was waved through, "unit_check": the agent-kit head's `unit` check verdict when it was not green, else null}), and every other line has none, so a real fix
+(the pin fix, a PR that names the red) is not counted. The count of let-through reds is:
+  jq -s '[.[] | select(.soft_pass != null)] | length' ~/.local/state/ci-main-status/hidden-red.jsonl
+(under $XDG_STATE_HOME when it is set; add `and .soft_pass.main_red` to count only the red mains).
 
 --tip REPO --contains SHA answers one question for a deploy: is there a main commit whose own run finished green and that contains commit SHA (7 to 40
 hex digits)? Exit 0 yes, with one line `REPO: GREEN  run N passed on <short>, which contains <short>; commit <full sha>` (the full sha is the commit to
@@ -1365,8 +1369,10 @@ def pin_fix_reason(spec, red, pr):
 
 
 def refuse(pr, why, kind=RED_FIX, rule=None):
-    verb = "note: --pr %s is not %s for this red (it does not hold this PR)" if SOFT_MAIN else "--pr %s is not %s for this red"
-    print(f"ci-main-status: {verb % (pr, kind)}: {why}", file=sys.stderr)
+    if SOFT_MAIN:   # the red does not hold the PR, so no route lines (`Merged-over:`, `Handles:` advice); the reason stays in the log's `refused`
+        print(f"ci-main-status: note: --pr {pr} is not {kind} for this red, and it does not hold this PR (CI_MAIN_STATUS_STRICT=1 says why)", file=sys.stderr)
+    else:
+        print(f"ci-main-status: --pr {pr} is not {kind} for this red: {why}", file=sys.stderr)
     REFUSALS.append({"rule": rule or ("pin-fix" if kind == PIN_FIX else "named-red+own-run"), "why": why})
     return None
 
@@ -1790,7 +1796,7 @@ def assess(name, repo, verdicts, going, noun="run", tip_only=False, trees=None, 
         lines = hidden_block(name, spec, hidden, advice) + (["  " + lines[0]] + lines[1:] if code != 1 else lines)
         code = 1
     reds = ([(newest_red, newest[2])] if newest_red else []) + [(sha, rec) for sha, rec, _ in hidden]
-    if code == 1 and reds and spec and spec.get("unrelated_merge"):
+    if code == 1 and reds and spec and spec.get("unrelated_merge") and not SOFT_MAIN:   # a soft repo's red holds no PR, so no route to pass it
         lines = lines + [route_line(spec)]
     if code == 1 and reds and pr is not None:
         allowed, pinned = judge_reds(name, spec, reds, pr)
@@ -2221,6 +2227,8 @@ def receipt_gate(name, spec, pr, rec=None):
             return 1, [f"{name}: RED  {where}: the {check} check is {detail}. Wait for it or fix it; the merge needs it green."]
         # GitHub's run on the head is not required in this repo (it has none while automatic CI is off): the kgate receipt below stands instead.
         soft_check = f"  merge-gate: WARNING {where}: the {check} check is {detail}. It is not required here; the kgate whole-suite receipt below is."
+        if rec is not None:
+            rec["soft_pass"] = {**(rec.get("soft_pass") or {"main_red": False}), "unit_check": verdict}
     tree = row["tree"] = tree_of(repo, head)
     pre = [soft_check] if soft_check else []
     found = kgate_verdict(rule["kgate"], tree, head, kit_whole_suite)
@@ -2396,7 +2404,13 @@ def check(name, tip_only=False, pr=None, gate=False, rec=None, soft=False):
     if "journal" in spec and not verdicts:
         lines.insert(0, f"  (no journal record at {JOURNAL})")
     if soft and code == 1 and lines and lines[0].startswith(f"{name}: RED"):
+        if pr and not spec.get("receipt"):   # a closed or merged PR is not let through (agent-kit reads the PR's state in receipt_gate)
+            state = gh(["pr", "view", str(pr), "-R", spec["github"], "--json", "state"]).get("state")
+            if state != "OPEN":
+                return 1, lines + [f"  merge-gate: PR #{pr} is not open (state {state!r})"]
         code, lines = 0, lines + [soft_main_line(name)]
+        if rec is not None:
+            rec["soft_pass"] = {"main_red": True, "unit_check": None}
     if gate and spec.get("receipt") and code != 1:   # main's own state comes first; the head's receipt is the one more thing a pull request needs
         receipt_code, receipt_lines = receipt_gate(name, spec, pr, rec)
         return (receipt_code or code), lines + receipt_lines
@@ -2440,7 +2454,8 @@ def log_hidden(name, spec, action, pr, started, code, lines, rec):
     Handles line, {red sha: issue number} for each Handles line an issue backed; a refusal for a Handles line with no issue has the rule "handles-no-issue")
     pin_lag (null, or the `pin-lag:` line a --merge-gate dotfiles call printed) and pin_lag_error (null, or why the pin-lag issue could not be read),
     squash_source (null, or what squash_source used: PR_BODY, COMMIT_MESSAGES, BLANK or "fixed:<value>"), repo_settings (null, or the `repo-settings:` line a --merge-gate
-    call printed) and repo_settings_error (null, or why the repo-settings issues could not be read), and receipt (null, or for a repo with a "receipt"
+    call printed) and repo_settings_error (null, or why the repo-settings issues could not be read), soft_pass (null, or for a "soft_main" repo a --merge-gate call that
+    exited 0 where the old gate exited 1: {"main_red": a red main was waved through, "unit_check": the head's check verdict when agent-kit's was not green, else null}), and receipt (null, or for a repo with a "receipt"
     row on a merge gate that got past main's state, what receipt_gate decided; then `verdict` is the receipt's, not main's)."""
     m = VERDICT_WORD.match(lines[0]) if lines else None
     receipt = rec.get("receipt")
@@ -2449,7 +2464,8 @@ def log_hidden(name, spec, action, pr, started, code, lines, rec):
                 "verdict": receipt["verdict"] if receipt else m.group(1) if m else "ERROR", "exit": code, "receipt": receipt, "hidden": rec.get("hidden", []), "cache": rec.get("cache"),
                 "reads": READS[0], "skipped": rec.get("skipped"), "passed_by": rec.get("passed_by"), "refused": rec.get("refused"),
                 "quicker": rec.get("quicker"), "handles_issues": rec.get("handles_issues"), "pin_lag": rec.get("pin_lag"), "pin_lag_error": rec.get("pin_lag_error"),
-                "squash_source": rec.get("squash_source"), "repo_settings": rec.get("repo_settings"), "repo_settings_error": rec.get("repo_settings_error")})
+                "squash_source": rec.get("squash_source"), "repo_settings": rec.get("repo_settings"), "repo_settings_error": rec.get("repo_settings_error"),
+                "soft_pass": rec.get("soft_pass") if code == 0 else None})
 
 
 VERDICT_WORD = re.compile(r"^[^:]+: (GREEN|RED|UNTESTED|ERROR)\b")
