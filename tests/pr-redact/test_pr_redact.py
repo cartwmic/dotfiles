@@ -265,3 +265,4 @@ class PrRedact(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+# probe: one comment line, to see a selected run
