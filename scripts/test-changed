@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""test-changed [--list] [BASE]: run the Python suites a change can affect. The command to run while iterating; scripts/ci-linux.sh stays the merge check.
+
+The change is what differs from BASE's merge-base with HEAD (BASE defaults to origin/main): committed, staged, unstaged and untracked files. A suite runs when
+  - a changed file is inside the suite's folder (a test or a fixture), or
+  - a test file of the suite names a changed file: its name as a whole word, with or without chezmoi's source prefixes, ".tmpl" and ".py" (the rule
+    scripts/check-untested-hunks.py uses to pick tests for a script; an import of tests/support/source_tree.py names it too).
+The suites and how they run are read from scripts/ci-linux.sh's ci-par call, so a suite added there is picked up without a second list.
+
+A changed file that no suite folder holds and no test names is printed: nothing here can notice it, only scripts/ci-linux.sh may (or nothing does).
+Not run here, printed when selected: tests/kgate and tests/pi-mcp-lazy (they have a timing-bound set that ci-linux.sh runs apart), and the node tests.
+--list prints the selection and runs nothing. Exit 0 when every selected suite passes (or none is selected), 1 when one fails.
+"""
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+APART = ("tests/kgate", "tests/pi-mcp-lazy")
+
+
+def git(*args, cwd=ROOT):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
+
+
+_HUNKS = []
+
+
+def name_pattern(path):
+    """check-untested-hunks.py's rule, read from there so the two cannot drift."""
+    if not _HUNKS:
+        spec = importlib.util.spec_from_file_location("check_untested_hunks", ROOT / "scripts/check-untested-hunks.py")
+        _HUNKS.append(importlib.util.module_from_spec(spec))
+        spec.loader.exec_module(_HUNKS[0])
+    return _HUNKS[0].name_pattern(path)
+
+
+def changed_files(base, cwd=ROOT):
+    merge_base = git("merge-base", base, "HEAD", cwd=cwd).strip()
+    tracked = git("diff", "--name-only", merge_base, cwd=cwd).split("\n")
+    untracked = git("ls-files", "--others", "--exclude-standard", cwd=cwd).split("\n")
+    return sorted({p for p in tracked + untracked if p})
+
+
+def ci_suites(runner_text):
+    """{folder: ci-par argument} for the ci-par call in ci-linux.sh; the per-test folders carry their flag."""
+    block = runner_text.split("python3 scripts/ci-par.py \\\n", 1)[1].split("|| status=1", 1)[0]
+    suites, per_test = {}, False
+    for token in block.replace("\\\n", " ").split():
+        token = token.strip("'\"")
+        if token == "--per-test":
+            per_test = True
+            continue
+        suites[token.split(":", 1)[0]] = ("--per-test " if per_test else "") + token
+        per_test = False
+    return suites
+
+
+def test_files(folder, cwd, cache={}):
+    key = (str(cwd), folder)
+    if key not in cache:
+        cache[key] = [(str(p.relative_to(cwd)), p.read_text(errors="replace")) for p in sorted((cwd / folder).rglob("*"))
+                      if p.suffix in (".py", ".sh") and p.is_file() and "__pycache__" not in p.parts]
+    return cache[key]
+
+
+def select(changed, suites, cwd=ROOT, name_pattern=name_pattern):
+    """(selected folders, why each, changed files nothing holds or names)."""
+    why, unplaced = {}, []
+    for path in changed:
+        inside = [s for s in suites if path.startswith(s + "/")]
+        for folder in inside:
+            why.setdefault(folder, set()).add(path)
+        pattern = name_pattern(path)
+        named = False
+        for folder in suites:
+            for name, text in test_files(folder, cwd):
+                if name != path and pattern.search(text):
+                    why.setdefault(folder, set()).add(path)
+                    named = True
+        if not inside and not named:
+            unplaced.append(path)
+    return sorted(why), why, unplaced
+
+
+def main(argv):
+    listing = "--list" in argv
+    rest = [a for a in argv if a != "--list"]
+    base = rest[0] if rest else "origin/main"
+    suites = ci_suites((ROOT / "scripts/ci-linux.sh").read_text())
+    folders, why, unplaced = select(changed_files(base), suites)
+    run = [f for f in folders if f not in APART]
+    for folder in folders:
+        paths = sorted(why[folder])
+        print("%-44s %s%s" % (folder, ", ".join(paths[:3]), " (+%d)" % (len(paths) - 3) if len(paths) > 3 else ""))
+    for folder in folders:
+        if folder in APART:
+            print("not run here: %s (scripts/ci-linux.sh runs it)" % folder)
+    for path in unplaced:
+        print("no suite holds or names it: %s" % path)
+    print("test-changed: %d suite(s) selected, %d run" % (len(folders), len(run)))
+    if listing or not run:
+        return 0
+    env = dict(os.environ)
+    env.setdefault("PYTHONPYCACHEPREFIX", "%s/ci-pycache" % os.environ.get("TMPDIR", "/tmp"))
+    offline = str(ROOT / "scripts/ci-offline")
+    if offline not in env["PATH"].split(":"):
+        real = subprocess.run(["sh", "-c", "command -v chezmoi"], capture_output=True, text=True, env=env).stdout.strip()
+        env["CI_OFFLINE_REAL_CHEZMOI"] = env.get("CI_OFFLINE_REAL_CHEZMOI", real)
+        env["PATH"] = offline + ":" + env["PATH"]
+    args = [part for folder in run for part in suites[folder].split()]
+    return subprocess.run([sys.executable, str(ROOT / "scripts/ci-par.py"), *args], cwd=ROOT, env=env).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
