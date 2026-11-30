@@ -121,12 +121,15 @@ class SourceTreeTest(unittest.TestCase):
     def test_no_template_run_by_the_scratch_chezmoi_reaches_a_real_op(self):
         """`op` first on PATH is a fake that fails at once, whether a template runs it directly or through the op shim."""
         scratch = source_tree.ScratchChezmoi("personal")
-        self.assertEqual(shutil.which("op", path=str(scratch.bin) + os.pathsep + os.environ.get("PATH", "")), str(scratch.bin / "op"))
         direct = scratch.run("execute-template", '{{ output "op" "read" "op://v/i/f" }}', text=True)
         self.assertNotEqual(direct.returncode, 0)
         self.assertIn("fake op", direct.stderr)
-        shim = scratch.run("execute-template", '{{ output "sh" (joinPath .chezmoi.sourceDir ".chezmoitemplates" "op-shim-service-account") "read" "op://v/i/f" }}', text=True)
+        # Without a token the shim refuses (exit 69) before it runs any op, so give it one: only then does it go on to the first op on PATH.
+        shim_call = '{{ output "sh" (joinPath .chezmoi.sourceDir ".chezmoitemplates" "op-shim-service-account") "read" "op://v/i/f" }}'
+        with unittest.mock.patch.dict(os.environ, {"OP_SERVICE_ACCOUNT_TOKEN": "dummy-token-for-the-fake-op"}):
+            shim = scratch.run("execute-template", shim_call, text=True)
         self.assertNotEqual(shim.returncode, 0)
+        self.assertIn("fake op", shim.stderr)
         self.assertNotIn("op://v/i/f", shim.stdout)
 
     def test_env_drops_proxy_exemptions_and_keeps_the_rest(self):
