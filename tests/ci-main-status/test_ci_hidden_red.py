@@ -110,7 +110,7 @@ class HiddenRed(base.Fixture):
 
     def run_script(self, script, *args):
         self.write_fixture()
-        r = subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, env=self.env, timeout=120)
+        r = base.run_gate(script, args, self.env)
         return r.returncode, r.stdout, r.stderr
 
     # -- the rule
