@@ -54,8 +54,9 @@ fi
 # About 27 CPU seconds and 170 MB, measured on a loaded host. Bump the version here and there together.
 pi_sdk_version=1.6.0
 sdk_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-pi-sdk.XXXXXX")
-npm install -g --prefix "$sdk_dir" --ignore-scripts --no-audit --no-fund \
-  "@earendil-works/pi-coding-agent@$pi_sdk_version" "@earendil-works/pi-tui@$pi_sdk_version"
+# Two installs, not one: in one command npm keeps a single pi-tui at the top, and review-ui.test.mjs reads the copy nested under pi-coding-agent.
+npm install -g --prefix "$sdk_dir" --ignore-scripts --no-audit --no-fund "@earendil-works/pi-coding-agent@$pi_sdk_version"
+npm install -g --prefix "$sdk_dir" --ignore-scripts --no-audit --no-fund "@earendil-works/pi-tui@$pi_sdk_version"
 NODE_PATH="$sdk_dir/lib/node_modules"
 npm_config_prefix="$sdk_dir"
 export NODE_PATH npm_config_prefix

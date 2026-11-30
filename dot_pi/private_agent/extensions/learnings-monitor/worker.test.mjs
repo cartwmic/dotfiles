@@ -735,6 +735,8 @@ export default function(pi) {
 	pi.registerProvider(guardProvider(provider));
 	pi.on("before_agent_start", (event, ctx) => {
 		globalThis.__learningsCompatGuardInstalled = ctx.modelRegistry.getRegisteredNativeProvider("claude-compat").streamSimple !== stream;
+		// Pi 1.5.2 and later read the sections the handler mutates and ignore a returned systemPromptOptions; the return is kept for an older Pi.
+		event.systemPromptOptions.sections.docs = ${JSON.stringify(docs)};
 		return { systemPromptOptions: { ...event.systemPromptOptions,
 			sections: { ...event.systemPromptOptions.sections, docs: ${JSON.stringify(docs)} } } };
 	});
