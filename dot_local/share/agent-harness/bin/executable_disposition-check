@@ -108,28 +108,28 @@ def same_change_carrier(repo, sha, head, base):
 
 def commit_in_change(repo, sha, head, base):
     """(ok, why, mapped): sha is a commit of the reviewed change, base..head with the head included, or its change was carried
-    into the head by a rewrite (mapped is (via, carrier, note) then). why explains a refusal."""
+    into the head by a rewrite (mapped is (via, carrier, note) then, else empty). why explains a refusal."""
     if git(repo, "cat-file", "-e", sha + "^{commit}").returncode != 0:
-        return False, "no commit %s in the repo" % sha, None
+        return False, "no commit %s in the repo" % sha, ""
     if sha == head:
-        return True, "", None
+        return True, "", ""
     done = git(repo, "merge-base", "--is-ancestor", sha, head)
     if done.returncode == 0:
         if base is not None and git(repo, "merge-base", "--is-ancestor", sha, base).returncode == 0:
-            return False, "%s is at or before the base %s, so it is not part of the change" % (sha, base), None
-        return True, "", None
+            return False, "%s is at or before the base %s, so it is not part of the change" % (sha, base), ""
+        return True, "", ""
     if done.returncode != 1:
-        return False, "git failed: %s" % done.stderr.strip(), None
+        return False, "git failed: %s" % done.stderr.strip(), ""
     why = "%s is not an ancestor of the head %s" % (sha, head)
     if base is None:
-        return False, why, None
+        return False, why, ""
     gone = "sha %s is no longer reachable from the head %s" % (sha, head)
     carrier = same_change_carrier(repo, sha, head, base)
     if carrier:
         return True, "", ("same-change", carrier, "%s, but commit %s makes the same change (same tree on the same parent tree)" % (gone, carrier))
     if not commit_change_in(repo, sha, base) and commit_change_in(repo, sha, head):
         return True, "", ("content", "", "%s, but its change is in the head and not in the base" % gone)
-    return False, why, None
+    return False, why, ""
 
 
 def log_path():
