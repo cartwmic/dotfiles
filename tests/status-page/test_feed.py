@@ -4,12 +4,9 @@ disk, and a local server standing in for the page service's storage. Everything 
 Run: python3 -m unittest discover -s tests/status-page -p test_feed.py
 """
 import atexit
-import contextlib
 import datetime
 import fcntl
 import http.server
-import importlib.util
-import io
 import json
 import os
 import re
@@ -19,10 +16,12 @@ import sys
 import tempfile
 import threading
 import time
-import traceback
 import unittest
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (feed.py's later runs call it in this process: tests/support/inproc.py)
 
 SCRATCH = Path(tempfile.mkdtemp(prefix="status-page-test-"))
 atexit.register(shutil.rmtree, SCRATCH, True)
@@ -31,42 +30,15 @@ FEED = SKILL / "scripts" / "feed.py"
 NOW = datetime.datetime.now(datetime.timezone.utc)
 
 
-_FEED = None
-_FAKE_CODE = {}
-
-
-def feed_module():
-    """feed.py loaded once, to call its once() in this process. It puts its folder on sys.path and turns bytecode off at import: undo both."""
-    global _FEED
-    if _FEED is None:
-        path, flag = list(sys.path), sys.dont_write_bytecode
-        spec = importlib.util.spec_from_file_location("feed_under_test", FEED)
-        _FEED = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(_FEED)
-        sys.path[:], sys.dont_write_bytecode = path, flag
-        sys.modules.pop("runlog", None)
-    return _FEED
-
-
-def fake_in_process(argv, timeout, env=None):
-    """feed.py's run() for a made-up ledger or gh: the same script, the same argv and environment, run here instead of in a new process. Anything else really runs."""
-    env = os.environ if env is None else env
-    path = argv[0] if "/" in argv[0] else shutil.which(argv[0], path=env.get("PATH"))
-    if not path or not path.startswith(str(SCRATCH)):
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, env=env)
-    code = _FAKE_CODE.get(path)
-    if code is None:
-        code = _FAKE_CODE[path] = compile(Path(path).read_text(), path, "exec")
-    out, err, status = io.StringIO(), io.StringIO(), 0
-    with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "argv", [path, *argv[1:]]), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            exec(code, {"__name__": "__main__"})
-        except SystemExit as e:
-            status = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
-        except Exception:
-            traceback.print_exc()
-            status = 1
-    return subprocess.CompletedProcess(argv, status, out.getvalue(), err.getvalue())
+def _fake_run(real_run):
+    """subprocess.run for feed.py's own ledger and gh calls: a made-up script from the rig runs in this process (tests/support/inproc.py); anything else really runs."""
+    def run(argv, *args, **kw):
+        env = kw.get("env") or os.environ
+        path = argv[0] if "/" in argv[0] else shutil.which(argv[0], path=env.get("PATH"))
+        if not path or not path.startswith(str(SCRATCH)):
+            return real_run(argv, *args, **kw)
+        return inproc.run_script(path, *argv[1:], env=env)
+    return run
 
 
 def stamp(delta=datetime.timedelta()):
@@ -169,15 +141,11 @@ class Rig:
         return subprocess.run([sys.executable, "-I", str(FEED), *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**self.env, **(env or {})}, timeout=timeout)
 
     def once(self, real=False, env=None, timeout=60):
-        """feed.py --once. Started as a process when `real`; otherwise its own main() runs here with the same environment (and the fake ledger and gh run here too)."""
+        """feed.py --once. `real` starts it as a process every time. Otherwise it goes through inproc.run: the first call in a test process is a real start, the rest run its code here, with its ledger and gh calls to the rig's made-up scripts run here too."""
         if real:
             return self.feed("--once", env=env, timeout=timeout)
-        feed = feed_module()
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.dict(os.environ, {**self.env, **(env or {})}, clear=True), mock.patch.object(feed, "run", fake_in_process), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            feed.log_run.__globals__["STARTED"] = time.monotonic()  # runlog's duration_s counts from the start of a run
-            code = feed.main(["--once"])
-        return subprocess.CompletedProcess(["feed.py", "--once"], code, out.getvalue(), err.getvalue())
+        with mock.patch.object(subprocess, "run", _fake_run(subprocess.run)):
+            return inproc.run(FEED, "--once", env={**self.env, **(env or {})})
 
     @property
     def lines(self):
