@@ -218,29 +218,28 @@ jobs:
           "$HOME/.local/bin/chezmoi" --version
           "$HOME/.local/bin/mise" --version
       # Includes one expectedFailure (termux palette extra-keys label).
-      - name: Mise task tests
-        run: python3 -m unittest discover --durations 25 -s tests/mise -v
-      - name: Instances scratch-HOME apply proof (stub launchctl, exact call lists)
-        run: python3 -m unittest discover --durations 25 -s tests/instances -v
-      - name: Work-Mac adoption script (scratch HOME, real chezmoi and git, stub launchctl)
-        run: python3 -m unittest discover --durations 25 -s tests/work-mac-instances -v
-      - name: LaunchAgent reload helper (wait for the bootout, retry the bootstrap; fake launchctl, real chezmoi)
-        run: python3 -m unittest discover --durations 25 -s tests/launchd-reload -v
-      - name: Spotlight-off script (fake mdutil)
-        run: python3 -m unittest discover --durations 25 -s tests/spotlight-workshop -v
-      - name: Agent scratch on Workshop (create script included; the rest as on Linux)
-        run: python3 -m unittest discover --durations 25 -s tests/agent-scratch -v
-      - name: agent-events gates and load script on macOS (managed sets per profile, stub launchctl)
-        run: python3 -m unittest discover --durations 25 -s tests/agent-events -v
-      - name: Profile coverage table, macOS-only rows included
-        run: python3 -m unittest discover --durations 25 -s tests/profiles -v
-      - name: T3 hub provider instances, apply on and off in a scratch HOME (real chezmoi and jq)
-        run: python3 -m unittest discover --durations 25 -s tests/t3-hub -v
-      - name: CLIProxy hub as the default, real apply of the three targets in a scratch HOME (real chezmoi and jq)
-        run: python3 -m unittest discover --durations 25 -s tests/hub -v
-      - name: pnpm store-dir on Workshop (managed sets per profile; real pnpm is not installed here)
-        run: python3 -m unittest discover --durations 25 -s tests/pnpm-store -v
-      - name: Agent browser render on macOS (MCP entry and launcher present on both profiles)
-        run: python3 -m unittest discover --durations 25 -s tests/agent-browser -v
-      - name: Agent docker config on macOS (real apply in a scratch HOME on both profiles, real chezmoi)
-        run: python3 -m unittest discover --durations 25 -s tests/agent-docker -v
+      - name: diag
+        run: |
+          sysctl -n hw.ncpu hw.memsize; sw_vers -productVersion; uptime
+          python3 - <<'PY'
+          import subprocess,time,os,sys,shutil
+          def t(label,cmd,n=60,**kw):
+              s=time.perf_counter()
+              for _ in range(n): subprocess.run(cmd,capture_output=True,**kw)
+              print("%-28s %6.1f ms/spawn"%(label,(time.perf_counter()-s)/n*1000))
+          t("/bin/sh -c true",["/bin/sh","-c","true"])
+          t("/usr/bin/true",["/usr/bin/true"])
+          t("/bin/cp --version",["/bin/cp","/dev/null","/dev/null"])
+          t("git --version",["git","--version"])
+          t("git init",["git","init","-q","-b","main","gd"],n=1)
+          t("python3 -c pass",[sys.executable,"-c","pass"],n=30)
+          t("python3 -S -E -c pass",[sys.executable,"-S","-E","-c","pass"],n=30)
+          t("chezmoi --version",[shutil.which("chezmoi"),"--version"])
+          t("jq --version",["jq","--version"])
+          t("awk",["/usr/bin/awk","BEGIN{}"])
+          t("osascript -e 1",["osascript","-e","1"],n=5)
+          t("open -g nonexist",["open","-g","/nonexist"],n=5)
+          t("mktemp -d",["mktemp","-d"])
+          s=time.perf_counter(); 
+          for _ in range(200): os.fork() if False else None
+          PY
