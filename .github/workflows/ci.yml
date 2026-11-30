@@ -72,10 +72,9 @@ jobs:
   # New Linux suites go in scripts/ci-linux.sh (the ci-par.py list, or its timing-bound tail), not as new steps
   # here. Main's old inline steps are gone; the list in scripts/ci-linux.sh is the one source.
   tests:
-    if: false
     runs-on: ubuntu-latest
     needs: plan
-    if: ${{ !cancelled() && needs.plan.outputs.run == '' }}
+    if: false
     steps:
       - uses: actions/checkout@v6
         with:
