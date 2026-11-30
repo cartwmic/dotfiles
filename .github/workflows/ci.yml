@@ -219,28 +219,28 @@ jobs:
           "$HOME/.local/bin/mise" --version
       # Includes one expectedFailure (termux palette extra-keys label).
       - name: Mise task tests
-        run: python3 -m unittest discover -s tests/mise -v
+        run: python3 -m unittest discover --durations 25 -s tests/mise -v
       - name: Instances scratch-HOME apply proof (stub launchctl, exact call lists)
-        run: python3 -m unittest discover -s tests/instances -v
+        run: python3 -m unittest discover --durations 25 -s tests/instances -v
       - name: Work-Mac adoption script (scratch HOME, real chezmoi and git, stub launchctl)
-        run: python3 -m unittest discover -s tests/work-mac-instances -v
+        run: python3 -m unittest discover --durations 25 -s tests/work-mac-instances -v
       - name: LaunchAgent reload helper (wait for the bootout, retry the bootstrap; fake launchctl, real chezmoi)
-        run: python3 -m unittest discover -s tests/launchd-reload -v
+        run: python3 -m unittest discover --durations 25 -s tests/launchd-reload -v
       - name: Spotlight-off script (fake mdutil)
-        run: python3 -m unittest discover -s tests/spotlight-workshop -v
+        run: python3 -m unittest discover --durations 25 -s tests/spotlight-workshop -v
       - name: Agent scratch on Workshop (create script included; the rest as on Linux)
-        run: python3 -m unittest discover -s tests/agent-scratch -v
+        run: python3 -m unittest discover --durations 25 -s tests/agent-scratch -v
       - name: agent-events gates and load script on macOS (managed sets per profile, stub launchctl)
-        run: python3 -m unittest discover -s tests/agent-events -v
+        run: python3 -m unittest discover --durations 25 -s tests/agent-events -v
       - name: Profile coverage table, macOS-only rows included
-        run: python3 -m unittest discover -s tests/profiles -v
+        run: python3 -m unittest discover --durations 25 -s tests/profiles -v
       - name: T3 hub provider instances, apply on and off in a scratch HOME (real chezmoi and jq)
-        run: python3 -m unittest discover -s tests/t3-hub -v
+        run: python3 -m unittest discover --durations 25 -s tests/t3-hub -v
       - name: CLIProxy hub as the default, real apply of the three targets in a scratch HOME (real chezmoi and jq)
-        run: python3 -m unittest discover -s tests/hub -v
+        run: python3 -m unittest discover --durations 25 -s tests/hub -v
       - name: pnpm store-dir on Workshop (managed sets per profile; real pnpm is not installed here)
-        run: python3 -m unittest discover -s tests/pnpm-store -v
+        run: python3 -m unittest discover --durations 25 -s tests/pnpm-store -v
       - name: Agent browser render on macOS (MCP entry and launcher present on both profiles)
-        run: python3 -m unittest discover -s tests/agent-browser -v
+        run: python3 -m unittest discover --durations 25 -s tests/agent-browser -v
       - name: Agent docker config on macOS (real apply in a scratch HOME on both profiles, real chezmoi)
-        run: python3 -m unittest discover -s tests/agent-docker -v
+        run: python3 -m unittest discover --durations 25 -s tests/agent-docker -v
