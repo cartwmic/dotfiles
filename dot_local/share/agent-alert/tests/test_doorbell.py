@@ -11,9 +11,12 @@ chezmoi archived with adapters/ kept, in a scratch HOME. The session id used is
 a scratch value, not a real one.
 
 A held ring is delivered by a short-lived detached process of the doorbell itself, which
-waits for the 30-second window to end. The tests never wait 30 seconds: they write a
-doorbell state whose last ring is 28 seconds old, so the window ends about two seconds
-later. Every test stops the held-ring process it caused before its scratch directory goes.
+waits for the 30-second window to end. The tests never wait 30 seconds, and none of them
+races a short window on the clock. A test leaves the window open, sends its events, then
+calls end_window_now(): that stops the sleeping process, ages the window and starts one that
+rings what is held at once. The one test of the sleep itself (a flusher sleeps out the
+window, then rings) runs the flusher in the test's own process with the sleep replaced. Every
+test stops the held-ring process it caused before its scratch directory goes.
 """
 
 import json
@@ -23,6 +26,7 @@ import stat
 import subprocess
 import sys
 import time
+import types
 import unittest
 from pathlib import Path
 
@@ -139,6 +143,16 @@ class DoorbellTestCase(unittest.TestCase):
                 os.kill(pid, 9)
             except OSError:
                 pass
+
+    @staticmethod
+    def pid_is_alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+        return True
 
     def end_window_now(self, **env_options):
         """End the throttle window now and let a flusher ring what is held, without waiting on the clock.
@@ -544,11 +558,15 @@ class HeldRingTests(DoorbellTestCase):
     def test_a_registered_process_that_is_gone_is_replaced(self):
         dead = subprocess.Popen(["true"])
         dead.wait()
-        self.write_state(28, held=[["pane-1", "finished", "1"]], latest="1",
+        self.write_state(0, held=[["pane-1", "finished", "1"]], latest="1",
                          flusher={"pid": dead.pid, "until": time.time() + 40})
         self.run_held(self.event_line(8, "pane-4"))
+        self.assertEqual(self.rings(), [], "the event rang inside the window")
         pid = self.flusher_pid()
+        self.assertIsNotNone(pid)
         self.assertNotEqual(pid, dead.pid)
+        self.assertTrue(self.pid_is_alive(pid), "the replacement process is not running")
+        self.end_window_now()
         self.assertEqual(self.wait_for_rings(1)[0], "agent-alert: 2 events: pane-1 finished #1, pane-4 finished #8")
 
     def test_an_old_plain_number_state_file_still_means_the_last_ring_time(self):
@@ -585,6 +603,29 @@ class HeldRingTests(DoorbellTestCase):
         self.assertIsNotNone(self.flusher_pid())
         self.assertNotEqual(self.flusher_pid(), os.getpid())
         self.assertEqual(self.wait_for_rings(1)[0], "agent-alert: pane-4 finished #8")
+
+    def test_a_flusher_sleeps_out_the_window_once_and_then_rings_what_is_held(self):
+        # The sleep itself, in this process with time.sleep replaced: the real flusher sleeps for a
+        # whole window (30 s), so no test waits on it. It must ring nothing before the sleep returns.
+        doorbell = self.load_doorbell()
+        self.with_doorbell_env()
+        held = [["pane-4", "finished", "8"]]
+        registered = {"pid": os.getpid(), "until": time.time() + 40}
+        self.write_state(5, held=held, latest="8", flusher=registered)
+        sleeps = []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            self.assertIsNone(self.recorded_arguments(), "the held ring was sent before the window ended")
+            self.write_state(100, held=held, latest="8", flusher=registered)  # the window is over
+
+        doorbell.time = types.SimpleNamespace(**{**vars(time), "sleep": fake_sleep})
+        doorbell.flush_held()
+        self.assertEqual(len(sleeps), 1)
+        self.assertTrue(20 < sleeps[0] <= 25, sleeps)  # the 30 s window, 5 s of it gone
+        self.assertEqual(self.rings(), ["agent-alert: pane-4 finished #8"])
+        state = self.read_state()
+        self.assertEqual((state["held"], state["flusher"]), ([], None))
 
     def test_a_flusher_does_not_clear_a_replacements_registration(self):
         doorbell = self.load_doorbell()
@@ -664,12 +705,16 @@ class ThroughCoreTests(DoorbellTestCase):
         self.scratch.write_config(sink=[str(wrapper)], sink_timeout_seconds=1)
         self.assertEqual(self.emit(worker="w15:p3V").returncode, 0)
         self.assertEqual(self.rings(), ["agent-alert: w15:p3V finished #1"])
-        self.write_state(28)
+        # The first ring opened a full window, so the second event is held however slow the machine is.
         second = self.emit(worker="w19:p1", kind="finished")
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertLess(second.elapsed, 4)  # emit did not wait for the window
         self.assertIn("timed out after 1 seconds and was killed", self.scratch.log_text())  # the group kill happened
         self.assertEqual(len(self.rings()), 1)
+        pid = self.flusher_pid()
+        self.assertIsNotNone(pid, "no held-ring process was registered")
+        self.assertTrue(self.pid_is_alive(pid), "the group kill took the held-ring process with it")
+        self.end_window_now()
         self.assertEqual(self.wait_for_rings(2)[1], "agent-alert: w19:p1 finished #2")
         self.assertEqual([e["worker"] for e in self.scratch.events()], ["w15:p3V", "w19:p1"])
 
