@@ -78,12 +78,12 @@ def source_head():
     return head.stdout.strip() if head.returncode == 0 and head.stdout.strip() else None
 
 
-def always_runs(path):
-    """True for a run_after_ or run_before_ script (not run_onchange_ or run_once_): chezmoi runs it on every apply, so `chezmoi status` lists it
-    after every apply (E22). Looked up by the script's source file name."""
-    result = chezmoi("source-path", path)
-    name = os.path.basename(result.stdout.strip()) if result.returncode == 0 else ""
-    return name.startswith(("run_after_", "run_before_"))
+def always_run_scripts(home):
+    """Absolute paths of the run_after_ and run_before_ scripts (not run_onchange_ or run_once_): chezmoi runs them on every apply, so `chezmoi status`
+    lists them after every apply (E22). One `chezmoi dump --include=scripts` answers for all of them: a script that is neither once nor onchange runs
+    every time (a call per script cost a full source read each, issue 1057)."""
+    scripts = json.loads(chezmoi("dump", "--format=json", "--include=scripts", check=True).stdout)
+    return {os.path.join(home, name) for name, entry in scripts.items() if entry.get("condition") not in ("once", "onchange")}
 
 
 FLAG_WORDS = re.compile(rb"warn|error|fail|\berr\b", re.IGNORECASE)
@@ -233,7 +233,7 @@ def classify(entries, state, dirs, home):
     return clean, held, scripts, waiting
 
 
-def describe(path, state, dirs):
+def describe(path, state, dirs, managed_paths):
     """What an apply would do to a held path, for the report, and the counts as (added, removed) for a text file else None."""
     if not os.path.lexists(path):
         return "apply would recreate it", None
@@ -245,8 +245,7 @@ def describe(path, state, dirs):
             files += len(filenames)
             dirs_ += len(dirnames)
         return "apply would remove or replace it: %d file(s) and %d subdirectorie(s) inside" % (files, dirs_), None
-    managed = set(chezmoi("managed", "--path-style", "absolute", check=True).stdout.splitlines())
-    if path not in managed:
+    if path not in managed_paths():
         return "the source no longer has it, apply would delete it", None
     # bytes, not text: a binary source file must not crash the report (round 4 f2)
     cat = subprocess.run(chezmoi_cmd("cat", path), stdin=subprocess.DEVNULL, capture_output=True)
@@ -309,18 +308,13 @@ def script_names(paths):
     return ", ".join(os.path.basename(p) for p in paths)
 
 
-def git_externals():
+def git_externals(home):
     """Absolute paths of the git-repo externals (chezmoi runs `git pull` in them). `chezmoi status` never lists one that is due a refresh and a path-less
-    apply is not run here, so they are refreshed by name (round 4 f3). Each is asked for alone: a bare `chezmoi dump` would print every managed file."""
-    found = []
-    for path in chezmoi("managed", "--include=externals", "--path-style", "absolute", check=True).stdout.splitlines():
-        dumped = chezmoi("dump", "--format=json", path)
-        if dumped.returncode != 0:
-            continue
-        entry = json.loads(dumped.stdout).get(path, {})
-        if entry.get("type") == "command" and entry.get("args", [])[:2] == ["git", "pull"]:
-            found.append(path)
-    return found
+    apply is not run here, so they are refreshed by name (round 4 f3). One `chezmoi dump --include=externals` holds them all: asking for each external
+    path alone took a full source read per file an archive external extracts, 783 of them on the personal profile (issue 1057)."""
+    dumped = json.loads(chezmoi("dump", "--format=json", "--include=externals", check=True).stdout)
+    return sorted(os.path.join(home, name) for name, entry in dumped.items()
+                  if entry.get("type") == "command" and entry.get("args", [])[:2] == ["git", "pull"])
 
 
 def write_record(home, record):
@@ -367,15 +361,17 @@ def run(args, record):
                 print("dotfiles-update: the pull failed (exit %d); nothing was applied.\n%s" % (pull.returncode, (pull.stderr or pull.stdout).strip()))
                 record["error"] = "pull failed"
                 return 1
-        now = source_head()
+        now = was if (args.dry_run or args.no_pull) else source_head()  # nothing moved the source, so a second read would only repeat the first
         record.update(source_was=was, source_now=now)
         if now or was:
             print("dotfiles-update: source at %s, was %s%s" % (now or "unknown", was or "unknown", " (no new commits)" if now == was else ""))
         entries = pending()
-        clean, held, scripts, waiting = classify(entries, recorded(), managed_dirs(), home)
+        state, dirs = recorded(), managed_dirs()  # read once: nothing here changes them before the apply
+        clean, held, scripts, waiting = classify(entries, state, dirs, home)
         conflicts = list(held)
         # E22: a run_after_ script is listed by `chezmoi status` after every apply because it runs on every apply. It is not a pending change.
-        always = [path for path in scripts if always_runs(path)]
+        always_set = always_run_scripts(home) if scripts else set()
+        always = [path for path in scripts if path in always_set]
         changed_scripts = [path for path in scripts if path not in always]
     except RuntimeError as error:
         print("dotfiles-update: %s" % error)
@@ -400,9 +396,15 @@ def run(args, record):
             kept.append(path)
         else:
             unresolved.append(path)
+    managed_cache = []
+
+    def managed_paths():  # `chezmoi managed` is read at most once, and only when a held file needs its diff counted
+        if not managed_cache:
+            managed_cache.append(set(chezmoi("managed", "--path-style", "absolute", check=True).stdout.splitlines()))
+        return managed_cache[0]
+
     try:
-        state, dirs = recorded(), managed_dirs()
-        summaries = {p: describe(p, state, dirs)[0] for p in unresolved + taken}
+        summaries = {p: describe(p, state, dirs, managed_paths)[0] for p in unresolved + taken}
     except RuntimeError as error:
         print("dotfiles-update: %s" % error)
         record["error"] = str(error)
@@ -451,7 +453,7 @@ def run(args, record):
                 if follow:
                     chezmoi("apply", "--force", "--recursive=false", *follow, check=True)
                     applied_paths += follow
-                externals = git_externals()
+                externals = git_externals(home)
                 if externals:
                     refreshed = chezmoi("apply", "--force", "--include=externals", *externals, merge=True)
                     if refreshed.returncode != 0:
