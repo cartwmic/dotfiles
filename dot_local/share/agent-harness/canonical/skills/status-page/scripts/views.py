@@ -206,6 +206,20 @@ def parse_pod(pod):
         raise ValueError(f"the pod's answer is not a pod: {type(e).__name__}") from e
 
 
+def pod_missing(account=SERVICE_ACCOUNT, env=None):
+    """What this process lacks to read its own pod, as words ('no cluster address, no token'), or '' when it has all of it. A container of the pod can lack the token while
+    its siblings have it: the agent host's coordinatord container is given none, on purpose."""
+    env = os.environ if env is None else env
+    lacks = []
+    if not (env.get("KUBERNETES_SERVICE_HOST") and env.get("KUBERNETES_SERVICE_PORT")):
+        lacks.append("no cluster address")
+    if not os.path.exists(os.path.join(account, "token")):
+        lacks.append("no token")
+    if not env.get("HOSTNAME"):
+        lacks.append("no HOSTNAME")
+    return ", ".join(lacks)
+
+
 def read_pod(account=SERVICE_ACCOUNT, env=None, override=None):
     """The agent host's own pod as the cluster reports it (see parse_pod), read with the pod's own service-account token, plus `failed`: the other pods of the same
     app that ended (an evicted pod stays in the cluster's record and is the only place the reason is kept). None when this is not a pod (no token or no cluster
@@ -219,9 +233,9 @@ def read_pod(account=SERVICE_ACCOUNT, env=None, override=None):
         if "pod" in pod:
             pod, others = pod["pod"], pod.get("others") or []
     else:
-        host, port = env.get("KUBERNETES_SERVICE_HOST"), env.get("KUBERNETES_SERVICE_PORT")
-        if not (host and port and os.path.exists(os.path.join(account, "token"))):
+        if pod_missing(account, env):
             return None
+        host, port = env.get("KUBERNETES_SERVICE_HOST"), env.get("KUBERNETES_SERVICE_PORT")
         with open(os.path.join(account, "token"), encoding="ascii") as f:
             token = f.read().strip()
         with open(os.path.join(account, "namespace"), encoding="ascii") as f:
@@ -232,8 +246,6 @@ def read_pod(account=SERVICE_ACCOUNT, env=None, override=None):
         def get(url):
             with urllib.request.urlopen(urllib.request.Request(url, headers={"Authorization": "Bearer " + token}), timeout=POD_SECONDS, context=ctx) as r:
                 return json.load(r)
-        if not env.get("HOSTNAME"):
-            return None
         pod = get(f"{root}/{env['HOSTNAME']}")
         app = ((pod.get("metadata") or {}).get("labels") or {}).get("app")
         if isinstance(app, str) and re.match(r"^[\w.-]+$", app):
