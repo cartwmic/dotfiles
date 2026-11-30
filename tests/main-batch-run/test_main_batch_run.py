@@ -1,7 +1,8 @@
-"""main-batch-run: one manual run on main per merge batch, and one line of its result in the measures file.
+"""main-batch-run: one manual run on main per merge batch, and a line of its result on EVERY outcome.
 
-A fake `gh` on PATH answers from a state file; every call is logged. The promise under test: it starts the workflow on main (not on a branch), waits
-for the run made for main's current head (not an older run), and writes one line with the run's conclusion, red or green, and exits by it.
+A fake `gh` on PATH answers from a state file; every call is logged. The promise under test: it starts the workflow on main, finds the run that dispatch made,
+waits for it, and writes a result line for a green run, a red run, a refused dispatch, no run, a timeout, an unreadable result and a crash, and the
+measures folder is made when it is missing; a "started" line goes down first.
 """
 import json
 import os
@@ -13,20 +14,30 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_main-batch-run"
 HEAD = "a" * 40
+OLD = {"databaseId": 8, "headSha": "b" * 40, "url": "https://example.test/run/8"}
 FAKE_GH = '''#!/usr/bin/env python3
-import json, os, sys
-state = json.load(open(os.environ["FAKE_GH_STATE"]))
+import json, os, sys, time
+sp = os.environ["FAKE_GH_STATE"]
+state = json.load(open(sp))
 open(os.environ["FAKE_GH_CALLS"], "a").write(" ".join(sys.argv[1:]) + "\\n")
 a = sys.argv[1:]
-if a[0] == "api":
-    print(state["head"])
-elif a[:2] == ["workflow", "run"]:
-    pass
+def save(): json.dump(state, open(sp, "w"))
+if a[:2] == ["workflow", "run"]:
+    if state.get("refuse"):
+        print("HTTP 422: Workflow does not have workflow_dispatch trigger", file=sys.stderr); sys.exit(1)
+    if not state.get("no_run"):
+        state["runs"].append({"databaseId": 9, "headSha": state["head"], "url": "https://example.test/run/9"}); save()
 elif a[:2] == ["run", "list"]:
-    print(json.dumps(state["runs"]))
+    if state.get("garbage"):
+        print("not json")
+    else:
+        print(json.dumps(state["runs"]))
 elif a[:2] == ["run", "watch"]:
+    if state.get("hang"): time.sleep(30)
     sys.exit(0 if state["conclusion"] == "success" else 1)
 elif a[:2] == ["run", "view"]:
+    if state.get("view_fails"):
+        print("boom", file=sys.stderr); sys.exit(1)
     print(json.dumps({"conclusion": state["conclusion"], "url": "https://example.test/run/9"}))
 '''
 
@@ -39,43 +50,85 @@ class MainBatchRun(unittest.TestCase):
         (d / "bin").mkdir()
         (d / "bin/gh").write_text(FAKE_GH)
         (d / "bin/gh").chmod(0o755)
-        self.measures, self.calls, self.state = d / "measures.jsonl", d / "calls", d / "state.json"
-        self.set(conclusion="success")
+        self.measures = d / "no-such-folder" / "measures.jsonl"   # the folder does not exist: the command makes it
+        self.calls, self.state = d / "calls", d / "state.json"
+        self.set()
 
-    def set(self, conclusion, runs=None):
-        runs = runs if runs is not None else [
-            {"databaseId": 8, "headSha": "b" * 40, "createdAt": "2999-01-01T00:00:00Z", "url": "https://example.test/run/8"},   # an older head's run
-            {"databaseId": 9, "headSha": HEAD, "createdAt": "2999-01-01T00:00:00Z", "url": "https://example.test/run/9"}]
-        self.state.write_text(json.dumps({"head": HEAD, "conclusion": conclusion, "runs": runs}))
+    def set(self, **fields):
+        self.state.write_text(json.dumps({"head": HEAD, "conclusion": "success", "runs": [OLD], **fields}))
 
-    def go(self, *args):
+    def go(self, *args, timeout="30"):
         env = {**os.environ, "PATH": "%s:%s" % (Path(self.tmp.name) / "bin", os.environ["PATH"]), "FAKE_GH_STATE": str(self.state),
                "FAKE_GH_CALLS": str(self.calls), "MAIN_BATCH_MEASURES": str(self.measures)}
-        return subprocess.run([sys.executable, str(SCRIPT), *args, "--find-tries", "2", "--find-wait", "0"], env=env, capture_output=True, text=True, timeout=60)
+        return subprocess.run([sys.executable, str(SCRIPT), *args, "--find-tries", "2", "--find-wait", "0", "--timeout", timeout], env=env, capture_output=True, text=True, timeout=60)
 
     def rows(self):
         return [json.loads(l) for l in self.measures.read_text().splitlines()] if self.measures.exists() else []
 
-    def test_a_green_batched_run_starts_on_main_and_leaves_one_line(self):
+    def results(self):
+        return [r for r in self.rows() if r["what"] == "batched main run"]
+
+    def test_a_green_batched_run_starts_on_main_and_leaves_a_started_line_and_one_result_line(self):
         r = self.go("dotfiles", "--prs", "1249,1252")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("workflow run ci.yml -R cartwmic/dotfiles --ref main", self.calls.read_text())
-        (row,) = self.rows()
-        self.assertEqual((row["what"], row["repo"], row["head"], row["result"], row["run"], row["prs"]),
-                         ("batched main run", "dotfiles", HEAD, "success", "https://example.test/run/9", [1249, 1252]))
+        self.assertEqual([x["result"] for x in self.rows()], ["started", "success"])
+        (row,) = self.results()
+        self.assertEqual((row["repo"], row["head"], row["run"], row["prs"]), ("dotfiles", HEAD, "https://example.test/run/9", [1249, 1252]))
 
-    def test_a_red_batched_run_leaves_its_line_and_exits_1(self):
+    def test_the_run_it_waits_for_is_the_new_one_not_an_older_run_of_another_head(self):
+        self.go("dotfiles")
+        self.assertIn("run watch 9", self.calls.read_text())
+        self.assertNotIn("run watch 8", self.calls.read_text())
+
+    def test_a_red_run_is_a_failure_line_and_exit_1(self):
         self.set(conclusion="failure")
         r = self.go("agent-kit")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("unit.yml -R cartwmic/agent-kit", self.calls.read_text())
-        self.assertEqual([x["result"] for x in self.rows()], ["failure"])
+        self.assertEqual([x["result"] for x in self.results()], ["failure"])
 
-    def test_no_run_for_mains_head_writes_nothing_and_exits_1(self):
-        self.set(conclusion="success", runs=[{"databaseId": 8, "headSha": "b" * 40, "createdAt": "2999-01-01T00:00:00Z", "url": "u"}])
+    def test_a_dispatch_gh_refuses_leaves_a_line_with_the_reason(self):
+        self.set(refuse=True)
+        r = self.go("dotfiles", "--prs", "5")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        (row,) = self.results()
+        self.assertEqual((row["result"], row["prs"], row["run"]), ("dispatch-refused", [5], None))
+        self.assertIn("workflow_dispatch", row["error"])
+
+    def test_no_new_run_leaves_a_no_run_line(self):
+        self.set(no_run=True)
         r = self.go("dotfiles")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual(self.rows(), [])
+        self.assertEqual([x["result"] for x in self.results()], ["no-run"])
+
+    def test_a_wait_that_runs_out_leaves_a_timeout_line_that_names_the_run(self):
+        self.set(hang=True)
+        r = self.go("dotfiles", timeout="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        (row,) = self.results()
+        self.assertEqual((row["result"], row["run"]), ("timeout", "https://example.test/run/9"))
+
+    def test_a_result_gh_cannot_read_leaves_an_unreadable_line(self):
+        self.set(view_fails=True)
+        r = self.go("dotfiles")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual([x["result"] for x in self.results()], ["unreadable"])
+
+    def test_a_crash_still_leaves_its_line(self):
+        self.set(garbage=True)   # gh prints something that is not JSON: an unexpected exception, not a refusal
+        r = self.go("dotfiles")
+        self.assertNotEqual(r.returncode, 0)
+        (row,) = self.results()
+        self.assertEqual(row["result"], "error")
+        self.assertIn("JSONDecodeError", row["error"])
+
+    def test_every_non_green_result_is_counted_by_the_query_in_the_docstring(self):
+        for fields in ({"conclusion": "failure"}, {"refuse": True}, {"no_run": True}, {}):
+            self.set(**fields)
+            self.go("dotfiles")
+        rows = [r for r in self.rows() if r["what"] == "batched main run" and r["result"] != "success"]
+        self.assertEqual(len(rows), 3)
 
     def test_a_repo_it_does_not_know_is_wrong_usage(self):
         self.assertEqual(self.go("loop-engine").returncode, 2)

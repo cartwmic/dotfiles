@@ -169,7 +169,7 @@ class AgentKitBumpTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.bin = self.dir / "bin"
         self.bin.mkdir()
-        for name, text in (("gh", FAKE_GH), ("npm", FAKE_NPM), ("ci-main-status", FAKE_GATE), ("pr-body-check", FAKE_GATE), ("pr-record", FAKE_PR_RECORD)):
+        for name, text in (("gh", FAKE_GH), ("npm", FAKE_NPM), ("ci-main-status", FAKE_GATE), ("pr-body-check", FAKE_GATE), ("main-batch-run", FAKE_GATE), ("pr-record", FAKE_PR_RECORD)):
             (self.bin / name).write_text(text, encoding="utf-8")
             (self.bin / name).chmod(0o755)
         for name in ("dotfiles-apply", "dotfiles-update"):  # the real commands: the bump tools apply through them
@@ -337,7 +337,7 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assertEqual(len([c for c in calls if c.startswith("npm ci")]), 1)
 
         self.assertEqual([line["step"] for line in self.log_lines()],
-                         ["profile", "pr", "publish", "checks", "gates", "merge", "drift", "apply", "install", "verify"])
+                         ["profile", "pr", "publish", "checks", "gates", "merge", "batch", "drift", "apply", "install", "verify"])
         self.assertTrue(all(line["outcome"] == "ok" for line in self.log_lines()))
 
         # A rerun resumes the merged PR: no new PR, no second merge, and it still leaves main's unrelated change alone.
@@ -640,6 +640,27 @@ class AgentKitBumpTests(unittest.TestCase):
         checks = [line for line in self.log_lines() if line["step"] == "checks"][-1]
         self.assertIn("no checks reported on two polls", checks["detail"])
         self.assertEqual(len([c for c in self.calls() if c.startswith("gh pr merge")]), 1)   # the gates and the merge still ran
+
+    def test_the_merger_runs_main_batch_run_for_its_merge_before_it_applies(self):
+        self.world()
+        result = self.bump()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls()
+        batch = next(i for i, c in enumerate(calls) if c.startswith("main-batch-run"))
+        self.assertEqual(calls[batch], "main-batch-run dotfiles --prs 100")
+        self.assertLess(next(i for i, c in enumerate(calls) if c.startswith("gh pr merge")), batch)
+        self.assertLess(batch, next(i for i, c in enumerate(calls) if c.startswith("ci-main-status --tip")))   # dotfiles-apply asks the gate after the run
+        self.assertEqual(len([c for c in calls if c.startswith("main-batch-run")]), 1)
+
+    def test_a_red_batched_run_stops_the_bump_after_the_merge_with_nothing_applied(self):
+        self.world()
+        self.refuse = "main-batch-run"
+        result = self.bump()
+        self.assert_stopped(result, "batch", "main-batch-run dotfiles --prs 100 exited 1")
+        self.assertIn("run `main-batch-run dotfiles --prs 100` again", result.stderr)
+        self.assertEqual(len([c for c in self.calls() if c.startswith("gh pr merge")]), 1)   # merged
+        self.assertFalse(any(c.startswith("ci-main-status --tip") for c in self.calls()))     # dotfiles-apply never ran
+        self.assert_nothing_applied()
 
     def test_a_pr_with_an_empty_check_list_is_not_waited_for_forever(self):
         self.no_checks_bump(checks=[[]])

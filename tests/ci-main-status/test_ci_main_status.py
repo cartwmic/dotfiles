@@ -1112,6 +1112,35 @@ class PinFixException(Fixture):
         self.assertEqual((rc, out), (rc0, out0), err)
         self.assertIn(why, err)
 
+    def test_the_pin_fix_passes_on_a_run_started_by_hand_since_no_pull_request_run_comes_any_more(self):
+        self.set_world(own_run=run(3, self.head, "success", event="workflow_dispatch", age=7, branch="fix"))
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("its own run 3 passed that step", out)
+
+    def kgate_log(self, *cmds, exit=0):
+        log = Path(self.tmp.name) / "kgate-pin.jsonl"
+        log.write_text("".join(json.dumps({"id": f"kgate-{i}", "repo": "dotfiles", "head": self.head, "tree": git(self.src, "rev-parse", self.head + "^{tree}"),
+                                           "cmd": c, "ran": True, "exit": exit}) + "\n" for i, c in enumerate(cmds, 1)))
+        self.env["CI_MAIN_STATUS_KGATE_LOG"] = str(log)
+
+    def test_the_pin_fix_passes_on_a_kgate_receipt_that_ran_the_pin_check_when_the_head_has_no_run(self):
+        self.set_world()
+        self.dotfiles_runs([run(2, self.c3, "failure", age=5), run(1, self.c2, "success", age=1)])   # no run of PR 7's head
+        self.kgate_log("python3 scripts/check-release-pins.py")
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("kgate ran its own check-release-pins", out)
+        self.kgate_log("python3 scripts/check-release-pins.py", exit=1)
+        self.assert_stays_red("no pull_request run of")
+        self.kgate_log("python3 tests/profiles/test_x.py")   # a receipt that never ran the pin check is no proof of it
+        self.assert_stays_red("no pull_request run of")
+
+    def test_the_refusal_for_a_head_with_no_run_says_to_start_one_by_hand_or_use_kgate(self):
+        self.set_world()
+        self.dotfiles_runs([run(2, self.c3, "failure", age=5), run(1, self.c2, "success", age=1)])
+        self.assert_stays_red("gh workflow run ci.yml --ref <branch>")
+
     def test_pass_case_only_pins_step_failed_pin_files_only_and_the_prs_own_run_passed_it(self):
         rc0, out0, _ = self.gate()
         self.assertEqual(rc0, 1, out0)

@@ -542,6 +542,21 @@ def run_pending_container_tools(wt, sha, dest, log):
     log.record("scripts", "ok", "ran %s through chezmoi" % CONTAINER_TOOLS)
 
 
+def batch_run(source, pr, log):
+    """The batched run on main for this merge, before it is applied. Automatic CI is off, so nothing tests main on its own: whoever merges starts the run
+    (`main-batch-run dotfiles --prs N`: it starts ci.yml on main by hand, waits, and records the result), and `dotfiles-apply` deploys only a commit with a
+    green run. This tool merged the PR, so it is the merger. A red or missing run stops here with the PR merged and nothing applied."""
+    result = run(["main-batch-run", "dotfiles", "--prs", str(pr["number"])], "batch", cwd=source, check=False)
+    print(result.stdout, end="", flush=True)
+    print(result.stderr, end="", file=sys.stderr, flush=True)
+    if result.returncode != 0:
+        said = (result.stderr or result.stdout).strip()
+        raise Stop("batch", "main-batch-run dotfiles --prs %d exited %d: %s. The PR is merged and nothing was applied: main is not shown green. "
+                   "Fix main, run `main-batch-run dotfiles --prs %d` again, then run this script again."
+                   % (pr["number"], result.returncode, said.splitlines()[-1] if said else "no output", pr["number"]))
+    log.record("batch", "ok", "main-batch-run dotfiles --prs %d: main's run passed" % pr["number"])
+
+
 def apply(source, dest, sha, pr, version, log):
     git(source, "fetch", "-q", "origin", step="drift")
     if git(source, "merge-base", "--is-ancestor", sha, "origin/main", step="drift", check=False).returncode != 0:
@@ -621,6 +636,7 @@ def bump_personal(args, dest, log):
         wait_for_checks(source, pr, args.poll, log)
         pinned = gates(source, pr, log)
         pr = merge(source, pr, pinned, log)
+        batch_run(source, pr, log)
     apply(source, dest, pr["mergeCommit"]["oid"], pr, version, log)
     return 0
 

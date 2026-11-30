@@ -139,6 +139,7 @@ class DotfilesApply(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("does not approve", r.stdout)
         self.assertIn("Wait for the main run", r.stdout)
+        self.assertIn("main-batch-run dotfiles", r.stdout)   # no run starts by itself while automatic CI is off: the message names the command that starts one
         self.assertEqual(self.read(".a"), "one\n")
         self.assertEqual(self.checkout(), self.base)
         refused = self.log()[-1]

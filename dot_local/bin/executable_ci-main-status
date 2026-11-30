@@ -67,7 +67,7 @@ reason goes to stderr. A red verdict that is not a GitHub run (the coordinator's
   pull request that sets a pin to anything but the latest release, and a main run that could not write the pin-lag issue; a new release alone no longer turns main red,
   it opens the pin-lag issue the "pin-lag:" line shows; playbook 7c57de5a). (2) PR N changes exactly the pin files: agent-kit's
   package.json and package-lock.json, or the Loop Engine bump's files (the mise config, plus skills under the canonical skills
-  tree), or both sets in one combined bump PR. (3) PR N's own pull_request run succeeded and passed that step. A dotfiles red that is not that gets the rule above,
+  tree), or both sets in one combined bump PR. (3) PR N's own run on its head (pull_request or started by hand, workflow_dispatch) succeeded and passed that step, or with no run kgate ran `check-release-pins` on its head and tree and every kgate command there exited 0. A dotfiles red that is not that gets the rule above,
   so its fix passes when it names the red and its own full-suite run on its head tree passed what failed. When neither rule passes both reasons go to stderr.
   The pin bump tools (loop_engine_bump.py, agent_kit_bump.py) call this gate with --pr and stop, PR left open, on a refusal: a pin bump is not the fix for a
   test failure, so on a red main that a test made they stop until main is green.
@@ -1343,6 +1343,34 @@ def only_pins_step_failed(jobs):
     return len(bad_steps) == 1 and bad_steps[0]["conclusion"] == "failure" and bad_steps[0]["name"].startswith(PINS_STEP)
 
 
+def own_runs(spec, head):
+    """The runs of the repo's workflow on PR head `head` that the PR's own checks can be: a `pull_request` run, or a run started by hand (`workflow_dispatch`,
+    `gh workflow run ci.yml --ref <branch>`). Automatic CI is off for dotfiles, so a by-hand run is the one a pull request has."""
+    repo, runs = spec["github"], []
+    for event in ("pull_request", "workflow_dispatch"):
+        runs += [r for r in gh(["run", "list", "-R", repo, "--workflow", spec["workflow"], "--commit", head, "--event", event,
+                                "--limit", "20", "--json", RUN_FIELDS]) if r["headSha"] == head]
+    return runs
+
+
+def own_kgate(spec, head, word=None):
+    """The kgate receipt of PR head `head` in place of a run: {cmd: ("pass", job)} when kgate ran commands on the head and its tree and each one's newest
+    run exited 0, else {}. With `word`, a passing command must also hold it (the pin check names `check-release-pins`). A tree that cannot be read is no receipt."""
+    repo = spec["github"]
+    try:
+        runs = kgate_runs(repo.split("/")[-1], tree_of(repo, head), head)
+    except (Unreadable, KeyError, TypeError):
+        return {}
+    if not runs or any(v != "pass" for v, _ in runs.values()) or (word and not any(word in c for c in runs)):
+        return {}
+    return runs
+
+
+def no_own_proof(head):
+    return (f"no pull_request run of {head[:7]}, no run of it started by hand (workflow_dispatch) and no kgate run of its tree: start the workflow on the branch "
+            "(`gh workflow run ci.yml --ref <branch>`) or run its checks on kgate")
+
+
 def pin_fix_reason(spec, red, pr):
     """Why PR `pr` may merge into a red dotfiles main as the pin fix, or None. Prints the reason it may not to stderr. A gh failure is a refusal, not an error."""
     repo = spec["github"]
@@ -1357,10 +1385,13 @@ def pin_fix_reason(spec, red, pr):
         if not pin_files_only(names):
             return refuse(pr, f"its diff is not exactly the pin files: {', '.join(names) or 'nothing'}", PIN_FIX)
         head = pull["headRefOid"]
-        own = [r for r in gh(["run", "list", "-R", repo, "--workflow", spec["workflow"], "--commit", head, "--event", "pull_request",
-                              "--limit", "20", "--json", "databaseId,headSha,status,conclusion"]) if r["headSha"] == head]
+        own = own_runs(spec, head)
         if not own:
-            return refuse(pr, f"no pull_request run of {head[:7]}", PIN_FIX)
+            receipt = own_kgate(spec, head, "check-release-pins")   # no run: kgate's receipt for the head, with the pin check among its commands
+            if not receipt:
+                return refuse(pr, no_own_proof(head), PIN_FIX)
+            return (f"  merge-gate: PR #{pr} is the pin fix for this red: only the release-pins step failed, the PR changes only the pin files, "
+                    f"and kgate ran its own check-release-pins on this head and tree and every command exited 0 ({', '.join(j for _, j in receipt.values())}). Allowed.")
         newest = max(own, key=lambda r: r["databaseId"])   # run ids order runs of one commit
         if newest["status"] != "completed" or newest["conclusion"] != "success":
             return refuse(pr, f"its own run {newest['databaseId']} is {newest['conclusion'] or newest['status']}, not success", PIN_FIX)
@@ -1696,7 +1727,8 @@ def unrelated_reason(name, spec, reds, pr):
 
     1. Each red is handled: an open pull request other than `pr` names it with a counted `Handles:` line (open_handlers; for a red that is itself a
        merge over another red, that red's handler counts: over_of).
-    2. `pr`'s own newest pull_request run on its head passed, and its `tests` job in it.
+    2. `pr`'s own newest run on its head, a pull_request run or one started by hand (workflow_dispatch), passed, and its `tests` job in it; with no run, kgate ran
+       commands on the head and its tree and each one's newest run exited 0.
     3. `pr` changes no file of a failing suite (the suite folders named in the red's job log), no file the red commit changed, and no CI machinery file.
        A red whose failing suites the log does not name is not judged: that is a refusal.
     4. `pr`'s squash text carries `Merged-over: <sha>` for each red, so its own merge commit, red for the same cause, is cleared with them.
@@ -1723,16 +1755,20 @@ def unrelated_reason(name, spec, reds, pr):
                           + ". A red that nobody handles stops every merge: open the fix with `Handles: <full sha>` (and the issue the repo asks for) first. " + issue_rule(spec),
                           rule="unrelated")
         # 2. its own checks
-        own = [r for r in gh(["run", "list", "-R", repo, "--workflow", spec["workflow"], "--commit", head, "--event", "pull_request",
-                              "--limit", "20", "--json", RUN_FIELDS]) if r["headSha"] == head]
-        if not own:
-            return refuse(pr, f"no pull_request run of {head[:7]}", rule="unrelated")
-        newest = max(own, key=lambda r: r["databaseId"])
-        if newest["status"] != "completed" or newest["conclusion"] != "success":
-            return refuse(pr, f"its own run {newest['databaseId']} is {newest['conclusion'] or newest['status']}, not success", rule="unrelated")
-        jobs = {j["name"]: j for j in gh(["run", "view", str(newest["databaseId"]), "-R", repo, "--json", "jobs"])["jobs"]}
-        if jobs.get("tests", {}).get("conclusion") != "success":
-            return refuse(pr, f"its own run {newest['databaseId']} did not pass the `tests` job", rule="unrelated")
+        own = own_runs(spec, head)
+        if own:
+            newest = max(own, key=lambda r: r["databaseId"])
+            if newest["status"] != "completed" or newest["conclusion"] != "success":
+                return refuse(pr, f"its own run {newest['databaseId']} is {newest['conclusion'] or newest['status']}, not success", rule="unrelated")
+            jobs = {j["name"]: j for j in gh(["run", "view", str(newest["databaseId"]), "-R", repo, "--json", "jobs"])["jobs"]}
+            if jobs.get("tests", {}).get("conclusion") != "success":
+                return refuse(pr, f"its own run {newest['databaseId']} did not pass the `tests` job", rule="unrelated")
+            proof = f"its own run {newest['databaseId']} ({newest['url']}) passed"
+        else:   # no run of the workflow on the head: the PR's curated set on kgate stands in (the owner: "we run manually curated tests sets per pr")
+            receipt = own_kgate(spec, head)
+            if not receipt:
+                return refuse(pr, no_own_proof(head), rule="unrelated")
+            proof = "kgate ran " + "; ".join(f"`{c}` ({j})" for c, (_, j) in receipt.items()) + " on its head and tree, each exiting 0"
         # 3. files
         suites, red_files = set(), set()
         for sha, rec in reds:
@@ -1754,7 +1790,7 @@ def unrelated_reason(name, spec, reds, pr):
         lacking = [sha for sha, _ in reds if sha not in have]
         if lacking:
             return refuse(pr, "its merge commit must say what it merged over: put " + " and ".join(f"`Merged-over: {sha}`" for sha in lacking) + f" on a line of its own in {link_place(name, spec)}", rule="unrelated")
-        return (f"  merge-gate: PR #{pr} may merge into this red main: its own run {newest['databaseId']} ({newest['url']}) passed, it changes none of "
+        return (f"  merge-gate: PR #{pr} may merge into this red main: {proof}, it changes none of "
                 f"{', '.join(sorted(suites))} or what {', '.join(sha[:7] for sha, _ in reds)} changed, and "
                 + "; ".join(f"{sha[:7]} is handled by PR #{handlers[sha]}" if sha in handlers else f"{sha[:7]} merged over a handled red" for sha, _ in reds)
                 + ". Its merge commit carries `Merged-over:`, so the fix clears it too. Allowed.")

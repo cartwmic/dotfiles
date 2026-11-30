@@ -9,7 +9,7 @@ after a merge, the pin bump tools, and (in a later change) the container start s
   1. It asks the gate: `ci-main-status --tip dotfiles --contains SHA`, for a tested main commit that contains the change you are deploying
      (SHA: the commit as it sits on main; after a squash merge, the merge commit). With no --contains it asks for the newest tested commit that
      contains this checkout's base. If the gate says no (nothing tested contains it yet, or the newest tested commit does not), it applies
-     nothing, says so, and exits 1: wait for the main run that covers your merge and run it again.
+     nothing, says so, and exits 1: wait for the main run that covers your merge (while automatic CI is off, start it with `main-batch-run dotfiles`) and run it again.
      This deploys the NEWEST main commit with a green run, and a run started by hand counts (`workflow_dispatch` runs are read as well as `push`). While automatic CI is
      off, that is the newest batched run (`main-batch-run dotfiles`, started by whoever merges a batch's last pull request): a merge made after it is untested, and this
      command says `untested` until the next batched run passes.
@@ -148,7 +148,8 @@ def ask_gate(asked):
         raise Stop("gate-error", "ci-main-status could not answer, so nothing was applied: %s" % said[0])
     if gate.returncode == 1:
         raise Stop("untested", "the gate does not approve a commit that contains %s, so nothing was applied: %s\n"
-                   "Wait for the main run that covers your merge (a run cancelled by a newer push is covered by the next one), then run this again." % (asked, said[0]))
+                   "Wait for the main run that covers your merge (a run cancelled by a newer push is covered by the next one). No run starts by itself while automatic CI is off: "
+                   "if none has been started for your merge, run `main-batch-run dotfiles` (add `--prs N,N` for the pull requests it covers; the last merger of a batch does), then run this again." % (asked, said[0]))
     raise Stop("gate-error", "ci-main-status exited %d: %s" % (gate.returncode, said[0]), code=2 if gate.returncode == 2 else 1)
 
 

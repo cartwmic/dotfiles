@@ -193,7 +193,7 @@ class BumpTests(Fixture):
         (self.bin / "gh").write_text(FAKE_GH_WITH_PRS)
         (self.bin / "mise").write_text(FAKE_MISE)
         (self.bin / "mise").chmod(0o755)
-        for gate in ("ci-main-status", "pr-body-check"):
+        for gate in ("ci-main-status", "pr-body-check", "main-batch-run"):
             (self.bin / gate).write_text(FAKE_GATE)
             (self.bin / gate).chmod(0o755)
         for name in ("dotfiles-apply", "dotfiles-update"):  # the real commands: the bump tools apply through them
@@ -379,7 +379,7 @@ class BumpTests(Fixture):
         lines = self.log_lines()
         self.assertEqual(len({line["id"] for line in lines}), 1)
         self.assertEqual([line["step"] for line in lines],
-                         ["profile", "settings", "pr", "import", "publish", "checks", "gates", "merge", "drift", "apply",
+                         ["profile", "settings", "pr", "import", "publish", "checks", "gates", "merge", "batch", "drift", "apply",
                           "install", "verify"])
         self.assertTrue(all(line["outcome"] == "ok" and line["utc"].endswith("Z") for line in lines))
         self.assertEqual(len(self.sh("git", "-C", self.checkout, "worktree", "list").splitlines()), 1)
@@ -420,7 +420,7 @@ class BumpTests(Fixture):
         self.assertEqual(self.mise_installs()[-1], ["install", *TOOLS])
         self.assertIn("installed: loop-engine 1.0.0, lean-change 1.0.0, policy-document 1.0.0, bookends-check 1.0.0", result.stdout)
         self.assertEqual([line["step"] for line in self.log_lines()],
-                         ["profile", "settings", "pr", "import", "publish", "checks", "gates", "merge", "drift", "apply", "install", "verify"])
+                         ["profile", "settings", "pr", "import", "publish", "checks", "gates", "merge", "batch", "drift", "apply", "install", "verify"])
         self.assertIn(str(self.home / container), self.log_lines()[-3]["detail"])  # the apply step's targets
 
     def test_d2_a_live_edit_to_the_pods_container_file_stops_before_apply(self):
@@ -515,6 +515,28 @@ class BumpTests(Fixture):
         checks = [line for line in self.log_lines() if line["step"] == "checks"][-1]
         self.assertIn("no checks reported on two polls", checks["detail"])
         self.assertEqual(len(self.gh_calls("merge")), 1)   # the gates and the merge still ran
+
+    def test_the_merger_runs_main_batch_run_for_its_merge_before_it_applies(self):
+        self.world()
+        result = self.bump()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.ordered_calls()
+        batch = next(i for i, c in enumerate(calls) if c.startswith("main-batch-run"))
+        self.assertEqual(calls[batch], "main-batch-run dotfiles --prs 100")
+        self.assertLess(next(i for i, c in enumerate(calls) if c.startswith("gh pr merge")), batch)
+        self.assertLess(batch, next(i for i, c in enumerate(calls) if c.startswith("ci-main-status --tip")))   # dotfiles-apply asks the gate after the run
+        self.assertEqual(len([c for c in calls if c.startswith("main-batch-run")]), 1)
+
+    def test_a_red_batched_run_stops_the_bump_after_the_merge_with_nothing_applied(self):
+        self.world()
+        self.refuse = "main-batch-run"
+        result = self.bump()
+        self.assert_stopped(result, "batch", "main-batch-run dotfiles --prs 100 exited 1")
+        self.assertIn("run `main-batch-run dotfiles --prs 100` again", result.stderr)
+        calls = self.ordered_calls()
+        self.assertEqual(len([c for c in calls if c.startswith("gh pr merge")]), 1)   # merged
+        self.assertFalse(any(c.startswith("ci-main-status --tip") for c in calls))     # dotfiles-apply never ran
+        self.assert_nothing_applied()
 
     def test_a_pr_with_an_empty_check_list_is_not_waited_for_forever(self):
         self.no_checks_bump(checks=[[]])

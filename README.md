@@ -753,10 +753,14 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
   this wait is not the length of the suite. A merge onto a main that moved has another tree and gets the full run.
   **While automatic CI is off** (`ci.yml` runs by hand only), nothing runs on main by itself, so a merge stays untested until someone starts a run: main gets one batched
   run per merge batch, and whoever merges the batch's last pull request runs `main-batch-run dotfiles --prs N,N` (it starts `ci.yml` on main by hand, waits, and
-  appends one line to the measures file, `.../setup-design-sweep/fast-tests/m30/measures.jsonl`: those lines are the data for the "two reds in a week" change-course count).
+  appends a line for every outcome, a refused start, no run, a timeout, a red and a green included, to the measures file, `.../setup-design-sweep/fast-tests/m30/measures.jsonl`).
+  Nothing marks a merge as the last of its batch: that is the merger's call, and `--prs` records what each run covered. The change-course number is read from those lines: a batched
+  main run red more than twice in the first 10 merges. The pin bump tools merge their own pull request, so they run it themselves before they apply.
   `dotfiles-apply` already deploys the newest main commit that has a green run, a manual run included (`ci-main-status --tip dotfiles --contains` reads `push` and
   `workflow_dispatch` runs), so a machine is brought to the newest batched run that passed, never to a merge nobody ran. Until that run finishes, `dotfiles-apply`
-  says `untested` and exits 1: wait for the batch run and run it again.
+  says `untested`, names `main-batch-run dotfiles` and exits 1: run it (or wait for the one under way) and run this again.
+  A red dotfiles main no longer holds a pull request (soft gate), and the routes that let a pull request merge as the pin fix or as unrelated to the red accept a green run
+  started by hand on its branch, or a green kgate receipt on its head, as well as a `pull_request` run.
 - It moves the chezmoi source checkout to that tested commit by fast-forward, never to the tip, and stops, leaving the checkout alone, when it is not on `main`, has
   uncommitted changes or has its own commits.
 - With paths it applies those paths only (each as itself, and a named directory also stands for the pending paths under it; the directories above a new one first; a script, named by the path `chezmoi status` shows,
