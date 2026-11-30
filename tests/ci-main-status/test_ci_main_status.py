@@ -443,6 +443,10 @@ def template_repo():
         src = root / "src"
         src.mkdir()
         git(src, "init", "-q", "-b", "main", "--template=")
+        # Every test copies this repository: nothing may write into it in the background. git runs `maintenance run --auto` after a commit, keeps
+        # .git/objects/maintenance.lock while it does and removes it, and a copy that meets the lock fails (dotfiles issue 1208).
+        git(src, "config", "gc.auto", "0")
+        git(src, "config", "maintenance.auto", "false")
         c1 = commit_with_git(src, "c1")
         c2 = commit_with_git(src, "c2 first parent")
         git(src, "switch", "-q", "-c", "side", c2)
