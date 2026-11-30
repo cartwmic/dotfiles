@@ -149,6 +149,8 @@ GH_FAKE = textwrap.dedent('''\
             page = int(path.split("&page=")[1]) if "&page=" in path else 1
             rows = (fixture.get("check_runs") or {}).get(repo, {}).get(sha) or []
             print(json.dumps({"total_count": len(rows), "check_runs": rows[(page - 1) * 100:page * 100]}))
+        elif "/statuses/" in path and "POST" in args:   # a commit status posted on a head: the call is in the gh log; the reply is the status as GitHub returns it
+            print(json.dumps({"state": "success"}))
         elif "/commits/" in path and path.split("/commits/")[1].split("?")[0].endswith("/status"):
             sha = path.split("/commits/")[1].split("/status")[0]
             page = int(path.split("&page=")[1]) if "&page=" in path else 1
