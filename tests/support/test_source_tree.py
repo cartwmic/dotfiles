@@ -1,4 +1,5 @@
 """tests/support/source_tree.py: the source copy that tests run chezmoi on has no way to reach the network, and leaves the repo alone."""
+import json
 import os
 import re
 import shutil
@@ -100,6 +101,22 @@ class SourceTreeTest(unittest.TestCase):
     def test_an_include_pattern_of_an_unknown_shape_is_refused_by_name(self):
         with self.assertRaisesRegex(AssertionError, "cannot build an archive"):
             source_tree._stand_in_archive("skills/**")
+
+    def test_the_scratch_chezmoi_reads_its_own_config_and_not_the_machines(self):
+        """A machine this repo manages has a chezmoi.yaml under its HOME; a test through ScratchChezmoi sees none of it."""
+        with tempfile.TemporaryDirectory() as home:
+            config = Path(home) / ".config/chezmoi/chezmoi.yaml"
+            config.parent.mkdir(parents=True)
+            config.write_text("data:\n  profile: termux\n  container:\n    enabled: true\n")
+            with unittest.mock.patch.dict(os.environ, {"HOME": home}):
+                scratch = source_tree.ScratchChezmoi("personal")
+                result = scratch.run("data", "--format", "json", text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["profile"], "personal")
+        self.assertNotIn("container", data)
+        self.assertEqual(scratch.run("managed", text=True).returncode, 0)
+        self.assertEqual(os.listdir(scratch.home), [], "chezmoi ran in an empty destination and wrote nothing there")
 
     def test_env_drops_proxy_exemptions_and_keeps_the_rest(self):
         with unittest.mock.patch.dict(os.environ, {"NO_PROXY": "github.com", "HTTPS_PROXY": "http://elsewhere", "KEEP_ME": "1"}):
