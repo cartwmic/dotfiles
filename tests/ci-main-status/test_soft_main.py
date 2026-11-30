@@ -6,12 +6,15 @@ import it run) still refuses. A read that fails (ERROR), a deploy (--tip), a pla
 "soft_main" and agent-kit's kgate whole-suite receipt all stay as they were.
 Same fake `gh` and real git as test_ci_main_status.py.
 """
+import importlib.machinery
+import importlib.util
 import json
 import os
+import types
 import unittest
 from pathlib import Path
 
-from test_ci_main_status import KIT_FILES, Fixture, ci_jobs, commit, git, names, run, steps
+from test_ci_main_status import KIT_FILES, SCRIPT, Fixture, ci_jobs, commit, git, names, run, steps
 
 DOTFILES = "cartwmic/dotfiles|ci.yml"
 KIT = "cartwmic/agent-kit"
@@ -290,6 +293,21 @@ class KitReceipt(Soft):
         self.assertEqual(rc, 1, out)
         row = [json.loads(l) for l in Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).read_text().splitlines()][-1]
         self.assertIsNone(row["soft_pass"])   # refused: nothing was let through
+
+
+class DefaultIsStrict(unittest.TestCase):
+    """Soft mode is switched on by check() for one call. Code that runs without it (a caller that loads the script and calls a function directly) gets the strict gate."""
+
+    def test_a_function_called_without_check_gives_the_handles_advice_and_does_not_fail_on_a_missing_flag(self):
+        path = os.environ.get("SOFT_MAIN_SCRIPT") or str(SCRIPT)   # a red control: the copy of the script with the module-level default deleted
+        loader = importlib.machinery.SourceFileLoader("ci_main_status_default_strict", path)
+        script = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(script)
+        sha = "a" * 40
+        red = types.SimpleNamespace(label="unit", run_id=7)
+        lines = script.hidden_block("dotfiles", script.REPOS["dotfiles"], [(sha, red, "a change")])
+        self.assertIn(f"      Handles: {sha}", lines)   # the strict block: the advice soft mode drops
+        self.assertFalse(script.SOFT_MAIN)
 
 
 if __name__ == "__main__":

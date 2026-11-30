@@ -2287,7 +2287,8 @@ def receipt_gate(name, spec, pr, rec=None):
                    + f"Commit and push everything, then in the PR's checkout run `run-and-wake -- kgate -- {KIT_SUITE_COMMAND}` (kgate's log is read on this machine). "
                    "Another one-job form counts too: npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, joined by `&&`, redirects allowed, no `| tail` on them.", *posted]
     row["result"], row["verdict"] = "pass", "GREEN"
-    return 0, [*pre, f"{name}: GREEN  {where}: " + (f"the {check} check passed and " if not soft_check else "") + f"kgate {found[1]} ran the whole suite and exited 0 on this head and tree {tree[:7]}",
+    # Only the strict gate gets here: under soft_main a whole-suite pass is one of kgate_runs' commands, so the curated branch above took it.
+    return 0, [f"{name}: GREEN  {where}: the {check} check passed and kgate {found[1]} ran the whole suite and exited 0 on this head and tree {tree[:7]}",
                *post_receipt_statuses(name, spec, repo, head, tree, found, row)]
 
 
