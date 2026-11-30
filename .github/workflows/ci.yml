@@ -8,8 +8,11 @@ name: CI
 # Every test file (test_*.py, *_test.py, *.test.ts/mjs/js, *.spec.*) is run by this workflow or scripts/ci-linux.sh, or named with its reason in
 # scripts/ci-not-run.txt; tests/ci-coverage (scripts/check-ci-coverage.py) fails on one that is neither.
 #
-# Every run (pull request, push to main, and workflow_dispatch to start an untested main by hand) runs `tests`, `release-pins` and
-# `mise-tests`. The macOS job has no path filter: a path list goes stale, and a filtered required check hangs as "expected".
+# Every pull request run and every workflow_dispatch run runs `tests`, `release-pins` and `mise-tests`. A push to main runs them too, except
+# when job `plan` finds that a pull_request run already passed the whole suite on the same git tree (scripts/ci-reuse.py): then `tests` and
+# `mise-tests` are skipped and `release-pins`, which reads outside state, still runs. So one merge costs one full run, not two. Any doubt in
+# `plan` (no record, a gh failure, a re-run attempt) runs the suite. The way back: delete job `plan` and the two `needs`/`if` lines it feeds. The macOS job has
+# no path filter: a path list goes stale, and a filtered required check hangs as "expected".
 # Branch protection requires `tests` and `mise-tests`, so a red `mise-tests` blocks a merge. `release-pins` is not required.
 # `~/.local/bin/ci-main-status` (source: dot_local/bin/executable_ci-main-status) reads the main runs.
 
@@ -35,10 +38,43 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
+  # Is this exact tree already tested in full by a pull_request run? Only a push to main asks; the answer is the id of that run, or empty.
+  # permissions: actions read for the artifact and run lookups; the checkout is only for the tree hash.
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.reuse.outputs.run }}
+    steps:
+      - uses: actions/checkout@v6
+        if: ${{ github.event_name == 'push' }}
+        with:
+          persist-credentials: false
+      # continue-on-error: a crash of the check leaves no `run` output, which runs the suite, instead of turning the run red when the suite is fine.
+      - id: reuse
+        name: "Plan: reuse a pull_request run that passed the whole suite on this tree (scripts/ci-reuse.py)"
+        if: ${{ github.event_name == 'push' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          XDG_STATE_HOME: ${{ runner.temp }}/state # the check appends its answer to $XDG_STATE_HOME/ci-reuse/log.jsonl; the next step keeps it
+        run: python3 scripts/ci-reuse.py --repo "$GITHUB_REPOSITORY" --tree "$(git rev-parse 'HEAD^{tree}')" --attempt "$GITHUB_RUN_ATTEMPT" --github-output "$GITHUB_OUTPUT"
+      - name: "Keep the answer (artifact ci-reuse-log)"
+        if: ${{ always() && github.event_name == 'push' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-reuse-log
+          path: ${{ runner.temp }}/state/ci-reuse/log.jsonl
+          if-no-files-found: warn
+
   # New Linux suites go in scripts/ci-linux.sh (the ci-par.py list, or its timing-bound tail), not as new steps
   # here. Main's old inline steps are gone; the list in scripts/ci-linux.sh is the one source.
   tests:
     runs-on: ubuntu-latest
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.run == '' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -96,6 +132,22 @@ jobs:
           name: check-untested-hunks-log
           path: ${{ runner.temp }}/state/check-untested-hunks/log.jsonl
           if-no-files-found: warn
+      # The record that lets the push to main skip a second run of this tree (job `plan`, scripts/ci-reuse.py): an artifact whose name is the tree this run tested.
+      # It comes last and only after every step passed, on a pull request, so a failed or partial run leaves none. `mise-tests` is checked by `plan` itself.
+      - name: "Record the tree this run passed in full"
+        id: tested_tree
+        if: ${{ success() && github.event_name == 'pull_request' }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "$tree" > "$RUNNER_TEMP/tested-tree"
+      - name: "Keep the record (artifact tested-tree-<tree>)"
+        if: ${{ success() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: tested-tree-${{ steps.tested_tree.outputs.tree }}
+          path: ${{ runner.temp }}/tested-tree
+          retention-days: 30
 
   # Its own job, so a pin problem never stops `tests` from running and reporting on its own merits.
   # Not in scripts/ci-linux.sh: it reads GitHub through gh, and kgate pods run ci-linux.sh with no gh login.
@@ -148,6 +200,8 @@ jobs:
     # jobs queue unassigned and are cancelled. macos-15 still gets runners (probe PR #170). Move back to
     # macos-latest once its jobs are placed again.
     runs-on: macos-15
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.run == '' }}
     steps:
       - uses: actions/checkout@v6
         with:

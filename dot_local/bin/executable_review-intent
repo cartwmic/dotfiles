@@ -33,11 +33,15 @@ repo's pr-body-check already runs from. The run is refused (exit 3, nothing on s
 brief. This goes further than the record check: a red or still-running head run, a Proven section that misses the head, bookkeeping in the description, a missing gate run or RECORD or RED line all refuse here, because the
 merge would refuse them. A script that is not there (a checkout that cannot be found, the work profile), is too old to know the flag (exit 64), exits any other way, or runs over MERGE_CHECK_SECONDS is a warning
 and the run goes on, as for the record check. --skip-record-check turns both checks off.
+Decisions scan (--pr only): last, because it costs a model call. When the record's `Decisions:` line is `none` or `none material`, `decisions-scan --pr` has a fresh model session read the diff, the description and the issue the PR closes
+for a material choice with no decision record (reviewer-brief section 1). When the scan names a choice whose quote it found in the change, review-intent prints the choices and the two ways out (a ledger decision, or a
+`Not material, not logged:` item in the record) to stderr and goes on: the exit and the block are what they would be without the scan. It warns and does not refuse because the judge is a model that is not deterministic and
+its flags are not yet shown right (35% of the newest `none` records were flagged, six of seven with no review finding). It becomes a refusal (exit 3) once at least half of the logged flags are confirmed. A scan that cannot run (not on PATH, no model, gh failed, too large) is a warning and the run goes on. --skip-record-check turns it off too.
 Exit 0 the block is printed; 1 an id is unknown; 2 bad arguments, no ledger, or gh failed; 3 the PR's agent record fails pr-body-check, or the repo's merge script refuses it before the review.
 Log: every run appends one JSON line to $XDG_STATE_HOME/review-intent/log.jsonl (else ~/.local/state/review-intent/log.jsonl), written at the one place main() returns, so a
 refusal added later is recorded without more code. Fields: ts, tool ("review-intent"), pr (the --pr value or ""), outcome (done: exit 0; refused: exit 1 or 3; failed: exit 2),
 exit, reason (the first line the run printed to stderr, or ""; when the merge script refuses, "the repo's merge script refused: " and the first line of its output that says REFUSED, the check that failed), record_check (passed, refused, skipped-flag, fail-open-missing, fail-open-error, fail-open-timeout, not-run: no --pr),
-merge_check (the same values, for the repo's merge script), duration_ms.
+merge_check (the same values, for the repo's merge script), decisions_scan (clear, warned, skipped, fail-open-missing, fail-open-error, fail-open-timeout, skipped-flag, not-run; `warned` only when the scan exited 1 and printed its flag block, so a crash is never counted as a flag), duration_ms.
 A log line that cannot be written never changes the exit code.
 
 The block (one per brief):
@@ -413,7 +417,8 @@ RECORD_HEADS = (
 CHECK_SECONDS = 180
 LEDGER_SKIPPED = re.compile(r"^\s*decisions not checked against the ledger\b.*$", re.M)
 MERGE_CHECK_SECONDS = 600  # a coordinator check-only run builds the merge result for Bookends and reads the head's runs: minutes, not seconds
-RUN = {"record_check": "not-run", "merge_check": "not-run", "reason": ""}  # what each check did in this run, and a reason that beats the first stderr line; read by the log line in main()
+SCAN_SECONDS = 900  # one fresh model session reads the diff: minutes
+RUN = {"record_check": "not-run", "merge_check": "not-run", "decisions_scan": "not-run", "reason": ""}  # what each check did in this run, and a reason that beats the first stderr line; read by the log line in main()
 
 
 def record_precheck(spec):
@@ -473,6 +478,29 @@ def merge_check(spec):
     return ["review-intent: warning: %s --check-only exited %d without a refusal (%s), so %s#%s was not checked against the repo's merge script" % (script, p.returncode, why[-1] if why else "no output", repo, n)]
 
 
+def decisions_scan(spec):
+    """Runs decisions-scan on the PR: when the record says `Decisions: none`, a fresh model session reads the diff for a material choice with no decision record. Returns the warnings to print: the scan's own output when it
+    names a choice (which is a warning, not a refusal), or a line saying it could not run. Sets RUN["decisions_scan"]."""
+    exe = shutil.which("decisions-scan")
+    if not exe:
+        RUN["decisions_scan"] = "fail-open-missing"
+        return ["review-intent: warning: decisions-scan is not on PATH, so the PR was not read for a material choice the record leaves out"]
+    try:
+        p = subprocess.run([exe, "--pr", spec], capture_output=True, text=True, timeout=SCAN_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        RUN["decisions_scan"] = "fail-open-error" if isinstance(e, OSError) else "fail-open-timeout"
+        return ["review-intent: warning: decisions-scan could not run (%s), so the PR was not read for a material choice the record leaves out" % (e.strerror if isinstance(e, OSError) else "timed out")]
+    if p.returncode == 1 and p.stdout.startswith("decisions-scan: the record says"):  # the flag block: a crash that also exits 1 (an uncaught Python error) must not count as a flag
+        RUN["decisions_scan"] = "warned"
+        return ["review-intent: warning: decisions-scan finds a material choice the record leaves out. The run goes on; clear it as the fix line says, or the reviewer will see it:\n" + p.stdout.rstrip("\n")]
+    if p.returncode != 0:
+        RUN["decisions_scan"] = "fail-open-error"
+        why = (p.stderr.strip() or p.stdout.strip()).splitlines()
+        return ["review-intent: warning: %s (exit %d), so the PR was not read for a material choice the record leaves out" % (why[0] if why else "decisions-scan gave no output", p.returncode)]
+    RUN["decisions_scan"] = "skipped" if p.stdout.startswith("decisions-scan: not run") else "clear"
+    return []
+
+
 def parse(argv):
     opts = {"pr": None, "files": [], "asks": [], "decisions": [], "state": None, "skip_record": False}
     i = 0
@@ -506,11 +534,11 @@ def run(argv):
     try:
         o = parse(argv)
         if o["pr"] and not o["skip_record"]:
-            for check in (record_precheck, merge_check):  # each prints its warnings before the next runs, so a refusal by the second still shows the first's
+            for check in (record_precheck, merge_check, decisions_scan):  # each prints its warnings before the next runs, so a refusal by the second still shows the first's
                 for w in check(o["pr"]):
                     print(w, file=sys.stderr)
         elif o["pr"]:
-            RUN["record_check"] = RUN["merge_check"] = "skipped-flag"
+            RUN["record_check"] = RUN["merge_check"] = RUN["decisions_scan"] = "skipped-flag"
         texts, pr_texts = [], []
         linked_pr = None
         for f in o["files"]:
@@ -578,7 +606,7 @@ def log_run(pr, code, reason, started):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tool": "review-intent", "pr": pr or "",
                "outcome": "done" if code == 0 else "failed" if code == 2 else "refused", "exit": code, "reason": RUN["reason"] or reason,
-               "record_check": RUN["record_check"], "merge_check": RUN["merge_check"], "duration_ms": int((time.monotonic() - started) * 1000)}
+               "record_check": RUN["record_check"], "merge_check": RUN["merge_check"], "decisions_scan": RUN["decisions_scan"], "duration_ms": int((time.monotonic() - started) * 1000)}
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(row) + "\n")
     except Exception:
@@ -588,7 +616,7 @@ def log_run(pr, code, reason, started):
 def main(argv):
     """The one exit point of every run: runs, then logs the exit it is about to return."""
     started = time.monotonic()
-    RUN["record_check"] = RUN["merge_check"] = "not-run"
+    RUN["record_check"] = RUN["merge_check"] = RUN["decisions_scan"] = "not-run"
     RUN["reason"] = ""
     real = sys.stderr
     tee = sys.stderr = Tee(real)

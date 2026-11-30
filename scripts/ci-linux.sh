@@ -3,7 +3,7 @@
 # Linux Python suite through scripts/ci-par.py (tests/heavy-gate one test per process, the rest one
 # discover process per suite), then tests/kgate in four processes and tests/pi-mcp-lazy, each with its timing-bound tests kept out of the pool load.
 #
-# Installs one tool, bun (scripts/ci-install-tool.sh, pinned in scripts/ci-tool-pins.txt, into a folder it removes when it ends), unless bun is on PATH already. It assumes these are on PATH: chezmoi (the render tests), zsh, lsof and rsync (the
+# Installs bun (scripts/ci-install-tool.sh, pinned in scripts/ci-tool-pins.txt) unless it is on PATH already, and the Pi SDK from npm (pinned below); both go into folders it removes when it ends. It assumes these are on PATH: npm, chezmoi (the render tests), zsh, lsof and rsync (the
 # agent-scratch, zshenv and agent-docker tests), node, and python3 (3.14). tests/omarchy-remote-unlock also
 # needs sshd (openssh-server) and skips without it; tests/le-verify-clean needs bwrap (bubblewrap) and skips without it. CI installs chezmoi and the
 # apt packages first. On another Linux host, install them yourself, then run this from the repo.
@@ -40,13 +40,26 @@ export CI_OFFLINE_REAL_CHEZMOI PATH
 # The Pi extension tests written for bun's test runner (bun:test). One pinned download, about two CPU seconds, so every runner of this script (GitHub, a kgate pod,
 # another Linux host) runs them. A bun already on PATH is used as it is.
 bun_dir=
+sdk_dir=
+trap 'rm -rf "$bun_dir" "$sdk_dir"' EXIT
 if ! command -v bun >/dev/null 2>&1; then
   bun_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-bun.XXXXXX")
-  trap 'rm -rf "$bun_dir"' EXIT
   scripts/ci-install-tool.sh bun "$bun_dir"
   PATH="$bun_dir:$PATH"
   export PATH
 fi
+
+# The Pi extension tests that load the Pi SDK from the global node_modules. The two packages go into a throwaway prefix at one version, and NODE_PATH and
+# npm_config_prefix point at it (the tests find the SDK by `require` and by `npm root -g`). 1.6.0 is the version tests/pi-patches/btw_pi_160.test.mjs installs.
+# About 27 CPU seconds and 170 MB, measured on a loaded host. Bump the version here and there together.
+pi_sdk_version=1.6.0
+sdk_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-pi-sdk.XXXXXX")
+# Two installs, not one: in one command npm keeps a single pi-tui at the top, and review-ui.test.mjs reads the copy nested under pi-coding-agent.
+npm install -g --prefix "$sdk_dir" --ignore-scripts --no-audit --no-fund "@earendil-works/pi-coding-agent@$pi_sdk_version"
+npm install -g --prefix "$sdk_dir" --ignore-scripts --no-audit --no-fund "@earendil-works/pi-tui@$pi_sdk_version"
+NODE_PATH="$sdk_dir/lib/node_modules"
+npm_config_prefix="$sdk_dir"
+export NODE_PATH npm_config_prefix
 
 # A fresh runner's disk is cold: read Chromium's files while the node tests run, so the shx tests do not wait on it (dotfiles#702).
 scripts/warm-chromium.sh &
@@ -79,20 +92,33 @@ node --experimental-strip-types --disable-warning=ExperimentalWarning --test \
 bun test \
   dot_pi/private_agent/extensions/auto-compact/index.test.ts \
   dot_pi/private_agent/extensions/goal/helpers.test.ts
-# The extensions written as plain modules. The ones that need the Pi SDK are in scripts/ci-not-run.txt.
+# The extensions written as plain modules, and the ones that load the Pi SDK installed above.
 node --test \
   dot_pi/private_agent/extensions/claude-compat-guard/guard.test.mjs \
+  dot_pi/private_agent/extensions/claude-compat-guard/hub-key.test.mjs \
+  dot_pi/private_agent/extensions/claude-compat-guard/shared-auth.test.mjs \
+  dot_pi/private_agent/extensions/learnings-monitor/review-ui.test.mjs \
+  dot_pi/private_agent/extensions/learnings-monitor/runtime.test.mjs \
+  dot_pi/private_agent/extensions/learnings-monitor/worker.test.mjs \
   dot_pi/private_agent/extensions/learnings-monitor/capture.test.mjs \
   dot_pi/private_agent/extensions/learnings-monitor/core/index.test.mjs \
   dot_pi/private_agent/extensions/learnings-monitor/memory.test.mjs \
   dot_pi/private_agent/extensions/learnings-monitor/review.test.mjs \
   dot_pi/private_agent/extensions/learnings-monitor/store.test.mjs
+node --experimental-strip-types --disable-warning=ExperimentalWarning --test \
+  dot_pi/private_agent/extensions/standing-reminder/index.test.ts
 
 wait "$warm_pid"
 
 status=0
+# ci-par starts the suites in list order: the slow ones go first, so a long one near the end cannot lengthen the job.
 python3 scripts/ci-par.py \
   --per-test tests/heavy-gate \
+  dot_local/share/agent-alert/tests:test_core.py \
+  dot_local/share/agent-alert/tests:test_docs.py \
+  dot_local/share/agent-alert/tests:test_doorbell.py \
+  dot_local/share/agent-alert/tests:test_packaging.py \
+  dot_local/share/agent-alert/tests:test_packaging_noadapters.py \
   tests/qmd \
   tests/coordinator-pull-main \
   tests/pi-idle-rss \
@@ -102,6 +128,7 @@ python3 scripts/ci-par.py \
   tests/pi-settings-render \
   tests/release-skills \
   tests/repo-settings-check \
+  tests/ci-reuse \
   tests/pr-body-check \
   tests/pr-open \
   tests/pr-redact \
@@ -109,6 +136,7 @@ python3 scripts/ci-par.py \
   tests/issue-open \
   tests/intent-review-check \
   tests/review-intent \
+  tests/decisions-scan \
   tests/known-limits-check \
   tests/mcp-ticket-lookup \
   'dot_local/share/session-recap:test_*.py' \
@@ -223,18 +251,20 @@ if [ -z "${KGATE_SCRIPT:-}" ]; then
   KGATE_SCRIPT=$(python3 -c 'import sys; sys.path.insert(0, "tests/kgate"); import test_kgate; print(test_kgate.SCRIPT)')
   export KGATE_SCRIPT
   kgate_script_dir=$(dirname "$KGATE_SCRIPT")
-  trap 'rm -rf "$kgate_script_dir" "$bun_dir"' EXIT
+  trap 'rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir"' EXIT
 fi
+. scripts/ci-wait.sh   # ci_wait: a run outside ci-par prints ci-par's FAIL line when it fails, so the merge gate sees it
 kgate_timing=tests/kgate/timing-bound.txt   # test ids, one a line
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")
 echo "[ci-linux] per-suite logs: $logs"
 kgate_timing_ids=$(cat "$kgate_timing")
+started=$(date +%s)
 (cd tests/kgate && exec python3 -m unittest -v $kgate_timing_ids) >"$logs/kgate.log" 2>&1 &
 kgate_pid=$!
 python3 -m unittest discover -s tests/pi-mcp-lazy -v >"$logs/pi-mcp-lazy.log" 2>&1 &
 lazy_pid=$!
-wait "$kgate_pid" || status=1
-wait "$lazy_pid" || status=1
+ci_wait tests/kgate "$kgate_pid" "$started"
+ci_wait tests/pi-mcp-lazy "$lazy_pid" "$started"
 python3 scripts/ci-par.py --shards 4 tests/kgate --hold-file "$kgate_timing" || status=1
 cat "$logs/kgate.log" "$logs/pi-mcp-lazy.log"
 exit "$status"

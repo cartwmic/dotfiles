@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""decisions-scan: when a PR's agent record says `Decisions: none` (or `none material`), ask a fresh model session whether the change still makes a material choice.
+
+usage: decisions-scan --pr OWNER/REPO#N
+       decisions-scan --record F --diff F [--body F] [--issue F ...]      (offline: the same judgment on files)
+
+Why it exists. Reviewer-brief section 1 makes "a material choice visible in the diff with no decision record" a blocking finding. The builders' records kept saying `Decisions: none material`
+while the diff picked between alternatives or went past the issue (two recent round-1 cases; 139 findings of this kind in the review logs). The record check cannot see this: whether a choice is
+material is a judgment, and the words of a record or description do not show it (a keyword search over 337 records gave 80 false hits for 4 right ones). So a fresh session reads the diff, the
+description, the issue the PR closes and the record, with the definition of "material" read from reviewer-brief.md (not copied here), and names each choice with a line it quotes.
+
+What it does. Nothing runs unless the record's last `Decisions:` line is `none` or `none material`. The model's answer is data, not a verdict: a choice counts only when its quote is found, word for word
+(white space aside), in the diff, the description or an issue. A choice a record item already declares (`Not material, not logged: ...` under `Decisions in words`) is passed to the model as declared
+and is not reported again. Exit 0: nothing to report, or not run (the reason is printed). Exit 1: at least one choice with a verified quote; each is printed with the fix: log it with `ledger decide`
+and put the id on the `Decisions:` line, or add `Not material, not logged: <the choice and why>` under a `Decisions in words` heading. Exit 2: it could not run (no model, no gh, too large, bad
+answer, or an unexpected error, which is logged as `failed` and never exits 1, the flag code); callers go on, as review-intent does for any broken check. Every run appends one JSON line to $XDG_STATE_HOME/decisions-scan/log.jsonl (else ~/.local/state/decisions-scan/log.jsonl): pr, outcome (flagged, clear, skipped, failed), flagged, declared
+(the `Not material, not logged` items in the record). review-intent's own log line says `decisions_scan: warned` for the same run. review-intent warns on a flag and goes on; it does not refuse. A flag is confirmed when a later run of the same PR is `skipped`
+(ids now on the Decisions line: the builder logged the choice) or the PR's review raises a decision-log finding; it is not confirmed when a later run is `clear` with `declared` above 0 (the builder called it not
+material) and the review raises nothing. review-intent becomes a refusal (exit 3) once at least half of the logged flags are confirmed.
+
+Environment. DECISIONS_SCAN_JUDGE: the command that reads the prompt on stdin and prints the answer (default: `claude -p` on Sonnet 5.5 with no tools, the Reviewer seat's cheaper sibling).
+DECISIONS_SCAN_BRIEF: the reviewer brief to read the definition from (default ~/.local/share/agent-harness/reviewer-brief.md). AGENT_TRACES_DIR: where the record is (as review-intent reads it).
+Way back: review-intent --skip-record-check turns it off with the other pre-review checks; deleting the call in review-intent's run() removes it.
+"""
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+MODEL = "claude-sonnet-5-5"
+JUDGE_SECONDS = 600
+MAX_CHARS = 400_000  # the model's own context is the limit: past it the run is refused (exit 2), never cut
+DECISIONS = re.compile(r"^[\s*_>#-]*Decisions:\s*(.*)$", re.I | re.M)
+NONE = re.compile(r"^[*_`\s]*none\b", re.I)
+WORDS_HEAD = re.compile(r"^[\s#*_]*Decisions in words\b", re.I)
+ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(\S.*)$")
+DECLARED = re.compile(r"^not material,? not logged\b", re.I)
+CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)", re.I)
+
+
+class Fail(Exception):
+    """The scan could not run: exit 2."""
+
+
+def decisions_line(record):
+    found = DECISIONS.findall(record)
+    return found[-1].strip() if found else None
+
+
+def says_none(record):
+    line = decisions_line(record)
+    return line is not None and NONE.match(line) is not None
+
+
+def declared_items(record):
+    """The `Not material, not logged: ...` items under a `Decisions in words` heading: the builder's own declaration that a choice was weighed and is not material."""
+    out, lines, i = [], record.splitlines(), 0
+    while i < len(lines):
+        if WORDS_HEAD.match(lines[i]):
+            i += 1
+            while i < len(lines) and (lines[i].strip() == "" or ITEM.match(lines[i]) or not re.match(r"^\s{0,3}#{1,6}\s", lines[i])):
+                m = ITEM.match(lines[i])
+                if m and DECLARED.match(m.group(1)):
+                    out.append(m.group(1).strip())
+                i += 1
+            continue
+        i += 1
+    return out
+
+
+def material_definition(path):
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.lstrip().startswith("- Material means"):
+                return line.strip()
+    raise Fail("%s has no line starting '- Material means': the definition the scan judges by is not there" % path)
+
+
+def prompt_for(definition, record, body, diff, issues, declared):
+    parts = [
+        "You are the decision-log check for one pull request. The builder's agent record says it made no material choice (`Decisions: none`). Your only job: say whether the change still makes one.",
+        "",
+        "Definition (from the reviewer's brief): " + definition,
+        "",
+        "Read the diff and the description for what the change DOES. A choice is something a different builder could have done differently with a result the owner would see, and that the issue it closes did not decide: "
+        "one of two or more designs the issue or description names, a behaviour beyond what the issue asks, a trust or safety trade-off, a default, a departure from the issue's wording. Do not report naming, style, "
+        "refactors, tests, the wording of a message, test or CI plumbing, or a choice the issue dictates, unless the choice changes what a gate or check proves, who or what is trusted, or what the owner is told is true. Do not take the record's word for what was or was not chosen. When unsure, leave it out: a missed choice is caught by the reviewer, a false one costs a round.",
+        "",
+        "For each choice give a quote: one line copied word for word from the diff (an added line), the description or an issue. A choice with no real quote is discarded.",
+        "",
+        'Answer with one JSON object and nothing else: {"choices":[{"choice":"<one sentence: what was chosen, and what else was possible>","quote":"<verbatim line>","why_material":"<one sentence>"}]}. '
+        'No choices: {"choices":[]}.',
+    ]
+    if declared:
+        parts += ["", "The builder has already declared these as not material and not logged. Do not report a choice one of them covers:"] + ["- " + d for d in declared]
+    parts += ["", "=== AGENT RECORD ===", record, "", "=== PR DESCRIPTION ===", body or "(none)"]
+    for name, text in issues:
+        parts += ["", "=== ISSUE %s (what the PR closes) ===" % name, text]
+    parts += ["", "=== DIFF ===", diff]
+    return "\n".join(parts)
+
+
+def run_judge(prompt):
+    cmd = shlex.split(os.environ["DECISIONS_SCAN_JUDGE"]) if os.environ.get("DECISIONS_SCAN_JUDGE") else [
+        "claude", "-p", "--model", MODEL, "--effort", "high", "--tools", "", "--no-session-persistence", "--disable-slash-commands"]
+    try:
+        p = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=JUDGE_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail("the model could not run (%s)" % (e.strerror if isinstance(e, OSError) else "timed out"))
+    if p.returncode != 0:
+        raise Fail("the model run exited %d: %s" % (p.returncode, (p.stderr.strip().splitlines() or ["no output"])[-1]))
+    return p.stdout
+
+
+def parse_answer(text):
+    start, end = text.find("{"), text.rfind("}")
+    try:
+        data = json.loads(text[start:end + 1])
+        choices = data["choices"]
+        return [c for c in choices if isinstance(c, dict) and isinstance(c.get("choice"), str) and isinstance(c.get("quote"), str)]
+    except (ValueError, KeyError, TypeError):
+        raise Fail("the model's answer is not the JSON object asked for: %s" % text.strip()[:200].replace("\n", " "))
+
+
+def squash(s):
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def verified(choices, sources):
+    """The choices whose quote is found in a source, white space and case aside. A quote shorter than 12 characters proves nothing and does not count."""
+    haystack = squash("\n".join(sources))
+    return [c for c in choices if len(squash(c["quote"])) >= 12 and squash(c["quote"]) in haystack]
+
+
+def scan(record, body, diff, issues, brief):
+    """(reason, flagged, asked, answered): reason is why nothing was asked, else ''. Raises Fail."""
+    if decisions_line(record) is None:
+        return "the record has no Decisions line (pr-body-check refuses that)", [], 0, 0
+    if not says_none(record):
+        return "the record's Decisions line cites decisions", [], 0, 0
+    prompt = prompt_for(material_definition(brief), record, body, diff, issues, declared_items(record))
+    if len(prompt) > MAX_CHARS:
+        raise Fail("the diff, description and record are %d characters, over the %d the scan sends" % (len(prompt), MAX_CHARS))
+    answered = parse_answer(run_judge(prompt))
+    return "", verified(answered, [diff, body] + [t for _, t in issues]), 1, len(answered)
+
+
+def gh(args, what):
+    try:
+        p = subprocess.run(["gh", *args], capture_output=True, text=True, env=dict(os.environ, GH_CALLER="decisions-scan"), timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail("gh could not read %s: %s" % (what, e))
+    if p.returncode != 0:
+        raise Fail("gh could not read %s: %s" % (what, p.stderr.strip()))
+    return p.stdout
+
+
+def from_pr(spec):
+    m = re.match(r"^(?:([\w.-]+)/)?([\w.-]+)#(\d+)$", spec)
+    if not m:
+        raise Fail("--pr takes OWNER/REPO#N (or REPO#N for cartwmic/REPO), got %r" % spec)
+    repo, n = "%s/%s" % (m.group(1) or "cartwmic", m.group(2)), m.group(3)
+    root = os.environ.get("AGENT_TRACES_DIR") or os.path.join(os.path.expanduser("~"), ".local/share/agent-traces")
+    path = os.path.join(root, "emitted", "review", "%s#%s" % (m.group(2), n), "pr-record.md")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            record = fh.read()
+    except OSError:
+        raise Fail("no agent record at %s" % path)
+    if not says_none(record):
+        return record, "", "", []  # nothing to ask: skip the gh reads
+    body = gh(["pr", "view", n, "--repo", repo, "--json", "body", "--jq", ".body"], "the description of %s#%s" % (repo, n))
+    diff = gh(["pr", "diff", n, "--repo", repo], "the diff of %s#%s" % (repo, n))
+    issues = []
+    for num in dict.fromkeys(CLOSES.findall(body)):
+        issues.append(("#" + num, gh(["issue", "view", num, "--repo", repo, "--json", "title,body", "--jq", ".title + \"\\n\\n\" + .body"], "issue #%s" % num)))
+    return record, body, diff, issues
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except OSError as e:
+        raise Fail("cannot read %s: %s" % (path, e.strerror))
+
+
+def log_run(pr, outcome, reason, flagged, asked, started, declared=0):
+    """Never raises: a log that cannot be written must not change the exit code."""
+    try:
+        state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local/state")
+        path = os.path.join(state, "decisions-scan", "log.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tool": "decisions-scan", "pr": pr, "outcome": outcome, "reason": reason, "asked": asked,
+               "flagged": flagged, "declared": declared, "model": MODEL, "duration_ms": int((time.monotonic() - started) * 1000)}
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row) + "\n")
+    except Exception:
+        pass
+
+
+def main(argv):
+    started = time.monotonic()
+    opts = {"pr": "", "record": None, "diff": None, "body": None, "issues": []}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        key = {"--pr": "pr", "--record": "record", "--diff": "diff", "--body": "body", "--issue": "issues"}.get(a)
+        if key is None or i + 1 >= len(argv):
+            print("decisions-scan: unknown or incomplete option %r (see decisions-scan --help)" % a, file=sys.stderr)
+            return 2
+        if key == "issues":
+            opts["issues"].append(argv[i + 1])
+        else:
+            opts[key] = argv[i + 1]
+        i += 2
+    pr = opts["pr"]
+    try:
+        brief = os.environ.get("DECISIONS_SCAN_BRIEF") or os.path.join(os.path.expanduser("~"), ".local/share/agent-harness/reviewer-brief.md")
+        if pr:
+            record, body, diff, issues = from_pr(pr)
+        elif opts["record"] and opts["diff"]:
+            record, diff = read(opts["record"]), read(opts["diff"])
+            body = read(opts["body"]) if opts["body"] else ""
+            issues = [(os.path.basename(f), read(f)) for f in opts["issues"]]
+        else:
+            print("decisions-scan: give --pr OWNER/REPO#N, or --record F and --diff F (see decisions-scan --help)", file=sys.stderr)
+            return 2
+        reason, flagged, asked, answered = scan(record, body, diff, issues, brief)
+        declared = len(declared_items(record))
+    except Fail as e:
+        print("decisions-scan: %s" % e, file=sys.stderr)
+        log_run(pr, "failed", str(e), 0, 0, started)
+        return 2
+    except Exception as e:  # a crash is exit 2 like any run that could not finish: exit 1 means a flag, and the log's flag count decides the switch to refuse
+        reason = "unexpected error: %s: %s" % (type(e).__name__, e)
+        print("decisions-scan: %s" % reason, file=sys.stderr)
+        log_run(pr, "failed", reason, 0, 0, started)
+        return 2
+    if reason:
+        print("decisions-scan: not run: %s" % reason)
+        log_run(pr, "skipped", reason, 0, 0, started, declared)
+        return 0
+    if not flagged:
+        note = "" if answered == 0 else " (%d named by the model, none with a quote found in the diff, description or issue)" % answered
+        print("decisions-scan: no material choice found beyond the record%s" % note)
+        log_run(pr, "clear", "", 0, asked, started, declared)
+        return 0
+    print("decisions-scan: the record says `Decisions: none`, but a fresh read of the change finds %d material choice%s (reviewer-brief section 1: `decision log`):" % (len(flagged), "" if len(flagged) == 1 else "s"))
+    for n, c in enumerate(flagged, 1):
+        print("  choice %d: %s" % (n, c["choice"].strip()))
+        print("    quote: %s" % c["quote"].strip())
+        if isinstance(c.get("why_material"), str):
+            print("    why material: %s" % c["why_material"].strip())
+    print("  fix: for each choice, log it with `ledger decide ... --pr` and end the record with `Decisions: #<id> ...`; or, if it is not material, add the line")
+    print("    `- Not material, not logged: <the choice and why>` under a `Decisions in words` heading in the record. The reviewer judges both.")
+    log_run(pr, "flagged", "", len(flagged), asked, started, declared)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

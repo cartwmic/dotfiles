@@ -309,7 +309,7 @@ REPOS = {
     # "since": the grandfather commit, one fixed commit per repo (the date after each is its committer date): red runs on it and its ancestors are
     # not held against main. Move it forward to main's tip right before this ships, never back.
     "dotfiles": {"github": "cartwmic/dotfiles", "workflow": "ci.yml", "since": "c666fb34ef3f24c34cb1b6ab7b79334c09df2ef2", "main_queue": True,   # 2026-11-24
-                 "handles_labels": ("flaky test", "bug")},
+                 "handles_labels": ("flaky test", "bug"), "unrelated_merge": True},
     "loop-engine": {"github": "cartwmic/loop-engine", "workflow": "ci.yml", "since": "2995bb8e774f0b8d21c9e825e243f755fe3fc2f0", "squash_body": "the PR body"},   # 2026-11-23
     "agent-kit": {"github": "cartwmic/agent-kit", "workflow": "unit.yml", "since": "9905bd2a3acefe345b8ec2401713d5b16e43ecf6",   # 2026-11-24
                   "receipt": {"kgate": "agent-kit", "check": "unit"}},   # a pull request merges on a kgate whole-suite run of its head, not on GitHub's second run of the suite
@@ -372,8 +372,8 @@ class Record:
         return Record(sha, "pass", f"{self.label} (tip {self.tip[:7]}, same tree)", tree=self.tree, line=self.line)
 
 
-def gh(args, not_found_ok=False):
-    """One gh call's JSON; a gateway error (HTTP 502, 503, 504) is retried (RETRIES). not_found_ok: a 404 (GitHub answering there is nothing to read, such as an unprotected
+def gh(args, not_found_ok=False, text=False):
+    """One gh call's JSON (its raw output with text=True, for a job log); a gateway error (HTTP 502, 503, 504) is retried (RETRIES). not_found_ok: a 404 (GitHub answering there is nothing to read, such as an unprotected
     branch) gives None, for the caller to decide. Every other failure, a 403 included (no permission, a rate
     limit), still raises: fail closed."""
     env = {**os.environ, "GH_CALLER": CALLER}
@@ -392,6 +392,8 @@ def gh(args, not_found_ok=False):
         if not_found_ok and "HTTP 404" in r.stderr:
             return None
         raise Unreadable(f"gh {' '.join(args[:2])} failed: {r.stderr.strip() or r.stdout.strip()}")
+    if text:
+        return r.stdout
     try:
         return json.loads(r.stdout)
     except json.JSONDecodeError as e:
@@ -986,6 +988,11 @@ LINK = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?(?:(?i:handles:[ \t]*|this reverts co
 # commit git itself wrote, so it asks none.
 HANDLES = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?(?i:handles:[ \t]*)([0-9a-f]{40})(?![0-9a-f])", re.M)
 REVERT = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?(?i:this reverts commit[ \t]+)([0-9a-f]{40})(?![0-9a-f])", re.M)
+# `Merged-over: <sha>`: the line an unrelated pull request carries in the text its squash merge writes when it merges into the red `sha` (unrelated_reason). It
+# ties the merge commit's own red, which the same failure causes, to the red it merged over, so the fix of that red clears both.
+OVER = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?(?i:merged-over:[ \t]*)([0-9a-f]{40})(?![0-9a-f])", re.M)
+FAILED_SUMMARY = re.compile(r"(?:^|\s)FAILED \((?:failures|errors|skipped|expected failures|unexpected successes)=", re.M)   # the line unittest ends a failed run with
+FAIL_LINE = re.compile(r"(?:^|\s)FAIL (\S+)(?: \[part \d+ of \d+\])? \((?:exit \d+, )?\d+\.\d+s\)", re.M)   # scripts/ci-par.py's line for a suite that failed
 ISSUE_REF = re.compile(r"(?<![\w/&])#([0-9]+)\b")   # `#N` in a commit message: `Closes #N`, `Refs #N`, or bare
 RUN_CEILING = 1000    # gh run list returns at most this many runs, whatever the filter
 COMPARE_CAP = 10000   # compare lists at most this many commits (it still says how many there are: ahead_by)
@@ -1196,8 +1203,10 @@ def hidden_reds(spec, tip, newest_created, newest_red, note):
             continue
         held += [r["createdAt"] for r in runs]
         if place == "main":
-            subject = gh(["api", f"repos/{repo}/commits/{sha}", "--cache", "1h"])["commit"]["message"].split("\n")[0]
-            reds.append((sha, found, subject))
+            message = gh(["api", f"repos/{repo}/commits/{sha}", "--cache", "1h"])["commit"]["message"]
+            if spec.get("unrelated_merge") and OVER.search(message) and over_of(spec, sha, found, linked):
+                continue   # a pull request merged over a red that a later commit handled, and failed only where that red did: handled with it (unrelated_reason)
+            reds.append((sha, found, message.split("\n")[0]))
     seen = [newest_created] + [r["createdAt"] for r in rows]
     newest = max(seen)
     ceiling = shifted(newest, days=-RERUN_DAYS) if newest else floor   # older than this, GitHub no longer lets a run be rerun: it is final
@@ -1388,6 +1397,19 @@ def judge_run(repo, run, wanted):
     return "good", None
 
 
+_PULLS = {}
+
+
+def pull_read(spec, pr):
+    """The PR as the gate reads it: one `gh pr view` for the whole call, whichever rule asks (the `Handles:` rule, the unrelated route). For a repo with the unrelated
+    route it also lists the files, which only that route uses."""
+    key = (spec["github"], str(pr))
+    if key not in _PULLS:
+        fields = "headRefOid,headRefName,commits,body" + (",files,changedFiles" if spec.get("unrelated_merge") else "")
+        _PULLS[key] = gh(["pr", "view", str(pr), "-R", spec["github"], "--json", fields])
+    return _PULLS[key]
+
+
 def link_texts(spec, pull):
     """The texts a squash merge will carry into main's commit message (squash_source): the PR's commit messages, or its description; none for BLANK."""
     place = squash_source(spec)[0]
@@ -1454,9 +1476,12 @@ def red_fix_reason(name, spec, reds, pr):
         if squash_source(spec)[0] == "blank":
             return refuse(pr, f"{repo} squashes with a blank message (BLANK), so a `Handles:` line cannot reach main: no PR clears a red by naming it. Fix the cause of the red, "
                               "or set squash_merge_commit_message to PR_BODY or COMMIT_MESSAGES.", rule="blank-squash")
-        pull = gh(["pr", "view", str(pr), "-R", repo, "--json", "headRefOid,headRefName,commits,body"])
+        pull = pull_read(spec, pr)
         named, unbacked = named_reds(spec, pull)
         missing = [(sha, rec) for sha, rec in reds if sha not in named]
+        if missing and spec.get("unrelated_merge"):   # a red that merged over a named red is named with it (unrelated_reason)
+            more = merged_over_reds(spec, missing, named)
+            missing = [m for m in missing if m[0] not in more]
         if missing:
             place = link_place(name, spec)
             return refuse(pr, "it does not name this red. A green run of its own is not enough: the PR must say which red it fixes. "
@@ -1519,6 +1544,201 @@ def judge_reds(name, spec, reds, pr):
     return lines, pinned
 
 
+# ---- A red main that another open pull request already handles (dotfiles issue 1129).
+# The promise this keeps: a red that nobody handles stops every merge. The route opens only for a red an open pull request names with a backed
+# `Handles:` line, for a pull request whose own run passed and whose files are not the failing suites' files; the merge commit then ties itself
+# to the red it merged over (`Merged-over:`), so the fix clears both reds and a red a merge made is never left unhandled.
+LINUX_STEP = "Linux checks"   # the `tests` job's step (scripts/ci-linux.sh) whose FAIL lines name the suites that failed
+_SUITES = {}
+
+
+def failing_suites(repo, rec):
+    """The suite folders that failed in red record `rec`, read from its job log (scripts/ci-par.py prints one `FAIL <suite> (...)` line a failed suite), or None
+    when every failure cannot be named. It is named only when the one thing that failed is the Linux checks step of the `tests` job: a failed `mise-tests`,
+    `release-pins` or any other step has no FAIL line, and a suite list that leaves it out would be judged as the whole failure. The log must also hold a
+    FAIL line, no failed unittest run without one (more `FAILED (...)` summaries than FAIL lines), and a name must be a folder path (a per-test id is not). A suite name is the folder before `:` (a file pattern) or ` [part N of M]`."""
+    if rec.run_id is None:
+        return None
+    key = (repo, rec.run_id, rec.attempt)
+    if key not in _SUITES:
+        _SUITES[key] = _read_failing_suites(repo, rec)
+    return _SUITES[key]
+
+
+def _read_failing_suites(repo, rec):
+    failed = red_jobs(repo, rec)
+    if list(failed) != ["tests"] or not failed["tests"] or not all(step.startswith(LINUX_STEP) for step in failed["tests"]):
+        return None
+    log = gh(["run", "view", str(rec.run_id), "-R", repo, "--attempt", str(rec.attempt), "--log-failed"], text=True)
+    headers = FAIL_LINE.findall(log)
+    # Every failed unittest run prints one FAIL line (scripts/ci-par.py, or ci_wait in scripts/ci-linux.sh) and ends with one `FAILED (...)` line. More of the second
+    # than the first is a failed run no FAIL line names, so the failure is not fully named.
+    if len(FAILED_SUMMARY.findall(log)) > len(headers):
+        return None
+    found = {name.partition(":")[0] for name in headers}
+    return found if found and all("/" in name for name in found) else None
+
+
+_COMMITS = {}
+
+
+def commit_row(repo, sha):
+    if (repo, sha) not in _COMMITS:
+        _COMMITS[(repo, sha)] = gh(["api", f"repos/{repo}/commits/{sha}"])
+    return _COMMITS[(repo, sha)]
+
+
+def record_of(spec, sha):
+    """The verdict Record of main commit `sha` from its own runs, or None."""
+    runs = gh(["run", "list", "-R", spec["github"], "--workflow", spec["workflow"], "--branch", "main", "--commit", sha, "--limit", "50", "--json", RUN_FIELDS])
+    return verdicts_of(spec, [r for r in runs if r["headSha"] == sha])[0].get(sha)
+
+
+def over_of(spec, sha, rec, handled):
+    """The red a main commit `sha` (red by record `rec`) merged over, when `handled` (a set of shas) holds it and the failure is that red's own, else None.
+    The commit's message carries `Merged-over: <sha>`; its failing suites must all be among that red's, so a failure the merged pull request made is not excused."""
+    for target in dict.fromkeys(OVER.findall(commit_row(spec["github"], sha)["commit"]["message"])):
+        if target not in handled:
+            continue
+        target_rec = record_of(spec, target)
+        mine = failing_suites(spec["github"], rec)
+        theirs = failing_suites(spec["github"], target_rec) if target_rec and target_rec.verdict == "fail" else None
+        if mine is not None and theirs is not None and mine <= theirs:
+            return target
+    return None
+
+
+def merged_over_reds(spec, reds, named):
+    """Of `reds` ([(sha, Record)]) not in `named`, the ones that merged over a red in `named` (over_of): they are named too."""
+    return {sha for sha, rec in reds if sha not in named and over_of(spec, sha, rec, named)}
+
+
+def open_handlers(spec, reds, pr):
+    """{red sha: number of an open pull request other than `pr` that names it with a counted `Handles:` line (named_reds)}."""
+    repo, wanted, found = spec["github"], {sha for sha, _ in reds}, {}
+    for row in gh(["pr", "list", "-R", repo, "--state", "open", "--limit", "100", "--json", "number,body,commits"]):
+        if row["number"] == pr:
+            continue
+        if not any(sha in text for text in link_texts(spec, row) for sha in wanted):
+            continue
+        named, _ = named_reds(spec, row)
+        for sha in named & wanted:
+            found.setdefault(sha, row["number"])
+    return found
+
+
+MANAGED_PREFIXES = ("executable_", "private_", "readonly_", "symlink_", "empty_", "exact_", "dot_", "run_once_", "run_onchange_", "run_after_", "run_before_")
+
+
+def stem(part):
+    """A path part as a person names the thing: chezmoi's attribute prefixes, a `.tmpl` and one extension removed (`executable_profiles` is `profiles`)."""
+    while True:
+        for prefix in MANAGED_PREFIXES:
+            if part.startswith(prefix) and len(part) > len(prefix):
+                part = part[len(prefix):]
+                break
+        else:
+            break
+    part = part.removesuffix(".tmpl")
+    return part.rpartition(".")[0] if "." in part.strip(".") else part
+
+
+def names_suite(path, suite):
+    """Whether `path` is a file of the failing suite folder `suite` (tests/<name>), or the code that suite is named for: a path part that is `<name>`, or
+    `<name>-...`, `<name>_...` after the attribute prefixes and the extension are removed (dot_local/bin/executable_<name>, scripts/<name>.py)."""
+    name = suite.rstrip("/").rpartition("/")[2]
+    if path.startswith(suite.rstrip("/") + "/"):
+        return True
+    return any(s == name or s.startswith((name + "-", name + "_")) for s in map(stem, path.split("/")[:-1] + path.split("/")[-1:])) if name else False
+
+
+def touches_failure(names, suites, red_files):
+    """The first of `names` (a pull request's changed files) that is a file of a failing suite or the script it is named for, a file a red commit changed, or the CI
+    machinery, else None. A suite whose code has another name than the suite is not seen (docs/gate-coverage.md says so)."""
+    for n in names:
+        if n in red_files or n.startswith(".github/") or n.startswith("scripts/ci-") or any(names_suite(n, d) for d in suites):
+            return n
+    return None
+
+
+def unrelated_reason(name, spec, reds, pr):
+    """Why PR `pr`, which is not the fix, may merge into the red main anyway (the "merge-gate:" line), or None with the refusal on stderr.
+    Every one of these holds, each read from GitHub by this call:
+
+    1. Each red is handled: an open pull request other than `pr` names it with a counted `Handles:` line (open_handlers; for a red that is itself a
+       merge over another red, that red's handler counts: over_of).
+    2. `pr`'s own newest pull_request run on its head passed, and its `tests` job in it.
+    3. `pr` changes no file of a failing suite (the suite folders named in the red's job log), no file the red commit changed, and no CI machinery file.
+       A red whose failing suites the log does not name is not judged: that is a refusal.
+    4. `pr`'s squash text carries `Merged-over: <sha>` for each red, so its own merge commit, red for the same cause, is cleared with them.
+    """
+    repo = spec["github"]
+    if not spec.get("unrelated_merge"):
+        return None
+    try:
+        if squash_source(spec)[0] == "blank":
+            return refuse(pr, f"{repo} squashes with a blank message, so no `Merged-over:` line can reach main", rule="blank-squash")
+        if any(rec.run_id is None for _, rec in reds):
+            return refuse(pr, "the red verdict is not a GitHub run", rule="unrelated")
+        pull = pull_read(spec, pr)
+        names = [f["path"] for f in pull["files"]]
+        if pull["changedFiles"] != len(names):
+            return refuse(pr, f"gh listed {len(names)} of its {pull['changedFiles']} changed files", rule="unrelated")
+        head = pull["headRefOid"]
+        # 1. handled
+        handlers = open_handlers(spec, reds, pr)
+        derived = merged_over_reds(spec, reds, set(handlers))
+        loose = [(sha, rec) for sha, rec in reds if sha not in handlers and sha not in derived]
+        if loose:
+            return refuse(pr, "no open pull request handles " + "; ".join(f"{rec.label} on {sha[:7]}" for sha, rec in loose)
+                          + ". A red that nobody handles stops every merge: open the fix with `Handles: <full sha>` (and the issue the repo asks for) first. " + issue_rule(spec),
+                          rule="unrelated")
+        # 2. its own checks
+        own = [r for r in gh(["run", "list", "-R", repo, "--workflow", spec["workflow"], "--commit", head, "--event", "pull_request",
+                              "--limit", "20", "--json", RUN_FIELDS]) if r["headSha"] == head]
+        if not own:
+            return refuse(pr, f"no pull_request run of {head[:7]}", rule="unrelated")
+        newest = max(own, key=lambda r: r["databaseId"])
+        if newest["status"] != "completed" or newest["conclusion"] != "success":
+            return refuse(pr, f"its own run {newest['databaseId']} is {newest['conclusion'] or newest['status']}, not success", rule="unrelated")
+        jobs = {j["name"]: j for j in gh(["run", "view", str(newest["databaseId"]), "-R", repo, "--json", "jobs"])["jobs"]}
+        if jobs.get("tests", {}).get("conclusion") != "success":
+            return refuse(pr, f"its own run {newest['databaseId']} did not pass the `tests` job", rule="unrelated")
+        # 3. files
+        suites, red_files = set(), set()
+        for sha, rec in reds:
+            found = failing_suites(repo, rec)
+            if found is None:
+                return refuse(pr, f"the failing suites of {rec.label} on {sha[:7]} cannot be read from its job log (no `FAIL <suite folder>` line), so no file can be called unrelated to them", rule="unrelated")
+            suites |= found
+            row = commit_row(repo, sha)
+            changed = [f["filename"] for f in row.get("files") or []]
+            if len(changed) >= 300:
+                return refuse(pr, f"{sha[:7]} changed 300 files or more, more than GitHub lists", rule="unrelated")
+            red_files.update(changed)
+        hit = touches_failure(names, suites, red_files)
+        if hit:
+            return refuse(pr, f"it changes {hit}, a file of what failed on main ({', '.join(sorted(suites))}), of the red commit or of the CI machinery; the route is only for a change that cannot touch the failure", rule="unrelated")
+        # 4. the line
+        texts = "\n".join(link_texts(spec, pull))
+        have = set(OVER.findall(texts))
+        lacking = [sha for sha, _ in reds if sha not in have]
+        if lacking:
+            return refuse(pr, "its merge commit must say what it merged over: put " + " and ".join(f"`Merged-over: {sha}`" for sha in lacking) + f" on a line of its own in {link_place(name, spec)}", rule="unrelated")
+        return (f"  merge-gate: PR #{pr} may merge into this red main: its own run {newest['databaseId']} ({newest['url']}) passed, it changes none of "
+                f"{', '.join(sorted(suites))} or what {', '.join(sha[:7] for sha, _ in reds)} changed, and "
+                + "; ".join(f"{sha[:7]} is handled by PR #{handlers[sha]}" if sha in handlers else f"{sha[:7]} merged over a handled red" for sha, _ in reds)
+                + ". Its merge commit carries `Merged-over:`, so the fix clears it too. Allowed.")
+    except (Unreadable, KeyError, TypeError) as e:
+        return refuse(pr, f"could not read it ({e})", rule="unrelated")
+
+
+def route_line(spec):
+    """The sentence on a red dotfiles main that names the way an unrelated pull request merges while a fix is open (unrelated_reason)."""
+    return ("  Unrelated pull request: it may merge while an open pull request carries `Handles: <the red's full sha>` (and the issue above), when its own run passed "
+            "and it changes none of the failing suites' files: `--merge-gate dotfiles --pr <its number>` says what its squash text must add (`Merged-over: <the red's full sha>`).")
+
+
 def untested_line(name, sha, rec):
     """The UNTESTED line for a commit whose run left jobs untested because no runner picked them up."""
     one = len(rec.unrun) == 1
@@ -1554,15 +1774,22 @@ def assess(name, repo, verdicts, going, noun="run", tip_only=False, trees=None, 
         lines = hidden_block(name, spec, hidden, advice) + (["  " + lines[0]] + lines[1:] if code != 1 else lines)
         code = 1
     reds = ([(newest_red, newest[2])] if newest_red else []) + [(sha, rec) for sha, rec, _ in hidden]
+    if code == 1 and reds and spec and spec.get("unrelated_merge"):
+        lines = lines + [route_line(spec)]
     if code == 1 and reds and pr is not None:
         allowed, pinned = judge_reds(name, spec, reds, pr)
+        judged = bool(allowed)
+        if not allowed:
+            allowed, pinned = unrelated_reason(name, spec, reds, pr), []
+            allowed = [allowed] if allowed else None
         if log is not None and BACKING:
             log["handles_issues"] = dict(BACKING)   # for each red a Handles line cleared: the issue that backed it
         if not allowed and log is not None:
             log["refused"] = list(REFUSALS)   # which rule said no, and why, for the log: stderr is gone when the terminal is
         if allowed:
             if log is not None:   # the rule behind the pass, for the log: the pin fix for the reds it passed, the named-red rule for the rest
-                log["passed_by"] = (["pin-fix"] if pinned else []) + (["named-red+own-run"] if len(pinned) < len(reds) else [])
+                log["passed_by"] = ((["pin-fix"] if pinned else []) + (["named-red+own-run"] if len(pinned) < len(reds) else [])
+                                    if judged else ["unrelated-over-handled-red"])
             return 0, lines + allowed + [f"  pin-fix-red: {sha}" for sha in pinned]
     return code, lines
 
