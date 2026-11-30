@@ -217,30 +217,39 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/chezmoi" --version
           "$HOME/.local/bin/mise" --version
-      # Includes one expectedFailure (termux palette extra-keys label).
-      - name: Mise task tests
-        run: python3 -m unittest discover -s tests/mise -v
-      - name: Instances scratch-HOME apply proof (stub launchctl, exact call lists)
-        run: python3 -m unittest discover -s tests/instances -v
-      - name: Work-Mac adoption script (scratch HOME, real chezmoi and git, stub launchctl)
-        run: python3 -m unittest discover -s tests/work-mac-instances -v
-      - name: LaunchAgent reload helper (wait for the bootout, retry the bootstrap; fake launchctl, real chezmoi)
-        run: python3 -m unittest discover -s tests/launchd-reload -v
-      - name: Spotlight-off script (fake mdutil)
-        run: python3 -m unittest discover -s tests/spotlight-workshop -v
-      - name: Agent scratch on Workshop (create script included; the rest as on Linux)
-        run: python3 -m unittest discover -s tests/agent-scratch -v
-      - name: agent-events gates and load script on macOS (managed sets per profile, stub launchctl)
-        run: python3 -m unittest discover -s tests/agent-events -v
-      - name: Profile coverage table, macOS-only rows included
-        run: python3 -m unittest discover -s tests/profiles -v
-      - name: T3 hub provider instances, apply on and off in a scratch HOME (real chezmoi and jq)
-        run: python3 -m unittest discover -s tests/t3-hub -v
-      - name: CLIProxy hub as the default, real apply of the three targets in a scratch HOME (real chezmoi and jq)
-        run: python3 -m unittest discover -s tests/hub -v
-      - name: pnpm store-dir on Workshop (managed sets per profile; real pnpm is not installed here)
-        run: python3 -m unittest discover -s tests/pnpm-store -v
-      - name: Agent browser render on macOS (MCP entry and launcher present on both profiles)
-        run: python3 -m unittest discover -s tests/agent-browser -v
-      - name: Agent docker config on macOS (real apply in a scratch HOME on both profiles, real chezmoi)
-        run: python3 -m unittest discover -s tests/agent-docker -v
+      # The suites apply the source into scratch HOMEs, and every apply downloads the pinned external archives again (GitHub answers 429 when many
+      # suites do at once). One cache directory for all of them: chezmoi gets `--cache` through this wrapper, and one download fills it first.
+      - name: One chezmoi download cache for every suite (wrapper first on PATH; the pinned archives are fetched once)
+        run: |
+          set -euo pipefail
+          cache="$RUNNER_TEMP/chezmoi-cache"
+          mkdir -p "$cache"
+          mv "$HOME/.local/bin/chezmoi" "$HOME/.local/bin/chezmoi.bin"
+          printf '#!/bin/sh\nexec "%s/.local/bin/chezmoi.bin" --cache "%s" "$@"\n' "$HOME" "$cache" > "$HOME/.local/bin/chezmoi"
+          chmod +x "$HOME/.local/bin/chezmoi"
+          warm="$RUNNER_TEMP/chezmoi-warm"
+          mkdir -p "$warm/dest"
+          printf 'data:\n  profile: personal\n' > "$warm/chezmoi.yaml"
+          for try in 1 2 3; do
+            HOME="$warm" "$HOME/.local/bin/chezmoi" --source "$PWD" --config "$warm/chezmoi.yaml" --config-format yaml --destination "$warm/dest" managed --include=externals >/dev/null && break
+            [ "$try" = 3 ] && exit 1
+          done
+      # One step, not thirteen: the suites keep their state in scratch dirs and do not share anything, so they run at once, slowest first, one process per
+      # CPU (scripts/mise-tests-par.py). tests/mise includes one expectedFailure (termux palette extra-keys label).
+      - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
+        run: |
+          scripts/mise-tests-par.py <<'EOF'
+          python3 -m unittest discover -s tests/agent-browser -v
+          python3 -m unittest discover -s tests/work-mac-instances -v
+          python3 -m unittest discover -s tests/t3-hub -v
+          python3 -m unittest discover -s tests/instances -v
+          python3 -m unittest discover -s tests/agent-events -v
+          python3 -m unittest discover -s tests/hub -v
+          python3 -m unittest discover -s tests/profiles -v
+          python3 -m unittest discover -s tests/mise -v
+          python3 -m unittest discover -s tests/agent-scratch -v
+          python3 -m unittest discover -s tests/launchd-reload -v
+          python3 -m unittest discover -s tests/pnpm-store -v
+          python3 -m unittest discover -s tests/agent-docker -v
+          python3 -m unittest discover -s tests/spotlight-workshop -v
+          EOF
