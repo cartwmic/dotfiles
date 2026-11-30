@@ -235,7 +235,7 @@ jobs:
             [ "$try" = 3 ] && exit 1
           done
       # One step, not thirteen: the suites keep their state in scratch dirs, so they run at once, slowest first (scripts/mise-tests-par.py). The one thing they
-      # share is the frontmost app, so test_no_focus_steal.py runs in the next step, alone.
+      # share is the frontmost app, so test_no_focus_steal.py runs after the first work-mac-instances class in the same command: late in the run, when the fresh runner's permission prompts are over.
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
       - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
         env:
@@ -246,7 +246,7 @@ jobs:
           python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k SettingsScriptTest -k LinuxSettingsTest -v
           python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -v
           python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -k DefaultTest -v
-          python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v
+          { python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v; a=$?; python3 -m unittest discover -s tests/agent-browser -p test_no_focus_steal.py -v; b=$?; [ $a -eq 0 ] && [ $b -eq 0 ]; }
           python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
           python3 -m unittest discover -s tests/work-mac-instances -k PreflightTests -v
           python3 -m unittest discover -s tests/work-mac-instances -k DataTests -v
@@ -284,9 +284,3 @@ jobs:
           python3 -m unittest discover -s tests/agent-docker -v
           python3 -m unittest discover -s tests/spotlight-workshop -v
           EOF
-      # test_no_focus_steal.py reads the machine's one frontmost app. A permission prompt (UserNotificationCenter) that macOS raises on a freshly
-      # booted runner while other suites are starting apps takes the front and fails it, in about one run in three when it shares the runner
-      # and in none of three when it runs alone (step 7 of the mac-tests climb, runs 46532343288, 46532343660, 46532343784).
-      - name: macOS focus test, alone (agent-browser no-focus-steal)
-        if: ${{ !cancelled() }}
-        run: python3 -m unittest discover -s tests/agent-browser -p test_no_focus_steal.py -v
