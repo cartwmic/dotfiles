@@ -230,7 +230,7 @@ kgate_timing=tests/kgate/timing-bound.txt   # test ids, one a line
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")
 echo "[ci-linux] per-suite logs: $logs"
 kgate_timing_ids=$(cat "$kgate_timing")
-started=$SECONDS
+started=$(date +%s)
 (cd tests/kgate && exec python3 -m unittest -v $kgate_timing_ids) >"$logs/kgate.log" 2>&1 &
 kgate_pid=$!
 python3 -m unittest discover -s tests/pi-mcp-lazy -v >"$logs/pi-mcp-lazy.log" 2>&1 &

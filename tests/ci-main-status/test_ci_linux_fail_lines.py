@@ -2,12 +2,16 @@
 
 scripts/ci-par.py prints one for each suite it runs. scripts/ci-linux.sh also runs test sets outside ci-par (tests/kgate's timing-bound tests, tests/pi-mcp-lazy); one of
 those failing used to leave no FAIL line, and the gate judged the red as if only the other suites had failed. These tests keep that from coming back: `ci_wait` prints the
-line, and the script may not gain a test run that neither goes through ci-par nor waits with `ci_wait`.
+line (run under dash, the shell `#!/bin/sh` is on Ubuntu, the way ci-linux.sh runs it), and the script may not gain a test run that is neither inside ci-par, nor waited
+for with `ci_wait`, nor a foreground run before the ci-par call (decision 8478: `set -e` stops the script there, no FAIL line is printed, and the gate refuses a log
+with no FAIL line). The static check finds a run by the word `unittest` or a runner named below; a run written another way (`python3 tests/x/run.py`) is not seen.
 """
 import importlib.machinery
 import importlib.util
 import re
+import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -15,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local" / "bin" / "executable_ci-main-status"
 CI_LINUX = (ROOT / "scripts" / "ci-linux.sh").read_text()
 CI_WAIT = ROOT / "scripts" / "ci-wait.sh"
-RUNNERS = re.compile(r"\b(pytest|bun test|cargo test|go test|npm (run )?test|npx|vitest|jest|mocha)\b")
+SH = shutil.which("dash") or "/bin/sh"   # ci-linux.sh is `#!/bin/sh`: dash on Ubuntu, with no $SECONDS
+RUNNERS = re.compile(r"\b(unittest|pytest|bun test|cargo test|go test|npm (run )?test|npx|vitest|jest|mocha)\b")
 
 
 def fail_line():
@@ -25,17 +30,27 @@ def fail_line():
     return module.FAIL_LINE
 
 
-def code_lines():
-    return [(n, line) for n, line in enumerate(CI_LINUX.splitlines(), 1) if line.strip() and not line.lstrip().startswith("#")]
+def statements():
+    """[(first line number, text)] of ci-linux.sh's commands: comments dropped, a command continued with a trailing backslash joined."""
+    out, pending = [], None
+    for n, line in enumerate(CI_LINUX.splitlines(), 1):
+        if pending is None and (not line.strip() or line.lstrip().startswith("#")):
+            continue
+        if pending is None:
+            pending = [n, ""]
+        pending[1] += line.rstrip().removesuffix("\\") + " "
+        if not line.rstrip().endswith("\\"):
+            out.append((pending[0], pending[1].strip()))
+            pending = None
+    return out
 
 
 class CiWait(unittest.TestCase):
-    def sh(self, body):
-        script = f". {CI_WAIT}\nstatus=0\nSECONDS=0\n{body}\necho status=$status\n"
-        return subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=60)
+    def sh(self, body, cwd=None):
+        return subprocess.run([SH, "-c", f"set -eu\nstatus=0\n{body}\necho status=$status\n"], capture_output=True, text=True, timeout=60, cwd=cwd)
 
     def test_a_failed_run_prints_the_line_the_gate_reads_and_sets_the_status(self):
-        r = self.sh("sh -c 'exit 3' &\npid=$!\nci_wait tests/pi-mcp-lazy \"$pid\" 0")
+        r = self.sh(f". {CI_WAIT}\nstarted=$(date +%s)\nsh -c 'exit 3' &\npid=$!\nci_wait tests/pi-mcp-lazy \"$pid\" \"$started\"")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("status=1", r.stdout)
         found = fail_line().findall(r.stdout)
@@ -43,38 +58,61 @@ class CiWait(unittest.TestCase):
         self.assertIn("(exit 3,", r.stdout)
 
     def test_a_run_that_passed_prints_nothing_and_leaves_the_status(self):
-        r = self.sh("true &\npid=$!\nci_wait tests/kgate \"$pid\" 0")
-        self.assertEqual(r.stdout.strip(), "status=0", r.stdout)
+        r = self.sh(f". {CI_WAIT}\nstarted=$(date +%s)\ntrue &\npid=$!\nci_wait tests/kgate \"$pid\" \"$started\"")
+        self.assertEqual(r.stdout.strip(), "status=0", r.stdout + r.stderr)
+
+    def test_the_lines_of_ci_linux_that_wait_name_both_runs_when_both_fail_under_the_shell_ci_uses(self):
+        """The lines from sourcing the helper to the shard run, as ci-linux.sh has them, with `python3` a stub that fails: no $SECONDS is set by this test."""
+        lines = CI_LINUX.splitlines()
+        first = next(i for i, line in enumerate(lines) if line.startswith(". scripts/ci-wait.sh"))
+        last = next(i for i, line in enumerate(lines) if line.startswith("python3 scripts/ci-par.py --shards"))
+        snippet = "\n".join(lines[first:last])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            shutil.copy(CI_WAIT, root / "scripts" / "ci-wait.sh")
+            (root / "tests" / "kgate").mkdir(parents=True)
+            (root / "tests" / "kgate" / "timing-bound.txt").write_text("test_a.A.test_one\n")
+            (root / "tests" / "pi-mcp-lazy").mkdir()
+            (root / "bin").mkdir()
+            (root / "bin" / "python3").write_text("#!/bin/sh\nexit 1\n")
+            (root / "bin" / "python3").chmod(0o755)
+            body = f"PATH={root}/bin:$PATH\nTMPDIR={root}\nexport TMPDIR\n{snippet}"
+            r = self.sh(body, cwd=root)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("status=1", r.stdout)
+        self.assertEqual(sorted(name for name in fail_line().findall(r.stdout)), ["tests/kgate", "tests/pi-mcp-lazy"], r.stdout)
 
 
 class CiLinuxKeepsTheRule(unittest.TestCase):
-    def test_the_script_stops_at_the_first_failed_command_so_a_node_test_leaves_no_half_report(self):
+    def test_the_script_stops_at_the_first_failed_command_so_a_foreground_run_leaves_no_half_report(self):
         self.assertRegex(CI_LINUX, r"(?m)^set -eu$")
 
-    def test_every_test_run_outside_ci_par_waits_with_ci_wait(self):
-        lines = code_lines()
-        outside = [(n, line) for n, line in lines if re.search(r"\bunittest\b", line) and "ci-par.py" not in line]
+    def test_every_test_run_is_inside_ci_par_waited_with_ci_wait_or_a_foreground_run_before_the_ci_par_call(self):
+        stmts = statements()
+        par = next(n for n, text in stmts if text.startswith("python3 scripts/ci-par.py"))
+        outside = [(n, text) for n, text in stmts if RUNNERS.search(text) and "ci-par.py" not in text]
         self.assertTrue(outside, "the script has no test run outside ci-par any more: this test can be removed")
-        text = CI_LINUX.splitlines()
-        for n, line in outside:
+        for n, text in outside:
             with self.subTest(line=n):
-                self.assertTrue(line.rstrip().endswith("&"), f"line {n} runs tests in the foreground outside ci-par: a failure leaves no FAIL line; run it in the background and ci_wait it, or put it in ci-par: {line.strip()}")
-                pid = re.fullmatch(r"(\w+)=\$!", text[n].strip())   # the next line (text is 0-based, n is 1-based)
-                self.assertTrue(pid, f"line {n + 1} must be `<name>_pid=$!`")
-                folder = re.search(r"(?:cd|-s) (tests/[\w-]+)", line)
+                if not text.endswith("&"):
+                    self.assertNotIn("||", text, f"line {n} is a foreground run that ends `|| ...`: that swallows the failure `set -e` must stop on, and no FAIL line is printed: {text}")
+                    self.assertLess(n, par, f"line {n} runs tests in the foreground after the ci-par call, where a failure is only counted and leaves no FAIL line; background it and ci_wait it, or move it before the call: {text}")
+                    continue
+                nxt = next(t for m, t in stmts if m > n)
+                found = re.fullmatch(r"(\w+)=\$!", nxt)
+                self.assertTrue(found, f"line {n}: the next command must be `<name>_pid=$!`")
+                folder = re.search(r"(?:cd|-s) (tests/[\w-]+)", text)
                 self.assertTrue(folder, f"line {n} names no tests/<folder> to report")
-                waits = [w for _, w in lines if re.search(rf'ci_wait {re.escape(folder.group(1))} "\${pid.group(1)}"', w)]
-                self.assertEqual(len(waits), 1, f"no `ci_wait {folder.group(1)} \"${pid.group(1)}\" ...` for line {n}")
-                self.assertFalse([w for _, w in lines if re.match(rf'\s*wait "\${pid.group(1)}"', w)], f"line {n}'s run is waited for with a plain wait")
+                waits = [t for _, t in stmts if re.fullmatch(rf'ci_wait {re.escape(folder.group(1))} "\${found.group(1)}" "\$\w+"', t)]
+                self.assertEqual(len(waits), 1, f"no `ci_wait {folder.group(1)} \"${found.group(1)}\" \"$started\"` for line {n}")
+                self.assertFalse([t for _, t in stmts if re.match(rf'wait "\${found.group(1)}"', t)], f"line {n}'s run is waited for with a plain wait")
 
-    def test_no_other_test_runner_is_added_without_a_fail_line(self):
-        for n, line in code_lines():
-            with self.subTest(line=n):
-                self.assertFalse(RUNNERS.search(line), f"line {n} runs a new kind of test runner; make it print a ci-par FAIL line when it fails (ci_wait), then list it here: {line.strip()}")
-
-    def test_the_script_sources_the_helper_that_prints_the_line(self):
+    def test_the_script_sources_the_helper_that_prints_the_line_and_starts_the_clock_without_seconds(self):
         self.assertIn(". scripts/ci-wait.sh", CI_LINUX)
         self.assertTrue(CI_WAIT.exists())
+        self.assertNotIn("$SECONDS", CI_LINUX.replace("\\$SECONDS", ""))   # dash has none
+        self.assertNotIn("SECONDS", CI_WAIT.read_text().split("ci_wait()", 1)[1])
 
 
 if __name__ == "__main__":
