@@ -34,6 +34,7 @@ GH_REREAD_SECONDS = 300
 GH_CALL_SECONDS = 8
 GH_BUDGET_SECONDS = 30
 OWNER_LINE_DAYS = 14
+LEAD_FRESH_MINUTES = 120
 LOOP_SECONDS = int(os.environ.get("STATUS_PAGE_LOOP_SECONDS") or 60)
 LIMITS = {"failed_share": 20, "run_seconds": 20, "gh_calls_hour": 60}
 PAGE_ACTIONS = {"seen", "bring_back", "undo", "save_failed", "read_failed"}
@@ -104,13 +105,22 @@ def first_url(*texts):
     return found.group(0).rstrip(".,;") if found else ""
 
 
-def paused_workstreams(open_asks, stats):
-    if not any(a.get("workstream") for a in open_asks):
-        return {}, True
-    rows = ledger(stats, "list", "workstreams", "--json")
-    if not isinstance(rows, list):
-        return {}, False
-    return {w["name"]: "|".join(str(w.get(k)) for k in ("status", "parked_at", "hidden_at", "closed_at")) for w in rows if w.get("status") != "active" or w.get("hidden_at")}, True
+def paused_workstreams(rows):
+    return {w["name"]: "|".join(str(w.get(k)) for k in ("status", "parked_at", "hidden_at", "closed_at")) for w in rows if w.get("status") != "active" or w.get("hidden_at")}
+
+
+def lead_line(w, owner_rows, now):
+    """A running lead with no owner line of its own: its last state report in the ledger is where it stands. Silent when the report is older than LEAD_FRESH_MINUTES."""
+    stamp = w.get("last_seen")  # set only by a state report or an upsert; updated_at also moves on rename, unpark and reopen
+    state, reported = re.sub(r"\s+", " ", w.get("state") or "").strip(), parse_ts(stamp) if stamp else None
+    if w.get("status") != "active" or w.get("hidden_at") or not (w.get("pane") or w.get("conversation")) or not state or not reported:
+        return None
+    if now - reported > datetime.timedelta(minutes=LEAD_FRESH_MINUTES):
+        return None
+    if any(r.get("workstream") == w["name"] and r.get("kind") in ("running", "waiting") and parse_ts(r["at"]) >= reported for r in owner_rows):
+        return None
+    return {"key": f"ws:{w['id']}", "kind": "running", "ws": w["name"], "time": when(reported, now), "title": state if len(state) <= 240 else state[:237] + "...", "detail": "", "tag": "reported",
+            "source": f"The lead's last state report in the ledger, {clock(reported)} UTC; not checked live", "rev": digest("ws", w["id"], w.get("last_seen"))}
 
 
 def ask_line(a, now, paused=None):
@@ -301,8 +311,12 @@ def once():
     reads = ledger_states(ledger_refs, [a for a in asks if a.get("state") == "open"], stats)
     reads.update(update_reads(github, stats, started, newest_done))
     open_asks = sorted((a for a in asks if a.get("state") == "open"), key=lambda a: (a["at"], a["id"]))
-    paused, workstreams_readable = paused_workstreams(open_asks, stats)
+    workstreams = ledger(stats, "list", "workstreams", "--json")
+    workstreams_readable = isinstance(workstreams, list)
+    paused = paused_workstreams(workstreams) if workstreams_readable else {}
     lines = [ask_line(a, now, paused) for a in open_asks]
+    leads = [lead_line(w, rows, now) for w in (workstreams if workstreams_readable else [])]
+    lines += sorted((x for x in leads if x), key=lambda x: x["ws"])
     lines += [owner_line(r, reads, now) for r in sorted(rows, key=lambda r: (r["at"], r["id"]), reverse=True)]
     value = json.dumps({"v": 1, "as_at": iso(now), "rev": digest(lines), "lines": lines}, separators=(",", ":"))
     try:
