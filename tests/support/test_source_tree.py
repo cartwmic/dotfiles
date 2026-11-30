@@ -28,6 +28,14 @@ def managed(source, home):
 
 
 class SourceTreeTest(unittest.TestCase):
+    def test_a_command_run_in_the_chezmoi_environment_finds_an_op_that_refuses_not_a_real_one(self):
+        with tempfile.TemporaryDirectory() as home:
+            env = source_tree.chezmoi_env(home)
+            r = subprocess.run(["sh", "-c", "command -v op; op read op://x/y/z"], capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(r.stdout.startswith(str(source_tree.no_op_dir())), r.stdout)
+        self.assertIn("refused", r.stderr)
+
     def test_the_command_line_bridge_for_tests_that_are_not_python_reads_the_copy_with_every_connection_refused(self):
         """dot_pi/private_agent/extensions/inspect-prompt/profile.test.ts (node) runs chezmoi through it."""
         with tempfile.TemporaryDirectory() as home:
