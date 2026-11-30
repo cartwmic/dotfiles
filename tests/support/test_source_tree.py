@@ -118,6 +118,17 @@ class SourceTreeTest(unittest.TestCase):
         self.assertEqual(scratch.run("managed", text=True).returncode, 0)
         self.assertEqual(os.listdir(scratch.home), [], "chezmoi ran in an empty destination and wrote nothing there")
 
+    def test_no_template_run_by_the_scratch_chezmoi_reaches_a_real_op(self):
+        """`op` first on PATH is a fake that fails at once, whether a template runs it directly or through the op shim."""
+        scratch = source_tree.ScratchChezmoi("personal")
+        self.assertEqual(shutil.which("op", path=str(scratch.bin) + os.pathsep + os.environ.get("PATH", "")), str(scratch.bin / "op"))
+        direct = scratch.run("execute-template", '{{ output "op" "read" "op://v/i/f" }}', text=True)
+        self.assertNotEqual(direct.returncode, 0)
+        self.assertIn("fake op", direct.stderr)
+        shim = scratch.run("execute-template", '{{ output "sh" (joinPath .chezmoi.sourceDir ".chezmoitemplates" "op-shim-service-account") "read" "op://v/i/f" }}', text=True)
+        self.assertNotEqual(shim.returncode, 0)
+        self.assertNotIn("op://v/i/f", shim.stdout)
+
     def test_env_drops_proxy_exemptions_and_keeps_the_rest(self):
         with unittest.mock.patch.dict(os.environ, {"NO_PROXY": "github.com", "HTTPS_PROXY": "http://elsewhere", "KEEP_ME": "1"}):
             env = source_tree.chezmoi_env("/h")
