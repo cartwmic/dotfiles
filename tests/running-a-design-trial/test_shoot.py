@@ -6,6 +6,7 @@ Run: python3 -m unittest discover -s tests/running-a-design-trial -p 'test_shoot
 import support  # first: keeps the run out of the real logs
 import os
 import struct
+import sys
 import unittest
 from pathlib import Path
 
@@ -73,6 +74,21 @@ class ShootTest(unittest.TestCase):
         self.assertEqual((line["outcome"], line["shots"]), ("failed", 0))
         self.assertIn("cannot start: no display", line["cause"])
         self.assertIn(line["cause"], r.stderr)
+
+    def test_a_write_to_a_browser_that_has_already_exited_is_the_browser_exited_error_not_a_broken_pipe(self):
+        sys.path.insert(0, str(support.SCRIPTS))
+        import shoot
+        folder, _, _, _, _ = setup()
+        dead = folder / "dead-browser"
+        dead.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+        dead.chmod(0o755)
+        log = open(folder / "browser.log", "w+b")
+        cdp = shoot.Cdp(str(dead), str(folder / "profile"), False, log)
+        cdp.proc.wait()
+        with self.assertRaises(shoot.BrowserGone):
+            cdp.call("Target.createTarget", {"url": "about:blank"})
+        cdp.close()
+        log.close()
 
     def test_a_request_to_anything_but_the_page_itself_is_reported_and_counted(self):
         folder, page, browser, env, _ = setup(FAKE_REQUESTS="https://fonts.example.com/css,file:///elsewhere/app.js")
