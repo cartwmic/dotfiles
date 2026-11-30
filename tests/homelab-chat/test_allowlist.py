@@ -10,6 +10,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (the hook's later runs call it in this process: tests/support/inproc.py)
+
 HOOK = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py"
 BOT = "~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
 BOT_ABS = "/home/agent/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"  # the agent-host pod: HOME is /home/agent
@@ -41,7 +44,8 @@ class HookCase(unittest.TestCase):
         env = dict(os.environ, HOMELAB_CHAT_HOOK_LOG=str(log or self.log))
         if home:
             env["HOME"] = home  # the hook reads the real home directory from HOME
-        r = subprocess.run([sys.executable, "-I", str(HOOK)], input=stdin if isinstance(stdin, str) else json.dumps(stdin), capture_output=True, text=True, timeout=30, env=env)
+        stdin = stdin if isinstance(stdin, str) else json.dumps(stdin)
+        r = inproc.run(HOOK, input=stdin, env=env)  # the first call in a run starts the hook for real, as Claude Code does; the rest run its code here
         return r.returncode, r.stderr
 
     def allowed(self, payload, home=None):
