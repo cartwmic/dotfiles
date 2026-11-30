@@ -9,6 +9,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 STATE = tempfile.mkdtemp(prefix="state-")  # the scripts log each run (runlog.py): keep these runs out of the real log
 os.environ["XDG_STATE_HOME"] = STATE
@@ -18,7 +20,7 @@ SCRIPTS = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/c
 
 
 def run(*args, cwd=None):
-    r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "score.py"), *args], capture_output=True, text=True, cwd=cwd)
+    r = inproc.run(str(SCRIPTS / "score.py"), *args, cwd=cwd)
     return r.returncode, r.stdout, r.stderr
 
 

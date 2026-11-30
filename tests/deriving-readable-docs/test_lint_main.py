@@ -9,6 +9,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 STATE = tempfile.mkdtemp(prefix="state-")  # the scripts log each run (runlog.py): keep these runs out of the real log
 os.environ["XDG_STATE_HOME"] = STATE
@@ -56,8 +58,7 @@ def lint(guide, *extra, surfaces=SURFACES):
         (Path(d) / "src/cli.py").write_text("x\n" * 10)
         Path(d, "GUIDE.md").write_text(SNAP + guide)
         Path(d, "surfaces.json").write_text(json.dumps(surfaces))
-        r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "lint_main.py"), str(Path(d, "GUIDE.md")), d, "--surfaces", str(Path(d, "surfaces.json")), *extra],
-                           capture_output=True, text=True)
+        r = inproc.run(str(SCRIPTS / "lint_main.py"), str(Path(d, "GUIDE.md")), d, "--surfaces", str(Path(d, "surfaces.json")), *extra)
     return r.returncode, r.stdout
 
 
@@ -187,7 +188,7 @@ class LintMainTest(unittest.TestCase):
         self.assertEqual(lint(long_appendix)[0], 0)
 
     def test_bad_usage_exits_2(self):
-        r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "lint_main.py")], capture_output=True, text=True)
+        r = inproc.run(str(SCRIPTS / "lint_main.py"))
         self.assertEqual(r.returncode, 2)
 
 

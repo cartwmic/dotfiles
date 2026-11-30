@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parents[1] / "dot_local/share/agent-harness/canonical/skills/deriving-readable-docs/scripts"
@@ -27,7 +29,7 @@ PART1_REPORT = "Slice: slice-1\nread | 5.1 | HOLDS | src/cli.py:3\n" + COUNTS % 
 
 def run(state, name, *args):
     env = dict(os.environ, XDG_STATE_HOME=str(state), HOME=str(state))
-    r = subprocess.run([sys.executable, "-I", str(SCRIPTS / name), *map(str, args)], capture_output=True, text=True, env=env)
+    r = inproc.run(str(SCRIPTS / name), *map(str, args), env=env)
     return r.returncode, r.stdout, r.stderr
 
 

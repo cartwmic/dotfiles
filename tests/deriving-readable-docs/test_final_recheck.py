@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parents[1] / "dot_local/share/agent-harness/canonical/skills/deriving-readable-docs/scripts"
@@ -51,7 +53,7 @@ GUIDE = PART1 + APPENDIX
 
 
 def script(*args):
-    r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "final_recheck.py"), *map(str, args)], capture_output=True, text=True)
+    r = inproc.run(str(SCRIPTS / "final_recheck.py"), *map(str, args))
     return r.returncode, r.stdout, r.stderr
 
 
@@ -135,8 +137,7 @@ class ChangedTest(unittest.TestCase):
             w.write("GUIDE.md", new)
             w.write("OLD.md", GUIDE)
             w.write("ids.txt", "A4.0001\n")
-            r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "slice.py"), w.p("GUIDE.md"), str(w.dir), "--ids", w.p("ids.txt"), "--was", w.p("OLD.md"), "--out", w.p("o")],
-                               capture_output=True, text=True)
+            r = inproc.run(str(SCRIPTS / "slice.py"), w.p("GUIDE.md"), str(w.dir), "--ids", w.p("ids.txt"), "--was", w.p("OLD.md"), "--out", w.p("o"))
             claims = (w.dir / "o/slice-1.claims.txt").read_text()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("You can keep 5 notes a day.", claims)
@@ -249,7 +250,7 @@ class CutTest(unittest.TestCase):
             w.write("surfaces.json", "[]")
             code, _, err, _ = w.cut(GUIDE, ["%d.1" % n], {"%d.1" % n: "WRONG"})
             self.assertEqual(code, 0, err)
-            r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "check_citations.py"), w.p("GUIDE.md"), str(w.dir)], capture_output=True, text=True)
+            r = inproc.run(str(SCRIPTS / "check_citations.py"), w.p("GUIDE.md"), str(w.dir))
             self.assertNotIn("not found", r.stdout)
             self.assertNotRegex(r.stdout, r"\[A4\.0004\]")
 
