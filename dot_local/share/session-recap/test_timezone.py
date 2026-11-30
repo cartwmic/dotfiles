@@ -1,42 +1,18 @@
 """Genuine wrapper CLI timezone journeys with a private allowlisted environment."""
-import contextlib
 import hashlib
-import importlib.util
-import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 WRAPPER = ROOT / 'dot_local/bin/executable_session-recap'
 CLI = ROOT / 'dot_local/share/session-recap/session_recap.py'
-
-
-def load_cli():
-    spec = importlib.util.spec_from_file_location('session_recap_under_test', CLI)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def run_in_process(module, env, args, text):
-    """The CLI's own main() with the same private environment, stdin and zone a started process would get."""
-    stdin = io.TextIOWrapper(io.BytesIO((text or '').encode()), encoding='utf-8')
-    out, err = io.StringIO(), io.StringIO()
-    with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, 'stdin', stdin), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        time.tzset()
-        try:
-            code = module.main(list(args))
-        except SystemExit as exit_:
-            code = exit_.code if isinstance(exit_.code, int) else 1
-    time.tzset()
-    return code, out.getvalue(), err.getvalue()
+sys.path.insert(0, str(ROOT / 'tests/support'))
+import inproc  # noqa: E402  (repeats of a command call it in this process: tests/support/inproc.py)
 
 
 class TimeZoneCliTests(unittest.TestCase):
@@ -52,19 +28,18 @@ class TimeZoneCliTests(unittest.TestCase):
             (config / 'group-prompt.md').write_text('[[MEMBERS]]')
             env = {k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL') if k in os.environ}
             env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / 'config'), XDG_DATA_HOME=str(home / 'data'), SESSION_RECAP_IMPLEMENTATION=str(CLI), SESSION_RECAP_PYTHON=sys.executable, TZ='America/Los_Angeles')
-            module = load_cli()
             started = set()
             def run(*args, text=None, success=True):
                 # Each command (and each failure path) is started for real through the wrapper once, with its own process;
-                # every repeat of the same shape calls the CLI's main() in this process with the same environment.
+                # every repeat of the same shape runs the CLI's script in this process (tests/support/inproc.py) with the same environment.
                 shape = (args[0], success)
                 if shape not in started:
                     started.add(shape)
                     result = subprocess.run([str(WRAPPER), *args], input=text, text=True, capture_output=True, env=env, cwd=home, timeout=20)
                     code, stdout, stderr = result.returncode, result.stdout, result.stderr
                 else:
-                    with contextlib.chdir(home):
-                        code, stdout, stderr = run_in_process(module, env, args, text)
+                    result = inproc.run_script(CLI, *args, input=text, env=env, cwd=home)
+                    code, stdout, stderr = result.returncode, result.stdout, result.stderr
                 self.assertEqual(code == 0, success, stderr)
                 return stdout
             first = run('create', '--kind', 'single', '--metadata-json', '{"caller":{"opaque":true}}', text='Orchard checks passed').strip()

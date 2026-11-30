@@ -1,7 +1,4 @@
 """Outside-in supervisor checks: private stores and scripted backends only."""
-import contextlib
-import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -10,20 +7,11 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest import mock
 
 CLI = Path(__file__).with_name('session_recap.py')
-_MODULE = None
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tests/support'))
+import inproc  # noqa: E402  (repeats of a subcommand call it in this process: tests/support/inproc.py)
 _STARTED = set()
-
-
-def cli_module():
-    global _MODULE
-    if _MODULE is None:
-        spec = importlib.util.spec_from_file_location('session_recap_under_test', CLI)
-        _MODULE = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(_MODULE)
-    return _MODULE
 
 
 class RequestCLI(unittest.TestCase):
@@ -39,16 +27,14 @@ class RequestCLI(unittest.TestCase):
 
     def cli(self, *args):
         # The supervisor (`run`) is always started for real. Each other subcommand is started for real the first
-        # time it is used; after that the same main() runs in this process with the same private environment.
+        # time it is used; after that the same script runs in this process (tests/support/inproc.py) with the same private environment.
         if args[0] not in _STARTED:
             _STARTED.add(args[0])
             return json.loads(subprocess.check_output([sys.executable, str(CLI), *args], env=self.env))
-        out = io.StringIO()
-        with mock.patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(out):
-            code = cli_module().main(list(args))
-        if code:
-            raise subprocess.CalledProcessError(code, [str(CLI), *args], out.getvalue())
-        return json.loads(out.getvalue())
+        result = inproc.run_script(CLI, *args, env=self.env)
+        if result.returncode:
+            raise subprocess.CalledProcessError(result.returncode, [str(CLI), *args], result.stdout)
+        return json.loads(result.stdout)
 
     def reserve(self):
         return self.cli('reserve', '--key', 'arbitrary/key', '--json')['token']
