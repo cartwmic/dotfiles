@@ -109,6 +109,7 @@ python3 scripts/ci-par.py \
   tests/issue-open \
   tests/intent-review-check \
   tests/review-intent \
+  tests/decisions-scan \
   tests/known-limits-check \
   tests/mcp-ticket-lookup \
   'dot_local/share/session-recap:test_*.py' \

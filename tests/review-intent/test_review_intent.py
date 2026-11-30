@@ -85,6 +85,15 @@ exit "$(cat "$FAKE_MERGE_DIR/mcode" 2>/dev/null || echo 0)"
 """
 
 
+# A stand-in for decisions-scan (the real one starts a model session): logs its arguments, prints FAKE_SCAN_DIR/sout and exits with the code in FAKE_SCAN_DIR/scode (0, "clear" when there is no file).
+FAKE_SCAN = """#!/bin/sh
+echo "$@" >> "$FAKE_SCAN_DIR/sargs"
+[ -f "$FAKE_SCAN_DIR/sout" ] && cat "$FAKE_SCAN_DIR/sout" || echo "decisions-scan: no material choice found beyond the record"
+[ -f "$FAKE_SCAN_DIR/serr" ] && cat "$FAKE_SCAN_DIR/serr" >&2
+exit "$(cat "$FAKE_SCAN_DIR/scode" 2>/dev/null || echo 0)"
+"""
+
+
 def ask(n, **kw):
     row = {"id": n, "summary": "summary %d" % n, "question": "question %d?" % n, "options": [{"title": "Yes", "consequence": "do it"}, {"title": "No", "consequence": "do not"}],
            "answer_choice": None, "answer": None, "answer_other": None, "answered_at": "2026-01-01T00:00:00.000Z", "workstream": None, "state": "relayed", "updated_at": "T1"}
@@ -110,6 +119,8 @@ class ReviewIntent(unittest.TestCase):
         (self.dir / "bin/gh").chmod(0o755)
         (self.dir / "bin/pr-body-check").write_text(FAKE_PBC, encoding="utf-8")
         (self.dir / "bin/pr-body-check").chmod(0o755)
+        (self.dir / "bin/decisions-scan").write_text(FAKE_SCAN, encoding="utf-8")
+        (self.dir / "bin/decisions-scan").chmod(0o755)
         # The checkouts review-intent finds the repos' merge scripts in (REVIEW_INTENT_CHECKOUTS): a coordinator and a homelab one, each a stand-in that passes unless a test says otherwise.
         for repo in ("coordinator", "cartwmic-homelab-v2"):
             (self.dir / "git" / repo / "scripts").mkdir(parents=True)
@@ -131,7 +142,7 @@ class ReviewIntent(unittest.TestCase):
             f = self.dir / "body.md"
             f.write_text(text, encoding="utf-8")
             argv += ["--body-file", str(f)]
-        env = dict(os.environ, PATH="%s:%s" % (self.dir / "bin", os.environ["PATH"]), FAKE_GH_DIR=str(self.dir), FAKE_PBC_DIR=str(self.dir), FAKE_MERGE_DIR=str(self.dir), REVIEW_INTENT_CHECKOUTS=str(self.dir / "git"), AGENT_TRACES_DIR=str(self.dir / "traces"), XDG_STATE_HOME=str(self.dir / "state"))
+        env = dict(os.environ, PATH="%s:%s" % (self.dir / "bin", os.environ["PATH"]), FAKE_GH_DIR=str(self.dir), FAKE_PBC_DIR=str(self.dir), FAKE_SCAN_DIR=str(self.dir), FAKE_MERGE_DIR=str(self.dir), REVIEW_INTENT_CHECKOUTS=str(self.dir / "git"), AGENT_TRACES_DIR=str(self.dir / "traces"), XDG_STATE_HOME=str(self.dir / "state"))
         if self.path is not None:
             env["PATH"] = self.path
         return subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
@@ -564,7 +575,7 @@ class ReviewIntent(unittest.TestCase):
         source = SCRIPT.read_text(encoding="utf-8").replace("MERGE_CHECK_SECONDS = 600", "MERGE_CHECK_SECONDS = 1")
         patched = self.dir / "review-intent-short"
         patched.write_text(source, encoding="utf-8")
-        env = dict(os.environ, PATH="%s:%s" % (self.dir / "bin", os.environ["PATH"]), FAKE_GH_DIR=str(self.dir), FAKE_PBC_DIR=str(self.dir), FAKE_MERGE_DIR=str(self.dir),
+        env = dict(os.environ, PATH="%s:%s" % (self.dir / "bin", os.environ["PATH"]), FAKE_GH_DIR=str(self.dir), FAKE_PBC_DIR=str(self.dir), FAKE_SCAN_DIR=str(self.dir), FAKE_MERGE_DIR=str(self.dir),
                    REVIEW_INTENT_CHECKOUTS=str(self.dir / "git"), AGENT_TRACES_DIR=str(self.dir / "traces"), XDG_STATE_HOME=str(self.dir / "state"))
         r = subprocess.run(["python3", str(patched), "--state-dir", str(self.dir), "--pr", "cartwmic/coordinator#930"], capture_output=True, text=True, timeout=60, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -664,7 +675,7 @@ class ReviewIntent(unittest.TestCase):
         src = SCRIPT.read_text(encoding="utf-8").replace("CHECK_SECONDS = 180", "CHECK_SECONDS = 1")
         quick = self.dir / "review-intent-quick"
         quick.write_text(src, encoding="utf-8")
-        env = dict(os.environ, PATH="%s:%s" % (self.dir / "bin", os.environ["PATH"]), FAKE_GH_DIR=str(self.dir), FAKE_PBC_DIR=str(self.dir), AGENT_TRACES_DIR=str(self.dir / "traces"), XDG_STATE_HOME=str(self.dir / "state"))
+        env = dict(os.environ, PATH="%s:%s" % (self.dir / "bin", os.environ["PATH"]), FAKE_GH_DIR=str(self.dir), FAKE_PBC_DIR=str(self.dir), FAKE_SCAN_DIR=str(self.dir), AGENT_TRACES_DIR=str(self.dir / "traces"), XDG_STATE_HOME=str(self.dir / "state"))
         r = subprocess.run(["python3", str(quick), "--state-dir", str(self.dir), "--pr", "cartwmic/coordinator#930"], capture_output=True, text=True, timeout=60, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("warning: pr-body-check could not run (timed out)", r.stderr)
@@ -760,7 +771,7 @@ class ReviewIntent(unittest.TestCase):
         self.pbc(0, sleep=30)
         quick = self.dir / "review-intent-quick"
         quick.write_text(SCRIPT.read_text(encoding="utf-8").replace("CHECK_SECONDS = 180", "CHECK_SECONDS = 1"), encoding="utf-8")
-        env = dict(os.environ, PATH="%s:%s" % (self.dir / "bin", os.environ["PATH"]), FAKE_GH_DIR=str(self.dir), FAKE_PBC_DIR=str(self.dir), AGENT_TRACES_DIR=str(self.dir / "traces"), XDG_STATE_HOME=str(self.dir / "state"))
+        env = dict(os.environ, PATH="%s:%s" % (self.dir / "bin", os.environ["PATH"]), FAKE_GH_DIR=str(self.dir), FAKE_PBC_DIR=str(self.dir), FAKE_SCAN_DIR=str(self.dir), AGENT_TRACES_DIR=str(self.dir / "traces"), XDG_STATE_HOME=str(self.dir / "state"))
         subprocess.run(["python3", str(quick), "--state-dir", str(self.dir), "--pr", "cartwmic/coordinator#930"], capture_output=True, text=True, timeout=60, env=env)
         self.assertEqual(self.log_rows()[-1]["record_check"], "fail-open-timeout")
 
@@ -823,6 +834,67 @@ console.log(JSON.stringify({ firsts: blocks.map((b) => b.split('\\n')[0]), skipp
         heads = [json.loads(l.strip().rstrip(",")) for l in heads.splitlines() if l.strip()]
         for head in heads:
             self.assertTrue(any(f.startswith(head) for f in firsts), "no pr-body-check block starts with %r; it prints %r" % (head, firsts))
+
+    # --- the decisions scan: `decisions-scan --pr`, last, because it starts a model session ---
+
+    def scan_stub(self, code, out="", err=""):
+        for name, text in (("scode", str(code)), ("sout", out), ("serr", err)):
+            if text:
+                (self.dir / name).write_text(text, encoding="utf-8")
+
+    def test_a_scan_that_names_a_choice_refuses_the_review(self):
+        self.pr_with_decision()
+        self.scan_stub(1, "decisions-scan: the record says `Decisions: none`, but a fresh read of the change finds 1 material choice\n  choice 1: x\n")
+        r = self.run_script(None, "--pr", "cartwmic/coordinator#930")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertIn("choice 1: x", r.stderr)
+        self.assertIn("material choice the record leaves out", r.stderr)
+        self.assertEqual((self.dir / "sargs").read_text(encoding="utf-8").strip(), "--pr cartwmic/coordinator#930")
+        (row,) = self.log_rows()
+        self.assertEqual((row["outcome"], row["exit"], row["decisions_scan"]), ("refused", 3, "flagged"))
+
+    def test_a_clear_scan_lets_the_review_go_on(self):
+        self.pr_with_decision()
+        r = self.run_script(None, "--pr", "cartwmic/coordinator#930")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.log_rows()[-1]["decisions_scan"], "clear")
+
+    def test_a_scan_that_cannot_run_does_not_block_the_review(self):
+        self.pr_with_decision()
+        self.scan_stub(2, "", "decisions-scan: the model could not run (timed out)")
+        r = self.run_script(None, "--pr", "cartwmic/coordinator#930")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning: decisions-scan: the model could not run (timed out) (exit 2)", r.stderr)
+        self.assertEqual(self.log_rows()[-1]["decisions_scan"], "fail-open-error")
+
+    def test_a_missing_scan_does_not_block_the_review(self):
+        self.pr_with_decision()
+        (self.dir / "bin/decisions-scan").unlink()
+        tools = self.dir / "tools"
+        tools.mkdir()
+        for name, target in (("python3", shutil.which("python3")), ("gh", str(self.dir / "bin/gh")), ("pr-body-check", str(self.dir / "bin/pr-body-check"))):
+            (tools / name).symlink_to(target)
+        self.path = str(tools)
+        r = self.run_script(None, "--pr", "cartwmic/coordinator#930")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning: decisions-scan is not on PATH", r.stderr)
+        self.assertEqual(self.log_rows()[-1]["decisions_scan"], "fail-open-missing")
+
+    def test_a_refused_record_never_starts_the_scan(self):
+        self.pr_with_decision()
+        self.pbc(1, self.fail_with("the PR's agent record has no Decisions line (rule ccc6c94b)"))
+        r = self.run_script(None, "--pr", "cartwmic/coordinator#930")
+        self.assertEqual(r.returncode, 3)
+        self.assertFalse((self.dir / "sargs").exists())
+
+    def test_the_skip_flag_skips_the_scan(self):
+        self.pr_with_decision()
+        self.scan_stub(1, "decisions-scan: flagged\n")
+        r = self.run_script(None, "--pr", "cartwmic/coordinator#930", "--skip-record-check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.dir / "sargs").exists())
+        self.assertEqual(self.log_rows()[-1]["decisions_scan"], "skipped-flag")
 
     def test_a_missing_ledger_is_a_usage_error(self):
         r = subprocess.run(["python3", str(SCRIPT), "--state-dir", str(self.dir / "nope")], capture_output=True, text=True, timeout=60, env=dict(os.environ, XDG_STATE_HOME=str(self.dir / "state")))
