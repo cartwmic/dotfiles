@@ -13,6 +13,15 @@ usage: ci-main-status [--tip | --merge-gate] REPO     (dotfiles, loop-engine, ag
 merge). UNTESTED exits 0 and still prints its UNTESTED line; RED and unreadable still exit 1. Do not use `ci-main-status
 REPO; [ $? -le 2 ] && ...` instead: it lets red (1) through. It cannot be combined with --tip (a deploy needs a pass).
 
+soft_main (dotfiles and agent-kit, a key in their REPOS rows; owner's words, 2026-11-30: "we stop getting blocked stuff we are actively fixing in other areas"): their automatic CI is off,
+so each PR carries its own curated checks and a red or missing main run no longer holds it. Under --merge-gate, for these two repos, a RED main (the newest red, or a hidden red
+nothing handled) prints its lines as before and then one "merge-gate: WARNING" line, and the exit is 0, with or without --pr. The `Handles:` rule therefore never blocks: a --pr that does
+not name the red gets a "note:" sentence on stderr, not a refusal. A PR that is the fix still passes by its own "merge-gate:" line, with no warning. For agent-kit the PR's own head is
+read as before after that, except that a red, running or missing `unit` check on the head prints a WARNING line and no longer refuses (GitHub runs nothing there now): the kgate whole-suite
+receipt on the head still decides. Not softened: an unreadable state (ERROR, exit 1), --tip, plain status and --all without --merge-gate, a PR that is not open, a failed or missing
+kgate receipt, the other repos' rows, and every other pr-body-check and intent-review rule. CI_MAIN_STATUS_STRICT=1 in the environment restores the old gate for one call; to
+go back for good, revert the change that added soft_main. The measure: each call is a line of hidden-red.jsonl whose verdict is RED and exit 0 (the red waved through).
+
 --tip REPO --contains SHA answers one question for a deploy: is there a main commit whose own run finished green and that contains commit SHA (7 to 40
 hex digits)? Exit 0 yes, with one line `REPO: GREEN  run N passed on <short>, which contains <short>; commit <full sha>` (the full sha is the commit to
 apply); exit 1 no: no main commit has a finished green run, the newest one does not contain SHA yet (its line names it; a run may be going), or main
@@ -314,10 +323,10 @@ REPOS = {
     # "since": the grandfather commit, one fixed commit per repo (the date after each is its committer date): red runs on it and its ancestors are
     # not held against main. Move it forward to main's tip right before this ships, never back.
     "dotfiles": {"github": "cartwmic/dotfiles", "workflow": "ci.yml", "since": "c666fb34ef3f24c34cb1b6ab7b79334c09df2ef2", "main_queue": True,   # 2026-11-24
-                 "handles_labels": ("flaky test", "bug"), "unrelated_merge": True},
+                 "handles_labels": ("flaky test", "bug"), "unrelated_merge": True, "soft_main": True},
     "loop-engine": {"github": "cartwmic/loop-engine", "workflow": "ci.yml", "since": "2995bb8e774f0b8d21c9e825e243f755fe3fc2f0", "squash_body": "the PR body"},   # 2026-11-23
     "agent-kit": {"github": "cartwmic/agent-kit", "workflow": "unit.yml", "since": "9905bd2a3acefe345b8ec2401713d5b16e43ecf6",   # 2026-11-24
-                  "receipt": {"kgate": "agent-kit", "check": "unit", "statuses": {"suite": "kgate/whole-suite", "floor": "kgate/node-floor"}}},   # a pull request merges on a kgate whole-suite run of its head, not on GitHub's second run of the suite
+                  "receipt": {"kgate": "agent-kit", "check": "unit", "statuses": {"suite": "kgate/whole-suite", "floor": "kgate/node-floor"}}, "soft_main": True},   # a pull request merges on a kgate whole-suite run of its head, not on GitHub's second run of the suite
     "coordinator": {"github": "cartwmic/coordinator", "journal": True},
     "homelab": None,
     "amazon-itemizer": None,
@@ -352,6 +361,7 @@ READS = [0]                 # gh calls made by this run; the hidden-red log reco
 REFUSALS = []               # why each --pr rule refused PR N, as {"rule", "why"}; a refused call's hidden-red log row records them
 BACKING = {}                # red sha -> the issue number that backed its Handles line in this call (named_reds); the log row records it
 CALLER = "ci-main-status"   # every gh call names its caller (GH_CALLER); the gh wrapper's log records it
+SOFT_MAIN = False           # set by check(): this --merge-gate call is for a repo whose red main only warns ("soft_main" in its REPOS row)
 URGENT = False              # set by main(): --merge-gate and --tip reads are urgent (GH_URGENT=1)
 
 
@@ -1355,7 +1365,8 @@ def pin_fix_reason(spec, red, pr):
 
 
 def refuse(pr, why, kind=RED_FIX, rule=None):
-    print(f"ci-main-status: --pr {pr} is not {kind} for this red: {why}", file=sys.stderr)
+    verb = "note: --pr %s is not %s for this red (it does not hold this PR)" if SOFT_MAIN else "--pr %s is not %s for this red"
+    print(f"ci-main-status: {verb % (pr, kind)}: {why}", file=sys.stderr)
     REFUSALS.append({"rule": rule or ("pin-fix" if kind == PIN_FIX else "named-red+own-run"), "why": why})
     return None
 
@@ -2203,21 +2214,26 @@ def receipt_gate(name, spec, pr, rec=None):
     check = rule["check"]
     verdict, detail = check_verdicts(repo, head, [check])[check]
     row["check"] = verdict
+    soft_check = None
     if verdict != "pass":
         row["result"] = "check-not-green"
-        return 1, [f"{name}: RED  {where}: the {check} check is {detail}. Wait for it or fix it; the merge needs it green."]
+        if not SOFT_MAIN:
+            return 1, [f"{name}: RED  {where}: the {check} check is {detail}. Wait for it or fix it; the merge needs it green."]
+        # GitHub's run on the head is not required in this repo (it has none while automatic CI is off): the kgate receipt below stands instead.
+        soft_check = f"  merge-gate: WARNING {where}: the {check} check is {detail}. It is not required here; the kgate whole-suite receipt below is."
     tree = row["tree"] = tree_of(repo, head)
+    pre = [soft_check] if soft_check else []
     found = kgate_verdict(rule["kgate"], tree, head, kit_whole_suite)
     if found:
         row["kgate_job"] = found[1]
     if not found or found[0] != "pass":
         row["result"] = "kgate-failed" if found else "no-kgate-run"
         posted = post_receipt_statuses(name, spec, repo, head, tree, found, row) if found else []
-        return 1, [f"{name}: RED  {where}: " + (f"kgate {found[1]} ran the whole suite on this head and it failed. " if found else "no kgate run of the whole suite on this head and tree. ")
+        return 1, [*pre, f"{name}: RED  {where}: " + (f"kgate {found[1]} ran the whole suite on this head and it failed. " if found else "no kgate run of the whole suite on this head and tree. ")
                    + f"Commit and push everything, then in the PR's checkout run `run-and-wake -- kgate -- {KIT_SUITE_COMMAND}` (kgate's log is read on this machine). "
                    "Another one-job form counts too: npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, joined by `&&`, redirects allowed, no `| tail` on them.", *posted]
     row["result"], row["verdict"] = "pass", "GREEN"
-    return 0, [f"{name}: GREEN  {where}: the {check} check passed and kgate {found[1]} ran the whole suite and exited 0 on this head and tree {tree[:7]}",
+    return 0, [*pre, f"{name}: GREEN  {where}: " + (f"the {check} check passed and " if not soft_check else "") + f"kgate {found[1]} ran the whole suite and exited 0 on this head and tree {tree[:7]}",
                *post_receipt_statuses(name, spec, repo, head, tree, found, row)]
 
 
@@ -2354,7 +2370,16 @@ def check_threads(arg, pr):
     return code, lines
 
 
-def check(name, tip_only=False, pr=None, gate=False, rec=None):
+def soft_main_line(name):
+    return (f"  merge-gate: WARNING {name} main is red, but a red main no longer holds a pull request in this repo (automatic CI is off; "
+            "each PR carries its own curated checks). Merging anyway. To hold a PR for a red main again, set CI_MAIN_STATUS_STRICT=1, or revert the change that added soft_main.")
+
+
+def check(name, tip_only=False, pr=None, gate=False, rec=None, soft=False):
+    """One repo's (exit code, lines). soft (--merge-gate on a repo with "soft_main"): a red main, hidden reds included, adds one WARNING line
+    and exits 0 instead of 1; an unreadable state (ERROR) and every other mode stay as they were. The PR's own head is still read after it."""
+    global SOFT_MAIN
+    SOFT_MAIN = soft
     spec = REPOS[name]
     if spec is None:
         return 0, [f"{name}: n/a (gate is per-PR only)"]
@@ -2370,6 +2395,8 @@ def check(name, tip_only=False, pr=None, gate=False, rec=None):
     code, lines = assess(name, spec["github"], verdicts, going, "journal line" if "journal" in spec else "run", tip_only, trees, spec, pr, rec)
     if "journal" in spec and not verdicts:
         lines.insert(0, f"  (no journal record at {JOURNAL})")
+    if soft and code == 1 and lines and lines[0].startswith(f"{name}: RED"):
+        code, lines = 0, lines + [soft_main_line(name)]
     if gate and spec.get("receipt") and code != 1:   # main's own state comes first; the head's receipt is the one more thing a pull request needs
         receipt_code, receipt_lines = receipt_gate(name, spec, pr, rec)
         return (receipt_code or code), lines + receipt_lines
@@ -2552,7 +2579,7 @@ def describe(name, tip_only=False, pr=None, gate=False, merge_gate=False):
     try:
         if merge_gate and hidden_since(spec) and spec.get("github"):
             squash_source(spec)
-        code, lines = check(name, tip_only, pr, gate, rec)
+        code, lines = check(name, tip_only, pr, gate, rec, soft=bool(merge_gate and spec and spec.get("soft_main") and not os.environ.get("CI_MAIN_STATUS_STRICT")))
     except Unreadable as e:
         code, lines = 1, [f"{name}: ERROR  cannot read state: {e}"]
     except Exception as e:   # a shape gh did not promise: one line on stdout, the traceback on stderr
