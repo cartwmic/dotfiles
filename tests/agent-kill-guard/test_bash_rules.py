@@ -3,6 +3,7 @@
 Most cases call bash_rules.check with a Context (pure); the profile file, the Monitor tool, fail-open and the message the Pi extension
 looks for go through the real hook script in a temp copy. Nothing here writes inside the repo.
 """
+import atexit
 import json
 import os
 import re
@@ -22,6 +23,10 @@ import bash_rules  # noqa: E402
 
 os.environ.setdefault("AGENT_HARNESS_GUARD_LOG", os.devnull)  # the hook logs each refusal; a test run leaves no record in the real state dir
 
+# An empty home for every context that names none, so a rule that looks under the home (the issue rule reads ~/git/coordinator/src/claims/cli.ts) never reads this machine's.
+SCRATCH_HOME = tempfile.mkdtemp(prefix="bash-rules-home-")
+atexit.register(shutil.rmtree, SCRATCH_HOME, ignore_errors=True)
+
 HOMELAB = "kubernetes-admin@kubernetes"
 KUBE = {"/kc/homelab": "current-context: %s\n" % HOMELAB, "/kc/other": "apiVersion: v1\ncurrent-context: axon-aks-prod\n",
         "/kc/none": "apiVersion: v1\ncontexts: []\n"}
@@ -30,7 +35,7 @@ KUBE = {"/kc/homelab": "current-context: %s\n" % HOMELAB, "/kc/other": "apiVersi
 def ctx(profile="personal", tool="Bash", env=None, cwd="/work", files=None, origins=None, container=False, coordinator_repo=None, visibility=None):
     files = KUBE if files is None else files
     origins = origins or {}
-    return bash_rules.Context(tool=tool, profile=profile, env=env or {}, cwd=cwd, read_file=files.get,
+    return bash_rules.Context(tool=tool, profile=profile, env={"HOME": SCRATCH_HOME, **(env or {})}, cwd=cwd, read_file=files.get,
                               origin_of=lambda directory: origins.get(directory), container=container, coordinator_repo=coordinator_repo, visibility=visibility)
 
 

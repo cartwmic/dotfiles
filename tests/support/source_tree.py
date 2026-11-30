@@ -79,6 +79,26 @@ def chezmoi_env(home, **extra):
     return env
 
 
+class ScratchChezmoi:
+    """chezmoi that reads nothing of this machine: the copy of the source, a config of its own that names only the profile (so no
+    `hooks.read-source-state` and none of the machine's data), an empty destination, and `chezmoi_env()` with HOME set to it.
+    A test run on a machine this repo manages therefore sees what a bare CI runner sees."""
+
+    def __init__(self, profile="personal"):
+        self.root = Path(tempfile.mkdtemp(prefix="dotfiles-chezmoi-"))
+        atexit.register(shutil.rmtree, self.root, ignore_errors=True)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.config = self.root / "chezmoi.yaml"
+        self.config.write_text("data:\n  profile: %s\n" % profile)
+
+    def run(self, *args, **options):
+        """chezmoi ARGS as subprocess.run runs it: stdin closed, stdout and stderr captured, 180 seconds, OPTIONS (text=True, ...) added."""
+        options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "timeout": 180, **options}
+        return subprocess.run(["chezmoi", "--source", str(source()), "--config", str(self.config), "--config-format", "yaml", "--destination", str(self.home),
+                               *[str(a) for a in args]], env=chezmoi_env(self.home), **options)
+
+
 def main(argv):
     """For a test that is not Python: `python3 tests/support/source_tree.py CHEZMOI-ARGS...` runs chezmoi with `{source}` in the arguments replaced
     by the copy, in `chezmoi_env()` with a throwaway HOME (so an empty cache), and passes its output and exit code through."""

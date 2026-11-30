@@ -16,9 +16,9 @@ Run (from the repository root):
   not deployed, that the adapter READMEs are gone, and that the termux profile
   does not receive the tree.
 
-Before running chezmoi the test reads the effective chezmoi config for
-`hooks.read-source-state.pre` and proceeds only when that hook is the known
-password-manager helper and `op` is already installed, which makes it a no-op.
+The chezmoi is `common.CHEZMOI`: a copy of the source, a config of its own
+(profile personal, no hooks) and an empty destination. It reads nothing of the
+machine the tests run on, so they give the same result anywhere.
 """
 
 import os
@@ -37,7 +37,7 @@ import common  # noqa: E402
 
 TOOL = common.TOOL_SOURCE_DIR
 REPO = common.REPO_ROOT
-DESTINATION = Path.home() / common.DESTINATION_RELATIVE
+DESTINATION = common.DESTINATION
 IGNORE_LINE = ".local/share/agent-alert/tests/**"
 
 CORE_FORBIDDEN_WORDS = ("Herdr", "Pi", "Claude", "tmux", "zellij")
@@ -54,31 +54,8 @@ def deployable_files():
     return found
 
 
-def chezmoi_config_hook():
-    """The command of hooks.read-source-state.pre in the effective chezmoi config, or None."""
-    for name in ("chezmoi.yaml", "chezmoi.toml", "chezmoi.json"):
-        config = Path.home() / ".config" / "chezmoi" / name
-        if config.is_file():
-            text = config.read_text(encoding="utf-8")
-            match = re.search(r"read-source-state:\s*\n\s*pre:\s*\n\s*command:\s*[\"']?([^\"'\n]+)", text)
-            if match:
-                return match.group(1).strip()
-            if "read-source-state" in text:
-                return "unrecognised"
-    return None
-
-
-def run_chezmoi(*args, **options):
-    return subprocess.run(
-        ["chezmoi", "--source", str(REPO)] + [str(a) for a in args],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=180,
-        text=True,
-        encoding="utf-8",
-        **options,
-    )
+def run_chezmoi(*args):
+    return common.CHEZMOI.run(*args, text=True, encoding="utf-8")
 
 
 class LayeringTests(unittest.TestCase):
@@ -181,21 +158,6 @@ class ContainmentTests(unittest.TestCase):
 class ChezmoiPreviewTests(unittest.TestCase):
     """Preview-only: archive, managed, source-path and a targeted dry run."""
 
-    @classmethod
-    def setUpClass(cls):
-        hook = chezmoi_config_hook()
-        if hook is not None and ".install-password-manager.sh" not in hook:
-            raise unittest.SkipTest("unrecognised hooks.read-source-state.pre in the chezmoi config: ask the owner before running chezmoi")
-        if hook is not None and shutil.which("op") is None:
-            raise unittest.SkipTest("the read-source-state hook would install op: ask the owner before running chezmoi")
-        cls.hook = hook
-
-    def test_the_config_hook_is_a_noop_because_op_is_installed(self):
-        if self.hook is None:
-            self.skipTest("no read-source-state hook is configured")
-        self.assertIsNotNone(shutil.which("op"))
-        print("chezmoi hooks.read-source-state.pre:", self.hook, "-> exits at `command -v op` (op is installed: %s)" % shutil.which("op"))
-
     def test_ignore_line_is_present(self):
         lines = (REPO / ".chezmoiignore").read_text(encoding="utf-8").splitlines()
         self.assertIn(IGNORE_LINE, lines)
@@ -229,13 +191,7 @@ class ChezmoiPreviewTests(unittest.TestCase):
         self.assertNotEqual(tests_path.returncode, 0)  # an ignored file is not managed
 
     def test_archive_has_no_tests_and_marks_the_programs_executable(self):
-        archive = subprocess.run(
-            ["chezmoi", "--source", str(REPO), "archive", "--format", "tar", str(DESTINATION)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=180,
-        )
+        archive = common.CHEZMOI.run("archive", "--format", "tar", DESTINATION)
         self.assertEqual(archive.returncode, 0, archive.stderr.decode("utf-8", "replace"))
         with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
             modes = {m.name: m.mode & 0o111 for m in tar.getmembers() if m.isfile()}

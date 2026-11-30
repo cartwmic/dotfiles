@@ -4,7 +4,10 @@ The tests never run the CLI from the source tree. `deployed_copy()` asks
 chezmoi (preview only, never apply) for an archive of the destination
 ~/.local/share/agent-alert, extracts it into a scratch directory and returns
 that copy, so the tests run the same file a deployment would install.
-Every run of the CLI uses a scratch HOME, inbox, log and config path.
+That chezmoi is `CHEZMOI` (tests/support/source_tree.py): a copy of the source,
+a config of its own and an empty destination, so it reads nothing of the
+machine the tests run on. Every run of the CLI uses a scratch HOME, inbox, log
+and config path.
 """
 
 import atexit
@@ -14,12 +17,19 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import sys
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
 TOOL_SOURCE_DIR = TESTS_DIR.parent
 REPO_ROOT = TOOL_SOURCE_DIR.parents[2]
 DESTINATION_RELATIVE = ".local/share/agent-alert"
+
+sys.path.insert(0, str(REPO_ROOT / "tests" / "support"))
+import source_tree  # noqa: E402
+
+CHEZMOI = source_tree.ScratchChezmoi("personal")
+DESTINATION = CHEZMOI.home / DESTINATION_RELATIVE
 
 _deployed_cache = {}
 
@@ -37,14 +47,7 @@ def deployed_copy(delete_adapters=True):
         return _deployed_cache[key]
     scratch = Path(tempfile.mkdtemp(prefix="agent-alert-deployed-"))
     atexit.register(shutil.rmtree, scratch, ignore_errors=True)
-    destination = Path.home() / DESTINATION_RELATIVE
-    # chezmoi needs the real HOME for its configuration; archive never writes to it.
-    archive = subprocess.run(
-        ["chezmoi", "--source", str(REPO_ROOT), "archive", "--format", "tar", str(destination)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=120,
-    )
+    archive = CHEZMOI.run("archive", "--format", "tar", DESTINATION)
     if archive.returncode != 0:
         raise RuntimeError("chezmoi archive failed: " + archive.stderr.decode("utf-8", "replace"))
     tar_path = scratch / "deployed.tar"
