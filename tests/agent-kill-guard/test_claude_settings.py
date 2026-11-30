@@ -1,4 +1,4 @@
-"""dot_claude/modify_settings.json.tmpl installs the pattern-kill guard (a PreToolUse hook on Bash and Monitor) on both desktop profiles,
+"""dot_claude/modify_settings.json.tmpl installs the pattern-kill guard (a PreToolUse hook on Bash, Monitor, Glob and Grep) on both desktop profiles,
 replaces a stale copy of it, is idempotent, and leaves every other hook alone. Real chezmoi and jq, no real HOME."""
 import json
 import os
@@ -53,7 +53,7 @@ class GuardSettingsTest(unittest.TestCase):
     def test_both_profiles_get_exactly_one_guard_on_bash(self):
         for profile in self.scripts:
             with self.subTest(profile=profile):
-                self.assertEqual(guards(self.modify(profile, {})), [("Bash|Monitor", COMMAND)])
+                self.assertEqual(guards(self.modify(profile, {})), [("Bash|Monitor|Glob|Grep", COMMAND)])
 
     def test_user_hooks_and_other_keys_are_kept_and_it_is_idempotent(self):
         for profile in self.scripts:
@@ -63,7 +63,7 @@ class GuardSettingsTest(unittest.TestCase):
                 self.assertEqual(once["theme"], "dark")
                 self.assertIn(USER_HOOK, once["hooks"]["PreToolUse"])
                 self.assertEqual([g for g in once["hooks"]["Stop"] if "lead_turn_end.py" not in json.dumps(g)], start["hooks"]["Stop"])   # the lead Stop group is tests/lead-turn-end's
-                self.assertEqual(guards(once), [("Bash|Monitor", COMMAND)])
+                self.assertEqual(guards(once), [("Bash|Monitor|Glob|Grep", COMMAND)])
                 self.assertEqual(self.modify(profile, once), once)
 
     def test_a_stale_copy_is_replaced_not_duplicated(self):
@@ -74,7 +74,7 @@ class GuardSettingsTest(unittest.TestCase):
         for profile in self.scripts:
             with self.subTest(profile=profile):
                 out = self.modify(profile, stale)
-                self.assertEqual(guards(out), [("Bash|Monitor", COMMAND)])
+                self.assertEqual(guards(out), [("Bash|Monitor|Glob|Grep", COMMAND)])
                 kept = [h["command"] for g in out["hooks"]["PreToolUse"] for h in g["hooks"]]
                 self.assertIn("echo keep-me", kept)
                 self.assertIn("echo mentions agent-harness/hooks/refuse_pattern_kill.py but is the owner's", kept)  # a mention is not ours

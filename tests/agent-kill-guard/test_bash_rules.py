@@ -1331,6 +1331,126 @@ class HeavyOutsideThePod(unittest.TestCase):
                     self.assertIsNone(self.outside(text, platform="linux", profile=profile))
 
 
+class HomeSearch(unittest.TestCase):
+    """A search rooted at the home directory (or above it) is refused whatever the profile and platform; a search under a directory in the home, and the git readers, pass."""
+    H = SCRATCH_HOME
+    REFUSED = [
+        ("find ~ -name x", "find"), ("find ~/ -name x", "find"), ("find ~/* -name x", "find"), ("find $HOME -type f", "find"), ("find ${HOME} -name '*.py'", "find"),
+        ("find \"$HOME\" -name x", "find"), ("find %s -name x" % H, "find"), ("find %s/ -name x" % H, "find"), ("find %s/. -name x" % H, "find"),
+        ("find /home -name x", "find"), ("find / -name x", "find"), ("find ~ ~/git -name x", "find"), ("find ~/git ~ -name x", "find"), ("find -L ~ -name x", "find"),
+        ("find ~", "find"), ("bfs ~ -name x", "bfs"), ("bfs -L ~ -type f", "bfs"), ("find / -name x -maxdepth 4", "find"),
+        ("fd x ~", "fd"), ("fd -e py . ~", "fd"), ("fd x $HOME", "fd"), ("fd x ~/git ~", "fd"), ("fd --search-path ~ x", "fd"), ("fd --base-directory ~ x", "fd"), ("fdfind x ~", "fdfind"),
+        ("fd x %s" % H, "fd"), ("fd x /home", "fd"),
+        ("rg foo ~", "rg"), ("rg foo ~/", "rg"), ("rg -e foo ~", "rg"), ("rg -t py foo $HOME", "rg"), ("rg --files ~", "rg"), ("rg -g '*.py' foo %s" % H, "rg"),
+        ("rg foo ~/git ~", "rg"), ("rg -e foo -e bar /home", "rg"), ("rg -j4 foo ~", "rg"),
+        ("timeout 60 find ~ -name x", "find"), ("run-and-wake -- find ~ -name x", "find"), ("sh -c 'find ~ -name x'", "find"), ("cd /work && find ~ -name x", "find"),
+        ("echo hi; rg foo ~ | head", "rg"), ("x=$(find ~ -name x)", "find"), ("sudo find ~ -name x", "find"), ("nohup rg foo ~ &", "rg"),
+    ]
+    IN_HOME = [  # no root: they search the directory they run in, which is the home directory
+        ("find . -name x", "find"), ("find -name x", "find"), ("find", "find"), ("fd x", "fd"), ("fd", "fd"), ("rg foo", "rg"), ("rg -n foo .", "rg"), ("fd x .", "fd"), ("rg --files", "rg"),
+    ]
+    ALLOWED = [
+        "find ~/git/repo -name x", "find ~/.cache -name x", "find %s/git -maxdepth 1 -name x" % H, "find . -name x", "find src tests -name x", "find /tmp -name x", "find /home/other -name x",
+        "find /home/other/work -name x", "find ~/git ~/tmp-home -name x", "find ~/git -name x -newer ~", "find . -path ~ -prune", "bfs ~/git/repo -name x", "bfs . -name x",
+        "fd x ~/git/repo", "fd x src", "fd x", "fd -e py . ~/git/repo", "fdfind x ~/git/repo", "rg foo src", "rg foo", "rg -e foo ~/git/repo", "rg --files ~/git/repo", "rg foo ~/git/repo/src ~/.cache/x",
+        "rg -t py foo $HOME/git/repo", "rg -j4 foo ~/git/coordinator", "rg ~ notes.md", "rg '~' src", "rg foo -g '~'",
+        "git ls-files", "git grep foo", "git -C ~/git/repo ls-files", "ls ~", "du -sh ~", "grep -rn foo ~/git/repo", "echo find ~", "echo 'rg foo ~'", "git commit -m 'find ~ -name x'", "cat ~/notes.md",
+        "kgate -- find ~ -name x", "run-and-wake -- kgate -- rg foo ~", "ssh host find ~ -name x", "cd ~/git/repo && find . -name x", "cd ~/git/repo && rg foo",
+    ]
+
+    def test_refused_with_the_repository_route_named(self):
+        for text, name in self.REFUSED:
+            with self.subTest(text=text):
+                found = bash_rules.refusal(text, ctx(cwd="/work"))
+                self.assertEqual((found or ("", "", ""))[::2], ("home_search", name))
+                self.assertIn("`%s over the home directory` is refused in agent sessions" % name, found[1])
+                self.assertIn("git ls-files", found[1])
+
+    def test_a_search_with_no_root_in_the_home_directory_is_refused_and_elsewhere_passes(self):
+        for text, name in self.IN_HOME:
+            with self.subTest(text=text):
+                self.assertEqual(bash_rules.refusal(text, ctx(cwd=self.H))[::2], ("home_search", name))
+                self.assertEqual(bash_rules.refusal(text, ctx(cwd=self.H + "/"))[::2], ("home_search", name))
+                self.assertIsNone(bash_rules.refusal(text, ctx(cwd=self.H + "/git/repo")))
+                self.assertIsNone(bash_rules.refusal(text, ctx(cwd="/work")))
+                self.assertEqual(bash_rules.refusal("cd ~ && " + text, ctx(cwd="/work"))[::2], ("home_search", name))
+                self.assertIsNone(bash_rules.refusal("cd ~/git/repo && " + text, ctx(cwd=self.H)))
+
+    def test_allowed(self):
+        for text in self.ALLOWED:
+            with self.subTest(text=text):
+                self.assertIsNone(bash_rules.refusal(text, ctx(cwd="/work")))
+
+    def test_every_profile_and_platform_refuses_it(self):
+        for profile in ("personal", "axon-work-computer", None):
+            for platform in ("linux", "darwin"):
+                with self.subTest(profile=profile, platform=platform):
+                    self.assertIn("over the home directory", check("find ~ -name x", platform=platform, profile=profile) or "")
+
+    def test_the_log_names_the_command_not_the_typed_path(self):
+        found = bash_rules.refusal("rg secret-pattern %s" % self.H, ctx(cwd="/work"))
+        self.assertEqual(found[2], "rg")
+
+    def tool(self, name, params, cwd="/work"):
+        return bash_rules.search_tool_refusal(name, params, ctx(cwd=cwd))
+
+    def test_the_glob_and_grep_tools_are_refused_over_the_home_directory(self):
+        for name in ("Glob", "Grep"):
+            for params, cwd in [({"pattern": "x", "path": self.H}, "/work"), ({"pattern": "x", "path": self.H + "/"}, "/work"), ({"pattern": "x", "path": "/home"}, "/work"),
+                                ({"pattern": "x", "path": "/"}, "/work"), ({"pattern": "x", "path": "~"}, "/work"), ({"pattern": "x"}, self.H), ({"pattern": "x", "path": ""}, self.H),
+                                ({"pattern": "x", "path": self.H + "/."}, "/work")]:
+                with self.subTest(tool=name, params=params, cwd=cwd):
+                    found = self.tool(name, params, cwd)
+                    self.assertIn("`%s over the home directory` is refused in agent sessions" % name, found or "")
+                    self.assertEqual(found.matched, name)
+
+    def test_a_glob_pattern_that_starts_in_the_home_directory_is_refused(self):
+        for pattern in (self.H + "/**/x.py", self.H + "/*.md", "~/**/x.py", "/home/**/x.py", "/**/x.py", "/*/x.py"):
+            with self.subTest(pattern=pattern):
+                self.assertIsNotNone(self.tool("Glob", {"pattern": pattern}))
+        self.assertIsNone(self.tool("Grep", {"pattern": self.H + "/**/x"}))   # a Grep pattern is a regex, not a place
+
+    def test_the_glob_and_grep_tools_pass_under_a_directory_in_the_home(self):
+        for name in ("Glob", "Grep"):
+            for params, cwd in [({"pattern": "**/x.py"}, "/work"), ({"pattern": "x", "path": self.H + "/git/repo"}, "/work"), ({"pattern": "x", "path": "~/git/repo"}, "/work"),
+                                ({"pattern": "x"}, self.H + "/git/repo"), ({"pattern": "x", "path": "src"}, self.H + "/git/repo"), ({"pattern": "x", "path": "/home/other"}, "/work"),
+                                ({"pattern": "x", "path": "src"}, self.H)]:
+                with self.subTest(tool=name, params=params, cwd=cwd):
+                    self.assertIsNone(self.tool(name, params, cwd))
+        for pattern in (self.H + "/git/repo/**/x.py", "~/git/repo/*.md", "/work/**/x.py", "**/x.py", "src/*.py"):
+            with self.subTest(pattern=pattern):
+                self.assertIsNone(self.tool("Glob", {"pattern": pattern}))
+
+
+class HomeSearchRealHook(unittest.TestCase):
+    """The real hook script, fed a tool call the way Claude Code sends it."""
+    HOME = SCRATCH_HOME
+
+    def run_hook(self, payload, log=os.devnull):
+        env = {**os.environ, "HOME": self.HOME, "AGENT_HARNESS_GUARD_LOG": str(log)}
+        return subprocess.run([sys.executable, str(HOOKS / "refuse_pattern_kill.py")], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+
+    def test_glob_and_grep_over_the_home_directory_exit_2_and_a_repository_search_exits_0(self):
+        for tool, params in [("Glob", {"pattern": "**/*.py"}), ("Grep", {"pattern": "x"}), ("Glob", {"pattern": "x", "path": self.HOME}), ("Grep", {"pattern": "x", "path": "/home"})]:
+            with self.subTest(tool=tool, params=params):
+                run = self.run_hook({"tool_name": tool, "cwd": self.HOME, "tool_input": params})
+                self.assertEqual(run.returncode, 2)
+                self.assertIn("over the home directory", run.stderr)
+                self.assertIn("git ls-files", run.stderr)
+        for tool, params, cwd in [("Glob", {"pattern": "**/*.py"}, self.HOME + "/git/repo"), ("Grep", {"pattern": "x", "path": self.HOME + "/git/repo"}, self.HOME), ("Read", {"file_path": self.HOME}, self.HOME)]:
+            with self.subTest(tool=tool, params=params):
+                self.assertEqual(self.run_hook({"tool_name": tool, "cwd": cwd, "tool_input": params}).returncode, 0)
+
+    def test_bash_find_over_the_home_directory_exits_2_and_the_refusal_is_one_log_line(self):
+        log = Path(SCRATCH_HOME) / "guard.jsonl"
+        log.unlink(missing_ok=True)
+        self.assertEqual(self.run_hook({"tool_name": "Bash", "cwd": "/work", "tool_input": {"command": "find ~ -name secret-name"}}, log).returncode, 2)
+        self.assertEqual(self.run_hook({"tool_name": "Glob", "cwd": self.HOME, "tool_input": {"pattern": "secret-name"}}, log).returncode, 2)
+        records = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([(r["rule"], r["tool"], r["matched"]) for r in records], [("home_search", "Bash", "find"), ("home_search", "Glob", "Glob")])
+        self.assertNotIn("secret-name", log.read_text())
+
+
 class LiveGit(unittest.TestCase):
     """Git that changes the live coordinator checkout (the daemon runs from it) is refused on every profile; reads, fetch, the deploy's
     `merge --ff-only <sha>`, the `reset --keep <sha>` rollback and worktrees are not. HOME comes from the Context, not the test machine."""

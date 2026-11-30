@@ -2,7 +2,7 @@
 """Refuse `pkill` and `killall` in an agent's shell command, then run the thirteen checks of bash_rules.py (sleep-poll, heredoc, kube context, merge, PR body, issue body, local docker, heavy jobs in the agent host pod, git stash, git in the live coordinator checkout, credential config, a hand-typed Loop Engine write on a lead's or the coordinator's run, an apply of an untested dotfiles commit).
 
 A pattern kill can hit another agent's jobs (three incidents in two days). This is the one classifier; the harness adapters call it:
-  Claude Code  PreToolUse hook on Bash (and Monitor):  python3 refuse_pattern_kill.py        (reads the hook JSON on stdin)
+  Claude Code  PreToolUse hook on Bash (and Monitor, Glob and Grep):  python3 refuse_pattern_kill.py        (reads the hook JSON on stdin)
   Pi           extension refuse-pattern-kill, which runs this script the same way
   Codex        PreToolUse hook on its Bash tool (dot_codex/modify_hooks.json.tmpl), which runs this script the same way; a rules file
                (dot_codex/rules/agent-guard.rules) is the backup while the hook is untrusted
@@ -593,6 +593,27 @@ def bash_rules_message(command, raw):
         return None
 
 
+def search_tool_message(raw):
+    """The refusal for a Glob or Grep tool call whose search root is the home directory or above it (bash_rules.search_tool_refusal), else None. Any error allows the call."""
+    try:
+        data = json.loads(raw)
+        tool, cwd = data.get("tool_name"), data.get("cwd")
+        if tool not in ("Glob", "Grep") or not isinstance(data.get("tool_input"), dict):
+            return None
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import bash_rules
+        ctx = bash_rules.Context(tool=tool, env=dict(os.environ), cwd=cwd if isinstance(cwd, str) else os.getcwd())
+        found = bash_rules.search_tool_refusal(tool, data["tool_input"], ctx)
+        if not found:
+            return None
+        log_refusal("home_search", tool, os.environ, ctx.cwd, found.matched, None)
+        return found
+    except Exception:
+        return None
+
+
 def main(argv):
     raw = ""
     if len(argv) >= 3 and argv[1] == "--command":
@@ -604,6 +625,10 @@ def main(argv):
         except Exception:
             command = None
     if not command:
+        message = search_tool_message(raw) if raw else None
+        if message:
+            sys.stderr.write(message + "\n")
+            return 2
         return 0
     try:
         hit = find_refused(command)

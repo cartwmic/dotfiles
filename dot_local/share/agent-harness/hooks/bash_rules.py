@@ -70,6 +70,11 @@
               names kgate and a throwaway namespace on the homelab cluster (ledger grant 21). Read-only commands (`docker ps`, `images`,
               `inspect`, `manifest inspect`, `compose ps`) pass, and so does anything after `kgate`. Other personal hosts (the Mac, which
               has Docker Desktop for agents) are untouched, since Docker is provisioned there on purpose.
+  home search (both profiles)  a search whose root is the home directory or a directory above it: `find`, `bfs`, `fd`, `fdfind` and `rg` with `~`, `$HOME`, the home path, `~/*`, `/home` or `/` as a
+              root, or with no root while the command's directory is the home directory, and the Claude Glob and Grep tools with that `path`, no `path` while the session directory is the home directory, or (Glob)
+              an absolute pattern that starts in it (`<home>/**/x.py`). The home directory holds every checkout, worktree, cache and job log, so one search reads the disk for minutes and slows every
+              agent on the host. A search under a directory in the home (`~/git/repo`, `rg x src`) passes, and so does `git ls-files` and `git grep`. The refusal names a repository path or `git ls-files`.
+              Not seen: `grep -r`, `ag`, `ack`, `tree`, `du`, a root held in a variable other than HOME, and the search tools of Cursor and Pi (their Bash tool is checked).
   stash       (both profiles)  `git stash` that writes the stash list, in any directory (`git -C <dir>` too): push, save, pop, apply, drop, clear,
               store, branch, `-q`, a bare `git stash`, and every other form but `list` and `show`. Every worktree of a repo shares one stash list, so a
               pop from one worktree takes another worktree's work (2026-11-24: twice in coordinator worktrees, once as a swap between two builders).
@@ -286,6 +291,12 @@ HEAVY = (
 HEAVY_UNGATED = (
     "`%s` is refused in agent sessions on this machine unless it runs through the load gate: `heavy-gate` starts a heavy job (tests, journeys, stress runs) only when memory, load and, where the machine sets a limit, the disk are quiet, and logs every job. "
     "Run it as `%s`. " + ONE_TEST
+)
+
+
+HOME_SEARCH = (
+    "`%s` is refused in agent sessions: it searches the whole home directory, which holds every checkout, worktree, cache and job log, so one search reads the disk for minutes and slows every agent on the host. "
+    "Search the repository you work in: `git ls-files` or `git grep` there, or `rg` / `fd` / `find` with a path under it (`<repo>/src`). Name the directory; do not search `~`, `$HOME` or the home path."
 )
 
 
@@ -607,10 +618,13 @@ FLAG_ROWS = {
     ("test-changed", ""): "list,slow,h:help",  # scripts/test-changed in this repo
     ("jobs", ""): "j:jobs=",  # any command's parallelism flag, read to catch `--jobs 6` over a test folder
     ("sh", ""): "c:=,o:=,O:=",  # sh, bash, zsh: the options before the script that take a value
+    ("find", ""): "H:,L:,P:,x:,s:,E:,X:,D:=,O:=",  # find and bfs: the options that may come before the roots (the rest are expression primaries)
+    ("fd", ""): ("e:extension=,E:exclude=,t:type=,d:max-depth=,j:threads=,S:size=,c:color=,o:owner=,search-path=,base-directory=,min-depth=,exact-depth=,changed-within=,changed-before=,"
+                 "path-separator="),
     # grep, rg, sed, awk, jq, yq: only the flags that take a value are listed (any other is read as one that does not), because the file reader needs to know which
     # words are values, not files. `regexp`, `file`, `expression`, `from-file` are the ones that supply the pattern or script, so every operand is a file (FILE_SUPPLIERS).
     ("grep", ""): "l:files-with-matches,L:files-without-match,c:count,q:quiet,silent,e:regexp=,f:file=,m:max-count=,A:after-context=,B:before-context=,C:context=,d:directories=,D:devices=,include=,exclude=,exclude-dir=,exclude-from=,label=",
-    ("rg", ""): "l:files-with-matches,L:files-without-match,c:count,q:quiet,e:regexp=,f:file=,g:glob=,t:type=,T:type-not=,m:max-count=,A:after-context=,B:before-context=,C:context=,j:threads=,M:max-columns=,r:replace=,E:encoding=,"
+    ("rg", ""): "files,l:files-with-matches,L:files-without-match,c:count,q:quiet,e:regexp=,f:file=,g:glob=,t:type=,T:type-not=,m:max-count=,A:after-context=,B:before-context=,C:context=,j:threads=,M:max-columns=,r:replace=,E:encoding=,"
                 "d:max-depth=,iglob=,sort=,sortr=",
     ("sed", ""): "i:in-place?,e:expression=,f:file=,l:line-length=",
     ("awk", ""): "f:file=,v:assign=,F:field-separator=",
@@ -1362,6 +1376,62 @@ def heavy_rule(walk, ctx):
     return None
 
 
+HOME_SEARCHERS = {"find": "find", "bfs": "find", "fd": "fd", "fdfind": "fd", "rg": "rg"}  # command -> the FLAG_ROWS key that reads its flags
+
+
+def _above_home(path, home):
+    """True when path is the home directory or a directory above it (`/home`, `/`), once `~/*`, `~/.` and `//` are folded away."""
+    path = os.path.normpath(path[:-2] if path.endswith("/*") else path)
+    return path == "/" or home == path or home.startswith(path.rstrip("/") + "/")
+
+
+def _search_roots(key, args):
+    """The words a find, bfs, fd, fdfind or rg command searches under, as typed; none when it searches the directory it runs in."""
+    if key == "rg":
+        read = normalise([("rg", "")], args)
+        return read.positional if read.has("regexp") or read.has("file") or read.has("files") else read.positional[1:]
+    if key == "fd":
+        read = normalise([("fd", "")], args)
+        return read.positional[1:] + read.values("search-path") + read.values("base-directory")
+    roots = []  # find, bfs: some options, then the roots, then the expression (`-name`, `(`, `!`, ...)
+    for word in args:
+        if word.startswith("-") and not normalise([("find", "")], [word]).unknown:
+            continue  # an option that may come first
+        if word.startswith("-") or word in ("(", "!"):
+            break
+        roots.append(word)
+    return roots
+
+
+def home_search_rule(walk, ctx):
+    home = os.path.normpath(walk.home)
+    for cmd in walk.cmds:
+        name = _base(cmd.words[0])
+        if name not in HOME_SEARCHERS:
+            continue
+        here = cmd.cwd or ctx.cwd
+        roots = _search_roots(HOME_SEARCHERS[name], cmd.words[1:])
+        places = [_resolve(root, here, walk.home) for root in roots] if roots else [here]
+        if any(place and _above_home(place, home) for place in places):
+            return Matched(HOME_SEARCH % (name + " over the home directory"), name)
+    return None
+
+
+def search_tool_refusal(tool, params, ctx):
+    """The refusal for the Glob or Grep tool whose search root is the home directory or above it, else None. `params` is the tool's input: `path` (the session directory when absent) and,
+    for Glob, a `pattern` that may start with an absolute directory."""
+    home = os.path.normpath((ctx.env or {}).get("HOME") or os.path.expanduser("~"))
+    roots = [params.get("path") or ctx.cwd]
+    pattern = params.get("pattern") if tool == "Glob" else None
+    if isinstance(pattern, str) and pattern.startswith(("/", "~")) and not params.get("path"):
+        roots = [os.path.dirname(re.split(r"[*?\[{]", pattern)[0] + "x")]  # the directory the pattern is fixed to before its first wildcard
+    for root in roots:
+        place = _resolve(root, ctx.cwd, home) if isinstance(root, str) else None
+        if place and _above_home(place, home):
+            return Matched(HOME_SEARCH % (tool + " over the home directory"), tool)
+    return None
+
+
 def _git_parts(words):
     """(the options before the subcommand as an Argv, the subcommand or None, the Argv of the words after it read against that subcommand's row) of a git command."""
     top = normalise([("git", "")], words[1:], until_positional=True)
@@ -1865,7 +1935,7 @@ def apply_rule(walk, ctx):
     return None
 
 
-RULES = (poll_rule, heredoc_rule, kube_rule, merge_rule, pr_body_rule, issue_body_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, credential_rule, bash_engine_rule, apply_rule, door_rule)
+RULES = (poll_rule, heredoc_rule, kube_rule, merge_rule, pr_body_rule, issue_body_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, credential_rule, home_search_rule, bash_engine_rule, apply_rule, door_rule)
 
 
 def refusal(text, ctx):
