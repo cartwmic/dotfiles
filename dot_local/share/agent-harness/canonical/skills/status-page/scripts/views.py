@@ -8,19 +8,20 @@ route was used. A view that cannot be read, answers in a bad shape or answers wi
 """
 import concurrent.futures
 import datetime
+import http.client
 import json
 import os
 import re
 import ssl
 import subprocess
 import time
-import urllib.error
 import urllib.request
 
 VIEW_SECONDS = 8  # each view's own time to answer
 COMPOSER_SLACK_SECONDS = 3  # the composer's own start-up and output on top of that
 PHASE_SECONDS = 18  # the whole read of the views, a composer that hangs included
 STALE_SECONDS = 180
+SKEW_SECONDS = 60  # a read time this far ahead of this host's clock is taken as a bad clock, not a fresh read
 HOST_LOAD_PER_CPU = 8
 HOST_PROCESSES = 5000
 POD_SECONDS = 3  # the pod read's own time to answer
@@ -83,20 +84,24 @@ def check_snapshot(entry, raw, now):
     try:
         if not isinstance(raw, dict) or raw.get("view") != entry["id"] or not isinstance(raw.get("ok"), bool) or not isinstance(raw.get("lines"), list):
             return failed(entry, "its answer is not a snapshot of this view", now)
+        if not isinstance(raw.get("read_at"), str):
+            return failed(entry, "its read time is missing or is not a time", now)
         read_at = parse_ts(raw["read_at"])
         if read_at.tzinfo is None:
             return failed(entry, "its read time has no time zone", now)
         if not raw["ok"]:
             return {**failed(entry, str(raw.get("error") or "the view could not read its source"), now), "read_at": utc_iso(read_at)}
         age = (now - read_at).total_seconds()
+        if age < -SKEW_SECONDS:
+            return {**failed(entry, f"its read time, {read_at.strftime('%H:%M')} UTC, is ahead of this host's clock", now), "read_at": utc_iso(now)}
         if age > STALE_SECONDS:
             return {**failed(entry, f"its answer is from {read_at.strftime('%H:%M')} UTC, older than {STALE_SECONDS // 60} minutes", now), "read_at": utc_iso(read_at)}
         lines = [check_line(entry, n, x) for n, x in enumerate(raw["lines"], 1)]
         return {"view": entry["id"], "title": entry.get("title") or entry["id"], "read_at": utc_iso(read_at), "ok": True, "lines": lines}
     except LineError as e:
         return failed(entry, str(e), now)
-    except (ValueError, TypeError, KeyError):
-        return failed(entry, "its answer is not a snapshot of this view", now)
+    except Exception as e:  # an answer is untrusted input: whatever is wrong with it, it is this view's failure and no other's
+        return failed(entry, f"its answer is not a snapshot of this view ({type(e).__name__})", now)
 
 
 def check_line(entry, n, raw):
@@ -156,20 +161,23 @@ def read_composer(composer, entries, env, timeout):
 
 
 def read_views(entries, composer, env, now, started=None):
-    """The snapshots of the command views, in the order of `entries`, and which route read them: 'composer' or 'direct'. Never raises, never takes longer than PHASE_SECONDS."""
+    """The snapshots of the command views, in the order of `entries`, which route read them ('composer' or 'direct'), and why the composer was not used ('' when it was).
+    Never raises, never takes longer than PHASE_SECONDS."""
     if not entries:
-        return [], "none"
+        return [], "none", ""
     started = started if started is not None else time.monotonic()
-    route, answers = "composer", None
+    route, answers, why = "composer", None, ""
     if composer and os.path.exists(composer):
         try:
             answers = read_composer(composer, entries, env, VIEW_SECONDS)
-        except ValueError:
-            answers = None
+        except ValueError as e:
+            answers, why = None, str(e)[:200]
+    else:
+        why = "the views command is not installed"
     if answers is None:
         route, timeout = "direct", int(max(1, min(VIEW_SECONDS, PHASE_SECONDS - (time.monotonic() - started))))
         answers = read_direct(entries, env, timeout, now)
-    return [check_snapshot(e, answers[e["id"]], now) if e["id"] in answers else failed(e, "the views command did not return it", now) for e in entries], route
+    return [check_snapshot(e, answers[e["id"]], now) if e["id"] in answers else failed(e, "the views command did not return it", now) for e in entries], route, why
 
 
 def read_host(proc="/proc"):
@@ -231,7 +239,7 @@ def read_pod(account=SERVICE_ACCOUNT, env=None, override=None):
         if isinstance(app, str) and re.match(r"^[\w.-]+$", app):
             try:
                 others = get(f"{root}?labelSelector=app%3D{app}")["items"]
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
                 others = []
     mine = parse_pod(pod)
     failed = []
@@ -278,7 +286,7 @@ def read_tmp(path="/tmp", seconds=TMP_SECONDS, limit=TMP_WARN_BYTES):
 def stopped_recently(text, now):
     try:
         return (now - parse_ts(text)).total_seconds() <= RESTART_WINDOW_SECONDS
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, AttributeError):
         return False
 
 
@@ -292,7 +300,7 @@ def pod_lines(pod, seen, now):
     before = seen.get("containers") if isinstance(seen, dict) and seen.get("pod") == pod["name"] and isinstance(seen.get("containers"), dict) else None
     for name, c in sorted(pod["containers"].items()):
         old = before.get(name) if before is not None else None
-        rose = old.get("rose_at") if isinstance(old, dict) else None
+        rose = old.get("rose_at") if isinstance(old, dict) and isinstance(old.get("rose_at"), str) else None
         if isinstance(old, dict) and isinstance(old.get("count"), int) and c["restarts"] > old["count"]:
             rose = utc_iso(now)
         kept["containers"][name] = {"count": c["restarts"], "rose_at": rose}
@@ -344,10 +352,12 @@ def host_snapshot(entry, now, reader=read_host, pod_reader=None, seen=None, tmp_
     if pod_reader:
         try:
             pod = pod_reader()
-        except (OSError, ValueError, urllib.error.URLError) as e:
+        except (OSError, ValueError, http.client.HTTPException) as e:
             host["pod_error"] = type(e).__name__
         else:
-            if pod:
+            if not pod:
+                host["pod_error"] = "not a pod (no cluster address or token)"
+            else:
                 more, host["seen"] = pod_lines(pod, seen, now)
                 lines += more
                 host["pod"] = {"ready": pod["ready"], "phase": pod["phase"], "restarts": {n: c["restarts"] for n, c in pod["containers"].items()},

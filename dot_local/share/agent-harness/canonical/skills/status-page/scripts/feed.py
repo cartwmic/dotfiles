@@ -223,9 +223,14 @@ def switch(view_id, on):
         log_run("feed.py", action, "refused", exit=2, view=view_id, reason="no such view")
         return 2
     off = views_off() - {view_id} if on else views_off() | {view_id}
-    os.makedirs(state_dir(), exist_ok=True)
-    with open(os.path.join(state_dir(), "views-off.json"), "w", encoding="utf-8") as f:
-        json.dump(sorted(off), f)
+    try:
+        os.makedirs(state_dir(), exist_ok=True)
+        with open(os.path.join(state_dir(), "views-off.json"), "w", encoding="utf-8") as f:
+            json.dump(sorted(off), f)
+    except OSError as e:
+        print(f"status-page: could not write the list of views that are off: {type(e).__name__}", file=sys.stderr)
+        log_run("feed.py", action, "failed", exit=1, view=view_id, reason="views-off.json is not writable", why=type(e).__name__)
+        return 1
     log_run("feed.py", action, "ok", exit=0, view=view_id, views_off=sorted(off))
     return 0
 
@@ -238,7 +243,7 @@ def read_all(entries, cfg, now, started):
         composer = cfg["programs"].get("views") or views.expand("$AGENT_KIT/bin/views", env)
     except ValueError:
         composer = None
-    read, route = views.read_views(commands, composer, env, now, started)
+    read, route, why = views.read_views(commands, composer, env, now, started)
     answers, host = {s["view"]: s for s in read}, None
     for e in entries:
         if e.get("builtin"):
@@ -247,7 +252,7 @@ def read_all(entries, cfg, now, started):
                                                            lambda: views.read_tmp(os.environ.get("STATUS_PAGE_TMP") or "/tmp"),
                                                            int(os.environ.get("STATUS_PAGE_TMP_LIMIT") or views.TMP_WARN_BYTES))
             host = numbers or host
-    return [answers[e["id"]] for e in entries], route, host
+    return [answers[e["id"]] for e in entries], route, host, why
 
 
 def restart_memory():
@@ -313,7 +318,7 @@ def once():
     off = views_off()
     pending = [e["id"] for e in listed if e.get("pending")]
     entries = [e for e in listed if not e.get("pending") and e["id"] not in off]
-    snapshots, route, host = read_all(entries, cfg, now, started)
+    snapshots, route, host, why = read_all(entries, cfg, now, started)
     if host and host.get("pod"):
         keep_restart_memory(host["seen"])
     host = {k: v for k, v in host.items() if k != "seen"} if host else host
@@ -355,7 +360,8 @@ def once():
     acts = collect_page_actions(base, page)
     by = lambda f: {k: sum(1 for x in lines if f(x) == k) for k in sorted({f(x) for x in lines})}  # noqa: E731
     log_run("feed.py", "once", "ok", exit=0, lines=len(lines), by_kind=by(lambda x: x["kind"]), by_tag=by(lambda x: x["tag"]), check_failed=sum(1 for x in lines if x.get("check")),
-            marked=marked, page_actions=acts, bytes=len(value), route=route, views={e["id"]: {"ok": s["ok"], "lines": len(s["lines"])} for e, s in zip(entries, snapshots)},
+            marked=marked, page_actions=acts, bytes=len(value), route=route, views={e["id"]: {"ok": s["ok"], "lines": len(s["lines"]), **({} if s["ok"] else {"error": s["error"]})} for e, s in zip(entries, snapshots)},
+            **({"composer_error": why} if route == "direct" and why else {}),
             views_pending=pending, views_off=sorted(off & {e["id"] for e in listed}), view_pages_failed=page_failed, **({"host": host} if host else {}), **stats)
     return 0
 

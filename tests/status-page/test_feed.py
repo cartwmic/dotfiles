@@ -7,6 +7,7 @@ Run: python3 -I tests/status-page/test_feed.py
 import atexit
 import datetime
 import fcntl
+import http.client
 import http.server
 import json
 import os
@@ -354,6 +355,35 @@ class FeedTest(unittest.TestCase):
                 rig.once()
                 self.assertEqual(list(rig.lines), ["ledger:ask:1", "other:a"])
 
+    def test_a_bad_read_time_is_one_red_line(self):
+        for composer in (None, "ok"):
+            with self.subTest(composer=composer):
+                rig = Rig()
+                self.addCleanup(rig.close)
+                rig.composer(composer)
+                rig.view([ask(1)])
+                self.assertEqual((rig.once().returncode, list(rig.lines)), (0, ["ledger:ask:1"]))
+                for name, value in (("null", None), ("a number", 1764489600), ("true", True), ("a list", ["x"]), ("not a time", "soon"), ("a day ahead", read_stamp(datetime.timedelta(days=-1)))):
+                    with self.subTest(read_at=name):
+                        rig.view([ask(1)], read_at=value)
+                        self.assertEqual(rig.once().returncode, 0, "one view's bad answer does not fail the run")
+                        self.assertEqual(list(rig.lines), ["view:ledger"], "and the last good lines are not kept")
+                        self.assertIn("The ledger view cannot be read", rig.lines["view:ledger"]["title"])
+                        self.assertIn("error", rig.log()[-1]["views"]["ledger"], "the log says why")
+                snapshot = json.loads((rig.fix / "ledger-view.json").read_text())
+                del snapshot["read_at"]
+                (rig.fix / "ledger-view.json").write_text(json.dumps(snapshot))
+                rig.once()
+                self.assertEqual(list(rig.lines), ["view:ledger"], "a snapshot with no read time")
+                rig.view([ask(1)], read_at=read_stamp(datetime.timedelta(seconds=-30)))
+                rig.once()
+                self.assertEqual(list(rig.lines), ["ledger:ask:1"], "a read a few seconds ahead is clock skew, not an error")
+        with_composer = rig.log()[-1]
+        self.assertEqual(with_composer["route"], "composer")
+        rig.composer(None)
+        rig.once()
+        self.assertEqual((rig.log()[-1]["route"], rig.log()[-1]["composer_error"]), ("direct", "the views command is not installed"), "the log says why the kit's command was not used")
+
     def test_a_stale_view_is_not_shown_as_current(self):
         rig = self.rig
         old = read_stamp(datetime.timedelta(minutes=4))
@@ -573,6 +603,34 @@ class FeedTest(unittest.TestCase):
         self.assertEqual(rig.once().returncode, 0, "no /tmp to read: no line, no failure")
         self.assertEqual(rig.log()[-1]["host"]["tmp_whole"], False)
 
+    def test_soft_failures(self):
+        rig = self.rig
+        rig.pod(daemon=0, t3=0)
+        rig.once()
+        memory = rig.state / "status-page" / "host-restarts.json"
+        data = json.loads(memory.read_text())
+        data["containers"]["daemon"]["rose_at"] = 12345  # a damaged memory file: not a time
+        memory.write_text(json.dumps(data))
+        rig.pod(daemon=0, t3=0)
+        self.assertEqual(rig.once().returncode, 0)
+        self.assertEqual(json.loads(memory.read_text())["containers"]["daemon"]["rose_at"], None)
+        memory.write_text("[1, 2")  # not JSON
+        self.assertEqual(rig.once().returncode, 0)
+        memory.write_text("[]")
+        self.assertEqual(rig.once().returncode, 0)
+        # a cut or odd answer from the cluster is no pod lines and a reason in the log, not a failed run
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for error in (http.client.IncompleteRead(b""), http.client.BadStatusLine("x"), OSError("down"), ValueError("junk")):
+            with self.subTest(error=type(error).__name__):
+                snapshot, numbers = views_module.host_snapshot({"id": "host"}, now, lambda: {"load1": 0, "cpus": 4, "processes": 1}, lambda: (_ for _ in ()).throw(error))
+                self.assertEqual((snapshot["ok"], snapshot["lines"], numbers["pod_error"]), (True, [], type(error).__name__))
+        snapshot, numbers = views_module.host_snapshot({"id": "host"}, now, lambda: {"load1": 0, "cpus": 4, "processes": 1}, lambda: None)
+        self.assertEqual(numbers["pod_error"], "not a pod (no cluster address or token)")
+        # --off with a state folder it cannot write: logged, exit 1, no traceback
+        (rig.state / "status-page" / "views-off.json").mkdir()
+        done = rig.feed("--off", "ledger")
+        self.assertEqual((done.returncode, "Traceback" in done.stderr, rig.log()[-1]["outcome"], rig.log()[-1]["reason"]), (1, False, "failed", "views-off.json is not writable"))
+
     def test_github_reads(self):
         rig = self.rig
         rig.put("gh.json", {f"pr view {n}": "MERGED" for n in range(1, 26)})
@@ -763,7 +821,7 @@ class FeedTest(unittest.TestCase):
         slow = {"id": "s", "argv": [sys.executable, "-c", "import time; time.sleep(30)"]}
         began = time.monotonic()
         with mock.patch.object(views_module, "VIEW_SECONDS", 1):
-            read, route = views_module.read_views([slow, fast], None, dict(os.environ), now)
+            read, route, why = views_module.read_views([slow, fast], None, dict(os.environ), now)
         self.assertLess(time.monotonic() - began, 5)
         self.assertEqual((route, [(s["view"], s["ok"]) for s in read], read[0]["error"]), ("direct", [("s", False), ("f", True)], "timed out after 1 s"))
         with self.assertRaises(ValueError):
