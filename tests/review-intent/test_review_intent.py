@@ -870,6 +870,16 @@ console.log(JSON.stringify({ firsts: blocks.map((b) => b.split('\\n')[0]), skipp
         self.assertIn("warning: decisions-scan: the model could not run (timed out) (exit 2)", r.stderr)
         self.assertEqual(self.log_rows()[-1]["decisions_scan"], "fail-open-error")
 
+    def test_a_scan_that_exits_1_without_its_flag_block_is_an_error_not_a_flag(self):
+        # an uncaught Python error exits 1 and prints a traceback on stderr: it must not be counted as `warned`, the value the switch to refuse is measured on
+        self.pr_with_decision()
+        self.scan_stub(1, "", "Traceback (most recent call last):\nFileNotFoundError: reviewer-brief.md")
+        r = self.run_script(None, "--pr", "cartwmic/coordinator#930")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("finds a material choice", r.stderr)
+        self.assertIn("warning: Traceback (most recent call last): (exit 1)", r.stderr)
+        self.assertEqual(self.log_rows()[-1]["decisions_scan"], "fail-open-error")
+
     def test_a_missing_scan_does_not_block_the_review(self):
         self.pr_with_decision()
         (self.dir / "bin/decisions-scan").unlink()

@@ -5,7 +5,7 @@ usage: decisions-scan --pr OWNER/REPO#N
        decisions-scan --record F --diff F [--body F] [--issue F ...]      (offline: the same judgment on files)
 
 Why it exists. Reviewer-brief section 1 makes "a material choice visible in the diff with no decision record" a blocking finding. The builders' records kept saying `Decisions: none material`
-while the diff picked between alternatives or went past the issue (agent-kit#398 and #399, round 1; 139 findings of this kind in the review logs). The record check cannot see this: whether a choice is
+while the diff picked between alternatives or went past the issue (two recent round-1 cases; 139 findings of this kind in the review logs). The record check cannot see this: whether a choice is
 material is a judgment, and the words of a record or description do not show it (a keyword search over 337 records gave 80 false hits for 4 right ones). So a fresh session reads the diff, the
 description, the issue the PR closes and the record, with the definition of "material" read from reviewer-brief.md (not copied here), and names each choice with a line it quotes.
 
@@ -13,7 +13,7 @@ What it does. Nothing runs unless the record's last `Decisions:` line is `none` 
 (white space aside), in the diff, the description or an issue. A choice a record item already declares (`Not material, not logged: ...` under `Decisions in words`) is passed to the model as declared
 and is not reported again. Exit 0: nothing to report, or not run (the reason is printed). Exit 1: at least one choice with a verified quote; each is printed with the fix: log it with `ledger decide`
 and put the id on the `Decisions:` line, or add `Not material, not logged: <the choice and why>` under a `Decisions in words` heading. Exit 2: it could not run (no model, no gh, too large, bad
-answer); callers go on, as review-intent does for any broken check. Every run appends one JSON line to $XDG_STATE_HOME/decisions-scan/log.jsonl (else ~/.local/state/decisions-scan/log.jsonl): pr, outcome (flagged, clear, skipped, failed), flagged, declared
+answer, or an unexpected error, which is logged as `failed` and never exits 1, the flag code); callers go on, as review-intent does for any broken check. Every run appends one JSON line to $XDG_STATE_HOME/decisions-scan/log.jsonl (else ~/.local/state/decisions-scan/log.jsonl): pr, outcome (flagged, clear, skipped, failed), flagged, declared
 (the `Not material, not logged` items in the record). review-intent's own log line says `decisions_scan: warned` for the same run. review-intent warns on a flag and goes on; it does not refuse. A flag is confirmed when a later run of the same PR is `skipped`
 (ids now on the Decisions line: the builder logged the choice) or the PR's review raises a decision-log finding; it is not confirmed when a later run is `clear` with `declared` above 0 (the builder called it not
 material) and the review raises nothing. review-intent becomes a refusal (exit 3) once at least half of the logged flags are confirmed.
@@ -237,6 +237,11 @@ def main(argv):
     except Fail as e:
         print("decisions-scan: %s" % e, file=sys.stderr)
         log_run(pr, "failed", str(e), 0, 0, started)
+        return 2
+    except Exception as e:  # a crash is exit 2 like any run that could not finish: exit 1 means a flag, and the log's flag count decides the switch to refuse
+        reason = "unexpected error: %s: %s" % (type(e).__name__, e)
+        print("decisions-scan: %s" % reason, file=sys.stderr)
+        log_run(pr, "failed", reason, 0, 0, started)
         return 2
     if reason:
         print("decisions-scan: not run: %s" % reason)

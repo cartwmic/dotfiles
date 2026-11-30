@@ -56,7 +56,7 @@ class DecisionsScan(unittest.TestCase):
 
     GOOD = {"choice": "the suite is skipped on main", "quote": "the suite is skipped on main when a receipt exists", "why_material": "main's green no longer means the suite ran"}
 
-    def test_a_choice_with_a_quote_from_the_diff_is_reported_and_refused(self):
+    def test_a_choice_with_a_quote_from_the_diff_is_reported_with_exit_1(self):
         self.record()
         self.answer([self.GOOD])
         r = self.run_scan()
@@ -149,6 +149,17 @@ class DecisionsScan(unittest.TestCase):
         r = self.run_scan()
         self.assertEqual(r.returncode, 2)
         self.assertIn("exited 3", r.stderr)
+
+    def test_a_crash_is_exit_2_and_a_failed_row_never_exit_1(self):
+        # exit 1 is the flag; the log's flag count decides the switch to refuse, so an unexpected error (here a brief that does not exist) must not look like one
+        self.record()
+        self.answer([self.GOOD])
+        r = self.run_scan(brief=self.dir / "no-such-brief.md")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("unexpected error: FileNotFoundError", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        (row,) = self.log_rows()
+        self.assertEqual((row["outcome"], row["flagged"]), ("failed", 0))
 
     def test_a_missing_judge_is_an_error(self):
         self.record()
