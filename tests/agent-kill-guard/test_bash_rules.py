@@ -1131,18 +1131,59 @@ class Heavy(unittest.TestCase):
         ("node node_modules/.bin/vitest run", "node vitest"), ("node node_modules/vitest/vitest.mjs run", "node vitest"),
         ("corepack pnpm test", "pnpm test"), ("corepack npm run test:unit", "npm run test:unit"),
         ("uv run scripts/journeys.py", "journeys.py"), ("uv run python3 scripts/journeys.py --skip-evals", "python3 scripts/journeys.py"),
+        # Python suites: a discover run, a run with no test names (it discovers), a module, class or file name (more than one test), a whole pytest run.
+        ("python3 -m unittest discover", "python3 -m unittest discover"), ("python3 -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("python3 -m unittest discover -s tests/heavy-gate -p 'test_*.py' -v", "python3 -m unittest discover"),
+        ("python3 -m unittest -v discover -s tests/x", "python3 -m unittest discover"), ("python -m unittest discover tests", "python -m unittest discover"),
+        ("python3.14 -m unittest discover -s tests/x", "python3.14 -m unittest discover"), ("python3 -I -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("python3 -W ignore -m unittest discover -s tests/x", "python3 -m unittest discover"), ("python3 -munittest discover", "python3 -m unittest discover"),
+        ("python3 -m unittest", "python3 -m unittest"), ("python3 -m unittest -v", "python3 -m unittest"), ("python3 -m unittest -b -f -c --locals", "python3 -m unittest"),
+        ("python3 -m unittest -k foo", "python3 -m unittest"), ("python3 -m unittest --durations 5", "python3 -m unittest"),
+        ("python3 -m unittest tests.x", "python3 -m unittest"), ("python3 -m unittest pkg.module.Class", "python3 -m unittest"),
+        ("python3 -m unittest tests/x/test_y.py", "python3 -m unittest"),
+        ("python3 -m unittest pkg.module.Class.test_a pkg.other", "python3 -m unittest"),
+        ("pytest", "pytest"), ("pytest -q", "pytest"), ("pytest tests/", "pytest"), ("pytest tests/x/test_y.py", "pytest"), ("pytest -x -p no:cacheprovider tests", "pytest"),
+        ("py.test tests", "pytest"), ("python3 -m pytest", "python3 -m pytest"), ("python3 -m pytest tests -x", "python3 -m pytest"), ("python -m pytest -q tests/x", "python -m pytest"),
+        ("uv run pytest", "pytest"), ("uv run python3 -m pytest tests", "python3 -m pytest"), ("uv run python3 -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("PYTHONPATH=x python3 -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("timeout 900 python3 -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("cd tests/x && python3 -m unittest discover", "python3 -m unittest discover"), ("sh -c 'python3 -m unittest discover -s tests/x'", "python3 -m unittest discover"),
+        ("run-and-wake -- python3 -m unittest discover -s tests/x", "python3 -m unittest discover"), ("env CI=1 python3 -m pytest", "python3 -m pytest"),
+        # This repo's own suite drivers.
+        ("scripts/ci-linux.sh", "ci-linux.sh"), ("./scripts/ci-linux.sh", "ci-linux.sh"), ("sh scripts/ci-linux.sh", "ci-linux.sh"), ("bash -e scripts/ci-linux.sh", "ci-linux.sh"),
+        ("run-and-wake -- scripts/ci-linux.sh", "ci-linux.sh"),
+        ("python3 scripts/ci-par.py tests/x", "ci-par.py"), ("scripts/ci-par.py --per-test tests/heavy-gate", "ci-par.py"), ("python3 -u scripts/ci-par.py", "ci-par.py"),
+        ("scripts/test-changed", "test-changed"), ("scripts/test-changed --slow origin/main", "test-changed"), ("python3 scripts/test-changed", "test-changed"),
     ]
     ALLOWED = [
         "kgate -- npm test", "run-and-wake -- kgate -- npx vitest run", "kgate --cpu 4 -- sh -c 'npm ci && npm test'",
         "run-and-wake -- scripts/kgate-journeys.sh", "scripts/kgate-journeys.sh", "scripts/main-journeys.sh",
         "git status", "git log --oneline -5", "npm run typecheck", "npm run lint", "npm ci", "npm install", "npm run build", "npm view vitest version",
         "npm install vitest", "npx tsc --noEmit src/x.ts", "node scripts/x.ts", "node --experimental-strip-types scripts/check-close-commands.ts",
-        "pnpm install", "pnpm lint", "yarn build", "bun install", "python3 scripts/other.py", "python3 -m unittest tests.x",
+        "pnpm install", "pnpm lint", "yarn build", "bun install", "python3 scripts/other.py",
         "echo npm test", "git commit -m 'npm test and vitest'", "grep -rn vitest package.json", "cat vitest.config.ts", "ls scripts/journeys",
         "ssh kgate-host npm test",
         "npm run typecheck:test", "npm run lint:test", "pnpm typecheck:test", "pnpm lint:test", "yarn run typecheck:test",  # light checks that mention test
         "npx playwright test", "make test", "yarn workspace web build", "corepack enable", "corepack pnpm install", "uv run scripts/other.py",
         "node node_modules/.bin/tsc --noEmit", "node scripts/vitest-notes.ts",
+        # One test while editing: a test method by its dotted name, a pytest node id or `-k`, and one test file run directly.
+        "python3 -m unittest pkg.module.Class.test_name", "python3 -m unittest tests.x.Heavy.test_refused_with_kgate_named",
+        "python3 -m unittest -v pkg.module.Class.test_a pkg.module.Class.test_b", "python3 -m unittest -b -f pkg.module.Class.test_a",
+        "python3 -m unittest -k foo pkg.module.Class.test_a", "python3 -m unittest --durations 5 pkg.module.Class.test_a", "python3 -m unittest -v -k foo -b pkg.Class.test_a",
+        "python3 -I -m unittest pkg.module.Class.test_a", "python3 -W ignore -m unittest pkg.module.Class.test_a", "python3 -munittest pkg.Class.test_a",
+        "python3.14 -m unittest pkg.Class.test_a", "uv run python3 -m unittest pkg.module.Class.test_a", "PYTHONPATH=x python3 -m unittest pkg.module.Class.test_a",
+        "cd tests/x && python3 -m unittest pkg.module.Class.test_a", "timeout 60 python3 -m unittest pkg.module.Class.test_a",
+        "pytest tests/x/test_y.py::test_x", "pytest tests/x/test_y.py::Class::test_x", "python3 -m pytest tests/x/test_y.py::test_x -q", "pytest -k expr", "pytest tests -k expr",
+        "pytest -k 'a and b' tests/x", "pytest -xk expr", "pytest -kexpr", "python3 -m pytest -k expr", "uv run pytest tests/x/test_y.py::test_x", "py.test -k expr",
+        "python3 tests/x/test_y.py", "python3 -I tests/status-page/test_feed.py", "python3 -I tests/agent-kill-guard/test_bash_rules.py",
+        "python3 -m json.tool x.json", "python3 -m venv .venv", "python3 -m pip install pytest", "pip install pytest", "python3 -m py_compile x.py", "python3 -m http.server",
+        "scripts/test-changed --list", "scripts/test-changed --help", "cat scripts/ci-linux.sh", "git add scripts/ci-par.py", "grep -n discover scripts/ci-par.py",
+        "git log -- scripts/test-changed", "ls tests/ci-par", "echo python3 -m unittest discover", "echo pytest", "git commit -m 'python3 -m unittest discover and pytest'",
+        "ssh kgate-host python3 -m unittest discover -s tests/x", "ssh kgate-host scripts/ci-linux.sh",
+        # on the cluster: the commands AGENTS.md and docs/kgate.md give
+        "run-and-wake -- kgate -- sh -c 'python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank'",
+        "run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/ci-linux.sh", "kgate -- python3 scripts/ci-par.py tests/x", "kgate -- pytest tests",
+        "kgate -- python3 -m unittest discover", "kgate -- scripts/test-changed", "run-and-wake -- kgate -- python3 -m pytest",
     ]
 
     def test_refused_with_kgate_named(self):
@@ -1156,6 +1197,14 @@ class Heavy(unittest.TestCase):
         for text in self.ALLOWED:
             with self.subTest(text=text):
                 self.assertIsNone(check(text, container=True))
+
+    def test_the_matched_name_is_a_fixed_spelling_never_the_directory_or_pattern_typed(self):
+        for text in ("python3 -m unittest discover -s tests/secret-dir -p 'tok_*.py'", "pytest tests/secret-dir -p tok_plugin", "python3 -m unittest tests.secret-dir"):
+            with self.subTest(text=text):
+                found = bash_rules.refusal(text, ctx(container=True))
+                self.assertEqual(found[0], "heavy")
+                self.assertNotIn("secret", found[2])
+                self.assertNotIn("tok_", found[2])
 
     def test_only_the_pod_runs_it(self):
         text = "heavy-gate -- npx vitest run"
@@ -1939,6 +1988,20 @@ class Hook(unittest.TestCase):
         run = self.run_pod_hook("npx vitest run")
         self.assertEqual(run.returncode, 2)
         self.assertIn("refused in agent sessions", run.stderr)
+        self.set_container_file(None)
+
+    def test_a_python_suite_is_refused_and_one_test_passes_through_the_real_script(self):
+        self.set_container_file("true\n")
+        for command in ("python3 -m unittest discover -s tests/x", "python3 -m unittest", "pytest tests", "scripts/ci-linux.sh"):
+            with self.subTest(refused=command):
+                run = self.run_pod_hook(command)
+                self.assertEqual(run.returncode, 2)
+                self.assertIn("run-and-wake -- kgate -- <cmd>", run.stderr)
+        for command in ("python3 -m unittest pkg.module.Class.test_name", "pytest tests/x/test_y.py::test_z", "pytest -k expr", "python3 tests/x/test_y.py",
+                        "kgate -- python3 -m unittest discover -s tests/x"):
+            with self.subTest(allowed=command):
+                self.assertEqual(self.run_pod_hook(command).returncode, 0)
+        self.assertEqual(self.run_pod_hook("heavy-gate -- python3 -m unittest discover -s tests/x", container_env="false").returncode, 0)
         self.set_container_file(None)
 
     def test_in_the_pod_kgate_runs_and_light_commands_pass_through_the_real_script(self):
