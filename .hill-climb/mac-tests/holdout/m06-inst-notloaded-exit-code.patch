@@ -1,0 +1,12 @@
+diff --git a/dot_local/user_scripts/executable_instances_reconcile.sh b/dot_local/user_scripts/executable_instances_reconcile.sh
+--- a/dot_local/user_scripts/executable_instances_reconcile.sh
++++ b/dot_local/user_scripts/executable_instances_reconcile.sh
+@@ -75,7 +75,7 @@
+ [ ! -r "$LAUNCHD_LIB" ] || . "$LAUNCHD_LIB"
+ probe_loaded() { # sets LOADED=yes|no; returns 1 if launchd cannot be asked
+   run_lc print "$DOMAIN/$LABEL"; _rc=$?
+-  case $_rc in 0) LOADED=yes;; 113) LOADED=no;; *) LC_ERR="launchctl print exited $_rc: $(first_line "$TMP/lc.out")"; return 1;; esac
++  case $_rc in 0) LOADED=yes;; 3) LOADED=no;; *) LC_ERR="launchctl print exited $_rc: $(first_line "$TMP/lc.out")"; return 1;; esac
+   return 0
+ }
+ 

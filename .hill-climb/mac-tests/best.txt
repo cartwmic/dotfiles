@@ -1,0 +1,5 @@
+$ python3 .hill-climb/mac-tests/check/gh_score.py
+run 46525856654 commit 8df5a832b8
+WORK ran=786
+ERRORS n=2
+SCORE seconds=234

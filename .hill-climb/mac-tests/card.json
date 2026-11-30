@@ -1,0 +1,48 @@
+{
+  "name": "mac-tests",
+  "goal": "mise-tests on the GitHub macOS runner: job started_at to completed_at 60 s or less, one job, no sharding, verification not dropped",
+  "check": [
+    "python3 .hill-climb/mac-tests/check/gh_score.py"
+  ],
+  "score": [
+    "SCORE seconds=(\\d+)"
+  ],
+  "direction": "min",
+  "guards": [
+    "python3 .hill-climb/mac-tests/check/ci_frozen.py"
+  ],
+  "perf": true,
+  "errors": "ERRORS n=(\\d+)",
+  "work": "WORK ran=(\\d+)",
+  "counts": {
+    "errors": 2.0,
+    "work": 786.0
+  },
+  "target": 60.0,
+  "target_text": "60",
+  "after": "stop",
+  "runs": 3,
+  "min_gain": "5%",
+  "timeout": 3000,
+  "holdout": "python3 .hill-climb/mac-tests/check/gh_score.py --holdout",
+  "lock": [
+    ".hill-climb/mac-tests/check",
+    ".hill-climb/mac-tests/holdout"
+  ],
+  "fingerprint": "2b328a67830b7ff8e342e7f8cb83931d7926ec89e7aa53da3c089adf531c42e5",
+  "max_steps": null,
+  "paired": false,
+  "max_hours": null,
+  "hard": false,
+  "started": 1796071734.9097595,
+  "base": "climb-mac-base",
+  "branch": "climb/mac-tests",
+  "start_commit": "552402934454e3322e29ce9af7e2466958f03274",
+  "repos": [],
+  "baseline": 518.0,
+  "best": {
+    "score": 234.0,
+    "commit": "5761283036202a7e3b9bd5326b4eb64adf0df421",
+    "step": 4
+  }
+}

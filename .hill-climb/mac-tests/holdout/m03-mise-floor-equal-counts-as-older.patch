@@ -1,0 +1,12 @@
+diff --git a/run_onchange_after_10_mise_bootstrap.sh.tmpl b/run_onchange_after_10_mise_bootstrap.sh.tmpl
+--- a/run_onchange_after_10_mise_bootstrap.sh.tmpl
++++ b/run_onchange_after_10_mise_bootstrap.sh.tmpl
+@@ -88,7 +88,7 @@
+ version_lt() {
+   awk -v a="$1" -v b="$2" 'BEGIN {
+     na = split(a, x, "."); nb = split(b, y, "."); n = (na > nb ? na : nb)
+-    for (i = 1; i <= n; i++) { if (x[i] + 0 < y[i] + 0) exit 0; if (x[i] + 0 > y[i] + 0) exit 1 }
++    for (i = 1; i <= n; i++) { if (x[i] + 0 <= y[i] + 0) exit 0; if (x[i] + 0 > y[i] + 0) exit 1 }
+     exit 1
+   }'
+ }

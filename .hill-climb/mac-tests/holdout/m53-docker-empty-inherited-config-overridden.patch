@@ -1,0 +1,12 @@
+diff --git a/dot_zshenv b/dot_zshenv
+--- a/dot_zshenv
++++ b/dot_zshenv
+@@ -84,7 +84,7 @@
+ # credential store that links to the real contexts, cli-plugins and buildx (docs/agent-docker.md). The markers are the op shim's list (the reasons
+ # are in .chezmoitemplates/op-shim-connect). A DOCKER_CONFIG that is already set, even empty, is kept, so `DOCKER_CONFIG= docker ...` gets
+ # the normal config; ~/.zshenv.local can set one too. The directory exists on the personal Mac only (.chezmoiignore), so this does nothing elsewhere.
+-if [ -z "${DOCKER_CONFIG+set}" ] && [ -d "$HOME/.config/agent-docker" ] \
++if [ -z "${DOCKER_CONFIG-}" ] && [ -d "$HOME/.config/agent-docker" ] \
+    && [ -n "${CLAUDECODE-}${CLAUDE_CODE_ENTRYPOINT-}${T3CODE_THREAD_ID-}${CODEX_SANDBOX-}${CODEX_THREAD_ID-}" ]; then
+   export DOCKER_CONFIG="$HOME/.config/agent-docker"
+ fi

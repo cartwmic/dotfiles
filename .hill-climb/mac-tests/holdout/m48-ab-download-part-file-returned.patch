@@ -1,0 +1,12 @@
+diff --git a/dot_local/bin/executable_agent-download b/dot_local/bin/executable_agent-download
+--- a/dot_local/bin/executable_agent-download
++++ b/dot_local/bin/executable_agent-download
+@@ -71,7 +71,7 @@
+       for f in "$DIR"/*; do
+         [ -f "$f" ] || continue
+         name="${f##*/}"
+-        case "$name" in *.crdownload|*.part) continue ;; esac
++        case "$name" in *.crdownload) continue ;; esac
+         size="$(wc -c < "$f" | tr -d ' ')"
+         # new: its name is not in the marked list, or its size differs from the marked one (the first mark line is the folder)
+         grep -qxF -e "$(printf '%s\t%s' "$name" "$size")" "$MARK" && continue
