@@ -11,7 +11,7 @@ Picture a small software factory with one front desk.
 - **The managers.** A piece of work goes to a lead, a long-lived agent that owns one area [[coordinator:docs/glossary.md|a long-lived agent that owns one area]]. Leads hand tasks to workers, the agents that do the tasks [[coordinator:docs/glossary.md|any agent doing a task for a lead or the coordinator]].
 - **The roles.** Each agent holds a seat, a role such as lead, builder or reviewer [[coordinator:docs/glossary.md|a role an agent session holds]]. One table says which AI model each seat runs on [[dotfiles:dot_local/share/agent-harness/canonical/instructions/profile-personal.md|Each agent seat has a model.]]. Every agent's first instruction names its seat and model, and the coordinator refuses to start an agent whose first instruction omits them [[coordinator:src/t3-hook/launch-check.ts|must have a brief whose first line names its seat and model]].
 - **The line.** A builder changes the code in its own copy of the repository and opens a pull request (a proposed change). A reviewer, a fresh agent that did not write the change, reads it and does not edit it [[dotfiles:dot_local/share/agent-harness/reviewer-brief.md|You review one change in fresh context. You do not edit it.]].
-- **The gate.** A merge script runs the final checks and merges only if they pass [[coordinator:scripts/merge-pr.sh|Merge one coordinator PR, but only past the red-main freeze]].
+- **The gate.** A merge script runs the final checks and merges only if they pass [[coordinator:scripts/merge-pr.sh|Merge one coordinator PR]].
 - **The shipping dock.** After a batch of merges, a "main run" tests the newest commit [[coordinator:scripts/main-journeys.sh|The three receipts on the current origin/main tip]]. Only a commit that passed is deployed [[coordinator:scripts/pull-main.sh|The pass exists: the ref names a commit the personal main run passed]].
 
 Which repo holds which part:
@@ -131,7 +131,7 @@ This page is built on the personal setup [[dotfiles:docs/profiles.md|It builds t
 8. Lead | Triages each finding on four tests, fixes the real ones [[dotfiles:dot_local/share/agent-harness/finding-triage.md|runs these four tests on every finding]] | dotfiles:dot_local/share/agent-harness/finding-triage.md
 9. Merge gate | Runs every check on the pull request head, then merges [[coordinator:scripts/merge-pr.sh|every PR is refused unless a review round passed on its head]] | coordinator:scripts/merge-pr.sh
 10. Driver | Starts the main run: cluster journeys, Bookends and the unit gate on the new tip [[coordinator:scripts/main-journeys.sh|The three receipts on the current origin/main tip]] | coordinator:scripts/main-journeys.sh
-11. Driver | Reads the result; a red main freezes further merges [[coordinator:docs/merging.md|main is red and the script refuses]] | coordinator:docs/red-main.md
+11. Driver | Reads the result; a red main freezes further merges [[coordinator:docs/red-main.md|has `verdict` `fail`, or when `scripts/main-journeys.sh` exits 1]] | coordinator:docs/red-main.md
 12. Driver | Deploys the passing commit and the daemon restarts itself [[coordinator:docs/deploy.md|the target is the commit the pass ref names, not main's tip]] | coordinator:scripts/pull-main.sh
 ```
 
@@ -143,9 +143,9 @@ This page is built on the personal setup [[dotfiles:docs/profiles.md|It builds t
 6. **Open the pull request.** The description is for a human reader. The bookkeeping goes in a separate agent record [[coordinator:scripts/merge-pr.sh|The bookkeeping a PR carries lives in its agent record]].
 7. **Review.** The reviewer works in fresh context and does not edit [[dotfiles:dot_local/share/agent-harness/reviewer-brief.md|You review one change in fresh context.]].
 8. **Triage.** Whoever acts on findings runs the same four tests on each one, whoever raised it [[dotfiles:dot_local/share/agent-harness/finding-triage.md|runs these four tests on every finding]].
-9. **Merge gate.** The script refuses unless a review round passed on the head [[coordinator:scripts/merge-pr.sh|every PR is refused unless a review round passed on its head]], the kgate unit run passed on exactly that tree [[coordinator:scripts/merge-pr.sh|the kgate log must hold an exit-0 unit gate]], and no review thread is open [[coordinator:scripts/merge-pr.sh|refuses while a review thread is unresolved]]. Then it merges pinned to the head it checked [[coordinator:scripts/merge-pr.sh|gh pr merge --squash --match-head-commit]].
+9. **Merge gate.** The script refuses unless a review round passed on the head [[coordinator:scripts/merge-pr.sh|every PR is refused unless a review round passed on its head]], the kgate unit run passed on exactly that tree, and no review thread is open [[coordinator:scripts/merge-pr.sh|refuses while a review thread is unresolved]]. Then it merges pinned to the head it checked [[coordinator:scripts/merge-pr.sh|gh pr merge --squash --match-head-commit]].
 10. **Main run.** Once per batch of merges, three receipts run on the newest tip: every journey on kgate, Bookends, and the unit gate [[coordinator:scripts/main-journeys.sh|The three receipts on the current origin/main tip (the cluster journeys, Bookends and the unit gate)]]. A pass moves a marker (`refs/ci/main-pass`) to that commit [[coordinator:scripts/main-journeys.sh|published as the ref refs/ci/main-pass]].
-11. **Result.** On a fail, main is red and the merge script refuses most merges [[coordinator:docs/merging.md|main is red and the script refuses]].
+11. **Result.** On a fail, main is red and the merge script refuses most merges.
 12. **Deploy.** `sh scripts/pull-main.sh` moves the live checkout to the passing commit and leaves a newer, untested tip alone [[coordinator:docs/deploy.md|the target is the commit the pass ref names, not main's tip]], and the daemon installs and restarts itself [[coordinator:docs/deploy.md|the daemon installs and restarts itself]].
 
 The other repos ship differently. agent-kit publishes on a push to main once its tests pass [[agent-kit:.github/workflows/publish.yml|A push to main whose package.json version has no v<version> tag releases that version]], then `agent_kit_bump.py` moves the pin in dotfiles. A Loop Engine release is followed by `loop_engine_bump.py`. Both scripts open a pull request, wait for checks, merge, and apply only the changed files [[dotfiles:dot_local/user_scripts/executable_loop_engine_bump.py|PR, merge, scoped apply on this machine]]. A dotfiles change reaches a machine when Michael or an agent runs `chezmoi apply`; the docs say to inspect a dry run first [[dotfiles:dot_local/share/agent-harness/README.md|chezmoi --source "$REPO" apply --dry-run --verbose]].
@@ -196,7 +196,7 @@ The other repos ship differently. agent-kit publishes on a push to main once its
 - **main run**: the three receipts (journeys, Bookends, unit gate), run on the main branch once per batch of merges; a red result freezes merges.
 - **merge gate**: the script, `scripts/merge-pr.sh`, that runs every check and then merges.
 - **red main**: main has a failing main run, so most merges are refused until it is fixed.
-- **flake**: a test that fails at random. The merge script has a flag to merge past a named, ruled flake [[coordinator:scripts/merge-pr.sh|--flake-only NAME]].
+- **flake**: a test that fails at random. The merge script has a flag to merge past a named, ruled flake.
 - **pull-main**: the script that deploys the passing commit to a coordinator.
 - **agent host**: the pod (a container group) on Michael's home cluster where the coordinator daemon, T3 and the agent sessions run.
 - **agent record**: the file beside a pull request that holds its bookkeeping, kept out of the PR description.
