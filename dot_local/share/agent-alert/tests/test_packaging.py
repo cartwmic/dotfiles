@@ -7,7 +7,7 @@ Run (from the repository root):
 
 * Layering: core/ contains none of the words Herdr, Pi, Claude, tmux, zellij, and
   its tests and the worked source example pass on a copy of the deployed tree
-  whose adapters/ directory was deleted.
+  whose adapters/ directory was deleted (that one is in test_packaging_noadapters.py).
 * Containment: nothing in the deployable files reaches a path outside this
   directory, apart from the documented per-user locations of the inbox, the
   config and the operator log.
@@ -21,14 +21,12 @@ The chezmoi is `common.CHEZMOI`: a copy of the source, a config of its own
 machine the tests run on, so they give the same result anywhere.
 """
 
-import os
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import io
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -68,46 +66,6 @@ class LayeringTests(unittest.TestCase):
                 self.assertIsNone(re.search(r"\b%s\b" % word, text, re.I), "%s mentions %s" % (path.relative_to(TOOL), word))
         grep = subprocess.run(["grep", "-rniwE", "|".join(CORE_FORBIDDEN_WORDS), str(TOOL / "core")], stdout=subprocess.PIPE, text=True)
         self.assertEqual((grep.returncode, grep.stdout), (1, ""))  # grep exits 1 for "no match"
-
-    def test_core_tests_and_the_worked_source_example_pass_on_a_copy_without_adapters(self):
-        copy = Path(tempfile.mkdtemp(prefix="agent-alert-noadapters-"))
-        self.addCleanup(shutil.rmtree, copy, ignore_errors=True)
-        shutil.copytree(common.deployed_copy(delete_adapters=False), copy / "tree", ignore=shutil.ignore_patterns("tests", "__pycache__"))
-        tree = copy / "tree"
-        shutil.rmtree(tree / "adapters")
-        self.assertTrue((tree / "core" / "agent-alert").is_file())
-        self.assertTrue((tree / "examples" / "source-example.py").is_file())
-        self.assertFalse((tree / "adapters").exists())
-        environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-        result = subprocess.run(
-            [sys.executable, "-m", "unittest", "discover", "-s", str(TOOL / "tests"), "-p", "test_core.py"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=environment,
-            timeout=600,
-            text=True,
-            encoding="utf-8",
-        )
-        summary = result.stdout.strip().splitlines()[-3:]
-        print("core tests on a deployed copy without adapters/:", " | ".join(summary))
-        self.assertEqual(result.returncode, 0, result.stdout[-2000:])
-        self.assertIn("OK", summary[-1])
-        # and the copy really runs the worked source example: an event goes in and comes out
-        scratch = common.Scratch(cli=tree / "core" / "agent-alert")
-        self.addCleanup(scratch.cleanup)
-        example = subprocess.run(
-            [sys.executable, str(tree / "examples" / "source-example.py")],
-            input="standalone-pane idle\n",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=scratch.env(),
-            timeout=60,
-            text=True,
-            encoding="utf-8",
-        )
-        self.assertEqual((example.returncode, example.stderr), (0, ""))
-        self.assertEqual([(e["worker"], e["kind"]) for e in scratch.events()], [("standalone-pane", "finished")])
-        self.assertIn('"worker":"standalone-pane"', scratch.run("tail", "--since", "0").stdout)
 
 
 class ContainmentTests(unittest.TestCase):

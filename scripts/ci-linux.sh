@@ -111,8 +111,14 @@ node --experimental-strip-types --disable-warning=ExperimentalWarning --test \
 wait "$warm_pid"
 
 status=0
+# ci-par starts the suites in list order: the slow ones go first, so a long one near the end cannot lengthen the job.
 python3 scripts/ci-par.py \
   --per-test tests/heavy-gate \
+  dot_local/share/agent-alert/tests:test_core.py \
+  dot_local/share/agent-alert/tests:test_docs.py \
+  dot_local/share/agent-alert/tests:test_doorbell.py \
+  dot_local/share/agent-alert/tests:test_packaging.py \
+  dot_local/share/agent-alert/tests:test_packaging_noadapters.py \
   tests/qmd \
   tests/coordinator-pull-main \
   tests/pi-idle-rss \
@@ -185,7 +191,6 @@ python3 scripts/ci-par.py \
   tests/homelab-chat \
   tests/computer-use-seat \
   tests/pi-settings-modify \
-  dot_local/share/agent-alert/tests \
   tests/chromium-wrapper \
   tests/shx \
   tests/axon-playbook \
