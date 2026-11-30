@@ -20,6 +20,10 @@ SCRIPT = ROOT / "dot_local/share/agent-harness/bin/executable_disposition-check"
 
 OUTSIDE = "0123456789abcdef0123456789abcdef01234567"
 
+# The content rule (a squash) needs `git merge-tree --write-tree`, which git 2.40 added; kgate's image has 2.39.
+_git_version = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.split()[-1].split(".")
+MERGE_TREE_WRITE_TREE = tuple(int(x) for x in _git_version[:2]) >= (2, 40)
+
 
 def disposition(fid, **kw):
     rec = {"event": "disposition", "at": "2026-11-19T00:00:00Z", "id": fid, "outcome": "fixed"}
@@ -200,6 +204,7 @@ class DispositionCheck(unittest.TestCase):
         self.assertNotEqual(fix, amended)
         self.assertEqual(self.run_rewritten(fix, amended, self.base).returncode, 0)
 
+    @unittest.skipUnless(MERGE_TREE_WRITE_TREE, "the content rule needs git 2.40 (merge-tree --write-tree)")
     def test_a_sha_a_squash_folded_into_a_larger_commit_passes(self):
         fix = self.fix_on_a_branch()
         self.commit_file("h", "more\n", "more work")
@@ -285,21 +290,72 @@ class DispositionCheck(unittest.TestCase):
         (rec,) = self.run_records()
         self.assertEqual((rec["outcome"], rec["via"], rec["carrier"]), ("mapped-pass", "patch-id", reworded))
 
-    def test_a_plain_rebase_is_logged_as_mapped_by_patch_id_and_a_squash_by_content(self):
+    def test_a_plain_rebase_is_logged_as_mapped_by_patch_id(self):
         fix = self.fix_on_a_branch()
         self.git("checkout", "-q", "-b", "moved", self.head)
         new_base = self.git("rev-parse", "HEAD").stdout.strip()
         self.git("cherry-pick", fix)
         rebased = self.git("rev-parse", "HEAD").stdout.strip()
         self.assertEqual(self.run_rewritten(fix, rebased, new_base).returncode, 0)
+        (rec,) = self.run_records()
+        self.assertEqual((rec["via"], rec["carrier"]), ("patch-id", rebased))
+
+    @unittest.skipUnless(MERGE_TREE_WRITE_TREE, "the content rule needs git 2.40 (merge-tree --write-tree)")
+    def test_a_squash_is_logged_as_mapped_by_content(self):
+        fix = self.fix_on_a_branch()
         self.commit_file("h", "more\n", "more work")
-        self.git("reset", "-q", "--soft", new_base)
+        self.git("reset", "-q", "--soft", self.base)
         self.git("commit", "-qm", "squashed")
         squashed = self.git("rev-parse", "HEAD").stdout.strip()
-        self.assertEqual(self.run_rewritten(fix, squashed, new_base).returncode, 0)
-        first, second = self.run_records()
-        self.assertEqual((first["via"], first["carrier"]), ("patch-id", rebased))
-        self.assertEqual((second["via"], second["carrier"]), ("content", ""))
+        self.assertEqual(self.run_rewritten(fix, squashed, self.base).returncode, 0)
+        (rec,) = self.run_records()
+        self.assertEqual((rec["via"], rec["carrier"]), ("content", ""))
+
+    # The past mistake: a branch was rebased onto a target that had moved (so the fix sits on another parent tree), and
+    # later commits of the branch edited the fix's lines again. Neither the same-tree test nor a three-way merge could
+    # place the old sha; the diff is the same, so its patch-id finds the commit that carries it.
+
+    def rebased_onto_a_moved_base_then_edited(self):
+        """base -> fix (g). The target moves on (k). The fix is rebased onto it, and a later commit edits g again."""
+        fix = self.fix_on_a_branch()
+        self.git("checkout", "-q", "-b", "moved", self.base)
+        new_base = self.commit_file("k", "the target moved on\n", "unrelated work on the target")
+        self.git("cherry-pick", fix)
+        rebased = self.git("rev-parse", "HEAD").stdout.strip()
+        head = self.commit_file("g", "fix, then reworked\n", "rework")
+        return fix, rebased, new_base, head
+
+    def test_a_fix_rebased_onto_a_moved_base_and_edited_again_passes_and_names_the_carrier(self):
+        fix, rebased, new_base, head = self.rebased_onto_a_moved_base_then_edited()
+        out = self.run_rewritten(fix, head, new_base)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(rebased, out.stdout)
+        (rec,) = self.run_records()
+        self.assertEqual((rec["outcome"], rec["via"], rec["carrier"]), ("mapped-pass", "patch-id", rebased))
+
+    def test_a_rebased_fix_passes_when_the_branch_is_rebased_again(self):
+        # The log names the first sha; the head holds the second rebase of it. The sha of the first rebase passes too.
+        fix, rebased, new_base, head = self.rebased_onto_a_moved_base_then_edited()
+        self.git("checkout", "-q", "-b", "moved-again", new_base)
+        newer_base = self.commit_file("m", "moved again\n", "more work on the target")
+        self.git("cherry-pick", rebased)
+        self.git("cherry-pick", head)
+        newest = self.git("rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(self.run_rewritten(fix, newest, newer_base).returncode, 0)
+        self.assertEqual(self.run_rewritten(rebased, newest, newer_base).returncode, 0)
+
+    def test_a_different_patch_on_the_moved_base_is_still_refused(self):
+        fix = self.fix_on_a_branch()
+        self.git("checkout", "-q", "-b", "moved", self.base)
+        new_base = self.commit_file("k", "the target moved on\n", "unrelated work on the target")
+        self.commit_file("g", "another fix\n", "a different fix")
+        head = self.commit_file("g", "another fix, reworked\n", "rework")
+        self.assertEqual(self.run_rewritten(fix, head, new_base).returncode, 1)
+
+    def test_the_no_commit_refusal_says_the_sha_may_belong_to_another_repo(self):
+        out = self.run_rewritten(OUTSIDE, self.head, self.base)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("another repo", out.stderr)
 
     def test_a_reworded_fix_that_a_later_commit_reverted_passes_as_the_unreworded_one_does(self):
         # Parity with a sha on the branch: the check asks whether the fix is among the reviewed commits, not whether it survived.
