@@ -50,7 +50,7 @@ def name_pattern(path):
         spec = importlib.util.spec_from_file_location("check_untested_hunks", ROOT / "scripts/check-untested-hunks.py")
         _HUNKS.append(importlib.util.module_from_spec(spec))
         spec.loader.exec_module(_HUNKS[0])
-    if _HUNKS[0].script_name(path) in GENERIC:
+    if _HUNKS[0].script_name(path).split(".")[0] in GENERIC:
         return re.compile(re.escape("/".join(Path(path).parts[-2:])))
     return _HUNKS[0].name_pattern(path)
 

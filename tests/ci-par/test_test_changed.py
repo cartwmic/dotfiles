@@ -14,7 +14,7 @@ FAIL = "import unittest\nclass T(unittest.TestCase):\n    def test_bad(self):\n 
 RUNNER = """#!/bin/sh
 node --test tests/nodes/a.test.mjs
 node --experimental-strip-types --test \\
-  ext/axon/index.test.ts
+  ext/axon/index.test.ts ext/other/index.test.ts
 python3 scripts/ci-par.py \\
   tests/alpha \\
   tests/beta \\
