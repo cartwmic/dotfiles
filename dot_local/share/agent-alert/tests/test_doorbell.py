@@ -140,6 +140,26 @@ class DoorbellTestCase(unittest.TestCase):
             except OSError:
                 pass
 
+    def end_window_now(self, **env_options):
+        """End the throttle window now and let a flusher ring what is held, without waiting on the clock.
+
+        A flusher sleeps once for the whole of a window, so a test that made the window end "soon" raced the clock: on a slow
+        machine its events arrived after the window had ended, and the flusher rang between them. A test now leaves the window
+        open (the first event opened a full one), sends its events, then calls this: it stops the flusher that is sleeping, ages
+        the window, and starts a flusher by hand (`--flush`), which finds the window over and rings what is held at once.
+        Returns that flusher's process; `env_options` are the doorbell's environment, as for `run_doorbell`.
+        """
+        self.stop_flusher()
+        state = self.read_state()
+        self.write_state(100, held=state.get("held"), more=state.get("more", 0), latest=state.get("latest"))
+        flusher = subprocess.Popen(
+            [sys.executable, str(self.doorbell), "--flush"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=self.env(**env_options),
+        )
+        self.addCleanup(lambda: (flusher.poll() is None and flusher.kill(), flusher.wait()))
+        return flusher
+
     def rings(self):
         """The message of every claude call so far (one call records six arguments)."""
         lines = self.recorded_arguments() or []
@@ -400,9 +420,6 @@ class HeldRingTests(DoorbellTestCase):
         self.install_fake_claude("exit 0\n")
         self.write_doorbell_config(session_id=SCRATCH_SESSION_ID)
 
-    def window_ends_soon(self, **state):
-        self.write_state(28, **state)
-
     def run_held(self, line):
         result = self.run_doorbell(line=line)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -419,14 +436,13 @@ class HeldRingTests(DoorbellTestCase):
     def test_second_event_inside_the_window_is_rung_after_the_window(self):
         self.run_held(EVENT_LINE)
         self.assertEqual(len(self.rings()), 1)
-        self.window_ends_soon()
         self.run_held(self.event_line(8, "pane-4"))
         self.assertEqual(len(self.rings()), 1, "the held event was rung inside the window")
         self.assertEqual(self.read_state()["held"], [["pane-4", "finished", "8"]])
-        pid = self.flusher_pid()
-        self.assertIsNotNone(pid)
+        self.assertIsNotNone(self.flusher_pid())
+        flusher = self.end_window_now()
         self.assertEqual(self.wait_for_rings(2)[1], "agent-alert: pane-4 finished #8")
-        self.assertTrue(self.wait_until(lambda: not self.pid_alive(pid)), "the held-ring process did not end")
+        self.assertTrue(self.wait_until(lambda: flusher.poll() is not None), "the held-ring process did not end")
         state = self.read_state()
         self.assertEqual((state["held"], state["flusher"]), ([], None))
         self.assertEqual(self.doorbell_log_lines(), [])
@@ -436,11 +452,11 @@ class HeldRingTests(DoorbellTestCase):
 
     def test_two_held_events_arrive_as_one_combined_ring_with_one_process(self):
         self.run_held(EVENT_LINE)
-        self.window_ends_soon()
         self.run_held(self.event_line(134, "w15:p3V"))
         pid = self.flusher_pid()
         self.run_held(self.event_line(133, "w19:p1", kind="question"))
         self.assertEqual(self.flusher_pid(), pid, "a second held-ring process was started")
+        self.end_window_now()
         rings = self.wait_for_rings(2)
         self.assertEqual(rings[1], "agent-alert: 2 events: w15:p3V finished #134, w19:p1 question #133")
         time.sleep(1)
@@ -448,12 +464,12 @@ class HeldRingTests(DoorbellTestCase):
 
     def test_many_held_events_are_coalesced_into_one_short_ring(self):
         self.run_held(EVENT_LINE)
-        self.window_ends_soon()
         pids = set()
         for seq in range(10, 20):
             self.run_held(self.event_line(seq, "w1:p%d" % seq))
             pids.add(self.flusher_pid())
         self.assertEqual(len(pids), 1, pids)
+        flusher = self.end_window_now()
         rings = self.wait_for_rings(2)
         self.assertEqual(
             rings[1],
@@ -463,29 +479,29 @@ class HeldRingTests(DoorbellTestCase):
         self.assertLess(len(rings[1].encode("utf-8")), 200)
         time.sleep(1)
         self.assertEqual(len(self.rings()), 2)
-        self.assertTrue(self.wait_until(lambda: not self.pid_alive(next(iter(pids)))))
+        self.assertTrue(self.wait_until(lambda: flusher.poll() is not None))
 
     def test_held_state_names_only_worker_kind_and_seq_never_message_text(self):
         self.run_held(EVENT_LINE)
-        self.window_ends_soon()
         line = self.event_line(8, "pane-4", context={"workspace_label": "SECRET-LABEL"}, summary="SECRET-TEXT")
         self.run_held(line)
         stored = self.throttle_file().read_text(encoding="utf-8")
         self.assertNotIn("SECRET", stored)
         self.assertEqual(self.read_state()["held"], [["pane-4", "finished", "8"]])
+        self.end_window_now()
         self.assertEqual(self.wait_for_rings(2)[1], "agent-alert: pane-4 finished #8")
         self.assertNotIn("SECRET", self.record.read_text(encoding="utf-8"))
 
     def test_failing_claude_for_a_held_ring_is_logged_once_and_not_retried(self):
         self.install_fake_claude("exit 1\n")
-        self.window_ends_soon()
+        self.write_state(0)  # a window has just opened: the two events are held
         self.run_held(self.event_line(8, "pane-4"))
         self.run_held(self.event_line(9, "pane-5"))
-        pid = self.flusher_pid()
+        flusher = self.end_window_now()
         self.assertEqual(self.wait_for_rings(1)[0], "agent-alert: 2 events: pane-4 finished #8, pane-5 finished #9")
         self.assertTrue(self.wait_until(lambda: len(self.doorbell_log_lines()) == 1))
         self.assertIn("exited with status 1", self.doorbell_log_lines()[0])
-        self.assertTrue(self.wait_until(lambda: not self.pid_alive(pid)))
+        self.assertTrue(self.wait_until(lambda: flusher.poll() is not None))
         time.sleep(1)
         self.assertEqual(len(self.rings()), 1, "a failed held ring was retried")
         state = self.read_state()
@@ -493,30 +509,30 @@ class HeldRingTests(DoorbellTestCase):
         self.assertLess(time.time() - state["last"], 10)  # the failed ring still opened a new window
 
     def test_missing_claude_for_a_held_ring_is_logged_and_the_process_still_ends(self):
-        self.window_ends_soon()
+        self.write_state(0)
         result = self.run_doorbell(line=self.event_line(8, "pane-4"), path=str(self.empty_bin))
         self.assertEqual(result.returncode, 0, result.stderr)
-        pid = self.flusher_pid()
+        flusher = self.end_window_now(path=str(self.empty_bin))
         self.assertTrue(self.wait_until(lambda: any("claude command not found" in line for line in self.doorbell_log_lines())))
-        self.assertTrue(self.wait_until(lambda: not self.pid_alive(pid)))
+        self.assertTrue(self.wait_until(lambda: flusher.poll() is not None))
 
     def test_hanging_claude_for_a_held_ring_is_killed_at_four_seconds(self):
         pid_file = self.root / "pid.txt"
         self.install_fake_claude('echo $$ > "%s"\nexec sleep 30\n' % pid_file)
-        self.window_ends_soon()
+        self.write_state(0)
         self.run_held(self.event_line(8, "pane-4"))
-        flusher = self.flusher_pid()
+        flusher = self.end_window_now()
         self.assertTrue(self.wait_until(lambda: any("timed out after 4 seconds" in line for line in self.doorbell_log_lines())))
         self.assertTrue(self.process_gone(int(pid_file.read_text())), "claude survived the kill")
-        self.assertTrue(self.wait_until(lambda: not self.pid_alive(flusher)))
+        self.assertTrue(self.wait_until(lambda: flusher.poll() is not None))
 
     def test_no_session_id_for_a_held_ring_is_logged_and_nothing_is_rung(self):
-        self.window_ends_soon()
+        self.write_state(0)
         self.run_held(self.event_line(8, "pane-4"))
         self.doorbell_config.unlink()  # the id went away between the hold and the delivery
-        pid = self.flusher_pid()
+        flusher = self.end_window_now()
         self.assertTrue(self.wait_until(lambda: any("no session id configured" in line for line in self.doorbell_log_lines())))
-        self.assertTrue(self.wait_until(lambda: not self.pid_alive(pid)))
+        self.assertTrue(self.wait_until(lambda: flusher.poll() is not None))
         self.assertIsNone(self.recorded_arguments())
 
     def test_events_left_held_by_a_dead_process_ride_with_the_next_ring(self):
@@ -598,9 +614,8 @@ class HeldRingTests(DoorbellTestCase):
 
     def test_held_ring_process_is_detached_and_leaves_no_pipe_open(self):
         # subprocess.run waits for end-of-file on the pipes; if the held-ring process kept them
-        # open this would take until the window ended.
+        # open this would take until the window ended (the whole of it: the first event opened a full window).
         self.run_held(EVENT_LINE)
-        self.window_ends_soon()
         result = self.run_held(self.event_line(8, "pane-4"))
         self.assertEqual((result.stdout, result.stderr), ("", ""))
         self.assertIsNotNone(self.flusher_pid())
