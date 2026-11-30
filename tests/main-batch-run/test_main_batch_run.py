@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_main-batch-run"
+SCRIPT = Path(os.environ.get("MAIN_BATCH_SCRIPT") or Path(__file__).resolve().parents[2] / "dot_local/bin/executable_main-batch-run")
 HEAD = "a" * 40
 OLD = {"databaseId": 8, "headSha": "b" * 40, "url": "https://example.test/run/8"}
 FAKE_GH = '''#!/usr/bin/env python3
@@ -26,7 +26,10 @@ if a[:2] == ["workflow", "run"]:
     if state.get("refuse"):
         print("HTTP 422: Workflow does not have workflow_dispatch trigger", file=sys.stderr); sys.exit(1)
     if not state.get("no_run"):
-        state["runs"].append({"databaseId": 9, "headSha": state["head"], "url": "https://example.test/run/9"}); save()
+        state["runs"].append({"databaseId": 9, "headSha": state["head"], "url": "https://example.test/run/9"})
+    state["runs"].extend(state.get("also", [])); save()   # `also`: runs another starter's dispatch made in the same window
+elif a[0] == "api":
+    print(state.get("main_head") or state["head"])
 elif a[:2] == ["run", "list"]:
     if state.get("garbage"):
         print("not json")
@@ -80,6 +83,40 @@ class MainBatchRun(unittest.TestCase):
         self.go("dotfiles")
         self.assertIn("run watch 9", self.calls.read_text())
         self.assertNotIn("run watch 8", self.calls.read_text())
+
+    def test_with_another_starters_runs_in_the_window_it_waits_for_the_oldest_run_of_main_s_head(self):
+        other = "c" * 40
+        self.set(also=[{"databaseId": 11, "headSha": HEAD, "url": "https://example.test/run/11"}, {"databaseId": 10, "headSha": other, "url": "https://example.test/run/10"}])
+        r = self.go("dotfiles")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("run watch 9", self.calls.read_text())   # its own: not the newest id (11), and never a run of another head (10)
+        self.assertNotIn("run watch 11", self.calls.read_text())
+        self.assertNotIn("run watch 10", self.calls.read_text())
+        (row,) = self.results()
+        self.assertEqual((row["run"], row["candidates"]), ("https://example.test/run/9", 2))   # the line says another run of the head was there
+        self.assertIn("2 new runs", r.stderr)
+
+    def test_a_new_run_of_another_commit_is_not_the_run_of_main_s_head(self):
+        self.set(no_run=True, also=[{"databaseId": 10, "headSha": "c" * 40, "url": "https://example.test/run/10"}])
+        r = self.go("dotfiles")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual([x["result"] for x in self.results()], ["no-run"])
+        self.assertNotIn("run watch", self.calls.read_text())
+
+    def test_starts_on_one_machine_take_turns(self):
+        import fcntl
+        import time
+        self.measures.parent.mkdir(parents=True, exist_ok=True)
+        with open(str(self.measures) + ".lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)   # another start holds the lock
+            env = {**os.environ, "PATH": "%s:%s" % (Path(self.tmp.name) / "bin", os.environ["PATH"]), "FAKE_GH_STATE": str(self.state),
+                   "FAKE_GH_CALLS": str(self.calls), "MAIN_BATCH_MEASURES": str(self.measures)}
+            proc = subprocess.Popen([sys.executable, str(SCRIPT), "dotfiles", "--find-tries", "2", "--find-wait", "0"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(1.5)
+            self.assertIsNone(proc.poll(), "it ran while another start held the lock")
+            self.assertFalse(self.calls.exists() and "workflow run" in self.calls.read_text())
+        out, err = proc.communicate(timeout=30)   # released: it goes on
+        self.assertEqual(proc.returncode, 0, out + err)
 
     def test_a_red_run_is_a_failure_line_and_exit_1(self):
         self.set(conclusion="failure")

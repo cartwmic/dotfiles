@@ -1745,7 +1745,10 @@ def unrelated_reason(name, spec, reds, pr):
     1. Each red is handled: an open pull request other than `pr` names it with a counted `Handles:` line (open_handlers; for a red that is itself a
        merge over another red, that red's handler counts: over_of).
     2. `pr`'s own newest run on its head, a pull_request run or one started by hand (workflow_dispatch), passed, and its `tests` job in it; with no run, kgate ran
-       commands on the head and its tree and each one's newest run exited 0.
+       commands on the head and its tree and each one's newest run exited 0. Whatever those commands are counts, and the pass line names each: this is the
+       pull request's own curated set ("we run manually curated tests sets per pr"), the same rule as the soft kit gate, and the gate reads it, it does not judge it.
+       A fixed command set would make a pull request run commands that test nothing it changes. What keeps a change out of the red's own code is rule 3 below, which
+       does not depend on the receipt; what the receipt shows is that the author's chosen checks passed on this head.
     3. `pr` changes no file of a failing suite (the suite folders named in the red's job log), no file the red commit changed, and no CI machinery file.
        A red whose failing suites the log does not name is not judged: that is a refusal.
     4. `pr`'s squash text carries `Merged-over: <sha>` for each red, so its own merge commit, red for the same cause, is cleared with them.

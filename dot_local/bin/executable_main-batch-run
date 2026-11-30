@@ -8,8 +8,11 @@ batch, and whoever merges the batch's last pull request runs this command. What 
 `--prs` names the pull requests the run covers, and a merge with no batch line after it shows up against `git log`. The command:
 
   1. appends a "batched main run started" line (before anything that can fail), creating the measures folder if it is missing;
-  2. reads the workflow's runs on main, starts the workflow on main by hand (`gh workflow run`), and finds the new run it made (a run id it did not
-     see before; the commit that run tested is the commit recorded);
+  2. reads main's head and the workflow's runs on main, starts the workflow on main by hand (`gh workflow run`), and finds the run it made: a run id it did
+     not see before, of main's head as read, the oldest such. GitHub does not say which run a dispatch made, so two starters at once cannot be told apart by
+     GitHub. Starts on this machine take turns (a lock beside the measures file, held from the read to the find, not during the wait). Starts from another
+     machine can still land in the same window: then more than one new run of that head appears, the line records how many (`candidates`), and the run
+     it names may be the other starter's. Both runs test the same commit, so the verdict recorded is that commit's either way; only the run URL can differ;
   3. waits for it (`gh run watch --exit-status --interval 60`, at most --timeout seconds, default 5400);
   4. appends one result line, whatever happened: what "batched main run", repo, workflow, head, prs, run (URL, or null) and result. result is the run's
      conclusion (success, failure, cancelled, ...) or one of: dispatch-refused (gh would not start it), no-run (no new run appeared), timeout (the wait
@@ -28,6 +31,7 @@ The measures file is MAIN_BATCH_MEASURES, else ~/.local/share/coordinator/workst
 Exit 0: the run passed. Exit 1: anything else (the result line says what). Exit 2: wrong usage. The way back: stop calling it; nothing else depends on it.
 """
 import argparse
+import fcntl
 import datetime
 import json
 import os
@@ -90,17 +94,23 @@ def main(argv=None):
         return 1
     code = 1
     try:
-        before = {r["databaseId"] for r in runs_of(repo, workflow)}
-        gh("workflow", "run", workflow, "-R", repo, "--ref", "main", result="dispatch-refused")
-        run = None
-        for attempt in range(args.find_tries):
-            new = [r for r in runs_of(repo, workflow) if r["databaseId"] not in before]
-            if new:
-                run = max(new, key=lambda r: r["databaseId"])
-                break
-            time.sleep(args.find_wait)
+        with open(path + ".lock", "w") as lock:   # starts on this machine take turns; the wait below does not hold it
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            main_head = gh("api", "repos/%s/branches/main" % repo, "--jq", ".commit.sha", result="error").stdout.strip()
+            before = {r["databaseId"] for r in runs_of(repo, workflow)}
+            gh("workflow", "run", workflow, "-R", repo, "--ref", "main", result="dispatch-refused")
+            run, new = None, []
+            for attempt in range(args.find_tries):
+                new = [r for r in runs_of(repo, workflow) if r["databaseId"] not in before and r["headSha"] == main_head]
+                if new:
+                    run = min(new, key=lambda r: r["databaseId"])   # the oldest: a later one is another starter's
+                    break
+                time.sleep(args.find_wait)
         if run is None:
-            raise Failed("no-run", "no new run of %s on %s appeared after the dispatch" % (workflow, repo))
+            raise Failed("no-run", "no new run of %s on %s at main's head %s appeared after the dispatch" % (workflow, repo, main_head[:7]))
+        row["candidates"] = len(new)
+        if len(new) > 1:
+            print("main-batch-run: %d new runs of main's head %s appeared; recording the oldest (%s)" % (len(new), main_head[:7], run["url"]), file=sys.stderr)
         row["head"], row["run"] = run["headSha"], run["url"]
         print("main-batch-run: %s %s on %s, run %s" % (workflow, repo, run["headSha"][:7], run["url"]), flush=True)
         try:

@@ -766,7 +766,9 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
   main holds. A curated apply leaves a row in the measures file with `"curated": true`, the pull requests and the receipts it relied on; so does a refusal that names a pull request
   (`"curated": false`, `refused_pr`).
   A red dotfiles main no longer holds a pull request (soft gate), and the routes that let a pull request merge as the pin fix or as unrelated to the red accept a green run
-  started by hand on its branch, or a green kgate receipt on its head, as well as a `pull_request` run.
+  started by hand on its branch, or a green kgate receipt on its head, as well as a `pull_request` run. The receipt is the pull request's own curated set: any commands kgate ran on
+  that head and tree, each one's newest run exiting 0, and the gate's line names them. It is not tied to a fixed command set, because the owner's rule is a curated set per
+  pull request; the route's other conditions (no change to a failing suite, to what the red commit changed, or to CI files) do not rest on the receipt.
 - It moves the chezmoi source checkout to that tested commit by fast-forward, never to the tip, and stops, leaving the checkout alone, when it is not on `main`, has
   uncommitted changes or has its own commits.
 - With paths it applies those paths only (each as itself, and a named directory also stands for the pending paths under it; the directories above a new one first; a script, named by the path `chezmoi status` shows,
