@@ -13,7 +13,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parents[1] / "dot_local/share/agent-harness/canonical/skills/status-page"
 SCRIPT = SKILL / "scripts" / "workflows_view.py"
-SCRATCH = Path(tempfile.mkdtemp(prefix="workflows-view-test-"))
+TESTS_HOME = Path.home() / ".cache" / "status-page-tests"  # test folders live in the home folder, not in /tmp
+TESTS_HOME.mkdir(parents=True, exist_ok=True)
+SCRATCH = Path(tempfile.mkdtemp(prefix="workflows-view-test-", dir=TESTS_HOME))
 
 # What the installed `workflows --database FILE list` printed on the real catalog (five runs, none active).
 REAL = {"operation": "list", "status": "completed", "result": [
