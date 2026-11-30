@@ -348,7 +348,13 @@ def check_settings(source, log):
 
 
 def wait_for_checks(source, pr, poll, log):
+    """Wait until every check on the PR has finished, and stop on a red one.
+    A PR that never gets a check (dotfiles runs its suite by hand only, since the pull-request trigger was removed) is not a hang: if gh reports
+    no checks on two polls in a row and none was ever seen, there is nothing to wait for and this passes through. The merge gates and the merge
+    still run, and the merge still names the head it read."""
     reported = None
+    seen = False
+    empty = 0
     while True:
         result = run(["gh", "pr", "checks", str(pr["number"]), "--json", "name,bucket"], "checks", cwd=source,
                      check=False)
@@ -358,6 +364,11 @@ def wait_for_checks(source, pr, poll, log):
             raise Stop("checks", "unreadable gh pr checks output: %s" % (result.stderr or result.stdout).strip())
         if not checks and result.returncode != 0 and "no checks reported" not in result.stderr:
             raise Stop("checks", (result.stderr or result.stdout).strip())
+        seen = seen or bool(checks)
+        empty = 0 if checks else empty + 1
+        if empty >= 2 and not seen:
+            log.record("checks", "ok", "no checks reported on two polls; nothing to wait for (dotfiles runs its suite by hand only)")
+            return
         pending = sorted(c["name"] for c in checks if c["bucket"] == "pending")
         if checks and not pending:
             red = sorted("%s (%s)" % (c["name"], c["bucket"]) for c in checks if c["bucket"] in ("fail", "cancel"))

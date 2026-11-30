@@ -751,6 +751,12 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
   applied and the command exits 1: wait, and run it again.
   When a pull request's run already passed the whole suite on the merged tree, main's run of that merge skips the suite (CI job `plan`, `scripts/ci-reuse.py`), so
   this wait is not the length of the suite. A merge onto a main that moved has another tree and gets the full run.
+  **While automatic CI is off** (`ci.yml` runs by hand only), nothing runs on main by itself, so a merge stays untested until someone starts a run: main gets one batched
+  run per merge batch, and whoever merges the batch's last pull request runs `main-batch-run dotfiles --prs N,N` (it starts `ci.yml` on main by hand, waits, and
+  appends one line to the measures file, `.../setup-design-sweep/fast-tests/m30/measures.jsonl`: those lines are the data for the "two reds in a week" change-course count).
+  `dotfiles-apply` already deploys the newest main commit that has a green run, a manual run included (`ci-main-status --tip dotfiles --contains` reads `push` and
+  `workflow_dispatch` runs), so a machine is brought to the newest batched run that passed, never to a merge nobody ran. Until that run finishes, `dotfiles-apply`
+  says `untested` and exits 1: wait for the batch run and run it again.
 - It moves the chezmoi source checkout to that tested commit by fast-forward, never to the tip, and stops, leaving the checkout alone, when it is not on `main`, has
   uncommitted changes or has its own commits.
 - With paths it applies those paths only (each as itself, and a named directory also stands for the pending paths under it; the directories above a new one first; a script, named by the path `chezmoi status` shows,

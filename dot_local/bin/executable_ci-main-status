@@ -34,7 +34,9 @@ apply); exit 1 no: no main commit has a finished green run, the newest one does 
 could not be read; exit 2 wrong usage (anything but --tip, one GitHub table repo and a SHA; a SHA that is no commit of the repo). Plain --tip says
 UNTESTED whenever the tip itself has no finished run, which a newer push causes by cancelling the tip's run; --contains is not tied to the tip: the newest
 green main commit is the answer, and a green commit that comes after SHA contains it. Pass the commit as it sits on main: after a squash merge that is the squash
-commit (`gh pr view N --json mergeCommit`), never the PR's own head, which main does not contain. Each call, a refused one too, appends one JSON line (action
+commit (`gh pr view N --json mergeCommit`), never the PR's own head, which main does not contain. Runs by hand (workflow_dispatch) count as well as pushes. While a repo's automatic CI is off, main is tested by one
+batched manual run per merge batch (`main-batch-run REPO`, started by whoever merges the batch's last pull request), so the newest green commit is the newest batched run
+that passed: --contains says no for a merge made after it, until the next batched run finishes. Each call, a refused one too, appends one JSON line (action
 "contains", verdict USAGE when refused) to the log below. An --owner-approved ask given with --contains is refused and leaves its line in owner-approved.jsonl.
 
 --pr N (only with --merge-gate and one REPO) is for the PR that fixes a red main (fab9b713 lets the revert or fix merge into

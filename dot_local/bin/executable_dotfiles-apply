@@ -10,6 +10,9 @@ after a merge, the pin bump tools, and (in a later change) the container start s
      (SHA: the commit as it sits on main; after a squash merge, the merge commit). With no --contains it asks for the newest tested commit that
      contains this checkout's base. If the gate says no (nothing tested contains it yet, or the newest tested commit does not), it applies
      nothing, says so, and exits 1: wait for the main run that covers your merge and run it again.
+     This deploys the NEWEST main commit with a green run, and a run started by hand counts (`workflow_dispatch` runs are read as well as `push`). While automatic CI is
+     off, that is the newest batched run (`main-batch-run dotfiles`, started by whoever merges a batch's last pull request): a merge made after it is untested, and this
+     command says `untested` until the next batched run passes.
   2. It moves the chezmoi source checkout to the tested commit it was given, by fast-forward only, and to no other. A checkout with
      uncommitted changes, or one that is not behind that commit, is left as it is and the run stops.
   3. It shows `chezmoi diff` and applies. With PATH arguments (destination paths: absolute, `~/...` or relative to your home; a script is named

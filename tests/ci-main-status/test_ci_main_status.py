@@ -1817,6 +1817,15 @@ class ContainsGreen(Fixture):
         self.assertEqual(rc, 0, out)
         self.assertIn(f"commit {self.c3}", out)
 
+    def test_a_green_run_started_by_hand_on_main_approves_its_commit_for_x(self):
+        # While automatic CI is off, the batched main run (main-batch-run) is a workflow_dispatch run, and it is the only run main has: it must count.
+        self.dotfiles_runs([run(2, self.c3, "success", age=2, event="workflow_dispatch"), run(1, self.c1, "success", age=1)])
+        rc, out, _ = self.ask(self.c2)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"commit {self.c3}", out)   # the newest green commit, here the by-hand run's, is the one to deploy
+        self.dotfiles_runs([run(2, self.c2, "success", age=2, event="workflow_dispatch"), run(1, self.c1, "success", age=1)])
+        self.assertEqual(self.ask(self.m)[0], 1)   # a merge made after the batched run stays untested until the next one
+
     def test_a_red_run_on_the_tip_does_not_hide_the_older_green_commit_that_contains_x(self):
         self.dotfiles_runs([run(2, self.c3, "failure", age=2), run(1, self.m, "success", age=1)])
         self.assertEqual(self.ask(self.c1)[0], 0)

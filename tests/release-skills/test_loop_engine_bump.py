@@ -82,6 +82,9 @@ if args[0] == "pr":
         sys.exit(0)
     pr = [p for p in prs if p["number"] == int(args[2])][0]
     if args[1] == "checks":
+        if state.get("no_checks"):  # as real gh on a PR that has no check: nothing on stdout, a line on stderr, exit 1
+            print("no checks reported on the 'loop-engine' branch", file=sys.stderr)
+            sys.exit(1)
         if state.get("move_head_after_checks"):  # someone pushes to the PR branch while the checks run
             tree = git("rev-parse", "refs/heads/%s^{tree}" % pr["head"])
             old = git("rev-parse", "refs/heads/%s" % pr["head"])
@@ -498,6 +501,26 @@ class BumpTests(Fixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("checks: waiting, 1 pending: tests", result.stdout)
         self.assertEqual(len(self.gh_calls("checks")), 3)
+
+    def no_checks_bump(self, **how):
+        """A PR that never gets a check, because dotfiles runs its suite by hand only. The old loop polled "no checks reported yet" until killed."""
+        self.world()
+        self.state.update(how)
+        self.save()
+        try:
+            result = subprocess.run([sys.executable, SCRIPT, "v1.0.0", "--source", self.checkout], env=self.env(), capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail("the bump is still waiting for checks that will never come")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        checks = [line for line in self.log_lines() if line["step"] == "checks"][-1]
+        self.assertIn("no checks reported on two polls", checks["detail"])
+        self.assertEqual(len(self.gh_calls("merge")), 1)   # the gates and the merge still ran
+
+    def test_a_pr_with_an_empty_check_list_is_not_waited_for_forever(self):
+        self.no_checks_bump(checks=[[]])
+
+    def test_a_pr_for_which_gh_reports_no_checks_is_not_waited_for_forever(self):
+        self.no_checks_bump(no_checks=True)
 
     # d2 -------------------------------------------------------------------------------------------
 

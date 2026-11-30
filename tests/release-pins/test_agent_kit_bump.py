@@ -88,6 +88,9 @@ if verb == "create":
     sys.exit(0)
 pr = [p for p in state["prs"] if p["number"] == int(args[2])][0]
 if verb == "checks":
+    if state.get("no_checks"):  # as real gh on a PR that has no check: nothing on stdout, a line on stderr, exit 1
+        print("no checks reported on the 'agent-kit-v1' branch", file=sys.stderr)
+        sys.exit(1)
     rounds = state["checks"]
     out(rounds.pop(0) if len(rounds) > 1 else rounds[0])
 if verb == "view" and "files" in args[-1]:  # the PR's changed files, read before anything is pushed
@@ -624,6 +627,25 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("already pins", self.first_run.stdout)
         self.assertEqual(self.sh("git", "--git-dir", self.origin, "log", "--format=%s", "-n", "3", pinned).count("pin %s %s" % (PACKAGE, NEW)), 1)
+
+    def no_checks_bump(self, **how):
+        """A PR that never gets a check, because dotfiles runs its suite by hand only. The old loop polled "no checks reported yet" until killed."""
+        self.world()
+        self.gh_state.write_text(json.dumps({"prs": [], "checks": [[{"name": "tests", "bucket": "pass"}]], **how}), encoding="utf-8")
+        try:
+            result = subprocess.run([sys.executable, str(SCRIPT), NEW, "--source", str(self.checkout)], env=self.env(), capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail("the bump is still waiting for checks that will never come")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        checks = [line for line in self.log_lines() if line["step"] == "checks"][-1]
+        self.assertIn("no checks reported on two polls", checks["detail"])
+        self.assertEqual(len([c for c in self.calls() if c.startswith("gh pr merge")]), 1)   # the gates and the merge still ran
+
+    def test_a_pr_with_an_empty_check_list_is_not_waited_for_forever(self):
+        self.no_checks_bump(checks=[[]])
+
+    def test_a_pr_for_which_gh_reports_no_checks_is_not_waited_for_forever(self):
+        self.no_checks_bump(no_checks=True)
 
     def test_the_checks_wait_for_github_to_report_the_pushed_head(self):
         self.world()
