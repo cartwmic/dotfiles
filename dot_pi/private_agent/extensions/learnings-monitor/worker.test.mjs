@@ -705,7 +705,7 @@ test("provider extension loadout supplies the selected route without loading the
 		await runner.close();
 		delete globalThis.__learningsObserverTestStream;
 		delete globalThis.__learningsObserverMonitorLoaded;
-		await fs.rm(root, { recursive: true, force: true });
+		await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 10 });
 	}
 });
 
@@ -776,7 +776,7 @@ export default function(pi) {
 		await runner.close();
 		delete globalThis.__learningsCompatGuardStream;
 		delete globalThis.__learningsCompatGuardInstalled;
-		await fs.rm(root, { recursive: true, force: true });
+		await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 10 });
 	}
 });
 
