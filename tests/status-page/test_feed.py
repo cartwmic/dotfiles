@@ -22,7 +22,9 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
-SCRATCH = Path(tempfile.mkdtemp(prefix="status-page-test-"))
+TESTS_HOME = Path.home() / ".cache" / "status-page-tests"  # test folders live in the home folder, not in /tmp (a shared volume with a limit)
+TESTS_HOME.mkdir(parents=True, exist_ok=True)
+SCRATCH = Path(tempfile.mkdtemp(prefix="status-page-test-", dir=TESTS_HOME))
 atexit.register(shutil.rmtree, SCRATCH, True)
 SKILL = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/status-page"
 sys.path.insert(0, str(SKILL / "scripts"))
