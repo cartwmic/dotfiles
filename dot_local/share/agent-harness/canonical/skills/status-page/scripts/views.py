@@ -33,7 +33,8 @@ SERVICE_ACCOUNT = "/var/run/secrets/kubernetes.io/serviceaccount"
 VIEW_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 KINDS = {"need", "corrected", "know", "decided", "done", "running", "waiting"}
 LINE_TEXT = ("ws", "time", "detail", "source")
-VARIABLES = {"COORDINATOR_STATE_DIR": os.path.join("~", ".local", "share", "coordinator"), "AGENT_KIT": os.path.join("~", ".local", "share", "agent-kit")}
+VARIABLES = {"COORDINATOR_STATE_DIR": os.path.join("~", ".local", "share", "coordinator"), "AGENT_KIT": os.path.join("~", ".local", "share", "agent-kit"),
+             "STATUS_PAGE_SKILL": os.path.dirname(os.path.dirname(os.path.abspath(__file__)))}  # the skill's own folder, where views.json and scripts/ are
 
 
 def parse_ts(text):

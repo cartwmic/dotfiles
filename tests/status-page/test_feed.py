@@ -61,6 +61,20 @@ if not os.path.exists(path):
 sys.stdout.write(open(path).read())
 '''
 # The kit's `views` command, as far as the feed uses it: --source command:ID:PROGRAM [ARG ...] ... --timeout-ms N, one JSON document out.
+FAKE_WORKFLOWS = """#!%(py)s
+# the installed `workflows`: `--database FILE list` prints what the test put in fix/workflows-list.json (no runs by default), and records the call
+import json, os, sys
+fix = os.environ["FAKE_FIX"]
+with open(os.path.join(fix, "calls-workflows"), "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+mode = open(os.path.join(fix, "workflows-mode")).read() if os.path.exists(os.path.join(fix, "workflows-mode")) else "ok"
+if mode == "fail":
+    sys.stderr.write("catalog is locked\\n")
+    sys.exit(1)
+path = os.path.join(fix, "workflows-list.json")
+print(open(path).read() if os.path.exists(path) else json.dumps({"operation": "list", "status": "completed", "result": []}))
+"""
+
 FAKE_COMPOSER = '''#!%(py)s
 import json, os, subprocess, sys, datetime
 fix = os.environ["FAKE_FIX"]
@@ -175,7 +189,7 @@ class Rig:
         shutil.copytree(SKILL, self.skill, ignore=shutil.ignore_patterns("page", "__pycache__"))
         self.feed_path = self.skill / "scripts" / "feed.py"
         for path, text in ((self.dir / "coord" / "pane-bin" / "ledger", FAKE_VIEW), (self.dir / "bin" / "other", FAKE_VIEW), (self.dir / "bin" / "gh", FAKE_GH),
-                           (self.dir / "kit" / "bin" / "views.stub", FAKE_COMPOSER)):
+                           (self.dir / "kit" / "bin" / "views.stub", FAKE_COMPOSER), (self.dir / "kit" / "bin" / "workflows", FAKE_WORKFLOWS)):
             path.write_text(text % {"py": sys.executable})
             path.chmod(0o755)
         self.server = Storage()
@@ -186,7 +200,7 @@ class Rig:
         (self.dir / "tmpvol").mkdir()
         self.env = {"PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "HOME": str(self.home), "XDG_STATE_HOME": str(self.state), "FAKE_FIX": str(self.fix),
                     "COORDINATOR_STATE_DIR": str(self.dir / "coord"), "AGENT_KIT": str(self.dir / "kit"), "STATUS_PAGE_PROC": str(self.dir / "proc"),
-                    "STATUS_PAGE_POD": str(self.fix / "pod.json"), "STATUS_PAGE_TMP": str(self.dir / "tmpvol"), "STATUS_PAGE_TMP_LIMIT": "100000",
+                    "STATUS_PAGE_POD": str(self.fix / "pod.json"), "STATUS_PAGE_TMP": str(self.dir / "tmpvol"), "WORKFLOWS_DATABASE": str(self.dir / "catalog.db"), "STATUS_PAGE_TMP_LIMIT": "100000",
                     "STATUS_PAGE_BASE": f"http://127.0.0.1:{self.server.server_port}", "STATUS_PAGE_ID": "page1"}
 
     def put(self, name, value):
@@ -407,7 +421,8 @@ class FeedTest(unittest.TestCase):
         rig.once()
         self.assertEqual((rig.log()[-1]["route"], rig.lines), ("composer", direct), "the same lines either way")
         sources = json.loads(rig.calls("composer-calls")[-1])
-        self.assertEqual(sources, ["--source", f"command:ledger:{rig.dir / 'coord' / 'pane-bin' / 'ledger'}", "view", "--json", "--timeout-ms", "8000"])
+        self.assertEqual(sources, ["--source", f"command:ledger:{rig.dir / 'coord' / 'pane-bin' / 'ledger'}", "view", "--json", "--source", "command:workflows:python3", "-I",
+                                   str(rig.skill / "scripts" / "workflows_view.py"), "--timeout-ms", "8000"])
         for mode in ("exit", "junk"):
             rig.composer(mode)
             rig.once()
@@ -437,11 +452,11 @@ class FeedTest(unittest.TestCase):
         rig.view([ask(1)])
         rig.once()
         log = rig.log()[-1]
-        self.assertEqual(log["views_pending"], ["workflows", "board"], "said in the log, not on the page")
-        self.assertEqual([v["id"] for v in rig.page("page1", "views")["views"]], ["ledger", "host"])
+        self.assertEqual(log["views_pending"], ["board"], "said in the log, not on the page")
+        self.assertEqual([v["id"] for v in rig.page("page1", "views")["views"]], ["ledger", "workflows", "host"])
         self.assertEqual(rig.feed("--off", "ledger").returncode, 0)
         rig.once()
-        self.assertEqual((list(rig.lines), rig.log()[-1]["views_off"], [v["id"] for v in rig.page("page1", "views")["views"]]), ([], ["ledger"], ["host"]))
+        self.assertEqual((list(rig.lines), rig.log()[-1]["views_off"], [v["id"] for v in rig.page("page1", "views")["views"]]), ([], ["ledger"], ["workflows", "host"]))
         self.assertEqual(len(rig.calls("calls-ledger")), 1, "a view that is off is not read")
         self.assertEqual(rig.feed("--off", "nosuch").returncode, 2)
         self.assertEqual(rig.feed("--on", "ledger").returncode, 0)
@@ -457,7 +472,7 @@ class FeedTest(unittest.TestCase):
         self.assertEqual(rig.once().returncode, 0)
         main = rig.page("page1", "views")
         base = f"http://127.0.0.1:{rig.server.server_port}"
-        self.assertEqual((main["v"], [v["id"] for v in main["views"]]), (1, ["ledger", "other", "host"]))
+        self.assertEqual((main["v"], [v["id"] for v in main["views"]]), (1, ["ledger", "other", "workflows", "host"]))
         ledger = main["views"][0]
         self.assertEqual({k: ledger[k] for k in ("title", "ok", "lines", "address", "back")},
                          {"title": "Ledger", "ok": True, "lines": 2, "address": f"{base}/a/pageL", "back": ledger["back"]})
@@ -792,13 +807,13 @@ class FeedTest(unittest.TestCase):
         self.assertEqual({k: line[k] for k in ("script", "action", "outcome", "exit", "lines", "by_kind", "by_tag", "check_failed", "gh_calls", "marked", "route", "views", "views_pending", "views_off")},
                          {"script": "feed.py", "action": "once", "outcome": "ok", "exit": 0, "lines": 4, "by_kind": {"done": 1, "know": 1, "need": 2},
                           "by_tag": {"reported": 1, "seen": 3}, "check_failed": 1, "gh_calls": 1, "marked": 1, "route": "direct",
-                          "views": {"host": {"ok": True, "lines": 0}, "ledger": {"ok": True, "lines": 4}}, "views_pending": ["workflows", "board"], "views_off": []})
+                          "views": {"host": {"ok": True, "lines": 0}, "ledger": {"ok": True, "lines": 4}, "workflows": {"ok": True, "lines": 0}}, "views_pending": ["board"], "views_off": []})
         self.assertIsInstance(line["duration_s"], float)
 
     def test_views_json_is_the_shape_the_page_and_the_feed_share(self):
         entries = views_module.load_views(SKILL / "views.json")
         self.assertEqual([e["id"] for e in entries], ["ledger", "workflows", "board", "host"])
-        self.assertEqual({e["id"] for e in entries if e.get("pending")}, {"workflows", "board"}, "a view whose command does not exist yet is marked pending")
+        self.assertEqual({e["id"] for e in entries if e.get("pending")}, {"board"}, "a view whose command does not exist yet is marked pending")
         self.assertTrue(next(e for e in entries if e["id"] == "host")["builtin"])
         for e in entries:
             self.assertRegex(e["back"], rf"feed\.py --off {e['id']}$")
