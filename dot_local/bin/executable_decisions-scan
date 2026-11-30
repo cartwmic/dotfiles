@@ -14,8 +14,9 @@ What it does. Nothing runs unless the record's last `Decisions:` line is `none` 
 and is not reported again. Exit 0: nothing to report, or not run (the reason is printed). Exit 1: at least one choice with a verified quote; each is printed with the fix: log it with `ledger decide`
 and put the id on the `Decisions:` line, or add `Not material, not logged: <the choice and why>` under a `Decisions in words` heading. Exit 2: it could not run (no model, no gh, too large, bad
 answer); callers go on, as review-intent does for any broken check. Every run appends one JSON line to $XDG_STATE_HOME/decisions-scan/log.jsonl (else ~/.local/state/decisions-scan/log.jsonl): pr, outcome (flagged, clear, skipped, failed), flagged, declared
-(the `Not material, not logged` items in the record). A `flagged` run followed by a later run of the same PR that is `skipped` (ids now on the line) or `clear` with `declared` above 0 is a flag that was cleared;
-the second kind is the one that says the flag was not material. If over half of the first 20 flagged PRs clear that way, the refusal is demoted to a note (review-intent prints it and goes on).
+(the `Not material, not logged` items in the record). review-intent's own log line says `decisions_scan: warned` for the same run. review-intent warns on a flag and goes on; it does not refuse. A flag is confirmed when a later run of the same PR is `skipped`
+(ids now on the Decisions line: the builder logged the choice) or the PR's review raises a decision-log finding; it is not confirmed when a later run is `clear` with `declared` above 0 (the builder called it not
+material) and the review raises nothing. review-intent becomes a refusal (exit 3) once at least half of the logged flags are confirmed.
 
 Environment. DECISIONS_SCAN_JUDGE: the command that reads the prompt on stdin and prints the answer (default: `claude -p` on Sonnet 5.5 with no tools, the Reviewer seat's cheaper sibling).
 DECISIONS_SCAN_BRIEF: the reviewer brief to read the definition from (default ~/.local/share/agent-harness/reviewer-brief.md). AGENT_TRACES_DIR: where the record is (as review-intent reads it).

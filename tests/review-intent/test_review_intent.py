@@ -842,17 +842,19 @@ console.log(JSON.stringify({ firsts: blocks.map((b) => b.split('\\n')[0]), skipp
             if text:
                 (self.dir / name).write_text(text, encoding="utf-8")
 
-    def test_a_scan_that_names_a_choice_refuses_the_review(self):
+    def test_a_scan_that_names_a_choice_warns_and_the_review_goes_on(self):
         self.pr_with_decision()
-        self.scan_stub(1, "decisions-scan: the record says `Decisions: none`, but a fresh read of the change finds 1 material choice\n  choice 1: x\n")
+        self.scan_stub(1, "decisions-scan: the record says `Decisions: none`, but a fresh read of the change finds 1 material choice\n  choice 1: x\n  fix: log it or declare it\n")
         r = self.run_script(None, "--pr", "cartwmic/coordinator#930")
-        self.assertEqual(r.returncode, 3, r.stderr)
-        self.assertEqual(r.stdout, "")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("## Owner intent", r.stdout)  # the block is printed as it would be without the scan
+        self.assertNotIn("choice 1", r.stdout)
+        self.assertIn("warning: decisions-scan finds a material choice the record leaves out", r.stderr)
         self.assertIn("choice 1: x", r.stderr)
-        self.assertIn("material choice the record leaves out", r.stderr)
+        self.assertIn("fix: log it or declare it", r.stderr)
         self.assertEqual((self.dir / "sargs").read_text(encoding="utf-8").strip(), "--pr cartwmic/coordinator#930")
         (row,) = self.log_rows()
-        self.assertEqual((row["outcome"], row["exit"], row["decisions_scan"]), ("refused", 3, "flagged"))
+        self.assertEqual((row["outcome"], row["exit"], row["decisions_scan"]), ("done", 0, "warned"))
 
     def test_a_clear_scan_lets_the_review_go_on(self):
         self.pr_with_decision()
