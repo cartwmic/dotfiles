@@ -330,8 +330,8 @@ if [ "$stop" = 1 ]; then
         sleep 0.2 || :
     done
     # The last word comes from the process group, not from ps: a ps that failed (no fork to run it, a signal) lists nothing, and that read as "nothing
-    # is running", so the loops above ended without a KILL and the job went on holding the pipes and the lock. The leader is not yet reaped, so
-    # its pid is still the group's id, and nothing else can have it.
+    # is running", so the loops above ended without a KILL and the job went on holding the pipes and the lock. The group's id is the leader's pid,
+    # and it stays the group's while any member of the group lives, so no other process can have it.
     killgroup "$child" KILL
     wait "$child" 2>/dev/null || true
     if anyrunning; then log "stopped by a signal, but some process of the job is still alive and keeps the lock"
