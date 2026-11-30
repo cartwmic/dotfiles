@@ -1198,6 +1198,12 @@ class Heavy(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsNone(check(text, container=True))
 
+    def test_a_refusal_tells_the_agent_which_single_python_tests_it_may_run_here(self):
+        hint = "One Python test while editing is fine here: `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
+        self.assertIn(hint, check("python3 -m unittest discover", container=True))   # the pod's refusal
+        outside = bash_rules.refusal("python3 -m unittest discover", bash_rules.Context(**dict(ctx()._asdict(), platform="linux")))
+        self.assertIn(hint, outside[1])                                              # personal Linux outside the pod: the heavy-gate refusal
+
     def test_the_matched_name_is_a_fixed_spelling_never_the_directory_or_pattern_typed(self):
         for text in ("python3 -m unittest discover -s tests/secret-dir -p 'tok_*.py'", "pytest tests/secret-dir -p tok_plugin", "python3 -m unittest tests.secret-dir"):
             with self.subTest(text=text):
