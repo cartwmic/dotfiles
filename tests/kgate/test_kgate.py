@@ -417,6 +417,9 @@ class NodeCache(unittest.TestCase):
         self.root = self.tmp / "cache"
         self.root.mkdir()
         self.fds = []
+        # Entry times count back from an hour ahead of the real clock. An entry's ctime (set when the test makes it) and the atime a listing sets are the real now,
+        # and a tree's use is the newest of mtime, atime and ctime; times in the future keep every entry's age above both, whatever the clock or its tie-breaks do.
+        self.epoch = time.time() + 3600
 
     def lock(self):
         fd = os.open(str(self.root / K.CACHE_LOCK), os.O_RDWR | os.O_CREAT, 0o666)
@@ -429,7 +432,7 @@ class NodeCache(unittest.TestCase):
         path = self.root / rel
         path.mkdir(parents=True)
         (path / "blob").write_bytes(b"x" * kib * 1024)
-        t = time.time() - age
+        t = self.epoch - age
         for each in (path / "blob", path):
             os.utime(each, (t, t))
         return path
@@ -461,7 +464,7 @@ class NodeCache(unittest.TestCase):
 
     def test_a_recently_used_file_keeps_its_whole_entry_young(self):
         a, b = self.entry("u1000/home/a", 3000), self.entry("u1000/home/b", 2000)
-        t = time.time()
+        t = self.epoch
         os.utime(a / "blob", (t, t))   # a's old directory, but a file in it was just used
         K.trim_cache(str(self.root), self.size(a), self.lock())
         self.assertEqual((a.exists(), b.exists()), (True, False))

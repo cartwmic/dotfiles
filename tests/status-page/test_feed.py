@@ -742,16 +742,18 @@ class FeedTest(unittest.TestCase):
         put("a:2000-bbb", {"a": "save_failed", "n": 1, "at": 1764000001000})
         put("a:3000-ccc", "not json")
         put("a:4000-ddd", {"a": "rm -rf", "n": 1, "at": 1})
+        put("a:5000-eee", {"a": "copy", "n": 2, "at": 1764000002000})
+        put("a:6000-fff", {"a": "copy_failed", "n": 1, "at": 1764000003000})
         put("m:ledger:ask:1", {"r": "x", "n": 1})
         self.assertEqual(rig.once().returncode, 0)
         page = [r for r in rig.log() if r["script"] == "page"]
-        self.assertEqual([(r["action"], r["outcome"], r["count"]) for r in page], [("seen", "ok", 3), ("save_failed", "failed", 1), ("unreadable", "failed", 1), ("unreadable", "failed", 1)])
+        self.assertEqual([(r["action"], r["outcome"], r["count"]) for r in page], [("seen", "ok", 3), ("save_failed", "failed", 1), ("unreadable", "failed", 1), ("unreadable", "failed", 1), ("copy", "ok", 2), ("copy_failed", "failed", 1)])
         self.assertEqual(page[0]["at"], "2025-11-24T16:00:00Z")
-        self.assertEqual(rig.log()[-1]["page_actions"], 4)
+        self.assertEqual(rig.log()[-1]["page_actions"], 6)
         self.assertEqual([k for k in rig.server.data if k.startswith("a:")], [], "each record is removed once it is logged")
         self.assertIn("m:ledger:ask:1", rig.server.data, "marks are left alone")
         self.assertEqual(rig.once().returncode, 0)
-        self.assertEqual(len([r for r in rig.log() if r["script"] == "page"]), 4)
+        self.assertEqual(len([r for r in rig.log() if r["script"] == "page"]), 6)
 
     def test_revisions(self):
         rig = self.rig

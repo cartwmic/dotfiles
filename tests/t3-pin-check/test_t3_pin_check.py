@@ -117,6 +117,24 @@ class Inbox(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             self.wfile.write(b'{"ok":true,"id":1,"duplicate":false}\n')
 
 
+_GITEA = []
+_REPOS = {}
+
+
+def gitea_server():
+    """One in-process Gitea for the whole run: a test only resets FakeGitea's state, so none pays a server, a thread and a 0.5 s shutdown poll."""
+    if not _GITEA:
+        server = HTTPServer(("127.0.0.1", 0), FakeGitea)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        _GITEA.append(server)
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+        unittest.addModuleCleanup(stop)
+    return _GITEA[0]
+
+
 class Case(unittest.TestCase):
     host = OLD          # what the stand-in `t3 --version` prints
     dotfiles_pin = OLD
@@ -126,11 +144,8 @@ class Case(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
-        self.gitea = HTTPServer(("127.0.0.1", 0), FakeGitea)
+        self.gitea = gitea_server()
         FakeGitea.open_prs, FakeGitea.created, FakeGitea.fail_post = [], [], False
-        threading.Thread(target=self.gitea.serve_forever, daemon=True).start()
-        self.addCleanup(self.gitea.server_close)
-        self.addCleanup(self.gitea.shutdown)
         self.env = {
             "PATH": "%s:%s" % (self.dir / "bin", os.environ["PATH"]),
             "HOME": str(self.dir / "home"), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
@@ -142,10 +157,7 @@ class Case(unittest.TestCase):
         write_exec(self.dir / "bin/gh", FAKE_GH)
         write_exec(self.dir / "bin/pr-record", FAKE_PR_RECORD)
         (self.dir / "gh.log").write_text("")
-        self.dotfiles = self.make_repo("dotfiles", GITHUB_URL, {".chezmoidata.toml": (HERE / "chezmoidata.fixture.toml").read_text()},
-                                       lambda t: self.retoml(t, self.dotfiles_pin))
-        self.steward = self.make_repo("steward", GITEA_URL, {"Dockerfile": (HERE / "Dockerfile.fixture").read_text()},
-                                      lambda t: self.redocker(t, self.steward_pin))
+        self.dotfiles, self.steward = self.copy_repos()
         self.release(NEW, NEW_X64, NEW_ARM)
 
     def set_host(self, version):
@@ -174,10 +186,30 @@ class Case(unittest.TestCase):
         text = re.sub(r"(amd64\) t3_arch=x64; t3_sha256=)[0-9a-f]{64}", r"\g<1>" + x64, text)
         return re.sub(r"(arm64\) t3_arch=arm64; t3_sha256=)[0-9a-f]{64}", r"\g<1>" + arm, text)
 
-    def make_repo(self, name, url, files, transform):
-        bare = self.dir / (name + ".git")
+    def copy_repos(self):
+        """This test's own copy of the two repos (bare origin and clone each), made once per pair of pins and then copied: the clone's one path, its insteadOf line, is rewritten."""
+        key = (self.dotfiles_pin, self.steward_pin)
+        if key not in _REPOS:
+            held = tempfile.TemporaryDirectory()
+            unittest.addModuleCleanup(held.cleanup)
+            base = Path(held.name)
+            self.make_repo(base, "dotfiles", GITHUB_URL, {".chezmoidata.toml": (HERE / "chezmoidata.fixture.toml").read_text()},
+                           lambda t: self.retoml(t, self.dotfiles_pin))
+            self.make_repo(base, "steward", GITEA_URL, {"Dockerfile": (HERE / "Dockerfile.fixture").read_text()},
+                           lambda t: self.redocker(t, self.steward_pin))
+            _REPOS[key] = base
+        base = _REPOS[key]
+        for name in ("dotfiles", "steward"):
+            shutil.copytree(base / (name + ".git"), self.dir / (name + ".git"), symlinks=True)
+            shutil.copytree(base / name, self.dir / name, symlinks=True)
+            config = self.dir / name / ".git/config"
+            config.write_text(config.read_text().replace(str(base / (name + ".git")), str(self.dir / (name + ".git"))))
+        return self.dir / "dotfiles", self.dir / "steward"
+
+    def make_repo(self, base, name, url, files, transform):
+        bare = base / (name + ".git")
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-        clone = self.dir / name
+        clone = base / name
         subprocess.run(["git", "init", "-q", "-b", "main", str(clone)], check=True)
         for key, value in (("user.name", "t"), ("user.email", "t@example.test")):
             git(clone, "config", key, value)

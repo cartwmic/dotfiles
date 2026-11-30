@@ -51,6 +51,12 @@ case "$*" in
   *) exit 1 ;;
 esac
 '''
+# grep: the helper skips itself on WSL by grepping /proc/version for "microsoft". Whatever kernel runs this suite must not decide that (a pod on a WSL node
+# has it and the helper then exits 0 having done nothing): the helper's /proc/version is $T/proc-version, an ordinary Linux line unless a test writes another.
+GREP = '''#!/bin/sh
+for a; do shift; case "$a" in /proc/version) set -- "$@" "$T/proc-version" ;; *) set -- "$@" "$a" ;; esac; done
+exec /usr/bin/grep "$@"
+'''
 OP = '#!/bin/sh\nprintf "s3cret"\n'
 RUSTDESK = '''#!/bin/sh
 echo "rustdesk $1" >> "$T/calls"
@@ -66,7 +72,7 @@ def script(path, data):
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("python3"), "chezmoi and python3 are required")
 class RustdeskLinux(unittest.TestCase):
-    def run_helper(self, template=HELPER, delay=0):
+    def run_helper(self, template=HELPER, delay=0, proc_version="Linux version 6.1.0-test (builder@example) #1 SMP\n"):
         tmp = tempfile.TemporaryDirectory(prefix="rustdesk-test-")
         self.addCleanup(tmp.cleanup)
         t = Path(tmp.name)
@@ -74,7 +80,8 @@ class RustdeskLinux(unittest.TestCase):
         bin_.mkdir()
         home.mkdir()
         (t / "calls").write_text("")
-        for name, text in (("sudo", SUDO), ("systemctl", SYSTEMCTL), ("pgrep", PGREP), ("op", OP), ("rustdesk", RUSTDESK)):
+        (t / "proc-version").write_text(proc_version)
+        for name, text in (("grep", GREP), ("sudo", SUDO), ("systemctl", SYSTEMCTL), ("pgrep", PGREP), ("op", OP), ("rustdesk", RUSTDESK)):
             (bin_ / name).write_text(text)
             (bin_ / name).chmod(0o755)
         helper = t / "configure_rustdesk.sh"
@@ -95,6 +102,12 @@ class RustdeskLinux(unittest.TestCase):
         self.assertTrue(enable < polls[0] < polls[-1] < password, calls)
         self.assertIn("sudo systemctl restart rustdesk.service", calls)   # the existing restart at the end stays
         self.assertIn("applied permanent password", done.stderr)
+
+    def test_inside_wsl_the_helper_skips_and_touches_nothing(self):
+        done, calls = self.run_helper(proc_version="Linux version 5.15.0-microsoft-standard-WSL2 (root@build) #1 SMP\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("skipping RustDesk configuration inside WSL", done.stderr)
+        self.assertEqual(calls, [])
 
     def test_a_service_that_never_runs_fails_with_a_bound_and_a_pointer_not_a_hang(self):
         done, calls = self.run_helper(delay=10 ** 6)

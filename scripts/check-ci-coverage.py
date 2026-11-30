@@ -9,7 +9,7 @@ anywhere under ROOT (default: the repository root), apart from .git, node_module
 
 What CI runs is read from the runner itself, not from a second list:
   scripts/ci-linux.sh      the `scripts/ci-par.py` arguments (SUITE[:PATTERN] and --per-test DIR), the DIR of a `scripts/ci-par.py --shards N DIR`, every
-                           `python3 -m unittest discover -s DIR [-p PATTERN]`, and every file named on a `node ... --test FILE ...` line
+                           `python3 -m unittest discover -s DIR [-p PATTERN]`, and every file named on a `node ... --test FILE ...` or `bun test FILE ...` line
   .github/workflows/ci.yml every `python3 -m unittest discover -s DIR [-p PATTERN]` (the macOS job)
 A suite runs the files `unittest discover` finds there: PATTERN (default test*.py) in DIR and in each package below it (a folder with an
 __init__.py), the way unittest finds them (a file whose name is not an importable module name, such as test-x.py, is not found). A command that is
@@ -95,7 +95,7 @@ def runner_specs(root):
             specs.append((m.group(1), m.group(2) or "test*.py"))
     nodes = []
     for line in sh.replace("\\\n", " ").splitlines():  # a command continued with a backslash is one line
-        if re.search(r"\bnode\b.*--test\b", line):
+        if re.search(r"\bnode\b.*--test\b|\bbun test\b", line):
             nodes += [t for t in line.split() if JS_TEST.match(os.path.basename(t))]
     return specs, nodes
 

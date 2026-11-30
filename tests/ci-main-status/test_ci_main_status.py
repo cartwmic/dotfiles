@@ -5,15 +5,25 @@ head, commits/SHA is `git rev-list --parents -n 1`, the commit and its parents t
 lists oldest first with GitHub's status, ahead_by and cap. Each test states one row of the exit-code table in
 the script's docstring.
 """
+import atexit
+import contextlib
 import datetime
+import hashlib
+import io
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import traceback
 import unittest
+import warnings
+import zlib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -218,11 +228,231 @@ def git(path, *args):
                           capture_output=True, text=True, check=True, env=GIT_ENV).stdout.strip()
 
 
-def commit(path, msg, when=None):
-    """A commit on the checked-out branch, dated COMMIT_TIME unless `when` (an ISO time) says otherwise."""
+def commit_with_git(path, msg, when=None):
+    """A commit on the checked-out branch made by git itself, dated COMMIT_TIME unless `when` (an ISO time) says otherwise."""
     env = {**GIT_ENV, "GIT_AUTHOR_DATE": when or COMMIT_TIME, "GIT_COMMITTER_DATE": when or COMMIT_TIME}
     subprocess.run(["git", "-C", str(path), "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-q", "-m", msg], capture_output=True, text=True, check=True, env=env)
-    return git(path, "rev-parse", "HEAD")
+    return head_sha(path)
+
+
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def commit(path, msg, when=None):
+    """The commit `git commit --allow-empty -m MSG` makes on the checked-out branch (unless a file is staged, every fixture commit is empty; then git makes it), dated COMMIT_TIME unless `when` (an ISO
+    time) says otherwise: written as git's own loose object and branch file, with no git start. Some tests make hundreds of commits, and a git start is
+    most of what each cost. CommitWrittenByHand below requires the same hash as git gives."""
+    index = Path(path) / ".git" / "index"
+    if index.exists() and int.from_bytes(index.read_bytes()[8:12], "big"):   # the index header's entry count: a file is staged (a test added one), and the tree is git's to work out
+        return commit_with_git(path, msg, when)
+    stamp = datetime.datetime.fromisoformat(when or COMMIT_TIME)
+    offset = stamp.utcoffset().total_seconds() if stamp.utcoffset() else 0
+    zone = f"{'+' if offset >= 0 else '-'}{int(abs(offset)) // 3600:02d}{int(abs(offset)) % 3600 // 60:02d}"
+    who = f"t <t@example.invalid> {int(stamp.timestamp())} {zone}"
+    lines = [line.rstrip() for line in msg.split("\n")]   # git's cleanup of a -m message: trailing blanks off, runs of blank lines folded, none at either end
+    folded = [line for i, line in enumerate(lines) if line or (i and lines[i - 1])]
+    message = "\n".join(folded).strip("\n") + "\n"
+    git_dir = Path(path) / ".git"
+    head = (git_dir / "HEAD").read_text().strip()
+    try:
+        parents = [head_sha(path)]
+    except (OSError, AssertionError):   # the first commit of a branch with none yet
+        parents = []
+    body = "".join([f"tree {EMPTY_TREE}\n", *(f"parent {p}\n" for p in parents), f"author {who}\n", f"committer {who}\n\n", message]).encode()
+    raw = b"commit %d\0" % len(body) + body
+    sha = hashlib.sha1(raw).hexdigest()
+    target = git_dir / "objects" / sha[:2] / sha[2:]
+    if not target.exists():
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(zlib.compress(raw))
+        target.chmod(0o444)
+    ref = git_dir / head[5:] if head.startswith("ref: ") else git_dir / "HEAD"
+    ref.parent.mkdir(parents=True, exist_ok=True)
+    ref.write_text(sha + "\n")
+    return sha
+
+
+def head_sha(path):
+    """What `git rev-parse HEAD` says for a repository on a branch, read from its files: no git start."""
+    git_dir = Path(path) / ".git"
+    head = (git_dir / "HEAD").read_text().strip()
+    if not head.startswith("ref: "):
+        return head
+    ref = head[5:]
+    if (git_dir / ref).exists():
+        return (git_dir / ref).read_text().strip()
+    for line in (git_dir / "packed-refs").read_text().splitlines():
+        if line.endswith(" " + ref):
+            return line.split()[0]
+    raise AssertionError(f"no commit on {ref} in {path}")
+
+
+# -- running the gate (and the fake gh) in this process
+# Each test used to start the script as a new Python, and the script started the fake gh as another new Python for every gh call it made (some tests make
+# dozens). Starting Python is most of what the suite cost. Now the script's own source is compiled once and run in this process, with this test's
+# environment and arguments, and a call to the fake `gh` is answered by the same fake source run in this process too. The fake is still the one
+# GH_FAKE text, written to each test's bin folder as before; a test that puts a different `gh` first on its PATH (or none) still gets that one, started
+# for real. A step the script runs that is not gh (git, the ledger, agent-traces, pr-body-check) is always a real start. KitRealStart below runs the
+# script and the fake gh as real processes and requires the same answer. CI_MAIN_STATUS_REAL_STARTS=1 gives every test the real starts, as before.
+REAL_STARTS = bool(os.environ.get("CI_MAIN_STATUS_REAL_STARTS"))
+_GATE_CODE = {}
+_FAKE_GH_CODE = compile(GH_FAKE, "fake-gh", "exec")
+
+
+def _compiled(path):
+    text = Path(path).read_text()
+    cached = _GATE_CODE.get(str(path))
+    if cached is None or cached[0] != text:
+        cached = _GATE_CODE[str(path)] = (text, compile(text, str(path), "exec"))
+    return cached[1]
+
+
+@contextlib.contextmanager
+def _process_state(argv, env, timeout):
+    """This process looking like a fresh one started with `argv` and `env`: restored whatever the code under it does."""
+    saved = (dict(os.environ), sys.argv, sys.stdin)
+    os.environ.clear()
+    os.environ.update(env)
+    sys.argv = argv
+    sys.stdin = io.StringIO("")
+    armed = timeout and threading.current_thread() is threading.main_thread()
+    if armed:
+        def expired(*_):
+            raise subprocess.TimeoutExpired(argv, timeout)
+        old_handler = signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, timeout)
+    try:
+        yield
+    finally:
+        if armed:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old_handler)
+        os.environ.clear()
+        os.environ.update(saved[0])
+        sys.argv, sys.stdin = saved[1], saved[2]
+
+
+def _exec(code, name, argv, env, timeout):
+    """Run compiled `code` as `python argv[0] argv[1:]` would, in this process: (exit code, stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    rc = 0
+    with _process_state(argv, env, timeout), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), warnings.catch_warnings():
+        warnings.simplefilter("ignore")   # a fresh Python prints none of the test runner's warnings (the fake gh leaves its fixture file to be closed by the collector)
+        try:
+            exec(code, {"__name__": "__main__", "__file__": argv[0]})
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+            if isinstance(e.code, str):
+                print(e.code, file=err)
+        except subprocess.TimeoutExpired:
+            raise
+        except BaseException:
+            traceback.print_exc(file=err)
+            rc = 1
+    return rc, out.getvalue(), err.getvalue()
+
+
+def _is_the_standard_fake(env):
+    found = shutil.which("gh", path=(env or os.environ).get("PATH"))
+    try:
+        return found is not None and Path(found).read_text() == GH_FAKE
+    except OSError:
+        return False
+
+
+_GIT_ANSWERS = {}
+_IN_FAKE_GH = [False]
+
+
+def _repo_state(path):
+    """Every file that says what a repository's names point at, read as text: two states with the same text answer every read-only git question the same."""
+    git_dir = Path(path) / ".git"
+    parts = []
+    for name in ("HEAD", "packed-refs"):
+        try:
+            parts.append((git_dir / name).read_text())
+        except OSError:
+            parts.append(None)
+    for base, _, files in os.walk(git_dir / "refs"):
+        for f in sorted(files):
+            parts.append((str(Path(base).relative_to(git_dir)), f, (Path(base) / f).read_text()))
+    return repr(parts)
+
+
+def _cached_git_read(real_run, argv, args, kw):
+    """The fake gh asks git the same questions of a repository again and again (a commit's message, its parents, its tree), and every test's repository starts as a
+    copy of the same one. A read-only `git -C PATH ...` is run once for each question, each state of the repository's refs and each state of the objects it
+    names: commits and trees are named by hash, so while the refs say the same and every hash in the question is an object the repository holds, the answer
+    cannot change, whichever test's copy is asked."""
+    if not (argv[:2] == ["git", "-C"] and len(argv) > 3 and argv[3] in ("log", "rev-list", "rev-parse", "merge-base")):
+        return real_run(argv, *args, **kw)
+    git_dir = Path(argv[2]) / ".git"
+    if not all((git_dir / "objects" / h[:2] / h[2:]).exists() for h in re.findall(r"[0-9a-f]{40}", " ".join(argv[3:]))):
+        return real_run(argv, *args, **kw)   # a hash this repository does not hold (the test expects git's error): never answered from another repository
+    names_only_hashes = all(re.fullmatch(r"[0-9a-f]{40}(\^\{tree\})?", a) for a in argv[4:] if not a.startswith("-") and not a.isdigit())
+    key = (tuple(argv[3:]), None if names_only_hashes else _repo_state(argv[2]), kw.get("capture_output"), kw.get("text"), kw.get("check"))   # a question about hashes alone does not depend on the refs
+    if key not in _GIT_ANSWERS:
+        _GIT_ANSWERS[key] = real_run(argv, *args, **kw)
+    return _GIT_ANSWERS[key]
+
+
+def _with_fake_gh_in_process(real_run):
+    def run_(argv, *args, **kw):
+        if _IN_FAKE_GH[0] and isinstance(argv, list) and argv and argv[0] == "git":
+            return _cached_git_read(real_run, argv, args, kw)
+        if not (isinstance(argv, list) and argv and argv[0] == "gh" and _is_the_standard_fake(kw.get("env"))):
+            return real_run(argv, *args, **kw)
+        _IN_FAKE_GH[0] = True
+        try:
+            rc, out, err = _exec(_FAKE_GH_CODE, "fake-gh", ["gh", *argv[1:]], dict(kw.get("env") or os.environ), None)
+        finally:
+            _IN_FAKE_GH[0] = False
+        return subprocess.CompletedProcess(argv, rc, out, err)
+    return run_
+
+
+def run_gate(script, args, env, timeout=120):
+    """The script run with `args` under `env`, as `python SCRIPT ARGS` would: a CompletedProcess with returncode, stdout and stderr."""
+    if REAL_STARTS:
+        return subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, env=env, timeout=timeout)
+    real_run = subprocess.run
+    subprocess.run = _with_fake_gh_in_process(real_run)
+    try:
+        rc, out, err = _exec(_compiled(script), str(script), [str(script), *args], env, timeout)
+    finally:
+        subprocess.run = real_run
+    return subprocess.CompletedProcess([str(script), *args], rc, out, err)
+
+
+def run_gate_for_real(script, args, env, timeout=120):
+    """The same call as real processes: the script started by Python, and each gh call a start of the fake gh file on PATH."""
+    return subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, env=env, timeout=timeout)
+
+
+# -- the fixture's git repository, built once and copied
+# Every test's repository is the same: fixed names and dates make the same commits, so the same SHAs. Building it took about ten git starts a test; it is built
+# once per process in a folder of its own, and each test copies that folder. A test that adds commits adds them to its own copy.
+_TEMPLATE = {}
+
+
+def template_repo():
+    """(path of the built repository, its named commits): main is c1, c2, a merge M of the side commit s1, then c3."""
+    if not _TEMPLATE:
+        root = Path(tempfile.mkdtemp(prefix="ci-main-status-template-"))
+        atexit.register(shutil.rmtree, root, True)
+        src = root / "src"
+        src.mkdir()
+        git(src, "init", "-q", "-b", "main", "--template=")
+        c1 = commit_with_git(src, "c1")
+        c2 = commit_with_git(src, "c2 first parent")
+        git(src, "switch", "-q", "-c", "side", c2)
+        s1 = commit_with_git(src, "s1 side branch")
+        git(src, "switch", "-q", "main")
+        git(src, "merge", "--no-ff", "-q", "-m", "Merge side branch", "side")
+        m = git(src, "rev-parse", "HEAD")
+        c3 = commit_with_git(src, "c3 squash")
+        _TEMPLATE.update(path=src, shas=dict(c1=c1, c2=c2, s1=s1, m=m, c3=c3))
+    return _TEMPLATE["path"], _TEMPLATE["shas"]
 
 
 REPOS_GITHUB = {"dotfiles": "cartwmic/dotfiles", "loop-engine": "cartwmic/loop-engine", "agent-kit": "cartwmic/agent-kit",
@@ -260,16 +490,9 @@ class Fixture(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         t = Path(self.tmp.name)
         self.src = t / "src"
-        self.src.mkdir()
-        git(self.src, "init", "-q", "-b", "main")
-        self.c1 = commit(self.src, "c1")
-        self.c2 = commit(self.src, "c2 first parent")
-        git(self.src, "switch", "-q", "-c", "side", self.c2)
-        self.s1 = commit(self.src, "s1 side branch")
-        git(self.src, "switch", "-q", "main")
-        git(self.src, "merge", "--no-ff", "-q", "-m", "Merge side branch", "side")
-        self.m = git(self.src, "rev-parse", "HEAD")
-        self.c3 = commit(self.src, "c3 squash")
+        template, shas = template_repo()
+        shutil.copytree(template, self.src, symlinks=True)
+        self.c1, self.c2, self.s1, self.m, self.c3 = (shas[k] for k in ("c1", "c2", "s1", "m", "c3"))
         self.runs = {}
         self.failing = []
         self.attempts = {}                           # run id -> {attempt number -> attempts API row}
@@ -333,7 +556,7 @@ class Fixture(unittest.TestCase):
 
     def streams(self, *args):
         self.write_fixture()
-        r = subprocess.run([sys.executable, str(getattr(self, "script_path", SCRIPT)), *args], capture_output=True, text=True, env=self.env, timeout=120)
+        r = run_gate(getattr(self, "script_path", SCRIPT), args, self.env)
         return r.returncode, r.stdout, r.stderr
 
     def walked_commits(self):
@@ -858,8 +1081,7 @@ class PinFixException(Fixture):
 
     def gate(self, *extra):
         self.write_fixture()
-        r = subprocess.run([sys.executable, str(SCRIPT), "--merge-gate", "dotfiles", *extra], capture_output=True, text=True,
-                           env=self.env, timeout=120)
+        r = run_gate(SCRIPT, ["--merge-gate", "dotfiles", *extra], self.env)
         return r.returncode, r.stdout, r.stderr
 
     def assert_stays_red(self, why, *args):
@@ -995,13 +1217,12 @@ class PinFixException(Fixture):
 
     def test_pr_needs_a_number_merge_gate_and_dotfiles_alone(self):
         self.set_world()
-        script = [sys.executable, str(SCRIPT)]
         for args in (["--merge-gate", "dotfiles", "--pr"], ["--merge-gate", "dotfiles", "--pr", "x"], ["--merge-gate", "dotfiles", "--pr", "0"],
                      ["dotfiles", "--pr", "7"], ["--tip", "--merge-gate", "dotfiles", "--pr", "7"], ["--merge-gate", "--all", "--pr", "7"],
                      ["--merge-gate", "no-such-repo", "--pr", "7"], ["--merge-gate", "dotfiles", "--pr", "7", "--pr", "8"],
                      ["--merge-gate", "dotfiles", "--pr=7"]):
             with self.subTest(args=args):
-                r = subprocess.run(script + args, capture_output=True, text=True, env=self.env, timeout=120)
+                r = run_gate(SCRIPT, args, self.env)
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn("usage", r.stderr)
 
@@ -1069,8 +1290,7 @@ class RedMainFix(Fixture):
         if repo == "agent-kit" and "7" in self.prs:
             self.give_kit_receipt(self.head)
         self.write_fixture()
-        r = subprocess.run([sys.executable, str(SCRIPT), "--merge-gate", repo, *extra], capture_output=True, text=True,
-                           env=self.env, timeout=120)
+        r = run_gate(SCRIPT, ["--merge-gate", repo, *extra], self.env)
         return r.returncode, r.stdout, r.stderr
 
     def assert_stays_red(self, why):
@@ -2965,3 +3185,80 @@ class RecordedSamples(Fixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CommitWrittenByHand(unittest.TestCase):
+    """`commit` writes the commit object itself instead of starting git. It must give the hash git gives, and git must read it back, or every fixture built on it is wrong."""
+
+    MESSAGES = ("plain", "two\n\nHandles: " + "a" * 40, "trailing blanks   \n\n\n", "\n\nleading blanks", "folded\n\n\n\nblank run\nkept line   \n",
+                "Merge-like subject\n\nbody line one\nbody line two\n\nCloses #50")
+
+    def copy_of_the_template(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        dest = Path(tmp.name) / "src"
+        shutil.copytree(template_repo()[0], dest, symlinks=True)
+        return dest
+
+    def test_the_hash_is_the_one_git_gives_for_each_kind_of_message(self):
+        for when in (None, "2026-11-05T13:45:10+00:00", "2026-11-05T13:45:10+05:30", "2026-11-05T13:45:10-07:00"):
+            for msg in self.MESSAGES:
+                with self.subTest(msg=msg, when=when):
+                    by_hand, by_git = self.copy_of_the_template(), self.copy_of_the_template()
+                    self.assertEqual(commit(by_hand, msg, when), commit_with_git(by_git, msg, when))
+                    self.assertEqual(git(by_hand, "rev-parse", "HEAD"), git(by_git, "rev-parse", "HEAD"))
+
+    def test_git_reads_a_chain_of_hand_written_commits_and_finds_nothing_wrong(self):
+        src = self.copy_of_the_template()
+        made = [commit(src, f"work {i}\n\nHandles: {'b' * 40}") for i in range(5)]
+        self.assertEqual(git(src, "rev-list", "--first-parent", "-n", "5", "main").split(), made[::-1])
+        self.assertEqual(git(src, "log", "-1", "--format=%B").strip(), f"work 4\n\nHandles: {'b' * 40}")
+        subprocess.run(["git", "-C", str(src), "fsck", "--strict"], check=True, capture_output=True)
+
+    def test_a_commit_on_a_side_branch_moves_only_that_branch(self):
+        src = self.copy_of_the_template()
+        main_before = git(src, "rev-parse", "main")
+        git(src, "switch", "-q", "-c", "other")
+        made = commit(src, "on other")
+        self.assertEqual((git(src, "rev-parse", "other"), git(src, "rev-parse", "main")), (made, main_before))
+
+
+class RealStartsAgreeWithTheInProcessRun(Fixture):
+    """Most tests run the script and the fake gh in this process (run_gate). Here each command form is run as real processes too, the script started by
+    Python and every gh call a start of the fake gh file, and the exit code, stdout and stderr must be the same. This is the one real start per command."""
+
+    def agree(self, *args):
+        self.write_fixture()
+        self.fresh_state = getattr(self, "fresh_state", 0) + 1
+        def env_with_no_state(way):   # the script keeps caches in its state folder: each run starts with none
+            state = Path(self.tmp.name) / f"state-{way}-{self.fresh_state}"
+            return {**self.env, "XDG_STATE_HOME": str(state), "CI_MAIN_STATUS_HIDDEN_LOG": str(state / "hidden-red.jsonl")}
+        self.log.write_text("")
+        in_process = run_gate(SCRIPT, args, env_with_no_state("in-process"))
+        calls_in_process = self.log.read_text().splitlines()
+        self.log.write_text("")
+        real = run_gate_for_real(SCRIPT, args, env_with_no_state("real"))
+        calls_real = self.log.read_text().splitlines()
+        self.assertEqual((in_process.returncode, in_process.stdout, in_process.stderr), (real.returncode, real.stdout, real.stderr), args)
+        self.assertEqual(calls_in_process, calls_real, "the same gh calls, in the same order")
+        self.assertTrue(calls_real or args == ("--no-such-flag",), f"{args} made no gh call")
+        return real
+
+    def test_a_green_main_in_each_mode(self):
+        self.dotfiles_runs([run(1, self.c3, "success")])
+        for args in (("dotfiles",), ("--merge-gate", "dotfiles")):
+            with self.subTest(args=args):
+                self.assertEqual(self.agree(*args).returncode, 0)
+
+    def test_a_red_main(self):
+        self.dotfiles_runs([run(2, self.c3, "failure", age=2), run(1, self.c2, "success", age=1)])
+        self.assertEqual(self.agree("--merge-gate", "dotfiles").returncode, 1)
+
+    def test_a_gh_that_fails_and_a_usage_error(self):
+        self.failing = ["cartwmic/dotfiles"]
+        self.assertEqual(self.agree("dotfiles").returncode, 1)
+        self.write_fixture()
+        real = run_gate_for_real(SCRIPT, ("--no-such-flag",), self.env)
+        mine = run_gate(SCRIPT, ("--no-such-flag",), self.env)
+        self.assertEqual((mine.returncode, mine.stdout, mine.stderr), (real.returncode, real.stdout, real.stderr))
+        self.assertEqual(real.returncode, 1)
