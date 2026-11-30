@@ -4,9 +4,12 @@ The promise under test: a red that nobody handles still stops every merge; a han
 the unrelated pull request leaves, red for the same cause, is cleared with the red it merged over, so nothing red is left unhandled once the fix lands.
 Same fake `gh` and real git as test_ci_main_status.py.
 """
+import importlib.machinery
+import importlib.util
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -17,6 +20,9 @@ FAIL_PROFILES = "tests\tLinux checks\t2026-11-11T10:00:00Z FAIL tests/profiles (
 PASS_JOBS = [{"databaseId": 1, "name": "tests", "conclusion": "success", "steps": []}]
 FAIL_JOBS = [{"databaseId": 1, "name": "tests", "conclusion": "failure", "steps": [{"name": "Linux checks: scripts/ci-linux.sh", "conclusion": "failure"}]}]
 OVER_LINE = "Merged-over: "
+MISE_FAILED = {"databaseId": 2, "name": "mise-tests", "conclusion": "failure", "steps": [{"name": "Mise task tests", "conclusion": "failure"}]}
+MISE_LOG = "mise-tests\tMise task tests\t2026-11-11T10:00:00Z not ok 3 - apply fails"
+CI_PAR = Path(__file__).resolve().parents[2] / "scripts" / "ci-par.py"
 
 
 class UnrelatedMerge(base.Fixture):
@@ -123,6 +129,68 @@ class UnrelatedMerge(base.Fixture):
         rc, out, err = self.gate("--pr", "7")
         self.assertEqual(rc, 1, out)
         self.assertIn("cannot be read from its job log", err)
+
+    # -- what counts as a file of the failing suite: its folder and the script it is named for
+    def test_a_change_to_the_script_a_failing_suite_is_named_for_is_refused(self):
+        for path in ("dot_local/bin/executable_profiles", "scripts/profiles.py", "dot_local/bin/executable_profiles-helper", "dot_config/profiles/x.toml"):
+            with self.subTest(path=path):
+                self.prs["7"]["files"] = [{"path": path}]
+                rc, out, err = self.gate("--pr", "7")
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"it changes {path}", err)
+
+    def test_a_file_whose_name_only_contains_the_suite_name_is_not_taken_for_its_code(self):
+        for path in ("docs/myprofiles.md", "dot_local/bin/executable_profilesque"):
+            with self.subTest(path=path):
+                self.prs["7"]["files"] = [{"path": path}]
+                rc, out, err = self.gate("--pr", "7")
+                self.assertEqual(rc, 0, out + err)
+
+    # -- a failure the log's FAIL lines do not cover: the red is not fully named, so nothing can be called unrelated to it
+    def test_a_red_that_also_failed_another_job_is_refused(self):
+        self.logs["2"] = FAIL_PROFILES + "\n" + MISE_LOG
+        self.jobs["2"] = FAIL_JOBS + [MISE_FAILED]
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("cannot be read from its job log", err)
+
+    def test_a_red_that_also_failed_another_step_of_the_tests_job_is_refused(self):
+        self.jobs["2"] = [{"databaseId": 1, "name": "tests", "conclusion": "failure", "steps": [
+            {"name": "Linux checks: scripts/ci-linux.sh", "conclusion": "failure"}, {"name": "Untested hunks", "conclusion": "failure"}]}]
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("cannot be read from its job log", err)
+
+    def test_a_red_whose_only_failure_is_another_step_is_refused_even_when_the_log_holds_a_fail_line(self):
+        self.jobs["2"] = [{"databaseId": 1, "name": "tests", "conclusion": "failure", "steps": [{"name": "Refusal baseline", "conclusion": "failure"}]}]
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("cannot be read from its job log", err)
+
+    def test_a_merge_commit_that_also_failed_another_job_stays_red_after_the_fix(self):
+        self.land_unrelated()
+        self.logs["6"] = FAIL_PROFILES + "\n" + MISE_LOG
+        self.jobs["6"] = FAIL_JOBS + [MISE_FAILED]
+        self.land_fix()
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"failed on {self.merged[:7]}", out)
+
+    # -- the FAIL line is the one scripts/ci-par.py prints
+    def test_the_fail_line_matches_what_ci_par_prints_for_each_kind_of_suite(self):
+        loader = importlib.machinery.SourceFileLoader("ci_main_status_under_test", str(SCRIPT))
+        script = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(script)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder, files in {"tests/a": ["test_a.py"], "tests/b": ["test_b.py"], "tests/c": ["test_c.py", "test_other.py"]}.items():
+                (root / folder).mkdir(parents=True)
+                for f in files:
+                    (root / folder / f).write_text("import unittest\n\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.fail('no')\n")
+            r = subprocess.run([sys.executable, str(CI_PAR), "--shards", "2", "tests/b", "tests/a", "tests/c:test_c.py"], cwd=root, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        found = {name.partition(":")[0] for name in script.FAIL_LINE.findall(r.stdout)}
+        self.assertEqual(found, {"tests/a", "tests/b", "tests/c"}, r.stdout)
 
     def test_a_pull_request_whose_own_run_failed_is_refused(self):
         self.runs[self.WF][-1] = run(5, self.head, "failure", event="pull_request", age=6, branch="other")

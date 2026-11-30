@@ -1547,19 +1547,39 @@ def judge_reds(name, spec, reds, pr):
 # The promise this keeps: a red that nobody handles stops every merge. The route opens only for a red an open pull request names with a backed
 # `Handles:` line, for a pull request whose own run passed and whose files are not the failing suites' files; the merge commit then ties itself
 # to the red it merged over (`Merged-over:`), so the fix clears both reds and a red a merge made is never left unhandled.
+LINUX_STEP = "Linux checks"   # the `tests` job's step (scripts/ci-linux.sh) whose FAIL lines name the suites that failed
+_SUITES = {}
+
+
 def failing_suites(repo, rec):
     """The suite folders that failed in red record `rec`, read from its job log (scripts/ci-par.py prints one `FAIL <suite> (...)` line a failed suite), or None
-    when they cannot be named: the log has no such line (a failure in another step, or in the macOS job) or a name is not a folder path (a per-test id).
-    A suite name is the folder before `:` (a file pattern) or ` [part N of M]`."""
+    when every failure cannot be named. It is named only when the one thing that failed is the Linux checks step of the `tests` job: a failed `mise-tests`,
+    `release-pins` or any other step has no FAIL line, and a suite list that leaves it out would be judged as the whole failure. The log must also hold a
+    FAIL line, and a name must be a folder path (a per-test id is not). A suite name is the folder before `:` (a file pattern) or ` [part N of M]`."""
     if rec.run_id is None:
+        return None
+    key = (repo, rec.run_id, rec.attempt)
+    if key not in _SUITES:
+        _SUITES[key] = _read_failing_suites(repo, rec)
+    return _SUITES[key]
+
+
+def _read_failing_suites(repo, rec):
+    failed = red_jobs(repo, rec)
+    if list(failed) != ["tests"] or not failed["tests"] or not all(step.startswith(LINUX_STEP) for step in failed["tests"]):
         return None
     log = gh(["run", "view", str(rec.run_id), "-R", repo, "--attempt", str(rec.attempt), "--log-failed"], text=True)
     found = {name.partition(":")[0] for name in FAIL_LINE.findall(log)}
     return found if found and all("/" in name for name in found) else None
 
 
+_COMMITS = {}
+
+
 def commit_row(repo, sha):
-    return gh(["api", f"repos/{repo}/commits/{sha}"])
+    if (repo, sha) not in _COMMITS:
+        _COMMITS[(repo, sha)] = gh(["api", f"repos/{repo}/commits/{sha}"])
+    return _COMMITS[(repo, sha)]
 
 
 def record_of(spec, sha):
@@ -1601,10 +1621,36 @@ def open_handlers(spec, reds, pr):
     return found
 
 
+MANAGED_PREFIXES = ("executable_", "private_", "readonly_", "symlink_", "empty_", "exact_", "dot_", "run_once_", "run_onchange_", "run_after_", "run_before_")
+
+
+def stem(part):
+    """A path part as a person names the thing: chezmoi's attribute prefixes, a `.tmpl` and one extension removed (`executable_profiles` is `profiles`)."""
+    while True:
+        for prefix in MANAGED_PREFIXES:
+            if part.startswith(prefix) and len(part) > len(prefix):
+                part = part[len(prefix):]
+                break
+        else:
+            break
+    part = part.removesuffix(".tmpl")
+    return part.rpartition(".")[0] if "." in part.strip(".") else part
+
+
+def names_suite(path, suite):
+    """Whether `path` is a file of the failing suite folder `suite` (tests/<name>), or the code that suite is named for: a path part that is `<name>`, or
+    `<name>-...`, `<name>_...` after the attribute prefixes and the extension are removed (dot_local/bin/executable_<name>, scripts/<name>.py)."""
+    name = suite.rstrip("/").rpartition("/")[2]
+    if path.startswith(suite.rstrip("/") + "/"):
+        return True
+    return any(s == name or s.startswith((name + "-", name + "_")) for s in map(stem, path.split("/")[:-1] + path.split("/")[-1:])) if name else False
+
+
 def touches_failure(names, suites, red_files):
-    """The first of `names` (a pull request's changed files) that is a file of a failing suite, a file a red commit changed, or the CI machinery, else None."""
+    """The first of `names` (a pull request's changed files) that is a file of a failing suite or the script it is named for, a file a red commit changed, or the CI
+    machinery, else None. A suite whose code has another name than the suite is not seen (docs/gate-coverage.md says so)."""
     for n in names:
-        if n in red_files or n.startswith(".github/") or n.startswith("scripts/ci-") or any(n.startswith(d.rstrip("/") + "/") for d in suites):
+        if n in red_files or n.startswith(".github/") or n.startswith("scripts/ci-") or any(names_suite(n, d) for d in suites):
             return n
     return None
 
