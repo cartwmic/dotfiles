@@ -2250,7 +2250,7 @@ def receipt_gate(name, spec, pr, rec=None):
         if not SOFT_MAIN:
             return 1, [f"{name}: RED  {where}: the {check} check is {detail}. Wait for it or fix it; the merge needs it green."]
         # GitHub's run on the head is not required in this repo (it has none while automatic CI is off): the kgate receipt below stands instead.
-        soft_check = f"  merge-gate: WARNING {where}: the {check} check is {detail}. It is not required here; the kgate whole-suite receipt below is."
+        soft_check = f"  merge-gate: WARNING {where}: the {check} check is {detail}. It is not required here; the kgate receipt below is."
         if rec is not None:
             rec["soft_pass"] = {**(rec.get("soft_pass") or {"main_red": False}), "unit_check": verdict}
     tree = row["tree"] = tree_of(repo, head)
