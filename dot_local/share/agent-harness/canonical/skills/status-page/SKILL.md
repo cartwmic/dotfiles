@@ -28,7 +28,7 @@ Run it as `python3 -I ~/.local/share/agent-harness/canonical/skills/status-page/
 
 Each run:
 
-1. Reads the open asks (`ledger list asks --json --state open`). Each one is a "needs you" line: the question is the sentence, the evidence address is the link. It leaves when the ask is no longer open.
+1. Reads the open asks (`ledger list asks --json --state open`). Each one is a "needs you" line: the question is the sentence, the evidence address is the link. It leaves when the ask is no longer open. An ask whose workstream is not active, or is hidden (`status` other than `active`, or `hidden_at` set in `ledger list workstreams --json`), is a `waiting` line instead, with a source note that its work is paused; it is not counted in "N need you". It goes back to a "needs you" line by itself when the workstream is active again. An ask with no workstream, a workstream the ledger does not list, or a list that cannot be read stays a "needs you" line.
 2. Reads the owner lines of the last 14 days (`ledger list owner-lines --json --since …`). If that command is not there yet, it uses the asks alone and logs `owner lines not available`.
 3. Re-reads every `ask` and `decision` reference from the ledger each run, with at most two list calls however many lines there are (`ledger list asks --json` for all states when a referenced ask is not open, and `ledger list decisions --json`). It reads `pr`, `issue` and `tag` references from GitHub at most every 5 minutes, never again for a finished pull request or issue, at most 20 `gh` calls a run and 30 seconds in all. The re-read state is kept in `gh-reads.json` in the state folder.
 4. Writes `lines` on every run, so the page's "as at" time is the feed's last run.
@@ -50,7 +50,7 @@ Every call is on the shared storage (`shared: true`, in the page `window.storage
 
 ## Running it
 
-The coordinator daemon runs `feed.py --once` once a minute. The coordinator setting `status_feed_tick` turns it off (`config set status_feed_tick off`; no restart). The daemon skips, and logs why, while the script is not installed. There is no early run after a ledger write: the page refreshes once a minute. Each run is one `status-feed run` record in the coordinator's `actions.jsonl`.
+The coordinator daemon runs `feed.py --once` once a minute. The coordinator setting `status_feed_tick` turns it off (`coordinator config set status_feed_tick off`; no restart). The daemon skips, and logs why, while the script is not installed. There is no early run after a ledger write: the page refreshes once a minute. Each run is one `status-feed run` record in the coordinator's `actions.jsonl`.
 
 Before the daemon runs it, or if the daemon is off, one detached loop runs the feed on the pod:
 
@@ -65,13 +65,13 @@ Only `page publish` writes the page (a hook refuses anything else). Once: `page 
 
 ## Measures and the way back
 
-One JSON line per run in `${XDG_STATE_HOME:-~/.local/state}/status-page/log.jsonl`: outcome, seconds, lines, lines by kind and tag, `check_failed`, owner lines available, marks, page actions moved, bytes, ledger calls, `gh` calls, unreadable sources. The page's own actions are lines in the same log with `script` `page`. `feed.py --report` prints the three numbers that change course and exits 1 when one is over:
+One JSON line per run in `${XDG_STATE_HOME:-~/.local/state}/status-page/log.jsonl`: outcome, seconds, lines, lines by kind and tag, `check_failed`, owner lines available, marks, page actions moved, asks held back as paused, whether the workstream list was readable, bytes, ledger calls, `gh` calls, unreadable sources. The page's own actions are lines in the same log with `script` `page`. `feed.py --report` prints the three numbers that change course and exits 1 when one is over:
 
 - more than 1 line in 20 tagged "Check failed";
 - a run over 20 seconds;
 - more than 60 `gh` calls in an hour.
 
-The way back is one command: `config set status_feed_tick off` stops the coordinator daemon's runs (no restart). `feed.py --stop` ends only a `--loop` process started by hand; it refuses when there is none. The page then keeps its last lines and its "as at" time ages (it shows "N min ago" after 3 minutes). To remove the skill, revert the pull request that added it.
+The way back is one command: `coordinator config set status_feed_tick off` stops the coordinator daemon's runs (no restart). `feed.py --stop` ends only a `--loop` process started by hand; it refuses when there is none. The page then keeps its last lines and its "as at" time ages (it shows "N min ago" after 3 minutes). To remove the skill, revert the pull request that added it.
 
 Named choices, not rules: the 14-day window for owner lines, the 5-minute GitHub clock, the 20-call cap, the 30-second read budget.
 
