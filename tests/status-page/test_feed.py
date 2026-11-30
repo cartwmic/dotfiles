@@ -4,9 +4,12 @@ disk, and a local server standing in for the page service's storage. Everything 
 Run: python3 -m unittest discover -s tests/status-page -p test_feed.py
 """
 import atexit
+import contextlib
 import datetime
 import fcntl
 import http.server
+import importlib.util
+import io
 import json
 import os
 import re
@@ -16,14 +19,54 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRATCH = Path(tempfile.mkdtemp(prefix="status-page-test-"))
 atexit.register(shutil.rmtree, SCRATCH, True)
 SKILL = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/status-page"
 FEED = SKILL / "scripts" / "feed.py"
 NOW = datetime.datetime.now(datetime.timezone.utc)
+
+
+_FEED = None
+_FAKE_CODE = {}
+
+
+def feed_module():
+    """feed.py loaded once, to call its once() in this process. It puts its folder on sys.path and turns bytecode off at import: undo both."""
+    global _FEED
+    if _FEED is None:
+        path, flag = list(sys.path), sys.dont_write_bytecode
+        spec = importlib.util.spec_from_file_location("feed_under_test", FEED)
+        _FEED = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_FEED)
+        sys.path[:], sys.dont_write_bytecode = path, flag
+        sys.modules.pop("runlog", None)
+    return _FEED
+
+
+def fake_in_process(argv, timeout, env=None):
+    """feed.py's run() for a made-up ledger or gh: the same script, the same argv and environment, run here instead of in a new process. Anything else really runs."""
+    env = os.environ if env is None else env
+    path = argv[0] if "/" in argv[0] else shutil.which(argv[0], path=env.get("PATH"))
+    if not path or not path.startswith(str(SCRATCH)):
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+    code = _FAKE_CODE.get(path)
+    if code is None:
+        code = _FAKE_CODE[path] = compile(Path(path).read_text(), path, "exec")
+    out, err, status = io.StringIO(), io.StringIO(), 0
+    with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "argv", [path, *argv[1:]]), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            exec(code, {"__name__": "__main__"})
+        except SystemExit as e:
+            status = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        except Exception:
+            traceback.print_exc()
+            status = 1
+    return subprocess.CompletedProcess(argv, status, out.getvalue(), err.getvalue())
 
 
 def stamp(delta=datetime.timedelta()):
@@ -125,8 +168,16 @@ class Rig:
     def feed(self, *args, env=None, timeout=60):
         return subprocess.run([sys.executable, "-I", str(FEED), *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**self.env, **(env or {})}, timeout=timeout)
 
-    def once(self, **kw):
-        return self.feed("--once", **kw)
+    def once(self, real=False, env=None, timeout=60):
+        """feed.py --once. Started as a process when `real`; otherwise its own main() runs here with the same environment (and the fake ledger and gh run here too)."""
+        if real:
+            return self.feed("--once", env=env, timeout=timeout)
+        feed = feed_module()
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {**self.env, **(env or {})}, clear=True), mock.patch.object(feed, "run", fake_in_process), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            feed.log_run.__globals__["STARTED"] = time.monotonic()  # runlog's duration_s counts from the start of a run
+            code = feed.main(["--once"])
+        return subprocess.CompletedProcess(["feed.py", "--once"], code, out.getvalue(), err.getvalue())
 
     @property
     def lines(self):
@@ -169,24 +220,24 @@ class FeedTest(unittest.TestCase):
         lock_dir = rig.state / "status-page"
         lock_dir.mkdir(parents=True)
         (lock_dir / "lock").write_text("left by a run that was killed")
-        ok = rig.once()
+        ok = rig.once(real=True)
         self.assertEqual((ok.returncode, rig.server.writes), (0, 1), ok.stderr)
-        rig.once()
+        rig.once(real=True)
         self.assertEqual(rig.server.writes, 2, "a run with nothing changed still writes, so the as-at time moves")
         before = rig.server.writes
         held = open(lock_dir / "lock", "w")
         fcntl.flock(held, fcntl.LOCK_EX)
-        r = rig.once()
+        r = rig.once(real=True)
         self.assertEqual((r.returncode, rig.server.writes), (3, before))
         held.close()
-        missing = rig.once(env={"STATUS_PAGE_ID": "", "HOME": str(rig.dir)})
+        missing = rig.once(real=True, env={"STATUS_PAGE_ID": "", "HOME": str(rig.dir)})
         self.assertEqual((missing.returncode, rig.server.writes), (2, before))
         rig.put("asks.json", None)
         (rig.fix / "asks.json").unlink()
-        self.assertEqual(rig.once().returncode, 1)
+        self.assertEqual(rig.once(real=True).returncode, 1)
         rig.put("asks.json", [ask(1)])
         rig.server.down = True
-        self.assertEqual(rig.once().returncode, 1)
+        self.assertEqual(rig.once(real=True).returncode, 1)
         self.assertEqual([x["outcome"] for x in rig.log()], ["ok", "ok", "skipped", "refused", "failed", "failed"])
 
     def test_lines_from_asks_and_owner_lines(self):
