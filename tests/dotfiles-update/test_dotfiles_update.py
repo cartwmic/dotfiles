@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -588,6 +589,89 @@ class DotfilesUpdate(unittest.TestCase):
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("applied 1 file(s):\n  ~/.b\n", r.stdout)
+
+
+    # --- issue 1057: how many times dotfiles-update starts chezmoi must not grow with the size of the source ---
+
+    def counted_update(self, *args):
+        """Run dotfiles-update with a `chezmoi` stub first on PATH that records each call's arguments (one JSON line) and runs the real one.
+        Returns (the result, [argument list of each chezmoi start])."""
+        stub_dir = self.tmp / "stub-bin"
+        stub_dir.mkdir(exist_ok=True)
+        log = self.tmp / "chezmoi-calls.jsonl"
+        log.unlink(missing_ok=True)
+        stub = stub_dir / "chezmoi"
+        stub.write_text('#!%s\nimport json, os, sys\nwith open(%r, "a") as f:\n    f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+                        'os.execv(%r, [%r] + sys.argv[1:])\n' % (sys.executable, str(log), shutil.which("chezmoi"), shutil.which("chezmoi")))
+        stub.chmod(0o755)
+        env = dict(self.env, PATH="%s:%s" % (stub_dir, os.environ["PATH"]))
+        r = subprocess.run([sys.executable, str(SCRIPT), "--no-pull", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=180)
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return r, calls
+
+    def add_archive_external(self, files):
+        """An archive external that extracts `files` files, from a local tarball; the apply that follows settles it, so none is pending."""
+        tree = self.tmp / "archive" / "top"
+        shutil.rmtree(self.tmp / "archive", ignore_errors=True)
+        tree.mkdir(parents=True)
+        for number in range(files):
+            (tree / ("f%d" % number)).write_text("%d\n" % number)
+        tarball = self.tmp / ("ext-%d.tar.gz" % files)
+        subprocess.run(["tar", "czf", str(tarball), "-C", str(self.tmp / "archive"), "top"], check=True)
+        self.write(".chezmoiexternal.toml", '[".ext"]\n  type = "archive"\n  url = "file://%s"\n  stripComponents = 1\n' % tarball)
+        self.commit("external with %d files" % files)
+        self.assertEqual(self.chezmoi("apply").returncode, 0)
+        (self.home / "script-ran").unlink(missing_ok=True)
+
+    def test_chezmoi_starts_do_not_grow_with_the_files_an_external_extracts(self):
+        counts = []
+        for files in (2, 30):
+            self.add_archive_external(files)
+            self.write("dot_b", "changed for %d\n" % files)
+            self.commit("b changes")
+            r, calls = self.counted_update()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("applied 1 file(s):\n  ~/.b\n", r.stdout)
+            self.assertFalse([c for c in calls if "dump" in c and "--include=scripts" in c], "no script is pending, so the scripts are not read")
+            counts.append(len(calls))
+        self.assertEqual(counts[0], counts[1], "chezmoi was started %d times for 2 extracted files and %d for 30" % tuple(counts))
+
+    def test_chezmoi_starts_do_not_grow_with_the_pending_files_or_the_always_run_scripts(self):
+        counts = []
+        for files, scripts in ((1, 1), (12, 5)):
+            for number in range(files):
+                self.write("dot_p%d" % number, "pending %d for %d\n" % (number, files))
+            for number in range(scripts):
+                self.write("run_after_7%d_always.sh" % number, "#!/bin/sh\nexit 0\n")
+            self.commit("%d pending files and %d always-run scripts" % (files, scripts))
+            r, calls = self.counted_update()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("applied %d file(s)" % files, r.stdout)
+            # what a script costs is its own run and its own due check: two starts each, which is the work, not the overhead
+            counts.append(len(calls) - 2 * scripts)
+            self.assertEqual(sum("source-path" in call for call in calls), 1, calls)  # only the source's head, never one per script
+        self.assertEqual(counts[0], counts[1], "chezmoi was started %d times for 1 file and 1 script, %d for 12 files and 5 scripts" % tuple(counts))
+
+
+    def test_chezmoi_reads_the_state_and_the_managed_list_once_however_many_files_are_held(self):
+        """A held file costs one `chezmoi cat` for its line counts. The state dump and each `managed` list are read once, not once per held file."""
+        starts = []
+        for held in (1, 5):
+            for number in range(held):
+                self.write("dot_h%d" % number, "one\n")
+            self.commit("%d files to hold" % held)
+            self.chezmoi("apply")
+            for number in range(held):
+                (self.home / (".h%d" % number)).write_text("local %d\n" % number)
+                self.write("dot_h%d" % number, "source %d for %d\n" % (number, held))
+            self.commit("source changes the %d files you edited" % held)
+            r, calls = self.counted_update()
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertIn("HELD: %d path(s)" % held, r.stdout)
+            self.assertEqual(sum("state dump" in " ".join(call) for call in calls), 1, calls)
+            self.assertEqual(sum("managed" in call for call in calls), 2, calls)  # the directories once, the files (for the line counts) once
+            starts.append(len(calls))
+        self.assertEqual(starts[1] - starts[0], 4, "starts: %s; each extra held file may cost its own `chezmoi cat` and nothing else" % starts)
 
 
 if __name__ == "__main__":

@@ -58,6 +58,7 @@ class OpShim(unittest.TestCase):
         self.guard_log = self.tmp / "guard.jsonl"
         self.tmpdir = self.tmp / "tmpdir"
         self.tmpdir.mkdir()
+        self.tmpdir.chmod(0o755)  # a mkdtemp folder under a setgid /tmp is setgid, and so is every folder made in it: the op home must be 0700 whatever the machine's /tmp is
         # The same file under the zsh name, as dot_zshenv puts it on every zsh's PATH.
         self.zsh_dir = self.home / ".local/share/op-shim"
         self.zsh_dir.mkdir(parents=True)

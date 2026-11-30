@@ -11,11 +11,17 @@ script. Nothing is a hand copy of the template output.
 
 Runs in CI as the `tests` job of .github/workflows/ci.yml: scripts/ci-linux.sh runs tests/t3-hub.
 """
+import contextlib
 import importlib.util
+import io
 import json
+import os
 import shlex
 import shutil
+import sys
+import tempfile
 import unittest
+from unittest import mock
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -77,6 +83,7 @@ class Seat:
             answers = list(pool.map(lambda p: self.allows(p[1]), probes))
         return {name for (name, _), ok in zip(probes, answers) if ok}
 
+
     def allowed_tools(self):
         probes = [(t, {"tool_name": t, "tool_input": {"query": "x"}}) for t in SEEN["tools"] if t not in ("Bash", SEND)]
         return self.which_allowed(probes + [(SEND, {"tool_name": SEND, "tool_input": {"threadId": COORDINATOR, "message": "m"}})])
@@ -97,6 +104,32 @@ class Seat:
         flags = self.which_allowed([(f, hub.bash_call("%s %s v" % (post, f))) for f in ("--key", "--text", "--buttons", "--reply-to", "--thread", "--channel", "--lead", "--as", "--force")])
         other = self.which_allowed([("a", hub.bash_call("coordinator lead post Homelab --key k --text t")), ("b", hub.bash_call("coordinator lead send %s hi" % ALLOWED["post"]["lead"]))])
         return flags, bool(other)
+
+
+class InProcessSeat(Seat):
+    """A hook script run through its own main() in this process: the same stdin payload, exit code and denial text as the command gives, without the shell and
+    interpreter start each call costs (about 230 calls a `differences` pass). For a copy of the hook the test has broken; the real command stays in Seat."""
+
+    def __init__(self, script):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.module = hook_module_from_text(script)
+
+    def close(self):
+        self.tmp.cleanup()
+
+    def allows(self, payload):
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {"HOMELAB_CHAT_HOOK_LOG": os.path.join(self.tmp.name, "hook.jsonl")}), \
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps(dict(payload, hook_event_name="PreToolUse")))), contextlib.redirect_stderr(stderr):
+            rc = self.module.main()
+        if rc == 0:
+            return True
+        if rc != 2 or "homelab-chat tool list: denied." not in stderr.getvalue():
+            raise AssertionError("the hook exited %s without a denial from the hook: %s" % (rc, stderr.getvalue()))
+        return False
+
+    def which_allowed(self, probes):
+        return {name for name, payload in probes if self.allows(payload)}
 
 
 def differences(seat):
@@ -120,6 +153,12 @@ def hook_module(path):
     spec = importlib.util.spec_from_file_location("homelab_chat_hook_under_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def hook_module_from_text(text):
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("homelab_chat_hook_copy", loader=None))
+    exec(compile(text, "homelab_chat_allowlist.py", "exec"), module.__dict__)
     return module
 
 
@@ -180,8 +219,15 @@ class StandingTest(unittest.TestCase):
             self.assertEqual(len(names), len(set(names)))
 
     def test_the_check_fails_on_a_hook_that_gained_a_tool_a_verb_a_thread_or_a_flag(self):
-        """Break the hook (a copy under the same command): each addition must be reported. A check that passes here would pass on any hook."""
+        """Break the hook (a copy): each addition must be reported. A check that passes here would pass on any hook. The first copy runs under the same command
+        as the real seat (a rendered seat file, a shell, an interpreter) answers one probe; every copy's whole sweep runs through the copy's own main() in this process,
+        which is the same decision without about 230 shell and interpreter starts a copy."""
         original = hub.HOOK_SCRIPT.read_text()
+        real = Seat(original.replace('SIMPLE_TOOLS = ("WebSearch",', 'SIMPLE_TOOLS = ("Read", "WebSearch",', 1))
+        try:
+            self.assertTrue(real.allows({"tool_name": "Read", "tool_input": {"file_path": "/x"}}), "the real command did not run the broken copy")
+        finally:
+            real.close()
         for name, old, new, expect in (
                 ("a tool", 'SIMPLE_TOOLS = ("WebSearch",', 'SIMPLE_TOOLS = ("Read", "WebSearch",', "tools: allowed but not in the golden list: ['Read']"),
                 ("a bot verb", '    "queue": None,', '    "queue": None,\n    "board": ("add",),', "bot verbs: allowed but not in the golden list: ['board add']"),
@@ -202,7 +248,7 @@ class StandingTest(unittest.TestCase):
                 ("another ledger verb", 'words[1] == "approve-schedule"', 'words[1] in ("approve-schedule", "revoke-schedule")', "revoke-schedule wake-HomelabChat-x")):
             with self.subTest(change=name):
                 self.assertIn(old, original)
-                seat = Seat(original.replace(old, new, 1))
+                seat = InProcessSeat(original.replace(old, new, 1))
                 try:
                     self.assertTrue(any(expect in line for line in differences(seat)), (name, differences(seat)))
                 finally:

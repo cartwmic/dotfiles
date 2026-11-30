@@ -10,6 +10,9 @@ still can.
 
 `chezmoi_env()` also points HTTPS_PROXY at a closed port, so a test that reaches the network anyway fails on every run, with the address
 in the message, instead of once in a while when GitHub is slow.
+
+It also puts a stub `op` first on PATH that refuses, so a template or run script that calls the 1Password CLI during a test cannot reach the real one
+(or a shim for it) on the machine that runs the tests.
 """
 import atexit
 import io
@@ -72,11 +75,56 @@ def source():
     return _source
 
 
+_no_op = None
+
+
+def no_op_dir():
+    """A folder holding an `op` that refuses; made once per process and removed when it ends."""
+    global _no_op
+    if _no_op is None:
+        _no_op = Path(tempfile.mkdtemp(prefix="no-op-"))
+        atexit.register(shutil.rmtree, _no_op, ignore_errors=True)
+        stub = _no_op / "op"
+        stub.write_text("#!/bin/sh\necho 'op: refused: a test must not reach 1Password' >&2\nexit 1\n")
+        stub.chmod(0o755)
+    return _no_op
+
+
 def chezmoi_env(home, **extra):
-    """The environment for a chezmoi subprocess: HOME set, no proxy exemptions, and a proxy that refuses every connection."""
+    """The environment for a chezmoi subprocess: HOME set, no proxy exemptions, a proxy that refuses every connection, and an `op` that refuses."""
     env = {k: v for k, v in os.environ.items() if k.upper() not in ("NO_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")}
     env.update(HOME=str(home), HTTPS_PROXY="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1", **extra)
+    env["PATH"] = "%s%s%s" % (no_op_dir(), os.pathsep, env.get("PATH", ""))
     return env
+
+
+class ScratchChezmoi:
+    """chezmoi that reads nothing of this machine: the copy of the source, a config of its own that names only the profile (so no
+    `hooks.read-source-state` and none of the machine's data), an empty destination, and `chezmoi_env()` with HOME set to it.
+    A test run on a machine this repo manages therefore sees what a bare CI runner sees.
+
+    No template can reach 1Password from here: a fake `op` that exits 99 at once is first on PATH, and the `op` shim in
+    .chezmoitemplates runs the first `op` on PATH that is not itself. (Under `personal` no template calls `op` at all; the one that
+    does, dot_pi/private_agent/private_models.json.tmpl, renders only under the work profile. This holds for any profile a test names.)"""
+
+    def __init__(self, profile="personal"):
+        self.root = Path(tempfile.mkdtemp(prefix="dotfiles-chezmoi-"))
+        atexit.register(shutil.rmtree, self.root, ignore_errors=True)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.config = self.root / "chezmoi.yaml"
+        self.config.write_text("data:\n  profile: %s\n" % profile)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        fake_op = self.bin / "op"
+        fake_op.write_text("#!/bin/sh\necho 'op: refused: this is the fake op of tests/support/source_tree.py ScratchChezmoi' >&2\nexit 99\n")
+        fake_op.chmod(0o755)
+
+    def run(self, *args, **options):
+        """chezmoi ARGS as subprocess.run runs it: stdin closed, stdout and stderr captured, 180 seconds, OPTIONS (text=True, ...) added."""
+        options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "timeout": 180, **options}
+        return subprocess.run(["chezmoi", "--source", str(source()), "--config", str(self.config), "--config-format", "yaml", "--destination", str(self.home),
+                               *[str(a) for a in args]], env=chezmoi_env(self.home, PATH=str(self.bin) + os.pathsep + os.environ.get("PATH", "")), **options)
 
 
 def main(argv):

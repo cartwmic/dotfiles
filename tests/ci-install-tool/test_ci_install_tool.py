@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,6 +30,13 @@ def archive():
     return buf.getvalue()
 
 
+def zip_archive():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("faketool-1.0/faketool", "#!/bin/sh\necho faketool 1.0\n")
+    return buf.getvalue()
+
+
 def host_platform():
     os_name = {"Linux": "linux", "Darwin": "darwin"}[platform.system()]
     cpu = {"x86_64": "amd64", "AMD64": "amd64", "arm64": "arm64", "aarch64": "arm64"}[platform.machine()]
@@ -38,14 +46,14 @@ def host_platform():
 class Server:
     """Answers `failures` times with HTTP 503, then serves the archive. `hits` counts the requests."""
 
-    def __init__(self, body, failures):
+    def __init__(self, body, failures, path=PATH_IN_URL):
         self.hits = 0
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 outer.hits += 1
-                if outer.hits <= failures or self.path != PATH_IN_URL:
+                if outer.hits <= failures or self.path != path:
                     self.send_response(503)
                     self.end_headers()
                     return
@@ -87,6 +95,19 @@ class CiInstallToolTests(unittest.TestCase):
         server = Server(self.body, failures=0)
         self.addCleanup(server.close)
         r = self.run_script(server.url, self.pins())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(subprocess.run([str(self.bin / "faketool")], capture_output=True, text=True).stdout, "faketool 1.0\n")
+
+    def test_a_zip_file_is_unpacked_the_same_way(self):
+        """bun's release file is a .zip with its program one folder down."""
+        body = zip_archive()
+        file = "faketool_1.0_any.zip"
+        pins = self.tmp / "pins.txt"
+        pins.write_text(f"faketool v1.0 {host_platform()} example/faketool {file} {hashlib.sha256(body).hexdigest()} faketool-1.0/faketool\n")
+
+        server = Server(body, failures=0, path=f"/example/faketool/releases/download/v1.0/{file}")
+        self.addCleanup(server.close)
+        r = self.run_script(server.url, pins)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(subprocess.run([str(self.bin / "faketool")], capture_output=True, text=True).stdout, "faketool 1.0\n")
 
