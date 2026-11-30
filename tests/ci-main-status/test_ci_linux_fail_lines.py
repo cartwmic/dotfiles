@@ -108,6 +108,15 @@ class CiLinuxKeepsTheRule(unittest.TestCase):
                 self.assertEqual(len(waits), 1, f"no `ci_wait {folder.group(1)} \"${found.group(1)}\" \"$started\"` for line {n}")
                 self.assertFalse([t for _, t in stmts if re.match(rf'wait "\${found.group(1)}"', t)], f"line {n}'s run is waited for with a plain wait")
 
+    def test_the_status_is_set_only_by_the_start_the_ci_par_calls_and_ci_wait(self):
+        """A `|| status=1` on any other command would count a failure no FAIL line names."""
+        for n, text in statements():
+            if "status=" not in text:
+                continue
+            with self.subTest(line=n):
+                self.assertTrue(text == "status=0" or (text.startswith("python3 scripts/ci-par.py") and text.endswith("|| status=1")),
+                                f"line {n} sets status outside the ci-par calls and ci_wait: {text}")
+
     def test_the_script_sources_the_helper_that_prints_the_line_and_starts_the_clock_without_seconds(self):
         self.assertIn(". scripts/ci-wait.sh", CI_LINUX)
         self.assertTrue(CI_WAIT.exists())
