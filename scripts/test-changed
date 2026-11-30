@@ -6,7 +6,8 @@ The change is what differs from BASE's merge-base with HEAD (BASE defaults to or
   - a test file of the suite names a changed file: its name as a whole word, with or without chezmoi's source prefixes, ".tmpl" and ".py" (the rule
     scripts/check-untested-hunks.py uses to pick tests for a script; an import of a helper names it too). A generic name (index, SKILL, README) is matched
     by its last two path parts, so `axon-playbook/index.ts` does not select every suite that says "index.ts", or
-  - the file sits under a folder named like a suite (`.../skills/auditing-dropped-asks/references/x.md` selects tests/auditing-dropped-asks).
+  - the file sits under a folder named like a suite (`.../skills/auditing-dropped-asks/references/x.md` selects tests/auditing-dropped-asks), always, even when another suite also names the file.
+--list prints this rule (RULE below).
 Every test command in scripts/ci-linux.sh is read: the ci-par call, the kgate and pi-mcp-lazy calls, and the node and bun test files (a node suite is the folder of its test files).
 
 This command never runs fewer suites without saying so. It REFUSES (exit 2, naming scripts/ci-linux.sh, the merge check) when a changed file is shared
@@ -14,7 +15,7 @@ This command never runs fewer suites without saying so. It REFUSES (exit 2, nami
 its type. Slow suites it skips (over 45 s alone, scripts/test-changed-seconds.txt; --slow runs them) and suites only ci-linux.sh runs (tests/kgate, tests/pi-mcp-lazy,
 the node and bun tests) are printed by name in a banner before the run and again as its last lines.
 --list prints the selection and runs nothing. Exit 0 when every selected suite passes (or none is selected), 1 when one fails, 2 when it refuses or is misused.
-Every run appends one JSON line (time, base, head, changed files, outcome, suites, seconds, exit code) to $XDG_STATE_HOME/test-changed/runs.jsonl (default
+Every call appends one JSON line, a misused one too (time, base, head, changed files, outcome, suites, seconds, exit code) to $XDG_STATE_HOME/test-changed/runs.jsonl (default
 ~/.local/state/test-changed/runs.jsonl), so "this passed here and failed the merge check" can be counted.
 """
 import importlib.util
@@ -29,6 +30,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SLOW_OVER = 45
+RULE = """selection rule: a suite is selected when a changed file
+  1. is inside the suite's folder, or
+  2. is named by a test file of the suite (whole word, chezmoi prefixes, .tmpl and .py ignored; a generic name such as index or SKILL is matched with its folder), or
+  3. sits under a folder named for the suite (a path under a folder `x` selects tests/x), always, even when another suite also names the file.
+a shared file, or a file none of these places, makes the command refuse (exit 2) and name the full check"""
 USAGE = "usage: scripts/test-changed [--list] [--slow] [BASE]"
 GENERIC = {"index", "SKILL", "README", "main", "utils", "config", "setup", "init"}
 FULL = "scripts/ci-linux.sh"
@@ -137,12 +143,10 @@ def select(changed, suites, apart=(), cwd=ROOT, name_pattern=name_pattern):
                 if name != path and pattern.search(text):
                     why.setdefault(folder, set()).add(path)
                     named = True
-        if not inside and not named:
-            for ancestor in reversed(Path(path).parts[:-1]):
-                if "tests/" + ancestor in folders:
-                    why.setdefault("tests/" + ancestor, set()).add(path)
-                    named = True
-                    break
+        for ancestor in Path(path).parts[:-1]:
+            if "tests/" + ancestor in folders:
+                why.setdefault("tests/" + ancestor, set()).add(path)
+                named = True
         if not inside and not named:
             unplaced.append(path)
     return sorted(why), why, unplaced
@@ -183,6 +187,7 @@ def main(argv):
     if set(flags) - {"--list", "--slow"} or len(positional) > 1:
         print("test-changed: %s" % (("unknown option " + sorted(set(flags) - {"--list", "--slow"})[0]) if set(flags) - {"--list", "--slow"} else "one BASE at most"))
         print(USAGE)
+        log_run({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "mode": "misuse", "args": argv, "outcome": "misused", "exit": 2, "seconds": 0.0})
         return 2
     listing, slow = "--list" in flags, "--slow" in flags
     base = positional[0] if positional else "origin/main"
@@ -215,6 +220,8 @@ def main(argv):
     skipped = [f for f in folders if f in suites and seconds.get(f, 0) > SLOW_OVER and not slow]
     run = [f for f in folders if f in suites and f not in skipped]
     note = banner(skipped, seconds, apart_hit)
+    if listing:
+        print(RULE)
     for folder in folders:
         paths = sorted(why[folder])
         print("%-44s %s%s" % (folder, ", ".join(paths[:3]), " (+%d)" % (len(paths) - 3) if len(paths) > 3 else ""))

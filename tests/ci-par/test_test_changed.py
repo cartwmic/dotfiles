@@ -37,7 +37,7 @@ FILES = {
     "tests/libs/helper_lib.py": "X = 1\n",
     "tests/libs/test_libs.py": PASS,
     "tests/alpha/test_alpha.py": PASS + "# covers executable_alpha-tool\n",
-    "tests/beta/test_beta.py": PASS + "import helper_lib\n",
+    "tests/beta/test_beta.py": PASS + "import helper_lib\n# reads ref.md\n",
     "tests/heavy/test_heavy.py": PASS,
     "tests/skillish/test_skill.py": PASS,
     "tests/kgateish/test_k.py": PASS + "# covers executable_kg\n",
@@ -136,11 +136,22 @@ class TestChanged(unittest.TestCase):
                 self.assertIn("no suite holds or names it: " + name, r.stdout)
                 self.assertIn("Run the whole check: scripts/ci-linux.sh", r.stdout)
 
-    def test_a_file_under_a_folder_named_like_a_suite_selects_that_suite_even_when_no_test_names_it(self):
+    def test_a_file_under_a_folder_named_like_a_suite_selects_that_suite_even_when_another_suite_names_it(self):
         self.edit("skills/skillish/references/ref.md")
         r = self.run_it("--list", "main")
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("tests/skillish", r.stdout)
+        self.assertIn("tests/beta", r.stdout, "beta's test names ref.md, so it is selected too; the folder rule must not be a fallback")
+        self.edit("skills/skillish/SKILL.md")
+        r = self.run_it("--list", "main")
+        self.assertIn("tests/skillish", r.stdout)
+
+    def test_list_prints_the_selection_rule_the_script_uses(self):
+        self.edit("dot_local/bin/executable_alpha-tool")
+        r = self.run_it("--list", "main")
+        mod = load_module()
+        self.assertIn(mod.RULE, r.stdout)
+        self.assertIn("sits under a folder named for the suite", r.stdout)
 
     def test_a_generic_file_name_is_matched_by_its_folder_so_one_index_ts_does_not_select_every_index_test(self):
         self.edit("ext/axon/index.ts")
@@ -215,21 +226,23 @@ class TestChanged(unittest.TestCase):
         self.assertEqual(r.stdout.rstrip().splitlines()[-3:], [banner, "!!   run them too:  scripts/test-changed --slow", "!!   the merge check (CI `tests`) runs every suite: scripts/ci-linux.sh"])
         self.assertLess(r.stdout.index(banner), r.stdout.index("tests/alpha:"), "the banner comes before the run as well")
 
-    def test_every_run_appends_one_json_line_whatever_its_outcome(self):
+    def test_every_call_appends_one_json_line_whatever_its_outcome_a_misused_call_too(self):
         self.edit("dot_local/bin/executable_alpha-tool")
-        self.run_it("--list", "main")
-        self.run_it("main")
+        calls = [("--list", "main"), ("main",), ("--slwo",), ("main", "extra")]
+        for i, args in enumerate(calls, 1):
+            self.run_it(*args)
+            self.assertEqual(len(self.log()), i, "no line appended by %r" % (args,))
         self.edit("dot_local/bin/executable_orphan")
         self.run_it("main")
-        self.run_it("--slwo")
-        outcomes = [(line["mode"], line.get("outcome")) for line in self.log()]
-        by = {line.get("outcome"): line for line in self.log()}
-        self.assertEqual(sorted(by), ["listed", "passed", "refused"], outcomes)
-        self.assertEqual(by["listed"]["selected"], ["tests/alpha"])
-        self.assertEqual(by["refused"]["unmapped"], ["dot_local/bin/executable_orphan"])
-        self.assertEqual(by["refused"]["exit"], 2)
-        self.assertRegex(by["listed"]["head"], r"^[0-9a-f]{40}$")
-        self.assertIn("ts", by["listed"])
+        lines = self.log()
+        self.assertEqual([line["outcome"] for line in lines], ["listed", "passed", "misused", "misused", "refused"])
+        self.assertEqual(lines[0]["selected"], ["tests/alpha"])
+        self.assertEqual(lines[2]["args"], ["--slwo"])
+        self.assertEqual(lines[3]["args"], ["main", "extra"])
+        self.assertEqual(lines[4]["unmapped"], ["dot_local/bin/executable_orphan"])
+        self.assertEqual(lines[4]["exit"], 2)
+        self.assertRegex(lines[0]["head"], r"^[0-9a-f]{40}$")
+        self.assertTrue(all("ts" in line for line in lines))
 
     def test_a_run_that_passes_and_one_that_fails_are_logged_with_their_exit_code_and_seconds(self):
         self.edit("tests/alpha/test_alpha.py", PASS + "# edited\n")
