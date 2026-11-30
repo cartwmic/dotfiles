@@ -67,6 +67,18 @@ class InprocTest(unittest.TestCase):
         self.assertEqual(inproc.run_script(self.dir / "where.py", cwd=sub).stdout.strip(), str(sub.resolve()))
         self.assertEqual(os.getcwd(), here)
 
+    def test_run_starts_a_command_for_real_once_even_when_it_has_several_copies(self):
+        shown = "import sys; print('in process' if 'inproc' in sys.modules else 'real start')\n"
+        copies = []
+        for name in ("one", "two", "three"):
+            (self.dir / name).mkdir()
+            (self.dir / name / "cmd.py").write_text(shown)
+            copies.append(self.dir / name / "cmd.py")
+        seen = [inproc.run(c, command="cmd-under-test-" + self.id()).stdout.strip() for c in copies]
+        self.assertEqual(seen, ["real start", "in process", "in process"])
+        by_path = [inproc.run(c).stdout.strip() for c in copies]
+        self.assertEqual(by_path, ["real start"] * 3, "without `command`, each path is its own command")
+
 
 if __name__ == "__main__":
     unittest.main()

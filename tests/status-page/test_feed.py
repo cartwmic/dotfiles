@@ -19,7 +19,6 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest import mock
 from pathlib import Path
 from unittest import mock
 
@@ -277,7 +276,7 @@ class Rig:
         if real:
             return self.feed("--once", env=env, timeout=timeout)
         with mock.patch.object(subprocess, "run", _fake_run(subprocess.run)):
-            return inproc.run(self.feed_path, "--once", env={**self.env, **(env or {})})
+            return inproc.run(self.feed_path, "--once", env={**self.env, **(env or {})}, command="feed.py")
 
     @property
     def lines(self):
