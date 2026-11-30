@@ -19,8 +19,11 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest import mock
 from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (feed.py's later runs call it in this process: tests/support/inproc.py)
 
 TESTS_HOME = Path.home() / ".cache" / "status-page-tests"  # test folders live in the home folder, not in /tmp (a shared volume with a limit)
 TESTS_HOME.mkdir(parents=True, exist_ok=True)
@@ -32,6 +35,22 @@ sys.dont_write_bytecode = True
 import views as views_module  # noqa: E402
 
 NOW = datetime.datetime.now(datetime.timezone.utc)
+
+
+_IN_PROCESS = threading.RLock()  # views.py reads each view in its own thread; a call run here swaps the process's stdout and environment, so one at a time
+
+
+def _fake_run(real_run):
+    """subprocess.run for feed.py's own ledger, gh and views calls: a made-up script from the rig runs in this process (tests/support/inproc.py); anything else really runs.
+    A made-up script told to sleep (a `.sleep` file in the rig's folder) is started for real, so the timeout it is meant to hit can fire."""
+    def run(argv, *args, **kw):
+        env = kw.get("env") or os.environ
+        path = argv[0] if "/" in argv[0] else shutil.which(argv[0], path=env.get("PATH"))
+        if not path or not path.startswith(str(SCRATCH)) or any(Path(env["FAKE_FIX"]).glob("*.sleep")):
+            return real_run(argv, *args, **kw)
+        with _IN_PROCESS:
+            return inproc.run_script(path, *argv[1:], env=env)
+    return run
 
 
 def iso(moment):
@@ -252,8 +271,12 @@ class Rig:
     def feed(self, *args, env=None, timeout=60):
         return subprocess.run([sys.executable, "-I", str(self.feed_path), *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**self.env, **(env or {})}, timeout=timeout)
 
-    def once(self, **kw):
-        return self.feed("--once", **kw)
+    def once(self, real=False, env=None, timeout=60):
+        """feed.py --once. `real` starts it as a process every time. Otherwise it goes through inproc.run: the first call in a test process is a real start, the rest run its code here, with its ledger and gh calls to the rig's made-up scripts run here too."""
+        if real:
+            return self.feed("--once", env=env, timeout=timeout)
+        with mock.patch.object(subprocess, "run", _fake_run(subprocess.run)):
+            return inproc.run(self.feed_path, "--once", env={**self.env, **(env or {})}, command="feed.py")
 
     @property
     def lines(self):
@@ -290,24 +313,24 @@ class FeedTest(unittest.TestCase):
         lock_dir = rig.state / "status-page"
         lock_dir.mkdir(parents=True)
         (lock_dir / "lock").write_text("left by a run that was killed")
-        ok = rig.once()
+        ok = rig.once(real=True)
         self.assertEqual((ok.returncode, rig.server.writes), (0, 2), ok.stderr)
-        rig.once()
+        rig.once(real=True)
         self.assertEqual(rig.server.writes, 4, "a run with nothing changed still writes, so the as-at time moves")
         before = rig.server.writes
         held = open(lock_dir / "lock", "w")
         fcntl.flock(held, fcntl.LOCK_EX)
-        r = rig.once()
+        r = rig.once(real=True)
         self.assertEqual((r.returncode, rig.server.writes), (3, before))
         held.close()
-        missing = rig.once(env={"STATUS_PAGE_ID": "", "HOME": str(rig.dir)})
+        missing = rig.once(real=True, env={"STATUS_PAGE_ID": "", "HOME": str(rig.dir)})
         self.assertEqual((missing.returncode, rig.server.writes), (2, before))
         rig.view(None)
-        unreadable = rig.once()
+        unreadable = rig.once(real=True)
         self.assertEqual((unreadable.returncode, list(rig.lines)), (0, ["view:ledger"]), "a view that cannot be read is a red line, not a failed run")
         rig.view([ask(1)])
         rig.server.down = {"all"}
-        self.assertEqual(rig.once().returncode, 1)
+        self.assertEqual(rig.once(real=True).returncode, 1)
         self.assertEqual([x["outcome"] for x in rig.log()], ["ok", "ok", "skipped", "refused", "ok", "failed"])
 
     def test_lines_pass_through_in_the_order_of_the_views(self):
