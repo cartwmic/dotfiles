@@ -23,9 +23,10 @@ is 'fixed':
              the diff, so the disposition needs an artifact reference instead.
              Two exceptions, both with --base, for a sha that a rebase, amend, squash or force-push removed
              from the branch while the fix stays in the change:
-             - same change: a commit in base..head makes the same change, that is, its tree and its parent's
-               tree are the sha's own (a reword, or a rebase that left the code alone). The fixed code is the
-               same bytes in the same place, whatever later commits did to it. The check names that commit.
+             - patch-id: a commit in base..head has the sha's patch-id (`git patch-id --stable`), that is, the
+               same diff on another parent: a reword, an amend that kept the code, or a rebase onto a moved
+               base (the case that refused a whole log twice on one PR). The patch is the same whatever later
+               commits did to the same lines. A revert has another id. The check names that commit.
              - content: otherwise the sha still passes when its own change is already in the head and not in
                the base, tested on content, not on the name: a three-way merge of the commit (against its
                parent) into the head leaves the head's tree as it is, and the same merge into the base does
@@ -43,8 +44,8 @@ checked; review flows always pass --head and --base. --repo is the checkout to r
 checked. Exit 0 every fixed disposition can be checked; 1 one cannot (each is named); 2 bad arguments, an
 unreadable file, or git failed.
 
-Log: every disposition the check passes by mapping a sha that is no longer reachable from the head (with `via`: same-change or
-content, and for same-change the `carrier` commit), and every
+Log: every disposition the check passes by mapping a sha that is no longer reachable from the head (with `via`: patch-id or
+content, and for patch-id the `carrier` commit), and every
 fixed disposition it refuses, appends one JSON line to ${XDG_STATE_HOME:-~/.local/state}/disposition-check/log.jsonl
 (--log FILE or DISPOSITION_CHECK_LOG names another; --no-log writes none; a write that fails never changes the
 result). The line holds the time, the outcome (mapped-pass or refused), the item (the folder of the review log),
@@ -78,39 +79,40 @@ def commit_change_in(repo, sha, tip):
     return tree.returncode == 0 and merged.stdout.split()[:1] == [tree.stdout.strip()]
 
 
-def tree_pair(repo, commit):
-    """(tree, parent tree) of a commit with exactly one parent, else None."""
-    parents = git(repo, "rev-list", "--parents", "-n", "1", commit)
-    if parents.returncode != 0 or len(parents.stdout.split()) != 2:
-        return None
-    trees = git(repo, "rev-parse", commit + "^{tree}", commit + "^1^{tree}")
-    if trees.returncode != 0 or len(trees.stdout.split()) != 2:
-        return None
-    return tuple(trees.stdout.split())
+def patch_ids(repo, *log_args):
+    """{patch-id: commit} for the single-parent commits `git log` lists, oldest listed last (so the first listed wins on a tie).
+    The id is `git patch-id --stable` of the commit's diff: the same lines changed the same way give the same id, whatever the
+    parent, the message or the commit that carries them. An empty diff has no id and is left out. {} when git fails."""
+    shown = git(repo, "log", "-p", "--no-color", "--max-parents=1", *log_args)
+    if shown.returncode != 0 or not shown.stdout:
+        return {}
+    ids = subprocess.run(["git", "-C", repo, "patch-id", "--stable"], input=shown.stdout, capture_output=True, text=True, timeout=60)
+    if ids.returncode != 0:
+        return {}
+    found = {}
+    for line in ids.stdout.splitlines():
+        pid, _, commit = line.partition(" ")
+        found.setdefault(pid, commit)
+    return found
 
 
-def same_change_carrier(repo, sha, head, base):
-    """The commit in base..head that makes the same change as sha, or None. Same change means the same tree on the same
-    parent tree: the code after the commit and the code before it are byte for byte sha's own, which is what a reword
-    produces. Tree alone would match a revert of the fix, so the parent tree is part of the test. A change that touches
-    nothing proves nothing and matches nothing."""
-    want = tree_pair(repo, sha)
-    if want is None or want[0] == want[1]:
+def patch_id_carrier(repo, sha, head, base):
+    """The commit in base..head whose diff has sha's patch-id, or None. This is what a rebase onto a moved base, a reword or an
+    amend that kept the code leaves: the same patch on a different parent, so the trees differ and a three-way merge into a head
+    that later edited the same lines conflicts, yet the change is the same. A merge commit, a root commit or an empty change
+    matches nothing. A revert has the opposite diff and another id."""
+    own = patch_ids(repo, "-1", sha)
+    if not own:
         return None
-    listed = git(repo, "rev-list", "--max-parents=1", base + ".." + head)
-    if listed.returncode != 0:
-        return None
-    for commit in listed.stdout.split():
-        if tree_pair(repo, commit) == want:
-            return commit
-    return None
+    ours = patch_ids(repo, base + ".." + head)
+    return ours.get(next(iter(own)))
 
 
 def commit_in_change(repo, sha, head, base):
     """(ok, why, mapped): sha is a commit of the reviewed change, base..head with the head included, or its change was carried
     into the head by a rewrite (mapped is (via, carrier, note) then, else empty). why explains a refusal."""
     if git(repo, "cat-file", "-e", sha + "^{commit}").returncode != 0:
-        return False, "no commit %s in the repo" % sha, ""
+        return False, "no commit %s in the repo (a sha from another repo? record it as an artifact, such as 'owner/repo %s')" % (sha, sha[:8]), ""
     if sha == head:
         return True, "", ""
     done = git(repo, "merge-base", "--is-ancestor", sha, head)
@@ -124,9 +126,9 @@ def commit_in_change(repo, sha, head, base):
     if base is None:
         return False, why, ""
     gone = "sha %s is no longer reachable from the head %s" % (sha, head)
-    carrier = same_change_carrier(repo, sha, head, base)
+    carrier = patch_id_carrier(repo, sha, head, base)
     if carrier:
-        return True, "", ("same-change", carrier, "%s, but commit %s makes the same change (same tree on the same parent tree)" % (gone, carrier))
+        return True, "", ("patch-id", carrier, "%s, but commit %s makes the same change (same patch-id: the same diff on another parent)" % (gone, carrier))
     if not commit_change_in(repo, sha, base) and commit_change_in(repo, sha, head):
         return True, "", ("content", "", "%s, but its change is in the head and not in the base" % gone)
     return False, why, ""

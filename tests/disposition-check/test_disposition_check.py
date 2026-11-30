@@ -283,17 +283,23 @@ class DispositionCheck(unittest.TestCase):
         fix, reworded, head = self.reworded_then_edited()
         self.assertEqual(self.run_rewritten(fix, head, self.base).returncode, 0)
         (rec,) = self.run_records()
-        self.assertEqual((rec["outcome"], rec["via"], rec["carrier"]), ("mapped-pass", "same-change", reworded))
+        self.assertEqual((rec["outcome"], rec["via"], rec["carrier"]), ("mapped-pass", "patch-id", reworded))
 
-    def test_a_rebased_fix_is_logged_as_mapped_by_content(self):
+    def test_a_plain_rebase_is_logged_as_mapped_by_patch_id_and_a_squash_by_content(self):
         fix = self.fix_on_a_branch()
         self.git("checkout", "-q", "-b", "moved", self.head)
         new_base = self.git("rev-parse", "HEAD").stdout.strip()
         self.git("cherry-pick", fix)
         rebased = self.git("rev-parse", "HEAD").stdout.strip()
         self.assertEqual(self.run_rewritten(fix, rebased, new_base).returncode, 0)
-        (rec,) = self.run_records()
-        self.assertEqual((rec["via"], rec["carrier"]), ("content", ""))
+        self.commit_file("h", "more\n", "more work")
+        self.git("reset", "-q", "--soft", new_base)
+        self.git("commit", "-qm", "squashed")
+        squashed = self.git("rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(self.run_rewritten(fix, squashed, new_base).returncode, 0)
+        first, second = self.run_records()
+        self.assertEqual((first["via"], first["carrier"]), ("patch-id", rebased))
+        self.assertEqual((second["via"], second["carrier"]), ("content", ""))
 
     def test_a_reworded_fix_that_a_later_commit_reverted_passes_as_the_unreworded_one_does(self):
         # Parity with a sha on the branch: the check asks whether the fix is among the reviewed commits, not whether it survived.
