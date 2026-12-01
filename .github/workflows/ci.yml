@@ -237,6 +237,14 @@ jobs:
       # One step, not thirteen: the suites keep their state in scratch dirs, so they run at once, slowest first (scripts/mise-tests-par.py). The one thing they
       # share is the frontmost app, so test_no_focus_steal.py runs in the next step, alone.
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
+      - name: DIAG kill table for the work-mac tests (every test under every mutant)
+        run: python3 tests/work-mac-instances/killmatrix.py "$RUNNER_TEMP/killmatrix.json"; exit 1
+      - name: DIAG keep the kill table
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: killmatrix
+          path: ${{ runner.temp }}/killmatrix.json
       - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
         env:
           MISE_TESTS_JOBS: 10
