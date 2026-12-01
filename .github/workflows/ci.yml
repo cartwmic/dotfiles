@@ -229,6 +229,22 @@ jobs:
       # One step, not thirteen: the suites keep their state in scratch dirs, so they run at once, slowest first (scripts/mise-tests-par.py). The one thing they
       # share is the frontmost app, so test_no_focus_steal.py runs in the next step, alone.
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
+      - name: DIAG time each tool work-mac-instances.sh starts
+        env:
+          GOMAXPROCS: 1
+          GOGC: 400
+          WMI_WRAP_LOG: ${{ runner.temp }}/wrap/log.tsv
+        run: |
+          mkdir -p "$RUNNER_TEMP/wrap"
+          /usr/bin/time -l python3 -m unittest discover -s tests/work-mac-instances -v 2>&1 | tail -40
+          WMI_WRAP_LOG= /usr/bin/time -l python3 -m unittest discover -s tests/work-mac-instances 2>&1 | tail -25
+          exit 1
+      - name: DIAG keep the wrap log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: wraplog
+          path: ${{ runner.temp }}/wrap
       - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
         env:
           MISE_TESTS_JOBS: 10

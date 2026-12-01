@@ -57,6 +57,25 @@ def write_exec(path, text):
 _PROTO = []
 
 
+WRAP_NAMES = "chezmoi git sh sed head cp diff cmp awk rm op grep launchctl date uname mv mktemp id dirname cat tail readlink mkdir ls find tr cut sort wc ln chmod basename touch env stat plutil".split()
+_WRAP = []
+
+
+def wrap_dir():
+    """DIAG: a dir of wrappers that time each tool the script starts (BSD time -p) into $WMI_WRAP_LOG."""
+    if _WRAP:
+        return _WRAP[0]
+    d = tempfile.mkdtemp(prefix="wmi-wrap.")
+    for n in WRAP_NAMES:
+        p = Path(d) / n
+        p.write_text('#!/bin/sh\n_w="${PATH%%%%:*}"; _r=$(PATH="${PATH#*:}" command -v %s)\n_t=$(/usr/bin/mktemp /tmp/wt.XXXXXX)\n'
+                     'PATH="${PATH#*:}" /usr/bin/time -p -o "$_t" "$_r" "$@"; _rc=$?\n'
+                     'printf "%%s\\t%%s\\t%%s\\t%%s\\n" "${WMI_TEST:-?}" %s "$1 $2" "$(/usr/bin/tr "\\n" " " < "$_t")" >> "$WMI_WRAP_LOG"; /bin/rm -f "$_t"; exit $_rc\n' % (n, n))
+        p.chmod(0o755)
+    _WRAP.append(d)
+    return d
+
+
 def prototype():
     """Build the seed repository, its bare remote and a clone of it once; every test copies them (see make_source)."""
     if _PROTO:
@@ -190,13 +209,14 @@ class WorkMacTestCase(unittest.TestCase):
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "COORDINATOR_DIR", "STUB_", "INSTANCES_"))}
         faults = any(k.startswith("STUB_") for k in extra)
-        env.update(HOME=str(self.home), PATH="%s%s:%s" % (str(self.faults) + ":" if faults else "", self.bin, SYSTEM_PATH), STUB_DIR=str(self.stub), REAL_CHEZMOI=REAL_CHEZMOI, TMPDIR=str(self.base / "tmp"),
+        env.update(HOME=str(self.home), PATH="%s%s%s:%s" % (wrap_dir() + ":" if os.environ.get("WMI_WRAP_LOG") else "", str(self.faults) + ":" if faults else "", self.bin, SYSTEM_PATH), STUB_DIR=str(self.stub), REAL_CHEZMOI=REAL_CHEZMOI, TMPDIR=str(self.base / "tmp"),
                    INSTANCES_TOOL_PATH=str(self.tools), GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_NOSYSTEM="1",
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
         env.update({k: str(v) for k, v in extra.items()})
         return env
 
     def run_script(self, *args, **extra):
+        extra.setdefault("WMI_TEST", self.id().rsplit(".", 1)[-1][:50]) if os.environ.get("WMI_WRAP_LOG") else None
         self.last = subprocess.run(["sh", str(SCRIPT), *args], capture_output=True, text=True, timeout=300, env=self.env(**extra), cwd=str(self.base))
         return self.last
 
