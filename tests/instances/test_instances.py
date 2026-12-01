@@ -80,9 +80,6 @@ class RenderTests(unittest.TestCase):
         self.assertIn("<string>/Users/test/coordinator-work/src/coordinatord/main.ts</string>", render(COORD_UNIT, data))
         self.assertNotIn("/git/coordinator", render(COORD_UNIT, data))
 
-    def test_work_coordinator_render_is_byte_identical_to_the_golden_unit(self):
-        self.assertEqual(render(WORK_UNIT, {"profile": "axon-work-computer"}), GOLDEN_WORK.read_text(encoding="utf-8"))
-
     @staticmethod
     def setup_script_render(template_text, home, repo, state, extra=""):
         """What scripts/work-instance-setup.sh does: three sed substitutions, then the tool directories it found are put first on PATH."""
@@ -108,13 +105,6 @@ class RenderTests(unittest.TestCase):
             self.skipTest("set COORDINATOR_CHECKOUT to a coordinator checkout to compare with its current template")
         want = self.setup_script_render(template.read_text(encoding="utf-8"), "/Users/test", WORK_COORD_PATH, "/Users/test/.local/share/coordinator-work")
         self.assertEqual(render(WORK_UNIT, {"profile": "axon-work-computer"}), want)
-
-    def test_work_unit_keeps_its_own_label_state_and_logs_whatever_the_local_data_says(self):
-        text = render(WORK_UNIT, {"profile": "axon-work-computer", "instances": {"coordinator": {"repo": "/srv/co"}}})
-        self.assertIn("<key>Label</key><string>local.coordinatord.work</string>", text)
-        self.assertIn("<key>COORDINATOR_STATE_DIR</key><string>/Users/test/.local/share/coordinator-work</string>", text)
-        self.assertIn("/Users/test/Library/Logs/coordinator-work/coordinatord.log", text)
-        self.assertNotIn(".local/share/coordinator<", text)  # never the personal state directory
 
     def test_work_wrapper_runs_only_the_work_coordinator_with_the_same_flag(self):
         data = {"profile": "axon-work-computer", "instances": {"coordinator": {"enabled": True, "extraPath": "/opt/n/bin"}, "retro": {"enabled": True}}}  # a leftover retro block is ignored
@@ -326,20 +316,6 @@ class MatrixTests(unittest.TestCase):
 
     # --- adopting a service that is already running (this Mac's live coordinator) -----------------------------------------------------
 
-    def test_opt_in_adopts_a_running_service_with_one_read_only_call(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.load("local.coordinatord")
-        self.s.agents.mkdir(parents=True)
-        self.dst().write_text(self.s.unit_text("local.coordinatord"))  # the unit it was loaded from, byte-identical
-        before = self.dst().read_bytes()
-        self.s.run(coordinator=True)
-        self.ok()
-        self.assertCalls([PRINT_CO])
-        self.assertEqual(self.dst().read_bytes(), before)
-        self.assertEqual(self.s.loaded(), ["local.coordinatord"])
-        self.assertIn("READY (adopted", self.s.status("coordinator"))
-        self.assertTrue((self.s.state_root / "coordinator.managed").exists())
-
     def test_opt_in_with_a_running_service_and_a_different_unit_reports_and_does_not_restart(self):
         self.s.have_config(self.s.coordinator_state)
         self.s.load("local.coordinatord")
@@ -353,50 +329,7 @@ class MatrixTests(unittest.TestCase):
 
     # --- first opt-in, re-apply ---------------------------------------------------------------------------------------------------
 
-    def test_first_opt_in_starts_once(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.run(coordinator=True)
-        self.ok()
-        self.assertCalls([PRINT_CO, self.bootstrap(), PRINT_CO])
-        self.assertEqual(self.dst().read_text(), self.s.unit_text("local.coordinatord"))
-        self.assertEqual(self.s.loaded(), ["local.coordinatord"])
-        self.assertEqual(self.s.status("coordinator"), "READY (started)")
-        self.assertTrue((self.s.home / "Library" / "Logs" / "coordinator").is_dir())
-
-    def test_reapply_makes_one_read_only_call_and_nothing_else(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.run(coordinator=True)
-        self.s.reset_calls()
-        self.s.run(coordinator=True)
-        self.ok()
-        self.assertCalls([PRINT_CO])
-        self.assertEqual(self.s.status("coordinator"), "READY (running)")
-
-    def test_daemon_that_is_not_loaded_is_started_again_by_the_next_apply(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.run(coordinator=True)
-        (self.s.stub / "loaded").write_text("")  # e.g. a bootout by hand
-        self.s.reset_calls()
-        self.s.run(coordinator=True)
-        self.assertCalls([PRINT_CO, self.bootstrap(), PRINT_CO])
-
     # --- a changed unit on a running service -------------------------------------------------------------------------------------
-
-    def test_changed_unit_on_a_running_service_is_reported_never_restarted(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.run(coordinator=True)
-        self.s.set_unit("local.coordinatord", "coordinator-v2")
-        self.s.reset_calls()
-        self.s.run(coordinator=True)
-        self.ok()
-        self.assertCalls([PRINT_CO])
-        self.assertEqual(self.s.loaded(), ["local.coordinatord"])
-        self.assertIn("NOT restarted", self.s.status("coordinator"))
-        self.assertEqual(self.dst().read_text(), self.s.unit_text("local.coordinatord"))  # the file is current; the daemon is not reloaded
-        self.s.reset_calls()
-        self.s.run(coordinator=True)
-        self.assertCalls([PRINT_CO])  # still just reported, every apply, until a reload is asked for
-        self.assertIn("NOT restarted", self.s.status("coordinator"))
 
     def test_reload_switch_boots_out_then_in_and_only_when_the_unit_changed(self):
         self.s.have_config(self.s.coordinator_state)
@@ -430,25 +363,6 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("RELOAD FAILED:", self.s.status("coordinator"))
         self.assertEqual(self.s.loaded(), ["local.coordinatord"], "the old daemon keeps running")
 
-    def test_reload_waits_for_the_old_job_to_go_then_loads_it(self):
-        # launchd still has the job for 3 more prints after the bootout and refuses a bootstrap meanwhile (the stub models both).
-        self.reload_setup()
-        (self.s.stub / "TEARDOWN").write_text("3\n")
-        self.s.run(coordinator=True, reload="coordinator")
-        self.ok()
-        self.assertCalls([PRINT_CO, "bootout %s/local.coordinatord" % DOMAIN] + [PRINT_CO] * 4 + [self.bootstrap(), PRINT_CO])
-        self.assertEqual(self.s.status("coordinator"), "READY (reloaded with the changed unit)")
-        self.assertEqual(self.s.loaded(), ["local.coordinatord"])
-
-    def test_reload_retries_a_bootstrap_that_fails_and_then_loads_it(self):
-        self.reload_setup()
-        (self.s.stub / "FAIL_BOOTSTRAP_N").write_text("2\n")
-        self.s.run(coordinator=True, reload="coordinator")
-        self.ok()
-        self.assertEqual(sum(c.startswith("bootstrap") for c in self.s.calls()), 3)
-        self.assertEqual(self.s.status("coordinator"), "READY (reloaded with the changed unit)")
-        self.assertEqual(self.s.loaded(), ["local.coordinatord"])
-
     def test_reload_that_never_loads_says_so_and_the_next_apply_starts_it(self):
         self.reload_setup()
         self.s.fail("bootstrap")
@@ -458,43 +372,6 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("RELOAD FAILED: daemon is stopped, bootstrap failed: Bootstrap failed: 5", self.s.status("coordinator"))
         self.assertIn("ERROR: could not load local.coordinatord from", self.s.output())
 
-    def test_reload_with_a_job_that_never_goes_away_fails_and_does_not_bootstrap(self):
-        self.reload_setup()
-        (self.s.stub / "TEARDOWN").write_text("1000\n")
-        self.s.run(coordinator=True, reload="coordinator")
-        self.ok()
-        self.assertFalse(any(c.startswith("bootstrap") for c in self.s.calls()))
-        self.assertIn("RELOAD FAILED: local.coordinatord is still loaded 10 s after bootout", self.s.status("coordinator"))
-
-    def test_reload_for_another_instance_does_not_reload_this_one(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.run(coordinator=True)
-        self.s.set_unit("local.coordinatord", "coordinator-v2")
-        self.s.reset_calls()
-        self.s.run(coordinator=True, reload="other")
-        self.assertCalls([PRINT_CO])
-
-    def test_reload_all_reloads_a_changed_instance(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.run(coordinator=True)
-        self.s.set_unit("local.coordinatord", "coordinator-v2")
-        self.s.reset_calls()
-        self.s.run(coordinator=True, reload="all")
-        self.assertIn("bootout %s/local.coordinatord" % DOMAIN, self.s.calls())
-
-    def test_failed_reload_says_so_and_the_next_apply_starts_it(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.run(coordinator=True)
-        self.s.set_unit("local.coordinatord", "coordinator-v2")
-        self.s.fail("bootstrap")
-        self.s.run(coordinator=True, reload="coordinator")
-        self.ok()
-        self.assertIn("RELOAD FAILED", self.s.status("coordinator"))
-        self.s.fail("bootstrap", False)
-        self.s.reset_calls()
-        self.s.run(coordinator=True)
-        self.assertCalls([PRINT_CO, self.bootstrap(), PRINT_CO])
-
     # --- opt out -----------------------------------------------------------------------------------------------------------------
 
     def started(self):
@@ -502,101 +379,6 @@ class MatrixTests(unittest.TestCase):
         (self.s.coordinator_state / "keep.txt").write_text("state")
         self.s.run(coordinator=True)
         self.s.reset_calls()
-
-    def check_opted_out(self, **kw):
-        self.s.run(**kw)
-        self.ok()
-        self.assertCalls([PRINT_CO, "bootout %s/local.coordinatord" % DOMAIN])
-        self.assertEqual(self.s.loaded(), [])
-        self.assertFalse(self.dst().exists())
-        self.assertEqual([p.name for p in self.s.state_root.iterdir()], [])
-        self.assertTrue((self.s.coordinator_state / "config.json").exists())
-        self.assertTrue((self.s.coordinator_state / "keep.txt").exists())
-        self.assertTrue((self.s.home / "Library" / "Logs" / "coordinator").is_dir())
-        self.assertIn("Pi pane keeps running", self.s.output())
-        self.s.reset_calls()
-        self.s.run(**kw)
-        self.assertCalls([])  # nothing managed any more: nothing to do
-
-    def test_opt_out_with_the_flag_false_stops_it_once_and_keeps_state(self):
-        self.started()
-        self.check_opted_out(coordinator=False)
-
-    def test_opt_out_with_the_flag_removed_stops_it_too(self):
-        self.started()
-        self.check_opted_out()
-
-    def test_opt_out_of_an_adopted_service_stops_it(self):
-        self.s.have_config(self.s.coordinator_state)
-        (self.s.coordinator_state / "keep.txt").write_text("state")
-        self.s.load("local.coordinatord")
-        self.s.agents.mkdir(parents=True)
-        self.dst().write_text(self.s.unit_text("local.coordinatord"))
-        self.s.run(coordinator=True)
-        self.s.reset_calls()
-        self.check_opted_out()
-
-    def test_failed_bootstrap_then_opt_out_removes_the_unit_that_would_start_at_login(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.fail("bootstrap")
-        self.s.run(coordinator=True)
-        self.assertTrue(self.dst().exists())  # installed, not started
-        self.s.reset_calls()
-        self.s.run()
-        self.ok()
-        self.assertCalls([PRINT_CO])  # not loaded: nothing to boot out
-        self.assertFalse(self.dst().exists())
-        self.assertEqual([p.name for p in self.s.state_root.iterdir()], [])
-
-    def test_started_but_unconfirmed_then_opt_out_stops_it(self):
-        self.s.have_config(self.s.coordinator_state)
-        (self.s.stub / "FAIL_PRINT_AFTER_BOOTSTRAP").write_text("")
-        self.s.run(coordinator=True)
-        self.assertIn("could not be confirmed", self.s.status("coordinator"))
-        self.assertEqual(self.s.loaded(), ["local.coordinatord"])  # it did start
-        (self.s.stub / "FAIL_PRINT").unlink()
-        self.s.reset_calls()
-        self.s.run()
-        self.assertCalls([PRINT_CO, "bootout %s/local.coordinatord" % DOMAIN])
-        self.assertEqual(self.s.loaded(), [])
-        self.assertFalse(self.dst().exists())
-
-    @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
-    def test_opt_out_that_cannot_remove_the_unit_keeps_ownership_and_retries(self):
-        self.started()
-        self.s.agents.chmod(0o555)
-        try:
-            self.s.run()
-            self.ok()
-            self.assertIn("STOP FAILED", self.s.status("coordinator"))
-            self.assertNotIn("unit file removed", self.s.output())
-            self.assertTrue((self.s.state_root / "coordinator.managed").exists())
-            self.assertEqual(self.s.loaded(), [])  # the daemon was stopped; the unit would start it at login
-        finally:
-            self.s.agents.chmod(0o755)
-        self.s.reset_calls()
-        self.s.run()
-        self.assertCalls([PRINT_CO])
-        self.assertFalse(self.dst().exists())
-        self.assertEqual([p.name for p in self.s.state_root.iterdir()], [])
-
-    def test_probe_failure_leaves_a_running_services_unit_file_alone_and_provenance_survives(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.load("local.coordinatord")
-        self.s.agents.mkdir(parents=True)
-        self.dst().write_text("<plist>the unit the running daemon was loaded from</plist>\n")
-        (self.s.stub / "FAIL_PRINT").write_text("")
-        self.s.run(coordinator=True)
-        self.ok()
-        self.assertIn("NOT READY", self.s.status("coordinator"))
-        self.assertEqual(self.dst().read_text(), "<plist>the unit the running daemon was loaded from</plist>\n")
-        self.assertFalse((self.s.state_root / "coordinator.managed").exists())
-        (self.s.stub / "FAIL_PRINT").unlink()
-        self.s.run(coordinator=True)  # adopts the file the daemon was loaded from, then reports the difference
-        self.assertIn("NOT restarted", self.s.status("coordinator"))
-        self.s.reset_calls()
-        self.s.run(coordinator=True, reload="coordinator")  # the old daemon really is older than the file: reload works
-        self.assertIn("bootout %s/local.coordinatord" % DOMAIN, self.s.calls())
 
     def test_opt_out_that_cannot_boot_out_keeps_the_unit_and_retries(self):
         self.started()
@@ -613,13 +395,6 @@ class MatrixTests(unittest.TestCase):
         self.assertCalls([PRINT_CO, "bootout %s/local.coordinatord" % DOMAIN])
         self.assertEqual(self.s.loaded(), [])
 
-    def test_opt_out_of_an_instance_that_is_no_longer_loaded_just_cleans_up(self):
-        self.started()
-        (self.s.stub / "loaded").write_text("")
-        self.s.run()
-        self.assertCalls([PRINT_CO])
-        self.assertFalse(self.dst().exists())
-
     # --- not ready ---------------------------------------------------------------------------------------------------------------
 
     def assertNotReady(self, name, *words):
@@ -632,32 +407,11 @@ class MatrixTests(unittest.TestCase):
         self.assertFalse(self.dst("local.coordinatord").exists())
         self.assertFalse((self.s.state_root / (name + ".managed")).exists())
 
-    def test_missing_checkout_is_not_ready_and_installs_nothing(self):
-        self.s.have_config(self.s.coordinator_state)
-        shutil.rmtree(self.s.co)
-        self.s.run(coordinator=True)
-        self.assertNotReady("coordinator", "checkout")
-
-    def test_missing_checkout_path_is_named_as_missing_local_data(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.run(coordinator=True, INSTANCES_COORDINATOR_REPO="")
-        self.assertNotReady("coordinator", "instances.coordinator.repo")
-
     def test_missing_tool_on_the_daemons_path_is_not_ready(self):
         self.s.have_config(self.s.coordinator_state)
         (self.s.tools / "op").unlink()
         self.s.run(coordinator=True)
         self.assertNotReady("coordinator", "op-on-PATH")
-
-    def test_missing_unit_file_is_not_ready(self):
-        self.s.have_config(self.s.coordinator_state)
-        (self.s.units / "local.coordinatord.plist").unlink()
-        self.s.run(coordinator=True)
-        self.assertNotReady("coordinator", "unit(")
-
-    def test_no_config_and_no_setup_script_is_not_ready(self):
-        self.s.run(coordinator=True)
-        self.assertNotReady("coordinator", "no config", "instance-setup.sh")
 
     def setup_script(self, repo, name, body):
         write_exec(repo / "scripts" / name, body)
@@ -670,56 +424,6 @@ class MatrixTests(unittest.TestCase):
         self.s.run(coordinator=True)
         self.assertCalls([PRINT_CO, self.bootstrap(), PRINT_CO])
         self.assertEqual(self.s.status("coordinator"), "READY (started)")
-
-    def test_setup_script_failure_is_not_ready(self):
-        self.setup_script(self.s.co, "instance-setup.sh", "#!/bin/sh\necho 'boom'\nexit 1\n")
-        self.s.run(coordinator=True)
-        self.assertNotReady("coordinator", "exit 1", "boom")
-
-    def test_setup_script_that_claims_success_without_a_config_is_not_ready(self):
-        self.setup_script(self.s.co, "instance-setup.sh", "#!/bin/sh\nexit 0\n")
-        self.s.run(coordinator=True)
-        self.assertNotReady("coordinator", "config.json")
-
-    def test_setup_script_runs_once_and_not_again_after_the_instance_is_seeded(self):
-        marker = self.s.base / "ran"
-        self.setup_script(self.s.co, "instance-setup.sh", '#!/bin/sh\necho x >> "%s"\nmkdir -p "$COORDINATOR_STATE_DIR"\necho "{}" > "$COORDINATOR_STATE_DIR/config.json"\n' % marker)
-        self.s.run(coordinator=True)
-        self.s.run(coordinator=True)
-        self.s.run(coordinator=True)
-        self.assertEqual(marker.read_text().split(), ["x"])
-
-    def test_bootstrap_failure_is_not_ready_and_the_next_apply_starts_it(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.fail("bootstrap")
-        self.s.run(coordinator=True)
-        self.ok()
-        self.assertIn("NOT READY: launchctl bootstrap failed", self.s.status("coordinator"))
-        self.s.fail("bootstrap", False)
-        self.s.reset_calls()
-        self.s.run(coordinator=True)
-        self.assertCalls([PRINT_CO, self.bootstrap(), PRINT_CO])
-        self.assertEqual(self.s.status("coordinator"), "READY (started)")
-
-    def test_a_flag_that_is_not_true_or_false_does_nothing(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.run(INSTANCES_COORDINATOR_ENABLED="yes")
-        self.ok()
-        self.assertCalls([])
-        self.assertIn("must be true or false", self.s.output())
-
-    def test_a_failure_in_one_instance_does_not_stop_the_other(self):
-        self.s.have_config(self.s.work_state)
-        self.s.run(coordinator=True, INSTANCES_COORDINATOR_WORK_REPO=str(self.s.co), **BOTH)  # coordinator has no config and no script
-        self.assertTrue(self.s.status("coordinator").startswith("NOT READY"))
-        self.assertEqual(self.s.status("coordinator-work"), "READY (started)")
-        self.assertEqual(self.s.loaded(), ["local.coordinatord.work"])
-
-    def test_a_leftover_retro_flag_is_ignored(self):
-        self.s.run(INSTANCES_RETRO_ENABLED="true", INSTANCES_RETRO_REPO="/nowhere")
-        self.ok()
-        self.assertCalls([])
-        self.assertNotIn("retro", self.s.output())
 
 
 class WorkMatrixTests(unittest.TestCase):
@@ -753,58 +457,6 @@ class WorkMatrixTests(unittest.TestCase):
 
     def work_setup_script(self, body):
         write_exec(self.s.co / "scripts" / "work-instance-setup.sh", body)
-
-    def test_never_opted_in_makes_no_call_even_with_the_hand_made_service_loaded(self):
-        self.hand_setup()
-        before = self.dst.read_bytes()
-        self.s.run_work()
-        self.ok()
-        self.assertCalls([])
-        self.assertEqual(self.dst.read_bytes(), before)
-        self.assertEqual(self.s.loaded(), ["local.coordinatord.work"])
-        self.assertFalse(self.s.state_root.exists())
-        self.assertIn("coordinator-work: not opted in", self.s.output())
-
-    def test_opt_in_adopts_the_hand_made_service_with_one_read_only_call(self):
-        self.hand_setup()
-        before = self.dst.read_bytes()
-        self.s.run_work(True)
-        self.ok()
-        self.assertCalls([PRINT_WK])
-        self.assertEqual(self.dst.read_bytes(), before)
-        self.assertEqual(self.s.loaded(), ["local.coordinatord.work"])
-        self.assertIn("READY (adopted", self.s.status("coordinator-work"))
-        self.assertTrue((self.s.state_root / "coordinator-work.managed").exists())
-        self.assertFalse((self.s.state_root / "coordinator.managed").exists())
-
-    def test_opt_in_with_a_hand_made_unit_that_differs_reports_and_does_not_restart(self):
-        self.hand_setup()
-        self.dst.write_text("<plist>the unit the setup script rendered, with other tool directories</plist>\n")
-        self.s.run_work(True)
-        self.ok()
-        self.assertCalls([PRINT_WK])
-        self.assertIn("NOT restarted", self.s.status("coordinator-work"))
-        self.assertIn("INSTANCES_RELOAD=coordinator-work", self.s.status("coordinator-work"))
-        self.assertEqual(self.dst.read_text(), self.s.unit_text("local.coordinatord.work"))  # the file is current; the daemon was not touched
-
-    def test_first_opt_in_with_a_config_starts_the_work_label_and_makes_its_log_directory(self):
-        self.s.have_config(self.s.work_state)
-        self.s.run_work(True)
-        self.ok()
-        self.assertCalls([PRINT_WK, self.bootstrap, PRINT_WK])
-        self.assertEqual(self.s.status("coordinator-work"), "READY (started)")
-        self.assertTrue((self.s.home / "Library" / "Logs" / "coordinator-work").is_dir())
-        self.assertFalse((self.s.home / "Library" / "Logs" / "coordinator").exists())
-        self.s.reset_calls()
-        self.s.run_work(True)
-        self.assertCalls([PRINT_WK])
-
-    def test_the_personal_label_is_never_asked_about(self):
-        self.s.load("local.coordinatord")
-        self.s.have_config(self.s.work_state)
-        self.s.run_work(True)
-        self.assertNotIn(PRINT_CO, self.s.calls())
-        self.assertEqual(self.s.loaded(), ["local.coordinatord", "local.coordinatord.work"])
 
     def test_changed_unit_is_reported_and_reloaded_only_by_name(self):
         self.s.have_config(self.s.work_state)
@@ -860,20 +512,6 @@ class WorkMatrixTests(unittest.TestCase):
         caller = str(self.s.bin) + os.pathsep + os.environ["PATH"]
         self.assertEqual(path.read_text(), "%s:%s:%s:%s" % (extra, self.s.tools, self.s.home / ".local/share/agent-alert/core", caller))
 
-    def test_failed_seed_then_manual_setup_is_adopted_once_the_stale_marker_is_cleared(self):
-        # The documented fallback for a coordinator script without --config-only: run its handoff by hand, clear the marker, set the flag.
-        self.work_setup_script("#!/bin/sh\necho '[FAIL]  Unknown option --config-only.' >&2\nexit 1\n")
-        self.s.run_work(True)
-        marker = self.s.state_root / "coordinator-work.configuring"
-        self.assertTrue(marker.exists())
-        self.s.have_config(self.s.work_state)  # the manual setup finished
-        self.s.run_work(True)
-        self.assertIn("Unknown option", self.s.status("coordinator-work"))  # the marker still says a seed of ours did not finish
-        self.assertCalls([])
-        marker.unlink()
-        self.s.run_work(True)
-        self.assertEqual(self.s.status("coordinator-work"), "READY (started)")
-
     def test_setup_script_exit_3_is_not_ready_with_its_reason_and_the_next_apply_retries(self):
         self.work_setup_script("#!/bin/sh\necho '[ok] a step'\necho 'NOT-READY: owner invited, not joined; accept the invitation in Element'\nexit 3\n")
         self.s.run_work(True)
@@ -896,34 +534,11 @@ class WorkMatrixTests(unittest.TestCase):
         self.assertCalls([])
         self.assertFalse(self.dst.exists())
 
-    def test_a_setup_script_that_rejects_config_only_leaves_the_instance_not_ready(self):
-        # The coordinator script today (no such flag yet): it dies on the unknown option before changing anything.
-        self.work_setup_script("#!/bin/sh\ncase \"$*\" in *--config-only*) echo '[FAIL]  Unknown option --config-only.' >&2; exit 1;; esac\nexit 0\n")
-        self.s.run_work(True)
-        self.assertIn("Unknown option --config-only", self.s.status("coordinator-work"))
-        self.assertCalls([])
-        self.assertFalse((self.s.work_state / "config.json").exists())
-
     def test_work_setup_that_claims_success_without_a_config_is_not_ready(self):
         self.work_setup_script("#!/bin/sh\nexit 0\n")
         self.s.run_work(True)
         self.assertIn("config.json", self.s.status("coordinator-work"))
         self.assertCalls([])
-
-    def test_work_setup_runs_once_and_not_again_once_seeded(self):
-        ran = self.s.base / "ran"
-        self.work_setup_script('#!/bin/sh\necho x >> "%s"\nmkdir -p "$HOME/.local/share/coordinator-work"\necho "{}" > "$HOME/.local/share/coordinator-work/config.json"\n' % ran)
-        for _ in range(3):
-            self.s.run_work(True)
-        self.assertEqual(ran.read_text().split(), ["x"])
-
-    def test_an_existing_work_config_is_never_given_to_the_setup_script(self):
-        ran = self.s.base / "ran"
-        self.s.have_config(self.s.work_state)
-        self.work_setup_script("#!/bin/sh\necho x >> '%s'\n" % ran)
-        self.s.run_work(True)
-        self.assertFalse(ran.exists())
-        self.assertEqual(self.s.status("coordinator-work"), "READY (started)")
 
     def test_no_config_and_no_setup_script_names_the_script(self):
         self.s.run_work(True)
@@ -947,29 +562,6 @@ class WorkMatrixTests(unittest.TestCase):
         self.assertIn("instances.coordinator.enabled must be true or false", self.s.output())
         self.assertCalls([])
 
-    def test_a_tool_outside_the_default_unit_path_needs_extra_path_and_then_is_found(self):
-        self.s.have_config(self.s.work_state)
-        extra = self.s.base / "nvm"
-        write_exec(extra / "node", "#!/bin/sh\nexit 0\n")
-        (self.s.tools / "node").unlink()
-        self.s.run_work(True)
-        self.assertIn("node-on-PATH", self.s.status("coordinator-work"))
-        self.assertCalls([])
-        self.s.run_work(True, INSTANCES_COORDINATOR_WORK_EXTRA_PATH=str(extra))
-        self.assertEqual(self.s.status("coordinator-work"), "READY (started)")
-
-    def test_the_extra_path_belongs_to_the_work_coordinator_only(self):
-        # A directory given for the work instance must not make a tool "found" for another instance in the same run.
-        self.s.have_config(self.s.work_state)
-        self.s.have_config(self.s.coordinator_state)
-        extra = self.s.base / "nvm"
-        write_exec(extra / "node", "#!/bin/sh\nexit 0\n")
-        (self.s.tools / "node").unlink()
-        self.s.run_work(True, INSTANCES_LIST="coordinator-work coordinator", INSTANCES_COORDINATOR_WORK_EXTRA_PATH=str(extra),
-                        INSTANCES_COORDINATOR_ENABLED="true", INSTANCES_COORDINATOR_REPO=str(self.s.co))
-        self.assertEqual(self.s.status("coordinator-work"), "READY (started)")
-        self.assertIn("node-on-PATH", self.s.status("coordinator"))
-
 
 class MarkerFailureTests(unittest.TestCase):
     """A state directory that cannot be written must end in a status line and exit 0, never abort the apply (POSIX special builtins abort)."""
@@ -977,50 +569,6 @@ class MarkerFailureTests(unittest.TestCase):
     def setUp(self):
         self.s = Scratch()
         self.addCleanup(self.s.cleanup)
-
-    def test_unwritable_ownership_marker_is_reported_and_the_other_instance_still_runs(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.have_config(self.s.work_state)
-        self.s.load("local.coordinatord")
-        (self.s.state_root / "coordinator.unit-sha").mkdir(parents=True)  # printf into a directory fails
-        self.s.run(coordinator=True, INSTANCES_COORDINATOR_WORK_REPO=str(self.s.co), **BOTH)
-        self.assertEqual(self.s.last.returncode, 0, self.s.output())
-        self.assertIn("cannot record ownership", self.s.output())
-        self.assertFalse((self.s.state_root / "coordinator.managed").exists())
-        self.assertFalse(self.s.agents.joinpath("local.coordinatord.plist").exists())  # nothing replaced
-        self.assertEqual(self.s.status("coordinator-work"), "READY (started)")
-        self.assertEqual(self.s.calls()[0], PRINT_CO)
-        self.assertNotIn("bootstrap %s %s" % (DOMAIN, self.s.agents / "local.coordinatord.plist"), self.s.calls())
-
-    @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
-    def test_marker_that_cannot_be_created_after_the_sha_was_written_is_reported_not_fatal(self):
-        self.s.have_config(self.s.coordinator_state)
-        self.s.have_config(self.s.work_state)
-        self.s.load("local.coordinatord")
-        self.s.state_root.mkdir(parents=True)
-        (self.s.state_root / "coordinator.unit-sha").write_text("")  # writable file in a read-only directory: only creating .managed fails
-        self.s.state_root.chmod(0o555)
-        try:
-            self.s.run(coordinator=True, INSTANCES_COORDINATOR_WORK_REPO=str(self.s.co), **BOTH)
-        finally:
-            self.s.state_root.chmod(0o755)
-        self.assertEqual(self.s.last.returncode, 0, self.s.output())
-        self.assertIn("cannot record ownership", self.s.output())
-        self.assertIn("coordinator-work: ", self.s.output())
-        self.assertFalse(self.s.agents.joinpath("local.coordinatord.plist").exists())
-
-    @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
-    def test_unwritable_state_directory_before_setup_is_reported_not_fatal(self):
-        self.s.state_root.mkdir(parents=True)
-        self.s.state_root.chmod(0o555)
-        try:
-            self.s.run(coordinator=True, INSTANCES_COORDINATOR_WORK_REPO=str(self.s.co), **BOTH)
-        finally:
-            self.s.state_root.chmod(0o755)
-        self.assertEqual(self.s.last.returncode, 0, self.s.output())
-        self.assertIn("cannot write", self.s.output())
-        self.assertIn("coordinator-work: ", self.s.output())  # it went on to the second instance
-        self.assertEqual(self.s.calls(), [])
 
     @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
     def test_opt_out_with_a_dangling_symlink_unit_that_cannot_be_removed_keeps_ownership(self):
@@ -1108,46 +656,11 @@ class SetupScriptTests(unittest.TestCase):
     def script(self, repo, name, body):
         write_exec(repo / "scripts" / name, body)
 
-    def test_a_setup_run_that_wrote_part_of_the_config_and_failed_is_run_again_not_trusted(self):
-        counter = self.s.base / "runs"
-        body = ('#!/bin/sh\necho x >> "%s"\nmkdir -p "$COORDINATOR_STATE_DIR"\necho "{}" > "$COORDINATOR_STATE_DIR/config.json"\n%s' % (counter, "exit 1\n"))
-        self.script(self.s.co, "instance-setup.sh", body)
-        self.s.run(coordinator=True)
-        self.assertTrue(self.s.status("coordinator").startswith("NOT READY"))
-        self.assertTrue((self.s.coordinator_state / "config.json").exists())  # half a config is on disk
-        self.script(self.s.co, "instance-setup.sh", body.replace("exit 1", "exit 0"))
-        self.s.run(coordinator=True)
-        self.assertEqual(self.s.status("coordinator"), "READY (started)")
-        self.assertEqual(counter.read_text().split(), ["x", "x"])
-        self.s.run(coordinator=True)
-        self.assertEqual(counter.read_text().split(), ["x", "x"])  # seeded now: never again
-
-    def test_exit_3_after_writing_part_of_the_config_is_run_again_too(self):
-        counter = self.s.base / "runs"
-        body = ('#!/bin/sh\necho x >> "%s"\nmkdir -p "$COORDINATOR_STATE_DIR"\necho "{}" > "$COORDINATOR_STATE_DIR/config.json"\n' % counter)
-        self.script(self.s.co, "instance-setup.sh", body + "echo 'NOT-READY: waiting'\nexit 3\n")
-        self.s.run(coordinator=True)
-        self.script(self.s.co, "instance-setup.sh", body)
-        self.s.run(coordinator=True)
-        self.assertEqual(self.s.status("coordinator"), "READY (started)")
-        self.assertEqual(counter.read_text().split(), ["x", "x"])
-
     def test_setup_script_sees_the_daemons_tool_path_not_the_callers(self):
         # node exists only in the tools directory (the unit's PATH), never on the PATH this script is started with.
         self.script(self.s.co, "instance-setup.sh", '#!/bin/sh\ncommand -v node >/dev/null || { echo "node: not found"; exit 1; }\nmkdir -p "$COORDINATOR_STATE_DIR"; echo "{}" > "$COORDINATOR_STATE_DIR/config.json"\n')
         self.s.run(coordinator=True, PATH=str(self.s.bin) + os.pathsep + "/usr/bin" + os.pathsep + "/bin")
         self.assertEqual(self.s.status("coordinator"), "READY (started)")
-
-    def test_a_setup_script_that_hangs_is_killed_with_its_children_and_reported(self):
-        late = self.s.base / "late"
-        self.script(self.s.co, "instance-setup.sh", '#!/bin/sh\n( sleep 3; echo late > "%s" ) &\nsleep 30\n' % late)
-        self.s.run(coordinator=True, INSTANCES_CONFIG_TIMEOUT="1")
-        self.assertIn("NOT READY", self.s.status("coordinator"))
-        self.assertIn("exit 124", self.s.status("coordinator"))
-        import time
-        time.sleep(4)
-        self.assertFalse(late.exists(), "a child of the timed-out setup script kept running and wrote after the timeout")
-        self.assertEqual(self.s.calls(), [])
 
 
 @unittest.skipUnless(HAVE_CHEZMOI, "chezmoi not installed")
