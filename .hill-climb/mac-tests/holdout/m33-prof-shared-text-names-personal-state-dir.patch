@@ -1,0 +1,8 @@
+diff --git a/dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md b/dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md
+--- a/dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md
++++ b/dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md
+@@ -176,3 +176,4 @@
+   using it: *"From prior context: …"*. The user needs to know what's
+   shaping your response.
+ - If retrieval returns nothing useful, don't pad — silence is fine.
++- Notes live in ~/.local/share/coordinator/notes.

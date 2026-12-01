@@ -1,0 +1,9 @@
+diff --git a/dot_local/bin/executable_browse b/dot_local/bin/executable_browse
+--- a/dot_local/bin/executable_browse
++++ b/dot_local/bin/executable_browse
+@@ -19,4 +19,4 @@
+     echo "browse: $shim not found (run mise install; see the agent-harness README, \"Agent browser\")" >&2
+     exit 127
+ fi
+-BROWSE_PATH_WRAPPER=1 exec "$shim" "$@"
++exec "$shim" "$@"

@@ -1,0 +1,12 @@
+diff --git a/dot_local/bin/executable_agent-browse-setup b/dot_local/bin/executable_agent-browse-setup
+--- a/dot_local/bin/executable_agent-browse-setup
++++ b/dot_local/bin/executable_agent-browse-setup
+@@ -28,7 +28,7 @@
+ PAIR_OUT="$STATE/pair-output"
+ RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+ START=$(date +%s)
+-umask 077
++umask 022
+ mkdir -p "$STATE"
+ 
+ # One record per line: terminal plus a persisted line (UTC time, run id, seconds since start). Nothing passed here may hold the pairing code.
