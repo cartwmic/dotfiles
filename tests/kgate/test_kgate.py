@@ -1448,6 +1448,25 @@ class Black(unittest.TestCase):
         self.assertIn("KGATE_PRIORITY_CLASS must be kgate or kgate-first or kgate-main, got 'homelab-critical'", self.records()[-1]["reason"])
         self.assertFalse(any("manifest" in c for c in self.calls()))
 
+    def test_a_profile_that_sets_no_shm_still_gets_a_default_dev_shm_counted_in_the_pods_memory(self):
+        done = self.kgate("--", "true")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        spec = self.pod_spec_sent()
+        self.assertIn({"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": K.DEFAULT_SHM}}, spec["volumes"])
+        c = spec["containers"][0]
+        self.assertIn({"name": "shm", "mountPath": "/dev/shm"}, c["volumeMounts"])
+        self.assertEqual(c["resources"]["requests"]["memory"], K.plus_mem("1Gi", K.DEFAULT_SHM), "the profile's memory is 1Gi")
+        self.assertEqual(c["resources"]["limits"]["memory"], K.plus_mem("1Gi", K.DEFAULT_SHM))
+
+    def test_a_profile_shm_replaces_the_default_in_the_pod_the_client_sends(self):
+        self.profile(extra='shm = "512Mi"')
+        done = self.kgate("--", "true")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        spec = self.pod_spec_sent()
+        self.assertIn({"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "512Mi"}}, spec["volumes"])
+        self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], "1536Mi")
+        self.assertIn("1536Mi memory request", done.stdout)
+
     def test_a_homelab_cpu_limit_sets_limits_cpu_and_none_leaves_no_cpu_limit(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -2753,6 +2772,38 @@ class PodTuning(unittest.TestCase):
             mounts = {m["name"]: m["mountPath"] for m in pod["spec"]["containers"][0]["volumeMounts"]}
             self.assertEqual((mounts["scratch"], mounts["tmp"]), ("/kgate-scratch", "/tmp"))
             self.assertEqual(self.env(pod)["TMPDIR"], "/kgate-scratch")
+
+    def test_shm_is_a_sized_memory_emptydir_at_dev_shm_and_its_size_is_added_to_the_memory_request_and_the_limit(self):
+        # the container default for /dev/shm is 64 MiB; tests that keep their scratch there (the coordinator unit gate) fill it and fail with ENOSPC
+        for pod, request, limit in ((self.homelab(shm="256Mi"), "6400Mi", "6400Mi"), (self.kubectl(shm="256Mi"), "6400Mi", "10496Mi")):
+            self.assertIn({"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "256Mi"}}, pod["spec"]["volumes"])
+            c = pod["spec"]["containers"][0]
+            self.assertEqual([m for m in c["volumeMounts"] if m["mountPath"] == "/dev/shm"], [{"name": "shm", "mountPath": "/dev/shm"}])
+            self.assertEqual((c["resources"]["requests"]["memory"], c["resources"]["limits"]["memory"]), (request, limit),
+                             "a full /dev/shm is charged to the container's memory, so the request and the limit both carry it")
+
+    def test_a_pod_built_without_shm_has_no_dev_shm_mount_and_keeps_its_memory(self):
+        for pod, request, limit in ((self.homelab(), "6Gi", "6Gi"), (self.kubectl(), "6Gi", "10Gi")):
+            self.assertNotIn("/dev/shm", [m["mountPath"] for m in pod["spec"]["containers"][0]["volumeMounts"]])
+            res = pod["spec"]["containers"][0]["resources"]
+            self.assertEqual((res["requests"]["memory"], res["limits"]["memory"]), (request, limit))
+
+    def test_shm_comes_with_the_other_memory_folders_each_on_its_own_mount(self):
+        for pod in (self.homelab(scratch="256Mi", tmp="2Gi", shm="256Mi"), self.kubectl(scratch="256Mi", tmp="2Gi", shm="256Mi")):
+            mounts = {m["name"]: m["mountPath"] for m in pod["spec"]["containers"][0]["volumeMounts"]}
+            self.assertEqual((mounts["scratch"], mounts["tmp"], mounts["shm"]), ("/kgate-scratch", "/tmp", "/dev/shm"))
+
+    def test_the_shm_profile_key_parses_and_a_bad_one_is_refused(self):
+        self.assertEqual(K.parse_profile('image = "x"\nshm = "512Mi"\n')["shm"], "512Mi")
+        self.assertIsNone(K.parse_profile('image = "x"\n')["shm"], "unset in the profile; the client applies DEFAULT_SHM")
+        for text in ('shm = 256', 'shm = "lots"', 'shm = "0Mi"'):
+            with self.assertRaises(K.Unavailable, msg=text):
+                K.parse_profile(text)
+
+    def test_plus_mem_adds_in_whole_mi(self):
+        self.assertEqual(K.plus_mem("4Gi", "256Mi"), "4352Mi")
+        self.assertEqual(K.plus_mem("512Mi", "1Gi"), "1536Mi")
+        self.assertEqual(K.plus_mem("4Gi", None), "4Gi")
 
     def test_the_profile_keys_parse_and_default(self):
         prof = K.parse_profile('image = "x"\nscratch_tmpfs = "256Mi"\ntmp_tmpfs = "2Gi"\nworkers_per_cpu = 2\n')
@@ -4235,6 +4286,15 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(homes, ["/cache/%s/home" % i for i in ids])
         env = {e["name"]: e["value"] for e in next(m for m in self.kcalls() if "manifest" in m)["manifest"]["items"][0]["spec"]["containers"][0]["env"] if "value" in e}
         self.assertTrue(all(env[k].startswith("/cache/") and not env[k].startswith("/cache/kgate-") for k in ("GOCACHE", "GOMODCACHE", "npm_config_cache", "npm_config_store_dir")), "only the caches are on the disk")
+
+    def test_a_kubectl_profile_that_sets_no_shm_still_gets_a_default_dev_shm_counted_in_the_pods_memory(self):
+        done = self.run_kgate("--", "true")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        pod = next(c["manifest"] for c in self.kcalls() if "manifest" in c)["items"][0]
+        self.assertIn({"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": K.DEFAULT_SHM}}, pod["spec"]["volumes"])
+        c = pod["spec"]["containers"][0]
+        self.assertIn({"name": "shm", "mountPath": "/dev/shm"}, c["volumeMounts"])
+        self.assertEqual((c["resources"]["requests"]["memory"], c["resources"]["limits"]["memory"]), (K.plus_mem("1Gi", K.DEFAULT_SHM), K.plus_mem("2Gi", K.DEFAULT_SHM)))
 
     def test_a_profile_with_cache_pvc_sends_the_claim_and_fsgroup(self):
         self.profile(extra='cache_pvc = "example-cache"')

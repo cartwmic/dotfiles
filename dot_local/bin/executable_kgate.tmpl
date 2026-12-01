@@ -24,6 +24,7 @@ Contract
   memory_limit (optional: the limit, default equal to memory), ephemeral_storage (the disk request, default 4Gi; ephemeral_storage_limit optional, default 12Gi or the request if larger), cpu_limit (optional, at least cpu; the pod's CPU limit, default none),
   workers_per_cpu (default 1: VITEST_MAX_WORKERS and CI_PAR_JOBS are the pod's CPUs times this), scratch_tmpfs (optional size, e.g. 256Mi: a memory-backed folder, TMPDIR points at it; counts toward the memory limit),
   tmp_tmpfs (optional size, e.g. 2Gi: /tmp itself is memory-backed, for a suite that names /tmp in code; counts toward the memory limit),
+  shm (optional size, default 256Mi: /dev/shm is memory-backed at that size, not the container's 64 MiB; unlike the two above, its size is added to the pod's memory request and limit),
   priority_class (homelab, optional: kgate, kgate-first or kgate-main; env KGATE_PRIORITY_CLASS overrides it), the exact tool
   versions the gate needs, 1Password references for its secrets. The pod checks the versions before CMD; a mismatch
   fails the job with the tool, expected and found.
@@ -324,7 +325,7 @@ def parse_profile(text):
         raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise Unavailable("profile is not valid TOML: %s" % e)
-    known = {"image", "cpu", "memory", "memory_limit", "user", "prefer_nodes", "tools", "secrets", "services", "cluster", "ephemeral_storage", "ephemeral_storage_limit", "cpu_limit", "priority_class", "cache_pvc", "mssql", "docker", "image_volumes", "local_hostnames", "github_ci", "install", "scratch_tmpfs", "tmp_tmpfs", "workers_per_cpu"}
+    known = {"image", "cpu", "memory", "memory_limit", "user", "prefer_nodes", "tools", "secrets", "services", "cluster", "ephemeral_storage", "ephemeral_storage_limit", "cpu_limit", "priority_class", "cache_pvc", "mssql", "docker", "image_volumes", "local_hostnames", "github_ci", "install", "scratch_tmpfs", "tmp_tmpfs", "shm", "workers_per_cpu"}
     if set(raw) - known - {"split"}:   # [split] is kgate-split's table in the same file (docs/kgate-split.md); kgate ignores it
         raise Unavailable("profile has unknown keys: " + ", ".join(sorted(set(raw) - known - {"split"})))
     tools = {}
@@ -415,11 +416,12 @@ def parse_profile(text):
     github_ci = parse_github_ci(raw.get("github_ci"))
     scratch = tmpfs_size(raw, "scratch_tmpfs")
     tmp = tmpfs_size(raw, "tmp_tmpfs")
+    shm = tmpfs_size(raw, "shm")
     per_cpu = raw.get("workers_per_cpu", 1)
     if not isinstance(per_cpu, int) or isinstance(per_cpu, bool) or per_cpu < 1:
         raise Unavailable("profile workers_per_cpu must be a whole number of at least 1, got %r" % (per_cpu,))
     install = parse_install(raw.get("install"))
-    return {"install": install, "scratch_tmpfs": scratch, "tmp_tmpfs": tmp, "workers_per_cpu": per_cpu, "image": raw.get("image"), "cpu": raw.get("cpu"), "memory": raw.get("memory"), "github_ci": github_ci,
+    return {"install": install, "scratch_tmpfs": scratch, "tmp_tmpfs": tmp, "shm": shm, "workers_per_cpu": per_cpu, "image": raw.get("image"), "cpu": raw.get("cpu"), "memory": raw.get("memory"), "github_ci": github_ci,
             "memory_limit": raw.get("memory_limit"), "user": user, "prefer_nodes": prefer,
             "tools": tools, "secrets": secrets, "services": services, "cluster": cluster, "ephemeral_storage": ephemeral, "ephemeral_storage_limit": ephemeral_limit, "cpu_limit": cpu_limit, "priority_class": priority_class, "cache_pvc": cache_pvc,
             "mssql": mssql, "docker": docker, "image_volumes": volumes, "local_hostnames": hostnames}
@@ -683,6 +685,8 @@ def slot_cpu(cpu, service_cpu=0):
 
 SCRATCH_PATH = "/kgate-scratch"   # where a profile's scratch_tmpfs is mounted; TMPDIR points here
 TMP_PATH = "/tmp"                 # where a profile's tmp_tmpfs is mounted; TMPDIR stays unset
+SHM_PATH = "/dev/shm"             # where a profile's shm is mounted: the container default is 64 MiB, and tests that keep their scratch here fill it (ENOSPC)
+DEFAULT_SHM = "256Mi"             # the /dev/shm size of a profile that sets no shm
 PYCACHE_DIR = "/var/tmp/kgate-pycache"       # the compile caches are on the pod's disk on purpose (large), and /var/tmp is not /tmp, which tmp_tmpfs can put in memory
 NODE_CACHE_DIR = "/var/tmp/kgate-node-cache"
 
@@ -700,13 +704,24 @@ def tuning_env(cpu, per_cpu=1, scratch=None, taken=()):
     return [{"name": k, "value": v} for k, v in entries if k not in taken]
 
 
-def tmpfs_volumes(scratch=None, tmp=None):
-    """The memory-backed folders for a profile's scratch_tmpfs (at SCRATCH_PATH) and tmp_tmpfs (at /tmp): [(volume, mount), ...]. Each size counts toward the container's memory cgroup, so toward the pod's memory limit."""
+def tmpfs_volumes(scratch=None, tmp=None, shm=None):
+    """The memory-backed folders for a profile's scratch_tmpfs (at SCRATCH_PATH), tmp_tmpfs (at /tmp) and shm (at /dev/shm): [(volume, mount), ...]. Each size counts toward the container's memory cgroup, so toward the pod's memory limit."""
     return [({"name": name, "emptyDir": {"medium": "Memory", "sizeLimit": size}}, {"name": name, "mountPath": path})
-            for name, size, path in (("scratch", scratch, SCRATCH_PATH), ("tmp", tmp, TMP_PATH)) if size]
+            for name, size, path in (("scratch", scratch, SCRATCH_PATH), ("tmp", tmp, TMP_PATH), ("shm", shm, SHM_PATH)) if size]
 
 
-def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, prefer_nodes=True, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None):
+def plus_mem(size, extra):
+    """`size` plus `extra` (both like 4Gi or 256Mi), in whole Mi; `size` itself when there is no extra."""
+    return size if not extra else "%dMi" % ((mem_bytes(size) + mem_bytes(extra)) >> 20)
+
+
+def shm_resources(memory, memory_limit, shm):
+    """The memory request and limit of a pod whose /dev/shm is `shm` (a memory-backed folder): both carry its full size, so the scheduler places the pod for the memory it may fill and the limit
+    leaves the job its own. Unset (a caller that has no shm), both are as given."""
+    return plus_mem(memory, shm), plus_mem(memory_limit or memory, shm)
+
+
+def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, prefer_nodes=True, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None):
     """The Secrets and the Pod for one job, as one List. job = the id (also the pod's name). `ephemeral` is the pod's ephemeral-storage request (with `docker`, the pod's total: the sidecar's share is taken out for the job container);
     `ephemeral_limit` is the limit (the kubelet evicts a pod that writes past it); unset, it is EPHEMERAL_LIMIT_DEFAULT, or the request when that is larger.
     `priority_class` is the pod's PriorityClass; `cpu_limit` is the CPU limit, unset by default (no CPU limit). `docker` is the profile's [docker] table: the pod then has a
@@ -729,7 +744,8 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
            {"name": "MAKEFLAGS", "value": "-j%d" % cpu}] + tuning_env(cpu, per_cpu, scratch, taken=secret_env or ())
     if docker:
         env.append({"name": "DOCKER_HOST", "value": DOCKER_HOST})
-    limits = {"memory": memory_limit or memory}
+    memory, memory_limit = shm_resources(memory, memory_limit, shm)
+    limits = {"memory": memory_limit}
     limits["ephemeral-storage"] = disk_limit = ephemeral_limit or max(EPHEMERAL_LIMIT_DEFAULT, ephemeral, key=mem_bytes)
     if docker:   # the profile's disk is the pod's total: the sidecar's share comes out of it, and the job container gets the rest
         ephemeral, limits["ephemeral-storage"] = size_minus(ephemeral, DOCKER_SIDECAR_DISK), size_minus(disk_limit, DOCKER_SIDECAR_DISK_LIMIT)
@@ -761,7 +777,7 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
            "volumes": [{"name": "cache", "hostPath": {"path": "/var/lib/kgate/cache", "type": "DirectoryOrCreate"}},
                        {"name": "out", "emptyDir": {}}],
            "containers": [container]}
-    for volume, mount in tmpfs_volumes(scratch, tmp):
+    for volume, mount in tmpfs_volumes(scratch, tmp, shm):
         pod["volumes"].append(volume)
         container["volumeMounts"].append(mount)
     if docker:
@@ -959,9 +975,10 @@ def mssql_container(svc, password):
 
 
 def pod_manifests_kubectl(cfg, job, image, cpu, memory, memory_limit, ephemeral, uid, gid, roots, cpu_limit=None, cache_pvc=None,
-                          mssql=None, image_volumes=(), local_hostnames=(), password=None, name=None, active_deadline=None, scratch=None, per_cpu=1, tmp=None):
+                          mssql=None, image_volumes=(), local_hostnames=(), password=None, name=None, active_deadline=None, scratch=None, per_cpu=1, tmp=None, shm=None):
     """The one Pod for a job on a kubectl cluster, as a List. `name` is the pod's name when it is not the job id (the rerun after an eviction); `active_deadline` is what is left of the job's deadline then. The labels and annotations the cluster's policy needs come from its cluster file. cpu is the request; cpu_limit (default: cpu) is what it may burst to, and sizes the build parallelism. /cache is an emptyDir, or the profile's claim (cache_pvc: persists between jobs, ReadWriteOncePod, so one job at a time). No Secrets, no pull Secret, no hostPath, no affinity: the cluster's own policy decides."""
     cpu_limit = cpu_limit or cpu
+    memory, memory_limit = shm_resources(memory, memory_limit, shm)
     labels = {"app": "kgate", "kgate-job": job, **cfg["pod_labels"]}
     env = [{"name": "KGATE_OUT", "value": "/out"}, {"name": "CI", "value": "1"},
            {"name": "npm_config_cache", "value": "/cache/npm"},
@@ -988,7 +1005,7 @@ def pod_manifests_kubectl(cfg, job, image, cpu, memory, memory_limit, ephemeral,
            "securityContext": {"runAsNonRoot": True, "runAsUser": uid, "runAsGroup": gid, "seccompProfile": {"type": "RuntimeDefault"}},
            "volumes": [{"name": n, "persistentVolumeClaim": {"claimName": cache_pvc}} if n == "cache" and cache_pvc else {"name": n, "emptyDir": {}} for n, _ in mounts],
            "containers": [container]}
-    for volume, mount in tmpfs_volumes(scratch, tmp):
+    for volume, mount in tmpfs_volumes(scratch, tmp, shm):
         pod["volumes"].append(volume)
         container["volumeMounts"].append(mount)
     pod["volumes"] += [{"name": "imgvol%d" % i, "image": {"reference": v["image"], "pullPolicy": "IfNotPresent"}} for i, v in enumerate(image_volumes)]
@@ -2263,7 +2280,7 @@ class Job:
         o = self.o
         path = o.profile or os.path.join(wt, "kgate.toml")
         prof = {"image": None, "cpu": None, "memory": None, "memory_limit": None, "user": "1000:1000", "prefer_nodes": True, "tools": {}, "secrets": {},
-                "services": [], "cluster": "homelab", "github_ci": None, "install": {"npm": False}, "ephemeral_storage": None, "ephemeral_storage_limit": None, "cpu_limit": None, "priority_class": None, "mssql": None, "docker": None, "image_volumes": [], "local_hostnames": [], "scratch_tmpfs": None, "tmp_tmpfs": None, "workers_per_cpu": 1}
+                "services": [], "cluster": "homelab", "github_ci": None, "install": {"npm": False}, "ephemeral_storage": None, "ephemeral_storage_limit": None, "cpu_limit": None, "priority_class": None, "mssql": None, "docker": None, "image_volumes": [], "local_hostnames": [], "scratch_tmpfs": None, "tmp_tmpfs": None, "shm": None, "workers_per_cpu": 1}
         if os.path.exists(path):
             with open(path) as f:
                 prof = parse_profile(f.read())
@@ -2285,6 +2302,7 @@ class Job:
         mem_limit = o.mem_limit or prof["memory_limit"] or mem
         check_settings(image, cpu, mem, mem_limit)
         check_tmpfs(mem_limit, scratch_tmpfs=prof["scratch_tmpfs"], tmp_tmpfs=prof["tmp_tmpfs"])
+        prof["shm"] = prof["shm"] or DEFAULT_SHM   # /dev/shm is always sized: a profile that sets no shm gets DEFAULT_SHM, not the container's 64 MiB
         env_class = os.environ.get("KGATE_PRIORITY_CLASS")   # wins over the profile key, like the flag over KGATE_SCHED_WAIT
         if env_class:
             check_priority_class(env_class, prof["cluster"], "KGATE_PRIORITY_CLASS")
@@ -2853,17 +2871,18 @@ class Job:
         pull = None
         if host in PULL and self.cluster.kind != "kubectl":
             pull = (host, PULL[host][0], op_read(PULL[host][1]))
-        limit = "" if mem_limit == mem else ", %s limit" % mem_limit
+        req, req_limit = shm_resources(mem, mem_limit, prof["shm"])   # what the pod asks for: the profile's memory and /dev/shm
+        limit = "" if req_limit == req else ", %s limit" % req_limit
         if prof["cpu_limit"] is not None:
             limit += ", %d cpu limit" % prof["cpu_limit"]
         if self.rec["priority_class"]:
             limit += ", priority class %s" % self.rec["priority_class"]
-        self.note("pod %s on %s: image %s, %d cpu, %s memory request%s" % (self.id, o.node or "any node", image.split("@")[0], cpu, mem, limit))
+        self.note("pod %s on %s: image %s, %d cpu, %s memory request%s" % (self.id, o.node or "any node", image.split("@")[0], cpu, req, limit))
         cold = make = None
         if self.cluster.kind == "kubectl":
             args = (self.kcfg, self.id, image, cpu, mem, mem_limit, prof["ephemeral_storage"] or "10Gi", job["uid"], job["gid"], tree_roots_for(self.kcfg, wt), prof["cpu_limit"])
             extra = {"mssql": prof["mssql"], "image_volumes": prof["image_volumes"], "local_hostnames": prof["local_hostnames"],
-                     "scratch": prof["scratch_tmpfs"], "tmp": prof["tmp_tmpfs"], "per_cpu": prof["workers_per_cpu"]}
+                     "scratch": prof["scratch_tmpfs"], "tmp": prof["tmp_tmpfs"], "shm": prof["shm"], "per_cpu": prof["workers_per_cpu"]}
             if prof["mssql"]:
                 self.mssql = prof["mssql"]
                 self.sidecar = "mssql"
@@ -2881,7 +2900,7 @@ class Job:
             manifests = pod_manifests(self.id, image, cpu, mem, o.node, secret_env, pull, job["uid"], memory_limit=mem_limit, prefer_nodes=prof["prefer_nodes"],
                                       ephemeral=prof["ephemeral_storage"] or EPHEMERAL_DEFAULT, ephemeral_limit=prof["ephemeral_storage_limit"],
                                       priority_class=prof["priority_class"] or PRIORITY_CLASS, cpu_limit=prof["cpu_limit"],
-                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"])
+                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"])
             if prof["docker"]:
                 self.sidecar = "dind"
                 self.rec["services"] = ["docker"]
