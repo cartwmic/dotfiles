@@ -229,6 +229,22 @@ jobs:
       # One step, not thirteen: the suites keep their state in scratch dirs, so they run at once, slowest first (scripts/mise-tests-par.py). The one thing they
       # share is the frontmost app, so test_no_focus_steal.py runs in the next step, alone.
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
+      - name: DIAG process start costs
+        env:
+          GOMAXPROCS: 1
+          GOGC: 400
+        run: |
+          bench() { label=$1; shift; /usr/bin/time -p sh -c 'i=0; while [ $i -lt 200 ]; do "$@" >/dev/null 2>&1; i=$((i+1)); done' sh "$@" 2>&1 | tr '\n' ' '; echo " <- 200x $label"; }
+          bench true /usr/bin/true
+          bench sh-c-colon /bin/sh -c :
+          bench sed-q /usr/bin/sed -n 1p /etc/hosts
+          bench python3-c python3 -c pass
+          bench python3-I-S python3 -I -S -c pass
+          bench node-e node -e 0
+          bench jq jq -n 1
+          bench chezmoi-offline-wrapper chezmoi --version
+          bench chezmoi-real "$CI_OFFLINE_REAL_CHEZMOI" --version
+          bench git-version git --version
       - name: DIAG time each tool work-mac-instances.sh starts
         env:
           GOMAXPROCS: 1
