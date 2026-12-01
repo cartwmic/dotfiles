@@ -1,0 +1,151 @@
+"""The agy launch shim (dot_local/share/agy-shim/bin/executable_agy), run for real in a scratch HOME with a fake agy.
+
+A profile T3 makes after the last chezmoi apply (its first launch) must get the hooks, the MCP servers and the shared login from the shim, before agy starts.
+
+    python3 tests/antigravity/test_shim.py -v
+"""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from agy_apply import BRIDGE, ROOT  # noqa: E402
+
+SHIM = ROOT / "dot_local/share/agy-shim/bin/executable_agy"
+FAKE_AGY = '#!/bin/sh\necho "agy ran: $* gemini_home=$GEMINI_HOME" >> "$AGY_CALLS"\n'
+
+
+def digest(name):
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
+class Shim(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        # the layout an apply leaves: the shim, a link to it in ~/.local/bin, the bridge, its config, the harness files in ~/.gemini
+        self.shim = self.home / ".local/share/agy-shim/bin/agy"
+        self.shim.parent.mkdir(parents=True)
+        shutil.copy(SHIM, self.shim)
+        self.shim.chmod(0o755)
+        (self.home / ".local/bin").mkdir(parents=True)
+        (self.home / ".local/bin/agy").symlink_to(self.shim)
+        (self.home / ".local/user_scripts").mkdir(parents=True)
+        shutil.copy(BRIDGE, self.home / ".local/user_scripts/antigravity_bridge.py")
+        (self.home / ".config/antigravity-bridge").mkdir(parents=True)
+        (self.home / ".config/antigravity-bridge/config.json").write_text(json.dumps({"shareLogin": True, "loginSourceInstance": "antigravity"}))
+        (self.home / ".gemini/config").mkdir(parents=True)
+        (self.home / ".gemini/config/mcp_config.json").write_text('{"mcpServers": {"a": {"command": "x"}}}')
+        (self.home / ".gemini/config/hooks.json").write_text('{"hooks": {"g": {}}}')
+        self.t3 = self.home / ".t3/userdata/providers/antigravity"
+        owner = self.t3 / digest("antigravity") / "antigravity-acp"
+        owner.mkdir(parents=True)
+        (owner / "antigravity-oauth-token").write_text("TOKEN-BYTES")
+        self.real = self.home / "real-bin"
+        self.real.mkdir()
+        (self.real / "agy").write_text(FAKE_AGY)
+        (self.real / "agy").chmod(0o755)
+        self.calls = self.home / "calls.txt"
+        self.log = self.home / ".local/state/antigravity-bridge/log.jsonl"
+
+    def run_shim(self, profile=None, path=None, *args):
+        env = {"HOME": str(self.home), "PATH": path or "%s:%s:/usr/bin:/bin" % (self.shim.parent, self.real), "AGY_CALLS": str(self.calls)}
+        if profile is not None:
+            env["GEMINI_HOME"] = str(profile)
+        return subprocess.run(["sh", str(self.shim), *args], env=env, capture_output=True, text=True, timeout=60)
+
+    def new_profile(self, instance="gemini-seat"):
+        """What T3's prepareAntigravityProfile makes at an instance's first start: a folder with an empty config/mcp_config.json and no hooks.json."""
+        profile = self.t3 / digest(instance)
+        (profile / "config").mkdir(parents=True)
+        (profile / "config/mcp_config.json").write_text('{"mcpServers": {}}')
+        return profile
+
+    def lines(self):
+        return [json.loads(x) for x in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def test_a_profile_made_after_the_apply_gets_hooks_mcp_and_the_login_at_first_launch(self):
+        profile = self.new_profile()
+        r = self.run_shim(profile, None, "acp", "--flag")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(os.readlink(profile / "config/hooks.json"), str(self.home / ".gemini/config/hooks.json"))
+        self.assertEqual(os.readlink(profile / "config/mcp_config.json"), str(self.home / ".gemini/config/mcp_config.json"))
+        self.assertEqual(os.readlink(profile / "antigravity-acp/antigravity-oauth-token"), str(self.t3 / digest("antigravity") / "antigravity-acp/antigravity-oauth-token"))
+        self.assertEqual(self.calls.read_text().strip(), "agy ran: acp --flag gemini_home=%s" % profile)
+        self.assertEqual({l["via"] for l in self.lines()}, {"shim"})
+        self.assertIn("link", {l["action"] for l in self.lines()})
+
+    def test_the_bridge_runs_before_agy_starts(self):
+        profile = self.new_profile()
+        fake = self.real / "agy"
+        fake.write_text('#!/bin/sh\n[ -L "$GEMINI_HOME/config/hooks.json" ] && echo guarded >> "$AGY_CALLS" || echo UNGUARDED >> "$AGY_CALLS"\n')
+        self.run_shim(profile)
+        self.assertEqual(self.calls.read_text().strip(), "guarded")
+
+    def test_it_fails_open_when_the_bridge_is_missing_and_logs_it(self):
+        (self.home / ".local/user_scripts/antigravity_bridge.py").unlink()
+        profile = self.new_profile()
+        r = self.run_shim(profile)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("agy ran", self.calls.read_text())
+        self.assertEqual([l["action"] for l in self.lines()], ["shim-launch", "shim-fault"])
+        self.assertEqual({l["profile"] for l in self.lines()}, {digest("gemini-seat")[:12]}, "a fault names the profile it happened in")
+
+    def test_it_fails_open_when_the_bridge_exits_non_zero_and_logs_it(self):
+        (self.home / ".local/user_scripts/antigravity_bridge.py").write_text("import sys\nsys.exit(3)\n")
+        r = self.run_shim(self.new_profile())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("agy ran", self.calls.read_text())
+        self.assertEqual([l["action"] for l in self.lines()], ["shim-launch", "shim-fault"])
+
+    def test_every_launch_is_one_line_naming_the_profile_so_launches_can_be_counted(self):
+        profile = self.new_profile()
+        for _ in range(3):
+            self.run_shim(profile)
+        launches = [l for l in self.lines() if l["action"] == "shim-launch"]
+        self.assertEqual(len(launches), 3)
+        self.assertEqual({l["profile"] for l in launches}, {digest("gemini-seat")[:12]})
+
+    def test_a_plain_agy_without_gemini_home_logs_nothing(self):
+        self.run_shim(None)
+        self.assertEqual(self.lines(), [])
+
+    def test_it_never_calls_itself_and_says_so_when_there_is_no_real_agy(self):
+        r = self.run_shim(None, "%s:%s/.local/bin:/usr/bin:/bin" % (self.shim.parent, self.home))  # the shim twice (its folder and a link to it), no real agy
+        self.assertEqual(r.returncode, 127)
+        self.assertIn("real agy is not on PATH", r.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_the_link_in_local_bin_finds_the_real_agy_past_itself(self):
+        path = "%s/.local/bin:%s:/usr/bin:/bin" % (self.home, self.real)
+        r = subprocess.run(["sh", str(self.home / ".local/bin/agy"), "x"], env={"HOME": str(self.home), "PATH": path, "AGY_CALLS": str(self.calls)}, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls.read_text().strip(), "agy ran: x gemini_home=")
+
+    def test_a_gemini_home_that_is_not_a_t3_profile_is_left_alone(self):
+        own = self.home / "elsewhere"
+        (own / "config").mkdir(parents=True)
+        (own / "config/mcp_config.json").write_text("{}")
+        self.run_shim(own)
+        self.assertFalse((own / "config/mcp_config.json").is_symlink())
+        self.assertFalse((self.home / ".gemini/config/hooks.json").is_symlink())
+        self.assertIn("agy ran", self.calls.read_text())
+
+    def test_a_profile_with_its_own_content_is_kept_and_agy_still_starts(self):
+        profile = self.new_profile()
+        (profile / "config/hooks.json").write_text('{"hooks": {"mine": {}}}')
+        self.run_shim(profile)
+        self.assertFalse((profile / "config/hooks.json").is_symlink())
+        self.assertIn("warn-kept", {l["action"] for l in self.lines()})
+        self.assertIn("agy ran", self.calls.read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -142,12 +142,19 @@ def main():
     import killmatrix  # noqa: E402
     only = sys.argv[1] if len(sys.argv) > 1 else ""
     chosen = [m for m in killmatrix.load_mutants("tests/t3-hub") if only in m[0]]
+    if not chosen:
+        print("no mutant name contains %r" % only, file=sys.stderr)
+        killmatrix.log_run({"tool": "mutate", "suite": "tests/t3-hub", "only": only, "mutants": 0, "outcome": "refused: no mutant matched"})
+        return 2
     with ThreadPoolExecutor(max_workers=int(os.environ.get("MUTATE_JOBS", "3"))) as pool:
         results = list(pool.map(lambda m: killmatrix.kills("tests/t3-hub", "test*.py", m), chosen))
     survived = [name for name, ids, err in results if err or not ids]
     for name, ids, err in results:
         print("%s  %s%s" % ("SURVIVED" if (err or not ids) else "CAUGHT  ", name, ("  ERROR " + err) if err else "  (%d tests failed)" % len(ids or [])))
     print("\n%d mutations, %d caught, %d survived" % (len(results), len(results) - len(survived), len(survived)))
+    killmatrix.log_run({"tool": "mutate", "suite": "tests/t3-hub", "only": only, "mutants": len(results),
+                        "caught": sorted(n for n, ids, err in results if ids and not err), "survived": sorted(survived),
+                        "errors": {n: err for n, ids, err in results if err}})
     return 1 if survived else 0
 
 

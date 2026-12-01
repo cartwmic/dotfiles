@@ -1,0 +1,7 @@
+# Canonical MCP servers that Antigravity does not get. One server name per line; '#' starts a comment.
+#
+# Every server in servers.json.tmpl is written to ~/.gemini/config/mcp_config.json by `apply_harness_config.sh antigravity`, unless its name is listed
+# here. A name goes on this list only when the server really cannot run in agy, with the reason on the line above it. tests/antigravity/test_parity.py
+# fails when a canonical server is missing from the output and not listed here, and when a name listed here is not canonical any more.
+#
+# (empty: Antigravity gets every canonical server)

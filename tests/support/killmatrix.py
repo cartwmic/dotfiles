@@ -6,11 +6,17 @@
 SUITE_DIR is a folder under tests/ with a mutate.py. Its MUTATIONS entries are read in either layout the repo uses:
 (name, old, new[, file relative to the repo root]) with mutate.SCRIPT as the default file, or (property, name, old, new) on mutate.SCRIPT.
 Each mutant runs in its own copy of the repo with the one file edited, so mutants of any file run in parallel and the repo is never
-touched. Every test runs under every mutant (no -f), so a mutant's list is every test that kills it, not only the first.
+touched. Every selected test (the suite less any --skip match) runs under every mutant (no -f), so a mutant's list is every
+selected test that kills it, not only the first.
 
-OUT.json: {"suite", "pattern", "cost": {test_id: [wall_s, child_cpu_s]}, "baseline_failed": [...], "kills": {mutant: [test_id, ...]},
+OUT.json: {"suite", "pattern", "skip", "cost": {test_id: [wall_s, child_cpu_s]}, "baseline_failed": [...], "kills": {mutant: [test_id, ...]},
 "errors": {...}}. A test listed under no mutant kills nothing in this set: that is a gap in the mutant set, not a test to remove.
+A committed table may carry "made_on" (the commit, run URL and file blobs it was made on), added by hand after the run.
+
+It prints its selection first ("selection: N tests ..., M left out whose id contains one of: ..."), and every run, this one's and
+the mutate.py runs that use kills(), appends one JSON line to $XDG_STATE_HOME/dotfiles-mutate/runs.jsonl (default ~/.local/state).
 """
+import datetime
 import argparse
 import importlib.util
 import json
@@ -56,14 +62,30 @@ def copy_repo(dst):
         subprocess.run(["cp", "-a", "--reflink=auto", str(ROOT), dst], check=True)
 
 
-def discover(root, suite, pattern, skip=()):
+def discover(root, suite, pattern, skip=(), counts=None):
     """The suite's tests, minus every test whose id contains one of the skip strings (tests kept whatever the table says: leaving them
-    out can only make the table claim fewer kills for the kept set, never more)."""
+    out can only make the table claim fewer kills for the kept set, never more). counts, a dict, gets "found" and "skipped"."""
     def flat(s):
         for t in s:
             yield from (flat(t) if isinstance(t, unittest.TestSuite) else [t])
-    tests = flat(unittest.TestLoader().discover(str(root / suite), pattern=pattern, top_level_dir=str(root / suite)))
-    return unittest.TestSuite(t for t in tests if not any(k in t.id() for k in skip))
+    tests = list(flat(unittest.TestLoader().discover(str(root / suite), pattern=pattern, top_level_dir=str(root / suite))))
+    kept = [t for t in tests if not any(k in t.id() for k in skip)]
+    if counts is not None:
+        counts.update(found=len(tests), skipped=len(tests) - len(kept))
+    return unittest.TestSuite(kept)
+
+
+def log_run(record):
+    """One JSON line per run, kept after the terminal is gone: which mutants were tried on which tree and what each gave."""
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "dotfiles-mutate"
+    state.mkdir(parents=True, exist_ok=True)
+    head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    # a run on uncommitted edits (the usual case while writing mutants) must not read as a run on the clean commit
+    edited = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True).stdout.splitlines()
+    line = dict(record, ts=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), head=head or None,
+                edited_files=len(edited))
+    with open(state / "runs.jsonl", "a") as f:
+        f.write(json.dumps(line, sort_keys=True) + "\n")
 
 
 def child(suite, pattern, skip):
@@ -74,7 +96,7 @@ def child(suite, pattern, skip):
     return 0 if res.wasSuccessful() else 1
 
 
-def baseline(suite, pattern, skip):
+def baseline(suite, pattern, skip, counts=None):
     """Run the suite once in this process, unmutated, timing each test (wall, and cpu of the child processes it waited for)."""
     cost = {}
 
@@ -91,7 +113,7 @@ def baseline(suite, pattern, skip):
 
     os.chdir(ROOT / suite)
     sys.path.insert(0, str(ROOT / suite))
-    res = unittest.TextTestRunner(resultclass=Timed, verbosity=0, stream=open(os.devnull, "w")).run(discover(ROOT, suite, pattern, skip))
+    res = unittest.TextTestRunner(resultclass=Timed, verbosity=0, stream=open(os.devnull, "w")).run(discover(ROOT, suite, pattern, skip, counts))
     return cost, sorted(t.id() for t, _ in res.failures + res.errors)
 
 
@@ -107,9 +129,12 @@ def kills(suite, pattern, mutant, skip=()):
         for cache in list(copy.rglob("__pycache__")):
             shutil.rmtree(cache, ignore_errors=True)
         (copy / path).write_text(text.replace(old, new))
-        r = subprocess.run([sys.executable, str(copy / "tests/support/killmatrix.py"), "--child", suite, "-p", pattern]
-                           + ["--skip=" + k for k in skip], cwd=str(copy / suite), env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
-                           capture_output=True, text=True, timeout=3600)
+        try:
+            r = subprocess.run([sys.executable, str(copy / "tests/support/killmatrix.py"), "--child", suite, "-p", pattern]
+                               + ["--skip=" + k for k in skip], cwd=str(copy / suite), env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+                               capture_output=True, text=True, timeout=int(os.environ.get("MUTATE_TIMEOUT", "3600")))
+        except subprocess.TimeoutExpired as e:
+            return name, None, "timed out after %d s" % e.timeout
     # "FAIL: meth (module.Class.meth)" on Python 3.11+, "(module.Class)" before
     ids = sorted({cls if cls.endswith("." + meth) else "%s.%s" % (cls, meth) for meth, cls in FAILED.findall(r.stderr)})
     if r.returncode != 0 and not ids:
@@ -131,7 +156,10 @@ def main():
     a.out = os.path.abspath(a.out)
     mutants = load_mutants(suite)
     t0 = time.monotonic()
-    cost, failed = baseline(suite, a.pattern, a.skip)
+    counts = {}
+    cost, failed = baseline(suite, a.pattern, a.skip, counts)
+    print("selection: %d tests matching %s in %s; %d left out whose id contains one of: %s"
+          % (counts["found"], a.pattern, suite, counts["skipped"], ", ".join(a.skip) or "(nothing)"), flush=True)
     print("baseline: %d tests, %d failed, %.0f s; %d mutants" % (len(cost), len(failed), time.monotonic() - t0, len(mutants)), flush=True)
     result = {"suite": suite, "pattern": a.pattern, "skip": a.skip, "cost": cost, "baseline_failed": failed, "kills": {}, "errors": {}}
     with ThreadPoolExecutor(max_workers=int(os.environ.get("MUTATE_JOBS", "3"))) as pool:
@@ -142,6 +170,9 @@ def main():
                 result["errors"][name] = err
             print("%3d killers  %s%s" % (len(ids or []), name, ("  ERROR " + err) if err else ""), flush=True)
     Path(a.out).write_text(json.dumps(result, indent=1, sort_keys=True))
+    log_run({"tool": "killmatrix", "suite": suite, "pattern": a.pattern, "skip": a.skip, "tests": len(cost), "skipped": counts["skipped"],
+             "baseline_failed": failed, "mutants": len(mutants), "killed": sorted(m for m, v in result["kills"].items() if v),
+             "survived": sorted(m for m, v in result["kills"].items() if not v), "errors": result["errors"], "out": a.out})
     print("wrote %s: %d mutants, %d errors, %.0f s" % (a.out, len(result["kills"]), len(result["errors"]), time.monotonic() - t0))
     return 1 if failed or result["errors"] else 0
 

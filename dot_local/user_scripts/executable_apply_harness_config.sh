@@ -891,6 +891,172 @@ apply_cursor() {
   merge_cursor_mcp "$resolved_mcp" "$HOME/.cursor/mcp.json" "$GENERATED_ROOT/cursor/mcp-managed.json" "$CANONICAL_ROOT/mcp/cursor-exclude.txt"
 }
 
+# Antigravity (agy): every canonical MCP server, except the names in canonical/mcp/antigravity-exclude.txt, goes into ~/.gemini/config/mcp_config.json in
+# agy's form: {"mcpServers": {name: {"command", "args", "env", "disabled": false} | {"serverUrl", "headers", "disabled": false}}}. Secrets resolve as they do for
+# Claude (its 1Password references are reused); a server whose secret is unavailable is left out. agy has no documented syntax for an environment variable
+# read at run time, so a header or env value that holds a ${NAME} reference is dropped (the X-Thread header of hindsight), and a server whose command, args or
+# URL holds one is left out; no literal ${ ever reaches the file. Local servers named in the pi-mcp-lazy list are wrapped, as for Claude and Codex. Servers this
+# script wrote on an earlier apply and that are no longer rendered are pruned (record: generated/antigravity/mcp-managed.json); entries it never wrote, and every
+# other key, are kept. A file that is not a JSON object is left as it is. The file is kept 0600. Nothing prints a URL or key.
+merge_antigravity_mcp() {
+  harness_json="$1"
+  target_json="$2"
+  managed_json="$3"
+  exclude_file="$4"
+
+  python_private "$harness_json" "$target_json" "$managed_json" "$exclude_file" "$MCP_FILE" <<'PY'
+import datetime
+import json
+import os
+import pathlib
+import re
+import sys
+
+harness_path, target_path, managed_path, exclude_path, canonical_path = (pathlib.Path(a) for a in sys.argv[1:6])
+
+def say(msg):
+    print(f"[apply_harness_config] {msg}")
+
+# Every decision is also one JSON line in the bridge's log (~/.local/state/antigravity-bridge/log.jsonl), so a server missing from agy can be explained later.
+records = []
+
+def record(action, server="", detail=""):
+    records.append({"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "source": "apply_harness_config", "action": action, "server": server, "detail": detail})
+
+def flush():
+    state = pathlib.Path(os.environ.get("XDG_STATE_HOME") or (pathlib.Path.home() / ".local/state"))
+    try:
+        (state / "antigravity-bridge").mkdir(parents=True, exist_ok=True)
+        with open(state / "antigravity-bridge" / "log.jsonl", "a") as f:
+            for r in records:
+                f.write(json.dumps(r) + "\n")
+    except OSError:
+        pass
+
+excluded = set()
+if exclude_path.exists():
+    for line in exclude_path.read_text().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            excluded.add(line)
+
+env_ref = re.compile(r"\$\{[^}]*\}")
+
+def has_ref(value):
+    return bool(env_ref.search(json.dumps(value)))
+
+def agy_entry(cfg):
+    if "command" in cfg:
+        if has_ref(cfg["command"]) or has_ref(cfg.get("args", [])):
+            return None
+        entry = {"command": cfg["command"]}
+        if cfg.get("args"):
+            entry["args"] = cfg["args"]
+        env = {k: v for k, v in (cfg.get("env") or {}).items() if not has_ref(v)}
+        if env:
+            entry["env"] = env
+    else:
+        if has_ref(cfg["url"]):
+            return None
+        entry = {"serverUrl": cfg["url"]}
+        headers = {k: v for k, v in (cfg.get("headers") or {}).items() if not has_ref(v)}
+        if headers:
+            entry["headers"] = headers
+    entry["disabled"] = False
+    return entry
+
+rendered = json.loads(harness_path.read_text()).get("mcpServers", {})
+try:
+    canonical = json.loads(canonical_path.read_text()).get("mcpServers", {})
+except (OSError, ValueError):
+    canonical = {}
+for name in sorted(canonical):
+    if name not in rendered and name not in excluded:
+        record("mcp-left-out", name, "secret-unavailable: a 1Password value it needs did not resolve (the shared render drops the server)")
+add = {}
+for name, cfg in rendered.items():
+    if name in excluded:
+        record("mcp-left-out", name, "excluded: listed in antigravity-exclude.txt")
+        continue
+    if not isinstance(cfg, dict) or not ("command" in cfg or "url" in cfg):
+        record("mcp-left-out", name, "unsupported-shape: neither a command nor a url")
+        continue
+    entry = agy_entry(cfg)
+    if entry is None:
+        say(f"Antigravity: {name} needs a run-time environment reference agy cannot expand; left out")
+        record("mcp-left-out", name, "run-time-reference: its command, args or url holds a ${...} reference agy cannot expand")
+        continue
+    add[name] = entry
+
+existing = {}
+if target_path.exists() and target_path.read_text().strip():
+    try:
+        existing = json.loads(target_path.read_text())
+    except ValueError:
+        existing = None
+    if not isinstance(existing, dict) or not isinstance(existing.get("mcpServers", {}), dict):
+        say(f"Antigravity: {target_path} is not a JSON object with an mcpServers object; left as it is")
+        record("mcp-config-kept", "", "the target is not a JSON object with an mcpServers object; left as it is")
+        flush()
+        sys.exit(0)
+
+previous = set()
+if managed_path.exists():
+    try:
+        previous = set(json.loads(managed_path.read_text()))
+    except (ValueError, TypeError):
+        pass  # unreadable record: prune nothing
+
+old_servers = existing.get("mcpServers", {})
+stale = sorted(n for n in previous if n in old_servers and n not in add)
+kept = {n: c for n, c in old_servers.items() if n not in stale}
+result = {**existing, "mcpServers": {**kept, **add}}
+if result != existing:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    write_private(target_path, json.dumps(result, indent=2) + "\n")
+    say("Updated Antigravity MCP config: " + ", ".join(sorted(add)))
+    for name in stale:
+        say(f"Pruned Antigravity MCP server no longer in canonical: {name}")
+        record("mcp-pruned", name, "no longer in the canonical list")
+    record("mcp-config-written", "", "servers: " + ", ".join(sorted(add)))
+elif target_path.exists() and (target_path.stat().st_mode & 0o777) != 0o600:
+    target_path.chmod(0o600)
+managed_path.parent.mkdir(parents=True, exist_ok=True)
+managed_path.write_text(json.dumps(sorted(add)) + "\n")
+record("mcp-apply", "", "%d server(s) for agy, %d left out, %d pruned; file %s" % (len(add), sum(1 for r in records if r["action"] == "mcp-left-out"), len(stale), "written" if result != existing else "unchanged"))
+flush()
+PY
+}
+
+# Antigravity reads skills only from ~/.gemini/config/skills (not ~/.agents/skills; proven on agy 1.5.20), and Omarchy keeps its own links there: link_skill_dirs
+# adds the canonical (and external) skills, replaces only links that point into those roots, and leaves every other entry. Personal profile only: the step runs
+# only where the chezmoi deploy left antigravity-exclude.txt, which .chezmoiignore withholds from every other profile.
+antigravity_enabled() {
+  [ -f "$CANONICAL_ROOT/mcp/antigravity-exclude.txt" ]
+}
+
+apply_antigravity_skills() {
+  antigravity_enabled || return 0
+  link_skill_dirs "$HOME/.gemini/config/skills"
+}
+
+apply_antigravity() {
+  if ! antigravity_enabled; then
+    log "Antigravity: not enabled on this profile (no antigravity-exclude.txt); skipped"
+    return 0
+  fi
+  log "Applying Antigravity adapters"
+  apply_antigravity_skills
+  resolved_mcp="$GENERATED_ROOT/antigravity/mcp-resolved.json"
+  render_harness_mcp_json "claude" "$resolved_mcp"
+  wrap_lazy_servers claude "$resolved_mcp"
+  merge_antigravity_mcp "$resolved_mcp" "$HOME/.gemini/config/mcp_config.json" "$GENERATED_ROOT/antigravity/mcp-managed.json" "$CANONICAL_ROOT/mcp/antigravity-exclude.txt"
+  bridge="${AGENT_HARNESS_ANTIGRAVITY_BRIDGE:-$HOME/.local/user_scripts/antigravity_bridge.py}"
+  if [ -f "$bridge" ]; then
+    python3 "$bridge" || log_error "antigravity bridge failed (see ~/.local/state/antigravity-bridge/log.jsonl)"
+  fi
+}
+
 apply_agents_shared() {
   log "Applying shared ~/.agents/skills"
   link_skill_dirs "$HOME/.agents/skills"
@@ -903,6 +1069,7 @@ apply_skill_links() {
   link_skill_dirs "$HOME/.claude/skills"
   link_skill_dirs "$HOME/.codex/skills"
   link_skill_dirs "$HOME/.pi/agent/skills"
+  apply_antigravity_skills
 }
 
 apply_all() {
@@ -911,6 +1078,7 @@ apply_all() {
   apply_codex
   apply_pi
   apply_cursor
+  apply_antigravity
 }
 
 main() {
@@ -936,6 +1104,9 @@ main() {
             ;;
           cursor)
             apply_cursor
+            ;;
+          antigravity)
+            apply_antigravity
             ;;
           skills)
             apply_skill_links
