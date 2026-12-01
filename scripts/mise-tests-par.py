@@ -18,12 +18,13 @@ TIME = shutil.which("time") if os.path.exists("/usr/bin/time") else None
 
 
 def run(cmd):
-    """Returns (command, exit code, seconds, output, CPU seconds or None). /usr/bin/time -p adds the CPU line at the end of the output."""
+    """Returns (command, exit code, seconds, output, CPU seconds or None). /usr/bin/time -p adds its real, user and sys lines at the end
+    of the output; all three are cut, so a command's group holds only what the command printed."""
     t = time.time()
     argv = [TIME, "-p", "sh", "-c", cmd] if TIME else cmd
     p = subprocess.run(argv, shell=not TIME, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     out, cpu = p.stdout, None
-    m = re.search(r"^user ([\d.]+)\nsys ([\d.]+)\n\Z", out, re.M)
+    m = re.search(r"^(?:real [\d.]+\n)?user ([\d.]+)\nsys ([\d.]+)\n\Z", out, re.M)
     if m:
         cpu = float(m.group(1)) + float(m.group(2))
         out = out[:m.start()]
