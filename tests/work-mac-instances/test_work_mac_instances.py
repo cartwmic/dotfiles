@@ -40,6 +40,9 @@ STUBS = {
 }
 
 
+FAULT_STUBS = ("awk", "cp", "git", "mv", "date", "id")
+
+
 def write_exec(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
@@ -58,8 +61,12 @@ class WorkMacTestCase(unittest.TestCase):
         self.remote = self.base / "remote.git"
         for d in (self.home, self.stub, self.base / "tmp"):
             d.mkdir(parents=True, exist_ok=True)
+        # The fault stubs (awk, cp, git, mv, date, id) only act when a test sets their STUB_ variable and otherwise exec the real tool, so
+        # they go in their own directory, first on PATH only for a run that sets a STUB_ variable; every other run calls the real tool
+        # without one sh start per call.
+        self.faults = self.base / "faults"
         for name, text in STUBS.items():
-            write_exec(self.bin / name, text)
+            write_exec((self.faults if name in FAULT_STUBS else self.bin) / name, text)
         for name in ("node", "git", "op"):
             write_exec(self.tools / name, "#!/bin/sh\nexit 0\n")
         (self.base / "gitconfig").write_text("")
@@ -151,7 +158,8 @@ class WorkMacTestCase(unittest.TestCase):
     # ---- running
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "COORDINATOR_DIR", "STUB_", "INSTANCES_"))}
-        env.update(HOME=str(self.home), PATH="%s:%s" % (self.bin, SYSTEM_PATH), STUB_DIR=str(self.stub), REAL_CHEZMOI=REAL_CHEZMOI, TMPDIR=str(self.base / "tmp"),
+        faults = any(k.startswith("STUB_") for k in extra)
+        env.update(HOME=str(self.home), PATH="%s%s:%s" % (str(self.faults) + ":" if faults else "", self.bin, SYSTEM_PATH), STUB_DIR=str(self.stub), REAL_CHEZMOI=REAL_CHEZMOI, TMPDIR=str(self.base / "tmp"),
                    INSTANCES_TOOL_PATH=str(self.tools), GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_NOSYSTEM="1",
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
         env.update({k: str(v) for k, v in extra.items()})
