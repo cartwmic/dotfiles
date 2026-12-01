@@ -376,6 +376,20 @@ Library/**
 .local/bin/agent-login
 {{- end }}
 
+{{- if or (ne .profile "personal") (not (dig "antigravity" "enabled" true .)) }}
+# Antigravity (agy) harness (README, "Antigravity"): personal only (docs/profiles.md), and off when chezmoi data antigravity.enabled is false. The pin, the user-level instructions
+# and hooks (~/.gemini), the shell guard adapter, the MCP exclusion list (its absence is what makes apply_harness_config.sh skip the step), the T3 bridge, its settings and the wrapper that runs it on apply.
+.config/mise/conf.d/antigravity.toml
+.gemini
+.gemini/**
+.local/share/agent-harness/hooks/antigravity_guard.py
+.local/share/agent-harness/canonical/mcp/antigravity-exclude.txt
+.local/user_scripts/antigravity_bridge.py
+.config/antigravity-bridge
+.config/antigravity-bridge/**
+22_antigravity_bridge.sh
+{{- end }}
+
 {{- if ne .profile "personal" }}
 # agentsview session viewer (README, "AI Tools"): personal only. Session browsing on the work Mac is asked first (docs/profiles.md).
 .config/mise/conf.d/agentsview.toml

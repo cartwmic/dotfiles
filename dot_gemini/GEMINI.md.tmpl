@@ -1,0 +1,9 @@
+{{- /*
+  ~/.gemini/GEMINI.md: Antigravity's user-level instructions (agy reads it as a global user rule; T3's antigravity instances link it into their private profile).
+  Personal profile only (.chezmoiignore). It includes, and never copies, the canonical instruction files, so a change to one reaches agy on the next apply:
+  AGENTS.md, the Hindsight guide and the personal profile file. Same set as the Cursor rule (dot_cursor/rules/agent-harness.mdc.tmpl) and the Codex block.
+  tests/antigravity/test_parity.py fails when a canonical instruction file's text is missing from this output.
+*/ -}}
+{{ include "dot_local/share/agent-harness/canonical/instructions/AGENTS.md" }}
+{{ include "dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md" }}
+{{ include "dot_local/share/agent-harness/canonical/instructions/profile-personal.md" -}}
