@@ -300,3 +300,7 @@ jobs:
       - name: macOS focus test, alone (agent-browser no-focus-steal)
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s tests/agent-browser -p test_no_focus_steal.py -v
+      - name: diag mutate.py on the work-mac suite
+        if: ${{ !cancelled() }}
+        working-directory: tests/work-mac-instances
+        run: python3 mutate.py
