@@ -382,8 +382,9 @@ REFUSED_EXIT = 10  # `--sweep-only` exits with this when a finished search found
 class Verdict:
     """How a sweep ended: the exit `code`, the one log line and the `lines` for stderr. sweep_verdict only builds these; check_sweep alone
     writes the line and prints, so every way out leaves exactly one line and a new way out cannot skip it. `outcome` None is the one
-    finding that has nothing to log (no_spec). The log's `cause` is derived here, never typed at a return: from the hit count of each
-    source for a pass or a refusal, and from the closed NOT_RUN_CAUSES for a sweep that did not run."""
+    finding that has nothing to log (no_spec). The log's `cause` of a pass or a refusal is derived here, from the hit count of each
+    source, never typed at a return. The cause of a sweep that did not run is typed at its exit, with the `step` it stopped at, both from the
+    closed NOT_RUN_CAUSES and NOT_RUN_STEPS; tests/disposition-check holds every such (cause, step) to a row that runs it."""
 
     def __init__(self, code, outcome, lines, fields):
         self.code, self.outcome, self.lines, self.fields = code, outcome, lines, fields
@@ -402,6 +403,7 @@ class Verdict:
         return fields
 
 
+NOT_RUN_STEPS = ("spec", "head", "files-search", "description-search", "base", "diff", "guard")
 NOT_RUN_CAUSES = ("spec-invalid", "spec-unreadable", "no-head", "head-unresolved", "search-failed", "base-unresolved", "diff-failed", "crash", "interrupted")
 
 
@@ -414,11 +416,12 @@ def no_spec():
     return Verdict(PASS, None, [], {})
 
 
-def not_run(where, log_id, head, cause, reason):
-    """The sweep could not run (or could not be read): nothing is refused, and the line says which cause and why."""
-    assert cause in NOT_RUN_CAUSES, cause
+def not_run(where, log_id, head, cause, step, reason):
+    """The sweep could not run (or could not be read): nothing is refused, and the line says which cause, at which step, and why. The
+    cause and the step are typed at each exit, by design: they are the exit's name, and the tests hold every (cause, step) to a row."""
+    assert cause in NOT_RUN_CAUSES and step in NOT_RUN_STEPS, (cause, step)
     return verdict(NOT_RUN, "sweep-not-run", ["disposition-check: %s: finding %s: the sweep could not run, so nothing is refused: %s" % (where, log_id, reason)],
-                   head=head, cause=cause, reason=reason)
+                   head=head, cause=cause, step=step, reason=reason)
 
 
 def check_sweep(repo, item_dir, log_id, where, resolve, find_base=None):
@@ -433,12 +436,13 @@ def check_sweep(repo, item_dir, log_id, where, resolve, find_base=None):
     an exit logs its line and is raised again."""
     item = os.path.basename(os.path.abspath(item_dir)) if item_dir else ""
     reraise = None
+    known = {}  # what sweep_verdict has found out so far (the head), so a crash after that still names it
     try:
-        done = sweep_verdict(repo, item_dir, log_id, where, resolve, find_base)
+        done = sweep_verdict(repo, item_dir, log_id, where, resolve, find_base, known)
     except Exception as e:  # a crash must never read as a refusal
-        done = not_run(where, log_id, "", "crash", "%s: %s" % (type(e).__name__, e))
+        done = not_run(where, log_id, known.get("head", ""), "crash", "guard", "%s: %s" % (type(e).__name__, e))
     except BaseException as e:  # KeyboardInterrupt, SystemExit: say so, then let it go
-        done = not_run(where, log_id, "", "interrupted", type(e).__name__)
+        done = not_run(where, log_id, known.get("head", ""), "interrupted", "guard", type(e).__name__)
         reraise = e
     if done.outcome:
         write_log(outcome=done.outcome, item=item, finding=log_id, **done.record())
@@ -449,13 +453,13 @@ def check_sweep(repo, item_dir, log_id, where, resolve, find_base=None):
     return done.code
 
 
-def sweep_verdict(repo, item_dir, log_id, where, resolve, find_base):
+def sweep_verdict(repo, item_dir, log_id, where, resolve, find_base, known):
     """Decide how the sweep of one finding ends. Every `return` here is a `verdict(...)`, `not_run(...)` or `no_spec()`: no log line, print or
     exit is made in this function, so none can be skipped or doubled; matches are kept per source in `found` and never added together. Tests
     read this source to hold it (tests/disposition-check, TestSweepStructure)."""
     sweep, problem = sweep_of(item_dir, log_id)
     if problem:  # a sweep that is there but cannot be read is a sweep that could not run, not a pass
-        return not_run(where, log_id, "", *problem)
+        return not_run(where, log_id, "", problem[0], "spec", problem[1])
     if sweep is None:
         return no_spec()
     if os.environ.get("DISPOSITION_CHECK_SWEEP", "").strip().lower() == "off":
@@ -463,23 +467,24 @@ def sweep_verdict(repo, item_dir, log_id, where, resolve, find_base):
                        cause="env-off", reason="DISPOSITION_CHECK_SWEEP=off")
     head, base, why = resolve()
     if why:
-        return not_run(where, log_id, head, "no-head" if why.startswith("no --head") else "head-unresolved", why)
+        return not_run(where, log_id, head, "no-head" if why.startswith("no --head") else "head-unresolved", "head", why)
+    known["head"] = head
     found = {}
     found["files"], error = run_sweep(repo, head, sweep)
     if error:
-        return not_run(where, log_id, head, "search-failed", error)
+        return not_run(where, log_id, head, "search-failed", "files-search", error)
     found["description"], error, described_state = run_description_sweep(item_dir, head, sweep)
     if error:
-        return not_run(where, log_id, head, "search-failed", error)
+        return not_run(where, log_id, head, "search-failed", "description-search", error)
     outside = []
     if sweep["scope"] == "change" and found["files"]:
         if not base:
             base, why = (find_base or (lambda h: default_base(repo, h)))(head)
             if why:
-                return not_run(where, log_id, head, "base-unresolved", why)
+                return not_run(where, log_id, head, "base-unresolved", "base", why)
         touched = git(repo, "diff", "--name-only", base, head)
         if touched.returncode != 0:
-            return not_run(where, log_id, head, "diff-failed", "git diff failed: %s" % touched.stderr.strip())
+            return not_run(where, log_id, head, "diff-failed", "diff", "git diff failed: %s" % touched.stderr.strip())
         names = set(touched.stdout.splitlines())
         outside = [h for h in found["files"] if hit_path(h, head) not in names]
         found["files"] = [h for h in found["files"] if hit_path(h, head) in names]

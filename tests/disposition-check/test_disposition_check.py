@@ -9,6 +9,7 @@ corrected one. The git repo is a scratch one; nothing here writes inside the dot
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -598,7 +599,7 @@ class Sweep(Scratch):
         out = self.check(self.partial)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("the sweep could not run, so nothing is refused", out.stderr)
-        self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-not-run"])
+        self.assertEqual([(r["outcome"], r["cause"], r["step"]) for r in self.run_records()], [("sweep-not-run", "search-failed", "files-search")])
 
     def test_a_search_that_cannot_run_warns_the_same_way_in_sweep_only(self):
         self.return_with(sweep=self.sweep(pattern="("))
@@ -606,7 +607,7 @@ class Sweep(Scratch):
                              "--base", self.base, "--head", self.partial)
         self.assertEqual(out.returncode, 2, out.stderr)  # not run: never the refusal's 10, never a crash's 1
         self.assertIn("the sweep could not run, so nothing is refused", out.stderr)
-        self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-not-run"])
+        self.assertEqual([(r["outcome"], r["cause"], r["step"]) for r in self.run_records()], [("sweep-not-run", "search-failed", "files-search")])
 
     def test_the_description_is_swept_at_re_review_too_and_a_bad_description_flag_is_malformed(self):
         self.return_with(sweep=self.sweep(paths=["docs"]))
@@ -683,7 +684,7 @@ class Sweep(Scratch):
         self.assertEqual(done.returncode, 2, done.stderr)  # not 10 (a refusal) and not 1 (what a crash exits)
         self.assertNotIn("Traceback", done.stderr)
         records = self.run_records()
-        self.assertEqual([r["outcome"] for r in records], ["sweep-not-run"])
+        self.assertEqual([(r["outcome"], r["cause"], r["step"]) for r in records], [("sweep-not-run", "head-unresolved", "head")])  # the first git it runs is the one that resolves the head
         self.assertIn("timed out", records[0]["reason"])
 
     def test_a_git_that_is_not_there_is_not_a_refusal_either(self):
@@ -691,7 +692,7 @@ class Sweep(Scratch):
         env = dict(os.environ, DISPOSITION_CHECK_LOG=self.runlog, PATH="/nonexistent")
         done = subprocess.run(self.sweep_only_args(), capture_output=True, text=True, timeout=60, env=env)
         self.assertEqual(done.returncode, 2, done.stderr)
-        self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-not-run"])
+        self.assertEqual([(r["outcome"], r["cause"], r["step"]) for r in self.run_records()], [("sweep-not-run", "head-unresolved", "head")])
 
     def test_the_break_glass_logs_a_skip_only_for_a_finding_that_has_a_sweep(self):
         env = dict(os.environ, DISPOSITION_CHECK_LOG=self.runlog, DISPOSITION_CHECK_SWEEP="off")
@@ -708,6 +709,64 @@ class Sweep(Scratch):
         self.assertEqual([r["outcome"] for r in records], ["sweep-refused", "sweep-pass"])
         self.assertEqual(records[0]["hits"], 1)
         self.assertEqual(records[0]["finding"], "r1.docs-name-old-form")
+
+
+OLD_FORM = "tool --legacy-run tests/x"
+GIT_STEPS_FAIL = {"files": "grep -n", "description": "grep --no-index", "diff": "diff --name-only"}  # FAKE_GIT_FAIL: the git command the shim fails
+
+
+def a_sweep(**kw):
+    return {"pattern": "tool --legacy-run", "paths": ["*.md"], **kw}
+
+
+def way_out(outcome, cause, step=None, **more):
+    """What a row asserts about its one log line. A sweep that did not run names its step too: the line says where it stopped."""
+    return {"outcome": outcome, "cause": cause, **({"step": step} if step else {}), **more}
+
+
+_invalid = way_out("sweep-not-run", "spec-invalid", "spec", head="")
+# Every way out of the sweep, run through the real CLI: name, sweep, description source, env, exit, the fields the one log line must have.
+# Env `VIA=review-log` runs the check over a review log (no head given) instead of `--sweep-only`. `FAKE_GIT_FAIL` names a git command to fail.
+# SweepEveryExit reads the script and fails when an exit it finds has no row here: a new way out must come with its row.
+SWEEP_WAYS_OUT = [
+    ("refused by a line in a file the pull request touches", a_sweep(pattern="fixed"), None, {}, 10,
+     way_out("sweep-refused", "files", sources={"files": 1, "description": 0}, hits=1, description_hits=0, description="missing")),
+    ("refused by a line in the description alone", a_sweep(), "see %s\n" % OLD_FORM, {}, 10,
+     way_out("sweep-refused", "description", sources={"files": 0, "description": 1}, hits=0, description_hits=1, description="searched")),
+    ("refused by both", a_sweep(pattern="fixed|legacy"), "legacy form\n", {}, 10,
+     way_out("sweep-refused", "files+description", sources={"files": 1, "description": 1})),
+    ("passed, description searched and clean, a match elsewhere only reported", a_sweep(), "clean\n", {}, 0,
+     way_out("sweep-pass", "outside-only", sources={"files": 0, "description": 0}, description="searched", outside=1)),
+    ("passed, nothing matches", a_sweep(pattern="no such text anywhere"), "clean\n", {}, 0,
+     way_out("sweep-pass", "clean", sources={"files": 0, "description": 0}, outside=0)),
+    ("passed, description opted out", a_sweep(description=False), "see %s\n" % OLD_FORM, {}, 0,
+     way_out("sweep-pass", "outside-only", description="opted-out", description_hits=0)),
+    ("passed, no description saved", a_sweep(), None, {}, 0,
+     {"outcome": "sweep-pass", "description": "missing"}),
+    ("skipped by the off switch", a_sweep(), None, {"DISPOSITION_CHECK_SWEEP": "off"}, 0,
+     way_out("sweep-skipped", "env-off", reason="DISPOSITION_CHECK_SWEEP=off")),
+    ("not run, no head given to a review log", a_sweep(), None, {"VIA": "review-log"}, 0,
+     way_out("sweep-not-run", "no-head", "head", head="")),
+    ("not run, the pull request cannot be read", a_sweep(), None, {"FAKE_GH_FAIL": "1"}, 2,
+     way_out("sweep-not-run", "head-unresolved", "head", reason="gh pr view 7 --repo owner/sweeprepo failed: gh: no such pull request")),
+    ("not run, the file search fails", a_sweep(), None, {"FAKE_GIT_FAIL": GIT_STEPS_FAIL["files"]}, 2,
+     way_out("sweep-not-run", "search-failed", "files-search")),
+    ("not run, the description search fails", a_sweep(), "see %s\n" % OLD_FORM, {"FAKE_GIT_FAIL": GIT_STEPS_FAIL["description"]}, 2,
+     way_out("sweep-not-run", "search-failed", "description-search")),
+    ("not run, the base branch cannot be fetched", a_sweep(pattern="fixed"), None, {"FAKE_GH_BASE": "no-such-branch"}, 2,
+     way_out("sweep-not-run", "base-unresolved", "base")),
+    ("not run, the diff against the base fails", a_sweep(pattern="fixed"), None, {"FAKE_GIT_FAIL": GIT_STEPS_FAIL["diff"]}, 2,
+     way_out("sweep-not-run", "diff-failed", "diff")),
+    ("not run, description flag is a string", a_sweep(description="false"), None, {}, 2, _invalid),
+    ("not run, scope is not change or repo", a_sweep(scope="changes"), None, {}, 2, _invalid),
+    ("not run, paths is a string", a_sweep(paths="*.md"), None, {}, 2, _invalid),
+    ("not run, blank pattern", a_sweep(pattern="  "), None, {}, 2, _invalid),
+    ("not run, sweep is not an object", None, None, {}, 2, _invalid),
+    ("not run, the saved return will not load", "raw:{not json", None, {}, 2,
+     way_out("sweep-not-run", "spec-unreadable", "spec", head="")),
+]
+# The guard around the whole decision: a crash or an interrupt, one line each. Run in-process (a crash cannot be asked of the CLI).
+GUARD_WAYS_OUT = [("crash", lambda: RuntimeError("boom"), None), ("interrupted", KeyboardInterrupt, KeyboardInterrupt), ("interrupted", lambda: SystemExit(3), SystemExit)]
 
 
 class SweepOfPullRequest(Scratch):
@@ -757,6 +816,13 @@ case "$*" in
 esac
 """ % self.pr_head)
         gh.chmod(0o755)
+        git_shim = self.bin / "git"  # the real git, except that FAKE_GIT_FAIL="<subcommand> <first option>" fails that one command
+        git_shim.write_text("""#!/bin/sh
+# called as: git -C <repo> <subcommand> <option> ...
+[ -n "$FAKE_GIT_FAIL" ] && case "$3 $4" in "$FAKE_GIT_FAIL"*) echo "fake git: $3 failed" >&2; exit 128 ;; esac
+exec %s "$@"
+""" % shutil.which("git"))
+        git_shim.chmod(0o755)
 
     def sweep_only(self, *extra, item="sweeprepo#7", **env):
         item_dir = self.item if item == "sweeprepo#7" else Path(self.tmp) / item
@@ -845,11 +911,11 @@ esac
         out = self.sweep_only("--head", head, item="sweeprepo#9", FAKE_GH_BASE="no-such-branch")  # gh names a branch origin does not have
         self.assertEqual(out.returncode, 2, out.stderr)
         self.assertIn("cannot fetch the base branch no-such-branch", out.stderr)
-        self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-not-run"])
+        self.assertEqual([(r["outcome"], r["cause"], r["step"]) for r in self.run_records()], [("sweep-not-run", "base-unresolved", "base")])
         self.run_records_reset()
         out = self.sweep_only("--head", head, item="sweeprepo#9", FAKE_GH_FAIL="1")
         self.assertEqual(out.returncode, 2, out.stderr)
-        self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-not-run"])
+        self.assertEqual([(r["outcome"], r["cause"], r["step"]) for r in self.run_records()], [("sweep-not-run", "base-unresolved", "base")])
 
     def test_a_match_the_pull_request_left_in_a_file_it_touches_still_refuses_with_the_base_fetched(self):
         head = self.main_moves_on_after_the_driver_last_fetched()
@@ -903,37 +969,9 @@ esac
     def test_every_way_out_of_the_sweep_writes_one_log_line_that_names_its_cause(self):
         """The class behind two review findings: a change added a way for the sweep to refuse, pass or skip, and the log line did not say
         which. Each row is one way out, run through the real CLI; each must leave exactly one line, with the outcome, the `cause` and the
-        per-source counts that tell the ways apart. A row with `raw` writes that text as the saved return instead of a sweep."""
-        old = "tool --legacy-run tests/x"
-        sweep = lambda **kw: {"pattern": "tool --legacy-run", "paths": ["*.md"], **kw}
-        invalid = {"outcome": "sweep-not-run", "cause": "spec-invalid", "head": ""}
-        rows = [  # name, sweep, description source, env, exit, expected fields of the one line
-            ("refused by a line in a file the pull request touches", sweep(pattern="fixed"), None, {}, 10,
-             {"outcome": "sweep-refused", "cause": "files", "sources": {"files": 1, "description": 0}, "hits": 1, "description_hits": 0, "description": "missing"}),
-            ("refused by a line in the description alone", sweep(), "see %s\n" % old, {}, 10,
-             {"outcome": "sweep-refused", "cause": "description", "sources": {"files": 0, "description": 1}, "hits": 0, "description_hits": 1, "description": "searched"}),
-            ("refused by both", sweep(pattern="fixed|legacy"), "legacy form\n", {}, 10,
-             {"outcome": "sweep-refused", "cause": "files+description", "sources": {"files": 1, "description": 1}}),
-            ("passed, description searched and clean, a match elsewhere only reported", sweep(), "clean\n", {}, 0,
-             {"outcome": "sweep-pass", "cause": "outside-only", "sources": {"files": 0, "description": 0}, "description": "searched", "outside": 1}),
-            ("passed, nothing matches", sweep(pattern="no such text anywhere"), "clean\n", {}, 0,
-             {"outcome": "sweep-pass", "cause": "clean", "sources": {"files": 0, "description": 0}, "outside": 0}),
-            ("passed, description opted out", sweep(description=False), "see %s\n" % old, {}, 0,
-             {"outcome": "sweep-pass", "cause": "outside-only", "description": "opted-out", "description_hits": 0}),
-            ("passed, no description saved", sweep(), None, {}, 0,
-             {"outcome": "sweep-pass", "description": "missing"}),
-            ("skipped by the off switch", sweep(), None, {"DISPOSITION_CHECK_SWEEP": "off"}, 0,
-             {"outcome": "sweep-skipped", "cause": "env-off", "reason": "DISPOSITION_CHECK_SWEEP=off"}),
-            ("not run, the pull request cannot be read", sweep(), None, {"FAKE_GH_FAIL": "1"}, 2,
-             {"outcome": "sweep-not-run", "cause": "head-unresolved", "reason": "gh pr view 7 --repo owner/sweeprepo failed: gh: no such pull request"}),
-            ("not run, description flag is a string", sweep(description="false"), None, {}, 2, invalid),
-            ("not run, scope is not change or repo", sweep(scope="changes"), None, {}, 2, invalid),
-            ("not run, paths is a string", sweep(paths="*.md"), None, {}, 2, invalid),
-            ("not run, blank pattern", sweep(pattern="  "), None, {}, 2, invalid),
-            ("not run, sweep is not an object", None, None, {}, 2, invalid),
-            ("not run, the saved return will not load", "raw:{not json", None, {}, 2,
-             {"outcome": "sweep-not-run", "cause": "spec-unreadable", "head": ""}),
-        ]
+        per-source counts that tell the ways apart; a sweep that did not run also names its `step`. A row with `raw` writes that text as the saved
+        return instead of a sweep. The rows are SWEEP_WAYS_OUT, which SweepEveryExit holds to the exits in the source."""
+        rows = SWEEP_WAYS_OUT
         for name, the_sweep, description, env, code, expected in rows:
             with self.subTest(name):
                 self.run_records_reset()
@@ -945,7 +983,13 @@ esac
                 (self.item / "body.src.md").unlink(missing_ok=True)
                 if description is not None:
                     self.body(description)
-                out = self.sweep_only(**env)
+                env = dict(env)
+                if env.pop("VIA", "") == "review-log":  # a review log whose fixed finding carries no head
+                    log = self.item / "findings.jsonl"
+                    log.write_text(disposition("r1.old", artifact="the docs") + "\n")
+                    out = self.run_check("--repo", str(self.repo), str(log))
+                else:
+                    out = self.sweep_only(**env)
                 self.assertEqual(out.returncode, code, out.stderr)
                 records = self.run_records()
                 self.assertEqual(len(records), 1, records)
@@ -968,14 +1012,14 @@ esac
         (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings": [{"id": "old", "sweep": {"pattern": "x", "paths": ["*.md"]}}]}))
         self.git("fetch", "-q", "origin", "refs/pull/7/head")  # the head is in the checkout, so the search itself can run
         resolve = lambda: (self.pr_head, None, "")
-        steps = ["sweep_of", "run_sweep", "run_description_sweep", "git"]
-        for step in steps:
-            for error, cause, raised in ((RuntimeError("boom"), "crash", None), (KeyboardInterrupt(), "interrupted", KeyboardInterrupt), (SystemExit(3), "interrupted", SystemExit)):
-                with self.subTest("%s raises %s" % (step, type(error).__name__)):
+        steps = [("sweep_of", ""), ("run_sweep", self.pr_head), ("run_description_sweep", self.pr_head), ("git", self.pr_head)]  # step, the head known by then
+        for step, head in steps:
+            for cause, make, raised in GUARD_WAYS_OUT:
+                with self.subTest("%s raises %s" % (step, cause)):
                     self.run_records_reset()
                     real = getattr(mod, step)
                     def fail(*a, **k):
-                        raise error
+                        raise make()
                     setattr(mod, step, fail)
                     mod.LOG["path"] = self.runlog
                     try:
@@ -987,7 +1031,8 @@ esac
                     finally:
                         setattr(mod, step, real)
                     records = self.run_records()
-                    self.assertEqual([(r["outcome"], r["cause"]) for r in records], [("sweep-not-run", cause)], records)
+                    self.assertEqual([(r["outcome"], r["cause"], r["step"]) for r in records], [("sweep-not-run", cause, "guard")], records)
+                    self.assertEqual(records[0]["head"], head, "the line names the head once it is known, and only then")
 
     def test_a_review_log_run_without_a_head_says_so_for_a_finding_that_has_a_sweep(self):
         log = self.item / "findings.jsonl"
@@ -1007,7 +1052,7 @@ esac
         out = self.sweep_only(item="otherrepo#7")
         self.assertEqual(out.returncode, 2)
         records = self.run_records()
-        self.assertEqual([r["outcome"] for r in records], ["sweep-not-run", "sweep-not-run"])
+        self.assertEqual([(r["outcome"], r["cause"], r["step"]) for r in records], [("sweep-not-run", "head-unresolved", "head")] * 2)
         self.assertIn("no such pull request", records[0]["reason"])
         self.assertIn("is not the repo otherrepo", records[1]["reason"])
 
@@ -1110,6 +1155,87 @@ class SweepStructure(unittest.TestCase):
                 in_test = any(site is n for n in self.ast.walk(node.test)) if isinstance(node, self.ast.If) else False
                 if isinstance(node, self.ast.If) and not in_test and not (isinstance(node.test, self.ast.Name) and node.test.id == "sweep_only"):
                     self.fail("line %d: check_sweep sits under a condition; what has no sweep, no head or no item is decided inside it" % site.lineno)
+
+
+class SweepEveryExit(unittest.TestCase):
+    """The class behind the last three review findings: a way out of the sweep with no test that kills it. Each time a way out was added or
+    changed, the table of ways out was not, so a wrong cause, a wrong step or a deleted exit still passed. This reads the script, collects
+    the (outcome, cause, step) of every exit it can make, and fails when no row of SWEEP_WAYS_OUT (or GUARD_WAYS_OUT, for the guard)
+    asserts that exact triple. A new exit with no row, a new cause with no row, or a row that no longer matches an exit goes red."""
+
+    @classmethod
+    def setUpClass(cls):
+        import ast
+        cls.ast = ast
+        cls.tree = ast.parse(SCRIPT.read_text())
+        cls.funcs = {n.name: n for n in ast.walk(cls.tree) if isinstance(n, ast.FunctionDef)}
+
+    def strings(self, node):
+        """Every string a cause can be at this spot: a literal, or either arm of `a if c else b`. The one cause read out of what sweep_of
+        returns (`problem[0]`) is the first string of each `(None, (cause, text))` that function returns."""
+        a = self.ast
+        if isinstance(node, a.Constant) and isinstance(node.value, str):
+            return {node.value}
+        if isinstance(node, a.IfExp):
+            return self.strings(node.body) | self.strings(node.orelse)
+        if isinstance(node, a.Subscript):
+            problems = [r.value.elts[1] for r in a.walk(self.funcs["sweep_of"]) if isinstance(r, a.Return) and isinstance(r.value, a.Tuple)
+                        and isinstance(r.value.elts[1], a.Tuple)]
+            self.assertTrue(problems, "sweep_of no longer returns (None, (cause, text)); this test reads the spec causes there")
+            return {p.elts[0].value for p in problems}
+        self.fail("line %d: a cause that is not a literal, an `if` of literals or sweep_of's problem; this test cannot see it" % node.lineno)
+
+    def exits_in_the_source(self):
+        """(set of (outcome, cause, step) for every exit the script can make, how many not_run call sites it found)."""
+        a = self.ast
+        found, sites = set(), 0
+        own = self.funcs["not_run"]
+        for call in (c for c in a.walk(self.tree) if isinstance(c, a.Call) and isinstance(c.func, a.Name)):
+            if call.func.id == "not_run" and not own.lineno <= call.lineno <= own.end_lineno:
+                step = call.args[4]
+                self.assertIsInstance(step, a.Constant, "line %d: the step of a not-run exit is a literal" % call.lineno)
+                found |= {("sweep-not-run", c, step.value) for c in self.strings(call.args[3])}
+                sites += 1
+            elif call.func.id == "verdict" and len(call.args) > 1 and isinstance(call.args[1], a.Constant) and call.args[1].value == "sweep-skipped":
+                found |= {("sweep-skipped", c, None) for kw in call.keywords if kw.arg == "cause" for c in self.strings(kw.value)}
+        # a pass or a refusal gets its cause from Verdict.record(): a refusal names the sources that matched (each alone, and all together),
+        # and a pass is `outside-only` or `clean`
+        sources = [t.slice.value for t in a.walk(self.funcs["sweep_verdict"]) if isinstance(t, a.Subscript) and isinstance(t.value, a.Name)
+                   and t.value.id == "found" and isinstance(t.slice, a.Constant) and isinstance(t.ctx, a.Store)]
+        sources = list(dict.fromkeys(sources))  # `found["files"]` is set again when the change's own files are told from the rest
+        self.assertTrue(sources, "no `found[...] =` in sweep_verdict: where do the matches go?")
+        found |= {("sweep-refused", c, None) for c in set(sources) | {"+".join(sources)}}
+        found |= {("sweep-pass", arm.value, None) for n in a.walk(self.funcs["record"]) if isinstance(n, a.IfExp)
+                  for arm in (n.body, n.orelse) if isinstance(arm, a.Constant) and isinstance(arm.value, str)}
+        return found, sites
+
+    def asserted_by_the_rows(self):
+        rows = {(r[5].get("outcome"), r[5].get("cause"), r[5].get("step")) for r in SWEEP_WAYS_OUT}
+        return rows | {("sweep-not-run", cause, "guard") for cause, _, _ in GUARD_WAYS_OUT}
+
+    def test_every_exit_in_the_source_has_a_row_that_asserts_its_outcome_cause_and_step(self):
+        exits, _ = self.exits_in_the_source()
+        missing = sorted(exits - self.asserted_by_the_rows(), key=str)
+        self.assertEqual(missing, [], "these exits of the sweep have no row in SWEEP_WAYS_OUT asserting them: add one")
+
+    def test_every_row_names_an_exit_that_is_still_in_the_source(self):
+        exits, _ = self.exits_in_the_source()
+        stale = sorted((t for t in self.asserted_by_the_rows() if t[1] is not None and t not in exits), key=str)
+        self.assertEqual(stale, [], "these rows assert an exit the script no longer has")
+
+    def test_every_not_run_exit_names_a_step_and_a_cause_the_script_lists(self):
+        exits, sites = self.exits_in_the_source()
+        self.assertGreaterEqual(sites, 8)  # spec, head x2 (one `if`), files-search, description-search, base, diff, crash, interrupted
+        namespace = {}
+        for n in self.tree.body:
+            if isinstance(n, self.ast.Assign) and getattr(n.targets[0], "id", "") in ("NOT_RUN_STEPS", "NOT_RUN_CAUSES"):
+                namespace[n.targets[0].id] = self.ast.literal_eval(n.value)
+        for outcome, cause, step in exits:
+            if outcome == "sweep-not-run":
+                self.assertIn(cause, namespace["NOT_RUN_CAUSES"])
+                self.assertIn(step, namespace["NOT_RUN_STEPS"])
+        self.assertEqual({c for o, c, st in exits if o == "sweep-not-run"}, set(namespace["NOT_RUN_CAUSES"]), "a cause in NOT_RUN_CAUSES that no exit uses, or the reverse")
+
 
 
 def ast_body(ast_module, body):
