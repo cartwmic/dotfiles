@@ -1,8 +1,11 @@
 {{- $home := .chezmoi.homeDir | replace "%" "%%" -}}
+{{- $agyShim := "" }}
+{{- if and (eq .profile "personal") (dig "antigravity" "enabled" true .) }}{{ $agyShim = print $home "/.local/share/agy-shim/bin:" }}{{ end -}}
 # Drop-in for t3code.service, which T3 writes itself (`t3 service install`, ExecStart pinned to the installed version) and dotfiles must not template.
 # A systemd user service starts with a minimal PATH; T3 and the agents it launches need node, claude, t3 and the mise-managed tools (gh, op, git).
 [Service]
 # SHELL: the user manager took SHELL=/bin/bash from passwd before chsh, and agents' Bash tool runs $SHELL; the 1Password service-account token and the op shim live in ~/.zshenv, which only zsh reads.
 Environment=SHELL=/usr/bin/zsh
 # The gh wrapper's bin directory comes first, so gh calls from this unit and its agents reach the wrapper before the real gh.
-Environment=PATH={{ $home }}/.local/share/gh-wrapper/bin:{{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:{{ $home }}/.t3/bin:/usr/local/bin:/usr/bin:/bin
+# The agy launch shim's folder is first (personal, README "Antigravity"): T3 runs `agy acp` through it, and it bridges a new instance's profile before agy starts.
+Environment=PATH={{ $agyShim }}{{ $home }}/.local/share/gh-wrapper/bin:{{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:{{ $home }}/.t3/bin:/usr/local/bin:/usr/bin:/bin

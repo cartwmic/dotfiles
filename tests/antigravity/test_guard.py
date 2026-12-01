@@ -68,6 +68,15 @@ class AntigravityGuard(unittest.TestCase):
         self.assertEqual(out["decision"], "deny")
         self.assertIn("kill-mine", out["reason"])
 
+    def test_a_refusal_is_logged_with_the_tool_run_command_so_it_is_told_apart_from_claudes_bash(self):
+        log = Path(tempfile.mkdtemp()) / "guard.jsonl"
+        self.addCleanup(shutil.rmtree, log.parent, True)
+        r = subprocess.run(["sh", "-c", self.command], input=payload("while ! test -f /tmp/done; do sleep 5; done"), capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, HOME=str(self.home), AGENT_HARNESS_GUARD_LOG=str(log)))
+        self.assertEqual(json.loads(r.stdout)["decision"], "deny")
+        lines = [json.loads(x) for x in log.read_text().splitlines()]
+        self.assertEqual([x["tool"] for x in lines], ["run_command"])
+
     def test_a_poll_sleep_is_denied_by_the_bash_rules(self):
         out = self.guard(payload("while ! test -f /tmp/done; do sleep 5; done"))
         self.assertEqual(out["decision"], "deny")

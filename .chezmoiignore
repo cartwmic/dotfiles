@@ -385,6 +385,9 @@ Library/**
 .local/share/agent-harness/hooks/antigravity_guard.py
 .local/share/agent-harness/canonical/mcp/antigravity-exclude.txt
 .local/user_scripts/antigravity_bridge.py
+.local/bin/agy
+.local/share/agy-shim
+.local/share/agy-shim/**
 .config/antigravity-bridge
 .config/antigravity-bridge/**
 22_antigravity_bridge.sh

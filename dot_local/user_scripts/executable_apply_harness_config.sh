@@ -800,16 +800,34 @@ merge_cursor_mcp() {
   managed_json="$3"
   exclude_file="$4"
 
-  python_private "$harness_json" "$target_json" "$managed_json" "$exclude_file" <<'PY'
+  python_private "$harness_json" "$target_json" "$managed_json" "$exclude_file" "$MCP_FILE" <<'PY'
+import datetime
 import json
+import os
 import pathlib
 import re
 import sys
 
-harness_path, target_path, managed_path, exclude_path = (pathlib.Path(a) for a in sys.argv[1:5])
+harness_path, target_path, managed_path, exclude_path, canonical_path = (pathlib.Path(a) for a in sys.argv[1:6])
 
 def say(msg):
     print(f"[apply_harness_config] {msg}")
+
+# Every decision is also one JSON line in the bridge's log (~/.local/state/antigravity-bridge/log.jsonl), so a server missing from agy can be explained later.
+records = []
+
+def record(action, server="", detail=""):
+    records.append({"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "source": "apply_harness_config", "action": action, "server": server, "detail": detail})
+
+def flush():
+    state = pathlib.Path(os.environ.get("XDG_STATE_HOME") or (pathlib.Path.home() / ".local/state"))
+    try:
+        (state / "antigravity-bridge").mkdir(parents=True, exist_ok=True)
+        with open(state / "antigravity-bridge" / "log.jsonl", "a") as f:
+            for r in records:
+                f.write(json.dumps(r) + "\n")
+    except OSError:
+        pass
 
 excluded = set()
 if exclude_path.exists():
@@ -904,16 +922,34 @@ merge_antigravity_mcp() {
   managed_json="$3"
   exclude_file="$4"
 
-  python_private "$harness_json" "$target_json" "$managed_json" "$exclude_file" <<'PY'
+  python_private "$harness_json" "$target_json" "$managed_json" "$exclude_file" "$MCP_FILE" <<'PY'
+import datetime
 import json
+import os
 import pathlib
 import re
 import sys
 
-harness_path, target_path, managed_path, exclude_path = (pathlib.Path(a) for a in sys.argv[1:5])
+harness_path, target_path, managed_path, exclude_path, canonical_path = (pathlib.Path(a) for a in sys.argv[1:6])
 
 def say(msg):
     print(f"[apply_harness_config] {msg}")
+
+# Every decision is also one JSON line in the bridge's log (~/.local/state/antigravity-bridge/log.jsonl), so a server missing from agy can be explained later.
+records = []
+
+def record(action, server="", detail=""):
+    records.append({"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "source": "apply_harness_config", "action": action, "server": server, "detail": detail})
+
+def flush():
+    state = pathlib.Path(os.environ.get("XDG_STATE_HOME") or (pathlib.Path.home() / ".local/state"))
+    try:
+        (state / "antigravity-bridge").mkdir(parents=True, exist_ok=True)
+        with open(state / "antigravity-bridge" / "log.jsonl", "a") as f:
+            for r in records:
+                f.write(json.dumps(r) + "\n")
+    except OSError:
+        pass
 
 excluded = set()
 if exclude_path.exists():
@@ -948,13 +984,25 @@ def agy_entry(cfg):
     return entry
 
 rendered = json.loads(harness_path.read_text()).get("mcpServers", {})
+try:
+    canonical = json.loads(canonical_path.read_text()).get("mcpServers", {})
+except (OSError, ValueError):
+    canonical = {}
+for name in sorted(canonical):
+    if name not in rendered and name not in excluded:
+        record("mcp-left-out", name, "secret-unavailable: a 1Password value it needs did not resolve (the shared render drops the server)")
 add = {}
 for name, cfg in rendered.items():
-    if name in excluded or not isinstance(cfg, dict) or not ("command" in cfg or "url" in cfg):
+    if name in excluded:
+        record("mcp-left-out", name, "excluded: listed in antigravity-exclude.txt")
+        continue
+    if not isinstance(cfg, dict) or not ("command" in cfg or "url" in cfg):
+        record("mcp-left-out", name, "unsupported-shape: neither a command nor a url")
         continue
     entry = agy_entry(cfg)
     if entry is None:
         say(f"Antigravity: {name} needs a run-time environment reference agy cannot expand; left out")
+        record("mcp-left-out", name, "run-time-reference: its command, args or url holds a ${...} reference agy cannot expand")
         continue
     add[name] = entry
 
@@ -966,6 +1014,8 @@ if target_path.exists() and target_path.read_text().strip():
         existing = None
     if not isinstance(existing, dict) or not isinstance(existing.get("mcpServers", {}), dict):
         say(f"Antigravity: {target_path} is not a JSON object with an mcpServers object; left as it is")
+        record("mcp-config-kept", "", "the target is not a JSON object with an mcpServers object; left as it is")
+        flush()
         sys.exit(0)
 
 previous = set()
@@ -985,10 +1035,14 @@ if result != existing:
     say("Updated Antigravity MCP config: " + ", ".join(sorted(add)))
     for name in stale:
         say(f"Pruned Antigravity MCP server no longer in canonical: {name}")
+        record("mcp-pruned", name, "no longer in the canonical list")
+    record("mcp-config-written", "", "servers: " + ", ".join(sorted(add)))
 elif target_path.exists() and (target_path.stat().st_mode & 0o777) != 0o600:
     target_path.chmod(0o600)
 managed_path.parent.mkdir(parents=True, exist_ok=True)
 managed_path.write_text(json.dumps(sorted(add)) + "\n")
+record("mcp-apply", "", "%d server(s) for agy, %d left out, %d pruned; file %s" % (len(add), sum(1 for r in records if r["action"] == "mcp-left-out"), len(stale), "written" if result != existing else "unchanged"))
+flush()
 PY
 }
 

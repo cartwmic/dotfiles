@@ -35,7 +35,7 @@ def decide(raw):
     if not os.path.isfile(script):
         return {"decision": ALLOW}  # python exits 2 for a file it cannot open, which would read as a refusal
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) and os.path.isdir(data["cwd"]) else None
-    payload = {"tool_name": "Bash", "tool_input": {"command": command}}
+    payload = {"tool_name": "run_command", "tool_input": {"command": command}}
     if cwd:
         payload["cwd"] = cwd
     if isinstance(data.get("conversationId"), str):

@@ -1,0 +1,40 @@
+#!/bin/sh
+# agy launch shim (personal profile; README, "Antigravity", "New instances"). T3 makes an antigravity instance's private profile folder the first time the
+# instance runs, after the last chezmoi apply, so that profile would run agy with no shell guard hook, no MCP servers and no shared login. This runs the bridge
+# for just "$GEMINI_HOME" and then execs the real agy with the same arguments. It must be first on the PATH of the T3 service: the omarchy unit drop-in puts its
+# folder first, and in the agent host pod ~/.local/bin (first on the pod's PATH) holds a link to this file.
+# Fails open: any bridge error is one line in ~/.local/state/antigravity-bridge/log.jsonl and agy starts anyway. It never calls itself: the real agy is the first
+# agy on PATH that is not this file, and AGY_SHIM_ACTIVE stops a second pass.
+state="${XDG_STATE_HOME:-$HOME/.local/state}/antigravity-bridge"
+bridge="$HOME/.local/user_scripts/antigravity_bridge.py"
+
+log_fault() {
+  mkdir -p "$state" 2>/dev/null &&
+    printf '{"ts": "%s", "action": "shim-fault", "via": "shim", "detail": "%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" "$1" >>"$state/log.jsonl" 2>/dev/null
+  return 0
+}
+
+if [ -z "${AGY_SHIM_ACTIVE:-}" ] && [ -n "${GEMINI_HOME:-}" ]; then
+  if [ -f "$bridge" ] && command -v python3 >/dev/null 2>&1; then
+    python3 -I "$bridge" --profile "$GEMINI_HOME" >/dev/null 2>&1 || log_fault "the bridge exited non-zero; agy started anyway"
+  else
+    log_fault "the bridge script or python3 is missing; agy started anyway"
+  fi
+fi
+AGY_SHIM_ACTIVE=1
+export AGY_SHIM_ACTIVE
+
+self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+oldifs=$IFS
+IFS=:
+for dir in $PATH; do
+  [ -n "$dir" ] || continue
+  candidate="$dir/agy"
+  [ -x "$candidate" ] && [ -f "$candidate" ] || continue
+  [ "$(readlink -f "$candidate" 2>/dev/null || echo "$candidate")" = "$self" ] && continue
+  IFS=$oldifs
+  exec "$candidate" "$@"
+done
+IFS=$oldifs
+echo "agy: the real agy is not on PATH (the launch shim found only itself)" >&2
+exit 127

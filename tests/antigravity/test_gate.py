@@ -15,7 +15,8 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 import source_tree  # noqa: E402
 
 PATHS = (".gemini/GEMINI.md", ".gemini/config/hooks.json", ".config/mise/conf.d/antigravity.toml", ".local/share/agent-harness/hooks/antigravity_guard.py",
-         ".local/share/agent-harness/canonical/mcp/antigravity-exclude.txt", ".local/user_scripts/antigravity_bridge.py", ".config/antigravity-bridge/config.json")
+         ".local/share/agent-harness/canonical/mcp/antigravity-exclude.txt", ".local/user_scripts/antigravity_bridge.py", ".config/antigravity-bridge/config.json",
+         ".local/bin/agy", ".local/share/agy-shim/bin/agy")
 
 
 def managed(profile, extra=""):
@@ -38,6 +39,14 @@ def leaked(got):
 class Gate(unittest.TestCase):
     def test_personal_gets_every_path(self):
         self.assertEqual(sorted(set(PATHS) - managed("personal")), [])
+
+    def test_the_agent_host_pod_gets_the_hooks_the_bridge_and_the_launch_shim(self):
+        # the pod never runs run_after_22 (container mode keeps only nine run scripts), so the shim is what bridges a new instance there
+        got = managed("personal", "  container:\n    enabled: true\n")
+        wanted = {".gemini/config/hooks.json", ".local/user_scripts/antigravity_bridge.py", ".config/antigravity-bridge/config.json", ".local/bin/agy",
+                  ".local/share/agy-shim/bin/agy", ".local/share/agent-harness/hooks/antigravity_guard.py"}
+        self.assertEqual(sorted(wanted - got), [])
+        self.assertNotIn("22_antigravity_bridge.sh", got)
 
     def test_work_gets_none(self):
         got = managed("axon-work-computer")

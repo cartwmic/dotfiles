@@ -109,6 +109,35 @@ class AntigravityParity(unittest.TestCase):
         a.run()
         self.assertEqual(missing_servers(a.servers()), ["hindsight"])
 
+    def records(self, a):
+        log = a.home / ".local/state/antigravity-bridge/log.jsonl"
+        return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+
+    def test_the_apply_step_writes_a_json_record_of_what_it_did(self):
+        a = Apply(self)
+        a.run()
+        got = self.records(a)
+        self.assertEqual([r["action"] for r in got if r["action"] in ("mcp-apply", "mcp-config-written")], ["mcp-config-written", "mcp-apply"])
+        self.assertTrue(all(r["source"] == "apply_harness_config" for r in got if r["action"].startswith("mcp-")))
+        again = len(self.records(a))
+        a.run()
+        self.assertEqual([r["action"] for r in self.records(a)[again:]], ["mcp-apply"], "a second run changes nothing but still says so")
+        self.assertIn("unchanged", self.records(a)[-1]["detail"])
+
+    def test_every_server_left_out_is_a_line_naming_the_server_and_the_reason(self):
+        a = Apply(self, exclude="hindsight\n")
+        a.run()
+        left = {r["server"]: r["detail"] for r in self.records(a) if r["action"] == "mcp-left-out"}
+        self.assertTrue(left["hindsight"].startswith("excluded"), left)
+
+    def test_a_server_whose_secret_cannot_be_resolved_is_left_out_and_recorded(self):
+        a = Apply(self, token=False)  # no 1Password token: every server that needs a secret is dropped by the shared render
+        a.run()
+        left = {r["server"]: r["detail"] for r in self.records(a) if r["action"] == "mcp-left-out"}
+        gone = sorted(set(access.servers("personal")) - exclusions() - set(a.servers()))
+        self.assertTrue(gone, "the fixture should drop at least one server")
+        self.assertEqual(sorted(n for n in left if left[n].startswith("secret-unavailable")), gone)
+
     def test_the_instructions_carry_every_canonical_file_on_personal(self):
         rendered = access.chezmoi("personal", "execute-template", stdin=GEMINI_TMPL.read_text())
         for name, wanted in INSTRUCTION_FILES.items():
