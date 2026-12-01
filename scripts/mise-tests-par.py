@@ -21,7 +21,7 @@ def run(cmd):
     """Returns (command, exit code, seconds, output, CPU seconds or None). /usr/bin/time -p adds the CPU line at the end of the output."""
     t = time.time()
     argv = [TIME, "-p", "sh", "-c", cmd] if TIME else cmd
-    p = subprocess.run(argv, shell=not TIME, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    p = subprocess.run(argv, shell=not TIME, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     out, cpu = p.stdout, None
     m = re.search(r"^user ([\d.]+)\nsys ([\d.]+)\n\Z", out, re.M)
     if m:

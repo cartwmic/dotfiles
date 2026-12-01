@@ -283,9 +283,18 @@ jobs:
           python3 -m unittest discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
           EOF
+      # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
+      # download the golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,
+      # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
       - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
         if: ${{ !cancelled() }}
         run: python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" tests/golden-effects
+      - name: Keep the golden-effects capture when the check fails
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: golden-effects-capture
+          path: ${{ runner.temp }}/golden-effects
       # test_no_focus_steal.py reads the machine's one frontmost app; an app or a permission prompt (UserNotificationCenter) that takes the front
       # while other suites run fails it. Alone it passed 9 runs of 9; inside the pool it failed in 1 to 3 runs of 3.
       - name: macOS focus test, alone (agent-browser no-focus-steal)

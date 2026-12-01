@@ -51,7 +51,7 @@ def _test_id():
 SHA = re.compile(r"\b(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\b")  # commit ids, full or short (some are all digits)
 
 
-def _norm(text, roots):
+def _norm(text, roots, ids=None):
     for r in sorted(roots, key=len, reverse=True):
         text = text.replace(r, "<ROOT>")
     text = text.replace(REPO, "<REPO>")
@@ -61,7 +61,10 @@ def _norm(text, roots):
     text = re.sub(r"work-mac-instances\.[A-Za-z0-9]{6}", "work-mac-instances.<TMP>", text)
     text = re.sub(r"wmi-(new|restore)\.\d+", r"wmi-\1.<PID>", text)
     text = re.sub(r"\b[0-9a-f]{64}\b", "<SHA256>", text)  # sha256 of a file that holds a scratch path (the reconcile's unit-sha)
-    text = SHA.sub("<SHA>", text)
+    # each distinct id gets its own number, in order of first appearance in the record: swapped or wrong commits still show
+    if ids is None:
+        ids = {}
+    text = SHA.sub(lambda m: "<SHA%d>" % ids.setdefault(m.group(0), len(ids) + 1), text)
     return text
 
 
@@ -76,23 +79,23 @@ def _text(b):
     return b
 
 
-def _files(root, roots):
+def _files(root, roots, ids):
     out = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d != ".git" and not d.endswith(".git") and d != "golden-shim")
         for name in sorted(filenames) + sorted(d for d in os.listdir(dirpath) if os.path.islink(os.path.join(dirpath, d)) and os.path.isdir(os.path.join(dirpath, d))):
             p = os.path.join(dirpath, name)
-            rel = _norm(os.path.relpath(p, root), roots)
+            rel = _norm(os.path.relpath(p, root), roots, ids)
             st = os.lstat(p)
             if stat.S_ISLNK(st.st_mode):
-                out.append([rel, "link", _norm(os.readlink(p), roots)])
+                out.append([rel, "link", _norm(os.readlink(p), roots, ids)])
                 continue
             if name == "chezmoistate.boltdb":  # chezmoi's own state (binary, holds times): its presence and mode only
                 out.append([rel, oct(st.st_mode & 0o777), "<chezmoi state>"])
                 continue
             data = Path(p).read_bytes()
             body = _text(data)
-            body = _norm(body, roots)
+            body = _norm(body, roots, ids)
             if len(body) > 256:  # a big file is kept as the hash of its normalised text
                 body = "<sha256 %s>" % hashlib.sha256(body.encode()).hexdigest()
             out.append([rel, oct(st.st_mode & 0o777), body])
@@ -101,7 +104,7 @@ def _files(root, roots):
         for d in dirnames:
             p = os.path.join(dirpath, d)
             if not os.listdir(p):
-                out.append([_norm(os.path.relpath(p, root), roots) + "/", "dir", ""])
+                out.append([_norm(os.path.relpath(p, root), roots, ids) + "/", "dir", ""])
     return sorted(out)
 
 
@@ -124,20 +127,21 @@ def _run(*a, **kw):
     r = _real_run(*a, **kw)
     roots = {str(root), os.path.realpath(root), str(shim), os.path.realpath(shim)}
     tid = _test_id()
+    ids = {}  # commit ids numbered per record
     n = _seen.get(tid, 0)
     _seen[tid] = n + 1
     stdin = kw.get("input")
     rec = {
         "family": fam, "test": tid, "n": n,
-        "argv": [_norm(str(x), roots) for x in argv[1:]] if fam == "work-mac" else ["sh", "-c", "<the work-mode script>"],
-        "env": {k: _norm(env[k], roots) for k in sorted(env) if k.startswith(("CHEZMOI_", "STUB_", "COORDINATOR_DIR", "INSTANCES_"))},
-        "stdin": _norm(_text(stdin), roots) if stdin is not None else None,
+        "argv": [_norm(str(x), roots, ids) for x in argv[1:]] if fam == "work-mac" else ["sh", "-c", "<the work-mode script>"],
+        "env": {k: _norm(env[k], roots, ids) for k in sorted(env) if k.startswith(("CHEZMOI_", "STUB_", "COORDINATOR_DIR", "INSTANCES_"))},
+        "stdin": _norm(_text(stdin), roots, ids) if stdin is not None else None,
         "rc": r.returncode,
-        "stdout": _norm(_text(r.stdout) or "", roots),
-        "stderr": _norm(_text(r.stderr) or "", roots),
-        "git": [_norm(line, roots).split("\x1f") for line in (log.read_text().splitlines() if log.exists() else [])],
+        "stdout": _norm(_text(r.stdout) or "", roots, ids),
+        "stderr": _norm(_text(r.stderr) or "", roots, ids),
+        "git": [_norm(line, roots, ids).split("\x1f") for line in (log.read_text().splitlines() if log.exists() else [])],
         # only a scratch root is listed (a run with the real HOME lists nothing)
-        "files": _files(root, roots) if root.exists() and any(os.path.realpath(root).startswith(os.path.realpath(t) + os.sep) for t in TMPROOTS) else None,
+        "files": _files(root, roots, ids) if root.exists() and any(os.path.realpath(root).startswith(os.path.realpath(t) + os.sep) for t in TMPROOTS) else None,
     }
     shutil.rmtree(shim, ignore_errors=True)
     with open(os.path.join(DIR, "%s.%d.jsonl" % (fam, os.getpid())), "a") as f:
