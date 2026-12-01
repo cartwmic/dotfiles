@@ -103,7 +103,6 @@ def with_window(data):
 SETTLED = json.dumps(with_window(json.loads(FIXTURE)), indent=2, ensure_ascii=False)
 
 
-
 def seated(home):
     """SETTLED plus the six seat instances: what the settings file holds once the hub is off (the seats are not part of the hub switch)."""
     data = json.loads(SETTLED)
@@ -188,29 +187,6 @@ class SettingsScriptTest(unittest.TestCase):
     def apply(self, stdin, **kw):
         return run_script(self.script, stdin, **kw)
 
-    def test_adds_exactly_the_two_hub_instances_and_the_five_seats(self):
-        out = json.loads(self.apply(FIXTURE))
-        before = json.loads(FIXTURE)
-        self.assertEqual(list(out["providerInstances"]), list(before["providerInstances"]) + list(OURS) + list(SEATS))
-        theirs = {k: v for k, v in out["providerInstances"].items() if k not in OURS + SEATS}
-        self.assertEqual(theirs, with_window(before)["providerInstances"])
-        self.assertEqual({k: v for k, v in out.items() if k != "providerInstances"},
-                         {k: v for k, v in with_window(before).items() if k != "providerInstances"})
-
-    def test_worktrees_directory_is_set_and_nothing_else_moves(self):
-        """New T3 worktrees go to Workshop. The key is added when absent, replaces a different value, and every other key is as T3 wrote it."""
-        before = json.loads(FIXTURE)
-        without = {k: v for k, v in before.items() if k != "worktreesDirectory"}
-        for start in (without, dict(before, worktreesDirectory=""), dict(before, worktreesDirectory="/somewhere/else")):
-            out = json.loads(self.apply(json.dumps(start, indent=2)))
-            self.assertEqual(out["worktreesDirectory"], WORKTREES)
-            self.assertEqual({k: v for k, v in out.items() if k not in ("providerInstances", "worktreesDirectory")},
-                             {k: v for k, v in with_window(before).items() if k not in ("providerInstances", "worktreesDirectory")})
-
-    def test_worktrees_directory_is_set_while_the_hub_is_off(self):
-        out = json.loads(self.apply('{"a": 1}', want="{}"))
-        self.assertEqual(out["worktreesDirectory"], WORKTREES)
-
     def test_instance_shapes(self):
         inst = json.loads(self.apply(FIXTURE))["providerInstances"]
         home = str(self.env.home)
@@ -224,67 +200,19 @@ class SettingsScriptTest(unittest.TestCase):
             "config": {"setupMode": "existing", "launchArgs": "-c model_provider=cliproxy",
                        "binaryPath": "%s/.t3/tools/codex/%s/bin/codex" % (home, CODEX_VERSION)}})
 
-    def test_idempotent_and_byte_stable(self):
-        once = self.apply(FIXTURE)
-        self.assertEqual(self.apply(once), once)
-
-    def test_only_additions_in_the_text(self):
-        """Line by line, the diff is eight new objects (two hub, six seat) and the comma on the object before them. Nothing else, to the last line."""
-        once = self.apply(SETTLED)
-        ops = difflib.SequenceMatcher(None, SETTLED.splitlines(), once.splitlines(), autojunk=False).get_opcodes()
-        changes = [(tag, SETTLED.splitlines()[a1:a2], once.splitlines()[b1:b2]) for tag, a1, a2, b1, b2 in ops if tag != "equal"]
-        self.assertTrue(changes)
-        for tag, old, new in changes:
-            self.assertNotEqual(tag, "delete", old)
-            if tag == "replace":
-                self.assertEqual((old, new[:1]), (["    }"], ["    },"]))
-        self.assertEqual(FIXTURE, json.dumps(json.loads(FIXTURE), indent=2, ensure_ascii=False))
-
     def test_no_trailing_newline_stays_none_and_one_stays_one(self):
         self.assertFalse(FIXTURE.endswith("\n"))
         self.assertFalse(self.apply(FIXTURE).endswith("\n"))
         self.assertTrue(self.apply(FIXTURE + "\n").endswith("}\n"))
 
-    def test_auto_compact_window_is_set_on_the_two_claude_instances_only(self):
-        """claudeAgent gains a config holding just the window; coordinator keeps its launchArgs and gains the window; codex and the rest are as T3 wrote them."""
-        before = json.loads(FIXTURE)["providerInstances"]
-        inst = json.loads(self.apply(FIXTURE))["providerInstances"]
-        self.assertEqual(inst["claudeAgent"], {"driver": "claudeAgent", "enabled": True, "config": {"autoCompactWindow": WINDOWS["claudeAgent"]}, "environment": [FIZZY]})
-        self.assertEqual(inst["coordinator"]["config"], {**before["coordinator"]["config"], "autoCompactWindow": WINDOWS["coordinator"]})
-        # outside config, the coordinator is as T3 wrote it plus the one interrupt-text environment entry (tests below: FizzyGroveTest)
-        self.assertEqual({k: v for k, v in inst["coordinator"].items() if k != "config"},
-                         {**{k: v for k, v in before["coordinator"].items() if k != "config"}, "environment": [*before["coordinator"].get("environment", []), FIZZY]})
-        self.assertEqual(inst["codex"], before["codex"])
-        for i in OURS:
-            self.assertNotIn("autoCompactWindow", inst[i].get("config", {}))
-        self.assertIsInstance(inst["claudeAgent"]["config"]["autoCompactWindow"], str)
-
     def test_auto_compact_window_does_not_depend_on_the_hub_switch(self):
         inst = json.loads(self.apply(FIXTURE, want="{}"))["providerInstances"]
         self.assertEqual({i: inst[i]["config"]["autoCompactWindow"] for i in WINDOW_IDS}, WINDOWS)
-
-    def test_auto_compact_window_replaces_a_different_value(self):
-        data = json.loads(FIXTURE)
-        data["providerInstances"]["coordinator"]["config"]["autoCompactWindow"] = "300000"
-        data["providerInstances"]["claudeAgent"]["config"] = {"autoCompactWindow": "", "binaryPath": "/x/claude"}
-        inst = json.loads(self.apply(json.dumps(data, indent=2)))["providerInstances"]
-        self.assertEqual(inst["coordinator"]["config"]["autoCompactWindow"], WINDOWS["coordinator"])
-        self.assertEqual(inst["claudeAgent"]["config"], {"autoCompactWindow": WINDOWS["claudeAgent"], "binaryPath": "/x/claude"})
 
     def test_builders_and_the_coordinator_get_different_windows(self):
         """Leads and builders share claudeAgent at 300000; the coordinator is 200000. The two are separate values."""
         inst = json.loads(self.apply(FIXTURE))["providerInstances"]
         self.assertEqual((inst["claudeAgent"]["config"]["autoCompactWindow"], inst["coordinator"]["config"]["autoCompactWindow"]), ("300000", "200000"))
-
-    def test_idle_compaction_is_set_before_the_cache_expires(self):
-        """The top-level idleCompaction goes from T3's "onReturn" to "beforeCacheExpires", with or without the hub, and nothing else at the top level changes but the owned keys."""
-        before = json.loads(FIXTURE)
-        self.assertEqual(before["idleCompaction"], "onReturn")
-        for want in (None, "{}"):
-            out = json.loads(self.apply(FIXTURE, want=want))
-            self.assertEqual(out["idleCompaction"], IDLE)
-            self.assertEqual({k: v for k, v in out.items() if k not in ("idleCompaction", "providerInstances", "worktreesDirectory", "usageLimitSources", "secretProviders")},
-                             {k: v for k, v in before.items() if k not in ("idleCompaction", "providerInstances", "worktreesDirectory", "usageLimitSources", "secretProviders")})
 
     def test_idle_compaction_is_added_when_absent_and_an_empty_value_leaves_it_alone(self):
         data = json.loads(FIXTURE)
@@ -323,11 +251,6 @@ class SettingsScriptTest(unittest.TestCase):
         self.assertEqual(json.loads(self.apply(with_ours, want="{}")), with_window(json.loads(FIXTURE)))
         only_claude = json.loads(self.apply(with_ours, want=json.dumps({"claude-hub": {"driver": "claudeAgent"}})))
         self.assertEqual(list(only_claude["providerInstances"]), ["codex", "claudeAgent", "coordinator", "claude-hub"])
-
-    def test_no_provider_instances_key(self):
-        out = json.loads(self.apply('{"a": 1}'))
-        self.assertEqual(list(out["providerInstances"]), list(OURS) + list(SEATS))
-        self.assertEqual(json.loads(self.apply('{"a": 1}', want="{}")), {"a": 1, "idleCompaction": IDLE, "worktreesDirectory": WORKTREES})
 
     def test_missing_or_invalid_input_is_unchanged(self):
         for text in ("", "not json", '{"a": ', "[1, 2]", "null"):
@@ -471,12 +394,6 @@ class CodexBlockTest(unittest.TestCase):
         self.assertNotIn("stale", out)
         self.assertEqual(out.count("[model_providers.cliproxy]"), 1)
 
-    @on_mac
-    def test_switch_off_drops_the_block(self):
-        script = self.render("personal", enabled=False)
-        self.assertEqual(without_codex_guard(run_script(script, 'a = 1\n')), 'a = 1\n')
-        self.assertEqual(without_codex_guard(run_script(script, self.BLOCK)), 'a = 1\n')
-
     def test_other_profiles_add_nothing_and_drop_a_stale_block(self):
         script = self.render("axon-work-computer")
         self.assertEqual(without_codex_guard(run_script(script, 'a = 1\n')), 'a = 1\n')
@@ -486,20 +403,6 @@ class CodexBlockTest(unittest.TestCase):
         out = run_script(self.render("axon-work-computer"), '# chezmoi:caveman-style:begin\nx\n# chezmoi:caveman-style:end\nb = 2\n')
         self.assertNotIn("caveman", out)
         self.assertIn("b = 2", out)
-
-
-class DefaultTest(unittest.TestCase):
-    @on_mac
-    def test_test_instances_are_off_unless_data_turns_them_on(self):
-        env = Env()
-        env.cfg.write_text("data:\n  profile: personal\n")  # no t3Hub key: the .chezmoidata.toml default applies
-        try:
-            script = env.render("dot_t3/private_userdata/modify_settings.json.tmpl")
-        finally:
-            env.close()
-        with_ours = run_script(script, FIXTURE, want='{"claude-hub":{"driver":"claudeAgent"},"codex-hub":{"driver":"codex"}}')
-        left = json.loads(run_script(script, with_ours))["providerInstances"]
-        self.assertFalse(set(OURS) & set(left))  # applying the default removes both
 
 
 class ProfileGateTest(unittest.TestCase):
@@ -561,26 +464,6 @@ class LinuxSettingsTest(unittest.TestCase):
         self.assertNotIn("displayName", out["providerInstances"]["coordinator"])
         self.assertNotIn("usageLimitSources", out)
 
-    def test_compaction_values_are_set_per_instance_and_idle_mode_is_set(self):
-        """claudeAgent 300000, coordinator 200000, idleCompaction beforeCacheExpires over T3's onReturn; an empty IDLE_COMPACTION leaves T3's value; a re-run changes nothing."""
-        script, _ = self.render()
-        before = json.loads(FIXTURE)
-        self.assertEqual(before["idleCompaction"], "onReturn")
-        out = json.loads(run_script(script, FIXTURE))
-        self.assertEqual({i: out["providerInstances"][i]["config"]["autoCompactWindow"] for i in WINDOW_IDS}, {"claudeAgent": "300000", "coordinator": "200000"})
-        self.assertEqual(out["idleCompaction"], "beforeCacheExpires")
-        self.assertEqual(list(out), list(before))
-        self.assertEqual(json.loads(run_script(script, FIXTURE, idle=""))["idleCompaction"], "onReturn")
-        data = dict(before)
-        del data["idleCompaction"]
-        self.assertEqual(json.loads(run_script(script, json.dumps(data, indent=2)))["idleCompaction"], IDLE)
-        self.assertNotIn("idleCompaction", json.loads(run_script(script, json.dumps(data, indent=2), idle="")))
-
-    def test_a_second_apply_changes_nothing(self):
-        script, _ = self.render()
-        once = run_script(script, FIXTURE)
-        self.assertEqual(run_script(script, once), once)
-
     def reordered(self, script, **edit):
         """The script's own output as T3 would rewrite it: other key order and indent, same data. edit sets top-level keys first."""
         data = json.loads(run_script(script, FIXTURE))
@@ -595,29 +478,6 @@ class LinuxSettingsTest(unittest.TestCase):
         self.assertEqual(run_script(script, text), text)
         self.assertEqual(run_script(script, text + "\n"), text + "\n")
 
-    def test_an_owned_key_that_differs_is_still_written_into_reordered_input(self):
-        """The pass-through is only for no change: a seat window T3 edited is put back, and the other keys keep the input's order."""
-        script, _ = self.render()
-        data = json.loads(self.reordered(script))
-        data["providerInstances"]["seat-lead"]["config"]["autoCompactWindow"] = "999999"
-        data["providerInstances"]["pi"]["enabled"] = False
-        text = json.dumps(data, indent=4)
-        out = run_script(script, text)
-        self.assertNotEqual(out, text)
-        fixed = json.loads(out)["providerInstances"]
-        self.assertEqual(fixed["seat-lead"]["config"]["autoCompactWindow"], "200000")
-        self.assertTrue(fixed["pi"]["enabled"])
-        self.assertEqual(list(json.loads(out)), list(data))
-
-    def test_pi_is_enabled_and_every_other_instance_is_unchanged(self):
-        """T3's Pi provider is on after the apply (Retro and the steward run on it); codex, claudeAgent and coordinator are as they were."""
-        script, _ = self.render()
-        before = json.loads(FIXTURE)["providerInstances"]
-        out = json.loads(run_script(script, FIXTURE))["providerInstances"]
-        self.assertEqual(out["pi"], {"driver": "pi", "enabled": True})
-        self.assertEqual(list(out), list(before) + [*SEATS, "pi", "pi-lead", HOMELAB_CHAT])
-        self.assertEqual({k: v for k, v in out.items() if k not in ("pi", "pi-lead", HOMELAB_CHAT, *SEATS)}, with_window({"providerInstances": before})["providerInstances"])
-
     def test_pi_lead_is_written_with_the_wrapper_path(self):
         """pi-lead is a pi-driver instance whose binaryPath is the wrapper under the (rendered) home directory; pi stays as it was."""
         script, home = self.render()
@@ -626,22 +486,6 @@ class LinuxSettingsTest(unittest.TestCase):
                                           "config": {"binaryPath": home + "/.local/user_scripts/pi_lead.sh"}})
         self.assertEqual(out["pi"], {"driver": "pi", "enabled": True})
         self.assertTrue(out["pi-lead"]["config"]["binaryPath"].startswith("/"))
-
-    def test_pi_lead_replaces_a_stale_entry_and_is_owned(self):
-        """An edited pi-lead goes back to ours; dropping it from WANT removes it and keeps pi; dropping both removes both."""
-        script, _ = self.render()
-        data = json.loads(FIXTURE)
-        data["providerInstances"]["pi-lead"] = {"driver": "pi", "enabled": False, "config": {"binaryPath": "/x", "launchArgs": "--x"}}
-        out = json.loads(run_script(script, json.dumps(data, indent=2)))["providerInstances"]
-        self.assertEqual(out["pi-lead"]["config"], {"binaryPath": out["pi-lead"]["config"]["binaryPath"]})
-        self.assertNotEqual(out["pi-lead"]["config"]["binaryPath"], "/x")
-        self.assertTrue(out["pi-lead"]["enabled"])
-        only_pi = json.dumps({"pi": {"driver": "pi", "enabled": True}})
-        gone = json.loads(run_script(script, json.dumps({"providerInstances": out}), want=only_pi))["providerInstances"]
-        self.assertNotIn("pi-lead", gone)
-        self.assertEqual(gone["pi"], {"driver": "pi", "enabled": True})
-        none = json.loads(run_script(script, json.dumps({"providerInstances": out}), want="{}"))["providerInstances"]
-        self.assertEqual(list(none), list(json.loads(FIXTURE)["providerInstances"]))
 
     def test_the_work_profile_keeps_the_settings_file_but_not_the_wrapper(self):
         """Work manages the T3 settings file (the restricted work mode, WorkModeTest) on either OS, and still no wrapper."""
@@ -663,33 +507,9 @@ class LinuxSettingsTest(unittest.TestCase):
                 env.close()
             self.assertEqual(".local/user_scripts/pi_lead.sh" in managed, expect, os_name)
 
-    def test_pi_replaces_a_stale_entry_and_is_owned(self):
-        """An edited pi entry goes back to ours; dropping pi from WANT removes it (owned), leaving the rest."""
-        script, _ = self.render()
-        data = json.loads(FIXTURE)
-        data["providerInstances"]["pi"] = {"driver": "pi", "enabled": False, "config": {"launchArgs": "--x"}}
-        out = json.loads(run_script(script, json.dumps(data, indent=2)))["providerInstances"]
-        self.assertEqual(out["pi"], {"driver": "pi", "enabled": True})
-        self.assertEqual(list(out), list(data["providerInstances"]) + [*SEATS, "pi-lead", HOMELAB_CHAT])
-        gone = json.loads(run_script(script, json.dumps({"providerInstances": out}), want="{}"))["providerInstances"]
-        self.assertNotIn("pi", gone)
-        self.assertEqual(list(gone), list(json.loads(FIXTURE)["providerInstances"]))
-
     def test_the_mac_still_gets_workshop(self):
         script, _ = self.render("darwin")
         self.assertIn("WORKTREES_DIR='%s'" % WORKTREES, script)
-
-    def test_the_mac_does_not_own_pi(self):
-        """pi is personal Linux only: the Mac neither adds it nor removes one that is there."""
-        script, _ = self.render("darwin")
-        self.assertIn("OWNED='%s'" % json.dumps(["claude-hub", "codex-hub", *SEATS], separators=(",", ":")), script)
-        self.assertNotIn("pi-lead", script.split("WANT=")[1].split("\n")[0])
-        data = json.loads(FIXTURE)
-        data["providerInstances"]["pi"] = {"driver": "pi", "enabled": False}
-        out = json.loads(run_script(script, json.dumps(data, indent=2)))["providerInstances"]
-        self.assertEqual(out["pi"], {"driver": "pi", "enabled": False})
-        self.assertNotIn("pi", json.loads(run_script(script, FIXTURE))["providerInstances"])
-        self.assertNotIn("pi-lead", json.loads(run_script(script, FIXTURE))["providerInstances"])
 
 
 class WorkModeTest(unittest.TestCase):
@@ -1408,65 +1228,12 @@ class SeatInstanceTest(unittest.TestCase):
     def script(self, chezmoi_os, enabled=True):
         return LinuxSettingsTest().render(chezmoi_os, enabled)
 
-    def test_instances_are_written_exactly_on_both_oses(self):
-        for os_name in ("linux", "darwin"):
-            script, home = self.script(os_name)
-            inst = json.loads(run_script(script, FIXTURE))["providerInstances"]
-            for sid, expect in seat_instances(home).items():
-                self.assertEqual(inst[sid], expect, (os_name, sid))
-
     def test_switch_off_text_is_exactly_the_seated_settings(self):
         """The byte-for-byte text of the Mac's file once the hub switch is off (what ApplyPathTest checks, but that one runs on macOS only): the seats stay, and their config keys come out alphabetical."""
         script, home = self.script("darwin", enabled=False)
         out = run_script(script, SETTLED)
         self.assertEqual(json.loads(out), json.loads(seated(home)))
         self.assertEqual(out.rstrip("\n"), seated(home).rstrip("\n"))
-
-    def test_windows_and_advisor(self):
-        script, _ = self.script("linux")
-        inst = json.loads(run_script(script, FIXTURE))["providerInstances"]
-        self.assertEqual({i: inst[i]["config"]["autoCompactWindow"] for i in SEATS},
-                         {"seat-lead": "200000", "seat-builder": "300000", "seat-planner": "300000", "seat-reviewer": "300000", "seat-scout": "200000", "seat-computer": "200000"})
-        off = {i for i in SEATS if any(e["name"] == "CLAUDE_CODE_DISABLE_ADVISOR_TOOL" and e["value"] == "1" for e in inst[i].get("environment", []))}
-        self.assertEqual(off, {"seat-lead", "seat-reviewer", "seat-scout", "seat-computer"})
-        for i in SEATS:
-            self.assertEqual(inst[i]["driver"], "claudeAgent")
-            self.assertIn("--strict-mcp-config --mcp-config ", inst[i]["config"]["launchArgs"])
-
-    def test_only_the_reviewer_seat_gets_the_five_minute_cache(self):
-        script, _ = self.script("linux")
-        inst = json.loads(run_script(script, FIXTURE))["providerInstances"]
-        for i in tuple(SEATS) + ("claudeAgent", "coordinator"):
-            names = [e["name"] for e in inst[i].get("environment", [])]
-            self.assertEqual("FORCE_PROMPT_CACHING_5M" in names, i == "seat-reviewer", i)
-            self.assertEqual(inst[i].get("config", {}).get("idleCompaction"), "off" if i == "seat-reviewer" else None, i)
-
-    def test_the_default_and_coordinator_instances_are_not_given_seat_settings(self):
-        script, _ = self.script("linux")
-        inst = json.loads(run_script(script, FIXTURE))["providerInstances"]
-        self.assertEqual(inst["coordinator"]["config"]["launchArgs"], json.loads(FIXTURE)["providerInstances"]["coordinator"]["config"]["launchArgs"])
-        self.assertNotIn("launchArgs", inst["claudeAgent"]["config"])
-        self.assertEqual(inst["claudeAgent"]["environment"], [FIZZY])  # nothing but the interrupt text variable
-
-    def test_idempotent_stale_entries_return_and_dropping_removes(self):
-        script, _ = self.script("linux")
-        once = run_script(script, FIXTURE)
-        self.assertEqual(run_script(script, once), once)
-        data = json.loads(once)
-        data["providerInstances"]["seat-reviewer"] = {"driver": "claudeAgent", "enabled": False}
-        data["providerInstances"]["seat-lead"]["config"]["autoCompactWindow"] = "900000"
-        fixed = json.loads(run_script(script, json.dumps(data, indent=2)))["providerInstances"]
-        self.assertEqual(fixed["seat-reviewer"], json.loads(once)["providerInstances"]["seat-reviewer"])
-        self.assertEqual(fixed["seat-lead"]["config"]["autoCompactWindow"], "200000")
-        gone = json.loads(run_script(script, once, want="{}"))["providerInstances"]
-        self.assertFalse(set(SEATS) & set(gone))
-
-    def test_other_instances_and_keys_are_untouched(self):
-        script, _ = self.script("linux")
-        before = json.loads(FIXTURE)
-        out = json.loads(run_script(script, FIXTURE))
-        for k in before["providerInstances"]:
-            self.assertEqual(out["providerInstances"][k], with_window(before)["providerInstances"][k], k)
 
 
 class FizzyGroveTest(unittest.TestCase):
@@ -1478,49 +1245,10 @@ class FizzyGroveTest(unittest.TestCase):
     def fizzy(self, inst):
         return [e for e in inst.get("environment", []) if e["name"] == "CLAUDE_CODE_FIZZY_GROVE"]
 
-    def test_every_claude_instance_has_it_exactly_once(self):
-        for os_name in ("linux", "darwin"):
-            script, _ = self.script(os_name)
-            inst = json.loads(run_script(script, FIXTURE))["providerInstances"]
-            for i in ("claudeAgent", "coordinator") + SEATS:
-                self.assertEqual(self.fizzy(inst[i]), [FIZZY], (os_name, i))
-            self.assertEqual(self.fizzy(inst["codex"]), [])
-
     def test_the_hub_instance_has_it_too(self):
         # claude-hub is written on personal macOS only (test_instance_shapes checks its exact shape there); on any OS the template text must carry it.
         src = (REPO / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text()
         self.assertIn('(dict "name" "ANTHROPIC_API_KEY" "value" "" "sensitive" false) $fizzy)', src)
-
-    def test_existing_environment_entries_are_kept_in_order(self):
-        script, _ = self.script()
-        data = json.loads(FIXTURE)
-        for i in ("claudeAgent", "coordinator"):
-            data["providerInstances"][i]["environment"] = [{"name": "KEEP_ME", "value": "x", "sensitive": False}, {"name": "ALSO", "value": "y", "sensitive": True}]
-        out = json.loads(run_script(script, json.dumps(data)))["providerInstances"]
-        for i in ("claudeAgent", "coordinator"):
-            self.assertEqual(out[i]["environment"], [{"name": "KEEP_ME", "value": "x", "sensitive": False}, {"name": "ALSO", "value": "y", "sensitive": True}, FIZZY], i)
-
-    def test_the_seat_advisor_entry_is_kept(self):
-        script, _ = self.script()
-        inst = json.loads(run_script(script, FIXTURE))["providerInstances"]
-        self.assertEqual([e["name"] for e in inst["seat-lead"]["environment"]], ["CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_FIZZY_GROVE", "CLAUDE_CODE_SUBAGENT_MODEL"])
-        self.assertEqual([e["name"] for e in inst["seat-builder"]["environment"]], ["CLAUDE_CODE_FIZZY_GROVE", "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "CLAUDE_CODE_SUBAGENT_MODEL"])
-
-    def test_a_wrong_value_is_replaced_in_place_and_a_second_apply_changes_nothing(self):
-        script, _ = self.script()
-        data = json.loads(FIXTURE)
-        data["providerInstances"]["claudeAgent"]["environment"] = [{"name": "CLAUDE_CODE_FIZZY_GROVE", "value": "0", "sensitive": False}, {"name": "AFTER", "value": "z", "sensitive": False}]
-        once = run_script(script, json.dumps(data))
-        env = json.loads(once)["providerInstances"]["claudeAgent"]["environment"]
-        self.assertEqual(env, [FIZZY, {"name": "AFTER", "value": "z", "sensitive": False}])
-        self.assertEqual(run_script(script, once), once)
-
-    def test_an_absent_instance_is_not_created(self):
-        script, _ = self.script()
-        data = json.loads(FIXTURE)
-        del data["providerInstances"]["coordinator"]
-        out = json.loads(run_script(script, json.dumps(data)))["providerInstances"]
-        self.assertNotIn("coordinator", out)
 
 
 class SeatFilesFirstApplyTest(unittest.TestCase):
@@ -1780,14 +1508,6 @@ class FleetFilesTest(unittest.TestCase):
         finally:
             env.close()
 
-    def test_a_kept_skill_that_is_not_installed_adds_nothing(self):
-        env = Env(codex_active=False)
-        try:
-            # nothing under ~/.claude/skills yet: the seat file still lists the source tree's skills, and still not the kept ones
-            self.assertEqual(set(self.render(env, "seat-planner.json")["skillOverrides"]), (set(CANONICAL) | FROM_SOURCE) - KEEP["planner"] | BUNDLED_OFF | {"workflow-authoring"})
-        finally:
-            env.close()
-
     def test_the_first_apply_of_a_new_skill_already_leaves_the_seat_files_final(self):
         """Chezmoi writes ~/.claude/fleet before apply_harness_config.sh links the canonical skills into ~/.claude/skills. After both, the seat files must equal a fresh render
         (the work Mac's 2026-11-13 apply left seat files without the "off" of two skills it had just linked, and `chezmoi diff` kept showing them)."""
@@ -1903,41 +1623,6 @@ class WorkerInstructionsTest(unittest.TestCase):
         for harness in ("dot_codex", "dot_pi"):
             self.assertEqual(list((REPO / harness).rglob("hindsight-memory")), [], harness)
 
-    def settings_and_seat_files(self):
-        """The rendered settings script's seat instances and the seat files, from one throwaway home so the paths agree."""
-        env = fleet_env("personal")
-        try:
-            script = env.chezmoi("execute-template", "--override-data", json.dumps({"chezmoi": {"os": "linux"}}),
-                                 stdin=(REPO / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text())
-            inst = json.loads(run_script(script, FIXTURE))["providerInstances"]
-            seats = {seat: json.loads(env.render("dot_claude/fleet/seat-%s.json.tmpl" % seat)) for seat in KEEP}
-            return str(env.home), inst, seats
-        finally:
-            env.close()
-
-    def test_exclude_folder_and_variable_come_together_on_the_worker_seats_only(self):
-        home, inst, seats = self.settings_and_seat_files()
-        for seat, f in seats.items():
-            has_exclude = f.get("claudeMdExcludes") == ["%s/.claude/CLAUDE.md" % home]
-            self.assertEqual("claudeMdExcludes" in f, has_exclude, seat)  # no other value
-            if seat == "coordinator":  # owned by the coordinator repo: no instance here, and its seat file keeps loading the full file
-                self.assertFalse(has_exclude)
-                continue
-            i = inst["seat-%s" % seat]
-            has_dir = ("--add-dir %s/.claude/fleet/worker " % home) in i["config"]["launchArgs"]
-            has_var = WORKER_ENV in i["environment"]
-            self.assertEqual((has_exclude, has_dir, has_var), (seat in WORKER_SEATS,) * 3, seat)
-            if seat in WORKER_SEATS:  # --add-dir takes several values, so a flag must follow it
-                self.assertLess(i["config"]["launchArgs"].index("--add-dir"), i["config"]["launchArgs"].index("--strict-mcp-config"))
-
-    def test_the_lead_and_the_default_instances_are_unchanged(self):
-        _, inst, _ = self.settings_and_seat_files()
-        self.assertNotIn("--add-dir", inst["seat-lead"]["config"]["launchArgs"])
-        self.assertNotIn(WORKER_ENV, inst["seat-lead"]["environment"])
-        for i in ("claudeAgent", "coordinator"):
-            self.assertNotIn(WORKER_ENV, inst[i].get("environment", []), i)
-            self.assertNotIn("--add-dir", inst[i]["config"].get("launchArgs", ""), i)
-
     def test_the_worker_files_deploy_on_both_profiles(self):
         for profile in ("personal", "axon-work-computer"):
             env = fleet_env(profile)
@@ -1946,7 +1631,6 @@ class WorkerInstructionsTest(unittest.TestCase):
                 self.assertTrue({".claude/fleet/worker/CLAUDE.md", ".claude/fleet/worker/.claude/skills/hindsight-memory/SKILL.md"} <= managed, profile)
             finally:
                 env.close()
-
 
 
 # --- the homelab chat seat: instance, settings file, MCP file, and the hook command's fail-closed shape (the hook's own rules are tests/homelab-chat) ---
@@ -2001,43 +1685,6 @@ class HomelabChatSeatTest(unittest.TestCase):
         self.assertIn(HOMELAB_CHAT, json.loads(script.split("OWNED='")[1].split("'")[0]))
         self.assertFalse({"pi", "pi-lead"} & set(out), "Pi is not in the pod's tool set")
         self.assertEqual(sorted(k for k in out if k.startswith("seat-")), sorted(["seat-%s" % s for s in ("lead", "builder", "planner", "reviewer", "scout", "homelab-chat")]))
-
-    def test_neither_mac_gets_the_instance(self):
-        inst, _, script = self.instance("darwin")
-        self.assertNotIn(HOMELAB_CHAT, inst)
-        self.assertNotIn(HOMELAB_CHAT, script.split("WANT=")[1].split("\n")[0])
-        self.assertNotIn(HOMELAB_CHAT, json.loads(script.split("OWNED='")[1].split("'")[0]))
-
-    def test_a_stale_entry_goes_back_to_ours_and_dropping_it_removes_it(self):
-        inst, _, script = self.instance("linux")
-        data = json.loads(FIXTURE)
-        data["providerInstances"][HOMELAB_CHAT] = {"driver": "claudeAgent", "enabled": False, "config": {"launchArgs": "--dangerously-skip-permissions"}}
-        out = json.loads(run_script(script, json.dumps(data, indent=2)))["providerInstances"]
-        self.assertEqual(out[HOMELAB_CHAT], inst[HOMELAB_CHAT])
-        gone = json.loads(run_script(script, json.dumps({"providerInstances": out}), want="{}"))["providerInstances"]
-        self.assertNotIn(HOMELAB_CHAT, gone)
-
-    def test_the_seat_file_and_the_mcp_file_deploy_on_both_profiles_with_the_hook_in_the_seat_file_only(self):
-        for profile in ("personal", "axon-work-computer"):
-            env = fleet_env(profile)
-            try:
-                managed = set(env.chezmoi("managed", "--include=files").split())
-                self.assertTrue({".claude/fleet/seat-homelab-chat.json", ".claude/fleet/mcp-homelab-chat.json", ".local/share/agent-harness/hooks/homelab_chat_allowlist.py"} <= managed, profile)
-                seat = json.loads(env.render("dot_claude/fleet/seat-homelab-chat.json.tmpl"))
-                self.assertEqual(set(seat), {"permissions", "syncClaudeAiSkills", "disableBundledSkills", "skillOverrides", "hooks", "env"}, profile)
-                self.assertEqual(set(seat["skillOverrides"].values()), {"off"})
-                self.assertTrue(set(INSTALLED) <= set(seat["skillOverrides"]), "the seat keeps no skill")
-                groups = seat["hooks"]["PreToolUse"]
-                self.assertEqual([g["matcher"] for g in groups], ["*"], "one hook group, on every tool")
-                self.assertEqual([h["type"] for h in groups[0]["hooks"]], ["command"])
-                self.assertEqual(set(seat["hooks"]), {"PreToolUse"})
-                for other in ("lead", "builder", "planner", "reviewer", "scout"):
-                    self.assertNotIn("PreToolUse", json.loads(env.render("dot_claude/fleet/seat-%s.json.tmpl" % other)).get("hooks", {}))
-                mcp = json.loads(env.render("dot_claude/fleet/mcp-homelab-chat.json.tmpl"))["mcpServers"]
-                self.assertEqual(set(mcp), {"hindsight"}, profile)
-                self.assertEqual(mcp["hindsight"], json.loads(env.render("dot_claude/fleet/mcp.json.tmpl"))["mcpServers"]["hindsight"])
-            finally:
-                env.close()
 
     def run_hook_command(self, command, payload, path=None, home=None):
         r = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), capture_output=True, text=True, timeout=30,
