@@ -352,6 +352,40 @@ class DispositionCheck(unittest.TestCase):
         head = self.commit_file("g", "another fix, reworked\n", "rework")
         self.assertEqual(self.run_rewritten(fix, head, new_base).returncode, 1)
 
+    def test_a_merge_commit_the_rebase_removed_is_not_mapped_to_an_older_commit(self):
+        # `git log -1 --max-parents=1 <merge>` skips the merge and answers for the newest single-parent commit before it,
+        # which here is the fix itself, rebased into the head: the merge must not take that commit's patch-id.
+        self.git("checkout", "-q", "-b", "work", self.base)
+        self.commit_file("g", "fix\n", "the fix")
+        self.git("checkout", "-q", "-b", "target", self.base)
+        new_base = self.commit_file("k", "the target moved on\n", "unrelated work on the target")
+        self.git("checkout", "-q", "work")
+        self.git("merge", "-q", "--no-edit", "target")
+        merge = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("rebase", "-q", "target")
+        head = self.git("rev-parse", "HEAD").stdout.strip()
+        self.assertNotIn(merge, self.git("rev-list", "target..HEAD").stdout)
+        out = self.run_rewritten(merge, head, new_base)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertNotIn("makes the same change", out.stdout)
+
+    def test_a_root_commit_with_the_same_diff_as_a_commit_of_the_change_is_not_mapped(self):
+        fix = self.fix_on_a_branch()  # adds g: "fix"
+        self.git("checkout", "-q", "--orphan", "alone")
+        self.git("rm", "-rfq", ".")
+        root = self.commit_file("g", "fix\n", "a root commit that adds the same file")
+        self.assertEqual(self.git("rev-list", "--parents", "-n", "1", root).stdout.split(), [root])
+        self.assertEqual(self.run_rewritten(root, fix, self.base).returncode, 1)
+
+    def test_a_fix_whose_whitespace_changed_in_the_rebase_is_not_the_same_change(self):
+        self.git("checkout", "-q", "-b", "work", self.base)
+        fix = self.commit_file("g", "if x:\n    y()\n", "the fix")
+        self.git("checkout", "-q", "-b", "moved", self.base)
+        new_base = self.commit_file("k", "the target moved on\n", "unrelated work on the target")
+        self.commit_file("g", "if x:\ny()\n", "the fix, reindented")
+        head = self.commit_file("g", "if x:\ny()  # reworked\n", "rework")
+        self.assertEqual(self.run_rewritten(fix, head, new_base).returncode, 1)
+
     def test_the_no_commit_refusal_says_the_sha_may_belong_to_another_repo(self):
         out = self.run_rewritten(OUTSIDE, self.head, self.base)
         self.assertEqual(out.returncode, 1, out.stderr)
