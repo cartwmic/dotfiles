@@ -21,11 +21,11 @@ SUITES = ("tests/agent-browser", "tests/agent-docker", "tests/agent-events", "te
           "tests/work-mac-instances")
 
 
-def pool_commands():
+def ci_and_pool():
+    """ci.yml's text and its pool block: the heredoc of commands fed to mise-tests-par.py."""
     ci = (REPO / ".github/workflows/ci.yml").read_text()
     blk = ci[ci.index("scripts/mise-tests-par.py <<'EOF'"):]
-    blk = blk[:blk.index("          EOF\n")]
-    return [shlex.split(l.strip()) for l in blk.splitlines()[1:] if l.strip()]
+    return ci, blk[:blk.index("          EOF\n")]
 
 
 def ids(start, pattern="test*.py", ks=()):
@@ -46,12 +46,11 @@ def ids(start, pattern="test*.py", ks=()):
 
 
 def main():
-    cmds = pool_commands()
+    ci, pool = ci_and_pool()
+    cmds = [shlex.split(l.strip()) for l in pool.splitlines()[1:] if l.strip()]
     dirs = sorted(set(SUITES) | {a[a.index("-s") + 1] for a in cmds})
     bad = 0
-    ci = (REPO / ".github/workflows/ci.yml").read_text()
-    pool = ci[ci.index("scripts/mise-tests-par.py <<'EOF'"):]
-    outside = ci.replace(pool[:pool.index("          EOF\n")], "")
+    outside = ci.replace(pool, "")
     if not any("unittest discover" in l and ALONE_STEP in l and not l.lstrip().startswith("#") for l in outside.splitlines()):
         print("NOT RUN: the step that runs test_no_focus_steal.py alone after the pool is missing")
         bad += 1
