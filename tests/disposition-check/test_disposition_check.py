@@ -712,7 +712,7 @@ class Sweep(Scratch):
 
 
 OLD_FORM = "tool --legacy-run tests/x"
-GIT_STEPS_FAIL = {"files": "grep -n", "description": "grep --no-index", "diff": "diff --name-only"}  # FAKE_GIT_FAIL: the git command the shim fails
+GIT_STEPS_FAIL = {"head": "rev-parse --verify", "files": "grep -n", "description": "grep --no-index", "diff": "diff --name-only"}  # FAKE_GIT_FAIL: the git command the shim fails
 
 
 def a_sweep(**kw):
@@ -749,6 +749,8 @@ SWEEP_WAYS_OUT = [
      way_out("sweep-not-run", "no-head", "head", head="")),
     ("not run, the pull request cannot be read", a_sweep(), None, {"FAKE_GH_FAIL": "1"}, 2,
      way_out("sweep-not-run", "head-unresolved", "head", reason="gh pr view 7 --repo owner/sweeprepo failed: gh: no such pull request")),
+    ("not run, git cannot resolve the head the pull request names", a_sweep(), None, {"FAKE_GIT_FAIL": GIT_STEPS_FAIL["head"]}, 2,
+     way_out("sweep-not-run", "head-unresolved", "head", head="")),
     ("not run, the file search fails", a_sweep(), None, {"FAKE_GIT_FAIL": GIT_STEPS_FAIL["files"]}, 2,
      way_out("sweep-not-run", "search-failed", "files-search")),
     ("not run, the description search fails", a_sweep(), "see %s\n" % OLD_FORM, {"FAKE_GIT_FAIL": GIT_STEPS_FAIL["description"]}, 2,
@@ -1011,7 +1013,7 @@ exec %s "$@"
         loader.exec_module(mod)
         (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings": [{"id": "old", "sweep": {"pattern": "x", "paths": ["*.md"]}}]}))
         self.git("fetch", "-q", "origin", "refs/pull/7/head")  # the head is in the checkout, so the search itself can run
-        resolve = lambda: (self.pr_head, None, "")
+        resolve = lambda run: (self.pr_head, None, "")
         steps = [("sweep_of", ""), ("run_sweep", self.pr_head), ("run_description_sweep", self.pr_head), ("git", self.pr_head)]  # step, the head known by then
         for step, head in steps:
             for cause, make, raised in GUARD_WAYS_OUT:
@@ -1089,16 +1091,21 @@ class SweepStructure(unittest.TestCase):
         f = call.func
         return f.id if hasattr(f, "id") else getattr(f, "attr", "")
 
-    def test_the_judging_code_only_builds_a_verdict_and_never_logs_prints_or_exits(self):
-        judge = self.funcs["sweep_verdict"]
-        for node in self.ast.walk(judge):
-            if isinstance(node, self.ast.Return) and not (isinstance(node.value, self.ast.Call) and self.name_of(node.value) in ("verdict", "not_run", "no_spec")):
-                self.fail("line %d: a way out of sweep_verdict must be a verdict(...), not_run(...) or no_spec()" % node.lineno)
-            if isinstance(node, self.ast.Raise):
-                self.fail("line %d: raise inside sweep_verdict skips the cause; return not_run(...)" % node.lineno)
-        for call in self.calls(judge):
-            if self.name_of(call) in {"write_log", "print", "exit", "_exit"}:
-                self.fail("line %d: sweep_verdict decides; check_sweep writes the line and prints" % call.lineno)
+    JUDGING = ("sweep_verdict", "search", "conclude", "head_of", "run_sweep", "run_description_sweep")  # the code that decides; check_sweep reports
+
+    def test_the_judging_code_only_returns_a_verdict_or_raises_not_run_and_never_logs_prints_or_exits(self):
+        returns = {"sweep_verdict": ("verdict", "no_spec", "conclude"), "conclude": ("verdict",), "search": ("SearchResult",)}
+        for name in self.JUDGING:
+            for node in self.ast.walk(self.funcs[name]):
+                if isinstance(node, self.ast.Return) and name in returns and not (isinstance(node.value, self.ast.Call) and self.name_of(node.value) in returns[name]):
+                    self.fail("line %d: a way out of %s must be %s" % (node.lineno, name, " or ".join(returns[name])))
+                if isinstance(node, self.ast.Raise) and not (isinstance(node.exc, self.ast.Call) and self.name_of(node.exc) == "NotRun"):
+                    self.fail("line %d: the only raise in %s is `raise NotRun(run, cause, step, reason)`; anything else skips the cause" % (node.lineno, name))
+            for call in self.calls(self.funcs[name]):
+                if self.name_of(call) in {"write_log", "print", "exit", "_exit"}:
+                    self.fail("line %d: %s decides; check_sweep writes the line and prints" % (call.lineno, name))
+                if self.name_of(call) == "git":
+                    self.fail("line %d: %s runs git through sweep_git(run, cause, step, ...), which raises the step's not-run on a failed call" % (call.lineno, name))
 
     def test_no_spec_is_the_one_exit_without_a_line_and_has_one_return_site(self):
         sites = [n for n in self.ast.walk(self.funcs["sweep_verdict"]) if isinstance(n, self.ast.Return) and self.name_of(n.value) == "no_spec"]
@@ -1113,12 +1120,13 @@ class SweepStructure(unittest.TestCase):
         self.assertEqual(sum(1 for c in self.calls(self.tree) if self.name_of(c) == "Verdict"), 2)  # verdict() and no_spec() are the only makers
 
     def test_sources_are_never_added_together_inside_the_judging_code(self):
-        for node in self.ast.walk(self.funcs["sweep_verdict"]):
-            if isinstance(node, self.ast.BinOp) and isinstance(node.op, self.ast.Add):
-                self.fail("line %d: a `+` in sweep_verdict can merge hits from two sources; keep them in `found`, one entry per source" % node.lineno)
+        for name in ("search", "conclude"):
+            for node in self.ast.walk(self.funcs[name]):
+                if isinstance(node, self.ast.BinOp) and isinstance(node.op, self.ast.Add):
+                    self.fail("line %d: a `+` in %s can merge hits from two sources; keep them in `found`, one entry per source" % (node.lineno, name))
 
     def test_the_cause_is_derived_from_the_counts_and_never_set_at_a_pass_or_a_refusal(self):
-        for call in self.calls(self.funcs["sweep_verdict"]):
+        for call in self.calls(self.funcs["conclude"]):
             if self.name_of(call) == "verdict" and len(call.args) > 1 and isinstance(call.args[1], self.ast.Constant) and call.args[1].value in ("sweep-pass", "sweep-refused"):
                 if "cause" in [k.arg for k in call.keywords]:
                     self.fail("line %d: Verdict.record() derives the cause of a pass or a refusal" % call.lineno)
@@ -1130,7 +1138,7 @@ class SweepStructure(unittest.TestCase):
         tries = [n for n in self.ast.walk(guard) if isinstance(n, self.ast.Try)]
         self.assertEqual(len(tries), 1)
         self.assertEqual([self.name_of(c) for c in self.calls(ast_body(self.ast, tries[0].body))].count("sweep_verdict"), 1)
-        self.assertEqual(sorted(h.type.id for h in tries[0].handlers), ["BaseException", "Exception"])
+        self.assertEqual([h.type.id for h in tries[0].handlers], ["NotRun", "Exception", "BaseException"])  # in this order: NotRun is an Exception
         # every sweep log line comes from check_sweep: no other function writes a sweep outcome
         for name, fn in self.funcs.items():
             if name == "check_sweep":
@@ -1158,10 +1166,16 @@ class SweepStructure(unittest.TestCase):
 
 
 class SweepEveryExit(unittest.TestCase):
-    """The class behind the last three review findings: a way out of the sweep with no test that kills it. Each time a way out was added or
-    changed, the table of ways out was not, so a wrong cause, a wrong step or a deleted exit still passed. This reads the script, collects
-    the (outcome, cause, step) of every exit it can make, and fails when no row of SWEEP_WAYS_OUT (or GUARD_WAYS_OUT, for the guard)
-    asserts that exact triple. A new exit with no row, a new cause with no row, or a row that no longer matches an exit goes red."""
+    """The class behind four review rounds: a way out of the sweep that no test kills. Rows were added for the exits that were named, and the
+    next shape of exit slipped past. This holds the structure instead, read from the AST, so the shape of an exit cannot hide:
+      - a not-run exit is `raise NotRun(run, cause, step, reason)` or `sweep_git(run, cause, step, ...)` (which raises it), or the guard's
+        `not_run(...)`; each gives a (cause, step) of literals no other exit gives, and each pair has a row that asserts it;
+      - a not-run verdict is built in one place (not_run), a pass or a refusal in one place each (conclude), the skip in one place;
+      - conclude takes a SearchResult, and only search() makes one, after the grep and the diff have returned: an early pass cannot exist;
+      - a cause or step the reader cannot resolve to literals is red, never read as something else."""
+
+    EXIT_CALLS = {"NotRun": (1, 2), "sweep_git": (1, 2), "not_run": (3, 4)}  # name: where its cause and its step sit among the arguments
+    PLUMBING = ("not_run", "NotRun", "sweep_git")  # the bodies that forward a cause and a step they are given; pinned by test_the_plumbing_is_pinned
 
     @classmethod
     def setUpClass(cls):
@@ -1170,72 +1184,139 @@ class SweepEveryExit(unittest.TestCase):
         cls.tree = ast.parse(SCRIPT.read_text())
         cls.funcs = {n.name: n for n in ast.walk(cls.tree) if isinstance(n, ast.FunctionDef)}
 
-    def strings(self, node):
-        """Every string a cause can be at this spot: a literal, or either arm of `a if c else b`. The one cause read out of what sweep_of
-        returns (`problem[0]`) is the first string of each `(None, (cause, text))` that function returns."""
+    def inside(self, call):
+        """The module-level function or class that holds this call (a method counts as its class, a nested function as its outer one)."""
+        holders = [d for d in self.tree.body if isinstance(d, (self.ast.FunctionDef, self.ast.ClassDef)) and d.lineno <= call.lineno <= d.end_lineno]
+        return holders[0].name if holders else ""
+
+    def calls_named(self, *names):
+        a = self.ast
+        return [c for c in a.walk(self.tree) if isinstance(c, a.Call) and ((isinstance(c.func, a.Name) and c.func.id in names) or (isinstance(c.func, a.Attribute) and c.func.attr in names))]
+
+    def literals(self, node, what, line):
+        """The strings an argument can be: a literal, or either arm of `a if c else b`. Anything else (a variable, a subscript, a call) is red."""
         a = self.ast
         if isinstance(node, a.Constant) and isinstance(node.value, str):
-            return {node.value}
+            return [node.value]
         if isinstance(node, a.IfExp):
-            return self.strings(node.body) | self.strings(node.orelse)
-        if isinstance(node, a.Subscript):
-            problems = [r.value.elts[1] for r in a.walk(self.funcs["sweep_of"]) if isinstance(r, a.Return) and isinstance(r.value, a.Tuple)
-                        and isinstance(r.value.elts[1], a.Tuple)]
-            self.assertTrue(problems, "sweep_of no longer returns (None, (cause, text)); this test reads the spec causes there")
-            return {p.elts[0].value for p in problems}
-        self.fail("line %d: a cause that is not a literal, an `if` of literals or sweep_of's problem; this test cannot see it" % node.lineno)
+            return self.literals(node.body, what, line) + self.literals(node.orelse, what, line)
+        self.fail("line %d: the %s of an exit must be a string literal or an `if` of literals, and this is %s; the test cannot tell which exit it is"
+                  % (line, what, a.dump(node)[:60]))
+
+    def not_run_pairs(self):
+        """[(cause, step, line)] for every not-run exit in the script, outside the plumbing that forwards them."""
+        pairs = []
+        for call in self.calls_named(*self.EXIT_CALLS):
+            name = call.func.id if isinstance(call.func, self.ast.Name) else call.func.attr
+            if self.inside(call) in self.PLUMBING:
+                continue
+            ci, si = self.EXIT_CALLS[name]
+            self.assertGreater(len(call.args), si, "line %d: %s(...) without its cause and step" % (call.lineno, name))
+            for cause in self.literals(call.args[ci], "cause", call.lineno):
+                for step in self.literals(call.args[si], "step", call.lineno):
+                    pairs.append((cause, step, call.lineno))
+        return pairs
+
+    def verdict_sites(self):
+        """[(code, outcome, function)] for every verdict(...) the script makes."""
+        sites = []
+        for call in self.calls_named("verdict"):
+            code = call.args[0].id if call.args and isinstance(call.args[0], self.ast.Name) else None
+            outcome = call.args[1].value if len(call.args) > 1 and isinstance(call.args[1], self.ast.Constant) else None
+            self.assertTrue(code and outcome, "line %d: verdict(...) takes a code name and an outcome literal" % call.lineno)
+            sites.append((code, outcome, self.inside(call)))
+        return sites
 
     def exits_in_the_source(self):
-        """(set of (outcome, cause, step) for every exit the script can make, how many not_run call sites it found)."""
+        """The set of (outcome, cause, step) of every exit the script can make."""
         a = self.ast
-        found, sites = set(), 0
-        own = self.funcs["not_run"]
-        for call in (c for c in a.walk(self.tree) if isinstance(c, a.Call) and isinstance(c.func, a.Name)):
-            if call.func.id == "not_run" and not own.lineno <= call.lineno <= own.end_lineno:
-                step = call.args[4]
-                self.assertIsInstance(step, a.Constant, "line %d: the step of a not-run exit is a literal" % call.lineno)
-                found |= {("sweep-not-run", c, step.value) for c in self.strings(call.args[3])}
-                sites += 1
-            elif call.func.id == "verdict" and len(call.args) > 1 and isinstance(call.args[1], a.Constant) and call.args[1].value == "sweep-skipped":
-                found |= {("sweep-skipped", c, None) for kw in call.keywords if kw.arg == "cause" for c in self.strings(kw.value)}
+        found = {("sweep-not-run", c, st) for c, st, _ in self.not_run_pairs()}
+        for call in self.calls_named("verdict"):
+            if call.args[1].value == "sweep-skipped":
+                found |= {("sweep-skipped", c, None) for kw in call.keywords if kw.arg == "cause" for c in self.literals(kw.value, "cause", call.lineno)}
         # a pass or a refusal gets its cause from Verdict.record(): a refusal names the sources that matched (each alone, and all together),
         # and a pass is `outside-only` or `clean`
-        sources = [t.slice.value for t in a.walk(self.funcs["sweep_verdict"]) if isinstance(t, a.Subscript) and isinstance(t.value, a.Name)
-                   and t.value.id == "found" and isinstance(t.slice, a.Constant) and isinstance(t.ctx, a.Store)]
-        sources = list(dict.fromkeys(sources))  # `found["files"]` is set again when the change's own files are told from the rest
-        self.assertTrue(sources, "no `found[...] =` in sweep_verdict: where do the matches go?")
+        sources = list(dict.fromkeys(t.slice.value for t in a.walk(self.funcs["search"]) if isinstance(t, a.Subscript) and isinstance(t.value, a.Name)
+                                     and t.value.id == "found" and isinstance(t.slice, a.Constant) and isinstance(t.ctx, a.Store)))  # `found["files"]` is set twice
+        self.assertTrue(sources, "no `found[...] =` in search: where do the matches go?")
         found |= {("sweep-refused", c, None) for c in set(sources) | {"+".join(sources)}}
         found |= {("sweep-pass", arm.value, None) for n in a.walk(self.funcs["record"]) if isinstance(n, a.IfExp)
                   for arm in (n.body, n.orelse) if isinstance(arm, a.Constant) and isinstance(arm.value, str)}
-        return found, sites
+        return found
 
     def asserted_by_the_rows(self):
         rows = {(r[5].get("outcome"), r[5].get("cause"), r[5].get("step")) for r in SWEEP_WAYS_OUT}
         return rows | {("sweep-not-run", cause, "guard") for cause, _, _ in GUARD_WAYS_OUT}
 
+    def test_every_not_run_exit_has_a_cause_and_step_pair_of_its_own(self):
+        pairs = self.not_run_pairs()
+        self.assertGreaterEqual(len(pairs), 10)  # spec x2, head x2, files-search, description-search, base, diff, crash, interrupted
+        seen = {}
+        for cause, step, line in pairs:
+            self.assertNotIn((cause, step), seen, "line %d: a second exit with (%s, %s), as at line %d: one row cannot tell them apart, so a deleted one passes" % (line, cause, step, seen.get((cause, step), 0)))
+            seen[(cause, step)] = line
+
+    def test_a_pass_a_refusal_a_skip_and_a_not_run_are_each_built_in_one_place(self):
+        self.assertEqual(sorted(self.verdict_sites()), sorted([("NOT_RUN", "sweep-not-run", "not_run"), ("PASS", "sweep-skipped", "sweep_verdict"),
+                                                               ("PASS", "sweep-pass", "conclude"), ("REFUSED", "sweep-refused", "conclude")]),
+                         "a verdict made anywhere else is a way out the rows may not know")
+
+    def test_a_pass_or_a_refusal_is_built_only_from_a_search_result_that_search_returns_after_the_grep_and_the_diff(self):
+        a = self.ast
+        self.assertEqual([p.arg for p in self.funcs["conclude"].args.args][0], "result")
+        made = self.calls_named("SearchResult")
+        self.assertEqual([self.inside(c) for c in made], ["search"], "a SearchResult is made in search() alone")
+        last_step = max(c.lineno for c in self.calls_named("run_sweep", "run_description_sweep", "sweep_git") if self.inside(c) == "search")
+        self.assertGreater(made[0].lineno, last_step, "the SearchResult is made after the file search, the description search and the diff")
+        users = [c for c in self.calls_named("conclude")]
+        self.assertEqual([self.inside(c) for c in users], ["sweep_verdict"])
+        self.assertTrue(isinstance(users[0].args[0], a.Call) and users[0].args[0].func.id == "search", "conclude() is handed search()'s result, nothing else")
+
+    def test_the_plumbing_is_pinned(self):
+        """The three bodies that forward a cause and a step they are given are the only places allowed to do it."""
+        self.assertEqual([self.inside(c) for c in self.calls_named("not_run") if self.inside(c) in self.PLUMBING], ["NotRun"])
+        self.assertEqual([self.inside(c) for c in self.calls_named("NotRun") if self.inside(c) in self.PLUMBING], ["sweep_git"])
+        self.assertEqual(len([c for c in self.calls_named("not_run") if self.inside(c) == "not_run"]), 0)
+        self.assertEqual(len(self.calls_named("Verdict")), 2)  # verdict() and no_spec() make every Verdict
+
     def test_every_exit_in_the_source_has_a_row_that_asserts_its_outcome_cause_and_step(self):
-        exits, _ = self.exits_in_the_source()
-        missing = sorted(exits - self.asserted_by_the_rows(), key=str)
+        missing = sorted(self.exits_in_the_source() - self.asserted_by_the_rows(), key=str)
         self.assertEqual(missing, [], "these exits of the sweep have no row in SWEEP_WAYS_OUT asserting them: add one")
 
     def test_every_row_names_an_exit_that_is_still_in_the_source(self):
-        exits, _ = self.exits_in_the_source()
+        exits = self.exits_in_the_source()
         stale = sorted((t for t in self.asserted_by_the_rows() if t[1] is not None and t not in exits), key=str)
         self.assertEqual(stale, [], "these rows assert an exit the script no longer has")
 
-    def test_every_not_run_exit_names_a_step_and_a_cause_the_script_lists(self):
-        exits, sites = self.exits_in_the_source()
-        self.assertGreaterEqual(sites, 8)  # spec, head x2 (one `if`), files-search, description-search, base, diff, crash, interrupted
+    def test_help_names_every_line_field_cause_and_step_the_log_can_hold(self):
+        """--help is where a person learns what a sweep line holds, so a field, a cause or a step added to the code and not to --help fails here."""
+        a = self.ast
+        fields = {"outcome", "item", "finding"}  # what check_sweep hands write_log
+        fields |= {kw.arg for c in self.calls_named("verdict", "not_run") for kw in c.keywords if kw.arg}
+        fields |= {t.slice.value for t in a.walk(self.funcs["record"]) if isinstance(t, a.Subscript) and isinstance(t.ctx, a.Store) and isinstance(t.slice, a.Constant)}
+        lists = {}
+        for n in self.tree.body:
+            if isinstance(n, a.Assign) and getattr(n.targets[0], "id", "") in ("NOT_RUN_STEPS", "NOT_RUN_CAUSES"):
+                lists[n.targets[0].id] = a.literal_eval(n.value)
+        helped = subprocess.run([sys.executable, str(SCRIPT), "--help"], capture_output=True, text=True, timeout=30).stdout
+        log_part = " ".join(helped[helped.index("A sweep adds exactly one line"):].split())
+        for field in sorted(fields):
+            self.assertRegex(log_part, r"\b%s\b" % field, "the field `%s` of a sweep line is not in --help" % field)
+        for name in ("NOT_RUN_CAUSES", "NOT_RUN_STEPS"):
+            self.assertIn(", ".join(lists[name]), log_part, "--help must list %s, in order" % name)
+        self.assertIn("env-off", log_part)
+
+    def test_every_not_run_pair_is_in_the_closed_lists(self):
         namespace = {}
         for n in self.tree.body:
             if isinstance(n, self.ast.Assign) and getattr(n.targets[0], "id", "") in ("NOT_RUN_STEPS", "NOT_RUN_CAUSES"):
                 namespace[n.targets[0].id] = self.ast.literal_eval(n.value)
-        for outcome, cause, step in exits:
-            if outcome == "sweep-not-run":
-                self.assertIn(cause, namespace["NOT_RUN_CAUSES"])
-                self.assertIn(step, namespace["NOT_RUN_STEPS"])
-        self.assertEqual({c for o, c, st in exits if o == "sweep-not-run"}, set(namespace["NOT_RUN_CAUSES"]), "a cause in NOT_RUN_CAUSES that no exit uses, or the reverse")
-
+        pairs = self.not_run_pairs()
+        for cause, step, line in pairs:
+            self.assertIn(cause, namespace["NOT_RUN_CAUSES"], "line %d" % line)
+            self.assertIn(step, namespace["NOT_RUN_STEPS"], "line %d" % line)
+        self.assertEqual({c for c, _, _ in pairs}, set(namespace["NOT_RUN_CAUSES"]), "a cause in NOT_RUN_CAUSES that no exit uses, or the reverse")
+        self.assertEqual({st for _, st, _ in pairs}, set(namespace["NOT_RUN_STEPS"]), "a step in NOT_RUN_STEPS that no exit uses, or the reverse")
 
 
 def ast_body(ast_module, body):

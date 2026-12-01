@@ -83,16 +83,17 @@ fixed disposition it refuses, appends one JSON line to ${XDG_STATE_HOME:-~/.loca
 result). The line holds the time, the outcome (mapped-pass or refused), the item (the folder of the review log),
 the finding, the sha, the head and base, and for a refusal the reason. Counting the two outcomes, and the two `via` values,
 in that file is the measure of the mapping. A sweep adds exactly one line per finding that has one (none for a finding with no sweep), always the same fields: `outcome`
-(sweep-refused, sweep-pass, sweep-not-run or sweep-skipped for the break-glass), `cause`, the finding, `head` and `pattern`, `outside`
+(sweep-refused, sweep-pass, sweep-not-run or sweep-skipped for the break-glass), `cause`, `item` (the review folder), `finding`, `head` and `pattern`, `outside`
 (matches reported and not refused), `description` (searched, opted-out or missing) and `sources`, the count of matches per source
 (`files`, `description`; a new source appears there with no edit). The `cause` of a pass or a refusal is derived from `sources`
-(refused: files, description or files+description; pass: clean or outside-only) and is never set by hand; a not-run line carries one of
-a closed list (spec-invalid, spec-unreadable, no-head, head-unresolved, search-failed, base-unresolved, diff-failed, crash,
-interrupted) and sweep-skipped carries env-off. `hits` (the files count), `description_hits` and `reason` (the not-run or skip text)
+(refused: files, description or files+description; pass: clean or outside-only) and is never set by hand; a not-run line carries one `cause`
+of a closed list (spec-invalid, spec-unreadable, no-head, head-unresolved, search-failed, base-unresolved, diff-failed, crash,
+interrupted) and the `step` it stopped at (spec, head, files-search, description-search, base, diff, guard; a crash or an interrupt is
+`guard`, and its line names the `head` when it was already resolved), and sweep-skipped carries env-off. `hits` (the files count), `description_hits` and `reason` (the not-run or skip text)
 repeat fields older queries count. Counting sweep-refused against sweep-pass is the measure of how often a fix left the class
 behind; sweep-not-run by cause is the measure of a sweep that is blind. The line is written in one place (check_sweep), whatever the
 way out, and a crash, an interrupt or an exit anywhere in the decision is a sweep-not-run line (an interrupt or exit is then raised
-again). The structure is held by tests that read the source (SweepStructure). It is the same log convention as known-limits-check, the other check in this folder.
+again). The structure is held by tests that read the source (SweepStructure, SweepEveryExit): every not-run exit has a cause and step of its own and a test row that runs it. It is the same log convention as known-limits-check, the other check in this folder.
 """
 import datetime
 import glob
@@ -324,32 +325,34 @@ def pr_head(repo, item):
     return sha, ""
 
 
-def run_sweep(repo, head, sweep):
-    """(hits, error): the lines `git grep -n -E <pattern> <head> -- <paths>` finds at head. A search that finds nothing is the pass."""
-    done = git(repo, "grep", "-n", "-E", "-e", sweep["pattern"], head, "--", *sweep["paths"])
-    if done.returncode == 0:
-        return [line for line in done.stdout.splitlines() if line], ""
-    if done.returncode == 1:
-        return [], ""
-    return [], "git grep failed: %s" % (done.stderr.strip() or "exit %d" % done.returncode)
+def head_of(run, repo, head, item):
+    """The commit a `--sweep-only` sweep is run at: --head when given, else the head of the pull request the item names. Either must resolve to
+    a commit here: a head that cannot be told is a sweep that could not run (head-unresolved), whichever call said so."""
+    found, why = (head, "") if head is not None else pr_head(repo, item)
+    return sweep_git(run, "head-unresolved", "head", repo, "rev-parse", "--verify", found + "^{commit}",
+                     what="cannot resolve head %s in %s" % (found, repo), unreadable=why).stdout.strip()
 
 
-def run_description_sweep(item_dir, head, sweep):
-    """(hits, error, state): the same pattern over the item's saved description source (`<item_dir>/body.src.md`, which `pr-open` keeps beside the
+def run_sweep(run, repo, head, sweep):
+    """The lines `git grep -n -E <pattern> <head> -- <paths>` finds at head. A search that finds nothing (exit 1) is the pass; a search that
+    fails is a sweep that did not run (sweep_git raises it)."""
+    done = sweep_git(run, "search-failed", "files-search", repo, "grep", "-n", "-E", "-e", sweep["pattern"], head, "--", *sweep["paths"], ok=(0, 1))
+    return [line for line in done.stdout.splitlines() if line]
+
+
+def run_description_sweep(run, item_dir, head, sweep):
+    """(hits, state): the same pattern over the item's saved description source (`<item_dir>/body.src.md`, which `pr-open` keeps beside the
     agent record), when there is one. A fix to a claim has a copy in the description, and the description is part of the change it
     belongs to, so every match counts whatever the scope. Lines come back in `git grep <head>` shape so the rest reads them the same.
     state is what the log records: `searched`, `opted-out` (the sweep says description false) or `missing` (no saved source)."""
     path = os.path.join(item_dir, "body.src.md")
     if not sweep["description"]:
-        return [], "", "opted-out"
+        return [], "opted-out"
     if not os.path.isfile(path):
-        return [], "", "missing"
-    done = git(item_dir, "grep", "--no-index", "-n", "-E", "-e", sweep["pattern"], "--", "body.src.md")
-    if done.returncode == 1:
-        return [], "", "searched"
-    if done.returncode != 0:
-        return [], "git grep of the description failed: %s" % (done.stderr.strip() or "exit %d" % done.returncode), "searched"
-    return ["%s:%s" % (head, line) for line in done.stdout.splitlines() if line], "", "searched"
+        return [], "missing"
+    done = sweep_git(run, "search-failed", "description-search", item_dir, "grep", "--no-index", "-n", "-E", "-e", sweep["pattern"], "--", "body.src.md",
+                     ok=(0, 1), what="git grep of the description failed")
+    return ["%s:%s" % (head, line) for line in done.stdout.splitlines() if line], "searched"
 
 
 def sweep_command(head, sweep):
@@ -424,9 +427,45 @@ def not_run(where, log_id, head, cause, step, reason):
                    head=head, cause=cause, step=step, reason=reason)
 
 
+class SweepRun:
+    """What one sweep knows as it goes: the finding, where it was found, and the head once it is resolved (a crash after that names it)."""
+
+    def __init__(self, where, log_id):
+        self.where, self.log_id, self.head = where, log_id, ""
+
+
+class NotRun(Exception):
+    """The way out of a sweep that could not run: `raise NotRun(run, cause, step, reason)`. It carries the not-run verdict and check_sweep logs
+    it. The cause and the step are typed at each raise, from the closed lists, and no two raises give the same (cause, step): the tests read
+    the source and hold each pair to a row that runs it (tests/disposition-check, SweepEveryExit)."""
+
+    def __init__(self, run, cause, step, reason):
+        super().__init__(reason)
+        self.verdict = not_run(run.where, run.log_id, run.head, cause, step, reason)
+
+
+def sweep_git(run, cause, step, repo, *args, ok=(0,), what="", unreadable=""):
+    """git -C repo ARGS for one step of the sweep. An exit not in `ok` raises NotRun(cause, step) with git's own words, so a failed call can
+    never read as an empty result (a search that finds nothing exits 1: grep says ok=(0, 1)). Every git call that decides the sweep goes through here.
+    `unreadable` is a reason the step already failed before git could be asked (the pull request cannot be read): it raises with that, git is not run."""
+    done = None if unreadable else git(repo, *args)
+    if done is None or done.returncode not in ok:
+        raise NotRun(run, cause, step, unreadable or "%s: %s" % (what or "git %s failed" % args[0], done.stderr.strip() or "exit %d" % done.returncode))
+    return done
+
+
+class SearchResult:
+    """What the search found, and the only thing a pass or a refusal is built from: `found` maps each source of matches to its lines (for scope
+    change, only the lines in files the change touches), `outside` the matches the change does not own, `described` how the description was
+    searched. Only search() makes one, after the grep and the diff have returned, so a verdict of pass or refusal cannot exist without a search."""
+
+    def __init__(self, found, outside, described):
+        self.found, self.outside, self.described = found, outside, described
+
+
 def check_sweep(repo, item_dir, log_id, where, resolve, find_base=None):
     """PASS (nothing to run, or no line the change is responsible for), REFUSED (a finished search found lines it owns) or NOT_RUN (the
-    search could not run, or the sweep could not be read: logged as sweep-not-run with the cause). resolve() gives (head, base, why): it runs
+    search could not run, or the sweep could not be read: logged as sweep-not-run with the cause). resolve(run) gives (head, base, why), why being only that no head was given: it runs
     only once there is a sweep to run and the break-glass is not set, since it may ask GitHub. find_base(head) gives (base, why) when resolve gave
     no base (the default reads the local origin/HEAD, main or master; `--sweep-only` asks the pull request). A sweep with scope `change` (the
     default) refuses only lines in files the change's diff touches; lines elsewhere were there before the change and are reported, not refused
@@ -435,14 +474,16 @@ def check_sweep(repo, item_dir, log_id, where, resolve, find_base=None):
     decision (reading the spec, the off switch, the head, the search): a crash anywhere is a not-run line, never an exit 1. An interrupt or
     an exit logs its line and is raised again."""
     item = os.path.basename(os.path.abspath(item_dir)) if item_dir else ""
+    run = SweepRun(where, log_id)
     reraise = None
-    known = {}  # what sweep_verdict has found out so far (the head), so a crash after that still names it
     try:
-        done = sweep_verdict(repo, item_dir, log_id, where, resolve, find_base, known)
+        done = sweep_verdict(repo, item_dir, run, resolve, find_base)
+    except NotRun as e:  # a step that could not go on: its own verdict, with the cause and step it was raised with
+        done = e.verdict
     except Exception as e:  # a crash must never read as a refusal
-        done = not_run(where, log_id, known.get("head", ""), "crash", "guard", "%s: %s" % (type(e).__name__, e))
+        done = not_run(where, log_id, run.head, "crash", "guard", "%s: %s" % (type(e).__name__, e))
     except BaseException as e:  # KeyboardInterrupt, SystemExit: say so, then let it go
-        done = not_run(where, log_id, known.get("head", ""), "interrupted", "guard", type(e).__name__)
+        done = not_run(where, log_id, run.head, "interrupted", "guard", type(e).__name__)
         reraise = e
     if done.outcome:
         write_log(outcome=done.outcome, item=item, finding=log_id, **done.record())
@@ -453,53 +494,59 @@ def check_sweep(repo, item_dir, log_id, where, resolve, find_base=None):
     return done.code
 
 
-def sweep_verdict(repo, item_dir, log_id, where, resolve, find_base, known):
-    """Decide how the sweep of one finding ends. Every `return` here is a `verdict(...)`, `not_run(...)` or `no_spec()`: no log line, print or
-    exit is made in this function, so none can be skipped or doubled; matches are kept per source in `found` and never added together. Tests
-    read this source to hold it (tests/disposition-check, TestSweepStructure)."""
-    sweep, problem = sweep_of(item_dir, log_id)
+def sweep_verdict(repo, item_dir, run, resolve, find_base):
+    """Decide how the sweep of one finding ends. It returns a verdict (no_spec(), the skip, or conclude()'s pass or refusal) or raises NotRun;
+    it logs, prints and exits nothing, so no way out can skip the one line or double it. A pass or a refusal is made in conclude() alone, from
+    the SearchResult that search() returns, and a way out that could not run is a `raise NotRun(...)` with its own cause and step. Tests read this
+    source to hold it (tests/disposition-check, SweepStructure and SweepEveryExit)."""
+    sweep, problem = sweep_of(item_dir, run.log_id)
     if problem:  # a sweep that is there but cannot be read is a sweep that could not run, not a pass
-        return not_run(where, log_id, "", problem[0], "spec", problem[1])
+        raise NotRun(run, "spec-unreadable" if problem[0] == "spec-unreadable" else "spec-invalid", "spec", problem[1])
     if sweep is None:
         return no_spec()
     if os.environ.get("DISPOSITION_CHECK_SWEEP", "").strip().lower() == "off":
-        return verdict(PASS, "sweep-skipped", ["disposition-check: %s: finding %s: DISPOSITION_CHECK_SWEEP=off, so its sweep is skipped (logged as sweep-skipped)" % (where, log_id)],
+        return verdict(PASS, "sweep-skipped", ["disposition-check: %s: finding %s: DISPOSITION_CHECK_SWEEP=off, so its sweep is skipped (logged as sweep-skipped)" % (run.where, run.log_id)],
                        cause="env-off", reason="DISPOSITION_CHECK_SWEEP=off")
-    head, base, why = resolve()
-    if why:
-        return not_run(where, log_id, head, "no-head" if why.startswith("no --head") else "head-unresolved", "head", why)
-    known["head"] = head
+    head, base, no_head = resolve(run)
+    if no_head:
+        raise NotRun(run, "no-head", "head", no_head)
+    run.head = head
+    return conclude(search(run, repo, item_dir, head, base, sweep, find_base), run, item_dir, sweep, head)
+
+
+def search(run, repo, item_dir, head, base, sweep, find_base):
+    """The SearchResult of one sweep: the matches of each source, and (for scope change) the matches in files the change does not touch, told
+    apart by the diff against the base. Matches are kept per source in `found` and never added together."""
     found = {}
-    found["files"], error = run_sweep(repo, head, sweep)
-    if error:
-        return not_run(where, log_id, head, "search-failed", "files-search", error)
-    found["description"], error, described_state = run_description_sweep(item_dir, head, sweep)
-    if error:
-        return not_run(where, log_id, head, "search-failed", "description-search", error)
+    found["files"] = run_sweep(run, repo, head, sweep)
+    found["description"], described = run_description_sweep(run, item_dir, head, sweep)
     outside = []
     if sweep["scope"] == "change" and found["files"]:
         if not base:
             base, why = (find_base or (lambda h: default_base(repo, h)))(head)
             if why:
-                return not_run(where, log_id, head, "base-unresolved", "base", why)
-        touched = git(repo, "diff", "--name-only", base, head)
-        if touched.returncode != 0:
-            return not_run(where, log_id, head, "diff-failed", "diff", "git diff failed: %s" % touched.stderr.strip())
-        names = set(touched.stdout.splitlines())
+                raise NotRun(run, "base-unresolved", "base", why)
+        names = set(sweep_git(run, "diff-failed", "diff", repo, "diff", "--name-only", base, head).stdout.splitlines())
         outside = [h for h in found["files"] if hit_path(h, head) not in names]
         found["files"] = [h for h in found["files"] if hit_path(h, head) in names]
+    return SearchResult(found, outside, described)
+
+
+def conclude(result, run, item_dir, sweep, head):
+    """The pass or the refusal, built from a SearchResult alone: the only place either is made."""
+    found, outside = result.found, result.outside
     lines = []
     if outside:
         lines.append("disposition-check: %s: finding %s: %d more line(s) match in files this change does not touch; they were there before it, so they are reported, not refused:"
-                     % (where, log_id, len(outside)))
+                     % (run.where, run.log_id, len(outside)))
         lines += ["  %s" % line.partition(":")[2] for line in outside[:5]]
     # the log keeps each source's count apart: counted together, a refusal over the description alone would look like a repo hit
-    fields = dict(head=head, pattern=sweep["pattern"], outside=len(outside), description=described_state, sources={k: len(v) for k, v in found.items()})
+    fields = dict(head=head, pattern=sweep["pattern"], outside=len(outside), description=result.described, sources={k: len(v) for k, v in found.items()})
     if not any(found.values()):
         return verdict(PASS, "sweep-pass", lines, **fields)
     shown = [line for source in found.values() for line in source]
     lines.append("disposition-check: %s: finding %s is fixed, but its sweep still finds %d line(s) at %s (%s)" % (
-        where, log_id, len(shown), head[:12], ", ".join("%d in %s" % (len(v), k) for k, v in found.items() if v)))
+        run.where, run.log_id, len(shown), head[:12], ", ".join("%d in %s" % (len(v), k) for k, v in found.items() if v)))
     lines += ["  %s" % line.partition(":")[2] for line in shown[:10]]
     if len(shown) > 10:
         lines.append("  ... and %d more" % (len(shown) - 10))
@@ -573,17 +620,8 @@ def main(argv):
             usage("--sweep-only takes --item-dir and --finding (and --head), and no review log")
         item = os.path.basename(os.path.abspath(item_dir))
 
-        def resolve():
-            found, why = head, ""
-            if found is None:
-                found, why = pr_head(repo, item)
-            else:
-                shown = git(repo, "rev-parse", "--verify", found + "^{commit}")
-                if shown.returncode != 0:
-                    why = "cannot resolve head %s in %s: %s" % (found, repo, shown.stderr.strip() or "exit %d" % shown.returncode)
-            if why:
-                return found or "", None, why
-            return git(repo, "rev-parse", "--verify", found + "^{commit}").stdout.strip(), base, ""
+        def resolve(run):
+            return head_of(run, repo, head, item), base, ""
 
         done = check_sweep(repo, item_dir, finding, finding, resolve, lambda h: pr_base(repo, item, h))
         return {PASS: 0, REFUSED: REFUSED_EXIT, NOT_RUN: 2}[done]
@@ -639,7 +677,7 @@ def main(argv):
             artifact = artifact.strip() if isinstance(artifact, str) else ""
             # every fixed finding goes through the sweep; what has none (no sweep, or a log from stdin) writes no line, and no --head is a not-run line
             no_head = "no --head given, so a sweep cannot be placed in the change" if head is None else ""
-            if check_sweep(repo, os.path.dirname(os.path.abspath(path)) if item_of(path) else None, fid, where, lambda: (head or "", base, no_head)) == REFUSED:
+            if check_sweep(repo, os.path.dirname(os.path.abspath(path)) if item_of(path) else None, fid, where, lambda run: (head or "", base, no_head)) == REFUSED:
                 bad += 1
             if artifact:
                 continue
