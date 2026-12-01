@@ -17,7 +17,10 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
-HOOKS = ROOT / "dot_local/share/agent-harness/hooks"
+sys.path.insert(0, str(ROOT / "tests/support"))
+import hooks_render  # noqa: E402
+
+HOOKS = hooks_render.hooks_dir()  # the hooks folder as the work profile renders it: bash_rules.py is a template, and the work render holds every rule
 sys.path.insert(0, str(HOOKS))
 import bash_rules  # noqa: E402
 
