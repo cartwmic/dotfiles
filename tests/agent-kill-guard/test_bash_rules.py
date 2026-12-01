@@ -1624,8 +1624,8 @@ class HomeSearchRealHook(unittest.TestCase):
     """The real hook script, fed a tool call the way Claude Code sends it."""
     HOME = HOME_FOR_SEARCH
 
-    def run_hook(self, payload, log=os.devnull):
-        env = {**os.environ, "HOME": self.HOME, "AGENT_HARNESS_GUARD_LOG": str(log)}
+    def run_hook(self, payload, log=os.devnull, home=None):
+        env = {**os.environ, "HOME": home or self.HOME, "AGENT_HARNESS_GUARD_LOG": str(log)}
         return subprocess.run([sys.executable, str(HOOKS / "refuse_pattern_kill.py")], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
 
     def test_glob_and_grep_over_the_home_directory_exit_2_and_a_repository_search_exits_0(self):
@@ -1667,6 +1667,26 @@ class HomeSearchRealHook(unittest.TestCase):
             if got != want:
                 wrong.append("exit %d, wanted %d | %s" % (got, want, command))
         print("home-search real hook: %d shapes fed to the hook script, %d with the wrong exit" % (len(self.REAL_HOOK_SHAPES), len(wrong)), file=sys.stderr)
+        self.assertEqual(wrong, [])
+
+    REAL_DIRECTORY_SHAPES = [  # (command, exit, directory below the home it runs in): in a home that holds `sub` and `proj`, so a cd to them is a cd to a directory that is there
+        ("f() { cd sub; }; rg foo", 2), ("case x in y) cd sub;; esac; rg foo", 2), ("cd $X; cd ~; rg foo", 2, "proj"), ("cd - && cd $HOME && rg foo", 2, "proj"), ("cd sub; rg foo", 0), ("cd sub && rg foo", 0),
+        ("cd sub && true; rg foo", 0), ("(cd sub; rg foo)", 2), ("{ cd sub; rg foo; }", 2), ("if true; then cd sub; fi; rg foo", 2), ("for i in 1; do cd sub; done; rg foo", 2), ("! cd sub; rg foo", 2),
+        ("cd sub & rg foo", 2), ("(cd sub); rg foo", 2), ("cd sub | true; rg foo", 2), ("true && cd sub; rg foo", 2), ("f() { cd sub; }; f; rg foo", 2), ("cd; rg foo", 2), ("cd sub; cd ~; rg foo", 2),
+        ("rg foo", 2), ("git ls-files | xargs rg x", 0, "proj"), ("git ls-files | xargs rg x", 2), ("rg x $(git ls-files)", 0, "proj"), ("cd proj; rg foo", 0), ("cd \"$(git rev-parse --show-toplevel)\" && rg x", 0, "proj"),
+    ]
+
+    def test_the_cd_shapes_exit_the_way_the_rule_says_in_a_home_with_real_directories(self):
+        home = tempfile.mkdtemp(prefix="home-search-real-dirs-", dir=SCRATCH_HOME)
+        for name in ("sub", "proj"):
+            os.mkdir(os.path.join(home, name))
+        wrong = []
+        for command, want, *where in self.REAL_DIRECTORY_SHAPES:
+            cwd = os.path.join(home, where[0]) if where else home
+            got = self.run_hook({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": command}}, home=home).returncode
+            if got != want:
+                wrong.append("exit %d, wanted %d | %s%s" % (got, want, command, " (in %s)" % where[0] if where else ""))
+        print("home-search real directories: %d cd shapes fed to the hook script in a home that holds sub and proj, %d with the wrong exit" % (len(self.REAL_DIRECTORY_SHAPES), len(wrong)), file=sys.stderr)
         self.assertEqual(wrong, [])
 
     def test_bash_find_over_the_home_directory_exits_2_and_the_refusal_is_one_log_line(self):
