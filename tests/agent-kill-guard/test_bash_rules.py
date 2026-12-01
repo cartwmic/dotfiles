@@ -1164,6 +1164,11 @@ class Heavy(unittest.TestCase):
         ("python3 tools/x.py -j 4 tests/t3-hub tests/qmd", "--jobs N over a test folder"), ("./go.sh --jobs 2 tests/t3-hub", "--jobs N over a test folder"),
         ("python3 tools/x.py tests/t3-hub --jobs 6", "--jobs N over a test folder"), ("node tools/x.js --jobs 6 ./test/unit", "--jobs N over a test folder"),
         ("run-and-wake -- python3 tools/x.py --jobs 6 tests/t3-hub", "--jobs N over a test folder"),
+        # `-j N` with a bare `test` or `tests` word is a parallel test run whatever the program is (make, cargo, ninja).
+        ("make -j4 test", "--jobs N over a test folder"), ("make -j 8 -C tests", "--jobs N over a test folder"), ("cargo test -j 4", "--jobs N over a test folder"),
+        # The old docs named one file as `unittest discover -s tests/x -p test_y.py`; the hook refuses that and the docs now name the direct file form below.
+        ("python3 -m unittest discover -s tests/agent-browser -p test_login_unit.py", "python3 -m unittest discover"),
+        ("python3 -m unittest discover -s tests/leak-guard -p 'test_gh_policy.py'", "python3 -m unittest discover"),
     ]
     ALLOWED = [
         "kgate -- npm test", "run-and-wake -- kgate -- npx vitest run", "kgate --cpu 4 -- sh -c 'npm ci && npm test'",
@@ -1185,7 +1190,9 @@ class Heavy(unittest.TestCase):
         "cd tests/x && python3 -m unittest pkg.module.Class.test_a", "timeout 60 python3 -m unittest pkg.module.Class.test_a",
         "pytest tests/x/test_y.py::test_x", "pytest tests/x/test_y.py::Class::test_x", "python3 -m pytest tests/x/test_y.py::test_x -q", "pytest -k expr", "pytest tests -k expr",
         "pytest -k 'a and b' tests/x", "pytest -xk expr", "pytest -kexpr", "python3 -m pytest -k expr", "uv run pytest tests/x/test_y.py::test_x", "py.test -k expr",
-        "python3 tests/x/test_y.py", "python3 -I tests/status-page/test_feed.py", "python3 -I tests/agent-kill-guard/test_bash_rules.py",
+        "python3 tests/x/test_y.py", "python3 tests/x/test_y.py Class.test_m", "python3 -I tests/status-page/test_feed.py",
+        "python3 tests/agent-browser/test_login_unit.py", "python3 tests/leak-guard/test_gh_policy.py", "python3 tests/leak-guard/test_gh_rewrite.py",   # the forms docs/kgate.md and docs/gh-wrapper.md give
+        "python3 tests/mise/test_install_rust.py -v", "python3 dot_local/share/agent-alert/tests/test_core.py", "PYTHONDONTWRITEBYTECODE=1 python3 dot_local/share/agent-alert/tests/test_doorbell.py", "python3 -I tests/agent-kill-guard/test_bash_rules.py",
         "python3 -m json.tool x.json", "python3 -m venv .venv", "python3 -m pip install pytest", "pip install pytest", "python3 -m py_compile x.py", "python3 -m http.server",
         "scripts/test-changed --list", "scripts/test-changed --help", "cat scripts/ci-linux.sh", "git add scripts/ci-par.py", "grep -n discover scripts/ci-par.py",
         "git log -- scripts/test-changed", "ls tests/ci-par", "echo python3 -m unittest discover", "echo pytest", "git commit -m 'python3 -m unittest discover and pytest'",
@@ -1214,7 +1221,7 @@ class Heavy(unittest.TestCase):
                 self.assertIsNone(check(text, container=True))
 
     def test_a_refusal_tells_the_agent_which_single_python_tests_it_may_run_here(self):
-        hint = "One Python test while editing is fine here: `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
+        hint = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
         self.assertIn(hint, check("python3 -m unittest discover", container=True))   # the pod's refusal
         outside = bash_rules.refusal("python3 -m unittest discover", bash_rules.Context(**dict(ctx()._asdict(), platform="linux")))
         self.assertIn(hint, outside[1])                                              # personal Linux outside the pod: the heavy-gate refusal

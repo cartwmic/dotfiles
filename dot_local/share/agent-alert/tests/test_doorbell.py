@@ -2,7 +2,7 @@
 
 Run (from the repository root):
 
-    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dot_local/share/agent-alert/tests -p 'test_doorbell.py'
+    PYTHONDONTWRITEBYTECODE=1 python3 dot_local/share/agent-alert/tests/test_doorbell.py
 
 The real claude is never called. Every test puts a scripted `claude` (a small
 shell script that records its arguments) on PATH, or no claude at all, and runs

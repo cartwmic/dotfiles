@@ -57,7 +57,7 @@
               over a test folder, whatever program starts it (`python3 tools/x.py --jobs 6 tests/t3-hub`; not `rg`, `grep`, `fd`, `find` or `git`, whose `-j` only reads files): the pod is shared
               by every agent and the coordinator, so these run on the cluster (playbook 83fbe006); the refusal names `run-and-wake -- kgate -- <cmd>`.
               Not refused: anything after `kgate` (it runs on the cluster), `scripts/kgate-journeys.sh`, typecheck, lint (also scripts named `typecheck:test`, `lint:test`),
-              other runners (playwright, make), `node script.ts`, git, and one test while editing: `python3 -m unittest pkg.module.Class.test_name` (a dotted name that ends in a
+              other runners (playwright; `make test` without `-j N`), `node script.ts`, git, and one test while editing: `python3 -m unittest pkg.module.Class.test_name` (a dotted name that ends in a
               test method of a class, as many as you like), `pytest path::test_x`, `pytest -k expr`, and one test file run directly (`python3 tests/x/test_y.py`).
               The spelling in the refusal and the guard log is fixed (`python3 -m unittest discover`, `pytest`, `ci-linux.sh`), never the directory, pattern or path typed.
               The pod is known by the `container` file beside this script (chezmoi renders it from container mode, true only there) or
@@ -274,7 +274,7 @@ DOCKER = (
 )
 
 
-ONE_TEST = "One Python test while editing is fine here: `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
+ONE_TEST = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
 
 HEAVY = (
     "`%s` is refused in agent sessions in the agent host pod: the pod is shared by every agent and the coordinator, and heavy jobs (tests, journeys, stress runs) run on the cluster (playbook 83fbe006). "
