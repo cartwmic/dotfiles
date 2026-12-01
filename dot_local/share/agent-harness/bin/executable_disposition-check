@@ -82,7 +82,7 @@ fixed disposition it refuses, appends one JSON line to ${XDG_STATE_HOME:-~/.loca
 result). The line holds the time, the outcome (mapped-pass or refused), the item (the folder of the review log),
 the finding, the sha, the head and base, and for a refusal the reason. Counting the two outcomes, and the two `via` values,
 in that file is the measure of the mapping. A sweep adds one line per finding it ran: outcome sweep-refused (with the
-number of matching lines) (plus `outside`, the matches reported and not refused) or sweep-pass, sweep-not-run (with the reason) for a search that could not run, and sweep-skipped for the break-glass; counting sweep-refused against
+number of matching lines in files) (plus `outside`, the matches reported and not refused, and for the description `description`: searched, opted-out or missing, and `description_hits`, kept apart from `hits` so a refusal over the description alone is not counted as a repo hit) or sweep-pass, sweep-not-run (with the reason) for a search that could not run, and sweep-skipped for the break-glass; counting sweep-refused against
 sweep-pass is the measure of how often a fix left the class behind. It is the same log convention as known-limits-check, the other check in this folder.
 """
 import datetime
@@ -312,18 +312,21 @@ def run_sweep(repo, head, sweep):
 
 
 def run_description_sweep(item_dir, head, sweep):
-    """(hits, error): the same pattern over the item's saved description source (`<item_dir>/body.src.md`, which `pr-open` keeps beside the
+    """(hits, error, state): the same pattern over the item's saved description source (`<item_dir>/body.src.md`, which `pr-open` keeps beside the
     agent record), when there is one. A fix to a claim has a copy in the description, and the description is part of the change it
-    belongs to, so every match counts whatever the scope. Lines come back in `git grep <head>` shape so the rest reads them the same."""
+    belongs to, so every match counts whatever the scope. Lines come back in `git grep <head>` shape so the rest reads them the same.
+    state is what the log records: `searched`, `opted-out` (the sweep says description false) or `missing` (no saved source)."""
     path = os.path.join(item_dir, "body.src.md")
-    if not sweep["description"] or not os.path.isfile(path):
-        return [], ""
+    if not sweep["description"]:
+        return [], "", "opted-out"
+    if not os.path.isfile(path):
+        return [], "", "missing"
     done = git(item_dir, "grep", "--no-index", "-n", "-E", "-e", sweep["pattern"], "--", "body.src.md")
     if done.returncode == 1:
-        return [], ""
+        return [], "", "searched"
     if done.returncode != 0:
-        return [], "git grep of the description failed: %s" % (done.stderr.strip() or "exit %d" % done.returncode)
-    return ["%s:%s" % (head, line) for line in done.stdout.splitlines() if line], ""
+        return [], "git grep of the description failed: %s" % (done.stderr.strip() or "exit %d" % done.returncode), "searched"
+    return ["%s:%s" % (head, line) for line in done.stdout.splitlines() if line], "", "searched"
 
 
 def sweep_command(head, sweep):
@@ -376,7 +379,7 @@ def check_sweep(repo, item_dir, log_id, where, resolve, find_base=None):
         hits, error = run_sweep(repo, head, sweep)
         if error:
             return not_run(item, log_id, where, head, error)
-        described, error = run_description_sweep(item_dir, head, sweep)
+        described, error, described_state = run_description_sweep(item_dir, head, sweep)
         if error:
             return not_run(item, log_id, where, head, error)
         outside = []
@@ -391,7 +394,6 @@ def check_sweep(repo, item_dir, log_id, where, resolve, find_base=None):
             files = set(touched.stdout.splitlines())
             outside = [h for h in hits if hit_path(h, head) not in files]
             hits = [h for h in hits if hit_path(h, head) in files]
-        hits = hits + described  # the description's own lines always count
     except Exception as e:  # a crash must never read as a refusal
         return not_run(item, log_id, where, "", "%s: %s" % (type(e).__name__, e))
     if outside:
@@ -399,15 +401,20 @@ def check_sweep(repo, item_dir, log_id, where, resolve, find_base=None):
               % (where, log_id, len(outside)), file=sys.stderr)
         for line in outside[:5]:
             print("  " + line.partition(":")[2], file=sys.stderr)
-    if not hits:
-        write_log(outcome="sweep-pass", item=item, finding=log_id, head=head, pattern=sweep["pattern"], outside=len(outside))
+    # the log keeps the repo's count and the description's apart: counted together, a refusal over the description alone would look like a repo hit
+    fields = dict(item=item, finding=log_id, head=head, pattern=sweep["pattern"], outside=len(outside),
+                  description=described_state, description_hits=len(described))
+    if not hits and not described:
+        write_log(outcome="sweep-pass", **fields)
         return PASS
-    write_log(outcome="sweep-refused", item=item, finding=log_id, head=head, pattern=sweep["pattern"], hits=len(hits), outside=len(outside))
-    print("disposition-check: %s: finding %s is fixed, but its sweep still finds %d line(s) at %s" % (where, log_id, len(hits), head[:12]), file=sys.stderr)
-    for line in hits[:10]:
+    write_log(outcome="sweep-refused", hits=len(hits), **fields)
+    found = hits + described  # the description's own lines always count
+    print("disposition-check: %s: finding %s is fixed, but its sweep still finds %d line(s) at %s%s" % (
+        where, log_id, len(found), head[:12], " (%d in files, %d in the description)" % (len(hits), len(described)) if described else ""), file=sys.stderr)
+    for line in found[:10]:
         print("  " + line.partition(":")[2], file=sys.stderr)
-    if len(hits) > 10:
-        print("  ... and %d more" % (len(hits) - 10), file=sys.stderr)
+    if len(found) > 10:
+        print("  ... and %d more" % (len(found) - 10), file=sys.stderr)
     print("  the reviewer's search for the whole class: %s" % sweep_command(head, sweep), file=sys.stderr)
     if described:
         print("  %d of them are in the PR description's source, %s: change the description with pr-open --edit, not gh pr edit" % (len(described), os.path.join(item_dir, "body.src.md")), file=sys.stderr)

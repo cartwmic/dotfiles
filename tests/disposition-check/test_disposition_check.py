@@ -874,7 +874,21 @@ esac
         self.assertEqual(out.returncode, 10, out.stderr)
         self.assertIn("body.src.md:3:run it as: tool --legacy-run tests/x", out.stderr)
         self.assertIn("pr-open --edit", out.stderr)
-        self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-refused"])
+        # the log keeps the description apart from the repo: a refusal over the description alone is not a repo hit
+        record = self.run_records()[0]
+        self.assertEqual((record["outcome"], record["hits"], record["description"], record["description_hits"]), ("sweep-refused", 0, "searched", 1))
+
+    def test_the_log_says_whether_the_description_was_searched_missing_or_opted_out(self):
+        self.body("## What\n\nrun it as: tool --new-run tests/x\n")
+        self.assertEqual(self.sweep_only().returncode, 0)
+        (self.item / "body.src.md").unlink()
+        self.assertEqual(self.sweep_only().returncode, 0)  # no description saved: nothing to read, nothing refused
+        self.body("a line that quotes the old form on purpose: tool --legacy-run tests/x\n")
+        (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings": [
+            {"id": "old", "sweep": {"pattern": "tool --legacy-run", "paths": ["*.md"], "description": False}}]}))
+        self.assertEqual(self.sweep_only().returncode, 0)
+        self.assertEqual([(r["outcome"], r["description"], r["description_hits"]) for r in self.run_records()],
+                         [("sweep-pass", "searched", 0), ("sweep-pass", "missing", 0), ("sweep-pass", "opted-out", 0)])
 
     def test_a_description_that_is_clean_a_missing_one_and_an_opt_out_do_not_refuse(self):
         self.body("## What\n\nrun it as: tool --new-run tests/x\n")
