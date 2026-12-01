@@ -237,7 +237,7 @@ jobs:
           echo "pool pid $$"
           /bin/sh -c 'ls >/dev/null; x=$(echo hi); (true); /usr/bin/sed -n 1p /etc/hosts >/dev/null; chezmoi --version >/dev/null' 
           python3 -c "import time; time.sleep(2)"
-          sudo kill "$(cat "$RUNNER_TEMP/es/pid")"
+          sudo kill -INT "$(cat "$RUNNER_TEMP/es/pid")"; python3 -c "import time; time.sleep(3)"; ps -p "$(cat "$RUNNER_TEMP/es/pid")" || echo eslogger-ended
           python3 -c "import time; time.sleep(1)"
           wc -l "$RUNNER_TEMP/es/es.json"; cat "$RUNNER_TEMP/es/es.err" | head
       - name: DIAG keep es
