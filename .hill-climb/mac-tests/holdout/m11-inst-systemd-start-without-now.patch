@@ -1,0 +1,12 @@
+diff --git a/dot_local/user_scripts/executable_instances_reconcile_systemd.sh b/dot_local/user_scripts/executable_instances_reconcile_systemd.sh
+--- a/dot_local/user_scripts/executable_instances_reconcile_systemd.sh
++++ b/dot_local/user_scripts/executable_instances_reconcile_systemd.sh
+@@ -133,7 +133,7 @@
+   fi
+   if [ "$ACTIVE" = no ]; then
+     if ! printf '%s\n' "$_want" >"$M_SHA"; then finish "NOT READY: cannot record ownership in $STATE_ROOT"; return 0; fi
+-    if ! run_sc enable --now "$UNIT"; then finish "NOT READY: systemctl enable --now failed: $(first_line "$TMP/sc.out")"; return 0; fi
++    if ! run_sc enable "$UNIT"; then finish "NOT READY: systemctl enable --now failed: $(first_line "$TMP/sc.out")"; return 0; fi
+     if ! probe_active || [ "$ACTIVE" != yes ]; then finish "NOT READY: enable --now returned 0 but $UNIT is not active"; return 0; fi
+     finish "READY (started)"; return 0
+   fi

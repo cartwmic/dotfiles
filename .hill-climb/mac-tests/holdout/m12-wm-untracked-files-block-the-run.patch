@@ -1,0 +1,12 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -152,7 +152,7 @@
+ ok "dotfiles source: $SRC (git: $TOP)"
+ BRANCH=$(git -C "$TOP" symbolic-ref -q --short HEAD) || fail "the dotfiles source is on a detached HEAD." "Check out your branch (usually main): git -C $TOP checkout main"
+ UPSTREAM=$(git -C "$TOP" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || fail "branch $BRANCH of the dotfiles source has no upstream." "Set it: git -C $TOP branch --set-upstream-to=origin/$BRANCH"
+-DIRTY=$(git -C "$TOP" --no-optional-locks status --porcelain --untracked-files=no 2>/dev/null) || fail "cannot read the git status of $TOP."
++DIRTY=$(git -C "$TOP" --no-optional-locks status --porcelain --untracked-files=all 2>/dev/null) || fail "cannot read the git status of $TOP."
+ if [ -n "$DIRTY" ]; then
+   fail "the dotfiles source has uncommitted changes to tracked files; not touching it." "$(printf '%s\n' "$DIRTY" | head -n 8)" "Commit, stash or discard them (git -C $TOP status), then re-run."
+ fi

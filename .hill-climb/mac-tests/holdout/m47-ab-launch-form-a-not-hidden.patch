@@ -1,0 +1,12 @@
+diff --git a/dot_local/bin/executable_agent-chrome b/dot_local/bin/executable_agent-chrome
+--- a/dot_local/bin/executable_agent-chrome
++++ b/dot_local/bin/executable_agent-chrome
+@@ -273,7 +273,7 @@
+ OPEN_FLAGS="-g -n"
+ NO_STARTUP_WINDOW=""
+ case "$LAUNCH_FORM" in
+-  a|c) OPEN_FLAGS="-g -j -n" ;;
++  a|c) OPEN_FLAGS="-g -n" ;;
+ esac
+ case "$LAUNCH_FORM" in
+   b|c) NO_STARTUP_WINDOW="--no-startup-window" ;;
