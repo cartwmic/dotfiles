@@ -240,6 +240,35 @@ class UnrelatedMerge(base.Fixture):
         self.assertEqual(rc, 1, out)
         self.assertIn("its own run 5 is failure, not success", err)
 
+    def test_a_pull_request_whose_own_green_run_was_started_by_hand_may_merge(self):   # no pull_request run exists any more: ci.yml runs by hand only
+        self.runs[self.WF][-1] = run(5, self.head, "success", event="workflow_dispatch", age=6, branch="other")
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("PR #7 may merge into this red main", out)
+        self.assertIn("run 5", out)
+
+    def kgate_log(self, *cmds, exit=0):
+        log = Path(self.tmp.name) / "kgate-unrelated.jsonl"
+        log.write_text("".join(json.dumps({"id": f"kgate-{i}", "repo": "dotfiles", "head": self.head, "tree": git(self.src, "rev-parse", self.head + "^{tree}"),
+                                           "cmd": c, "ran": True, "exit": exit}) + "\n" for i, c in enumerate(cmds, 1)))
+        self.env["CI_MAIN_STATUS_KGATE_LOG"] = str(log)
+
+    def test_a_pull_request_with_no_run_but_a_green_kgate_receipt_on_its_head_may_merge(self):
+        self.runs[self.WF].pop()
+        self.kgate_log("python3 tests/docs/test_notes.py", "python3 tests/profiles/test_y.py")
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 0, out + err)
+        for text in ("kgate ran", "python3 tests/docs/test_notes.py", "kgate-2", "each exiting 0"):
+            self.assertIn(text, out)
+
+    def test_a_failed_kgate_command_on_the_head_is_refused_and_the_refusal_names_what_to_do(self):
+        self.runs[self.WF].pop()
+        self.kgate_log("python3 tests/docs/test_notes.py", exit=1)
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no pull_request run of", err)
+        self.assertIn("gh workflow run ci.yml --ref <branch>", err)
+
     def test_a_pull_request_with_no_run_of_its_own_is_refused(self):
         self.runs[self.WF].pop()
         rc, out, err = self.gate("--pr", "7")

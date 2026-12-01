@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""main-batch-run: start a whole-suite run on main by hand, on demand, wait for it, and record its result.
+
+    main-batch-run REPO [--prs N,N,...] [--timeout SECONDS]        REPO is dotfiles (ci.yml) or agent-kit (unit.yml)
+
+While a repo's automatic CI is off (its workflow runs by hand only), nothing tests main on its own, and nothing starts a run after a merge: not a merger, not a
+merge tool, not a pin bump (the owner: "disable these runs to not waste compute ... in fact dont even run it"). Merges go on each pull request's
+kgate receipt (`dotfiles-apply`, curated route). This command is for the person or agent who wants to know whether main is green: it is on demand only, and no gate
+requires its run. `--prs` names the pull requests the run is meant to cover, for the record. The command:
+
+  1. appends a "batched main run started" line (before anything that can fail), creating the measures folder if it is missing;
+  2. reads main's head and the workflow's runs on main, starts the workflow on main by hand (`gh workflow run`), and finds the run it made: a run id it did
+     not see before, of main's head as read, the oldest such. GitHub does not say which run a dispatch made, so two starters at once cannot be told apart by
+     GitHub. Starts on this machine take turns (a lock beside the measures file, held from the read to the find, not during the wait). Starts from another
+     machine can still land in the same window: then more than one new run of that head appears, the line records how many (`candidates`), and the run
+     it names may be the other starter's. Both runs test the same commit, so the verdict recorded is that commit's either way; only the run URL can differ;
+  3. waits for it (`gh run watch --exit-status --interval 60`, at most --timeout seconds, default 5400);
+  4. appends one result line, whatever happened: what "batched main run", repo, workflow, head, prs, run (URL, or null) and result. result is the run's
+     conclusion (success, failure, cancelled, ...) or one of: dispatch-refused (gh would not start it), no-run (no new run appeared), timeout (the wait
+     ran out; the run may still finish), unreadable (the run's result could not be read), error (anything else; `error` holds the message).
+
+The change-course number is read from these lines and from the curated-apply lines `dotfiles-apply` writes to the same file: a main red found later, by a run started
+on demand, that a merged pull request's curated set missed, more than twice in the first 10 merges. The reds are
+  jq -s '[.[] | select(.what == "batched main run" and .result == "failure")] | length' <measures file>
+(the line's name is the old one; it is any run this command started; a cancelled run or a timeout is not a red). Read each red's failing test against the `prs` of the
+curated-apply lines before it: a red the pull request's own commands did not run counts. The merges are
+  jq -s '[.[] | select(.what == "curated apply" and .curated) | .prs[]] | unique | length' <measures file>
+A "started" line with no result line after it is a command that was killed before it could write.
+
+`dotfiles-apply` and `ci-main-status --tip` read the same run: a main commit counts as tested when a run of the workflow on it finished green, a manual run
+included. A run started here that passes makes that commit the newest green one, and `dotfiles-apply` then takes a merge it contains without asking for receipts.
+
+The measures file is MAIN_BATCH_MEASURES, else ~/.local/share/coordinator/workstreams/setup-design-sweep/fast-tests/m30/measures.jsonl.
+Exit 0: the run passed. Exit 1: anything else (the result line says what). Exit 2: wrong usage. The way back: stop calling it; nothing else depends on it.
+"""
+import argparse
+import fcntl
+import datetime
+import json
+import os
+import subprocess
+import sys
+import time
+
+TARGETS = {"dotfiles": ("cartwmic/dotfiles", "ci.yml"), "agent-kit": ("cartwmic/agent-kit", "unit.yml")}
+MEASURES = "~/.local/share/coordinator/workstreams/setup-design-sweep/fast-tests/m30/measures.jsonl"
+
+
+class Failed(Exception):
+    def __init__(self, result, message):
+        super().__init__(message)
+        self.result, self.message = result, message
+
+
+def gh(*args, result="error", timeout=None):
+    done = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout)
+    if done.returncode != 0:
+        raise Failed(result, "gh %s failed: %s" % (" ".join(args[:3]), (done.stderr or done.stdout).strip()[:300]))
+    return done
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def append(path, row):
+    with open(path, "a", encoding="utf-8") as out:
+        out.write(json.dumps(row) + "\n")
+
+
+def runs_of(repo, workflow):
+    out = gh("run", "list", "-R", repo, "--workflow", workflow, "--branch", "main", "--event", "workflow_dispatch", "--limit", "20",
+             "--json", "databaseId,headSha,url").stdout
+    return json.loads(out or "[]")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("repo", choices=sorted(TARGETS))
+    parser.add_argument("--prs", default="", help="the pull requests this batch merged, comma separated")
+    parser.add_argument("--timeout", type=float, default=5400, help="seconds to wait for the run (default 5400)")
+    parser.add_argument("--find-tries", type=int, default=30)
+    parser.add_argument("--find-wait", type=float, default=5)
+    args = parser.parse_args(argv)
+    repo, workflow = TARGETS[args.repo]
+    path = os.path.expanduser(os.environ.get("MAIN_BATCH_MEASURES", MEASURES))
+    try:
+        prs = [int(n) for n in args.prs.split(",") if n.strip()]
+    except ValueError:
+        parser.error("--prs is a comma separated list of numbers")
+    row = {"ts": now(), "what": "batched main run", "repo": args.repo, "workflow": workflow, "head": None, "prs": prs, "run": None, "result": "error"}
+    try:   # the first write: if the measures file cannot be written nothing else is worth doing
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        append(path, {**row, "what": "batched main run started", "result": "started"})
+    except OSError as e:
+        print("main-batch-run: cannot write %s: %s" % (path, e), file=sys.stderr)
+        return 1
+    code = 1
+    try:
+        with open(path + ".lock", "w") as lock:   # starts on this machine take turns; the wait below does not hold it
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            main_head = gh("api", "repos/%s/branches/main" % repo, "--jq", ".commit.sha", result="error").stdout.strip()
+            before = {r["databaseId"] for r in runs_of(repo, workflow)}
+            gh("workflow", "run", workflow, "-R", repo, "--ref", "main", result="dispatch-refused")
+            run, new = None, []
+            for attempt in range(args.find_tries):
+                new = [r for r in runs_of(repo, workflow) if r["databaseId"] not in before and r["headSha"] == main_head]
+                if new:
+                    run = min(new, key=lambda r: r["databaseId"])   # the oldest: a later one is another starter's
+                    break
+                time.sleep(args.find_wait)
+        if run is None:
+            raise Failed("no-run", "no new run of %s on %s at main's head %s appeared after the dispatch" % (workflow, repo, main_head[:7]))
+        row["candidates"] = len(new)
+        if len(new) > 1:
+            print("main-batch-run: %d new runs of main's head %s appeared; recording the oldest (%s)" % (len(new), main_head[:7], run["url"]), file=sys.stderr)
+        row["head"], row["run"] = run["headSha"], run["url"]
+        print("main-batch-run: %s %s on %s, run %s" % (workflow, repo, run["headSha"][:7], run["url"]), flush=True)
+        try:
+            subprocess.run(["gh", "run", "watch", str(run["databaseId"]), "-R", repo, "--exit-status", "--interval", "60"], capture_output=True, text=True, timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            raise Failed("timeout", "the run did not finish in %d seconds; it may still finish" % args.timeout)
+        try:
+            done = json.loads(gh("run", "view", str(run["databaseId"]), "-R", repo, "--json", "conclusion,url").stdout)
+        except (Failed, ValueError) as e:
+            raise Failed("unreadable", "the run's result could not be read: %s" % e)
+        row["result"] = done.get("conclusion") or "unreadable"
+        code = 0 if row["result"] == "success" else 1
+    except Failed as e:
+        row["result"], row["error"] = e.result, e.message
+        print("main-batch-run: %s: %s" % (e.result, e.message), file=sys.stderr)
+    except BaseException as e:   # anything else still leaves its line
+        row["result"], row["error"] = "error", "%s: %s" % (type(e).__name__, e)
+        row["ts"] = now()
+        append(path, row)
+        raise
+    row["ts"] = now()
+    append(path, row)
+    print("main-batch-run: %s; line written to %s" % (row["result"], path))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

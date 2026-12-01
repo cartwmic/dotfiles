@@ -18,6 +18,8 @@ anything. The steps, and the step a stop names:
   gates    ci-main-status --merge-gate dotfiles --pr N (a red main stops it, unless this pin-fix PR is what turns it green)
            and pr-body-check dotfiles N (a bad description or record stops it). It reads the agent record; one is written first if the PR
            has none, and an existing one is never overwritten
+  receipt  kgate runs RECEIPT_SUITES (the suites this PR touches: tests/release-skills and tests/loop-engine-bump) on the PR head, one job each, from a clean worktree of it; a red
+           one stops it with the PR open. kgate's log of them is the PR's receipt, which `dotfiles-apply` needs when no green main run contains the merge (nothing starts a main run after a merge)
   merge    squash-merge, only while the head is still the one the checks ran on; read the merge SHA
   drift    chezmoi status on the skills tree and the mise config (the file chezmoi manages: ~/.config/mise/config.toml, or on the agent
            host pod conf.d/container.toml); stop on any change the PR did not make
@@ -348,7 +350,13 @@ def check_settings(source, log):
 
 
 def wait_for_checks(source, pr, poll, log):
+    """Wait until every check on the PR has finished, and stop on a red one.
+    A PR that never gets a check (dotfiles runs its suite by hand only, since the pull-request trigger was removed) is not a hang: if gh reports
+    no checks on two polls in a row and none was ever seen, there is nothing to wait for and this passes through. The merge gates and the merge
+    still run, and the merge still names the head it read."""
     reported = None
+    seen = False
+    empty = 0
     while True:
         result = run(["gh", "pr", "checks", str(pr["number"]), "--json", "name,bucket"], "checks", cwd=source,
                      check=False)
@@ -358,6 +366,11 @@ def wait_for_checks(source, pr, poll, log):
             raise Stop("checks", "unreadable gh pr checks output: %s" % (result.stderr or result.stdout).strip())
         if not checks and result.returncode != 0 and "no checks reported" not in result.stderr:
             raise Stop("checks", (result.stderr or result.stdout).strip())
+        seen = seen or bool(checks)
+        empty = 0 if checks else empty + 1
+        if empty >= 2 and not seen:
+            log.record("checks", "ok", "no checks reported on two polls; nothing to wait for (dotfiles runs its suite by hand only)")
+            return
         pending = sorted(c["name"] for c in checks if c["bucket"] == "pending")
         if checks and not pending:
             red = sorted("%s (%s)" % (c["name"], c["bucket"]) for c in checks if c["bucket"] in ("fail", "cancel"))
@@ -531,6 +544,28 @@ def run_pending_container_tools(wt, sha, dest, log):
     log.record("scripts", "ok", "ran %s through chezmoi" % CONTAINER_TOOLS)
 
 
+# What this tool's PR touches, run on kgate on the PR head before the merge, one job per suite. kgate's log of these runs is the PR's receipt: with no main run
+# after a merge, `dotfiles-apply` takes main's head when every PR merged since the newest green commit has a green receipt for its merged head.
+RECEIPT_SUITES = ("python3 -m unittest discover -s tests/release-skills", "python3 -m unittest discover -s tests/loop-engine-bump")
+
+
+def receipt(source, pr, log):
+    """Run RECEIPT_SUITES on kgate in a clean worktree of the PR head, so kgate's log holds a receipt for this head and tree. A red suite stops here with the PR
+    open and nothing merged. Nothing starts a main run after the merge: `dotfiles-apply` asks for a green main run, and then for a receipt on each merged PR."""
+    head = pr["headRefOid"]
+    git(source, "fetch", "-q", "origin", step="receipt")
+    with Worktree(source, head, "receipt") as wt:
+        for suite in RECEIPT_SUITES:
+            result = run(["kgate", "--", *shlex.split(suite)], "receipt", cwd=wt.path, check=False)
+            print(result.stdout, end="", flush=True)
+            print(result.stderr, end="", file=sys.stderr, flush=True)
+            if result.returncode != 0:
+                said = (result.stderr or result.stdout).strip()
+                raise Stop("receipt", "kgate `%s` on PR #%d head %s exited %d: %s. The PR is open and nothing was merged. Fix it, then run this script again."
+                           % (suite, pr["number"], head[:7], result.returncode, said.splitlines()[-1] if said else "no output"))
+    log.record("receipt", "ok", "kgate ran %d suite(s) on PR #%d head %s and each exited 0: %s" % (len(RECEIPT_SUITES), pr["number"], head[:7], "; ".join(RECEIPT_SUITES)))
+
+
 def apply(source, dest, sha, pr, version, log):
     git(source, "fetch", "-q", "origin", step="drift")
     if git(source, "merge-base", "--is-ancestor", sha, "origin/main", step="drift", check=False).returncode != 0:
@@ -609,6 +644,7 @@ def bump_personal(args, dest, log):
     if pr["state"] == "OPEN":
         wait_for_checks(source, pr, args.poll, log)
         pinned = gates(source, pr, log)
+        receipt(source, pr, log)
         pr = merge(source, pr, pinned, log)
     apply(source, dest, pr["mergeCommit"]["oid"], pr, version, log)
     return 0

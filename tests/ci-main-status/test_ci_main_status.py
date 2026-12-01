@@ -122,6 +122,10 @@ GH_FAKE = textwrap.dedent('''\
             out = {"commit": {"sha": git(src, "rev-parse", "main").strip()}}
             out.update(bp or {})   # protected + protection, as the real branch response carries them
             print(json.dumps(out))
+        elif "/commits/" in path and path.split("?")[0].endswith("/pulls"):   # the pull requests a commit belongs to: fixture["commit_pulls"][sha], as GitHub lists them
+            print(json.dumps((fixture.get("commit_pulls") or {}).get(path.split("/commits/")[1].split("/")[0], [])))
+        elif "/pulls/" in path and path.split("?")[0].endswith("/commits"):   # the commits of a pull request, oldest first: fixture["pull_commits"][number]
+            print(json.dumps([{"sha": c} for c in (fixture.get("pull_commits") or {}).get(path.split("/pulls/")[1].split("/")[0], [])]))
         elif "/compare/" in path:   # status, ahead_by, and the commits oldest first, per_page a page, at most compare_cap of them (GitHub's 10,000)
             spec, _, query = path.split("/compare/")[1].partition("?")
             base, head = spec.split("...")
@@ -555,7 +559,8 @@ class Fixture(unittest.TestCase):
              "fail_once": getattr(self, "fail_once", []), "compare_cap": getattr(self, "compare_cap", 10000),
              "compare_drop": getattr(self, "compare_drop", []), "listing_drop": getattr(self, "listing_drop", []),
              "fail_path": getattr(self, "fail_path", {}), "reply": getattr(self, "reply", {}),
-             "issues": getattr(self, "issues", {}), "squash": getattr(self, "squash", {})}))
+             "issues": getattr(self, "issues", {}), "squash": getattr(self, "squash", {}),
+             "commit_pulls": getattr(self, "commit_pulls", {}), "pull_commits": getattr(self, "pull_commits", {})}))
 
     def give_kit_receipt(self, head):
         """What the agent-kit gate also reads on PR 7's head (test_kit_receipt.py covers it): an open PR, a green `unit` check and a kgate whole-suite pass."""
@@ -1111,6 +1116,35 @@ class PinFixException(Fixture):
         rc, out, err = self.gate(*args or ("--pr", "7"))
         self.assertEqual((rc, out), (rc0, out0), err)
         self.assertIn(why, err)
+
+    def test_the_pin_fix_passes_on_a_run_started_by_hand_since_no_pull_request_run_comes_any_more(self):
+        self.set_world(own_run=run(3, self.head, "success", event="workflow_dispatch", age=7, branch="fix"))
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("its own run 3 passed that step", out)
+
+    def kgate_log(self, *cmds, exit=0):
+        log = Path(self.tmp.name) / "kgate-pin.jsonl"
+        log.write_text("".join(json.dumps({"id": f"kgate-{i}", "repo": "dotfiles", "head": self.head, "tree": git(self.src, "rev-parse", self.head + "^{tree}"),
+                                           "cmd": c, "ran": True, "exit": exit}) + "\n" for i, c in enumerate(cmds, 1)))
+        self.env["CI_MAIN_STATUS_KGATE_LOG"] = str(log)
+
+    def test_the_pin_fix_passes_on_a_kgate_receipt_that_ran_the_pin_check_when_the_head_has_no_run(self):
+        self.set_world()
+        self.dotfiles_runs([run(2, self.c3, "failure", age=5), run(1, self.c2, "success", age=1)])   # no run of PR 7's head
+        self.kgate_log("python3 scripts/check-release-pins.py")
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("kgate ran its own check-release-pins", out)
+        self.kgate_log("python3 scripts/check-release-pins.py", exit=1)
+        self.assert_stays_red("no pull_request run of")
+        self.kgate_log("python3 tests/profiles/test_x.py")   # a receipt that never ran the pin check is no proof of it
+        self.assert_stays_red("no pull_request run of")
+
+    def test_the_refusal_for_a_head_with_no_run_says_to_start_one_by_hand_or_use_kgate(self):
+        self.set_world()
+        self.dotfiles_runs([run(2, self.c3, "failure", age=5), run(1, self.c2, "success", age=1)])
+        self.assert_stays_red("gh workflow run ci.yml --ref <branch>")
 
     def test_pass_case_only_pins_step_failed_pin_files_only_and_the_prs_own_run_passed_it(self):
         rc0, out0, _ = self.gate()
@@ -1816,6 +1850,15 @@ class ContainsGreen(Fixture):
         rc, out, _ = self.ask(self.c3[:10])
         self.assertEqual(rc, 0, out)
         self.assertIn(f"commit {self.c3}", out)
+
+    def test_a_green_run_started_by_hand_on_main_approves_its_commit_for_x(self):
+        # While automatic CI is off, the batched main run (main-batch-run) is a workflow_dispatch run, and it is the only run main has: it must count.
+        self.dotfiles_runs([run(2, self.c3, "success", age=2, event="workflow_dispatch"), run(1, self.c1, "success", age=1)])
+        rc, out, _ = self.ask(self.c2)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"commit {self.c3}", out)   # the newest green commit, here the by-hand run's, is the one to deploy
+        self.dotfiles_runs([run(2, self.c2, "success", age=2, event="workflow_dispatch"), run(1, self.c1, "success", age=1)])
+        self.assertEqual(self.ask(self.m)[0], 1)   # a merge made after the batched run stays untested until the next one
 
     def test_a_red_run_on_the_tip_does_not_hide_the_older_green_commit_that_contains_x(self):
         self.dotfiles_runs([run(2, self.c3, "failure", age=2), run(1, self.m, "success", age=1)])

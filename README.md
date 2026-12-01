@@ -751,6 +751,25 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
   applied and the command exits 1: wait, and run it again.
   When a pull request's run already passed the whole suite on the merged tree, main's run of that merge skips the suite (CI job `plan`, `scripts/ci-reuse.py`), so
   this wait is not the length of the suite. A merge onto a main that moved has another tree and gets the full run.
+  **While automatic CI is off** (`ci.yml` runs by hand only), nothing runs on main by itself, and nothing starts a run after a merge: no merger, no merge tool and no pin bump does
+  (the owner: "disable these runs to not waste compute"). A whole-suite run of main is on demand only: `main-batch-run dotfiles [--prs N,N]` starts `ci.yml` on main by hand, waits, and appends a line for every outcome
+  (a refused start, no run, a timeout, a red and a green included) to the measures file, `.../setup-design-sweep/fast-tests/m30/measures.jsonl`. No gate requires it.
+  `dotfiles-apply` deploys the newest main commit that has a green run, a manual run included (`ci-main-status --tip dotfiles --contains` reads `push` and `workflow_dispatch` runs).
+  When no green run contains the merge it says `untested`, then tries the curated route below, and refuses naming the pull request that has no receipt.
+  The change-course number is read from the measures file: a main red found later, by a run started on demand, that a merged pull request's curated set missed, more than twice in the
+  first 10 merges (the queries are in `main-batch-run`'s help). The pin bump tools do not start a main run. Before they merge, each runs the suites its pull request touches on kgate,
+  one job each, from a clean worktree of the PR head (`RECEIPT_SUITES` in the tool: `tests/release-pins` for agent_kit_bump.py, `tests/release-skills` and `tests/loop-engine-bump` for
+  loop_engine_bump.py); kgate's log of them is the receipt, and their apply takes the same route as any other: a green main run, or receipts.
+  **Curated.** When no green run contains your change, `dotfiles-apply` asks the gate once more (`ci-main-status --tip dotfiles --contains SHA --curated`).
+  Main's head is applied when every pull request merged since the newest green main commit has a green kgate receipt for its merged head (the same reader as agent-kit's soft
+  gate: every command kgate ran on that head and tree, each one's newest run exiting 0). A green main run still wins. If one pull request has none (nothing ran, the newest run failed,
+  or kgate ran green only on an older head), it refuses with the message above and names that pull request. A receipt is for the pull request's head, not for the squash commit
+  main holds. A curated apply leaves a row in the measures file with `"curated": true`, the pull requests and the receipts it relied on; so does a refusal that names a pull request
+  (`"curated": false`, `refused_pr`).
+  A red dotfiles main no longer holds a pull request (soft gate), and the routes that let a pull request merge as the pin fix or as unrelated to the red accept a green run
+  started by hand on its branch, or a green kgate receipt on its head, as well as a `pull_request` run. The receipt is the pull request's own curated set: any commands kgate ran on
+  that head and tree, each one's newest run exiting 0, and the gate's line names them. It is not tied to a fixed command set, because the owner's rule is a curated set per
+  pull request; the route's other conditions (no change to a failing suite, to what the red commit changed, or to CI files) do not rest on the receipt.
 - It moves the chezmoi source checkout to that tested commit by fast-forward, never to the tip, and stops, leaving the checkout alone, when it is not on `main`, has
   uncommitted changes or has its own commits.
 - With paths it applies those paths only (each as itself, and a named directory also stands for the pending paths under it; the directories above a new one first; a script, named by the path `chezmoi status` shows,
