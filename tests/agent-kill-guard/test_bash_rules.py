@@ -1427,6 +1427,11 @@ class HomeSearch(unittest.TestCase):
         "sh -c 'rg foo &> out.txt < list'", "ps | timeout 5 </dev/null rg foo", "timeout 5 2>/dev/null rg foo", "&> out.txt </dev/null rg foo",
         "xargs >| out.txt < list rg foo", "find sub -exec rg foo \\;", "fd x -x echo", "cd; rg foo", "popd; rg foo", "env -C ~ rg foo", "sudo -D ~ rg foo",
         "ps | sh -c 'rg foo'", "ps | { rg foo; } </dev/null | head", "ps | { true; rg foo; }", "ps | (true; rg foo)", "ps | for i in 1; do rg foo; done",
+        # round 5: a cd surely applies only as a top-level command that opens its list; inside a function body, a case arm, an if, a loop, a group or after a `!` it is a maybe
+        "(cd sub; rg foo)", "{ cd sub; rg foo; }", "{ cd sub; }; rg foo", "f() { cd sub; }; rg foo", "function f { cd sub; }; rg foo", "f() ( cd sub ); rg foo", "f() { cd sub; }; f; rg foo",
+        "case x in y) cd sub;; esac; rg foo", "case x in x) cd sub;; esac; rg foo", "case $x in a|b) cd sub;; *) true;; esac; rg foo", "if true; then cd sub; fi; rg foo", "if false; then true; else cd sub; fi; rg foo",
+        "if false; then true; elif true; then cd sub; fi; rg foo", "while false; do cd sub; done; rg foo", "until true; do cd sub; done; rg foo", "for i in 1; do cd sub; done; rg foo", "! cd sub; rg foo",
+        "if true; then cd sub; rg foo; fi", "for i in 1; do cd sub; rg foo; done", "cd $X; cd ~; rg foo", "cd - && cd $HOME && rg foo", "cd $X; cd ${HOME}; rg foo", "cd sub; cd ~; rg foo", "env -C ~ rg foo",
         # round 4: a cd that never reaches the search leaves it in the home directory
         "(cd sub && true); rg foo", "(cd sub); rg foo", "cd sub & rg foo", "cd sub | true; rg foo", "cd nosuchdir; rg foo", "true && cd sub; rg foo", "true || cd sub; rg foo", "cd nosuchdir || true; rg foo",
         "cd -; rg foo", "popd; rg foo", "cd $X; rg foo", "source env; rg foo", ". ./env; rg foo", "cd ~; rg foo", "cd sub; cd ..; rg foo", "cd sub && cd ..; rg foo", "{ cd sub; } & rg foo", "cd nosuchdir && true; rg foo",
@@ -1445,7 +1450,7 @@ class HomeSearch(unittest.TestCase):
         "ps | { rg foo; }", "ps | (rg foo)", "ps | { rg foo; } | head", "{ rg foo; } < list", "( rg foo ) < list", "ps | { rg foo; } < list",
         "ps | exec rg foo", "ps | ionice -c3 rg foo", "ps | time rg foo", "ps | stdbuf -oL rg foo", "ps | nohup rg foo", "ps | builtin rg foo", "ps | env -i rg foo",
         # round 4: a cd that surely applies, to a directory that is there
-        "cd sub; rg foo", "cd sub && true; rg foo", "cd proj; rg foo", "cd sub; rg foo src", "(cd sub; rg foo)", "{ cd sub; rg foo; }", "{ cd sub; }; rg foo", "cd sub || true; rg foo", "cd sub && cd ..; rg foo sub",
+        "cd sub; rg foo", "cd sub && true; rg foo", "cd proj; rg foo", "cd sub; rg foo src", "cd sub || true; rg foo", "cd sub && cd ..; rg foo sub",
         # round 4: a program the rules do not know, with no search in it or a search that stays below the home
         "man rg", "echo rg foo", "printf '%s' 'rg foo'", "which rg", "type rg", "brew install fd", "ssh host rg foo", "ssh host 'rg foo'", "kubectl exec pod -- rg foo",
         "tmux new -d \"rg foo sub\"", "uv run rg foo sub", "strace -f rg foo sub", "npx rg foo src", "rg foo {src,lib}", "rg foo sub/x/{a,b}",
@@ -1462,7 +1467,7 @@ class HomeSearch(unittest.TestCase):
                 self.assertIsNone(self.verdict(text))
 
     def test_below_the_home_directory_none_of_them_is_refused_except_a_root_above_it(self):
-        moves_home = ("cd;", "popd", "-C ~", "-D ~", "cd ~", "cd sub; cd ..", "cd sub && cd ..")  # these put the command in the home directory itself
+        moves_home = ("cd;", "popd", "-C ~", "-D ~", "cd ~", "cd $HOME", "cd ${HOME}", "cd sub; cd ..", "cd sub && cd ..")  # these put the command in the home directory itself
         for text in self.FAILS_CLOSED + self.ALLOWED_FROM_HOME:
             if any(mark in text for mark in moves_home):
                 continue
@@ -1472,15 +1477,39 @@ class HomeSearch(unittest.TestCase):
     def test_a_root_that_can_yield_dot_dot_walks_what_is_above_the_directory_it_runs_in(self):
         """`rg foo {src,..}` and `rg foo .*` from `~/proj` walk the home directory; `rg foo sub/{..,x}` from the home does."""
         proj = self.H + "/proj"
-        for text in ("rg foo {src,..}", "rg foo .*", "rg foo {..,src}", "rg foo ../*"):
+        for text in ("rg foo {src,..}", "rg foo {..,src}", "rg foo ../*", "rg foo .."):
             with self.subTest(text=text, cwd="proj"):
                 self.assertEqual(self.verdict(text, cwd=proj), "home_search")
         for text in ("rg foo sub/{..,x}", "rg foo {src,..}", "rg foo .*"):
             with self.subTest(text=text, cwd="home"):
                 self.assertEqual(self.verdict(text), "home_search")
-        for text in ("rg foo sub/{..,x}", "rg foo {src,lib}", "rg foo .*rc", "rg foo ./sub", "rg foo {a,b}/{c,d}"):
+        for text in ("rg foo sub/{..,x}", "rg foo {src,lib}", "rg foo .*", "rg foo .*rc", "rg foo ./sub", "rg foo {a,b}/{c,d}"):  # a glob never matches `..` in zsh and bash 5.2
             with self.subTest(text=text, cwd="proj"):
                 self.assertIsNone(self.verdict(text, cwd=proj))
+
+    PROJECT_COMMANDS = [  # what an agent runs in a project every day: none is refused there
+        "git ls-files | xargs rg x", "rg x \"$REPO/src\"", "for f in *.py; do rg x \"$f\"; done", "rg x $(git ls-files)", "cd \"$(git rev-parse --show-toplevel)\" && rg x", "find . -exec rg x {} +",
+        "rg x", "ls | xargs rg x", "cd src && rg x", "f() { cd src; }; rg x", "case $x in a) cd src;; esac; rg x", "if true; then cd src; fi; rg x", "cd - && rg x", "cd $X; rg x", "popd; rg x",
+        "ps | script -qc 'rg x' /dev/null", "strace rg x", "uv run rg x", "rg x .*", "rg x ../y",
+    ]
+
+    def test_ordinary_project_commands_are_not_refused_inside_a_project(self):
+        for text in self.PROJECT_COMMANDS:
+            with self.subTest(text=text):
+                self.assertIsNone(self.verdict(text, cwd=self.H + "/proj/deep"))
+
+    def test_a_cd_after_a_directory_it_cannot_know_still_reaches_the_home(self):
+        """`cd $X; cd ~` and `cd - && cd $HOME` land in the home whatever came before: ~, $HOME and ${HOME} need no base."""
+        for text in ("cd $X; cd ~; rg foo", "cd - && cd $HOME && rg foo", "cd $X; cd ${HOME}; rg foo", "popd; cd ~; rg foo"):
+            for cwd in (self.H + "/proj", self.H):
+                with self.subTest(text=text, cwd=cwd):
+                    self.assertEqual(self.verdict(text, cwd=cwd), "home_search")
+
+    def test_a_function_body_a_case_arm_and_a_branch_never_move_the_directory_for_sure(self):
+        for text, want in [("f() { cd sub; }; rg foo", "home_search"), ("f() { cd sub; }; rg foo sub", None), ("case x in y) cd sub;; esac; rg foo", "home_search"), ("case x in y) cd sub;; esac; rg foo sub", None),
+                           ("f() { rg foo; }", "home_search"), ("cd sub; f() { cd ..; }; rg foo", None), ("cd sub; f() { cd ..; }; f; rg foo", "home_search")]:
+            with self.subTest(text=text):
+                self.assertEqual(self.verdict(text), want)
 
     def test_a_cd_moves_the_directory_only_when_it_surely_applies(self):
         """The directory a search runs in is the one a cd leaves only when that cd runs on every path to the search and the directory is there."""
@@ -1624,12 +1653,17 @@ class HomeSearchRealHook(unittest.TestCase):
         ("ps | script -qc 'rg foo' /dev/null", 2), ("ps | unbuffer rg foo", 2), ("ps | timeout 5 rg foo", 0), ("ps | { rg foo; }", 0), ("ps | (rg foo)", 0),
         ("strace -f rg foo", 2), ("flock f rg foo", 2), ("uv run rg foo", 2), ("npx rg foo", 2), ("tmux new -d 'rg foo'", 2), ("echo rg foo", 0), ("man rg", 0), ("ssh host rg foo", 0),
         ("rg foo sub/{..,x}", 2), ("rg foo {src,..}", 2), ("rg foo .*", 2), ("rg foo {src,lib}", 0),
+        # round 5: a function that is only defined, a case arm that does not match, a cd after one it cannot know
+        ("f() { cd sub; }; rg foo", 2), ("case x in y) cd sub;; esac; rg foo", 2), ("cd $X; cd ~; rg foo", 2, "proj"), ("cd - && cd $HOME && rg foo", 2, "proj"), ("cd sub; rg foo", 2), ("f() { cd sub; }; rg foo sub", 0),
+        ("cd $X; cd ~; rg foo", 2), ("git ls-files | xargs rg x", 2), ("rg foo", 0, "proj"), ("git ls-files | xargs rg x", 0, "proj"), ("for f in *.py; do rg x \"$f\"; done", 0, "proj"), ("cd \"$(git rev-parse --show-toplevel)\" && rg x", 0, "proj"),
+        ("find . -exec rg x {} +", 0, "proj"), ("rg x $(git ls-files)", 0, "proj"),
     ]
 
     def test_the_home_search_shapes_exit_the_way_the_rule_says_through_the_real_hook(self):
         wrong = []
-        for command, want in self.REAL_HOOK_SHAPES:
-            got = self.run_hook({"tool_name": "Bash", "cwd": self.HOME, "tool_input": {"command": command}}).returncode
+        for command, want, *where in self.REAL_HOOK_SHAPES:
+            cwd = self.HOME + "/" + where[0] if where else self.HOME
+            got = self.run_hook({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": command}}).returncode
             if got != want:
                 wrong.append("exit %d, wanted %d | %s" % (got, want, command))
         print("home-search real hook: %d shapes fed to the hook script, %d with the wrong exit" % (len(self.REAL_HOOK_SHAPES), len(wrong)), file=sys.stderr)

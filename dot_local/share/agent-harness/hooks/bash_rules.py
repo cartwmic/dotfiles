@@ -125,10 +125,9 @@ whatever the flag is, unless it is `-R owner/repo` / `--repo`, `-h`/`--help` or 
 
 Commands are found like the pkill classifier finds them (it supplies the parser): through quotes, `;` `&&` `|`, `$( )`, `sh -c`, `eval`,
 wrappers, `find -exec`, heredocs fed to a shell. Not covered: a git alias, a git option the table does not list that takes a separate value (it hides the subcommand), a command built at run time (`$cmd`), a script file, `python -c`, a command
-in an ssh remote string, a kubeconfig path or `cd` target that holds a shell variable (`$HOME` aside), a `cd` in `( )` (it counts for the commands after the `)`). The rules are pure functions on the text and a
+in an ssh remote string, a kubeconfig path or `cd` target that holds a shell variable (`$HOME` aside), a `cd` in `( )` (it does not count for the commands after the `)`). The rules are pure functions on the text and a
 Context; the file reads and the git call are the Context's `read_file` and `origin_of`. The caller treats any exception as "allow".
 """
-import fnmatch
 import os
 import re
 import shlex
@@ -492,19 +491,30 @@ class Walk:
         loops = []  # one entry per open while/until/for: True when it polls (not a `while read` and not a `for`)
         start = chain = end = cwd  # the directory a new list starts in; the one an `&&` after a `cd` sees; the one a `;` after the list sees
         frames = []  # a `(` saves the three, a `)` brings them back; a `{` saves them and a `}` keeps them unless the group runs in a subshell or the background
+        blocks = []  # the compound commands open at this point: "(", "{", "if", "loop", "case", and "func(" and "func{" for the body of a function definition. A cd surely applies only with none open
+        functions = set()  # the names this text defines as functions: a call may run anything, so the directory after it is not known
+        defining = pending = False  # the last command was the name of a definition `f() ...`; the next block that opens is that function's body
         here_before = cwd
         for index, raw in enumerate(scan.commands):
             tokens = [";" if t == "\n" else t for t in OPS.findall(scan.joins[index])]
+            if defining and tokens[:2] == ["(", ")"]:
+                tokens = tokens[2:]  # the `()` of a definition is not a subshell
+            defining = False
             before, opened = None, False
             for token in tokens:
                 if token == "(":
                     frames.append(("(", start, chain, end))
+                    blocks.append("func(" if pending else "(")
+                    pending = False
                     before, opened = None, True
                 elif token == ")":
-                    while frames and frames[-1][0] != "(":
-                        frames.pop()
-                    if frames:
-                        _, start, chain, end = frames.pop()
+                    if blocks and blocks[-1] in ("(", "func("):
+                        blocks.pop()
+                        while frames and frames[-1][0] != "(":
+                            frames.pop()
+                        if frames:
+                            _, start, chain, end = frames.pop()
+                    # else the `)` ends a case pattern, which closes nothing
                     before = ";"
                 else:
                     before, opened = token, False
@@ -521,21 +531,47 @@ class Walk:
             self._nested(scan, lambda n, index=index: n == index, at, loop, under, gated, depth)  # the cwd this command runs in
             words = _command_words(raw)
             lead = raw[:len(raw) - len(words)]
+            opens_function = "function" in lead
             for word in lead:
                 if word in ("while", "until"):
                     loops.append(not (word == "while" and words and _base(words[0]) == "read"))
+                    blocks.append("loop")
                 elif word == "for":
                     loops.append(False)
-                elif word == "done" and loops:
-                    loops.pop()
+                    blocks.append("loop")
+                elif word == "done":
+                    if loops:
+                        loops.pop()
+                    Walk._close(blocks, "loop")
+                elif word == "if":
+                    blocks.append("if")
+                elif word == "fi":
+                    Walk._close(blocks, "if")
+                elif word == "case":
+                    blocks.append("case")
+                elif word == "esac":
+                    Walk._close(blocks, "case")
                 elif word == "{":
                     frames.append(("{", start, chain, end))
+                    blocks.append("func{" if pending else "{")
+                    pending = False
                 elif word == "}":
+                    if blocks and blocks[-1] in ("{", "func{"):
+                        blocks.pop()
                     if frames and frames[-1][0] == "{":
                         _, saved_start, saved_chain, saved_end = frames.pop()
                         following = self._after(scan, index)
                         if following in ("|", "|&", "&"):
                             start, chain, end = saved_start, saved_chain, saved_end  # `{ cd x; } | cat` and `{ cd x; } &` run in a subshell
+            if opens_function and words:  # `function f { ... }`: the name, then the body
+                functions.add(words[0])
+                words = words[1:]
+                if words[:1] == ["{"]:
+                    words = words[1:]
+                    frames.append(("{", start, chain, end))
+                    blocks.append("func{")
+                else:
+                    pending = True
             if not words:
                 continue
             assigns = tuple(w for w in lead if ASSIGN.match(w))
@@ -546,7 +582,15 @@ class Walk:
             own = _strip_redirects(raw)[1]
             self._command(words, assigns, polling, under, gate, at, depth, scan, index, seen, piped, own if own is not None else group_stdin)
             name = _base(words[0])
-            if name in ("cd", "pushd", "popd", ".", "source", "eval", "exec"):
+            in_function = any(kind.startswith("func") for kind in blocks)
+            if len(words) == 1 and self._after_tokens(scan, index)[:2] == ["(", ")"]:
+                functions.add(name)  # `f() { ... }`: a definition runs nothing, and a cd in its body does not run here
+                defining, pending = True, True
+                continue
+            if name in functions and not in_function:
+                chain = end = None  # a call may run anything the body holds, a cd among it
+                continue
+            if name in ("cd", "pushd", "popd", ".", "source", "eval", "exec") and not in_function:
                 following = self._after(scan, index)
                 if before in PIPE_JOINS or following in PIPE_JOINS or following == "&":
                     continue  # a pipeline member or a background command runs in a subshell: the directory does not change here
@@ -556,7 +600,8 @@ class Walk:
                     if target is None:
                         landed = Dirs(self.home) if name == "cd" else None  # a bare `cd` goes home
                     elif places is None:
-                        landed = Dirs(target) if os.path.isabs(target) and "$" not in target and "`" not in target else None
+                        resolved = _resolve(target, None, self.home)  # no base: only a target that stands alone (`~`, `$HOME`, an absolute path) is known
+                        landed = Dirs(resolved) if resolved and os.path.isabs(resolved) else None
                     else:
                         found = [_resolve(target, place, self.home) for place in sorted(places)]
                         landed = None if None in found else Dirs(os.path.normpath(found[0]), (os.path.normpath(f) for f in found))
@@ -565,8 +610,8 @@ class Walk:
                 if landed is None:
                     chain = end = None
                     continue
-                surely = before in (None, ";", "&") and not any(w in ("then", "do", "else", "elif", "!") for w in lead)
-                exists = all(self.is_dir(place) for place in _places(landed))
+                surely = not blocks and before in (None, ";", "&") and "!" not in lead  # a top-level command that opens its list: nothing around it can stop it running
+                exists = all(os.path.normpath(place) == os.path.normpath(self.home) or self.is_dir(place) for place in _places(landed))  # the home directory is there
                 if surely:
                     chain = landed
                     end = landed if exists else _union(landed, at)  # a cd to a directory that is there cannot fail, whatever follows it
@@ -574,6 +619,18 @@ class Walk:
                     chain = landed if before == "&&" else _union(landed, at)
                     end = _union(landed, end)
         self._nested(scan, lambda at: at >= len(scan.commands), end, loop, under, gated, depth)
+
+    @staticmethod
+    def _close(blocks, kind):
+        """A closing word (`fi`, `done`, `esac`) ends the innermost open block of its kind, and any block opened inside it."""
+        while blocks:
+            if blocks.pop() == kind:
+                return
+
+    @staticmethod
+    def _after_tokens(scan, index):
+        """The operators after command `index` as written, brackets included, newlines as `;`."""
+        return [";" if t == "\n" else t for t in OPS.findall(Walk._next_ops(scan, index))]
 
     @staticmethod
     def _after(scan, index):
@@ -1687,8 +1744,8 @@ def _brace_variants(root):
 
 def _root_places(root, here, home):
     """Where a search root can point, as absolute paths (None for one that cannot be known: a variable other than HOME, `$( )`, a backtick). A glob root is the directory in front of its first
-    wildcard, since `~/*/` expands to every folder in the home: `~/*` is the home, `src/*/` is `<here>/src`; a glob segment that can match `..` (`.*`, `.?`) also reaches the parent, and a
-    brace is read one word at a time (`{src,..}` reaches the parent)."""
+    wildcard, since `~/*/` expands to every folder in the home: `~/*` is the home, `src/*/` is `<here>/src`; a glob never matches `..` in zsh and bash 5.2, so `.*` is not the parent. A
+    brace is read one word at a time (`{src,..}` and `sub/{..,x}` reach the parent)."""
     places = []
     for word in _brace_variants(root.replace("${HOME}", "$HOME")):
         match = re.search(r"[*?\[]", word)
@@ -1698,12 +1755,6 @@ def _root_places(root, here, home):
         front = word[:match.start()]
         fixed = front if front.endswith("/") else (os.path.dirname(front) or ".")
         places.append(_resolve(fixed, here, home))
-        parts = word.split("/")
-        for k, part in enumerate(parts):
-            if re.search(r"[*?\[]", part):
-                if part.startswith(".") and fnmatch.fnmatchcase("..", part):  # a wildcard never matches a leading dot: only a pattern that opens with one can yield `..`
-                    places.append(_resolve("/".join(parts[:k] + [".."]), here, home))
-                break
     return places
 
 

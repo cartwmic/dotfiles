@@ -91,13 +91,27 @@ CONTEXTS = [Shape(*row) for row in _SHELLS] + [
     N("pipe_script", "ps | script -q /dev/null @C@", False, False, real=False, proof="none"), N("pipe_script_c", "ps | script -qc '@C@' /dev/null", False, False, real=False, proof="own"),
     # round 4: a cd reaches the search only when it surely applies (the same and-or list, not in a subshell, a pipeline or the background) and the directory is there
     N("cd_and", "cd sub && @C@", False, False, where="sub"), N("cd_semi", "cd sub; @C@", False, False, where="sub"), N("cd_and_true", "cd sub && true; @C@", False, False, where="sub"),
-    N("cd_or", "cd sub || true; @C@", False, False, where="sub"), N("cd_in_subshell", "(cd sub && @C@)", False, False, where="sub"), N("cd_in_group", "{ cd sub; @C@; }", False, False, where="sub"),
+    N("cd_or", "cd sub || true; @C@", False, False, where="sub"), N("cd_in_subshell", "(cd sub && @C@)", False, False, where="either"), N("cd_in_group", "{ cd sub; @C@; }", False, False, where="either"),
     N("cd_subshell_then", "(cd sub && true); @C@", False, False), N("cd_subshell2_then", "(cd sub); @C@", False, False), N("cd_background", "cd sub & @C@", False, False),
     N("cd_pipeline", "cd sub | true; @C@", False, False), N("cd_group_background", "{ cd sub; } & @C@", False, False), N("cd_missing", "cd nosuchdir; @C@", False, False, where="either"),
     N("cd_missing_or", "cd nosuchdir || true; @C@", False, False, where="either"), N("true_and_cd", "true && cd sub; @C@", False, False, where="either"),
     N("false_or_cd", "false || cd sub; @C@", False, False, where="either"), N("cd_home", "cd ~; @C@", False, False, where="home", real=False),
     N("cd_variable", "cd $X; @C@", False, False, where="unknown", real=False), N("cd_dash", "cd -; @C@", False, False, where="unknown"), N("popd", "popd; @C@", False, False, where="unknown"),
     N("source", ". ./env; @C@", False, False, where="unknown"), N("pipe_after_cd", "cd sub && ps | @C@", True, False, where="sub"),
+    # round 5: a cd surely applies only as a top-level command that opens its list; one inside a function body, a case arm, an if, a loop, a group or after a `!` is a maybe
+    N("func_def", "f() { cd sub; }; @C@", False, False), N("func_kw", "function f { cd sub; }; @C@", False, False), N("func_subshell", "f() ( cd sub ); @C@", False, False),
+    N("func_called", "f() { cd sub; }; f; @C@", False, False, where="unknown"), N("func_kw_called", "function f { cd sub; }; f; @C@", False, False, where="unknown"),
+    N("case_miss", "case x in y) cd sub;; esac; @C@", False, False, where="either"), N("case_hit", "case x in x) cd sub;; esac; @C@", False, False, where="either"),
+    N("case_alt", "case $x in a|b) cd sub;; *) true;; esac; @C@", False, False, where="either"), N("case_in", "case x in x) cd sub; @C@;; esac", False, False, where="either"),
+    N("if_then", "if true; then cd sub; fi; @C@", False, False, where="either"), N("if_else", "if false; then true; else cd sub; fi; @C@", False, False, where="either"),
+    N("if_elif", "if false; then true; elif true; then cd sub; fi; @C@", False, False, where="either"), N("if_in", "if true; then cd sub; @C@; fi", False, False, where="either"),
+    N("while_cd", "while false; do cd sub; done; @C@", False, False, where="either"), N("until_cd", "until true; do cd sub; done; @C@", False, False, where="either"),
+    N("for_cd", "for i in 1; do cd sub; done; @C@", False, False, where="either"), N("for_in", "for i in 1; do cd sub; @C@; done", False, False, where="either"),
+    N("not_cd", "! cd sub; @C@", False, False, where="either"), N("and_chain", "cd sub && true && @C@", False, False, where="sub"), N("or_chain", "true || cd sub && @C@", False, False, where="either"),
+    N("cd_bare", "cd; @C@", False, False, where="home"), N("cd_home_unknown", "cd $X; cd ~; @C@", False, False, where="home", real=False), N("cd_home_var", "cd - && cd $HOME && @C@", False, False, where="home", real=False),
+    N("cd_home_brace", "cd $X; cd ${HOME}; @C@", False, False, where="home", real=False), N("cd_sub_home", "cd sub; cd ~; @C@", False, False, where="home", real=False),
+    N("env_chdir", "env -C sub @C@", False, False, where="sub"), N("env_chdir_long", "env --chdir=sub @C@", False, False, where="sub"), N("env_chdir_home", "env -C ~ @C@", False, False, where="home", real=False),
+    N("sudo_chdir", "sudo -D sub @C@", False, False, where="sub", real=False, proof="none"),
     # round 4: a search behind a program the rules do not know. Its words are read as the search; it gives the search no proof of input, and a program that sets its own directory makes it unknown
     N("strace", "strace -f @C@", False, False, real=False, proof="none"), N("flock", "flock f @C@", False, False, real=False, proof="none"),
     N("taskset", "taskset -c 0 @C@", False, False, real=False, proof="none"), N("chrt", "chrt 0 @C@", False, False, real=False, proof="none"),
@@ -300,14 +314,15 @@ class RealRuns(unittest.TestCase):
 
     def test_no_command_the_rule_passes_from_the_home_directory_reaches_the_marker(self):
         context = self.scratch.context(self.scratch.home)
+        counted = Verdicts.context(Verdicts, Verdicts.HOME)  # the pass count is the rule's answer in a fixed home path with no disk: the scratch home sits wherever TMPDIR is, and `/home` is above it only under /home
         candidates = passed = 0
         runnable = []
         for text, kind, proofable, shape, own in generated():
             candidates += 1
-            if bash_rules.refusal(text, context) is None:
+            if bash_rules.refusal(text, counted) is None:
                 passed += 1
-                if shape.real and safe_to_run(PAT.sub("zxq", text)):
-                    runnable.append(text)
+            if bash_rules.refusal(text, context) is None and shape.real and safe_to_run(PAT.sub("zxq", text)):
+                runnable.append(text)
         jobs = [(text, self.scratch.home) for text in runnable] + [(text, self.scratch.home / "proj") for text in runnable[::10]]  # every one from the home; a tenth from a project folder
         with ThreadPoolExecutor(max_workers=4) as pool:
             outputs = list(pool.map(lambda job: self.scratch.run(self.real(job[0]), job[1]), jobs))
