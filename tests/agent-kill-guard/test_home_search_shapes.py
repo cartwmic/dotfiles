@@ -55,7 +55,7 @@ BASES = [
 # The shell around the command. `@C@` is the command with its redirects. The facts the verdict follows from:
 #   direct   the command is a direct member of a pipeline (a pipe is its input)
 #   runner   a data runner (`xargs`, `parallel`) starts it
-#   where    the directory it runs in, in the shell's words: "here" the session's own, "sub" `sub` (a cd that surely applies to a directory that is there), "either" the session's or `sub`
+#   where    the directory it runs in, in the shell's words: "here" the session's own, "sub" `sub` (a cd that surely applies to a directory that is there: it is in the search's own command list, before it, joined by `;`, a newline or `&&`), "either" the session's or `sub`
 #            (a cd that may not apply), "unknown" a directory the rule cannot know, "home" the home directory whatever the session is
 #   real     the context can run for real here (the unknown programs of the table below have no faithful stand-in)
 #   ctx_in   what a redirect on the group around the command makes its input (True a file that is there, False one that is not input), None when there is none
@@ -91,22 +91,27 @@ CONTEXTS = [Shape(*row) for row in _SHELLS] + [
     N("pipe_script", "ps | script -q /dev/null @C@", False, False, real=False, proof="none"), N("pipe_script_c", "ps | script -qc '@C@' /dev/null", False, False, real=False, proof="own"),
     # round 4: a cd reaches the search only when it surely applies (the same and-or list, not in a subshell, a pipeline or the background) and the directory is there
     N("cd_and", "cd sub && @C@", False, False, where="sub"), N("cd_semi", "cd sub; @C@", False, False, where="sub"), N("cd_and_true", "cd sub && true; @C@", False, False, where="sub"),
-    N("cd_or", "cd sub || true; @C@", False, False, where="sub"), N("cd_in_subshell", "(cd sub && @C@)", False, False, where="either"), N("cd_in_group", "{ cd sub; @C@; }", False, False, where="either"),
+    N("cd_or", "cd sub || true; @C@", False, False, where="sub"), N("cd_in_subshell", "(cd sub && @C@)", False, False, where="sub"), N("cd_in_group", "{ cd sub; @C@; }", False, False, where="sub"),
     N("cd_subshell_then", "(cd sub && true); @C@", False, False), N("cd_subshell2_then", "(cd sub); @C@", False, False), N("cd_background", "cd sub & @C@", False, False),
     N("cd_pipeline", "cd sub | true; @C@", False, False), N("cd_group_background", "{ cd sub; } & @C@", False, False), N("cd_missing", "cd nosuchdir; @C@", False, False, where="either"),
     N("cd_missing_or", "cd nosuchdir || true; @C@", False, False, where="either"), N("true_and_cd", "true && cd sub; @C@", False, False, where="either"),
     N("false_or_cd", "false || cd sub; @C@", False, False, where="either"), N("cd_home", "cd ~; @C@", False, False, where="home", real=False),
     N("cd_variable", "cd $X; @C@", False, False, where="unknown", real=False), N("cd_dash", "cd -; @C@", False, False, where="unknown"), N("popd", "popd; @C@", False, False, where="unknown"),
     N("source", ". ./env; @C@", False, False, where="unknown"), N("pipe_after_cd", "cd sub && ps | @C@", True, False, where="sub"),
-    # round 5: a cd surely applies only as a top-level command that opens its list; one inside a function body, a case arm, an if, a loop, a group or after a `!` is a maybe
+    # round 5 and 7: a cd surely applies to a search in the same command list, before it, joined by `;` or `&&`; one in another list, in a condition, or after a `!`, `||`, `&` or a pipe is a maybe
     N("func_def", "f() { cd sub; }; @C@", False, False), N("func_kw", "function f { cd sub; }; @C@", False, False), N("func_subshell", "f() ( cd sub ); @C@", False, False),
     N("func_called", "f() { cd sub; }; f; @C@", False, False, where="unknown"), N("func_kw_called", "function f { cd sub; }; f; @C@", False, False, where="unknown"),
     N("case_miss", "case x in y) cd sub;; esac; @C@", False, False, where="either"), N("case_hit", "case x in x) cd sub;; esac; @C@", False, False, where="either"),
-    N("case_alt", "case $x in a|b) cd sub;; *) true;; esac; @C@", False, False, where="either"), N("case_in", "case x in x) cd sub; @C@;; esac", False, False, where="either"),
+    N("case_alt", "case $x in a|b) cd sub;; *) true;; esac; @C@", False, False, where="either"), N("case_in", "case x in x) cd sub; @C@;; esac", False, False, where="sub"),
     N("if_then", "if true; then cd sub; fi; @C@", False, False, where="either"), N("if_else", "if false; then true; else cd sub; fi; @C@", False, False, where="either"),
-    N("if_elif", "if false; then true; elif true; then cd sub; fi; @C@", False, False, where="either"), N("if_in", "if true; then cd sub; @C@; fi", False, False, where="either"),
+    N("if_elif", "if false; then true; elif true; then cd sub; fi; @C@", False, False, where="either"), N("if_in", "if true; then cd sub; @C@; fi", False, False, where="sub"),
     N("while_cd", "while false; do cd sub; done; @C@", False, False, where="either"), N("until_cd", "until true; do cd sub; done; @C@", False, False, where="either"),
-    N("for_cd", "for i in 1; do cd sub; done; @C@", False, False, where="either"), N("for_in", "for i in 1; do cd sub; @C@; done", False, False, where="either"),
+    N("for_cd", "for i in 1; do cd sub; done; @C@", False, False, where="either"), N("for_in", "for i in 1; do cd sub; @C@; done", False, False, where="sub"),
+    N("subshell_semi", "(cd sub; @C@)", False, False, where="sub"), N("if_else_in", "if false; then true; else cd sub; @C@; fi", False, False, where="sub"), N("while_in", "while false; do cd sub; @C@; done", False, False, where="sub"),
+    N("until_in", "until true; do cd sub; @C@; done", False, False, where="sub"), N("group_or_in", "true || { cd sub; @C@; }", False, False, where="sub"), N("cd_then_if", "cd sub; if true; then @C@; fi", False, False, where="sub"),
+    N("cd_then_subshell", "cd sub; (@C@)", False, False, where="sub"), N("cd_then_group", "cd sub && { @C@; }", False, False, where="sub"), N("case_other_arm", "case x in a) cd sub;; b) @C@;; esac", False, False),
+    N("if_other_branch", "if true; then cd sub; else @C@; fi", False, False), N("group_then", "{ cd sub; }; @C@", False, False, where="either"), N("if_cond_cd", "if cd sub; then @C@; fi", False, False, where="either"),
+    N("while_cond_cd", "while cd sub; do @C@; done", False, False, where="either"), N("subshell_then_group", "(cd sub && true); { @C@; }", False, False),
     N("not_cd", "! cd sub; @C@", False, False, where="either"), N("and_chain", "cd sub && true && @C@", False, False, where="sub"), N("or_chain", "true || cd sub && @C@", False, False, where="either"),
     N("cd_bare", "cd; @C@", False, False, where="home"), N("cd_home_unknown", "cd $X; cd ~; @C@", False, False, where="home", real=False), N("cd_home_var", "cd - && cd $HOME && @C@", False, False, where="home", real=False),
     N("cd_home_brace", "cd $X; cd ${HOME}; @C@", False, False, where="home", real=False), N("cd_sub_home", "cd sub; cd ~; @C@", False, False, where="home", real=False),

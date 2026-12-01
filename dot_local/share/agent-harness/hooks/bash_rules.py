@@ -73,7 +73,7 @@
   home search (both profiles)  a search whose root is the home directory or a directory above it: `find`, `bfs`, `fd`, `fdfind` and `rg` with `~`, `$HOME`, the home path, `~/*`, `/home` or `/` as a
               root, or with no root while the command's directory is the home directory, and the Claude Glob and Grep tools with that `path`, no `path` while the session directory is the home directory, or (Glob)
               an absolute pattern that starts in it (`<home>/**/x.py`). The home directory holds every checkout, worktree, cache and job log, so one search reads the disk for minutes and slows every
-              agent on the host. A search under a directory in the home (`~/git/repo`, `rg x src`) passes, and so does `git ls-files` and `git grep`. From the home directory the rule fails closed: a search walks the directory it runs in unless it names a root under the home, or it is an `rg` shown to read its input (no root, and stdin is a pipe it is a direct member of, straight or through `env`, `command`, `exec`, `builtin`, `nice`, `ionice`, `time`, `timeout`, `stdbuf` or `nohup`, or the only command of a `{ }` or `( )` group that is the member; a regular file named by its own `<` or its group's; a here-string, a heredoc, or `-`). `ps aux | rg foo`, `ps | { rg foo; }` and `rg foo < list` pass; `rg foo 2>/dev/null`, `rg foo > out`, `rg foo </dev/null`, `ps | script -qc "rg foo" /dev/null` and `ps | unbuffer rg foo` (a terminal is no pipe), an `rg` flag the table does not list, and anything run by `xargs` or `parallel` (`ls | xargs rg foo`, `env xargs rg foo`) are refused, since xargs runs rg once with no input when the list is empty. Redirects are never roots. A brace root that can yield `..` (`{src,..}`, `sub/{..,x}`) counts as the parent directory; a glob (`.*`) does not, since zsh and bash 5.2 never match `..` with a wildcard. The directory a search runs in follows a `cd` only when it surely applies: a top-level command (no function body, case arm, `if`, loop, `( )` or `{ }` around it) that opens its list and reaches the search through `;`, a newline or an `&&` chain, to a directory that is there. Any other `cd` leaves the search in the union of the places it may run, and every one of them is checked. A function definition runs nothing, so its body's `cd` is not read; calling a function the text defines, `cd -`, `popd`, `cd $X` and `. file` leave the directory unknown, which is the home directory when the session is in it. `cd ~`, `cd $HOME` and a bare `cd` reach the home whatever came before. A program the rules do not know is read for a search in its words (`strace -f rg foo`, `uv run rg foo`, `tmux new "rg foo"`): from the home directory that is refused unless the search names a root under the home. Below the home directory only a root at or above it is refused (`git ls-files | xargs rg foo` passes in a repository). The refusal names a repository path or `git ls-files`.
+              agent on the host. A search under a directory in the home (`~/git/repo`, `rg x src`) passes, and so does `git ls-files` and `git grep`. From the home directory the rule fails closed: a search walks the directory it runs in unless it names a root under the home, or it is an `rg` shown to read its input (no root, and stdin is a pipe it is a direct member of, straight or through `env`, `command`, `exec`, `builtin`, `nice`, `ionice`, `time`, `timeout`, `stdbuf` or `nohup`, or the only command of a `{ }` or `( )` group that is the member; a regular file named by its own `<` or its group's; a here-string, a heredoc, or `-`). `ps aux | rg foo`, `ps | { rg foo; }` and `rg foo < list` pass; `rg foo 2>/dev/null`, `rg foo > out`, `rg foo </dev/null`, `ps | script -qc "rg foo" /dev/null` and `ps | unbuffer rg foo` (a terminal is no pipe), an `rg` flag the table does not list, and anything run by `xargs` or `parallel` (`ls | xargs rg foo`, `env xargs rg foo`) are refused, since xargs runs rg once with no input when the list is empty. Redirects are never roots. A brace root that can yield `..` (`{src,..}`, `sub/{..,x}`) counts as the parent directory; a glob (`.*`) does not, since zsh and bash 5.2 never match `..` with a wildcard. The directory a search runs in follows a `cd` only when it surely applies: the `cd` and the search are in the same command list (the same subshell, brace group, `then` or `else` body, loop body or `case` arm), the `cd` opens that list (not after `||`, `!`, `&` or a pipe, and not as an `if`, `while` or `until` condition) and comes before the search, joined only by `;`, a newline or `&&`, to a directory that is there. Any other `cd` (inside a nested compound command the search is not in, or in a list the search does not follow, as in `(cd sub); rg foo`) leaves the search in the union of the places it may run, and every one of them is checked. A function definition runs nothing, so its body's `cd` is not read; calling a function the text defines, `cd -`, `popd`, `cd $X` and `. file` leave the directory unknown, which is the home directory when the session is in it. `cd ~`, `cd $HOME` and a bare `cd` reach the home whatever came before. A program the rules do not know is read for a search in its words (`strace -f rg foo`, `uv run rg foo`, `tmux new "rg foo"`): from the home directory that is refused unless the search names a root under the home. Below the home directory only a root at or above it is refused (`git ls-files | xargs rg foo` passes in a repository). The refusal names a repository path or `git ls-files`.
               Not seen: `grep -r`, `ag`, `ack`, `tree`, `du`, a root held in a variable other than HOME, a search that a script file, alias, function or run-time name holds (`$tool foo`), code another language runs (`perl -e`, `python3 -c`, `node -e`), a search that `ssh`, `kubectl`, `docker` or `podman` runs in a place the rule cannot see into (`ssh localhost` and a container that mounts the home reach this home), and the search tools of Cursor and Pi (their Bash tool is checked).
   stash       (both profiles)  `git stash` that writes the stash list, in any directory (`git -C <dir>` too): push, save, pop, apply, drop, clear,
               store, branch, `-q`, a bare `git stash`, and every other form but `list` and `show`. Every worktree of a repo shares one stash list, so a
@@ -464,6 +464,26 @@ def _wrapper_cwd(name, options, cwd, home):
     return _resolve(where, cwd, home) if where else cwd
 
 
+class Block(str):
+    """A compound command that is open: its kind (`(`, `{`, `if`, `loop`, `case`, `func(`, `func{`), the directory it was entered in, and what its branches have left behind so far."""
+
+    def __new__(cls, kind, entry=None):
+        block = super().__new__(cls, kind)
+        block.entry = entry     # the directory when the block opened: it may be the one after it, when the block does not run or no branch matches
+        block.body = entry      # an `if`: the directory when its condition is done (a `then` body starts there, and so does an `else` or `elif`)
+        block.exits = []        # the directory each finished branch left (an `if` body, a `case` arm)
+        block.has_else = False
+        return block
+
+    @staticmethod
+    def join(places):
+        """The directory that is any of `places` (None when one is unknown)."""
+        out = places[0]
+        for place in places[1:]:
+            out = _union(out, place)
+        return out
+
+
 class Walk:
     """Every simple command in the text, nested texts included, with the context each one runs in, and every Scan made on the way."""
 
@@ -491,7 +511,7 @@ class Walk:
         loops = []  # one entry per open while/until/for: True when it polls (not a `while read` and not a `for`)
         start = chain = end = cwd  # the directory a new list starts in; the one an `&&` after a `cd` sees; the one a `;` after the list sees
         frames = []  # a `(` saves the three, a `)` brings them back; a `{` saves them and a `}` keeps them unless the group runs in a subshell or the background
-        blocks = []  # the compound commands open at this point: "(", "{", "if", "loop", "case", and "func(" and "func{" for the body of a function definition. A cd surely applies only with none open
+        blocks = []  # the compound commands open at this point (Block): "(", "{", "if", "loop", "case", and "func(" and "func{" for the body of a function definition
         functions = set()  # the names this text defines as functions: a call may run anything, so the directory after it is not known
         defining = pending = False  # the last command was the name of a definition `f() ...`; the next block that opens is that function's body
         here_before = cwd
@@ -500,11 +520,11 @@ class Walk:
             if defining and tokens[:2] == ["(", ")"]:
                 tokens = tokens[2:]  # the `()` of a definition is not a subshell
             defining = False
-            before, opened = None, False
+            before, opened, last = None, False, None
             for token in tokens:
                 if token == "(":
                     frames.append(("(", start, chain, end))
-                    blocks.append("func(" if pending else "(")
+                    blocks.append(Block("func(" if pending else "(", end))
                     pending = False
                     before, opened = None, True
                 elif token == ")":
@@ -514,10 +534,26 @@ class Walk:
                             frames.pop()
                         if frames:
                             _, start, chain, end = frames.pop()
-                    # else the `)` ends a case pattern, which closes nothing
+                    elif blocks and blocks[-1] == "case":
+                        start = chain = end = blocks[-1].entry  # the `)` ends a case pattern, which closes nothing; an arm starts where the `case` did
                     before = ";"
+                elif token == ";" and last == ";" and blocks and blocks[-1] == "case":
+                    blocks[-1].exits.append(end)  # `;;` ends an arm: the next one starts where the `case` did
+                    start = chain = end = blocks[-1].entry
+                    before, opened = token, False
                 else:
                     before, opened = token, False
+                last = token
+            words = _command_words(raw)
+            lead = raw[:len(raw) - len(words)]
+            for word in lead:
+                top = blocks[-1] if blocks else None
+                if word == "then" and top == "if":
+                    top.body = end
+                elif word in ("else", "elif") and top == "if":
+                    top.exits.append(end)  # this branch is done; the next one starts after the condition
+                    top.has_else = top.has_else or word == "else"
+                    start = chain = end = top.body
             if before in (None, ";", "&"):
                 start = chain = end  # a new list begins where the last one may have ended
                 at = start
@@ -529,47 +565,52 @@ class Walk:
                 at = here_before  # a pipeline's members run in the same directory
             here_before = at
             self._nested(scan, lambda n, index=index: n == index, at, loop, under, gated, depth)  # the cwd this command runs in
-            words = _command_words(raw)
-            lead = raw[:len(raw) - len(words)]
             opens_function = "function" in lead
             for word in lead:
                 if word in ("while", "until"):
                     loops.append(not (word == "while" and words and _base(words[0]) == "read"))
-                    blocks.append("loop")
+                    blocks.append(Block("loop", end))
                 elif word == "for":
                     loops.append(False)
-                    blocks.append("loop")
+                    blocks.append(Block("loop", end))
                 elif word == "done":
                     if loops:
                         loops.pop()
-                    Walk._close(blocks, "loop")
+                    block = Walk._close(blocks, "loop")
+                    if block is not None:
+                        start = chain = end = Block.join([end, block.entry])  # the body may not have run
                 elif word == "if":
-                    blocks.append("if")
+                    blocks.append(Block("if", end))
                 elif word == "fi":
-                    Walk._close(blocks, "if")
+                    block = Walk._close(blocks, "if")
+                    if block is not None:
+                        start = chain = end = Block.join(block.exits + [end, block.entry] + ([] if block.has_else else [block.body]))
                 elif word == "case":
-                    blocks.append("case")
+                    blocks.append(Block("case", end))
                 elif word == "esac":
-                    Walk._close(blocks, "case")
+                    block = Walk._close(blocks, "case")
+                    if block is not None:
+                        start = chain = end = Block.join(block.exits + [end, block.entry])
                 elif word == "{":
                     frames.append(("{", start, chain, end))
-                    blocks.append("func{" if pending else "{")
+                    blocks.append(Block("func{" if pending else "{", end))
                     pending = False
                 elif word == "}":
-                    if blocks and blocks[-1] in ("{", "func{"):
-                        blocks.pop()
+                    block = blocks.pop() if blocks and blocks[-1] in ("{", "func{") else None
                     if frames and frames[-1][0] == "{":
                         _, saved_start, saved_chain, saved_end = frames.pop()
                         following = self._after(scan, index)
                         if following in ("|", "|&", "&"):
                             start, chain, end = saved_start, saved_chain, saved_end  # `{ cd x; } | cat` and `{ cd x; } &` run in a subshell
+                        elif block == "{":
+                            start = chain = end = Block.join([end, block.entry])  # a group in a list may not have run: a cd in it is a maybe once it is closed
             if opens_function and words:  # `function f { ... }`: the name, then the body
                 functions.add(words[0])
                 words = words[1:]
                 if words[:1] == ["{"]:
                     words = words[1:]
                     frames.append(("{", start, chain, end))
-                    blocks.append("func{")
+                    blocks.append(Block("func{", end))
                 else:
                     pending = True
             if not words:
@@ -610,7 +651,7 @@ class Walk:
                 if landed is None:
                     chain = end = None
                     continue
-                surely = not blocks and before in (None, ";", "&") and "!" not in lead  # a top-level command that opens its list: nothing around it can stop it running
+                surely = (before in (None, ";", "&") or "{" in lead) and "!" not in lead and not {"if", "elif", "while", "until"} & set(lead)  # it opens its list (the same subshell, group, body or arm as the search), and not as a condition: nothing before it in that list can stop it running
                 exists = all(os.path.normpath(place) == os.path.normpath(self.home) or self.is_dir(place) for place in _places(landed))  # the home directory is there
                 if surely:
                     chain = landed
@@ -622,10 +663,12 @@ class Walk:
 
     @staticmethod
     def _close(blocks, kind):
-        """A closing word (`fi`, `done`, `esac`) ends the innermost open block of its kind, and any block opened inside it."""
+        """A closing word (`fi`, `done`, `esac`) ends the innermost open block of its kind, and any block opened inside it; the block, or None when there was none."""
         while blocks:
-            if blocks.pop() == kind:
-                return
+            block = blocks.pop()
+            if block == kind:
+                return block
+        return None
 
     @staticmethod
     def _after_tokens(scan, index):

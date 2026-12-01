@@ -1427,11 +1427,12 @@ class HomeSearch(unittest.TestCase):
         "sh -c 'rg foo &> out.txt < list'", "ps | timeout 5 </dev/null rg foo", "timeout 5 2>/dev/null rg foo", "&> out.txt </dev/null rg foo",
         "xargs >| out.txt < list rg foo", "find sub -exec rg foo \\;", "fd x -x echo", "cd; rg foo", "popd; rg foo", "env -C ~ rg foo", "sudo -D ~ rg foo",
         "ps | sh -c 'rg foo'", "ps | { rg foo; } </dev/null | head", "ps | { true; rg foo; }", "ps | (true; rg foo)", "ps | for i in 1; do rg foo; done",
-        # round 5: a cd surely applies only as a top-level command that opens its list; inside a function body, a case arm, an if, a loop, a group or after a `!` it is a maybe
-        "(cd sub; rg foo)", "{ cd sub; rg foo; }", "{ cd sub; }; rg foo", "f() { cd sub; }; rg foo", "function f { cd sub; }; rg foo", "f() ( cd sub ); rg foo", "f() { cd sub; }; f; rg foo",
+        # round 5: a cd that is not in the search's own command list, or is after a `!`, a `||`, a pipe or a function body, is a maybe
+        "{ cd sub; }; rg foo", "if c; then cd sub; fi; rg foo", "if c; then cd sub; else rg foo; fi", "case x in a) cd sub;; b) rg foo;; esac", "if cd sub; then rg foo; fi", "while cd sub; do rg foo; done",
+        "true || { cd sub; }; rg foo", "(cd sub && rg foo); rg foo", "{ cd sub; rg foo; } | cat; rg foo", "{ cd sub; rg foo; }; rg foo", "f() { cd sub; }; rg foo", "function f { cd sub; }; rg foo", "f() ( cd sub ); rg foo", "f() { cd sub; }; f; rg foo",
         "case x in y) cd sub;; esac; rg foo", "case x in x) cd sub;; esac; rg foo", "case $x in a|b) cd sub;; *) true;; esac; rg foo", "if true; then cd sub; fi; rg foo", "if false; then true; else cd sub; fi; rg foo",
         "if false; then true; elif true; then cd sub; fi; rg foo", "while false; do cd sub; done; rg foo", "until true; do cd sub; done; rg foo", "for i in 1; do cd sub; done; rg foo", "! cd sub; rg foo",
-        "if true; then cd sub; rg foo; fi", "for i in 1; do cd sub; rg foo; done", "cd $X; cd ~; rg foo", "cd - && cd $HOME && rg foo", "cd $X; cd ${HOME}; rg foo", "cd sub; cd ~; rg foo", "env -C ~ rg foo",
+        "cd $X; cd ~; rg foo", "cd - && cd $HOME && rg foo", "cd $X; cd ${HOME}; rg foo", "cd sub; cd ~; rg foo", "env -C ~ rg foo",
         # round 4: a cd that never reaches the search leaves it in the home directory
         "(cd sub && true); rg foo", "(cd sub); rg foo", "cd sub & rg foo", "cd sub | true; rg foo", "cd nosuchdir; rg foo", "true && cd sub; rg foo", "true || cd sub; rg foo", "cd nosuchdir || true; rg foo",
         "cd -; rg foo", "popd; rg foo", "cd $X; rg foo", "source env; rg foo", ". ./env; rg foo", "cd ~; rg foo", "cd sub; cd ..; rg foo", "cd sub && cd ..; rg foo", "{ cd sub; } & rg foo", "cd nosuchdir && true; rg foo",
@@ -1451,6 +1452,10 @@ class HomeSearch(unittest.TestCase):
         "ps | exec rg foo", "ps | ionice -c3 rg foo", "ps | time rg foo", "ps | stdbuf -oL rg foo", "ps | nohup rg foo", "ps | builtin rg foo", "ps | env -i rg foo",
         # round 4: a cd that surely applies, to a directory that is there
         "cd sub; rg foo", "cd sub && true; rg foo", "cd proj; rg foo", "cd sub; rg foo src", "cd sub || true; rg foo", "cd sub && cd ..; rg foo sub",
+        # round 7: a cd surely applies to a search in the same command list (the same subshell, group, body or arm), before it, joined by `;`, a newline or `&&`
+        "(cd sub && rg foo)", "(cd sub; rg foo)", "{ cd sub; rg foo; }", "if true; then cd sub; rg foo; fi", "for d in a; do cd sub; rg foo; done", "case x in x) cd sub; rg foo;; esac",
+        "if c; then true; else cd sub; rg foo; fi", "while c; do cd sub; rg foo; done", "cd sub; if c; then rg foo; fi", "cd sub; (rg foo)", "cd sub && { rg foo; }", "true || { cd sub; rg foo; }",
+        "f() { true; }; (cd sub; rg foo)",
         # round 4: a program the rules do not know, with no search in it or a search that stays below the home
         "man rg", "echo rg foo", "printf '%s' 'rg foo'", "which rg", "type rg", "brew install fd", "ssh host rg foo", "ssh host 'rg foo'", "kubectl exec pod -- rg foo",
         "tmux new -d \"rg foo sub\"", "uv run rg foo sub", "strace -f rg foo sub", "npx rg foo src", "rg foo {src,lib}", "rg foo sub/x/{a,b}",
@@ -1510,6 +1515,21 @@ class HomeSearch(unittest.TestCase):
                            ("f() { rg foo; }", "home_search"), ("cd sub; f() { cd ..; }; rg foo", None), ("cd sub; f() { cd ..; }; f; rg foo", "home_search")]:
             with self.subTest(text=text):
                 self.assertEqual(self.verdict(text), want)
+
+    SAME_LIST = ["(cd sub && rg foo)", "{ cd sub; rg foo; }", "if true; then cd sub; rg foo; fi", "for d in a; do cd sub; rg foo; done", "case x in x) cd sub; rg foo;; esac"]
+    OTHER_LIST = ["(cd sub); rg foo", "if c; then cd sub; fi; rg foo", "case x in y) cd sub;; esac; rg foo"]
+
+    def test_a_cd_applies_to_a_search_in_the_same_command_list(self):
+        """The search is in the same subshell, group, body or arm as the cd, after it, joined by `;` or `&&`: it runs in `sub`, so it passes from the home."""
+        for text in self.SAME_LIST:
+            with self.subTest(text=text):
+                self.assertIsNone(self.verdict(text))
+
+    def test_a_cd_in_a_list_the_search_is_not_in_leaves_it_in_either_place(self):
+        for text in self.OTHER_LIST + ["{ cd sub; }; rg foo", "if c; then cd sub; else rg foo; fi", "case x in a) cd sub;; b) rg foo;; esac", "for d in a; do cd sub; done; rg foo",
+                                       "(cd sub && rg foo); rg foo", "{ cd sub; rg foo; } | cat; rg foo", "if cd sub; then rg foo; fi", "true || cd sub; rg foo", "! cd sub; rg foo", "cd sub || rg foo"]:
+            with self.subTest(text=text):
+                self.assertEqual(self.verdict(text), "home_search")
 
     def test_a_cd_moves_the_directory_only_when_it_surely_applies(self):
         """The directory a search runs in is the one a cd leaves only when that cd runs on every path to the search and the directory is there."""
@@ -1671,7 +1691,9 @@ class HomeSearchRealHook(unittest.TestCase):
 
     REAL_DIRECTORY_SHAPES = [  # (command, exit, directory below the home it runs in): in a home that holds `sub` and `proj`, so a cd to them is a cd to a directory that is there
         ("f() { cd sub; }; rg foo", 2), ("case x in y) cd sub;; esac; rg foo", 2), ("cd $X; cd ~; rg foo", 2, "proj"), ("cd - && cd $HOME && rg foo", 2, "proj"), ("cd sub; rg foo", 0), ("cd sub && rg foo", 0),
-        ("cd sub && true; rg foo", 0), ("(cd sub; rg foo)", 2), ("{ cd sub; rg foo; }", 2), ("if true; then cd sub; fi; rg foo", 2), ("for i in 1; do cd sub; done; rg foo", 2), ("! cd sub; rg foo", 2),
+        ("cd sub && true; rg foo", 0), ("(cd sub; rg foo)", 0), ("(cd sub && rg foo)", 0), ("{ cd sub; rg foo; }", 0), ("if true; then cd sub; rg foo; fi", 0), ("for d in a; do cd sub; rg foo; done", 0),
+        ("case x in x) cd sub; rg foo;; esac", 0), ("if c; then cd sub; fi; rg foo", 2), ("{ cd sub; }; rg foo", 2), ("if c; then cd sub; else rg foo; fi", 2), ("case x in a) cd sub;; b) rg foo;; esac", 2),
+        ("if true; then cd sub; fi; rg foo", 2), ("for i in 1; do cd sub; done; rg foo", 2), ("! cd sub; rg foo", 2),
         ("cd sub & rg foo", 2), ("(cd sub); rg foo", 2), ("cd sub | true; rg foo", 2), ("true && cd sub; rg foo", 2), ("f() { cd sub; }; f; rg foo", 2), ("cd; rg foo", 2), ("cd sub; cd ~; rg foo", 2),
         ("rg foo", 2), ("git ls-files | xargs rg x", 0, "proj"), ("git ls-files | xargs rg x", 2), ("rg x $(git ls-files)", 0, "proj"), ("cd proj; rg foo", 0), ("cd \"$(git rev-parse --show-toplevel)\" && rg x", 0, "proj"),
     ]
