@@ -1808,8 +1808,8 @@ class Black(unittest.TestCase):
         self.assertEqual(self.kgate("--cpu", "3", "--mem", "2Gi", "--", "true").returncode, 0)
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
         c = manifest["items"][-1]["spec"]["containers"][0]
-        self.assertEqual(c["resources"]["limits"], {"memory": "2Gi", "ephemeral-storage": "12Gi"})
-        self.assertEqual(c["resources"]["requests"], {"cpu": "4", "memory": "2Gi", "ephemeral-storage": "4Gi"})   # 3 is raised to the slot
+        self.assertEqual(c["resources"]["limits"], {"memory": K.plus_mem("2Gi", K.DEFAULT_SHM), "ephemeral-storage": "12Gi"})   # the profile's memory and the default /dev/shm
+        self.assertEqual(c["resources"]["requests"], {"cpu": "4", "memory": K.plus_mem("2Gi", K.DEFAULT_SHM), "ephemeral-storage": "4Gi"})   # 3 is raised to the slot
 
     def pod_resources(self):
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
@@ -1819,18 +1819,18 @@ class Black(unittest.TestCase):
         self.profile(memory="256Mi", extra='memory_limit = "512Mi"')
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": "256Mi", "ephemeral-storage": "4Gi"}, "limits": {"memory": "512Mi", "ephemeral-storage": "12Gi"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": K.plus_mem("256Mi", K.DEFAULT_SHM), "ephemeral-storage": "4Gi"}, "limits": {"memory": K.plus_mem("512Mi", K.DEFAULT_SHM), "ephemeral-storage": "12Gi"}})
         rec = self.records()[-1]
-        self.assertEqual((rec["mem"], rec["mem_limit"]), ("256Mi", "512Mi"))
-        self.assertIn("256Mi memory request, 512Mi limit", done.stdout)
+        self.assertEqual((rec["mem"], rec["mem_limit"]), ("256Mi", "512Mi"), "the record keeps the profile's figures; the pod adds the /dev/shm")
+        self.assertIn("%s memory request, %s limit" % (K.plus_mem("256Mi", K.DEFAULT_SHM), K.plus_mem("512Mi", K.DEFAULT_SHM)), done.stdout)
 
     def test_without_memory_limit_the_limit_is_the_request(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": "1Gi", "ephemeral-storage": "4Gi"}, "limits": {"memory": "1Gi", "ephemeral-storage": "12Gi"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": K.plus_mem("1Gi", K.DEFAULT_SHM), "ephemeral-storage": "4Gi"}, "limits": {"memory": K.plus_mem("1Gi", K.DEFAULT_SHM), "ephemeral-storage": "12Gi"}})
         rec = self.records()[-1]
         self.assertEqual((rec["mem"], rec["mem_limit"]), ("1Gi", "1Gi"))
-        self.assertIn("1Gi memory request, priority class kgate\n", done.stdout)
+        self.assertIn("%s memory request, priority class kgate\n" % K.plus_mem("1Gi", K.DEFAULT_SHM), done.stdout)
 
     def test_limit_below_request_is_refused_before_anything_is_created(self):
         marker = self.tmp / "cmd-ran"
@@ -1852,7 +1852,7 @@ class Black(unittest.TestCase):
     def test_mem_sets_the_request_and_the_profile_limit_stays(self):
         self.profile(memory="1Gi", extra='memory_limit = "2Gi"')
         self.assertEqual(self.kgate("--mem", "512Mi", "--", "true").returncode, 0)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": "512Mi", "ephemeral-storage": "4Gi"}, "limits": {"memory": "2Gi", "ephemeral-storage": "12Gi"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": K.plus_mem("512Mi", K.DEFAULT_SHM), "ephemeral-storage": "4Gi"}, "limits": {"memory": K.plus_mem("2Gi", K.DEFAULT_SHM), "ephemeral-storage": "12Gi"}})
 
     def test_mem_above_the_profile_limit_is_refused(self):
         self.profile(memory="1Gi", extra='memory_limit = "2Gi"')
@@ -1863,7 +1863,7 @@ class Black(unittest.TestCase):
 
     def test_mem_limit_flag_sets_the_limit(self):
         self.assertEqual(self.kgate("--mem-limit", "3Gi", "--", "true").returncode, 0)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": "1Gi", "ephemeral-storage": "4Gi"}, "limits": {"memory": "3Gi", "ephemeral-storage": "12Gi"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": K.plus_mem("1Gi", K.DEFAULT_SHM), "ephemeral-storage": "4Gi"}, "limits": {"memory": K.plus_mem("3Gi", K.DEFAULT_SHM), "ephemeral-storage": "12Gi"}})
 
     # -- a homelab pod's CPU request is a whole number of 4-cpu slots (the nodes are split into slots that kgate pods and the pinned CI runners share)
 
@@ -3904,7 +3904,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         manifest = next(c["manifest"] for c in self.kcalls() if "manifest" in c)
         mounts = [m["mountPath"] for m in manifest["items"][0]["spec"]["containers"][0]["volumeMounts"]]
-        self.assertEqual(mounts, ["/" + linked.parts[1], "/cache", "/out"], "no emptyDir for the common dir's top directory")
+        self.assertEqual(mounts, ["/" + linked.parts[1], "/cache", "/out", "/dev/shm"], "no emptyDir for the common dir's top directory (the /dev/shm mount is every pod's)")
 
     def mssql_profile(self, extra="", sql_image="registry.example/db/sql@sha256:" + "ee" * 32, hostnames='["db"]', image=KCL_IMAGE):
         self.profile(image=image, extra='services = ["mssql"]\nlocal_hostnames = %s\n%s\n[mssql]\nimage = "%s"\nready_s = 60\n[[image_volumes]]\nimage = "registry.example/tools/flyway@sha256:%s"\npath = "/mnt/flyway"\n'
@@ -4240,7 +4240,7 @@ class KubectlBlack(unittest.TestCase):
         self.profile(extra="cpu_limit = 5")
         done = self.run_kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertIn("2Gi limit, 5 cpu limit\n", done.stdout)
+        self.assertIn("%s limit, 5 cpu limit\n" % K.plus_mem("2Gi", K.DEFAULT_SHM), done.stdout)
         self.assertIsNone(self.records()[-1]["priority_class"])
 
     def test_KGATE_PRIORITY_CLASS_is_refused_on_a_kubectl_cluster_like_the_profile_key(self):
@@ -4379,8 +4379,8 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(pod["metadata"]["labels"]["example.org/owner"], "team-a")
         self.assertEqual(pod["spec"]["activeDeadlineSeconds"], 7200)
         c = pod["spec"]["containers"][0]
-        self.assertEqual(c["resources"]["requests"], {"cpu": "2", "memory": "1Gi", "ephemeral-storage": "5Gi"})
-        self.assertEqual(c["resources"]["limits"], {"cpu": "2", "memory": "2Gi", "ephemeral-storage": "5Gi"})
+        self.assertEqual(c["resources"]["requests"], {"cpu": "2", "memory": K.plus_mem("1Gi", K.DEFAULT_SHM), "ephemeral-storage": "5Gi"})
+        self.assertEqual(c["resources"]["limits"], {"cpu": "2", "memory": K.plus_mem("2Gi", K.DEFAULT_SHM), "ephemeral-storage": "5Gi"})
         top = "/" + str(self.repo).lstrip("/").split("/")[0]
         self.assertIn({"name": "tree0", "mountPath": top}, c["volumeMounts"])
         self.assertEqual(pod["spec"]["securityContext"]["runAsUser"], 65532)
