@@ -21,7 +21,7 @@ SCRIPT = ROOT / "dot_local/share/agent-harness/bin/executable_disposition-check"
 
 OUTSIDE = "0123456789abcdef0123456789abcdef01234567"
 
-# The content rule (a squash) needs `git merge-tree --write-tree`, which git 2.40 added; kgate's image has 2.39.
+# The content rule (a squash) needs `git merge-tree --write-tree`, which git 2.40 added. The kgate image has 2.43.7 (kgate.toml); an older git skips these tests.
 _git_version = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.split()[-1].split(".")
 MERGE_TREE_WRITE_TREE = tuple(int(x) for x in _git_version[:2]) >= (2, 40)
 
