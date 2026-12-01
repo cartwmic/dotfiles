@@ -1,0 +1,12 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -47,7 +47,7 @@
+ action() { # action MESSAGE [LINE...]: something only you can do; exit 4
+   printf '   [ACTION] %s\n' "$1" >&2; shift
+   for _l in "$@"; do printf '            %s\n' "$_l" >&2; done
+-  exit 4
++  exit 1
+ }
+ usage() { sed -n '2,7p' "$SELF" | sed 's/^# \{0,1\}//'; }
+ 

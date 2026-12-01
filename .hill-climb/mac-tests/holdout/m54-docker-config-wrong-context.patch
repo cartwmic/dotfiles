@@ -1,0 +1,10 @@
+diff --git a/dot_config/agent-docker/config.json b/dot_config/agent-docker/config.json
+--- a/dot_config/agent-docker/config.json
++++ b/dot_config/agent-docker/config.json
+@@ -2,5 +2,5 @@
+ 	"auths": {
+ 		"agent-config.invalid": {}
+ 	},
+-	"currentContext": "desktop-linux"
++	"currentContext": "default"
+ }

@@ -1,0 +1,11 @@
+diff --git a/run_after_75_instances_reconcile.sh.tmpl b/run_after_75_instances_reconcile.sh.tmpl
+--- a/run_after_75_instances_reconcile.sh.tmpl
++++ b/run_after_75_instances_reconcile.sh.tmpl
+@@ -18,7 +18,6 @@
+ export INSTANCES_LIST='coordinator-work'
+ export INSTANCES_COORDINATOR_WORK_ENABLED={{ includeTemplate "shquote" (dig "instances" "coordinator" "enabled" "" . | printf "%v") }}
+ export INSTANCES_COORDINATOR_WORK_REPO={{ includeTemplate "shquote" (includeTemplate "instance_repo" (dict "root" . "name" "coordinator")) }}
+-export INSTANCES_COORDINATOR_WORK_EXTRA_PATH={{ includeTemplate "shquote" (dig "instances" "coordinator" "extraPath" "" . | printf "%v") }}
+ {{- else }}
+ export INSTANCES_COORDINATOR_ENABLED={{ includeTemplate "shquote" (dig "instances" "coordinator" "enabled" "" . | printf "%v") }}
+ export INSTANCES_COORDINATOR_REPO={{ includeTemplate "shquote" (includeTemplate "instance_repo" (dict "root" . "name" "coordinator")) }}

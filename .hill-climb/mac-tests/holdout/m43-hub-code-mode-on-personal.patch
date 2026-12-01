@@ -1,0 +1,12 @@
+diff --git a/dot_claude/modify_settings.json.tmpl b/dot_claude/modify_settings.json.tmpl
+--- a/dot_claude/modify_settings.json.tmpl
++++ b/dot_claude/modify_settings.json.tmpl
+@@ -65,7 +65,7 @@
+ {{- else -}}
+ WANT=false
+ {{- end }}
+-CODE_MODE_WANT={{ eq .profile "axon-work-computer" }}
++CODE_MODE_WANT={{ ne .profile "axon-work-computer" }}
+ # Single quotes on purpose: $HOME expands when the hook runs, not here.
+ HOOK_COMMAND='p="$HOME/.local/share/agent-harness/external-skills/axon-agents-playbook/bin/playbook-context"; [ -x "$p" ] && "$p" || true'
+ HOOK_MARKER='axon-agents-playbook/bin/playbook-context'

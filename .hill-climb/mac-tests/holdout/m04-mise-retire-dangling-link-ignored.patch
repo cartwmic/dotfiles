@@ -1,0 +1,12 @@
+diff --git a/run_once_after_69_retire_research_mise_install.sh b/run_once_after_69_retire_research_mise_install.sh
+--- a/run_once_after_69_retire_research_mise_install.sh
++++ b/run_once_after_69_retire_research_mise_install.sh
+@@ -26,7 +26,7 @@
+ # -L as well as -e: a dangling link (a shim whose target is gone, or a link at the install path) is not "there" to -e but is still to be removed.
+ found=
+ for path in "$installs" "$downloads" "$shim"; do
+-  if [ -e "$path" ] || [ -L "$path" ]; then found=1; fi
++  if [ -e "$path" ]; then found=1; fi
+ done
+ [ -n "$found" ] || exit 0
+ 

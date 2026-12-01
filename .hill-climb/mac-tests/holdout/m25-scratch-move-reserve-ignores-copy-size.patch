@@ -1,0 +1,12 @@
+diff --git a/dot_local/user_scripts/executable_agent_tmp_move.py b/dot_local/user_scripts/executable_agent_tmp_move.py
+--- a/dot_local/user_scripts/executable_agent_tmp_move.py
++++ b/dot_local/user_scripts/executable_agent_tmp_move.py
+@@ -242,7 +242,7 @@
+             gb = stats[1] / 1e9
+             # df right before each copy (a dry run subtracts what it already planned): keep the reserve free on Workshop.
+             free = shutil.disk_usage(self.dst).free - (0 if self.apply else moved_bytes)
+-            if free - stats[1] < self.reserve:
++            if free < self.reserve:
+                 held += 1
+                 why = "would leave %.0f GB free on Workshop, under the %.0f GB reserve (%.0f GB free, %.3f GB to copy)" % (
+                     (free - stats[1]) / 1e9, self.reserve / 1e9, free / 1e9, gb)

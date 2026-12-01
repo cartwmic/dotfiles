@@ -1,0 +1,12 @@
+diff --git a/run_onchange_after_77_agent_events_systemd.sh.tmpl b/run_onchange_after_77_agent_events_systemd.sh.tmpl
+--- a/run_onchange_after_77_agent_events_systemd.sh.tmpl
++++ b/run_onchange_after_77_agent_events_systemd.sh.tmpl
+@@ -27,7 +27,7 @@
+ mkdir -p "$HOME/.local/state/agent-events"
+ systemctl --user daemon-reload
+ systemctl --user enable agent-events.timer >/dev/null 2>&1 || { log ERROR "could not enable agent-events.timer"; exit 1; }
+-systemctl --user restart agent-events.timer || { log ERROR "could not start agent-events.timer; see: journalctl --user -u agent-events.timer"; exit 1; }
++systemctl --user start agent-events.timer || { log ERROR "could not start agent-events.timer; see: journalctl --user -u agent-events.timer"; exit 1; }
+ systemctl --user is-active --quiet agent-events.timer || { log ERROR "agent-events.timer is not active after the restart"; exit 1; }
+ log INFO "loaded agent-events.timer (every 2 minutes; journalctl --user -u agent-events)"
+ {{- else }}

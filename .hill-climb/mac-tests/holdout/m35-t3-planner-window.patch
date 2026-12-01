@@ -1,0 +1,12 @@
+diff --git a/dot_t3/private_userdata/modify_settings.json.tmpl b/dot_t3/private_userdata/modify_settings.json.tmpl
+--- a/dot_t3/private_userdata/modify_settings.json.tmpl
++++ b/dot_t3/private_userdata/modify_settings.json.tmpl
+@@ -376,7 +376,7 @@
+ {{- $owned := list "claude-hub" "codex-hub" }}
+ {{- $fleet := printf "%s/.claude/fleet" $home }}
+ {{- /* subagent: the seat's helpers (sub-agents started with the Agent tool) default to Haiku 5.5 (CLAUDE_CODE_SUBAGENT_MODEL, set below). Lead, builder and planner only; the reviewer, computer and scout instances leave helpers on their own defaults. */}}
+-{{- $seats := list (dict "id" "lead" "window" "200000" "advisor" false "subagent" true "mcp" "mcp") (dict "id" "builder" "window" "300000" "advisor" true "subagent" true "mcp" "mcp") (dict "id" "planner" "window" "300000" "advisor" true "subagent" true "mcp" "mcp") (dict "id" "reviewer" "window" "300000" "advisor" false "cache5m" true "mcp" "mcp") (dict "id" "scout" "window" "200000" "advisor" false "mcp" "mcp-scout") }}
++{{- $seats := list (dict "id" "lead" "window" "200000" "advisor" false "subagent" true "mcp" "mcp") (dict "id" "builder" "window" "300000" "advisor" true "subagent" true "mcp" "mcp") (dict "id" "planner" "window" "200000" "advisor" true "subagent" true "mcp" "mcp") (dict "id" "reviewer" "window" "300000" "advisor" false "cache5m" true "mcp" "mcp") (dict "id" "scout" "window" "200000" "advisor" false "mcp" "mcp-scout") }}
+ {{- /* seat-computer: the Computer use seat (docs/profiles.md, "Agent seat instances"). Personal profile on macOS and Linux, outside container mode (the same gate as the Browse entry in servers.json.tmpl). Window 200000, no advisor. Its MCP file adds the browser tool (mcp-computer.json). It adds no ANTHROPIC_BASE_URL: it routes the way the other seat instances do, through ~/.claude/settings.json. */}}
+ {{- if and (eq .profile "personal") (or (eq .chezmoi.os "darwin") (eq .chezmoi.os "linux")) (not (includeTemplate "container" . | fromJson).enabled) }}
+ {{-   $seats = append $seats (dict "id" "computer" "window" "200000" "advisor" false "mcp" "mcp-computer") }}
