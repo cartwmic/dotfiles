@@ -216,6 +216,7 @@ class Merge(unittest.TestCase):
                 self.assertIn("`Promises:` line", message)
                 self.assertIn("unresolved review thread", message)
                 self.assertIn("names the red with a `Handles: <full sha>` line", message)   # `--pr` passes a red main only for the PR that names it
+                self.assertIn("except in dotfiles and agent-kit, where a red main only prints a WARNING line", message)   # the one gate that does not stop red
                 self.assertNotIn("when that PR's own full-suite run", message)           # the old rule, a green run alone
 
     def test_the_merge_gate_form_with_both_checks_is_allowed_and_the_exit_code_workaround_is_not(self):

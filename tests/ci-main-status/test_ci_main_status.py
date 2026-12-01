@@ -532,6 +532,7 @@ class Fixture(unittest.TestCase):
                     "FAKE_GH_LOG": str(self.log), "FAKE_GH_ENV_LOG": str(self.env_log), "FAKE_GH_FIXTURE": str(t / "fixture.json"),
                     "CI_MAIN_STATUS_JOURNAL": str(self.journal), "CI_MAIN_STATUS_LOCK": str(self.lock),
                     "CI_MAIN_STATUS_SINCE": self.c3, "CI_MAIN_STATUS_RETRY_SLEEP": "0",
+                    "CI_MAIN_STATUS_STRICT": "1",   # the tests below read the strict gate; the soft one (a red main only warns, dotfiles and agent-kit) is in tests/ci-main-status/test_soft_main.py
                     "XDG_STATE_HOME": str(t / "state"),   # the hidden-red cache and the logs land here, never in the real state folder
                     "CI_MAIN_STATUS_HIDDEN_LOG": str(t / "hidden-red.jsonl")}   # grandfather every commit by default: a test of the hidden-red rule sets an earlier one
         for name in ("GH_CALLER", "GH_URGENT"):   # each test sets these itself; an inherited value must not leak in
