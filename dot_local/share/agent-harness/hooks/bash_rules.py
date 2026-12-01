@@ -422,16 +422,10 @@ def _exec_words(name, rest, k):
 
 def _wrapper_cwd(name, options, cwd, home):
     """The directory a wrapper's own options move the command to: `env -C DIR` / `--chdir DIR` and `sudo -D DIR` / `--chdir DIR`; None when DIR cannot be known, `cwd` when there is none."""
-    flags = {"env": ("-C", "--chdir"), "sudo": ("-D", "--chdir")}.get(name)
-    if not flags:
+    if name not in ("env", "sudo"):
         return cwd
-    for k, word in enumerate(options):
-        if word in flags and k + 1 < len(options):
-            return _resolve(options[k + 1], cwd, home)
-        for flag in flags:
-            if flag.startswith("--") and word.startswith(flag + "="):
-                return _resolve(word[len(flag) + 1:], cwd, home)
-    return cwd
+    where = normalise([(name, "")], options).value("chdir")
+    return _resolve(where, cwd, home) if where else cwd
 
 
 class Walk:
@@ -718,6 +712,8 @@ FLAG_ROWS = {
     ("find", ""): "H:,L:,P:,x:,s:,E:,X:,D:=,O:=",  # find and bfs: the options that may come before the roots (the rest are expression primaries)
     # fd and rg are listed in full, value flags and the others, from `rg --help` (ripgrep 14.1.1) and fd's src/cli.rs (v10.5.2), because the home-search rule fails closed on a flag it does not
     # know: a value flag it did not know would hand its value to the pattern or the root slot. `-x`/`-X` run a command and take the rest of the words (the walker reads that command).
+    ("env", ""): "C:chdir=,u:unset=,i:ignore-environment,0:null,S:split-string=,v:debug",  # only chdir is read (the directory the command runs in); the rest keep the options before it from hiding it
+    ("sudo", ""): "D:chdir=,u:user=,g:group=,E:preserve-env,H:set-home,i:login,s:shell,n:non-interactive,b:background,k:reset-timestamp,P:preserve-groups,A:askpass,S:stdin,h:host=",
     ("fd", ""): ("H:hidden,no-hidden,I:no-ignore,ignore,no-ignore-vcs,ignore-vcs,no-require-git,require-git,no-ignore-parent,ignore-parent,no-global-ignore-file,u:unrestricted,s:case-sensitive,i:ignore-case,"
                  "g:glob,regex,F:fixed-strings,literal,exact,a:absolute-path,relative-path,l:list-details,L:follow,dereference,no-follow,p:full-path,0:print0,prune,q:quiet,has-results,1:max-one-result,show-errors,"
                  "one-file-system,mount,xdev,h:help,V:version,x:exec,X:exec-batch,strip-cwd-prefix?,gen-completions?,hyperlink?,hyper?,"
@@ -1508,7 +1504,7 @@ def _search_read(key, argv):
         roots = read.positional if read.has("regexp") or read.has("file") or read.has("files") else read.positional[1:]
         return SearchRead(roots, not read.unknown, read.has("help") or read.has("version") or read.has("type-list") or read.has("pcre2-version") or read.has("generate"), read.has("files"))
     if key == "fd":
-        cut = next((k for k, w in enumerate(args) if w in ("-x", "-X", "--exec", "--exec-batch") or w.startswith(("--exec=", "--exec-batch="))), len(args))
+        cut = next((k for k, w in enumerate(args) if {"exec", "exec-batch"} & set(normalise([("fd", "")], [w]).names())), len(args))
         read = normalise([("fd", "")], args[:cut])  # what follows -x / -X is the command fd runs, which the walker reads on its own
         return SearchRead(read.positional[1:] + read.values("search-path") + read.values("base-directory"), not read.unknown, read.has("help") or read.has("version") or read.has("gen-completions"))
     roots = []  # find, bfs: some options, then the roots, then the expression (`-name`, `(`, `!`, ...)
