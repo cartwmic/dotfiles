@@ -1,6 +1,7 @@
 """Tests for work-mac-instances.sh: a scratch HOME, the real chezmoi and real git (a local bare remote as the dotfiles upstream), a stub launchctl.
 Nothing here touches the real home, a real chezmoi state, launchd, 1Password or the network. Run: python3 -m unittest test_work_mac_instances -v
 WORK_MAC_SCRIPT=/path overrides the script under test (mutate.py uses it); DOTFILES_SRC is a checkout that has the work coordinator instance."""
+import atexit
 import hashlib
 import os
 import shutil
@@ -49,6 +50,43 @@ def write_exec(path, text):
     path.chmod(0o755)
 
 
+_PROTO = []
+
+
+def prototype():
+    """Build the seed repository, its bare remote and a clone of it once; every test copies them (see make_source)."""
+    if _PROTO:
+        return _PROTO[0]
+    base = Path(os.path.realpath(tempfile.mkdtemp(prefix="wmi-proto.")))
+    atexit.register(shutil.rmtree, base, True)
+    (base / "gitconfig").write_text("")
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=str(base / "gitconfig"), GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com", GIT_TERMINAL_PROMPT="0")
+
+    def git(*args, cwd):
+        subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True, env=env)
+    seed = base / "seed"
+    (seed / "dot_local/share/instances").mkdir(parents=True)
+    shutil.copytree(DOTFILES / "dot_local/share/instances/launchd", seed / "dot_local/share/instances/launchd")
+    shutil.copytree(DOTFILES / ".chezmoitemplates", seed / ".chezmoitemplates")
+    (seed / "dot_local/user_scripts").mkdir(parents=True)
+    shutil.copy(DOTFILES / "dot_local/user_scripts/executable_instances_reconcile.sh", seed / "dot_local/user_scripts/")
+    shutil.copy(DOTFILES / "run_after_75_instances_reconcile.sh.tmpl", seed)
+    shutil.copy(DOTFILES / ".chezmoiignore", seed)
+    (seed / "dot_decoy").write_text("decoy\n")  # a file that a full apply would create; the script must never apply it
+    write_exec(seed / "run_after_99_decoy.sh", '#!/bin/sh\necho ran > "$HOME/DECOY_RAN"\n')
+    write_exec(seed / ".install-password-manager.sh", '#!/bin/sh\npwd > "$STUB_DIR/HOOK_PWD"\n')
+    write_exec(seed / "other-hook.sh", '#!/bin/sh\npwd > "$STUB_DIR/HOOK_PWD"\n')
+    git("init", "-q", "-b", "main", cwd=seed)
+    git("add", "-A", cwd=seed)
+    git("commit", "-q", "-m", "seed", cwd=seed)
+    git("init", "-q", "--bare", "-b", "main", str(base / "remote.git"), cwd=base)
+    git("push", "-q", str(base / "remote.git"), "main", cwd=seed)
+    git("clone", "-q", str(base / "remote.git"), str(base / "source"), cwd=base)
+    _PROTO.append(base)
+    return base
+
+
 @unittest.skipUnless(sys.platform == "darwin" and REAL_CHEZMOI and shutil.which("git"), "needs macOS, chezmoi and git")
 class WorkMacTestCase(unittest.TestCase):
     def setUp(self):
@@ -85,25 +123,14 @@ class WorkMacTestCase(unittest.TestCase):
         return subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True, env=self.genv).stdout.strip()
 
     def make_source(self):
-        seed = self.base / "seed"
-        (seed / "dot_local/share/instances").mkdir(parents=True)
-        shutil.copytree(DOTFILES / "dot_local/share/instances/launchd", seed / "dot_local/share/instances/launchd")
-        shutil.copytree(DOTFILES / ".chezmoitemplates", seed / ".chezmoitemplates")
-        (seed / "dot_local/user_scripts").mkdir(parents=True)
-        shutil.copy(DOTFILES / "dot_local/user_scripts/executable_instances_reconcile.sh", seed / "dot_local/user_scripts/")
-        shutil.copy(DOTFILES / "run_after_75_instances_reconcile.sh.tmpl", seed)
-        shutil.copy(DOTFILES / ".chezmoiignore", seed)
-        (seed / "dot_decoy").write_text("decoy\n")  # a file that a full apply would create; the script must never apply it
-        write_exec(seed / "run_after_99_decoy.sh", '#!/bin/sh\necho ran > "$HOME/DECOY_RAN"\n')
-        write_exec(seed / ".install-password-manager.sh", '#!/bin/sh\npwd > "$STUB_DIR/HOOK_PWD"\n')
-        write_exec(seed / "other-hook.sh", '#!/bin/sh\npwd > "$STUB_DIR/HOOK_PWD"\n')
-        self.git("init", "-q", "-b", "main", cwd=seed)
-        self.git("add", "-A", cwd=seed)
-        self.git("commit", "-q", "-m", "seed", cwd=seed)
-        self.git("init", "-q", "--bare", "-b", "main", str(self.remote), cwd=self.base)
-        self.git("push", "-q", str(self.remote), "main", cwd=seed)
+        """The dotfiles source (a clone of a bare remote that holds one seed commit). Built once per process, then copied for each test: the copy
+        is byte for byte what `git init`, `add`, `commit`, `push` and `clone` made, and costs a file copy instead of seven git processes."""
+        proto = prototype()
+        shutil.copytree(proto / "remote.git", self.remote, symlinks=True)
         self.source.parent.mkdir(parents=True, exist_ok=True)
-        self.git("clone", "-q", str(self.remote), str(self.source), cwd=self.base)
+        shutil.copytree(proto / "source", self.source, symlinks=True)
+        cfg = self.source / ".git/config"
+        cfg.write_text(cfg.read_text().replace(str(proto / "remote.git"), str(self.remote)))
 
     def make_coordinator(self, path, git=True, main=True):
         (path / "src/coordinatord").mkdir(parents=True)
