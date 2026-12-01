@@ -265,9 +265,9 @@ class RefusalAndPastMistakeTest(Base):
         # verify, and the old helper removes it because its repo copy is at this run's base. The same scenario as the le-verify-clean test above.
         base = self.make_run_repo()
         text = OLD_HELPER.read_text()
-        self.assertEqual(sum(line.startswith("W=/home/cartwmic/") for line in text.splitlines()), 1)
+        self.assertEqual(sum(line.startswith("W=/home/user/") for line in text.splitlines()), 1)
         old = self.run_dir / "old-helper.sh"
-        old.write_text("".join("W=%s\n" % self.run_dir if line.startswith("W=/home/cartwmic/") else line + "\n" for line in text.splitlines()))
+        old.write_text("".join("W=%s\n" % self.run_dir if line.startswith("W=/home/user/") else line + "\n" for line in text.splitlines()))
         decoy, code, err = self.run_while_another_run_makes_a_folder(["bash", str(old), "verify.json"], base)
         self.assertEqual(code, 0, err)
         self.assertFalse(decoy.exists(), "the old helper no longer deletes another run's folder, so the guard test above proves nothing")

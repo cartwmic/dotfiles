@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 import proof as p
 
-QUESTION = Path('/Users/cartwmic/.pi/agent/npm/node_modules/@juicesharp/rpiv-ask-user-question')
+QUESTION = Path('/Users/user/.pi/agent/npm/node_modules/@juicesharp/rpiv-ask-user-question')
 A = 'SELECTIVE current A\n  exact\tindent'
 B = 'SELECTIVE superseded B'
 C = 'SELECTIVE latest C\n  exact\tindent'

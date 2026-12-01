@@ -28,7 +28,7 @@ SCRATCH_HOME = tempfile.mkdtemp(prefix="bash-rules-home-")
 atexit.register(shutil.rmtree, SCRATCH_HOME, ignore_errors=True)
 
 HOMELAB = "kubernetes-admin@kubernetes"
-KUBE = {"/kc/homelab": "current-context: %s\n" % HOMELAB, "/kc/other": "apiVersion: v1\ncurrent-context: axon-aks-prod\n",
+KUBE = {"/kc/homelab": "current-context: %s\n" % HOMELAB, "/kc/other": "apiVersion: v1\ncurrent-context: example-context\n",
         "/kc/none": "apiVersion: v1\ncontexts: []\n"}
 
 
@@ -137,15 +137,15 @@ class Kube(unittest.TestCase):
         self.assertIn(HOMELAB, message)
 
     def test_a_context_flag_naming_another_cluster(self):
-        for text in ["kubectl --context axon-aks-prod get pods", "kubectl --context=axon-aks-prod get pods",
-                     "timeout 20 kubectl -n x --context axon-aks-prod get jobs", "helm --kube-context axon-aks-prod list",
-                     "helm --kube-context=axon-aks-prod list -A", "k9s --context axon-aks-prod", "sudo -u root kubectl --context a get no",
+        for text in ["kubectl --context example-context get pods", "kubectl --context=example-context get pods",
+                     "timeout 20 kubectl -n x --context example-context get jobs", "helm --kube-context example-context list",
+                     "helm --kube-context=example-context list -A", "k9s --context example-context", "sudo -u root kubectl --context a get no",
                      "sh -c 'kubectl --context a get no'", "env FOO=1 kubectl --context a get no"]:
             with self.subTest(text=text):
                 self.refused(text, env={"KUBECONFIG": "/kc/homelab"})
 
     def test_switching_context(self):
-        for text in ["kubectl config use-context axon-aks-prod", "kubectx axon-aks-prod", "kubectx -"]:
+        for text in ["kubectl config use-context example-context", "kubectx example-context", "kubectx -"]:
             with self.subTest(text=text):
                 self.refused(text, env={"KUBECONFIG": "/kc/homelab"})
 
@@ -195,7 +195,7 @@ class Kube(unittest.TestCase):
 
     def test_the_work_profile_and_no_profile_do_not_run_it(self):
         for profile in ("axon-work-computer", None):
-            self.assertIsNone(check("kubectl --context axon-aks-prod get pods", profile=profile, env={"KUBECONFIG": "/kc/other"}))
+            self.assertIsNone(check("kubectl --context example-context get pods", profile=profile, env={"KUBECONFIG": "/kc/other"}))
             self.assertIsNone(check("kubectl get pods", profile=profile, env={"KUBECONFIG": "/kc/other"}))
 
 
@@ -1334,17 +1334,17 @@ class HeavyOutsideThePod(unittest.TestCase):
 class LiveGit(unittest.TestCase):
     """Git that changes the live coordinator checkout (the daemon runs from it) is refused on every profile; reads, fetch, the deploy's
     `merge --ff-only <sha>`, the `reset --keep <sha>` rollback and worktrees are not. HOME comes from the Context, not the test machine."""
-    LIVE = "/home/cartwmic/git/coordinator"
+    LIVE = "/home/user/git/coordinator"
     SHA = "0123456789abcdef0123456789abcdef01234567"
-    HOME = {"HOME": "/home/cartwmic"}
+    HOME = {"HOME": "/home/user"}
 
-    def live(self, text, cwd="/home/cartwmic/tmp-home/x", **kw):
+    def live(self, text, cwd="/home/user/tmp-home/x", **kw):
         return check(text, env=self.HOME, cwd=cwd, **kw)
 
     REFUSED = [
         # the real 2026-11-16 command, in each form the live checkout can be reached
-        ("cd /home/cartwmic/git/coordinator && git merge origin/main", "git merge"),
-        ("git -C /home/cartwmic/git/coordinator merge origin/main", "git merge"),
+        ("cd /home/user/git/coordinator && git merge origin/main", "git merge"),
+        ("git -C /home/user/git/coordinator merge origin/main", "git merge"),
         ("cd ~/git/coordinator && git merge origin/main", "git merge"),
         ("cd $HOME/git/coordinator && git merge origin/main", "git merge"),
         ('cd "$HOME/git/coordinator" && git merge origin/main', "git merge"),
@@ -1472,7 +1472,7 @@ class LiveGit(unittest.TestCase):
         "cd ~/tmp-home/x && git merge origin/main",
         "cd ~/tmp-home/x && git reset --hard origin/main",
         "git -C ~/tmp-home/x checkout feat/y",
-        "git -C /home/cartwmic/tmp-home/x commit -m x",
+        "git -C /home/user/tmp-home/x commit -m x",
         "cd ~/git/coordinator-notes && git commit -m x",
         "cd ~/git/coordinator.old && git checkout x",
         "cd ~/git && git -C other pull",
@@ -1513,7 +1513,7 @@ class LiveGit(unittest.TestCase):
                 self.assertIsNone(self.live(text, cwd=self.LIVE))
 
     def test_leaving_the_live_checkout_is_not_refused(self):
-        for text in ["cd ~/tmp-home/x && git commit -m x", "git -C /home/cartwmic/tmp-home/x reset --hard", 'cd "$WT" && git commit -m x',
+        for text in ["cd ~/tmp-home/x && git commit -m x", "git -C /home/user/tmp-home/x reset --hard", 'cd "$WT" && git commit -m x',
                      "cd ~/tmp-home/x && gh pr checkout 438",
                      "cd ~/tmp-home/x && git merge origin/main"]:
             with self.subTest(text=text):
@@ -1524,7 +1524,7 @@ class LiveGit(unittest.TestCase):
         self.assertTrue(self.live("cd ~/tmp-home/x && cd ~/git/coordinator && echo `git merge origin/main`"))
         self.assertTrue(self.live("echo $(cd ~/git/coordinator && git merge origin/main)"))
         self.assertIsNone(self.live("cd ~/git/coordinator && cd ~/tmp-home/x && x=$(git commit -m x)"))
-        self.assertIsNone(self.live("x=$(git commit -m x) && cd ~/git/coordinator", cwd="/home/cartwmic/tmp-home/x"))
+        self.assertIsNone(self.live("x=$(git commit -m x) && cd ~/git/coordinator", cwd="/home/user/tmp-home/x"))
 
     def test_every_profile_and_no_profile_run_it(self):
         for profile in ("personal", "axon-work-computer", None):
@@ -1535,7 +1535,7 @@ class LiveGit(unittest.TestCase):
     def test_home_comes_from_the_context_not_the_test_machine(self):
         text = "cd ~/git/coordinator && git merge origin/main"
         self.assertTrue(check(text, env={"HOME": "/Users/mac"}, cwd="/x"))
-        self.assertIsNone(check("cd /home/cartwmic/git/coordinator && git merge origin/main", env={"HOME": "/Users/mac"}, cwd="/x"))
+        self.assertIsNone(check("cd /home/user/git/coordinator && git merge origin/main", env={"HOME": "/Users/mac"}, cwd="/x"))
         self.assertTrue(check("cd /Users/mac/git/coordinator && git merge origin/main", env={"HOME": "/Users/mac"}, cwd="/x"))
         self.assertTrue(check("git -C $HOME/git/coordinator merge origin/main", env={"HOME": "/Users/mac"}, cwd="/x"))
 
@@ -1558,9 +1558,9 @@ class Stash(unittest.TestCase):
         "git -C ~/tmp-home/x stash push -m x",
         "git -C ~/git/coordinator stash pop",
         "git -C ~/git/coordinator stash -Z",  # an unknown flag on a write: the stash rule answers before the flag table
-        "git -C/home/cartwmic/tmp-home/x stash pop",
+        "git -C/home/user/tmp-home/x stash pop",
         "git --no-pager -C ~/tmp-home/x stash pop",
-        "git --git-dir=/home/cartwmic/tmp-home/x/.git stash pop",
+        "git --git-dir=/home/user/tmp-home/x/.git stash pop",
         "git -c a=b stash",
         "git --foo stash pop",
         "cd ~/tmp-home/x && git stash pop",
@@ -1587,7 +1587,7 @@ class Stash(unittest.TestCase):
         "echo git stash pop",  # a word, not a command
     ]
     PROFILES = [{"profile": "personal"}, {"profile": "axon-work-computer"}, {"profile": "personal", "container": True}]
-    WORKTREE = {"cwd": "/home/cartwmic/tmp-home/x", "env": {"HOME": "/home/cartwmic"}}
+    WORKTREE = {"cwd": "/home/user/tmp-home/x", "env": {"HOME": "/home/user"}}
 
     def stash_refusal(self, text, **kw):
         return bash_rules.refusal(text, bash_rules.Context(**dict(ctx(**dict(self.WORKTREE, **kw))._asdict(), platform="linux")))
@@ -1612,7 +1612,7 @@ class Stash(unittest.TestCase):
         self.assertIn("`git stash list` and `git stash show` are allowed", message)
 
     def test_the_live_checkout_gets_the_same_refusal(self):
-        message = check("cd ~/git/coordinator && git stash pop", env={"HOME": "/home/cartwmic"}, cwd="/x")
+        message = check("cd ~/git/coordinator && git stash pop", env={"HOME": "/home/user"}, cwd="/x")
         self.assertIn("`git stash` is refused in agent sessions", message)
         self.assertNotIn("live coordinator checkout", message)
 
@@ -1624,10 +1624,10 @@ class Credential(unittest.TestCase):
 
     REFUSED = [
         'cat ~/.config/rustdesk/RustDesk.toml | sed -E "s/(password|salt|enc_id|key_pair|id) *=.*/\\1 = <hidden>/" | head -20',
-        'sed -E "s/(password|key)( *=).*/\\1\\2 <hidden>/" ~/.config/rustdesk/peers/74320507.toml | head -30',
-        "sed -E 's/(password|key|id)[^=]*=.*/\\1 = <redacted>/I' ~/.config/rustdesk/peers/1171670957.toml | head -50",
+        'sed -E "s/(password|key)( *=).*/\\1\\2 <hidden>/" ~/.config/rustdesk/peers/12345678.toml | head -30',
+        "sed -E 's/(password|key|id)[^=]*=.*/\\1 = <redacted>/I' ~/.config/rustdesk/peers/1234567890.toml | head -50",
         'grep -i -E "keyboard|view_style" ~/.config/rustdesk/*.toml 2>/dev/null | grep -v -i -E "password|key_pair|enc_id" | head',
-        'grep -n -E "^\\[|^[a-z_]+ *=" ~/.config/rustdesk/peers/1171670957.toml | grep -v -i -E "password|key" | head -30',
+        'grep -n -E "^\\[|^[a-z_]+ *=" ~/.config/rustdesk/peers/1234567890.toml | grep -v -i -E "password|key" | head -30',
         "grep -i keyboard ~/.config/rustdesk/RustDesk2.toml",
         # other readers, other credential files, other ways to name the path
         "cat ~/.config/rclone/rclone.conf",
@@ -2149,7 +2149,7 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.run_hook("docker run alpine").returncode, 0)
         self.assertEqual(self.run_hook("docker ps", profile="personal").returncode, 0)
 
-    def run_fixture(self, name, home="/home/cartwmic", profile=None):
+    def run_fixture(self, name, home="/home/user", profile=None):
         payload = json.loads((Path(__file__).parent / "fixtures" / name).read_text())
         env = {k: v for k, v in os.environ.items() if k != "AGENT_HARNESS_PROFILE"}
         env["HOME"] = home
@@ -2181,7 +2181,7 @@ class Hook(unittest.TestCase):
 
     def test_the_fixture_home_decides_not_the_machine_it_runs_on(self):
         run = self.run_fixture("live-git-merge-cd.json", home="/Users/mac")
-        self.assertEqual(run.returncode, 0)  # that command names /home/cartwmic/git/coordinator, which is no checkout of /Users/mac
+        self.assertEqual(run.returncode, 0)  # that command names /home/user/git/coordinator, which is no checkout of /Users/mac
 
     def test_the_real_rustdesk_commands_are_refused_through_the_real_script(self):
         """2026-11-16 (retro proposal 10): agents printed RustDesk key and password bytes after a line-regex redaction. The fixtures hold the

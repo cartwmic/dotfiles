@@ -26,6 +26,19 @@ FIXTURE = (Path(__file__).parent / "settings.live-shape.json").read_text()
 OURS = ("claude-hub", "codex-hub")
 DARWIN = sys.platform == "darwin"  # the hub is gated to macOS; the chezmoi OS cannot be faked, so "on" and "off" run on macOS only
 on_mac = unittest.skipUnless(DARWIN, "the T3 hub is gated to personal macOS")
+
+
+def hard_coded(path, pattern):
+    """A value a template hard-codes (a real internal host, a 1Password reference), read from the template itself so this public test holds no copy of it."""
+    return re.search(pattern, (REPO / path).read_text()).group(1)
+
+
+HUB_URL = hard_coded("dot_t3/private_userdata/modify_settings.json.tmpl", r'"ANTHROPIC_BASE_URL" "value" "(https://[^"]+)"')
+assert re.fullmatch(r"https://[a-z0-9.-]+", HUB_URL), "the template's hub URL changed shape"
+CLAUDE_REF = hard_coded("dot_claude/modify_settings.json.tmpl", r"op_read_cached\.sh '(op://[^'\"]+/laptop-claude-code)'")
+CODEX_REF = hard_coded("dot_codex/modify_private_config.toml.tmpl", r'args = \["(op://[^"]+/laptop-codex)"\]')
+assert re.fullmatch(r"op://[\w-]+/[\w-]+/laptop-claude-code", CLAUDE_REF), "the template's Claude key reference changed shape"
+assert re.fullmatch(r"op://[\w-]+/[\w-]+/laptop-codex", CODEX_REF), "the template's Codex key reference changed shape"
 CLAUDE_FILE = ".config/t3-hub-claude-settings.json"
 TARGETS = (".t3/userdata/settings.json", CLAUDE_FILE, ".codex/config.toml")
 CODEX_VERSION = "9.9.9"
@@ -201,7 +214,7 @@ class SettingsScriptTest(unittest.TestCase):
         home = str(self.env.home)
         self.assertEqual(inst["claude-hub"], {
             "driver": "claudeAgent", "displayName": "Claude (hub)", "enabled": True,
-            "environment": [{"name": "ANTHROPIC_BASE_URL", "value": "https://cliproxy.internal.cartwmic.com", "sensitive": False},
+            "environment": [{"name": "ANTHROPIC_BASE_URL", "value": HUB_URL, "sensitive": False},
                             {"name": "ANTHROPIC_API_KEY", "value": "", "sensitive": False}, FIZZY],
             "config": {"launchArgs": "--settings %s/%s" % (home, CLAUDE_FILE)}})
         self.assertEqual(inst["codex-hub"], {
@@ -367,7 +380,7 @@ class ApplyPathTest(unittest.TestCase):
             self.assertEqual(list(settings["providerInstances"]), ["codex", "claudeAgent", "coordinator", *OURS, *SEATS])
             helper = json.loads((env.home / CLAUDE_FILE).read_text())
             self.assertEqual(list(helper), ["apiKeyHelper"])
-            self.assertEqual(helper["apiKeyHelper"], "%s/.local/user_scripts/op_read_cached.sh 'op://developer/tb36gtnaocyezjk3dslomp64he/laptop-claude-code'" % env.home)
+            self.assertEqual(helper["apiKeyHelper"], "%s/.local/user_scripts/op_read_cached.sh '%s'" % (env.home, CLAUDE_REF))
             toml = tomllib.loads(without_codex_guard((env.home / ".codex/config.toml").read_text()))
             self.assertEqual(toml["model"], "gpt-6")
             self.assertNotIn("model_provider", toml)
@@ -375,7 +388,7 @@ class ApplyPathTest(unittest.TestCase):
             self.assertIs(toml["model_providers"]["cliproxy"]["supports_websockets"], True)
             self.assertNotIn("requires_openai_auth", toml["model_providers"]["cliproxy"])
             self.assertNotIn("env_key", toml["model_providers"]["cliproxy"])
-            self.assertEqual(toml["model_providers"]["cliproxy"]["auth"]["args"], ["op://developer/tb36gtnaocyezjk3dslomp64he/laptop-codex"])
+            self.assertEqual(toml["model_providers"]["cliproxy"]["auth"]["args"], [CODEX_REF])
             # A second apply changes nothing.
             before = [Path(t).read_bytes() for t in self.targets(env)]
             env.chezmoi("apply", *self.targets(env))
@@ -764,7 +777,7 @@ class WorkModeTest(unittest.TestCase):
         inst["claudeAgent"]["displayName"] = "Claude"
         inst["coordinator"]["displayName"] = "Claude (coordinator)"
         data["usageLimitSources"] = {"cliproxy-hub": {"kind": "cliproxy", "label": "CLIProxy hub",
-                                                      "url": "https://cliproxy.internal.cartwmic.com", "enabled": True,
+                                                      "url": HUB_URL, "enabled": True,
                                                       "managementKey": "cpa_x"}}
         data["secretProviders"] = {"onepassword": {"kind": "one_password", "label": "1Password", "config": {"account": "my"}}}
         text = json.dumps(data, indent=2)
@@ -1174,7 +1187,7 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
             data["providerInstances"]["claudeAgent"]["displayName"] = "sentinel-display-name"
             data["providerInstances"]["claudeAgent"]["config"] = {"launchArgs": "sentinel-launch-arg"}
             data["usageLimitSources"] = {"cliproxy-hub": {"kind": "cliproxy", "label": "CLIProxy hub",
-                                                          "url": "https://cliproxy.internal.cartwmic.com", "enabled": True,
+                                                          "url": HUB_URL, "enabled": True,
                                                           "managementKey": "cpa_sentinel-key"},
                                           "sentinel-hub": {"kind": "cliproxy", "label": "sentinel", "enabled": True,
                                                            "url": "https://sentinel.example/url"}}

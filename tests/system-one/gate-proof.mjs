@@ -7,8 +7,8 @@ const sourceRoot = fileURLToPath(new URL('../../', import.meta.url));
 
 const profile = process.argv[process.argv.indexOf('--profile') + 1];
 assert.ok(['personal', 'axon-work-computer'].includes(profile), 'explicit supported profile required');
-const piRoot = process.env.PI_ROOT ?? '/Users/cartwmic/.local/share/mise/installs/node/24.18.1/lib/node_modules/@earendil-works/pi-coding-agent';
-const plusRoot = process.env.PI_OPENROUTER_PLUS_ROOT ?? '/Users/cartwmic/.pi/agent/git/github.com/olixis/pi-openrouter-plus';
+const piRoot = process.env.PI_ROOT ?? '/Users/user/.local/share/mise/installs/node/24.18.1/lib/node_modules/@earendil-works/pi-coding-agent';
+const plusRoot = process.env.PI_OPENROUTER_PLUS_ROOT ?? '/Users/user/.pi/agent/git/github.com/olixis/pi-openrouter-plus';
 const load = p => import(pathToFileURL(join(piRoot, p)).href);
 const sandbox = mkdtempSync(join(tmpdir(), 'gate-proof-'));
 const oldHome = process.env.HOME;

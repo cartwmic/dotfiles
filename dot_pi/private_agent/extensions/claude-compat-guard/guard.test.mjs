@@ -110,7 +110,7 @@ test("proxy mode passes the hub origin and an owner-backed direct fallback, with
 	assert.equal(seen.length, 1);
 	assert.equal(seen[0].mode, "proxy");
 	assert.equal(seen[0].origin, HUB_ORIGIN);
-	assert.equal(HUB_ORIGIN, "https://cliproxy.internal.cartwmic.com");
+	assert.match(HUB_ORIGIN, /^https:\/\/[a-z0-9.-]+$/);  // an https origin; the real host stays in load.mjs, not repeated in this public test
 	assert.deepEqual(await seen[0].directAuth(undefined), { apiKey: "sk-ant-oat01-owner" });
 	assert.equal(registrations.length, 1);
 	const key = registrations[0].auth.apiKey;
@@ -147,7 +147,7 @@ test("direct mode never reads the hub key", async () => {
 		ownerWith([], undefined), undefined, { mode: "direct", hubKey: async () => assert.fail("direct mode read the hub key") });
 });
 test("the hub key is a 1Password reference; models.json has no claude-compat key and no proxy provider", () => {
-	assert.equal(HUB_KEY_REF, "op://developer/tb36gtnaocyezjk3dslomp64he/laptop-pi");
+	assert.match(HUB_KEY_REF, /^op:\/\/[\w-]+\/[\w-]+\/laptop-pi$/);  // vault/item/field; the real item stays in load.mjs
 	const template = readFileSync(new URL("../../private_models.json.tmpl", import.meta.url), "utf8");
 	const block = template.slice(template.indexOf('"claude-compat": {'), template.indexOf('"openai-codex"'));
 	assert.ok(block.length > 0);

@@ -22,7 +22,7 @@ Allowed:
             coordinator jobs list
             coordinator jobs remove <JOB_PREFIX...> --words W
             <ledger> approve-schedule <JOB_PREFIX...> --cron C --zone Z --grant 37 --why W      (<ledger> is <state dir>/pane-bin/ledger, in the literal ~ form or under $HOME)
-          <homelab_bot.py> is the literal ~/git/... form, or the same path under the real home directory ($HOME: /home/agent on the pod, /home/cartwmic on omarchy).
+          <homelab_bot.py> is the literal ~/git/... form, or the same path under the real home directory ($HOME: /home/agent on the pod, /home/user on omarchy).
           The command is read as zsh reads it (zsh runs the Bash tool): outside single quotes `$`, a backtick, a backslash and a newline are refused; outside
           any quotes only letters, digits and `_ . / : + % , = - @` are accepted (and a leading `~`), so `; | & < > ( ) { } * ? [ ] ! # ^` and command substitution cannot occur; inside single quotes
           every character but the closing quote is literal and passes (a multi-line chat text with `$` in it); inside double quotes `; | & < >` pass, `$`, backtick, backslash and newline do not.

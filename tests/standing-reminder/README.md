@@ -93,7 +93,7 @@ multiline text, not inferred from events/status. Provider completion depends on
 completed expected tool results, not unconditional ACK responses.
 
 The installed question entry is
-`/Users/cartwmic/.pi/agent/npm/node_modules/@juicesharp/rpiv-ask-user-question/index.ts`.
+`/Users/user/.pi/agent/npm/node_modules/@juicesharp/rpiv-ask-user-question/index.ts`.
 Its version and source-tree fingerprint are printed and checked after the run.
 Question acceptance uses actual PTY key input and returned answer text, not a
 replacement question fixture or per-tab RPC walker. Fixture tools/custom

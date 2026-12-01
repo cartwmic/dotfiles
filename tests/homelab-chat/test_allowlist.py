@@ -16,7 +16,7 @@ import inproc  # noqa: E402  (the hook's later runs call it in this process: tes
 HOOK = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py"
 BOT = "~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
 BOT_ABS = "/home/agent/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"  # the agent-host pod: HOME is /home/agent
-BOT_OMARCHY = "/home/cartwmic/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"  # omarchy: HOME is /home/cartwmic
+BOT_OMARCHY = "/home/user/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"  # omarchy: HOME is /home/user
 BOT_TMP = "/tmp/x/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
 COORDINATOR = "mcp:5496141f-7b8c-4f3c-afd1-d87a70d69c56"  # the omarchy coordinator thread
 DEAD_COORDINATOR = "mcp:00000000-0000-0000-0000-000000000000"  # a coordinator thread that was switched off and left the list: refused like any other thread
@@ -75,10 +75,10 @@ class BashTest(HookCase):
 
     def test_the_absolute_path_is_under_the_real_home_directory(self):
         self.allowed(bash("python3 %s queue" % BOT_ABS), home="/home/agent")
-        self.allowed(bash("python3 %s queue" % BOT_OMARCHY), home="/home/cartwmic")
-        self.denied(bash("python3 %s queue" % BOT_OMARCHY), home="/home/agent")  # no literal /home/cartwmic on the pod
+        self.allowed(bash("python3 %s queue" % BOT_OMARCHY), home="/home/user")
+        self.denied(bash("python3 %s queue" % BOT_OMARCHY), home="/home/agent")  # no literal /home/user on the pod
         self.denied(bash("python3 %s queue" % BOT_TMP), home="/home/agent")
-        self.denied(bash("python3 %s queue" % BOT_TMP), home="/home/cartwmic")
+        self.denied(bash("python3 %s queue" % BOT_TMP), home="/home/user")
 
     def test_readarr_kindle_to_passes_unquoted(self):
         self.allowed(bash("python3 %s readarr kindle --book-id 3474 --to reader@kindle.com" % BOT))
@@ -249,7 +249,7 @@ class ScheduleTest(HookCase):
             with self.subTest(command=command):
                 self.allowed(bash(command), home="/home/agent")
         self.allowed(bash("%s approve-schedule %s --cron c --zone UTC --grant 37 --why w" % (LEDGER_ABS, ID)), home="/home/agent")
-        self.denied(bash("%s approve-schedule %s --cron c --zone UTC --grant 37 --why w" % (LEDGER_ABS, ID)), home="/home/cartwmic")  # the absolute form is the real home directory's
+        self.denied(bash("%s approve-schedule %s --cron c --zone UTC --grant 37 --why w" % (LEDGER_ABS, ID)), home="/home/user")  # the absolute form is the real home directory's
         self.allowed(bash("~/.local/share/coordinator-work/pane-bin/ledger approve-schedule %s --cron c --zone UTC --grant 37 --why w" % ID))  # the work Mac's state dir; this file lands on both profiles
 
     def test_a_wake_of_anything_but_this_lead_is_refused(self):
@@ -352,7 +352,7 @@ class OtherToolsTest(HookCase):
 
     def test_everything_else_is_refused(self):
         for tool, args in (("Edit", {"file_path": "/x", "old_string": "a", "new_string": "b"}), ("Write", {"file_path": "/x", "content": "c"}), ("Read", {"file_path": "/etc/passwd"}),
-                           ("Read", {"file_path": "/home/cartwmic/git/coordinator/leads/homelab-chat.md"}), ("Agent", {"prompt": "p"}), ("Grep", {"pattern": "x"}), ("Glob", {"pattern": "*"}),
+                           ("Read", {"file_path": "/home/user/git/coordinator/leads/homelab-chat.md"}), ("Agent", {"prompt": "p"}), ("Grep", {"pattern": "x"}), ("Glob", {"pattern": "*"}),
                            ("Skill", {"skill": "x"}), ("NotebookEdit", {}), ("TodoWrite", {}), ("Monitor", {}), ("Workflow", {}), ("AskUserQuestion", {}), ("SomethingNew", {}),
                            ("mcp__t3-code__delegate_task", {"task": "t"}), ("mcp__t3-code__schedule_task", {}), ("mcp__t3-code__t3_thread_launch", {}), ("mcp__t3-code__create_threads", {}),
                            ("mcp__t3-code__t3_thread_read", {"threadId": COORDINATOR}), ("mcp__t3-code__t3_thread_list", {}), ("mcp__t3-code__task_cancel", {}),
