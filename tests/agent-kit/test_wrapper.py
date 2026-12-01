@@ -234,7 +234,7 @@ class WrapperSweepGateTest(unittest.TestCase):
         round_dir = self.traces / "emitted/review/item#1/round-1"
         round_dir.mkdir(parents=True)
         (round_dir / "findings.json").write_text(json.dumps({"findings": [
-            {"id": "old-form", "sweep": {"pattern": "tool --legacy-run", "paths": ["*.md"]}}]}))
+            {"id": "old-form", "sweep": {"pattern": "tool --legacy-run", "paths": ["*.md"], "scope": "repo"}}]}))
 
     def git(self, *args):
         done = subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, text=True, timeout=30)
@@ -286,6 +286,14 @@ class WrapperSweepGateTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("b.md:1:", r.stderr)
         self.assertIsNone(self.rig.ran())
+
+    def test_a_check_that_crashes_is_not_a_refusal(self):
+        (self.rig.home / ".local/share/agent-harness/bin/disposition-check").write_text("#!/bin/sh\necho 'Traceback (most recent call last):' >&2\nexit 1\n")
+        r = self.record(self.partial)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("could not run", r.stderr)
+        self.assertNotIn("not recorded", r.stderr)
+        self.assertIsNotNone(self.rig.ran())
 
     def test_a_disposition_that_is_not_fixed_is_not_swept(self):
         self.assertEqual(self.record(None, outcome="rejected").returncode, 0)

@@ -78,9 +78,9 @@ fi
 # A fixed disposition is checked against the reviewer's sweep before it is written: `review record disposition --outcome fixed [--sha S]` runs
 # disposition-check --sweep-only, which searches the whole class the finding names at S, or with no --sha at the head of the pull request the item
 # names (an artifact-only fix has no commit; the working directory may be on main) (findings-contract.md "sweep"), and a fix that left some
-# of it behind is refused here, with the lines, instead of one review round later. Only a match (exit 1) refuses: a check that cannot run (exit 2:
-# the sha is not in the working directory's repo, no saved return) warns and records as before, since the re-review run of disposition-check still
-# sees it. The repo is DISPOSITION_CHECK_REPO, else the working directory. DISPOSITION_CHECK_SWEEP=off skips the search (break-glass; logged).
+# of it behind is refused here, with the lines, instead of one review round later. Only a finished search that found lines the change owns
+# (exit 10, its own code) refuses; every other result, a crash (exit 1) included, warns and records as before, since the re-review run of
+# disposition-check still sees it. A finding with a sweep of scope `change` is refused only for lines in files the pull request touches. The repo is DISPOSITION_CHECK_REPO, else the working directory. DISPOSITION_CHECK_SWEEP=off skips the search (break-glass; logged).
 if [ "$1" = review ] && [ "$2" = record ] && [ "$3" = disposition ]; then
   d_item=; d_finding=; d_outcome=; d_sha=; d_prev=
   for d_arg in "$@"; do
@@ -103,7 +103,7 @@ if [ "$1" = review ] && [ "$2" = record ] && [ "$3" = disposition ]; then
   if [ "$d_outcome" = fixed ] && [ -n "$d_item" ] && [ -n "$d_finding" ] && [ -x "$d_check" ] && [ -d "$d_dir" ]; then
     "$d_check" --sweep-only --item-dir "$d_dir" --finding "$d_finding" ${d_sha:+--head "$d_sha"} --repo "${DISPOSITION_CHECK_REPO:-.}"
     d_status=$?
-    if [ "$d_status" -eq 1 ]; then
+    if [ "$d_status" -eq 10 ]; then
       echo "agent-traces: the disposition was not recorded: the fix leaves its class behind. Fix every line above, then record it again." >&2
       exit 1
     fi

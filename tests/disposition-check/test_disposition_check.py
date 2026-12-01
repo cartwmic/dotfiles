@@ -528,6 +528,11 @@ class Sweep(Scratch):
         (self.repo / "tests/x/test_a.py").write_text('"""Run: %s"""\n' % self.NEW)
         self.git("commit", "-qam", "fix the rest of the class")
         self.head = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("checkout", "-q", "-b", "touching", self.base)
+        (self.repo / "tests/x/test_a.py").write_text('"""Run: %s"""\n# edited, the old form stays\n' % self.OLD)
+        self.git("commit", "-qam", "edit the file but leave the old form in it")
+        self.touching = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("checkout", "-q", "--detach", self.head)
         self.item = Path(self.tmp) / "item#1"
         (self.item / "round-1").mkdir(parents=True)
 
@@ -537,7 +542,8 @@ class Sweep(Scratch):
         (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings_schema": 1, "findings": [body]}))
 
     def sweep(self, **kw):
-        sweep = {"pattern": "tool --legacy-run [^ ]+", "paths": ["docs", "tests", ":!tests/x/guard.py"]}
+        # scope "repo": the change itself makes the old form wrong wherever it stands, so untouched files count too
+        sweep = {"pattern": "tool --legacy-run [^ ]+", "paths": ["docs", "tests", ":!tests/x/guard.py"], "scope": "repo"}
         sweep.update(kw)
         return sweep
 
@@ -547,7 +553,7 @@ class Sweep(Scratch):
         return str(path)
 
     def check(self, head, *extra):
-        return self.run_check("--head", head, "--repo", str(self.repo), *extra, self.log_fixed())
+        return self.run_check("--head", head, "--base", self.base, "--repo", str(self.repo), *extra, self.log_fixed())
 
     def test_a_fix_that_left_the_class_behind_is_refused_with_the_search_and_its_lines(self):
         self.return_with(sweep=self.sweep())
@@ -587,16 +593,25 @@ class Sweep(Scratch):
         log.write_text(disposition("r1.docs-name-old-form", outcome="rejected", reason="out of scope") + "\n")
         self.assertEqual(self.run_check("--head", self.partial, "--repo", str(self.repo), str(log)).returncode, 0)
 
-    def test_a_search_that_cannot_run_exits_1_naming_git(self):
+    def test_a_search_that_cannot_run_warns_and_refuses_nothing_at_re_review_too(self):
         self.return_with(sweep=self.sweep(pattern="("))
         out = self.check(self.partial)
-        self.assertEqual(out.returncode, 1, out.stderr)
-        self.assertIn("the sweep could not run", out.stderr)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("the sweep could not run, so nothing is refused", out.stderr)
+        self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-not-run"])
+
+    def test_a_search_that_cannot_run_warns_the_same_way_in_sweep_only(self):
+        self.return_with(sweep=self.sweep(pattern="("))
+        out = self.run_check("--sweep-only", "--item-dir", str(self.item), "--finding", "r1.docs-name-old-form", "--repo", str(self.repo),
+                             "--base", self.base, "--head", self.partial)
+        self.assertEqual(out.returncode, 2, out.stderr)  # not run: never the refusal's 10, never a crash's 1
+        self.assertIn("the sweep could not run, so nothing is refused", out.stderr)
+        self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-not-run"])
 
     def test_sweep_only_checks_one_finding_before_its_disposition_is_written(self):
         self.return_with(sweep=self.sweep())
-        args = ("--sweep-only", "--item-dir", str(self.item), "--finding", "r1.docs-name-old-form", "--repo", str(self.repo))
-        self.assertEqual(self.run_check(*args, "--head", self.partial).returncode, 1)
+        args = ("--sweep-only", "--item-dir", str(self.item), "--finding", "r1.docs-name-old-form", "--repo", str(self.repo), "--base", self.base)
+        self.assertEqual(self.run_check(*args, "--head", self.partial).returncode, 10)  # its own code: a crash exits 1 and never reads as this
         self.assertEqual(self.run_check(*args, "--head", self.head).returncode, 0)
         self.assertEqual(self.run_check("--sweep-only", "--head", self.head).returncode, 2)
 
@@ -607,6 +622,72 @@ class Sweep(Scratch):
                               capture_output=True, text=True, timeout=30, env=env)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-skipped"])
+
+    def test_by_default_old_matches_in_files_the_change_never_touched_are_reported_not_refused(self):
+        self.return_with(sweep=self.sweep(scope="change"))
+        out = self.check(self.partial)  # partial touches docs/a.md only; tests/x/test_a.py held the old form before the change
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("reported, not refused", out.stderr)
+        self.assertIn("tests/x/test_a.py:1:", out.stderr)
+        self.assertEqual(self.run_records()[0]["outcome"], "sweep-pass")
+        self.assertEqual(self.run_records()[0]["outside"], 1)
+
+    def test_by_default_a_match_left_in_a_file_the_change_touched_is_refused(self):
+        self.return_with(sweep=self.sweep(scope="change"))
+        out = self.check(self.touching)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("its sweep still finds 1 line(s)", out.stderr)  # test_a.py; docs/a.md is untouched and only reported
+        self.assertIn("tests/x/test_a.py:1:", out.stderr)
+
+    def test_scope_repo_refuses_the_same_old_match_in_a_file_the_change_never_touched(self):
+        self.return_with(sweep=self.sweep(scope="repo"))
+        self.assertEqual(self.check(self.partial).returncode, 1)
+
+    def test_no_scope_means_change(self):
+        sweep = self.sweep()
+        del sweep["scope"]
+        self.return_with(sweep=sweep)
+        self.assertEqual(self.check(self.partial).returncode, 0)
+
+    def test_an_unknown_scope_is_malformed_and_not_run(self):
+        self.return_with(sweep=self.sweep(scope="everywhere"))
+        out = self.check(self.partial)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("is not {", out.stderr)
+
+    def fake_git_that_hangs(self):
+        bin_dir = Path(self.tmp) / "hang"
+        bin_dir.mkdir()
+        (bin_dir / "git").write_text("#!/bin/sh\nexec sleep 30\n")
+        (bin_dir / "git").chmod(0o755)
+        return dict(os.environ, DISPOSITION_CHECK_LOG=self.runlog, DISPOSITION_CHECK_GIT_TIMEOUT="1", PATH="%s:%s" % (bin_dir, os.environ["PATH"]))
+
+    def sweep_only_args(self):
+        return [sys.executable, str(SCRIPT), "--sweep-only", "--item-dir", str(self.item), "--finding", "r1.docs-name-old-form",
+                "--repo", str(self.repo), "--head", self.partial]
+
+    def test_a_git_that_hangs_is_not_a_refusal_it_exits_2_and_is_logged_as_not_run(self):
+        self.return_with(sweep=self.sweep())
+        done = subprocess.run(self.sweep_only_args(), capture_output=True, text=True, timeout=60, env=self.fake_git_that_hangs())
+        self.assertEqual(done.returncode, 2, done.stderr)  # not 10 (a refusal) and not 1 (what a crash exits)
+        self.assertNotIn("Traceback", done.stderr)
+        records = self.run_records()
+        self.assertEqual([r["outcome"] for r in records], ["sweep-not-run"])
+        self.assertIn("timed out", records[0]["reason"])
+
+    def test_a_git_that_is_not_there_is_not_a_refusal_either(self):
+        self.return_with(sweep=self.sweep())
+        env = dict(os.environ, DISPOSITION_CHECK_LOG=self.runlog, PATH="/nonexistent")
+        done = subprocess.run(self.sweep_only_args(), capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-not-run"])
+
+    def test_the_break_glass_logs_a_skip_only_for_a_finding_that_has_a_sweep(self):
+        env = dict(os.environ, DISPOSITION_CHECK_LOG=self.runlog, DISPOSITION_CHECK_SWEEP="off")
+        self.return_with()  # no sweep
+        done = subprocess.run([sys.executable, str(SCRIPT), "--head", self.partial, "--repo", str(self.repo), self.log_fixed()], capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.run_records(), [])
 
     def test_every_search_that_ran_is_logged_so_refusals_can_be_counted_against_passes(self):
         self.return_with(sweep=self.sweep())
@@ -636,6 +717,7 @@ class SweepOfPullRequest(Scratch):
         self.git("config", "user.name", "test")
         self.git("remote", "add", "origin", str(remote))
         (self.repo / "a.md").write_text("run: %s\n" % self.OLD)
+        (self.repo / "other.md").write_text("an old doc: %s\n" % self.OLD)  # on main, and the pull request never touches it
         self.git("add", "-A")
         self.git("commit", "-qm", "main still holds the old form")
         self.git("push", "-q", "origin", "main")
@@ -684,8 +766,29 @@ class SweepOfPullRequest(Scratch):
         (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings": [
             {"id": "old", "sweep": {"pattern": "fixed", "paths": ["*.md"]}}]}))  # the head holds `fixed`, so a class it still matches
         out = self.sweep_only()
-        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertEqual(out.returncode, 10, out.stderr)
         self.assertIn("a.md:1:fixed", out.stderr)
+
+    def test_a_match_on_main_in_a_file_the_pull_request_never_touched_is_reported_not_refused(self):
+        (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings": [
+            {"id": "old", "sweep": {"pattern": "tool --legacy-run", "paths": ["*.md"]}}]}))
+        out = self.sweep_only()  # the driver's own fix is whole; other.md held the old form before it
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("other.md:1:", out.stderr)
+        self.assertIn("reported, not refused", out.stderr)
+        self.assertEqual(self.run_records()[0]["outside"], 1)
+
+    def test_the_break_glass_asks_neither_github_nor_the_remote_and_logs_one_skip(self):
+        out = self.sweep_only(DISPOSITION_CHECK_SWEEP="off", FAKE_GH_FAIL="1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-skipped"])
+        (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings": [{"id": "old"}]}))
+        self.run_records_reset()
+        self.assertEqual(self.sweep_only(DISPOSITION_CHECK_SWEEP="off").returncode, 0)
+        self.assertEqual(self.run_records(), [])
+
+    def run_records_reset(self):
+        Path(self.runlog).unlink(missing_ok=True)
 
     def test_what_cannot_be_resolved_exits_2_and_is_logged_as_not_run_with_the_reason(self):
         out = self.sweep_only(FAKE_GH_FAIL="1")
@@ -708,7 +811,7 @@ class SweepOfPullRequest(Scratch):
         reader = self.item / "round-1" / "simplicity"
         reader.mkdir()
         (reader / "findings.json").write_text(json.dumps({"findings": [{"id": "old", "sweep": {"pattern": "fixed", "paths": ["*.md"]}}]}))
-        self.assertEqual(self.sweep_only().returncode, 1)
+        self.assertEqual(self.sweep_only().returncode, 10)
 
 
 if __name__ == "__main__":

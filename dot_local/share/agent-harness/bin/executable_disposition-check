@@ -2,7 +2,7 @@
 """disposition-check: a fixed review disposition names where the fix lives, and the name can be checked.
 
 usage: disposition-check [--head SHA] [--base SHA] [--repo DIR] [--log FILE | --no-log] FILE [FILE ...]
-       disposition-check --sweep-only --item-dir DIR --finding LOGID [--head SHA] [--repo DIR] [--log FILE | --no-log]
+       disposition-check --sweep-only --item-dir DIR --finding LOGID [--head SHA] [--base SHA] [--repo DIR] [--log FILE | --no-log]
 
 A review finding whose fix is an artifact outside the diff (a tracker ticket, a doc, a config change
 elsewhere) was once marked fixed with only a commit sha: the log looked fixed while nothing in it could
@@ -55,12 +55,22 @@ latest disposition is fixed, this check runs that search at --head and refuses t
 The search is read from `round-N/findings.json` beside the log (the finding's log id `rN.<id>` names the round and the
 raw id). It needs --head, so a run without one skips it. A finding with no sweep, or a sweep that is not in the shape
 below, is not swept (the malformed one is warned about). `git grep -n -E <pattern> <head> -- <paths>` is the whole search.
---sweep-only checks one finding at one head, with no log; without --head the head is the pull request's (the item is
+Whose lines count is the sweep's optional `scope`. `change` (the default) refuses only a line in a file the pull request's diff
+touches (`git diff --name-only <base> <head>`; the base is --base, else the merge base with origin/HEAD, origin/main or
+origin/master): the pull request owns what it adds or leaves in its own files, and a match in a file it never touched is
+reported ("reported, not refused"), not refused. `repo` refuses a match in any file, for a defect the change itself makes
+wrong wherever it stands. Only a search that finished and found lines the change owns refuses. Any failure to run it (git
+timed out after DISPOSITION_CHECK_GIT_TIMEOUT seconds, 60 by default; git is missing; the sha or the merge base cannot be
+found) logs sweep-not-run with the reason, says the sweep could not run, and lets the record through.
+--sweep-only checks one finding at one head, with no review log; without --head the head is the pull request's (the item is
 `<repo>#<N>`, and `origin` of --repo must be that repo): a fix recorded with an artifact and no sha has no commit of its own,
 and the working directory's HEAD may be main, which a sweep would wrongly refuse. This is the form `agent-traces review record disposition --outcome fixed`
 runs before the record is written (dot_local/bin/executable_agent-traces.tmpl), so a fix that leaves the class behind is
-refused when it is claimed, not a review round later. DISPOSITION_CHECK_SWEEP=off skips the search (a break-glass for a
-sweep that is itself wrong: name why in the disposition's reason or artifact); each skip is logged.
+refused when it is claimed, not a review round later. --sweep-only exits 0 for a pass, 10 for a refusal and 2 when the search
+could not run; the wrapper refuses on 10 only, so a crash (exit 1 from an uncaught error) can never read as a refusal.
+DISPOSITION_CHECK_SWEEP=off skips the search (a break-glass for a sweep that is itself wrong: name why in the disposition's
+reason or artifact): no `gh`, no fetch and no git search runs, and a finding with a sweep logs one sweep-skipped line (a finding
+without one logs nothing).
 
 Log: every disposition the check passes by mapping a sha that is no longer reachable from the head (with `via`: patch-id or
 content, and for patch-id the `carrier` commit), and every
@@ -69,7 +79,7 @@ fixed disposition it refuses, appends one JSON line to ${XDG_STATE_HOME:-~/.loca
 result). The line holds the time, the outcome (mapped-pass or refused), the item (the folder of the review log),
 the finding, the sha, the head and base, and for a refusal the reason. Counting the two outcomes, and the two `via` values,
 in that file is the measure of the mapping. A sweep adds one line per finding it ran: outcome sweep-refused (with the
-number of matching lines) or sweep-pass, and sweep-skipped for the break-glass; counting sweep-refused against
+number of matching lines) (plus `outside`, the matches reported and not refused) or sweep-pass, sweep-not-run (with the reason) for a search that could not run, and sweep-skipped for the break-glass; counting sweep-refused against
 sweep-pass is the measure of how often a fix left the class behind. It is the same log convention as known-limits-check, the other check in this folder.
 """
 import datetime
@@ -84,7 +94,15 @@ LOG = {"path": None, "off": False}  # set from --log / --no-log in main()
 
 
 def git(repo, *args):
-    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=60)
+    """git -C repo ARGS. A git that hangs past the timeout (60 s; DISPOSITION_CHECK_GIT_TIMEOUT, in seconds) or cannot start is a failed
+    command (exit 124, the reason on stderr), never an exception: a crash exits 1, which is the code a refusal used to have."""
+    cmd = ["git", "-C", repo, *args]
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=float(os.environ.get("DISPOSITION_CHECK_GIT_TIMEOUT") or 60))
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", "git %s timed out" % args[0])
+    except OSError as e:
+        return subprocess.CompletedProcess(cmd, 127, "", "git cannot run: %s" % e)
 
 
 def commit_change_in(repo, sha, tip):
@@ -208,10 +226,12 @@ def sweep_of(item_dir, log_id):
                 continue
             sweep = finding["sweep"]
             paths = sweep.get("paths", []) if isinstance(sweep, dict) else None
+            scope = sweep.get("scope", "change") if isinstance(sweep, dict) else None
             if (not isinstance(sweep, dict) or not isinstance(sweep.get("pattern"), str) or not sweep["pattern"].strip()
-                    or not isinstance(paths, list) or not all(isinstance(p, str) and p for p in paths)):
-                return None, "the sweep of %s in %s is not {\"pattern\": <non-blank string>, \"paths\": [<pathspec>, ...]}, so it is not run" % (log_id, path)
-            return {"pattern": sweep["pattern"], "paths": paths}, ""
+                    or not isinstance(paths, list) or not all(isinstance(p, str) and p for p in paths) or scope not in ("change", "repo")):
+                return None, ("the sweep of %s in %s is not {\"pattern\": <non-blank string>, \"paths\": [<pathspec>, ...], \"scope\": \"change\" or \"repo\"}, so it is not run"
+                              % (log_id, path))
+            return {"pattern": sweep["pattern"], "paths": paths, "scope": scope}, ""
     return None, ""
 
 
@@ -256,34 +276,88 @@ def sweep_command(head, sweep):
     return shlex.join(["git", "grep", "-n", "-E", "-e", sweep["pattern"], head[:12], "--"] + sweep["paths"])
 
 
-def check_sweep(repo, head, item_dir, log_id, where):
-    """0 pass or nothing to run, 1 the class is still there, 2 the search could not run. Prints the hits it finds."""
-    if os.environ.get("DISPOSITION_CHECK_SWEEP", "").strip().lower() == "off":
-        write_log(outcome="sweep-skipped", item=os.path.basename(os.path.abspath(item_dir)), finding=log_id, head=head)
-        return 0
-    sweep, warn = sweep_of(item_dir, log_id)
-    if warn:
-        print("disposition-check: warning: %s" % warn, file=sys.stderr)
-    if sweep is None:
-        return 0
-    hits, error = run_sweep(repo, head, sweep)
+def default_base(repo, head):
+    """(base, why): the merge base of head and the remote's default branch, the commit the change was cut from."""
+    refs = []
+    named = git(repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
+    if named.returncode == 0 and named.stdout.strip():
+        refs.append(named.stdout.strip())
+    refs += ["refs/remotes/origin/main", "refs/remotes/origin/master"]
+    for ref in refs:
+        done = git(repo, "merge-base", ref, head)
+        if done.returncode == 0 and done.stdout.strip():
+            return done.stdout.strip(), ""
+    return "", "cannot find the commit %s was cut from (no origin/HEAD, origin/main or origin/master shares history with it)" % head[:12]
+
+
+def hit_path(line, head):
+    """The file a `git grep -n <head>` line names: `<head>:<path>:<line>:<text>`."""
+    return line[len(head) + 1:].split(":", 1)[0] if line.startswith(head + ":") else line.split(":", 2)[1]
+
+
+PASS, REFUSED, NOT_RUN = "pass", "refused", "not-run"
+REFUSED_EXIT = 10  # `--sweep-only` exits with this when a finished search found lines the change owns; every other failure exits 2
+
+
+def check_sweep(repo, item_dir, log_id, where, resolve):
+    """PASS (nothing to run, or no line the change is responsible for), REFUSED (a finished search found lines it owns) or NOT_RUN (the
+    search could not run, printed and logged as sweep-not-run). resolve() gives (head, base, why): it runs only once there is a sweep to run
+    and the break-glass is not set, since it may ask GitHub. A sweep with scope `change` (the default) refuses only lines in files the change's
+    diff touches; lines elsewhere were there before the change and are reported, not refused (a problem that predates a change is a follow-up).
+    scope `repo` is for a change that makes the old form wrong wherever it stands: every line refuses."""
     item = os.path.basename(os.path.abspath(item_dir))
-    if error:
-        write_log(outcome="sweep-not-run", item=item, finding=log_id, head=head, reason=error)
-        print("disposition-check: %s: finding %s: the sweep could not run: %s" % (where, log_id, error), file=sys.stderr)
-        return 2
+    try:
+        sweep, warn = sweep_of(item_dir, log_id)
+        if warn:
+            print("disposition-check: warning: %s" % warn, file=sys.stderr)
+        if sweep is None:
+            return PASS
+        if os.environ.get("DISPOSITION_CHECK_SWEEP", "").strip().lower() == "off":
+            write_log(outcome="sweep-skipped", item=item, finding=log_id)
+            return PASS
+        head, base, why = resolve()
+        if why:
+            return not_run(item, log_id, where, head, why)
+        hits, error = run_sweep(repo, head, sweep)
+        if error:
+            return not_run(item, log_id, where, head, error)
+        outside = []
+        if sweep["scope"] == "change" and hits:
+            if not base:
+                base, why = default_base(repo, head)
+                if why:
+                    return not_run(item, log_id, where, head, why)
+            touched = git(repo, "diff", "--name-only", base, head)
+            if touched.returncode != 0:
+                return not_run(item, log_id, where, head, "git diff failed: %s" % touched.stderr.strip())
+            files = set(touched.stdout.splitlines())
+            outside = [h for h in hits if hit_path(h, head) not in files]
+            hits = [h for h in hits if hit_path(h, head) in files]
+    except Exception as e:  # a crash must never read as a refusal
+        return not_run(item, log_id, where, "", "%s: %s" % (type(e).__name__, e))
+    if outside:
+        print("disposition-check: %s: finding %s: %d more line(s) match in files this change does not touch; they were there before it, so they are reported, not refused:"
+              % (where, log_id, len(outside)), file=sys.stderr)
+        for line in outside[:5]:
+            print("  " + line.partition(":")[2], file=sys.stderr)
     if not hits:
-        write_log(outcome="sweep-pass", item=item, finding=log_id, head=head, pattern=sweep["pattern"])
-        return 0
-    write_log(outcome="sweep-refused", item=item, finding=log_id, head=head, pattern=sweep["pattern"], hits=len(hits))
+        write_log(outcome="sweep-pass", item=item, finding=log_id, head=head, pattern=sweep["pattern"], outside=len(outside))
+        return PASS
+    write_log(outcome="sweep-refused", item=item, finding=log_id, head=head, pattern=sweep["pattern"], hits=len(hits), outside=len(outside))
     print("disposition-check: %s: finding %s is fixed, but its sweep still finds %d line(s) at %s" % (where, log_id, len(hits), head[:12]), file=sys.stderr)
     for line in hits[:10]:
         print("  " + line.partition(":")[2], file=sys.stderr)
     if len(hits) > 10:
         print("  ... and %d more" % (len(hits) - 10), file=sys.stderr)
     print("  the reviewer's search for the whole class: %s" % sweep_command(head, sweep), file=sys.stderr)
-    print("  fix every line it finds, then record the disposition (the fix covers the class, not only the lines the finding named)", file=sys.stderr)
-    return 1
+    print("  fix every line it finds in the files this change touches, then record the disposition (the fix covers the class, not only the lines the finding named)", file=sys.stderr)
+    return REFUSED
+
+
+def not_run(item, log_id, where, head, reason):
+    write_log(outcome="sweep-not-run", item=item, finding=log_id, head=head, reason=reason)
+    print("disposition-check: %s: finding %s: the sweep could not run, so nothing is refused: %s" % (where, log_id, reason), file=sys.stderr)
+    return NOT_RUN
 
 
 def item_of(path):
@@ -347,19 +421,21 @@ def main(argv):
         if files or item_dir is None or finding is None:
             usage("--sweep-only takes --item-dir and --finding (and --head), and no review log")
         item = os.path.basename(os.path.abspath(item_dir))
-        if sweep_of(item_dir, finding)[0] is None:  # nothing to run (check_sweep warns about a malformed one)
-            return check_sweep(repo, "", item_dir, finding, finding)
-        why = ""
-        if head is None:
-            head, why = pr_head(repo, item)
-        elif git(repo, "rev-parse", "--verify", head + "^{commit}").returncode != 0:
-            why = "cannot resolve head %s in %s" % (head, repo)
-        if why:
-            write_log(outcome="sweep-not-run", item=item, finding=finding, head=head or "", reason=why)
-            print("disposition-check: %s: the sweep could not run: %s" % (finding, why), file=sys.stderr)
-            return 2
-        head = git(repo, "rev-parse", "--verify", head + "^{commit}").stdout.strip()
-        return check_sweep(repo, head, item_dir, finding, "%s:%s" % (item_dir, finding))
+
+        def resolve():
+            found, why = head, ""
+            if found is None:
+                found, why = pr_head(repo, item)
+            else:
+                shown = git(repo, "rev-parse", "--verify", found + "^{commit}")
+                if shown.returncode != 0:
+                    why = "cannot resolve head %s in %s: %s" % (found, repo, shown.stderr.strip() or "exit %d" % shown.returncode)
+            if why:
+                return found or "", None, why
+            return git(repo, "rev-parse", "--verify", found + "^{commit}").stdout.strip(), base, ""
+
+        done = check_sweep(repo, item_dir, finding, finding, resolve)
+        return {PASS: 0, REFUSED: REFUSED_EXIT, NOT_RUN: 2}[done]
     elif not files:
         usage("no review log given")
     if head is not None:
@@ -411,8 +487,7 @@ def main(argv):
             sha = sha.strip() if isinstance(sha, str) else ""
             artifact = artifact.strip() if isinstance(artifact, str) else ""
             if head is not None and item_of(path):
-                swept = check_sweep(repo, head, os.path.dirname(os.path.abspath(path)), fid, where)
-                if swept:
+                if check_sweep(repo, os.path.dirname(os.path.abspath(path)), fid, where, lambda: (head, base, "")) == REFUSED:
                     bad += 1
             if artifact:
                 continue
@@ -444,7 +519,7 @@ def main(argv):
 
 
 def usage(why):
-    print("disposition-check: %s\nusage: disposition-check [--head SHA] [--base SHA] [--repo DIR] [--log FILE | --no-log] FILE [FILE ...]\n       disposition-check --sweep-only --item-dir DIR --finding LOGID [--head SHA] [--repo DIR]" % why, file=sys.stderr)
+    print("disposition-check: %s\nusage: disposition-check [--head SHA] [--base SHA] [--repo DIR] [--log FILE | --no-log] FILE [FILE ...]\n       disposition-check --sweep-only --item-dir DIR --finding LOGID [--head SHA] [--base SHA] [--repo DIR]" % why, file=sys.stderr)
     raise SystemExit(2)
 
 
