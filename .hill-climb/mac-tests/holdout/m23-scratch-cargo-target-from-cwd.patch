@@ -1,0 +1,12 @@
+diff --git a/dot_local/share/agent-scratch/bin/executable_cargo b/dot_local/share/agent-scratch/bin/executable_cargo
+--- a/dot_local/share/agent-scratch/bin/executable_cargo
++++ b/dot_local/share/agent-scratch/bin/executable_cargo
+@@ -25,7 +25,7 @@
+ fi
+ if [ -z "${CARGO_TARGET_DIR-}" ] && [ -z "${CARGO_BUILD_TARGET_DIR-}" ] && [ -n "${AGENT_TMP-}" ]; then
+   top=$(git rev-parse --show-toplevel 2>/dev/null) || top=$PWD
+-  CARGO_TARGET_DIR=$AGENT_TMP/cargo-target/$(basename "$top")
++  CARGO_TARGET_DIR=$AGENT_TMP/cargo-target/$(basename "$PWD")
+   export CARGO_TARGET_DIR
+ fi
+ exec "$real" "$@"

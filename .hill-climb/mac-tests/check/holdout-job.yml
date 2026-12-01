@@ -1,0 +1,37 @@
+  mise-holdout:
+    runs-on: macos-15
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.run == '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - "tests/t3-hub"
+          - "tests/agent-browser"
+          - "tests/work-mac-instances"
+          - "tests/instances|tests/mise|tests/launchd-reload|tests/spotlight-workshop|tests/pnpm-store"
+          - "tests/agent-events|tests/profiles|tests/agent-scratch|tests/hub|tests/agent-docker"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install chezmoi and mise (pinned to the dev-machine versions)
+        run: |
+          set -euo pipefail
+          scripts/ci-install-tool.sh chezmoi
+          scripts/ci-install-tool.sh mise
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/chezmoi" --version
+          "$HOME/.local/bin/mise" --version
+      - name: Mutant holdout on macOS (baseline kill set)
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          cd .hill-climb/mac-tests/holdout
+          ids=$(awk -F'\t' -v re="$GROUP" '$3 ~ re {print $1}' index.tsv | tr '\n' ' ')
+          echo "IDS: $ids"
+          HOLDOUT_TIMEOUT=600 HOLDOUT_OUT="$RUNNER_TEMP/holdout.txt" bash run.sh $ids || true
+          cat "$RUNNER_TEMP/holdout.txt"

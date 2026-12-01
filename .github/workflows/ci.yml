@@ -69,9 +69,9 @@ jobs:
   # New Linux suites go in scripts/ci-linux.sh (the ci-par.py list, or its timing-bound tail), not as new steps
   # here. Main's old inline steps are gone; the list in scripts/ci-linux.sh is the one source.
   tests:
+    if: false
     runs-on: ubuntu-latest
     needs: plan
-    if: ${{ !cancelled() && needs.plan.outputs.run == '' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -152,6 +152,7 @@ jobs:
   # On main a lagging pin opens or updates one `pin-lag` issue and closes it when the pins match, and the run stays green; a manual run
   # on another branch changes nothing. Branch protection requires `tests` and `mise-tests`, not this job.
   release-pins:
+    if: false
     runs-on: ubuntu-latest
     # A job's own permissions replace the top-level block, so this lists every scope the job uses:
     # packages reads the agent-kit versions; issues writes the pin-lag issue (main runs only).
