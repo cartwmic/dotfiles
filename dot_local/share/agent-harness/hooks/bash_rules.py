@@ -333,7 +333,7 @@ def origin_of(directory):
         return None
 
 
-Cmd = namedtuple("Cmd", "words assigns loop under gated cwd seen", defaults=(frozenset(),))  # seen: the checks, in their real form, that stand earlier in the same text, whether or not they guard this command (gated holds only those that do)
+Cmd = namedtuple("Cmd", "words assigns loop under gated cwd seen piped", defaults=(frozenset(), False))  # piped: its input is a pipe (it is not first in its pipeline, or `xargs` runs it). seen: the checks, in their real form, that stand earlier in the same text, whether or not they guard this command (gated holds only those that do)
 
 
 PIPE_JOINS = ("|", "|&")
@@ -390,7 +390,7 @@ class Walk:
             here = gated | self._and_listed(scan, index)
             polling = loop or any(loops)
             seen = frozenset().union(*(Walk._checks(_command_words(c)) for c in scan.commands[:index]))
-            self._command(words, assigns, polling, under, here, cwd, depth, scan, index, seen)
+            self._command(words, assigns, polling, under, here, cwd, depth, scan, index, seen, index > 0 and _join(scan, index) in PIPE_JOINS)
             if _base(words[0]) in ("cd", "pushd"):
                 target = next((w for w in words[1:] if w != "--" and not w.startswith("-")), None)
                 cwd = _resolve(target, cwd, self.home)
@@ -462,8 +462,8 @@ class Walk:
                     found.add(BODY_PAIR + body_file + "\0" + title)  # one check saw both, not a file from one check and a title from another
         return found
 
-    def _command(self, words, assigns, loop, under, gated, cwd, depth, scan=None, index=None, seen=frozenset()):
-        self.cmds.append(Cmd(words, assigns, loop, under, gated, cwd, seen))
+    def _command(self, words, assigns, loop, under, gated, cwd, depth, scan=None, index=None, seen=frozenset(), piped=False):
+        self.cmds.append(Cmd(words, assigns, loop, under, gated, cwd, seen, piped))
         name, rest = _base(words[0]), words[1:]
         if "kgate" in [_base(w) for w in rest]:
             rest = rest[:[_base(w) for w in rest].index("kgate")]  # what follows runs on the cluster, not here
@@ -478,7 +478,7 @@ class Walk:
                 if " " in command[0] or "\n" in command[0]:  # watch "sleep 1": the one argument is a whole command line
                     self._text(command[0], cwd, loop, inner_under, gated, depth + 1)
                 more = tuple(w for w in rest[:len(rest) - len(command)] if ASSIGN.match(w))
-                self._command(command, assigns + more, loop, inner_under, gated, cwd, depth + 1)
+                self._command(command, assigns + more, loop, inner_under, gated, cwd, depth + 1, piped=piped or name == "xargs")
         if name == "mise":
             self._mise(rest, assigns, loop, under, gated, cwd, depth)
         if name in ("find", "fd"):
@@ -1411,6 +1411,8 @@ def home_search_rule(walk, ctx):
             continue
         here = cmd.cwd or ctx.cwd
         roots = _search_roots(HOME_SEARCHERS[name], cmd.words[1:])
+        if not roots and cmd.piped and name == "rg" and not normalise([("rg", "")], cmd.words[1:]).has("files"):
+            continue  # rg with no path reads its input when that is a pipe or xargs (`ps aux | rg foo`), so it walks nothing; `rg --files` still walks the directory
         places = [_resolve(root, here, walk.home) for root in roots] if roots else [here]
         if any(place and _above_home(place, home) for place in places):
             return Matched(HOME_SEARCH % (name + " over the home directory"), name)

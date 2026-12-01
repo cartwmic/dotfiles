@@ -1383,6 +1383,24 @@ class HomeSearch(unittest.TestCase):
                 self.assertEqual(bash_rules.refusal("cd ~ && " + text, self.ctx(cwd="/work"))[::2], ("home_search", name))
                 self.assertIsNone(bash_rules.refusal("cd ~/git/repo && " + text, self.ctx(cwd=self.H)))
 
+    FED_BY_A_PIPE = [  # rg with no path reads its input when that is a pipe or xargs, so in the home directory it walks nothing
+        "ps aux | rg foo", "git log | rg foo", "echo x | rg foo", "ls | xargs rg foo", "ls | xargs -n1 rg foo", "cat x | rg -n foo", "git log | rg -e foo | head", "sh -c 'ps aux | rg foo'", "ls | timeout 5 rg foo",
+    ]
+    STILL_REFUSED_FED = [  # the first command of a pipeline reads no pipe, `rg --files` and find and fd never read their input, and a root is a root
+        ("rg foo | head", "rg"), ("rg foo && ps aux | rg bar", "rg"), ("ls | rg --files", "rg"), ("ls | xargs rg --files", "rg"), ("ls | find . -name x", "find"), ("ls | xargs find -name x", "find"),
+        ("ls | fd x", "fd"), ("ps aux | rg foo ~", "rg"), ("ls | xargs rg foo ~", "rg"), ("ls | rg foo /home", "rg"),
+    ]
+
+    def test_rg_fed_by_a_pipe_or_xargs_passes_in_the_home_directory(self):
+        for text in self.FED_BY_A_PIPE:
+            with self.subTest(text=text):
+                self.assertIsNone(bash_rules.refusal(text, self.ctx(cwd=self.H)))
+
+    def test_the_first_command_of_a_pipeline_and_the_searchers_that_ignore_input_are_still_refused_in_the_home_directory(self):
+        for text, name in self.STILL_REFUSED_FED:
+            with self.subTest(text=text):
+                self.assertEqual((bash_rules.refusal(text, self.ctx(cwd=self.H)) or ("", "", ""))[::2], ("home_search", name))
+
     def test_allowed(self):
         for text in self.ALLOWED:
             with self.subTest(text=text):
@@ -1447,6 +1465,11 @@ class HomeSearchRealHook(unittest.TestCase):
         for tool, params, cwd in [("Glob", {"pattern": "**/*.py"}, self.HOME + "/git/repo"), ("Grep", {"pattern": "x", "path": self.HOME + "/git/repo"}, self.HOME), ("Read", {"file_path": self.HOME}, self.HOME)]:
             with self.subTest(tool=tool, params=params):
                 self.assertEqual(self.run_hook({"tool_name": tool, "cwd": cwd, "tool_input": params}).returncode, 0)
+
+    def test_rg_fed_by_a_pipe_exits_0_in_the_home_directory_and_a_bare_rg_exits_2(self):
+        for command, want in [("ps aux | rg foo", 0), ("git log | rg foo", 0), ("echo x | rg foo", 0), ("ls | xargs rg foo", 0), ("rg foo", 2), ("rg foo | head", 2), ("ls | find . -name x", 2)]:
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook({"tool_name": "Bash", "cwd": self.HOME, "tool_input": {"command": command}}).returncode, want)
 
     def test_bash_find_over_the_home_directory_exits_2_and_the_refusal_is_one_log_line(self):
         log = Path(SCRATCH_HOME) / "guard.jsonl"
