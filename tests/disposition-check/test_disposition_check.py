@@ -608,6 +608,17 @@ class Sweep(Scratch):
         self.assertIn("the sweep could not run, so nothing is refused", out.stderr)
         self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-not-run"])
 
+    def test_the_description_is_swept_at_re_review_too_and_a_bad_description_flag_is_malformed(self):
+        self.return_with(sweep=self.sweep(paths=["docs"]))
+        (self.item / "body.src.md").write_text("see the old form: tool --legacy-run tests/x\n")
+        out = self.check(self.head)  # the repo is whole at head; the description is not
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("body.src.md:1:see the old form", out.stderr)
+        self.return_with(sweep=self.sweep(description="yes"))
+        out = self.check(self.head)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("is not {", out.stderr)
+
     def test_sweep_only_checks_one_finding_before_its_disposition_is_written(self):
         self.return_with(sweep=self.sweep())
         args = ("--sweep-only", "--item-dir", str(self.item), "--finding", "r1.docs-name-old-form", "--repo", str(self.repo), "--base", self.base)
@@ -737,17 +748,24 @@ class SweepOfPullRequest(Scratch):
         self.bin = Path(self.tmp) / "bin"
         self.bin.mkdir()
         gh = self.bin / "gh"
-        gh.write_text("#!/bin/sh\n[ \"$1 $2\" = 'pr view' ] && [ -z \"$FAKE_GH_FAIL\" ] && echo %s || { echo 'gh: no such pull request' >&2; exit 1; }\n" % self.pr_head)
+        gh.write_text("""#!/bin/sh
+# answers `gh pr view N --json headRefOid|baseRefName`; FAKE_GH_HEAD and FAKE_GH_BASE override the answers, FAKE_GH_FAIL fails every call
+[ "$1 $2" = 'pr view' ] && [ -z "$FAKE_GH_FAIL" ] || { echo 'gh: no such pull request' >&2; exit 1; }
+case "$*" in
+  *baseRefName*) echo "${FAKE_GH_BASE:-main}" ;;
+  *) echo "${FAKE_GH_HEAD:-%s}" ;;
+esac
+""" % self.pr_head)
         gh.chmod(0o755)
 
-    def sweep_only(self, item="sweeprepo#7", **env):
+    def sweep_only(self, *extra, item="sweeprepo#7", **env):
         item_dir = self.item if item == "sweeprepo#7" else Path(self.tmp) / item
         item_dir.mkdir(parents=True, exist_ok=True)
         if item != "sweeprepo#7":
             (item_dir / "round-1").mkdir(exist_ok=True)
             (item_dir / "round-1" / "findings.json").write_text((self.item / "round-1" / "findings.json").read_text())
         run_env = dict(os.environ, DISPOSITION_CHECK_LOG=self.runlog, PATH="%s:%s" % (self.bin, os.environ["PATH"]), **env)
-        return subprocess.run([sys.executable, str(SCRIPT), "--sweep-only", "--item-dir", str(item_dir), "--finding", "r1.old", "--repo", str(self.repo)],
+        return subprocess.run([sys.executable, str(SCRIPT), "--sweep-only", "--item-dir", str(item_dir), "--finding", "r1.old", "--repo", str(self.repo), *extra],
                               capture_output=True, text=True, timeout=60, env=run_env)
 
     def test_a_driver_on_main_is_not_refused_for_main_the_pull_requests_head_is_swept(self):
@@ -789,6 +807,84 @@ class SweepOfPullRequest(Scratch):
 
     def run_records_reset(self):
         Path(self.runlog).unlink(missing_ok=True)
+
+    def main_moves_on_after_the_driver_last_fetched(self):
+        """Main gains a commit adding the old form to pre.md, and the pull request is cut after it and touches only a.md. The driver's
+        checkout has not fetched since: its origin/main is the commit before. Returns the pull request's head."""
+        other = Path(self.tmp) / "other"
+        subprocess.run(["git", "clone", "-q", "-b", "main", str(Path(self.tmp) / "owner" / "sweeprepo.git"), str(other)], check=True)
+        run = lambda *a: subprocess.run(["git", "-C", str(other), *a], capture_output=True, text=True, check=True).stdout.strip()
+        run("config", "user.email", "test@example.invalid")
+        run("config", "user.name", "test")
+        (other / "pre.md").write_text("added on main later: %s\n" % self.OLD)
+        run("add", "-A")
+        run("commit", "-qm", "main adds the old form in a file the pull request never touches")
+        run("push", "-q", "origin", "main")
+        run("checkout", "-q", "-b", "fix2")
+        (other / "a.md").write_text("fixed\n")
+        run("commit", "-qam", "the pull request, cut after that")
+        head = run("rev-parse", "HEAD")
+        run("push", "-q", "origin", "HEAD:refs/pull/9/head")
+        stale = self.git("rev-parse", "refs/remotes/origin/main").stdout.strip()
+        self.assertNotEqual(stale, run("rev-parse", "main"))  # the driver is behind
+        self.git("fetch", "-q", "origin", "refs/pull/9/head")  # but has the commit it is recording a fix for
+        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main").stdout.strip(), stale)
+        return head
+
+    def test_a_stale_local_main_does_not_make_the_pull_request_own_what_main_added(self):
+        head = self.main_moves_on_after_the_driver_last_fetched()
+        for extra in ((), ("--head", head)):  # an artifact-only fix sweeps the pull request's head; a fix with a sha, that commit
+            out = self.sweep_only(*extra, item="sweeprepo#9", FAKE_GH_HEAD=head)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("pre.md:1:", out.stderr)  # reported
+            self.assertIn("reported, not refused", out.stderr)
+            self.assertNotIn("is fixed, but its sweep still finds", out.stderr)
+
+    def test_a_base_that_cannot_be_read_or_fetched_is_not_a_refusal(self):
+        head = self.main_moves_on_after_the_driver_last_fetched()
+        out = self.sweep_only("--head", head, item="sweeprepo#9", FAKE_GH_BASE="no-such-branch")  # gh names a branch origin does not have
+        self.assertEqual(out.returncode, 2, out.stderr)
+        self.assertIn("cannot fetch the base branch no-such-branch", out.stderr)
+        self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-not-run"])
+        self.run_records_reset()
+        out = self.sweep_only("--head", head, item="sweeprepo#9", FAKE_GH_FAIL="1")
+        self.assertEqual(out.returncode, 2, out.stderr)
+        self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-not-run"])
+
+    def test_a_match_the_pull_request_left_in_a_file_it_touches_still_refuses_with_the_base_fetched(self):
+        head = self.main_moves_on_after_the_driver_last_fetched()
+        out = self.sweep_only("--head", head, item="sweeprepo#9", FAKE_GH_HEAD=head)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings": [
+            {"id": "old", "sweep": {"pattern": "fixed", "paths": ["*.md"]}}]}))  # a.md, which the pull request touched, holds `fixed`
+        out = self.sweep_only("--head", head, item="sweeprepo#9", FAKE_GH_HEAD=head)
+        self.assertEqual(out.returncode, 10, out.stderr)
+
+    def test_the_break_glass_says_so_on_stderr_as_well_as_in_the_log(self):
+        out = self.sweep_only(DISPOSITION_CHECK_SWEEP="off", FAKE_GH_FAIL="1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stderr.count("DISPOSITION_CHECK_SWEEP=off"), 1)
+
+    def body(self, text):
+        (self.item / "body.src.md").write_text(text)
+
+    def test_a_description_that_still_says_the_old_form_refuses_a_fix_that_left_the_repo_clean(self):
+        self.body("## What\n\nrun it as: tool --legacy-run tests/x\n")
+        out = self.sweep_only()  # the pull request's own files are whole; other.md on main is only reported
+        self.assertEqual(out.returncode, 10, out.stderr)
+        self.assertIn("body.src.md:3:run it as: tool --legacy-run tests/x", out.stderr)
+        self.assertIn("pr-open --edit", out.stderr)
+        self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-refused"])
+
+    def test_a_description_that_is_clean_a_missing_one_and_an_opt_out_do_not_refuse(self):
+        self.body("## What\n\nrun it as: tool --new-run tests/x\n")
+        self.assertEqual(self.sweep_only().returncode, 0)
+        (self.item / "body.src.md").unlink()
+        self.assertEqual(self.sweep_only().returncode, 0)  # no description saved: nothing to read, nothing refused
+        self.body("a line that quotes the old form on purpose: tool --legacy-run tests/x\n")
+        (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings": [
+            {"id": "old", "sweep": {"pattern": "tool --legacy-run", "paths": ["*.md"], "description": False}}]}))
+        self.assertEqual(self.sweep_only().returncode, 0)
 
     def test_what_cannot_be_resolved_exits_2_and_is_logged_as_not_run_with_the_reason(self):
         out = self.sweep_only(FAKE_GH_FAIL="1")

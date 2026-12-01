@@ -56,12 +56,15 @@ The search is read from `round-N/findings.json` beside the log (the finding's lo
 raw id). It needs --head, so a run without one skips it. A finding with no sweep, or a sweep that is not in the shape
 below, is not swept (the malformed one is warned about). `git grep -n -E <pattern> <head> -- <paths>` is the whole search.
 Whose lines count is the sweep's optional `scope`. `change` (the default) refuses only a line in a file the pull request's diff
-touches (`git diff --name-only <base> <head>`; the base is --base, else the merge base with origin/HEAD, origin/main or
-origin/master): the pull request owns what it adds or leaves in its own files, and a match in a file it never touched is
+touches (`git diff --name-only <base> <head>`; the base is --base, else with --sweep-only the merge base with the pull
+request's base branch, read from `gh pr view --json baseRefName` and fetched, else with a review log the merge base with
+origin/HEAD, origin/main or origin/master as the checkout last fetched them): the pull request owns what it adds or leaves in its own files, and a match in a file it never touched is
 reported ("reported, not refused"), not refused. `repo` refuses a match in any file, for a defect the change itself makes
-wrong wherever it stands. Only a search that finished and found lines the change owns refuses. Any failure to run it (git
+wrong wherever it stands. The same pattern is also run over `<item dir>/body.src.md`, the PR description's saved source, when it exists: a fix to a claim has a
+copy in the description, so every match there refuses whatever the scope (`"description": false` in the sweep opts out, for a description that
+quotes the old form on purpose). Only a search that finished and found lines the change owns refuses. Any failure to run it (git
 timed out after DISPOSITION_CHECK_GIT_TIMEOUT seconds, 60 by default; git is missing; the sha or the merge base cannot be
-found) logs sweep-not-run with the reason, says the sweep could not run, and lets the record through.
+found, the base branch cannot be read or fetched) logs sweep-not-run with the reason, says the sweep could not run, and lets the record through.
 --sweep-only checks one finding at one head, with no review log; without --head the head is the pull request's (the item is
 `<repo>#<N>`, and `origin` of --repo must be that repo): a fix recorded with an artifact and no sha has no commit of its own,
 and the working directory's HEAD may be main, which a sweep would wrongly refuse. This is the form `agent-traces review record disposition --outcome fixed`
@@ -69,8 +72,8 @@ runs before the record is written (dot_local/bin/executable_agent-traces.tmpl), 
 refused when it is claimed, not a review round later. --sweep-only exits 0 for a pass, 10 for a refusal and 2 when the search
 could not run; the wrapper refuses on 10 only, so a crash (exit 1 from an uncaught error) can never read as a refusal.
 DISPOSITION_CHECK_SWEEP=off skips the search (a break-glass for a sweep that is itself wrong: name why in the disposition's
-reason or artifact): no `gh`, no fetch and no git search runs, and a finding with a sweep logs one sweep-skipped line (a finding
-without one logs nothing).
+reason or artifact): no `gh`, no fetch and no git search runs, and a finding with a sweep logs one sweep-skipped line and prints
+one line to stderr saying so (a finding without a sweep logs and prints nothing).
 
 Log: every disposition the check passes by mapping a sha that is no longer reachable from the head (with `via`: patch-id or
 content, and for patch-id the `carrier` commit), and every
@@ -227,34 +230,70 @@ def sweep_of(item_dir, log_id):
             sweep = finding["sweep"]
             paths = sweep.get("paths", []) if isinstance(sweep, dict) else None
             scope = sweep.get("scope", "change") if isinstance(sweep, dict) else None
+            described = sweep.get("description", True) if isinstance(sweep, dict) else None
             if (not isinstance(sweep, dict) or not isinstance(sweep.get("pattern"), str) or not sweep["pattern"].strip()
-                    or not isinstance(paths, list) or not all(isinstance(p, str) and p for p in paths) or scope not in ("change", "repo")):
-                return None, ("the sweep of %s in %s is not {\"pattern\": <non-blank string>, \"paths\": [<pathspec>, ...], \"scope\": \"change\" or \"repo\"}, so it is not run"
+                    or not isinstance(paths, list) or not all(isinstance(p, str) and p for p in paths) or scope not in ("change", "repo") or not isinstance(described, bool)):
+                return None, ("the sweep of %s in %s is not {\"pattern\": <non-blank string>, \"paths\": [<pathspec>, ...], \"scope\": \"change\" or \"repo\", \"description\": true or false}, so it is not run"
                               % (log_id, path))
-            return {"pattern": sweep["pattern"], "paths": paths, "scope": scope}, ""
+            return {"pattern": sweep["pattern"], "paths": paths, "scope": scope, "description": described}, ""
     return None, ""
+
+
+def pr_of(repo, item):
+    """(number, owner/repo, why): the pull request an item `<repo>#<N>` names; origin of repo must be that repo."""
+    name, hash_, number = item.partition("#")
+    if not hash_ or not number.isdigit():
+        return "", "", "the item %r is not <repo>#<number>, so it names no pull request" % item
+    url = git(repo, "remote", "get-url", "origin").stdout.strip()
+    parts = url[:-4].split("/") if url.endswith(".git") else url.split("/")
+    if len(parts) < 2 or parts[-1] != name:
+        return "", "", "origin of %s (%s) is not the repo %s the item names" % (repo, url or "none", name)
+    return number, "%s/%s" % (parts[-2].split(":")[-1], parts[-1]), ""
+
+
+def gh_field(number, slug, field):
+    """(value, why): one field of `gh pr view`."""
+    try:
+        shown = subprocess.run(["gh", "pr", "view", number, "--repo", slug, "--json", field, "--jq", "." + field],
+                               capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return "", "gh could not run: %s" % e
+    value = shown.stdout.strip()
+    if shown.returncode != 0 or not value:
+        return "", "gh pr view %s --repo %s failed: %s" % (number, slug, shown.stderr.strip() or "no %s" % field)
+    return value, ""
+
+
+def pr_base(repo, item, head):
+    """(base, why): the commit a pull request was cut from, read the way the pull request reads it. The local origin/main is whatever the
+    driver last fetched, and a PR cut after main moved would count the lines main added as its own: so ask GitHub for the base branch
+    (`gh pr view --json baseRefName`), fetch it, and take the merge base with the head. Any failure is a reason, never a guess."""
+    number, slug, why = pr_of(repo, item)
+    if why:
+        return "", why
+    branch, why = gh_field(number, slug, "baseRefName")
+    if why:
+        return "", why
+    fetched = git(repo, "fetch", "-q", "origin", "refs/heads/%s" % branch)
+    tip = git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+    if fetched.returncode != 0 or tip.returncode != 0:
+        return "", "cannot fetch the base branch %s of pull request %s: %s" % (branch, number, fetched.stderr.strip() or tip.stderr.strip())
+    merged = git(repo, "merge-base", tip.stdout.strip(), head)
+    if merged.returncode != 0 or not merged.stdout.strip():
+        return "", "the base branch %s shares no history with %s" % (branch, head[:12])
+    return merged.stdout.strip(), ""
 
 
 def pr_head(repo, item):
     """(sha, why): the head commit of the pull request an item names (`<repo>#<N>`), fetched into repo. A fix recorded with an
     artifact and no sha has no commit of its own, and the working directory's HEAD is whatever the driver has checked out (a driver on
     main would sweep main), so the head is the PR's. The repo's `origin` must be the repo the item names. sha is '' when it cannot be told."""
-    name, hash_, number = item.partition("#")
-    if not hash_ or not number.isdigit():
-        return "", "the item %r is not <repo>#<number>, so it names no pull request" % item
-    url = git(repo, "remote", "get-url", "origin").stdout.strip()
-    parts = url[:-4].split("/") if url.endswith(".git") else url.split("/")
-    if len(parts) < 2 or parts[-1] != name:
-        return "", "origin of %s (%s) is not the repo %s the item names" % (repo, url or "none", name)
-    slug = "%s/%s" % (parts[-2].split(":")[-1], parts[-1])
-    try:
-        shown = subprocess.run(["gh", "pr", "view", number, "--repo", slug, "--json", "headRefOid", "--jq", ".headRefOid"],
-                               capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.SubprocessError) as e:
-        return "", "gh could not run: %s" % e
-    sha = shown.stdout.strip()
-    if shown.returncode != 0 or not sha:
-        return "", "gh pr view %s --repo %s failed: %s" % (number, slug, shown.stderr.strip() or "no head")
+    number, slug, why = pr_of(repo, item)
+    if why:
+        return "", why
+    sha, why = gh_field(number, slug, "headRefOid")
+    if why:
+        return "", why
     if git(repo, "cat-file", "-e", sha + "^{commit}").returncode != 0:
         fetched = git(repo, "fetch", "-q", "origin", "pull/%s/head" % number)
         if fetched.returncode != 0 or git(repo, "cat-file", "-e", sha + "^{commit}").returncode != 0:
@@ -270,6 +309,21 @@ def run_sweep(repo, head, sweep):
     if done.returncode == 1:
         return [], ""
     return [], "git grep failed: %s" % (done.stderr.strip() or "exit %d" % done.returncode)
+
+
+def run_description_sweep(item_dir, head, sweep):
+    """(hits, error): the same pattern over the item's saved description source (`<item_dir>/body.src.md`, which `pr-open` keeps beside the
+    agent record), when there is one. A fix to a claim has a copy in the description, and the description is part of the change it
+    belongs to, so every match counts whatever the scope. Lines come back in `git grep <head>` shape so the rest reads them the same."""
+    path = os.path.join(item_dir, "body.src.md")
+    if not sweep["description"] or not os.path.isfile(path):
+        return [], ""
+    done = git(item_dir, "grep", "--no-index", "-n", "-E", "-e", sweep["pattern"], "--", "body.src.md")
+    if done.returncode == 1:
+        return [], ""
+    if done.returncode != 0:
+        return [], "git grep of the description failed: %s" % (done.stderr.strip() or "exit %d" % done.returncode)
+    return ["%s:%s" % (head, line) for line in done.stdout.splitlines() if line], ""
 
 
 def sweep_command(head, sweep):
@@ -299,10 +353,10 @@ PASS, REFUSED, NOT_RUN = "pass", "refused", "not-run"
 REFUSED_EXIT = 10  # `--sweep-only` exits with this when a finished search found lines the change owns; every other failure exits 2
 
 
-def check_sweep(repo, item_dir, log_id, where, resolve):
+def check_sweep(repo, item_dir, log_id, where, resolve, find_base=None):
     """PASS (nothing to run, or no line the change is responsible for), REFUSED (a finished search found lines it owns) or NOT_RUN (the
     search could not run, printed and logged as sweep-not-run). resolve() gives (head, base, why): it runs only once there is a sweep to run
-    and the break-glass is not set, since it may ask GitHub. A sweep with scope `change` (the default) refuses only lines in files the change's
+    and the break-glass is not set, since it may ask GitHub. find_base(head) gives (base, why) when resolve gave no base (the default reads the local origin/HEAD, main or master; `--sweep-only` asks the pull request). A sweep with scope `change` (the default) refuses only lines in files the change's
     diff touches; lines elsewhere were there before the change and are reported, not refused (a problem that predates a change is a follow-up).
     scope `repo` is for a change that makes the old form wrong wherever it stands: every line refuses."""
     item = os.path.basename(os.path.abspath(item_dir))
@@ -314,6 +368,7 @@ def check_sweep(repo, item_dir, log_id, where, resolve):
             return PASS
         if os.environ.get("DISPOSITION_CHECK_SWEEP", "").strip().lower() == "off":
             write_log(outcome="sweep-skipped", item=item, finding=log_id)
+            print("disposition-check: %s: finding %s: DISPOSITION_CHECK_SWEEP=off, so its sweep is skipped (logged as sweep-skipped)" % (where, log_id), file=sys.stderr)
             return PASS
         head, base, why = resolve()
         if why:
@@ -321,10 +376,13 @@ def check_sweep(repo, item_dir, log_id, where, resolve):
         hits, error = run_sweep(repo, head, sweep)
         if error:
             return not_run(item, log_id, where, head, error)
+        described, error = run_description_sweep(item_dir, head, sweep)
+        if error:
+            return not_run(item, log_id, where, head, error)
         outside = []
         if sweep["scope"] == "change" and hits:
             if not base:
-                base, why = default_base(repo, head)
+                base, why = (find_base or (lambda h: default_base(repo, h)))(head)
                 if why:
                     return not_run(item, log_id, where, head, why)
             touched = git(repo, "diff", "--name-only", base, head)
@@ -333,6 +391,7 @@ def check_sweep(repo, item_dir, log_id, where, resolve):
             files = set(touched.stdout.splitlines())
             outside = [h for h in hits if hit_path(h, head) not in files]
             hits = [h for h in hits if hit_path(h, head) in files]
+        hits = hits + described  # the description's own lines always count
     except Exception as e:  # a crash must never read as a refusal
         return not_run(item, log_id, where, "", "%s: %s" % (type(e).__name__, e))
     if outside:
@@ -350,6 +409,8 @@ def check_sweep(repo, item_dir, log_id, where, resolve):
     if len(hits) > 10:
         print("  ... and %d more" % (len(hits) - 10), file=sys.stderr)
     print("  the reviewer's search for the whole class: %s" % sweep_command(head, sweep), file=sys.stderr)
+    if described:
+        print("  %d of them are in the PR description's source, %s: change the description with pr-open --edit, not gh pr edit" % (len(described), os.path.join(item_dir, "body.src.md")), file=sys.stderr)
     where_to_fix = "in the files this change touches" if sweep["scope"] == "change" else "in any file (the sweep's scope is repo)"
     print("  fix every line it finds %s, then record the disposition (the fix covers the class, not only the lines the finding named)" % where_to_fix, file=sys.stderr)
     return REFUSED
@@ -435,7 +496,7 @@ def main(argv):
                 return found or "", None, why
             return git(repo, "rev-parse", "--verify", found + "^{commit}").stdout.strip(), base, ""
 
-        done = check_sweep(repo, item_dir, finding, finding, resolve)
+        done = check_sweep(repo, item_dir, finding, finding, resolve, lambda h: pr_base(repo, item, h))
         return {PASS: 0, REFUSED: REFUSED_EXIT, NOT_RUN: 2}[done]
     elif not files:
         usage("no review log given")
