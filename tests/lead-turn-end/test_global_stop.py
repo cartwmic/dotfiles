@@ -6,7 +6,7 @@
 - lead_turn_end.py makes no call and writes nothing for the sessions that name themselves as something else in COORDINATOR_SEAT.
 Skipped where chezmoi is not installed (the rendering tests only).
 
-    python3 -m unittest discover -s tests/lead-turn-end -p test_global_stop.py -v
+    python3 tests/lead-turn-end/test_global_stop.py -v
 """
 import json
 import os

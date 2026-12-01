@@ -1,6 +1,6 @@
 """log_trial.py as a caller meets it: it records one trial's numbers and refuses numbers that cannot be true.
 
-Run: python3 -m unittest discover -s tests/running-a-design-trial -p 'test_log_trial.py'
+Run: python3 tests/running-a-design-trial/test_log_trial.py
 """
 import support  # first: keeps the run out of the real logs
 import unittest

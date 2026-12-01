@@ -24,7 +24,7 @@ from unittest.mock import patch
 from test_import_release_skills import FAKE_GH, GOOD_TREE, Fixture
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "dot_local/user_scripts/executable_loop_engine_bump.py"
+SCRIPT = Path(os.environ.get("LOOP_ENGINE_BUMP_SCRIPT") or ROOT / "dot_local/user_scripts/executable_loop_engine_bump.py")   # a red control: another copy of the script (the one before this change); the tests must fail
 _HEADINGS = re.findall(r"(?m)^## (\d+)\. (.+)$", (ROOT / "dot_local/share/agent-harness/design-principles.md").read_text())
 LAST_PRINCIPLE = (int(_HEADINGS[-1][0]), _HEADINGS[-1][1])
 README = ROOT / "dot_local/share/agent-harness/README.md"
@@ -82,6 +82,9 @@ if args[0] == "pr":
         sys.exit(0)
     pr = [p for p in prs if p["number"] == int(args[2])][0]
     if args[1] == "checks":
+        if state.get("no_checks"):  # as real gh on a PR that has no check: nothing on stdout, a line on stderr, exit 1
+            print("no checks reported on the 'loop-engine' branch", file=sys.stderr)
+            sys.exit(1)
         if state.get("move_head_after_checks"):  # someone pushes to the PR branch while the checks run
             tree = git("rev-parse", "refs/heads/%s^{tree}" % pr["head"])
             old = git("rev-parse", "refs/heads/%s" % pr["head"])
@@ -151,6 +154,9 @@ fi
 '''
 
 
+# kgate, as the bump tools call it: the same scripted gate, and it also records the HEAD and the number of changed files of the worktree it runs in (FAKE_CALL_LOG.cwd).
+FAKE_KGATE = FAKE_GATE.replace('echo "$(basename "$0") $*" >> "$FAKE_CALL_LOG"\n', 'echo "$(basename "$0") $*" >> "$FAKE_CALL_LOG"\necho "$(git rev-parse HEAD) $(git status --porcelain | wc -l | tr -d " ")" >> "${FAKE_CALL_LOG}.cwd"\n', 1)
+
 FAKE_SETTINGS_CHECK = r'''#!/bin/sh
 echo "repo-settings-check $*" >> "$FAKE_CALL_LOG"
 printf '%s' "${FAKE_SETTINGS_OUT:-}"
@@ -190,8 +196,8 @@ class BumpTests(Fixture):
         (self.bin / "gh").write_text(FAKE_GH_WITH_PRS)
         (self.bin / "mise").write_text(FAKE_MISE)
         (self.bin / "mise").chmod(0o755)
-        for gate in ("ci-main-status", "pr-body-check"):
-            (self.bin / gate).write_text(FAKE_GATE)
+        for gate, text in (("ci-main-status", FAKE_GATE), ("pr-body-check", FAKE_GATE), ("kgate", FAKE_KGATE)):
+            (self.bin / gate).write_text(text)
             (self.bin / gate).chmod(0o755)
         for name in ("dotfiles-apply", "dotfiles-update"):  # the real commands: the bump tools apply through them
             (self.bin / name).write_text('#!/bin/sh\nexec python3 "%s" "$@"\n' % (ROOT / "dot_local/bin" / ("executable_" + name)))  # git keeps dotfiles-update at mode 644: run it by its interpreter
@@ -376,7 +382,7 @@ class BumpTests(Fixture):
         lines = self.log_lines()
         self.assertEqual(len({line["id"] for line in lines}), 1)
         self.assertEqual([line["step"] for line in lines],
-                         ["profile", "settings", "pr", "import", "publish", "checks", "gates", "merge", "drift", "apply",
+                         ["profile", "settings", "pr", "import", "publish", "checks", "gates", "receipt", "merge", "drift", "apply",
                           "install", "verify"])
         self.assertTrue(all(line["outcome"] == "ok" and line["utc"].endswith("Z") for line in lines))
         self.assertEqual(len(self.sh("git", "-C", self.checkout, "worktree", "list").splitlines()), 1)
@@ -417,7 +423,7 @@ class BumpTests(Fixture):
         self.assertEqual(self.mise_installs()[-1], ["install", *TOOLS])
         self.assertIn("installed: loop-engine 1.0.0, lean-change 1.0.0, policy-document 1.0.0, bookends-check 1.0.0", result.stdout)
         self.assertEqual([line["step"] for line in self.log_lines()],
-                         ["profile", "settings", "pr", "import", "publish", "checks", "gates", "merge", "drift", "apply", "install", "verify"])
+                         ["profile", "settings", "pr", "import", "publish", "checks", "gates", "receipt", "merge", "drift", "apply", "install", "verify"])
         self.assertIn(str(self.home / container), self.log_lines()[-3]["detail"])  # the apply step's targets
 
     def test_d2_a_live_edit_to_the_pods_container_file_stops_before_apply(self):
@@ -498,6 +504,54 @@ class BumpTests(Fixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("checks: waiting, 1 pending: tests", result.stdout)
         self.assertEqual(len(self.gh_calls("checks")), 3)
+
+    def no_checks_bump(self, **how):
+        """A PR that never gets a check, because dotfiles runs its suite by hand only. The old loop polled "no checks reported yet" until killed."""
+        self.world()
+        self.state.update(how)
+        self.save()
+        try:
+            result = subprocess.run([sys.executable, SCRIPT, "v1.0.0", "--source", self.checkout], env=self.env(), capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail("the bump is still waiting for checks that will never come")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        checks = [line for line in self.log_lines() if line["step"] == "checks"][-1]
+        self.assertIn("no checks reported on two polls", checks["detail"])
+        self.assertEqual(len(self.gh_calls("merge")), 1)   # the gates and the merge still ran
+
+    SUITES = ["kgate -- python3 -m unittest discover -s tests/release-skills", "kgate -- python3 -m unittest discover -s tests/loop-engine-bump"]
+
+    def test_the_bump_runs_its_suites_on_kgate_on_the_pr_head_before_the_merge_and_starts_no_main_run(self):
+        self.world()
+        result = self.bump()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.ordered_calls()
+        self.assertEqual([c for c in calls if c.startswith("kgate")], self.SUITES)   # one job per suite, in order
+        merge = next(i for i, c in enumerate(calls) if c.startswith("gh pr merge"))
+        self.assertLess(next(i for i, c in enumerate(calls) if c.startswith("pr-body-check")), calls.index(self.SUITES[0]))   # after the gates
+        self.assertLess(calls.index(self.SUITES[-1]), merge)                                                                  # before the merge, so a red suite leaves the PR open
+        self.assertLess(merge, next(i for i, c in enumerate(calls) if c.startswith("ci-main-status --tip")))                  # then dotfiles-apply asks the gate
+        self.assertFalse(any("main-batch-run" in c for c in calls), calls)                                                  # no run on main starts after the merge
+        head = calls[merge].split("--match-head-commit ")[1].split()[0]
+        self.assertEqual((self.dir / "calls.log.cwd").read_text().split(), [head, "0", head, "0"])                          # kgate ran in a clean worktree of the PR head: its receipt is for that head and tree
+
+    def test_a_red_suite_stops_the_bump_before_the_merge_with_the_pr_open(self):
+        self.world()
+        self.refuse = "kgate"
+        result = self.bump()
+        self.assert_stopped(result, "receipt", "kgate `python3 -m unittest discover -s tests/release-skills` on PR #100 head")
+        self.assertIn("The PR is open and nothing was merged", result.stderr)
+        calls = self.ordered_calls()
+        self.assertEqual([c for c in calls if c.startswith("kgate")], self.SUITES[:1])   # the first red suite ends the run
+        self.assertFalse(any(c.startswith("gh pr merge") for c in calls))
+        self.assertFalse(any(c.startswith("ci-main-status --tip") for c in calls))       # dotfiles-apply never ran
+        self.assert_nothing_applied()
+
+    def test_a_pr_with_an_empty_check_list_is_not_waited_for_forever(self):
+        self.no_checks_bump(checks=[[]])
+
+    def test_a_pr_for_which_gh_reports_no_checks_is_not_waited_for_forever(self):
+        self.no_checks_bump(no_checks=True)
 
     # d2 -------------------------------------------------------------------------------------------
 

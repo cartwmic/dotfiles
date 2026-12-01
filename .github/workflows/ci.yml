@@ -8,19 +8,16 @@ name: CI
 # Every test file (test_*.py, *_test.py, *.test.ts/mjs/js, *.spec.*) is run by this workflow or scripts/ci-linux.sh, or named with its reason in
 # scripts/ci-not-run.txt; tests/ci-coverage (scripts/check-ci-coverage.py) fails on one that is neither.
 #
-# Every pull request run and every workflow_dispatch run runs `tests`, `release-pins` and `mise-tests`. A push to main runs them too, except
-# when job `plan` finds that a pull_request run already passed the whole suite on the same git tree (scripts/ci-reuse.py): then `tests` and
-# `mise-tests` are skipped and `release-pins`, which reads outside state, still runs. So one merge costs one full run, not two. Any doubt in
-# `plan` (no record, a gh failure, a re-run attempt) runs the suite. The way back: delete job `plan` and the two `needs`/`if` lines it feeds. The macOS job has
-# no path filter: a path list goes stale, and a filtered required check hangs as "expected".
-# Branch protection requires `tests` and `mise-tests`, so a red `mise-tests` blocks a merge. `release-pins` is not required.
+# A manual run runs `tests`, `release-pins` and `mise-tests`; job `plan` (reuse of a pull_request run on a push to main) only ever answered a push, so it asks nothing now.
+# The macOS job has no path filter: a path list goes stale.
 # `~/.local/bin/ci-main-status` (source: dot_local/bin/executable_ci-main-status) reads the main runs.
 
+# MANUAL ONLY. Nothing runs on a pull request or a push to main: the full suite is slow, so it stays off until the test inefficiencies are
+# fixed, and each pull request carries its own curated checks (its Proven claims) instead. To run the whole suite by hand:
+#   gh workflow run ci.yml --ref <branch>        (a person or an agent)
+# Every `github.event_name == 'pull_request'` or `'push'` condition below is now dead on a manual run: the PR-only steps (test edits, refusal
+# baseline, untested hunks) and job `plan` are skipped, and the suite runs in full. The way back: revert the change that made this file manual only.
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -217,23 +214,18 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/chezmoi" --version
           "$HOME/.local/bin/mise" --version
-      # The suites apply the source into scratch HOMEs, and every apply downloads the pinned external archives again (GitHub answers 429 when many
-      # suites do at once). One cache directory for all of them: chezmoi gets `--cache` through this wrapper, and one download fills it first.
-      - name: One chezmoi download cache for every suite (wrapper first on PATH; the pinned archives are fetched once)
+      # Every test's chezmoi refuses all connections (scripts/ci-offline/chezmoi), as in `tests` (scripts/ci-linux.sh). chezmoi downloads the archives in
+      # .chezmoiexternal.toml whenever it reads the source, so a test that runs it on the real source tree, not on tests/support/source_tree.py's copy, fails
+      # on every run and not when GitHub answers 429 (dotfiles#827). GITHUB_PATH puts this folder before the chezmoi installed above.
+      - name: Make chezmoi refuse every connection
         run: |
           set -euo pipefail
-          cache="$RUNNER_TEMP/chezmoi-cache"
-          mkdir -p "$cache"
-          mv "$HOME/.local/bin/chezmoi" "$HOME/.local/bin/chezmoi.bin"
-          printf '#!/bin/sh\nexec "%s/.local/bin/chezmoi.bin" --cache "%s" "$@"\n' "$HOME" "$cache" > "$HOME/.local/bin/chezmoi"
-          chmod +x "$HOME/.local/bin/chezmoi"
-          warm="$RUNNER_TEMP/chezmoi-warm"
-          mkdir -p "$warm/dest"
-          printf 'data:\n  profile: personal\n' > "$warm/chezmoi.yaml"
-          for try in 1 2 3; do
-            HOME="$warm" "$HOME/.local/bin/chezmoi" --source "$PWD" --config "$warm/chezmoi.yaml" --config-format yaml --destination "$warm/dest" managed --include=externals >/dev/null && break
-            [ "$try" = 3 ] && exit 1
-          done
+          echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
+          echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
+      # The pool below names its commands by file and class; a test added later that no command names would not run on macOS. This loads every test id
+      # of the pooled suites (runs none) and fails on one that no command selects, or that two do.
+      - name: Every test of the pooled suites is in the pool once
+        run: python3 scripts/mise-tests-cover.py
       # One step, not thirteen: the suites keep their state in scratch dirs, so they run at once, slowest first (scripts/mise-tests-par.py). The one thing they
       # share is the frontmost app, so test_no_focus_steal.py runs in the next step, alone.
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
@@ -291,9 +283,18 @@ jobs:
           python3 -m unittest discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
           EOF
+      # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
+      # download the golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,
+      # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
       - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
         if: ${{ !cancelled() }}
         run: python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" tests/golden-effects
+      - name: Keep the golden-effects capture when the check fails
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: golden-effects-capture
+          path: ${{ runner.temp }}/golden-effects
       # test_no_focus_steal.py reads the machine's one frontmost app; an app or a permission prompt (UserNotificationCenter) that takes the front
       # while other suites run fails it. Alone it passed 9 runs of 9; inside the pool it failed in 1 to 3 runs of 3.
       - name: macOS focus test, alone (agent-browser no-focus-steal)

@@ -1,6 +1,6 @@
 """Connect routing (c1): which op calls the shim sends to 1Password Connect, and which stay on the service account.
 
-    python3 -m unittest discover -s tests/pi-op-shim -p 'test_op_shim_connect*.py' -v
+    python3 tests/pi-op-shim/test_op_shim_connect.py -v
 
 Black-box: the real shim runs as a process with a fake op on PATH (see connect_support.py). Nothing here reaches a server.
 The fallback cases are in test_op_shim_connect_fallback.py.

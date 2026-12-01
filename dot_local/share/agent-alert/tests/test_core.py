@@ -2,7 +2,7 @@
 
 Run (from the repository root):
 
-    python3 -m unittest discover -s dot_local/share/agent-alert/tests -p 'test_core.py'
+    python3 dot_local/share/agent-alert/tests/test_core.py
 
 Every test runs the real core/agent-alert from a deployed-layout copy that
 chezmoi archived (adapters/ and examples/ deleted) with a scratch HOME.

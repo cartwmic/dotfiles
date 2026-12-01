@@ -179,7 +179,7 @@ The body must be given as text or a file (`--body`, `--body-file FILE`): a body 
 
 **Labels.** `gh issue create --label change` fails at GitHub when the repository has no label of that name, and gh's message names it. The five kind labels are created once per repository with `gh label create <name> -R OWNER/REPO`.
 
-Tests: `python3 -m unittest discover -s tests/leak-guard -p 'test_gh_policy.py'` drives each refusal and each pass-through through the installed layout with a fake real gh; `test_gh_installer.py` checks the policy file per profile.
+Tests: `python3 tests/leak-guard/test_gh_policy.py` drives each refusal and each pass-through through the installed layout with a fake real gh; `test_gh_installer.py` checks the policy file per profile.
 
 ## Profiles
 
@@ -214,4 +214,4 @@ What it exposes for the log layer: `call.action` is `rewrite` and `call.rewrite`
 
 Leak-guard sees the arguments after the rewrite: `checked_run` takes `call.args` after the layers ran, and `test_gh_rewrite.py` checks it with a test-only layer that adds text to a guarded comment. This layer's rewrites add flags to reads only, which leak-guard does not check, so no rewrite of this layer can change a guard verdict.
 
-Tests: `python3 -m unittest discover -s tests/leak-guard -p 'test_gh_rewrite.py'`. The planning is tested as pure functions on the wrapper's own parse, and the installed wrapper is run with the budget on, off and missing. The layer has no flag table: the wrapper parses `run watch`, `pr checks` and `gh api` with its `FLAGS` rows (`FOR_LAYERS` in `scripts/gh-wrapper`) and hands the result in as `call.parsed`. The tests fail when a watch row is missing from `FLAGS`, and when a flag added to a row is not read.
+Tests: `python3 tests/leak-guard/test_gh_rewrite.py`. The planning is tested as pure functions on the wrapper's own parse, and the installed wrapper is run with the budget on, off and missing. The layer has no flag table: the wrapper parses `run watch`, `pr checks` and `gh api` with its `FLAGS` rows (`FOR_LAYERS` in `scripts/gh-wrapper`) and hands the result in as `call.parsed`. The tests fail when a watch row is missing from `FLAGS`, and when a flag added to a row is not read.

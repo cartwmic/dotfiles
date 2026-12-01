@@ -1,7 +1,7 @@
 """The skill folder as a caller meets it: a valid SKILL.md whose links resolve, scripts that print help and refuse empty input with a log line in the
 skill's own log, scripts that write only where they are told, and page rules that equal what page_check.py enforces.
 
-Run: python3 -m unittest discover -s tests/catching-up-the-owner -p 'test_skill.py'
+Run: python3 tests/catching-up-the-owner/test_skill.py
 """
 import support  # first: keeps the run out of the real logs
 import importlib.util

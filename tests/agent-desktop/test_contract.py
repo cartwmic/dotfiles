@@ -13,7 +13,7 @@ Two kinds of bad call, and what is asserted for each:
     other two do not have, and the Linux script may not change (c2). Decision logged in the lane W report.
 Each script owns its detail tests (test_agent_desktop.py, test_macos.py, test_windows_bridge.py); this file only holds what the
 three must agree on.
-Run: mise exec aqua:PowerShell/PowerShell@7.7.0 -- python3 -m unittest discover -s tests/agent-desktop -p test_contract.py
+Run: mise exec aqua:PowerShell/PowerShell@7.7.0 -- python3 tests/agent-desktop/test_contract.py
 """
 import shutil
 import subprocess

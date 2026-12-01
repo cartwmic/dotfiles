@@ -586,3 +586,7 @@ class KnownLimitsCheck(unittest.TestCase):
         out = run("--body-file", self.body(PAST_MISTAKE))
         self.assertEqual(out.returncode, 1, out.stderr)
         self.assertIn("limit has no follow-up", out.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

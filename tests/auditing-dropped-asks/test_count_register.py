@@ -1,6 +1,6 @@
 """count_register.py on a made-up register: the one count line, the schema refusals, and each way a report file can disagree with the register.
 
-Run: python3 -m unittest discover -s tests/auditing-dropped-asks -p 'test_count_register.py'
+Run: python3 tests/auditing-dropped-asks/test_count_register.py
 """
 import support  # first: keeps the run out of the real log
 import tempfile

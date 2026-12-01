@@ -133,6 +133,7 @@ class LoginFillTest(unittest.TestCase):
 
         # ThreadingTCPServer, not ThreadingHTTPServer: HTTPServer.server_bind calls getfqdn(), which stalls ~35 s on the macOS runner.
         cls.http = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
+        cls.http.daemon_threads = True  # as ThreadingHTTPServer: closing does not wait for handler threads
         cls.port = cls.http.server_address[1]
         threading.Thread(target=cls.http.serve_forever, daemon=True).start()
         cls.profile = tempfile.mkdtemp(prefix="agent-login-test-")

@@ -1,6 +1,6 @@
 """The op shim must not start itself without end (cartwmic/dotfiles#1158).
 
-    python3 -m unittest discover -s tests/pi-op-shim -p 'test_op_shim_reentry.py' -v
+    python3 tests/pi-op-shim/test_op_shim_reentry.py -v
 
 Three promises, each with a stand-in, never a real op:
 

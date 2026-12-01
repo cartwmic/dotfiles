@@ -2,7 +2,7 @@
 
 A fake Vercel program records each argument in brackets, prints fixed output (no trailing newline, a tab, text on stderr) and
 exits with a chosen code. `ui` needs neither screencapture nor osascript, so the PATH here holds neither.
-Run: python3 -m unittest discover -s tests/agent-desktop -p 'test_macos_ui.py'
+Run: python3 tests/agent-desktop/test_macos_ui.py
 """
 import shutil
 import subprocess

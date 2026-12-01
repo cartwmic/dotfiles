@@ -809,7 +809,16 @@ if a[0] == "exec" and "-i" in a:
     if os.environ.get("FAKE_TAMPER"):
         with open(os.environ["FAKE_TAMPER"], "ab") as f:
             f.write(b"x")
-    env = dict(os.environ, KGATE_OUT=os.path.join(fake, "out"), KGATE_NODE="fake-node")
+    # The job file names the node cache as /cache. A real pod has that folder and it is not ours to write (dotfiles#1169): the fake pod side uses a folder
+    # under FAKE instead, which is not created (a runner has no /cache either), so a run is the same in a pod, on a runner and on a laptop. The install path
+    # and the shell side's trim read KGATE_CACHE_ROOT: a test that wants a cache sets it.
+    cache_root = os.environ.get("KGATE_CACHE_ROOT") or os.path.join(fake, "nodecache")
+    jobfile = "%s/tmp/%s/job.json" % (jobroot, job)
+    spec = json.load(open(jobfile))
+    if spec.get("cache"):
+        spec["cache"]["root"] = os.path.join(fake, "no-node-cache")
+        json.dump(spec, open(jobfile, "w"))
+    env = dict(os.environ, KGATE_OUT=os.path.join(fake, "out"), KGATE_NODE="fake-node", KGATE_CACHE_ROOT=cache_root)
     os.makedirs(env["KGATE_OUT"], exist_ok=True)
     proc = subprocess.Popen([sys.executable, "%s/tmp/%s/kgate.py" % (jobroot, job), "--pod", "%s/tmp/%s/job.json" % (jobroot, job)], env=env, stdout=subprocess.PIPE)
     for line in iter(proc.stdout.readline, b""):
@@ -1226,6 +1235,16 @@ class Black(unittest.TestCase):
         done = self.kgate("--", "cat", str(self.repo / "tracked.txt"), "./untracked.txt")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("tracked and changed", done.stdout)
+
+    def test_the_fake_pod_side_is_never_given_the_real_node_cache(self):
+        # A kgate pod has /cache and does not let this suite write it (dotfiles#1169): the pod side the fake runs must be pointed at a folder of the test's own.
+        done = self.kgate("--", "sh", "-c", "echo ran")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        jobs = list((self.fake / "jobroot" / "tmp").glob("kgate-*/job.json"))
+        self.assertEqual(len(jobs), 1, jobs)
+        cache = json.loads(jobs[0].read_text())["cache"]
+        self.assertNotEqual(cache["root"], "/cache")
+        self.assertTrue(cache["root"].startswith(str(self.fake)), cache)
 
     def test_an_inline_script_runs(self):
         done = self.kgate("--", "sh", "-c", "echo inline-ran")
@@ -2375,6 +2394,7 @@ if a[0] == "exec" and "-i" in a:
     spec = json.load(open(os.path.join(fake, "last_manifest.json")))["items"][0]["spec"]["containers"][0]["env"]
     home = next(e["value"] for e in spec if e["name"] == "HOME")
     env = dict(os.environ, KGATE_OUT=out, KGATE_NODE="fake-kcl-node", HOME=os.path.join(jobroot, home.lstrip("/")),
+               KGATE_CACHE_ROOT=os.environ.get("KGATE_CACHE_ROOT") or os.path.join(fake, "nodecache"),   # never the real /cache of a pod that runs this suite (dotfiles#1169)
                **{e["name"]: e["value"] for e in spec if e["name"].startswith(("MSSQL_", "SA_"))})
     d = "%s/cache/%s" % (jobroot, job)
     # A pod has no .git before the script runs. The test repo does, so it is set aside while the pod side runs and put back after.

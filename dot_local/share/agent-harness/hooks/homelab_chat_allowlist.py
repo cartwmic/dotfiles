@@ -14,6 +14,7 @@ Allowed:
   Bash    one command and nothing else, in one of these forms:
             [HOMELAB_BOT_EVENT_ID=<digits>] python3 <homelab_bot.py> <verb ...>      verbs: BOT_VERBS below
             [COORDINATOR_EVENT_ID=<token>] coordinator lead post HomelabChat [--key K] [--text T]   (--key=K / --text=T also)
+            coordinator lead send "Coordinator lead" <text>      (the one lead this seat may send to, by name; exactly one text word, not blank, not starting with -)
           and the seat's own schedules (ledger grant 37, ask #1115: "anything that we schedule!"), made the way the rest of the fleet makes them, as coordinator kit jobs
           that wake this lead (not T3's schedule_task, which stays refused). Every job id starts with JOB_PREFIX, so the seat can approve and remove only its own wakes (`jobs list` shows every job in the store):
             coordinator jobs wake HomelabChat --at <UTC ISO> --text T --id <JOB_PREFIX...> [--words W]
@@ -21,13 +22,13 @@ Allowed:
             coordinator jobs list
             coordinator jobs remove <JOB_PREFIX...> --words W
             <ledger> approve-schedule <JOB_PREFIX...> --cron C --zone Z --grant 37 --why W      (<ledger> is <state dir>/pane-bin/ledger, in the literal ~ form or under $HOME)
-          <homelab_bot.py> is the literal ~/git/... form, or the same path under the real home directory ($HOME: /home/agent on the pod, /home/cartwmic on omarchy).
+          <homelab_bot.py> is the literal ~/git/... form, or the same path under the real home directory ($HOME: /home/agent on the pod, /home/user on omarchy).
           The command is read as zsh reads it (zsh runs the Bash tool): outside single quotes `$`, a backtick, a backslash and a newline are refused; outside
           any quotes only letters, digits and `_ . / : + % , = - @` are accepted (and a leading `~`), so `; | & < > ( ) { } * ? [ ] ! # ^` and command substitution cannot occur; inside single quotes
           every character but the closing quote is literal and passes (a multi-line chat text with `$` in it); inside double quotes `; | & < >` pass, `$`, backtick, backslash and newline do not.
   WebSearch, WebFetch, ToolSearch
   mcp__hindsight__recall, mcp__hindsight__reflect, mcp__hindsight__retain
-  mcp__t3-code__t3_thread_send, only to a thread in COORDINATOR_THREADS, with no environmentId, mode "restart" or freshContext true
+  mcp__t3-code__t3_thread_send, only to a thread in COORDINATOR_THREADS (the thread of one switched-off coordinator was taken off it), with no environmentId, mode "restart" or freshContext true
 Not allowed, by omission: Read (the lead's brief is inlined in its first message), Edit, Write, Agent, Grep, Glob, Skill, every other MCP tool and every other T3 tool (schedule_task and run_scheduled_task_now too).
 """
 import json
@@ -37,7 +38,7 @@ import shlex
 import sys
 import time
 
-COORDINATOR_THREADS = ("mcp:5496141f-7b8c-4f3c-afd1-d87a70d69c56", "mcp:c9a80a51-19d4-475c-99bb-117660fc88de")  # omarchy's coordinator, then the agent-host pod's
+COORDINATOR_THREADS = ("mcp:5496141f-7b8c-4f3c-afd1-d87a70d69c56",)  # omarchy's coordinator
 SEND_TOOL = "mcp__t3-code__t3_thread_send"
 SIMPLE_TOOLS = ("WebSearch", "WebFetch", "ToolSearch", "mcp__hindsight__recall", "mcp__hindsight__reflect", "mcp__hindsight__retain")
 BOT_SCRIPT = "git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
@@ -54,6 +55,7 @@ BOT_VERBS = {
     "yamtrack": ("lookup", "add", "status"),
 }
 LEAD = "HomelabChat"
+SEND_TARGET = "Coordinator lead"  # the lead `coordinator lead send` may name: by name, so a relaunch of its thread changes nothing here
 POST_FLAGS = ("--key", "--text")
 JOB_PREFIX = "wake-" + LEAD + "-"  # the id `coordinator jobs wake` itself gives a one-off wake of this lead; the Homelab lead's own wakes start `wake-Homelab-`
 JOB_ID = re.compile(re.escape(JOB_PREFIX) + r"[A-Za-z0-9_.-]+")
@@ -149,6 +151,14 @@ def post_rule(words):
     return "post:" + LEAD
 
 
+def lead_send_rule(words):
+    if len(words) != 5 or words[:4] != ["coordinator", "lead", "send", SEND_TARGET]:
+        raise Deny('not `coordinator lead send "%s" <text>`: the lead name is exactly that and the text is one word' % SEND_TARGET)
+    if not words[4].strip() or words[4].startswith("-"):  # `-` reads stdin and `-x` is read as a flag by the CLI
+        raise Deny("coordinator lead send needs one text that is not blank and does not start with -")
+    return "lead-send:" + SEND_TARGET
+
+
 def job_id(value, shape):
     if value is None or not JOB_ID.fullmatch(value):
         raise Deny("%s: the job id must start with %s (this seat's own wakes only)" % (shape, JOB_PREFIX))
@@ -202,11 +212,13 @@ def bash_rule(command):
         return bot_rule(words)
     if words[:2] == ["coordinator", "jobs"]:
         return jobs_rule(words[2:])
+    if words[:3] == ["coordinator", "lead", "send"]:
+        return lead_send_rule(words)
     if words[:1] == ["coordinator"]:
         return post_rule(words)
     if words[:2] and words[0] in LEDGER_PATHS and words[1] == "approve-schedule":
         return approve_rule(words[2:])
-    raise Deny("Bash runs only homelab_bot.py calls, `coordinator lead post %s`, `coordinator jobs` and `ledger approve-schedule` for this seat's own wakes" % LEAD)
+    raise Deny("Bash runs only homelab_bot.py calls, `coordinator lead post %s`, `coordinator lead send '%s'`, `coordinator jobs` and `ledger approve-schedule` for this seat's own wakes" % (LEAD, SEND_TARGET))
 
 
 def send_rule(args):

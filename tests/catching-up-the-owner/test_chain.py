@@ -1,7 +1,7 @@
 """The scripts in the order a caller runs them, each fed the real output of the one before, on made-up data: window, cutter, live state, ledger, page check,
 publish. It ends on a printed link.
 
-Run: python3 -m unittest discover -s tests/catching-up-the-owner -p 'test_chain.py'
+Run: python3 tests/catching-up-the-owner/test_chain.py
 """
 import support  # first: keeps the run out of the real logs
 import json

@@ -16,10 +16,11 @@ import inproc  # noqa: E402  (the hook's later runs call it in this process: tes
 HOOK = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py"
 BOT = "~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
 BOT_ABS = "/home/agent/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"  # the agent-host pod: HOME is /home/agent
-BOT_OMARCHY = "/home/cartwmic/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"  # omarchy: HOME is /home/cartwmic
+BOT_OMARCHY = "/home/user/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"  # omarchy: HOME is /home/user
 BOT_TMP = "/tmp/x/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
 COORDINATOR = "mcp:5496141f-7b8c-4f3c-afd1-d87a70d69c56"  # the omarchy coordinator thread
-COORDINATOR_POD = "mcp:c9a80a51-19d4-475c-99bb-117660fc88de"  # the coordinator on the pod
+DEAD_COORDINATOR = "mcp:00000000-0000-0000-0000-000000000000"  # a coordinator thread that was switched off and left the list: refused like any other thread
+LEAD = '"Coordinator lead"'  # the one lead `coordinator lead send` may name; the shell quotes keep its two words as one
 LEDGER = "~/.local/share/coordinator/pane-bin/ledger"
 LEDGER_ABS = "/home/agent/.local/share/coordinator/pane-bin/ledger"
 ID = "wake-HomelabChat-weekly-new-shows"
@@ -74,10 +75,10 @@ class BashTest(HookCase):
 
     def test_the_absolute_path_is_under_the_real_home_directory(self):
         self.allowed(bash("python3 %s queue" % BOT_ABS), home="/home/agent")
-        self.allowed(bash("python3 %s queue" % BOT_OMARCHY), home="/home/cartwmic")
-        self.denied(bash("python3 %s queue" % BOT_OMARCHY), home="/home/agent")  # no literal /home/cartwmic on the pod
+        self.allowed(bash("python3 %s queue" % BOT_OMARCHY), home="/home/user")
+        self.denied(bash("python3 %s queue" % BOT_OMARCHY), home="/home/agent")  # no literal /home/user on the pod
         self.denied(bash("python3 %s queue" % BOT_TMP), home="/home/agent")
-        self.denied(bash("python3 %s queue" % BOT_TMP), home="/home/cartwmic")
+        self.denied(bash("python3 %s queue" % BOT_TMP), home="/home/user")
 
     def test_readarr_kindle_to_passes_unquoted(self):
         self.allowed(bash("python3 %s readarr kindle --book-id 3474 --to reader@kindle.com" % BOT))
@@ -174,6 +175,65 @@ class BashTest(HookCase):
         self.denied(bash("   "))
 
 
+class LeadSendTest(HookCase):
+    """`coordinator lead send "Coordinator lead" <text>`: the one send this seat has (the owner's approval, 30 Nov 2026), and nothing near it."""
+
+    def test_a_send_to_the_coordinator_lead_passes(self):
+        for command in ("coordinator lead send %s hi" % LEAD, "coordinator lead send %s 'Please look at the sonarr queue: it is stuck'" % LEAD, "coordinator lead send %s \"Tom & Jerry; (1999) > 2000\"" % LEAD,
+                        "coordinator lead send %s '%s'" % (LEAD, MULTILINE), "coordinator lead send 'Coordinator lead' hi"):
+            with self.subTest(command=command):
+                self.allowed(bash(command))
+
+    def test_another_lead_or_a_near_spelling_of_the_name_is_refused(self):
+        for name in ("Homelab", "HomelabChat", "Board", "Retro", "coordinator", "Coordinator", "coordinator lead", "'Coordinator Lead'", "'Coordinator lead '", "' Coordinator lead'", "Coordinator-lead",
+                     "'Coordinator lead x'", "mcp:launch:abc", "mcp:00000000-0000-0000-0000-000000000000", "36", "'--help'"):
+            with self.subTest(name=name):
+                self.denied(bash("coordinator lead send %s hi" % name))
+
+    def test_a_send_with_no_name_no_text_or_a_blank_text_is_refused(self):
+        for command in ("coordinator lead send", "coordinator lead send %s" % LEAD, "coordinator lead send hi", "coordinator lead send %s ''" % LEAD, "coordinator lead send %s '   '" % LEAD,
+                        "coordinator lead send %s -" % LEAD, "coordinator lead send %s -x" % LEAD, "coordinator lead send %s '- a list item'" % LEAD, "coordinator lead send %s --help" % LEAD):
+            with self.subTest(command=command):
+                self.denied(bash(command))
+
+    def test_extra_words_and_flags_are_refused(self):
+        for command in ("coordinator lead send %s hi there" % LEAD, "coordinator lead send %s hi --json" % LEAD, "coordinator lead send %s --key k --text hi" % LEAD, "coordinator lead send %s hi --lead Board" % LEAD,
+                        "coordinator lead send --lead Board %s hi" % LEAD, "coordinator lead send %s Coordinator lead hi" % "Coordinator lead", "coordinator lead --json send %s hi" % LEAD,
+                        "coordinator lead send %s hi %s" % (LEAD, LEAD)):
+            with self.subTest(command=command):
+                self.denied(bash(command))
+
+    def test_a_second_command_chained_on_is_refused(self):
+        for tail in ("; id", ";id", " && id", " || id", " | tee /tmp/x", " & id", " > /tmp/x", "\nid", " `id`", " $(id)", " $HOME"):
+            with self.subTest(tail=tail):
+                self.denied(bash("coordinator lead send %s hi%s" % (LEAD, tail)))
+        self.denied(bash("coordinator lead send %s hi; coordinator lead send Board x" % LEAD))
+        self.denied(bash("coordinator lead post HomelabChat --key k --text hi; coordinator lead send %s hi" % LEAD))
+        self.denied(bash("coordinator lead send %s \"$HOME\"" % LEAD))
+        self.denied(bash("coordinator lead send %s \"%s\"" % (LEAD, MULTILINE)))
+        self.denied(bash("coordinator lead send %s 'x'$(id)'y'" % LEAD))
+
+    def test_posting_or_other_lead_commands_to_the_coordinator_lead_stay_refused(self):
+        for command in ("coordinator lead post %s --key k --text hi" % LEAD, "coordinator lead post Homelab --key k --text hi", "coordinator lead status %s" % LEAD, "coordinator lead run %s" % LEAD,
+                        "coordinator lead", "coordinator lead list", "COORDINATOR_EVENT_ID=ev-1 coordinator lead send %s hi" % LEAD, "HOMELAB_BOT_EVENT_ID=1 coordinator lead send %s hi" % LEAD,
+                        "/usr/bin/coordinator lead send %s hi" % LEAD, "sudo coordinator lead send %s hi" % LEAD, "coordinator lead send HomelabChat hi", "coordinator Lead send %s hi" % LEAD):
+            with self.subTest(command=command):
+                self.denied(bash(command))
+
+    def test_a_refused_bash_command_lists_the_send_among_what_is_allowed(self):
+        self.denied(bash("ls"), why="`coordinator lead send 'Coordinator lead'`")
+
+    def test_the_log_names_the_rule_and_never_the_text(self):
+        secret = "S3CRET-TOKEN-xyz"
+        self.allowed(bash("coordinator lead send %s '%s'" % (LEAD, secret)))
+        self.denied(bash("coordinator lead send Board '%s'" % secret))
+        text = self.log.read_text()
+        self.assertNotIn(secret, text)
+        lines = [json.loads(l) for l in text.splitlines()]
+        self.assertEqual([(l["decision"], l["reason"]) for l in lines][0], ("allowed", "lead-send:Coordinator lead"))
+        self.assertEqual(lines[1]["decision"], "denied")
+
+
 class ScheduleTest(HookCase):
     """The seat's own schedules (ledger grant 37, ask #1115): wakes of HomelabChat made with the coordinator CLI, and nothing wider."""
 
@@ -189,7 +249,7 @@ class ScheduleTest(HookCase):
             with self.subTest(command=command):
                 self.allowed(bash(command), home="/home/agent")
         self.allowed(bash("%s approve-schedule %s --cron c --zone UTC --grant 37 --why w" % (LEDGER_ABS, ID)), home="/home/agent")
-        self.denied(bash("%s approve-schedule %s --cron c --zone UTC --grant 37 --why w" % (LEDGER_ABS, ID)), home="/home/cartwmic")  # the absolute form is the real home directory's
+        self.denied(bash("%s approve-schedule %s --cron c --zone UTC --grant 37 --why w" % (LEDGER_ABS, ID)), home="/home/user")  # the absolute form is the real home directory's
         self.allowed(bash("~/.local/share/coordinator-work/pane-bin/ledger approve-schedule %s --cron c --zone UTC --grant 37 --why w" % ID))  # the work Mac's state dir; this file lands on both profiles
 
     def test_a_wake_of_anything_but_this_lead_is_refused(self):
@@ -283,8 +343,8 @@ class OtherToolsTest(HookCase):
         send = "mcp__t3-code__t3_thread_send"
         self.allowed(call(send, threadId=COORDINATOR, message="m"))
         self.allowed(call(send, threadId=COORDINATOR, message="m", mode="steer", clientRequestId="c"))
-        self.allowed(call(send, threadId=COORDINATOR_POD, message="m"))
-        for args in ({"threadId": "mcp:launch:other", "message": "m"}, {"threadId": COORDINATOR + "x", "message": "m"}, {"threadId": COORDINATOR_POD + "x", "message": "m"}, {"message": "m"}, {"threadId": None, "message": "m"}, {"threadId": [COORDINATOR], "message": "m"},
+        self.denied(call(send, threadId=DEAD_COORDINATOR, message="m"), why="t3_thread_send goes to the coordinator thread only")
+        for args in ({"threadId": "mcp:launch:other", "message": "m"}, {"threadId": COORDINATOR + "x", "message": "m"}, {"message": "m"}, {"threadId": None, "message": "m"}, {"threadId": [COORDINATOR], "message": "m"},
                      {"threadId": COORDINATOR, "message": "m", "environmentId": "other-machine"},
                      {"threadId": COORDINATOR, "message": "m", "mode": "restart"}, {"threadId": COORDINATOR, "message": "m", "freshContext": True}):
             with self.subTest(args=args):
@@ -292,7 +352,7 @@ class OtherToolsTest(HookCase):
 
     def test_everything_else_is_refused(self):
         for tool, args in (("Edit", {"file_path": "/x", "old_string": "a", "new_string": "b"}), ("Write", {"file_path": "/x", "content": "c"}), ("Read", {"file_path": "/etc/passwd"}),
-                           ("Read", {"file_path": "/home/cartwmic/git/coordinator/leads/homelab-chat.md"}), ("Agent", {"prompt": "p"}), ("Grep", {"pattern": "x"}), ("Glob", {"pattern": "*"}),
+                           ("Read", {"file_path": "/home/user/git/coordinator/leads/homelab-chat.md"}), ("Agent", {"prompt": "p"}), ("Grep", {"pattern": "x"}), ("Glob", {"pattern": "*"}),
                            ("Skill", {"skill": "x"}), ("NotebookEdit", {}), ("TodoWrite", {}), ("Monitor", {}), ("Workflow", {}), ("AskUserQuestion", {}), ("SomethingNew", {}),
                            ("mcp__t3-code__delegate_task", {"task": "t"}), ("mcp__t3-code__schedule_task", {}), ("mcp__t3-code__t3_thread_launch", {}), ("mcp__t3-code__create_threads", {}),
                            ("mcp__t3-code__t3_thread_read", {"threadId": COORDINATOR}), ("mcp__t3-code__t3_thread_list", {}), ("mcp__t3-code__task_cancel", {}),
@@ -356,8 +416,8 @@ class PayloadsTest(unittest.TestCase):
     def test_the_recorded_payloads_do_what_their_names_say(self):
         r = subprocess.run([sys.executable, "-I", str(Path(__file__).parent / "check_payloads.py")], capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("REFUSED"), 5)
-        self.assertEqual(r.stdout.count(" allowed "), 3)
+        self.assertEqual(r.stdout.count("REFUSED"), 6)
+        self.assertEqual(r.stdout.count(" allowed "), 4)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 """Tests for work-mac-instances.sh: a scratch HOME, the real chezmoi and real git (a local bare remote as the dotfiles upstream), a stub launchctl.
-Nothing here touches the real home, a real chezmoi state, launchd, 1Password or the network. Run: python3 -m unittest test_work_mac_instances -v
+Nothing here touches the real home, a real chezmoi state, launchd, 1Password or the network. Run: python3 tests/work-mac-instances/test_work_mac_instances.py -v
 WORK_MAC_SCRIPT=/path overrides the script under test (mutate.py uses it); DOTFILES_SRC is a checkout that has the work coordinator instance."""
 import atexit
 import hashlib

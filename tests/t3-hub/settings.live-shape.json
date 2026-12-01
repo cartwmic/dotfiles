@@ -24,7 +24,7 @@
       "driver": "claudeAgent",
       "enabled": true,
       "config": {
-        "launchArgs": "--append-system-prompt-file /Users/cartwmic/.local/share/coordinator/t3/seat.md --settings /Users/cartwmic/.local/share/coordinator/t3/settings.json"
+        "launchArgs": "--append-system-prompt-file /Users/user/.local/share/coordinator/t3/seat.md --settings /Users/user/.local/share/coordinator/t3/settings.json"
       }
     }
   },

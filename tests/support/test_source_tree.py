@@ -87,6 +87,15 @@ class SourceTreeTest(unittest.TestCase):
         self.assertLess(path_at, text.index("python3 scripts/ci-par.py"), "the guard must be on PATH before the first suite starts")
         self.assertTrue(os.access(OFFLINE / "chezmoi", os.X_OK))
 
+    def test_ci_macos_job_puts_the_offline_chezmoi_first_on_path_before_its_first_suite(self):
+        """The macOS job (`mise-tests`) runs suites that run chezmoi too (agent-events, pnpm-store, agent-docker, ...): the guard must be on PATH there as well (dotfiles#827)."""
+        text = (source_tree.REPO / ".github/workflows/ci.yml").read_text()
+        job = text[text.index("\n  mise-tests:\n"):]  # the last job in the file
+        self.assertIn('echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"', job)
+        guard_at = job.index('echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"')
+        self.assertLess(guard_at, job.index("python3 -m unittest"), "the guard must be on PATH before the first suite starts")
+        self.assertLess(job.index("scripts/ci-install-tool.sh chezmoi"), guard_at, "chezmoi is installed first, so the guard's PATH entry comes before it")
+
     def test_the_offline_chezmoi_linked_into_a_folder_of_its_own_still_finds_the_real_one_and_still_refuses(self):
         """tests/container-mode links the chezmoi it finds on PATH into a folder that holds nothing else."""
         with tempfile.TemporaryDirectory() as tmp:

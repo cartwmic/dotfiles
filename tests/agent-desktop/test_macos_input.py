@@ -5,7 +5,7 @@ against a fake macOS bridge (`$`, `ObjC`, `Application`) that records what the c
 (code, down or up, modifier flags, text), which app it activates, how often it sleeps. `Application` throws if it is ever called, so
 anything that talks to System Events (the Automation permission) fails the test. The shell side (arguments, exit codes, log lines) is
 `test_macos.py`. That the events really land in an app on a Mac is the live proof's job (docs/agent-desktop.md).
-Run: python3 -m unittest discover -s tests/agent-desktop -p 'test_macos_input.py'
+Run: python3 tests/agent-desktop/test_macos_input.py
 """
 import json
 import re

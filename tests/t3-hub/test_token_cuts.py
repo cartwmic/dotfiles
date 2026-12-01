@@ -4,7 +4,7 @@
 - Helpers (sub-agents started with the Agent tool) default to Haiku 5.5 on the lead, builder and planner instances (CLAUDE_CODE_SUBAGENT_MODEL), and on no other.
 - The scout seat: a read-only Haiku 5.5 instance with an empty MCP file.
 
-    python3 -m unittest discover -s tests/t3-hub -p test_token_cuts.py -v
+    python3 tests/t3-hub/test_token_cuts.py -v
 """
 import json
 import unittest

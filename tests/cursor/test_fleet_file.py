@@ -2,7 +2,7 @@
 ${T3CODE_THREAD_ID:-} shell form Claude Code expands itself. (This check lived in test_mcp.py with the Cursor modify script, which the
 Cursor apply step replaced.)
 
-    python3 -m unittest discover -s tests/cursor -p 'test_fleet_file.py' -v
+    python3 tests/cursor/test_fleet_file.py -v
 """
 import json
 import shutil

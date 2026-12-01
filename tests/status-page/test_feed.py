@@ -19,8 +19,11 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest import mock
 from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (feed.py's later runs call it in this process: tests/support/inproc.py)
 
 TESTS_HOME = Path.home() / ".cache" / "status-page-tests"  # test folders live in the home folder, not in /tmp (a shared volume with a limit)
 TESTS_HOME.mkdir(parents=True, exist_ok=True)
@@ -32,6 +35,22 @@ sys.dont_write_bytecode = True
 import views as views_module  # noqa: E402
 
 NOW = datetime.datetime.now(datetime.timezone.utc)
+
+
+_IN_PROCESS = threading.RLock()  # views.py reads each view in its own thread; a call run here swaps the process's stdout and environment, so one at a time
+
+
+def _fake_run(real_run):
+    """subprocess.run for feed.py's own ledger, gh and views calls: a made-up script from the rig runs in this process (tests/support/inproc.py); anything else really runs.
+    A made-up script told to sleep (a `.sleep` file in the rig's folder) is started for real, so the timeout it is meant to hit can fire."""
+    def run(argv, *args, **kw):
+        env = kw.get("env") or os.environ
+        path = argv[0] if "/" in argv[0] else shutil.which(argv[0], path=env.get("PATH"))
+        if not path or not path.startswith(str(SCRATCH)) or any(Path(env["FAKE_FIX"]).glob("*.sleep")):
+            return real_run(argv, *args, **kw)
+        with _IN_PROCESS:
+            return inproc.run_script(path, *argv[1:], env=env)
+    return run
 
 
 def iso(moment):
@@ -177,13 +196,14 @@ class Rig:
         shutil.copytree(SKILL, self.skill, ignore=shutil.ignore_patterns("page", "__pycache__"))
         self.feed_path = self.skill / "scripts" / "feed.py"
         for path, text in ((self.dir / "coord" / "pane-bin" / "ledger", FAKE_VIEW), (self.dir / "bin" / "other", FAKE_VIEW), (self.dir / "bin" / "gh", FAKE_GH),
-                           (self.dir / "kit" / "bin" / "views.stub", FAKE_COMPOSER)):
+                           (self.dir / "kit" / "bin" / "workflows", FAKE_VIEW), (self.dir / "kit" / "bin" / "views.stub", FAKE_COMPOSER)):
             path.write_text(text % {"py": sys.executable})
             path.chmod(0o755)
         self.server = Storage()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.put("gh.json", {})
         self.view([])
+        self.view([], name="workflows")
         self.proc(load=0.5, processes=40)
         (self.dir / "tmpvol").mkdir()
         self.env = {"PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "HOME": str(self.home), "XDG_STATE_HOME": str(self.state), "FAKE_FIX": str(self.fix),
@@ -195,7 +215,7 @@ class Rig:
         (self.fix / name).write_text(json.dumps(value))
 
     def view(self, lines, name="ledger", **kw):
-        """What the ledger view answers: these lines in a fresh snapshot, or (None) nothing at all, so the command fails."""
+        """What a view's command (the ledger, `other` or the kit's `workflows`) answers: these lines in a fresh snapshot, or (None) nothing at all, so the command fails."""
         path = self.fix / f"{name}-view.json"
         if lines is None:
             path.unlink(missing_ok=True)
@@ -225,6 +245,17 @@ class Rig:
         for n in range(1, processes + 1):
             (self.dir / "proc" / str(n)).mkdir()
 
+    def daemon(self, started, pid=13, command="node --experimental-strip-types /home/agent/git/coordinator/src/coordinatord/main.ts", name="node (main)"):
+        """The coordinator daemon as the fake /proc shows it: a process `pid` with this command line that started at `started` (a datetime; the fake machine booted at the
+        Unix time 1700000000 and counts 100 ticks a second), and the pid file that names it. Call it after `proc`, which empties the fake /proc."""
+        folder = self.dir / "proc" / str(pid)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "cmdline").write_bytes(command.replace(" ", "\0").encode())
+        ticks = int((started.timestamp() - 1700000000) * 100)
+        (folder / "stat").write_text(f"{pid} ({name}) S 1 {pid} {pid} 0 -1 4194560 100 0 0 0 1 1 0 0 20 0 11 0 {ticks} 123456789 5000 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0\n")
+        (self.dir / "proc" / "stat").write_text("cpu  1 2 3 4\nbtime 1700000000\n")
+        (self.dir / "coord" / "coordinatord.pid").write_text(f"{pid}\n")
+
     def pod(self, ready=True, phase="Running", name="host-1", ended=None, last=None, **restarts):
         """What the cluster says about the agent host's pod: container restart counts as keyword arguments (default none), or nothing (the file is removed) when ready is
         None. `last` is how the containers last stopped ({"daemon": ("Error", 75)}); `ended` is a list of other pods of the app that failed, each (name, reason, message, when)."""
@@ -252,8 +283,12 @@ class Rig:
     def feed(self, *args, env=None, timeout=60):
         return subprocess.run([sys.executable, "-I", str(self.feed_path), *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**self.env, **(env or {})}, timeout=timeout)
 
-    def once(self, **kw):
-        return self.feed("--once", **kw)
+    def once(self, real=False, env=None, timeout=60):
+        """feed.py --once. `real` starts it as a process every time. Otherwise it goes through inproc.run: the first call in a test process is a real start, the rest run its code here, with its ledger and gh calls to the rig's made-up scripts run here too."""
+        if real:
+            return self.feed("--once", env=env, timeout=timeout)
+        with mock.patch.object(subprocess, "run", _fake_run(subprocess.run)):
+            return inproc.run(self.feed_path, "--once", env={**self.env, **(env or {})}, command="feed.py")
 
     @property
     def lines(self):
@@ -290,24 +325,24 @@ class FeedTest(unittest.TestCase):
         lock_dir = rig.state / "status-page"
         lock_dir.mkdir(parents=True)
         (lock_dir / "lock").write_text("left by a run that was killed")
-        ok = rig.once()
+        ok = rig.once(real=True)
         self.assertEqual((ok.returncode, rig.server.writes), (0, 2), ok.stderr)
-        rig.once()
+        rig.once(real=True)
         self.assertEqual(rig.server.writes, 4, "a run with nothing changed still writes, so the as-at time moves")
         before = rig.server.writes
         held = open(lock_dir / "lock", "w")
         fcntl.flock(held, fcntl.LOCK_EX)
-        r = rig.once()
+        r = rig.once(real=True)
         self.assertEqual((r.returncode, rig.server.writes), (3, before))
         held.close()
-        missing = rig.once(env={"STATUS_PAGE_ID": "", "HOME": str(rig.dir)})
+        missing = rig.once(real=True, env={"STATUS_PAGE_ID": "", "HOME": str(rig.dir)})
         self.assertEqual((missing.returncode, rig.server.writes), (2, before))
         rig.view(None)
-        unreadable = rig.once()
+        unreadable = rig.once(real=True)
         self.assertEqual((unreadable.returncode, list(rig.lines)), (0, ["view:ledger"]), "a view that cannot be read is a red line, not a failed run")
         rig.view([ask(1)])
         rig.server.down = {"all"}
-        self.assertEqual(rig.once().returncode, 1)
+        self.assertEqual(rig.once(real=True).returncode, 1)
         self.assertEqual([x["outcome"] for x in rig.log()], ["ok", "ok", "skipped", "refused", "ok", "failed"])
 
     def test_lines_pass_through_in_the_order_of_the_views(self):
@@ -409,7 +444,8 @@ class FeedTest(unittest.TestCase):
         rig.once()
         self.assertEqual((rig.log()[-1]["route"], rig.lines), ("composer", direct), "the same lines either way")
         sources = json.loads(rig.calls("composer-calls")[-1])
-        self.assertEqual(sources, ["--source", f"command:ledger:{rig.dir / 'coord' / 'pane-bin' / 'ledger'}", "view", "--json", "--timeout-ms", "8000"])
+        self.assertEqual(sources, ["--source", f"command:ledger:{rig.dir / 'coord' / 'pane-bin' / 'ledger'}", "view", "--json",
+                                   "--source", f"command:workflows:{rig.dir / 'kit' / 'bin' / 'workflows'}", "view", "--json", "--timeout-ms", "8000"], "one --source for each command view, in the order of views.json")
         for mode in ("exit", "junk"):
             rig.composer(mode)
             rig.once()
@@ -439,16 +475,50 @@ class FeedTest(unittest.TestCase):
         rig.view([ask(1)])
         rig.once()
         log = rig.log()[-1]
-        self.assertEqual(log["views_pending"], ["workflows", "board"], "said in the log, not on the page")
-        self.assertEqual([v["id"] for v in rig.page("page1", "views")["views"]], ["ledger", "host"])
+        self.assertEqual(log["views_pending"], ["board"], "said in the log, not on the page")
+        self.assertEqual([v["id"] for v in rig.page("page1", "views")["views"]], ["ledger", "workflows", "host"])
         self.assertEqual(rig.feed("--off", "ledger").returncode, 0)
         rig.once()
-        self.assertEqual((list(rig.lines), rig.log()[-1]["views_off"], [v["id"] for v in rig.page("page1", "views")["views"]]), ([], ["ledger"], ["host"]))
+        self.assertEqual((list(rig.lines), rig.log()[-1]["views_off"], [v["id"] for v in rig.page("page1", "views")["views"]]), ([], ["ledger"], ["workflows", "host"]))
         self.assertEqual(len(rig.calls("calls-ledger")), 1, "a view that is off is not read")
         self.assertEqual(rig.feed("--off", "nosuch").returncode, 2)
         self.assertEqual(rig.feed("--on", "ledger").returncode, 0)
         rig.once()
         self.assertEqual((list(rig.lines), rig.log()[-1]["views_off"]), (["ledger:ask:1"], []))
+
+    def test_the_workflows_view_is_the_kits_command(self):
+        rig = self.rig
+        given = [vline("workflows:run-a", "running", ws="change", title="Run run-a of change is at Implement"), vline("workflows:run-b", "done", ws="change", title="Run run-b of change finished")]
+        rig.view(given, name="workflows")
+        rig.view([ask(1)])
+        self.assertEqual(rig.once().returncode, 0)
+        self.assertEqual(list(rig.lines), ["ledger:ask:1", "workflows:run-a", "workflows:run-b"], "its lines are `workflows:<run id>`, after the ledger's, as views.json orders them")
+        self.assertEqual((rig.lines["workflows:run-a"], rig.lines["workflows:run-b"]), (given[0], given[1]), "a line reaches the page as the kit wrote it")
+        self.assertEqual(rig.calls("calls-workflows"), ["view --json"], "read through the kit's command with exactly these words")
+        entry = next(v for v in rig.page("page1", "views")["views"] if v["id"] == "workflows")
+        self.assertEqual((entry["title"], entry["ok"], entry["lines"]), ("Workflows", True, 2))
+        self.assertRegex(entry["back"], r"feed\.py --off workflows$")
+        # a command that fails, or one that is not installed, is one red line and the ledger is untouched
+        for how in ("fails", "is missing"):
+            with self.subTest(how):
+                if how == "fails":
+                    rig.view(None, name="workflows")
+                else:
+                    (rig.dir / "kit" / "bin" / "workflows").unlink()
+                self.assertEqual(rig.once().returncode, 0)
+                self.assertEqual(list(rig.lines), ["ledger:ask:1", "view:workflows"], "no workflows line from the earlier read is kept")
+                red = rig.lines["view:workflows"]
+                self.assertEqual((red["kind"], red["check"], red["title"].startswith("The workflows view cannot be read: ")), ("need", "failed", True))
+                self.assertEqual(rig.log()[-1]["views"]["workflows"]["ok"], False)
+        # the way back
+        rig.view(given, name="workflows")
+        shutil.copy(rig.dir / "bin" / "other", rig.dir / "kit" / "bin" / "workflows")
+        rig.once()
+        self.assertEqual(list(rig.lines), ["ledger:ask:1", "workflows:run-a", "workflows:run-b"])
+        reads = len(rig.calls("calls-workflows"))
+        self.assertEqual(rig.feed("--off", "workflows").returncode, 0)
+        rig.once()
+        self.assertEqual((list(rig.lines), rig.log()[-1]["views_off"], len(rig.calls("calls-workflows"))), (["ledger:ask:1"], ["workflows"], reads), "a view that is off is not read")
 
     def test_the_views_key_and_each_views_own_page(self):
         rig = self.rig
@@ -459,12 +529,12 @@ class FeedTest(unittest.TestCase):
         self.assertEqual(rig.once().returncode, 0)
         main = rig.page("page1", "views")
         base = f"http://127.0.0.1:{rig.server.server_port}"
-        self.assertEqual((main["v"], [v["id"] for v in main["views"]]), (1, ["ledger", "other", "host"]))
+        self.assertEqual((main["v"], [v["id"] for v in main["views"]]), (1, ["ledger", "other", "workflows", "host"]))
         ledger = main["views"][0]
         self.assertEqual({k: ledger[k] for k in ("title", "ok", "lines", "address", "back")},
                          {"title": "Ledger", "ok": True, "lines": 2, "address": f"{base}/a/pageL", "back": ledger["back"]})
         self.assertRegex(ledger["back"], r"feed\.py --off ledger$")
-        self.assertIsNone(main["views"][2]["address"])
+        self.assertIsNone(main["views"][3]["address"])
         self.assertRegex(ledger["read_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertEqual(list(rig.lines), ["ledger:ask:1", "ledger:ol:1", "other:a"])
         for page, keys, entry in (("pageL", ["ledger:ask:1", "ledger:ol:1"], main["views"][0]), ("pageO", ["other:a"], main["views"][1])):
@@ -563,6 +633,80 @@ class FeedTest(unittest.TestCase):
         rig.once()
         self.assertEqual([k for k in rig.lines if k.startswith("host:")], ["host:restarts"], "one line for the restarts however many views")
 
+    def test_the_daemon_restart_needs_no_credential(self):
+        """The daemon's feed runs in a container with no cluster token: a restart shows from the daemon's own process start, kept in host-restarts.json."""
+        rig = self.rig
+        first = datetime.datetime(2026, 11, 30, 10, 0, 0, tzinfo=datetime.timezone.utc)
+        keys = lambda: sorted(k for k in rig.lines if k.startswith("host:"))  # noqa: E731
+        memory = rig.state / "status-page" / "host-restarts.json"
+        rig.daemon(first)
+        rig.once()
+        self.assertEqual((keys(), rig.log()[-1]["host"]["daemon_started"]), ([], "2026-11-30T10:00:00Z"), "the first sight only sets the baseline")
+        self.assertEqual(json.loads(memory.read_text())["daemon"]["started"], "2026-11-30T10:00:00Z")
+        rig.once()
+        self.assertEqual(keys(), [], "the same start is no news")
+        rig.daemon(first + datetime.timedelta(seconds=4))
+        rig.once()
+        self.assertEqual(keys(), [], "a start a few seconds off is the same process (the boot time moves a little)")
+        later = first + datetime.timedelta(minutes=95)
+        rig.daemon(later)
+        rig.once()
+        line = rig.lines["host:restarts"]
+        self.assertEqual((keys(), line["kind"], line["check"], line["title"], line["ws"]), (["host:restarts"], "need", "failed", "The Coordinator daemon restarted at 11:35Z", "Agent host"))
+        self.assertIn("2026-11-30T10:00:00Z", line["detail"])
+        rig.once()
+        self.assertIn("host:restarts", rig.lines, "it stays while the change is less than an hour old")
+        data = json.loads(memory.read_text())
+        data["daemon"]["changed_at"] = "2020-01-01T00:00:00Z"
+        memory.write_text(json.dumps(data))
+        rig.once()
+        self.assertEqual(keys(), [], "an hour later it is gone, and the same start brings it back no more")
+        rig.once()
+        self.assertEqual(keys(), [])
+        # a pid from a sibling container names some other process in this one's list: not the daemon, so no start and no change to the memory
+        rig.proc(load=0.5, processes=40)
+        rig.daemon(later + datetime.timedelta(hours=3), command="t3 serve --host 0.0.0.0")
+        before = memory.read_text()
+        rig.once()
+        self.assertEqual((keys(), rig.log()[-1]["host"]["daemon_started"], memory.read_text()), ([], None, before))
+        # a name with spaces and brackets does not move the start's field
+        self.assertEqual(views_module.read_daemon_start(str(rig.dir / "coord"), str(rig.dir / "proc")), None)
+        rig.daemon(later, name="node (a) b")
+        self.assertEqual(views_module.read_daemon_start(str(rig.dir / "coord"), str(rig.dir / "proc"), ticks=100), later)
+        self.assertIsNone(views_module.read_daemon_start(str(rig.dir / "nowhere"), str(rig.dir / "proc")))
+
+    def test_the_daemon_restart_and_the_pod_read_in_one_run(self):
+        """Where a process can read both (a container with the token that also sees the daemon), the two restart memories live in one file and one line is shown."""
+        rig = self.rig
+        first = datetime.datetime(2026, 11, 30, 10, 0, 0, tzinfo=datetime.timezone.utc)
+        memory = rig.state / "status-page" / "host-restarts.json"
+        rig.daemon(first)
+        rig.pod(daemon=1, t3=0)
+        rig.once()
+        data = json.loads(memory.read_text())
+        self.assertEqual((data["daemon"]["started"], data["pod"], data["containers"]["daemon"]["count"]), ("2026-11-30T10:00:00Z", "host-1", 1), "the first run keeps both baselines")
+        rig.daemon(first + datetime.timedelta(hours=2))
+        rig.pod(daemon=2, t3=0)
+        rig.once()
+        host = sorted(k for k in rig.lines if k.startswith("host:"))
+        self.assertEqual((host, rig.lines["host:restarts"]["title"]), (["host:restarts"], "The agent host restarted daemon (restart 2 in all)"), "one restart line, the pod's")
+        data = json.loads(memory.read_text())
+        self.assertEqual((data["daemon"]["started"], data["daemon"]["was"], data["containers"]["daemon"]["count"]), ("2026-11-30T12:00:00Z", "2026-11-30T10:00:00Z", 2), "both memories moved on")
+
+    def test_the_pod_error_says_what_is_missing(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        account = Path(tempfile.mkdtemp(dir=SCRATCH))
+        full = {"KUBERNETES_SERVICE_HOST": "10.0.0.1", "KUBERNETES_SERVICE_PORT": "443", "HOSTNAME": "p"}
+        self.assertEqual(views_module.pod_missing(str(account), {}), "no cluster address, no token, no HOSTNAME")
+        self.assertEqual(views_module.pod_missing(str(account), full), "no token")
+        self.assertEqual(views_module.pod_missing(str(account), {**full, "KUBERNETES_SERVICE_PORT": ""}), "no cluster address, no token")
+        (account / "token").write_text("t")
+        self.assertEqual(views_module.pod_missing(str(account), full), "")
+        self.assertEqual(views_module.pod_missing(str(account), {k: v for k, v in full.items() if k != "HOSTNAME"}), "no HOSTNAME")
+        reason = lambda env: views_module.host_snapshot({"id": "host"}, now, lambda: {"load1": 0, "cpus": 4, "processes": 1}, lambda: None, None, None, 0, None,  # noqa: E731
+                                                       lambda: views_module.pod_missing(str(account / "x"), env))[1]["pod_error"]
+        self.assertEqual(reason(full), "not a pod (no token)")
+
     def test_host_pod_reasons(self):
         rig = self.rig
         rig.pod(daemon=0, t3=0)
@@ -627,7 +771,7 @@ class FeedTest(unittest.TestCase):
                 snapshot, numbers = views_module.host_snapshot({"id": "host"}, now, lambda: {"load1": 0, "cpus": 4, "processes": 1}, lambda: (_ for _ in ()).throw(error))
                 self.assertEqual((snapshot["ok"], snapshot["lines"], numbers["pod_error"]), (True, [], type(error).__name__))
         snapshot, numbers = views_module.host_snapshot({"id": "host"}, now, lambda: {"load1": 0, "cpus": 4, "processes": 1}, lambda: None)
-        self.assertEqual(numbers["pod_error"], "not a pod (no cluster address or token)")
+        self.assertEqual(numbers["pod_error"], "not a pod", "with nothing said about what is missing, the reason is only that")
         # --off with a state folder it cannot write: logged, exit 1, no traceback
         (rig.state / "status-page" / "views-off.json").mkdir()
         done = rig.feed("--off", "ledger")
@@ -796,13 +940,14 @@ class FeedTest(unittest.TestCase):
         self.assertEqual({k: line[k] for k in ("script", "action", "outcome", "exit", "lines", "by_kind", "by_tag", "check_failed", "gh_calls", "marked", "route", "views", "views_pending", "views_off")},
                          {"script": "feed.py", "action": "once", "outcome": "ok", "exit": 0, "lines": 4, "by_kind": {"done": 1, "know": 1, "need": 2},
                           "by_tag": {"reported": 1, "seen": 3}, "check_failed": 1, "gh_calls": 1, "marked": 1, "route": "direct",
-                          "views": {"host": {"ok": True, "lines": 0}, "ledger": {"ok": True, "lines": 4}}, "views_pending": ["workflows", "board"], "views_off": []})
+                          "views": {"host": {"ok": True, "lines": 0}, "ledger": {"ok": True, "lines": 4}, "workflows": {"ok": True, "lines": 0}}, "views_pending": ["board"], "views_off": []})
         self.assertIsInstance(line["duration_s"], float)
 
     def test_views_json_is_the_shape_the_page_and_the_feed_share(self):
         entries = views_module.load_views(SKILL / "views.json")
         self.assertEqual([e["id"] for e in entries], ["ledger", "workflows", "board", "host"])
-        self.assertEqual({e["id"] for e in entries if e.get("pending")}, {"workflows", "board"}, "a view whose command does not exist yet is marked pending")
+        self.assertEqual({e["id"] for e in entries if e.get("pending")}, {"board"}, "a view whose command does not exist yet is marked pending")
+        self.assertEqual(next(e for e in entries if e["id"] == "workflows")["argv"], ["$AGENT_KIT/bin/workflows", "view", "--json"], "the workflows view is the kit's own command")
         self.assertTrue(next(e for e in entries if e["id"] == "host")["builtin"])
         for e in entries:
             self.assertRegex(e["back"], rf"feed\.py --off {e['id']}$")

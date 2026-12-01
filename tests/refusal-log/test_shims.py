@@ -2,7 +2,7 @@
 
 Each run has a scratch HOME, an empty COORDINATOR_REPO and a PATH made of a folder that holds only agent-refuse, then the system's. Nothing reaches the real log.
 
-    python3 -m unittest discover -s tests/refusal-log -p test_shims.py -v
+    python3 tests/refusal-log/test_shims.py -v
 """
 import json
 import os

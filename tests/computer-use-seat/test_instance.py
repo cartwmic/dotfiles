@@ -2,7 +2,7 @@
 
 The real chezmoi renders the real source into a throwaway HOME. A missing chezmoi fails the test (it does not skip).
 
-    python3 -m unittest discover -s tests/computer-use-seat -p test_instance.py -v
+    python3 tests/computer-use-seat/test_instance.py -v
 """
 import json
 import re

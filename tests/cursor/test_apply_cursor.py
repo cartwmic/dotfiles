@@ -2,7 +2,7 @@
 Cursor's own form, on both profiles, and gives Cursor the canonical skills. Real chezmoi renders the canonical files; the real script runs
 under sh in a scratch HOME with a fake op (tests/cursor/cursor_apply.py).
 
-    python3 -m unittest discover -s tests/cursor -p 'test_apply_cursor.py' -v
+    python3 tests/cursor/test_apply_cursor.py -v
 """
 import json
 import os

@@ -235,6 +235,7 @@ python3 scripts/ci-par.py \
   tests/ci-main-status-any-repo \
   tests/ci-main-status-gitea \
   tests/ci-main-status-threads \
+  tests/main-batch-run \
   tests/kgate-split \
   tests/test-edit-check \
   tests/untested-hunks-check \

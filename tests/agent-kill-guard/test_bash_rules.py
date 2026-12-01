@@ -28,7 +28,7 @@ SCRATCH_HOME = tempfile.mkdtemp(prefix="bash-rules-home-")
 atexit.register(shutil.rmtree, SCRATCH_HOME, ignore_errors=True)
 
 HOMELAB = "kubernetes-admin@kubernetes"
-KUBE = {"/kc/homelab": "current-context: %s\n" % HOMELAB, "/kc/other": "apiVersion: v1\ncurrent-context: axon-aks-prod\n",
+KUBE = {"/kc/homelab": "current-context: %s\n" % HOMELAB, "/kc/other": "apiVersion: v1\ncurrent-context: example-context\n",
         "/kc/none": "apiVersion: v1\ncontexts: []\n"}
 
 
@@ -137,15 +137,15 @@ class Kube(unittest.TestCase):
         self.assertIn(HOMELAB, message)
 
     def test_a_context_flag_naming_another_cluster(self):
-        for text in ["kubectl --context axon-aks-prod get pods", "kubectl --context=axon-aks-prod get pods",
-                     "timeout 20 kubectl -n x --context axon-aks-prod get jobs", "helm --kube-context axon-aks-prod list",
-                     "helm --kube-context=axon-aks-prod list -A", "k9s --context axon-aks-prod", "sudo -u root kubectl --context a get no",
+        for text in ["kubectl --context example-context get pods", "kubectl --context=example-context get pods",
+                     "timeout 20 kubectl -n x --context example-context get jobs", "helm --kube-context example-context list",
+                     "helm --kube-context=example-context list -A", "k9s --context example-context", "sudo -u root kubectl --context a get no",
                      "sh -c 'kubectl --context a get no'", "env FOO=1 kubectl --context a get no"]:
             with self.subTest(text=text):
                 self.refused(text, env={"KUBECONFIG": "/kc/homelab"})
 
     def test_switching_context(self):
-        for text in ["kubectl config use-context axon-aks-prod", "kubectx axon-aks-prod", "kubectx -"]:
+        for text in ["kubectl config use-context example-context", "kubectx example-context", "kubectx -"]:
             with self.subTest(text=text):
                 self.refused(text, env={"KUBECONFIG": "/kc/homelab"})
 
@@ -195,7 +195,7 @@ class Kube(unittest.TestCase):
 
     def test_the_work_profile_and_no_profile_do_not_run_it(self):
         for profile in ("axon-work-computer", None):
-            self.assertIsNone(check("kubectl --context axon-aks-prod get pods", profile=profile, env={"KUBECONFIG": "/kc/other"}))
+            self.assertIsNone(check("kubectl --context example-context get pods", profile=profile, env={"KUBECONFIG": "/kc/other"}))
             self.assertIsNone(check("kubectl get pods", profile=profile, env={"KUBECONFIG": "/kc/other"}))
 
 
@@ -216,6 +216,7 @@ class Merge(unittest.TestCase):
                 self.assertIn("`Promises:` line", message)
                 self.assertIn("unresolved review thread", message)
                 self.assertIn("names the red with a `Handles: <full sha>` line", message)   # `--pr` passes a red main only for the PR that names it
+                self.assertIn("except in dotfiles and agent-kit, where a red main only prints a WARNING line", message)   # the one gate that does not stop red
                 self.assertNotIn("when that PR's own full-suite run", message)           # the old rule, a green run alone
 
     def test_the_merge_gate_form_with_both_checks_is_allowed_and_the_exit_code_workaround_is_not(self):
@@ -1130,18 +1131,81 @@ class Heavy(unittest.TestCase):
         ("node node_modules/.bin/vitest run", "node vitest"), ("node node_modules/vitest/vitest.mjs run", "node vitest"),
         ("corepack pnpm test", "pnpm test"), ("corepack npm run test:unit", "npm run test:unit"),
         ("uv run scripts/journeys.py", "journeys.py"), ("uv run python3 scripts/journeys.py --skip-evals", "python3 scripts/journeys.py"),
+        # Python suites: a discover run, a run with no test names (it discovers), a module, class or file name (more than one test), a whole pytest run.
+        ("python3 -m unittest discover", "python3 -m unittest discover"), ("python3 -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("python3 -m unittest discover -s tests/heavy-gate -p 'test_*.py' -v", "python3 -m unittest discover"),
+        ("python3 -m unittest -v discover -s tests/x", "python3 -m unittest discover"), ("python -m unittest discover tests", "python -m unittest discover"),
+        ("python3.14 -m unittest discover -s tests/x", "python3.14 -m unittest discover"), ("python3 -I -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("python3 -W ignore -m unittest discover -s tests/x", "python3 -m unittest discover"), ("python3 -munittest discover", "python3 -m unittest discover"),
+        ("python3 -m unittest", "python3 -m unittest"), ("python3 -m unittest -v", "python3 -m unittest"), ("python3 -m unittest -b -f -c --locals", "python3 -m unittest"),
+        ("python3 -m unittest -k foo", "python3 -m unittest"), ("python3 -m unittest --durations 5", "python3 -m unittest"),
+        ("python3 -m unittest tests.x", "python3 -m unittest"), ("python3 -m unittest pkg.module.Class", "python3 -m unittest"),
+        ("python3 -m unittest tests/x/test_y.py", "python3 -m unittest"),
+        ("python3 -m unittest pkg.module.Class.test_a pkg.other", "python3 -m unittest"),
+        ("pytest", "pytest"), ("pytest -q", "pytest"), ("pytest tests/", "pytest"), ("pytest tests/x/test_y.py", "pytest"), ("pytest -x -p no:cacheprovider tests", "pytest"),
+        ("py.test tests", "pytest"), ("python3 -m pytest", "python3 -m pytest"), ("python3 -m pytest tests -x", "python3 -m pytest"), ("python -m pytest -q tests/x", "python -m pytest"),
+        ("uv run pytest", "pytest"), ("uv run python3 -m pytest tests", "python3 -m pytest"), ("uv run python3 -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("PYTHONPATH=x python3 -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("timeout 900 python3 -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("cd tests/x && python3 -m unittest discover", "python3 -m unittest discover"), ("sh -c 'python3 -m unittest discover -s tests/x'", "python3 -m unittest discover"),
+        ("run-and-wake -- python3 -m unittest discover -s tests/x", "python3 -m unittest discover"), ("env CI=1 python3 -m pytest", "python3 -m pytest"),
+        # This repo's own suite drivers.
+        ("scripts/ci-linux.sh", "ci-linux.sh"), ("./scripts/ci-linux.sh", "ci-linux.sh"), ("sh scripts/ci-linux.sh", "ci-linux.sh"), ("bash -e scripts/ci-linux.sh", "ci-linux.sh"),
+        ("run-and-wake -- scripts/ci-linux.sh", "ci-linux.sh"),
+        ("python3 scripts/ci-par.py tests/x", "ci-par.py"), ("scripts/ci-par.py --per-test tests/heavy-gate", "ci-par.py"), ("python3 -u scripts/ci-par.py", "ci-par.py"),
+        ("scripts/test-changed", "test-changed"), ("scripts/test-changed --slow origin/main", "test-changed"), ("python3 scripts/test-changed", "test-changed"),
+        # A runner script by its name, and a parallel run over a test folder by any program. 2026-11-30: `python3 tools/linux_check.py --jobs 6` (tests/t3-hub six times at once) took the host load to 42.
+        ("python3 tools/linux_check.py --jobs 6", "linux_check.py"), ("python3 tools/linux_check.py", "linux_check.py"), ("tools/linux_check.py --jobs 6", "linux_check.py"),
+        ("python3 -u tools/linux_check.py --jobs=6", "linux_check.py"), ("timeout 3000 python3 tools/linux_check.py --jobs 6", "linux_check.py"),
+        ("cd tools/.. && python3 tools/linux_check.py --jobs 6", "linux_check.py"), ("run-and-wake -- python3 tools/linux_check.py --jobs 6", "linux_check.py"),
+        ("python3 scripts/run_tests.py", "run_tests.py"), ("sh scripts/run-tests.sh", "run-tests.sh"), ("python3 scripts/ci-check.py --quick", "ci-check.py"),
+        ("python3 scripts/test_all.py", "test_all.py"), ("uv run python3 tools/linux_check.py --jobs 6", "linux_check.py"),
+        ("python3 tools/x.py --jobs 6 tests/t3-hub", "--jobs N over a test folder"), ("python3 tools/x.py --jobs=8 tests", "--jobs N over a test folder"),
+        ("python3 tools/x.py -j 4 tests/t3-hub tests/qmd", "--jobs N over a test folder"), ("./go.sh --jobs 2 tests/t3-hub", "--jobs N over a test folder"),
+        ("python3 tools/x.py tests/t3-hub --jobs 6", "--jobs N over a test folder"), ("node tools/x.js --jobs 6 ./test/unit", "--jobs N over a test folder"),
+        ("run-and-wake -- python3 tools/x.py --jobs 6 tests/t3-hub", "--jobs N over a test folder"),
+        # `-j N` with a bare `test` or `tests` word is a parallel test run whatever the program is (make, cargo, ninja).
+        ("make -j4 test", "--jobs N over a test folder"), ("make -j 8 -C tests", "--jobs N over a test folder"), ("cargo test -j 4", "--jobs N over a test folder"),
+        # The old docs named one file as `unittest discover -s tests/x -p test_y.py`; the hook refuses that and the docs now name the direct file form below.
+        ("python3 -m unittest discover -s tests/agent-browser -p test_login_unit.py", "python3 -m unittest discover"),
+        ("python3 -m unittest discover -s tests/leak-guard -p 'test_gh_policy.py'", "python3 -m unittest discover"),
     ]
     ALLOWED = [
         "kgate -- npm test", "run-and-wake -- kgate -- npx vitest run", "kgate --cpu 4 -- sh -c 'npm ci && npm test'",
         "run-and-wake -- scripts/kgate-journeys.sh", "scripts/kgate-journeys.sh", "scripts/main-journeys.sh",
         "git status", "git log --oneline -5", "npm run typecheck", "npm run lint", "npm ci", "npm install", "npm run build", "npm view vitest version",
         "npm install vitest", "npx tsc --noEmit src/x.ts", "node scripts/x.ts", "node --experimental-strip-types scripts/check-close-commands.ts",
-        "pnpm install", "pnpm lint", "yarn build", "bun install", "python3 scripts/other.py", "python3 -m unittest tests.x",
+        "pnpm install", "pnpm lint", "yarn build", "bun install", "python3 scripts/other.py",
         "echo npm test", "git commit -m 'npm test and vitest'", "grep -rn vitest package.json", "cat vitest.config.ts", "ls scripts/journeys",
         "ssh kgate-host npm test",
         "npm run typecheck:test", "npm run lint:test", "pnpm typecheck:test", "pnpm lint:test", "yarn run typecheck:test",  # light checks that mention test
         "npx playwright test", "make test", "yarn workspace web build", "corepack enable", "corepack pnpm install", "uv run scripts/other.py",
         "node node_modules/.bin/tsc --noEmit", "node scripts/vitest-notes.ts",
+        # One test while editing: a test method by its dotted name, a pytest node id or `-k`, and one test file run directly.
+        "python3 -m unittest pkg.module.Class.test_name", "python3 -m unittest tests.x.Heavy.test_refused_with_kgate_named",
+        "python3 -m unittest -v pkg.module.Class.test_a pkg.module.Class.test_b", "python3 -m unittest -b -f pkg.module.Class.test_a",
+        "python3 -m unittest -k foo pkg.module.Class.test_a", "python3 -m unittest --durations 5 pkg.module.Class.test_a", "python3 -m unittest -v -k foo -b pkg.Class.test_a",
+        "python3 -I -m unittest pkg.module.Class.test_a", "python3 -W ignore -m unittest pkg.module.Class.test_a", "python3 -munittest pkg.Class.test_a",
+        "python3.14 -m unittest pkg.Class.test_a", "uv run python3 -m unittest pkg.module.Class.test_a", "PYTHONPATH=x python3 -m unittest pkg.module.Class.test_a",
+        "cd tests/x && python3 -m unittest pkg.module.Class.test_a", "timeout 60 python3 -m unittest pkg.module.Class.test_a",
+        "pytest tests/x/test_y.py::test_x", "pytest tests/x/test_y.py::Class::test_x", "python3 -m pytest tests/x/test_y.py::test_x -q", "pytest -k expr", "pytest tests -k expr",
+        "pytest -k 'a and b' tests/x", "pytest -xk expr", "pytest -kexpr", "python3 -m pytest -k expr", "uv run pytest tests/x/test_y.py::test_x", "py.test -k expr",
+        "python3 tests/x/test_y.py", "python3 tests/x/test_y.py Class.test_m", "python3 -I tests/status-page/test_feed.py",
+        "python3 tests/agent-browser/test_login_unit.py", "python3 tests/leak-guard/test_gh_policy.py", "python3 tests/leak-guard/test_gh_rewrite.py",   # the forms docs/kgate.md and docs/gh-wrapper.md give
+        "python3 tests/mise/test_install_rust.py -v", "python3 dot_local/share/agent-alert/tests/test_core.py", "PYTHONDONTWRITEBYTECODE=1 python3 dot_local/share/agent-alert/tests/test_doorbell.py", "python3 -I tests/agent-kill-guard/test_bash_rules.py",
+        "python3 -m json.tool x.json", "python3 -m venv .venv", "python3 -m pip install pytest", "pip install pytest", "python3 -m py_compile x.py", "python3 -m http.server",
+        "scripts/test-changed --list", "scripts/test-changed --help", "cat scripts/ci-linux.sh", "git add scripts/ci-par.py", "grep -n discover scripts/ci-par.py",
+        "git log -- scripts/test-changed", "ls tests/ci-par", "echo python3 -m unittest discover", "echo pytest", "git commit -m 'python3 -m unittest discover and pytest'",
+        "ssh kgate-host python3 -m unittest discover -s tests/x", "ssh kgate-host scripts/ci-linux.sh",
+        # on the cluster: the commands AGENTS.md and docs/kgate.md give
+        "run-and-wake -- kgate -- sh -c 'python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank'",
+        "run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/ci-linux.sh", "kgate -- python3 scripts/ci-par.py tests/x", "kgate -- pytest tests",
+        "kgate -- python3 -m unittest discover", "kgate -- scripts/test-changed", "run-and-wake -- kgate -- python3 -m pytest",
+        "run-and-wake -- kgate -- python3 tools/linux_check.py --jobs 6", "kgate --cpu 6 -- python3 tools/linux_check.py --jobs 6",
+        "kgate -- python3 tools/x.py --jobs 6 tests/t3-hub", "ssh kgate-host python3 tools/linux_check.py --jobs 6",
+        # not a runner and not a parallel run over a test folder
+        "python3 tools/x.py --jobs 1 tests/t3-hub", "python3 tools/x.py --jobs 6", "python3 tools/x.py --jobs 6 src", "python3 tools/other_tool.py", "cat tools/linux_check.py",
+        "git add tools/linux_check.py", "rg -j 6 foo tests/", "rg --threads 4 foo tests/t3-hub", "grep -rn --jobs foo tests", "git grep -n foo tests/", "make -j 6 build", "ls tests/t3-hub",
     ]
 
     def test_refused_with_kgate_named(self):
@@ -1155,6 +1219,20 @@ class Heavy(unittest.TestCase):
         for text in self.ALLOWED:
             with self.subTest(text=text):
                 self.assertIsNone(check(text, container=True))
+
+    def test_a_refusal_tells_the_agent_which_single_python_tests_it_may_run_here(self):
+        hint = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
+        self.assertIn(hint, check("python3 -m unittest discover", container=True))   # the pod's refusal
+        outside = bash_rules.refusal("python3 -m unittest discover", bash_rules.Context(**dict(ctx()._asdict(), platform="linux")))
+        self.assertIn(hint, outside[1])                                              # personal Linux outside the pod: the heavy-gate refusal
+
+    def test_the_matched_name_is_a_fixed_spelling_never_the_directory_or_pattern_typed(self):
+        for text in ("python3 -m unittest discover -s tests/secret-dir -p 'tok_*.py'", "pytest tests/secret-dir -p tok_plugin", "python3 -m unittest tests.secret-dir"):
+            with self.subTest(text=text):
+                found = bash_rules.refusal(text, ctx(container=True))
+                self.assertEqual(found[0], "heavy")
+                self.assertNotIn("secret", found[2])
+                self.assertNotIn("tok_", found[2])
 
     def test_only_the_pod_runs_it(self):
         text = "heavy-gate -- npx vitest run"
@@ -1170,6 +1248,51 @@ class Heavy(unittest.TestCase):
         self.assertIsNone(bash_rules.refusal("git status", full))
         self.assertEqual(bash_rules.refusal("npx vitest run", full)[2], "npx vitest")   # the matched name, for the guard log
         self.assertIsNone(bash_rules.refusal("docker run x", full)[2])
+
+
+class DocumentedSingleTestRuns(unittest.TestCase):
+    """A command the repo's own text gives for running ONE test file must pass the heavy rule, or an agent that follows it is refused (and the refusal is logged). The text read
+    is every tracked Markdown and Python file (docs, READMEs, AGENTS.md, test docstrings), except this file and show_heavy_refusals.py, whose lists are the refused commands on purpose. A documented
+    command for a whole suite (`unittest discover -s tests/x`) is not read: those are meant for kgate."""
+    maxDiff = None   # a failure lists every file and line
+    SINGLE_FILE_FORMS = [
+        re.compile(r"python3? -m unittest discover [^`\n]*? -p '?(test_\w+\.py)'?[^`\n]*"),   # one file named by -p (a pattern with a wildcard is a set of files, not matched here)
+        re.compile(r"python3? -m unittest (?!discover)(?:-\w+ )*[\w./-]+\.py\b[^`\n]*"),      # unittest given a file path
+        re.compile(r"python3? -m unittest (?!discover)(?:-\w+ )*test_\w+(?: -\w+)*\b(?!\.)[^`\n]*"),  # unittest given a bare test module name
+        re.compile(r"python3? (?:\./)?(?:[\w.-]+/)*test_\w+\.py\b[^`\n]*"),                      # the file run directly
+    ]
+
+    def tracked(self, *suffixes):
+        run = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, text=True)
+        if run.returncode != 0:
+            self.skipTest("not a git checkout")
+        return [name for name in run.stdout.split("\0") if name.endswith(suffixes)]
+
+    def test_every_documented_single_file_run_passes_the_heavy_rule(self):
+        refused, seen = [], 0
+        for name in self.tracked(".md", ".py"):
+            if name in ("tests/agent-kill-guard/test_bash_rules.py", "tests/agent-kill-guard/show_heavy_refusals.py"):
+                continue   # their lists hold the refused commands on purpose
+            try:
+                lines = (ROOT / name).read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            for number, line in enumerate(lines, 1):
+                found = {m.group(0).strip() for form in self.SINGLE_FILE_FORMS for m in form.finditer(line)}
+                for command in found:
+                    command = re.split(r"\s+(?:\)|\(|[;&|]\s)", command)[0].rstrip(" .,;:'\"")
+                    seen += 1
+                    if check(command, container=True):
+                        refused.append("%s:%d  %s" % (name, number, command))
+        self.assertGreater(seen, 50)   # the scan finds the many direct-file lines, so it is reading something
+        self.assertEqual(refused, [], "documented single-file commands the heavy rule refuses; give `python3 tests/<folder>/test_x.py`")
+
+    def test_every_test_file_can_be_run_directly(self):
+        silent = []
+        for name in self.tracked(".py"):
+            if re.fullmatch(r"tests/[^/]+/test_[^/]+\.py", name) and not re.search(r"if __name__ == [\"']__main__[\"']", (ROOT / name).read_text(errors="replace")):
+                silent.append(name)
+        self.assertEqual(silent, [], "run directly (the form the refusal's hint gives) these files run no test: add `if __name__ == \"__main__\": unittest.main()`")
 
 
 class HeavyOutsideThePod(unittest.TestCase):
@@ -1211,17 +1334,17 @@ class HeavyOutsideThePod(unittest.TestCase):
 class LiveGit(unittest.TestCase):
     """Git that changes the live coordinator checkout (the daemon runs from it) is refused on every profile; reads, fetch, the deploy's
     `merge --ff-only <sha>`, the `reset --keep <sha>` rollback and worktrees are not. HOME comes from the Context, not the test machine."""
-    LIVE = "/home/cartwmic/git/coordinator"
+    LIVE = "/home/user/git/coordinator"
     SHA = "0123456789abcdef0123456789abcdef01234567"
-    HOME = {"HOME": "/home/cartwmic"}
+    HOME = {"HOME": "/home/user"}
 
-    def live(self, text, cwd="/home/cartwmic/tmp-home/x", **kw):
+    def live(self, text, cwd="/home/user/tmp-home/x", **kw):
         return check(text, env=self.HOME, cwd=cwd, **kw)
 
     REFUSED = [
         # the real 2026-11-16 command, in each form the live checkout can be reached
-        ("cd /home/cartwmic/git/coordinator && git merge origin/main", "git merge"),
-        ("git -C /home/cartwmic/git/coordinator merge origin/main", "git merge"),
+        ("cd /home/user/git/coordinator && git merge origin/main", "git merge"),
+        ("git -C /home/user/git/coordinator merge origin/main", "git merge"),
         ("cd ~/git/coordinator && git merge origin/main", "git merge"),
         ("cd $HOME/git/coordinator && git merge origin/main", "git merge"),
         ('cd "$HOME/git/coordinator" && git merge origin/main', "git merge"),
@@ -1349,7 +1472,7 @@ class LiveGit(unittest.TestCase):
         "cd ~/tmp-home/x && git merge origin/main",
         "cd ~/tmp-home/x && git reset --hard origin/main",
         "git -C ~/tmp-home/x checkout feat/y",
-        "git -C /home/cartwmic/tmp-home/x commit -m x",
+        "git -C /home/user/tmp-home/x commit -m x",
         "cd ~/git/coordinator-notes && git commit -m x",
         "cd ~/git/coordinator.old && git checkout x",
         "cd ~/git && git -C other pull",
@@ -1390,7 +1513,7 @@ class LiveGit(unittest.TestCase):
                 self.assertIsNone(self.live(text, cwd=self.LIVE))
 
     def test_leaving_the_live_checkout_is_not_refused(self):
-        for text in ["cd ~/tmp-home/x && git commit -m x", "git -C /home/cartwmic/tmp-home/x reset --hard", 'cd "$WT" && git commit -m x',
+        for text in ["cd ~/tmp-home/x && git commit -m x", "git -C /home/user/tmp-home/x reset --hard", 'cd "$WT" && git commit -m x',
                      "cd ~/tmp-home/x && gh pr checkout 438",
                      "cd ~/tmp-home/x && git merge origin/main"]:
             with self.subTest(text=text):
@@ -1401,7 +1524,7 @@ class LiveGit(unittest.TestCase):
         self.assertTrue(self.live("cd ~/tmp-home/x && cd ~/git/coordinator && echo `git merge origin/main`"))
         self.assertTrue(self.live("echo $(cd ~/git/coordinator && git merge origin/main)"))
         self.assertIsNone(self.live("cd ~/git/coordinator && cd ~/tmp-home/x && x=$(git commit -m x)"))
-        self.assertIsNone(self.live("x=$(git commit -m x) && cd ~/git/coordinator", cwd="/home/cartwmic/tmp-home/x"))
+        self.assertIsNone(self.live("x=$(git commit -m x) && cd ~/git/coordinator", cwd="/home/user/tmp-home/x"))
 
     def test_every_profile_and_no_profile_run_it(self):
         for profile in ("personal", "axon-work-computer", None):
@@ -1412,7 +1535,7 @@ class LiveGit(unittest.TestCase):
     def test_home_comes_from_the_context_not_the_test_machine(self):
         text = "cd ~/git/coordinator && git merge origin/main"
         self.assertTrue(check(text, env={"HOME": "/Users/mac"}, cwd="/x"))
-        self.assertIsNone(check("cd /home/cartwmic/git/coordinator && git merge origin/main", env={"HOME": "/Users/mac"}, cwd="/x"))
+        self.assertIsNone(check("cd /home/user/git/coordinator && git merge origin/main", env={"HOME": "/Users/mac"}, cwd="/x"))
         self.assertTrue(check("cd /Users/mac/git/coordinator && git merge origin/main", env={"HOME": "/Users/mac"}, cwd="/x"))
         self.assertTrue(check("git -C $HOME/git/coordinator merge origin/main", env={"HOME": "/Users/mac"}, cwd="/x"))
 
@@ -1435,9 +1558,9 @@ class Stash(unittest.TestCase):
         "git -C ~/tmp-home/x stash push -m x",
         "git -C ~/git/coordinator stash pop",
         "git -C ~/git/coordinator stash -Z",  # an unknown flag on a write: the stash rule answers before the flag table
-        "git -C/home/cartwmic/tmp-home/x stash pop",
+        "git -C/home/user/tmp-home/x stash pop",
         "git --no-pager -C ~/tmp-home/x stash pop",
-        "git --git-dir=/home/cartwmic/tmp-home/x/.git stash pop",
+        "git --git-dir=/home/user/tmp-home/x/.git stash pop",
         "git -c a=b stash",
         "git --foo stash pop",
         "cd ~/tmp-home/x && git stash pop",
@@ -1464,7 +1587,7 @@ class Stash(unittest.TestCase):
         "echo git stash pop",  # a word, not a command
     ]
     PROFILES = [{"profile": "personal"}, {"profile": "axon-work-computer"}, {"profile": "personal", "container": True}]
-    WORKTREE = {"cwd": "/home/cartwmic/tmp-home/x", "env": {"HOME": "/home/cartwmic"}}
+    WORKTREE = {"cwd": "/home/user/tmp-home/x", "env": {"HOME": "/home/user"}}
 
     def stash_refusal(self, text, **kw):
         return bash_rules.refusal(text, bash_rules.Context(**dict(ctx(**dict(self.WORKTREE, **kw))._asdict(), platform="linux")))
@@ -1489,7 +1612,7 @@ class Stash(unittest.TestCase):
         self.assertIn("`git stash list` and `git stash show` are allowed", message)
 
     def test_the_live_checkout_gets_the_same_refusal(self):
-        message = check("cd ~/git/coordinator && git stash pop", env={"HOME": "/home/cartwmic"}, cwd="/x")
+        message = check("cd ~/git/coordinator && git stash pop", env={"HOME": "/home/user"}, cwd="/x")
         self.assertIn("`git stash` is refused in agent sessions", message)
         self.assertNotIn("live coordinator checkout", message)
 
@@ -1501,10 +1624,10 @@ class Credential(unittest.TestCase):
 
     REFUSED = [
         'cat ~/.config/rustdesk/RustDesk.toml | sed -E "s/(password|salt|enc_id|key_pair|id) *=.*/\\1 = <hidden>/" | head -20',
-        'sed -E "s/(password|key)( *=).*/\\1\\2 <hidden>/" ~/.config/rustdesk/peers/74320507.toml | head -30',
-        "sed -E 's/(password|key|id)[^=]*=.*/\\1 = <redacted>/I' ~/.config/rustdesk/peers/1171670957.toml | head -50",
+        'sed -E "s/(password|key)( *=).*/\\1\\2 <hidden>/" ~/.config/rustdesk/peers/12345678.toml | head -30',
+        "sed -E 's/(password|key|id)[^=]*=.*/\\1 = <redacted>/I' ~/.config/rustdesk/peers/1234567890.toml | head -50",
         'grep -i -E "keyboard|view_style" ~/.config/rustdesk/*.toml 2>/dev/null | grep -v -i -E "password|key_pair|enc_id" | head',
-        'grep -n -E "^\\[|^[a-z_]+ *=" ~/.config/rustdesk/peers/1171670957.toml | grep -v -i -E "password|key" | head -30',
+        'grep -n -E "^\\[|^[a-z_]+ *=" ~/.config/rustdesk/peers/1234567890.toml | grep -v -i -E "password|key" | head -30',
         "grep -i keyboard ~/.config/rustdesk/RustDesk2.toml",
         # other readers, other credential files, other ways to name the path
         "cat ~/.config/rclone/rclone.conf",
@@ -1940,6 +2063,21 @@ class Hook(unittest.TestCase):
         self.assertIn("refused in agent sessions", run.stderr)
         self.set_container_file(None)
 
+    def test_a_python_suite_is_refused_and_one_test_passes_through_the_real_script(self):
+        self.set_container_file("true\n")
+        for command in ("python3 -m unittest discover -s tests/x", "python3 -m unittest", "pytest tests", "scripts/ci-linux.sh", "python3 tools/linux_check.py --jobs 6",
+                        "python3 tools/x.py --jobs 6 tests/t3-hub"):
+            with self.subTest(refused=command):
+                run = self.run_pod_hook(command)
+                self.assertEqual(run.returncode, 2)
+                self.assertIn("run-and-wake -- kgate -- <cmd>", run.stderr)
+        for command in ("python3 -m unittest pkg.module.Class.test_name", "pytest tests/x/test_y.py::test_z", "pytest -k expr", "python3 tests/x/test_y.py",
+                        "kgate -- python3 -m unittest discover -s tests/x", "run-and-wake -- kgate -- python3 tools/linux_check.py --jobs 6"):
+            with self.subTest(allowed=command):
+                self.assertEqual(self.run_pod_hook(command).returncode, 0)
+        self.assertEqual(self.run_pod_hook("heavy-gate -- python3 -m unittest discover -s tests/x", container_env="false").returncode, 0)
+        self.set_container_file(None)
+
     def test_in_the_pod_kgate_runs_and_light_commands_pass_through_the_real_script(self):
         self.set_container_file("true\n")
         for command in ("kgate -- npm test", "run-and-wake -- kgate -- npx vitest run", "git status", "npm run typecheck"):
@@ -2011,7 +2149,7 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.run_hook("docker run alpine").returncode, 0)
         self.assertEqual(self.run_hook("docker ps", profile="personal").returncode, 0)
 
-    def run_fixture(self, name, home="/home/cartwmic", profile=None):
+    def run_fixture(self, name, home="/home/user", profile=None):
         payload = json.loads((Path(__file__).parent / "fixtures" / name).read_text())
         env = {k: v for k, v in os.environ.items() if k != "AGENT_HARNESS_PROFILE"}
         env["HOME"] = home
@@ -2043,7 +2181,7 @@ class Hook(unittest.TestCase):
 
     def test_the_fixture_home_decides_not_the_machine_it_runs_on(self):
         run = self.run_fixture("live-git-merge-cd.json", home="/Users/mac")
-        self.assertEqual(run.returncode, 0)  # that command names /home/cartwmic/git/coordinator, which is no checkout of /Users/mac
+        self.assertEqual(run.returncode, 0)  # that command names /home/user/git/coordinator, which is no checkout of /Users/mac
 
     def test_the_real_rustdesk_commands_are_refused_through_the_real_script(self):
         """2026-11-16 (retro proposal 10): agents printed RustDesk key and password bytes after a line-regex redaction. The fixtures hold the

@@ -1,6 +1,6 @@
 """The agent-shell `cargo` (dot_local/share/agent-scratch/bin/executable_cargo) and the PATH block in dot_zshenv.
 
-    python3 -m unittest discover -s tests/agent-scratch -p 'test_cargo_shim.py' -v
+    python3 tests/agent-scratch/test_cargo_shim.py -v
 
 Real `zsh -c` with HOME set to a temporary directory holding the real dot_zshenv, the env file and the shim. The "real cargo" is a fake
 script in ~/.cargo/bin that prints the arguments and the target dir it sees; ~/.cargo/env is the real rustup one in shape, so the

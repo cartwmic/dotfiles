@@ -2,7 +2,7 @@
 
 Every run uses a scratch HOME and a scratch guard log. Nothing reaches the real log.
 
-    python3 -m unittest discover -s tests/refusal-log -p test_agent_refuse.py -v
+    python3 tests/refusal-log/test_agent_refuse.py -v
 """
 import json
 import os

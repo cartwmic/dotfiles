@@ -1,6 +1,6 @@
 """page_check.py on made-up pages: each rule fails the page that breaks it, and a good page passes.
 
-Run: python3 -m unittest discover -s tests/catching-up-the-owner -p 'test_page_check.py'
+Run: python3 tests/catching-up-the-owner/test_page_check.py
 """
 import support  # first: keeps the run out of the real logs
 import json

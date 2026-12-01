@@ -95,14 +95,17 @@ def run_script(script, *args, input=None, env=None, cwd=None, argv0=None):
 _STARTED = set()
 
 
-def run(script, *args, input=None, env=None, cwd=None):
+def run(script, *args, input=None, env=None, cwd=None, command=None):
     """What a suite uses in place of `subprocess.run([python, "-I", script, ...], capture_output=True, text=True)`.
 
     A script is started for real the first time a run uses it (that start checks the file as a process: its shebang-free launch, its exit code and
     its streams, `-I` and all). Every later run of the same script calls it in this process with `run_script`.
+    `command` names the command when one command has several copies on disk (a suite that copies the script for each test): the first run of any copy
+    is the real start and later runs of every copy are in process. It defaults to the script's path.
     """
     script = str(script)
-    if script not in _STARTED:
-        _STARTED.add(script)
+    key = command or script
+    if key not in _STARTED:
+        _STARTED.add(key)
         return subprocess.run([sys.executable, "-I", script, *map(str, args)], input=input or "", capture_output=True, text=True, env=env, cwd=cwd)
     return run_script(script, *args, input=input, env=env, cwd=cwd)

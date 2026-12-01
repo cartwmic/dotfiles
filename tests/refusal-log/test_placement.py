@@ -1,6 +1,6 @@
 """agent-refuse is installed wherever a shim that refuses through it is: on both desktop profiles (real chezmoi `managed` on the source tree).
 
-    python3 -m unittest discover -s tests/refusal-log -p test_placement.py -v
+    python3 tests/refusal-log/test_placement.py -v
 """
 import sys
 import unittest

@@ -6,7 +6,7 @@ osascript fake shows its script text as the fixed token <jxa>, so the tests pin 
 JavaScript. A fake Vercel program sits at the default and the override path and must record zero calls. Nothing here touches a
 real desktop. What these tests cannot show (that the JavaScript does the right thing on a Mac, that the permission pre-checks answer
 right for an ssh session) is the live proof's job.
-Run: python3 -m unittest discover -s tests/agent-desktop -p 'test_macos.py'
+Run: python3 tests/agent-desktop/test_macos.py
 """
 import re
 import shutil

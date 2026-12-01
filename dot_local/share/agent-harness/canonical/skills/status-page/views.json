@@ -10,10 +10,9 @@
     {
       "id": "workflows",
       "title": "Workflows",
-      "pending": true,
       "argv": ["$AGENT_KIT/bin/workflows", "view", "--json"],
       "back": "python3 -I ~/.local/share/agent-harness/canonical/skills/status-page/scripts/feed.py --off workflows",
-      "note": "pending: `workflows view --json` does not exist yet"
+      "note": "the agent kit's own command, `workflows view --json` (installed with the kit, v0.93.0 or later)"
     },
     {
       "id": "board",

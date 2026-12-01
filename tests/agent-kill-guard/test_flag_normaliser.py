@@ -15,8 +15,8 @@ import test_bash_rules as base
 bash_rules = base.bash_rules
 ROOT = base.ROOT
 SOURCE = (base.HOOKS / "bash_rules.py").read_text()
-LIVE = "/home/cartwmic/git/coordinator"
-LIVE_KW = {"env": {"HOME": "/home/cartwmic"}, "cwd": "/home/cartwmic/tmp-home/x"}
+LIVE = "/home/user/git/coordinator"
+LIVE_KW = {"env": {"HOME": "/home/user"}, "cwd": "/home/user/tmp-home/x"}
 
 
 def spellings(row_key):

@@ -13,7 +13,7 @@ Under PowerShell 7 on Linux, with a stub schtasks.exe (and a stub ScheduledTasks
     the log, and that `type` logs only its length, on both sides of the task.
 `shot`, `windows`, `focus`, `move`, `click`, `type` and `key` call user32 and .NET drawing, which exist only on Windows, so
 their effect on a screen is for the live run on the G14 (the worker's failure message on Linux is all these tests see).
-Run: mise exec aqua:PowerShell/PowerShell@7.7.0 -- python3 -m unittest discover -s tests/agent-desktop -p test_windows_bridge.py
+Run: mise exec aqua:PowerShell/PowerShell@7.7.0 -- python3 tests/agent-desktop/test_windows_bridge.py
 """
 import importlib.util
 import json

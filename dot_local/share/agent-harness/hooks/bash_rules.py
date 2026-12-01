@@ -50,10 +50,16 @@
 
   heavy       (agent host pod; Linux outside the pod)  a test, journey or stress run in the pod itself: `npm test` / `npm t` / `npm run test*` (and pnpm, yarn, bun,
               `yarn workspace <x> test`, `corepack pnpm test`), `vitest` (also `npx`, `bunx`, `pnpx`, `pnpm exec`, `npm exec`, `node .../vitest`),
-              `python3 scripts/journeys.py` (also `uv run scripts/journeys.py`), `stress` and `stress-ng`: the pod is shared
+              `python3 scripts/journeys.py` (also `uv run scripts/journeys.py`), `stress` and `stress-ng`, and a whole Python suite: `python3 -m unittest discover ...`
+              (any options), `python3 -m unittest` with no test name (it discovers) or with a module, class or file name, `python3 -m pytest` / `pytest` / `py.test` with no `::` node id and
+              no `-k` (a directory, a file or the lot), and this repo's suite drivers `scripts/ci-linux.sh`, `scripts/ci-par.py` and `scripts/test-changed` (also run by `sh`, `bash` or `python3`;
+              `test-changed --list` prints the selection and passes), a runner script by its file name (`linux_check.py`, `run_tests.py`, `run-tests.sh`, `ci-check.py`, `test_all.py`: a fixed set of shapes), and `--jobs N` (N above 1, also `-j N`)
+              over a test folder, whatever program starts it (`python3 tools/x.py --jobs 6 tests/t3-hub`; not `rg`, `grep`, `fd`, `find` or `git`, whose `-j` only reads files): the pod is shared
               by every agent and the coordinator, so these run on the cluster (playbook 83fbe006); the refusal names `run-and-wake -- kgate -- <cmd>`.
               Not refused: anything after `kgate` (it runs on the cluster), `scripts/kgate-journeys.sh`, typecheck, lint (also scripts named `typecheck:test`, `lint:test`),
-              other runners (playwright, make), `node script.ts`, git.
+              other runners (playwright; `make test` without `-j N`), `node script.ts`, git, and one test while editing: `python3 -m unittest pkg.module.Class.test_name` (a dotted name that ends in a
+              test method of a class, as many as you like), `pytest path::test_x`, `pytest -k expr`, and one test file run directly (`python3 tests/x/test_y.py`).
+              The spelling in the refusal and the guard log is fixed (`python3 -m unittest discover`, `pytest`, `ci-linux.sh`), never the directory, pattern or path typed.
               The pod is known by the `container` file beside this script (chezmoi renders it from container mode, true only there) or
               AGENT_HARNESS_CONTAINER=true. Outside the pod, on a personal Linux machine (the host's platform), the same commands are refused unless they run inside
               `heavy-gate -- ...` (also `heavy-gate --wait N -- ...`, and under `run-and-wake`); the refusal shows the command rewritten as `heavy-gate --wait 7200 -- <cmd>`.
@@ -167,7 +173,7 @@ MERGE_BARE = (
     + CHECK_COUNTS +
     "For cartwmic/coordinator use `" + MERGE_PR + " PR`; for other repos run "
     "`ci-main-status --merge-gate <repo> && pr-body-check <repo> <pr> && gh pr merge <pr> --match-head-commit <head sha> ...` "
-    "(--merge-gate lets an untested tip merge and stops only red; `--pr <pr>` after it passes a red main only for the PR that fixes it: one that names the red with a `Handles: <full sha>` line "
+    "(--merge-gate lets an untested tip merge and stops only red, except in dotfiles and agent-kit, where a red main only prints a WARNING line; `--pr <pr>` after it passes a red main only for the PR that fixes it: one that names the red with a `Handles: <full sha>` line "
     "(in a commit message of the PR; in its description for storycraft) and whose own full-suite run on its head tree passed; pr-body-check enforces playbook rules ecd63156, 385acc43, ccc6c94b and 5a05bfe8; it reads the principles table, the Decisions line and the `Promises:` line (each promise `=>` its evidence, or `none, <reason>`) from the PR's agent record, `pr-record path <repo>#N` prints where, and a PR with none is refused; it also refuses a PR with an unresolved review thread, and a description with no Proven section); "
     "a one-time admin merge Michael approved (an answered ledger ask naming this PR) adds `--owner-approved ASK` to both checks, and `gh pr merge <pr> --admin`; the ledger decides whether the ask holds; "
     "pin bumps use loop_engine_bump.py or agent_kit_bump.py; a playbook edit is made only by the coordinator (any other session sends it to the coordinator by agent message): run the playbook verb on a branch in a worktree, without `--pr`, then `issue-open`, `pr-open` and `" + MERGE_PR + " PR`; never add `--merge` to the playbook CLI: the pinned kit refuses it, and an older kit that accepted it merged by itself and skipped both gates and the whole suite (playbook fab9b713). "
@@ -268,16 +274,18 @@ DOCKER = (
 )
 
 
+ONE_TEST = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
+
 HEAVY = (
     "`%s` is refused in agent sessions in the agent host pod: the pod is shared by every agent and the coordinator, and heavy jobs (tests, journeys, stress runs) run on the cluster (playbook 83fbe006). "
     "Run it on kgate: `run-and-wake -- kgate -- <cmd>` (for example `run-and-wake -- kgate -- npm test`). "
-    "If GitHub CI runs the same suite on the same commit, push and read CI instead of running it again."
+    "If GitHub CI runs the same suite on the same commit, push and read CI instead of running it again. " + ONE_TEST
 )
 
 
 HEAVY_UNGATED = (
     "`%s` is refused in agent sessions on this machine unless it runs through the load gate: `heavy-gate` starts a heavy job (tests, journeys, stress runs) only when memory, load and, where the machine sets a limit, the disk are quiet, and logs every job. "
-    "Run it as `%s`."
+    "Run it as `%s`. " + ONE_TEST
 )
 
 
@@ -592,6 +600,13 @@ FLAG_ROWS = {
                       "h:help,q:quiet,v:verbose,y:yes,locked,silent",
     ("mktemp", ""): "p:tmpdir=,suffix=",
     ("js", ""): "C:cwd=,F:filter=,w:workspace=,prefix=,dir=",  # npm, pnpm, yarn, bun: the options before the subcommand that take a value
+    # Python suite runs (the heavy rule). Only the flags that take a value are listed, as for grep: the rule needs to know which words are values, not names or files.
+    ("python", ""): "m:=,c:=,W:=,X:=,check-hash-based-pycs=",  # the interpreter's options before the script or `-m module`
+    ("unittest", ""): "v:verbose,q:quiet,f:failfast,c:catch,b:buffer,k:=,durations=,locals,color",  # `python -m unittest`: every option it has; the rest are test names or `discover`
+    ("pytest", ""): "k:=,m:=,p:=,c:=,o:=,W:=,n:=,r:=,deselect=,ignore=,ignore-glob=,maxfail=,rootdir=,confcutdir=,tb=,basetemp=,junitxml=,import-mode=,capture=,durations=",
+    ("test-changed", ""): "list,slow,h:help",  # scripts/test-changed in this repo
+    ("jobs", ""): "j:jobs=",  # any command's parallelism flag, read to catch `--jobs 6` over a test folder
+    ("sh", ""): "c:=,o:=,O:=",  # sh, bash, zsh: the options before the script that take a value
     # grep, rg, sed, awk, jq, yq: only the flags that take a value are listed (any other is read as one that does not), because the file reader needs to know which
     # words are values, not files. `regexp`, `file`, `expression`, `from-file` are the ones that supply the pattern or script, so every operand is a file (FILE_SUPPLIERS).
     ("grep", ""): "l:files-with-matches,L:files-without-match,c:count,q:quiet,silent,e:regexp=,f:file=,m:max-count=,A:after-context=,B:before-context=,C:context=,d:directories=,D:devices=,include=,exclude=,exclude-dir=,exclude-from=,label=",
@@ -1225,14 +1240,83 @@ def _js_args(words):
     return normalise([("js", "")], words).positional
 
 
+# This repo's whole-suite drivers: each runs many suites, so it goes to the cluster like `npm test`. The spelling in the refusal and the guard log is the fixed value.
+SUITE_DRIVERS = {"ci-linux.sh": "ci-linux.sh", "ci-par.py": "ci-par.py", "ci-par": "ci-par.py", "test-changed": "test-changed"}
+# A runner script is known by its file name: `run_tests.py`, `linux_check.py`, `ci-check.sh`, `test_all.py`. The name is a fixed shape (no free text), so it is also the spelling in the refusal and the log.
+RUNNER_SCRIPT = re.compile(r"(?:run[_-]?(?:all[_-]?)?tests?|(?:linux|mac|ci|full|all)[_-](?:check|tests?)|tests?[_-](?:all|runner|suite))\.(?:py|sh)")
+TEST_FOLDER = re.compile(r"(?:^|/)tests?(?:/|$)")
+SEARCH_TOOLS = {"rg", "grep", "ugrep", "ag", "fd", "find", "git"}  # their -j / --jobs reads files, it does not run tests
+PARALLEL_TESTS = "--jobs N over a test folder"
+UNITTEST_ONE_TEST = re.compile(r"(?:\w+\.)+[A-Z]\w*\.test\w*")  # module.Class.test_name: the only dotted name that is a single test
+
+
+def _python_command(words):
+    """What a python command runs: ("module", name, the module's own words) for `python [options] -m name ...`, ("script", path, the script's words) for `python [options] path ...`,
+    else None. The interpreter's options end at the module or the script; everything after is theirs."""
+    head = normalise([("python", "")], words[1:], until_positional=True)
+    if head.has("m"):
+        for end in range(2, len(words) + 1):  # the shortest prefix that holds the -m flag and its value
+            module = normalise([("python", "")], words[1:end], until_positional=True).value("m")
+            if module is not None:
+                return "module", module, words[end:]
+        return None
+    return ("script", head.positional[0], head.tail) if head.positional else None
+
+
+def _suite_driver(script, args):
+    """The fixed name of a whole-suite driver (`scripts/ci-linux.sh`), else None. `test-changed --list` prints the selection and runs nothing."""
+    base = _base(script)
+    name = SUITE_DRIVERS.get(base) or (base if RUNNER_SCRIPT.fullmatch(base) else None)
+    if name == "test-changed" and any(normalise([("test-changed", "")], args).has(flag) for flag in ("list", "help")):
+        return None
+    return name
+
+
+def _python_spelling(python, run):
+    """The heavy spelling of a python command read by `_python_command`, else None: a unittest run that is not named single tests, a pytest run with no node id and no -k,
+    journeys.py and the suite drivers."""
+    kind, target, rest = run
+    if kind == "script":
+        return "%s %s" % (python, target) if _base(target) == "journeys.py" else _suite_driver(target, rest)
+    if target == "unittest":
+        names = normalise([("unittest", "")], rest).positional
+        if names[:1] == ["discover"]:
+            return "%s -m unittest discover" % python
+        return None if names and all(UNITTEST_ONE_TEST.fullmatch(one) for one in names) else "%s -m unittest" % python
+    return _pytest_spelling("%s -m pytest" % python, rest) if target == "pytest" else None
+
+
+def _pytest_spelling(spelling, args):
+    """`spelling` for a pytest run that names no test: a node id (`file.py::test_x`) or a `-k` expression picks tests, anything else (a directory, a file, nothing) runs the lot."""
+    read = normalise([("pytest", "")], args)
+    return None if read.has("k") or any("::" in word for word in read.positional) else spelling
+
+
+def _parallel_over_tests(args):
+    """True for `--jobs N` (N above 1) with a test folder among the arguments: a parallel run of a suite, whatever program starts it."""
+    read = normalise([("jobs", "")], args)
+    jobs = read.value("jobs")
+    return bool(jobs and jobs.isdigit() and int(jobs) > 1 and any(TEST_FOLDER.search(word) for word in read.positional))
+
+
 def _heavy_spelling(words):
     """The heavy command in words (`npm test`, `npx vitest`, ...), else None. Only the command position counts."""
     name = _base(words[0])
     args = _js_args(words[1:])
     if name in ("vitest", "stress", "stress-ng", "journeys.py"):
         return name
-    if name.startswith("python") and args and _base(args[0]) == "journeys.py":
-        return "%s %s" % (name, args[0])
+    if name not in SEARCH_TOOLS and _parallel_over_tests(words[1:]):
+        return PARALLEL_TESTS
+    if name in ("pytest", "py.test"):
+        return _pytest_spelling("pytest", words[1:])
+    if name in SUITE_DRIVERS or RUNNER_SCRIPT.fullmatch(name):
+        return _suite_driver(name, words[1:])
+    if name in SHELLS:  # sh scripts/ci-linux.sh
+        script = normalise([("sh", "")], words[1:], until_positional=True)
+        return _suite_driver(script.positional[0], script.tail) if script.positional else None
+    if name.startswith("python"):
+        run = _python_command(words)
+        return _python_spelling(name, run) if run else None
     if name in ("node", "nodejs") and args and _base(args[0]) in ("vitest", "vitest.mjs"):  # node node_modules/.bin/vitest run
         return "%s vitest" % name
     if name in ("corepack", "uv") and args:  # corepack pnpm test; uv run scripts/journeys.py

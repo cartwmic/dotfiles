@@ -3,6 +3,7 @@
 Runs the real script against the fake gh of test_ci_main_status and a kgate log fixture.
 """
 import json
+import unittest
 from pathlib import Path
 
 from test_ci_main_status import Fixture, git, run
@@ -138,3 +139,7 @@ class KitReceipt(Fixture):
         self.assertIn("no kgate run of the whole suite", out)
         self.assertIn("no `| tail`", out)
         self.assertEqual(self.last_row()["receipt"]["result"], "no-kgate-run")
+
+
+if __name__ == "__main__":
+    unittest.main()

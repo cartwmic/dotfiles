@@ -1,7 +1,7 @@
 {
  "session_id": "2c6a099c-5a8a-464c-8f70-42b8c1cd6663",
  "transcript_path": "2c6a099c-5a8a-464c-8f70-42b8c1cd6663.jsonl",
- "cwd": "/home/cartwmic/git/coordinator",
+ "cwd": "/home/user/git/coordinator",
  "hook_event_name": "PreToolUse",
  "tool_name": "Bash",
  "tool_input": {

@@ -4,7 +4,7 @@ For both desktop profiles: real chezmoi renders dot_cursor/modify_hooks.json.tmp
 exact command string of the guard entry runs through `sh -c` in a scratch HOME that holds the deployed adapter and copies of
 the shared classifier (refuse_pattern_kill.py and bash_rules.py). The payloads are Cursor's preToolUse payloads.
 
-    python3 -m unittest discover -s tests/cursor -p 'test_shell_guard*.py' -v
+    python3 tests/cursor/test_shell_guard.py -v
 """
 import json
 import os

@@ -1,6 +1,6 @@
 """pick_skills.py as a caller meets it: it picks skills from the list, refuses any that is not vetted, and checks the list file.
 
-Run: python3 -m unittest discover -s tests/running-a-design-trial -p 'test_pick_skills.py'
+Run: python3 tests/running-a-design-trial/test_pick_skills.py
 """
 import support  # first: keeps the run out of the real logs
 import json

@@ -1,6 +1,6 @@
 """apply_repairs.py on a made-up page: exact repairs apply, anything else leaves the page as it was.
 
-Run: python3 -m unittest discover -s tests/catching-up-the-owner -p 'test_apply_repairs.py'
+Run: python3 tests/catching-up-the-owner/test_apply_repairs.py
 """
 import support  # first: keeps the run out of the real logs
 import json
