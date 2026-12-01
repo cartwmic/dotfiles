@@ -73,7 +73,7 @@
   home search (both profiles)  a search whose root is the home directory or a directory above it: `find`, `bfs`, `fd`, `fdfind` and `rg` with `~`, `$HOME`, the home path, `~/*`, `/home` or `/` as a
               root, or with no root while the command's directory is the home directory, and the Claude Glob and Grep tools with that `path`, no `path` while the session directory is the home directory, or (Glob)
               an absolute pattern that starts in it (`<home>/**/x.py`). The home directory holds every checkout, worktree, cache and job log, so one search reads the disk for minutes and slows every
-              agent on the host. A search under a directory in the home (`~/git/repo`, `rg x src`) passes, and so does `git ls-files` and `git grep`. The refusal names a repository path or `git ls-files`.
+              agent on the host. A search under a directory in the home (`~/git/repo`, `rg x src`) passes, and so does `git ls-files` and `git grep`. An `rg` with no path that reads a pipe (`ps aux | rg foo`) passes, since it walks nothing; under `xargs` it is refused (`ls | xargs rg foo`), because xargs hands rg paths, or none, and then rg searches the directory. The refusal names a repository path or `git ls-files`.
               Not seen: `grep -r`, `ag`, `ack`, `tree`, `du`, a root held in a variable other than HOME, and the search tools of Cursor and Pi (their Bash tool is checked).
   stash       (both profiles)  `git stash` that writes the stash list, in any directory (`git -C <dir>` too): push, save, pop, apply, drop, clear,
               store, branch, `-q`, a bare `git stash`, and every other form but `list` and `show`. Every worktree of a repo shares one stash list, so a
@@ -333,7 +333,7 @@ def origin_of(directory):
         return None
 
 
-Cmd = namedtuple("Cmd", "words assigns loop under gated cwd seen piped", defaults=(frozenset(), False))  # piped: its input is a pipe (it is not first in its pipeline, or `xargs` runs it). seen: the checks, in their real form, that stand earlier in the same text, whether or not they guard this command (gated holds only those that do)
+Cmd = namedtuple("Cmd", "words assigns loop under gated cwd seen piped", defaults=(frozenset(), False))  # piped: its input is a pipe (it is not first in its pipeline; a command `xargs` runs is not, since xargs turns its input into arguments). seen: the checks, in their real form, that stand earlier in the same text, whether or not they guard this command (gated holds only those that do)
 
 
 PIPE_JOINS = ("|", "|&")
@@ -478,7 +478,7 @@ class Walk:
                 if " " in command[0] or "\n" in command[0]:  # watch "sleep 1": the one argument is a whole command line
                     self._text(command[0], cwd, loop, inner_under, gated, depth + 1)
                 more = tuple(w for w in rest[:len(rest) - len(command)] if ASSIGN.match(w))
-                self._command(command, assigns + more, loop, inner_under, gated, cwd, depth + 1, piped=piped or name == "xargs")
+                self._command(command, assigns + more, loop, inner_under, gated, cwd, depth + 1, piped=piped and name != "xargs")  # xargs hands rg its input as paths, and runs rg once with none when the input is empty, so rg under xargs searches a directory
         if name == "mise":
             self._mise(rest, assigns, loop, under, gated, cwd, depth)
         if name in ("find", "fd"):
@@ -1412,7 +1412,7 @@ def home_search_rule(walk, ctx):
         here = cmd.cwd or ctx.cwd
         roots = _search_roots(HOME_SEARCHERS[name], cmd.words[1:])
         if not roots and cmd.piped and name == "rg" and not normalise([("rg", "")], cmd.words[1:]).has("files"):
-            continue  # rg with no path reads its input when that is a pipe or xargs (`ps aux | rg foo`), so it walks nothing; `rg --files` still walks the directory
+            continue  # rg with no path reads its input when that is a pipe (`ps aux | rg foo`), so it walks nothing; under xargs it does not (`ls | xargs rg foo` searches the entries `ls` printed, or the directory when the input is empty); `rg --files` still walks the directory
         places = [_resolve(root, here, walk.home) for root in roots] if roots else [here]
         if any(place and _above_home(place, home) for place in places):
             return Matched(HOME_SEARCH % (name + " over the home directory"), name)

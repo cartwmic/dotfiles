@@ -1383,20 +1383,20 @@ class HomeSearch(unittest.TestCase):
                 self.assertEqual(bash_rules.refusal("cd ~ && " + text, self.ctx(cwd="/work"))[::2], ("home_search", name))
                 self.assertIsNone(bash_rules.refusal("cd ~/git/repo && " + text, self.ctx(cwd=self.H)))
 
-    FED_BY_A_PIPE = [  # rg with no path reads its input when that is a pipe or xargs, so in the home directory it walks nothing
-        "ps aux | rg foo", "git log | rg foo", "echo x | rg foo", "ls | xargs rg foo", "ls | xargs -n1 rg foo", "cat x | rg -n foo", "git log | rg -e foo | head", "sh -c 'ps aux | rg foo'", "ls | timeout 5 rg foo",
+    FED_BY_A_PIPE = [  # rg with no path reads its input when that is a pipe, so in the home directory it walks nothing
+        "ps aux | rg foo", "git log | rg foo", "echo x | rg foo", "cat x | rg -n foo", "git log | rg -e foo | head", "sh -c 'ps aux | rg foo'", "ls | timeout 5 rg foo",
     ]
     STILL_REFUSED_FED = [  # the first command of a pipeline reads no pipe, `rg --files` and find and fd never read their input, and a root is a root
-        ("rg foo | head", "rg"), ("rg foo && ps aux | rg bar", "rg"), ("ls | rg --files", "rg"), ("ls | xargs rg --files", "rg"), ("ls | find . -name x", "find"), ("ls | xargs find -name x", "find"),
+        ("rg foo | head", "rg"), ("rg foo && ps aux | rg bar", "rg"), ("ls | rg --files", "rg"), ("ls | xargs rg --files", "rg"), ("ls | xargs rg foo", "rg"), ("ls | xargs -n1 rg foo", "rg"), ("true | xargs rg foo", "rg"), ("git ls-files | xargs rg foo", "rg"), ("rg -l x repo | xargs rg y", "rg"), ("ls | find . -name x", "find"), ("ls | xargs find -name x", "find"),
         ("ls | fd x", "fd"), ("ps aux | rg foo ~", "rg"), ("ls | xargs rg foo ~", "rg"), ("ls | rg foo /home", "rg"),
     ]
 
-    def test_rg_fed_by_a_pipe_or_xargs_passes_in_the_home_directory(self):
+    def test_rg_fed_by_a_pipe_passes_in_the_home_directory(self):
         for text in self.FED_BY_A_PIPE:
             with self.subTest(text=text):
                 self.assertIsNone(bash_rules.refusal(text, self.ctx(cwd=self.H)))
 
-    def test_the_first_command_of_a_pipeline_and_the_searchers_that_ignore_input_are_still_refused_in_the_home_directory(self):
+    def test_the_first_command_of_a_pipeline_xargs_and_the_searchers_that_ignore_input_are_still_refused_in_the_home_directory(self):
         for text, name in self.STILL_REFUSED_FED:
             with self.subTest(text=text):
                 self.assertEqual((bash_rules.refusal(text, self.ctx(cwd=self.H)) or ("", "", ""))[::2], ("home_search", name))
@@ -1447,6 +1447,68 @@ class HomeSearch(unittest.TestCase):
                 self.assertIsNone(self.tool("Glob", {"pattern": pattern}))
 
 
+class HomeSearchAllowedShapesReallyWalkNothing(unittest.TestCase):
+    """The hook's answer is a claim about what a command does, so check the claim: run every searcher shape the rule passes for real, in a scratch home (a folder under ~/tmp-home that holds a marker file), and fail if its output holds the marker, which means it read the folder. Round 2 of #1259 found `ls | xargs rg foo` allowed because the tests asserted only the hook's answer."""
+    MARKER = "zxqmarker"
+    PATTERN = '"zxq[m]arker"'  # the bracket keeps the pattern from matching its own command line in `ps aux`
+    SKIP_WORDS = ("kgate", "ssh ", "git commit", "run-and-wake", "sudo", "nohup")  # shapes that reach outside the scratch home
+
+    @classmethod
+    def setUpClass(cls):
+        base = Path.home() / "tmp-home"
+        base.mkdir(exist_ok=True)
+        cls.home = Path(tempfile.mkdtemp(prefix="home-search-real-", dir=base))
+        (cls.home / "sub").mkdir()
+        for folder in (cls.home, cls.home / "sub"):
+            (folder / "notes.txt").write_text(cls.MARKER + "\n")
+        cls.bin = cls.home / "bin"
+        cls.bin.mkdir()
+        rg = shutil.which("rg")
+        if rg is None:  # Claude Code ships ripgrep inside its own binary, run under the name rg
+            claude = sorted(Path.home().glob(".local/share/claude/versions/*"))
+            if claude:
+                (cls.bin / "rg").write_text('#!/bin/bash\nexec -a rg "%s" "$@"\n' % claude[-1])
+                (cls.bin / "rg").chmod(0o755)
+                rg = str(cls.bin / "rg")
+        cls.rg = rg
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.home, ignore_errors=True)
+
+    def run_shape(self, text):
+        env = {"HOME": str(self.home), "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", os.defpath)}
+        done = subprocess.run(["sh", "-c", text], cwd=self.home, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        return done.stdout + done.stderr
+
+    def shapes(self):
+        lists = [HomeSearch.FED_BY_A_PIPE, [t for t, _ in HomeSearch.STILL_REFUSED_FED], [t for t, _ in HomeSearch.IN_HOME], [t for t, _ in HomeSearch.REFUSED], HomeSearch.ALLOWED]
+        found = []
+        for text in dict.fromkeys(t for one in lists for t in one):
+            if any(word in text for word in self.SKIP_WORDS):
+                continue
+            if bash_rules.refusal(text, ctx(env={"HOME": HOME_FOR_SEARCH}, cwd=HOME_FOR_SEARCH)) is None:
+                found.append(text)
+        return found
+
+    def test_a_search_in_the_scratch_home_finds_the_marker_so_the_check_can_see_it(self):
+        if self.rg is None:
+            self.skipTest("rg is not installed here, so the shapes cannot run for real")
+        self.assertIn(self.MARKER, self.run_shape("rg " + self.PATTERN))
+        self.assertIn(self.MARKER, self.run_shape("true | xargs rg " + self.PATTERN))
+
+    def test_no_shape_the_home_search_rule_passes_reads_the_folder_it_runs_in(self):
+        if self.rg is None:
+            self.skipTest("rg is not installed here, so the shapes cannot run for real")
+        shapes = self.shapes()
+        self.assertGreater(len(shapes), 20)
+        self.assertTrue(any("rg" in text and "|" in text for text in shapes))
+        for text in shapes:
+            with self.subTest(text=text):
+                out = self.run_shape(re.sub(r"\bfoo\b", self.PATTERN, text))
+                self.assertNotIn(self.MARKER, out, "the hook passes %r, but run in the home it printed the marker, so it walked the folder" % text)
+
+
 class HomeSearchRealHook(unittest.TestCase):
     """The real hook script, fed a tool call the way Claude Code sends it."""
     HOME = HOME_FOR_SEARCH
@@ -1467,7 +1529,7 @@ class HomeSearchRealHook(unittest.TestCase):
                 self.assertEqual(self.run_hook({"tool_name": tool, "cwd": cwd, "tool_input": params}).returncode, 0)
 
     def test_rg_fed_by_a_pipe_exits_0_in_the_home_directory_and_a_bare_rg_exits_2(self):
-        for command, want in [("ps aux | rg foo", 0), ("git log | rg foo", 0), ("echo x | rg foo", 0), ("ls | xargs rg foo", 0), ("rg foo", 2), ("rg foo | head", 2), ("ls | find . -name x", 2)]:
+        for command, want in [("ps aux | rg foo", 0), ("git log | rg foo", 0), ("echo x | rg foo", 0), ("ls | xargs rg foo", 2), ("true | xargs rg foo", 2), ("git ls-files | xargs rg foo", 2), ("rg foo", 2), ("rg foo | head", 2), ("ls | find . -name x", 2)]:
             with self.subTest(command=command):
                 self.assertEqual(self.run_hook({"tool_name": "Bash", "cwd": self.HOME, "tool_input": {"command": command}}).returncode, want)
 
