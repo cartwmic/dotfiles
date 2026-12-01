@@ -231,15 +231,16 @@ jobs:
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
       - name: DIAG eslogger sample
         run: |
-          mkdir -p "$RUNNER_TEMP/es"
-          sudo sh -c 'eslogger exec fork exit > "$1/es.json" 2> "$1/es.err" & echo $! > "$1/pid"' sh "$RUNNER_TEMP/es"
-          python3 -c "import time; time.sleep(2)"
+          mkdir -p "$RUNNER_TEMP/es"; chmod 777 "$RUNNER_TEMP/es"
+          sudo launchctl submit -l climb.eslogger -o "$RUNNER_TEMP/es/es.json" -e "$RUNNER_TEMP/es/es.err" -- /usr/bin/eslogger exec fork exit
+          python3 -c "import time; time.sleep(3)"
           echo "pool pid $$"
-          /bin/sh -c 'ls >/dev/null; x=$(echo hi); (true); /usr/bin/sed -n 1p /etc/hosts >/dev/null; chezmoi --version >/dev/null' 
+          /bin/sh -c 'ls >/dev/null; x=$(echo hi); (true); /usr/bin/sed -n 1p /etc/hosts >/dev/null; chezmoi --version >/dev/null'
+          python3 -c "import subprocess; subprocess.run(['/usr/bin/true'])"
+          python3 -c "import time; time.sleep(3)"
+          sudo launchctl remove climb.eslogger
           python3 -c "import time; time.sleep(2)"
-          sudo kill -INT "$(cat "$RUNNER_TEMP/es/pid")"; python3 -c "import time; time.sleep(3)"; ps -p "$(cat "$RUNNER_TEMP/es/pid")" || echo eslogger-ended
-          python3 -c "import time; time.sleep(1)"
-          wc -l "$RUNNER_TEMP/es/es.json"; cat "$RUNNER_TEMP/es/es.err" | head
+          wc -l "$RUNNER_TEMP/es/es.json"; head -5 "$RUNNER_TEMP/es/es.err"
       - name: DIAG keep es
         if: always()
         uses: actions/upload-artifact@v7
