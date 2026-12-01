@@ -1387,7 +1387,7 @@ class HomeSearch(unittest.TestCase):
         "ps aux | rg foo", "git log | rg foo", "echo x | rg foo", "cat x | rg -n foo", "git log | rg -e foo | head", "sh -c 'ps aux | rg foo'", "ls | timeout 5 rg foo",
     ]
     STILL_REFUSED_FED = [  # the first command of a pipeline reads no pipe, `rg --files` and find and fd never read their input, and a root is a root
-        ("rg foo | head", "rg"), ("rg foo && ps aux | rg bar", "rg"), ("ls | rg --files", "rg"), ("ls | xargs rg --files", "rg"), ("ls | xargs rg foo", "rg"), ("ls | xargs -n1 rg foo", "rg"), ("true | xargs rg foo", "rg"), ("git ls-files | xargs rg foo", "rg"), ("rg -l x repo | xargs rg y", "rg"), ("ls | find . -name x", "find"), ("ls | xargs find -name x", "find"),
+        ("rg foo | head", "rg"), ("rg foo && ps aux | rg bar", "rg"), ("ls | rg --files", "rg"), ("ls | xargs rg --files", "rg"), ("ls | xargs rg foo", "rg"), ("ls | xargs -n1 rg foo", "rg"), ("true | xargs rg foo", "rg"), ("git ls-files | xargs rg foo", "rg"), ("rg -l foo repo | xargs rg foo", "rg"), ("ls | find . -name x", "find"), ("ls | xargs find -name x", "find"),
         ("ls | fd x", "fd"), ("ps aux | rg foo ~", "rg"), ("ls | xargs rg foo ~", "rg"), ("ls | rg foo /home", "rg"),
     ]
 
@@ -1487,6 +1487,8 @@ class HomeSearchAllowedShapesReallyWalkNothing(unittest.TestCase):
         for text in dict.fromkeys(t for one in lists for t in one):
             if any(word in text for word in self.SKIP_WORDS):
                 continue
+            if not re.search(r"\brg\b", text) or re.search(r"(^|[\s'\"=])/", text):
+                continue  # only rg reads its input and prints file contents; a shape with an absolute root (`/`, `/home`) must never run, even when the rule that refuses it is broken
             if bash_rules.refusal(text, ctx(env={"HOME": HOME_FOR_SEARCH}, cwd=HOME_FOR_SEARCH)) is None:
                 found.append(text)
         return found
@@ -1501,7 +1503,7 @@ class HomeSearchAllowedShapesReallyWalkNothing(unittest.TestCase):
         if self.rg is None:
             self.skipTest("rg is not installed here, so the shapes cannot run for real")
         shapes = self.shapes()
-        self.assertGreater(len(shapes), 20)
+        self.assertGreater(len(shapes), 10)
         self.assertTrue(any("rg" in text and "|" in text for text in shapes))
         for text in shapes:
             with self.subTest(text=text):
