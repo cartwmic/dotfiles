@@ -229,6 +229,17 @@ jobs:
       # One step, not thirteen: the suites keep their state in scratch dirs, so they run at once, slowest first (scripts/mise-tests-par.py). The one thing they
       # share is the frontmost app, so test_no_focus_steal.py runs in the next step, alone.
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
+      - name: DIAG can we count every exec
+        run: |
+          csrutil status || true
+          sudo dtrace -q -n 'proc:::exec-success { @[execname] = count(); }' -c '/bin/sh -c "ls >/dev/null; /usr/bin/true; sed -n 1p /etc/hosts >/dev/null"' 2>&1 | tail -8 || true
+          echo "--- dtrace syscall"
+          sudo dtrace -q -n 'syscall::execve:return { @[execname] = count(); }' -c '/bin/sh -c "ls >/dev/null; /usr/bin/true"' 2>&1 | tail -8 || true
+          echo "--- eslogger"
+          (sudo eslogger exec > "$RUNNER_TEMP/es.json" 2> "$RUNNER_TEMP/es.err" & echo $! > "$RUNNER_TEMP/es.pid"); /bin/sh -c "ls >/dev/null; /usr/bin/true" ; python3 -c "import time; time.sleep(3)"; sudo kill "$(cat $RUNNER_TEMP/es.pid)" 2>/dev/null; sudo pkill -x eslogger 2>/dev/null || true
+          head -c 600 "$RUNNER_TEMP/es.json"; echo; cat "$RUNNER_TEMP/es.err" | head -5; wc -l "$RUNNER_TEMP/es.json"
+          echo "--- rusage of a tree"
+          exit 1
       - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
         env:
           MISE_TESTS_JOBS: 10
