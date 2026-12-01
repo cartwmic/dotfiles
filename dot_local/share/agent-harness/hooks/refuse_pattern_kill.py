@@ -46,7 +46,8 @@ WRAPPERS = {
     "xargs": ({"-n", "-I", "-P", "-L", "-d", "-s", "-E", "-a", "-J", "-R", "-S", "--max-args", "--max-procs", "--delimiter", "--max-lines",
         "--arg-file", "--eof", "--max-chars"}, 0),
     "unbuffer": (set(), 0), "chronic": (set(), 0), "watch": ({"-n", "-d", "--interval"}, 0), "arch": ({"-arch"}, 0), "script": ({"-t"}, 1),
-    "run-and-wake": (set(), 0), "heavy-gate": ({"--wait"}, 0),
+    "run-and-wake": (set(), 0), "heavy-gate": ({"--wait"}, 0), "busybox": (set(), 0),
+    "parallel": ({"-j", "-n", "-N", "-a", "-S", "--jobs", "--max-args", "--arg-file", "--sshlogin"}, 0),
 }
 # Options whose argument is itself a command string (env -S "pkill x").
 STRING_OPTIONS = {"-S", "--split-string"}
@@ -193,6 +194,14 @@ class Scan:
                 ops += "\n"
                 i = self._take_heredocs(i + 1)
                 continue
+            if c == "<" and t.startswith("<<<", i):  # a here-string: its own word, and the text after it is the next word (`<<< x` is not a heredoc whose delimiter is x)
+                fd = "".join(cur) if in_word and "".join(cur).isdigit() else ""
+                if fd:
+                    cur, in_word = [], False
+                end_word()
+                words.append(fd + "<<<")
+                i += 3
+                continue
             if c in "<>":
                 m = HEREDOC.match(t, i) if t.startswith("<<", i) and not t.startswith("<<<", i) else None
                 if m:
@@ -202,6 +211,11 @@ class Scan:
                     end_word()
                     words.append("<<")
                     i = m.end()
+                    continue
+                if c == ">" and t[i + 1:i + 2] == "|":  # `>|` is one redirect operator (noclobber override), not a redirect followed by a pipe
+                    cur.append(">|")
+                    in_word = True
+                    i += 2
                     continue
                 cur.append(c)
                 in_word = True
@@ -250,8 +264,8 @@ def _command_words(words):
         w = words[i]
         if ASSIGN.match(w) or w in SKIP:
             i += 1
-        elif REDIRECT.match(w):
-            i += 2 if w in (">", ">>", "<", "<<", "<<<") or re.fullmatch(r"[0-9]*[<>]{1,2}", w) else 1
+        elif REDIRECT.match(w) or w.startswith("&>"):
+            i += 2 if re.fullmatch(r"[0-9]*(<<<|>>|<>|<&|>&|>\||&>>|&>|>|<)", w) else 1  # an operator word alone takes the next word as its target; a heredoc `<<` has already taken its delimiter
         else:
             break
     return words[i:]

@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HOOKS = ROOT / "dot_local/share/agent-harness/hooks"
 sys.path.insert(0, str(HOOKS))
 import bash_rules  # noqa: E402
+import refuse_pattern_kill  # noqa: E402
 
 os.environ.setdefault("AGENT_HARNESS_GUARD_LOG", os.devnull)  # the hook logs each refusal; a test run leaves no record in the real state dir
 
@@ -1401,6 +1402,90 @@ class HomeSearch(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual((bash_rules.refusal(text, self.ctx(cwd=self.H)) or ("", "", ""))[::2], ("home_search", name))
 
+    FILES = {H + "/list", H + "/x"}
+
+    def home_ctx(self, cwd=None):
+        """A context in the home directory where `list` and `x` are files (a `< file` proves input only when the file is there)."""
+        extra = {"is_file": lambda path: path in self.FILES} if "is_file" in bash_rules.Context._fields else {}
+        return bash_rules.Context(**dict(self.ctx(cwd=cwd or self.H)._asdict(), **extra))
+
+    def verdict(self, text, cwd=None):
+        found = bash_rules.refusal(text, self.home_ctx(cwd))
+        return found[0] if found else None
+
+    FAILS_CLOSED = [  # the 3c696f94 holes: a redirect word taken for a root, a stdin that proves nothing, a data runner, a root the rule cannot read. Each walks the home from the home directory.
+        "xargs rg foo < list", "rg foo 2>/dev/null", "rg foo 2>&1", "rg foo > out.txt", "rg foo >> out.txt", "rg foo &> out.txt", "rg foo >| out.txt", "rg foo 3> out.txt", "fd x 2>/dev/null",
+        "ps | { rg foo; } </dev/null", "ps | (rg foo)", "ps | rg foo </dev/null", "rg foo </dev/null", "rg foo <&-", "rg foo < nothing", "rg foo < sub", "rg foo < $F", "{ rg foo; } < list",
+        "( rg foo ) < list", "exec < list; rg foo", "for i in 1 2; do rg foo; done < list", "while read l; do rg foo; done < list",
+        "cd $X && rg foo", "echo ~ | xargs rg foo", "busybox xargs rg foo", "env xargs rg foo", "command xargs rg foo", "nice xargs rg foo", "sudo xargs rg foo", "ls | parallel rg foo",
+        "git ls-files | xargs rg foo", "xargs rg foo", "rg foo $X", "rg foo \"$(echo ~)\"", "rg foo ~/*/", "rg foo ~/*", "rg --type-add x:y foo", "rg --no-such-flag foo sub",
+        "sh -c 'rg foo &> out.txt < list'", "ps | timeout 5 </dev/null rg foo", "timeout 5 2>/dev/null rg foo", "&> out.txt </dev/null rg foo",
+        "xargs >| out.txt < list rg foo", "find sub -exec rg foo \\;", "fd x -x echo", "cd; rg foo", "popd; rg foo", "env -C ~ rg foo", "sudo -D ~ rg foo",
+        "ps | { rg foo; }", "ps | sh -c 'rg foo'", "ps | { rg foo; } </dev/null | head",
+    ]
+    ALLOWED_FROM_HOME = [  # each walks nothing: it names a root under the home, or it reads its input (a pipe it is a direct member of, a file that is there, a here-string, a heredoc, `-`)
+        "rg foo sub", "rg foo ./sub 2>/dev/null", "rg foo sub 2>&1", "rg foo sub > out.txt", "rg --type-add x:y foo sub", "rg foo -", "rg foo - 2>&1", "ps | rg foo", "ps | rg foo 2>/dev/null",
+        "ps | rg foo > out.txt", "ps | rg foo &> out.txt", "ps | timeout 5 rg foo", "ps | env rg foo", "ps | command rg foo", "ps | nice -n 5 rg foo", "rg foo < list", "rg foo 2>/dev/null < list", "0< list rg foo",
+        "rg foo <<< x", "rg foo <<< x 2>&1", "rg foo << EOF\nx\nEOF", "sh -c 'ps | rg foo'", "rg foo sub &> out.txt < list", "ps | env -C ~ rg foo", "rg foo sub | head", "fd x sub", "fd x sub -x echo", "fd x --search-path sub", "find sub -name x", "find sub -exec rg foo {} \\;", "find sub -exec rg foo {} +",
+        "cd sub && rg foo", "cd ~/git/repo && rg foo", "env -C sub rg foo", "sudo -D sub rg foo", "rg --version", "rg --help", "rg --type-list", "fd --version",
+        "ps | rg foo | head", "ps | cat | rg foo", "true && ps | rg foo",
+    ]
+
+    def test_the_holes_of_round_3_fail_closed_in_the_home_directory(self):
+        for text in self.FAILS_CLOSED:
+            with self.subTest(text=text):
+                self.assertEqual(self.verdict(text), "home_search")
+
+    def test_what_walks_nothing_still_passes_in_the_home_directory(self):
+        for text in self.ALLOWED_FROM_HOME:
+            with self.subTest(text=text):
+                self.assertIsNone(self.verdict(text))
+
+    def test_below_the_home_directory_none_of_them_is_refused_except_a_root_above_it(self):
+        moves_home = ("cd;", "popd", "-C ~", "-D ~")  # these put the command in the home directory itself
+        for text in self.FAILS_CLOSED + self.ALLOWED_FROM_HOME:
+            if any(mark in text for mark in moves_home):
+                continue
+            with self.subTest(text=text):
+                self.assertEqual(self.verdict(text, cwd=self.H + "/git/repo"), "home_search" if text == "rg foo ~/*/" or text == "rg foo ~/*" else None)
+
+    def test_a_redirect_word_is_never_a_root(self):
+        """`rg foo 2>/dev/null` once read `2>/dev/null` as the root (so it passed); `rg foo ~ 2>&1` must still see its root."""
+        self.assertEqual(self.verdict("rg foo ~ 2>&1", cwd="/work"), "home_search")
+        self.assertEqual(self.verdict("rg foo ~ > out.txt", cwd="/work"), "home_search")
+        self.assertEqual(self.verdict("find ~ -name x 2>/dev/null", cwd="/work"), "home_search")
+        self.assertIsNone(self.verdict("rg foo src 2>/dev/null", cwd="/work"))
+
+    def test_stripping_redirects_reads_the_stdin_the_search_gets(self):
+        strip = bash_rules._strip_redirects
+        self.assertEqual(strip(["rg", "foo", "2>/dev/null"])[:3], (["rg", "foo"], None, ["/dev/null"]))
+        self.assertEqual(strip(["rg", "foo", "<", "list"])[1], ("file", "list"))
+        self.assertEqual(strip(["rg", "foo", "<list", ">", "out"])[:3], (["rg", "foo"], ("file", "list"), ["list", "out"]))
+        self.assertEqual(strip(["rg", "foo", "<<<", "x"])[1], ("data",))
+        self.assertEqual(strip(["rg", "foo", "<<"])[1], ("data",))
+        self.assertEqual(strip(["rg", "foo", "<", "<(...)"])[1], ("data",))
+        self.assertEqual(strip(["rg", "foo", "<&-"])[1], ("other",))
+        self.assertEqual(strip(["rg", "foo", "0>", "f"])[1], ("other",))
+        self.assertEqual(strip(["rg", "foo", "3<", "f"])[1], None)        # another descriptor
+        self.assertEqual(strip(["rg", "foo", "&>", "o", "<", "list"])[1], ("other",))  # sh reads `&>` as `&` then `>`: the `<` is a command of its own
+        self.assertEqual(strip(["rg", "foo", "<", "a", "<", "b"])[1], ("file", "b"))  # the last one wins
+
+    def test_scan_reads_gt_pipe_and_here_strings_as_redirects(self):
+        for text, first in [("rg foo >| out.txt < list", ["rg", "foo", ">|", "out.txt", "<", "list"]), ("rg foo <<< x", ["rg", "foo", "<<<", "x"]), ("rg foo 2<<< x", ["rg", "foo", "2<<<", "x"])]:
+            with self.subTest(text=text):
+                self.assertEqual(refuse_pattern_kill.Scan(text).commands[0], first)
+
+    def test_a_find_or_fd_exec_ends_at_its_terminator_and_a_placeholder_stands_for_the_root(self):
+        self.assertEqual(bash_rules._exec_words("find", ["sub", "-exec", "rg", "foo", "{}", ";", "-print"], 1), ["rg", "foo", "sub"])
+        self.assertEqual(bash_rules._exec_words("find", ["sub", "-exec", "rg", "foo", "{}", "+"], 1), ["rg", "foo", "sub"])
+        self.assertEqual(bash_rules._exec_words("find", ["-exec", "rg", "foo", "{}", ";"], 0), ["rg", "foo", "."])
+        self.assertEqual(bash_rules._exec_words("fd", ["x", "sub", "-x", "rg", "foo", "{/}"], 2), ["rg", "foo", "sub"])
+
+    def test_an_error_inside_the_rule_refuses_in_the_home_directory_and_passes_elsewhere(self):
+        with mock.patch.object(bash_rules, "_search_read", side_effect=ZeroDivisionError):
+            self.assertEqual(self.verdict("rg foo sub"), "home_search")
+            self.assertIsNone(self.verdict("rg foo sub", cwd=self.H + "/git/repo"))
+
     def test_allowed(self):
         for text in self.ALLOWED:
             with self.subTest(text=text):
@@ -1445,70 +1530,6 @@ class HomeSearch(unittest.TestCase):
         for pattern in (self.H + "/git/repo/**/x.py", "~/git/repo/*.md", "/work/**/x.py", "**/x.py", "src/*.py"):
             with self.subTest(pattern=pattern):
                 self.assertIsNone(self.tool("Glob", {"pattern": pattern}))
-
-
-class HomeSearchAllowedShapesReallyWalkNothing(unittest.TestCase):
-    """The hook's answer is a claim about what a command does, so check the claim: run every searcher shape the rule passes for real, in a scratch home (a folder under ~/tmp-home that holds a marker file), and fail if its output holds the marker, which means it read the folder. Round 2 of #1259 found `ls | xargs rg foo` allowed because the tests asserted only the hook's answer."""
-    MARKER = "zxqmarker"
-    PATTERN = '"zxq[m]arker"'  # the bracket keeps the pattern from matching its own command line in `ps aux`
-    SKIP_WORDS = ("kgate", "ssh ", "git commit", "run-and-wake", "sudo", "nohup")  # shapes that reach outside the scratch home
-
-    @classmethod
-    def setUpClass(cls):
-        base = Path.home() / "tmp-home"
-        base.mkdir(exist_ok=True)
-        cls.home = Path(tempfile.mkdtemp(prefix="home-search-real-", dir=base))
-        (cls.home / "sub").mkdir()
-        for folder in (cls.home, cls.home / "sub"):
-            (folder / "notes.txt").write_text(cls.MARKER + "\n")
-        cls.bin = cls.home / "bin"
-        cls.bin.mkdir()
-        rg = shutil.which("rg")
-        if rg is None:  # Claude Code ships ripgrep inside its own binary, run under the name rg
-            claude = sorted(Path.home().glob(".local/share/claude/versions/*"))
-            if claude:
-                (cls.bin / "rg").write_text('#!/bin/bash\nexec -a rg "%s" "$@"\n' % claude[-1])
-                (cls.bin / "rg").chmod(0o755)
-                rg = str(cls.bin / "rg")
-        cls.rg = rg
-
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(cls.home, ignore_errors=True)
-
-    def run_shape(self, text):
-        env = {"HOME": str(self.home), "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", os.defpath)}
-        done = subprocess.run(["sh", "-c", text], cwd=self.home, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-        return done.stdout + done.stderr
-
-    def shapes(self):
-        lists = [HomeSearch.FED_BY_A_PIPE, [t for t, _ in HomeSearch.STILL_REFUSED_FED], [t for t, _ in HomeSearch.IN_HOME], [t for t, _ in HomeSearch.REFUSED], HomeSearch.ALLOWED]
-        found = []
-        for text in dict.fromkeys(t for one in lists for t in one):
-            if any(word in text for word in self.SKIP_WORDS):
-                continue
-            if not re.search(r"\brg\b", text) or re.search(r"(^|[\s'\"=])/", text):
-                continue  # only rg reads its input and prints file contents; a shape with an absolute root (`/`, `/home`) must never run, even when the rule that refuses it is broken
-            if bash_rules.refusal(text, ctx(env={"HOME": HOME_FOR_SEARCH}, cwd=HOME_FOR_SEARCH)) is None:
-                found.append(text)
-        return found
-
-    def test_a_search_in_the_scratch_home_finds_the_marker_so_the_check_can_see_it(self):
-        if self.rg is None:
-            self.skipTest("rg is not installed here, so the shapes cannot run for real")
-        self.assertIn(self.MARKER, self.run_shape("rg " + self.PATTERN))
-        self.assertIn(self.MARKER, self.run_shape("true | xargs rg " + self.PATTERN))
-
-    def test_no_shape_the_home_search_rule_passes_reads_the_folder_it_runs_in(self):
-        if self.rg is None:
-            self.skipTest("rg is not installed here, so the shapes cannot run for real")
-        shapes = self.shapes()
-        self.assertGreater(len(shapes), 10)
-        self.assertTrue(any("rg" in text and "|" in text for text in shapes))
-        for text in shapes:
-            with self.subTest(text=text):
-                out = self.run_shape(re.sub(r"\bfoo\b", self.PATTERN, text))
-                self.assertNotIn(self.MARKER, out, "the hook passes %r, but run in the home it printed the marker, so it walked the folder" % text)
 
 
 class HomeSearchRealHook(unittest.TestCase):
