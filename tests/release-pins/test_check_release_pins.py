@@ -4,7 +4,7 @@ Each test runs the real script with a scripted `gh` first on PATH; nothing reach
 endpoints and keeps the pin-lag issues in the JSON state file the test writes, so a test reads back what the script did.
 Pull-request mode runs against a real scratch git repository.
 
-    python3 -m unittest tests/release-pins/test_check_release_pins.py
+    python3 tests/release-pins/test_check_release_pins.py
 """
 
 import json

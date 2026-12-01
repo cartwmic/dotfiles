@@ -1,6 +1,6 @@
 """Connect fallback (c2): when the Connect attempt fails, what the shim retries, what it prints, and how long it can take.
 
-    python3 -m unittest discover -s tests/pi-op-shim -p 'test_op_shim_connect*.py' -k fallback -v
+    python3 tests/pi-op-shim/test_op_shim_connect_fallback.py -v
 
 Every test name here contains 'fallback'. Black-box, as connect_support.py describes: the real shim and a fake op. The silent
 host case takes about 4 s, the Connect attempt's limit.

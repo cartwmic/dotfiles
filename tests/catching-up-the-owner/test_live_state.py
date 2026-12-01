@@ -1,6 +1,6 @@
 """live_state.py on made-up chunk files and a fake `gh`: each named pull request read once, within a cap.
 
-Run: python3 -m unittest discover -s tests/catching-up-the-owner -p 'test_live_state.py'
+Run: python3 tests/catching-up-the-owner/test_live_state.py
 """
 import support  # first: keeps the run out of the real logs
 import re

@@ -1,6 +1,6 @@
 """The two op shim files share some code by copy, because the service-account file must stay plain shell (no include).
 
-    python3 -m unittest discover -s tests/pi-op-shim -p 'test_op_shim_shared_blocks.py' -v
+    python3 tests/pi-op-shim/test_op_shim_shared_blocks.py -v
 
 Each shared block sits between `# BEGIN shared block: NAME` and `# END shared block: NAME`. The blocks must be byte for byte the
 same in both files, so one cannot drift from the other again (the service-account copy once lacked the skip of a shim copy).

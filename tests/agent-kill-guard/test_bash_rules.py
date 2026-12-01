@@ -1250,6 +1250,51 @@ class Heavy(unittest.TestCase):
         self.assertIsNone(bash_rules.refusal("docker run x", full)[2])
 
 
+class DocumentedSingleTestRuns(unittest.TestCase):
+    """A command the repo's own text gives for running ONE test file must pass the heavy rule, or an agent that follows it is refused (and the refusal is logged). The text read
+    is every tracked Markdown and Python file (docs, READMEs, AGENTS.md, test docstrings), except this file, whose cases are the refused commands on purpose. A documented
+    command for a whole suite (`unittest discover -s tests/x`) is not read: those are meant for kgate."""
+    maxDiff = None   # a failure lists every file and line
+    SINGLE_FILE_FORMS = [
+        re.compile(r"python3? -m unittest discover [^`\n]*? -p '?(test_\w+\.py)'?[^`\n]*"),   # one file named by -p (a pattern with a wildcard is a set of files, not matched here)
+        re.compile(r"python3? -m unittest (?!discover)(?:-\w+ )*[\w./-]+\.py\b[^`\n]*"),      # unittest given a file path
+        re.compile(r"python3? -m unittest (?!discover)(?:-\w+ )*test_\w+(?: -\w+)*\b(?!\.)[^`\n]*"),  # unittest given a bare test module name
+        re.compile(r"python3? (?:\./)?(?:[\w.-]+/)*test_\w+\.py\b[^`\n]*"),                      # the file run directly
+    ]
+
+    def tracked(self, *suffixes):
+        run = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, text=True)
+        if run.returncode != 0:
+            self.skipTest("not a git checkout")
+        return [name for name in run.stdout.split("\0") if name.endswith(suffixes)]
+
+    def test_every_documented_single_file_run_passes_the_heavy_rule(self):
+        refused, seen = [], 0
+        for name in self.tracked(".md", ".py"):
+            if name == "tests/agent-kill-guard/test_bash_rules.py":
+                continue
+            try:
+                lines = (ROOT / name).read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            for number, line in enumerate(lines, 1):
+                found = {m.group(0).strip() for form in self.SINGLE_FILE_FORMS for m in form.finditer(line)}
+                for command in found:
+                    command = re.split(r"\s+(?:\)|\(|[;&|]\s)", command)[0].rstrip(" .,;:'\"")
+                    seen += 1
+                    if check(command, container=True):
+                        refused.append("%s:%d  %s" % (name, number, command))
+        self.assertGreater(seen, 50)   # the scan finds the many direct-file lines, so it is reading something
+        self.assertEqual(refused, [], "documented single-file commands the heavy rule refuses; give `python3 tests/<folder>/test_x.py`")
+
+    def test_every_test_file_can_be_run_directly(self):
+        silent = []
+        for name in self.tracked(".py"):
+            if re.fullmatch(r"tests/[^/]+/test_[^/]+\.py", name) and not re.search(r"if __name__ == [\"']__main__[\"']", (ROOT / name).read_text(errors="replace")):
+                silent.append(name)
+        self.assertEqual(silent, [], "run directly (the form the refusal's hint gives) these files run no test: add `if __name__ == \"__main__\": unittest.main()`")
+
+
 class HeavyOutsideThePod(unittest.TestCase):
     WRAPS = ["heavy-gate -- %s", "heavy-gate --wait 60 -- %s", "run-and-wake -- heavy-gate -- %s", "run-and-wake -- heavy-gate --wait 7200 -- %s"]
 

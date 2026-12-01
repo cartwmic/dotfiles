@@ -3,7 +3,7 @@ Renders both profiles (real chezmoi), runs the real apply script's `cursor` step
 missing from ~/.cursor/mcp.json or a canonical skill is missing from the folders Cursor reads, unless the server is named in
 dot_local/share/agent-harness/canonical/mcp/cursor-exclude.txt (with its reason).
 
-    python3 -m unittest discover -s tests/cursor -p 'test_parity.py' -v
+    python3 tests/cursor/test_parity.py -v
 """
 import re
 import shutil

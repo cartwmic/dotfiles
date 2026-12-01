@@ -3,7 +3,7 @@
 Part 1 (structure) is tested with --structural-only, which can never pass a page. Part 2 (what the page asks for when it runs) is tested with a
 stand-in browser, and with a real one when the machine has one: the real-browser pages are the findings three review rounds raised, and the valid
 pages the earlier fixes wrongly failed.
-Run: python3 -m unittest discover -s tests/running-a-design-trial -p 'test_check_design.py'
+Run: python3 tests/running-a-design-trial/test_check_design.py
 """
 import support  # first: keeps the run out of the real logs
 import unittest

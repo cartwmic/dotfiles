@@ -3,7 +3,7 @@
 The checks read the doc as a person would look for things: the contract near the top, one section per computer, and in
 each section the steps and the "Reproduce" line. They look for facts (action names, exit codes, file paths, the names of the
 permissions), not for exact sentences. Relative links must resolve and the README row must point at the doc.
-Run: python3 -m unittest discover -s tests/agent-desktop -p 'test_docs.py'
+Run: python3 tests/agent-desktop/test_docs.py
 """
 import re
 import unittest

@@ -1,7 +1,7 @@
 """The skill folder as a caller meets it: a valid SKILL.md whose links all resolve, scripts that print help and refuse with exit 2 and a log line,
 a register reference that says what the script enforces, and scripts that write only where they are told.
 
-Run: python3 -m unittest discover -s tests/auditing-dropped-asks -p 'test_skill.py'
+Run: python3 tests/auditing-dropped-asks/test_skill.py
 """
 import support  # first: keeps the run out of the real log
 import json

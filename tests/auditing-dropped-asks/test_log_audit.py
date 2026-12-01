@@ -1,6 +1,6 @@
 """log_audit.py: the audit's own log line, written only when every report passes `vouch verify`, with its numbers taken from the files.
 
-Run: python3 -m unittest discover -s tests/auditing-dropped-asks -p 'test_log_audit.py'
+Run: python3 tests/auditing-dropped-asks/test_log_audit.py
 """
 import support  # first: keeps the run out of the real log
 import datetime

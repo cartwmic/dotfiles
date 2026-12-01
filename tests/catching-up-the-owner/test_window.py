@@ -1,6 +1,6 @@
 """window.py on made-up session records: where the window starts, and what is left behind.
 
-Run: python3 -m unittest discover -s tests/catching-up-the-owner -p 'test_window.py'
+Run: python3 tests/catching-up-the-owner/test_window.py
 """
 import support  # first: keeps the run out of the real logs
 import json

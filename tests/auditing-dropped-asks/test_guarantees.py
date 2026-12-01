@@ -1,6 +1,6 @@
 """SKILL.md carries the ten guarantees the owner required, each in a row that names the script or reference that carries it, and every one exists.
 
-Run: python3 -m unittest discover -s tests/auditing-dropped-asks -p 'test_guarantees.py'
+Run: python3 tests/auditing-dropped-asks/test_guarantees.py
 """
 import support  # first: keeps the run out of the real log
 import re

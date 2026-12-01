@@ -3,7 +3,7 @@
 The real tree must pass it, and the real past cases must fail it: tests/refusal-log/fixtures holds the finding-sweep shim as first opened (dotfiles#898) and
 the pr-body-check shim as first opened (dotfiles#1044), each copied from git at the commit the reviewer judged.
 
-    python3 -m unittest discover -s tests/refusal-log -p test_shape_check.py -v
+    python3 tests/refusal-log/test_shape_check.py -v
 """
 import os
 import shutil

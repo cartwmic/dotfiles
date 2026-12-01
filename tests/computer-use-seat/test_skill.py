@@ -3,7 +3,7 @@
 The skill is one template for both profiles. Browse is the browser tool on both (browser-harness is retired); `agent-download`
 is on both profiles and `agent-login` is personal only (.chezmoiignore). Fails (does not skip) when chezmoi is not installed.
 
-    python3 -m unittest discover -s tests/computer-use-seat -p test_skill.py -v
+    python3 tests/computer-use-seat/test_skill.py -v
 """
 
 import json

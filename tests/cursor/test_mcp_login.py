@@ -4,7 +4,7 @@ A stub `cursor-agent` on PATH stands in for the real one. `mcp list --workspace 
 the stub's state file; `mcp login NAME --workspace DIR` acts by server name: `good-*` becomes ready, `hang-*` hangs, `bad-*`
 exits 1, `quiet-*` exits 0 and changes nothing, `late-*` becomes ready and then exits 1. Every test runs the real script.
 
-    python3 -m unittest discover -s tests/cursor -p 'test_mcp_login.py' -v
+    python3 tests/cursor/test_mcp_login.py -v
 """
 import json
 import os

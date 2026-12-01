@@ -5,6 +5,7 @@ The kit's release gate and unit.yml run on GitHub, where this machine's kgate lo
 Runs the real script against the fake gh of test_ci_main_status and a kgate log fixture, as test_kit_receipt.py does.
 """
 import json
+import unittest
 from pathlib import Path
 
 from test_ci_main_status import SCRIPT
@@ -128,3 +129,6 @@ class KitReceiptStatuses(KitReceipt):
         self.assertIn("Another one-job form counts too: npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, joined by `&&`, redirects allowed, no `| tail` on them.", out)
         self.assertLess(out.index("Another one-job form counts too"), out.index("posted kgate/whole-suite failure"))
 
+
+if __name__ == "__main__":
+    unittest.main()

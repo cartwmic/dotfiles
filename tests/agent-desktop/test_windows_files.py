@@ -10,7 +10,7 @@ The G14 has PowerShell 5.1 only. These tests run under PowerShell 7 on Linux, so
     a wrong checksum, a second run that downloads and changes nothing, and the task it registers (one long-lived worker: one
     instance at a time, no time limit, started at logon, and a task of the old shape is registered again).
 The G14 itself is not touched here.
-Run: mise exec aqua:PowerShell/PowerShell@7.7.0 -- python3 -m unittest discover -s tests/agent-desktop -p test_windows_files.py
+Run: mise exec aqua:PowerShell/PowerShell@7.7.0 -- python3 tests/agent-desktop/test_windows_files.py
 """
 import json
 import os

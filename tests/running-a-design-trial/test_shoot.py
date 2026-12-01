@@ -1,7 +1,7 @@
 """shoot.py as a caller meets it: it finds a headless browser, renders a page at the sizes asked in light and dark, and says clearly when it cannot.
 
 The browser is a stand-in that speaks the DevTools pipe and records what it was told. One test starts a real browser when the machine has one.
-Run: python3 -m unittest discover -s tests/running-a-design-trial -p 'test_shoot.py'
+Run: python3 tests/running-a-design-trial/test_shoot.py
 """
 import support  # first: keeps the run out of the real logs
 import os
