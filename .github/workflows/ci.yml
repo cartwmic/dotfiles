@@ -242,47 +242,47 @@ jobs:
           MISE_TESTS_JOBS: 8
         run: |
           scripts/mise-tests-par.py <<'EOF'
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k SettingsScriptTest -k LinuxSettingsTest -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -k DefaultTest -v
           python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v
           python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k PreflightTests -v
+          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -k DefaultTest -v
+          python3 -m unittest discover -s tests/agent-browser -p test_login_fill.py -v
           python3 -m unittest discover -s tests/work-mac-instances -k DataTests -v
           python3 -m unittest discover -s tests/work-mac-instances -k EnableTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k ApplyAndCompareTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DryRunTests -k UsageTests -v
-          python3 -m unittest discover -s tests/agent-browser -p test_login_fill.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_launcher.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_browse_setup_helper.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_focus_handback.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_download.py -v
           python3 -m unittest discover -s tests/instances -v
           python3 -m unittest discover -s tests/agent-events -v
+          python3 -m unittest discover -s tests/work-mac-instances -k PreflightTests -v
+          python3 -m unittest discover -s tests/work-mac-instances -k DryRunTests -k UsageTests -v
+          python3 -m unittest discover -s tests/work-mac-instances -k ApplyAndCompareTests -v
+          python3 -m unittest discover -s tests/agent-browser -p test_browse_setup_helper.py -v
+          python3 -m unittest discover -s tests/agent-browser -p test_launcher.py -v
+          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest -v
+          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -v
+          python3 -m unittest discover -s tests/agent-browser -p test_focus_handback.py -v
           python3 -m unittest discover -s tests/hub -v
           python3 -m unittest discover -s tests/profiles -v
-          python3 -m unittest discover -s tests/mise -v
           python3 -m unittest discover -s tests/agent-scratch -v
-          python3 -m unittest discover -s tests/agent-browser -p test_focus.py -v
+          python3 -m unittest discover -s tests/mise -v
+          python3 -m unittest discover -s tests/agent-browser -p test_download.py -v
+          python3 -m unittest discover -s tests/t3-hub -p test_homelab_chat_standing.py -v
+          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k SettingsScriptTest -k LinuxSettingsTest -v
           python3 -m unittest discover -s tests/agent-browser -p test_render.py -v
           python3 -m unittest discover -s tests/agent-browser -p test_skill.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_front_sampler.py -v
+          python3 -m unittest discover -s tests/agent-browser -p test_focus.py -v
           python3 -m unittest discover -s tests/agent-browser -p test_login_unit.py -v
+          python3 -m unittest discover -s tests/t3-hub -p test_token_cuts.py -v
+          python3 -m unittest discover -s tests/launchd-reload -v
+          python3 -m unittest discover -s tests/agent-browser -p test_front_sampler.py -v
           python3 -m unittest discover -s tests/agent-browser -p test_claude_registration.py -v
+          python3 -m unittest discover -s tests/agent-docker -v
           python3 -m unittest discover -s tests/agent-browser -p test_setup.py -v
+          python3 -m unittest discover -s tests/pnpm-store -v
           python3 -m unittest discover -s tests/agent-browser -p test_wrapper.py -v
           python3 -m unittest discover -s tests/agent-browser -p test_launch_forms.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_bundled_skills_binary.py -v
+          python3 -m unittest discover -s tests/t3-hub -p test_seat_env_binary.py -v
+          python3 -m unittest discover -s tests/spotlight-workshop -v
           python3 -m unittest discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_homelab_chat_standing.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_seat_env_binary.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_token_cuts.py -v
-          python3 -m unittest discover -s tests/launchd-reload -v
-          python3 -m unittest discover -s tests/pnpm-store -v
-          python3 -m unittest discover -s tests/agent-docker -v
-          python3 -m unittest discover -s tests/spotlight-workshop -v
           EOF
       # test_no_focus_steal.py reads the machine's one frontmost app; an app or a permission prompt (UserNotificationCenter) that takes the front
       # while other suites run fails it. Alone it passed 9 runs of 9; inside the pool it failed in 1 to 3 runs of 3.
