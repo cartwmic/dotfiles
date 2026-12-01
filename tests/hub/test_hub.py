@@ -52,6 +52,7 @@ KEY_REF = hard_coded(T3, r"KEY_REF='(op://[^']+)'")
 assert re.fullmatch(r"op://[\w-]+/[\w-]+/management", KEY_REF), "the template's management key reference changed shape"
 CODEX_REF = hard_coded(CODEX, r'args = \["(op://[^"]+)"\]')
 assert re.fullmatch(r"op://[\w-]+/[\w-]+/laptop-codex", CODEX_REF), "the template's Codex key reference changed shape"
+assert len({r.rsplit("/", 1)[0] for r in (CLAUDE_REF, KEY_REF, CODEX_REF)}) == 1, "the Claude, Codex and management key references name one vault item"
 CODEX_BASE = hard_coded(CODEX, r'base_url = "(https://[^"]+)"')
 assert CODEX_BASE == URL + "/v1", "the Codex provider points at the same hub as Claude Code"
 KEY = "cpa_fake-management-key"

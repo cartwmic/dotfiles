@@ -43,7 +43,7 @@ git commit -m "feat: bootstrap furi automation mcp"
 ### Task 2: Add canonical harness MCP configuration
 
 **Files:**
-- Modify: `/Users/cartwmic/.local/share/agent-harness/canonical/mcp/servers.json`
+- Modify: `/Users/user/.local/share/agent-harness/canonical/mcp/servers.json`
 
 **Step 1: Write the failing test**
 

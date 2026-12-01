@@ -4,7 +4,7 @@
 # Cleans its own scratch at exit: the old tree lean-change made (/tmp/lean-change-old-<its pid>-*) and every /tmp/le-journey-* folder that appeared during the run whose
 # repo copy is at this run's head or base (journeys hard-code /tmp and jr.mjs drops JOURNEY_SCRATCH_DIR, so the folder cannot be redirected). Folders of other runs are left alone.
 # Usage: checks/verify-clean-env.sh <out.json>
-W=/home/user/.local/share/coordinator-workspace/loop-engine/close-summary-20261116
+W=/home/user/.local/share/coordinator-workspace/loop-engine/example-run
 cd "$W" || exit 1
 OUT=$1
 HEAD=$(git -C repo rev-parse HEAD)

@@ -1624,10 +1624,10 @@ class Credential(unittest.TestCase):
 
     REFUSED = [
         'cat ~/.config/rustdesk/RustDesk.toml | sed -E "s/(password|salt|enc_id|key_pair|id) *=.*/\\1 = <hidden>/" | head -20',
-        'sed -E "s/(password|key)( *=).*/\\1\\2 <hidden>/" ~/.config/rustdesk/peers/74320507.toml | head -30',
-        "sed -E 's/(password|key|id)[^=]*=.*/\\1 = <redacted>/I' ~/.config/rustdesk/peers/1171670957.toml | head -50",
+        'sed -E "s/(password|key)( *=).*/\\1\\2 <hidden>/" ~/.config/rustdesk/peers/12345678.toml | head -30',
+        "sed -E 's/(password|key|id)[^=]*=.*/\\1 = <redacted>/I' ~/.config/rustdesk/peers/1234567890.toml | head -50",
         'grep -i -E "keyboard|view_style" ~/.config/rustdesk/*.toml 2>/dev/null | grep -v -i -E "password|key_pair|enc_id" | head',
-        'grep -n -E "^\\[|^[a-z_]+ *=" ~/.config/rustdesk/peers/1171670957.toml | grep -v -i -E "password|key" | head -30',
+        'grep -n -E "^\\[|^[a-z_]+ *=" ~/.config/rustdesk/peers/1234567890.toml | grep -v -i -E "password|key" | head -30',
         "grep -i keyboard ~/.config/rustdesk/RustDesk2.toml",
         # other readers, other credential files, other ways to name the path
         "cat ~/.config/rclone/rclone.conf",
