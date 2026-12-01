@@ -207,7 +207,7 @@ spool=$(mktemp) || {
   cat
   exit 0
 }
-trap 'rm -f "$spool" "$spool.stream" "$spool.tostream" "$spool.jq"' EXIT
+trap 'rm -f "$spool" "$spool.jq"' EXIT
 cat > "$spool"
 
 # The input must be valid UTF-8: jq replaces every invalid byte with U+FFFD (EF BF BD), so a write would silently alter bytes the

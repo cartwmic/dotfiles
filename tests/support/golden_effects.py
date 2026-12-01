@@ -48,7 +48,7 @@ def _test_id():
     return "?"
 
 
-SHA = re.compile(r"\b(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\b")  # commit ids, full or short (some are all digits)
+SHA = re.compile(r"\b[0-9a-f]{7,40}\b")  # commit ids, full or short: a short id can be all digits or all letters a-f
 
 
 def _norm(text, roots, ids=None):

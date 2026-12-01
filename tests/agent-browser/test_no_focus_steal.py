@@ -185,6 +185,7 @@ class NoFocusSteal(unittest.TestCase):
 
         # ThreadingTCPServer, not ThreadingHTTPServer: HTTPServer.server_bind calls getfqdn(), which stalls ~35 s on the macOS runner.
         cls.http = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
+        cls.http.daemon_threads = True  # as ThreadingHTTPServer: closing does not wait for handler threads
         threading.Thread(target=cls.http.serve_forever, daemon=True).start()
         cls.base = "http://127.0.0.1:%d/" % cls.http.server_address[1]
         # Evidence that the launch itself made the first window (form b creates it over CDP), taken before the first
