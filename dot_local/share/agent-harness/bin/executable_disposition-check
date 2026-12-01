@@ -350,7 +350,8 @@ def check_sweep(repo, item_dir, log_id, where, resolve):
     if len(hits) > 10:
         print("  ... and %d more" % (len(hits) - 10), file=sys.stderr)
     print("  the reviewer's search for the whole class: %s" % sweep_command(head, sweep), file=sys.stderr)
-    print("  fix every line it finds in the files this change touches, then record the disposition (the fix covers the class, not only the lines the finding named)", file=sys.stderr)
+    where_to_fix = "in the files this change touches" if sweep["scope"] == "change" else "in any file (the sweep's scope is repo)"
+    print("  fix every line it finds %s, then record the disposition (the fix covers the class, not only the lines the finding named)" % where_to_fix, file=sys.stderr)
     return REFUSED
 
 
