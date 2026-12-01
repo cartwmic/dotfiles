@@ -87,6 +87,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci-install-tool.sh chezmoi
+          scripts/ci-install-tool.sh mise
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/chezmoi" --version
       - name: apt packages for the Linux suites (zsh, lsof, rsync, openssh-server, bubblewrap)

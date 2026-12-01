@@ -85,9 +85,13 @@ class T3PathCapture(unittest.TestCase):
     def test_the_zshrc_before_this_fix_lets_mises_agy_win(self):
         # the zshrc as it was at e5173958: the shim's branch removed. This is the failure the test exists for.
         text = render("private_dot_zshrc.tmpl", {"profile": "personal"}, self.home)
-        start = text.index("    # The agy launch shim goes ahead")
-        end = text.index("  else", start)
-        entries, resolved = self.capture({"profile": "personal"}, zshrc=text[:start] + text[end:])
+        # cut the block that tests for the shim's folder, found by the path it names and the `if` and `fi` around it (not by the wording of a comment)
+        lines = text.splitlines(keepends=True)
+        at = next(i for i, l in enumerate(lines) if 'agy-shim/bin' in l and l.lstrip().startswith("if [ -d"))
+        end = next(i for i in range(at, len(lines)) if lines[i].strip() == "fi")
+        cut = "".join(lines[:at] + lines[end + 1:])
+        self.assertNotIn("agy-shim", cut, "the control must hold no mention of the shim folder")
+        entries, resolved = self.capture({"profile": "personal"}, zshrc=cut)
         self.assertEqual(resolved, str(self.data / "shims/agy"))
 
 
