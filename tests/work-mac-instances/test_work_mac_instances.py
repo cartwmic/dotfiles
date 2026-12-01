@@ -69,7 +69,7 @@ def wrap_dir():
     for n in WRAP_NAMES:
         p = Path(d) / n
         p.write_text('#!/bin/sh\n_w="${PATH%%%%:*}"; _r=$(PATH="${PATH#*:}" command -v %s)\n_t=$(/usr/bin/mktemp /tmp/wt.XXXXXX)\n'
-                     'PATH="${PATH#*:}" /usr/bin/time -p -o "$_t" "$_r" "$@"; _rc=$?\n'
+                     '/usr/bin/time -p -o "$_t" "$_r" "$@"; _rc=$?\n'
                      'printf "%%s\\t%%s\\t%%s\\t%%s\\n" "${WMI_TEST:-?}" %s "$1 $2" "$(/usr/bin/tr "\\n" " " < "$_t")" >> "$WMI_WRAP_LOG"; /bin/rm -f "$_t"; exit $_rc\n' % (n, n))
         p.chmod(0o755)
     _WRAP.append(d)
