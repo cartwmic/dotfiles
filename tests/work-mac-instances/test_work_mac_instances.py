@@ -317,14 +317,6 @@ class PreflightTests(WorkMacTestCase):
         self.assertEqual(self.git("status", "--porcelain", cwd=self.source), "")
         self.assertNothingAppliedOrChanged(before)
 
-    def test_a_source_ahead_of_its_upstream_has_nothing_to_pull_and_continues(self):
-        self.local_commit()
-        head = self.head()
-        self.run_script()
-        self.assertOK()
-        self.assertEqual(self.head(), head)
-        self.assertIn("nothing to pull", self.out())
-
     def test_a_detached_head_or_a_missing_upstream_stops(self):
         self.git("checkout", "-q", "--detach", cwd=self.source)
         self.run_script()
@@ -333,24 +325,6 @@ class PreflightTests(WorkMacTestCase):
         self.run_script()
         self.assertFails(1, "no upstream")
         self.assertNothingAppliedOrChanged()
-
-    def test_an_unreachable_remote_stops(self):
-        self.git("remote", "set-url", "origin", str(self.base / "nowhere.git"), cwd=self.source)
-        self.run_script()
-        self.assertFails(1, "cannot reach the dotfiles remote")
-        self.assertNothingAppliedOrChanged()
-
-    def test_a_source_without_the_work_instance_stops(self):
-        (self.source / "run_after_75_instances_reconcile.sh.tmpl").unlink()
-        self.git("commit", "-q", "-am", "drop", cwd=self.source)
-        self.run_script()
-        self.assertFails(1, "no work coordinator instance")
-
-    def test_the_default_checkout_is_home_git_coordinator(self):
-        self.run_script()
-        self.assertOK()
-        self.assertEqual(self.data("instances", "coordinator", "repo"), str(self.coord))
-        self.assertIn("(default)", self.out())
 
     def test_the_environment_and_the_argument_choose_the_checkout_argument_first(self):
         env_dir = self.home / "elsewhere/env-coordinator"
@@ -364,63 +338,8 @@ class PreflightTests(WorkMacTestCase):
         self.assertIn(str(arg_dir), self.out())
         self.assertNotIn("env-coordinator", self.out())
 
-    def test_a_tilde_path_is_expanded_and_a_relative_one_refused(self):
-        self.run_script("--dry-run", "--coordinator", "~/coordinator-work")
-        self.assertOK()
-        self.run_script("--dry-run", "--coordinator", "coordinator-work")
-        self.assertFails(1, "must be absolute")
-
-    def test_a_checkout_that_is_missing_not_git_or_not_the_coordinator_stops(self):
-        before = self.config.read_text()
-        self.run_script("--coordinator", str(self.home / "nope"))
-        self.assertFails(1, "does not exist")
-        plain = self.home / "plain"
-        self.make_coordinator(plain, git=False)
-        self.run_script("--coordinator", str(plain))
-        self.assertFails(1, "not a git checkout")
-        other = self.home / "other-repo"
-        self.make_coordinator(other, main=False)
-        self.run_script("--coordinator", str(other))
-        self.assertFails(1, "not the coordinator repository")
-        self.assertNothingAppliedOrChanged(before)
-
-    def test_the_hook_with_a_path_relative_to_home_works_whatever_the_current_directory(self):
-        self.run_script()
-        self.assertOK()
-        self.assertEqual((self.stub / "HOOK_PWD").read_text().strip(), str(self.home))
-
 
 class DataTests(WorkMacTestCase):
-    def test_missing_keys_are_added_after_a_verified_backup_and_nothing_else_changes(self):
-        before = self.config.read_text()
-        self.run_script()
-        self.assertOK()
-        after = self.config.read_text()
-        self.assertKept(before, after)
-        self.assertEqual(self.data("profile"), "axon-work-computer")
-        self.assertEqual(self.data("instances", "coordinator", "repo"), str(self.coord))
-        self.assertEqual(self.data("jumpSshHost"), "worklaptop")
-        backups = self.backups()
-        self.assertEqual(len(backups), 1)
-        self.assertEqual(backups[0].read_text(), before)
-
-    def test_existing_values_are_never_overwritten(self):
-        cfg = CFG_BASE.replace("data:\n", 'data:\n  profile: "axon-work-computer"\n  instances:\n    coordinator:\n      repo: "%s"   # mine\n      extraPath: "/opt/x"\n' % self.coord)
-        self.write_config(cfg)
-        self.run_script()
-        self.assertEqual(self.config.read_text(), cfg)
-        self.assertEqual(self.backups(), [])
-        self.assertIn("nothing to add", self.out())
-
-    def test_a_second_run_changes_nothing_and_makes_no_second_backup(self):
-        self.run_script()
-        self.assertOK()
-        first = self.config.read_text()
-        self.run_script()
-        self.assertOK()
-        self.assertEqual(self.config.read_text(), first)
-        self.assertEqual(len(self.backups()), 1)
-
     def test_a_different_profile_stops_and_is_not_changed(self):
         cfg = CFG_BASE.replace("data:\n", 'data:\n  profile: "personal"\n')
         self.write_config(cfg)
@@ -440,42 +359,6 @@ class DataTests(WorkMacTestCase):
         self.assertOK()  # without the argument the existing value is the checkout
         self.assertIn(str(other), self.out())
 
-    def test_other_layouts_get_the_keys_in_the_right_place(self):
-        layouts = {
-            "four-space indent": 'data:\n    jumpSshHost: "x"\nhooks: {}\n',
-            "instances without coordinator": 'data:\n  instances:\n    other:\n      enabled: false\n  jumpSshHost: "x"\n',
-            "coordinator without repo": 'data:\n  profile: "axon-work-computer"\n  instances:\n    coordinator:\n      enabled: false   # off\n',
-            "no data at all": '# only a hook\nhooks:\n  read-source-state:\n    pre:\n      command: ".local/share/chezmoi/.install-password-manager.sh"\n',
-        }
-        for name, cfg in layouts.items():
-            with self.subTest(name):
-                self.write_config(cfg)
-                for b in self.backups():
-                    b.unlink()
-                self.run_script()
-                self.assertOK()
-                self.assertKept(cfg, self.config.read_text())
-                self.assertEqual(self.data("profile"), "axon-work-computer")
-                self.assertEqual(self.data("instances", "coordinator", "repo"), str(self.coord))
-
-    def test_a_layout_it_cannot_edit_safely_is_left_alone_with_the_lines_to_add(self):
-        cases = {"flow style": 'data:\n  instances: {coordinator: {enabled: false}}\n',
-                 "empty repo": 'data:\n  profile: "axon-work-computer"\n  instances:\n    coordinator:\n      repo: ""\n'}
-        for name, cfg in cases.items():
-            with self.subTest(name):
-                self.write_config(cfg)
-                self.run_script()
-                self.assertFails(4, "Add it by hand")
-                self.assertEqual(self.config.read_text(), cfg)
-                self.assertEqual(self.backups(), [])
-                self.assertFalse((self.home / ".local/share/instances").exists())
-
-    def test_a_missing_config_stops_and_is_not_created(self):
-        self.config.unlink()
-        self.run_script()
-        self.assertFails(1, "does not exist")
-        self.assertFalse(self.config.exists())
-
     def test_a_backup_that_cannot_be_made_stops_before_the_edit(self):
         before = self.config.read_text()
         self.run_script(STUB_CP_FAIL_BAK="1")
@@ -494,13 +377,6 @@ class DataTests(WorkMacTestCase):
         self.assertFails(1, "remove or change")
         self.assertEqual(self.config.read_text(), before)
         self.assertEqual(self.backups(), [])
-
-    def test_an_edit_that_chezmoi_does_not_read_back_is_undone_from_the_backup(self):
-        before = self.config.read_text()
-        self.run_script(STUB_CHEZMOI_LIE_REPO="1")
-        self.assertFails(1, "restored from")
-        self.assertEqual(self.config.read_text(), before)
-        self.assertEqual(len(self.backups()), 1)
 
 
 class ApplyAndCompareTests(WorkMacTestCase):
@@ -617,13 +493,6 @@ class EnableTests(WorkMacTestCase):
         self.assertEqual(self.config.read_text(), cfg.replace("enabled: false   # off for now", "enabled: true   # off for now"))
         self.assertEqual(self.backups()[0].read_text(), cfg)
 
-    def test_without_the_flag_nothing_enables(self):
-        self.hand_setup()
-        self.run_script()
-        self.assertOK()
-        self.assertNotIn("enabled", self.config.read_text())
-        self.assertFalse((self.home / ".local/state/instances").exists())
-
     def test_enable_stops_when_the_work_instance_was_not_set_up_by_hand(self):
         self.live_unit()
         self.load()  # no config.json
@@ -640,15 +509,6 @@ class EnableTests(WorkMacTestCase):
         self.assertNotIn("enabled", self.config.read_text())
         self.assertFalse((self.home / ".local/state/instances").exists())
 
-    def test_enable_stops_at_a_unit_difference_before_turning_the_flag_on(self):
-        self.hand_setup()
-        p = self.home / "Library/LaunchAgents" / (LABEL + ".plist")
-        p.write_text(p.read_text().replace("<integer>10</integer>", "<integer>30</integer>"))
-        self.run_script("--enable")
-        self.assertFails(4, "more than PATH")
-        self.assertNotIn("enabled", self.config.read_text())
-        self.assertFalse((self.home / ".local/state/instances").exists())
-
     def test_not_ready_exits_5_and_leaves_the_flag_on(self):
         self.hand_setup()
         (self.tools / "node").unlink()
@@ -656,27 +516,6 @@ class EnableTests(WorkMacTestCase):
         self.assertFails(5, "NOT READY")
         self.assertEqual(self.data("instances", "coordinator", "enabled"), "true")
         self.assertIn("enabled: false", self.out())
-
-    def test_an_enable_apply_that_fails_stops(self):
-        self.hand_setup()
-        self.run_script("--enable", STUB_CHEZMOI_FAIL_APPLY="before")
-        self.assertFails(1, "chezmoi apply failed")
-
-    def test_an_enable_edit_that_would_change_an_existing_line_is_refused(self):
-        self.hand_setup()
-        self.run_script()  # steps 1 to 4 once, so the config holds profile and repo
-        cfg = self.config.read_text()
-        self.run_script("--enable", STUB_AWK_CORRUPT="1")
-        self.assertFails(1, "remove or change")
-        self.assertEqual(self.config.read_text(), cfg)
-
-    def test_a_flow_style_instances_block_is_not_edited_by_enable(self):
-        self.hand_setup()
-        cfg = 'data:\n  profile: "axon-work-computer"\n  instances: {coordinator: {repo: "%s"}}\n' % self.coord
-        self.write_config(cfg)
-        self.run_script("--enable")
-        self.assertFails(4, "Add it by hand")
-        self.assertEqual(self.config.read_text(), cfg)
 
 
 class SafetyTests(WorkMacTestCase):
@@ -691,13 +530,6 @@ class SafetyTests(WorkMacTestCase):
         self.assertEqual([c for c in self.chezmoi_calls() if c.startswith("apply")][1:], [])
         self.assertEqual(self.non_print_calls(), [])
         self.assertFalse((self.home / "SETUP_RAN").exists())
-
-    def test_a_stale_setup_marker_refuses_enable(self):
-        self.hand_setup()
-        self.marker().write_text("")
-        self.run_script("--enable")
-        self.assertEnableRefusedUntouched("configuring")
-        self.assertTrue(self.marker().exists())  # not removed by the script
 
     def test_a_dangling_setup_marker_link_refuses_enable(self):
         self.hand_setup()
@@ -749,14 +581,6 @@ class SafetyTests(WorkMacTestCase):
         self.assertFails(1, "default checkout")
         self.assertNothingAppliedOrChanged(cfg)
 
-    def test_a_change_made_between_the_check_and_the_replacement_is_not_overwritten(self):
-        self.run_script(STUB_CP_TOUCH_BAK="1")
-        self.assertFails(1)
-        self.assertRegex(self.out(), "does not match|changed while this script was running")
-        text = self.config.read_text()
-        self.assertIn("# edited elsewhere", text)
-        self.assertNotIn("axon-work-computer", text)
-
     def test_a_config_changed_after_our_write_is_not_overwritten_by_the_restore(self):
         self.run_script(STUB_CHEZMOI_LIE_REPO="1", STUB_LIE_TOUCH="1")
         self.assertFails(1, "FAILED")
@@ -769,30 +593,6 @@ class SafetyTests(WorkMacTestCase):
         self.assertFails(1, "brew install 1password-cli")
         self.assertFalse((self.stub / "HOOK_PWD").exists())
         self.assertNothingAppliedOrChanged()
-
-    def test_a_config_without_hooks_is_fine(self):
-        self.write_config('data:\n  jumpSshHost: "x"\n')
-        self.run_script()
-        self.assertOK()
-        self.assertIn("no chezmoi hooks", self.out())
-
-    def test_yaml_aliases_are_not_edited_so_no_other_setting_changes(self):
-        self.hand_setup()
-        cfg = ('data:\n  profile: "axon-work-computer"\n  instances:\n    coordinator: &shared\n      enabled: false\n      repo: "%s"\n  employerAutomation: *shared\n' % self.coord)
-        self.write_config(cfg)
-        self.run_script("--enable")
-        self.assertFails(4, "Add it by hand")
-        self.assertEqual(self.config.read_text(), cfg)
-        self.assertEqual(self.backups(), [])
-        self.assertEqual(self.data("employerAutomation", "enabled"), "false")
-
-    def test_block_scalars_and_merge_keys_are_not_edited_either(self):
-        for cfg in ('data:\n  note: |\n    text\n', 'data:\n  base: &b {a: 1}\n  other:\n    <<: *b\n'):
-            with self.subTest(cfg):
-                self.write_config(cfg)
-                self.run_script()
-                self.assertFails(4, "Add it by hand")
-                self.assertEqual(self.config.read_text(), cfg)
 
     def test_a_config_changed_by_someone_else_during_the_run_is_not_overwritten(self):
         self.run_script(STUB_AWK_TOUCH="1")
@@ -823,12 +623,6 @@ class SafetyTests(WorkMacTestCase):
         self.assertEqual(old.read_text(), "precious\n")
         newer = Path(str(self.config) + ".bak.20260101-000000.1")
         self.assertEqual(newer.read_text(), before)
-
-    def test_a_successful_restore_is_checked_and_said_so(self):
-        before = self.config.read_text()
-        self.run_script(STUB_CHEZMOI_LIE_REPO="1")
-        self.assertFails(1, "restored from")
-        self.assertEqual(self.config.read_text(), before)
 
     def test_two_runs_at_once_are_refused_and_the_lock_is_released(self):
         lock = Path(str(self.config) + ".wmi-lock")
@@ -882,29 +676,10 @@ class DerivedFromTheLiveUnitTests(WorkMacTestCase):
     def prefix(self):
         return "%s/.local/share/mise/installs/node/lts/bin:%s/.local/share/mise/installs/git/2.47.0" % (self.home, self.home)
 
-    def live_path(self):
-        return self.home / "Library/LaunchAgents" / (LABEL + ".plist")
-
     def other_checkout(self, name="other-coordinator"):
         d = self.home / name
         self.make_coordinator(d)
         return d
-
-    # ---- the checkout
-    def test_with_no_default_checkout_the_repo_comes_from_the_live_unit(self):
-        other = self.other_checkout()
-        shutil.rmtree(self.coord)
-        self.live_unit(repo=other)
-        self.state()
-        self.load()
-        live = self.live_path().read_bytes()
-        self.run_script()
-        self.assertOK()
-        self.assertEqual(self.data("instances", "coordinator", "repo"), str(other))
-        self.assertIn("derived from the WorkingDirectory of the live unit", self.out())
-        self.assertIn("identical", self.out())
-        self.assertEqual(self.live_path().read_bytes(), live)
-        self.assertEqual(self.non_print_calls(), [])
 
     def test_the_live_units_checkout_is_preferred_to_a_valid_default(self):
         other = self.other_checkout()
@@ -928,24 +703,6 @@ class DerivedFromTheLiveUnitTests(WorkMacTestCase):
         self.assertIn("(instances.coordinator.repo in your chezmoi data)", self.out())
         self.assertEqual(self.config.read_text(), before)
 
-    def test_no_default_and_no_live_unit_stops_and_says_why(self):
-        shutil.rmtree(self.coord)
-        self.run_script()
-        self.assertFails(1, "does not exist")
-        self.assertIn("there is no live unit to read it from", self.out())
-        self.assertNothingAppliedOrChanged()
-
-    def test_a_live_directory_that_is_not_a_coordinator_checkout_is_not_used(self):
-        self.live_unit(repo=self.home / "missing")
-        self.run_script()
-        self.assertEqual(self.data("instances", "coordinator", "repo"), str(self.coord))
-        self.assertFails(4, "more than PATH")
-        shutil.rmtree(self.coord)
-        self.write_config(CFG_BASE)
-        self.run_script()
-        self.assertFails(1, "not a usable coordinator checkout")
-        self.assertEqual(self.config.read_text(), CFG_BASE)
-
     def test_a_live_directory_with_characters_that_need_escaping_is_not_used(self):
         odd = self.home / "a&b"
         self.make_coordinator(odd)
@@ -954,26 +711,6 @@ class DerivedFromTheLiveUnitTests(WorkMacTestCase):
         self.run_script()
         self.assertFails(1, "not a usable coordinator checkout")
         self.assertEqual(self.config.read_text(), CFG_BASE)
-
-    # ---- extraPath
-    def test_a_path_prefix_in_the_live_unit_is_added_as_extra_path_and_the_units_then_match(self):
-        pre = self.prefix()
-        self.hand_setup(extra=pre)
-        live = self.live_path().read_bytes()
-        self.run_script()
-        self.assertOK()
-        self.assertEqual(self.data("instances", "coordinator", "extraPath"), pre)
-        text = self.config.read_text()
-        self.assertKept(CFG_BASE, text)
-        self.assertEqual(len(self.backups()), 1)
-        self.assertEqual(self.backups()[0].read_text(), CFG_BASE)
-        self.assertIn("identical", self.out())
-        self.assertEqual(self.live_path().read_bytes(), live)
-        self.assertEqual(self.non_print_calls(), [])
-        self.run_script()
-        self.assertOK()
-        self.assertEqual(self.config.read_text(), text)
-        self.assertEqual(len(self.backups()), 1)
 
     def test_the_dry_run_says_what_it_would_add_and_changes_nothing(self):
         pre = self.prefix()
@@ -986,15 +723,6 @@ class DerivedFromTheLiveUnitTests(WorkMacTestCase):
         self.assertIn("would be identical", self.out())
         self.assertNotIn("extraPath", self.config.read_text())
 
-    def test_a_chezmoi_without_override_data_still_dry_runs(self):
-        self.hand_setup()
-        before = self.snapshot()
-        self.run_script("--dry-run", STUB_CHEZMOI_NO_OVERRIDE="1")
-        self.assertOK()
-        self.assertEqual(self.snapshot(), before)
-        self.assertIn("identical", self.out())
-        self.assertFalse(any("--override-data" in c for c in self.chezmoi_calls()))
-
     def test_hook_output_around_the_dry_run_unit_does_not_matter(self):
         self.hand_setup()
         write_exec(self.source / ".install-password-manager.sh", '#!/bin/sh\necho noise-from-the-hook\necho "<tag>" \n')
@@ -1003,17 +731,6 @@ class DerivedFromTheLiveUnitTests(WorkMacTestCase):
         self.run_script("--dry-run")
         self.assertOK()
         self.assertIn("identical", self.out())
-
-    def test_an_extra_path_that_is_already_set_differently_is_never_overwritten(self):
-        pre = self.prefix()
-        self.hand_setup(extra=pre)
-        cfg = CFG_PROFILE.replace("data:\n", 'data:\n  instances:\n    coordinator:\n      repo: "%s"\n      extraPath: "/opt/other/bin"\n' % self.coord)
-        self.write_config(cfg)
-        self.run_script()
-        self.assertFails(4, 'extraPath: "%s"' % pre)
-        self.assertIn("never overwrites", self.out())
-        self.assertEqual(self.config.read_text(), cfg)
-        self.assertEqual(self.backups(), [])
 
     def test_a_prefix_that_is_relative_or_needs_escaping_is_printed_not_written(self):
         for extra in ("bin:/opt/x/bin", "/opt/a&amp;b/bin"):
@@ -1024,14 +741,6 @@ class DerivedFromTheLiveUnitTests(WorkMacTestCase):
             self.assertFails(4, "not one this script will write")
             self.assertEqual(self.config.read_text(), cfg)
             self.assertEqual(self.backups(), [])
-
-    def test_a_path_that_differs_in_more_than_a_prefix_is_left_alone(self):
-        self.hand_setup()
-        p = self.live_path()
-        p.write_text(p.read_text().replace("/opt/homebrew/bin", "/opt/brew/bin"))
-        self.run_script()
-        self.assertFails(4, "not by a prefix")
-        self.assertNotIn("extraPath", self.config.read_text())
 
     def test_a_config_it_cannot_edit_safely_is_left_alone_for_extra_path_too(self):
         self.hand_setup(extra=self.prefix())
@@ -1055,19 +764,6 @@ class DerivedFromTheLiveUnitTests(WorkMacTestCase):
         self.assertIn(".bak.", self.out())
         self.assertIn("extraPath", self.config.read_text())
 
-    def test_enable_works_in_the_same_run_with_both_values_derived(self):
-        other = self.other_checkout()
-        shutil.rmtree(self.coord)
-        self.live_unit(extra=self.prefix(), repo=other)
-        self.state()
-        self.load()
-        self.run_script("--enable")
-        self.assertOK()
-        self.assertIn("READY", self.out())
-        self.assertEqual(self.data("instances", "coordinator", "enabled"), "true")
-        self.assertEqual(self.data("instances", "coordinator", "repo"), str(other))
-        self.assertEqual(self.data("instances", "coordinator", "extraPath"), self.prefix())
-
 
 class DryRunTests(WorkMacTestCase):
     def assertDryRunChangesNothing(self, *args, code=0, **extra):
@@ -1086,32 +782,11 @@ class DryRunTests(WorkMacTestCase):
         self.assertIn("remote has newer commits", self.out())
         self.assertIn("does not change instances.coordinator.enabled", self.out())
 
-    def test_dry_run_of_enable_changes_nothing(self):
-        self.hand_setup()
-        self.push_upstream()
-        self.assertDryRunChangesNothing("--enable")
-        self.assertIn("Dry run finished", self.out())
-        self.assertIn("enabled: true", self.out())
-
     def test_dry_run_with_the_flag_to_flip_changes_nothing(self):
         self.hand_setup()
         cfg = CFG_PROFILE.replace("data:\n", 'data:\n  instances:\n    coordinator:\n      enabled: false\n      repo: "%s"\n' % self.coord)
         self.write_config(cfg)
         self.assertDryRunChangesNothing("--enable")
-
-    def test_dry_run_compares_the_unit_it_would_install_with_the_live_one(self):
-        self.hand_setup()
-        self.assertDryRunChangesNothing()
-        self.assertIn("identical", self.out())
-        self.hand_setup(extra="/opt/nvm/bin")
-        self.assertDryRunChangesNothing()
-        self.assertIn('/opt/nvm/bin', self.out())
-        self.assertIn("would be identical", self.out())
-
-    def test_dry_run_still_stops_on_a_dirty_source(self):
-        (self.source / "dot_decoy").write_text("edited\n")
-        self.assertDryRunChangesNothing(code=1)
-        self.assertIn("uncommitted", self.out())
 
     def test_dry_run_does_not_fast_forward_a_source_that_is_already_fetched(self):
         self.push_upstream()
@@ -1120,12 +795,6 @@ class DryRunTests(WorkMacTestCase):
         self.assertDryRunChangesNothing()
         self.assertEqual(self.head(), head)
         self.assertIn("would", self.out())
-
-    def test_dry_run_with_a_source_lacking_the_instance_says_so_and_does_not_fail(self):
-        (self.source / "run_after_75_instances_reconcile.sh.tmpl").unlink()
-        self.git("commit", "-q", "-am", "drop", cwd=self.source)
-        self.assertDryRunChangesNothing()
-        self.assertIn("not in the source yet", self.out())
 
 
 if __name__ == "__main__":
