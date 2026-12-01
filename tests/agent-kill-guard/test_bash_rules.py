@@ -1428,7 +1428,7 @@ class HomeSearch(unittest.TestCase):
         "xargs >| out.txt < list rg foo", "find sub -exec rg foo \\;", "fd x -x echo", "cd; rg foo", "popd; rg foo", "env -C ~ rg foo", "sudo -D ~ rg foo",
         "ps | sh -c 'rg foo'", "ps | { rg foo; } </dev/null | head", "ps | { true; rg foo; }", "ps | (true; rg foo)", "ps | for i in 1; do rg foo; done",
         # round 4: a cd that never reaches the search leaves it in the home directory
-        "(cd sub && true); rg foo", "(cd sub); rg foo", "cd sub & rg foo", "cd sub | true; rg foo", "cd nosuchdir; rg foo", "true && cd sub; rg foo", "true || cd sub; rg foo""cd nosuchdir || true; rg foo",
+        "(cd sub && true); rg foo", "(cd sub); rg foo", "cd sub & rg foo", "cd sub | true; rg foo", "cd nosuchdir; rg foo", "true && cd sub; rg foo", "true || cd sub; rg foo", "cd nosuchdir || true; rg foo",
         "cd -; rg foo", "popd; rg foo", "cd $X; rg foo", "source env; rg foo", ". ./env; rg foo", "cd ~; rg foo", "cd sub; cd ..; rg foo", "cd sub && cd ..; rg foo", "{ cd sub; } & rg foo", "cd nosuchdir && true; rg foo",
         # round 4: a program that is not a wrapper of the rules either gives rg a terminal or holds the search
         "ps | script -qc \"rg foo\" /dev/null", "ps | script -q /dev/null rg foo", "ps | unbuffer rg foo", "ps | sudo rg foo", "ps | doas rg foo",
