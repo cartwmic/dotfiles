@@ -4,7 +4,10 @@ import sys
 import unittest
 from pathlib import Path
 
-HOOKS = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/hooks"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests/support"))
+import hooks_render  # noqa: E402
+
+HOOKS = hooks_render.hooks_dir()  # bash_rules.py is a template: the work render
 sys.path.insert(0, str(HOOKS))
 import bash_rules  # noqa: E402
 

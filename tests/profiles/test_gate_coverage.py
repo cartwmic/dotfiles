@@ -25,6 +25,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_coverage import PROFILES, managed  # noqa: E402
 import source_tree  # noqa: E402  (test_coverage has put tests/support on the path)
+import hooks_render  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 DOC = REPO / "docs/gate-coverage.md"
@@ -139,7 +140,7 @@ class WorkHookTest(Base):
         self.hooks = self.home / ".local/share/agent-harness/hooks"
         self.hooks.mkdir(parents=True)
         for name in ("refuse_pattern_kill.py", "bash_rules.py"):
-            shutil.copy(HOOK_SRC / name, self.hooks / name)
+            shutil.copy(hooks_render.hooks_dir() / name, self.hooks / name)
         (self.hooks / "profile").write_text(self.render_file(".local/share/agent-harness/hooks/profile", work_data()))
         (self.hooks.parent / "coordinator-instance").write_text(self.render_file(".local/share/agent-harness/coordinator-instance", work_data()))
         # the issue rule refuses only where the profile's coordinator checkout holds the claims command, which `issue-open` runs

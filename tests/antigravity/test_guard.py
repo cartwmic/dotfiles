@@ -18,6 +18,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agy_apply import GUARD, HARNESS, HOOKS_TMPL, access  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import hooks_render  # noqa: E402
+
 os.environ.setdefault("AGENT_HARNESS_GUARD_LOG", os.devnull)  # the hook logs each refusal; a test run leaves no record in the real state dir
 NAME = "agent-harness-shell-guard"
 
@@ -42,7 +45,7 @@ class AntigravityGuard(unittest.TestCase):
         hooks.mkdir(parents=True)
         shutil.copy(GUARD, hooks / "antigravity_guard.py")
         for name in ("refuse_pattern_kill.py", "bash_rules.py"):
-            shutil.copy(HARNESS / "hooks" / name, hooks / name)
+            shutil.copy(hooks_render.hooks_dir() / name, hooks / name)
         entry = json.loads(render_hooks())[NAME]
         cls.entry = entry
         cls.command = entry["PreToolUse"][0]["hooks"][0]["command"]

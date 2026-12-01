@@ -9,6 +9,7 @@ so it does not depend on how fast the machine is; the file runs in about half a 
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -60,6 +61,22 @@ ALWAYS_SLOW_MARKED = HEADER + (
     "    def test_slow(self):\n        import os, time\n        Path(os.environ['UNTESTED_TEST_MARK']).write_text(str(os.getpid()))\n"
     f"        time.sleep({SLOW_SECONDS})\n\n"
 )
+
+# A chezmoi template of a script (`scripts/tool.py.tmpl`): its test renders it for the work profile and imports the result.
+TMPL = "scripts/tool.py.tmpl"
+TOOL_TMPL = TOOL + '{{ if ne .profile "personal" }}\nEXTRA = 1\n{{ end }}\n'
+TOOL_TMPL_FIXED = TOOL_FIXED + '{{ if ne .profile "personal" }}\nEXTRA = 1\n{{ end }}\n'
+TMPL_HEADER = (
+    "import importlib.util\nimport subprocess\nimport tempfile\nimport unittest\nfrom pathlib import Path\n\n"
+    "SOURCE = Path(__file__).resolve().parents[2] / 'scripts/tool.py.tmpl'\n"
+    "text = subprocess.run(['chezmoi', 'execute-template', '--override-data', '{\"profile\": \"axon-work-computer\"}'],\n"
+    "                      input=SOURCE.read_text(), capture_output=True, text=True, check=True).stdout\n"
+    "path = Path(tempfile.mkdtemp()) / 'tool.py'\npath.write_text(text)\n"
+    "spec = importlib.util.spec_from_file_location('tool', path)\ntool = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(tool)\n\n\n"
+    "class ToolTest(unittest.TestCase):\n"
+)
+TMPL_TESTS = TMPL_HEADER + INSIDE
+TMPL_TESTS_BOTH = TMPL_TESTS + NEW_LABEL + EDGE
 
 
 class CheckUntestedHunks(unittest.TestCase):
@@ -260,6 +277,23 @@ class CheckUntestedHunks(unittest.TestCase):
     def test_a_new_python_script_found_by_its_shebang_that_no_test_names_fails(self):
         base = self.pr({"bin/executable_tool2": "#!/usr/bin/env python3\nx = 1\n"})
         self.assertEqual(self.run_check(base)[0], 1)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed to render the template")
+    def test_a_changed_line_of_a_py_tmpl_script_no_test_depends_on_fails(self):
+        base = self.pr({TMPL: TOOL_TMPL_FIXED}, first={TMPL: TOOL_TMPL, TEST: TMPL_TESTS})
+        code, out = self.run_check(base)
+        self.assertEqual(code, 1, out)
+        self.assertIn(TMPL, out)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed to render the template")
+    def test_the_same_change_with_a_test_that_reads_it_passes(self):
+        base = self.pr({TMPL: TOOL_TMPL_FIXED, TEST: TMPL_TESTS_BOTH}, first={TMPL: TOOL_TMPL, TEST: TMPL_TESTS})
+        self.assertEqual(self.run_check(base)[0], 0)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed to render the template")
+    def test_a_comment_added_inside_a_template_gate_is_not_a_change(self):
+        base = self.pr({TMPL: TOOL_TMPL.replace("EXTRA = 1", "EXTRA = 1  # same")}, first={TMPL: TOOL_TMPL, TEST: TMPL_TESTS})
+        self.assertEqual(self.run_check(base)[0], 0)
 
     def test_a_range_that_adds_a_binary_file_passes_without_a_traceback(self):
         base = self.pr({"README.md": "x\n"})
