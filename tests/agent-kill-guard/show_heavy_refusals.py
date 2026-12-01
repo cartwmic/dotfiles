@@ -12,7 +12,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-HOOK = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/hooks/refuse_pattern_kill.py"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import hooks_render  # noqa: E402
+
+HOOK = hooks_render.hooks_dir() / "refuse_pattern_kill.py"  # bash_rules.py is a template: the hooks folder as the work profile renders it
 KGATE = "Run it on kgate: `run-and-wake -- kgate -- <cmd>`"
 REFUSED = [
     "python3 -m unittest discover -s tests/t3-hub",

@@ -8,6 +8,7 @@ The default profile is the work one, which holds the whole file (the personal re
 Test the personal render with `hooks_dir("personal")`.
 """
 import atexit
+import os
 import shutil
 import subprocess
 import tempfile
@@ -27,8 +28,12 @@ def render(profile):
     return r.stdout
 
 
-def hooks_dir(profile="axon-work-computer"):
-    """A copy of the source hooks folder with bash_rules.py rendered for `profile`, made once per process and removed when it ends."""
+def hooks_dir(profile=None):
+    """A copy of the source hooks folder with bash_rules.py rendered for `profile`, made once per process and removed when it ends.
+
+    With no `profile` it is the one in $HOOKS_RENDER_PROFILE, else the work one. A test of a rule that is on both profiles runs unchanged on the personal render with HOOKS_RENDER_PROFILE=personal.
+    """
+    profile = profile or os.environ.get("HOOKS_RENDER_PROFILE") or "axon-work-computer"
     if profile not in _made:
         root = Path(tempfile.mkdtemp(prefix="hooks-render-"))
         atexit.register(shutil.rmtree, root, ignore_errors=True)

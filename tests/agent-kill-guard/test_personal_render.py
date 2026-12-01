@@ -3,9 +3,11 @@
 The work profile's render must stay byte-identical to the file before it became a template (the pull request that made it one shows the comparison).
     python3 tests/agent-kill-guard/test_personal_render.py
 """
+import os
 import py_compile
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -47,6 +49,19 @@ class PersonalRender(unittest.TestCase):
         """The personal render only leaves lines out (the dead rule, its header entry, its flag row, its name in RULES and the count in the first line)."""
         work = set(self.work.splitlines())
         self.assertEqual([l for l in self.personal.splitlines() if l not in work and not l.startswith(("RULES = (", '"""Twelve refusals'))], [])
+
+
+    # Test files of the rules that are on every profile. Run on the personal render they fail when any of those rules, or a constant they read, is gone from it.
+    SHARED_RULE_TESTS = ["tests/agent-kill-guard/test_bash_rules.py", "tests/agent-kill-guard/test_dotfiles_apply_rule.py", "tests/agent-kill-guard/test_gh_surface.py",
+                         "tests/agent-kill-guard/test_merge_gate_pr_binding.py", "tests/antigravity/test_guard.py", "tests/cursor/test_shell_guard.py"]
+
+    def test_every_other_rule_still_passes_its_own_tests_on_the_personal_render(self):
+        root = Path(__file__).resolve().parents[2]
+        for test in self.SHARED_RULE_TESTS:
+            with self.subTest(test=test):
+                run = subprocess.run([sys.executable, str(root / test)], capture_output=True, text=True, cwd=root, timeout=300,
+                                     env={**os.environ, "HOOKS_RENDER_PROFILE": "personal"})
+                self.assertEqual(run.returncode, 0, run.stderr[-1500:])
 
 
 if __name__ == "__main__":
