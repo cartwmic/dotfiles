@@ -55,8 +55,9 @@ BASES = [
 # The shell around the command. `@C@` is the command with its redirects. The facts the verdict follows from:
 #   direct   the command is a direct member of a pipeline (a pipe is its input)
 #   runner   a data runner (`xargs`, `parallel`) starts it
-#   where    the directory it runs in, in the shell's words: "here" the session's own, "sub" `sub` (a cd that surely applies to a directory that is there: it is in the search's own command list, before it, joined by `;`, a newline or `&&`), "either" the session's or `sub`
-#            (a cd that may not apply), "unknown" a directory the rule cannot know, "home" the home directory whatever the session is
+#   where    the directories it may run in, in the shell's words: "here" the session's own, "sub" `sub` (the command is moved there by `env -C` or `sudo -D`), "either" the session's or `sub` (a cd to `sub` anywhere in the text,
+#            at any nesting, before the search or after it: every cd may have run)
+#            "unknown" a directory the rule cannot know (it counts as the session's), "home" the home directory and the session's, "away" the home and a folder that holds none of the files the shapes name, "moved_home" the home alone (`env -C ~`)
 #   real     the context can run for real here (the unknown programs of the table below have no faithful stand-in)
 #   ctx_in   what a redirect on the group around the command makes its input (True a file that is there, False one that is not input), None when there is none
 #   proof    what can prove the command reads input: "all" its own redirect, the group's and the pipe; "own" only a redirect written inside the text it is read from; "none" nothing
@@ -89,33 +90,44 @@ CONTEXTS = [Shape(*row) for row in _SHELLS] + [
     N("pipe_stdbuf", "ps | stdbuf -oL @C@", True, False), N("pipe_nohup", "ps | nohup @C@", True, False), N("pipe_builtin", "ps | builtin @C@", True, False),
     N("pipe_unbuffer", "ps | unbuffer @C@", False, False, real=False, proof="none"), N("pipe_sudo", "ps | sudo @C@", False, False, real=False, proof="none"),
     N("pipe_script", "ps | script -q /dev/null @C@", False, False, real=False, proof="none"), N("pipe_script_c", "ps | script -qc '@C@' /dev/null", False, False, real=False, proof="own"),
-    # round 4: a cd reaches the search only when it surely applies (the same and-or list, not in a subshell, a pipeline or the background) and the directory is there
-    N("cd_and", "cd sub && @C@", False, False, where="sub"), N("cd_semi", "cd sub; @C@", False, False, where="sub"), N("cd_and_true", "cd sub && true; @C@", False, False, where="sub"),
-    N("cd_or", "cd sub || true; @C@", False, False, where="sub"), N("cd_in_subshell", "(cd sub && @C@)", False, False, where="sub"), N("cd_in_group", "{ cd sub; @C@; }", False, False, where="sub"),
-    N("cd_subshell_then", "(cd sub && true); @C@", False, False), N("cd_subshell2_then", "(cd sub); @C@", False, False), N("cd_background", "cd sub & @C@", False, False),
-    N("cd_pipeline", "cd sub | true; @C@", False, False), N("cd_group_background", "{ cd sub; } & @C@", False, False), N("cd_missing", "cd nosuchdir; @C@", False, False, where="either"),
+    # a cd anywhere in the text, at any nesting, may have run: a search that names no folder may run in the session's folder or in the one the cd went to
+    N("cd_and", "cd sub && @C@", False, False, where="either"), N("cd_semi", "cd sub; @C@", False, False, where="either"), N("cd_and_true", "cd sub && true; @C@", False, False, where="either"),
+    N("cd_or", "cd sub || true; @C@", False, False, where="either"), N("cd_in_subshell", "(cd sub && @C@)", False, False, where="either"), N("cd_in_group", "{ cd sub; @C@; }", False, False, where="either"),
+    N("cd_subshell_then", "(cd sub && true); @C@", False, False, where="either"), N("cd_subshell2_then", "(cd sub); @C@", False, False, where="either"), N("cd_background", "cd sub & @C@", False, False, where="either"),
+    N("cd_pipeline", "cd sub | true; @C@", False, False, where="either"), N("cd_group_background", "{ cd sub; } & @C@", False, False, where="either"), N("cd_missing", "cd nosuchdir; @C@", False, False, where="either"),
     N("cd_missing_or", "cd nosuchdir || true; @C@", False, False, where="either"), N("true_and_cd", "true && cd sub; @C@", False, False, where="either"),
     N("false_or_cd", "false || cd sub; @C@", False, False, where="either"), N("cd_home", "cd ~; @C@", False, False, where="home", real=False),
     N("cd_variable", "cd $X; @C@", False, False, where="unknown", real=False), N("cd_dash", "cd -; @C@", False, False, where="unknown"), N("popd", "popd; @C@", False, False, where="unknown"),
-    N("source", ". ./env; @C@", False, False, where="unknown"), N("pipe_after_cd", "cd sub && ps | @C@", True, False, where="sub"),
-    # round 5 and 7: a cd surely applies to a search in the same command list, before it, joined by `;` or `&&`; one in another list, in a condition, or after a `!`, `||`, `&` or a pipe is a maybe
-    N("func_def", "f() { cd sub; }; @C@", False, False), N("func_kw", "function f { cd sub; }; @C@", False, False), N("func_subshell", "f() ( cd sub ); @C@", False, False),
-    N("func_called", "f() { cd sub; }; f; @C@", False, False, where="unknown"), N("func_kw_called", "function f { cd sub; }; f; @C@", False, False, where="unknown"),
+    N("source", ". ./env; @C@", False, False, where="unknown"), N("pipe_after_cd", "cd sub && ps | @C@", True, False, where="either"),
+    # the same, in a function body, a `case` arm (also over several lines), `select`, an if, a loop, a group, a subshell, `builtin cd`, `command cd`, `pushd`, `sh -c` and `$( )`, and a cd after the search
+    N("func_def", "f() { cd sub; }; @C@", False, False, where="either"), N("func_kw", "function f { cd sub; }; @C@", False, False, where="either"), N("func_subshell", "f() ( cd sub ); @C@", False, False, where="either"),
+    N("func_called", "f() { cd sub; }; f; @C@", False, False, where="either"), N("func_kw_called", "function f { cd sub; }; f; @C@", False, False, where="either"),
     N("case_miss", "case x in y) cd sub;; esac; @C@", False, False, where="either"), N("case_hit", "case x in x) cd sub;; esac; @C@", False, False, where="either"),
-    N("case_alt", "case $x in a|b) cd sub;; *) true;; esac; @C@", False, False, where="either"), N("case_in", "case x in x) cd sub; @C@;; esac", False, False, where="sub"),
+    N("case_alt", "case $x in a|b) cd sub;; *) true;; esac; @C@", False, False, where="either"), N("case_in", "case x in x) cd sub; @C@;; esac", False, False, where="either"),
     N("if_then", "if true; then cd sub; fi; @C@", False, False, where="either"), N("if_else", "if false; then true; else cd sub; fi; @C@", False, False, where="either"),
-    N("if_elif", "if false; then true; elif true; then cd sub; fi; @C@", False, False, where="either"), N("if_in", "if true; then cd sub; @C@; fi", False, False, where="sub"),
+    N("if_elif", "if false; then true; elif true; then cd sub; fi; @C@", False, False, where="either"), N("if_in", "if true; then cd sub; @C@; fi", False, False, where="either"),
     N("while_cd", "while false; do cd sub; done; @C@", False, False, where="either"), N("until_cd", "until true; do cd sub; done; @C@", False, False, where="either"),
-    N("for_cd", "for i in 1; do cd sub; done; @C@", False, False, where="either"), N("for_in", "for i in 1; do cd sub; @C@; done", False, False, where="sub"),
-    N("subshell_semi", "(cd sub; @C@)", False, False, where="sub"), N("if_else_in", "if false; then true; else cd sub; @C@; fi", False, False, where="sub"), N("while_in", "while false; do cd sub; @C@; done", False, False, where="sub"),
-    N("until_in", "until true; do cd sub; @C@; done", False, False, where="sub"), N("group_or_in", "true || { cd sub; @C@; }", False, False, where="sub"), N("cd_then_if", "cd sub; if true; then @C@; fi", False, False, where="sub"),
-    N("cd_then_subshell", "cd sub; (@C@)", False, False, where="sub"), N("cd_then_group", "cd sub && { @C@; }", False, False, where="sub"), N("case_other_arm", "case x in a) cd sub;; b) @C@;; esac", False, False),
-    N("if_other_branch", "if true; then cd sub; else @C@; fi", False, False), N("group_then", "{ cd sub; }; @C@", False, False, where="either"), N("if_cond_cd", "if cd sub; then @C@; fi", False, False, where="either"),
-    N("while_cond_cd", "while cd sub; do @C@; done", False, False, where="either"), N("subshell_then_group", "(cd sub && true); { @C@; }", False, False),
-    N("not_cd", "! cd sub; @C@", False, False, where="either"), N("and_chain", "cd sub && true && @C@", False, False, where="sub"), N("or_chain", "true || cd sub && @C@", False, False, where="either"),
+    N("for_cd", "for i in 1; do cd sub; done; @C@", False, False, where="either"), N("for_in", "for i in 1; do cd sub; @C@; done", False, False, where="either"),
+    N("subshell_semi", "(cd sub; @C@)", False, False, where="either"), N("if_else_in", "if false; then true; else cd sub; @C@; fi", False, False, where="either"), N("while_in", "while false; do cd sub; @C@; done", False, False, where="either"),
+    N("until_in", "until true; do cd sub; @C@; done", False, False, where="either"), N("group_or_in", "true || { cd sub; @C@; }", False, False, where="either"), N("cd_then_if", "cd sub; if true; then @C@; fi", False, False, where="either"),
+    N("cd_then_subshell", "cd sub; (@C@)", False, False, where="either"), N("cd_then_group", "cd sub && { @C@; }", False, False, where="either"), N("case_other_arm", "case x in a) cd sub;; b) @C@;; esac", False, False, where="either"),
+    N("if_other_branch", "if true; then cd sub; else @C@; fi", False, False, where="either"), N("group_then", "{ cd sub; }; @C@", False, False, where="either"), N("if_cond_cd", "if cd sub; then @C@; fi", False, False, where="either"),
+    N("while_cond_cd", "while cd sub; do @C@; done", False, False, where="either"), N("subshell_then_group", "(cd sub && true); { @C@; }", False, False, where="either"),
+    N("case_lines", "case x in\n  y)\n    cd sub\n    ;;\nesac\n@C@", False, False, where="either"), N("case_semi_eol", "case x in\n  y) cd sub;\n  ;;\nesac\n@C@", False, False, where="either"),
+    N("select_cd", "select d in a b; do cd sub; done; @C@", False, False, where="either"), N("select_in", "select d in a; do cd sub; @C@; done", False, False, where="either"),
+    N("builtin_cd", "builtin cd sub; @C@", False, False, where="either"), N("command_cd", "command cd sub; @C@", False, False, where="either"), N("pushd_sub", "pushd sub; @C@", False, False, where="either"),
+    N("shell_cd", "sh -c 'cd sub; true'; @C@", False, False, where="either"), N("subst_cd", "echo $(cd sub; pwd); @C@", False, False, where="either"),
+    N("func_home", "f() { cd ~; }; @C@", False, False, where="home", real=False), N("func_kw_home", "function f { cd ~; }; @C@", False, False, where="home", real=False), N("func_home_called", "f() { cd ~; }; f; @C@", False, False, where="home", real=False),
+    N("case_home", "case x in y) cd ~;; esac; @C@", False, False, where="home", real=False), N("case_lines_home", "case x in\n  y)\n    cd ~\n    ;;\nesac\n@C@", False, False, where="home", real=False),
+    N("if_home", "if true; then cd ~; fi; @C@", False, False, where="home", real=False), N("subshell_home", "(cd ~; true); @C@", False, False, where="home", real=False),
+    N("select_home", "select d in a; do cd ~; done; @C@", False, False, where="home", real=False), N("builtin_home", "builtin cd ~; @C@", False, False, where="home", real=False),
+    N("command_home", "command cd ~; @C@", False, False, where="home", real=False), N("pushd_home", "pushd ~; @C@", False, False, where="home", real=False),
+    N("shell_home", "sh -c 'cd ~; true'; @C@", False, False, where="home", real=False), N("subst_home", "echo $(cd ~; pwd); @C@", False, False, where="home", real=False),
+    N("cd_after_search", "@C@; cd ~", False, False, where="home", real=False), N("cd_far_up", "cd ../../..; @C@", False, False, where="away", real=False),
+    N("not_cd", "! cd sub; @C@", False, False, where="either"), N("and_chain", "cd sub && true && @C@", False, False, where="either"), N("or_chain", "true || cd sub && @C@", False, False, where="either"),
     N("cd_bare", "cd; @C@", False, False, where="home"), N("cd_home_unknown", "cd $X; cd ~; @C@", False, False, where="home", real=False), N("cd_home_var", "cd - && cd $HOME && @C@", False, False, where="home", real=False),
-    N("cd_home_brace", "cd $X; cd ${HOME}; @C@", False, False, where="home", real=False), N("cd_sub_home", "cd sub; cd ~; @C@", False, False, where="home", real=False),
-    N("env_chdir", "env -C sub @C@", False, False, where="sub"), N("env_chdir_long", "env --chdir=sub @C@", False, False, where="sub"), N("env_chdir_home", "env -C ~ @C@", False, False, where="home", real=False),
+    N("cd_home_brace", "cd $X; cd ${HOME}; @C@", False, False, where="home", real=False), N("cd_sub_home", "cd sub; cd ~; @C@", False, False, where="away", real=False),
+    N("env_chdir", "env -C sub @C@", False, False, where="sub"), N("env_chdir_long", "env --chdir=sub @C@", False, False, where="sub"), N("env_chdir_home", "env -C ~ @C@", False, False, where="moved_home", real=False),
     N("sudo_chdir", "sudo -D sub @C@", False, False, where="sub", real=False, proof="none"),
     # round 4: a search behind a program the rules do not know. Its words are read as the search; it gives the search no proof of input, and a program that sets its own directory makes it unknown
     N("strace", "strace -f @C@", False, False, real=False, proof="none"), N("flock", "flock f @C@", False, False, real=False, proof="none"),
@@ -152,9 +164,9 @@ def generated():
 
 
 def runs_in_home(where, session_in_home):
-    """Whether the command may run in the home directory itself, from the shell's words in `where`: a cd that surely applies leaves it in `sub`, one that may not leaves the session's directory
-    among the places, and one the rule cannot read leaves the session's."""
-    return {"here": session_in_home, "either": session_in_home, "unknown": session_in_home, "sub": False, "home": True}[where]
+    """Whether the command may run in the home directory itself, from the shell's words in `where`: a cd to `sub` anywhere in the text leaves the session's directory among the places, one the rule
+    cannot read leaves the session's, and a cd to the home or above puts it there."""
+    return {"here": session_in_home, "either": session_in_home, "unknown": session_in_home, "sub": False, "home": True, "away": True, "moved_home": True}[where]
 
 
 def expected_refused(kind, proofable, shape, own, session_in_home):
@@ -173,8 +185,8 @@ def expected_refused(kind, proofable, shape, own, session_in_home):
         return True
     if shape.proof == "own":
         return not own
-    if own == "file" and shape.where == "either":
-        return True  # a `< file` proves input only when the file is there in every directory the command may run in, and `list` is in the session's only
+    if own == "file" and (shape.where in ("either", "away") or (shape.where == "home" and not session_in_home)):
+        return True  # a `< file` proves input only when the file is there in every directory the command may run in, and `list` is in the home only
     proved = own if own is not None else (shape.ctx_in if shape.ctx_in is not None else shape.direct)
     return not proved
 
@@ -247,12 +259,9 @@ class Verdicts(unittest.TestCase):
     """The rule's answer for every generated command, from the home directory and from a folder under it."""
     HOME = "/home/home-search-test"
     FILES = {HOME + "/list", HOME + "/x"}
-    DIRS = {HOME, HOME + "/sub", HOME + "/dir", HOME + "/proj"}
 
     def context(self, cwd):
         extra = {"is_file": lambda path: path in self.FILES} if "is_file" in bash_rules.Context._fields else {}  # a rule without the field cannot tell a file from a name
-        if "is_dir" in bash_rules.Context._fields:
-            extra["is_dir"] = lambda path: path in self.DIRS
         return bash_rules.Context(tool="Bash", profile="personal", env={"HOME": self.HOME}, cwd=cwd, read_file=lambda path: None, origin_of=lambda directory: None, **extra)
 
     def test_every_generated_command_has_the_verdict_the_facts_give(self):
