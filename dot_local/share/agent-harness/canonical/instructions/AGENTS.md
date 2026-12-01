@@ -15,6 +15,8 @@ Dogfood, not trials. No trials, pilots or phased enrolment ("one lead first", "s
 
 Voice. Write simply, concisely, and in plain English. Do not mince words. Do not be vague or ornate for vanity. If a short sentence is true, use it.
 
+Replies to me. Open with the answer or the decision in one plain sentence. Keep the whole reply to about 120 words unless I ask for detail; if more is needed, say so in one line and offer it. No codes, ids, stage names or tool names without a one-line gloss. I have said more than once that replies were "not succinct or plain English enough"; a long reply after a promise of short ones is the failure to avoid.
+
 Subagents. Prefer to use subagents. In a session I open myself that is not a seat, confirm with me at the start when you will use subagents and which models they will use; if that is not clear, ask again, and do not guess. In a seat session (coordinator, lead, planner, builder or reviewer: its brief's first line names the seat), do not ask me which subagents or models to use: the seat table decides, and the brief says the rest.
 
 Reading files. Leads and the coordinator do not read files to find or understand something: in Claude Code they ask the `reader` helper and get the answer; in another harness they use its cheapest read-only helper, or read directly if it has none. Builders read the files they edit and reviewers the diffs they judge.
