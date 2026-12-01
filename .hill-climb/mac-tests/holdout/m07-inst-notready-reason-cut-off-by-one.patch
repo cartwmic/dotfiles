@@ -1,0 +1,12 @@
+diff --git a/dot_local/user_scripts/executable_instances_reconcile.sh b/dot_local/user_scripts/executable_instances_reconcile.sh
+--- a/dot_local/user_scripts/executable_instances_reconcile.sh
++++ b/dot_local/user_scripts/executable_instances_reconcile.sh
+@@ -139,7 +139,7 @@
+   esac
+   case $_rc in
+     0) ;;
+-    3) _why=$(grep -m1 '^NOT-READY:' "$TMP/cfg.out" | cut -c11-210); finish "NOT READY:${_why:- the setup script says it is not ready}"; return 1;;
++    3) _why=$(grep -m1 '^NOT-READY:' "$TMP/cfg.out" | cut -c10-210); finish "NOT READY:${_why:- the setup script says it is not ready}"; return 1;;
+     *) # A script that narrates (the work one prints [ok] lines first) puts the reason on a [FAIL] line; otherwise the first line says it.
+        _why=$(grep -m1 '^\[FAIL\]' "$TMP/cfg.out" | cut -c9-210); [ -n "$_why" ] || _why=$(first_line "$TMP/cfg.out")
+        finish "NOT READY: setup script $SETUP failed (exit $_rc): $_why"; return 1;;

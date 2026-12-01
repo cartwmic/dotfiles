@@ -1,0 +1,12 @@
+diff --git a/dot_local/bin/executable_agent-login b/dot_local/bin/executable_agent-login
+--- a/dot_local/bin/executable_agent-login
++++ b/dot_local/bin/executable_agent-login
+@@ -77,7 +77,7 @@
+ 
+ async function findLogin(host, wanted) {
+   const items = parseJson(await op(['item', 'list', '--vault', VAULT, '--categories', 'Login', '--format', 'json']), 'the login list');
+-  const matches = items.filter((i) => (i.urls || []).some((u) => hostOf(u.href) === host));
++  const matches = items.filter((i) => (i.urls || []).some((u) => (hostOf(u.href) || '').endsWith(host)));
+   if (!matches.length) throw new Refusal(`no login for ${host} in vault ${VAULT}`);
+   const list = (xs) => xs.map((i) => `${i.title} (${i.id})`).join(', ');   // titles are not unique, so each comes with its id; never a URL (a stored URL can carry a token)
+   const chosen = wanted ? matches.filter((i) => i.id === wanted || i.title === wanted) : matches;

@@ -1,0 +1,32 @@
+$ python3 .hill-climb/mac-tests/check/gh_score.py
+Traceback (most recent call last):
+  File "/home/agent/git/dotfiles-mac-climb/.hill-climb/mac-tests/check/gh_score.py", line 382, in <module>
+    main()
+    ~~~~^^
+  File "/home/agent/git/dotfiles-mac-climb/.hill-climb/mac-tests/check/gh_score.py", line 353, in main
+    results = list(pool.map(lambda i: scored(r, "%s-%d" % (RUN_BRANCH, i)), range(RUNS)))
+  File "/home/agent/.local/share/mise/installs/python/3.15.2/lib/python3.15/concurrent/futures/_base.py", line 672, in result_iterator
+    yield _result_or_cancel(fs.pop())
+          ~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "/home/agent/.local/share/mise/installs/python/3.15.2/lib/python3.15/concurrent/futures/_base.py", line 312, in _result_or_cancel
+    return fut.result(timeout)
+           ~~~~~~~~~~^^^^^^^^^
+  File "/home/agent/.local/share/mise/installs/python/3.15.2/lib/python3.15/concurrent/futures/_base.py", line 454, in result
+    return self.__get_result()
+           ~~~~~~~~~~~~~~~~~^^
+  File "/home/agent/.local/share/mise/installs/python/3.15.2/lib/python3.15/concurrent/futures/_base.py", line 396, in __get_result
+    raise self._exception
+  File "/home/agent/.local/share/mise/installs/python/3.15.2/lib/python3.15/concurrent/futures/thread.py", line 86, in run
+    result = ctx.run(self.task)
+  File "/home/agent/.local/share/mise/installs/python/3.15.2/lib/python3.15/concurrent/futures/thread.py", line 73, in run
+    return fn(*args, **kwargs)
+  File "/home/agent/git/dotfiles-mac-climb/.hill-climb/mac-tests/check/gh_score.py", line 353, in <lambda>
+    results = list(pool.map(lambda i: scored(r, "%s-%d" % (RUN_BRANCH, i)), range(RUNS)))
+                                      ~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/agent/git/dotfiles-mac-climb/.hill-climb/mac-tests/check/gh_score.py", line 195, in scored
+    run_id, job = one_attempt(r, branch=branch)
+                  ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/home/agent/git/dotfiles-mac-climb/.hill-climb/mac-tests/check/gh_score.py", line 144, in one_attempt
+    raise RuntimeError("dispatch failed: " + d.stderr)
+RuntimeError: dispatch failed: could not create workflow dispatch event: HTTP 422: Workflow does not have 'workflow_dispatch' trigger (https://api.github.com/repos/cartwmic/dotfiles/actions/workflows/389448200/dispatches)
+

@@ -1,0 +1,12 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -498,7 +498,7 @@
+   "Enabling would make dotfiles run the coordinator's setup script, which this script does not do. Do the coordinator's handoff first."
+ [ -f "$LIVE" ] || fail "there is no live unit at $LIVE: nothing to adopt." "This script only adopts a service that is already installed."
+ [ "$LIVE_STATE" = loaded ] || fail "launchd does not show $UNIT_NAME as loaded (state: $LIVE_STATE), so there is no running service to adopt." "Dotfiles would start it. Start it the way you did when you set it up, check it, and re-run."
+-MARKER=$HOME/.local/state/instances/coordinator-work.configuring
++MARKER=$HOME/.local/state/instances/coordinator.configuring
+ if [ -e "$MARKER" ] || [ -L "$MARKER" ]; then
+   fail "the marker $MARKER exists: the next reconcile would run the coordinator's setup script (token, network, paid model check)." "If the work instance is set up and checked, remove the marker by hand (rm $MARKER) and re-run. This script does not remove it."
+ fi
