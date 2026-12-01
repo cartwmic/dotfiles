@@ -59,6 +59,12 @@ if command -v mise &> /dev/null; then
     if [ -d "$HOME/.local/share/gh-wrapper/bin" ]; then
       path=("$HOME/.local/share/gh-wrapper/bin" ${path:#"$HOME/.local/share/gh-wrapper/bin"})
     fi
+    # The agy launch shim goes ahead of mise's shims, which hold the real agy: T3 resolves `agy` from this PATH (its `zsh -ilc` capture comes first, the
+    # service's PATH after it), and the shim bridges a new T3 antigravity instance's profile before agy starts. The folder exists only on the personal
+    # profile with antigravity.enabled (.chezmoiignore), in the agent host pod too, which reads the same file.
+    if [ -d "$HOME/.local/share/agy-shim/bin" ]; then
+      path=("$HOME/.local/share/agy-shim/bin" ${path:#"$HOME/.local/share/agy-shim/bin"})
+    fi
   else
     eval "$(mise activate zsh)"
   fi
