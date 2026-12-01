@@ -94,7 +94,7 @@ class Fixture(ThreadingHTTPServer):
     def __init__(self, latest=2, comments=COMMENTS):
         super().__init__(("127.0.0.1", 0), Handler)
         self.latest, self.comments, self.requests, self.matches = latest, comments, [], []
-        self.spin = None  # n -> bool: whether the n-th request for the artifact's page (1-based) keeps its thread busy once loaded on its own, never painting again; it asks for /spinning just before it starts
+        self.spin = None  # n -> bool: whether the n-th request for the artifact's page (1-based) keeps its thread busy once loaded on its own, never painting again. The page spins the first time something asks it for an animation frame, which shx does only after it has recorded the step "waiting for fonts and two painted frames"; it asks for /spinning just before it starts to spin
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     @property
@@ -124,7 +124,7 @@ class Handler(BaseHTTPRequestHandler):
             version = int(parse_qs(url.query).get("version", [self.server.latest])[0])
             html = page(version)
             if self.server.spin and self.server.spin(len([r for r in self.server.requests if r.startswith("/preview/")])):
-                html = html.replace("</body>", "<script>if (top === self) addEventListener('load', () => { fetch('/spinning'); setTimeout(() => { for (;;); }, 0); });</script></body>")
+                html = html.replace("</body>", "<script>if (top === self) window.requestAnimationFrame = () => { fetch('/spinning'); setTimeout(() => { for (;;); }, 0); return 0; };</script></body>")
             return self.send(html, "text/html")
         if parts == ["spinning"]:
             return self.send("{}", "application/json")
@@ -403,7 +403,8 @@ class CheckTest(ShxTestCase):
         self.addCleanup(run.kill)
         for kill in range(1, kills + 1):
             # The spinning page's renderer starts after the page is asked for, and how long it takes depends on how busy the machine is. The page says when
-            # it is there: it asks for /spinning, once for each try, just before it starts to spin. Only then is there a renderer to kill.
+            # it is there: it asks for /spinning, once for each try, just before it starts to spin, and it does that from the first animation frame shx asks
+            # for, which is after shx has recorded the step it is stuck at. Only then is there a renderer to kill, and the step the report names is settled.
             # The wait ends when the page spins or when the run ends (its own render limit bounds it), not after a number of seconds chosen here.
             while server.requests.count("/spinning") < kill:
                 if run.poll() is not None:
