@@ -73,8 +73,8 @@
   home search (both profiles)  a search whose root is the home directory or a directory above it: `find`, `bfs`, `fd`, `fdfind` and `rg` with `~`, `$HOME`, the home path, `~/*`, `/home` or `/` as a
               root, or with no root while the command's directory is the home directory, and the Claude Glob and Grep tools with that `path`, no `path` while the session directory is the home directory, or (Glob)
               an absolute pattern that starts in it (`<home>/**/x.py`). The home directory holds every checkout, worktree, cache and job log, so one search reads the disk for minutes and slows every
-              agent on the host. A search under a directory in the home (`~/git/repo`, `rg x src`) passes, and so does `git ls-files` and `git grep`. From the home directory the rule fails closed: a search walks the directory it runs in unless it names a root under the home, or it is an `rg` shown to read its input (no root, and stdin is a pipe it is a direct member of, a regular file named by its own `<`, a here-string, a heredoc, or `-`). `ps aux | rg foo` and `rg foo < list` pass; `rg foo 2>/dev/null`, `rg foo > out`, `rg foo </dev/null`, `ps | { rg foo; }`, `ps | (rg foo)`, an `rg` flag the table does not list, and anything run by `xargs` or `parallel` (`ls | xargs rg foo`, `env xargs rg foo`) are refused, since xargs runs rg once with no input when the list is empty. Redirects are never roots. Below the home directory only a root at or above it is refused (`git ls-files | xargs rg foo` passes in a repository). The refusal names a repository path or `git ls-files`.
-              Not seen: `grep -r`, `ag`, `ack`, `tree`, `du`, a root held in a variable other than HOME, and the search tools of Cursor and Pi (their Bash tool is checked).
+              agent on the host. A search under a directory in the home (`~/git/repo`, `rg x src`) passes, and so does `git ls-files` and `git grep`. From the home directory the rule fails closed: a search walks the directory it runs in unless it names a root under the home, or it is an `rg` shown to read its input (no root, and stdin is a pipe it is a direct member of, straight or through `env`, `command`, `exec`, `builtin`, `nice`, `ionice`, `time`, `timeout`, `stdbuf` or `nohup`, or the only command of a `{ }` or `( )` group that is the member; a regular file named by its own `<` or its group's; a here-string, a heredoc, or `-`). `ps aux | rg foo`, `ps | { rg foo; }` and `rg foo < list` pass; `rg foo 2>/dev/null`, `rg foo > out`, `rg foo </dev/null`, `ps | script -qc "rg foo" /dev/null` and `ps | unbuffer rg foo` (a terminal is no pipe), an `rg` flag the table does not list, and anything run by `xargs` or `parallel` (`ls | xargs rg foo`, `env xargs rg foo`) are refused, since xargs runs rg once with no input when the list is empty. Redirects are never roots. A root that can yield `..` (`{src,..}`, `.*`) counts as the parent directory. The directory a search runs in follows a `cd` only when it surely applies (the same `&&` list, outside `( )`, a pipeline and the background, to a directory that is there); otherwise every place it may run in is checked, and `cd -`, `popd`, `cd $X` and `. file` leave it unknown, which is the home directory when the session is in it. A program the rules do not know is read for a search in its words (`strace -f rg foo`, `uv run rg foo`, `tmux new "rg foo"`): from the home directory that is refused unless the search names a root under the home. Below the home directory only a root at or above it is refused (`git ls-files | xargs rg foo` passes in a repository). The refusal names a repository path or `git ls-files`.
+              Not seen: `grep -r`, `ag`, `ack`, `tree`, `du`, a root held in a variable other than HOME, a search that a script file, alias, function or run-time name holds (`$tool foo`), a search that `ssh`, `kubectl`, `docker` or `podman` runs elsewhere, and the search tools of Cursor and Pi (their Bash tool is checked).
   stash       (both profiles)  `git stash` that writes the stash list, in any directory (`git -C <dir>` too): push, save, pop, apply, drop, clear,
               store, branch, `-q`, a bare `git stash`, and every other form but `list` and `show`. Every worktree of a repo shares one stash list, so a
               pop from one worktree takes another worktree's work (2026-11-24: twice in coordinator worktrees, once as a swap between two builders).
@@ -128,6 +128,7 @@ wrappers, `find -exec`, heredocs fed to a shell. Not covered: a git alias, a git
 in an ssh remote string, a kubeconfig path or `cd` target that holds a shell variable (`$HOME` aside), a `cd` in `( )` (it counts for the commands after the `)`). The rules are pure functions on the text and a
 Context; the file reads and the git call are the Context's `read_file` and `origin_of`. The caller treats any exception as "allow".
 """
+import fnmatch
 import os
 import re
 import shlex
@@ -307,7 +308,7 @@ def kube_message(what, fix):
     )
 
 
-Context = namedtuple("Context", "tool profile env cwd read_file origin_of platform container coordinator_repo run door note visibility is_file", defaults=(None,) * 14)  # note(rule, matched, extra): the caller writes one log line for an allowed use of a way past; is_file(path): the home-search rule's stat, os.path.isfile when None
+Context = namedtuple("Context", "tool profile env cwd read_file origin_of platform container coordinator_repo run door note visibility is_file is_dir", defaults=(None,) * 15)  # note(rule, matched, extra): the caller writes one log line for an allowed use of a way past; is_file(path), is_dir(path): the home-search rule's stats, os.path.isfile and os.path.isdir when None
 
 
 def read_file(path):
@@ -341,6 +342,31 @@ Cmd = namedtuple("Cmd", "words assigns loop under gated cwd seen piped argv stdi
 # seen: the checks, in their real form, that stand earlier in the same text, whether or not they guard this command (gated holds only those that do)
 
 
+OPS = re.compile(r"\|\||&&|\|&|[;&|()\n]")
+
+
+class Dirs(str):
+    """A working directory that may be one of several. The str is the likeliest directory; `also` holds the others a `cd` that may not have run (or may have failed) could have left. Rules
+    that need one directory read it as a plain str; the home-search rule reads every member."""
+
+    def __new__(cls, path, also=()):
+        self = str.__new__(cls, path)
+        self.also = frozenset(also) - {str(path)}
+        return self
+
+
+def _places(cwd):
+    """The set of directories a working directory may be; None when it is not known."""
+    return None if cwd is None else frozenset([str(cwd), *getattr(cwd, "also", ())])
+
+
+def _union(first, second):
+    """The working directory that is either of the two (None when either is unknown)."""
+    if first is None or second is None:
+        return None
+    return Dirs(str(first), _places(first) | _places(second))
+
+
 PIPE_JOINS = ("|", "|&")
 CHAIN_JOINS = ("&&", "||") + PIPE_JOINS  # the joins inside one and-or list; every other join (`;`, `&`, a newline, a bracket) starts a new one
 
@@ -358,6 +384,12 @@ def _negated(scan, index):
 
 REDIR_OP = re.compile(r"^(?P<fd>[0-9]*)(?P<op><<<|<<-?|<>|<&|>&|>>|>\||>|<)(?P<arg>.*)$", re.S)
 REDIR_AMP = re.compile(r"^&>>?(?P<arg>.*)$", re.S)
+STDIN_PASSES = ("env", "command", "exec", "builtin", "nice", "ionice", "time", "timeout", "stdbuf", "nohup")  # the wrappers that leave the command's stdin as they got it; any other program between a pipe and rg loses the pipe proof
+NO_INPUT = "0<&-"  # appended to what a wrapper outside STDIN_PASSES runs: the last redirect of descriptor 0 wins, so the command is read as having no input of its own
+INERT = {"echo", "printf", "which", "type", "whereis", "man", "git", "gh", "grep", "egrep", "fgrep", "pgrep", "ps", "cat", "head", "tail", "wc", "ls", "sed", "awk", "sort", "uniq", "true", "false", "test",
+         "read", "kill", "brew", "apt", "apt-get", "dnf", "pacman", "pip", "pip3", "claims", "ledger", "pr-open", "pr-body-check", "public-text-check"}  # programs whose arguments are text, not a command to run: a searcher's name among them is not a search
+LOCAL_ONLY_NOT = {"ssh", "scp", "rsync", "kubectl", "docker", "podman"}  # they run the command elsewhere (another host, a container): a searcher in it does not walk this home
+CWD_PROGRAMS = {"tmux", "screen", "systemd-run", "su", "login", "machinectl", "nsenter", "chroot", "direnv", "sg", "newgrp"}
 DATA_RUNNERS = ("xargs", "parallel")  # run what follows once per input word, and once with no words when the input is empty
 
 
@@ -420,6 +452,11 @@ def _exec_words(name, rest, k):
     return words
 
 
+def _sets_cwd(argv):
+    """True when the program may run its command in a directory of its own: tmux, systemd-run, su, a login shell, `-C DIR`, `--chdir`, `--working-directory`, `WorkingDirectory=`."""
+    return _base(argv[0]) in CWD_PROGRAMS or any(re.fullmatch(r"-[Cw]|--(chdir|workdir|working-directory|cwd)(=.*)?|-p?WorkingDirectory=.*|.*WorkingDirectory=.*", w) for w in argv[1:])
+
+
 def _wrapper_cwd(name, options, cwd, home):
     """The directory a wrapper's own options move the command to: `env -C DIR` / `--chdir DIR` and `sudo -D DIR` / `--chdir DIR`; None when DIR cannot be known, `cwd` when there is none."""
     if name not in ("env", "sudo"):
@@ -431,14 +468,16 @@ def _wrapper_cwd(name, options, cwd, home):
 class Walk:
     """Every simple command in the text, nested texts included, with the context each one runs in, and every Scan made on the way."""
 
-    def __init__(self, text, cwd=None, home=None):
-        self.home = home or os.path.expanduser("~")  # what `~`, `$HOME` and `${HOME}` mean in a `cd` or `git -C` target
+    def __init__(self, text, cwd=None, home=None, is_dir=None, depth=0):
+        self.home = home or os.path.expanduser("~")
+        self.is_dir = is_dir or os.path.isdir  # whether a `cd` target is a directory now: a `;`-joined cd to one surely changes directory
+        self.embedded = []  # Cmd: the commands found inside the arguments of a program that is not a searcher (`strace -f rg foo`, `tmux new "rg foo"`); only the home-search rule reads them  # what `~`, `$HOME` and `${HOME}` mean in a `cd` or `git -C` target
         self.notes = []   # (rule, matched, extra) for each use of a rule's way past; refusal() hands them to the caller when nothing in the command is refused
         self.cmds = []    # Cmd: words from the command position (wrappers unwrapped), the assignments before it,
         self.scans = []   # in a polling loop, under run-and-wake, the merge checks run earlier by && (a frozenset), working directory
         self.text = text
         self.mktemps = {}  # variable name -> the mktemp template of the last `VAR=$(mktemp TEMPLATE)` in the text (nested texts included)
-        self._text(text, cwd, False, frozenset(), frozenset(), 0)
+        self._text(text, cwd, False, frozenset(), frozenset(), depth)
 
     def _text(self, text, cwd, loop, under, gated, depth):
         if depth > 8 or not text:
@@ -451,31 +490,123 @@ class Walk:
         for name, args in MKTEMP_ASSIGN.findall(code):
             self.mktemps[name] = _mktemp_template(args)
         loops = []  # one entry per open while/until/for: True when it polls (not a `while read` and not a `for`)
+        start = chain = end = cwd  # the directory a new list starts in; the one an `&&` after a `cd` sees; the one a `;` after the list sees
+        frames = []  # a `(` saves the three, a `)` brings them back; a `{` saves them and a `}` keeps them unless the group runs in a subshell or the background
+        here_before = cwd
         for index, raw in enumerate(scan.commands):
-            self._nested(scan, lambda at, index=index: at == index, cwd, loop, under, gated, depth)  # the cwd this command runs in
+            tokens = [";" if t == "\n" else t for t in OPS.findall(scan.joins[index])]
+            before, opened = None, False
+            for token in tokens:
+                if token == "(":
+                    frames.append(("(", start, chain, end))
+                    before, opened = None, True
+                elif token == ")":
+                    while frames and frames[-1][0] != "(":
+                        frames.pop()
+                    if frames:
+                        _, start, chain, end = frames.pop()
+                    before = ";"
+                else:
+                    before, opened = token, False
+            if before in (None, ";", "&"):
+                start = chain = end  # a new list begins where the last one may have ended
+                at = start
+            elif before == "&&":
+                at = chain
+            elif before == "||":
+                at = _union(chain, start)  # it runs when something before it failed: the cd may or may not have happened
+            else:
+                at = here_before  # a pipeline's members run in the same directory
+            here_before = at
+            self._nested(scan, lambda n, index=index: n == index, at, loop, under, gated, depth)  # the cwd this command runs in
             words = _command_words(raw)
-            for word in raw[:len(raw) - len(words)]:
+            lead = raw[:len(raw) - len(words)]
+            for word in lead:
                 if word in ("while", "until"):
                     loops.append(not (word == "while" and words and _base(words[0]) == "read"))
                 elif word == "for":
                     loops.append(False)
                 elif word == "done" and loops:
                     loops.pop()
+                elif word == "{":
+                    frames.append(("{", start, chain, end))
+                elif word == "}":
+                    if frames and frames[-1][0] == "{":
+                        _, saved_start, saved_chain, saved_end = frames.pop()
+                        following = self._after(scan, index)
+                        if following in ("|", "|&", "&"):
+                            start, chain, end = saved_start, saved_chain, saved_end  # `{ cd x; } | cat` and `{ cd x; } &` run in a subshell
             if not words:
                 continue
-            assigns = tuple(w for w in raw[:len(raw) - len(words)] if ASSIGN.match(w))
-            here = gated | self._and_listed(scan, index)
+            assigns = tuple(w for w in lead if ASSIGN.match(w))
+            gate = gated | self._and_listed(scan, index)
             polling = loop or any(loops)
             seen = frozenset().union(*(Walk._checks(_command_words(c)) for c in scan.commands[:index]))
-            lead = raw[:len(raw) - len(words)]
-            direct = index > 0 and _join(scan, index) in PIPE_JOINS and not any(w in SKIP and w != "!" for w in lead)  # `ps | { rg foo; } </dev/null`: the group's own redirect is the stdin
-            self._command(words, assigns, polling, under, here, cwd, depth, scan, index, seen, direct, _strip_redirects(raw)[1])
-            if _base(words[0]) in ("cd", "pushd"):
-                target = next((w for w in words[1:] if w != "--" and not w.startswith("-")), None)
-                cwd = _resolve(target, cwd, self.home) if target else (self.home if _base(words[0]) == "cd" else None)  # a bare `cd` goes home
-            elif _base(words[0]) == "popd":
-                cwd = None  # back to a directory this walk did not keep
-        self._nested(scan, lambda at: at >= len(scan.commands), cwd, loop, under, gated, depth)
+            piped, group_stdin = self._group(scan, index, raw, lead, tokens, before, opened)
+            own = _strip_redirects(raw)[1]
+            self._command(words, assigns, polling, under, gate, at, depth, scan, index, seen, piped, own if own is not None else group_stdin)
+            name = _base(words[0])
+            if name in ("cd", "pushd", "popd", ".", "source", "eval", "exec"):
+                following = self._after(scan, index)
+                if before in PIPE_JOINS or following in PIPE_JOINS or following == "&":
+                    continue  # a pipeline member or a background command runs in a subshell: the directory does not change here
+                if name in ("cd", "pushd"):
+                    target = next((w for w in _strip_redirects(words[1:])[0] if w != "--" and not w.startswith("-") or w == "-"), None)
+                    places = _places(at)
+                    if target is None:
+                        landed = Dirs(self.home) if name == "cd" else None  # a bare `cd` goes home
+                    elif places is None:
+                        landed = Dirs(target) if os.path.isabs(target) and "$" not in target and "`" not in target else None
+                    else:
+                        found = [_resolve(target, place, self.home) for place in sorted(places)]
+                        landed = None if None in found else Dirs(os.path.normpath(found[0]), (os.path.normpath(f) for f in found))
+                else:
+                    landed = None  # `cd -`, `popd`, a sourced file, `eval` text and `exec` may leave anywhere
+                if landed is None:
+                    chain = end = None
+                    continue
+                surely = before in (None, ";", "&") and not any(w in ("then", "do", "else", "elif", "!") for w in lead)
+                exists = all(self.is_dir(place) for place in _places(landed))
+                if surely:
+                    chain = landed
+                    end = landed if exists else _union(landed, at)  # a cd to a directory that is there cannot fail, whatever follows it
+                else:
+                    chain = landed if before == "&&" else _union(landed, at)
+                    end = _union(landed, end)
+        self._nested(scan, lambda at: at >= len(scan.commands), end, loop, under, gated, depth)
+
+    @staticmethod
+    def _after(scan, index):
+        """The operator after command `index` (the first one that is not a bracket; `;` at a `)` or the end of the text)."""
+        for token in OPS.findall(Walk._next_ops(scan, index)):
+            if token == ")":
+                return ";"
+            if token != "(":
+                return ";" if token == "\n" else token
+        return ";"
+
+    @staticmethod
+    def _next_ops(scan, index):
+        """The operators written after command `index`: the join before the next command, or what trails the last one."""
+        return scan.joins[index + 1] if index + 1 < len(scan.commands) else getattr(scan, "tail", "")
+
+    def _group(self, scan, index, raw, lead, tokens, before, opened):
+        """(piped, stdin) for the command at `index`: whether a pipe is its input, and what a redirect on the group around it makes its input. A command is the pipeline's direct member
+        when nothing opens in front of it, or when it is the only command of a `{ }` or `( )` group that is the member: `ps | { rg foo; }` and `ps | (rg foo)` read the pipe, and a
+        redirect on the group (`</dev/null`, `< list`) replaces it. Anything else around it (a loop, an `if`, a second command in the group) loses the proof."""
+        marks = [w for w in lead if w in SKIP and w != "!"]
+        if not marks and not opened:
+            return before in PIPE_JOINS, None
+        if marks == ["{"] and not opened and index + 1 < len(scan.commands) and scan.commands[index + 1][:1] == ["}"]:
+            closing = _strip_redirects(scan.commands[index + 1][1:])[1]
+            return before in PIPE_JOINS, closing
+        if not marks and opened and tokens[-1:] == ["("]:
+            following = OPS.findall(Walk._next_ops(scan, index))
+            if following[:1] == [")"]:
+                closing = index + 1 < len(scan.commands) and following == [")"] and not _command_words(scan.commands[index + 1])
+                member = tokens[-2:-1] in (["|"], ["|&"])
+                return member, (_strip_redirects(scan.commands[index + 1])[1] if closing else None)
+        return False, None
 
     def _nested(self, scan, wanted, cwd, loop, under, gated, depth):
         """Scan the $( ) texts whose command index passes `wanted`, in the directory the command around them runs in."""
@@ -561,14 +692,18 @@ class Walk:
             inner_under = under | {name} if name == "run-and-wake" or (name == "heavy-gate" and "--" in rest_argv[:len(rest_argv) - len(command)]) else under
             for text in strings:
                 self._text(text, cwd, loop, inner_under, gated, depth + 1)
+            if name not in STDIN_PASSES:
+                self._embedded([name] + rest_argv, cwd, depth, texts_only=True, raw=words)  # `script -qc "rg foo" /dev/null` holds its command as one word, and `script -qc '2>/dev/null rg foo' /dev/null` opens like a redirect
             if command:
                 if " " in command[0] or "\n" in command[0]:  # watch "sleep 1": the one argument is a whole command line
                     self._text(command[0], cwd, loop, inner_under, gated, depth + 1)
                 options = rest_argv[:len(rest_argv) - len(command)]
                 more = tuple(w for w in options if ASSIGN.match(w))
-                runs_on_data = name in DATA_RUNNERS  # xargs hands rg its input as paths, and runs rg once with none (and stdin from /dev/null) when the input is empty, so rg under xargs searches a directory
-                self._command(list(command) + rest_tokens, assigns + more, loop, inner_under, gated, _wrapper_cwd(name, options, cwd, self.home), depth + 1,
-                              piped=piped and not runs_on_data, stdin=None if runs_on_data else stdin)
+                keeps = name in STDIN_PASSES  # only these hand their own stdin on to the command; `xargs` hands it paths (or none), `script` and `unbuffer` a terminal, and any other program is not known to keep it
+                self._command(list(command) + rest_tokens + ([] if keeps else [NO_INPUT]), assigns + more, loop, inner_under, gated, _wrapper_cwd(name, options, cwd, self.home), depth + 1,
+                              piped=piped and keeps, stdin=stdin if keeps else None)
+        if name not in WRAPPERS and name not in SHELLS and name not in HOME_SEARCHERS and name not in INERT and name not in LOCAL_ONLY_NOT and name not in ("mise", "eval", "cd", "pushd", "popd", "find", "fd"):
+            self._embedded(argv, cwd, depth, raw=words)
         if name == "mise":
             self._mise(rest, assigns, loop, under, gated, cwd, depth)
         if name in ("find", "fd"):
@@ -582,6 +717,25 @@ class Walk:
                 self._text(scan.bodies[index], cwd, loop, under, gated, depth + 1)
         if name == "eval":
             self._text(" ".join(rest), cwd, loop, under, gated, depth + 1)
+
+    def _embedded(self, argv, cwd, depth, texts_only=False, raw=None):
+        """A program the rules do not know may start a search: `strace -f rg foo`, `uv run rg foo`, `tmux new "rg foo"`. A word whose name is a searcher is read as that search with the rest of the
+        words as its own; a word that holds a command line (spaces, `;`, `|`, `&`) is read as a text. Neither is given the program's input, and a program that sets its own directory
+        (`tmux -c`, `systemd-run --working-directory`, `su -`) makes the directory unknown. The commands go to `embedded`, which only the home-search rule reads."""
+        if depth > 6:
+            return
+        where = None if _sets_cwd(argv) else cwd
+        for k, word in enumerate(argv[1:], 1):
+            if not texts_only and not word.startswith("-") and _base(word) in HOME_SEARCHERS:
+                self._sub(" ".join(shlex.quote(w) for w in argv[k:]), where, depth)
+                break
+        for word in (raw or argv)[1:]:  # a quoted command line that opens like a redirect (`'2>/dev/null rg foo'`) was taken out of argv as one, so the words as written are read too
+            if len(word) < 4000 and re.search(r"[\s;|&]", word):
+                self._sub(word, where, depth)
+
+    def _sub(self, text, cwd, depth):
+        sub = Walk(text, cwd, self.home, self.is_dir, depth + 1)
+        self.embedded.extend(sub.cmds + sub.embedded)
 
     def _mise(self, rest, assigns, loop, under, gated, cwd, depth):
         """`mise exec [TOOL@VERSION]... -- COMMAND` and `mise exec -c 'SHELL TEXT'` (also `mise x`) run the command that follows: read it like a wrapper's."""
@@ -1520,15 +1674,37 @@ def _search_read(key, argv):
 GLOB_CHARS = re.compile(r"[*?\[{]")
 
 
-def _root_place(root, here, home):
-    """Where a search root points, as an absolute path; None when it cannot be known (a variable other than HOME, `$( )`, a backtick). A glob root is the directory in front of
-    its first wildcard, since `~/*/` expands to every folder in the home: `~/*` is the home, `src/*/` is `<here>/src`."""
-    root = root.replace("${HOME}", "$HOME")
-    match = GLOB_CHARS.search(root)
-    if match:
-        front = root[:match.start()]
-        root = front if front.endswith("/") else (os.path.dirname(front) or ".")
-    return _resolve(root, here, home)
+def _brace_variants(root):
+    """The words a brace expands to: `{src,..}` is `src` and `..`; `a{b,c}d` is `abd` and `acd`. A brace with no comma (`{1..3}`) stays as typed."""
+    found = re.search(r"\{([^{}]*)\}", root)
+    if not found:
+        return [root]
+    parts = found.group(1).split(",") if "," in found.group(1) else [found.group(0)]
+    if parts == [found.group(0)]:
+        return [root]
+    return [word for part in parts for word in _brace_variants(root[:found.start()] + part + root[found.end():])]
+
+
+def _root_places(root, here, home):
+    """Where a search root can point, as absolute paths (None for one that cannot be known: a variable other than HOME, `$( )`, a backtick). A glob root is the directory in front of its first
+    wildcard, since `~/*/` expands to every folder in the home: `~/*` is the home, `src/*/` is `<here>/src`; a glob segment that can match `..` (`.*`, `.?`) also reaches the parent, and a
+    brace is read one word at a time (`{src,..}` reaches the parent)."""
+    places = []
+    for word in _brace_variants(root.replace("${HOME}", "$HOME")):
+        match = re.search(r"[*?\[]", word)
+        if not match:
+            places.append(_resolve(word, here, home))
+            continue
+        front = word[:match.start()]
+        fixed = front if front.endswith("/") else (os.path.dirname(front) or ".")
+        places.append(_resolve(fixed, here, home))
+        parts = word.split("/")
+        for k, part in enumerate(parts):
+            if re.search(r"[*?\[]", part):
+                if part.startswith(".") and fnmatch.fnmatchcase("..", part):  # a wildcard never matches a leading dot: only a pattern that opens with one can yield `..`
+                    places.append(_resolve("/".join(parts[:k] + [".."]), here, home))
+                break
+    return places
 
 
 def _reads_input(cmd, name, read, here, walk, ctx):
@@ -1545,31 +1721,32 @@ def _reads_input(cmd, name, read, here, walk, ctx):
     if stdin[0] == "data":
         return True
     if stdin[0] == "file":
-        path = _resolve(stdin[1], here, walk.home)
-        return bool(path) and bool((ctx.is_file or os.path.isfile)(path))
+        paths = [_resolve(stdin[1], place, walk.home) for place in sorted(_places(here) or [])]
+        return bool(paths) and all(path and (ctx.is_file or os.path.isfile)(path) for path in paths)  # the file must be there whichever directory the command runs in
     return False
 
 
 def home_search_rule(walk, ctx):
     """Refuse a search whose root is the home directory or above it, and from the home directory (or above) any search that is not shown to walk less: it walks the directory it runs in
     unless it names a root under the home, or it is an rg that reads its input (see _reads_input), and a data runner (`xargs`, `parallel`) starts it with whatever the input holds, which is
-    nothing when the input is empty. Below the home directory only a root at or above the home counts, as before."""
+    nothing when the input is empty. A search inside the arguments of a program the rules do not know is read as well (`walk.embedded`). The directory a command runs in may be one of
+    several (a `cd` that may not have run): the search is refused when any of them is at or above the home. Below the home directory only a root at or above the home counts, as before."""
     home = os.path.normpath(walk.home)
-    refusal = None
-    for cmd in walk.cmds:
+    for cmd in walk.cmds + walk.embedded:
         here = cmd.cwd or ctx.cwd
         try:
-            refusal = refusal or _home_search_cmd(cmd, here, home, walk, ctx)
+            refusal = _home_search_cmd(cmd, here, home, walk, ctx)
         except Exception:
-            if here and _above_home(here, home):
-                refusal = Matched(HOME_SEARCH % "a search it could not read over the home directory", _base(cmd.words[0]))
+            places = _places(here) or ()
+            refusal = Matched(HOME_SEARCH % "a search it could not read over the home directory", _base(cmd.words[0])) if any(_above_home(p, home) for p in places) else None
         if refusal:
             return refusal
     return None
 
 
 def _home_search_cmd(cmd, here, home, walk, ctx):
-    at_home = bool(here) and _above_home(here, home)
+    places = _places(here) or frozenset()
+    at_home = any(_above_home(place, home) for place in places)
     name = _base(cmd.words[0])
     if at_home:
         words = [_base(w) for w in cmd.words]
@@ -1581,16 +1758,17 @@ def _home_search_cmd(cmd, here, home, walk, ctx):
     if name not in HOME_SEARCHERS:
         return None
     read = _search_read(HOME_SEARCHERS[name], list(cmd.argv))
-    places, unknown = [], False
+    roots, unknown = [], False
     for root in list(read.roots) + list(cmd.extra):
         if root == "-" and name == "rg":
             continue  # rg reads its input for `-`
-        place = _root_place(root, here, walk.home)
-        if place is None:
-            unknown = unknown or root in read.roots
-        else:
-            places.append(place)
-    if any(_above_home(place, home) for place in places):
+        for place in places or [None]:
+            for found in _root_places(root, place, walk.home):
+                if found is None:
+                    unknown = unknown or root in read.roots
+                else:
+                    roots.append(found)
+    if any(_above_home(found, home) for found in roots):
         return Matched(HOME_SEARCH % (name + " over the home directory"), name)
     if at_home and (unknown or not read.certain or not (read.roots or _reads_input(cmd, name, read, here, walk, ctx))):
         return Matched(HOME_SEARCH % (name + " over the home directory"), name)
@@ -2120,7 +2298,7 @@ RULES = (poll_rule, heredoc_rule, kube_rule, merge_rule, pr_body_rule, issue_bod
 
 def refusal(text, ctx):
     """(rule name, refusal message, matched command name or None) for the command text, or None. The matched name is from the rule's fixed list, never the command text."""
-    walk = Walk(text, ctx.cwd, (ctx.env or {}).get("HOME"))
+    walk = Walk(text, ctx.cwd, (ctx.env or {}).get("HOME"), ctx.is_dir)
     for rule in RULES:
         message = rule(walk, ctx)
         if message:

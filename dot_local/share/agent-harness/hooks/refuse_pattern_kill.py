@@ -235,6 +235,7 @@ class Scan:
             in_word = True
             i += 1
         end_command()
+        self.tail = ops  # the operators after the last command (`)` of `ps | (rg foo)`)
 
     def _take_heredocs(self, i):
         t, n = self.text, len(self.text)

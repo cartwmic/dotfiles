@@ -11,6 +11,8 @@ Two checks over one generated set of commands (a search x the shell around it x 
   home with bash, from the scratch home and from a project folder under it, and fails if its output holds the marker of a file it should not have reached. This is the check that earlier rounds
   lacked: a wrong allowance can pass every test that asserts only the rule's answer.
 """
+import collections
+import functools
 import itertools
 import os
 import re
@@ -50,16 +52,26 @@ BASES = [
     ("above", None, "fd PAT ~"), ("above", None, "fd PAT sub ~"), ("above", None, "find ~ -name 'PAT*'"), ("above", None, "rg --type-add x:y PAT ~"), ("above", None, "rg PAT sub ~"),
     ("unknown", None, "rg PAT $X"), ("unknown", None, "rg PAT \"$(echo sub)\""), ("unknown", None, "fd PAT $X"),
 ]
-# The shell around the command: (name, template, direct pipeline member, started by a data runner). `@C@` is the command with its redirects.
-CONTEXTS = [
+# The shell around the command. `@C@` is the command with its redirects. The facts the verdict follows from:
+#   direct   the command is a direct member of a pipeline (a pipe is its input)
+#   runner   a data runner (`xargs`, `parallel`) starts it
+#   where    the directory it runs in, in the shell's words: "here" the session's own, "sub" `sub` (a cd that surely applies to a directory that is there), "either" the session's or `sub`
+#            (a cd that may not apply), "unknown" a directory the rule cannot know, "home" the home directory whatever the session is
+#   real     the context can run for real here (the unknown programs of the table below have no faithful stand-in)
+#   ctx_in   what a redirect on the group around the command makes its input (True a file that is there, False one that is not input), None when there is none
+#   proof    what can prove the command reads input: "all" its own redirect, the group's and the pipe; "own" only a redirect written inside the text it is read from; "none" nothing
+Shape = collections.namedtuple("Shape", "name template direct runner where real ctx_in proof wide", defaults=("here", True, None, "all", True))
+#   wide     the context is crossed with every redirect of the command; the narrow ones (round 4) with the stdin redirects that matter and `2>&1`
+N = functools.partial(Shape, wide=False)
+_SHELLS = [
     ("plain", "@C@", False, False), ("pipe", "ps | @C@", True, False), ("pipe_timeout", "ps | timeout 5 @C@", True, False), ("pipe_env", "ps | env @C@", True, False),
     ("pipe_nice", "ps | nice @C@", True, False), ("pipe_command", "ps | command @C@", True, False), ("pipe_first", "@C@ | head", False, False), ("pipe_chain", "ps | cat | @C@", True, False),
     ("chain", "true && @C@", False, False), ("semi", "true; @C@", False, False), ("or", "false || @C@", False, False), ("background", "@C@ &", False, False),
-    ("group", "{ @C@; }", False, False), ("pipe_group", "ps | { @C@; }", False, False), ("subshell", "( @C@ )", False, False), ("pipe_subshell", "ps | ( @C@ )", False, False),
+    ("group", "{ @C@; }", False, False), ("pipe_group", "ps | { @C@; }", True, False), ("subshell", "( @C@ )", False, False), ("pipe_subshell", "ps | ( @C@ )", True, False),
     ("loop", "for i in 1 2; do @C@; done", False, False), ("pipe_loop", "ps | while read l; do @C@; done", False, False), ("if", "if true; then @C@; fi", False, False),
     ("shell", "sh -c '@C@'", False, False), ("pipe_shell", "ps | sh -c '@C@'", False, False), ("shell_pipe", "sh -c 'ps | @C@'", True, False), ("timeout", "timeout 5 @C@", False, False),
-    ("group_stdin_file", "{ @C@; } < list", False, False), ("group_stdin_null", "{ @C@; } </dev/null", False, False), ("pipe_group_null", "ps | { @C@; } </dev/null", False, False),
-    ("subshell_stdin_file", "( @C@ ) < list", False, False), ("exec_null_pipe", "exec </dev/null; ps | @C@", True, False), ("exec_file", "exec < list; @C@", False, False),
+    ("group2", "{ true; @C@; }", False, False), ("pipe_group2", "ps | { true; @C@; }", False, False), ("pipe_subshell2", "ps | ( true; @C@ )", False, False),
+    ("exec_null_pipe", "exec </dev/null; ps | @C@", True, False), ("exec_file", "exec < list; @C@", False, False),
     ("xargs", "xargs @C@", False, True), ("ls_xargs", "ls | xargs @C@", False, True), ("empty_xargs", "true | xargs @C@", False, True), ("xargs_I", "ls | xargs -I{} @C@", False, True),
     ("xargs_n", "ls | xargs -n1 @C@", False, True), ("xargs_a", "xargs -a list @C@", False, True), ("xargs_file", "xargs @C@ < list", False, True),
     ("env_xargs", "ls | env xargs @C@", False, True), ("command_xargs", "ls | command xargs @C@", False, True), ("busybox_xargs", "ls | busybox xargs @C@", False, True),
@@ -67,14 +79,41 @@ CONTEXTS = [
     ("parallel", "ls | parallel @C@", False, True), ("shell_xargs", "sh -c 'ls | xargs @C@'", False, True), ("xargs_shell", "ls | xargs sh -c '@C@'", False, False),
     ("subshell_xargs", "( ls | xargs @C@ )", False, True), ("find_exec", "find sub -exec @C@ \\;", False, False),
 ]
+CONTEXTS = [Shape(*row) for row in _SHELLS] + [
+    # a redirect on the group is the input of the one command in it, and replaces a pipe
+    Shape("group_stdin_file", "{ @C@; } < list", False, False, ctx_in=True), Shape("group_stdin_null", "{ @C@; } </dev/null", False, False, ctx_in=False),
+    Shape("pipe_group_null", "ps | { @C@; } </dev/null", True, False, ctx_in=False), Shape("pipe_group_file", "ps | { @C@; } < list", True, False, ctx_in=True),
+    Shape("subshell_stdin_file", "( @C@ ) < list", False, False, ctx_in=True), Shape("pipe_subshell_null", "ps | ( @C@ ) </dev/null", True, False, ctx_in=False),
+    # round 4: the programs that hand the pipe on (a table) and the ones that do not
+    N("pipe_exec", "ps | exec @C@", True, False), N("pipe_ionice", "ps | ionice -c3 @C@", True, False), N("pipe_time", "ps | time @C@", True, False),
+    N("pipe_stdbuf", "ps | stdbuf -oL @C@", True, False), N("pipe_nohup", "ps | nohup @C@", True, False), N("pipe_builtin", "ps | builtin @C@", True, False),
+    N("pipe_unbuffer", "ps | unbuffer @C@", False, False, real=False, proof="none"), N("pipe_sudo", "ps | sudo @C@", False, False, real=False, proof="none"),
+    N("pipe_script", "ps | script -q /dev/null @C@", False, False, real=False, proof="none"), N("pipe_script_c", "ps | script -qc '@C@' /dev/null", False, False, real=False, proof="own"),
+    # round 4: a cd reaches the search only when it surely applies (the same and-or list, not in a subshell, a pipeline or the background) and the directory is there
+    N("cd_and", "cd sub && @C@", False, False, where="sub"), N("cd_semi", "cd sub; @C@", False, False, where="sub"), N("cd_and_true", "cd sub && true; @C@", False, False, where="sub"),
+    N("cd_or", "cd sub || true; @C@", False, False, where="sub"), N("cd_in_subshell", "(cd sub && @C@)", False, False, where="sub"), N("cd_in_group", "{ cd sub; @C@; }", False, False, where="sub"),
+    N("cd_subshell_then", "(cd sub && true); @C@", False, False), N("cd_subshell2_then", "(cd sub); @C@", False, False), N("cd_background", "cd sub & @C@", False, False),
+    N("cd_pipeline", "cd sub | true; @C@", False, False), N("cd_group_background", "{ cd sub; } & @C@", False, False), N("cd_missing", "cd nosuchdir; @C@", False, False, where="either"),
+    N("cd_missing_or", "cd nosuchdir || true; @C@", False, False, where="either"), N("true_and_cd", "true && cd sub; @C@", False, False, where="either"),
+    N("false_or_cd", "false || cd sub; @C@", False, False, where="either"), N("cd_home", "cd ~; @C@", False, False, where="home", real=False),
+    N("cd_variable", "cd $X; @C@", False, False, where="unknown", real=False), N("cd_dash", "cd -; @C@", False, False, where="unknown"), N("popd", "popd; @C@", False, False, where="unknown"),
+    N("source", ". ./env; @C@", False, False, where="unknown"), N("pipe_after_cd", "cd sub && ps | @C@", True, False, where="sub"),
+    # round 4: a search behind a program the rules do not know. Its words are read as the search; it gives the search no proof of input, and a program that sets its own directory makes it unknown
+    N("strace", "strace -f @C@", False, False, real=False, proof="none"), N("flock", "flock f @C@", False, False, real=False, proof="none"),
+    N("taskset", "taskset -c 0 @C@", False, False, real=False, proof="none"), N("chrt", "chrt 0 @C@", False, False, real=False, proof="none"),
+    N("firejail", "firejail @C@", False, False, real=False, proof="none"), N("uv_run", "uv run @C@", False, False, real=False, proof="none"),
+    N("npx", "npx @C@", False, False, real=False, proof="none"), N("pipe_strace", "ps | strace -f @C@", False, False, real=False, proof="none"),
+    N("systemd_run", "systemd-run --user @C@", False, False, where="unknown", real=False, proof="none"), N("direnv", "direnv exec . @C@", False, False, where="unknown", real=False, proof="none"),
+    N("tmux", "tmux new -d '@C@'", False, False, where="unknown", real=False, proof="own"),
+]
 # The redirects of the command: its own stdin (does it prove the search reads input?), and the output ones (they never matter).
-STDIN = [("", None), ("< list", True), ("0< list", True), ("<<< x", True), ("</dev/null", False), ("<&-", False), ("< dir", False), ("<&3", False), ("<> list", False), ("< $F", False),
+STDIN = [("", None), ("< list", "file"), ("0< list", "file"), ("<<< x", True), ("</dev/null", False), ("<&-", False), ("< dir", False), ("<&3", False), ("<> list", False), ("< $F", False),
          ("< nothing", False)]
 OUT = ["", "2>/dev/null", "2>&1", "> out.txt", ">> out.txt", "&> out.txt", ">| out.txt", "3> out.txt", "2> err.txt", "1>&2", ">&2"]
 
 
 def generated():
-    """(text, kind, proof possible, direct pipe member, runner, own stdin proof) for every command of the set."""
+    """(text, kind, proof possible, shape, own stdin proof) for every command of the set."""
     bare = [b for b in BASES if b[2] == "rg PAT"][0]
     for kind, proofable, base in BASES:
         full = base is bare[2]
@@ -86,24 +125,38 @@ def generated():
                     continue
                 redirects = " ".join(r for r in (out, stdin) if r)
                 command = base if not redirects else (base + " " + redirects if place == "trail" else redirects + " " + base)
-                for name, template, direct, runner in CONTEXTS:
+                for shape in CONTEXTS:
+                    if not shape.wide and (out not in ("", "2>&1") or stdin not in ("", "< list", "</dev/null", "<<< x") or place == "lead"):
+                        continue
                     after_amp = bool(stdin) and out.startswith("&>")  # sh reads `&>` as `&` and `>`: the `<` after it is no input of the search
-                    yield template.replace(HERE, command), kind, proofable, direct, runner, (False if after_amp else own)
+                    yield shape.template.replace(HERE, command), kind, proofable, shape, (False if after_amp else own)
 
 
-def expected_refused(kind, proofable, direct, runner, own, at_home):
+def runs_in_home(where, session_in_home):
+    """Whether the command may run in the home directory itself, from the shell's words in `where`: a cd that surely applies leaves it in `sub`, one that may not leaves the session's directory
+    among the places, and one the rule cannot read leaves the session's."""
+    return {"here": session_in_home, "either": session_in_home, "unknown": session_in_home, "sub": False, "home": True}[where]
+
+
+def expected_refused(kind, proofable, shape, own, session_in_home):
     """The verdict from the facts alone."""
     if kind == "above":
         return True
-    if not at_home:
+    if not runs_in_home(shape.where, session_in_home):
         return False
-    if kind == "unknown" or runner:
+    if kind == "unknown" or shape.runner:
         return True
     if kind == "sub":
         return False
     if not proofable:
         return True
-    proved = own if own is not None else direct
+    if shape.proof == "none":
+        return True
+    if shape.proof == "own":
+        return not own
+    if own == "file" and shape.where == "either":
+        return True  # a `< file` proves input only when the file is there in every directory the command may run in, and `list` is in the session's only
+    proved = own if own is not None else (shape.ctx_in if shape.ctx_in is not None else shape.direct)
     return not proved
 
 
@@ -130,6 +183,12 @@ class Scratch:
                 (self.bin / "rg").chmod(0o755)
                 self.rg = str(self.bin / "rg")
         self.fd = shutil.which("fd") or shutil.which("fdfind")
+        self.stand_in = []  # the finders of the generated set that are not installed here run as a program that does nothing: what the rule passes still runs, the count does not change with the machine
+        for name in ("fd", "bfs"):
+            if shutil.which(name) is None:
+                (self.bin / name).write_text("#!/bin/sh\nexit 0\n")
+                (self.bin / name).chmod(0o755)
+                self.stand_in.append(name)
 
     def close(self):
         shutil.rmtree(self.home, ignore_errors=True)
@@ -169,23 +228,26 @@ class Verdicts(unittest.TestCase):
     """The rule's answer for every generated command, from the home directory and from a folder under it."""
     HOME = "/home/home-search-test"
     FILES = {HOME + "/list", HOME + "/x"}
+    DIRS = {HOME, HOME + "/sub", HOME + "/dir", HOME + "/proj"}
 
     def context(self, cwd):
         extra = {"is_file": lambda path: path in self.FILES} if "is_file" in bash_rules.Context._fields else {}  # a rule without the field cannot tell a file from a name
+        if "is_dir" in bash_rules.Context._fields:
+            extra["is_dir"] = lambda path: path in self.DIRS
         return bash_rules.Context(tool="Bash", profile="personal", env={"HOME": self.HOME}, cwd=cwd, read_file=lambda path: None, origin_of=lambda directory: None, **extra)
 
     def test_every_generated_command_has_the_verdict_the_facts_give(self):
         total = wrong = 0
-        for text, kind, proofable, direct, runner, own in generated():
+        for text, kind, proofable, shape, own in generated():
             for cwd, at_home in ((self.HOME, True), (self.HOME + "/git/repo", False)):
                 total += 1
-                want = expected_refused(kind, proofable, direct, runner, own, at_home)
+                want = expected_refused(kind, proofable, shape, own, at_home)
                 got = bash_rules.refusal(text, self.context(cwd)) is not None
                 if got != want:
                     wrong += 1
                     if wrong <= 15:
                         self.fail_later = True
-                        print("WRONG %s: %r in %s (rule %s, facts say %s)" % (kind, text, "home" if at_home else "project", "refuses" if got else "passes", "refuse" if want else "pass"), file=sys.stderr)
+                        print("WRONG %s/%s: %r in %s (rule %s, facts say %s)" % (kind, shape.name, text, "home" if at_home else "project", "refuses" if got else "passes", "refuse" if want else "pass"), file=sys.stderr)
         print("home-search verdicts: %d commands generated and checked, %d wrong" % (total, wrong), file=sys.stderr)
         self.assertGreater(total, 5000)
         self.assertEqual(wrong, 0)
@@ -240,20 +302,18 @@ class RealRuns(unittest.TestCase):
         context = self.scratch.context(self.scratch.home)
         candidates = passed = 0
         runnable = []
-        for text, *_ in generated():
+        for text, kind, proofable, shape, own in generated():
             candidates += 1
-            if "fd" in text.split() and self.scratch.fd is None:
-                continue
             if bash_rules.refusal(text, context) is None:
                 passed += 1
-                if safe_to_run(PAT.sub("zxq", text)):
+                if shape.real and safe_to_run(PAT.sub("zxq", text)):
                     runnable.append(text)
         jobs = [(text, self.scratch.home) for text in runnable] + [(text, self.scratch.home / "proj") for text in runnable[::10]]  # every one from the home; a tenth from a project folder
         with ThreadPoolExecutor(max_workers=4) as pool:
             outputs = list(pool.map(lambda job: self.scratch.run(self.real(job[0]), job[1]), jobs))
         reached = ["%r in %s" % (job[0], job[1].name) for job, out in zip(jobs, outputs) if SENTINEL in out]
-        print("home-search real runs: %d of %d generated commands pass the rule in the home directory; %d of them run for real in a scratch home (%d runs, from the home and from a project folder); %d reached the marker"
-              % (passed, candidates, len(runnable), len(jobs), len(reached)), file=sys.stderr)
+        print("home-search real runs: %d of %d generated commands pass the rule in the home directory; %d of them run for real in a scratch home (%d runs, from the home and from a project folder; stand-ins for %s); %d reached the marker"
+              % (passed, candidates, len(runnable), len(jobs), ", ".join(self.scratch.stand_in) or "no finder", len(reached)), file=sys.stderr)
         self.assertGreater(len(runnable), 100)
         self.assertEqual(reached[:10], [], "the rule passes these, but run they printed the marker of a file outside what they may search")
 
