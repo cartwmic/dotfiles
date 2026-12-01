@@ -94,7 +94,7 @@ class Fixture(ThreadingHTTPServer):
     def __init__(self, latest=2, comments=COMMENTS):
         super().__init__(("127.0.0.1", 0), Handler)
         self.latest, self.comments, self.requests, self.matches = latest, comments, [], []
-        self.spin = None  # n -> bool: whether the n-th request for the artifact's page (1-based) keeps its thread busy once loaded on its own, never painting again
+        self.spin = None  # n -> bool: whether the n-th request for the artifact's page (1-based) keeps its thread busy once loaded on its own, never painting again. The page spins the first time something asks it for an animation frame, which shx does only after it has recorded the step "waiting for fonts and two painted frames"; it asks for /spinning just before it starts to spin
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     @property
@@ -124,8 +124,10 @@ class Handler(BaseHTTPRequestHandler):
             version = int(parse_qs(url.query).get("version", [self.server.latest])[0])
             html = page(version)
             if self.server.spin and self.server.spin(len([r for r in self.server.requests if r.startswith("/preview/")])):
-                html = html.replace("</body>", "<script>if (top === self) addEventListener('load', () => setTimeout(() => { for (;;); }, 0));</script></body>")
+                html = html.replace("</body>", "<script>if (top === self) window.requestAnimationFrame = () => { fetch('/spinning'); setTimeout(() => { for (;;); }, 0); return 0; };</script></body>")
             return self.send(html, "text/html")
+        if parts == ["spinning"]:
+            return self.send("{}", "application/json")
         if parts[:2] == ["api", "artifacts"] and parts[2:3] == [ARTIFACT]:
             if len(parts) == 3:
                 return self.send(json.dumps({"revisions": [{}] * self.server.latest}), "application/json")
@@ -391,7 +393,7 @@ class CheckTest(ShxTestCase):
         self.assertIn("loading the /view page ", out["message"])  # the steps before it are listed with their times
 
     def render_with_renderers_killed(self, server, kills):
-        """Runs `check` and, each time the page has been asked for and is spinning, kills the tab's renderer, `kills` times.
+        """Runs `check` and, each time the page has loaded and is about to spin, kills the tab's renderer, `kills` times.
         Returns the one JSON object it printed and how long it took after the last kill."""
         e = dict(os.environ, XDG_STATE_HOME=self.state.name, SHX_RENDER_TIMEOUT_MS="25000")
         e.pop("SHARTIFACTS_URL", None)
@@ -400,13 +402,14 @@ class CheckTest(ShxTestCase):
         run = subprocess.Popen([CMD, "check", server.base, ARTIFACT], stdout=subprocess.PIPE, text=True, env=e)
         self.addCleanup(run.kill)
         for kill in range(1, kills + 1):
-            for _ in range(200):  # each try asks /view's frame once and the page itself once: two requests for the page
-                if len([r for r in server.requests if r.startswith("/preview/")]) >= 2 * kill:
-                    break
+            # The spinning page's renderer starts after the page is asked for, and how long it takes depends on how busy the machine is. The page says when
+            # it is there: it asks for /spinning, once for each try, just before it starts to spin, and it does that from the first animation frame shx asks
+            # for, which is after shx has recorded the step it is stuck at. Only then is there a renderer to kill, and the step the report names is settled.
+            # The wait ends when the page spins or when the run ends (its own render limit bounds it), not after a number of seconds chosen here.
+            while server.requests.count("/spinning") < kill:
+                if run.poll() is not None:
+                    self.fail("the run ended before the page started to spin: %r" % run.stdout.read())
                 time.sleep(0.1)
-            else:
-                self.fail("the render never asked for the page again")
-            time.sleep(1.5)  # the page has loaded and is spinning
             killed = 0
             for pid in descendants(run.pid):
                 try:
