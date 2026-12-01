@@ -260,6 +260,33 @@ class WrapperSweepGateTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("--sha", self.rig.ran())
 
+    def pull_request(self, head):
+        """An origin named for the item (`item`), a fake gh that answers `pr view` with head, and the driver sitting on the base commit,
+        which still holds the old form: the sweep must read the pull request's head, not this checkout."""
+        remote = self.rig.root / "owner" / "item.git"
+        remote.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        self.git("remote", "add", "origin", str(remote))
+        self.git("push", "-q", "origin", "%s:refs/pull/1/head" % self.whole)
+        self.git("checkout", "-q", self.git("rev-list", "--max-parents=0", "HEAD"))
+        gh = self.rig.root / "bin" / "gh"
+        gh.write_text("#!/bin/sh\necho %s\n" % head)
+        gh.chmod(0o755)
+
+    def test_an_artifact_only_fix_is_swept_at_the_pull_requests_head_not_where_the_driver_stands(self):
+        self.pull_request(self.whole)
+        r = self.record(None)
+        self.assertEqual(r.returncode, 0, r.stderr)  # the checkout holds the old form, the pull request's head does not
+        self.assertIsNotNone(self.rig.ran())
+
+    def test_an_artifact_only_fix_whose_pull_request_head_leaves_the_class_is_not_recorded(self):
+        self.pull_request(self.partial)
+        self.git("push", "-q", "origin", "%s:refs/pull/1/head" % self.partial, "--force")
+        r = self.record(None)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("b.md:1:", r.stderr)
+        self.assertIsNone(self.rig.ran())
+
     def test_a_disposition_that_is_not_fixed_is_not_swept(self):
         self.assertEqual(self.record(None, outcome="rejected").returncode, 0)
         self.assertIsNotNone(self.rig.ran())

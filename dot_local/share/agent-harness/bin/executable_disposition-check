@@ -2,7 +2,7 @@
 """disposition-check: a fixed review disposition names where the fix lives, and the name can be checked.
 
 usage: disposition-check [--head SHA] [--base SHA] [--repo DIR] [--log FILE | --no-log] FILE [FILE ...]
-       disposition-check --sweep-only --item-dir DIR --finding LOGID --head SHA [--repo DIR] [--log FILE | --no-log]
+       disposition-check --sweep-only --item-dir DIR --finding LOGID [--head SHA] [--repo DIR] [--log FILE | --no-log]
 
 A review finding whose fix is an artifact outside the diff (a tracker ticket, a doc, a config change
 elsewhere) was once marked fixed with only a commit sha: the log looked fixed while nothing in it could
@@ -55,7 +55,9 @@ latest disposition is fixed, this check runs that search at --head and refuses t
 The search is read from `round-N/findings.json` beside the log (the finding's log id `rN.<id>` names the round and the
 raw id). It needs --head, so a run without one skips it. A finding with no sweep, or a sweep that is not in the shape
 below, is not swept (the malformed one is warned about). `git grep -n -E <pattern> <head> -- <paths>` is the whole search.
---sweep-only checks one finding at one head, with no log: the form `agent-traces review record disposition --outcome fixed`
+--sweep-only checks one finding at one head, with no log; without --head the head is the pull request's (the item is
+`<repo>#<N>`, and `origin` of --repo must be that repo): a fix recorded with an artifact and no sha has no commit of its own,
+and the working directory's HEAD may be main, which a sweep would wrongly refuse. This is the form `agent-traces review record disposition --outcome fixed`
 runs before the record is written (dot_local/bin/executable_agent-traces.tmpl), so a fix that leaves the class behind is
 refused when it is claimed, not a review round later. DISPOSITION_CHECK_SWEEP=off skips the search (a break-glass for a
 sweep that is itself wrong: name why in the disposition's reason or artifact); each skip is logged.
@@ -71,6 +73,7 @@ number of matching lines) or sweep-pass, and sweep-skipped for the break-glass; 
 sweep-pass is the measure of how often a fix left the class behind. It is the same log convention as known-limits-check, the other check in this folder.
 """
 import datetime
+import glob
 import json
 import os
 import shlex
@@ -184,29 +187,59 @@ def write_log(**fields):
 
 
 def sweep_of(item_dir, log_id):
-    """(sweep, why): the reviewer's `sweep` for the finding with this log id, read from <item_dir>/round-N/findings.json.
+    """(sweep, why): the reviewer's `sweep` for the finding with this log id, read from the saved return(s) of its round:
+    <item_dir>/round-N/findings.json, or <item_dir>/round-N/<reader>/findings.json when several readers reviewed the round.
     sweep is {"pattern": str, "paths": [str, ...]} or None; why is a warning when a sweep is present but not usable, else ''.
     The log id is `r<N>.<raw id>`: N names the round folder, and the raw id is what the return calls the finding."""
     head, dot, raw = log_id.partition(".")
     if not dot or not head.startswith("r") or not head[1:].isdigit():
         return None, ""
-    path = os.path.join(item_dir, "round-%s" % head[1:], "findings.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            ret = json.load(f)
-    except (OSError, ValueError):
-        return None, ""
-    found = ret.get("findings") if isinstance(ret, dict) else None
-    for finding in found if isinstance(found, list) else []:
-        if not isinstance(finding, dict) or finding.get("id") != raw or "sweep" not in finding:
+    round_dir = os.path.join(item_dir, "round-%s" % head[1:])
+    returns = [os.path.join(round_dir, "findings.json")] + sorted(glob.glob(os.path.join(round_dir, "*", "findings.json")))
+    for path in returns:
+        try:
+            with open(path, encoding="utf-8") as f:
+                ret = json.load(f)
+        except (OSError, ValueError):
             continue
-        sweep = finding["sweep"]
-        paths = sweep.get("paths", []) if isinstance(sweep, dict) else None
-        if (not isinstance(sweep, dict) or not isinstance(sweep.get("pattern"), str) or not sweep["pattern"].strip()
-                or not isinstance(paths, list) or not all(isinstance(p, str) and p for p in paths)):
-            return None, "the sweep of %s in %s is not {\"pattern\": <non-blank string>, \"paths\": [<pathspec>, ...]}, so it is not run" % (log_id, path)
-        return {"pattern": sweep["pattern"], "paths": paths}, ""
+        found = ret.get("findings") if isinstance(ret, dict) else None
+        for finding in found if isinstance(found, list) else []:
+            if not isinstance(finding, dict) or finding.get("id") != raw or "sweep" not in finding:
+                continue
+            sweep = finding["sweep"]
+            paths = sweep.get("paths", []) if isinstance(sweep, dict) else None
+            if (not isinstance(sweep, dict) or not isinstance(sweep.get("pattern"), str) or not sweep["pattern"].strip()
+                    or not isinstance(paths, list) or not all(isinstance(p, str) and p for p in paths)):
+                return None, "the sweep of %s in %s is not {\"pattern\": <non-blank string>, \"paths\": [<pathspec>, ...]}, so it is not run" % (log_id, path)
+            return {"pattern": sweep["pattern"], "paths": paths}, ""
     return None, ""
+
+
+def pr_head(repo, item):
+    """(sha, why): the head commit of the pull request an item names (`<repo>#<N>`), fetched into repo. A fix recorded with an
+    artifact and no sha has no commit of its own, and the working directory's HEAD is whatever the driver has checked out (a driver on
+    main would sweep main), so the head is the PR's. The repo's `origin` must be the repo the item names. sha is '' when it cannot be told."""
+    name, hash_, number = item.partition("#")
+    if not hash_ or not number.isdigit():
+        return "", "the item %r is not <repo>#<number>, so it names no pull request" % item
+    url = git(repo, "remote", "get-url", "origin").stdout.strip()
+    parts = url[:-4].split("/") if url.endswith(".git") else url.split("/")
+    if len(parts) < 2 or parts[-1] != name:
+        return "", "origin of %s (%s) is not the repo %s the item names" % (repo, url or "none", name)
+    slug = "%s/%s" % (parts[-2].split(":")[-1], parts[-1])
+    try:
+        shown = subprocess.run(["gh", "pr", "view", number, "--repo", slug, "--json", "headRefOid", "--jq", ".headRefOid"],
+                               capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return "", "gh could not run: %s" % e
+    sha = shown.stdout.strip()
+    if shown.returncode != 0 or not sha:
+        return "", "gh pr view %s --repo %s failed: %s" % (number, slug, shown.stderr.strip() or "no head")
+    if git(repo, "cat-file", "-e", sha + "^{commit}").returncode != 0:
+        fetched = git(repo, "fetch", "-q", "origin", "pull/%s/head" % number)
+        if fetched.returncode != 0 or git(repo, "cat-file", "-e", sha + "^{commit}").returncode != 0:
+            return "", "cannot fetch the head %s of pull request %s: %s" % (sha[:12], number, fetched.stderr.strip())
+    return sha, ""
 
 
 def run_sweep(repo, head, sweep):
@@ -236,6 +269,7 @@ def check_sweep(repo, head, item_dir, log_id, where):
     hits, error = run_sweep(repo, head, sweep)
     item = os.path.basename(os.path.abspath(item_dir))
     if error:
+        write_log(outcome="sweep-not-run", item=item, finding=log_id, head=head, reason=error)
         print("disposition-check: %s: finding %s: the sweep could not run: %s" % (where, log_id, error), file=sys.stderr)
         return 2
     if not hits:
@@ -310,8 +344,22 @@ def main(argv):
         else:
             files.append(a)
     if sweep_only:
-        if files or item_dir is None or finding is None or head is None:
-            usage("--sweep-only takes --item-dir, --finding and --head, and no review log")
+        if files or item_dir is None or finding is None:
+            usage("--sweep-only takes --item-dir and --finding (and --head), and no review log")
+        item = os.path.basename(os.path.abspath(item_dir))
+        if sweep_of(item_dir, finding)[0] is None:  # nothing to run (check_sweep warns about a malformed one)
+            return check_sweep(repo, "", item_dir, finding, finding)
+        why = ""
+        if head is None:
+            head, why = pr_head(repo, item)
+        elif git(repo, "rev-parse", "--verify", head + "^{commit}").returncode != 0:
+            why = "cannot resolve head %s in %s" % (head, repo)
+        if why:
+            write_log(outcome="sweep-not-run", item=item, finding=finding, head=head or "", reason=why)
+            print("disposition-check: %s: the sweep could not run: %s" % (finding, why), file=sys.stderr)
+            return 2
+        head = git(repo, "rev-parse", "--verify", head + "^{commit}").stdout.strip()
+        return check_sweep(repo, head, item_dir, finding, "%s:%s" % (item_dir, finding))
     elif not files:
         usage("no review log given")
     if head is not None:
@@ -326,9 +374,6 @@ def main(argv):
             print("disposition-check: cannot resolve base %s in %s: %s" % (base, repo, done.stderr.strip()), file=sys.stderr)
             return 2
         base = done.stdout.strip()
-
-    if sweep_only:
-        return check_sweep(repo, head, item_dir, finding, "%s:%s" % (item_dir, finding))
 
     bad = 0
     for path in files:
@@ -399,7 +444,7 @@ def main(argv):
 
 
 def usage(why):
-    print("disposition-check: %s\nusage: disposition-check [--head SHA] [--base SHA] [--repo DIR] [--log FILE | --no-log] FILE [FILE ...]\n       disposition-check --sweep-only --item-dir DIR --finding LOGID --head SHA [--repo DIR]" % why, file=sys.stderr)
+    print("disposition-check: %s\nusage: disposition-check [--head SHA] [--base SHA] [--repo DIR] [--log FILE | --no-log] FILE [FILE ...]\n       disposition-check --sweep-only --item-dir DIR --finding LOGID [--head SHA] [--repo DIR]" % why, file=sys.stderr)
     raise SystemExit(2)
 
 
