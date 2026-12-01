@@ -244,6 +244,9 @@ jobs:
           # repo as source, same peak memory) on a pool that is CPU-bound; the tests and what they check are unchanged.
           GOMAXPROCS: 1
           GOGC: 400
+          # Every run of work-mac-instances.sh and of the work-mode settings script is recorded here (tests/support/golden_effects.py) and compared
+          # with the locked golden in the next step: a change that makes either script cheaper must leave its outputs, commands and files as they were.
+          GOLDEN_EFFECTS_DIR: ${{ runner.temp }}/golden-effects
         run: |
           scripts/mise-tests-par.py <<'EOF'
           python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v
@@ -288,6 +291,9 @@ jobs:
           python3 -m unittest discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
           EOF
+      - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
+        if: ${{ !cancelled() }}
+        run: python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" tests/golden-effects
       # test_no_focus_steal.py reads the machine's one frontmost app; an app or a permission prompt (UserNotificationCenter) that takes the front
       # while other suites run fails it. Alone it passed 9 runs of 9; inside the pool it failed in 1 to 3 runs of 3.
       - name: macOS focus test, alone (agent-browser no-focus-steal)

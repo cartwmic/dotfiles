@@ -21,6 +21,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
+import golden_effects  # noqa: E402  (records each run of the work-mode settings script when GOLDEN_EFFECTS_DIR is set)
+golden_effects.install()
 CODEX_BASE = 'model = "gpt-6"\n\n[projects."/x"]\ntrust_level = "trusted"\n'
 FIXTURE = (Path(__file__).parent / "settings.live-shape.json").read_text()
 OURS = ("claude-hub", "codex-hub")
