@@ -1,7 +1,7 @@
 """bash_rules.py is a template: the personal profile's render leaves out the dead bash-engine rule (a hand-typed `loop-engine` write), every other profile's render keeps it.
 
 The work profile's render must stay byte-identical to the file before it became a template (the pull request that made it one shows the comparison).
-    python3 -m unittest discover -s tests/agent-kill-guard -p 'test_personal_render.py'
+    python3 tests/agent-kill-guard/test_personal_render.py
 """
 import py_compile
 import re
