@@ -95,14 +95,27 @@ class Shim(unittest.TestCase):
         r = self.run_shim(profile)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("agy ran", self.calls.read_text())
-        self.assertEqual([l["action"] for l in self.lines()], ["shim-fault"])
+        self.assertEqual([l["action"] for l in self.lines()], ["shim-launch", "shim-fault"])
+        self.assertEqual({l["profile"] for l in self.lines()}, {digest("gemini-seat")[:12]}, "a fault names the profile it happened in")
 
     def test_it_fails_open_when_the_bridge_exits_non_zero_and_logs_it(self):
         (self.home / ".local/user_scripts/antigravity_bridge.py").write_text("import sys\nsys.exit(3)\n")
         r = self.run_shim(self.new_profile())
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("agy ran", self.calls.read_text())
-        self.assertEqual([l["action"] for l in self.lines()], ["shim-fault"])
+        self.assertEqual([l["action"] for l in self.lines()], ["shim-launch", "shim-fault"])
+
+    def test_every_launch_is_one_line_naming_the_profile_so_launches_can_be_counted(self):
+        profile = self.new_profile()
+        for _ in range(3):
+            self.run_shim(profile)
+        launches = [l for l in self.lines() if l["action"] == "shim-launch"]
+        self.assertEqual(len(launches), 3)
+        self.assertEqual({l["profile"] for l in launches}, {digest("gemini-seat")[:12]})
+
+    def test_a_plain_agy_without_gemini_home_logs_nothing(self):
+        self.run_shim(None)
+        self.assertEqual(self.lines(), [])
 
     def test_it_never_calls_itself_and_says_so_when_there_is_no_real_agy(self):
         r = self.run_shim(None, "%s:%s/.local/bin:/usr/bin:/bin" % (self.shim.parent, self.home))  # the shim twice (its folder and a link to it), no real agy

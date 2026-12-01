@@ -800,34 +800,16 @@ merge_cursor_mcp() {
   managed_json="$3"
   exclude_file="$4"
 
-  python_private "$harness_json" "$target_json" "$managed_json" "$exclude_file" "$MCP_FILE" <<'PY'
-import datetime
+  python_private "$harness_json" "$target_json" "$managed_json" "$exclude_file" <<'PY'
 import json
-import os
 import pathlib
 import re
 import sys
 
-harness_path, target_path, managed_path, exclude_path, canonical_path = (pathlib.Path(a) for a in sys.argv[1:6])
+harness_path, target_path, managed_path, exclude_path = (pathlib.Path(a) for a in sys.argv[1:5])
 
 def say(msg):
     print(f"[apply_harness_config] {msg}")
-
-# Every decision is also one JSON line in the bridge's log (~/.local/state/antigravity-bridge/log.jsonl), so a server missing from agy can be explained later.
-records = []
-
-def record(action, server="", detail=""):
-    records.append({"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "source": "apply_harness_config", "action": action, "server": server, "detail": detail})
-
-def flush():
-    state = pathlib.Path(os.environ.get("XDG_STATE_HOME") or (pathlib.Path.home() / ".local/state"))
-    try:
-        (state / "antigravity-bridge").mkdir(parents=True, exist_ok=True)
-        with open(state / "antigravity-bridge" / "log.jsonl", "a") as f:
-            for r in records:
-                f.write(json.dumps(r) + "\n")
-    except OSError:
-        pass
 
 excluded = set()
 if exclude_path.exists():

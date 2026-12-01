@@ -1,20 +1,29 @@
 #!/bin/sh
 # agy launch shim (personal profile; README, "Antigravity", "New instances"). T3 makes an antigravity instance's private profile folder the first time the
 # instance runs, after the last chezmoi apply, so that profile would run agy with no shell guard hook, no MCP servers and no shared login. This runs the bridge
-# for just "$GEMINI_HOME" and then execs the real agy with the same arguments. It must be first on the PATH of the T3 service: the omarchy unit drop-in puts its
-# folder first, and in the agent host pod ~/.local/bin (first on the pod's PATH) holds a link to this file.
-# Fails open: any bridge error is one line in ~/.local/state/antigravity-bridge/log.jsonl and agy starts anyway. It never calls itself: the real agy is the first
-# agy on PATH that is not this file, and AGY_SHIM_ACTIVE stops a second pass.
+# for just "$GEMINI_HOME" and then execs the real agy with the same arguments.
+# How T3 reaches it: T3 resolves `agy` from the PATH it captures with `zsh -ilc` (that PATH first, the service's PATH after it). private_dot_zshrc.tmpl puts this
+# file's folder ahead of mise's shims, which hold the real agy, in that shell (the same place it puts the op shim and the gh wrapper), on the desktop and in the pod.
+# tests/antigravity/test_t3_path.py replays the capture. ~/.local/bin/agy is a link to this file. T3's managed agy install (~/.t3/tools/antigravity-acp) would
+# bypass it, because T3 ignores PATH for that one.
+# Every launch with GEMINI_HOME set is one `shim-launch` line in ~/.local/state/antigravity-bridge/log.jsonl (profile: its first 12 characters), so launches
+# can be counted against the profiles the bridge made links in. Fails open: a bridge error is a `shim-fault` line and agy starts anyway. It never calls itself:
+# the real agy is the first agy on PATH that is not this file, and AGY_SHIM_ACTIVE stops a second pass.
 state="${XDG_STATE_HOME:-$HOME/.local/state}/antigravity-bridge"
 bridge="$HOME/.local/user_scripts/antigravity_bridge.py"
 
-log_fault() {
+profile=""
+[ -z "${GEMINI_HOME:-}" ] || profile=$(basename "$GEMINI_HOME" | cut -c1-12 | tr -cd 'A-Za-z0-9._-')
+
+log_line() {  # action, detail
   mkdir -p "$state" 2>/dev/null &&
-    printf '{"ts": "%s", "action": "shim-fault", "via": "shim", "detail": "%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" "$1" >>"$state/log.jsonl" 2>/dev/null
+    printf '{"ts": "%s", "action": "%s", "profile": "%s", "path": "", "detail": "%s", "via": "shim"}\n' "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" "$1" "$profile" "$2" >>"$state/log.jsonl" 2>/dev/null
   return 0
 }
+log_fault() { log_line shim-fault "$1"; }
 
 if [ -z "${AGY_SHIM_ACTIVE:-}" ] && [ -n "${GEMINI_HOME:-}" ]; then
+  log_line shim-launch "agy started through the launch shim"
   if [ -f "$bridge" ] && command -v python3 >/dev/null 2>&1; then
     python3 -I "$bridge" --profile "$GEMINI_HOME" >/dev/null 2>&1 || log_fault "the bridge exited non-zero; agy started anyway"
   else
