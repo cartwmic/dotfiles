@@ -1252,7 +1252,7 @@ class Heavy(unittest.TestCase):
 
 class DocumentedSingleTestRuns(unittest.TestCase):
     """A command the repo's own text gives for running ONE test file must pass the heavy rule, or an agent that follows it is refused (and the refusal is logged). The text read
-    is every tracked Markdown and Python file (docs, READMEs, AGENTS.md, test docstrings), except this file, whose cases are the refused commands on purpose. A documented
+    is every tracked Markdown and Python file (docs, READMEs, AGENTS.md, test docstrings), except this file and show_heavy_refusals.py, whose lists are the refused commands on purpose. A documented
     command for a whole suite (`unittest discover -s tests/x`) is not read: those are meant for kgate."""
     maxDiff = None   # a failure lists every file and line
     SINGLE_FILE_FORMS = [
@@ -1271,8 +1271,8 @@ class DocumentedSingleTestRuns(unittest.TestCase):
     def test_every_documented_single_file_run_passes_the_heavy_rule(self):
         refused, seen = [], 0
         for name in self.tracked(".md", ".py"):
-            if name == "tests/agent-kill-guard/test_bash_rules.py":
-                continue
+            if name in ("tests/agent-kill-guard/test_bash_rules.py", "tests/agent-kill-guard/show_heavy_refusals.py"):
+                continue   # their lists hold the refused commands on purpose
             try:
                 lines = (ROOT / name).read_text(errors="replace").splitlines()
             except OSError:
