@@ -211,6 +211,8 @@ class WrapperSweepGateTest(unittest.TestCase):
     def setUp(self):
         self.rig = Rig(self)
         self.rig.fake_node(self.rig.root / "bin")
+        (self.rig.root / "bin/agent-refuse").write_text((REPO / "dot_local/bin/executable_agent-refuse").read_text())  # the real helper the refusal goes through
+        (self.rig.root / "bin/agent-refuse").chmod(0o755)
         bin_dir = self.rig.home / ".local/share/agent-harness/bin"
         bin_dir.mkdir(parents=True)
         (bin_dir / "disposition-check").write_text(CHECK.read_text())
@@ -254,6 +256,10 @@ class WrapperSweepGateTest(unittest.TestCase):
         self.assertIn("b.md:1:", r.stderr)
         self.assertIn("not recorded", r.stderr)
         self.assertIsNone(self.rig.ran())
+        log = (self.rig.root / "state/agent-harness/guard.jsonl").read_text().splitlines()  # and the refusal is logged like the others
+        self.assertEqual(len(log), 1, log)
+        entry = json.loads(log[0])
+        self.assertEqual((entry["action"], entry["tool"], entry["rule"], entry["exit"]), ("refuse", "agent-traces", "disposition-class-left", 1))
 
     def test_a_fix_of_the_whole_class_is_recorded(self):
         r = self.record(self.whole)

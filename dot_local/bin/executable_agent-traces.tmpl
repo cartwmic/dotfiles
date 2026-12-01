@@ -104,8 +104,7 @@ if [ "$1" = review ] && [ "$2" = record ] && [ "$3" = disposition ]; then
     "$d_check" --sweep-only --item-dir "$d_dir" --finding "$d_finding" ${d_sha:+--head "$d_sha"} --repo "${DISPOSITION_CHECK_REPO:-.}"
     d_status=$?
     if [ "$d_status" -eq 10 ]; then
-      echo "agent-traces: the disposition was not recorded: the fix leaves its class behind. Fix every line above, then record it again." >&2
-      exit 1
+      exec agent-refuse agent-traces disposition-class-left 1 "the disposition was not recorded: the fix leaves its class behind. Fix every line above, then record it again."
     fi
     [ "$d_status" -eq 0 ] || echo "agent-traces: warning: the sweep of $d_finding could not run (disposition-check exit $d_status); recording without it" >&2
   fi
