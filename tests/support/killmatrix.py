@@ -6,7 +6,8 @@
 SUITE_DIR is a folder under tests/ with a mutate.py. Its MUTATIONS entries are read in either layout the repo uses:
 (name, old, new[, file relative to the repo root]) with mutate.SCRIPT as the default file, or (property, name, old, new) on mutate.SCRIPT.
 Each mutant runs in its own copy of the repo with the one file edited, so mutants of any file run in parallel and the repo is never
-touched. Every test runs under every mutant (no -f), so a mutant's list is every test that kills it, not only the first.
+touched. Every selected test (the suite less any --skip match) runs under every mutant (no -f), so a mutant's list is every
+selected test that kills it, not only the first.
 
 OUT.json: {"suite", "pattern", "skip", "cost": {test_id: [wall_s, child_cpu_s]}, "baseline_failed": [...], "kills": {mutant: [test_id, ...]},
 "errors": {...}}. A test listed under no mutant kills nothing in this set: that is a gap in the mutant set, not a test to remove.
@@ -79,7 +80,10 @@ def log_run(record):
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "dotfiles-mutate"
     state.mkdir(parents=True, exist_ok=True)
     head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    line = dict(record, ts=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), head=head or None)
+    # a run on uncommitted edits (the usual case while writing mutants) must not read as a run on the clean commit
+    edited = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True).stdout.splitlines()
+    line = dict(record, ts=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), head=head or None,
+                edited_files=len(edited))
     with open(state / "runs.jsonl", "a") as f:
         f.write(json.dumps(line, sort_keys=True) + "\n")
 

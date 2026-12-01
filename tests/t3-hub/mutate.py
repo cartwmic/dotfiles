@@ -142,6 +142,10 @@ def main():
     import killmatrix  # noqa: E402
     only = sys.argv[1] if len(sys.argv) > 1 else ""
     chosen = [m for m in killmatrix.load_mutants("tests/t3-hub") if only in m[0]]
+    if not chosen:
+        print("no mutant name contains %r" % only, file=sys.stderr)
+        killmatrix.log_run({"tool": "mutate", "suite": "tests/t3-hub", "only": only, "mutants": 0, "outcome": "refused: no mutant matched"})
+        return 2
     with ThreadPoolExecutor(max_workers=int(os.environ.get("MUTATE_JOBS", "3"))) as pool:
         results = list(pool.map(lambda m: killmatrix.kills("tests/t3-hub", "test*.py", m), chosen))
     survived = [name for name, ids, err in results if err or not ids]

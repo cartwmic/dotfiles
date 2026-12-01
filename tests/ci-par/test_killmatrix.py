@@ -72,6 +72,7 @@ class KillMatrixTest(unittest.TestCase):
         rec = json.loads((self.state / "dotfiles-mutate/runs.jsonl").read_text().splitlines()[-1])
         self.assertEqual((rec["tool"], rec["tests"], rec["skipped"], rec["killed"]), ("killmatrix", 2, 1, ["alpha gone", "beta gone"]))
         self.assertEqual(rec["errors"], {"nothing": "pattern found 0 times in lib.txt"})
+        self.assertEqual(rec["edited_files"], 0)  # the toy repo is not a git checkout: nothing to count, and no error
 
     def test_a_mutant_that_hangs_is_an_error_not_a_lost_run(self):
         (self.root / "tests/toy/test_toy.py").write_text((self.root / "tests/toy/test_toy.py").read_text().replace(
