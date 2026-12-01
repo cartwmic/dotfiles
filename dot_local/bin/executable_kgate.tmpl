@@ -2389,6 +2389,25 @@ class Job:
         if len(getattr(self.cluster, "hosts", ())) > 1:
             self.note("control plane %s" % self.cluster.host)
 
+    def check_pin(self):
+        """A pinned --node must be a node the cluster has. A pod pinned to a name that matches no node is never scheduled: it sits Pending, holds its CPU in the quota and
+        starves every other job until --sched-wait ends it (two pods pinned to `agent-2`, which is not a node name, did this on 2026-12-01). The names come from the cluster, so a
+        node added later needs no change here. The check runs once the cluster has answered, over the same path the pod is made by: a lookup that fails or lists nothing refuses
+        the job too, because a name that cannot be checked must never make a pod. (A kubectl cluster refuses --node in settings().)"""
+        if not self.o.node:
+            return
+        try:
+            done = self.cluster.run(["get", "nodes", "-o", "name"], timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Unavailable("cannot check --node %s: the list of nodes could not be read (%s)" % (self.o.node, e))
+        listed = [line.split("/", 1)[-1] for line in done.stdout.decode(errors="replace").split()]
+        if done.returncode != 0 or not listed:
+            why = (done.stderr.decode(errors="replace").strip().splitlines() or ["no node listed"])[-1]
+            raise Unavailable("cannot check --node %s: the list of nodes could not be read (%s)" % (self.o.node, why))
+        if self.o.node not in listed:
+            ok = [n for n in listed if n not in NEVER_NODES and n not in OVERFLOW_NODES]
+            raise Unavailable("--node %s is not a node of the cluster, and a pod pinned to it would wait for ever; the nodes a pin can name are: %s" % (self.o.node, ", ".join(ok)))
+
     def reap(self):
         try:
             reap_gone(self.state, self.cluster, self.id, self.note)
@@ -2826,6 +2845,7 @@ class Job:
         self.note("%s %s tree %s, %d files, %.1f MB" % (self.rec["repo"], (self.rec["head"] or "no HEAD")[:12], tree[:12], len(files), len(tar_bytes) / 1e6))
         self.wait_for_brake()
         self.reachable()
+        self.check_pin()
         self.reap()
         self.sweep()
         secret_env = {k: op_read(ref) for k, ref in prof["secrets"].items()}
