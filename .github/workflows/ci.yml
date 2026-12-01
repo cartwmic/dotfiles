@@ -239,7 +239,9 @@ jobs:
           # Every run of work-mac-instances.sh and of the work-mode settings script is recorded here (tests/support/golden_effects.py) and compared
           # with the locked golden in the next step: a change that makes either script cheaper must leave its outputs, commands and files as they were.
           GOLDEN_EFFECTS_DIR: ${{ runner.temp }}/golden-effects
+          PROC_PROFILE_DIR: ${{ runner.temp }}/procprofile
         run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE/tests/support/procprofile${PYTHONPATH:+:$PYTHONPATH}"
           scripts/mise-tests-par.py <<'EOF'
           python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v
           python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
@@ -286,6 +288,12 @@ jobs:
       # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
       # download the golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,
       # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
+      - name: DIAG keep the process profile
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: procprofile
+          path: ${{ runner.temp }}/procprofile
       - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
         if: ${{ !cancelled() }}
         run: python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" tests/golden-effects
