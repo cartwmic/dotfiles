@@ -1,0 +1,54 @@
+m01	dot_config/mise/config.toml	tests/mise	install-kubectl downloads the arm64 binary on an x86_64 host
+m02	dot_config/mise/conf.d/spotify.toml	tests/mise	install-spotify installs the formula instead of the cask
+m03	run_onchange_after_10_mise_bootstrap.sh.tmpl	tests/mise	version_lt treats an equal first field as older, so a current mise is upgraded
+m04	run_once_after_69_retire_research_mise_install.sh	tests/mise	a dangling link left by the retired tool is not noticed, so it is never removed
+m05	run_onchange_after_10_mise_bootstrap.sh.tmpl	tests/mise	the token log says env when the token came from gh
+m06	dot_local/user_scripts/executable_instances_reconcile.sh	tests/instances	launchctl print's exit 113 (not loaded) is read as an error instead of 'not loaded'
+m07	dot_local/user_scripts/executable_instances_reconcile.sh	tests/instances	the NOT-READY reason of a setup script keeps the colon of its prefix
+m08	dot_local/user_scripts/executable_instances_reconcile.sh	tests/instances	an instance with no git on the daemon's PATH is called ready
+m09	run_after_75_instances_reconcile.sh.tmpl	tests/instances	the work wrapper no longer hands extraPath to the reconcile script
+m10	dot_local/share/instances/systemd/coordinatord.service.tmpl	tests/instances	the Linux unit restarts the daemon after a clean stop too
+m11	dot_local/user_scripts/executable_instances_reconcile_systemd.sh	tests/instances	a not-running unit is enabled but never started
+m12	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	an untracked file in the dotfiles source stops the script like a tracked change
+m13	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	a step that needs the owner exits 1 instead of 4
+m14	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	--enable reports NOT READY with exit 1 instead of 5
+m15	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	COORDINATOR_DIR overrides --coordinator
+m16	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	--enable looks for the personal instance's setup marker, not the work one's
+m17	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	--enable checks the personal state directory for the hand-made setup
+m18	dot_local/share/launchd-reload/launchd_reload.sh	tests/launchd-reload	the wait for a job to unload polls 21 times, not 20
+m19	dot_local/share/launchd-reload/launchd_reload.sh	tests/launchd-reload	a failing bootstrap is tried 5 times, not 4
+m20	run_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl	tests/launchd-reload	the watchdog loader reports success when the agent never loaded
+m21	run_once_after_68_retire_sync_claude_pi_auth_launchd.sh	tests/launchd-reload	a job that will not unload is reported as retired
+m22	run_onchange_after_80_spotlight_off_workshop.sh	tests/spotlight-workshop	indexing that did not turn off is reported as success
+m23	dot_local/share/agent-scratch/bin/executable_cargo	tests/agent-scratch	the cargo target dir is named after the current directory, not the repository root
+m24	dot_config/agent-scratch/workshop.env	tests/agent-scratch	AGENT_TMP points at a directory the create script never makes
+m25	dot_local/user_scripts/executable_agent_tmp_move.py	tests/agent-scratch	the free-space reserve is checked before the copy, not after it
+m26	.chezmoitemplates/agent_events_config	tests/agent-events	an endpoint port from 50000 to 59999 is refused
+m27	.chezmoitemplates/agent_events_config	tests/agent-events	a 32-character machine label is refused
+m28	dot_local/bin/executable_agent-events.tmpl	tests/agent-events	agent-events runs agent-traces without the pi subcommand
+m29	run_onchange_after_77_agent_events_systemd.sh.tmpl	tests/agent-events	a changed timer is not restarted, so the old schedule keeps running
+m30	run_onchange_after_70_agent_events_launchd.sh.tmpl	tests/agent-events	a LaunchAgent that will not unload does not fail the apply and loses its plist
+m31	dot_local/bin/executable_agent-traces.tmpl	tests/profiles	agent-traces exits 1 instead of 3 when no kit is installed
+m32	.chezmoiignore	tests/profiles	the formal-verification skill goes to the work profile and is left off personal
+m33	dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md	tests/profiles	shared agent text names the personal coordinator state directory only
+m34	docs/profiles.md	tests/profiles	the profiles table loses the row of a personal-only path
+m35	dot_t3/private_userdata/modify_settings.json.tmpl	tests/t3-hub	the planner seat compacts at 200000 instead of 300000
+m36	dot_t3/private_userdata/modify_settings.json.tmpl	tests/t3-hub	the reviewer seat's 5-minute cache variable is set to 0
+m37	dot_t3/private_userdata/modify_settings.json.tmpl	tests/t3-hub	the scout seat gets no --add-dir for the worker instructions
+m38	dot_t3/private_userdata/modify_settings.json.tmpl	tests/t3-hub	lead, builder and planner helpers default to the wrong Haiku
+m39	.chezmoitemplates/fleet_seat	tests/t3-hub	every seat file but the homelab chat one stops denying the Workflow tool
+m40	dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py	tests/t3-hub	the homelab chat hook refuses a readarr verb the golden list allows
+m41	run_after_21_link_skills_and_refresh_seat_files.sh	tests/t3-hub	a failed skill link stops the script with success and skips nothing it should stop
+m42	dot_t3/private_userdata/modify_settings.json.tmpl	tests/t3-hub	the merged settings lose the trailing newline the input had
+m43	dot_claude/modify_settings.json.tmpl	tests/hub	the experimental code mode is switched on for personal and off for work
+m44	dot_codex/modify_private_config.toml.tmpl	tests/hub	turning the hub off also deletes a model_provider the owner set to something else
+m45	Library/Preferences/pnpm/config.yaml	tests/pnpm-store	the two pnpm config files name different stores
+m46	dot_local/bin/executable_agent-chrome	tests/agent-browser	focus with no matching page carries on instead of failing
+m47	dot_local/bin/executable_agent-chrome	tests/agent-browser	launch forms a and c no longer ask LaunchServices for a hidden launch
+m48	dot_local/bin/executable_agent-download	tests/agent-browser	a .part file is returned as a finished download
+m49	dot_local/bin/executable_agent-browse-setup	tests/agent-browser	the pairing code file is created readable by everyone
+m50	dot_local/bin/executable_browse	tests/agent-browser	a shim that lands back on the wrapper loops instead of stopping
+m51	dot_local/bin/executable_agent-login	tests/agent-browser	a login for discord.com matches the page canary.discord.com
+m52	dot_local/bin/executable_agent-login	tests/agent-browser	text is typed into a page that moved to another host after the lookup
+m53	dot_zshenv	tests/agent-docker	DOCKER_CONFIG= (set but empty) is replaced by the agent config
+m54	dot_config/agent-docker/config.json	tests/agent-docker	the agent docker config points at the wrong context

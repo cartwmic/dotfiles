@@ -1,0 +1,12 @@
+diff --git a/dot_local/share/instances/systemd/coordinatord.service.tmpl b/dot_local/share/instances/systemd/coordinatord.service.tmpl
+--- a/dot_local/share/instances/systemd/coordinatord.service.tmpl
++++ b/dot_local/share/instances/systemd/coordinatord.service.tmpl
+@@ -15,7 +15,7 @@
+ Environment=PATH={{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:{{ $home }}/.t3/bin:/usr/local/bin:/usr/bin:/bin
+ ExecStart=/usr/bin/env node --experimental-strip-types --disable-warning=ExperimentalWarning {{ $repo }}/src/coordinatord/main.ts
+ # KeepAlive SuccessfulExit=false and ThrottleInterval 10 in the plist: restart after a crash or kill -9, stay stopped after a clean `systemctl --user stop`.
+-Restart=on-failure
++Restart=always
+ RestartSec=10
+ 
+ [Install]

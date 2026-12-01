@@ -1,0 +1,14 @@
+$ python3 .hill-climb/mac-tests/check/gh_score.py
+run 46712452746 commit df359030ab branch mac-climb-run-1
+run 46712455094 commit 073adf1e44 branch mac-climb-run-0
+run 46712453838 commit df359030ab branch mac-climb-run-3
+run 46712452991 commit 073adf1e44 branch mac-climb-run-2
+RUN 46712452746 cpu=317 seconds=551 queued=689.0 errors=0 ran=660 ratio=1.0715 pair=b1 287 s1 317 s2 265 b2 254 
+RUN 46712453838 cpu=270 seconds=546 queued=13.0 errors=0 ran=660 ratio=0.9348 pair=b1 302 s1 270 s2 269 b2 274 
+SPREAD seconds min=546 median=548 max=551; cpu min=270 max=317 of 2 runs
+WORK ran=786
+ERRORS n=0
+PAIRED ratios=0.9348 1.0715 median=1.0031 best=230.0
+SCORE cpu_s=231
+job ended cancelled (no runner or cancelled), run 46712452991
+job ended cancelled (no runner or cancelled), run 46712455094

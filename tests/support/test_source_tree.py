@@ -92,9 +92,49 @@ class SourceTreeTest(unittest.TestCase):
         text = (source_tree.REPO / ".github/workflows/ci.yml").read_text()
         job = text[text.index("\n  mise-tests:\n"):]  # the last job in the file
         self.assertIn('echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"', job)
-        guard_at = job.index('echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"')
+        # the macOS job builds scripts/ci-offline/chezmoi.c and puts the build first on PATH (the C build is tested below)
+        self.assertLess(job.index('cc -O2 -DSELF_DIR="\\"$RUNNER_TEMP/ci-offline\\"" -o "$RUNNER_TEMP/ci-offline/chezmoi" scripts/ci-offline/chezmoi.c'), job.index('echo "$RUNNER_TEMP/ci-offline" >> "$GITHUB_PATH"'))
+        guard_at = job.index('echo "$RUNNER_TEMP/ci-offline" >> "$GITHUB_PATH"')
         self.assertLess(guard_at, job.index("python3 -m unittest"), "the guard must be on PATH before the first suite starts")
         self.assertLess(job.index("scripts/ci-install-tool.sh chezmoi"), guard_at, "chezmoi is installed first, so the guard's PATH entry comes before it")
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_the_c_build_of_the_offline_chezmoi_refuses_like_the_script(self):
+        """The macOS job's guard is scripts/ci-offline/chezmoi.c, built there: the same refusal as the script, the same pass on the copy, the same
+        environment for chezmoi (proxies at the closed port, the lowercase ones gone, NO_PROXY empty), and the same search of PATH when
+        CI_OFFLINE_REAL_CHEZMOI is unset."""
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp) / "bin"
+            build.mkdir()
+            subprocess.run(["cc", "-O2", '-DSELF_DIR="%s"' % build, "-o", str(build / "chezmoi"), str(OFFLINE / "chezmoi.c")], check=True)
+            real = shutil.which("chezmoi", path=os.environ["PATH"].replace(str(OFFLINE) + ":", ""))
+            base = {**{k: v for k, v in os.environ.items() if k.upper() not in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")},
+                    "PATH": "%s:%s" % (build, os.environ["PATH"]), "CI_OFFLINE_REAL_CHEZMOI": real}
+            for source, ok in ((source_tree.REPO, False), (source_tree.source(), True)):
+                with tempfile.TemporaryDirectory() as home:
+                    r = run_chezmoi(source, home, {**base, "HOME": home, "NO_PROXY": "github.com,127.0.0.1"})
+                if ok:
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                else:
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn("https://github.com/", r.stderr)
+                    self.assertIn("127.0.0.1:1", r.stderr)
+            seen = {}
+            for wrapper in (build / "chezmoi", OFFLINE / "chezmoi"):
+                r = subprocess.run([str(wrapper), "execute-template"], input='{{ env "HTTPS_PROXY" }}|{{ env "HTTP_PROXY" }}|{{ env "NO_PROXY" }}|{{ env "https_proxy" }}|{{ env "all_proxy" }}',
+                                   capture_output=True, text=True, env={**base, "HOME": tmp, "https_proxy": "http://example.invalid", "all_proxy": "x", "NO_PROXY": "y"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                seen[wrapper.parent.name] = r.stdout
+            self.assertEqual(seen["bin"], "http://127.0.0.1:1|http://127.0.0.1:1|||")
+            self.assertEqual(seen["bin"], seen["ci-offline"])
+            # without CI_OFFLINE_REAL_CHEZMOI: the first chezmoi on PATH after its own folder, as the script; none there is exit 127 with the message
+            unset = {k: v for k, v in base.items() if k != "CI_OFFLINE_REAL_CHEZMOI"}
+            found = subprocess.run([str(build / "chezmoi"), "execute-template", '{{ env "HTTPS_PROXY" }}'], capture_output=True, text=True,
+                                   env={**unset, "HOME": tmp, "PATH": "%s:%s:%s" % (build, build, Path(real).parent)})
+            self.assertEqual((found.returncode, found.stdout), (0, "http://127.0.0.1:1"), found.stderr)
+            missing = subprocess.run([str(build / "chezmoi"), "--version"], capture_output=True, text=True, env={**unset, "PATH": "%s:/usr/bin:/bin" % build})
+            self.assertEqual(missing.returncode, 127)
+            self.assertIn("[ci-offline/chezmoi] ERROR: no chezmoi on PATH after", missing.stderr)
 
     def test_the_offline_chezmoi_linked_into_a_folder_of_its_own_still_finds_the_real_one_and_still_refuses(self):
         """tests/container-mode links the chezmoi it finds on PATH into a folder that holds nothing else."""
