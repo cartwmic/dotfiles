@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Refuse `pkill` and `killall` in an agent's shell command, then run the thirteen checks of bash_rules.py (sleep-poll, heredoc, kube context, merge, PR body, issue body, local docker, heavy jobs in the agent host pod, git stash, git in the live coordinator checkout, credential config, a hand-typed Loop Engine write on a lead's or the coordinator's run, an apply of an untested dotfiles commit).
+"""Refuse `pkill` and `killall` in an agent's shell command, then run the fourteen checks of bash_rules.py (sleep-poll, heredoc, kube context, merge, PR body, issue body, local docker, heavy jobs in the agent host pod, a search rooted at the home directory, git stash, git in the live coordinator checkout, credential config, a hand-typed Loop Engine write on a lead's or the coordinator's run, an apply of an untested dotfiles commit).
 
 A pattern kill can hit another agent's jobs (three incidents in two days). This is the one classifier; the harness adapters call it:
-  Claude Code  PreToolUse hook on Bash (and Monitor):  python3 refuse_pattern_kill.py        (reads the hook JSON on stdin)
+  Claude Code  PreToolUse hook on Bash (and Monitor, Glob and Grep):  python3 refuse_pattern_kill.py        (reads the hook JSON on stdin)
   Pi           extension refuse-pattern-kill, which runs this script the same way
   Codex        PreToolUse hook on its Bash tool (dot_codex/modify_hooks.json.tmpl), which runs this script the same way; a rules file
                (dot_codex/rules/agent-guard.rules) is the backup while the hook is untrusted
@@ -46,7 +46,8 @@ WRAPPERS = {
     "xargs": ({"-n", "-I", "-P", "-L", "-d", "-s", "-E", "-a", "-J", "-R", "-S", "--max-args", "--max-procs", "--delimiter", "--max-lines",
         "--arg-file", "--eof", "--max-chars"}, 0),
     "unbuffer": (set(), 0), "chronic": (set(), 0), "watch": ({"-n", "-d", "--interval"}, 0), "arch": ({"-arch"}, 0), "script": ({"-t"}, 1),
-    "run-and-wake": (set(), 0), "heavy-gate": ({"--wait"}, 0),
+    "run-and-wake": (set(), 0), "heavy-gate": ({"--wait"}, 0), "busybox": (set(), 0),
+    "parallel": ({"-j", "-n", "-N", "-a", "-S", "--jobs", "--max-args", "--arg-file", "--sshlogin"}, 0),
 }
 # Options whose argument is itself a command string (env -S "pkill x").
 STRING_OPTIONS = {"-S", "--split-string"}
@@ -193,6 +194,14 @@ class Scan:
                 ops += "\n"
                 i = self._take_heredocs(i + 1)
                 continue
+            if c == "<" and t.startswith("<<<", i):  # a here-string: its own word, and the text after it is the next word (`<<< x` is not a heredoc whose delimiter is x)
+                fd = "".join(cur) if in_word and "".join(cur).isdigit() else ""
+                if fd:
+                    cur, in_word = [], False
+                end_word()
+                words.append(fd + "<<<")
+                i += 3
+                continue
             if c in "<>":
                 m = HEREDOC.match(t, i) if t.startswith("<<", i) and not t.startswith("<<<", i) else None
                 if m:
@@ -202,6 +211,11 @@ class Scan:
                     end_word()
                     words.append("<<")
                     i = m.end()
+                    continue
+                if c == ">" and t[i + 1:i + 2] == "|":  # `>|` is one redirect operator (noclobber override), not a redirect followed by a pipe
+                    cur.append(">|")
+                    in_word = True
+                    i += 2
                     continue
                 cur.append(c)
                 in_word = True
@@ -221,6 +235,7 @@ class Scan:
             in_word = True
             i += 1
         end_command()
+        self.tail = ops  # the operators after the last command (`)` of `ps | (rg foo)`)
 
     def _take_heredocs(self, i):
         t, n = self.text, len(self.text)
@@ -250,8 +265,8 @@ def _command_words(words):
         w = words[i]
         if ASSIGN.match(w) or w in SKIP:
             i += 1
-        elif REDIRECT.match(w):
-            i += 2 if w in (">", ">>", "<", "<<", "<<<") or re.fullmatch(r"[0-9]*[<>]{1,2}", w) else 1
+        elif REDIRECT.match(w) or w.startswith("&>"):
+            i += 2 if re.fullmatch(r"[0-9]*(<<<|>>|<>|<&|>&|>\||&>>|&>|>|<)", w) else 1  # an operator word alone takes the next word as its target; a heredoc `<<` has already taken its delimiter
         else:
             break
     return words[i:]
@@ -593,6 +608,27 @@ def bash_rules_message(command, raw):
         return None
 
 
+def search_tool_message(raw):
+    """The refusal for a Glob or Grep tool call whose search root is the home directory or above it (bash_rules.search_tool_refusal), else None. Any error allows the call."""
+    try:
+        data = json.loads(raw)
+        tool, cwd = data.get("tool_name"), data.get("cwd")
+        if tool not in ("Glob", "Grep") or not isinstance(data.get("tool_input"), dict):
+            return None
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import bash_rules
+        ctx = bash_rules.Context(tool=tool, env=dict(os.environ), cwd=cwd if isinstance(cwd, str) else os.getcwd())
+        found = bash_rules.search_tool_refusal(tool, data["tool_input"], ctx)
+        if not found:
+            return None
+        log_refusal("home_search", tool, os.environ, ctx.cwd, found.matched, None)
+        return found
+    except Exception:
+        return None
+
+
 def main(argv):
     raw = ""
     if len(argv) >= 3 and argv[1] == "--command":
@@ -604,6 +640,10 @@ def main(argv):
         except Exception:
             command = None
     if not command:
+        message = search_tool_message(raw) if raw else None
+        if message:
+            sys.stderr.write(message + "\n")
+            return 2
         return 0
     try:
         hit = find_refused(command)
