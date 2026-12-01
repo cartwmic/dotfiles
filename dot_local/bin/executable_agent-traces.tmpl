@@ -75,4 +75,39 @@ if [ "$major" -lt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -lt 19 ]; }; then
   echo "agent-traces: node $version at $node is too old; the kit needs node 22.19 or later (set AGENT_TRACES_NODE to a newer node)" >&2
   exit 3
 fi
+# A fixed disposition is checked against the reviewer's sweep before it is written: `review record disposition --outcome fixed [--sha S]` runs
+# disposition-check --sweep-only, which searches the whole class the finding names at S, or with no --sha at the head of the pull request the item
+# names (an artifact-only fix has no commit; the working directory may be on main) (findings-contract.md "sweep"), and a fix that left some
+# of it behind is refused here, with the lines, instead of one review round later. Only a finished search that found lines the change owns
+# (exit 10, its own code) refuses; every other result, a crash (exit 1) included, warns and records as before, since the re-review run of
+# disposition-check still sees it. A finding with a sweep of scope `change` is refused only for lines in files the pull request touches. The repo is DISPOSITION_CHECK_REPO, else the working directory. DISPOSITION_CHECK_SWEEP=off skips the search (break-glass; logged).
+if [ "$1" = review ] && [ "$2" = record ] && [ "$3" = disposition ]; then
+  d_item=; d_finding=; d_outcome=; d_sha=; d_prev=
+  for d_arg in "$@"; do
+    case "$d_prev" in
+      --item) d_item="$d_arg" ;;
+      --finding) d_finding="$d_arg" ;;
+      --outcome) d_outcome="$d_arg" ;;
+      --sha) d_sha="$d_arg" ;;
+    esac
+    case "$d_arg" in
+      --item=*) d_item="${d_arg#--item=}" ;;
+      --finding=*) d_finding="${d_arg#--finding=}" ;;
+      --outcome=*) d_outcome="${d_arg#--outcome=}" ;;
+      --sha=*) d_sha="${d_arg#--sha=}" ;;
+    esac
+    d_prev="$d_arg"
+  done
+  d_check="$HOME/.local/share/agent-harness/bin/disposition-check"
+  d_dir="${AGENT_TRACES_DIR:-$HOME/.local/share/agent-traces}/emitted/review/$d_item"
+  if [ "$d_outcome" = fixed ] && [ -n "$d_item" ] && [ -n "$d_finding" ] && [ -x "$d_check" ] && [ -d "$d_dir" ]; then
+    "$d_check" --sweep-only --item-dir "$d_dir" --finding "$d_finding" ${d_sha:+--head "$d_sha"} --repo "${DISPOSITION_CHECK_REPO:-.}"
+    d_status=$?
+    if [ "$d_status" -eq 10 ]; then
+      echo "agent-traces: the disposition was not recorded: the fix leaves its class behind. Fix every line above, then record it again." >&2
+      exit 1
+    fi
+    [ "$d_status" -eq 0 ] || echo "agent-traces: warning: the sweep of $d_finding could not run (disposition-check exit $d_status); recording without it" >&2
+  fi
+fi
 exec "$node" --disable-warning=ExperimentalWarning "$cli" "$@"

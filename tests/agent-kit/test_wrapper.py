@@ -5,6 +5,7 @@ the node command line.
 The wrapper is rendered by real chezmoi and run under `env -i` (no PATH unless a case gives one) against fake node scripts and a fake kit file,
 so nothing here needs the kit or a real node. Needs chezmoi, sh.
 """
+import json
 import os
 import stat
 import subprocess
@@ -195,6 +196,128 @@ class WrapperNodeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 3)
         self.assertIn("agent-traces:", r.stderr)
         self.assertIsNone(rig.ran())
+
+
+CHECK = REPO / "dot_local/share/agent-harness/bin/executable_disposition-check"
+
+
+class WrapperSweepGateTest(unittest.TestCase):
+    """`review record disposition --outcome fixed --sha S` is refused before the kit runs when the finding's sweep still matches at S.
+    The real disposition-check runs against a scratch repo and a scratch review folder; the kit is the fake node, so "the kit ran"
+    means the disposition would have been recorded."""
+
+    OLD = "run it as tool --legacy-run tests/x"
+
+    def setUp(self):
+        self.rig = Rig(self)
+        self.rig.fake_node(self.rig.root / "bin")
+        bin_dir = self.rig.home / ".local/share/agent-harness/bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "disposition-check").write_text(CHECK.read_text())
+        (bin_dir / "disposition-check").chmod(0o755)
+        self.repo = self.rig.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", ".")
+        self.git("config", "user.email", "t@example.invalid")
+        self.git("config", "user.name", "t")
+        (self.repo / "a.md").write_text(self.OLD + "\n")
+        (self.repo / "b.md").write_text(self.OLD + "\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+        (self.repo / "a.md").write_text("fixed\n")
+        self.git("commit", "-qam", "fix the named file")
+        self.partial = self.git("rev-parse", "HEAD")
+        (self.repo / "b.md").write_text("fixed\n")
+        self.git("commit", "-qam", "fix the class")
+        self.whole = self.git("rev-parse", "HEAD")
+        self.traces = self.rig.root / "traces"
+        round_dir = self.traces / "emitted/review/item#1/round-1"
+        round_dir.mkdir(parents=True)
+        (round_dir / "findings.json").write_text(json.dumps({"findings": [
+            {"id": "old-form", "sweep": {"pattern": "tool --legacy-run", "paths": ["*.md"], "scope": "repo"}}]}))
+
+    def git(self, *args):
+        done = subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, text=True, timeout=30)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    def record(self, sha, outcome="fixed", item="item#1", **env):
+        args = ["review", "record", "disposition", "--item", item, "--finding", "r1.old-form", "--outcome", outcome]
+        if sha:
+            args += ["--sha", sha]
+        env.setdefault("DISPOSITION_CHECK_REPO", str(self.repo))
+        return self.rig.run(*args, path="%s:/usr/bin:/bin" % (self.rig.root / "bin"), AGENT_TRACES_DIR=str(self.traces), XDG_STATE_HOME=str(self.rig.root / "state"), **env)
+
+    def test_a_fix_that_leaves_the_class_behind_is_not_recorded(self):
+        r = self.record(self.partial)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("b.md:1:", r.stderr)
+        self.assertIn("not recorded", r.stderr)
+        self.assertIsNone(self.rig.ran())
+
+    def test_a_fix_of_the_whole_class_is_recorded(self):
+        r = self.record(self.whole)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--sha", self.rig.ran())
+
+    def pull_request(self, head):
+        """An origin named for the item (`item`), a fake gh that answers `pr view` with head, and the driver sitting on the base commit,
+        which still holds the old form: the sweep must read the pull request's head, not this checkout."""
+        remote = self.rig.root / "owner" / "item.git"
+        remote.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        self.git("remote", "add", "origin", str(remote))
+        self.git("push", "-q", "origin", "%s:refs/pull/1/head" % self.whole)
+        self.git("checkout", "-q", self.git("rev-list", "--max-parents=0", "HEAD"))
+        gh = self.rig.root / "bin" / "gh"
+        gh.write_text("#!/bin/sh\necho %s\n" % head)
+        gh.chmod(0o755)
+
+    def test_an_artifact_only_fix_is_swept_at_the_pull_requests_head_not_where_the_driver_stands(self):
+        self.pull_request(self.whole)
+        r = self.record(None)
+        self.assertEqual(r.returncode, 0, r.stderr)  # the checkout holds the old form, the pull request's head does not
+        self.assertIsNotNone(self.rig.ran())
+
+    def test_an_artifact_only_fix_whose_pull_request_head_leaves_the_class_is_not_recorded(self):
+        self.pull_request(self.partial)
+        self.git("push", "-q", "origin", "%s:refs/pull/1/head" % self.partial, "--force")
+        r = self.record(None)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("b.md:1:", r.stderr)
+        self.assertIsNone(self.rig.ran())
+
+    def test_a_check_that_crashes_is_not_a_refusal(self):
+        (self.rig.home / ".local/share/agent-harness/bin/disposition-check").write_text("#!/bin/sh\necho 'Traceback (most recent call last):' >&2\nexit 1\n")
+        r = self.record(self.partial)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("could not run", r.stderr)
+        self.assertNotIn("not recorded", r.stderr)
+        self.assertIsNotNone(self.rig.ran())
+
+    def test_a_disposition_that_is_not_fixed_is_not_swept(self):
+        self.assertEqual(self.record(None, outcome="rejected").returncode, 0)
+        self.assertIsNotNone(self.rig.ran())
+
+    def test_a_sweep_that_cannot_run_warns_and_records(self):
+        r = self.record("0" * 40)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("could not run", r.stderr)
+        self.assertIsNotNone(self.rig.ran())
+
+    def test_the_break_glass_records_without_the_search(self):
+        r = self.record(self.partial, DISPOSITION_CHECK_SWEEP="off")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIsNotNone(self.rig.ran())
+
+    def test_an_item_with_no_review_folder_is_recorded_as_before(self):
+        self.assertEqual(self.record(self.partial, item="other#9").returncode, 0)
+        self.assertIsNotNone(self.rig.ran())
+
+    def test_a_command_that_is_not_a_disposition_never_looks_at_the_sweep(self):
+        r = self.rig.run("review", "report", "--item", "item#1", path="%s:/usr/bin:/bin" % (self.rig.root / "bin"), AGENT_TRACES_DIR=str(self.traces))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIsNotNone(self.rig.ran())
 
 
 if __name__ == "__main__":
