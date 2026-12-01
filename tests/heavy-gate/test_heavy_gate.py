@@ -84,6 +84,9 @@ class HeavyGate(unittest.TestCase):
                     "HEAVY_GATE_SLOTS_FILE": str(root / "slots"), "HEAVY_GATE_VOLUMES_FILE": str(root / "volumes"), "HEAVY_GATE_MAX_LOAD_FILE": str(root / "max-load"),
                     "HEAVY_GATE_MAX_IO_PRESSURE_FILE": str(root / "max-io-pressure"), "HEAVY_GATE_LOG": str(root / "log.jsonl"),
                     "WORKSTREAM_RANK_FILE": str(root / "rank"),
+                    # The gate cuts the rank reader off after 2 s (HEAVY_GATE_RANK_TIMEOUT). A test that asks which number a job gets must not depend on how busy
+                    # the machine is: CI runs 16 of these tests at once on 4 CPUs, and a reader cut off there gives 1005 instead of the rank. The tests of the cut-off set their own.
+                    "HEAVY_GATE_RANK_TIMEOUT": "120",
                     # the rank reader walks no real thread tree and writes no real log: no database, a scratch state folder (tests that walk give their own)
                     "WORKSTREAM_RANK_T3_DB": str(root / "no-t3.sqlite"), "WORKSTREAM_RANK_STATE_DIR": str(root / "rank-state")}
         self.bin = bin_dir
