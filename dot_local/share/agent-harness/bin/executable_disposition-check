@@ -370,7 +370,7 @@ def check_sweep(repo, item_dir, log_id, where, resolve, find_base=None):
         if sweep is None:
             return PASS
         if os.environ.get("DISPOSITION_CHECK_SWEEP", "").strip().lower() == "off":
-            write_log(outcome="sweep-skipped", item=item, finding=log_id)
+            write_log(outcome="sweep-skipped", item=item, finding=log_id, reason="DISPOSITION_CHECK_SWEEP=off")
             print("disposition-check: %s: finding %s: DISPOSITION_CHECK_SWEEP=off, so its sweep is skipped (logged as sweep-skipped)" % (where, log_id), file=sys.stderr)
             return PASS
         head, base, why = resolve()

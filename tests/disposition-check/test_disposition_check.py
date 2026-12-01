@@ -900,6 +900,45 @@ esac
             {"id": "old", "sweep": {"pattern": "tool --legacy-run", "paths": ["*.md"], "description": False}}]}))
         self.assertEqual(self.sweep_only().returncode, 0)
 
+    def test_every_way_out_of_the_sweep_writes_one_log_line_that_names_its_cause(self):
+        """The class behind two review findings: a change added a new way for the sweep to refuse or pass, and the log line did not say
+        which. Each row is one way out; each must leave exactly one line, and the fields that tell the causes apart must differ."""
+        old = "tool --legacy-run tests/x"
+        sweep = lambda **kw: {"pattern": "tool --legacy-run", "paths": ["*.md"], **kw}
+        rows = [  # name, sweep, description source, env, exit, expected fields of the one line
+            ("refused by a line in a file the pull request touches", sweep(pattern="fixed"), None, {}, 10,
+             {"outcome": "sweep-refused", "hits": 1, "description_hits": 0, "description": "missing"}),
+            ("refused by a line in the description alone", sweep(), "see %s\n" % old, {}, 10,
+             {"outcome": "sweep-refused", "hits": 0, "description_hits": 1, "description": "searched"}),
+            ("passed, description searched and clean", sweep(), "clean\n", {}, 0,
+             {"outcome": "sweep-pass", "description_hits": 0, "description": "searched", "outside": 1}),  # outside: other.md, reported
+            ("passed, description opted out", sweep(description=False), "see %s\n" % old, {}, 0,
+             {"outcome": "sweep-pass", "description_hits": 0, "description": "opted-out"}),
+            ("passed, no description saved", sweep(), None, {}, 0,
+             {"outcome": "sweep-pass", "description_hits": 0, "description": "missing"}),
+            ("skipped by the off switch", sweep(), None, {"DISPOSITION_CHECK_SWEEP": "off"}, 0,
+             {"outcome": "sweep-skipped", "reason": "DISPOSITION_CHECK_SWEEP=off"}),
+            ("not run, the pull request cannot be read", sweep(), None, {"FAKE_GH_FAIL": "1"}, 2,
+             {"outcome": "sweep-not-run", "reason": "gh pr view 7 --repo owner/sweeprepo failed: gh: no such pull request"}),
+        ]
+        for name, the_sweep, description, env, code, expected in rows:
+            with self.subTest(name):
+                self.run_records_reset()
+                (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings": [{"id": "old", "sweep": the_sweep}]}))
+                (self.item / "body.src.md").unlink(missing_ok=True)
+                if description is not None:
+                    self.body(description)
+                out = self.sweep_only(**env)
+                self.assertEqual(out.returncode, code, out.stderr)
+                records = self.run_records()
+                self.assertEqual(len(records), 1, records)
+                for field, value in expected.items():
+                    self.assertEqual(records[0].get(field), value, (field, records[0]))
+        self.run_records_reset()  # a finding with no sweep has nothing to run: no line, by design
+        (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings": [{"id": "old"}]}))
+        self.assertEqual(self.sweep_only().returncode, 0)
+        self.assertEqual(self.run_records(), [])
+
     def test_what_cannot_be_resolved_exits_2_and_is_logged_as_not_run_with_the_reason(self):
         out = self.sweep_only(FAKE_GH_FAIL="1")
         self.assertEqual(out.returncode, 2)
