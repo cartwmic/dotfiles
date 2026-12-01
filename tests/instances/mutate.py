@@ -62,8 +62,8 @@ MUTATIONS = [
     ("work: a failed setup shows the first line of its narration, not its [FAIL] line", '_why=$(grep -m1 \'^\\[FAIL\\]\' "$TMP/cfg.out" | cut -c9-210);', '_why="";'),
     ("work: not-ready messages name the instance, not the flag key the owner sets", 'instances.$CFGNAME.repo', 'instances.$NAME.repo'),
     # --- the source files around the script
-    ("work: the work unit is deployed on a personal Mac", '{{- if or (ne .profile "axon-work-computer") (ne .chezmoi.os "darwin") }}', '{{- if false }}', IGNORE),
-    ("work: the work unit is never deployed to the work Mac", '{{- if or (ne .profile "axon-work-computer") (ne .chezmoi.os "darwin") }}', '{{- if true }}', IGNORE),
+    ("work: the work unit is deployed on a personal Mac", '{{- if or (ne .profile "axon-work-computer") (ne .chezmoi.os "darwin") }}\n# The work coordinator\'s unit', '{{- if false }}\n# The work coordinator\'s unit', IGNORE),
+    ("work: the work unit is never deployed to the work Mac", '{{- if or (ne .profile "axon-work-computer") (ne .chezmoi.os "darwin") }}\n# The work coordinator\'s unit', '{{- if true }}\n# The work coordinator\'s unit', IGNORE),
     ("work: the work wrapper also runs the personal coordinator", "export INSTANCES_LIST='coordinator-work'", "export INSTANCES_LIST='coordinator-work coordinator'", WRAPPER),
     ("work: the work wrapper drops the owner's extra tool directories", 'export INSTANCES_COORDINATOR_WORK_EXTRA_PATH={{ includeTemplate "shquote" (dig "instances" "coordinator" "extraPath" "" . | printf "%v") }}', 'export INSTANCES_COORDINATOR_WORK_EXTRA_PATH=', WRAPPER),
     ("work: the work wrapper reads another flag than instances.coordinator.enabled", 'export INSTANCES_COORDINATOR_WORK_ENABLED={{ includeTemplate "shquote" (dig "instances" "coordinator" "enabled"', 'export INSTANCES_COORDINATOR_WORK_ENABLED={{ includeTemplate "shquote" (dig "instances" "coordinatorWork" "enabled"', WRAPPER),
