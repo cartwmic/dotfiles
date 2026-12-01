@@ -404,12 +404,11 @@ class CheckTest(ShxTestCase):
         for kill in range(1, kills + 1):
             # The spinning page's renderer starts after the page is asked for, and how long it takes depends on how busy the machine is. The page says when
             # it is there: it asks for /spinning, once for each try, just before it starts to spin. Only then is there a renderer to kill.
-            for _ in range(300):
-                if server.requests.count("/spinning") >= kill:
-                    break
+            # The wait ends when the page spins or when the run ends (its own render limit bounds it), not after a number of seconds chosen here.
+            while server.requests.count("/spinning") < kill:
+                if run.poll() is not None:
+                    self.fail("the run ended before the page started to spin: %r" % run.stdout.read())
                 time.sleep(0.1)
-            else:
-                self.fail("the page never started to spin")
             killed = 0
             for pid in descendants(run.pid):
                 try:
