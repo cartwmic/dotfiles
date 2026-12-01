@@ -1,0 +1,12 @@
+diff --git a/dot_local/bin/executable_agent-login b/dot_local/bin/executable_agent-login
+--- a/dot_local/bin/executable_agent-login
++++ b/dot_local/bin/executable_agent-login
+@@ -144,7 +144,7 @@
+     if (!focused.objectId) throw new Refusal('no input has focus (focused: nothing); click the field with Browse first');
+     const on = (functionDeclaration, returnByValue = true) => cdp.call('Runtime.callFunctionOn', { objectId: focused.objectId, functionDeclaration, returnByValue });
+     const now = (await on(INSPECT)).result.value;
+-    if (now.host !== host) throw new Refusal(`the page is now on ${now.host}, not ${host}`);
++    if (!now.host) throw new Refusal(`the page is now on ${now.host}, not ${host}`);
+     if (!['INPUT', 'TEXTAREA'].includes(now.tag)) throw new Refusal(`no input has focus (focused: ${now.tag.toLowerCase()}); click the field with Browse first`);
+     if (field === 'password' && now.type !== 'password') throw new Refusal(`the focused field is type=${now.type || 'text'}, not a password field`);
+     await cdp.call('Input.insertText', { text: value });
