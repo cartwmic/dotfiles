@@ -632,9 +632,13 @@ def fake_delete(fake, pods):
     return 0
 '''
 
+# The nodes the fake cluster lists: the homelab's own, as `kubectl get nodes` named them on 2026-12-01 (a test lists others with FAKE_NODES).
+FAKE_NODE_NAMES = " ".join(("cartwmic-g14-wsl", "mac-mini-worker", "omarchy", "ubuntu-server-k8s-agent-1", "ubuntu-server-k8s-agent-2", "ubuntu-server-k8s-agent-3",
+                            "ubuntu-server-k8s-agent-4", "ubuntu-server-k8s-master-1"))
+
 FAKE_SSH = r'''#!/usr/bin/env python3
 import hashlib, json, os, re, shlex, subprocess, sys, time
-''' + FAKE_DELETE + r'''
+''' + FAKE_DELETE + "FAKE_NODE_NAMES = %r\n" % FAKE_NODE_NAMES + r'''
 fake = os.environ["FAKE"]
 # What ssh was asked, apart from the kubectl calls: every argv, and a stand-in for the multiplexed master (ControlMaster=auto makes the ControlPath socket if it
 # is not there; `-O exit` removes it), so a test sees what the client left behind.
@@ -666,6 +670,12 @@ log({"kubectl": a})
 scenario = os.environ.get("FAKE_POD", "ready")
 if a[:2] == ["get", "namespace"]:
     print("namespace/kgate"); sys.exit(0)
+if a[:2] == ["get", "nodes"]:   # the cluster's nodes (FAKE_NODES: a space-separated list instead; FAKE_NODES_FAIL: the read fails)
+    if os.environ.get("FAKE_NODES_FAIL"):
+        sys.stderr.write("Error from server (Forbidden): nodes is forbidden\n"); sys.exit(1)
+    for n in os.environ.get("FAKE_NODES", FAKE_NODE_NAMES).split():
+        print("node/" + n)
+    sys.exit(0)
 if a[0] == "delete":
     sys.exit(fake_delete(fake, a[1:]))
 if a[:2] == ["get", "pods"] and os.environ.get("FAKE_PODS_FAIL"):
@@ -1555,6 +1565,37 @@ class Black(unittest.TestCase):
         done = self.kgate("--node", "ubuntu-server-k8s-agent-3", "--", "true")
         self.assertEqual(done.returncode, 69)
         self.assertIn("excluded", done.stdout)
+
+    def test_a_pin_that_names_no_node_is_refused_with_the_nodes_it_could_name_and_no_pod_is_made(self):
+        done = self.kgate("--node", "agent-2", "--", "true")
+        self.assertEqual(done.returncode, 69, done.stdout)
+        self.assertIn("--node agent-2 is not a node of the cluster", done.stdout)
+        listed = done.stdout.split("a pin can name are: ")[1].split("; exit")[0].split(", ")
+        self.assertEqual(listed, ["cartwmic-g14-wsl", "omarchy", "ubuntu-server-k8s-agent-1", "ubuntu-server-k8s-agent-2"])   # not the excluded or the overflow nodes
+        self.assertFalse(any("manifest" in c or "created" in c for c in self.calls()))
+
+    def test_a_pin_that_names_a_node_of_the_cluster_still_makes_its_pod(self):
+        done = self.kgate("--node", "ubuntu-server-k8s-agent-2", "--", "true")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        pod = [c["manifest"] for c in self.calls() if "manifest" in c][0]["items"][-1]
+        terms = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
+        self.assertIn({"key": "kubernetes.io/hostname", "operator": "In", "values": ["ubuntu-server-k8s-agent-2"]}, terms)
+
+    def test_a_pin_is_read_against_the_cluster_so_a_node_added_later_is_a_valid_pin(self):
+        done = self.kgate("--node", "agent-9", "--", "true", env={"FAKE_NODES": "agent-9 ubuntu-server-k8s-agent-1"})
+        self.assertEqual(done.returncode, 0, done.stdout)
+
+    def test_a_pin_is_refused_when_the_list_of_nodes_cannot_be_read_and_no_pod_is_made(self):
+        for env in ({"FAKE_NODES_FAIL": "1"}, {"FAKE_NODES": " "}):
+            done = self.kgate("--node", "ubuntu-server-k8s-agent-2", "--", "true", env=env)
+            self.assertEqual(done.returncode, 69, done.stdout)
+            self.assertIn("cannot check --node ubuntu-server-k8s-agent-2", done.stdout)
+            self.assertFalse(any("manifest" in c for c in self.calls()))
+
+    def test_a_job_with_no_pin_does_not_read_the_nodes(self):
+        done = self.kgate("--", "true", env={"FAKE_NODES_FAIL": "1"})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertNotIn(["get", "nodes", "-o", "name"], [c.get("kubectl") for c in self.calls()])
 
     def test_no_profile_and_no_image_is_69(self):
         (self.repo / "kgate.toml").unlink()

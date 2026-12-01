@@ -25,7 +25,7 @@ kgate [--profile FILE] [--wait SECONDS] [--cpu N] [--mem SIZE] [--mem-limit SIZE
 - `--profile FILE`: the gate's profile. Default `kgate.toml` at the worktree root. A repo with several gates keeps one profile per gate next to its script and passes `--profile`.
 - `--wait`: how long to wait for the pod to start (default 3600).
 - `--sched-wait`: how long the pod may stay unschedulable before kgate gives up with exit 75 (default 1800; env `KGATE_SCHED_WAIT`, the flag wins). Homelab only. See "When the cluster is full".
-- `--cpu`, `--mem`, `--mem-limit`, `--image`: override the profile. `--mem` sets the memory request, `--mem-limit` the limit (see "Memory: request and limit"). `--node`: pin one node (never an excluded one: see "Nodes kgate never uses"). On the homelab `--cpu` is rounded up to whole 4-CPU slots (see "CPU slots").
+- `--cpu`, `--mem`, `--mem-limit`, `--image`: override the profile. `--mem` sets the memory request, `--mem-limit` the limit (see "Memory: request and limit"). `--node`: pin one node by its full name, as `kubectl get nodes` prints it (`ubuntu-server-k8s-agent-2`, not `agent-2`). kgate reads the node names from the cluster before it makes the pod and refuses a name that is not one (exit 69, no pod), listing the nodes a pin can name; a name that cannot be checked because the list could not be read is refused the same way. Never an excluded node: see "Nodes kgate never uses". On the homelab `--cpu` is rounded up to whole 4-CPU slots (see "CPU slots").
 - CMD runs in the same directory, at the same absolute path, inside the pod.
 - `kgate cancel [--wait SECONDS] JOB_ID` and `kgate cancel --list` stop one job and list the running ones; see "Cancelling a job".
 - `kgate report [--days N] [--repo NAME] [--all] [--json]` summarises the job log and changes nothing; see "Report".
@@ -139,7 +139,7 @@ Every other exit-69 reason (a bad profile, a tree hash or tool version mismatch,
 - Every other exit 69 is not a capacity problem. Report it as it is. Never report it as a Mac run in disguise.
 - The client never falls back to the Mac. A fallback inside the client would make a result's origin ambiguous.
 
-**The limit.** `Unschedulable` means no node can take the pod now. It does not say that no node ever could. A profile bigger than every node gets the same prefix, with `Insufficient memory` or `Insufficient cpu` in the scheduler message, and so does a `--node` that matches no node. The reason alone cannot separate those cases from a full cluster, so the caller's fit check does.
+**The limit.** `Unschedulable` means no node can take the pod now. It does not say that no node ever could. A profile bigger than every node gets the same prefix, with `Insufficient memory` or `Insufficient cpu` in the scheduler message. The reason alone cannot separate that from a full cluster, so the caller's fit check does. A `--node` that matches no node never gets this far: kgate refuses it before it makes the pod (a pod pinned to a name that is no node waits for ever and holds its CPU in the quota: two pods pinned to `agent-2` did this on 2026-12-01).
 
 ## The coordinator's pause
 
