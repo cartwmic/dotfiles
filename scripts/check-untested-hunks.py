@@ -24,7 +24,7 @@ parents only), in any paragraph, with the script's path (or its file name) befor
 The declaration excuses the hunks that commit already holds, not later changes to the script: a later hunk needs its own line. A
 declared hunk passes and is printed, so the CI log and the reviewer see each one.
 
-A Python script is a .py file or a file whose first line is a python shebang. Tests are chosen by name: the test files (test_*.py,
+A Python script is a .py file, a .py.tmpl file (a chezmoi template of one: it is rendered for the work profile, the one that holds the whole file, before it is compared) or a file whose first line is a python shebang. Tests are chosen by name: the test files (test_*.py,
 *_test.py) that mention the script's file name as a whole word, with or without chezmoi's source prefixes and without ".tmpl" or ".py"
 (`kgate` or `executable_kgate.tmpl`).
 A changed script that no test mentions, or whose tests fail, all skip or hang (see TIMEOUT) before anything is undone, prints NOT CHECKED
@@ -94,8 +94,21 @@ def strip_docstrings(tree):
     return tree
 
 
-def shape(text):
-    """The syntax tree of Python text without docstrings, as a string; None when it does not parse."""
+def rendered(path, text):
+    """`text` as it is to be parsed: a chezmoi template of a Python script (`*.py.tmpl`) is rendered first, for the work profile, which
+    holds the whole file (a profile gate only ever leaves lines out). None when the template does not render."""
+    if not path.endswith(".py.tmpl"):
+        return text
+    done = subprocess.run(["chezmoi", "execute-template", "--override-data", '{"profile": "axon-work-computer"}'], input=text,
+                          capture_output=True, text=True)
+    return done.stdout if done.returncode == 0 else None
+
+
+def shape(text, path=""):
+    """The syntax tree of Python text without docstrings, as a string; None when it does not parse (or, for a template, render)."""
+    text = rendered(path, text)
+    if text is None:
+        return None
     try:
         return ast.dump(strip_docstrings(ast.parse(text)))
     except (SyntaxError, ValueError, RecursionError):
@@ -124,13 +137,13 @@ def name_pattern(path):
 
 
 def is_python(path, text):
-    return path.endswith(".py") or re.match(r"#!.*\bpython", text) is not None
+    return path.endswith((".py", ".py.tmpl")) or re.match(r"#!.*\bpython", text) is not None
 
 
 def python_by_path_or_shebang(rev, path):
     """Is the file at `rev` a Python script: its name ends in .py, or its first line is a python shebang. A path that is not .py has its
     blob read as bytes to get that line; it is never decoded or parsed."""
-    if path.endswith(".py"):
+    if path.endswith((".py", ".py.tmpl")):
         return True
     done = subprocess.run(["git", "cat-file", "blob", "%s:%s" % (rev, path)], capture_output=True)
     return done.returncode == 0 and re.match(rb"#!.*\bpython", done.stdout.split(b"\n", 1)[0]) is not None
@@ -256,7 +269,7 @@ def code_hunks(merge_base, head):
         if is_test_file(path) or not lines:
             continue
         after[path] = "".join(line + "\n" for line in lines)
-        if shape(after[path]) != shape(""):
+        if shape(after[path], path) != shape("", path):
             out.append((path, ([], lines, 1, len(lines))))
             new.add(path)
     for path, removed, added, start, count in hunks(patch):
@@ -269,8 +282,8 @@ def code_hunks(merge_base, head):
         if not is_python(path, after[path]):
             continue
         hunk = (removed, added, start, count)
-        before = shape(undo(after[path], *hunk))
-        if before is None or before != shape(after[path]):
+        before = shape(undo(after[path], *hunk), path)
+        if before is None or before != shape(after[path], path):
             out.append((path, hunk))
     return out, new
 
