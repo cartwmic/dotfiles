@@ -356,77 +356,98 @@ PASS, REFUSED, NOT_RUN = "pass", "refused", "not-run"
 REFUSED_EXIT = 10  # `--sweep-only` exits with this when a finished search found lines the change owns; every other failure exits 2
 
 
+class Verdict:
+    """How a sweep ended: the exit `code`, the one log line (`outcome` and `fields`; outcome None is a finding with no sweep, which has nothing
+    to log) and the `lines` for stderr. sweep_verdict only builds these; check_sweep alone writes the line and prints, so every way out
+    leaves exactly one line and a new way out cannot skip it (a test holds sweep_verdict to that, by reading its source)."""
+
+    def __init__(self, code, outcome, lines, fields):
+        self.code, self.outcome, self.lines, self.fields = code, outcome, lines, fields
+
+
+def verdict(code, outcome, lines=(), **fields):
+    return Verdict(code, outcome, list(lines), fields)
+
+
+def not_run(where, log_id, head, reason):
+    """The sweep could not run (or could not be read): nothing is refused, and the line says why."""
+    return verdict(NOT_RUN, "sweep-not-run", ["disposition-check: %s: finding %s: the sweep could not run, so nothing is refused: %s" % (where, log_id, reason)],
+                   head=head, reason=reason)
+
+
 def check_sweep(repo, item_dir, log_id, where, resolve, find_base=None):
     """PASS (nothing to run, or no line the change is responsible for), REFUSED (a finished search found lines it owns) or NOT_RUN (the
-    search could not run, printed and logged as sweep-not-run). resolve() gives (head, base, why): it runs only once there is a sweep to run
-    and the break-glass is not set, since it may ask GitHub. find_base(head) gives (base, why) when resolve gave no base (the default reads the local origin/HEAD, main or master; `--sweep-only` asks the pull request). A sweep with scope `change` (the default) refuses only lines in files the change's
-    diff touches; lines elsewhere were there before the change and are reported, not refused (a problem that predates a change is a follow-up).
-    scope `repo` is for a change that makes the old form wrong wherever it stands: every line refuses."""
+    search could not run, or the sweep could not be read: logged as sweep-not-run with the reason). resolve() gives (head, base, why): it runs
+    only once there is a sweep to run and the break-glass is not set, since it may ask GitHub. find_base(head) gives (base, why) when resolve gave
+    no base (the default reads the local origin/HEAD, main or master; `--sweep-only` asks the pull request). A sweep with scope `change` (the
+    default) refuses only lines in files the change's diff touches; lines elsewhere were there before the change and are reported, not refused
+    (a problem that predates a change is a follow-up). scope `repo` is for a change that makes the old form wrong wherever it stands: every line refuses.
+    This is the only place a sweep writes its log line and prints: sweep_verdict decides, this reports, once."""
     item = os.path.basename(os.path.abspath(item_dir))
     try:
-        sweep, warn = sweep_of(item_dir, log_id)
-        if warn:
-            print("disposition-check: warning: %s" % warn, file=sys.stderr)
-        if sweep is None:
-            return PASS
-        if os.environ.get("DISPOSITION_CHECK_SWEEP", "").strip().lower() == "off":
-            write_log(outcome="sweep-skipped", item=item, finding=log_id, reason="DISPOSITION_CHECK_SWEEP=off")
-            print("disposition-check: %s: finding %s: DISPOSITION_CHECK_SWEEP=off, so its sweep is skipped (logged as sweep-skipped)" % (where, log_id), file=sys.stderr)
-            return PASS
-        head, base, why = resolve()
-        if why:
-            return not_run(item, log_id, where, head, why)
-        hits, error = run_sweep(repo, head, sweep)
-        if error:
-            return not_run(item, log_id, where, head, error)
-        described, error, described_state = run_description_sweep(item_dir, head, sweep)
-        if error:
-            return not_run(item, log_id, where, head, error)
-        outside = []
-        if sweep["scope"] == "change" and hits:
-            if not base:
-                base, why = (find_base or (lambda h: default_base(repo, h)))(head)
-                if why:
-                    return not_run(item, log_id, where, head, why)
-            touched = git(repo, "diff", "--name-only", base, head)
-            if touched.returncode != 0:
-                return not_run(item, log_id, where, head, "git diff failed: %s" % touched.stderr.strip())
-            files = set(touched.stdout.splitlines())
-            outside = [h for h in hits if hit_path(h, head) not in files]
-            hits = [h for h in hits if hit_path(h, head) in files]
+        done = sweep_verdict(repo, item_dir, log_id, where, resolve, find_base)
     except Exception as e:  # a crash must never read as a refusal
-        return not_run(item, log_id, where, "", "%s: %s" % (type(e).__name__, e))
+        done = not_run(where, log_id, "", "%s: %s" % (type(e).__name__, e))
+    if done.outcome:
+        write_log(outcome=done.outcome, item=item, finding=log_id, **done.fields)
+    for line in done.lines:
+        print(line, file=sys.stderr)
+    return done.code
+
+
+def sweep_verdict(repo, item_dir, log_id, where, resolve, find_base):
+    """Decide how the sweep of one finding ends. Every `return` here is a `verdict(...)` or `not_run(...)`: no log line and no print is made in
+    this function, and no exit, so none can be skipped or doubled (tests/disposition-check reads this source to hold it)."""
+    sweep, warn = sweep_of(item_dir, log_id)
+    if warn:  # a sweep that is there but cannot be read is a sweep that could not run, not a pass
+        return not_run(where, log_id, "", warn)
+    if sweep is None:
+        return verdict(PASS, None)
+    if os.environ.get("DISPOSITION_CHECK_SWEEP", "").strip().lower() == "off":
+        return verdict(PASS, "sweep-skipped", ["disposition-check: %s: finding %s: DISPOSITION_CHECK_SWEEP=off, so its sweep is skipped (logged as sweep-skipped)" % (where, log_id)],
+                       reason="DISPOSITION_CHECK_SWEEP=off")
+    head, base, why = resolve()
+    if why:
+        return not_run(where, log_id, head, why)
+    hits, error = run_sweep(repo, head, sweep)
+    if error:
+        return not_run(where, log_id, head, error)
+    described, error, described_state = run_description_sweep(item_dir, head, sweep)
+    if error:
+        return not_run(where, log_id, head, error)
+    outside = []
+    if sweep["scope"] == "change" and hits:
+        if not base:
+            base, why = (find_base or (lambda h: default_base(repo, h)))(head)
+            if why:
+                return not_run(where, log_id, head, why)
+        touched = git(repo, "diff", "--name-only", base, head)
+        if touched.returncode != 0:
+            return not_run(where, log_id, head, "git diff failed: %s" % touched.stderr.strip())
+        files = set(touched.stdout.splitlines())
+        outside = [h for h in hits if hit_path(h, head) not in files]
+        hits = [h for h in hits if hit_path(h, head) in files]
+    lines = []
     if outside:
-        print("disposition-check: %s: finding %s: %d more line(s) match in files this change does not touch; they were there before it, so they are reported, not refused:"
-              % (where, log_id, len(outside)), file=sys.stderr)
-        for line in outside[:5]:
-            print("  " + line.partition(":")[2], file=sys.stderr)
+        lines.append("disposition-check: %s: finding %s: %d more line(s) match in files this change does not touch; they were there before it, so they are reported, not refused:"
+                     % (where, log_id, len(outside)))
+        lines += ["  " + line.partition(":")[2] for line in outside[:5]]
     # the log keeps the repo's count and the description's apart: counted together, a refusal over the description alone would look like a repo hit
-    fields = dict(item=item, finding=log_id, head=head, pattern=sweep["pattern"], outside=len(outside),
-                  description=described_state, description_hits=len(described))
+    fields = dict(head=head, pattern=sweep["pattern"], outside=len(outside), description=described_state, description_hits=len(described))
     if not hits and not described:
-        write_log(outcome="sweep-pass", **fields)
-        return PASS
-    write_log(outcome="sweep-refused", hits=len(hits), **fields)
+        return verdict(PASS, "sweep-pass", lines, **fields)
     found = hits + described  # the description's own lines always count
-    print("disposition-check: %s: finding %s is fixed, but its sweep still finds %d line(s) at %s%s" % (
-        where, log_id, len(found), head[:12], " (%d in files, %d in the description)" % (len(hits), len(described)) if described else ""), file=sys.stderr)
-    for line in found[:10]:
-        print("  " + line.partition(":")[2], file=sys.stderr)
+    lines.append("disposition-check: %s: finding %s is fixed, but its sweep still finds %d line(s) at %s%s" % (
+        where, log_id, len(found), head[:12], " (%d in files, %d in the description)" % (len(hits), len(described)) if described else ""))
+    lines += ["  " + line.partition(":")[2] for line in found[:10]]
     if len(found) > 10:
-        print("  ... and %d more" % (len(found) - 10), file=sys.stderr)
-    print("  the reviewer's search for the whole class: %s" % sweep_command(head, sweep), file=sys.stderr)
+        lines.append("  ... and %d more" % (len(found) - 10))
+    lines.append("  the reviewer's search for the whole class: %s" % sweep_command(head, sweep))
     if described:
-        print("  %d of them are in the PR description's source, %s: change the description with pr-open --edit, not gh pr edit" % (len(described), os.path.join(item_dir, "body.src.md")), file=sys.stderr)
+        lines.append("  %d of them are in the PR description's source, %s: change the description with pr-open --edit, not gh pr edit" % (len(described), os.path.join(item_dir, "body.src.md")))
     where_to_fix = "in the files this change touches" if sweep["scope"] == "change" else "in any file (the sweep's scope is repo)"
-    print("  fix every line it finds %s, then record the disposition (the fix covers the class, not only the lines the finding named)" % where_to_fix, file=sys.stderr)
-    return REFUSED
-
-
-def not_run(item, log_id, where, head, reason):
-    write_log(outcome="sweep-not-run", item=item, finding=log_id, head=head, reason=reason)
-    print("disposition-check: %s: finding %s: the sweep could not run, so nothing is refused: %s" % (where, log_id, reason), file=sys.stderr)
-    return NOT_RUN
+    lines.append("  fix every line it finds %s, then record the disposition (the fix covers the class, not only the lines the finding named)" % where_to_fix)
+    return verdict(REFUSED, "sweep-refused", lines, hits=len(hits), **fields)
 
 
 def item_of(path):
