@@ -537,11 +537,10 @@ class Walk:
         (the home), and for a `pushd` or `popd` that names none."""
         name, rest = _base(words[0]), _strip_redirects(words[1:])[0]
         if name in ("builtin", "command"):
-            rest = [w for w in rest if w != "--"]
-            while rest and rest[0].startswith("-") and rest[0] != "-":
-                if rest[0] in ("-v", "-V"):
-                    return None  # it only describes the command
-                rest = rest[1:]
+            read = normalise([("command", "")], rest, until_positional=True)
+            if read.has("v") or read.has("V"):
+                return None  # it only describes the command
+            rest = read.positional + read.tail
             if not rest or _base(rest[0]) not in ("cd", "pushd", "popd"):
                 return None
             name, rest = _base(rest[0]), rest[1:]
@@ -789,6 +788,7 @@ FLAG_ROWS = {
     ("public-text-check", ""): "repo=,title=,file=,commits=,git-dir=,pr=,caller=,visibility,help",  # a python script: long flags only
     ("pr", "merge"): "admin,A:author-email=,auto,b:body=,F:body-file=,d:delete-branch,disable-auto,match-head-commit=,m:merge,r:rebase,s:squash,t:subject=,h:help,R:repo=",
     ("api", ""): "allow-escape-sequences,cache=,F:field=,H:header=,hostname=,i:include,input=,q:jq=,X:method=,paginate,p:preview=,f:raw-field=,silent,slurp,t:template=,verbose,h:help",
+    ("command", ""): "p:,v:,V:",  # the shell builtin `command`; `builtin` takes none. Read for `command cd` (`_cd`): -v and -V only describe the command
     ("pr-body-check", ""): "body-file=,claims-out=,commits-file=,diff-file=,files-file=,head=,pr=,repo=,base=,skip-intent-review,title=,owner-approved=",  # a node script: long flags only (node parseArgs)
     ("git", ""): "C:=,c:=,git-dir=,work-tree=,namespace=,super-prefix=,config-env=,exec-path?,html-path,man-path,info-path,p:paginate,P:no-pager,no-replace-objects,bare,"
                  "literal-pathspecs,glob-pathspecs,noglob-pathspecs,icase-pathspecs,no-optional-locks,no-lazy-fetch,list-cmds=,v:version,h:help",
