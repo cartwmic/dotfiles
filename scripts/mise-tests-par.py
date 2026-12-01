@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Run the macOS suites of job `mise-tests` at once, one unittest process per command line on stdin, MISE_TESTS_JOBS at a time (default: the CPUs; most of these tests wait, so the job sets more).
+
+usage: scripts/mise-tests-par.py < commands.txt      one shell command per line, slowest first (a worker takes the next line when it is free)
+Prints each command's whole output as one group when it ends, then a table (seconds, exit code). Exits 1 if any command exited non-zero.
+Each suite already keeps its state in its own scratch HOME or temp dir, so the suites do not share anything on disk.
+"""
+import concurrent.futures as cf
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+
+TIME = shutil.which("time") if os.path.exists("/usr/bin/time") else None
+
+
+def run(cmd):
+    """Returns (command, exit code, seconds, output, CPU seconds or None). /usr/bin/time -p adds the CPU line at the end of the output."""
+    t = time.time()
+    argv = [TIME, "-p", "sh", "-c", cmd] if TIME else cmd
+    p = subprocess.run(argv, shell=not TIME, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    out, cpu = p.stdout, None
+    m = re.search(r"^user ([\d.]+)\nsys ([\d.]+)\n\Z", out, re.M)
+    if m:
+        cpu = float(m.group(1)) + float(m.group(2))
+        out = out[:m.start()]
+    return cmd, p.returncode, time.time() - t, out, cpu
+
+
+def main():
+    cmds = [line.strip() for line in sys.stdin if line.strip()]
+    jobs = int(os.environ.get("MISE_TESTS_JOBS") or os.cpu_count() or 2)
+    t0 = time.time()
+    rows = []
+    with cf.ThreadPoolExecutor(jobs) as ex:
+        futs = [ex.submit(run, c) for c in cmds]
+        for f in cf.as_completed(futs):
+            cmd, rc, secs, out, cpu = f.result()
+            print("::group::%s (exit %d, %.0f s, cpu %s s)" % (cmd, rc, secs, "?" if cpu is None else "%.0f" % cpu))
+            print(out, end="" if out.endswith("\n") else "\n")
+            print("::endgroup::", flush=True)
+            rows.append((secs, rc, cmd, cpu))
+    total = sum(r[3] or 0 for r in rows)
+    print("--- %d commands, %d at a time, %.0f s wall, %.0f cpu-s" % (len(cmds), jobs, time.time() - t0, total))
+    for secs, rc, cmd, cpu in sorted(rows, reverse=True):
+        print("%6.0f s  cpu %5s  exit %d  %s" % (secs, "?" if cpu is None else "%.0f" % cpu, rc, cmd))
+    sys.exit(1 if any(r[1] for r in rows) else 0)
+
+
+main()

@@ -11,7 +11,8 @@ import threading
 import time
 import unittest
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -130,7 +131,8 @@ class LoginFillTest(unittest.TestCase):
             def log_message(self, *a):
                 pass
 
-        cls.http = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        # ThreadingTCPServer, not ThreadingHTTPServer: HTTPServer.server_bind calls getfqdn(), which stalls ~35 s on the macOS runner.
+        cls.http = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
         cls.port = cls.http.server_address[1]
         threading.Thread(target=cls.http.serve_forever, daemon=True).start()
         cls.profile = tempfile.mkdtemp(prefix="agent-login-test-")

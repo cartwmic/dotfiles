@@ -34,6 +34,24 @@ assert re.fullmatch(r"http://[^/]+/v1/metrics", DEFAULT_ENDPOINT), "the template
 WORK = "axon-work-computer"
 
 
+_RENDER_SOURCE = None
+
+
+def render_source():
+    """A source dir for execute-template: links to the templates, the data and every top-level directory, none of the repo's
+    top-level files (scripts, externals, ignore lists). chezmoi reads the whole source state on every call; this one reads
+    less (126 -> 90 ms a render on a dev machine, ~290 renders here) and renders the same bytes. Made once per process."""
+    global _RENDER_SOURCE
+    if _RENDER_SOURCE is None:
+        tmp = tempfile.TemporaryDirectory(prefix="agent-events-src.")
+        root = Path(tmp.name)
+        for p in REPO.iterdir():
+            if p.name in (".chezmoitemplates", ".chezmoidata.toml") or (p.is_dir() and not p.name.startswith(".")):
+                (root / p.name).symlink_to(p)
+        _RENDER_SOURCE = (tmp, root)
+    return _RENDER_SOURCE[1]
+
+
 class Chezmoi:
     """chezmoi against the repo's source copy (tests/support/source_tree.py: downloads nothing) with a minimal config (no hooks), extra local data as YAML lines, and a throwaway HOME."""
 
@@ -48,8 +66,8 @@ class Chezmoi:
     def set(self, profile="personal", data=""):
         self.cfg.write_text("data:\n  profile: %s\n%s" % (profile, "".join("  %s\n" % l for l in data.splitlines())))
 
-    def run(self, *args, stdin=None, check=True):
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(self.cfg), "--config-format", "yaml",
+    def run(self, *args, stdin=None, check=True, source=None):
+        r = subprocess.run(["chezmoi", "--source", str(source or source_tree.source()), "--config", str(self.cfg), "--config-format", "yaml",
                             "--destination", str(self.home), "--no-tty", *args],
                            input=stdin, capture_output=True, text=True, env=self.env, timeout=120)
         if check and r.returncode:
@@ -57,7 +75,7 @@ class Chezmoi:
         return r
 
     def render(self, path, check=True):
-        return self.run("execute-template", stdin=path.read_text(), check=check)
+        return self.run("execute-template", stdin=path.read_text(), check=check, source=render_source())
 
     def managed(self):
         return set(self.run("managed", "--include", "files,scripts").stdout.split())
