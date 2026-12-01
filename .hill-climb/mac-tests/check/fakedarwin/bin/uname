@@ -1,0 +1,3 @@
+#!/bin/sh
+# Linux validation aid only: say Darwin.
+case "${1-}" in -s|"") echo Darwin;; *) exec /usr/bin/uname "$@";; esac

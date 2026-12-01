@@ -1,0 +1,12 @@
+diff --git a/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py b/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
+--- a/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
++++ b/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
+@@ -46,7 +46,7 @@
+ BOT_VERBS = {
+     "sonarr": ("lookup", "add", "monitor", "episodes", "episode-search"),
+     "radarr": ("lookup", "add", "monitor"),
+-    "readarr": ("lookup", "add", "kindle"),
++    "readarr": ("lookup", "add"),
+     "queue": None,
+     "download": ("status",),
+     "jellyfin": ("search",),
