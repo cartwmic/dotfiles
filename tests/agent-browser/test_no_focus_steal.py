@@ -27,7 +27,8 @@ import threading
 import time
 import unittest
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -182,7 +183,8 @@ class NoFocusSteal(unittest.TestCase):
             def log_message(self, *a):
                 pass
 
-        cls.http = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        # ThreadingTCPServer, not ThreadingHTTPServer: HTTPServer.server_bind calls getfqdn(), which stalls ~35 s on the macOS runner.
+        cls.http = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
         threading.Thread(target=cls.http.serve_forever, daemon=True).start()
         cls.base = "http://127.0.0.1:%d/" % cls.http.server_address[1]
         # Evidence that the launch itself made the first window (form b creates it over CDP), taken before the first
