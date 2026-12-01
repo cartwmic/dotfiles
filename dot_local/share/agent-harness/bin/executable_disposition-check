@@ -2,6 +2,7 @@
 """disposition-check: a fixed review disposition names where the fix lives, and the name can be checked.
 
 usage: disposition-check [--head SHA] [--base SHA] [--repo DIR] [--log FILE | --no-log] FILE [FILE ...]
+       disposition-check --sweep-only --item-dir DIR --finding LOGID --head SHA [--repo DIR] [--log FILE | --no-log]
 
 A review finding whose fix is an artifact outside the diff (a tracker ticket, a doc, a config change
 elsewhere) was once marked fixed with only a commit sha: the log looked fixed while nothing in it could
@@ -45,17 +46,34 @@ checked; review flows always pass --head and --base. --repo is the checkout to r
 checked. Exit 0 every fixed disposition can be checked; 1 one cannot (each is named); 2 bad arguments, an
 unreadable file, or git failed.
 
+The sweep. A fix for a finding is judged against the finding's words, and a finding that names the places the reviewer
+happened to see gets a fix for those places only: the next round finds the rest (a docs finding that named three files
+was fixed in three files and 50 more test docstrings kept the same text). A finding about text that can recur (a phrase,
+a command form, a stale claim) therefore carries a `sweep` in the reviewer's saved return (findings-contract.md): a
+`git grep` pattern for the CLASS, with pathspecs, that has no match once the finding is fixed. For each finding whose
+latest disposition is fixed, this check runs that search at --head and refuses the disposition while any line matches.
+The search is read from `round-N/findings.json` beside the log (the finding's log id `rN.<id>` names the round and the
+raw id). It needs --head, so a run without one skips it. A finding with no sweep, or a sweep that is not in the shape
+below, is not swept (the malformed one is warned about). `git grep -n -E <pattern> <head> -- <paths>` is the whole search.
+--sweep-only checks one finding at one head, with no log: the form `agent-traces review record disposition --outcome fixed`
+runs before the record is written (dot_local/bin/executable_agent-traces.tmpl), so a fix that leaves the class behind is
+refused when it is claimed, not a review round later. DISPOSITION_CHECK_SWEEP=off skips the search (a break-glass for a
+sweep that is itself wrong: name why in the disposition's reason or artifact); each skip is logged.
+
 Log: every disposition the check passes by mapping a sha that is no longer reachable from the head (with `via`: patch-id or
 content, and for patch-id the `carrier` commit), and every
 fixed disposition it refuses, appends one JSON line to ${XDG_STATE_HOME:-~/.local/state}/disposition-check/log.jsonl
 (--log FILE or DISPOSITION_CHECK_LOG names another; --no-log writes none; a write that fails never changes the
 result). The line holds the time, the outcome (mapped-pass or refused), the item (the folder of the review log),
 the finding, the sha, the head and base, and for a refusal the reason. Counting the two outcomes, and the two `via` values,
-in that file is the measure of the mapping. It is the same log convention as known-limits-check, the other check in this folder.
+in that file is the measure of the mapping. A sweep adds one line per finding it ran: outcome sweep-refused (with the
+number of matching lines) or sweep-pass, and sweep-skipped for the break-glass; counting sweep-refused against
+sweep-pass is the measure of how often a fix left the class behind. It is the same log convention as known-limits-check, the other check in this folder.
 """
 import datetime
 import json
 import os
+import shlex
 import subprocess
 import sys
 
@@ -165,6 +183,75 @@ def write_log(**fields):
         pass
 
 
+def sweep_of(item_dir, log_id):
+    """(sweep, why): the reviewer's `sweep` for the finding with this log id, read from <item_dir>/round-N/findings.json.
+    sweep is {"pattern": str, "paths": [str, ...]} or None; why is a warning when a sweep is present but not usable, else ''.
+    The log id is `r<N>.<raw id>`: N names the round folder, and the raw id is what the return calls the finding."""
+    head, dot, raw = log_id.partition(".")
+    if not dot or not head.startswith("r") or not head[1:].isdigit():
+        return None, ""
+    path = os.path.join(item_dir, "round-%s" % head[1:], "findings.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            ret = json.load(f)
+    except (OSError, ValueError):
+        return None, ""
+    found = ret.get("findings") if isinstance(ret, dict) else None
+    for finding in found if isinstance(found, list) else []:
+        if not isinstance(finding, dict) or finding.get("id") != raw or "sweep" not in finding:
+            continue
+        sweep = finding["sweep"]
+        paths = sweep.get("paths", []) if isinstance(sweep, dict) else None
+        if (not isinstance(sweep, dict) or not isinstance(sweep.get("pattern"), str) or not sweep["pattern"].strip()
+                or not isinstance(paths, list) or not all(isinstance(p, str) and p for p in paths)):
+            return None, "the sweep of %s in %s is not {\"pattern\": <non-blank string>, \"paths\": [<pathspec>, ...]}, so it is not run" % (log_id, path)
+        return {"pattern": sweep["pattern"], "paths": paths}, ""
+    return None, ""
+
+
+def run_sweep(repo, head, sweep):
+    """(hits, error): the lines `git grep -n -E <pattern> <head> -- <paths>` finds at head. A search that finds nothing is the pass."""
+    done = git(repo, "grep", "-n", "-E", "-e", sweep["pattern"], head, "--", *sweep["paths"])
+    if done.returncode == 0:
+        return [line for line in done.stdout.splitlines() if line], ""
+    if done.returncode == 1:
+        return [], ""
+    return [], "git grep failed: %s" % (done.stderr.strip() or "exit %d" % done.returncode)
+
+
+def sweep_command(head, sweep):
+    return shlex.join(["git", "grep", "-n", "-E", "-e", sweep["pattern"], head[:12], "--"] + sweep["paths"])
+
+
+def check_sweep(repo, head, item_dir, log_id, where):
+    """0 pass or nothing to run, 1 the class is still there, 2 the search could not run. Prints the hits it finds."""
+    if os.environ.get("DISPOSITION_CHECK_SWEEP", "").strip().lower() == "off":
+        write_log(outcome="sweep-skipped", item=os.path.basename(os.path.abspath(item_dir)), finding=log_id, head=head)
+        return 0
+    sweep, warn = sweep_of(item_dir, log_id)
+    if warn:
+        print("disposition-check: warning: %s" % warn, file=sys.stderr)
+    if sweep is None:
+        return 0
+    hits, error = run_sweep(repo, head, sweep)
+    item = os.path.basename(os.path.abspath(item_dir))
+    if error:
+        print("disposition-check: %s: finding %s: the sweep could not run: %s" % (where, log_id, error), file=sys.stderr)
+        return 2
+    if not hits:
+        write_log(outcome="sweep-pass", item=item, finding=log_id, head=head, pattern=sweep["pattern"])
+        return 0
+    write_log(outcome="sweep-refused", item=item, finding=log_id, head=head, pattern=sweep["pattern"], hits=len(hits))
+    print("disposition-check: %s: finding %s is fixed, but its sweep still finds %d line(s) at %s" % (where, log_id, len(hits), head[:12]), file=sys.stderr)
+    for line in hits[:10]:
+        print("  " + line.partition(":")[2], file=sys.stderr)
+    if len(hits) > 10:
+        print("  ... and %d more" % (len(hits) - 10), file=sys.stderr)
+    print("  the reviewer's search for the whole class: %s" % sweep_command(head, sweep), file=sys.stderr)
+    print("  fix every line it finds, then record the disposition (the fix covers the class, not only the lines the finding named)", file=sys.stderr)
+    return 1
+
+
 def item_of(path):
     """The review item a log belongs to: the folder holding findings.jsonl (empty for stdin)."""
     return "" if path == "-" else os.path.basename(os.path.dirname(os.path.abspath(path)))
@@ -175,10 +262,23 @@ def main(argv):
     base = None
     repo = "."
     files = []
+    sweep_only = False
+    item_dir = None
+    finding = None
     args = list(argv)
     while args:
         a = args.pop(0)
-        if a == "--head":
+        if a == "--sweep-only":
+            sweep_only = True
+        elif a == "--item-dir":
+            if not args:
+                usage("--item-dir needs a directory")
+            item_dir = args.pop(0)
+        elif a == "--finding":
+            if not args:
+                usage("--finding needs a finding log id")
+            finding = args.pop(0)
+        elif a == "--head":
             if not args:
                 usage("--head needs a commit sha")
             head = args.pop(0)
@@ -209,7 +309,10 @@ def main(argv):
             return 0
         else:
             files.append(a)
-    if not files:
+    if sweep_only:
+        if files or item_dir is None or finding is None or head is None:
+            usage("--sweep-only takes --item-dir, --finding and --head, and no review log")
+    elif not files:
         usage("no review log given")
     if head is not None:
         done = git(repo, "rev-parse", "--verify", head + "^{commit}")
@@ -223,6 +326,9 @@ def main(argv):
             print("disposition-check: cannot resolve base %s in %s: %s" % (base, repo, done.stderr.strip()), file=sys.stderr)
             return 2
         base = done.stdout.strip()
+
+    if sweep_only:
+        return check_sweep(repo, head, item_dir, finding, "%s:%s" % (item_dir, finding))
 
     bad = 0
     for path in files:
@@ -259,6 +365,10 @@ def main(argv):
             artifact = rec.get("artifact", "")
             sha = sha.strip() if isinstance(sha, str) else ""
             artifact = artifact.strip() if isinstance(artifact, str) else ""
+            if head is not None and item_of(path):
+                swept = check_sweep(repo, head, os.path.dirname(os.path.abspath(path)), fid, where)
+                if swept:
+                    bad += 1
             if artifact:
                 continue
             if not sha:
@@ -282,14 +392,14 @@ def main(argv):
                 print("  the fix is not in this diff: record the sha of the commit in base..head that carries it, or the artifact that does (a ticket key, a doc path or a config location)", file=sys.stderr)
 
     if bad:
-        print("disposition-check: FAIL: %d fixed disposition(s) cannot be checked" % bad, file=sys.stderr)
+        print("disposition-check: FAIL: %d fixed disposition(s) cannot be checked or leave their sweep matching" % bad, file=sys.stderr)
         return 1
     print("disposition-check: OK")
     return 0
 
 
 def usage(why):
-    print("disposition-check: %s\nusage: disposition-check [--head SHA] [--base SHA] [--repo DIR] [--log FILE | --no-log] FILE [FILE ...]" % why, file=sys.stderr)
+    print("disposition-check: %s\nusage: disposition-check [--head SHA] [--base SHA] [--repo DIR] [--log FILE | --no-log] FILE [FILE ...]\n       disposition-check --sweep-only --item-dir DIR --finding LOGID --head SHA [--repo DIR]" % why, file=sys.stderr)
     raise SystemExit(2)
 
 

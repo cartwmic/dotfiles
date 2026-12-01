@@ -31,25 +31,8 @@ def disposition(fid, **kw):
     return json.dumps(rec)
 
 
-class DispositionCheck(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp()
-        self.runlog = str(Path(self.tmp) / "run-log" / "log.jsonl")
-        self.repo = Path(self.tmp) / "repo"
-        self.repo.mkdir()
-        self.git("init", "-q", ".")
-        self.git("config", "user.email", "test@example.invalid")
-        self.git("config", "user.name", "test")
-        (self.repo / "f").write_text("root\n")
-        self.git("add", "f")
-        self.git("commit", "-qm", "root")
-        self.root = self.git("rev-parse", "HEAD").stdout.strip()
-        (self.repo / "f").write_text("base\n")
-        self.git("commit", "-qam", "base")
-        self.base = self.git("rev-parse", "HEAD").stdout.strip()
-        (self.repo / "f").write_text("head\n")
-        self.git("commit", "-qam", "fix")
-        self.head = self.git("rev-parse", "HEAD").stdout.strip()
+class Scratch(unittest.TestCase):
+    """A scratch folder, a git repo in it, and the check run against it."""
 
     def tearDown(self):
         import shutil
@@ -73,6 +56,28 @@ class DispositionCheck(unittest.TestCase):
     def run_records(self):
         p = Path(self.runlog)
         return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+
+class DispositionCheck(Scratch):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.runlog = str(Path(self.tmp) / "run-log" / "log.jsonl")
+        self.repo = Path(self.tmp) / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", ".")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "test")
+        (self.repo / "f").write_text("root\n")
+        self.git("add", "f")
+        self.git("commit", "-qm", "root")
+        self.root = self.git("rev-parse", "HEAD").stdout.strip()
+        (self.repo / "f").write_text("base\n")
+        self.git("commit", "-qam", "base")
+        self.base = self.git("rev-parse", "HEAD").stdout.strip()
+        (self.repo / "f").write_text("head\n")
+        self.git("commit", "-qam", "fix")
+        self.head = self.git("rev-parse", "HEAD").stdout.strip()
+
 
     def test_the_past_mistake_fails_a_sha_outside_the_change(self):
         log = self.log(disposition("r1.f1", sha=OUTSIDE))
@@ -492,6 +497,125 @@ class DispositionCheck(unittest.TestCase):
     def test_usage_errors_exit_2(self):
         self.assertEqual(self.run_check().returncode, 2)
         self.assertEqual(self.run_check("--repo", "/nonexistent", "--head", self.head, "x.jsonl").returncode, 2)
+
+
+class Sweep(Scratch):
+    """A finding that names three files was fixed in those three files while fifty more kept the same text (the class the
+    sweep covers). The reviewer's saved return holds the search for the whole class; the check runs it at the head."""
+
+    OLD = "tool --legacy-run tests/x"
+    NEW = "tool tests/x/test_a.py"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.runlog = str(Path(self.tmp) / "run-log" / "log.jsonl")
+        self.repo = Path(self.tmp) / "repo"
+        (self.repo / "docs").mkdir(parents=True)
+        (self.repo / "tests/x").mkdir(parents=True)
+        self.git("init", "-q", ".")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "test")
+        (self.repo / "docs/a.md").write_text("run: %s\n" % self.OLD)
+        (self.repo / "tests/x/test_a.py").write_text('"""Run: %s"""\n' % self.OLD)
+        (self.repo / "tests/x/guard.py").write_text('REFUSED = "%s"\n' % self.OLD)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+        self.base = self.git("rev-parse", "HEAD").stdout.strip()
+        # the fix covers the file the finding named, not the class
+        (self.repo / "docs/a.md").write_text("run: %s\n" % self.NEW)
+        self.git("commit", "-qam", "fix the named doc")
+        self.partial = self.git("rev-parse", "HEAD").stdout.strip()
+        (self.repo / "tests/x/test_a.py").write_text('"""Run: %s"""\n' % self.NEW)
+        self.git("commit", "-qam", "fix the rest of the class")
+        self.head = self.git("rev-parse", "HEAD").stdout.strip()
+        self.item = Path(self.tmp) / "item#1"
+        (self.item / "round-1").mkdir(parents=True)
+
+    def return_with(self, **finding):
+        body = {"id": "docs-name-old-form", "severity": "blocking", "text": "t"}
+        body.update(finding)
+        (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings_schema": 1, "findings": [body]}))
+
+    def sweep(self, **kw):
+        sweep = {"pattern": "tool --legacy-run [^ ]+", "paths": ["docs", "tests", ":!tests/x/guard.py"]}
+        sweep.update(kw)
+        return sweep
+
+    def log_fixed(self, **kw):
+        path = self.item / "findings.jsonl"
+        path.write_text(disposition("r1.docs-name-old-form", artifact="the docs", **kw) + "\n")
+        return str(path)
+
+    def check(self, head, *extra):
+        return self.run_check("--head", head, "--repo", str(self.repo), *extra, self.log_fixed())
+
+    def test_a_fix_that_left_the_class_behind_is_refused_with_the_search_and_its_lines(self):
+        self.return_with(sweep=self.sweep())
+        out = self.check(self.partial)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("r1.docs-name-old-form is fixed, but its sweep still finds 1 line", out.stderr)
+        self.assertIn("tests/x/test_a.py:1:", out.stderr)
+        self.assertIn("git grep -n -E -e", out.stderr)
+        self.assertIn("':!tests/x/guard.py'", out.stderr)  # quoted, so the printed search can be pasted
+
+    def test_the_same_finding_passes_once_the_class_is_fixed(self):
+        self.return_with(sweep=self.sweep())
+        self.assertEqual(self.check(self.head).returncode, 0)
+
+    def test_a_pathspec_exclude_keeps_a_wanted_match_out(self):
+        self.return_with(sweep=self.sweep(paths=["docs", "tests"]))
+        self.assertEqual(self.check(self.head).returncode, 1)  # guard.py names the old form on purpose, and is not excluded
+
+    def test_a_finding_with_no_sweep_is_not_swept(self):
+        self.return_with()
+        self.assertEqual(self.check(self.partial).returncode, 0)
+
+    def test_without_a_head_nothing_is_swept(self):
+        self.return_with(sweep=self.sweep())
+        self.assertEqual(self.run_check(self.log_fixed()).returncode, 0)
+
+    def test_a_malformed_sweep_warns_and_is_not_run(self):
+        for bad in ({"pattern": ""}, {"pattern": "x", "paths": "docs"}, "a string", {"paths": []}):
+            self.return_with(sweep=bad)
+            out = self.check(self.partial)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("is not {", out.stderr)
+
+    def test_a_finding_that_is_not_fixed_is_not_swept(self):
+        self.return_with(sweep=self.sweep())
+        log = self.item / "findings.jsonl"
+        log.write_text(disposition("r1.docs-name-old-form", outcome="rejected", reason="out of scope") + "\n")
+        self.assertEqual(self.run_check("--head", self.partial, "--repo", str(self.repo), str(log)).returncode, 0)
+
+    def test_a_search_that_cannot_run_exits_1_naming_git(self):
+        self.return_with(sweep=self.sweep(pattern="("))
+        out = self.check(self.partial)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("the sweep could not run", out.stderr)
+
+    def test_sweep_only_checks_one_finding_before_its_disposition_is_written(self):
+        self.return_with(sweep=self.sweep())
+        args = ("--sweep-only", "--item-dir", str(self.item), "--finding", "r1.docs-name-old-form", "--repo", str(self.repo))
+        self.assertEqual(self.run_check(*args, "--head", self.partial).returncode, 1)
+        self.assertEqual(self.run_check(*args, "--head", self.head).returncode, 0)
+        self.assertEqual(self.run_check("--sweep-only", "--head", self.head).returncode, 2)
+
+    def test_the_break_glass_skips_the_search_and_logs_the_skip(self):
+        self.return_with(sweep=self.sweep())
+        env = dict(os.environ, DISPOSITION_CHECK_LOG=self.runlog, DISPOSITION_CHECK_SWEEP="off")
+        done = subprocess.run([sys.executable, str(SCRIPT), "--head", self.partial, "--repo", str(self.repo), self.log_fixed()],
+                              capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([r["outcome"] for r in self.run_records()], ["sweep-skipped"])
+
+    def test_every_search_that_ran_is_logged_so_refusals_can_be_counted_against_passes(self):
+        self.return_with(sweep=self.sweep())
+        self.check(self.partial)
+        self.check(self.head)
+        records = self.run_records()
+        self.assertEqual([r["outcome"] for r in records], ["sweep-refused", "sweep-pass"])
+        self.assertEqual(records[0]["hits"], 1)
+        self.assertEqual(records[0]["finding"], "r1.docs-name-old-form")
 
 
 if __name__ == "__main__":
