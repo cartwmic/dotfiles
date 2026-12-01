@@ -14,7 +14,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 ALONE = ("test_no_focus_steal.",)  # run alone after the pool (they read the one frontmost app)
-ALONE_STEP = "python3 -m unittest discover -s tests/agent-browser -p test_no_focus_steal.py -v"
+ALONE_STEP = "-s tests/agent-browser -p test_no_focus_steal.py"  # the arguments of the unittest discover line that runs it alone
 # The suites the macOS job runs. A suite whose every pool line is deleted would otherwise drop out of this check too.
 SUITES = ("tests/agent-browser", "tests/agent-docker", "tests/agent-events", "tests/agent-scratch", "tests/hub", "tests/instances",
           "tests/launchd-reload", "tests/mise", "tests/pnpm-store", "tests/profiles", "tests/spotlight-workshop", "tests/t3-hub",
@@ -49,7 +49,10 @@ def main():
     cmds = pool_commands()
     dirs = sorted(set(SUITES) | {a[a.index("-s") + 1] for a in cmds})
     bad = 0
-    if ALONE_STEP not in (REPO / ".github/workflows/ci.yml").read_text():
+    ci = (REPO / ".github/workflows/ci.yml").read_text()
+    pool = ci[ci.index("scripts/mise-tests-par.py <<'EOF'"):]
+    outside = ci.replace(pool[:pool.index("          EOF\n")], "")
+    if not any("unittest discover" in l and ALONE_STEP in l and not l.lstrip().startswith("#") for l in outside.splitlines()):
         print("NOT RUN: the step that runs test_no_focus_steal.py alone after the pool is missing")
         bad += 1
     for d in dirs:
