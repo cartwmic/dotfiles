@@ -86,8 +86,9 @@ if [ "$ENABLE" = 1 ]; then say "(--enable: step 5 will turn the flag on)"; else 
 rp() { (cd "$1" 2>/dev/null && pwd -P); }
 LIVE=$HOME/Library/LaunchAgents/$UNIT_NAME.plist
 # Read-only readers of a unit file (the rendered and the live one have the layout of the template, one key per line).
-plist_path() { sed -n 's|.*<key>PATH</key><string>\(.*\)</string>.*|\1|p' "$1" | head -n 1; }
-plist_wd() { sed -n 's|.*<key>WorkingDirectory</key><string>\(.*\)</string>.*|\1|p' "$1" | head -n 1; }
+# (one sed each: print the first substituted line and quit)
+plist_path() { sed -n -e 's|.*<key>PATH</key><string>\(.*\)</string>.*|\1|' -e 't p' -e 'd' -e ':p' -e 'p' -e 'q' "$1"; }
+plist_wd() { sed -n -e 's|.*<key>WorkingDirectory</key><string>\(.*\)</string>.*|\1|' -e 't p' -e 'd' -e ':p' -e 'p' -e 'q' "$1"; }
 norm() { sed 's|\(<key>PATH</key><string>\)[^<]*|\1@PATH@|' "$1"; }
 # Values taken from the live unit end up in YAML and in an XML template: refuse the characters that would need escaping.
 safe_chars() { case $1 in *'&'*|*'<'*|*'>'*|*'"'*|*"'"*|*\\*) return 1;; esac; return 0; }
@@ -106,7 +107,7 @@ coord_ok() { # a usable coordinator checkout: absolute, plain characters, a git 
 # tmpl TEMPLATE: the value of a chezmoi template, taken from between markers (hook output around it is ignored)
 tmpl() {
   chezmoi execute-template "@@$1@@" >"$TMP/tmpl.out" 2>"$TMP/tmpl.err" || return 1
-  sed -n 's/^.*@@\(.*\)@@.*$/\1/p' "$TMP/tmpl.out" | tail -n 1
+  sed -n -e 's/^.*@@\(.*\)@@.*$/\1/' -e 't h' -e '$!d' -e 'x' -e 'p' -e 'd' -e ':h' -e 'h' -e '$p' "$TMP/tmpl.out"
 }
 cdata() { # cdata KEY...: a local data value, "" when unset
   _t='{{ dig'; for _k in "$@"; do _t="$_t \"$_k\""; done; _t="$_t \"\" . }}"
@@ -127,7 +128,7 @@ if [ ! -s "$TMP/hooks" ]; then ok "no chezmoi hooks are configured"
 else
   BADHOOK=''
   # The installer is trusted only at its audited place: the default checkout, which is also the chezmoi source (it sources utils.sh from there).
-  SRCDIR=$(sed -n 's/^  "sourceDir": "\(.*\)",\{0,1\}$/\1/p' "$TMP/cfg.json" | head -n 1)
+  SRCDIR=$(sed -n -e 's/^  "sourceDir": "\(.*\)",\{0,1\}$/\1/' -e 't p' -e 'd' -e ':p' -e 'p' -e 'q' "$TMP/cfg.json")
   DEFAULT_SRC=$(rp "$HOME/.local/share/chezmoi")
   while IFS= read -r _h; do
     case $_h in /*) _hp=$_h;; *) _hp=$HOME/$_h;; esac
@@ -310,7 +311,7 @@ yaml_edit() { # yaml_edit MODE "k1 k2 ..." VALUE-AS-YAML: edits $CUR (via a temp
   # Anchors, aliases, merge keys and block scalars could make one edit change other settings (or hide a key); leave such files to the owner.
   if grep -Eq '(^|[[:space:]:,{[-])[&*][A-Za-z0-9_-]+|^[[:space:]]*<<:|:[[:space:]]*[|>][-+0-9]*[[:space:]]*(#.*)?$' "$CUR"; then EDIT_STATUS=manual; return 3; fi
   awk -v mode="$1" -v keys="$2" -v val="$3" -v st="$TMP/status" -f "$TMP/edit.awk" "$CUR" >"$TMP/next.yaml"; _rc=$?
-  EDIT_STATUS=$(cat "$TMP/status" 2>/dev/null); rm -f "$TMP/status"
+  EDIT_STATUS=''; { read -r EDIT_STATUS <"$TMP/status"; } 2>/dev/null; rm -f "$TMP/status"
   if [ "$_rc" = 3 ] || [ "$EDIT_STATUS" = manual ]; then return 3; fi
   [ "$_rc" = 0 ] || return 1
   cp "$TMP/next.yaml" "$CUR"
@@ -355,7 +356,7 @@ write_config() {
   diff "$ORIG" "$CUR" >"$TMP/config.diff"
   _gone=$(grep -c '^<' "$TMP/config.diff")
   [ "$_gone" = "$1" ] || fail "the edit would remove or change $_gone existing line(s) of $CONFIG (expected $1); not writing it." "$(head -n 6 "$TMP/config.diff")"
-  grep '^>' "$TMP/config.diff" | sed 's/^/            /'
+  sed -n 's/^>/            >/p' "$TMP/config.diff"
   if [ "$DRY" = 1 ]; then would "back up $CONFIG, then write the lines above"; return 0; fi
   backup_config
   cmp -s "$CONFIG" "$ORIG" || fail "$CONFIG changed while this script was running; not writing it." "Nothing was changed by this script except the backup file. Re-run."

@@ -237,8 +237,9 @@ fi
 # The --stream and tostream event counts differ exactly when a key is duplicated (verified on top-level, nested and
 # array-element duplicates; equal counts for a name repeated at different levels, NaN and deep nesting). If either jq call
 # errors, the guard steps aside and lets the existing guards and the post-condition decide; stderr is discarded either way.
-if jq --stream -c . < "$spool" > "$spool.stream" 2>/dev/null && jq -c 'tostream' < "$spool" > "$spool.tostream" 2>/dev/null &&
-  [ "$(wc -l < "$spool.stream")" != "$(wc -l < "$spool.tostream")" ]; then
+if n_stream=$(jq -n --stream 'reduce inputs as $e (0; . + 1)' < "$spool" 2>/dev/null) &&
+  n_tostream=$(jq -n 'reduce (inputs | tostream) as $e (0; . + 1)' < "$spool" 2>/dev/null) &&
+  [ "$n_stream" != "$n_tostream" ]; then
   log_apply skipped ',"reason":"input has duplicate keys"'
   cat "$spool"
   exit 0
@@ -247,7 +248,15 @@ fi
 # The file must be exactly one JSON value and it must be an object: a guard that judged only the last value has already let a
 # second value be dropped (the merge below keeps only the first), so anything else is refused with the input unchanged. Empty
 # input is refused here too, and logged as skipped with this reason.
-if ! jq -s -e 'length == 1 and (.[0] | type) == "object"' < "$spool" >/dev/null 2>&1; then
+# One jq runs the four shape guards in order and prints the first that fails: S (not a single object; also when it prints nothing,
+# as for unparsable input), P (providerInstances), I (an instance), C (an instance config); ok when all hold.
+shape=$(jq -s -r 'if length == 1 and (.[0] | type) == "object" then .[0]
+  | if (.providerInstances? | (. == null or type == "object")) | not then "P"
+    elif [.providerInstances[]? | type] | all(. == "object") | not then "I"
+    elif [.providerInstances[]? | if type == "object" and has("config") then (.config | type) else "object" end] | all(. == "object") | not then "C"
+    else "ok" end
+  else "S" end' < "$spool" 2>/dev/null) || shape=S
+if [ "$shape" = S ] || [ -z "$shape" ]; then
   log_apply skipped ',"reason":"input is not a single JSON object"'
   cat "$spool"
   exit 0
@@ -255,19 +264,19 @@ fi
 # T3 never writes a providerInstances that is not an object: refuse one with a clean reason (a present false would slip past a
 # `// {}` fallback - false is falsy in jq - and the merge would then wipe the file). An absent or null providerInstances is
 # allowed and simply has no instance to set.
-if ! jq -e '.providerInstances? | (. == null or type == "object")' < "$spool" >/dev/null 2>&1; then
+if [ "$shape" = P ]; then
   log_apply skipped ',"reason":"providerInstances is not an object"'
   cat "$spool"
   exit 0
 fi
 # Nor an instance that is not an object, or one whose config is present and not an object (a string instance or a false config
 # would otherwise be refused only by the merge failing with a jq error on stderr).
-if ! jq -e '[.providerInstances[]? | type] | all(. == "object")' < "$spool" >/dev/null 2>&1; then
+if [ "$shape" = I ]; then
   log_apply skipped ',"reason":"an instance is not an object"'
   cat "$spool"
   exit 0
 fi
-if ! jq -e '[.providerInstances[]? | if type == "object" and has("config") then (.config | type) else "object" end] | all(. == "object")' < "$spool" >/dev/null 2>&1; then
+if [ "$shape" = C ]; then
   log_apply skipped ',"reason":"an instance config is not an object"'
   cat "$spool"
   exit 0
@@ -303,10 +312,14 @@ if [ -z "$res" ]; then
   cat "$spool"
   exit 0
 fi
-out=$(printf '%s\n' "$res" | sed -n 1p)
-log=$(printf '%s\n' "$res" | sed -n 2p)
-changed=$(printf %s "$log" | jq -c '.keys' 2>/dev/null)
-values=$(printf %s "$log" | jq -c '.values' 2>/dev/null)
+nl='
+'
+out=${res%%"$nl"*}
+log=${res#*"$nl"}
+log=${log%%"$nl"*}
+kv=$(printf %s "$log" | jq -c '.keys, .values' 2>/dev/null)
+changed=${kv%%"$nl"*}
+values=${kv#*"$nl"}
 # The post-condition that makes "one apply must not be able to wipe the file" true for every input, whatever the guards name:
 # delete the three allowed paths from both documents (an empty config object under an instance is deleted from both too, since
 # the merge creates one only to hold a compaction key) and require equality; require each allowed path to hold exactly the
