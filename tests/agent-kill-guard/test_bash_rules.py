@@ -1331,9 +1331,13 @@ class HeavyOutsideThePod(unittest.TestCase):
                     self.assertIsNone(self.outside(text, platform="linux", profile=profile))
 
 
+# The home-search rule treats `/home` and `/` as above the home directory and `/tmp` as another place, so these tests use a home under /home (the temp folder may be anywhere, and under /tmp it would put /tmp above the home).
+HOME_FOR_SEARCH = "/home/home-search-test"
+
+
 class HomeSearch(unittest.TestCase):
     """A search rooted at the home directory (or above it) is refused whatever the profile and platform; a search under a directory in the home, and the git readers, pass."""
-    H = SCRATCH_HOME
+    H = HOME_FOR_SEARCH
     REFUSED = [
         ("find ~ -name x", "find"), ("find ~/ -name x", "find"), ("find ~/* -name x", "find"), ("find $HOME -type f", "find"), ("find ${HOME} -name '*.py'", "find"),
         ("find \"$HOME\" -name x", "find"), ("find %s -name x" % H, "find"), ("find %s/ -name x" % H, "find"), ("find %s/. -name x" % H, "find"),
@@ -1358,10 +1362,13 @@ class HomeSearch(unittest.TestCase):
         "kgate -- find ~ -name x", "run-and-wake -- kgate -- rg foo ~", "ssh host find ~ -name x", "cd ~/git/repo && find . -name x", "cd ~/git/repo && rg foo",
     ]
 
+    def ctx(self, **kw):
+        return ctx(env={"HOME": self.H}, **kw)
+
     def test_refused_with_the_repository_route_named(self):
         for text, name in self.REFUSED:
             with self.subTest(text=text):
-                found = bash_rules.refusal(text, ctx(cwd="/work"))
+                found = bash_rules.refusal(text, self.ctx(cwd="/work"))
                 self.assertEqual((found or ("", "", ""))[::2], ("home_search", name))
                 self.assertIn("`%s over the home directory` is refused in agent sessions" % name, found[1])
                 self.assertIn("git ls-files", found[1])
@@ -1369,30 +1376,30 @@ class HomeSearch(unittest.TestCase):
     def test_a_search_with_no_root_in_the_home_directory_is_refused_and_elsewhere_passes(self):
         for text, name in self.IN_HOME:
             with self.subTest(text=text):
-                self.assertEqual(bash_rules.refusal(text, ctx(cwd=self.H))[::2], ("home_search", name))
-                self.assertEqual(bash_rules.refusal(text, ctx(cwd=self.H + "/"))[::2], ("home_search", name))
-                self.assertIsNone(bash_rules.refusal(text, ctx(cwd=self.H + "/git/repo")))
-                self.assertIsNone(bash_rules.refusal(text, ctx(cwd="/work")))
-                self.assertEqual(bash_rules.refusal("cd ~ && " + text, ctx(cwd="/work"))[::2], ("home_search", name))
-                self.assertIsNone(bash_rules.refusal("cd ~/git/repo && " + text, ctx(cwd=self.H)))
+                self.assertEqual(bash_rules.refusal(text, self.ctx(cwd=self.H))[::2], ("home_search", name))
+                self.assertEqual(bash_rules.refusal(text, self.ctx(cwd=self.H + "/"))[::2], ("home_search", name))
+                self.assertIsNone(bash_rules.refusal(text, self.ctx(cwd=self.H + "/git/repo")))
+                self.assertIsNone(bash_rules.refusal(text, self.ctx(cwd="/work")))
+                self.assertEqual(bash_rules.refusal("cd ~ && " + text, self.ctx(cwd="/work"))[::2], ("home_search", name))
+                self.assertIsNone(bash_rules.refusal("cd ~/git/repo && " + text, self.ctx(cwd=self.H)))
 
     def test_allowed(self):
         for text in self.ALLOWED:
             with self.subTest(text=text):
-                self.assertIsNone(bash_rules.refusal(text, ctx(cwd="/work")))
+                self.assertIsNone(bash_rules.refusal(text, self.ctx(cwd="/work")))
 
     def test_every_profile_and_platform_refuses_it(self):
         for profile in ("personal", "axon-work-computer", None):
             for platform in ("linux", "darwin"):
                 with self.subTest(profile=profile, platform=platform):
-                    self.assertIn("over the home directory", check("find ~ -name x", platform=platform, profile=profile) or "")
+                    self.assertIn("over the home directory", check("find ~ -name x", platform=platform, profile=profile, env={"HOME": self.H}) or "")
 
     def test_the_log_names_the_command_not_the_typed_path(self):
-        found = bash_rules.refusal("rg secret-pattern %s" % self.H, ctx(cwd="/work"))
+        found = bash_rules.refusal("rg secret-pattern %s" % self.H, self.ctx(cwd="/work"))
         self.assertEqual(found[2], "rg")
 
     def tool(self, name, params, cwd="/work"):
-        return bash_rules.search_tool_refusal(name, params, ctx(cwd=cwd))
+        return bash_rules.search_tool_refusal(name, params, self.ctx(cwd=cwd))
 
     def test_the_glob_and_grep_tools_are_refused_over_the_home_directory(self):
         for name in ("Glob", "Grep"):
@@ -1424,7 +1431,7 @@ class HomeSearch(unittest.TestCase):
 
 class HomeSearchRealHook(unittest.TestCase):
     """The real hook script, fed a tool call the way Claude Code sends it."""
-    HOME = SCRATCH_HOME
+    HOME = HOME_FOR_SEARCH
 
     def run_hook(self, payload, log=os.devnull):
         env = {**os.environ, "HOME": self.HOME, "AGENT_HARNESS_GUARD_LOG": str(log)}
