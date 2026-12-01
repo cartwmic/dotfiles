@@ -15,7 +15,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 PATCH = ROOT / 'dot_local/share/pi-patches/settlement-abort/patch.mjs'
-SOURCE = Path(os.environ.get('PI_SETTLEMENT_SOURCE_PACKAGE', '/Users/cartwmic/.local/share/mise/installs/node/24.18.1/lib/node_modules/@earendil-works/pi-coding-agent'))
+SOURCE = Path(os.environ.get('PI_SETTLEMENT_SOURCE_PACKAGE', '/Users/user/.local/share/mise/installs/node/24.18.1/lib/node_modules/@earendil-works/pi-coding-agent'))
 
 EXTENSION = r'''
 import fs from 'node:fs';

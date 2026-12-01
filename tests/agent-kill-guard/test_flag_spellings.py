@@ -11,9 +11,9 @@ import test_bash_rules as base
 
 PR_FILE = "/tmp/pr-1-body.aB3xY9"
 EDIT_FILE = "/tmp/pr-5-body.aB3xY9"
-LIVE = "/home/cartwmic/git/coordinator"
+LIVE = "/home/user/git/coordinator"
 SHA = "0123456789abcdef0123456789abcdef01234567"
-LIVE_KW = {"env": {"HOME": "/home/cartwmic"}, "cwd": "/home/cartwmic/tmp-home/x"}
+LIVE_KW = {"env": {"HOME": "/home/user"}, "cwd": "/home/user/tmp-home/x"}
 GATES = "ci-main-status --merge-gate coordinator && pr-body-check coordinator 5 && "
 
 
@@ -151,8 +151,8 @@ CASES = [
     ("docker: buildx build", {}, "docker buildx --builder b build .", ["docker buildx --builder=b build .", "docker buildx -D build ."], "docker"),
     ("docker: a read", {}, "docker --host h ps", ["docker -Hh ps", "docker --host=h ps", "docker -H h ps", "docker -D -H h ps", "docker -DHh ps", "docker compose -f x.yml ps", "docker-compose -fx.yml ps"], None),
     # kubectl, helm: the context and the kubeconfig
-    ("kube: another context", {}, "kubectl --context axon-aks-prod get pods", ["kubectl --context=axon-aks-prod get pods", "kubectl -n x --context axon-aks-prod get pods"], "kube"),
-    ("kube: helm's context", {}, "helm --kube-context axon-aks-prod list", ["helm --kube-context=axon-aks-prod list"], "kube"),
+    ("kube: another context", {}, "kubectl --context example-context get pods", ["kubectl --context=example-context get pods", "kubectl -n x --context example-context get pods"], "kube"),
+    ("kube: helm's context", {}, "helm --kube-context example-context list", ["helm --kube-context=example-context list"], "kube"),
     ("kube: the homelab", {"env": {"KUBECONFIG": "/kc/other"}}, "kubectl --context %s get pods" % base.HOMELAB, ["kubectl --context=%s get pods" % base.HOMELAB], None),
     ("kube: a kubeconfig whose current context is another", {}, "kubectl --kubeconfig /kc/other get pods", ["kubectl --kubeconfig=/kc/other get pods"], "kube"),
     ("kube: a kubeconfig on the homelab", {}, "kubectl --kubeconfig /kc/homelab get pods", ["kubectl --kubeconfig=/kc/homelab get pods"], None),
@@ -236,9 +236,9 @@ class FlagBeforeTheVerb(unittest.TestCase):
 
     def test_a_gh_pr_checkout_with_a_flag_before_the_verb_is_refused_in_the_live_checkout_on_every_profile(self):
         """The PR gates run on the two desktop profiles only; the live-checkout rule runs on every profile, so a third profile shows it alone."""
-        env = {"HOME": "/home/cartwmic"}
+        env = {"HOME": "/home/user"}
         self.assertIn("before its subcommand", (verdict("gh pr -x co 5", profile="termux", env=env, cwd=LIVE) or ("", ""))[1])
-        self.assertIsNone(verdict("gh pr -x co 5", profile="termux", env=env, cwd="/home/cartwmic/tmp-home/x"))
+        self.assertIsNone(verdict("gh pr -x co 5", profile="termux", env=env, cwd="/home/user/tmp-home/x"))
 
 
 if __name__ == "__main__":

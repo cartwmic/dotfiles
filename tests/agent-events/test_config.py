@@ -29,7 +29,8 @@ DARWIN = platform.system() == "Darwin"
 SYS = "/usr/bin:/bin:/usr/sbin:/sbin"
 DEST_PLIST = "Library/LaunchAgents/local.agent-events.plist"
 SCRIPT = "70_agent_events_launchd.sh"
-DEFAULT_ENDPOINT = "http://otel-collector.internal.cartwmic.com/v1/metrics"
+DEFAULT_ENDPOINT = re.search(r'\$endpoint := "([^"]+)"', CONFIG.read_text()).group(1)  # the template's own default: a real internal host, read here so it is not repeated in this public test
+assert re.fullmatch(r"http://[^/]+/v1/metrics", DEFAULT_ENDPOINT), "the template's default endpoint changed shape"
 WORK = "axon-work-computer"
 
 
@@ -86,10 +87,10 @@ BAD = (
     # export
     "agentEvents: {export: maybe}", "agentEvents: {export: ''}", "agentEvents: {export: null}",
     # endpoint
-    "agentEvents: {endpoint: 'otel-collector.internal.cartwmic.com/v1/metrics'}",
-    "agentEvents: {endpoint: 'ftp://otel-collector.internal.cartwmic.com/v1/metrics'}",
-    "agentEvents: {endpoint: 'http://otel-collector.internal.cartwmic.com/'}",
-    "agentEvents: {endpoint: 'http://otel-collector.internal.cartwmic.com/v1/traces'}",
+    "agentEvents: {endpoint: 'collector.example.internal/v1/metrics'}",
+    "agentEvents: {endpoint: 'ftp://collector.example.internal/v1/metrics'}",
+    "agentEvents: {endpoint: 'http://collector.example.internal/'}",
+    "agentEvents: {endpoint: 'http://collector.example.internal/v1/traces'}",
     "agentEvents: {endpoint: 'http://a&b/v1/metrics'}", "agentEvents: {endpoint: 'http://x/v1/metrics</string>'}",
     "agentEvents: {endpoint: 'http://x/v1/metrics?token=1'}", "agentEvents: {endpoint: ''}",
     "agentEvents: {endpoint: 'http://localhost:99999/v1/metrics'}", "agentEvents: {endpoint: 'http://localhost:65536/v1/metrics'}",
@@ -120,8 +121,8 @@ class SettingTest(unittest.TestCase):
                          {"AGENT_EVENTS_OTLP_ENDPOINT": DEFAULT_ENDPOINT, "AGENT_EVENTS_MACHINE": "work"})
 
     def test_overrides_render(self):
-        env = plist(WORK, "agentEvents: {enabled: true, machine: work-laptop, endpoint: 'https://otel-collector.internal.cartwmic.com/v1/metrics'}")[0]["EnvironmentVariables"]
-        self.assertEqual(env, {"AGENT_EVENTS_OTLP_ENDPOINT": "https://otel-collector.internal.cartwmic.com/v1/metrics",
+        env = plist(WORK, "agentEvents: {enabled: true, machine: work-laptop, endpoint: 'https://collector.example.internal/v1/metrics'}")[0]["EnvironmentVariables"]
+        self.assertEqual(env, {"AGENT_EVENTS_OTLP_ENDPOINT": "https://collector.example.internal/v1/metrics",
                                "AGENT_EVENTS_MACHINE": "work-laptop"})
         env = plist(data="agentEvents: {endpoint: 'http://192.0.2.10:4318/otlp/v1/metrics', machine: %s}" % ("a" * 32))[0]["EnvironmentVariables"]
         self.assertEqual(env["AGENT_EVENTS_OTLP_ENDPOINT"], "http://192.0.2.10:4318/otlp/v1/metrics")
@@ -184,7 +185,7 @@ class ExportTest(unittest.TestCase):
         self.assertNotIn("agentEvents.export", render(LOADER)[0].stdout)
 
 
-WORK_TS = "agentEvents: {enabled: true, machine: work, endpoint: 'https://otel-collector.internal.cartwmic.com/v1/metrics', engine: ts}\nagentKit: {enabled: true}"
+WORK_TS = "agentEvents: {enabled: true, machine: work, endpoint: 'https://collector.example.internal/v1/metrics', engine: ts}\nagentKit: {enabled: true}"
 
 
 class EngineTest(unittest.TestCase):
@@ -193,7 +194,7 @@ class EngineTest(unittest.TestCase):
 
     def test_the_work_mac_data_file_with_engine_ts_renders_the_json_it_rendered_before(self):
         out = render(CONFIG, WORK, WORK_TS)[0].stdout
-        self.assertEqual(out, '{"enabled":true,"endpoint":"https://otel-collector.internal.cartwmic.com/v1/metrics","engine":"ts","machine":"work"}')
+        self.assertEqual(out, '{"enabled":true,"endpoint":"https://collector.example.internal/v1/metrics","engine":"ts","machine":"work"}')
         for path in (PLIST, LOADER, IGNORE):
             self.assertEqual(render(path, WORK, WORK_TS)[0].returncode, 0, path.name)
         self.assertIn("# setting: " + out + "\n", render(LOADER, WORK, WORK_TS)[0].stdout)
@@ -461,7 +462,7 @@ class LoaderTest(unittest.TestCase):
 
     def test_the_script_changes_with_the_setting_so_chezmoi_reruns_it(self):
         outs = {render(LOADER, data=d)[0].stdout for d in ("", "agentEvents: {enabled: false}", "agentEvents: {machine: laptop}",
-                                                          "agentEvents: {endpoint: 'https://otel-collector.internal.cartwmic.com/v1/metrics'}",
+                                                          "agentEvents: {endpoint: 'https://collector.example.internal/v1/metrics'}",
                                                           )}
         self.assertEqual(len(outs), 4)
         s = render(LOADER)[0].stdout

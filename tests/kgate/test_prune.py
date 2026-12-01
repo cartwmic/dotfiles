@@ -311,7 +311,7 @@ class Process(unittest.TestCase):
         r = self.refused("NULs in front of text that is not JSON")
         self.assertIn("1 lines that do not parse", r.stderr)
 
-    # Receipts of a run made on another machine (dotfiles#774: the first journal line on the agent host names /home/cartwmic/..., made on a Mac). A receipt that
+    # Receipts of a run made on another machine (dotfiles#774: the first journal line on the agent host names /home/user/..., made on a Mac). A receipt that
     # does not exist and whose run folder is absent, or that is outside this host's home, cites nothing and is named; every other missing or unreadable one refuses.
     FOREIGN_HOME = "/home/kgate-test-nobody/.local/state/coordinator-ci/runs"
 

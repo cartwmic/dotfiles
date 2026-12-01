@@ -1,7 +1,7 @@
 {
  "session_id": "0cf06496-354d-4da3-8a62-e8ee78402b7a",
  "transcript_path": "0cf06496-354d-4da3-8a62-e8ee78402b7a.jsonl",
- "cwd": "/home/cartwmic/.local/share/coordinator-workspace/loop-engine/dashboard-inbox-20261113",
+ "cwd": "/home/user/.local/share/coordinator-workspace/loop-engine/dashboard-inbox-20261113",
  "hook_event_name": "PreToolUse",
  "tool_name": "Bash",
  "tool_input": {

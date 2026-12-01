@@ -30,17 +30,32 @@ FIXTURE = (Path(__file__).parent / "settings.live-shape.json").read_text()  # a 
 CLAUDE, CODEX, T3 = ("dot_claude/modify_settings.json.tmpl", "dot_codex/modify_private_config.toml.tmpl",
                      "dot_t3/private_userdata/modify_settings.json.tmpl")
 HOME = "/Users/hubtest"
-URL = "https://cliproxy.internal.cartwmic.com"
+
+
+def hard_coded(path, pattern):
+    """A value a template hard-codes (a real internal host, a 1Password reference), read from the template itself so this public test holds no copy of it."""
+    return re.search(pattern, (ROOT / path).read_text()).group(1)
+
+
+URL = hard_coded(CLAUDE, r"HUB_URL='(https://[^']+)'")
+assert re.fullmatch(r"https://[a-z0-9.-]+", URL), "the template's hub URL changed shape"
 CODE_MODE = "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"  # set to "1" on the work profile only (dot_claude/modify_settings.json.tmpl)
-HELPER =HOME + "/.local/user_scripts/op_read_cached.sh 'op://developer/tb36gtnaocyezjk3dslomp64he/laptop-claude-code'"
+CLAUDE_REF = hard_coded(CLAUDE, r"op_read_cached\.sh '(op://[^'\"]+/laptop-claude-code)'")
+assert re.fullmatch(r"op://[\w-]+/[\w-]+/laptop-claude-code", CLAUDE_REF), "the template's Claude key reference changed shape"
+HELPER = HOME + "/.local/user_scripts/op_read_cached.sh '%s'" % CLAUDE_REF
 CODEX_VERSION = "9.9.9"
 BINARY = "%s/.t3/tools/codex/%s/bin/codex" % (HOME, CODEX_VERSION)
 ORIGINAL_CODEX = {"driver": "codex", "enabled": True, "config": {"setupMode": "managed"}}
 HUB_CODEX = {"driver": "codex", "enabled": True, "config": {"setupMode": "existing", "binaryPath": BINARY}}
 NAMES = {"claudeAgent": "Claude", "coordinator": "Claude (coordinator)", "codex": "Codex"}
-KEY_REF = "op://developer/tb36gtnaocyezjk3dslomp64he/management"
+KEY_REF = hard_coded(T3, r"KEY_REF='(op://[^']+)'")
+assert re.fullmatch(r"op://[\w-]+/[\w-]+/management", KEY_REF), "the template's management key reference changed shape"
+CODEX_REF = hard_coded(CODEX, r'args = \["(op://[^"]+)"\]')
+assert re.fullmatch(r"op://[\w-]+/[\w-]+/laptop-codex", CODEX_REF), "the template's Codex key reference changed shape"
+CODEX_BASE = hard_coded(CODEX, r'base_url = "(https://[^"]+)"')
+assert CODEX_BASE == URL + "/v1", "the Codex provider points at the same hub as Claude Code"
 KEY = "cpa_fake-management-key"
-USAGE = {"kind": "cliproxy", "label": "CLIProxy hub", "url": "https://cliproxy.internal.cartwmic.com", "enabled": True, "managementKey": KEY}
+USAGE = {"kind": "cliproxy", "label": "CLIProxy hub", "url": URL, "enabled": True, "managementKey": KEY}
 LEGACY_ONEPASSWORD = {"kind": "one_password", "label": "1Password", "config": {"account": "my"}}  # what #158 wrote
 LEGACY_USAGE = {**USAGE, "managementKey": {"provider": "onepassword", "reference": KEY_REF}}
 CASES = {  # name: (extra chezmoi data, pretend OS, profile)
@@ -177,7 +192,7 @@ class ClaudeTest(unittest.TestCase):
     def setUpClass(cls):
         cls.scripts = {c: render(CLAUDE, c) for c in ("on", "off", "work", "linux", "off_linux")}
         # the helper path is built from the HOME chezmoi sees, which render() sets to a scratch dir; compare against that
-        cls.helper = "%s/.local/user_scripts/op_read_cached.sh 'op://developer/tb36gtnaocyezjk3dslomp64he/laptop-claude-code'" % HOME_DIR
+        cls.helper = "%s/.local/user_scripts/op_read_cached.sh '%s'" % (HOME_DIR, CLAUDE_REF)
 
     def modify(self, case, settings):
         text = settings if isinstance(settings, str) else json.dumps(settings)
@@ -256,7 +271,7 @@ class ClaudeTest(unittest.TestCase):
         env = dict(os.environ, PATH=str(bindir) + ":" + os.environ["PATH"], HOME=str(SCRATCH),
                    OP_READ_CACHE_DIR=str(SCRATCH / "cache"), OP_SERVICE_ACCOUNT_TOKEN="ops_fake-token-for-tests-only")
         for _ in range(2):
-            r = subprocess.run(["sh", str(ROOT / "dot_local/user_scripts/executable_op_read_cached.sh"), "op://developer/x/y"],
+            r = subprocess.run(["sh", str(ROOT / "dot_local/user_scripts/executable_op_read_cached.sh"), "op://vault/x/y"],
                                capture_output=True, text=True, timeout=30, env=env)
             self.assertEqual((r.returncode, r.stdout), (0, "sk-test-key"))
 
@@ -556,7 +571,7 @@ class ApplyPathTest(unittest.TestCase):
         self.apply(*self.targets())
         claude = json.loads((self.home / ".claude/settings.json").read_text())
         self.assertEqual(claude["env"], {"FOO": "bar", "ANTHROPIC_BASE_URL": URL})
-        self.assertEqual(claude["apiKeyHelper"], "%s/.local/user_scripts/op_read_cached.sh 'op://developer/tb36gtnaocyezjk3dslomp64he/laptop-claude-code'" % self.home)
+        self.assertEqual(claude["apiKeyHelper"], "%s/.local/user_scripts/op_read_cached.sh '%s'" % (self.home, CLAUDE_REF))
         toml = tomllib.loads(without_codex_guard((self.home / ".codex/config.toml").read_text()))
         self.assertEqual((toml["model"], toml["model_provider"]), ("gpt-6", "cliproxy"))
         self.assertIn("cliproxy", toml["model_providers"])
@@ -608,9 +623,9 @@ class CodexTablesInHubBlockTest(unittest.TestCase):
         self.cfg = self.home / ".codex/config.toml"
         self.cfg_yaml = Path(self.tmp.name) / "chezmoi.yaml"
         self.set_switch(True)
-        self.own = (self.BEGIN + '[model_providers.cliproxy]\nname = "CLIProxy hub"\nbase_url = "https://cliproxy.internal.cartwmic.com/v1"\n'
+        self.own = (self.BEGIN + '[model_providers.cliproxy]\nname = "CLIProxy hub"\nbase_url = "%s"\n'
                     'wire_api = "responses"\nsupports_websockets = true\n\n[model_providers.cliproxy.auth]\n'
-                    'command = "%s/.local/user_scripts/op_read_cached.sh"\nargs = ["op://developer/tb36gtnaocyezjk3dslomp64he/laptop-codex"]\n' % self.home)
+                    'command = "%s/.local/user_scripts/op_read_cached.sh"\nargs = ["%s"]\n' % (CODEX_BASE, self.home, CODEX_REF))
 
     def set_switch(self, on):
         self.cfg_yaml.write_text("data:\n  profile: personal\n  hub:\n    enabled: %s\n  t3Hub:\n    enabled: false\n" % ("true" if on else "false"))

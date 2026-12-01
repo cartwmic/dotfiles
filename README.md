@@ -474,7 +474,7 @@ selection capture is unavailable. See
 describes them while on.
 
 Two extra provider instances in T3 Code send their traffic through the homelab CLIProxy hub
-(`https://cliproxy.internal.cartwmic.com`, home LAN or WireGuard): `claude-hub` ("Claude (hub)") and
+(`https://cliproxy.example.internal`, home LAN or WireGuard): `claude-hub` ("Claude (hub)") and
 `codex-hub` ("Codex (hub)"). They exist on the personal profile on macOS only. `dot_t3/private_userdata/modify_settings.json.tmpl`
 adds exactly those two ids to `~/.t3/userdata/settings.json` and leaves every other key and instance alone. Keys are read
 at run time from 1Password (`op_read_cached.sh`): Claude through the `apiKeyHelper` in
@@ -497,7 +497,7 @@ Tests: `python3 -m unittest discover -s tests/t3-hub` (the apply tests run on ma
 
 ## CLIProxy hub as the default (personal profile)
 
-Every Claude Code and Codex session on the personal profile, on macOS and Linux, goes through the homelab CLIProxyAPI hub (`https://cliproxy.internal.cartwmic.com`,
+Every Claude Code and Codex session on the personal profile, on macOS and Linux, goes through the homelab CLIProxyAPI hub (`https://cliproxy.example.internal`,
 reachable only from home): T3 threads, the coordinator, subagents, terminal sessions and scripts. One switch, `hub.enabled` (default `true`
 in `.chezmoidata.toml`), drives three files, on the personal profile on any OS. The work profile is left out: Michael scoped this to
 his personal machines, and the hub is not reachable from the work network. On Linux T3 has no `~/.t3/tools/codex/active.json`, so the T3 `codex`
@@ -518,7 +518,7 @@ behind, because the scripts would no longer remove them, so the switch stays in 
 
 **T3 usage from the hub.** Since the switch, T3 can no longer read Claude usage through the claude.ai sign-in. T3 has a built-in
 CLIProxyAPI usage source (`docs/user/usage.md` in pingdotgg/t3code, "Connect a CLIProxyAPI hub"; schema in `packages/contracts/src/settings.ts`).
-With the switch on, the apply reads the management key (`op://developer/tb36gtnaocyezjk3dslomp64he/management`) with
+With the switch on, the apply reads the management key (`op://vault/item/management`) with
 `~/.local/user_scripts/op_read_cached.sh`, which uses only the service-account token, and writes it as a literal string into
 `usageLimitSources.cliproxy-hub.managementKey` (url = the hub, `enabled: true`). T3 moves a literal into its own secret store
 (`~/.t3/userdata/secrets`) and leaves a placeholder in `settings.json`, so each apply sets it again. A 1Password reference there

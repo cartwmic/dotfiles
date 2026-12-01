@@ -36,7 +36,7 @@ LIVE_EXT = Path.home() / '.pi/agent/extensions/auto-compact'
 # Last commit before the auto-compact steer fix; negative controls run its extension.
 BASELINE_REF = 'ba1246bdac5474285a90f5ebafb634099b9e91c2'
 INSTALLED = Path(os.environ.get('PI_AUTO_COMPACT_STEER_SOURCE_PACKAGE',
-    '/Users/cartwmic/.local/share/mise/installs/node/24.18.1/lib/node_modules/@earendil-works/pi-coding-agent'))
+    '/Users/user/.local/share/mise/installs/node/24.18.1/lib/node_modules/@earendil-works/pi-coding-agent'))
 CONTINUATION = 'Continue from where you left off.'
 SUMMARY_MARK = 'The messages above are a conversation to summarize'
 SIBLINGS = {'headless-extension-drain': 'PI_HEADLESS_PATCH_PACKAGE',
