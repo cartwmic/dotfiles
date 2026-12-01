@@ -148,6 +148,9 @@ def main():
     for name, ids, err in results:
         print("%s  %s%s" % ("SURVIVED" if (err or not ids) else "CAUGHT  ", name, ("  ERROR " + err) if err else "  (%d tests failed)" % len(ids or [])))
     print("\n%d mutations, %d caught, %d survived" % (len(results), len(results) - len(survived), len(survived)))
+    killmatrix.log_run({"tool": "mutate", "suite": "tests/t3-hub", "only": only, "mutants": len(results),
+                        "caught": sorted(n for n, ids, err in results if ids and not err), "survived": sorted(survived),
+                        "errors": {n: err for n, ids, err in results if err}})
     return 1 if survived else 0
 
 
