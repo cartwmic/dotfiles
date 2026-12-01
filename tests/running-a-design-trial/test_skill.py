@@ -1,7 +1,7 @@
 """The skill folder as a caller meets it: a valid SKILL.md whose links resolve, and scripts that print help with their exit codes and refuse empty input
 with a log line in the skill's own log.
 
-Run: python3 -m unittest discover -s tests/running-a-design-trial -p 'test_skill.py'
+Run: python3 tests/running-a-design-trial/test_skill.py
 """
 import support  # first: keeps the run out of the real logs
 import re

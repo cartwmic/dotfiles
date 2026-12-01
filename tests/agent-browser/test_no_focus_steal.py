@@ -250,3 +250,7 @@ class NoFocusSteal(unittest.TestCase):
                 self.sampler.assert_unchanged(step)
         except AssertionError as err:
             raise AssertionError("%s\n%s" % (err, self.launch_report())) from None   # the launcher's log says whether it handed the front back
+
+
+if __name__ == "__main__":
+    unittest.main()

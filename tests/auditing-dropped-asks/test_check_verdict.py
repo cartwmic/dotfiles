@@ -1,6 +1,6 @@
 """check_verdict.py: a reader's verdict becomes an exit code only for the exact bytes read, from a reader who did not write them.
 
-Run: python3 -m unittest discover -s tests/auditing-dropped-asks -p 'test_check_verdict.py'
+Run: python3 tests/auditing-dropped-asks/test_check_verdict.py
 """
 import support  # first: keeps the run out of the real log
 import hashlib

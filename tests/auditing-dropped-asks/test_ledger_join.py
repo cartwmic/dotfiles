@@ -1,6 +1,6 @@
 """ledger_join.py against a made-up ledger: the dump, and the join's three classes with the six-word rule.
 
-Run: python3 -m unittest discover -s tests/auditing-dropped-asks -p 'test_ledger_join.py'
+Run: python3 tests/auditing-dropped-asks/test_ledger_join.py
 """
 import support  # first: keeps the run out of the real log
 import json

@@ -4,7 +4,7 @@ Runs the real chezmoi against the real source with a throwaway config and destin
 (`--override-data` sets chezmoi.os and profile, so every case runs on this machine). The `windows/` folder is also checked in
 a scratch source that holds the real ignore file and a planted `windows/` file, so the ignore rule is tested on files
 that exist even before the folder does. The Mac side of the `66` script (it is managed on darwin) is `test_layout_macos.py`.
-Run: python3 -m unittest discover -s tests/agent-desktop -p 'test_layout.py'
+Run: python3 tests/agent-desktop/test_layout.py
 """
 import json
 import os

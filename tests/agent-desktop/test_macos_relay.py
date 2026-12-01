@@ -5,7 +5,7 @@ permissions) and hands back stdout, stderr and the exit code.
 The real relay script and the real macOS script run under /bin/sh with a PATH of stubs and coreutils only. `open` is a fake kitty:
 it starts what kitty would be told to run, in the background. Nothing here needs a Mac. What it cannot show (that kitty holds the
 permissions, that `open` starts kitty in a GUI session, bash 3.2 on a Mac) is the live check's job (docs/agent-desktop.md).
-Run: python3 -m unittest discover -s tests/agent-desktop -p 'test_macos_relay.py'
+Run: python3 tests/agent-desktop/test_macos_relay.py
 """
 import os
 import shutil

@@ -1,7 +1,7 @@
 """The cutter reads five kinds of session record through one reader each: conformance, same output from the same conversation, refusals, detection,
 a record with no times.
 
-Run: python3 -m unittest discover -s tests/auditing-dropped-asks -p 'test_readers.py'
+Run: python3 tests/auditing-dropped-asks/test_readers.py
 Fixtures: `fixtures/` holds one hand-written record per kind, line for line in the shape its documentation or source gives (made-up text); `formats.py`
 writes one made-up conversation in every format. A generated record only shows the writer and the reader agree; the static ones are what each reader was written from.
 """

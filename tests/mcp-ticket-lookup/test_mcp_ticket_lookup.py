@@ -200,3 +200,7 @@ class McpTicketLookup(unittest.TestCase):
         self.assertIn(TOOL, prompt)
         self.assertIn("FOUND PROJ-1", prompt)
         self.assertIn("MISSING", prompt)
+
+
+if __name__ == "__main__":
+    unittest.main()

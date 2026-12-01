@@ -1,6 +1,6 @@
 """ledger_window.py on a made-up saved ledger: the rows of one workstream that changed inside a window.
 
-Run: python3 -m unittest discover -s tests/catching-up-the-owner -p 'test_ledger_window.py'
+Run: python3 tests/catching-up-the-owner/test_ledger_window.py
 """
 import support  # first: keeps the run out of the real logs
 import json

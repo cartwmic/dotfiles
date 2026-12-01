@@ -1131,18 +1131,81 @@ class Heavy(unittest.TestCase):
         ("node node_modules/.bin/vitest run", "node vitest"), ("node node_modules/vitest/vitest.mjs run", "node vitest"),
         ("corepack pnpm test", "pnpm test"), ("corepack npm run test:unit", "npm run test:unit"),
         ("uv run scripts/journeys.py", "journeys.py"), ("uv run python3 scripts/journeys.py --skip-evals", "python3 scripts/journeys.py"),
+        # Python suites: a discover run, a run with no test names (it discovers), a module, class or file name (more than one test), a whole pytest run.
+        ("python3 -m unittest discover", "python3 -m unittest discover"), ("python3 -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("python3 -m unittest discover -s tests/heavy-gate -p 'test_*.py' -v", "python3 -m unittest discover"),
+        ("python3 -m unittest -v discover -s tests/x", "python3 -m unittest discover"), ("python -m unittest discover tests", "python -m unittest discover"),
+        ("python3.14 -m unittest discover -s tests/x", "python3.14 -m unittest discover"), ("python3 -I -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("python3 -W ignore -m unittest discover -s tests/x", "python3 -m unittest discover"), ("python3 -munittest discover", "python3 -m unittest discover"),
+        ("python3 -m unittest", "python3 -m unittest"), ("python3 -m unittest -v", "python3 -m unittest"), ("python3 -m unittest -b -f -c --locals", "python3 -m unittest"),
+        ("python3 -m unittest -k foo", "python3 -m unittest"), ("python3 -m unittest --durations 5", "python3 -m unittest"),
+        ("python3 -m unittest tests.x", "python3 -m unittest"), ("python3 -m unittest pkg.module.Class", "python3 -m unittest"),
+        ("python3 -m unittest tests/x/test_y.py", "python3 -m unittest"),
+        ("python3 -m unittest pkg.module.Class.test_a pkg.other", "python3 -m unittest"),
+        ("pytest", "pytest"), ("pytest -q", "pytest"), ("pytest tests/", "pytest"), ("pytest tests/x/test_y.py", "pytest"), ("pytest -x -p no:cacheprovider tests", "pytest"),
+        ("py.test tests", "pytest"), ("python3 -m pytest", "python3 -m pytest"), ("python3 -m pytest tests -x", "python3 -m pytest"), ("python -m pytest -q tests/x", "python -m pytest"),
+        ("uv run pytest", "pytest"), ("uv run python3 -m pytest tests", "python3 -m pytest"), ("uv run python3 -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("PYTHONPATH=x python3 -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("timeout 900 python3 -m unittest discover -s tests/x", "python3 -m unittest discover"),
+        ("cd tests/x && python3 -m unittest discover", "python3 -m unittest discover"), ("sh -c 'python3 -m unittest discover -s tests/x'", "python3 -m unittest discover"),
+        ("run-and-wake -- python3 -m unittest discover -s tests/x", "python3 -m unittest discover"), ("env CI=1 python3 -m pytest", "python3 -m pytest"),
+        # This repo's own suite drivers.
+        ("scripts/ci-linux.sh", "ci-linux.sh"), ("./scripts/ci-linux.sh", "ci-linux.sh"), ("sh scripts/ci-linux.sh", "ci-linux.sh"), ("bash -e scripts/ci-linux.sh", "ci-linux.sh"),
+        ("run-and-wake -- scripts/ci-linux.sh", "ci-linux.sh"),
+        ("python3 scripts/ci-par.py tests/x", "ci-par.py"), ("scripts/ci-par.py --per-test tests/heavy-gate", "ci-par.py"), ("python3 -u scripts/ci-par.py", "ci-par.py"),
+        ("scripts/test-changed", "test-changed"), ("scripts/test-changed --slow origin/main", "test-changed"), ("python3 scripts/test-changed", "test-changed"),
+        # A runner script by its name, and a parallel run over a test folder by any program. 2026-11-30: `python3 tools/linux_check.py --jobs 6` (tests/t3-hub six times at once) took the host load to 42.
+        ("python3 tools/linux_check.py --jobs 6", "linux_check.py"), ("python3 tools/linux_check.py", "linux_check.py"), ("tools/linux_check.py --jobs 6", "linux_check.py"),
+        ("python3 -u tools/linux_check.py --jobs=6", "linux_check.py"), ("timeout 3000 python3 tools/linux_check.py --jobs 6", "linux_check.py"),
+        ("cd tools/.. && python3 tools/linux_check.py --jobs 6", "linux_check.py"), ("run-and-wake -- python3 tools/linux_check.py --jobs 6", "linux_check.py"),
+        ("python3 scripts/run_tests.py", "run_tests.py"), ("sh scripts/run-tests.sh", "run-tests.sh"), ("python3 scripts/ci-check.py --quick", "ci-check.py"),
+        ("python3 scripts/test_all.py", "test_all.py"), ("uv run python3 tools/linux_check.py --jobs 6", "linux_check.py"),
+        ("python3 tools/x.py --jobs 6 tests/t3-hub", "--jobs N over a test folder"), ("python3 tools/x.py --jobs=8 tests", "--jobs N over a test folder"),
+        ("python3 tools/x.py -j 4 tests/t3-hub tests/qmd", "--jobs N over a test folder"), ("./go.sh --jobs 2 tests/t3-hub", "--jobs N over a test folder"),
+        ("python3 tools/x.py tests/t3-hub --jobs 6", "--jobs N over a test folder"), ("node tools/x.js --jobs 6 ./test/unit", "--jobs N over a test folder"),
+        ("run-and-wake -- python3 tools/x.py --jobs 6 tests/t3-hub", "--jobs N over a test folder"),
+        # `-j N` with a bare `test` or `tests` word is a parallel test run whatever the program is (make, cargo, ninja).
+        ("make -j4 test", "--jobs N over a test folder"), ("make -j 8 -C tests", "--jobs N over a test folder"), ("cargo test -j 4", "--jobs N over a test folder"),
+        # The old docs named one file as `unittest discover -s tests/x -p test_y.py`; the hook refuses that and the docs now name the direct file form below.
+        ("python3 -m unittest discover -s tests/agent-browser -p test_login_unit.py", "python3 -m unittest discover"),
+        ("python3 -m unittest discover -s tests/leak-guard -p 'test_gh_policy.py'", "python3 -m unittest discover"),
     ]
     ALLOWED = [
         "kgate -- npm test", "run-and-wake -- kgate -- npx vitest run", "kgate --cpu 4 -- sh -c 'npm ci && npm test'",
         "run-and-wake -- scripts/kgate-journeys.sh", "scripts/kgate-journeys.sh", "scripts/main-journeys.sh",
         "git status", "git log --oneline -5", "npm run typecheck", "npm run lint", "npm ci", "npm install", "npm run build", "npm view vitest version",
         "npm install vitest", "npx tsc --noEmit src/x.ts", "node scripts/x.ts", "node --experimental-strip-types scripts/check-close-commands.ts",
-        "pnpm install", "pnpm lint", "yarn build", "bun install", "python3 scripts/other.py", "python3 -m unittest tests.x",
+        "pnpm install", "pnpm lint", "yarn build", "bun install", "python3 scripts/other.py",
         "echo npm test", "git commit -m 'npm test and vitest'", "grep -rn vitest package.json", "cat vitest.config.ts", "ls scripts/journeys",
         "ssh kgate-host npm test",
         "npm run typecheck:test", "npm run lint:test", "pnpm typecheck:test", "pnpm lint:test", "yarn run typecheck:test",  # light checks that mention test
         "npx playwright test", "make test", "yarn workspace web build", "corepack enable", "corepack pnpm install", "uv run scripts/other.py",
         "node node_modules/.bin/tsc --noEmit", "node scripts/vitest-notes.ts",
+        # One test while editing: a test method by its dotted name, a pytest node id or `-k`, and one test file run directly.
+        "python3 -m unittest pkg.module.Class.test_name", "python3 -m unittest tests.x.Heavy.test_refused_with_kgate_named",
+        "python3 -m unittest -v pkg.module.Class.test_a pkg.module.Class.test_b", "python3 -m unittest -b -f pkg.module.Class.test_a",
+        "python3 -m unittest -k foo pkg.module.Class.test_a", "python3 -m unittest --durations 5 pkg.module.Class.test_a", "python3 -m unittest -v -k foo -b pkg.Class.test_a",
+        "python3 -I -m unittest pkg.module.Class.test_a", "python3 -W ignore -m unittest pkg.module.Class.test_a", "python3 -munittest pkg.Class.test_a",
+        "python3.14 -m unittest pkg.Class.test_a", "uv run python3 -m unittest pkg.module.Class.test_a", "PYTHONPATH=x python3 -m unittest pkg.module.Class.test_a",
+        "cd tests/x && python3 -m unittest pkg.module.Class.test_a", "timeout 60 python3 -m unittest pkg.module.Class.test_a",
+        "pytest tests/x/test_y.py::test_x", "pytest tests/x/test_y.py::Class::test_x", "python3 -m pytest tests/x/test_y.py::test_x -q", "pytest -k expr", "pytest tests -k expr",
+        "pytest -k 'a and b' tests/x", "pytest -xk expr", "pytest -kexpr", "python3 -m pytest -k expr", "uv run pytest tests/x/test_y.py::test_x", "py.test -k expr",
+        "python3 tests/x/test_y.py", "python3 tests/x/test_y.py Class.test_m", "python3 -I tests/status-page/test_feed.py",
+        "python3 tests/agent-browser/test_login_unit.py", "python3 tests/leak-guard/test_gh_policy.py", "python3 tests/leak-guard/test_gh_rewrite.py",   # the forms docs/kgate.md and docs/gh-wrapper.md give
+        "python3 tests/mise/test_install_rust.py -v", "python3 dot_local/share/agent-alert/tests/test_core.py", "PYTHONDONTWRITEBYTECODE=1 python3 dot_local/share/agent-alert/tests/test_doorbell.py", "python3 -I tests/agent-kill-guard/test_bash_rules.py",
+        "python3 -m json.tool x.json", "python3 -m venv .venv", "python3 -m pip install pytest", "pip install pytest", "python3 -m py_compile x.py", "python3 -m http.server",
+        "scripts/test-changed --list", "scripts/test-changed --help", "cat scripts/ci-linux.sh", "git add scripts/ci-par.py", "grep -n discover scripts/ci-par.py",
+        "git log -- scripts/test-changed", "ls tests/ci-par", "echo python3 -m unittest discover", "echo pytest", "git commit -m 'python3 -m unittest discover and pytest'",
+        "ssh kgate-host python3 -m unittest discover -s tests/x", "ssh kgate-host scripts/ci-linux.sh",
+        # on the cluster: the commands AGENTS.md and docs/kgate.md give
+        "run-and-wake -- kgate -- sh -c 'python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank'",
+        "run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/ci-linux.sh", "kgate -- python3 scripts/ci-par.py tests/x", "kgate -- pytest tests",
+        "kgate -- python3 -m unittest discover", "kgate -- scripts/test-changed", "run-and-wake -- kgate -- python3 -m pytest",
+        "run-and-wake -- kgate -- python3 tools/linux_check.py --jobs 6", "kgate --cpu 6 -- python3 tools/linux_check.py --jobs 6",
+        "kgate -- python3 tools/x.py --jobs 6 tests/t3-hub", "ssh kgate-host python3 tools/linux_check.py --jobs 6",
+        # not a runner and not a parallel run over a test folder
+        "python3 tools/x.py --jobs 1 tests/t3-hub", "python3 tools/x.py --jobs 6", "python3 tools/x.py --jobs 6 src", "python3 tools/other_tool.py", "cat tools/linux_check.py",
+        "git add tools/linux_check.py", "rg -j 6 foo tests/", "rg --threads 4 foo tests/t3-hub", "grep -rn --jobs foo tests", "git grep -n foo tests/", "make -j 6 build", "ls tests/t3-hub",
     ]
 
     def test_refused_with_kgate_named(self):
@@ -1156,6 +1219,20 @@ class Heavy(unittest.TestCase):
         for text in self.ALLOWED:
             with self.subTest(text=text):
                 self.assertIsNone(check(text, container=True))
+
+    def test_a_refusal_tells_the_agent_which_single_python_tests_it_may_run_here(self):
+        hint = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
+        self.assertIn(hint, check("python3 -m unittest discover", container=True))   # the pod's refusal
+        outside = bash_rules.refusal("python3 -m unittest discover", bash_rules.Context(**dict(ctx()._asdict(), platform="linux")))
+        self.assertIn(hint, outside[1])                                              # personal Linux outside the pod: the heavy-gate refusal
+
+    def test_the_matched_name_is_a_fixed_spelling_never_the_directory_or_pattern_typed(self):
+        for text in ("python3 -m unittest discover -s tests/secret-dir -p 'tok_*.py'", "pytest tests/secret-dir -p tok_plugin", "python3 -m unittest tests.secret-dir"):
+            with self.subTest(text=text):
+                found = bash_rules.refusal(text, ctx(container=True))
+                self.assertEqual(found[0], "heavy")
+                self.assertNotIn("secret", found[2])
+                self.assertNotIn("tok_", found[2])
 
     def test_only_the_pod_runs_it(self):
         text = "heavy-gate -- npx vitest run"
@@ -1171,6 +1248,51 @@ class Heavy(unittest.TestCase):
         self.assertIsNone(bash_rules.refusal("git status", full))
         self.assertEqual(bash_rules.refusal("npx vitest run", full)[2], "npx vitest")   # the matched name, for the guard log
         self.assertIsNone(bash_rules.refusal("docker run x", full)[2])
+
+
+class DocumentedSingleTestRuns(unittest.TestCase):
+    """A command the repo's own text gives for running ONE test file must pass the heavy rule, or an agent that follows it is refused (and the refusal is logged). The text read
+    is every tracked Markdown and Python file (docs, READMEs, AGENTS.md, test docstrings), except this file and show_heavy_refusals.py, whose lists are the refused commands on purpose. A documented
+    command for a whole suite (`unittest discover -s tests/x`) is not read: those are meant for kgate."""
+    maxDiff = None   # a failure lists every file and line
+    SINGLE_FILE_FORMS = [
+        re.compile(r"python3? -m unittest discover [^`\n]*? -p '?(test_\w+\.py)'?[^`\n]*"),   # one file named by -p (a pattern with a wildcard is a set of files, not matched here)
+        re.compile(r"python3? -m unittest (?!discover)(?:-\w+ )*[\w./-]+\.py\b[^`\n]*"),      # unittest given a file path
+        re.compile(r"python3? -m unittest (?!discover)(?:-\w+ )*test_\w+(?: -\w+)*\b(?!\.)[^`\n]*"),  # unittest given a bare test module name
+        re.compile(r"python3? (?:\./)?(?:[\w.-]+/)*test_\w+\.py\b[^`\n]*"),                      # the file run directly
+    ]
+
+    def tracked(self, *suffixes):
+        run = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, text=True)
+        if run.returncode != 0:
+            self.skipTest("not a git checkout")
+        return [name for name in run.stdout.split("\0") if name.endswith(suffixes)]
+
+    def test_every_documented_single_file_run_passes_the_heavy_rule(self):
+        refused, seen = [], 0
+        for name in self.tracked(".md", ".py"):
+            if name in ("tests/agent-kill-guard/test_bash_rules.py", "tests/agent-kill-guard/show_heavy_refusals.py"):
+                continue   # their lists hold the refused commands on purpose
+            try:
+                lines = (ROOT / name).read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            for number, line in enumerate(lines, 1):
+                found = {m.group(0).strip() for form in self.SINGLE_FILE_FORMS for m in form.finditer(line)}
+                for command in found:
+                    command = re.split(r"\s+(?:\)|\(|[;&|]\s)", command)[0].rstrip(" .,;:'\"")
+                    seen += 1
+                    if check(command, container=True):
+                        refused.append("%s:%d  %s" % (name, number, command))
+        self.assertGreater(seen, 50)   # the scan finds the many direct-file lines, so it is reading something
+        self.assertEqual(refused, [], "documented single-file commands the heavy rule refuses; give `python3 tests/<folder>/test_x.py`")
+
+    def test_every_test_file_can_be_run_directly(self):
+        silent = []
+        for name in self.tracked(".py"):
+            if re.fullmatch(r"tests/[^/]+/test_[^/]+\.py", name) and not re.search(r"if __name__ == [\"']__main__[\"']", (ROOT / name).read_text(errors="replace")):
+                silent.append(name)
+        self.assertEqual(silent, [], "run directly (the form the refusal's hint gives) these files run no test: add `if __name__ == \"__main__\": unittest.main()`")
 
 
 class HeavyOutsideThePod(unittest.TestCase):
@@ -1939,6 +2061,21 @@ class Hook(unittest.TestCase):
         run = self.run_pod_hook("npx vitest run")
         self.assertEqual(run.returncode, 2)
         self.assertIn("refused in agent sessions", run.stderr)
+        self.set_container_file(None)
+
+    def test_a_python_suite_is_refused_and_one_test_passes_through_the_real_script(self):
+        self.set_container_file("true\n")
+        for command in ("python3 -m unittest discover -s tests/x", "python3 -m unittest", "pytest tests", "scripts/ci-linux.sh", "python3 tools/linux_check.py --jobs 6",
+                        "python3 tools/x.py --jobs 6 tests/t3-hub"):
+            with self.subTest(refused=command):
+                run = self.run_pod_hook(command)
+                self.assertEqual(run.returncode, 2)
+                self.assertIn("run-and-wake -- kgate -- <cmd>", run.stderr)
+        for command in ("python3 -m unittest pkg.module.Class.test_name", "pytest tests/x/test_y.py::test_z", "pytest -k expr", "python3 tests/x/test_y.py",
+                        "kgate -- python3 -m unittest discover -s tests/x", "run-and-wake -- kgate -- python3 tools/linux_check.py --jobs 6"):
+            with self.subTest(allowed=command):
+                self.assertEqual(self.run_pod_hook(command).returncode, 0)
+        self.assertEqual(self.run_pod_hook("heavy-gate -- python3 -m unittest discover -s tests/x", container_env="false").returncode, 0)
         self.set_container_file(None)
 
     def test_in_the_pod_kgate_runs_and_light_commands_pass_through_the_real_script(self):

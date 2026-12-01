@@ -3,7 +3,7 @@
 The real chezmoi renders the real template for a Mac (personal and work profile). The rendered script runs under /bin/sh in a scratch
 HOME, with a PATH of stubs only: curl (serves fixture files, records the URL), tar and shasum (record the call, then do the real
 work), uname (says which processor), plus a few coreutils. Nothing is downloaded and the real ~/.local/bin is never reachable.
-Run: python3 -m unittest discover -s tests/agent-desktop -p 'test_macos_install.py'
+Run: python3 tests/agent-desktop/test_macos_install.py
 """
 import hashlib
 import io

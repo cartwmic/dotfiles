@@ -90,7 +90,7 @@ run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/c
 - `dot_local/bin/executable_agent-chrome`
 - `tests/agent-browser/test_login_unit.py`
 
-For such a PR, wait for GitHub's run, or run that one test on the host desktop machine (`python3 -m unittest discover -s tests/agent-browser -p test_login_unit.py`, where a user systemd manager runs), and say which in the PR.
+For such a PR, wait for GitHub's run, or run that one test on the host desktop machine (`python3 tests/agent-browser/test_login_unit.py`, where a user systemd manager runs), and say which in the PR.
 
 ## No fallback; exit codes
 

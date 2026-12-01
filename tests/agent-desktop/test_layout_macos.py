@@ -3,7 +3,7 @@
 Runs the real chezmoi against the real source with a throwaway config and destination, once per system and profile
 (`--override-data` sets chezmoi.os and profile, so every case runs on this machine). `managed --include=scripts` lists the
 run steps by their deploy name. The Linux, Windows and ignore-rule parts are `test_layout.py`.
-Run: python3 -m unittest discover -s tests/agent-desktop -p 'test_layout_macos.py'
+Run: python3 tests/agent-desktop/test_layout_macos.py
 """
 import json
 import os

@@ -1,6 +1,6 @@
 """publish.py against a fake page service: the page goes out once and the link is printed; a failure prints no link.
 
-Run: python3 -m unittest discover -s tests/catching-up-the-owner -p 'test_publish.py'
+Run: python3 tests/catching-up-the-owner/test_publish.py
 """
 import support  # first: keeps the run out of the real logs
 import json

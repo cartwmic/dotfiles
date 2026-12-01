@@ -5,7 +5,7 @@ rows flagged "(Windows)". This test checks them instead: every file under window
 folder row) that names its profile and gives a reason, every row names one path and it is an existing file, and no system or
 profile gets anything under windows/ from chezmoi. The checks are plain functions, tried on made-up inputs first so a broken check cannot pass by finding nothing,
 then run on the real tree. The old Linux row for agent-desktop is one row, not two.
-Run: python3 -m unittest discover -s tests/profiles -p 'test_windows_rows.py'
+Run: python3 tests/profiles/test_windows_rows.py
 """
 import json
 import os

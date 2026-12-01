@@ -246,7 +246,7 @@ exit 0
 def pwsh():
     path = shutil.which("pwsh")
     if not path:
-        raise AssertionError("pwsh is not on PATH. Run under: mise exec aqua:PowerShell/PowerShell@7.7.0 -- python3 -m unittest ...")
+        raise AssertionError("pwsh is not on PATH. Run under: mise exec aqua:PowerShell/PowerShell@7.7.0 -- python3 tests/agent-desktop/test_x.py")
     return path
 
 

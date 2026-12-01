@@ -1,6 +1,6 @@
 """cut_window.py cuts a made-up Claude Code record: the window, the three streams, the candidate statements, the refusals.
 
-Run: python3 -m unittest discover -s tests/auditing-dropped-asks -p 'test_cut_window.py'
+Run: python3 tests/auditing-dropped-asks/test_cut_window.py
 """
 import support  # first: keeps the run out of the real log
 import json

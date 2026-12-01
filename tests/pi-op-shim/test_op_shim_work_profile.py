@@ -1,6 +1,6 @@
 """The work profile never routes op through 1Password Connect (docs/profiles.md): the Connect server is the personal homelab's.
 
-    python3 -m unittest discover -s tests/pi-op-shim -p 'test_op_shim_work_profile.py' -v
+    python3 tests/pi-op-shim/test_op_shim_work_profile.py -v
 
 The shim is rendered by real chezmoi for each profile, then run as a process with a fake op on PATH (see connect_support.py).
 Whatever Connect token a work machine has, in the environment or in the token file, op must run on the service account, and
