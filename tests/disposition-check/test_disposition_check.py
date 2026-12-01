@@ -901,30 +901,47 @@ esac
         self.assertEqual(self.sweep_only().returncode, 0)
 
     def test_every_way_out_of_the_sweep_writes_one_log_line_that_names_its_cause(self):
-        """The class behind two review findings: a change added a new way for the sweep to refuse or pass, and the log line did not say
-        which. Each row is one way out; each must leave exactly one line, and the fields that tell the causes apart must differ."""
+        """The class behind two review findings: a change added a way for the sweep to refuse, pass or skip, and the log line did not say
+        which. Each row is one way out, run through the real CLI; each must leave exactly one line, with the outcome, the `cause` and the
+        per-source counts that tell the ways apart. A row with `raw` writes that text as the saved return instead of a sweep."""
         old = "tool --legacy-run tests/x"
         sweep = lambda **kw: {"pattern": "tool --legacy-run", "paths": ["*.md"], **kw}
+        invalid = {"outcome": "sweep-not-run", "cause": "spec-invalid", "head": ""}
         rows = [  # name, sweep, description source, env, exit, expected fields of the one line
             ("refused by a line in a file the pull request touches", sweep(pattern="fixed"), None, {}, 10,
-             {"outcome": "sweep-refused", "hits": 1, "description_hits": 0, "description": "missing"}),
+             {"outcome": "sweep-refused", "cause": "files", "sources": {"files": 1, "description": 0}, "hits": 1, "description_hits": 0, "description": "missing"}),
             ("refused by a line in the description alone", sweep(), "see %s\n" % old, {}, 10,
-             {"outcome": "sweep-refused", "hits": 0, "description_hits": 1, "description": "searched"}),
-            ("passed, description searched and clean", sweep(), "clean\n", {}, 0,
-             {"outcome": "sweep-pass", "description_hits": 0, "description": "searched", "outside": 1}),  # outside: other.md, reported
+             {"outcome": "sweep-refused", "cause": "description", "sources": {"files": 0, "description": 1}, "hits": 0, "description_hits": 1, "description": "searched"}),
+            ("refused by both", sweep(pattern="fixed|legacy"), "legacy form\n", {}, 10,
+             {"outcome": "sweep-refused", "cause": "files+description", "sources": {"files": 1, "description": 1}}),
+            ("passed, description searched and clean, a match elsewhere only reported", sweep(), "clean\n", {}, 0,
+             {"outcome": "sweep-pass", "cause": "outside-only", "sources": {"files": 0, "description": 0}, "description": "searched", "outside": 1}),
+            ("passed, nothing matches", sweep(pattern="no such text anywhere"), "clean\n", {}, 0,
+             {"outcome": "sweep-pass", "cause": "clean", "sources": {"files": 0, "description": 0}, "outside": 0}),
             ("passed, description opted out", sweep(description=False), "see %s\n" % old, {}, 0,
-             {"outcome": "sweep-pass", "description_hits": 0, "description": "opted-out"}),
+             {"outcome": "sweep-pass", "cause": "outside-only", "description": "opted-out", "description_hits": 0}),
             ("passed, no description saved", sweep(), None, {}, 0,
-             {"outcome": "sweep-pass", "description_hits": 0, "description": "missing"}),
+             {"outcome": "sweep-pass", "description": "missing"}),
             ("skipped by the off switch", sweep(), None, {"DISPOSITION_CHECK_SWEEP": "off"}, 0,
-             {"outcome": "sweep-skipped", "reason": "DISPOSITION_CHECK_SWEEP=off"}),
+             {"outcome": "sweep-skipped", "cause": "env-off", "reason": "DISPOSITION_CHECK_SWEEP=off"}),
             ("not run, the pull request cannot be read", sweep(), None, {"FAKE_GH_FAIL": "1"}, 2,
-             {"outcome": "sweep-not-run", "reason": "gh pr view 7 --repo owner/sweeprepo failed: gh: no such pull request"}),
+             {"outcome": "sweep-not-run", "cause": "head-unresolved", "reason": "gh pr view 7 --repo owner/sweeprepo failed: gh: no such pull request"}),
+            ("not run, description flag is a string", sweep(description="false"), None, {}, 2, invalid),
+            ("not run, scope is not change or repo", sweep(scope="changes"), None, {}, 2, invalid),
+            ("not run, paths is a string", sweep(paths="*.md"), None, {}, 2, invalid),
+            ("not run, blank pattern", sweep(pattern="  "), None, {}, 2, invalid),
+            ("not run, sweep is not an object", None, None, {}, 2, invalid),
+            ("not run, the saved return will not load", "raw:{not json", None, {}, 2,
+             {"outcome": "sweep-not-run", "cause": "spec-unreadable", "head": ""}),
         ]
         for name, the_sweep, description, env, code, expected in rows:
             with self.subTest(name):
                 self.run_records_reset()
-                (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings": [{"id": "old", "sweep": the_sweep}]}))
+                path = self.item / "round-1" / "findings.json"
+                if isinstance(the_sweep, str) and the_sweep.startswith("raw:"):
+                    path.write_text(the_sweep[4:])
+                else:
+                    path.write_text(json.dumps({"findings": [{"id": "old", "sweep": the_sweep}]}))
                 (self.item / "body.src.md").unlink(missing_ok=True)
                 if description is not None:
                     self.body(description)
@@ -934,10 +951,54 @@ esac
                 self.assertEqual(len(records), 1, records)
                 for field, value in expected.items():
                     self.assertEqual(records[0].get(field), value, (field, records[0]))
+                if records[0]["outcome"] == "sweep-not-run":
+                    self.assertTrue(records[0]["reason"], records[0])  # the old field stays beside the cause
         self.run_records_reset()  # a finding with no sweep has nothing to run: no line, by design
         (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings": [{"id": "old"}]}))
         self.assertEqual(self.sweep_only().returncode, 0)
         self.assertEqual(self.run_records(), [])
+
+    def test_a_crash_or_an_interrupt_anywhere_in_the_sweep_is_one_not_run_line(self):
+        """The guard wraps the whole decision, not only the search. A crash is a not-run line and never an exit 1; an interrupt or an exit logs
+        its line and goes on being raised. Run in-process, with each step of the decision made to fail in turn."""
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("disposition_check_under_test", str(SCRIPT))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings": [{"id": "old", "sweep": {"pattern": "x", "paths": ["*.md"]}}]}))
+        self.git("fetch", "-q", "origin", "refs/pull/7/head")  # the head is in the checkout, so the search itself can run
+        resolve = lambda: (self.pr_head, None, "")
+        steps = ["sweep_of", "run_sweep", "run_description_sweep", "git"]
+        for step in steps:
+            for error, cause, raised in ((RuntimeError("boom"), "crash", None), (KeyboardInterrupt(), "interrupted", KeyboardInterrupt), (SystemExit(3), "interrupted", SystemExit)):
+                with self.subTest("%s raises %s" % (step, type(error).__name__)):
+                    self.run_records_reset()
+                    real = getattr(mod, step)
+                    def fail(*a, **k):
+                        raise error
+                    setattr(mod, step, fail)
+                    mod.LOG["path"] = self.runlog
+                    try:
+                        if raised:
+                            with self.assertRaises(raised):
+                                mod.check_sweep(str(self.repo), str(self.item), "r1.old", "here", resolve, lambda h: (self.pr_head, ""))
+                        else:
+                            self.assertEqual(mod.check_sweep(str(self.repo), str(self.item), "r1.old", "here", resolve, lambda h: (self.pr_head, "")), mod.NOT_RUN)
+                    finally:
+                        setattr(mod, step, real)
+                    records = self.run_records()
+                    self.assertEqual([(r["outcome"], r["cause"]) for r in records], [("sweep-not-run", cause)], records)
+
+    def test_a_review_log_run_without_a_head_says_so_for_a_finding_that_has_a_sweep(self):
+        log = self.item / "findings.jsonl"
+        log.write_text(disposition("r1.old", artifact="the docs") + "\n")
+        out = self.run_check("--repo", str(self.repo), str(log))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual([(r["outcome"], r["cause"]) for r in self.run_records()], [("sweep-not-run", "no-head")])
+        (self.item / "round-1" / "findings.json").write_text(json.dumps({"findings": [{"id": "old"}]}))
+        self.run_records_reset()
+        self.assertEqual(self.run_check("--repo", str(self.repo), str(log)).returncode, 0)
+        self.assertEqual(self.run_records(), [])  # no sweep, no line
 
     def test_what_cannot_be_resolved_exits_2_and_is_logged_as_not_run_with_the_reason(self):
         out = self.sweep_only(FAKE_GH_FAIL="1")
@@ -961,6 +1022,98 @@ esac
         reader.mkdir()
         (reader / "findings.json").write_text(json.dumps({"findings": [{"id": "old", "sweep": {"pattern": "fixed", "paths": ["*.md"]}}]}))
         self.assertEqual(self.sweep_only().returncode, 10)
+
+
+class SweepStructure(unittest.TestCase):
+    """The shape that keeps "one log line per sweep, naming its cause" true as the sweep grows. The table test covers the ways out there are;
+    these read the source, so a way out added later cannot skip the line, and the cause cannot be typed at a return or hidden by merging
+    sources. Each fails on the first version that had a bare return or a hand-set outcome in the judging code."""
+
+    @classmethod
+    def setUpClass(cls):
+        import ast
+        cls.ast = ast
+        cls.tree = ast.parse(SCRIPT.read_text())
+        cls.funcs = {n.name: n for n in ast.walk(cls.tree) if isinstance(n, ast.FunctionDef)}
+
+    def calls(self, node):
+        return [c for c in self.ast.walk(node) if isinstance(c, self.ast.Call)]
+
+    @staticmethod
+    def name_of(call):
+        f = call.func
+        return f.id if hasattr(f, "id") else getattr(f, "attr", "")
+
+    def test_the_judging_code_only_builds_a_verdict_and_never_logs_prints_or_exits(self):
+        judge = self.funcs["sweep_verdict"]
+        for node in self.ast.walk(judge):
+            if isinstance(node, self.ast.Return) and not (isinstance(node.value, self.ast.Call) and self.name_of(node.value) in ("verdict", "not_run", "no_spec")):
+                self.fail("line %d: a way out of sweep_verdict must be a verdict(...), not_run(...) or no_spec()" % node.lineno)
+            if isinstance(node, self.ast.Raise):
+                self.fail("line %d: raise inside sweep_verdict skips the cause; return not_run(...)" % node.lineno)
+        for call in self.calls(judge):
+            if self.name_of(call) in {"write_log", "print", "exit", "_exit"}:
+                self.fail("line %d: sweep_verdict decides; check_sweep writes the line and prints" % call.lineno)
+
+    def test_no_spec_is_the_one_exit_without_a_line_and_has_one_return_site(self):
+        sites = [n for n in self.ast.walk(self.funcs["sweep_verdict"]) if isinstance(n, self.ast.Return) and self.name_of(n.value) == "no_spec"]
+        self.assertEqual(len(sites), 1, "a finding with no sweep is returned from exactly one place")
+        for call in self.calls(self.tree):  # no other code builds a verdict with no outcome
+            if self.name_of(call) in ("verdict", "Verdict"):
+                outcome = call.args[1] if len(call.args) > 1 else None
+                if isinstance(outcome, self.ast.Constant) and outcome.value is None and self.name_of(call) != "Verdict":
+                    self.fail("line %d: only no_spec() makes a verdict with no log line" % call.lineno)
+        no_spec_body = self.calls(self.funcs["no_spec"])
+        self.assertEqual([self.name_of(c) for c in no_spec_body], ["Verdict"])
+        self.assertEqual(sum(1 for c in self.calls(self.tree) if self.name_of(c) == "Verdict"), 2)  # verdict() and no_spec() are the only makers
+
+    def test_sources_are_never_added_together_inside_the_judging_code(self):
+        for node in self.ast.walk(self.funcs["sweep_verdict"]):
+            if isinstance(node, self.ast.BinOp) and isinstance(node.op, self.ast.Add):
+                self.fail("line %d: a `+` in sweep_verdict can merge hits from two sources; keep them in `found`, one entry per source" % node.lineno)
+
+    def test_the_cause_is_derived_from_the_counts_and_never_set_at_a_pass_or_a_refusal(self):
+        for call in self.calls(self.funcs["sweep_verdict"]):
+            if self.name_of(call) == "verdict" and len(call.args) > 1 and isinstance(call.args[1], self.ast.Constant) and call.args[1].value in ("sweep-pass", "sweep-refused"):
+                if "cause" in [k.arg for k in call.keywords]:
+                    self.fail("line %d: Verdict.record() derives the cause of a pass or a refusal" % call.lineno)
+
+    def test_one_write_site_and_the_guard_covers_the_whole_decision(self):
+        guard = self.funcs["check_sweep"]
+        writes = [c for c in self.calls(guard) if self.name_of(c) == "write_log"]
+        self.assertEqual(len(writes), 1)
+        tries = [n for n in self.ast.walk(guard) if isinstance(n, self.ast.Try)]
+        self.assertEqual(len(tries), 1)
+        self.assertEqual([self.name_of(c) for c in self.calls(ast_body(self.ast, tries[0].body))].count("sweep_verdict"), 1)
+        self.assertEqual(sorted(h.type.id for h in tries[0].handlers), ["BaseException", "Exception"])
+        # every sweep log line comes from check_sweep: no other function writes a sweep outcome
+        for name, fn in self.funcs.items():
+            if name == "check_sweep":
+                continue
+            for call in self.calls(fn):
+                if self.name_of(call) == "write_log":
+                    outcomes = [k.value.value for k in call.keywords if k.arg == "outcome" and isinstance(k.value, self.ast.Constant)]
+                    self.assertFalse([o for o in outcomes if str(o).startswith("sweep-")], "%s writes a sweep line; only check_sweep may" % name)
+
+    def test_main_calls_the_sweep_with_no_condition_around_it(self):
+        main = self.funcs["main"]
+        parents = {}
+        for node in self.ast.walk(main):
+            for child in self.ast.iter_child_nodes(node):
+                parents[child] = node
+        sites = [c for c in self.calls(main) if self.name_of(c) == "check_sweep"]
+        self.assertEqual(len(sites), 2)  # --sweep-only, and each fixed finding of a review log
+        for site in sites:
+            node = site
+            while node in parents:
+                node = parents[node]
+                in_test = any(site is n for n in self.ast.walk(node.test)) if isinstance(node, self.ast.If) else False
+                if isinstance(node, self.ast.If) and not in_test and not (isinstance(node.test, self.ast.Name) and node.test.id == "sweep_only"):
+                    self.fail("line %d: check_sweep sits under a condition; what has no sweep, no head or no item is decided inside it" % site.lineno)
+
+
+def ast_body(ast_module, body):
+    return ast_module.Module(body=body, type_ignores=[])
 
 
 if __name__ == "__main__":
