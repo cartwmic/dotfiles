@@ -64,6 +64,9 @@ class LogPort(Protocol):
         duration_ms: int,
         session: Optional[str],
         error: Optional[str] = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cost_usd: float = 0.0,
     ) -> None:
         ...
 
@@ -145,6 +148,11 @@ def _evaluate_rule(
         return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", "")
 
     dur = now_ms() - t0
+    usage_kw = {
+        "input_tokens": verdict.input_tokens,
+        "output_tokens": verdict.output_tokens,
+        "cost_usd": verdict.cost_usd,
+    }
     if not verdict.positive:
         log.record_action(
             action_id=action_id,
@@ -158,6 +166,7 @@ def _evaluate_rule(
             confidence=verdict.confidence,
             duration_ms=dur,
             session=session,
+            **usage_kw,
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
 
@@ -174,6 +183,7 @@ def _evaluate_rule(
             confidence=verdict.confidence,
             duration_ms=dur,
             session=session,
+            **usage_kw,
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "counted", "")
 
@@ -191,6 +201,7 @@ def _evaluate_rule(
             confidence=verdict.confidence,
             duration_ms=dur,
             session=session,
+            **usage_kw,
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "let-through", "")
 
@@ -214,6 +225,7 @@ def _evaluate_rule(
         confidence=verdict.confidence,
         duration_ms=dur,
         session=session,
+        **usage_kw,
     )
     log.record_refusal(
         utc=utc,

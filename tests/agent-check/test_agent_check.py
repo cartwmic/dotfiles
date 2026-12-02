@@ -46,13 +46,17 @@ class _StubHandler(BaseHTTPRequestHandler):
             try:
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{"answers":[{"answer":false,"confidence":0.9}]}')
+                self.wfile.write(b'{"answers":{"q1":{"type":"noul","noul":0.05}},"usage":{"input_tokens":10,"output_tokens":0}}')
             except BrokenPipeError:
                 pass
             return
 
-        text = body.get("input", "")
-        question = body["questions"][0]["question"]
+        # Strict OpenRouter TypeSafe System One wire-format check
+        assert isinstance(body.get("state"), dict) and "text" in body["state"], f"bad state: {body}"
+        q1 = body["questions"]["q1"]
+        assert q1.get("type") == "bool" and "instructions" in q1, f"bad question: {q1}"
+        text = body["state"]["text"]
+        question = q1["instructions"]
         if "factual claim" in question:
             positive = "doesn't have workflows" in text.lower() or "has no built-in" in text.lower()
         elif "owner intent dropped" in question:
@@ -60,7 +64,12 @@ class _StubHandler(BaseHTTPRequestHandler):
         else:
             positive = "POSITIVE_CASE" in text
 
-        resp = json.dumps({"answers": [{"answer": positive, "confidence": 0.96}]}).encode("utf-8")
+        resp = json.dumps(
+            {
+                "answers": {"q1": {"type": "noul", "noul": 0.96 if positive else 0.04}},
+                "usage": {"input_tokens": 120, "output_tokens": 0},
+            }
+        ).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -163,11 +172,32 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         msg.write_text("T3 Code doesn't have workflows.")
         self.assertEqual(self._run("mode", "unverified-assertion", "once").returncode, 0)
 
-        # Missing key -> fail-open exit 0 + error-let-through logged
-        env_nokey = {**self.env, "OPENROUTER_API_KEY": ""}
+        # Missing key -> fail-open exit 0 + error-let-through logged with error cause
+        env_nokey = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_DISABLE_OP": "1"}
         r_nk = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", env=env_nokey)
         self.assertEqual(r_nk.returncode, 0)
         self.assertEqual(self._action_logs()[-1]["outcome"], "error-let-through")
+        self.assertIn("missing OPENROUTER_API_KEY", self._action_logs()[-1]["error"])
+
+        # 1Password cached helper fallback supplies key when OPENROUTER_API_KEY is unset
+        op_stub = self.root / "op_read_cached.sh"
+        op_stub.write_text("#!/bin/sh\necho sk-or-v1-from-op-stub\n", encoding="utf-8")
+        op_stub.chmod(0o755)
+        env_op = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_OP_HELPER": str(op_stub)}
+        r_op = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "op1", env=env_op)
+        self.assertEqual(r_op.returncode, 2)
+
+        # Claude Code Stop stdin JSON with stop_hook_active=true never loops or calls OpenRouter
+        before_reqs = len(_StubHandler.requests_seen)
+        stdin_retry = json.dumps({
+            "session_id": "cc-sess-1",
+            "stop_hook_active": True,
+            "last_assistant_message": "T3 Code doesn't have workflows.",
+        })
+        r_retry = self._run("stop", "--rule", "unverified-assertion", stdin_text=stdin_retry)
+        self.assertEqual(r_retry.returncode, 0)
+        self.assertEqual(len(_StubHandler.requests_seen), before_reqs)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "pass-retry")
 
         # HTTP 500 -> fail-open
         _StubHandler.behavior = "http500"
@@ -270,6 +300,8 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         stop_rows = [r for r in rows if r["action"] == "stop"]
         self.assertEqual(len(stop_rows), 1)
         self.assertEqual(sum(1 for r in stop_rows if r["outcome"] == "refused"), 1)
+        self.assertEqual(stop_rows[0]["input_tokens"], 120)
+        self.assertGreater(stop_rows[0]["cost_usd"], 0.0)
 
     def test_claude_settings_stop_hook_is_personal_only(self):
         import shutil

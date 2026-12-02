@@ -1,47 +1,67 @@
-# `agent-check` Contract
+# agent-check Contract (v1.1)
 
-**Contract version:** 1
-
-`agent-check` is a standalone, zero-dependency Python CLI (`~/.local/bin/agent-check`, library under `~/.local/share/agent-harness/agent_check/`) that runs System One OpenRouter decision-model checks (`stop`, `intent`, `bench`) with per-rule mode switches (`mode`), refuse-once behavior, fail-open safety, and structured JSONL action logs.
+Standalone personal-only CLI (`~/.local/bin/agent-check`) and layered Python stdlib package (`~/.local/share/agent-harness/agent_check/`) for System One OpenRouter decision-model checks.
 
 ## Architecture (§2, §3, §7)
+- `domain/models.py` — pure value types, approved model allowlist, built-in rule specs, and bench precision math. Zero I/O imports.
+- `usecases/engine.py` — pure orchestration over `ClassifierPort`, `StatePort`, and `LogPort`. Zero I/O imports.
+- `adapters/openrouter.py` — OpenRouter `/api/v1/systemone` HTTP client (`urllib.request`, 5 s default timeout) + 1Password key fallback.
+- `adapters/storage.py` — XDG state JSON (`modes.json`, `seen-refusals.json`) and append-only JSONL logs (`agent-check.jsonl` + unified `guard.jsonl`).
+- `adapters/cli.py` — CLI parser, Claude Code Stop-hook stdin JSON reader (`stop_hook_active`, `session_id`, `last_assistant_message`), and exit-code mapping.
 
-- `domain/` — Pure types, approved models, rule registry, and gold-set precision math. Imports only Python typing/dataclasses/enum. Zero I/O.
-- `usecases/` — Orchestration against Protocol ports (`ClassifierPort`, `StatePort`, `LogPort`). Zero HTTP, filesystem, or CLI imports.
-- `adapters/` — OpenRouter HTTP client (`urllib.request`), JSON/JSONL file storage, and CLI entrypoint.
+## Approved OpenRouter Decision Models
+- Default: `liquid/d1.3-ultra`
+- Also approved: `nace-ai/drex-max`, `baseten/elephant-1`
+- Any other model ID is rejected with exit code `2` and logged as `outcome: "invalid-arg"`.
 
-## Approved Decision Models (`D7132` / `#5074`)
+## OpenRouter System One Wire Contract
+- Endpoint: `POST https://openrouter.ai/api/v1/systemone` (overridable via `OPENROUTER_API_BASE`).
+- Auth: `Authorization: Bearer <key>`. Key resolution order:
+  1. `OPENROUTER_API_KEY` environment variable.
+  2. Cached 1Password helper `~/.local/user_scripts/op_read_cached.sh` (overridable via `AGENT_CHECK_OP_HELPER`) reading `op://developer/OpenRouter key - eval-system-one/credential` (overridable via `AGENT_CHECK_OP_REF`; disabled when `AGENT_CHECK_DISABLE_OP=1`).
+- Request body:
+  ```json
+  {
+    "model": "liquid/d1.3-ultra",
+    "state": {"text": "<text>"},
+    "questions": {
+      "q1": {
+        "type": "bool",
+        "instructions": "<question>",
+        "criteria": {"true": "yes, the condition holds", "false": "no, the condition does not hold"}
+      }
+    }
+  }
+  ```
+- Response body:
+  ```json
+  {
+    "answers": {"q1": {"type": "noul", "noul": 0.95}},
+    "usage": {"input_tokens": 120, "output_tokens": 0}
+  }
+  ```
+  `noul >= 0.5` is positive (`confidence = noul`).
 
-- `liquid/d1.3-ultra` (default)
-- `nace-ai/drex-max`
-- `baseten/elephant-1`
+## Built-in Rules & Modes
+All rules start in `count` mode (shadow logging, exit 0) until promoted to `once` (via `agent-check bench --promote` or `agent-check mode <rule> once`):
+- `unverified-assertion` (playbook `752e92b4`)
+- `quantitative-show-work` (playbook `8c62d5fa`)
+- `unlinked-report` (playbook `bb26e236`)
+- `intent-preservation` (playbook `cd5df9fd`, invoked via `agent-check intent`)
 
-Unapproved models are refused with exit code `2` before any network call.
+Modes: `off` | `count` | `once` | `always`. One-command kill switch: `agent-check mode all off` or `agent-check mode <rule> off`.
 
-## Modes (`CF-5`)
+## Stop Hook & Exit Codes
+- `0` — pass, `skipped-off`, `counted`, `let-through`, `pass-retry` (`stop_hook_active: true`), or `error-let-through` (fail-open on missing key, timeout, HTTP error, invalid JSON).
+- `2` — refusal (or `NOT_ELIGIBLE` on `bench` / invalid arguments). Refusal stderr always names the rule, playbook ID, and off-switch (`C48=0`).
+- When Claude Code passes `{"stop_hook_active": true, ...}` on stdin, `agent-check stop` logs `pass-retry` and exits `0` immediately so Stop hooks never loop.
 
-Every rule defaults to `count` until explicitly promoted:
-- `off` — Check skipped; logged as `skipped-off`. Exit `0`.
-- `count` — Decision model runs; positive hits log `counted` and exit `0` (never blocks).
-- `once` — First positive hit per `(session_id, rule, turn_key)` refuses with exit `2` (naming the playbook rule) and writes to both `agent-check.jsonl` and `guard.jsonl`. Second hit for the same key lets through with exit `0` and logs `let-through` (`CF-4`).
-- `always` — Every positive hit refuses with exit `2`.
-
-One-command off switch: `agent-check mode <rule|all> off`. Inspection: `agent-check mode status`.
-
-## Exit Codes & Fail-Open Policy
-
-- `0` — Pass, `skipped-off`, `counted`, `let-through`, or `error-let-through` (fail-open on missing `OPENROUTER_API_KEY`, network error, HTTP 4xx/5xx, timeout >5s, or malformed JSON).
-- `2` — Rule refusal (or invalid CLI invocation / unapproved model). Every rule refusal prints `agent-check [<rule> / playbook:<playbook_id>]: <reason>` on stderr (`C48 = 0`).
-
-## Gold-Set Bench Gate (`CF-18`)
-
-`agent-check bench --rule <rule> --gold <gold.jsonl> [--promote]` evaluates a JSONL file of `{"text": "...", "expected": true|false}`.
-- Requires `>= 40` positive (`expected: true`) AND `>= 40` negative (`expected: false`) examples, AND `precision >= 0.90`.
-- Prints `ELIGIBLE` or `NOT_ELIGIBLE` with exact counts and precision. Never mutates mode state unless `--promote` is explicitly passed AND the rule is `ELIGIBLE`.
+## Bench Promotion Gate
+- Gold JSONL rows: `{"text": "...", "expected": true|false}`.
+- Eligible iff `positives >= 40`, `negatives >= 40`, and `precision = tp / (tp + fp) >= 0.90`.
+- Does not mutate modes unless `--promote` is passed (which promotes the rule to `once`).
 
 ## Logs (§14)
-
-- Action log: `${AGENT_OPS_LOG:-~/.local/state/agent-ops/agent-check.jsonl}` — one JSON line per action:
-  `{"action_id", "utc", "action", "rule", "playbook_id", "model", "mode", "outcome", "confidence", "duration_ms", "session", "error"}`
-- Refusal log: `${AGENT_HARNESS_GUARD_LOG:-~/.local/state/agent-harness/guard.jsonl}` — every refusal also appends one line in `agent-refuse` shape (`ts`, `action: "refuse"`, `rule`, `tool: "agent-check"`, `cwd: null`, `matched: null`, `reason`, `exit: 2`, `session`).
-- Secrets and raw prompt/reply bodies are never written to logs.
+- Action log: `${AGENT_OPS_LOG:-${XDG_STATE_HOME:-~/.local/state}/agent-ops/agent-check.jsonl}`.
+  Fields: `action_id`, `utc`, `action`, `rule`, `playbook_id`, `model`, `mode`, `outcome`, `confidence`, `duration_ms`, `input_tokens`, `output_tokens`, `cost_usd`, `session`, `error`. Never logs secrets or raw prompt/reply bodies.
+- Unified refusal log: `${AGENT_HARNESS_GUARD_LOG:-${XDG_STATE_HOME:-~/.local/state}/agent-harness/guard.jsonl}` (matches `executable_agent-refuse` schema verbatim).

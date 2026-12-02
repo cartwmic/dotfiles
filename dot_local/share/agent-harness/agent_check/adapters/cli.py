@@ -43,24 +43,29 @@ def _session_id() -> Optional[str]:
     return None
 
 
-def _read_text_from_stop_stdin() -> Tuple[str, str]:
-    """Read Claude Code Stop hook JSON payload or plain text from stdin."""
+def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool]:
+    """Read Claude Code Stop hook JSON payload or plain text from stdin.
+
+    Returns (text, turn_key, session_id, stop_hook_active).
+    """
     if sys.stdin.isatty():
-        return "", ""
+        return "", "", None, False
     raw = sys.stdin.read().strip()
     if not raw:
-        return "", ""
+        return "", "", None, False
     try:
         obj = json.loads(raw)
         if isinstance(obj, dict):
+            active = bool(obj.get("stop_hook_active"))
+            stdin_session = str(obj.get("session_id") or "") or None
             text = str(obj.get("last_assistant_message") or obj.get("message") or "")
             turn_key = str(obj.get("turn_id") or "")
             if not turn_key and text:
                 turn_key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
-            return text, turn_key
+            return text, turn_key, stdin_session, active
     except json.JSONDecodeError:
         pass
-    return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12], None, False
 
 
 def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
@@ -96,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_intent = sub.add_parser("intent", help="Run generalized user-intent preservation check.")
     p_intent.add_argument("--messages", type=Path, required=True, help="Owner messages file.")
-    p_intent.add_argument("--asks", type=Path, required=True, help="ASKS / intent checklist file.")
+    p_intent.add_argument("--asks", type=Path, default=None, help="Optional ASKS / intent checklist file.")
     p_intent.add_argument("--diff-stat", type=Path, required=True, help="Delivered git diff --stat file.")
     p_intent.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
     p_intent.add_argument("--turn-key", default="intent", help="Refuse-once turn key.")
@@ -145,9 +150,27 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.message_file:
                 text = args.message_file.read_text(encoding="utf-8")
                 turn_key = args.turn_key or hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+                stop_hook_active = False
             else:
-                text, inferred_key = _read_text_from_stop_stdin()
+                text, inferred_key, stdin_session, stop_hook_active = _read_text_from_stop_stdin()
+                if stdin_session and not session:
+                    session = stdin_session
                 turn_key = args.turn_key or inferred_key or "empty"
+            if stop_hook_active:
+                log.record_action(
+                    action_id=_new_id(),
+                    utc=_utc_now(),
+                    action="stop",
+                    rule="all",
+                    playbook_id="",
+                    model=args.model,
+                    mode="",
+                    outcome="pass-retry",
+                    confidence=None,
+                    duration_ms=0,
+                    session=session,
+                )
+                return 0
             if not text.strip():
                 return 0
             outcomes = run_stop_check(
@@ -169,9 +192,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2 if refused else 0
 
         if args.cmd == "intent":
+            asks_text = args.asks.read_text(encoding="utf-8") if args.asks else "(none provided)"
             outcome = run_intent_check(
                 owner_messages=args.messages.read_text(encoding="utf-8"),
-                asks_text=args.asks.read_text(encoding="utf-8"),
+                asks_text=asks_text,
                 diff_stat=args.diff_stat.read_text(encoding="utf-8"),
                 model=args.model,
                 session=session,
@@ -213,6 +237,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             return 0 if res.eligible else 2
     except ValueError as exc:
+        log.record_action(
+            action_id=_new_id(),
+            utc=_utc_now(),
+            action=args.cmd,
+            rule="",
+            playbook_id="",
+            model=getattr(args, "model", ""),
+            mode="",
+            outcome="invalid-arg",
+            confidence=None,
+            duration_ms=0,
+            session=session,
+            error=str(exc)[:240],
+        )
         print(f"agent-check: {exc}", file=sys.stderr)
         return 2
     return 0
