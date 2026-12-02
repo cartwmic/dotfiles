@@ -1,0 +1,19 @@
+#!/bin/bash
+# chezmoi logging shim (diag): one TSV line per call: suite tag, stdin sha, config sha, source, dest, the args with the dest and temp paths
+# made relative, and a sha of the env without HOME, TMPDIR and PWD. Then the real chezmoi ($CHZ_REAL) with the same stdin.
+tmp=$(mktemp)
+if [ -t 0 ]; then : >"$tmp"; else cat >"$tmp"; fi
+sha() { shasum | cut -c1-12; }
+h=$(sha <"$tmp"); cfg=-; src=-; dst=-; prev=''; args=''
+for a in "$@"; do
+  case $prev in --config) [ -f "$a" ] && cfg=$(sha <"$a");; --source) src=$a;; --destination) dst=$a;; esac
+  prev=$a
+done
+for a in "$@"; do
+  case $a in "$dst"/*) a="DEST/${a#"$dst"/}";; "$dst"|"$src") a=P;; /private/var/*|/var/*|/tmp/*) a=TMP;; esac
+  args="$args $a"
+done
+e=$(env | grep -v -E '^(HOME|TMPDIR|PWD|OLDPWD|_|SHLVL|CHZ_[A-Z]*)=' | sort | sha)
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${CHZ_TAG:-?}" "$h" "$cfg" "$src" "$dst" "$args" "$e" >>"$CHZ_LOG"
+"$CHZ_REAL" "$@" <"$tmp"; rc=$?
+rm -f "$tmp"; exit $rc
