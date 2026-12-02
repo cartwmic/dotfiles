@@ -118,11 +118,12 @@ PRIORITY_CLASS = "kgate"
 # It never evicts a running job. Opt-in per profile (coordinator decision #2874); the default stays PRIORITY_CLASS.
 # `kgate-main` (homelab#440, value -40, preemptionPolicy Never) sits ahead of both: the coordinator's main run asks for it with KGATE_PRIORITY_CLASS (decision #3034).
 PRIORITY_CLASSES = (PRIORITY_CLASS, "kgate-first", "kgate-main")
-# The G14 runs the same gate about twice as fast (unit gate median 237 s against about 500 s on the agents) and was Ready 100% of
-# the last 20 days, so jobs go there first. If it is down, NotReady or full, the preference does not apply and the pod goes to an
-# agent. A pinned --node ignores it, and a profile with prefer_nodes = false (the coordinator journeys) leaves it out. 2026-11-08, Michael,
-# ask 765.
-PREFER_NODES = ("cartwmic-g14-wsl",)
+# The G14 takes a job only when the caller pins it by its full name (`--node cartwmic-g14-wsl`). It runs the same gate about twice as fast as the agents, and the coordinator holds a
+# lock around its scored timings (g14-timing.lock): an unpinned job or a kgate-split shard landing there spoiled three timed runs on 2026-12-01. So every unpinned pod carries a required
+# `NotIn` for it (the same rule as NEVER_NODES), and a pinned pod replaces that rule with its pin. The way back is to empty this tuple: the node is then eligible for unpinned jobs again.
+# (Before 2026-12-01 the G14 was preferred instead, with a weight-100 term; Michael, ask 765, 2026-11-08.)
+G14_NODE = "cartwmic-g14-wsl"
+PINNED_ONLY_NODES = (G14_NODE,)
 # The live agent host (namespace agent-host, label app=agent-host: the coordinator, T3 and every agent session in one pod) moves between nodes, so a fixed
 # NEVER_NODES entry cannot follow it. Every pod carries a required pod anti-affinity against it instead: no new kgate pod lands on the node the agent host runs on.
 # 2026-11-22: agent-1 hit load 82 on 16 cores with two 4-CPU kgate pods beside the agent host, whose t3 container requests far less CPU, and coordinator turns
@@ -346,7 +347,7 @@ def parse_profile(text):
     cluster_name = raw.get("cluster", "homelab")
     if cluster_name != "homelab" and set(services) - set(SERVICES):
         raise Unavailable("profile services %s are not offered: a kubectl cluster takes %s" % (", ".join(sorted(set(services) - set(SERVICES))), ", ".join(SERVICES)))
-    prefer = raw.get("prefer_nodes", True)
+    prefer = raw.get("prefer_nodes", True)    # no effect since the G14 became pin-only (PINNED_ONLY_NODES); still read so the profiles that set it (the coordinator's journeys and replay) keep parsing
     if not isinstance(prefer, bool):
         raise Unavailable("profile prefer_nodes must be true or false, got %r" % (prefer,))
     cluster = raw.get("cluster", "homelab")
@@ -610,7 +611,10 @@ def pod_shape(pod):
 
 def blocks(ahead, mine):
     """True when a pod of shape `ahead` that cannot be placed means `mine` cannot be placed either, and it would be placed first once room appears: it asks no more
-    of any resource, it is pinned to no node or to the node `mine` is pinned to, and its priority is at least `mine`'s (a lower one is placed after `mine`)."""
+    of any resource, it is pinned to no node or to the node `mine` is pinned to, and its priority is at least `mine`'s (a lower one is placed after `mine`).
+    An unpinned pod competes for the nodes that take unpinned pods, and a pin-only node (PINNED_ONLY_NODES) is not one of them: so it does not block a pod pinned to one."""
+    if ahead["pin"] is None and mine["pin"] in PINNED_ONLY_NODES:
+        return False
     return (ahead["priority"] >= mine["priority"] and ahead["pin"] in (None, mine["pin"])
             and all(ahead[k] <= mine[k] for k in ("cpu", "mem", "disk")))
 
@@ -721,7 +725,7 @@ def shm_resources(memory, memory_limit, shm):
     return plus_mem(memory, shm), plus_mem(memory_limit or memory, shm)
 
 
-def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, prefer_nodes=True, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None):
+def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None):
     """The Secrets and the Pod for one job, as one List. job = the id (also the pod's name). `ephemeral` is the pod's ephemeral-storage request (with `docker`, the pod's total: the sidecar's share is taken out for the job container);
     `ephemeral_limit` is the limit (the kubelet evicts a pod that writes past it); unset, it is EPHEMERAL_LIMIT_DEFAULT, or the request when that is larger.
     `priority_class` is the pod's PriorityClass; `cpu_limit` is the CPU limit, unset by default (no CPU limit). `docker` is the profile's [docker] table: the pod then has a
@@ -759,16 +763,13 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
     if secret_env:
         container["envFrom"] = [{"secretRef": {"name": job + "-env"}}]
     match = [{"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]},
-             {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": list(NEVER_NODES)}]
+             {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": list(NEVER_NODES + PINNED_ONLY_NODES)}]
     if node:
         match = [match[0], {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}]
     pod = {"restartPolicy": "Never", "terminationGracePeriodSeconds": 1, "activeDeadlineSeconds": MAX_RUN_S, "priorityClassName": priority_class,
            "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
                "nodeSelectorTerms": [{"matchExpressions": match}]},
-               "preferredDuringSchedulingIgnoredDuringExecution": (
-                   [{"weight": 100, "preference": {"matchExpressions": [
-                       {"key": "kubernetes.io/hostname", "operator": "In", "values": list(PREFER_NODES)}]}}] if prefer_nodes else []
-               ) + [{"weight": 100, "preference": {"matchExpressions": [
+               "preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 100, "preference": {"matchExpressions": [
                    {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": list(OVERFLOW_NODES)}]}}]},
                         "podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [
                             {"labelSelector": {"matchLabels": dict(AGENT_HOST_LABELS)}, "topologyKey": "kubernetes.io/hostname",
@@ -2897,7 +2898,7 @@ class Job:
             manifests, cold = make()
             self.rec["cache"] = "pvc" if prof["cache_pvc"] else "none"
         else:
-            manifests = pod_manifests(self.id, image, cpu, mem, o.node, secret_env, pull, job["uid"], memory_limit=mem_limit, prefer_nodes=prof["prefer_nodes"],
+            manifests = pod_manifests(self.id, image, cpu, mem, o.node, secret_env, pull, job["uid"], memory_limit=mem_limit,
                                       ephemeral=prof["ephemeral_storage"] or EPHEMERAL_DEFAULT, ephemeral_limit=prof["ephemeral_storage_limit"],
                                       priority_class=prof["priority_class"] or PRIORITY_CLASS, cpu_limit=prof["cpu_limit"],
                                       scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"])
@@ -3396,7 +3397,6 @@ def cancel_main(argv):
 REPORT_SLOW_WALL_S = 300  # a row whose median wall is over this is listed first
 REPORT_TOP_ROWS = 30  # the text table shows this many rows unless --all
 REPORT_NOT_RAN_EXITS = (69, 75, 137, 143)  # could not start or finish, not scheduled in time (75), or killed: SIGKILL, SIGTERM
-G14_NODE = "cartwmic-g14-wsl"
 
 
 def report_command(cmd):
