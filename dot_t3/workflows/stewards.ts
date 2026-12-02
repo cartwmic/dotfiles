@@ -1,8 +1,9 @@
 // Native T3 workflows: 6 standing stewards + 1 deterministic hourly watchdog (M4).
-// Every workflow checks ~/.config/agent-harness/schedule-approvals.yaml before running (one-line kill switch).
+// Every workflow checks ~/.config/agent-harness/schedule-approvals.yaml inside a journaled step (one-line kill switch).
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { execFileSync } from "node:child_process";
 
 const { workflow, step, agent, ask, daily, every } = T3;
 
@@ -17,19 +18,35 @@ const LOG_PATH = path.join(
   "workflows.jsonl",
 );
 
+export function isScheduleEnabledInText(raw: string, name: string): boolean {
+  const lines = raw.split(/\r?\n/);
+  let inTarget = false;
+  for (const line of lines) {
+    const header = line.match(/^  ([A-Za-z0-9_-]+):\s*$/);
+    if (header) {
+      if (inTarget) return false;
+      inTarget = header[1] === name;
+      continue;
+    }
+    if (inTarget && /^\S/.test(line)) {
+      return false;
+    }
+    if (inTarget && /^\s+enabled:\s*true\s*$/.test(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isScheduleEnabled(name: string): boolean {
   try {
-    const raw = fs.readFileSync(APPROVALS_PATH, "utf8");
-    const sectionRe = new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  \\S|\\Z)`, "m");
-    const match = raw.match(sectionRe);
-    if (!match) return false;
-    return /^\s+enabled:\s*true\s*$/m.test(match[1]);
+    return isScheduleEnabledInText(fs.readFileSync(APPROVALS_PATH, "utf8"), name);
   } catch {
     return false;
   }
 }
 
-function logRun(name: string, outcome: string, durationMs: number, detail = ""): void {
+function appendWorkflowLog(name: string, outcome: string, detail = ""): void {
   fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
   fs.appendFileSync(
     LOG_PATH,
@@ -38,7 +55,6 @@ function logRun(name: string, outcome: string, durationMs: number, detail = ""):
       workflow: name,
       action: "scheduled-run",
       outcome,
-      duration_ms: durationMs,
       detail: detail.slice(0, 240),
     }) + "\n",
     "utf8",
@@ -52,11 +68,15 @@ interface StewardSpec {
   brief: string;
 }
 
+const DOTFILES_DIR = path.join(os.homedir(), ".local/share/chezmoi");
+const HOMELAB_DIR = path.join(os.homedir(), "git/cartwmic-homelab-v2");
+const SCOUT_MODEL = { instanceId: "seat-scout", model: "claude-haiku-5-5" };
+
 const STEWARDS: StewardSpec[] = [
   {
     name: "steward-budget",
     trigger: daily("08:00"),
-    project: os.homedir(),
+    project: DOTFILES_DIR,
     brief:
       "Seat: Scout — Haiku 5.5 xhigh (via Claude Code)\n" +
       "Check ~/.local/state/agent-ops/agent-check.jsonl and recent OpenRouter/model usage logs for anomalies. " +
@@ -65,7 +85,7 @@ const STEWARDS: StewardSpec[] = [
   {
     name: "steward-email",
     trigger: daily("08:30"),
-    project: os.homedir(),
+    project: DOTFILES_DIR,
     brief:
       "Seat: Scout — Haiku 5.5 xhigh (via Claude Code)\n" +
       "Check actionable inbox items needing Michael's attention today. Summarize only urgent items; otherwise reply NONE.",
@@ -73,16 +93,16 @@ const STEWARDS: StewardSpec[] = [
   {
     name: "steward-homelab",
     trigger: daily("07:30"),
-    project: path.join(os.homedir(), "git/cartwmic-homelab-v2"),
+    project: HOMELAB_DIR,
     brief:
       "Seat: Scout — Haiku 5.5 xhigh (via Claude Code)\n" +
-      "Check homelab cluster health (kubectl failed/CrashLoop pods, Flux kustomization errors). " +
-      "Report only real issues with exact pod/kustomization names; otherwise reply HEALTHY.",
+      "Check homelab cluster health (kubectl failed/CrashLoop pods, ArgoCD/Flux sync errors). " +
+      "Report only real issues with exact pod/app names; otherwise reply HEALTHY.",
   },
   {
     name: "steward-backups",
     trigger: daily("07:00"),
-    project: path.join(os.homedir(), "git/cartwmic-homelab-v2"),
+    project: HOMELAB_DIR,
     brief:
       "Seat: Scout — Haiku 5.5 xhigh (via Claude Code)\n" +
       "Verify latest backup receipts across personal hosts and homelab volumes. " +
@@ -91,7 +111,7 @@ const STEWARDS: StewardSpec[] = [
   {
     name: "steward-security",
     trigger: daily("09:00", { weekdays: [1] }),
-    project: path.join(os.homedir(), ".local/share/chezmoi"),
+    project: DOTFILES_DIR,
     brief:
       "Seat: Scout — Haiku 5.5 xhigh (via Claude Code)\n" +
       "Run a weekly security and pinned-dependency hygiene check on dotfiles and homelab. " +
@@ -100,7 +120,7 @@ const STEWARDS: StewardSpec[] = [
   {
     name: "steward-dotfiles-hygiene",
     trigger: daily("09:30", { weekdays: [1, 4] }),
-    project: path.join(os.homedir(), ".local/share/chezmoi"),
+    project: DOTFILES_DIR,
     brief:
       "Seat: Scout — Haiku 5.5 xhigh (via Claude Code)\n" +
       "Check stale git worktrees, chezmoi drift, and open dotfiles PRs. " +
@@ -118,32 +138,32 @@ for (const spec of STEWARDS) {
       triggers: [spec.trigger],
     },
     Effect.fn(function* () {
-      const t0 = Date.now();
       const gate = yield* step(
         "check-approval",
         { returns: Schema.Struct({ enabled: Schema.Boolean }) },
-        Effect.fn(function* () {
-          return { enabled: isScheduleEnabled(spec.name) };
+        Effect.gen(function* () {
+          const enabled = isScheduleEnabled(spec.name);
+          if (!enabled) appendWorkflowLog(spec.name, "skipped-disabled");
+          return { enabled };
         }),
       );
       if (!gate.enabled) {
-        logRun(spec.name, "skipped-disabled", Date.now() - t0);
         return { outcome: "skipped-disabled", summary: "Disabled in schedule-approvals.yaml" };
       }
 
       const res = yield* agent("run-steward", {
         project: spec.project,
-        model: "claude-haiku-5-5",
+        model: SCOUT_MODEL,
         title: spec.name,
         brief: spec.brief,
         timeout: "10 minutes",
       });
 
-      const reply = String(res?.reply ?? "").trim();
+      const reply = String(res?.value ?? "").trim();
       const needsAttention = reply.length > 0 && !/^(HEALTHY|NONE)\b/i.test(reply);
       if (needsAttention) {
         yield* ask("steward-alert", {
-          title: `${spec.name} flagged an item`,
+          title: `${spec.name}: ${reply.slice(0, 140)}`,
           choices: [
             { value: "ack", description: "Acknowledge" },
             { value: "investigate", description: "Needs follow-up", requireReason: true },
@@ -152,7 +172,14 @@ for (const spec of STEWARDS) {
       }
 
       const outcome = needsAttention ? "flagged" : "healthy";
-      logRun(spec.name, outcome, Date.now() - t0, reply);
+      yield* step(
+        "log-result",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendWorkflowLog(spec.name, outcome, reply);
+          return { ok: true };
+        }),
+      );
       return { outcome, summary: reply.slice(0, 500) };
     }),
   );
@@ -168,7 +195,6 @@ workflow(
     triggers: [every("1 hour")],
   },
   Effect.fn(function* () {
-    const t0 = Date.now();
     const check = yield* step(
       "scan-recent-logs",
       {
@@ -177,8 +203,9 @@ workflow(
           errorsLastHour: Schema.Number,
         }),
       },
-      Effect.fn(function* () {
+      Effect.gen(function* () {
         if (!isScheduleEnabled("watchdog-hourly")) {
+          appendWorkflowLog("watchdog-hourly", "skipped-disabled");
           return { enabled: false, errorsLastHour: 0 };
         }
         const cutoff = Date.now() - 3_600_000;
@@ -203,23 +230,43 @@ workflow(
     );
 
     if (!check.enabled) {
-      logRun("watchdog-hourly", "skipped-disabled", Date.now() - t0);
       return { outcome: "skipped-disabled", errorsLastHour: 0 };
     }
 
     if (check.errorsLastHour >= 5) {
-      yield* ask("watchdog-error-spike", {
+      const choiceOpt = yield* ask("watchdog-error-spike", {
         title: `Watchdog: ${check.errorsLastHour} agent-check errors in the last hour`,
         choices: [
           { value: "ack", description: "Acknowledge" },
           { value: "disable-all", description: "Disable all checks (`agent-check mode all off`)" },
         ],
       });
-      logRun("watchdog-hourly", "alerted", Date.now() - t0, `errors=${check.errorsLastHour}`);
-      return { outcome: "alerted", errorsLastHour: check.errorsLastHour };
+      const choice = Option.isSome(choiceOpt) ? choiceOpt.value.choice : "timeout";
+      yield* step(
+        "handle-watchdog-choice",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          if (choice === "disable-all") {
+            const bin = path.join(os.homedir(), ".local/bin/agent-check");
+            if (fs.existsSync(bin)) {
+              execFileSync(bin, ["mode", "all", "off"], { timeout: 5_000 });
+            }
+          }
+          appendWorkflowLog("watchdog-hourly", `alerted:${choice}`, `errors=${check.errorsLastHour}`);
+          return { ok: true };
+        }),
+      );
+      return { outcome: `alerted:${choice}`, errorsLastHour: check.errorsLastHour };
     }
 
-    logRun("watchdog-hourly", "healthy", Date.now() - t0, `errors=${check.errorsLastHour}`);
+    yield* step(
+      "log-healthy",
+      { returns: Schema.Struct({ ok: Schema.Boolean }) },
+      Effect.gen(function* () {
+        appendWorkflowLog("watchdog-hourly", "healthy", `errors=${check.errorsLastHour}`);
+        return { ok: true };
+      }),
+    );
     return { outcome: "healthy", errorsLastHour: check.errorsLastHour };
   }),
 );

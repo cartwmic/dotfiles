@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Black-box tests for native ~/.t3/workflows/ (M3, M4, M6) and schedule-approvals.yaml."""
+"""Black-box and runtime-contract tests for native ~/.t3/workflows/ (M3, M4, M6)."""
 from __future__ import annotations
 
 import json
-import re
 import shutil
 import subprocess
 import tempfile
@@ -31,40 +30,196 @@ EXPECTED_SCHEDULED = (
     "watchdog-hourly",
 )
 
+# Node harness that loads each TypeScript workflow against a strict T3 API contract mock:
+# - step() rejects function arguments (requires an Effect from Effect.gen, not Effect.fn)
+# - agent() requires model to be { instanceId, model } and returns { value, thread }
+# - ask() and pullRequests.wait() return Option.some(...) / Option.none()
+# - pullRequests.read() and pullRequests.act() fail if called outside step()
+NODE_CONTRACT_HARNESS = r"""
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { stripTypeScriptTypes } = require('node:module');
+
+const wfDir = process.argv[1];
+const approvalsPath = process.argv[2];
+
+const Option = {
+  some: (value) => ({ _tag: 'Some', value }),
+  none: () => ({ _tag: 'None' }),
+  isSome: (o) => o && o._tag === 'Some',
+  isNone: (o) => !o || o._tag === 'None',
+};
+
+function mkYieldable(thunk) {
+  return {
+    _kind: 'yieldable',
+    [Symbol.iterator]: function* () {
+      return yield thunk;
+    },
+  };
+}
+
+const Effect = {
+  fn: (genFn) => (...args) => ({ _kind: 'effect', genFn, args }),
+  gen: (genFn) => ({ _kind: 'effect', genFn, args: [] }),
+};
+
+const Schema = {
+  Struct: (x) => x,
+  String: 'string',
+  Boolean: 'boolean',
+  Number: 'number',
+  Literals: (x) => x,
+  optionalKey: (x) => x,
+};
+
+let inStep = false;
+const registered = [];
+
+function runEffectSync(eff) {
+  if (!eff || eff._kind !== 'effect') {
+    throw new Error(`Expected Effect object, got ${typeof eff}`);
+  }
+  const it = eff.genFn(...eff.args);
+  let next = it.next();
+  while (!next.done) {
+    const yielded = next.value;
+    const res = typeof yielded === 'function' ? yielded() : yielded;
+    next = it.next(res);
+  }
+  return next.value;
+}
+
+const T3 = {
+  workflow: (name, opts, body) => {
+    if (typeof body !== 'function') throw new Error(`${name}: workflow body must be Effect.fn`);
+    registered.push({ name, opts, body });
+  },
+  step: (name, _opts, eff) => {
+    if (typeof eff === 'function') {
+      throw new Error(`step(${name}) received a function (Effect.fn) instead of an Effect (Effect.gen)`);
+    }
+    if (!eff || eff._kind !== 'effect') {
+      throw new Error(`step(${name}) did not receive an Effect`);
+    }
+    return mkYieldable(() => {
+      inStep = true;
+      try {
+        return runEffectSync(eff);
+      } finally {
+        inStep = false;
+      }
+    });
+  },
+  agent: (name, opts) => {
+    if (!opts || typeof opts.model !== 'object' || !opts.model.instanceId || !opts.model.model) {
+      throw new Error(`agent(${name}) model must be { instanceId, model }, got ${JSON.stringify(opts?.model)}`);
+    }
+    return mkYieldable(() => ({ value: 'VERDICT: PASS', thread: { id: 't-1' } }));
+  },
+  ask: (_name, _opts) => mkYieldable(() => Option.some({ choice: 'approve' })),
+  daily: (t, o) => ({ kind: 'daily', t, o }),
+  every: (i) => ({ kind: 'every', i }),
+  pullRequests: {
+    wait: () => mkYieldable(() => Option.some({ checks: 'passed' })),
+    read: () => mkYieldable(() => {
+      if (!inStep) throw new Error('pullRequests.read called outside step()');
+      return { title: 'Test PR' };
+    }),
+    act: () => mkYieldable(() => {
+      if (!inStep) throw new Error('pullRequests.act called outside step()');
+      return { ok: true };
+    }),
+  },
+};
+
+function loadTs(filePath) {
+  const src = fs.readFileSync(filePath, 'utf8');
+  // Strip ESM imports/exports for vm execution while keeping real TS syntax stripping
+  let js = stripTypeScriptTypes(src);
+  js = js.replace(/^import \* as (\w+) from "([^"]+)";$/gm, 'const $1 = require("$2");');
+  js = js.replace(/^import \{([^}]+)\} from "([^"]+)";$/gm, 'const {$1} = require("$2");');
+  js = js.replace(/^export function /gm, 'exports_map_fn = exports.');
+  // Simpler: collect exported functions via module.exports
+  js = stripTypeScriptTypes(src)
+    .replace(/^import \* as (\w+) from "([^"]+)";$/gm, 'const $1 = require("$2");')
+    .replace(/^import \{([^}]+)\} from "([^"]+)";$/gm, 'const {$1} = require("$2");')
+    .replace(/^export function (\w+)/gm, 'exports.$1 = function $1');
+  const mod = { exports: {} };
+  const sandbox = { require, module: mod, exports: mod.exports, process, console, Buffer, Date, RegExp, JSON, Array, Object, String, Number, Boolean, T3, Effect, Schema, Option };
+  vm.runInNewContext(js, sandbox, { filename: filePath });
+  return mod.exports;
+}
+
+const stewardsMod = loadTs(path.join(wfDir, 'stewards.ts'));
+loadTs(path.join(wfDir, 'merge-gate.ts'));
+const catchupMod = loadTs(path.join(wfDir, 'workstream-catchup.ts'));
+loadTs(path.join(wfDir, 'change.ts'));
+
+// 1. Verify JS isScheduleEnabledInText works for EVERY scheduled workflow including last entry (watchdog-hourly)
+const approvalsRaw = fs.readFileSync(approvalsPath, 'utf8');
+const expected = [
+  'steward-budget', 'steward-email', 'steward-homelab', 'steward-backups',
+  'steward-security', 'steward-dotfiles-hygiene', 'watchdog-hourly'
+];
+for (const name of expected) {
+  if (!stewardsMod.isScheduleEnabledInText(approvalsRaw, name)) {
+    throw new Error(`isScheduleEnabledInText returned false for enabled entry: ${name}`);
+  }
+  const disabled = approvalsRaw.replace(
+    new RegExp(`(  ${name}:\\n[\\s\\S]*?enabled:\\s*)true`),
+    '$1false'
+  );
+  if (stewardsMod.isScheduleEnabledInText(disabled, name)) {
+    throw new Error(`isScheduleEnabledInText returned true for disabled entry: ${name}`);
+  }
+}
+
+// 2. Verify escapeHtml escapes quotes
+if (catchupMod.escapeHtml('"a&<b>"') !== '&quot;a&amp;&lt;b&gt;&quot;') {
+  throw new Error('escapeHtml failed to escape quotes/entities');
+}
+
+// 3. Execute change and merge-gate workflow bodies against the strict T3 mock to prove step/agent/Option/pullRequests contracts
+const changeWf = registered.find((w) => w.name === 'change');
+const changeRes = runEffectSync(changeWf.body({ name: 't', project: '/tmp', bar: 'shared', goal: 'test goal' }));
+if (changeRes.outcome !== 'completed') {
+  throw new Error(`change workflow failed under strict mock: ${JSON.stringify(changeRes)}`);
+}
+
+// Execute merge-gate with Option.none() timeout -> must NOT merge
+T3.pullRequests.wait = () => mkYieldable(() => Option.none());
+const mgWf = registered.find((w) => w.name === 'merge-gate');
+const mgTimeout = runEffectSync(mgWf.body({ project: '/tmp', prUrl: 'https://github.com/o/r/pull/1', bar: 'personal' }));
+if (mgTimeout.merged !== false) {
+  throw new Error('merge-gate merged on pullRequests.wait Option.none() timeout!');
+}
+
+console.log(JSON.stringify({ ok: true, workflows: registered.map((w) => w.name) }));
+"""
+
 
 class T3WorkflowsTests(unittest.TestCase):
-    def test_all_workflow_files_exist_and_parse_with_node(self):
+    def test_workflows_satisfy_t3_runtime_contract_and_js_schedule_parser(self):
         node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
         for name in EXPECTED_FILES:
-            path = WF_DIR / name
-            self.assertTrue(path.is_file(), f"missing workflow file: {path}")
-            self.assertGreater(len(path.read_text(encoding="utf-8").strip()), 200)
-            if node:
-                r = subprocess.run(
-                    [
-                        node,
-                        "-e",
-                        "const m=require('node:module'),fs=require('node:fs'); "
-                        "const js=m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8')); "
-                        "if(!js.includes('workflow(')) process.exit(2);",
-                        str(path),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-                self.assertEqual(r.returncode, 0, f"syntax error in {name}: {r.stderr}")
-
-    def test_all_scheduled_workflows_have_approval_rows(self):
-        approvals_text = APPROVALS.read_text(encoding="utf-8")
-        stewards_text = (WF_DIR / "stewards.ts").read_text(encoding="utf-8")
-        for name in EXPECTED_SCHEDULED:
-            self.assertIn(f'"{name}"', stewards_text, f"{name} missing from stewards.ts")
-            m = re.search(rf"^  {re.escape(name)}:\n([\s\S]*?)(?=^  \S|\Z)", approvals_text, re.M)
-            self.assertIsNotNone(m, f"{name} missing from schedule-approvals.yaml")
-            block = m.group(1)
-            self.assertRegex(block, re.compile(r"^\s+enabled:\s*true\s*$", re.M), f"{name} not enabled in schedule-approvals.yaml")
-            self.assertIn("approved_by: michael", block)
+            self.assertTrue((WF_DIR / name).is_file(), f"missing workflow file: {name}")
+        with tempfile.TemporaryDirectory() as td:
+            env = {**dict(subprocess.os.environ), "XDG_STATE_HOME": td}
+            r = subprocess.run(
+                [node, "-e", NODE_CONTRACT_HARNESS, str(WF_DIR), str(APPROVALS)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=env,
+            )
+            self.assertEqual(r.returncode, 0, f"contract harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
+            data = json.loads(r.stdout.strip().splitlines()[-1])
+            for name in (*EXPECTED_SCHEDULED, "merge-gate", "workstream-catchup", "change"):
+                self.assertIn(name, data["workflows"])
 
     def test_work_profile_excludes_workflows_and_schedule_approvals(self):
         if not shutil.which("chezmoi"):

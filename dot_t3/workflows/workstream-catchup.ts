@@ -33,8 +33,12 @@ function readRecentJsonl(filePath: string, sinceMs: number): Record<string, unkn
   return out;
 }
 
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+export function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 workflow(
@@ -64,11 +68,11 @@ workflow(
           refusals: Schema.Number,
         }),
       },
-      Effect.fn(function* () {
+      Effect.gen(function* () {
         const since = Date.now() - hours * 3_600_000;
         const wfRows = readRecentJsonl(path.join(STATE_DIR, "workflows.jsonl"), since);
         const chkRows = readRecentJsonl(path.join(STATE_DIR, "agent-check.jsonl"), since);
-        const guardRows = readRecentJsonl(GUARD_LOG, since);
+        const guardRows = readRecentJsonl(GUARD_LOG, since).filter((r) => r.action === "refuse");
 
         let openPrs: Array<{ repository?: { nameWithOwner?: string }; title?: string; url?: string }> = [];
         try {
@@ -108,6 +112,7 @@ workflow(
 </body></html>`;
 
         let url = "";
+        let outcome = "published";
         try {
           const out = execFileSync(
             "curl",
@@ -127,9 +132,23 @@ workflow(
           );
           const parsed = JSON.parse(out);
           url = `https://shartifacts.internal.cartwmic.com/view/${parsed.id}`;
-        } catch {
+        } catch (err) {
           url = "publish-failed";
+          outcome = `publish-failed: ${String(err).slice(0, 120)}`;
         }
+
+        fs.mkdirSync(STATE_DIR, { recursive: true });
+        fs.appendFileSync(
+          path.join(STATE_DIR, "workflows.jsonl"),
+          JSON.stringify({
+            utc: new Date().toISOString(),
+            workflow: "workstream-catchup",
+            action: "catchup",
+            outcome,
+            url,
+          }) + "\n",
+          "utf8",
+        );
 
         return {
           url,
