@@ -1,0 +1,120 @@
+v001	dot_local/bin/executable_agent-chrome	tests/agent-browser	line 347 exit-code: exit 1
+v002	dot_local/bin/executable_agent-download	tests/agent-browser	line 39 and-or: [ $# -gt 0 ] && shift
+v003	dot_local/bin/executable_agent-browse-setup	tests/agent-browser	line 66 number-off-by-one: curl -fsS --max-time 5 "http://127.0.0.1:$PORT/json/list" 2>/dev/null | python3 -c '
+v004	dot_local/bin/executable_browse	tests/agent-browser	line 13 n-z: if [ -n "${BROWSE_PATH_WRAPPER:-}" ]; then
+v005	dot_local/bin/executable_agent-login	tests/agent-browser	line 31 line-deleted: class Refusal extends Error {}
+v006	dot_local/bin/executable_agent-chrome	tests/agent-browser	line 190 or-and: print("  " + t.get("url", ""))' >&2 || true
+v007	dot_local/bin/executable_agent-download	tests/agent-browser	line 46 number-off-by-one: *) die 2 "unknown argument $1 (usage: agent-download mark | wait --mark HANDLE [--timeout SECONDS] [
+v008	dot_local/bin/executable_agent-browse-setup	tests/agent-browser	line 59 py-true-false: connected() { browse status --json 2>/dev/null | python3 -c 'import json, sys; sys.exit(0 if json.lo
+v009	dot_local/bin/executable_browse	tests/agent-browser	line 14 number-off-by-one: echo "browse: mise did not resolve browse (run mise install; see the agent-harness README, \"Agent b
+v010	dot_local/bin/executable_agent-login	tests/agent-browser	line 19 line-deleted: const { execFile } = require('node:child_process');
+v011	dot_local/bin/executable_agent-chrome	tests/agent-browser	line 237 file-test-negated: if [ -r "$HOME/.local/share/agent-desktop/session.sh" ]; then
+v012	dot_local/bin/executable_agent-download	tests/agent-browser	line 72 file-test-negated: [ -f "$f" ] || continue
+v013	dot_local/bin/executable_agent-browse-setup	tests/agent-browser	line 116 number-off-by-one: say "4/4 Browse status"
+v014	dot_local/bin/executable_browse	tests/agent-browser	line 19 number-off-by-one: echo "browse: $shim not found (run mise install; see the agent-harness README, \"Agent browser\")" >
+v015	dot_local/bin/executable_agent-login	tests/agent-browser	line 46 or-and: if (err) reject(new Refusal(`op ${args.slice(0, 2).join(' ')} failed: ${(stderr || err.message).trim
+v016	dot_local/bin/executable_agent-chrome	tests/agent-browser	line 140 number-off-by-one: if len(status) < 2 or status[1] != b"101":
+v017	dot_local/bin/executable_agent-download	tests/agent-browser	line 33 file-test-negated: [ -f "$f" ] || continue
+v018	dot_local/bin/executable_agent-browse-setup	tests/agent-browser	line 69 py-eq-ne: sys.exit(0 if any(t.get("type") == "service_worker" and t.get("url", "").startswith(prefix) for t in
+v019	dot_local/bin/executable_browse	tests/agent-browser	line 20 exit-code: exit 127
+v020	dot_zshenv	tests/agent-docker	line 21 line-deleted: export PI_CACHE_RETENTION="${PI_CACHE_RETENTION:-long}"
+v021	dot_zshenv	tests/agent-docker	line 27 and-or: if [ "$TERM" = xterm-kitty ] && command -v infocmp >/dev/null 2>&1; then
+v022	.chezmoitemplates/agent_events_config	tests/agent-events	line 11 exit-code: Settings, and the failed send made the job exit 1 every 2 minutes. The JSON carries "export" only wh
+v023	dot_local/bin/executable_agent-events.tmpl	tests/agent-events	line 13 line-deleted: exec "$script_dir/agent-traces" pi "$@"
+v024	run_onchange_after_77_agent_events_systemd.sh.tmpl	tests/agent-events	line 15 or-and: [ "$(uname -s)" = Linux ] || exit 0
+v025	run_onchange_after_70_agent_events_launchd.sh.tmpl	tests/agent-events	line 30 line-deleted: if launchctl print "gui/$uid/$label" >/dev/null 2>&1; then
+v026	dot_local/share/agent-scratch/bin/executable_cargo	tests/agent-scratch	line 23 number-off-by-one: echo "cargo (agent-scratch shim): no other cargo on PATH" >&2
+v027	dot_config/agent-scratch/workshop.env	tests/agent-scratch	line 21 line-deleted: export AGENT_SCRATCH_WARNED=1
+v028	dot_local/user_scripts/executable_agent_tmp_move.py	tests/agent-scratch	line 197 py-ne-eq: if copy[:2] != stats[:2]:
+v029	dot_claude/modify_settings.json.tmpl	tests/hub	line 196 n-z: | if $e.t3Only then "[ -n \"$T3CODE_THREAD_ID\" ] || exit 0; " + $run else $run end;
+v030	dot_codex/modify_private_config.toml.tmpl	tests/hub	line 42 tmpl-eq-ne: {{ if eq (includeTemplate "hub" .) "on" -}}
+v031	dot_local/user_scripts/executable_op_read_cached.sh	tests/hub	line 184 line-deleted: if [ "$refresh" = false ] && cache_is_fresh; then
+v032	dot_claude/modify_settings.json.tmpl	tests/hub	line 74 tmpl-eq-ne: {{- if eq .profile "personal" }}
+v033	dot_codex/modify_private_config.toml.tmpl	tests/hub	line 106 py-not-dropped: if not re.search(r"(?m)^\[hooks\.state", stripped):
+v034	dot_local/user_scripts/executable_op_read_cached.sh	tests/hub	line 106 gt-ge: while [ $# -gt 0 ]; do
+v035	dot_codex/modify_private_config.toml.tmpl	tests/hub	line 37 tmpl-if-negated: {{ if or (eq (includeTemplate "t3_hub" .) "on") (eq (includeTemplate "hub" .) "on") -}}
+v036	dot_local/user_scripts/executable_instances_reconcile.sh	tests/instances	line 69 number-off-by-one: run_lc() { with_timeout "$TIMEOUT" launchctl "$@" >"$TMP/lc.out" 2>&1; }
+v037	run_after_75_instances_reconcile.sh.tmpl	tests/instances	line 8 line-deleted: SCRIPT="$HOME/.local/user_scripts/instances_reconcile_systemd.sh"
+v038	dot_local/share/instances/systemd/coordinatord.service.tmpl	tests/instances	line 15 line-deleted: Environment=PATH={{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:{{ $home }}/.t3/bin:/usr
+v039	dot_local/user_scripts/executable_instances_reconcile_systemd.sh	tests/instances	line 126 and-or: if ! { printf '%s\n' "$_own" >"$M_SHA" && touch "$M_MANAGED" && [ -f "$M_MANAGED" ]; }; then finish 
+v040	dot_local/user_scripts/executable_instances_reconcile.sh	tests/instances	line 154 n-z: if [ -n "$REPO" ] && [ ! -f "$REPO/$MAIN" ]; then _miss="$_miss checkout($REPO/$MAIN)"; fi
+v041	dot_local/share/launchd-reload/launchd_reload.sh	tests/launchd-reload	line 40 line-deleted: launchd_log ERROR "could not load $1 from $2 after $((_lr_t + 1)) bootstrap tries (${LAUNCHD_ERR:-no
+v042	run_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl	tests/launchd-reload	line 13 str-eq-ne: [ "$(uname -s)" = Darwin ] || exit 0
+v043	run_once_after_68_retire_sync_claude_pi_auth_launchd.sh	tests/launchd-reload	line 16 exit-code: exit 1
+v044	dot_config/mise/config.toml	tests/mise	line 539 and-or: [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+v045	dot_config/mise/conf.d/spotify.toml	tests/mise	line 10 file-test-negated: if [ -d "${SPOTIFY_APP_DIR:-/Applications/Spotify.app}" ]; then
+v046	run_onchange_after_10_mise_bootstrap.sh.tmpl	tests/mise	line 59 number-off-by-one: gh_token="$(gh auth token -h github.com 2>/dev/null || true)"
+v047	run_once_after_69_retire_research_mise_install.sh	tests/mise	line 36 and-or: [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+v048	dot_config/mise/config.toml	tests/mise	line 882 str-ne-eq: if [ ! -f "$PLUGIN_DIR/room.wasm" ] || [ "$(cat "$ROOM_STAMP" 2>/dev/null)" != "$ROOM_VERSION" ]; th
+v049	Library/Preferences/pnpm/config.yaml	tests/pnpm-store	line 1 line-deleted: storeDir: /Volumes/Workshop/macbook/pnpm-store
+v050	dot_local/bin/executable_agent-traces.tmpl	tests/profiles	line 72 line-deleted: rest="${version#*.}"
+v051	.chezmoiignore	tests/profiles	line 537 tmpl-eq-ne: {{- if eq (includeTemplate "t3_hub" .) "n/a" }}
+v052	dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md	tests/profiles	line 98 line-deleted: plainly and let recall/reflect surface it semantically.
+v053	docs/profiles.md	tests/profiles	line 13 tmpl-eq-ne: - Not covered: profile branches inside templates (`{{ if eq .profile ... }}` in about two dozen temp
+v054	dot_local/bin/executable_agent-traces.tmpl	tests/profiles	line 99 line-deleted: d_prev="$d_arg"
+v055	run_onchange_after_80_spotlight_off_workshop.sh	tests/spotlight-workshop	line 15 number-off-by-one: enabled() { mdutil -s "$volume" 2>&1 | grep -q 'Indexing enabled'; }
+v056	run_onchange_after_80_spotlight_off_workshop.sh	tests/spotlight-workshop	line 25 line-deleted: log INFO "indexing off for $volume (undo: mdutil -i on $volume)"
+v057	dot_t3/private_userdata/modify_settings.json.tmpl	tests/t3-hub	line 453 n-z: [ -n "$(printf %s "$input" | tr -d '[:space:]')" ] || input='{}'
+v058	.chezmoitemplates/fleet_seat	tests/t3-hub	line 35 py-not-dropped: {{- if not (hasKey $keeps .seat) -}}{{ fail (printf "fleet_seat: unknown seat %q" .seat) }}{{- end -
+v059	dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py	tests/t3-hub	line 9 exit-code: file's command adds the same for a missing script or python3, because in Claude Code only exit 2 blo
+v060	run_after_21_link_skills_and_refresh_seat_files.sh	tests/t3-hub	line 26 exit-code: exit 1
+v061	dot_local/user_scripts/executable_refresh_seat_files.sh	tests/t3-hub	line 40 line-deleted: while IFS= read -r seat; do
+v062	dot_local/user_scripts/executable_apply_harness_config.sh	tests/t3-hub	line 1116 exit-code: exit 1
+v063	dot_t3/private_userdata/modify_settings.json.tmpl	tests/t3-hub	line 242 py-ne-eq: [ "$n_stream" != "$n_tostream" ]; then
+v064	.chezmoitemplates/fleet_seat	tests/t3-hub	line 97 file-test-negated: {{-   $_ := set $seatFile "hooks" (dict "Stop" (list (dict "hooks" (list (dict "type" "command" "com
+v065	dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py	tests/t3-hub	line 277 number-off-by-one: return 2
+v066	run_after_21_link_skills_and_refresh_seat_files.sh	tests/t3-hub	line 25 number-off-by-one: cat "$out" >&2
+v067	dot_local/user_scripts/executable_refresh_seat_files.sh	tests/t3-hub	line 31 file-test-negated: [ -s "$work/seats" ] || exit 0
+v068	dot_local/user_scripts/executable_apply_harness_config.sh	tests/t3-hub	line 109 n-z: if [ -n "$secrets_file" ]; then
+v069	dot_t3/private_userdata/modify_settings.json.tmpl	tests/t3-hub	line 309 or-and: | $new, $log' < "$spool" 2>/dev/null) || res=''
+v070	.chezmoitemplates/fleet_seat	tests/t3-hub	line 53 py-not-dropped: {{-   if not (has "model-fit" $keep) -}}{{- $_ := set $off "model-fit" "off" -}}{{- end -}}
+v071	run_after_21_link_skills_and_refresh_seat_files.sh	tests/t3-hub	line 24 number-off-by-one: if ! "$SCRIPT" skills >"$out" 2>&1; then
+v072	dot_local/user_scripts/executable_refresh_seat_files.sh	tests/t3-hub	line 41 line-deleted: chez cat "$seat" > "$work/new"
+v073	dot_local/user_scripts/executable_apply_harness_config.sh	tests/t3-hub	line 656 py-eq-ne: return p.returncode == 0, (err or "").strip()[-600:]
+v074	dot_t3/private_userdata/modify_settings.json.tmpl	tests/t3-hub	line 422 tmpl-eq-ne: {{- if eq .chezmoi.os "linux" }}
+v075	.chezmoitemplates/fleet_seat	tests/t3-hub	line 59 py-not-dropped: {{-     if not (has $name $keep) -}}{{- $_ := set $off $name "off" -}}{{- end -}}
+v076	dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py	tests/t3-hub	line 237 py-not-dropped: if not isinstance(tool, str) or not isinstance(args, dict):
+v077	run_after_21_link_skills_and_refresh_seat_files.sh	tests/t3-hub	line 14 line-deleted: SCRIPT="$HOME/.local/user_scripts/apply_harness_config.sh"
+v078	dot_local/user_scripts/executable_apply_harness_config.sh	tests/t3-hub	line 222 str-ne-eq: if [ "$source_root" != "$SKILLS_ROOT" ]; then
+v079	dot_t3/private_userdata/modify_settings.json.tmpl	tests/t3-hub	line 320 line-deleted: kv=$(printf %s "$log" | jq -c '.keys, .values' 2>/dev/null)
+v080	.chezmoitemplates/fleet_seat	tests/t3-hub	line 103 eq-ne: {{-   $command := printf `g=%q; [ -r "$g" ] || { echo "homelab-chat tool list: the hook script is mi
+v081	dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py	tests/t3-hub	line 84 line-deleted: for ch in command:
+v082	dot_local/user_scripts/executable_refresh_seat_files.sh	tests/t3-hub	line 30 line-deleted: chez managed --include=files --path-style=absolute | grep '/\.claude/fleet/seat-[^/]*\.json$' > "$wo
+v083	dot_t3/private_userdata/modify_settings.json.tmpl	tests/t3-hub	line 472 and-or: if key=$("$HOME/.local/user_scripts/op_read_cached.sh" "$KEY_REF") && case $key in cpa_*) true ;; *)
+v084	dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py	tests/t3-hub	line 8 exit-code: Output: exit 0 to allow; exit 2 and the reason on stderr to deny. It fails closed: input it cannot r
+v085	dot_local/user_scripts/executable_apply_harness_config.sh	tests/t3-hub	line 213 str-eq-ne: if [ "$current_target" = "$skill_dir" ]; then
+v086	dot_t3/private_userdata/modify_settings.json.tmpl	tests/t3-hub	line 164 py-true-false: --dry-run | --dry-run=[1tT] | --dry-run=TRUE | --dry-run=True | --dry-run=true) dry=1 ;;
+v087	.chezmoitemplates/fleet_seat	tests/t3-hub	line 72 tmpl-if-negated: {{- range $name := $bundledOff -}}{{- if has $name $keep -}}{{ fail (printf "fleet_seat: seat %s kee
+v088	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 54 gt-ge: while [ $# -gt 0 ]; do
+v089	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 138 str-ne-eq: if [ -z "$DEFAULT_SRC" ] || [ "$_hd" != "$DEFAULT_SRC" ] || [ "$(rp "$SRCDIR")" != "$DEFAULT_SRC" ] 
+v090	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 381 z-n: [ -z "$PROFILE" ] && verify_config profile "$WORK_PROFILE" profile
+v091	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 435 str-eq-ne: if [ "$CMP" = path ] && [ -z "$EXTRA" ]; then
+v092	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 246 and-or: if [ -n "$DATA_REPO" ] && [ -n "$COORD_ARG" ] && [ "$DATA_REPO" != "$COORD_REAL" ] && [ "$(rp "$DATA
+v093	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 241 py-ne-eq: if [ "$ENABLED" = true ] && [ "$ENABLE" != 1 ]; then info "NOTE: instances.coordinator.enabled is AL
+v094	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 526 n-z: [ -n "$RESULT" ] || fail "the reconcile step printed no coordinator-work result." "Read the apply ou
+v095	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 207 z-n: if [ -z "$_lwd" ]; then LIVE_NOTE="the live unit $LIVE has no WorkingDirectory"
+v096	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 287 number-off-by-one: for (m = 1; m <= n; m++) print spaces((m - 1) * 2) K[m] ":" (m == n ? " " val : "")
+v097	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 243 str-ne-eq: if [ -n "$PROFILE" ] && [ "$PROFILE" != "$WORK_PROFILE" ]; then
+v098	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 234 py-ne-eq: if [ "$DRY" != 1 ]; then
+v099	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 362 or-and: cmp -s "$CONFIG" "$ORIG" || fail "$CONFIG changed while this script was running; not writing it." "N
+v100	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 205 file-test-negated: if [ -f "$LIVE" ]; then
+v101	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 498 file-test-negated: [ -f "$STATE_CFG" ] || fail "there is no $STATE_CFG: the work instance was not set up by hand here."
+v102	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 126 and-or: awk '/^  "hooks": \{\},?$/ { next } /^  "hooks": \{/ { on = 1; next } on && /^  \}/ { on = 0 } on &&
+v103	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 271 py-ne-eq: for (j = 1; j <= depth; j++) if (SK[j] != K[j]) { good = 0; break }
+v104	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 291 number-off-by-one: childInd = mind + 2
+v105	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 375 z-n: if [ -z "$EDITS" ]; then
+v106	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 71 z-n: [ -z "$_val" ] || fail "$_v is set in your environment; the dotfiles reconcile step would obey it (r
+v107	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 443 line-deleted: if [ "$DRY" = 1 ]; then
+v108	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 531 exit-code: exit 5;;
+v109	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 143 line-deleted: else BADHOOK="$BADHOOK $_h (would run brew install 1password-cli: op is not on PATH)"; fi;;
+v110	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 86 and-or: rp() { (cd "$1" 2>/dev/null && pwd -P); }
+v111	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 94 return-code: safe_chars() { case $1 in *'&'*|*'<'*|*'>'*|*'"'*|*"'"*|*\\*) return 1;; esac; return 0; }
+v112	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 280 exit-code: if (r == "") { dump(); print "manual" > st; exit 3 }
+v113	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 346 lt-le: [ "$_i" -lt 100 ] || fail "cannot create a backup file next to $CONFIG."
+v114	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 47 exit-code: action() { # action MESSAGE [LINE...]: something only you can do; exit 4
+v115	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 125 number-off-by-one: chezmoi dump-config --format json >"$TMP/cfg.json" 2>"$TMP/err" || fail "cannot read the chezmoi con
+v116	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 370 str-ne-eq: if [ "$_got" != "$_exp" ]; then
+v117	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 427 n-z: if cmp -s "$TMP/r.norm" "$TMP/l.norm" && [ -n "$RP" ] && [ -n "$LP" ]; then CMP=path; else CMP=other
+v118	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 167 py-eq-ne: _tip=$(printf '%s' "$_tip" | awk 'NR == 1 { print $1 }')
+v119	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 147 z-n: [ -z "$BADHOOK" ] || fail "your chezmoi config has hooks that run on every chezmoi command, and this
+v120	docs/work-mac/work-mac-instances.sh	tests/work-mac-instances	line 99 return-code: for _d in $1; do case $_d in /*) ;; *) IFS=$_oifs; set +f; return 1;; esac; done

@@ -1,0 +1,13 @@
+diff --git a/dot_local/bin/executable_agent-download b/dot_local/bin/executable_agent-download
+index a3bfd0f..dd457de 100755
+--- a/dot_local/bin/executable_agent-download
++++ b/dot_local/bin/executable_agent-download
+@@ -43,7 +43,7 @@ while [ $# -gt 0 ]; do
+     --mark) MARK="${2:-}"; shift 2 ;;
+     --timeout) TIMEOUT="${2:-}"; shift 2 ;;
+     --dir) DIR="${2:-}"; shift 2 ;;
+-    *) die 2 "unknown argument $1 (usage: agent-download mark | wait --mark HANDLE [--timeout SECONDS] [--dir DIR])" ;;
++    *) die 3 "unknown argument $1 (usage: agent-download mark | wait --mark HANDLE [--timeout SECONDS] [--dir DIR])" ;;
+   esac
+ done
+ 

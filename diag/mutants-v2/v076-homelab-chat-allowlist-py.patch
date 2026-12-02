@@ -1,0 +1,13 @@
+diff --git a/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py b/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
+index 1570acf..54e60e1 100644
+--- a/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
++++ b/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
+@@ -234,7 +234,7 @@ def send_rule(args):
+ def decide(payload):
+     """(tool name, rule that allowed it); raises Deny with the reason."""
+     tool, args = payload.get("tool_name"), payload.get("tool_input")
+-    if not isinstance(tool, str) or not isinstance(args, dict):
++    if isinstance(tool, str) or not isinstance(args, dict):
+         raise Deny("the hook input has no tool_name and tool_input")
+     if tool in SIMPLE_TOOLS:
+         return tool, "tool:" + tool

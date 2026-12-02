@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..424b919 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -277,7 +277,7 @@ END {
+     r = mrest; cm = ""
+     if (match(r, /[ ]+#/)) { cm = substr(r, RSTART); r = substr(r, 1, RSTART - 1) }
+     r = stripc(r)
+-    if (r == "") { dump(); print "manual" > st; exit 3 }
++    if (r == "") { dump(); print "manual" > st; exit 0 }
+     if (r == val) { dump(); print "same" > st; exit 0 }
+     for (i = 1; i <= NR; i++) { if (i == mline) print spaces(mind) K[n] ": " val cm; else print L[i] }
+     print "changed" > st; exit 0

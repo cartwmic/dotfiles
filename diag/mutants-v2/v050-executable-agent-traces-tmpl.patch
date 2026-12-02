@@ -1,0 +1,12 @@
+diff --git a/dot_local/bin/executable_agent-traces.tmpl b/dot_local/bin/executable_agent-traces.tmpl
+index 8b0619e..4d01d5d 100644
+--- a/dot_local/bin/executable_agent-traces.tmpl
++++ b/dot_local/bin/executable_agent-traces.tmpl
+@@ -69,7 +69,6 @@ case "$version" in
+     ;;
+ esac
+ major="${version%%.*}"
+-rest="${version#*.}"
+ minor="${rest%%.*}"
+ if [ "$major" -lt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -lt 19 ]; }; then
+   echo "agent-traces: node $version at $node is too old; the kit needs node 22.19 or later (set AGENT_TRACES_NODE to a newer node)" >&2

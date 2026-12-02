@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..041693e 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -231,7 +231,7 @@ if [ -L "$CONFIG" ]; then
+   [ -f "$CONFIG" ] && [ ! -L "$CONFIG" ] || fail "your chezmoi config is a chain of links; this script follows one link only: $CONFIG"
+ fi
+ [ -w "$CONFIG" ] || fail "your chezmoi config $CONFIG is not writable."
+-if [ "$DRY" != 1 ]; then
++if [ "$DRY" == 1 ]; then
+   LOCKDIR=$CONFIG.wmi-lock
+   mkdir "$LOCKDIR" 2>/dev/null || fail "another run of this script holds $LOCKDIR, or an earlier run was killed." "If no other run is active, remove it: rmdir $LOCKDIR"
+   HAVE_LOCK=1

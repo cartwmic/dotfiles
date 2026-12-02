@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..68c8e4a 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -238,7 +238,7 @@ if [ "$DRY" != 1 ]; then
+ fi
+ PROFILE=$(cdata profile); ENABLED=$(cdata instances coordinator enabled); EXTRA=$(cdata instances coordinator extraPath)
+ ok "config file: $CONFIG"
+-if [ "$ENABLED" = true ] && [ "$ENABLE" != 1 ]; then info "NOTE: instances.coordinator.enabled is ALREADY true in your config; the reconcile step runs on the next full chezmoi apply, or with --enable here."; fi
++if [ "$ENABLED" = true ] && [ "$ENABLE" == 1 ]; then info "NOTE: instances.coordinator.enabled is ALREADY true in your config; the reconcile step runs on the next full chezmoi apply, or with --enable here."; fi
+ info "profile=[$PROFILE] instances.coordinator.repo=[$DATA_REPO] enabled=[$ENABLED] extraPath=[$EXTRA]"
+ if [ -n "$PROFILE" ] && [ "$PROFILE" != "$WORK_PROFILE" ]; then
+   fail "the profile in your chezmoi data is '$PROFILE', not $WORK_PROFILE; this script is for the work Mac and will not change it."

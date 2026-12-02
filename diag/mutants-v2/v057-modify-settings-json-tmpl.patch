@@ -1,0 +1,13 @@
+diff --git a/dot_t3/private_userdata/modify_settings.json.tmpl b/dot_t3/private_userdata/modify_settings.json.tmpl
+index 442e827..d6b71a2 100644
+--- a/dot_t3/private_userdata/modify_settings.json.tmpl
++++ b/dot_t3/private_userdata/modify_settings.json.tmpl
+@@ -450,7 +450,7 @@ input=$(cat; printf x)
+ input=${input%x}
+ {{ if (includeTemplate "container" . | fromJson).enabled -}}
+ # Container mode: a fresh pod has no settings.json until T3 has run once, and the seat instances must be there before the first lead starts. An empty file is {}.
+-[ -n "$(printf %s "$input" | tr -d '[:space:]')" ] || input='{}'
++[ -z "$(printf %s "$input" | tr -d '[:space:]')" ] || input='{}'
+ {{ end -}}
+ 
+ if ! printf %s "$input" | jq -e 'type == "object"' >/dev/null 2>&1; then
