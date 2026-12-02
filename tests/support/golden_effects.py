@@ -29,6 +29,7 @@ TMPROOTS = {tempfile.gettempdir(), os.path.realpath(tempfile.gettempdir())}
 _seen = {}
 _installed = False
 WORK_MODE_MARK = "# Work mode (axon-work-computer)"
+CALL_LOGS = ("chezmoi_calls", "calls", "op_calls")  # the work-mac stubs' logs of the chezmoi, launchctl and op calls (one call per line)
 
 
 def family(argv):
@@ -98,6 +99,9 @@ def _files(root, roots, ids):
             data = Path(p).read_bytes()
             body = _text(data)
             body = _norm(body, roots, ids)
+            if name in CALL_LOGS:  # a stub's call log is kept line by line, never hashed: scripts/golden-effects.py tells its reads from its writes
+                out.append([rel, oct(st.st_mode & 0o777), body.splitlines()])
+                continue
             if len(body) > 256:  # a big file is kept as the hash of its normalised text
                 body = "<sha256 %s>" % hashlib.sha256(body.encode()).hexdigest()
             out.append([rel, oct(st.st_mode & 0o777), body])

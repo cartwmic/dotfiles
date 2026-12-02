@@ -1,0 +1,13 @@
+diff --git a/dot_local/bin/executable_agent-download b/dot_local/bin/executable_agent-download
+index a3bfd0f..56ad3ef 100755
+--- a/dot_local/bin/executable_agent-download
++++ b/dot_local/bin/executable_agent-download
+@@ -69,7 +69,7 @@ case "$CMD" in
+     deadline=$((START + TIMEOUT))
+     while :; do
+       for f in "$DIR"/*; do
+-        [ -f "$f" ] || continue
++        [ ! -f "$f" ] || continue
+         name="${f##*/}"
+         case "$name" in *.crdownload|*.part) continue ;; esac
+         size="$(wc -c < "$f" | tr -d ' ')"

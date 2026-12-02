@@ -1,0 +1,13 @@
+diff --git a/dot_config/mise/config.toml b/dot_config/mise/config.toml
+index 96115e4..582798f 100644
+--- a/dot_config/mise/config.toml
++++ b/dot_config/mise/config.toml
+@@ -536,7 +536,7 @@ if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+ fi
+ 
+ # dot_zshenv sources this for interactive shells; needed here for the task itself
+-[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
++[ -f "$HOME/.cargo/env" ] || . "$HOME/.cargo/env"
+ # ~/.cargo/env leaves PATH alone when ~/.cargo/bin is already in it (behind the mise shims); put it first so rustup is ~/.cargo/bin/rustup.
+ PATH="$HOME/.cargo/bin:$PATH"; export PATH
+ 

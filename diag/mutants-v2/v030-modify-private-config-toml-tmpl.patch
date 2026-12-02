@@ -1,0 +1,13 @@
+diff --git a/dot_codex/modify_private_config.toml.tmpl b/dot_codex/modify_private_config.toml.tmpl
+index 4f4e51e..547bd8d 100644
+--- a/dot_codex/modify_private_config.toml.tmpl
++++ b/dot_codex/modify_private_config.toml.tmpl
+@@ -39,7 +39,7 @@ HUB_HOME='{{ .chezmoi.homeDir }}'
+ {{- else -}}
+ HUB_HOME=''
+ {{- end }}
+-{{ if eq (includeTemplate "hub" .) "on" -}}
++{{ if ne (includeTemplate "hub" .) "on" -}}
+ HUB_DEFAULT=1
+ {{- else -}}
+ HUB_DEFAULT=''

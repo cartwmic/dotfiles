@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..0d7ad95 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -284,7 +284,7 @@ END {
+   }
+   if (matched == 0) {
+     dump()
+-    for (m = 1; m <= n; m++) print spaces((m - 1) * 2) K[m] ":" (m == n ? " " val : "")
++    for (m = 1; m <= n; m++) print spaces((m - 1) * 3) K[m] ":" (m == n ? " " val : "")
+     print "added" > st; exit 0
+   }
+   if (stripc(mrest) != "") { dump(); print "manual" > st; exit 3 }

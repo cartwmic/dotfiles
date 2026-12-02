@@ -1,0 +1,13 @@
+diff --git a/run_onchange_after_10_mise_bootstrap.sh.tmpl b/run_onchange_after_10_mise_bootstrap.sh.tmpl
+index 2c585f7..478a5fc 100755
+--- a/run_onchange_after_10_mise_bootstrap.sh.tmpl
++++ b/run_onchange_after_10_mise_bootstrap.sh.tmpl
+@@ -56,7 +56,7 @@ token_source=env
+ if [ -z "${GITHUB_TOKEN:-}" ]; then
+   gh_token="${GH_TOKEN:-}"
+   if [ -z "$gh_token" ] && command -v gh >/dev/null 2>&1; then
+-    gh_token="$(gh auth token -h github.com 2>/dev/null || true)"
++    gh_token="$(gh auth token -h github.com 3>/dev/null || true)"
+     [ -n "$gh_token" ] && token_source=gh
+   fi
+   if [ -n "$gh_token" ]; then
