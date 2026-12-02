@@ -253,7 +253,7 @@ class GoldenEffectsTest(unittest.TestCase):
         run([GOLDEN, "merge", self.cap, self.gold])
         extra = {"family": "work-mac", "test": "t.A.test_z", "n": 0, "rc": 0, "stdout": "", "git": []}
         new_family = dict(extra, family="work-new")
-        for change, expect in (({"stdout": "ok \n"}, "field stdout"), ({"git": [["git", "status", "-s"]]}, "field git item 0"),
+        for change, expect in (({"stdout": "ok \n"}, "field stdout"), ({"git": [["git", "fetch", "--quiet"]]}, "field git item 0"),
                                ("drop", "missing from the capture"), (extra, "not in the golden"), (new_family, "work-new t.A.test_z #0: not in the golden")):
             recs = [dict(r) for r in self.RECS]
             if change == "drop":
@@ -267,6 +267,24 @@ class GoldenEffectsTest(unittest.TestCase):
             self.assertEqual(r.returncode, 1, (change, r.stdout))
             self.assertIn(expect, r.stdout)
             self.assertIn("GOLDEN DIFF records=1 of 3 differ", r.stdout)
+
+    def test_read_only_calls_may_change_and_every_write_still_counts(self):
+        # The rule (lead, 2026-12-02): git and chezmoi reads may change in number and argv; a write, in git or in a stub's chezmoi log, may not.
+        calls = ["dump-config --format json", "execute-template @@destDir={{ .chezmoi.destDir }}@@", "apply --no-tty -P a b"]
+        recs = [dict(r) for r in self.RECS]
+        recs[0]["files"] = [["stub/chezmoi_calls", "0o644", calls]]
+        self.capture(recs)
+        run([GOLDEN, "merge", self.cap, self.gold])
+        reads_changed = [["git", "-C", "x", "rev-parse", "HEAD", "@{u}"], ["git", "config", "--get", "a.b"], ["git", "symbolic-ref", "-q", "HEAD"]]
+        for files, git, rc in (([["stub/chezmoi_calls", "0o644", ["execute-template @@a=1@@ @@b=2@@", "apply --no-tty -P a b"]]], reads_changed, 0),
+                               ([["stub/chezmoi_calls", "0o644", ["apply --no-tty -P a b"]]], [], 0),
+                               ([["stub/chezmoi_calls", "0o644", calls[:2]]], [["git", "status"]], 1),
+                               ([["stub/chezmoi_calls", "0o644", calls]], [["git", "status"], ["git", "config", "user.name", "x"]], 1),
+                               ([["stub/chezmoi_calls", "0o644", calls]], [["git", "symbolic-ref", "HEAD", "refs/heads/x"]], 1)):
+            recs[0] = dict(recs[0], files=files, git=git)
+            self.capture(recs)
+            r = run([GOLDEN, "check", self.cap, self.gold])
+            self.assertEqual(r.returncode, rc, (files, git, r.stdout))
 
 
 if __name__ == "__main__":
