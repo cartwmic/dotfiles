@@ -196,7 +196,7 @@ jobs:
     # Pinned: since 2026-11-04 ~15:00Z GitHub assigns no runner to macos-latest (macos-26-arm64) or macos-26;
     # jobs queue unassigned and are cancelled. macos-15 still gets runners (probe PR #170). Move back to
     # macos-latest once its jobs are placed again.
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
       fail-fast: false
@@ -222,6 +222,8 @@ jobs:
       # Every test's chezmoi refuses all connections (scripts/ci-offline/chezmoi), as in `tests` (scripts/ci-linux.sh). chezmoi downloads the archives in
       # .chezmoiexternal.toml whenever it reads the source, so a test that runs it on the real source tree, not on tests/support/source_tree.py's copy, fails
       # on every run and not when GitHub answers 429 (dotfiles#827). GITHUB_PATH puts this folder before the chezmoi installed above.
+      - name: apt packages as in the tests job
+        run: sudo apt-get install -y -qq zsh lsof rsync openssh-server bubblewrap >/dev/null
       - name: Make chezmoi refuse every connection
         run: |
           set -euo pipefail
@@ -252,7 +254,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: mutants-v2-${{ matrix.shard }}
+          name: mutants-v2-linux-${{ matrix.shard }}
           path: |
             ${{ runner.temp }}/kills-*.txt
             ${{ runner.temp }}/control-*.txt
