@@ -133,7 +133,7 @@ MUTATIONS = [
     ("link: a failed link does not stop the refresh", '  cat "$out" >&2\n  exit 1\n', '  cat "$out" >&2\n', L),
     ("link: the refresh is not run", '\n"$REFRESH"\n', "\n", L),
     ("refresh: it runs outside a chezmoi script", ': "${CHEZMOI_SOURCE_DIR:?run this', ': "${CHEZMOI_SOURCE_DIR:-.}" # run this', R),
-    ("refresh: a changed seat file is not rewritten", '    cat "$work/new" > "$seat"  # in place', "    :  # in place", R),
+    ("refresh: a changed seat file is not rewritten", '    cat "$new" > "$seat"  # in place', "    :  # in place", R),
 ]
 
 
