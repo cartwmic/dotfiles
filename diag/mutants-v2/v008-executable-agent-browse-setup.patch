@@ -1,0 +1,15 @@
+diff --git adot_local/bin/executable_agent-browse-setup bdot_local/bin/executable_agent-browse-setup
+old mode 100755
+new mode 100644
+index be833b6..d7b98d6
+--- a/dot_local/bin/executable_agent-browse-setup
++++ b/dot_local/bin/executable_agent-browse-setup
+@@ -56,7 +56,7 @@ wait_for() {
+   done
+ }
+ 
+-connected() { browse status --json 2>/dev/null | python3 -c 'import json, sys; sys.exit(0 if json.load(sys.stdin).get("connected") is True else 1)' 2>/dev/null; }
++connected() { browse status --json 2>/dev/null | python3 -c 'import json, sys; sys.exit(0 if json.load(sys.stdin).get("connected") is False else 1)' 2>/dev/null; }
+ 
+ # The extension is installed when Chrome lists its service worker, or when its folder (a version folder with a manifest) is in the agent Chrome profile:
+ # an idle worker may not be listed. The profile is the one agent-chrome starts, the same path on Linux and macOS.

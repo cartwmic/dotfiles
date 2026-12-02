@@ -1,0 +1,14 @@
+diff --git adot_local/bin/executable_agent-login bdot_local/bin/executable_agent-login
+old mode 100755
+new mode 100644
+index 07e99ef..9982dbf
+--- a/dot_local/bin/executable_agent-login
++++ b/dot_local/bin/executable_agent-login
+@@ -16,7 +16,6 @@
+ // says what was typed and where. Every run appends one line (UTC time, run id, elapsed, outcome, field, host, item title) to
+ // ${XDG_STATE_HOME:-~/.local/state}/agent-login/agent-login.log.
+ 'use strict';
+-const { execFile } = require('node:child_process');
+ const fs = require('node:fs');
+ const os = require('node:os');
+ const path = require('node:path');

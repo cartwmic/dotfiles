@@ -1,0 +1,12 @@
+diff --git adot_local/share/launchd-reload/launchd_reload.sh bdot_local/share/launchd-reload/launchd_reload.sh
+index ef4611f..7459af8 100644
+--- a/dot_local/share/launchd-reload/launchd_reload.sh
++++ b/dot_local/share/launchd-reload/launchd_reload.sh
+@@ -37,7 +37,6 @@ launchd_bootstrap() { # launchd_bootstrap LABEL PLIST
+   until LAUNCHD_ERR=$(launchd_lc bootstrap "$_lr_d" "$2" 2>&1 </dev/null); do
+     LAUNCHD_ERR=$(printf '%s\n' "$LAUNCHD_ERR" | head -n 1 | cut -c1-200)
+     if [ "$_lr_t" -ge "${LAUNCHD_RETRIES:-3}" ]; then
+-      launchd_log ERROR "could not load $1 from $2 after $((_lr_t + 1)) bootstrap tries (${LAUNCHD_ERR:-no output}); no GUI session, e.g. over ssh? log in and chezmoi apply again, or run: launchctl bootstrap $_lr_d $2"
+       return 1
+     fi
+     _lr_t=$((_lr_t + 1))

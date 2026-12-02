@@ -1,0 +1,15 @@
+diff --git adot_local/user_scripts/executable_instances_reconcile.sh bdot_local/user_scripts/executable_instances_reconcile.sh
+old mode 100755
+new mode 100644
+index 4fde35d..23912c2
+--- a/dot_local/user_scripts/executable_instances_reconcile.sh
++++ b/dot_local/user_scripts/executable_instances_reconcile.sh
+@@ -66,7 +66,7 @@ have() { # have TOOL: found on the daemon's PATH (the unit's PATH: per-instance
+ }
+ 
+ # launchctl, by name (so a test can put a stub first on PATH). OUT is its combined output.
+-run_lc() { with_timeout "$TIMEOUT" launchctl "$@" >"$TMP/lc.out" 2>&1; }
++run_lc() { with_timeout "$TIMEOUT" launchctl "$@" >"$TMP/lc.out" 3>&1; }
+ # The reload waits for the bootout to finish and retries the bootstrap: the one shared helper (dot_local/share/launchd-reload).
+ # Its launchctl calls run under the same timeout as run_lc. Missing helper: a reload is refused before it stops anything.
+ LAUNCHD_LIB=$HOME_DIR/.local/share/launchd-reload/launchd_reload.sh

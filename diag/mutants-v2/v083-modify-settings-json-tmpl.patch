@@ -1,0 +1,13 @@
+diff --git adot_t3/private_userdata/modify_settings.json.tmpl bdot_t3/private_userdata/modify_settings.json.tmpl
+index 442e827..e7c6684 100644
+--- a/dot_t3/private_userdata/modify_settings.json.tmpl
++++ b/dot_t3/private_userdata/modify_settings.json.tmpl
+@@ -469,7 +469,7 @@ settled=$(printf %s "$input" | jq -r --arg usageId "$USAGE_ID" --argjson usageSo
+         and ($s.managementKey | type) == "string" and ($s.managementKey | length) > 0 and (($s.managementKey | startswith("cpa_")) | not))
+     then "yes" else "no" end' 2>/dev/null || echo no)
+ if [ "$HUB_MODE" = on ] && [ "$settled" != yes ]; then
+-  if key=$("$HOME/.local/user_scripts/op_read_cached.sh" "$KEY_REF") && case $key in cpa_*) true ;; *) false ;; esac; then
++  if key=$("$HOME/.local/user_scripts/op_read_cached.sh" "$KEY_REF") || case $key in cpa_*) true ;; *) false ;; esac; then
+     MGMT_KEY=$key
+   else
+     printf '[modify_settings] WARN: could not read the hub management key; usageLimitSources.%s left as it is\n' "$USAGE_ID" >&2

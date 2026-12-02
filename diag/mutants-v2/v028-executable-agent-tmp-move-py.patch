@@ -1,0 +1,15 @@
+diff --git adot_local/user_scripts/executable_agent_tmp_move.py bdot_local/user_scripts/executable_agent_tmp_move.py
+old mode 100755
+new mode 100644
+index 6479f1b..f51dd2e
+--- a/dot_local/user_scripts/executable_agent_tmp_move.py
++++ b/dot_local/user_scripts/executable_agent_tmp_move.py
+@@ -194,7 +194,7 @@ class Mover:
+         if again != stats:
+             return False, "changed while copying (%s -> %s); copy left at %s" % (stats, again, part)
+         copy = walk_stats(part)
+-        if copy[:2] != stats[:2]:
++        if copy[:2] == stats[:2]:
+             return False, "copy differs: source %s entries %s bytes, copy %s entries %s bytes" % (stats[0], stats[1], copy[0], copy[1])
+         paths = open_paths()
+         held = held_by(paths, p) or held_by(paths, final)

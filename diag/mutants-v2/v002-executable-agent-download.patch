@@ -1,0 +1,15 @@
+diff --git adot_local/bin/executable_agent-download bdot_local/bin/executable_agent-download
+old mode 100755
+new mode 100644
+index a3bfd0f..aabf4d9
+--- a/dot_local/bin/executable_agent-download
++++ b/dot_local/bin/executable_agent-download
+@@ -36,7 +36,7 @@ list() {
+ }
+ 
+ CMD="${1:-}"
+-[ $# -gt 0 ] && shift
++[ $# -gt 0 ] || shift
+ MARK=""; TIMEOUT=60; DIR="${AGENT_DOWNLOAD_DIR:-}"
+ while [ $# -gt 0 ]; do
+   case "$1" in

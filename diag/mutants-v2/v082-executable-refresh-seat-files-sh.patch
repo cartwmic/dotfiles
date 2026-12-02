@@ -1,0 +1,14 @@
+diff --git adot_local/user_scripts/executable_refresh_seat_files.sh bdot_local/user_scripts/executable_refresh_seat_files.sh
+old mode 100755
+new mode 100644
+index 013bfdc..dc488b1
+--- a/dot_local/user_scripts/executable_refresh_seat_files.sh
++++ b/dot_local/user_scripts/executable_refresh_seat_files.sh
+@@ -27,7 +27,6 @@ work="$(mktemp -d)"
+ trap 'rm -rf "$work"' EXIT
+ 
+ # the managed set decides which seat files this profile has (none on a profile that leaves .claude/fleet out)
+-chez managed --include=files --path-style=absolute | grep '/\.claude/fleet/seat-[^/]*\.json$' > "$work/seats" || true
+ [ -s "$work/seats" ] || exit 0
+ 
+ # one render of every seat file, against what is on disk: equal means nothing to do

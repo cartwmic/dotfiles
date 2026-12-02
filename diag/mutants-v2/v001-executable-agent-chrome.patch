@@ -1,0 +1,15 @@
+diff --git adot_local/bin/executable_agent-chrome bdot_local/bin/executable_agent-chrome
+old mode 100755
+new mode 100644
+index 898f7c9..1df52de
+--- a/dot_local/bin/executable_agent-chrome
++++ b/dot_local/bin/executable_agent-chrome
+@@ -344,7 +344,7 @@ while [ "$i" -lt "$WAIT" ]; do
+     # open has returned: a failure is final, success means Chrome is on its way
+     if ! wait "$OPEN_PID"; then
+       log ERROR "open could not launch $BUNDLE (see $STATE/chrome.log)"
+-      exit 1
++      exit 0
+     fi
+     OPEN_PID=""
+   fi

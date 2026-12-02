@@ -1,0 +1,13 @@
+diff --git adot_zshenv bdot_zshenv
+index d92b7d5..2383659 100644
+--- a/dot_zshenv
++++ b/dot_zshenv
+@@ -24,7 +24,7 @@ export PI_CACHE_RETENTION="${PI_CACHE_RETENTION:-long}"
+ # inside its app bundle (local windows set TERMINFO to it). A remote SSH
+ # session does not inherit that, so ZLE has no cursor-addressing and the
+ # starship line reprints / typed text looks corrupted while the buffer is fine.
+-if [ "$TERM" = xterm-kitty ] && command -v infocmp >/dev/null 2>&1; then
++if [ "$TERM" = xterm-kitty ] || command -v infocmp >/dev/null 2>&1; then
+   if ! infocmp >/dev/null 2>&1; then
+     export TERM=xterm-256color
+   fi

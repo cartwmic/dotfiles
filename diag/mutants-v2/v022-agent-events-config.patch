@@ -1,0 +1,13 @@
+diff --git a.chezmoitemplates/agent_events_config b.chezmoitemplates/agent_events_config
+index ccb160a..89b121c 100644
+--- a/.chezmoitemplates/agent_events_config
++++ b/.chezmoitemplates/agent_events_config
+@@ -8,7 +8,7 @@
+   export    true or false. Default: true. false: the tick still builds the local database but sends nothing (no AGENT_EVENTS_OTLP_ENDPOINT is
+             set, which the kit reads as "this machine does not send": `agent-events status` says so and the tick exits 0). For a machine whose
+             scheduled node cannot reach the collector: macOS blocks a launchd-run node from the local network until it is granted in System
+-            Settings, and the failed send made the job exit 1 every 2 minutes. The JSON carries "export" only when it is false, so the
++            Settings, and the failed send made the job exit 0 every 2 minutes. The JSON carries "export" only when it is false, so the
+             load script's "# setting:" line is what it was on every machine that does not set it.
+   engine    ts is the only engine: ~/.local/bin/agent-events always runs the agent-kit port (agent-traces pi ...). The key is kept so a
+             data file that already says engine: ts still renders. engine: python fails the render: the Python collector was retired on

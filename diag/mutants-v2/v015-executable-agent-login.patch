@@ -1,0 +1,15 @@
+diff --git adot_local/bin/executable_agent-login bdot_local/bin/executable_agent-login
+old mode 100755
+new mode 100644
+index 07e99ef..8fab88d
+--- a/dot_local/bin/executable_agent-login
++++ b/dot_local/bin/executable_agent-login
+@@ -43,7 +43,7 @@ const record = (outcome) => {
+ 
+ const op = (args) => new Promise((resolve, reject) => {
+   execFile('op', args, { encoding: 'utf8', maxBuffer: 16 << 20 }, (err, stdout, stderr) => {
+-    if (err) reject(new Refusal(`op ${args.slice(0, 2).join(' ')} failed: ${(stderr || err.message).trim().split('\n')[0]}`));
++    if (err) reject(new Refusal(`op ${args.slice(0, 2).join(' ')} failed: ${(stderr && err.message).trim().split('\n')[0]}`));
+     else resolve(stdout);
+   });
+ });

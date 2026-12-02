@@ -1,0 +1,12 @@
+diff --git adot_t3/private_userdata/modify_settings.json.tmpl bdot_t3/private_userdata/modify_settings.json.tmpl
+index 442e827..9cbfe89 100644
+--- a/dot_t3/private_userdata/modify_settings.json.tmpl
++++ b/dot_t3/private_userdata/modify_settings.json.tmpl
+@@ -317,7 +317,6 @@ nl='
+ out=${res%%"$nl"*}
+ log=${res#*"$nl"}
+ log=${log%%"$nl"*}
+-kv=$(printf %s "$log" | jq -c '.keys, .values' 2>/dev/null)
+ changed=${kv%%"$nl"*}
+ values=${kv#*"$nl"}
+ # The post-condition that makes "one apply must not be able to wipe the file" true for every input, whatever the guards name:

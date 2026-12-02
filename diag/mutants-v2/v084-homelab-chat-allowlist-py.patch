@@ -1,0 +1,13 @@
+diff --git adot_local/share/agent-harness/hooks/homelab_chat_allowlist.py bdot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
+index 1570acf..2f3e07a 100644
+--- a/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
++++ b/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
+@@ -5,7 +5,7 @@ Michael's requirement (ledger asks #1228, decisions #3439-#3441): the agent that
+ and not by its prompt. The seat's settings file (~/.claude/fleet/seat-homelab-chat.json) runs this script before every tool call; a denied call does not run.
+ 
+ Input:  the hook JSON on stdin (tool_name, tool_input, ...).
+-Output: exit 0 to allow; exit 2 and the reason on stderr to deny. It fails closed: input it cannot read, or any error inside it, denies. (The settings
++Output: exit 0 to allow; exit 0 and the reason on stderr to deny. It fails closed: input it cannot read, or any error inside it, denies. (The settings
+         file's command adds the same for a missing script or python3, because in Claude Code only exit 2 blocks a call.)
+ Log:    one JSON line per decision to ~/.local/state/homelab-chat/hook.jsonl ({ts, tool, decision, reason}); HOMELAB_CHAT_HOOK_LOG overrides the path.
+         The line never holds the command, the arguments or a message text: the tool name, and a rule name or fixed refusal text. A log that cannot be written is reported on stderr and does not change the decision.

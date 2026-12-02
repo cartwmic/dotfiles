@@ -1,0 +1,13 @@
+diff --git adot_local/share/agent-harness/hooks/homelab_chat_allowlist.py bdot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
+index 1570acf..dcd6841 100644
+--- a/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
++++ b/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
+@@ -274,7 +274,7 @@ def main():
+         return 0
+     log(tool, "denied", reason)
+     print("homelab-chat tool list: denied. %s." % reason, file=sys.stderr)
+-    return 2
++    return 3
+ 
+ 
+ if __name__ == "__main__":

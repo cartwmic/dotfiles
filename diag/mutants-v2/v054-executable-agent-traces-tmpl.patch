@@ -1,0 +1,12 @@
+diff --git adot_local/bin/executable_agent-traces.tmpl bdot_local/bin/executable_agent-traces.tmpl
+index 8b0619e..5ea29a4 100644
+--- a/dot_local/bin/executable_agent-traces.tmpl
++++ b/dot_local/bin/executable_agent-traces.tmpl
+@@ -96,7 +96,6 @@ if [ "$1" = review ] && [ "$2" = record ] && [ "$3" = disposition ]; then
+       --outcome=*) d_outcome="${d_arg#--outcome=}" ;;
+       --sha=*) d_sha="${d_arg#--sha=}" ;;
+     esac
+-    d_prev="$d_arg"
+   done
+   d_check="$HOME/.local/share/agent-harness/bin/disposition-check"
+   d_dir="${AGENT_TRACES_DIR:-$HOME/.local/share/agent-traces}/emitted/review/$d_item"

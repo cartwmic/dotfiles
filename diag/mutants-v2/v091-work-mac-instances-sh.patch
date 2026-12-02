@@ -1,0 +1,15 @@
+diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
+old mode 100755
+new mode 100644
+index bf70871..2226f68
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -432,7 +432,7 @@ else render_unit; fi
+ compare_unit
+ 
+ # Only the start of PATH differs and extraPath is unset: take the prefix from the live unit (read-only) and ADD it to the config (never overwrite one).
+-if [ "$CMP" = path ] && [ -z "$EXTRA" ]; then
++if [ "$CMP" != path ] && [ -z "$EXTRA" ]; then
+   case $LP in "$RP") _prefix='';; *":$RP") _prefix=${LP%":$RP"};; *) _prefix='';; esac
+   if [ -n "$_prefix" ] && prefix_ok "$_prefix"; then
+     info "only the start of PATH differs: the live unit has [$_prefix] in front of the default PATH."

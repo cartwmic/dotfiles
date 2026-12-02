@@ -1,0 +1,13 @@
+diff --git a.chezmoitemplates/fleet_seat b.chezmoitemplates/fleet_seat
+index e4eaf1d..246f29f 100644
+--- a/.chezmoitemplates/fleet_seat
++++ b/.chezmoitemplates/fleet_seat
+@@ -94,7 +94,7 @@
+ {{- $_ := set $seatFile "env" (dict "COORDINATOR_SEAT" .seat) -}}
+ {{- /* Builder only: a Stop hook that refuses to stop while a run-and-wake or kgate job this thread started still runs (hooks/stop_running_jobs.py; Retro proposal 12, playbook rule 19e13f7b). It fails open: a missing script or python3 allows the stop. */ -}}
+ {{- if eq .seat "builder" -}}
+-{{-   $_ := set $seatFile "hooks" (dict "Stop" (list (dict "hooks" (list (dict "type" "command" "command" `g="$HOME/.local/share/agent-harness/hooks/stop_running_jobs.py"; [ -r "$g" ] || exit 0; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0`))))) -}}
++{{-   $_ := set $seatFile "hooks" (dict "Stop" (list (dict "hooks" (list (dict "type" "command" "command" `g="$HOME/.local/share/agent-harness/hooks/stop_running_jobs.py"; [ ! -r "$g" ] || exit 0; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0`))))) -}}
+ {{- end -}}
+ {{- /* The lead's turn-end Stop hook (hooks/lead_turn_end.py, `coordinator t3 turn-end`) has no entry here. It is registered once in the user-level settings.json (dot_claude/modify_settings.json.tmpl), which every T3 provider instance reads: a lead thread on the default claudeAgent instance, which has no seat file, never ran it from this file. A copy here would run next to it on seat-lead. */ -}}
+ {{- /* Homelab chat seat only: a PreToolUse hook on every tool that allows the calls on the seat's list and denies the rest (hooks/homelab_chat_allowlist.py; Michael's requirement, ledger asks #1228). In Claude Code only exit 2 blocks a call, so the command turns a missing script, a missing python3 and any crash into exit 2. The seat keeps no skills; the hook denies the Skill tool in any case. */ -}}

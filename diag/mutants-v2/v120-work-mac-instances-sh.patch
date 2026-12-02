@@ -1,0 +1,15 @@
+diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
+old mode 100755
+new mode 100644
+index bf70871..89218d6
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -96,7 +96,7 @@ prefix_ok() { # absolute directories joined by single colons
+   safe_chars "$1" || return 1
+   case $1 in ''|*::*|*:|:*) return 1;; esac
+   _oifs=$IFS; IFS=:; set -f
+-  for _d in $1; do case $_d in /*) ;; *) IFS=$_oifs; set +f; return 1;; esac; done
++  for _d in $1; do case $_d in /*) ;; *) IFS=$_oifs; set +f; return 0;; esac; done
+   IFS=$_oifs; set +f; return 0
+ }
+ coord_ok() { # a usable coordinator checkout: absolute, plain characters, a git work tree with the daemon's main.ts

@@ -1,0 +1,13 @@
+diff --git adot_claude/modify_settings.json.tmpl bdot_claude/modify_settings.json.tmpl
+index a7a631c..63e019f 100644
+--- a/dot_claude/modify_settings.json.tmpl
++++ b/dot_claude/modify_settings.json.tmpl
+@@ -193,7 +193,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
+     ("COORDINATOR_STATE_DIR=\"" + $t3state + "\" node --experimental-strip-types --disable-warning=ExperimentalWarning " + (($t3repo + "/src/t3-hook/hook.ts") | sq)
+      + (if ($e.args | length) > 0 then " " + ($e.args | join(" ")) else "" end)
+      + (if $e.failClosed then " || exit 2" else "" end)) as $run
+-    | if $e.t3Only then "[ -n \"$T3CODE_THREAD_ID\" ] || exit 0; " + $run else $run end;
++    | if $e.t3Only then "[ -z \"$T3CODE_THREAD_ID\" ] || exit 0; " + $run else $run end;
+   def t3_group($e):
+     {type: "command", command: t3_command($e)} as $h
+     | if $e.matcher != null then {matcher: $e.matcher, hooks: [$h]} else {hooks: [$h]} end;

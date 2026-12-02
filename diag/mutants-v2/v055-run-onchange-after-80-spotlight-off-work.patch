@@ -1,0 +1,15 @@
+diff --git arun_onchange_after_80_spotlight_off_workshop.sh brun_onchange_after_80_spotlight_off_workshop.sh
+old mode 100755
+new mode 100644
+index dae16ef..088bd3d
+--- a/run_onchange_after_80_spotlight_off_workshop.sh
++++ b/run_onchange_after_80_spotlight_off_workshop.sh
+@@ -12,7 +12,7 @@ if [ ! -d "$volume" ]; then
+   log INFO "$volume is not mounted; nothing to do"
+   exit 0
+ fi
+-enabled() { mdutil -s "$volume" 2>&1 | grep -q 'Indexing enabled'; }
++enabled() { mdutil -s "$volume" 3>&1 | grep -q 'Indexing enabled'; }
+ if ! enabled; then
+   log INFO "indexing already off for $volume"
+   exit 0

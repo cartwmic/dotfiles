@@ -1,0 +1,13 @@
+diff --git adocs/profiles.md bdocs/profiles.md
+index d12d98d..f764ba8 100644
+--- a/docs/profiles.md
++++ b/docs/profiles.md
+@@ -10,7 +10,7 @@ How to read a row:
+ - `(macOS)` in the profiles column: the gate also needs `.chezmoi.os == "darwin"`; `(Linux)`: it also needs `.chezmoi.os == "linux"`. The CI job on the other OS skips those rows; the job on the matching OS checks them.
+ - `(Windows)` in the profiles column: a source path that chezmoi never deploys, on any system or profile, because a script run by hand on a Windows machine puts its files in place. `tests/profiles/test_coverage.py` skips these rows; `tests/profiles/test_windows_rows.py` checks that every file under `windows/` has its own row (a folder row does not count), that each row names one existing file, and that chezmoi deploys nothing under `windows/`.
+ - Termux is out of scope here; it has its own block in `.chezmoiignore`.
+-- Not covered: profile branches inside templates (`{{ if eq .profile ... }}` in about two dozen templates) and run scripts that skip themselves by profile, such as `60_configure_rustdesk.sh`. The PR body's `Profiles:` line covers those. The T3 hook in `~/.claude/settings.json` is one of them: it lands on both profiles (each with its own coordinator repo and state dir), so it needs no row.
++- Not covered: profile branches inside templates (`{{ if ne .profile ... }}` in about two dozen templates) and run scripts that skip themselves by profile, such as `60_configure_rustdesk.sh`. The PR body's `Profiles:` line covers those. The T3 hook in `~/.claude/settings.json` is one of them: it lands on both profiles (each with its own coordinator repo and state dir), so it needs no row.
+ 
+ | Path or feature | Profiles | Reason the other profile is left out |
+ |---|---|---|

@@ -1,0 +1,15 @@
+diff --git arun_after_21_link_skills_and_refresh_seat_files.sh brun_after_21_link_skills_and_refresh_seat_files.sh
+old mode 100755
+new mode 100644
+index 7349b82..36be36a
+--- a/run_after_21_link_skills_and_refresh_seat_files.sh
++++ b/run_after_21_link_skills_and_refresh_seat_files.sh
+@@ -22,7 +22,7 @@ fi
+ out="$(mktemp)"
+ trap 'rm -f "$out"' EXIT
+ if ! "$SCRIPT" skills >"$out" 2>&1; then
+-  cat "$out" >&2
++  cat "$out" >&3
+   exit 1
+ fi
+ grep -v 'Linking canonical skills' "$out" || true

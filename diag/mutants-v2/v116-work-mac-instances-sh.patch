@@ -1,0 +1,15 @@
+diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
+old mode 100755
+new mode 100644
+index bf70871..9c6ea56
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -367,7 +367,7 @@ restore_config() { cmp -s "$CONFIG" "$ORIG" && install_config "$BACKUP" wmi-rest
+ verify_config() { # verify_config LABEL EXPECTED KEY...: read the value back through chezmoi; on a mismatch put the backup back
+   _lab=$1; _exp=$2; shift 2
+   _got=$(cdata "$@")
+-  if [ "$_got" != "$_exp" ]; then
++  if [ "$_got" = "$_exp" ]; then
+     if restore_config; then fail "after the edit chezmoi reads $_lab as [$_got], not [$_exp]; $CONFIG was restored from $BACKUP (checked)."; fi
+     fail "after the edit chezmoi reads $_lab as [$_got], not [$_exp], AND RESTORING $CONFIG FROM $BACKUP FAILED." "$CONFIG may be damaged. Put it back by hand: cp $BACKUP $CONFIG"
+   fi

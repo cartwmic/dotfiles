@@ -1,0 +1,13 @@
+diff --git a.chezmoitemplates/fleet_seat b.chezmoitemplates/fleet_seat
+index e4eaf1d..ae6f4c1 100644
+--- a/.chezmoitemplates/fleet_seat
++++ b/.chezmoitemplates/fleet_seat
+@@ -100,7 +100,7 @@
+ {{- /* Homelab chat seat only: a PreToolUse hook on every tool that allows the calls on the seat's list and denies the rest (hooks/homelab_chat_allowlist.py; Michael's requirement, ledger asks #1228). In Claude Code only exit 2 blocks a call, so the command turns a missing script, a missing python3 and any crash into exit 2. The seat keeps no skills; the hook denies the Skill tool in any case. */ -}}
+ {{- if eq .seat "homelab-chat" -}}
+ {{-   $script := joinPath .ctx.chezmoi.homeDir ".local/share/agent-harness/hooks/homelab_chat_allowlist.py" -}}
+-{{-   $command := printf `g=%q; [ -r "$g" ] || { echo "homelab-chat tool list: the hook script is missing; every tool call is denied" >&2; exit 2; }; python3 -I "$g"; [ $? -eq 0 ] || exit 2` $script -}}
++{{-   $command := printf `g=%q; [ -r "$g" ] || { echo "homelab-chat tool list: the hook script is missing; every tool call is denied" >&2; exit 2; }; python3 -I "$g"; [ $? -ne 0 ] || exit 2` $script -}}
+ {{-   $_ := set $seatFile "hooks" (dict "PreToolUse" (list (dict "matcher" "*" "hooks" (list (dict "type" "command" "command" $command))))) -}}
+ {{- end -}}
+ {{- /* Computer use seat only: a SessionStart hook that prints the using-computer skill (its tool rule) into the session, so the seat follows it without having to choose to load it. Live proof phase 1 (2026-11-18) showed a fresh seat agent load using-browse alone and take focus. A missing file prints nothing and the session still starts. */ -}}

@@ -1,0 +1,14 @@
+diff --git arun_after_21_link_skills_and_refresh_seat_files.sh brun_after_21_link_skills_and_refresh_seat_files.sh
+old mode 100755
+new mode 100644
+index 7349b82..f0238fa
+--- a/run_after_21_link_skills_and_refresh_seat_files.sh
++++ b/run_after_21_link_skills_and_refresh_seat_files.sh
+@@ -11,7 +11,6 @@
+ # `chezmoi apply <path>` runs no scripts at all: a scoped apply is covered by the skills fleet_seat names from the source.
+ set -eu
+ 
+-SCRIPT="$HOME/.local/user_scripts/apply_harness_config.sh"
+ REFRESH="$HOME/.local/user_scripts/refresh_seat_files.sh"
+ 
+ if [ ! -x "$SCRIPT" ]; then

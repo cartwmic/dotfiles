@@ -1,0 +1,15 @@
+diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
+old mode 100755
+new mode 100644
+index bf70871..3bfa381
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -243,7 +243,7 @@ info "profile=[$PROFILE] instances.coordinator.repo=[$DATA_REPO] enabled=[$ENABL
+ if [ -n "$PROFILE" ] && [ "$PROFILE" != "$WORK_PROFILE" ]; then
+   fail "the profile in your chezmoi data is '$PROFILE', not $WORK_PROFILE; this script is for the work Mac and will not change it."
+ fi
+-if [ -n "$DATA_REPO" ] && [ -n "$COORD_ARG" ] && [ "$DATA_REPO" != "$COORD_REAL" ] && [ "$(rp "$DATA_REPO")" != "$COORD_REAL" ]; then
++if [ -n "$DATA_REPO" ] || [ -n "$COORD_ARG" ] && [ "$DATA_REPO" != "$COORD_REAL" ] && [ "$(rp "$DATA_REPO")" != "$COORD_REAL" ]; then
+   fail "instances.coordinator.repo is already $DATA_REPO in $CONFIG, but you asked for $COORD_REAL." "This script never overwrites an existing value. Edit the file by hand, or drop the argument."
+ fi
+ 

@@ -1,0 +1,15 @@
+diff --git adot_local/bin/executable_agent-chrome bdot_local/bin/executable_agent-chrome
+old mode 100755
+new mode 100644
+index 898f7c9..225f47f
+--- a/dot_local/bin/executable_agent-chrome
++++ b/dot_local/bin/executable_agent-chrome
+@@ -187,7 +187,7 @@ for t in json.load(sys.stdin):
+ import json, sys
+ for t in json.load(sys.stdin):
+     if t.get("type") == "page":
+-        print("  " + t.get("url", ""))' >&2 || true
++        print("  " + t.get("url", ""))' >&2 && true
+     exit 1
+   fi
+   id=$(printf '%s' "$matches" | cut -f1)

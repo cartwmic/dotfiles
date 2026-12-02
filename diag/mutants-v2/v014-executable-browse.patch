@@ -1,0 +1,15 @@
+diff --git adot_local/bin/executable_browse bdot_local/bin/executable_browse
+old mode 100755
+new mode 100644
+index b1e192b..510257b
+--- a/dot_local/bin/executable_browse
++++ b/dot_local/bin/executable_browse
+@@ -16,7 +16,7 @@ if [ -n "${BROWSE_PATH_WRAPPER:-}" ]; then
+ fi
+ shim=${MISE_DATA_DIR:-$HOME/.local/share/mise}/shims/browse
+ if [ ! -x "$shim" ]; then
+-    echo "browse: $shim not found (run mise install; see the agent-harness README, \"Agent browser\")" >&2
++    echo "browse: $shim not found (run mise install; see the agent-harness README, \"Agent browser\")" >&3
+     exit 127
+ fi
+ BROWSE_PATH_WRAPPER=1 exec "$shim" "$@"

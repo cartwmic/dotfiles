@@ -1,0 +1,15 @@
+diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
+old mode 100755
+new mode 100644
+index bf70871..86730f1
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -44,7 +44,7 @@ fail() { # fail MESSAGE [HINT...]: exit 1
+   for _l in "$@"; do printf '            %s\n' "$_l" >&2; done
+   exit 1
+ }
+-action() { # action MESSAGE [LINE...]: something only you can do; exit 4
++action() { # action MESSAGE [LINE...]: something only you can do; exit 0
+   printf '   [ACTION] %s\n' "$1" >&2; shift
+   for _l in "$@"; do printf '            %s\n' "$_l" >&2; done
+   exit 4

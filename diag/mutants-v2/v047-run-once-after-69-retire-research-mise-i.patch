@@ -1,0 +1,15 @@
+diff --git arun_once_after_69_retire_research_mise_install.sh brun_once_after_69_retire_research_mise_install.sh
+old mode 100755
+new mode 100644
+index b0b3e4c..a77992e
+--- a/run_once_after_69_retire_research_mise_install.sh
++++ b/run_once_after_69_retire_research_mise_install.sh
+@@ -33,7 +33,7 @@ done
+ versions=
+ if [ -d "$installs" ] && [ ! -L "$installs" ]; then
+   for dir in "$installs"/*; do
+-    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
++    [ -d "$dir" ] || [ ! -L "$dir" ] || continue
+     versions="$versions ${dir##*/}"
+   done
+ fi

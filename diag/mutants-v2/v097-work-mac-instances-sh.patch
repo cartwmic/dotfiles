@@ -1,0 +1,15 @@
+diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
+old mode 100755
+new mode 100644
+index bf70871..394635e
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -240,7 +240,7 @@ PROFILE=$(cdata profile); ENABLED=$(cdata instances coordinator enabled); EXTRA=
+ ok "config file: $CONFIG"
+ if [ "$ENABLED" = true ] && [ "$ENABLE" != 1 ]; then info "NOTE: instances.coordinator.enabled is ALREADY true in your config; the reconcile step runs on the next full chezmoi apply, or with --enable here."; fi
+ info "profile=[$PROFILE] instances.coordinator.repo=[$DATA_REPO] enabled=[$ENABLED] extraPath=[$EXTRA]"
+-if [ -n "$PROFILE" ] && [ "$PROFILE" != "$WORK_PROFILE" ]; then
++if [ -n "$PROFILE" ] && [ "$PROFILE" = "$WORK_PROFILE" ]; then
+   fail "the profile in your chezmoi data is '$PROFILE', not $WORK_PROFILE; this script is for the work Mac and will not change it."
+ fi
+ if [ -n "$DATA_REPO" ] && [ -n "$COORD_ARG" ] && [ "$DATA_REPO" != "$COORD_REAL" ] && [ "$(rp "$DATA_REPO")" != "$COORD_REAL" ]; then

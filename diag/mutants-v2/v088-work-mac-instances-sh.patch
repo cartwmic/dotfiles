@@ -1,0 +1,15 @@
+diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
+old mode 100755
+new mode 100644
+index bf70871..540402d
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -51,7 +51,7 @@ action() { # action MESSAGE [LINE...]: something only you can do; exit 4
+ }
+ usage() { sed -n '2,7p' "$SELF" | sed 's/^# \{0,1\}//'; }
+ 
+-while [ $# -gt 0 ]; do
++while [ $# -ge 0 ]; do
+   case $1 in
+     --dry-run) DRY=1;;
+     --enable) ENABLE=1;;

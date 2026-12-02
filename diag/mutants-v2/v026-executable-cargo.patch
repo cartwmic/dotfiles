@@ -1,0 +1,15 @@
+diff --git adot_local/share/agent-scratch/bin/executable_cargo bdot_local/share/agent-scratch/bin/executable_cargo
+old mode 100755
+new mode 100644
+index 7ca6e61..a8cd3b0
+--- a/dot_local/share/agent-scratch/bin/executable_cargo
++++ b/dot_local/share/agent-scratch/bin/executable_cargo
+@@ -20,7 +20,7 @@ for d in $PATH; do
+ done
+ IFS=$oldifs
+ if [ -z "$real" ]; then
+-  echo "cargo (agent-scratch shim): no other cargo on PATH" >&2
++  echo "cargo (agent-scratch shim): no other cargo on PATH" >&3
+   exit 127
+ fi
+ if [ -z "${CARGO_TARGET_DIR-}" ] && [ -z "${CARGO_BUILD_TARGET_DIR-}" ] && [ -n "${AGENT_TMP-}" ]; then

@@ -1,0 +1,15 @@
+diff --git adot_local/user_scripts/executable_apply_harness_config.sh bdot_local/user_scripts/executable_apply_harness_config.sh
+old mode 100755
+new mode 100644
+index 18b75ff..d26c39b
+--- a/dot_local/user_scripts/executable_apply_harness_config.sh
++++ b/dot_local/user_scripts/executable_apply_harness_config.sh
+@@ -106,7 +106,7 @@ canonical = json.loads(mcp_file.read_text())
+ write_private(out_file, json.dumps(canonical, indent=2) + "\n")
+ PY
+ 
+-  if [ -n "$secrets_file" ]; then
++  if [ -z "$secrets_file" ]; then
+     # Extract (placeholder, op_ref) pairs into a variable so the while loop
+     # below runs in the *current* shell (a `py | while` pipeline runs the
+     # loop in a subshell, which would discard `export` calls before our

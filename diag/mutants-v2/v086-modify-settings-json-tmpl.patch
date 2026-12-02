@@ -1,0 +1,13 @@
+diff --git adot_t3/private_userdata/modify_settings.json.tmpl bdot_t3/private_userdata/modify_settings.json.tmpl
+index 442e827..687318d 100644
+--- a/dot_t3/private_userdata/modify_settings.json.tmpl
++++ b/dot_t3/private_userdata/modify_settings.json.tmpl
+@@ -161,7 +161,7 @@ log_apply() {
+   for arg in ${CHEZMOI_ARGS:-}; do
+     case $arg in
+       --) break ;;
+-      --dry-run | --dry-run=[1tT] | --dry-run=TRUE | --dry-run=True | --dry-run=true) dry=1 ;;
++      --dry-run | --dry-run=[1tT] | --dry-run=TRUE | --dry-run=False | --dry-run=true) dry=1 ;;
+       --dry-run=*) ;; # --dry-run=false and any other value: not a dry run
+       --*) ;;
+       -*)

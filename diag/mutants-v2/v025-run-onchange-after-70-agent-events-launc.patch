@@ -1,0 +1,12 @@
+diff --git arun_onchange_after_70_agent_events_launchd.sh.tmpl brun_onchange_after_70_agent_events_launchd.sh.tmpl
+index c3824ae..b1c2990 100644
+--- a/run_onchange_after_70_agent_events_launchd.sh.tmpl
++++ b/run_onchange_after_70_agent_events_launchd.sh.tmpl
+@@ -27,7 +27,6 @@ log INFO "agentEvents.export is false: the tick builds the local database and se
+ # agentEvents.enabled is false: .chezmoiignore leaves the plist alone, so this script unloads the job, then removes the plist.
+ # A failed unload fails the apply and keeps the plist, so the next apply runs this again.
+ launchctl bootout "gui/$uid/$label" >/dev/null 2>&1 || :
+-if launchctl print "gui/$uid/$label" >/dev/null 2>&1; then
+   log ERROR "could not unload $label; try: launchctl bootout gui/$uid/$label, then chezmoi apply again"
+   exit 1
+ fi

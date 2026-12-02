@@ -1,0 +1,12 @@
+diff --git adot_local/share/agent-harness/hooks/homelab_chat_allowlist.py bdot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
+index 1570acf..108129e 100644
+--- a/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
++++ b/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
+@@ -81,7 +81,6 @@ def scan(command):
+     if not command.strip():
+         raise Deny("empty command")
+     state, at_word_start = None, True
+-    for ch in command:
+         if state == "'":
+             if ch == "'":
+                 state = None

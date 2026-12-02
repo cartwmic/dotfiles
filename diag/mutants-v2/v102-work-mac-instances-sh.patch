@@ -1,0 +1,15 @@
+diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
+old mode 100755
+new mode 100644
+index bf70871..599a0d9
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -123,7 +123,7 @@ ok "chezmoi, git and the usual tools are present"
+ 
+ # Hooks first: "chezmoi dump-config" does not read the source, so it does not run them.
+ chezmoi dump-config --format json >"$TMP/cfg.json" 2>"$TMP/err" || fail "cannot read the chezmoi configuration." "$(head -n 3 "$TMP/err")"
+-awk '/^  "hooks": \{\},?$/ { next } /^  "hooks": \{/ { on = 1; next } on && /^  \}/ { on = 0 } on && /"(command|script)": "[^"]+"/ { s = $0; sub(/^[^:]*: "/, "", s); sub(/",?$/, "", s); print s }' "$TMP/cfg.json" >"$TMP/hooks"
++awk '/^  "hooks": \{\},?$/ { next } /^  "hooks": \{/ { on = 1; next } on || /^  \}/ { on = 0 } on && /"(command|script)": "[^"]+"/ { s = $0; sub(/^[^:]*: "/, "", s); sub(/",?$/, "", s); print s }' "$TMP/cfg.json" >"$TMP/hooks"
+ if [ ! -s "$TMP/hooks" ]; then ok "no chezmoi hooks are configured"
+ else
+   BADHOOK=''

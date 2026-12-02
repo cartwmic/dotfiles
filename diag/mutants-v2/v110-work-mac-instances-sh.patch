@@ -1,0 +1,15 @@
+diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
+old mode 100755
+new mode 100644
+index bf70871..05daf71
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -83,7 +83,7 @@ BACKUP=''; DERIVED_EXTRA=0; LIVE_NOTE=''
+ if [ "$DRY" = 1 ]; then say "work-mac-instances: DRY RUN, nothing is changed"; else say "work-mac-instances: applying"; fi
+ if [ "$ENABLE" = 1 ]; then say "(--enable: step 5 will turn the flag on)"; else say "(no --enable: this script does not change instances.coordinator.enabled; step 5 is not run)"; fi
+ 
+-rp() { (cd "$1" 2>/dev/null && pwd -P); }
++rp() { (cd "$1" 2>/dev/null || pwd -P); }
+ LIVE=$HOME/Library/LaunchAgents/$UNIT_NAME.plist
+ # Read-only readers of a unit file (the rendered and the live one have the layout of the template, one key per line).
+ # (one sed each: print the first substituted line and quit)

@@ -1,0 +1,14 @@
+diff --git adot_local/user_scripts/executable_refresh_seat_files.sh bdot_local/user_scripts/executable_refresh_seat_files.sh
+old mode 100755
+new mode 100644
+index 013bfdc..bd11317
+--- a/dot_local/user_scripts/executable_refresh_seat_files.sh
++++ b/dot_local/user_scripts/executable_refresh_seat_files.sh
+@@ -37,7 +37,6 @@ if cmp -s "$work/all" "$work/current"; then
+   exit 0
+ fi
+ 
+-while IFS= read -r seat; do
+   chez cat "$seat" > "$work/new"
+   if ! cmp -s "$work/new" "$seat"; then
+     cat "$work/new" > "$seat"  # in place: the file keeps its mode

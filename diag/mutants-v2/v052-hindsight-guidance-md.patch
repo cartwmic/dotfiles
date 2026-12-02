@@ -1,0 +1,12 @@
+diff --git adot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md bdot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md
+index b671b51..23b7af0 100644
+--- a/dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md
++++ b/dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md
+@@ -95,7 +95,6 @@ cheap, false negatives unrecoverable:
+ 
+ **Don't classify.** Hindsight does its own extraction and
+ consolidation — there is no memory-type taxonomy to set. Write the fact
+-plainly and let recall/reflect surface it semantically.
+ 
+ **Preserve exact identifiers verbatim** when you retain — commit SHAs,
+ version numbers, file paths, config keys/values, internal hostnames

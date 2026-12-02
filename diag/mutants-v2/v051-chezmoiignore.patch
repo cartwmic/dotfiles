@@ -1,0 +1,13 @@
+diff --git a.chezmoiignore b.chezmoiignore
+index 7fb6616..fe3e0b8 100644
+--- a/.chezmoiignore
++++ b/.chezmoiignore
+@@ -534,7 +534,7 @@ Library/Preferences/pnpm/**
+ 
+ {{- $t3Linux := and (eq .profile "personal") (eq .chezmoi.os "linux") }}
+ {{- $t3Work := eq .profile "axon-work-computer" }}
+-{{- if eq (includeTemplate "t3_hub" .) "n/a" }}
++{{- if ne (includeTemplate "t3_hub" .) "n/a" }}
+ # T3 provider instances that route through the homelab CLIProxy hub: personal Mac only (docs/profiles.md). With t3Hub.enabled
+ # false the files stay managed so the next apply removes the instances, the settings file and the Codex block.
+ # Personal Linux keeps the settings file (t3Hub n/a there; the hub default hub.enabled applies, and it writes worktreesDirectory, the auto-compact windows, idleCompaction, and the pi, pi-lead and seat-* provider instances).

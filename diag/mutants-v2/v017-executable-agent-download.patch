@@ -1,0 +1,15 @@
+diff --git adot_local/bin/executable_agent-download bdot_local/bin/executable_agent-download
+old mode 100755
+new mode 100644
+index a3bfd0f..dee8846
+--- a/dot_local/bin/executable_agent-download
++++ b/dot_local/bin/executable_agent-download
+@@ -30,7 +30,7 @@ die() { echo "[$SCRIPT_NAME] ERROR: $2" >&2; exit "$1"; }
+ # "name<TAB>size" for every regular, non-hidden file in $1.
+ list() {
+   for f in "$1"/*; do
+-    [ -f "$f" ] || continue
++    [ ! -f "$f" ] || continue
+     printf '%s\t%s\n' "${f##*/}" "$(wc -c < "$f" | tr -d ' ')"
+   done
+ }

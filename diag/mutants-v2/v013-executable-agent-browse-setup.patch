@@ -1,0 +1,15 @@
+diff --git adot_local/bin/executable_agent-browse-setup bdot_local/bin/executable_agent-browse-setup
+old mode 100755
+new mode 100644
+index be833b6..bd43411
+--- a/dot_local/bin/executable_agent-browse-setup
++++ b/dot_local/bin/executable_agent-browse-setup
+@@ -113,7 +113,7 @@ wait "$pair_pid" || pair_rc=$?
+ pair_pid=""
+ rm -f "$CODE_FILE" "$PAIR_OUT"
+ 
+-say "4/4 Browse status"
++say "5/4 Browse status"
+ browse status || true
+ if connected; then
+   say "connected."

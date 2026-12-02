@@ -1,0 +1,15 @@
+diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
+old mode 100755
+new mode 100644
+index bf70871..43d9547
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -523,7 +523,7 @@ chezmoi apply --no-tty -P --recursive=false "$T_UNIT" "$T_SCRIPT" "$T_WRAPPER" >
+ sed 's/^/            /' "$TMP/apply2.out"
+ [ "$_rc" = 0 ] || fail "chezmoi apply failed (exit $_rc)." "The flag is on in $CONFIG; to turn it off set instances.coordinator.enabled: false there and apply."
+ RESULT=$(grep '^\[instances\] coordinator-work: ' "$TMP/apply2.out" | tail -n 1 | sed 's/^\[instances\] //')
+-[ -n "$RESULT" ] || fail "the reconcile step printed no coordinator-work result." "Read the apply output above."
++[ -z "$RESULT" ] || fail "the reconcile step printed no coordinator-work result." "Read the apply output above."
+ case $RESULT in
+   "coordinator-work: READY"*) ok "$RESULT"; step "Done. The work coordinator instance is managed by dotfiles; the flag is on."; exit 0;;
+   *) printf '   [NOT READY] %s\n' "$RESULT" >&2

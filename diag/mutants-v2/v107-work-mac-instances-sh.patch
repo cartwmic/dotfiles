@@ -1,0 +1,14 @@
+diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
+old mode 100755
+new mode 100644
+index bf70871..45a533a
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -440,7 +440,6 @@ if [ "$CMP" = path ] && [ -z "$EXTRA" ]; then
+     yaml_edit add "data instances coordinator extraPath" "\"$_prefix\""; _r=$?
+     { [ "$_r" = 0 ] && [ "$EDIT_STATUS" = added ]; } || manual_edit "instances.coordinator.extraPath" 'data:' '  instances:' '    coordinator:' "      extraPath: \"$_prefix\""
+     write_config 0
+-    if [ "$DRY" = 1 ]; then
+       would "chezmoi apply ~/$UNIT_REL again, then compare again"
+     else
+       verify_config instances.coordinator.extraPath "$_prefix" instances coordinator extraPath

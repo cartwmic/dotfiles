@@ -1,0 +1,15 @@
+diff --git adot_local/user_scripts/executable_apply_harness_config.sh bdot_local/user_scripts/executable_apply_harness_config.sh
+old mode 100755
+new mode 100644
+index 18b75ff..32cd6bf
+--- a/dot_local/user_scripts/executable_apply_harness_config.sh
++++ b/dot_local/user_scripts/executable_apply_harness_config.sh
+@@ -210,7 +210,7 @@ _link_skills_from() {
+ 
+     if [ -L "$dest_path" ]; then
+       current_target=$(readlink "$dest_path")
+-      if [ "$current_target" = "$skill_dir" ]; then
++      if [ "$current_target" != "$skill_dir" ]; then
+         continue
+       fi
+       # Only replace if existing link points into the same source tree

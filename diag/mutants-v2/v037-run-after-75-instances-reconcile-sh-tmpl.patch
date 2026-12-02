@@ -1,0 +1,12 @@
+diff --git arun_after_75_instances_reconcile.sh.tmpl brun_after_75_instances_reconcile.sh.tmpl
+index 015cb0f..9610a7d 100644
+--- a/run_after_75_instances_reconcile.sh.tmpl
++++ b/run_after_75_instances_reconcile.sh.tmpl
+@@ -5,7 +5,6 @@
+ # The script always exits 0, so a missing token or checkout cannot block the rest of the apply.
+ {{- if eq .chezmoi.os "linux" }}
+ # Linux (personal): the systemd twin of the reconcile script; it reads the same INSTANCES_COORDINATOR_* flags.
+-SCRIPT="$HOME/.local/user_scripts/instances_reconcile_systemd.sh"
+ {{- else }}
+ SCRIPT="$HOME/.local/user_scripts/instances_reconcile.sh"
+ {{- end }}

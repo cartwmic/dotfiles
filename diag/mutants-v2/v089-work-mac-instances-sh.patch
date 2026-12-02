@@ -1,0 +1,15 @@
+diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
+old mode 100755
+new mode 100644
+index bf70871..aa379d5
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -135,7 +135,7 @@ else
+     _hd=$(rp "$(dirname "$_hp")")
+     case $_h in
+       */.install-password-manager.sh|.install-password-manager.sh)
+-        if [ -z "$DEFAULT_SRC" ] || [ "$_hd" != "$DEFAULT_SRC" ] || [ "$(rp "$SRCDIR")" != "$DEFAULT_SRC" ] || [ ! -f "$_hp" ]; then
++        if [ -z "$DEFAULT_SRC" ] || [ "$_hd" = "$DEFAULT_SRC" ] || [ "$(rp "$SRCDIR")" != "$DEFAULT_SRC" ] || [ ! -f "$_hp" ]; then
+           if [ "$ALLOW_HOOKS" = 1 ]; then info "hook $_h is not the installer in the default checkout (allowed by --allow-hooks)"
+           else BADHOOK="$BADHOOK $_h (not the installer at the default checkout ~/.local/share/chezmoi, or the chezmoi source is elsewhere)"; fi
+         elif command -v op >/dev/null 2>&1; then ok "hook $_h (the 1Password installer; op is installed, so it does nothing)"
