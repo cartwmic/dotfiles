@@ -18,6 +18,9 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import chezmoi_memo  # noqa: E402  (execute-template on only the shared templates a render reaches)
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
@@ -35,7 +38,7 @@ def render(template, data, home="/home/test", chezmoi_os="linux"):
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "chezmoi.yaml"
         config.write_text("{}\n")
-        result = subprocess.run(
+        result = chezmoi_memo.execute(
             ["chezmoi", "--source", str(ROOT), "--config", str(config), "execute-template", "--override-data", json.dumps(data)],
             input=template.read_text(encoding="utf-8"), capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=home),
         )

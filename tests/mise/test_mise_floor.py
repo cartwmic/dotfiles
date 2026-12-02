@@ -10,6 +10,9 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import chezmoi_memo  # noqa: E402  (execute-template on only the shared templates a render reaches)
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "run_onchange_after_10_mise_bootstrap.sh.tmpl"
@@ -42,7 +45,7 @@ class MiseFloorTest(unittest.TestCase):
                 d.mkdir()
             cfg = root / "chezmoi.yaml"
             cfg.write_text("data:\n  profile: personal\n")
-            rendered = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
+            rendered = chezmoi_memo.execute(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
                                        "execute-template"], input=SCRIPT.read_text(), capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), check=True).stdout
             script = root / "script.sh"
             script.write_text(rendered)

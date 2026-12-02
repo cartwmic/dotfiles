@@ -18,6 +18,7 @@ import subprocess
 READS = {"execute-template", "cat", "managed", "data", "source-path", "target-path"}
 _results = {}
 _digests = {}
+_named = set()
 HOME = "\0HOME"
 
 
@@ -81,32 +82,42 @@ def _names(out, paths):
     return any(p and p in out for p in paths)
 
 
-def _execute(cmd, options):
-    """Run CMD; an execute-template call runs on source_tree.template_subset (the shared templates it can reach, not all of them). A result
-    that names the subset's path is thrown away and the call runs again on the source it was given, so no output tells the two apart.
-    With TEMPLATE_SUBSET_SHADOW set to a file, every subset call is also run on the full source and a line is appended to that file:
-    `same`, or `DIFF` with both results when the exit code, stdout or stderr differ (a diagnostic; the result returned is the full source's)."""
+def execute(cmd, **options):
+    """subprocess.run(CMD, **OPTIONS), except that a chezmoi execute-template call runs on source_tree.template_subset: its --source with
+    only the shared templates the text can reach, not all of them, which is most of the cost of a call. A result that names the subset's
+    path is thrown away and the call runs again on the source it was given, so no output tells the two apart. `check` is applied to the
+    result that is returned. With TEMPLATE_SUBSET_SHADOW set to a file, every subset call is also run on the full source and a line is
+    appended to that file: `rerun` when the subset's output named its path (so the full source's result is used anyway), `same`, or
+    `DIFF` with both results when the exit code, stdout or stderr differ (a diagnostic; the full source's result is returned)."""
     cmd = [str(a) for a in cmd]
     if "execute-template" not in cmd or "--source" not in cmd[:-1]:
         return subprocess.run(cmd, **options)
     import source_tree
+    check = options.pop("check", False)
     i = cmd.index("--source") + 1
     stdin = options.get("input")
     if isinstance(stdin, bytes):
         stdin = stdin.decode("utf-8", "surrogateescape")
     text = "\n".join([stdin or ""] + cmd[cmd.index("execute-template") + 1:])
-    subset = str(source_tree.template_subset(cmd[i], text))
+    subset = cmd[i] if (cmd[i], text) in _named else str(source_tree.template_subset(cmd[i], text))
     if subset == cmd[i]:
-        return subprocess.run(cmd, **options)
-    r = subprocess.run(cmd[:i] + [subset] + cmd[i + 1:], **options)
-    shadow = os.environ.get("TEMPLATE_SUBSET_SHADOW")
-    if shadow or _names(r.stdout, (subset,)) or _names(r.stderr, (subset,)):
-        full = subprocess.run(cmd, **options)
-        if shadow:
-            same = (full.returncode, full.stdout, full.stderr) == (r.returncode, r.stdout, r.stderr)
-            with open(shadow, "a") as f:
-                f.write("same\n" if same else "DIFF %r\n" % ({"argv": cmd, "stdin": stdin, "subset": (r.returncode, r.stdout, r.stderr), "full": (full.returncode, full.stdout, full.stderr)},))
-        return full
+        r = subprocess.run(cmd, **options)
+    else:
+        r = subprocess.run(cmd[:i] + [subset] + cmd[i + 1:], **options)
+        r.args = cmd
+        shadow = os.environ.get("TEMPLATE_SUBSET_SHADOW")
+        names = _names(r.stdout, (subset,)) or _names(r.stderr, (subset,))
+        if names:
+            _named.add((cmd[i], text))  # it prints the source path: later calls with this text go straight to the full source
+        if shadow or names:
+            full = subprocess.run(cmd, **options)
+            if shadow:
+                same = (full.returncode, full.stdout, full.stderr) == (r.returncode, r.stdout, r.stderr)
+                with open(shadow, "a") as f:
+                    f.write("rerun\n" if names else "same\n" if same else "DIFF %r\n" % ({"argv": cmd, "stdin": stdin, "subset": (r.returncode, r.stdout, r.stderr), "full": (full.returncode, full.stdout, full.stderr)},))
+            r = full
+    if check:
+        r.check_returncode()
     return r
 
 
@@ -117,7 +128,7 @@ def run(cmd, home, **options):
     hit = _results.get(key)
     if hit is not None:
         return subprocess.CompletedProcess(list(cmd), hit.returncode, hit.stdout, hit.stderr)
-    r = _execute(cmd, options)
+    r = execute(cmd, **options)
     if r.returncode == 0 and not (_names(r.stdout, (str(home), config)) or _names(r.stderr, (str(home), config))):
         _results[key] = r
     return r

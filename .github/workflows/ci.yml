@@ -301,7 +301,7 @@ jobs:
         if: always()
         run: |
           f="$RUNNER_TEMP/subset-shadow.txt"
-          echo "compared: $(grep -c . "$f" || true)  same: $(grep -c '^same$' "$f" || true)  diff: $(grep -c '^DIFF' "$f" || true)"
+          echo "compared: $(grep -c . "$f" || true)  same: $(grep -c '^same$' "$f" || true)  rerun: $(grep -c '^rerun$' "$f" || true)  diff: $(grep -c '^DIFF' "$f" || true)"
           if grep -q '^DIFF' "$f"; then grep '^DIFF' "$f" | cut -c1-3000; exit 1; fi
       # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
       # download the golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,

@@ -7,6 +7,9 @@ import subprocess
 import tempfile
 import tomllib
 import unittest
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import chezmoi_memo  # noqa: E402  (execute-template on only the shared templates a render reaches)
 
 ROOT = Path(__file__).resolve().parents[2]
 MISE = shutil.which("mise")
@@ -67,7 +70,7 @@ class InstallSpotifyTests(unittest.TestCase):
             cfg = Path(temporary) / "chezmoi.yaml"
             cfg.write_text("data:\n  profile: %s\n" % profile)
             data = json.dumps({"chezmoi": {"os": os_name, "hostname": hostname}})
-            completed = subprocess.run(
+            completed = chezmoi_memo.execute(
                 [CHEZMOI, "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "--destination", temporary,
                  "execute-template", "--override-data", data],
                 input=(ROOT / name).read_text(), text=True, capture_output=True, timeout=60, env=dict(os.environ, HOME=temporary))
