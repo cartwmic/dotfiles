@@ -1,0 +1,13 @@
+diff --git a/dot_t3/private_userdata/modify_settings.json.tmpl b/dot_t3/private_userdata/modify_settings.json.tmpl
+index 442e827..a3e1107 100644
+--- a/dot_t3/private_userdata/modify_settings.json.tmpl
++++ b/dot_t3/private_userdata/modify_settings.json.tmpl
+@@ -419,7 +419,7 @@ fi
+ {{- $want = set $want "pi-lead" (dict "driver" "pi" "displayName" "Pi (lead)" "enabled" true "config" (dict "binaryPath" (printf "%s/.local/user_scripts/pi_lead.sh" $home))) }}
+ {{- $owned = append (append $owned "pi") "pi-lead" }}
+ {{- end }}
+-{{- if eq .chezmoi.os "linux" }}
++{{- if ne .chezmoi.os "linux" }}
+ {{- /* seat-homelab-chat: the durable lead that answers #homelab, with a fixed tool list held by a PreToolUse hook in its settings file (docs/profiles.md, "Agent seat instances"). Rendered on personal Linux, where the coordinator runs, and in container mode (the agent host pod, which is Linux: the pod's T3 hosts the #homelab lead, and its settings file, MCP file and hook script are laid down by the same apply); the personal Mac gets no instance and the work profile's restricted work mode writes none. Same window and environment as seat-lead (no advisor); its MCP file holds hindsight only. */}}
+ {{- $homelabChat := dict "driver" "claudeAgent" "displayName" "Claude (homelab-chat)" "enabled" true
+       "environment" (list (dict "name" "CLAUDE_CODE_DISABLE_ADVISOR_TOOL" "value" "1" "sensitive" false) $fizzy)

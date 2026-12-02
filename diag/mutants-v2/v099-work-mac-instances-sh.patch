@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..d00615a 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -359,7 +359,7 @@ write_config() {
+   sed -n 's/^>/            >/p' "$TMP/config.diff"
+   if [ "$DRY" = 1 ]; then would "back up $CONFIG, then write the lines above"; return 0; fi
+   backup_config
+-  cmp -s "$CONFIG" "$ORIG" || fail "$CONFIG changed while this script was running; not writing it." "Nothing was changed by this script except the backup file. Re-run."
++  cmp -s "$CONFIG" "$ORIG" && fail "$CONFIG changed while this script was running; not writing it." "Nothing was changed by this script except the backup file. Re-run."
+   install_config "$CUR" wmi-new || fail "cannot write $CONFIG; it was not changed (backup: $BACKUP)."
+   cp "$CUR" "$ORIG" || fail "cannot update the working copy."
+ }

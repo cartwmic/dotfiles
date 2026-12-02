@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..03058c8 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -268,7 +268,7 @@ END {
+     depth++; SI[depth] = c; SK[depth] = key
+     if (depth <= n) {
+       good = 1
+-      for (j = 1; j <= depth; j++) if (SK[j] != K[j]) { good = 0; break }
++      for (j = 1; j <= depth; j++) if (SK[j] == K[j]) { good = 0; break }
+       if (good && depth > matched) { matched = depth; mline = i; mind = c; mrest = rest }
+     }
+   }

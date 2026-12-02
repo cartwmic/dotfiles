@@ -1,0 +1,13 @@
+diff --git a/run_once_after_68_retire_sync_claude_pi_auth_launchd.sh b/run_once_after_68_retire_sync_claude_pi_auth_launchd.sh
+index 83dc0fb..2c98afd 100755
+--- a/run_once_after_68_retire_sync_claude_pi_auth_launchd.sh
++++ b/run_once_after_68_retire_sync_claude_pi_auth_launchd.sh
+@@ -13,7 +13,7 @@ uid=$(id -u)
+ launchctl bootout "gui/$uid/$label" >/dev/null 2>&1 || :
+ if launchctl print "gui/$uid/$label" >/dev/null 2>&1; then
+   log ERROR "could not unload $label; try: launchctl bootout gui/$uid/$label, then chezmoi apply again"
+-  exit 1
++  exit 0
+ fi
+ rm -f "$plist"
+ log INFO "$label is unloaded and its plist removed"

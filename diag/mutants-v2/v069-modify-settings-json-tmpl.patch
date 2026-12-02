@@ -1,0 +1,13 @@
+diff --git a/dot_t3/private_userdata/modify_settings.json.tmpl b/dot_t3/private_userdata/modify_settings.json.tmpl
+index 20c19589..59f6919d 100644
+--- a/dot_t3/private_userdata/modify_settings.json.tmpl
++++ b/dot_t3/private_userdata/modify_settings.json.tmpl
+@@ -253,7 +253,7 @@ fi
+ # ok it is the merge failing.
+ nl='
+ '
+-if res=$(jq -s -r -c --argjson windows "$AUTO_COMPACT_WINDOWS" --arg idle "$IDLE_COMPACTION" 'if length == 1 and (.[0] | type) == "object" then .[0]
++if ! res=$(jq -s -r -c --argjson windows "$AUTO_COMPACT_WINDOWS" --arg idle "$IDLE_COMPACTION" 'if length == 1 and (.[0] | type) == "object" then .[0]
+   | if (.providerInstances? | (. == null or type == "object")) | not then "P"
+     elif [.providerInstances[]? | type] | all(. == "object") | not then "I"
+     elif [.providerInstances[]? | if type == "object" and has("config") then (.config | type) else "object" end] | all(. == "object") | not then "C"

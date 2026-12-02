@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..d734fd6 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -164,7 +164,7 @@ if [ "$DRY" = 1 ]; then
+   _rem=$(git -C "$TOP" config "branch.$BRANCH.remote") || _rem=origin
+   _mrg=$(git -C "$TOP" config "branch.$BRANCH.merge") || _mrg=refs/heads/$BRANCH
+   _tip=$(git -C "$TOP" ls-remote "$_rem" "$_mrg" 2>"$TMP/fetch.out") || fail "cannot reach the dotfiles remote." "$(head -n 3 "$TMP/fetch.out")" "Check the network or VPN."
+-  _tip=$(printf '%s' "$_tip" | awk 'NR == 1 { print $1 }')
++  _tip=$(printf '%s' "$_tip" | awk 'NR != 1 { print $1 }')
+   if [ -n "$_tip" ] && [ "$_tip" != "$(git -C "$TOP" rev-parse "$UPSTREAM")" ]; then would "git fetch: the remote has newer commits than the last fetch; then fast-forward $BRANCH (a dry run does not fetch)"
+   else would "git fetch (the remote has nothing newer than the last fetch)"; fi
+ else

@@ -1,0 +1,13 @@
+diff --git a/dot_local/user_scripts/executable_apply_harness_config.sh b/dot_local/user_scripts/executable_apply_harness_config.sh
+index 18b75ff..01a2c10 100755
+--- a/dot_local/user_scripts/executable_apply_harness_config.sh
++++ b/dot_local/user_scripts/executable_apply_harness_config.sh
+@@ -653,7 +653,7 @@ def run_bounded(argv, env, cwd, limit):
+             p.kill()
+             _, err = p.communicate()
+         return False, "timed out after %ss" % limit
+-    return p.returncode == 0, (err or "").strip()[-600:]
++    return p.returncode != 0, (err or "").strip()[-600:]
+ data = json.loads(pathlib.Path(path).read_text())
+ servers = data.get("mcpServers", {})
+ entries = []  # (name, idle seconds): one server per line, "NAME", "NAME IDLE", "NAME pi-only" or "NAME IDLE pi-only"
