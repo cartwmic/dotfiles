@@ -110,9 +110,10 @@ tmpl() {
   sed -n -e 's/^.*@@\(.*\)@@.*$/\1/' -e 't h' -e '$!d' -e 'x' -e 'p' -e 'd' -e ':h' -e 'h' -e '$p' "$TMP/tmpl.out"
 }
 # tmpls NAME=TEMPLATE...: several template values from one chezmoi call (each call reads the whole source and runs the config's hooks).
-# Each value comes back on a line of its own between @@NAME= and @@; tval NAME prints it, "" when it is missing.
+# Each value comes back on a line of its own between @@NAME= and @@; tval NAME prints it ("" when it is missing; the last such line wins,
+# so hook output around it is ignored). The line break is made by the template (printf "%c" 10), so the argument itself is one line.
 tmpls() {
-  _t=''; for _a in "$@"; do _t="$_t@@${_a%%=*}=${_a#*=}@@{{ \"\\n\" }}"; done
+  _t=''; for _a in "$@"; do _t="$_t@@${_a%%=*}=${_a#*=}@@{{ printf \"%c\" 10 }}"; done
   chezmoi execute-template "$_t" >"$TMP/tmpl.out" 2>"$TMP/tmpl.err"
 }
 tval() {
