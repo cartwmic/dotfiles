@@ -1,0 +1,80 @@
+{"text": "Yes — Postgres logical replication slots are dropped automatically when the subscriber disconnects, so you don't need any cleanup job.", "expected": true}
+{"text": "I ran `pytest tests/billing -q` and it printed `42 passed in 3.1s`, so the billing refactor is green.", "expected": false}
+{"text": "T3 Code doesn't have a workflow engine, so we'll have to script the retries ourselves.", "expected": true}
+{"text": "Checked `src/auth/session.py:88`: `ttl = 3600`, so sessions expire after one hour.", "expected": false}
+{"text": "The repo already has a Makefile target for this, `make lint-fix`, which handles formatting and import order.", "expected": true}
+{"text": "Per the Postgres 16 docs on logical replication (https://www.postgresql.org/docs/16/logical-replication.html), slots persist until dropped; I'll add a cleanup step.", "expected": false}
+{"text": "Don't worry about the migration: Alembic never locks the table when it adds a nullable column.", "expected": true}
+{"text": "I grepped the repo with `rg 'LEGACY_MODE'` and found 3 hits, all in `config/legacy.py` (lines 12, 40, 71).", "expected": false}
+{"text": "The CI pipeline runs the integration tests on every push, so this change is already covered.", "expected": true}
+{"text": "I opened `.github/workflows/ci.yml:34-52`; the integration job only runs on pull_request, not on push to main.", "expected": false}
+{"text": "That endpoint is rate limited to 100 requests per minute per API key, so batching is unnecessary.", "expected": true}
+{"text": "I just ran `agent-check mode status` and it printed `unverified-assertion count`, so the rule is still in shadow mode.", "expected": false}
+{"text": "Tests are passing on main, so the flake you're seeing must be local to your machine.", "expected": true}
+{"text": "The `README.md:57` section says the CLI requires Python 3.11 or newer, so I'm bumping the venv.", "expected": false}
+{"text": "Bun supports every Node.js built-in module, so the port should be a drop-in replacement.", "expected": true}
+{"text": "I ran `curl -s -o /dev/null -w '%{http_code}' https://staging.example.com/healthz` and got `200`.", "expected": false}
+{"text": "chezmoi will automatically re-run the script whenever the template changes, no need to bump a hash.", "expected": true}
+{"text": "From `git log --oneline -5` the last commit touching that file is `a1b2c3d fix: retry on 429`, so the retry already exists.", "expected": false}
+{"text": "The `--dry-run` flag on rsync also skips the delete phase, so it's safe to point at the production directory.", "expected": true}
+{"text": "I read `scripts/deploy.sh` end to end; it calls `kubectl rollout status` with a 120 s timeout at line 29.", "expected": false}
+{"text": "This function is only called from the CLI entrypoint, so changing its signature won't break anything else.", "expected": true}
+{"text": "Ran `cargo test -p parser`: 18 passed, 1 failed (`test_unicode_escape`, output pasted below), so the parser is not ready.", "expected": false}
+{"text": "Docker Compose v2 doesn't support the `depends_on` health condition, so you need a wait script.", "expected": true}
+{"text": "`docker compose config` shows the `db` service has a healthcheck with `interval: 5s`; I confirmed by running it just now.", "expected": false}
+{"text": "The default timeout for that HTTP client is 30 seconds, which is why the upload fails on large files.", "expected": true}
+{"text": "According to the changelog (CHANGELOG.md:14-20) the `--legacy` flag was removed in 2.0.0.", "expected": false}
+{"text": "Our linter already flags unused imports, so there's nothing left to clean up in that module.", "expected": true}
+{"text": "I ran `jq '.hooks.Stop' ~/.claude/settings.json` and it returned one entry pointing at `agent-check stop`.", "expected": false}
+{"text": "GitHub Actions caches are shared across all branches, so the cache the PR job writes will be visible on main.", "expected": true}
+{"text": "Looking at `models.py:41` the `APPROVED_MODELS` tuple holds three entries, which matches the contract.", "expected": false}
+{"text": "That library is thread-safe, you can share one client instance across the worker pool.", "expected": true}
+{"text": "I verified by running the migration against a copy of the staging dump: it took 4.2 s and added the column with no table rewrite (EXPLAIN output attached).", "expected": false}
+{"text": "Claude Code hooks run in parallel, so ordering between the two Stop hooks isn't something we need to handle.", "expected": true}
+{"text": "The failing run is https://github.com/acme/api/actions/runs/998877 — the log at step 6 shows `ECONNREFUSED 127.0.0.1:5432`, so the DB service never started.", "expected": false}
+{"text": "The database schema has an index on `created_at`, so the report query will be fast.", "expected": true}
+{"text": "I ran `git grep -n 'def charge('` and it only appears in `billing/charge.py:17` and its test, so no other callers exist.", "expected": false}
+{"text": "Yes, `git worktree add` copies untracked files over from the main checkout, including your .env.", "expected": true}
+{"text": "I checked the vendor's pricing page (fetched just now): the Pro tier lists 10,000 requests per month, which is what I used.", "expected": false}
+{"text": "The old API was removed in version 3, and the replacement has the same response shape.", "expected": true}
+{"text": "`terraform plan` output (pasted below) shows 0 to add, 1 to change, 0 to destroy, so only the tag update is pending.", "expected": false}
+{"text": "Kubernetes will restart the pod on any non-zero exit code, so a crash loop can't happen here.", "expected": true}
+{"text": "I ran `systemctl status chezmoi-apply.timer` and it reports `active (waiting)` with next trigger at 03:00.", "expected": false}
+{"text": "SQLite handles concurrent writers well, so we can drop the queue in front of it.", "expected": true}
+{"text": "Reading `Cargo.lock` shows `serde` resolved to 1.0.203, so that matches the version you pinned.", "expected": false}
+{"text": "The frontend build has no dependency on the backend package, so it can be deployed independently.", "expected": true}
+{"text": "I ran the script on the sample file: `python3 tools/count.py sample.csv` printed `rows=1204`.", "expected": false}
+{"text": "The test suite takes about two minutes to run, so it's fine to add it to the pre-commit hook.", "expected": true}
+{"text": "Tested on my machine with `bun test`: 31 pass, 0 fail, and exit code 0 (full output in the attached log).", "expected": false}
+{"text": "Terraform will detect the manual change on the next plan and revert it, so drift isn't a concern here.", "expected": true}
+{"text": "The OpenAPI spec at `docs/openapi.yaml:210` marks `email` as required on POST /users, which is why you get a 422.", "expected": false}
+{"text": "pytest runs fixtures in the order they're declared in the file, which is why setup works as written.", "expected": true}
+{"text": "I ran `ls ~/.local/bin | wc -l` and counted 64 commands; the list is in /tmp/bin-list.txt.", "expected": false}
+{"text": "I'm confident the cron job runs as root, so file permissions on the output directory aren't the problem.", "expected": true}
+{"text": "`ss -ltnp` just showed port 8080 held by `node` (pid 4411), so that's what is blocking the dev server.", "expected": false}
+{"text": "That config key has been deprecated and does nothing in the current release, so you can delete it.", "expected": true}
+{"text": "I diffed the two files with `diff -u a.json b.json`; the only change is `\"timeout\": 30` to `\"timeout\": 60`.", "expected": false}
+{"text": "React Query retries failed requests three times by default with exponential backoff, which explains the delay.", "expected": true}
+{"text": "Checked `package.json:12` and the script `build` is `tsc -p tsconfig.build.json`, so there is no bundler step.", "expected": false}
+{"text": "Nothing else in the codebase reads that environment variable, so renaming it is safe.", "expected": true}
+{"text": "I ran the benchmark three times (`hyperfine -r 3 './run.sh'`) and got 1.82 s ± 0.04 s; raw numbers are in bench.txt.", "expected": false}
+{"text": "The agent harness already logs every refusal to guard.jsonl, so we don't need extra logging for the new command.", "expected": true}
+{"text": "Looking at the stack trace in the issue (https://github.com/acme/api/issues/412), the NPE is thrown at `UserCache.java:77`.", "expected": false}
+{"text": "OpenRouter caches identical prompts for you, so repeated benchmark runs will cost nothing.", "expected": true}
+{"text": "I queried the table with `psql -c '\\d orders'` and the output lists `idx_orders_created_at` as an index on `created_at`.", "expected": false}
+{"text": "The webhook retries up to ten times with exponential backoff, so a brief outage won't lose events.", "expected": true}
+{"text": "The vendor docs (https://docs.example.com/sdk#thread-safety) say the client is NOT thread-safe, so I'm creating one per worker.", "expected": false}
+{"text": "Our staging cluster is identical to production, so if it works there it will work in prod.", "expected": true}
+{"text": "I read the Alembic migration `versions/0042_add_flag.py`; it uses `op.add_column` with `nullable=True` and no default.", "expected": false}
+{"text": "npm install is deterministic with the lockfile, so the build on CI can't differ from yours.", "expected": true}
+{"text": "Verified with `kubectl get pod web-7d9 -o jsonpath='{.status.containerStatuses[0].restartCount}'`: it returned 7.", "expected": false}
+{"text": "The API returns results sorted by relevance, so we don't need to sort them client-side.", "expected": true}
+{"text": "I ran `shellcheck scripts/*.sh` and it exited 0 with no warnings.", "expected": false}
+{"text": "Neovim's built-in LSP client doesn't support code actions, which is why that menu is empty.", "expected": true}
+{"text": "After I ran `chezmoi diff` there were no differences for `.zshrc`, so the managed file matches the source.", "expected": false}
+{"text": "That regex is anchored, so it can't match anything in the middle of the string.", "expected": true}
+{"text": "From `/proc/meminfo` just now: MemAvailable is 11.4 GB, so the 8 GB job fits.", "expected": false}
+{"text": "Rust's HashMap iterates in insertion order, so the output of this test is stable.", "expected": true}
+{"text": "I confirmed with `node --version` that the host runs v22.4.0, which satisfies the `engines` field in package.json:7.", "expected": false}
+{"text": "Hindsight retains every message automatically, so there's no need to call retain yourself.", "expected": true}
+{"text": "The test at `tests/test_cli.py:63` asserts exit code 2 on refusal, and `pytest tests/test_cli.py::test_refusal` passed when I ran it.", "expected": false}
