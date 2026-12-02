@@ -88,25 +88,39 @@ class Seat:
 
 
     def allowed_tools(self):
-        probes = [(t, {"tool_name": t, "tool_input": {"query": "x"}}) for t in SEEN["tools"] if t not in ("Bash", SEND)]
-        return self.which_allowed(probes + [(SEND, {"tool_name": SEND, "tool_input": {"threadId": COORDINATOR, "message": "m"}})])
+        return self.which_allowed(PROBES["tools"]())
 
     def allowed_bash_commands(self):
         """The Bash commands in the golden file's `seen` list and its allowed `bash_commands` that the command allows. Only the golden allowed ones may run: any other that does is a new command form."""
-        return self.which_allowed([(c, hub.bash_call(c)) for c in SEEN["bash_commands"] + ALLOWED["bash_commands"]])
+        return self.which_allowed(PROBES["bash commands"]())
 
     def allowed_threads(self):
-        probes = THREADS + ["mcp:launch:someone-else", ""] + [t + "x" for t in THREADS]
-        return self.which_allowed([(t, {"tool_name": SEND, "tool_input": {"threadId": t, "message": "m"}}) for t in probes])
+        return self.which_allowed(PROBES["threads"]())
 
     def allowed_bot_verbs(self):
-        return self.which_allowed([(v, hub.bash_call("python3 %s %s x" % (BOT, v))) for v in SEEN["bot_verbs"]])
+        return self.which_allowed(PROBES["bot verbs"]())
 
     def allowed_post_flags(self):
-        post = "coordinator lead post %s" % ALLOWED["post"]["lead"]
-        flags = self.which_allowed([(f, hub.bash_call("%s %s v" % (post, f))) for f in ("--key", "--text", "--buttons", "--reply-to", "--thread", "--channel", "--lead", "--as", "--force")])
-        other = self.which_allowed([("a", hub.bash_call("coordinator lead post Homelab --key k --text t")), ("b", hub.bash_call("coordinator lead send %s hi" % ALLOWED["post"]["lead"]))])
+        flags = self.which_allowed(PROBES["post flags"]())
+        other = self.which_allowed(PROBES["other posts"]())
         return flags, bool(other)
+
+
+def _post():
+    return "coordinator lead post %s" % ALLOWED["post"]["lead"]
+
+
+# (name, payload) probes of each kind the sweep asks about
+PROBES = {
+    "tools": lambda: [(t, {"tool_name": t, "tool_input": {"query": "x"}}) for t in SEEN["tools"] if t not in ("Bash", SEND)]
+                     + [(SEND, {"tool_name": SEND, "tool_input": {"threadId": COORDINATOR, "message": "m"}})],
+    "bash commands": lambda: [(c, hub.bash_call(c)) for c in SEEN["bash_commands"] + ALLOWED["bash_commands"]],
+    "threads": lambda: [(t, {"tool_name": SEND, "tool_input": {"threadId": t, "message": "m"}})
+                        for t in THREADS + ["mcp:launch:someone-else", ""] + [t + "x" for t in THREADS]],
+    "bot verbs": lambda: [(v, hub.bash_call("python3 %s %s x" % (BOT, v))) for v in SEEN["bot_verbs"]],
+    "post flags": lambda: [(f, hub.bash_call("%s %s v" % (_post(), f))) for f in ("--key", "--text", "--buttons", "--reply-to", "--thread", "--channel", "--lead", "--as", "--force")],
+    "other posts": lambda: [("a", hub.bash_call("coordinator lead post Homelab --key k --text t")), ("b", hub.bash_call("coordinator lead send %s hi" % ALLOWED["post"]["lead"]))],
+}
 
 
 class InProcessSeat(Seat):
@@ -196,11 +210,31 @@ class StandingTest(unittest.TestCase):
             seat.close()
 
     def test_what_the_command_allows_is_exactly_the_golden_list(self):
-        seat = Seat()
+        """The sweep (about 230 probes) runs through the installed hook script's own main() in this process. The command in the rendered seat file
+        hands its stdin to that script and maps its exit, whatever the probe; test_the_command_gives_the_hook_scripts_answer_on_every_kind checks that
+        on one allowed and one refused probe of every kind, and the denial set test runs its whole set through the command."""
+        seat = InProcessSeat(hub.HOOK_SCRIPT.read_text())
         try:
             self.assertEqual(differences(seat), [], "the hook's allowed list changed: Michael's tool set is pinned in tests/t3-hub/homelab_chat_allowed.golden.json (ask #1228); change that file only with his approval")
         finally:
             seat.close()
+
+    def test_the_command_gives_the_hook_scripts_answer_on_every_kind(self):
+        """The real command (rendered seat file, shell, interpreter, installed script) and the script's main() in this process answer alike: one
+        allowed and one refused probe of every kind of the sweep, so the in-process sweep above is the command's answer."""
+        real, here = Seat(), InProcessSeat(hub.HOOK_SCRIPT.read_text())
+        try:
+            for kind, probes in PROBES.items():
+                answers = [(name, payload, here.allows(payload)) for name, payload in probes()]
+                pick = [next((a for a in answers if a[2]), None), next((a for a in answers if not a[2]), None)]
+                if kind != "other posts":
+                    self.assertTrue(all(pick), "%s: the sweep has no allowed or no refused probe" % kind)
+                for name, payload, want in filter(None, pick):
+                    with self.subTest(kind=kind, probe=name):
+                        self.assertEqual(real.allows(payload), want)
+        finally:
+            real.close()
+            here.close()
 
     def test_the_hooks_constants_equal_the_golden_list(self):
         hook = hook_module(hub.HOOK_SCRIPT)
