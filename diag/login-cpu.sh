@@ -1,23 +1,27 @@
 #!/bin/bash
-# Splits test_login_fill's cpu: Chrome (whole tree), each node run, and the rest (the test's Python, the fake op, the page server).
+# Same-VM A/B of test_login_fill's Chrome flags: variant files written here from the committed test, run in turn, Chrome tree and total cpu.
 set -u
 W=$RUNNER_TEMP/cpuwrap; mkdir -p "$W"
 PY=$(command -v python3)
-export CPUWRAP_REAL_node=$(command -v node) CPUWRAP_REAL_chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-git show HEAD~2:tests/agent-browser/test_login_fill.py >tests/agent-browser/old_login_fill.py
-for i in 1 2 3 4 5 6; do
-  case $i in 1|4|5) pat=old_login_fill.py;; *) pat=test_login_fill.py;; esac
-  export CPUWRAP_LOG=$RUNNER_TEMP/cpu-$i.log; : >"$CPUWRAP_LOG"
+CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+T=tests/agent-browser/test_login_fill.py
+cp $T tests/agent-browser/va_login.py
+sed 's/"--mute-audio", /"--mute-audio", "--disable-gpu", /' $T >tests/agent-browser/vb_login.py
+sed 's/"--mute-audio", /"--mute-audio", "--disable-gpu", "--disable-software-rasterizer", "--disable-dev-shm-usage", "--disable-renderer-backgrounding", "--disable-background-timer-throttling", /' $T >tests/agent-browser/vc_login.py
+grep -c disable-gpu tests/agent-browser/v?_login.py
+for i in 1 2 3 4 5 6 7 8 9; do
+  case $((i % 3)) in 1) pat=va_login.py;; 2) pat=vb_login.py;; 0) pat=vc_login.py;; esac
+  LOG=$RUNNER_TEMP/cpu-$i.log; : >"$LOG"
   for t in node chrome; do
-    { printf '#!%s\n' "$PY"; printf 'BAKED = {"node": "%s", "chrome": "%s", "log": "%s"}\n' "$CPUWRAP_REAL_node" "$CPUWRAP_REAL_chrome" "$CPUWRAP_LOG"; cat diag/cpuwrap.py; } >"$W/$t"
+    { printf '#!%s\n' "$PY"; printf 'BAKED = {"node": "%s", "chrome": "%s", "log": "%s"}\n' "$(command -v node)" "$CHROME" "$LOG"; cat diag/cpuwrap.py; } >"$W/$t"
     chmod +x "$W/$t"
   done
-  PAT=$pat PATH="$W:$PATH" AGENT_CHROME_APP="$W/chrome" "$PY" - <<'PY'
+  PAT=$pat LOG=$LOG PATH="$W:$PATH" AGENT_CHROME_APP="$W/chrome" "$PY" - <<'PY'
 import os, resource, subprocess, sys
 r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests/agent-browser", "-p", os.environ["PAT"]], capture_output=True, text=True)
 ru = resource.getrusage(resource.RUSAGE_CHILDREN)
-print(r.stderr.strip().splitlines()[-1]); print("\n".join(l for l in r.stderr.splitlines() if l.startswith(("FAIL:", "ERROR:", "AssertionError", "KeyError")))[:3000])
-open(os.environ["CPUWRAP_LOG"], "a").write("TOTAL %.0f\n" % (1000 * (ru.ru_utime + ru.ru_stime)))
+print(r.stderr.strip().splitlines()[-1])
+open(os.environ["LOG"], "a").write("TOTAL %.0f\n" % (1000 * (ru.ru_utime + ru.ru_stime)))
 PY
-  awk -v i=$i -v pat=$pat '{s[$1]+=$2; n[$1]++} END {for (k in s) printf "LOGINCPU run %d " pat " %s n=%d ms=%d\n", i, k, n[k], s[k]}' "$CPUWRAP_LOG" | sort
+  awk -v i=$i -v pat=$pat '{s[$1]+=$2; n[$1]++} END {for (k in s) printf "LOGINCPU run %d %s %s n=%d ms=%d\n", i, pat, k, n[k], s[k]}' "$LOG" | sort
 done
