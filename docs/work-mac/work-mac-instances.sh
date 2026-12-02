@@ -109,6 +109,17 @@ tmpl() {
   chezmoi execute-template "@@$1@@" >"$TMP/tmpl.out" 2>"$TMP/tmpl.err" || return 1
   sed -n -e 's/^.*@@\(.*\)@@.*$/\1/' -e 't h' -e '$!d' -e 'x' -e 'p' -e 'd' -e ':h' -e 'h' -e '$p' "$TMP/tmpl.out"
 }
+# tmpls NAME=TEMPLATE...: several template values from one chezmoi call (each call reads the whole source and runs the config's hooks).
+# Each value comes back on a line of its own between @@NAME= and @@; tval NAME prints it, "" when it is missing.
+tmpls() {
+  _t=''; for _a in "$@"; do _t="$_t@@${_a%%=*}=${_a#*=}@@{{ \"\\n\" }}"; done
+  chezmoi execute-template "$_t" >"$TMP/tmpl.out" 2>"$TMP/tmpl.err"
+}
+tval() {
+  _v=''
+  while IFS= read -r _l || [ -n "$_l" ]; do case $_l in *"@@$1="*@@*) _v=${_l#*"@@$1="}; _v=${_v%@@*};; esac; done <"$TMP/tmpl.out"
+  printf '%s\n' "$_v"
+}
 cdata() { # cdata KEY...: a local data value, "" when unset
   _t='{{ dig'; for _k in "$@"; do _t="$_t \"$_k\""; done; _t="$_t \"\" . }}"
   tmpl "$_t" || fail "cannot read local chezmoi data ($*)." "$(head -n 3 "$TMP/tmpl.err")"
@@ -192,10 +203,12 @@ if [ ! -f "$TEMPLATE" ] || [ ! -f "$SRC/run_after_75_instances_reconcile.sh.tmpl
   else fail "the dotfiles source has no work coordinator instance (dotfiles PR #80, 85aab1c, or later)." "Is $UPSTREAM the cartwmic/dotfiles main branch?"; fi
 fi
 
-DESTDIR=$(tmpl '{{ .chezmoi.destDir }}') || fail "cannot read chezmoi's destination directory." "$(head -n 3 "$TMP/tmpl.err")"
+# One chezmoi call for the three values steps 1 and 2 need before the config is locked (the data values after it are read under the lock).
+tmpls 'destDir={{ .chezmoi.destDir }}' 'repo={{ dig "instances" "coordinator" "repo" "" . }}' 'configFile={{ .chezmoi.configFile }}' ||
+  fail "cannot read chezmoi's destination directory." "$(head -n 3 "$TMP/tmpl.err")"
+DESTDIR=$(tval destDir); DATA_REPO=$(tval repo); CFG_FILE=$(tval configFile)
 [ "$(rp "$DESTDIR")" = "$(rp "$HOME")" ] || fail "chezmoi's destination directory is $DESTDIR, not $HOME; this script assumes the home directory."
 
-DATA_REPO=$(cdata instances coordinator repo)
 COORD_SRC=''
 if [ -n "$COORD_ARG" ]; then COORD=$COORD_ARG; COORD_SRC='argument or COORDINATOR_DIR'
 elif [ -n "$DATA_REPO" ]; then COORD=$DATA_REPO; COORD_SRC='instances.coordinator.repo in your chezmoi data'
@@ -220,7 +233,7 @@ ok "coordinator checkout: $COORD_REAL ($COORD_SRC)"
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
 step "2. Local chezmoi data"
-CONFIG=$(tmpl '{{ .chezmoi.configFile }}') || CONFIG=''
+CONFIG=$CFG_FILE
 [ -n "$CONFIG" ] || CONFIG=$HOME/.config/chezmoi/chezmoi.yaml
 [ -f "$CONFIG" ] || fail "your chezmoi config $CONFIG does not exist." "This script does not create it. Create it as the dotfiles README describes, then re-run."
 case $CONFIG in *.yaml|*.yml) ;; *) fail "your chezmoi config is $CONFIG, which is not YAML; this script edits YAML only." "Add by hand under data: profile, and instances.coordinator.repo (see the dotfiles README, section Instances).";; esac
@@ -236,7 +249,9 @@ if [ "$DRY" != 1 ]; then
   mkdir "$LOCKDIR" 2>/dev/null || fail "another run of this script holds $LOCKDIR, or an earlier run was killed." "If no other run is active, remove it: rmdir $LOCKDIR"
   HAVE_LOCK=1
 fi
-PROFILE=$(cdata profile); ENABLED=$(cdata instances coordinator enabled); EXTRA=$(cdata instances coordinator extraPath)
+tmpls 'profile={{ dig "profile" "" . }}' 'enabled={{ dig "instances" "coordinator" "enabled" "" . }}' 'extraPath={{ dig "instances" "coordinator" "extraPath" "" . }}' ||
+  fail "cannot read local chezmoi data (profile)." "$(head -n 3 "$TMP/tmpl.err")"
+PROFILE=$(tval profile); ENABLED=$(tval enabled); EXTRA=$(tval extraPath)
 ok "config file: $CONFIG"
 if [ "$ENABLED" = true ] && [ "$ENABLE" != 1 ]; then info "NOTE: instances.coordinator.enabled is ALREADY true in your config; the reconcile step runs on the next full chezmoi apply, or with --enable here."; fi
 info "profile=[$PROFILE] instances.coordinator.repo=[$DATA_REPO] enabled=[$ENABLED] extraPath=[$EXTRA]"
