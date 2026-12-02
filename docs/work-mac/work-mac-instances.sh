@@ -84,6 +84,8 @@ if [ "$DRY" = 1 ]; then say "work-mac-instances: DRY RUN, nothing is changed"; e
 if [ "$ENABLE" = 1 ]; then say "(--enable: step 5 will turn the flag on)"; else say "(no --enable: this script does not change instances.coordinator.enabled; step 5 is not run)"; fi
 
 rp() { (cd "$1" 2>/dev/null && pwd -P); }
+NL='
+'
 LIVE=$HOME/Library/LaunchAgents/$UNIT_NAME.plist
 # Read-only readers of a unit file (the rendered and the live one have the layout of the template, one key per line).
 # (one sed each: print the first substituted line and quit)
@@ -182,9 +184,14 @@ if [ "$DRY" = 1 ]; then
 else
   git -C "$TOP" fetch --quiet >"$TMP/fetch.out" 2>&1 || fail "cannot reach the dotfiles remote." "$(head -n 3 "$TMP/fetch.out")" "Check the network or VPN."
 fi
-LOCAL=$(git -C "$TOP" rev-parse HEAD); UP=$(git -C "$TOP" rev-parse "$UPSTREAM")
+# One git call for the local tip, the upstream tip and the short id; if it fails, one call each as before (their own errors).
+if _revs=$(git -C "$TOP" rev-parse HEAD "$UPSTREAM" --short HEAD 2>/dev/null); then
+  LOCAL=${_revs%%"$NL"*}; _revs=${_revs#*"$NL"}; UP=${_revs%%"$NL"*}; SHORT=${_revs#*"$NL"}
+else
+  LOCAL=$(git -C "$TOP" rev-parse HEAD); UP=$(git -C "$TOP" rev-parse "$UPSTREAM"); SHORT=''
+fi
 if [ "$LOCAL" = "$UP" ]; then
-  ok "dotfiles source is up to date ($(git -C "$TOP" rev-parse --short HEAD))"
+  ok "dotfiles source is up to date (${SHORT:-$(git -C "$TOP" rev-parse --short HEAD)})"
 elif git -C "$TOP" merge-base --is-ancestor "$LOCAL" "$UP"; then
   _n=$(git -C "$TOP" rev-list --count "$LOCAL..$UP")
   if [ "$DRY" = 1 ]; then would "fast-forward $_n commit(s)"
@@ -382,7 +389,10 @@ write_config() {
 restore_config() { cmp -s "$CONFIG" "$ORIG" && install_config "$BACKUP" wmi-restore && cmp -s "$BACKUP" "$CONFIG"; }
 verify_config() { # verify_config LABEL EXPECTED KEY...: read the value back through chezmoi; on a mismatch put the backup back
   _lab=$1; _exp=$2; shift 2
-  _got=$(cdata "$@")
+  check_config "$_lab" "$_exp" "$(cdata "$@")"
+}
+check_config() { # check_config LABEL EXPECTED GOT: on a mismatch put the backup back
+  _lab=$1; _exp=$2; _got=$3
   if [ "$_got" != "$_exp" ]; then
     if restore_config; then fail "after the edit chezmoi reads $_lab as [$_got], not [$_exp]; $CONFIG was restored from $BACKUP (checked)."; fi
     fail "after the edit chezmoi reads $_lab as [$_got], not [$_exp], AND RESTORING $CONFIG FROM $BACKUP FAILED." "$CONFIG may be damaged. Put it back by hand: cp $BACKUP $CONFIG"
@@ -394,8 +404,19 @@ else
   info "to add:$EDITS"
   write_config 0
   if [ "$DRY" != 1 ]; then
-    [ -z "$PROFILE" ] && verify_config profile "$WORK_PROFILE" profile
-    [ -z "$DATA_REPO" ] && verify_config instances.coordinator.repo "$COORD_REAL" instances coordinator repo
+    # The values just written are read back in one chezmoi call, then checked one by one as before (profile first).
+    set --
+    [ -z "$PROFILE" ] && set -- "$@" 'profile={{ dig "profile" "" . }}'
+    [ -z "$DATA_REPO" ] && set -- "$@" 'repo={{ dig "instances" "coordinator" "repo" "" . }}'
+    if [ $# -gt 0 ]; then
+      if tmpls "$@"; then
+        [ -z "$PROFILE" ] && check_config profile "$WORK_PROFILE" "$(tval profile)"
+        [ -z "$DATA_REPO" ] && check_config instances.coordinator.repo "$COORD_REAL" "$(tval repo)"
+      else # the read failed: one read per key, exactly as before (it restores the backup)
+        [ -z "$PROFILE" ] && verify_config profile "$WORK_PROFILE" profile
+        [ -z "$DATA_REPO" ] && verify_config instances.coordinator.repo "$COORD_REAL" instances coordinator repo
+      fi
+    fi
     ok "added:$EDITS (read back through chezmoi)"
   fi
 fi
