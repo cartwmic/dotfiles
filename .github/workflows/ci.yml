@@ -246,6 +246,7 @@ jobs:
           # The classes listed there run in the Linux tests job with the same result (no host-OS input, same mutant kills), so they are left
           # out here (scripts/unittest-except.py). The way back: set this to '' and every line runs in full.
           MISE_TESTS_EXCEPT: tests/macos-linux-covered.txt
+          TEMPLATE_SUBSET_SHADOW: ${{ runner.temp }}/subset-shadow.txt
         run: |
           scripts/mise-tests-par.py <<'EOF'
           python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v
@@ -296,6 +297,24 @@ jobs:
           python3 -m unittest discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
           EOF
+      - name: DIAG template subset and state-read shadow compare, and node start cost of agent-login
+        if: always()
+        run: |
+          f="$RUNNER_TEMP/subset-shadow.txt"
+          echo "execute-template compared: $(grep -c . "$f" || true)  same: $(grep -c '^same$' "$f" || true)  rerun: $(grep -c '^rerun$' "$f" || true)  diff: $(grep -c '^DIFF' "$f" || true)"
+          echo "managed/cat compared: $(grep -c '^state ' "$f" || true)  same: $(grep -c '^state same$' "$f" || true)  rerun: $(grep -c '^state rerun$' "$f" || true)  diff: $(grep -c '^state DIFF' "$f" || true)"
+          python3 - <<'PY'
+          import os, resource, subprocess
+          def cpu(cmd, n):
+              before = resource.getrusage(resource.RUSAGE_CHILDREN)
+              for _ in range(n):
+                  subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              after = resource.getrusage(resource.RUSAGE_CHILDREN)
+              return (after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime) * 1000 / n
+          for i in range(3):
+              print("node start, ms cpu per process: bare %.1f  agent-login usage exit %.1f" % (cpu(["node", "-e", "0"], 20), cpu(["node", "dot_local/bin/executable_agent-login"], 20)))
+          PY
+          if grep -q 'DIFF' "$f"; then grep 'DIFF' "$f" | cut -c1-3000; exit 1; fi
       # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
       # download the golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,
       # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.

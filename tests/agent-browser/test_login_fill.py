@@ -43,8 +43,8 @@ if (q.get('focus')) document.getElementById(q.get('focus')).focus();
 post('/loaded', {t, host: location.hostname});
 if (q.has('poll')) setInterval(async () => { const r = await (await fetch('/swap?t=' + t)).json(); if (r.to) location.href = r.to; }, 50);
 </script>"""
-FAKE_OP = """#!PYTHON
-import json, os, sys, urllib.request
+FAKE_OP = """#!PYTHON -S
+import json, os, sys
 d = os.environ["FAKE_OP_DIR"]
 args = sys.argv[1:]
 open(d + "/calls", "a").write(json.dumps({"argv": args, "env": dict(os.environ)}) + "\\n")
@@ -55,6 +55,7 @@ if args[:2] == ["item", "list"]:
     print(open(d + "/items.json").read())
 elif args[:2] == ["item", "get"]:
     if os.environ.get("FAKE_OP_TRIGGER"):   # the page moves to another host while the value is being read
+        import urllib.request   # here, not at the top: only this branch needs it, and its import is most of the fake op's start
         urllib.request.urlopen(os.environ["FAKE_OP_TRIGGER"], timeout=20).read()
     values = json.load(open(d + "/values.json"))[args[2]]
     if "--otp" in args:

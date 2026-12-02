@@ -268,5 +268,115 @@ class TemplateSubsetTest(unittest.TestCase):
             self.assertEqual(source_tree.subset_drift(source_tree.source(), bad), [".chezmoitemplates/shquote"])
 
 
+def state_read(args, profile, trimmed):
+    """(exit code, stdout, stderr) of chezmoi ARGS (managed or cat) on the copy: on its whole .chezmoitemplates, or (TRIMMED) through
+    chezmoi_memo.execute, which runs it on the trimmed folder. The shadow compare is off, so the trimmed result is what comes back."""
+    import chezmoi_memo
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp) / "home"
+        home.mkdir()
+        cfg = Path(tmp) / "c.yaml"
+        cfg.write_text("data:\n  profile: %s\n" % profile)
+        cmd = ["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
+               *[str(home / a) if i and args[0] == "cat" else a for i, a in enumerate(args)]]
+        env = dict(source_tree.chezmoi_env(home))
+        env.pop("TEMPLATE_SUBSET_SHADOW", None)
+        with unittest.mock.patch.dict(os.environ, {"TEMPLATE_SUBSET_SHADOW": ""}):
+            r = (chezmoi_memo.execute if trimmed else subprocess.run)(cmd, capture_output=True, text=True, env=env, timeout=120)
+        return r.returncode, r.stdout.replace(str(home), "HOME"), r.stderr.replace(str(home), "HOME")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "the compare runs once, on Linux; macOS runs the same code through its suites")
+class StateReadTest(unittest.TestCase):
+    """managed and cat on the copy run while its .chezmoitemplates holds only what the special files and the cat targets reach."""
+
+    def test_every_managed_file_but_the_externals_is_one_source_file(self):
+        ext = (source_tree.source() / source_tree.EXTERNALS).read_text()
+        for profile in ("personal", "axon-work-computer"):
+            code, out, err = state_read(["managed", "--include", "files"], profile, trimmed=False)
+            self.assertEqual(code, 0, err)
+            files = out.split()
+            self.assertGreater(len(files), 300)
+            for f in files:
+                if f not in source_tree.target_sources():
+                    self.assertTrue(any('["%s"]' % "/".join(f.split("/")[:n]) in ext for n in range(1, f.count("/") + 1)), (profile, f))
+                else:
+                    self.assertEqual(len(source_tree.target_sources()[f]), 1, f)
+
+    def test_managed_and_a_cat_of_each_kind_of_template_print_the_same_on_the_trimmed_folder(self):
+        src = source_tree.source()
+        firsts = {}
+        for target, files in sorted(source_tree.target_sources().items()):
+            if len(files) == 1 and files[0].name.endswith(".tmpl") and not files[0].name.startswith(("run_", "modify_", "remove_")):
+                need = source_tree.state_templates_needed([target])
+                if need is not None:
+                    firsts.setdefault(need, target)
+        self.assertGreater(len(firsts), 5)
+        for profile in ("personal", "axon-work-computer"):
+            self.assertEqual(state_read(["managed"], profile, trimmed=True), state_read(["managed"], profile, trimmed=False), profile)
+            for need, target in sorted(firsts.items(), key=lambda kv: kv[1]):
+                full = state_read(["cat", target], profile, trimmed=False)
+                if full[0] != 0:
+                    continue  # not a target in this profile
+                self.assertEqual(state_read(["cat", target], profile, trimmed=True), full, (profile, target))
+
+    def test_the_trimmed_folder_holds_links_to_just_the_named_templates_and_the_whole_folder_comes_back_even_on_an_error(self):
+        folder = source_tree.source() / source_tree.TEMPLATES
+        before = sorted(str(p.relative_to(folder)) for p in folder.rglob("*"))
+        with self.assertRaises(RuntimeError):
+            with source_tree.trimmed_templates(frozenset({"shquote"})):
+                self.assertEqual([p.name for p in folder.iterdir()], ["shquote"])
+                self.assertTrue(os.path.samefile(folder / "shquote", source_tree.source().parent / "templates-full" / "shquote"))
+                raise RuntimeError("inside the block")
+        self.assertEqual(sorted(str(p.relative_to(folder)) for p in folder.rglob("*")), before)
+
+    def test_a_cat_target_it_cannot_trace_runs_on_the_whole_folder(self):
+        self.assertIsNone(source_tree.state_templates_needed(["no/such/target"]))
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "the compare runs once, on Linux")
+class BatchTextTest(unittest.TestCase):
+    """chezmoi_memo.batch_text: several templates rendered in one call split back into what each renders alone."""
+
+    def render(self, text, profile):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            cfg = Path(tmp) / "c.yaml"
+            cfg.write_text("data:\n  profile: %s\n" % profile)
+            r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
+                                "execute-template"], input=text, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
+            return r.returncode, r.stdout.replace(str(home), "HOME"), r.stderr
+
+    def test_the_fleet_seat_files_rendered_together_split_into_what_each_renders_alone(self):
+        import chezmoi_memo
+        paths = sorted((source_tree.REPO / "dot_claude/fleet").glob("*.tmpl"))
+        self.assertGreater(len(paths), 5)
+        for profile in ("personal", "axon-work-computer"):
+            alone = [(p.read_text(), self.render(p.read_text(), profile)) for p in paths]
+            texts = [t for t, r in alone if r[0] == 0]  # a profile without the data a file needs fails it alone; the caller renders those alone
+            self.assertGreater(len(texts), 5, profile)
+            text, split = chezmoi_memo.batch_text(texts)
+            code, out, err = self.render(text, profile)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(split(out), [r[1] for _, r in alone if r[0] == 0], profile)
+            bad = [t for t, r in alone if r[0] != 0]
+            if bad:
+                self.assertNotEqual(self.render(chezmoi_memo.batch_text(texts + bad[:1])[0], profile)[0], 0, "a failing file fails the joined call")
+
+    def test_a_variable_set_in_one_template_is_not_seen_by_the_next(self):
+        import chezmoi_memo
+        text, split = chezmoi_memo.batch_text(['{{ $x := "a" }}{{ $x }}', "{{ $x }}"])
+        self.assertNotEqual(self.render(text, "personal")[0], 0)
+
+    def test_output_that_does_not_split_cleanly_is_refused(self):
+        import chezmoi_memo
+        text, split = chezmoi_memo.batch_text(["a", "b"])
+        code, out, _ = self.render(text, "personal")
+        self.assertEqual(split(out), ["a", "b"])
+        self.assertIsNone(split(out + "x"))
+        self.assertIsNone(split(out.replace("b", "", 1)[:-3]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -85,6 +85,46 @@ def _names(out, paths):
     return any(p and p in out for p in paths)
 
 
+def _state_read(cmd, options):
+    """managed or cat on the test process's own source copy: the call runs while the copy's .chezmoitemplates holds only the shared templates
+    the special files and the cat targets reach (source_tree.trimmed_templates). A call that fails that way runs again on the whole folder,
+    so a missing template can only cost time, never change a result. Any other source, or targets that cannot be traced, runs as given."""
+    import source_tree
+    check = options.pop("check", False)
+    i = cmd.index("--source") + 1
+    need = None
+    if cmd[i] == str(source_tree.source()):
+        targets = []
+        if "cat" in cmd:
+            dest = cmd[cmd.index("--destination") + 1] if "--destination" in cmd[:-1] else (options.get("env") or os.environ).get("HOME")
+            for a in cmd[cmd.index("cat") + 1:]:
+                if a.startswith("-"):
+                    targets = None
+                    break
+                rel = os.path.relpath(a, dest) if dest and os.path.isabs(a) else None
+                if rel is None or rel.startswith(".."):
+                    targets = None
+                    break
+                targets.append(rel)
+        need = None if targets is None else source_tree.state_templates_needed(targets)
+    if need is None:
+        r = subprocess.run(cmd, **options)
+    else:
+        with source_tree.trimmed_templates(need):
+            r = subprocess.run(cmd, **options)
+        shadow = os.environ.get("TEMPLATE_SUBSET_SHADOW")
+        if shadow or r.returncode != 0:
+            full = subprocess.run(cmd, **options)
+            if shadow:
+                same = (full.returncode, full.stdout, full.stderr) == (r.returncode, r.stdout, r.stderr)
+                with open(shadow, "a") as f:
+                    f.write("state " + ("rerun\n" if r.returncode != 0 and full.returncode == 0 else "same\n" if same else "DIFF %r\n" % ({"argv": cmd, "subset": (r.returncode, r.stdout, r.stderr), "full": (full.returncode, full.stdout, full.stderr)},)))
+            r = full
+    if check:
+        r.check_returncode()
+    return r
+
+
 def execute(cmd, **options):
     """subprocess.run(CMD, **OPTIONS), except that a chezmoi execute-template call runs on source_tree.template_subset: its --source with
     only the shared templates the text can reach, not all of them, which is most of the cost of a call. A result that names the subset's
@@ -93,6 +133,8 @@ def execute(cmd, **options):
     appended to that file: `rerun` when the subset's output named its path (so the full source's result is used anyway), `same`, or
     `DIFF` with both results when the exit code, stdout or stderr differ (a diagnostic; the full source's result is returned)."""
     cmd = [str(a) for a in cmd]
+    if "--source" in cmd[:-1] and ("managed" in cmd or "cat" in cmd):
+        return _state_read(cmd, options)
     if "execute-template" not in cmd or "--source" not in cmd[:-1]:
         return subprocess.run(cmd, **options)
     import source_tree
@@ -135,3 +177,23 @@ def run(cmd, home, **options):
     if r.returncode == 0 and not (_names(r.stdout, (str(home), config)) or _names(r.stderr, (str(home), config))):
         _results[key] = r
     return r
+
+
+def batch_text(texts):
+    """One template that renders each of TEXTS in turn, and a function that splits its output back into one string per text (or None
+    when the output does not split cleanly). Each text sits in its own `{{ with . }}` block, so a variable it declares is not seen by the
+    next, and is followed by a marker made for this call. The caller renders each text on its own whenever the joined call fails."""
+    mark = "@@batch-%s-" % os.urandom(8).hex()
+    text = "".join('{{ with . }}%s{{ end }}{{ "%s%d@@" }}' % (t, mark, i) for i, t in enumerate(texts))
+
+    def split(out):
+        parts = []
+        for i in range(len(texts)):
+            end = "%s%d@@" % (mark, i)
+            if out.count(end) != 1:
+                return None
+            part, out = out.split(end, 1)
+            parts.append(part)
+        return parts if out == "" else None
+    return text, split
+
