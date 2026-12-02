@@ -107,6 +107,15 @@ LEAD_STOP_WANT=true
 LEAD_STOP_COMMAND={{ includeTemplate "shquote" $leadCommand }}
 LEAD_STOP_MARKER='hooks/lead_turn_end.py'
 
+# Personal-only System One Stop hook (agent-check stop): fails open when missing or on OpenRouter error; only exit 2 refuses.
+{{- if eq .profile "personal" }}
+AGENT_CHECK_STOP_WANT=true
+{{- else }}
+AGENT_CHECK_STOP_WANT=false
+{{- end }}
+AGENT_CHECK_STOP_COMMAND='c="$HOME/.local/bin/agent-check"; [ -x "$c" ] || exit 0; "$c" stop; [ $? -eq 2 ] && exit 2; exit 0'
+AGENT_CHECK_STOP_MARKER='bin/agent-check'
+
 {{- $container := includeTemplate "container" . | fromJson }}
 {{ if or $container.enabled (eq (includeTemplate "hub" .) "on") -}}
 HUB_WANT=true
@@ -145,7 +154,8 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   --arg t3repo "$T3_REPO" --arg t3state "$T3_STATE" --arg t3marker "$T3_MARKER" \
   --argjson hubwant "$HUB_WANT" --arg huburl "$HUB_URL" --arg hubhelper "$HUB_HELPER" \
   --arg guardcmd "$GUARD_COMMAND" --arg guardmarker "$GUARD_MARKER" \
-  --argjson leadwant "$LEAD_STOP_WANT" --arg leadcmd "$LEAD_STOP_COMMAND" --arg leadmarker "$LEAD_STOP_MARKER" '
+  --argjson leadwant "$LEAD_STOP_WANT" --arg leadcmd "$LEAD_STOP_COMMAND" --arg leadmarker "$LEAD_STOP_MARKER" \
+  --argjson acwant "$AGENT_CHECK_STOP_WANT" --arg accmd "$AGENT_CHECK_STOP_COMMAND" --arg acmarker "$AGENT_CHECK_STOP_MARKER" '
   def ours: (.command? // "") | contains($marker);
   def count_ours: [.hooks.SessionStart[]?.hooks[]? | select(ours)] | length;
   def strip_ours:
@@ -266,4 +276,12 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   | ensure_t3
   | ensure_guard
   | ensure_lead_stop
+  | (if (.hooks.Stop | type) == "array" then
+       .hooks.Stop |= map(
+         if (.hooks // [] | any((.command? // "") | contains($acmarker)))
+         then (.hooks |= map(select(((.command? // "") | contains($acmarker)) | not))) | if (.hooks | length) == 0 then empty else . end
+         else . end
+       ) | if (.hooks.Stop | length) == 0 then del(.hooks.Stop) else . end | if (.hooks | length) == 0 then del(.hooks) else . end
+     else . end)
+  | (if $acwant then .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $accmd}]}]) else . end)
 '

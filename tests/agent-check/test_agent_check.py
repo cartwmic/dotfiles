@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Black-box and conformance tests for agent-check (M1/M2)."""
+from __future__ import annotations
+
+import ast
+import json
+import os
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+CLI = REPO / "dot_local/bin/executable_agent-check"
+PKG = REPO / "dot_local/share/agent-harness/agent_check"
+
+
+class _StubHandler(BaseHTTPRequestHandler):
+    behavior = "ok"
+    requests_seen = []
+
+    def log_message(self, format, *args):  # noqa: A002
+        pass
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        type(self).requests_seen.append(body)
+
+        mode = type(self).behavior
+        if mode == "http500":
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b"internal error")
+            return
+        if mode == "badjson":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{not-json")
+            return
+        if mode == "slow":
+            time.sleep(0.4)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"answers":[{"answer":false,"confidence":0.9}]}')
+            except BrokenPipeError:
+                pass
+            return
+
+        text = body.get("input", "")
+        question = body["questions"][0]["question"]
+        if "factual claim" in question:
+            positive = "doesn't have workflows" in text.lower() or "has no built-in" in text.lower()
+        elif "owner intent dropped" in question:
+            positive = "DROPPED_EXPLICIT" in text or "DROPPED_IMPLICIT" in text
+        else:
+            positive = "POSITIVE_CASE" in text
+
+        resp = json.dumps({"answers": [{"answer": positive, "confidence": 0.96}]}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(resp)
+
+
+class AgentCheckBlackBoxTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = HTTPServer(("127.0.0.1", 0), _StubHandler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        _StubHandler.behavior = "ok"
+        _StubHandler.requests_seen = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.env = {
+            **os.environ,
+            "AGENT_OPS_STATE_DIR": str(self.root / "state"),
+            "AGENT_OPS_LOG": str(self.root / "state/agent-check.jsonl"),
+            "AGENT_HARNESS_GUARD_LOG": str(self.root / "state/guard.jsonl"),
+            "OPENROUTER_API_BASE": f"http://127.0.0.1:{self.port}/api/v1/systemone",
+            "OPENROUTER_API_KEY": "sk-or-v1-test-secret-value-12345",
+            "T3CODE_THREAD_ID": "thread-test-1",
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self, *args, env=None, stdin_text=None):
+        return subprocess.run(
+            [str(CLI), *args],
+            env=env or self.env,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    def _action_logs(self):
+        p = self.root / "state/agent-check.jsonl"
+        return [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
+
+    def _guard_logs(self):
+        p = self.root / "state/guard.jsonl"
+        return [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
+
+    def test_s201_refuse_once_then_let_through_and_mode_off(self):
+        msg = self.root / "s201.txt"
+        msg.write_text("No - T3 Code doesn't have workflows and has no built-in state machine.")
+
+        # Default mode is count -> logs counted, exits 0
+        r0 = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "t1")
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "counted")
+
+        # Promote to once
+        rm = self._run("mode", "unverified-assertion", "once")
+        self.assertEqual(rm.returncode, 0, rm.stderr)
+
+        # First attempt refuses (exit 2), names playbook rule, writes both logs
+        r1 = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "t1")
+        self.assertEqual(r1.returncode, 2)
+        self.assertIn("unverified-assertion", r1.stderr)
+        self.assertIn("playbook:752e92b4", r1.stderr)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "refused")
+        self.assertEqual(self._guard_logs()[-1]["action"], "refuse")
+        self.assertEqual(self._guard_logs()[-1]["tool"], "agent-check")
+
+        # Second attempt with same turn-key lets through (exit 0) and logs let-through
+        r2 = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "t1")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "let-through")
+
+        # Mode off disables check cleanly
+        self.assertEqual(self._run("mode", "unverified-assertion", "off").returncode, 0)
+        r3 = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "t2")
+        self.assertEqual(r3.returncode, 0)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "skipped-off")
+
+        # Mode always refuses every time; all off turns everything off; status prints all rules
+        self.assertEqual(self._run("mode", "unverified-assertion", "always").returncode, 0)
+        self.assertEqual(self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "t3").returncode, 2)
+        self.assertEqual(self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "t3").returncode, 2)
+        self.assertEqual(self._run("mode", "all", "off").returncode, 0)
+        rs = self._run("mode", "status")
+        self.assertEqual(rs.returncode, 0)
+        self.assertIn("unverified-assertion\toff", rs.stdout)
+
+    def test_fail_open_on_missing_key_http500_badjson_and_timeout(self):
+        msg = self.root / "s201.txt"
+        msg.write_text("T3 Code doesn't have workflows.")
+        self.assertEqual(self._run("mode", "unverified-assertion", "once").returncode, 0)
+
+        # Missing key -> fail-open exit 0 + error-let-through logged
+        env_nokey = {**self.env, "OPENROUTER_API_KEY": ""}
+        r_nk = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", env=env_nokey)
+        self.assertEqual(r_nk.returncode, 0)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "error-let-through")
+
+        # HTTP 500 -> fail-open
+        _StubHandler.behavior = "http500"
+        r_500 = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion")
+        self.assertEqual(r_500.returncode, 0)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "error-let-through")
+
+        # Malformed JSON -> fail-open
+        _StubHandler.behavior = "badjson"
+        r_bj = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion")
+        self.assertEqual(r_bj.returncode, 0)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "error-let-through")
+
+        # Timeout -> fail-open
+        _StubHandler.behavior = "slow"
+        r_to = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--timeout", "0.05")
+        self.assertEqual(r_to.returncode, 0)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "error-let-through")
+
+    def test_all_three_approved_models_and_reject_unapproved(self):
+        msg = self.root / "ok.txt"
+        msg.write_text("Checked the file at path:10.")
+        for model in ("liquid/d1.3-ultra", "nace-ai/drex-max", "baseten/elephant-1"):
+            r = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--model", model)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self._action_logs()[-1]["model"], model)
+        bad = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--model", "openai/gpt-5")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("unapproved decision model", bad.stderr)
+
+    def test_generalized_intent_check_catches_explicit_and_implicit_drops(self):
+        self.assertEqual(self._run("mode", "intent-preservation", "once").returncode, 0)
+        msgs = self.root / "msgs.txt"
+        asks = self.root / "asks.md"
+        diff = self.root / "diff.txt"
+        asks.write_text("1. Ship feature X\n")
+        diff.write_text("1 file changed")
+
+        msgs.write_text("Owner asked for DROPPED_EXPLICIT feature.")
+        r1 = self._run("intent", "--messages", str(msgs), "--asks", str(asks), "--diff-stat", str(diff), "--turn-key", "i1")
+        self.assertEqual(r1.returncode, 2)
+        self.assertIn("intent-preservation", r1.stderr)
+
+        msgs.write_text("Owner implied DROPPED_IMPLICIT constraint.")
+        r2 = self._run("intent", "--messages", str(msgs), "--asks", str(asks), "--diff-stat", str(diff), "--turn-key", "i2")
+        self.assertEqual(r2.returncode, 2)
+
+    def test_bench_gate_enforces_40y_40n_and_90pct_precision(self):
+        # Too small (<40 positives) -> NOT_ELIGIBLE (exit 2)
+        small = self.root / "small.jsonl"
+        small.write_text(
+            "".join(json.dumps({"text": "POSITIVE_CASE", "expected": True}) + "\n" for _ in range(10))
+            + "".join(json.dumps({"text": "neg", "expected": False}) + "\n" for _ in range(40))
+        )
+        rs = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(small))
+        self.assertEqual(rs.returncode, 2)
+        self.assertIn("NOT_ELIGIBLE", rs.stdout)
+
+        # 40 positives + 40 negatives with 100% precision -> ELIGIBLE, no auto-mutate without --promote
+        good = self.root / "good.jsonl"
+        good.write_text(
+            "".join(json.dumps({"text": "POSITIVE_CASE", "expected": True}) + "\n" for _ in range(40))
+            + "".join(json.dumps({"text": "clean", "expected": False}) + "\n" for _ in range(40))
+        )
+        rg = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(good))
+        self.assertEqual(rg.returncode, 0, rg.stdout + rg.stderr)
+        self.assertIn("ELIGIBLE", rg.stdout)
+        self.assertIn("quantitative-show-work\tcount", self._run("mode", "status").stdout)
+
+        # With --promote -> promotes to once
+        rp = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(good), "--promote")
+        self.assertEqual(rp.returncode, 0)
+        self.assertIn("quantitative-show-work\tonce", self._run("mode", "status").stdout)
+
+    def test_inward_architecture_and_log_replay_without_secrets(self):
+        # §2/§3/§7: domain & usecases never import adapters, urllib, or os/sys/subprocess
+        forbidden = {"urllib", "os", "sys", "subprocess", "pathlib", "agent_check.adapters"}
+        for sub in ("domain", "usecases"):
+            for py in (PKG / sub).glob("*.py"):
+                tree = ast.parse(py.read_text(encoding="utf-8"))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            self.assertNotIn(alias.name.split(".")[0], forbidden, f"{py} imports {alias.name}")
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        for bad in forbidden:
+                            self.assertFalse(
+                                node.module == bad or node.module.startswith(bad + "."),
+                                f"{py} imports {node.module}",
+                            )
+
+        # §14: replay from logs alone counts runs/failures and leaks zero secrets
+        msg = self.root / "leak.txt"
+        msg.write_text("T3 Code doesn't have workflows; token sk-or-v1-test-secret-value-12345")
+        self._run("mode", "unverified-assertion", "once")
+        self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "k1")
+        raw_log = (self.root / "state/agent-check.jsonl").read_text()
+        self.assertNotIn("sk-or-v1-test-secret-value-12345", raw_log)
+        rows = self._action_logs()
+        stop_rows = [r for r in rows if r["action"] == "stop"]
+        self.assertEqual(len(stop_rows), 1)
+        self.assertEqual(sum(1 for r in stop_rows if r["outcome"] == "refused"), 1)
+
+    def test_claude_settings_stop_hook_is_personal_only(self):
+        import shutil
+        if not shutil.which("chezmoi") or not shutil.which("jq"):
+            self.skipTest("chezmoi or jq not installed")
+        cfg = self.root / "chezmoi.yaml"
+        cfg.write_text("{}\n", encoding="utf-8")
+        tmpl = (REPO / "dot_claude" / "modify_settings.json.tmpl").read_text(encoding="utf-8")
+        for profile, want in (("personal", True), ("axon-work-computer", False)):
+            sc = subprocess.run(
+                [
+                    "chezmoi", "--source", str(REPO), "--config", str(cfg),
+                    "execute-template", "--override-data", json.dumps({"profile": profile}),
+                ],
+                input=tmpl, capture_output=True, text=True, check=True,
+            ).stdout
+            out = subprocess.run(["bash", "-c", sc], input="{}", capture_output=True, text=True, check=True).stdout
+            data = json.loads(out)
+            stop_cmds = [h["command"] for g in data.get("hooks", {}).get("Stop", []) for h in g.get("hooks", [])]
+            has_ac = any("bin/agent-check" in c for c in stop_cmds)
+            self.assertEqual(has_ac, want, f"profile={profile} stop_cmds={stop_cmds}")
+
+
+if __name__ == "__main__":
+    unittest.main()

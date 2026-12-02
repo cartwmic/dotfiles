@@ -4,22 +4,25 @@ Merging and deploying approved work is yours to do: if checks pass and it keeps 
 
 ## Scheduled work
 
-A schedule is agent work if a run starts or messages a model. Agent work on a clock is a kit job in the coordinator (`coordinator jobs`), and I approve it first unless it is a one-off less than 24 hours out. A system job (no model) stays on the machine's own scheduler, is defined in the homelab or dotfiles repo, and gets an approval row. `coordinator schedules check` lists and checks them all.
+A schedule is agent work if a run starts or messages a model. On personal hosts, standing agent schedules run as native T3 workflows (`~/.t3/workflows/`), and I approve each one first unless it is a one-off less than 24 hours out. Every approved recurring schedule has an approval row in `~/.config/agent-harness/schedule-approvals.yaml`.
 
 ## Agent seats and models
 
-Each agent seat has a model. This is a rule, not a mechanism: there is no launch helper and no lookup.
+Each agent seat has a model and a per-seat playbook in `~/.local/share/agent-harness/seats/<seat>.md`.
 
 | Seat | Model |
 |---|---|
-| Coordinator | Opus 5.5 medium |
-| Lead | Sonnet 5.5 high |
-| Planner | Sonnet 5.5 high |
-| Reviewer | Opus 5.5 medium |
-| Builder | Haiku 5.5 xhigh for small mechanical builds; Sonnet 5.5 high for anything long or ambiguous, and on any failure |
-| Computer use | Sonnet 5.5 high |
-| Scout | Haiku 5.5 xhigh |
+| Coordinator | Opus 5.5 medium (via Claude Code) |
+| Lead | Sonnet 5.5 high (via Claude Code) |
+| Planner | Sonnet 5.5 high (via Claude Code) |
+| Reviewer | Both Gemini 4 Neon and Opus 5.5 medium (via Claude Code) |
+| Builder | Haiku 5.5 xhigh (via Claude Code) for small mechanical builds; Sonnet 5.5 high for anything long or ambiguous, and on any failure |
+| Computer use | Sonnet 5.5 high (via Claude Code) |
+| Scout | Haiku 5.5 xhigh (via Claude Code) |
+| Swarm workers | Haiku 5.5 xhigh (via Claude Code), or Gemini 4 Hydrogen in Antigravity-only swarms |
+| Swarm synthesis | Gemini 4 Neon |
 
+- Always prefer Claude Code Anthropic models first before using any Anthropic models via Antigravity.
 - Every brief's first line names the seat and the model.
 - The builder executes a plan. Haiku 5.5 xhigh builds small mechanical work. Sonnet 5.5 high builds anything long or ambiguous, and takes over on any failure. Opus plans and reviews; it does not build.
 - Computer use runs through my cli proxy, like the other seats.
@@ -30,13 +33,11 @@ Each agent seat has a model. This is a rule, not a mechanism: there is no launch
 
 ## Bar table
 
-First match wins.
+First match wins. (`cartwmic/coordinator` and `cartwmic/agent-kit` are frozen for deprecation and fall through to `personal`.)
 
 | Remote | Bar |
 |---|---|
 | `github.com/StoryCraftTW/storycraft` | shared |
 | `github.com/cartwmic/loop-engine`, `gitea.internal.cartwmic.com/cartwmic/loop-engine` | shared |
-| `github.com/cartwmic/agent-kit`, `gitea.internal.cartwmic.com/cartwmic/agent-kit` | shared |
-| `github.com/cartwmic/coordinator`, `gitea.internal.cartwmic.com/cartwmic/coordinator` | shared |
 | `github.com/cartwmic/dotfiles`, `gitea.internal.cartwmic.com/cartwmic/dotfiles` | shared |
 | `github.com/cartwmic/*`, `gitea.internal.cartwmic.com/cartwmic/*` | personal |

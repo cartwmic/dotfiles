@@ -114,7 +114,7 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(group_commands(self.apply(off, {})), [])
         kept = self.apply(off, installed)
         self.assertEqual(group_commands(kept), [])
-        self.assertEqual(kept["hooks"]["Stop"], [USER_STOP])                   # only our group goes
+        self.assertEqual([g for g in kept["hooks"]["Stop"] if "bin/agent-check" not in json.dumps(g)], [USER_STOP])  # only our group goes (agent-check Stop is tests/agent-check's)
 
     def test_no_seat_file_registers_the_lead_stop(self):
         for profile, _, _ in PROFILES:

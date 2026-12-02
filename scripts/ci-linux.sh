@@ -177,6 +177,7 @@ python3 scripts/ci-par.py \
   tests/codex-merge \
   tests/rustdesk \
   tests/agent-browser \
+  tests/agent-check \
   tests/dotfiles-update \
   tests/dotfiles-apply \
   tests/op-install \

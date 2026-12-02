@@ -1,0 +1,161 @@
+"""Filesystem state and append-only JSONL log adapters for agent-check."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Dict, Optional
+
+from agent_check.domain.models import ALL_RULES, CheckMode
+
+
+def _default_state_dir() -> Path:
+    env = os.environ.get("AGENT_OPS_STATE_DIR")
+    if env:
+        return Path(env)
+    xdg = os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))
+    return Path(xdg) / "agent-ops"
+
+
+def _default_action_log() -> Path:
+    env = os.environ.get("AGENT_OPS_LOG")
+    if env:
+        return Path(env)
+    return _default_state_dir() / "agent-check.jsonl"
+
+
+def _default_guard_log() -> Path:
+    env = os.environ.get("AGENT_HARNESS_GUARD_LOG")
+    if env:
+        return Path(env)
+    xdg = os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))
+    return Path(xdg) / "agent-harness/guard.jsonl"
+
+
+class FileStateAdapter:
+    def __init__(self, state_dir: Path | None = None) -> None:
+        self.state_dir = state_dir or _default_state_dir()
+        self.modes_path = self.state_dir / "modes.json"
+        self.seen_path = self.state_dir / "seen-refusals.json"
+
+    def _read_json(self, path: Path) -> Dict:
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _write_json(self, path: Path, data: Dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    def get_mode(self, rule: str, default: CheckMode) -> CheckMode:
+        raw = self._read_json(self.modes_path).get(rule)
+        try:
+            return CheckMode(raw) if isinstance(raw, str) else default
+        except ValueError:
+            return default
+
+    def set_mode(self, rule: str, mode: CheckMode) -> None:
+        data = self._read_json(self.modes_path)
+        data[rule] = mode.value
+        self._write_json(self.modes_path, data)
+
+    def all_modes(self) -> Dict[str, CheckMode]:
+        data = self._read_json(self.modes_path)
+        out: Dict[str, CheckMode] = {}
+        for name, spec in ALL_RULES.items():
+            raw = data.get(name)
+            try:
+                out[name] = CheckMode(raw) if isinstance(raw, str) else spec.default_mode
+            except ValueError:
+                out[name] = spec.default_mode
+        return out
+
+    def has_seen_refusal(self, key: str) -> bool:
+        return bool(self._read_json(self.seen_path).get(key))
+
+    def mark_refusal_seen(self, key: str) -> None:
+        data = self._read_json(self.seen_path)
+        data[key] = True
+        self._write_json(self.seen_path, data)
+
+
+class JsonlLogAdapter:
+    def __init__(
+        self,
+        *,
+        action_log: Path | None = None,
+        guard_log: Path | None = None,
+    ) -> None:
+        self.action_log = action_log or _default_action_log()
+        self.guard_log = guard_log or _default_guard_log()
+
+    def _append(self, path: Path, obj: Dict) -> None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(obj, separators=(",", ":")) + "\n")
+        except Exception:
+            pass
+
+    def record_action(
+        self,
+        *,
+        action_id: str,
+        utc: str,
+        action: str,
+        rule: str,
+        playbook_id: str,
+        model: str,
+        mode: str,
+        outcome: str,
+        confidence: Optional[float],
+        duration_ms: int,
+        session: Optional[str],
+        error: Optional[str] = None,
+    ) -> None:
+        self._append(
+            self.action_log,
+            {
+                "action_id": action_id,
+                "utc": utc,
+                "action": action,
+                "rule": rule,
+                "playbook_id": playbook_id,
+                "model": model,
+                "mode": mode,
+                "outcome": outcome,
+                "confidence": confidence,
+                "duration_ms": duration_ms,
+                "session": session,
+                "error": error,
+            },
+        )
+
+    def record_refusal(
+        self,
+        *,
+        utc: str,
+        rule: str,
+        reason: str,
+        exit_code: int,
+        session: Optional[str],
+    ) -> None:
+        # Matches dot_local/bin/executable_agent-refuse guard.jsonl schema verbatim.
+        self._append(
+            self.guard_log,
+            {
+                "ts": utc,
+                "action": "refuse",
+                "rule": rule,
+                "tool": "agent-check",
+                "cwd": None,
+                "matched": None,
+                "reason": reason,
+                "exit": exit_code,
+                "session": session,
+            },
+        )

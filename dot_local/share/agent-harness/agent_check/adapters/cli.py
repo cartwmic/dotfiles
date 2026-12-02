@@ -1,0 +1,218 @@
+"""CLI entrypoint adapter for agent-check."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+from agent_check.adapters.openrouter import DEFAULT_TIMEOUT_S, OpenRouterDecisionAdapter
+from agent_check.adapters.storage import FileStateAdapter, JsonlLogAdapter
+from agent_check.domain.models import APPROVED_MODELS, CheckMode, DEFAULT_MODEL
+from agent_check.usecases.engine import (
+    run_bench,
+    run_intent_check,
+    run_mode_set,
+    run_stop_check,
+)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+
+
+def _ms_now() -> int:
+    return int(time.monotonic() * 1000)
+
+
+def _new_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def _session_id() -> Optional[str]:
+    for key in ("T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
+        val = os.environ.get(key)
+        if val:
+            return val
+    return None
+
+
+def _read_text_from_stop_stdin() -> Tuple[str, str]:
+    """Read Claude Code Stop hook JSON payload or plain text from stdin."""
+    if sys.stdin.isatty():
+        return "", ""
+    raw = sys.stdin.read().strip()
+    if not raw:
+        return "", ""
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            text = str(obj.get("last_assistant_message") or obj.get("message") or "")
+            turn_key = str(obj.get("turn_id") or "")
+            if not turn_key and text:
+                turn_key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+            return text, turn_key
+    except json.JSONDecodeError:
+        pass
+    return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
+    samples: List[Tuple[str, bool]] = []
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        if not isinstance(obj, dict) or not isinstance(obj.get("text"), str) or not isinstance(obj.get("expected"), bool):
+            raise ValueError(f"invalid gold row at line {lineno}")
+        samples.append((obj["text"], obj["expected"]))
+    return samples
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="agent-check",
+        description="System One OpenRouter decision-model checks (stop, intent, mode, bench).",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_mode = sub.add_parser("mode", help="Inspect or change per-rule enforcement mode.")
+    p_mode.add_argument("target", help="Rule name, 'all', or 'status'.")
+    p_mode.add_argument("value", nargs="?", choices=[m.value for m in CheckMode], help="New mode.")
+
+    p_stop = sub.add_parser("stop", help="Run Stop-hook System One checks on an assistant reply.")
+    p_stop.add_argument("--message-file", type=Path, help="File holding the assistant reply text.")
+    p_stop.add_argument("--rule", action="append", help="Specific stop rule(s) to run.")
+    p_stop.add_argument("--model", default=DEFAULT_MODEL, help=f"Approved model ({', '.join(APPROVED_MODELS)}).")
+    p_stop.add_argument("--turn-key", default="", help="Idempotency key for refuse-once scoping.")
+    p_stop.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds (default 5).")
+
+    p_intent = sub.add_parser("intent", help="Run generalized user-intent preservation check.")
+    p_intent.add_argument("--messages", type=Path, required=True, help="Owner messages file.")
+    p_intent.add_argument("--asks", type=Path, required=True, help="ASKS / intent checklist file.")
+    p_intent.add_argument("--diff-stat", type=Path, required=True, help="Delivered git diff --stat file.")
+    p_intent.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
+    p_intent.add_argument("--turn-key", default="intent", help="Refuse-once turn key.")
+    p_intent.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds.")
+
+    p_bench = sub.add_parser("bench", help="Evaluate a rule against a >=40y/40n gold set (>=90%% precision).")
+    p_bench.add_argument("--rule", required=True, help="Rule name to benchmark.")
+    p_bench.add_argument("--gold", type=Path, required=True, help="JSONL gold set file.")
+    p_bench.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
+    p_bench.add_argument("--promote", action="store_true", help="Promote rule to 'once' if eligible.")
+    p_bench.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds.")
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    state = FileStateAdapter()
+    log = JsonlLogAdapter()
+    session = _session_id()
+
+    try:
+        if args.cmd == "mode":
+            if args.target == "status":
+                for name, m in state.all_modes().items():
+                    print(f"{name}\t{m.value}")
+                return 0
+            if not args.value:
+                print("agent-check: mode requires a value (off|count|once|always)", file=sys.stderr)
+                return 2
+            updated = run_mode_set(
+                target=args.target,
+                mode=CheckMode(args.value),
+                state=state,
+                log=log,
+                now_utc=_utc_now,
+                new_id=_new_id,
+                session=session,
+            )
+            print(f"updated {', '.join(updated)} -> {args.value}")
+            return 0
+
+        classifier = OpenRouterDecisionAdapter(timeout_s=args.timeout)
+
+        if args.cmd == "stop":
+            if args.message_file:
+                text = args.message_file.read_text(encoding="utf-8")
+                turn_key = args.turn_key or hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+            else:
+                text, inferred_key = _read_text_from_stop_stdin()
+                turn_key = args.turn_key or inferred_key or "empty"
+            if not text.strip():
+                return 0
+            outcomes = run_stop_check(
+                message_text=text,
+                model=args.model,
+                rules=args.rule,
+                session=session,
+                turn_key=turn_key,
+                classifier=classifier,
+                state=state,
+                log=log,
+                now_utc=_utc_now,
+                now_ms=_ms_now,
+                new_id=_new_id,
+            )
+            refused = [o for o in outcomes if o.exit_code != 0]
+            for o in refused:
+                print(o.message, file=sys.stderr)
+            return 2 if refused else 0
+
+        if args.cmd == "intent":
+            outcome = run_intent_check(
+                owner_messages=args.messages.read_text(encoding="utf-8"),
+                asks_text=args.asks.read_text(encoding="utf-8"),
+                diff_stat=args.diff_stat.read_text(encoding="utf-8"),
+                model=args.model,
+                session=session,
+                turn_key=args.turn_key,
+                classifier=classifier,
+                state=state,
+                log=log,
+                now_utc=_utc_now,
+                now_ms=_ms_now,
+                new_id=_new_id,
+            )
+            if outcome.exit_code != 0:
+                print(outcome.message, file=sys.stderr)
+                return outcome.exit_code
+            print(f"intent-preservation: {outcome.outcome}")
+            return 0
+
+        if args.cmd == "bench":
+            samples = _load_gold_jsonl(args.gold)
+            res = run_bench(
+                rule=args.rule,
+                model=args.model,
+                samples=samples,
+                promote=args.promote,
+                classifier=classifier,
+                state=state,
+                log=log,
+                now_utc=_utc_now,
+                now_ms=_ms_now,
+                new_id=_new_id,
+                session=session,
+            )
+            status = "ELIGIBLE" if res.eligible else "NOT_ELIGIBLE"
+            print(
+                f"{status} rule={res.rule} model={res.model} "
+                f"pos={res.positives} neg={res.negatives} "
+                f"tp={res.true_positives} fp={res.false_positives} "
+                f"precision={res.precision:.3f} ({res.reason})"
+            )
+            return 0 if res.eligible else 2
+    except ValueError as exc:
+        print(f"agent-check: {exc}", file=sys.stderr)
+        return 2
+    return 0

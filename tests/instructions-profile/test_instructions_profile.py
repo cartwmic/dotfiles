@@ -25,13 +25,15 @@ PERSONAL = "Merging and deploying approved work is yours to do: if checks pass a
 SEAT_HEADING = "## Agent seats and models"
 SEAT_ROWS = {
     "personal": (
-        "| Coordinator | Opus 5.5 medium |",
-        "| Lead | Sonnet 5.5 high |",
-        "| Planner | Sonnet 5.5 high |",
-        "| Reviewer | Opus 5.5 medium |",
-        "| Builder | Haiku 5.5 xhigh for small mechanical builds; Sonnet 5.5 high for anything long or ambiguous, and on any failure |",
-        "| Computer use | Sonnet 5.5 high |",
-        "| Scout | Haiku 5.5 xhigh |",
+        "| Coordinator | Opus 5.5 medium (via Claude Code) |",
+        "| Lead | Sonnet 5.5 high (via Claude Code) |",
+        "| Planner | Sonnet 5.5 high (via Claude Code) |",
+        "| Reviewer | Both Gemini 4 Neon and Opus 5.5 medium (via Claude Code) |",
+        "| Builder | Haiku 5.5 xhigh (via Claude Code) for small mechanical builds; Sonnet 5.5 high for anything long or ambiguous, and on any failure |",
+        "| Computer use | Sonnet 5.5 high (via Claude Code) |",
+        "| Scout | Haiku 5.5 xhigh (via Claude Code) |",
+        "| Swarm workers | Haiku 5.5 xhigh (via Claude Code), or Gemini 4 Hydrogen in Antigravity-only swarms |",
+        "| Swarm synthesis | Gemini 4 Neon |",
     ),
     "axon-work-computer": (
         "| Coordinator | Gemini 4 Neon medium, Cursor (gemini-4-neon) |",
@@ -92,8 +94,8 @@ OWNERSHIP = (
 )
 SCHEDULE_HEADING = "## Scheduled work"
 SCHEDULE_RULE = (
-    "A schedule is agent work if a run starts or messages a model. Agent work on a clock is a kit job in the "
-    "coordinator (`coordinator jobs`), and I approve it first unless it is a one-off less than 24 hours out."
+    "A schedule is agent work if a run starts or messages a model. On personal hosts, standing agent schedules run "
+    "as native T3 workflows (`~/.t3/workflows/`), and I approve each one first unless it is a one-off less than 24 hours out."
 )
 BAR_HEADING = "## The bar"
 BAR_QUESTION = (
@@ -116,8 +118,6 @@ BAR_ROWS = {
     "personal": (
         "| `github.com/StoryCraftTW/storycraft` | shared |",
         "| `github.com/cartwmic/loop-engine`, `gitea.internal.cartwmic.com/cartwmic/loop-engine` | shared |",
-        "| `github.com/cartwmic/agent-kit`, `gitea.internal.cartwmic.com/cartwmic/agent-kit` | shared |",
-        "| `github.com/cartwmic/coordinator`, `gitea.internal.cartwmic.com/cartwmic/coordinator` | shared |",
         "| `github.com/cartwmic/dotfiles`, `gitea.internal.cartwmic.com/cartwmic/dotfiles` | shared |",
         "| `github.com/cartwmic/*`, `gitea.internal.cartwmic.com/cartwmic/*` | personal |",
     ),
@@ -205,7 +205,7 @@ class InstructionProfileTests(unittest.TestCase):
         for name, template in TEMPLATES.items():
             with self.subTest(harness=name):
                 personal = render(template, "personal")
-                self.assertEqual(personal.count("| Scout | Haiku 5.5 xhigh |"), 1)
+                self.assertEqual(personal.count("| Scout | Haiku 5.5 xhigh (via Claude Code) |"), 1)
                 self.assertEqual(personal.count(SCOUT_LINE), 1)
                 self.assertLess(personal.index("| Computer use |"), personal.index("| Scout |"))
                 self.assertLess(personal.index("| Scout |"), personal.index(SCOUT_LINE))
@@ -246,7 +246,7 @@ class InstructionProfileTests(unittest.TestCase):
                     text = render(template, profile)
                     self.assertEqual(text.count(SCHEDULE_HEADING), int(profile == "personal"))
                     self.assertEqual(text.count(SCHEDULE_RULE), int(profile == "personal"))
-                    self.assertEqual("coordinator schedules check" in text, profile == "personal")
+                    self.assertEqual("schedule-approvals.yaml" in text, profile == "personal")
 
     def test_bar_rule_and_table_in_every_harness(self):
         for name, template in TEMPLATES.items():
