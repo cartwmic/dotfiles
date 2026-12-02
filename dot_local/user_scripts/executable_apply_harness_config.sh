@@ -205,7 +205,7 @@ _link_skills_from() {
       continue
     fi
 
-    skill_name=$(basename "$skill_dir")
+    skill_name=${skill_dir##*/}   # find prints no trailing slash; a parameter expansion, not a basename process per skill
     dest_path="$dest_root/$skill_name"
 
     if [ -L "$dest_path" ]; then
