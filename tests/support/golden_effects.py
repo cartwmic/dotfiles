@@ -17,6 +17,8 @@ import shutil
 import stat
 import subprocess
 import tempfile
+
+import shell_functions  # noqa: E402  (tests/support/shell_functions.py, next to this file)
 import unittest
 from pathlib import Path
 
@@ -108,6 +110,10 @@ def _files(root, roots, ids):
     return sorted(out)
 
 
+# the shim's text with the log and the real git from the environment: one text, so bash exports it once per process
+GIT_SHIM = "#!/bin/sh\n{ printf git; for a in \"$@\"; do printf '\\037%s' \"$a\"; done; printf '\\n'; } >> \"$GOLDEN_GIT_LOG\"\nexec \"$GOLDEN_REAL_GIT\" \"$@\"\n"
+
+
 def _run(*a, **kw):
     argv = a[0] if a else kw.get("args")
     fam = family(argv)
@@ -123,6 +129,9 @@ def _run(*a, **kw):
         (shim / "git").write_text("#!/bin/sh\n{ printf git; for a in \"$@\"; do printf '\\037%%s' \"$a\"; done; printf '\\n'; } >> '%s'\nexec '%s' \"$@\"\n" % (log, real_git))
         (shim / "git").chmod(0o755)
         env["PATH"] = "%s:%s" % (shim, env.get("PATH", ""))
+        # the same shim as an exported bash function, so a bash caller logs and runs git without an sh and a bash start per call (the file stays
+        # first on PATH for any other caller; tests/support/shell_functions.py)
+        env.update(shell_functions.exported({"git": GIT_SHIM}), GOLDEN_GIT_LOG=str(log), GOLDEN_REAL_GIT=real_git)
     kw["env"] = env
     r = _real_run(*a, **kw)
     roots = {str(root), os.path.realpath(root), str(shim), os.path.realpath(shim)}

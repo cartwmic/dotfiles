@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import golden_effects  # noqa: E402  (records each run of the script when GOLDEN_EFFECTS_DIR is set; tests/support/golden_effects.py)
 golden_effects.install()
+import shell_functions  # noqa: E402  (tests/support/shell_functions.py)
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -194,6 +195,12 @@ class WorkMacTestCase(unittest.TestCase):
                    INSTANCES_TOOL_PATH=str(self.tools), GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_NOSYSTEM="1",
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
         env.update({k: str(v) for k, v in extra.items()})
+        # every stub that is on PATH for this run is also an exported bash function with the same text (tests/support/shell_functions.py): the
+        # script and the bash scripts it starts call it with one fork instead of an sh and a bash start. git stays a file only: the fault stub and
+        # the golden-effects shim each sit in front of it on PATH.
+        dirs = [self.bin] + ([self.faults] if faults else [])
+        live = {p.name: p.read_text() for d in reversed(dirs) for p in sorted(d.iterdir()) if p.name != "git" and os.access(p, os.X_OK)}
+        env.update(shell_functions.exported(live))
         return env
 
     def run_script(self, *args, **extra):
