@@ -4,6 +4,7 @@ WORK_MAC_SCRIPT=/path overrides the script under test (mutate.py uses it); DOTFI
 import atexit
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -58,6 +59,27 @@ def write_exec(path, text):
 _PROTO = []
 
 
+INCLUDE = re.compile(r'\b(?:template|includeTemplate)\s+"([^"]+)"')
+
+
+def copy_included_templates(seed):
+    """Copy into the seed the .chezmoitemplates its files include, directly or through another template, and no others. chezmoi parses every
+    file under .chezmoitemplates on each run, so the whole folder (38 files) cost each of the script's ~400 chezmoi calls about twice the CPU
+    of the 12 the seed renders with. What the seed renders is the same: a template it does not include cannot change it, and a missing one
+    fails the render loudly (chezmoi: no such template)."""
+    src = DOTFILES / ".chezmoitemplates"
+    todo = [p.read_text(errors="replace") for p in seed.rglob("*") if p.is_file() and ".git" not in p.parts]
+    seen = set()
+    while todo:
+        for name in INCLUDE.findall(todo.pop()):
+            if name not in seen and (src / name).is_file():
+                seen.add(name)
+                todo.append((src / name).read_text(errors="replace"))
+    for name in sorted(seen):
+        (seed / ".chezmoitemplates" / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(src / name, seed / ".chezmoitemplates" / name)
+
+
 def prototype():
     """Build the seed repository, its bare remote and a clone of it once; every test copies them (see make_source)."""
     if _PROTO:
@@ -73,11 +95,11 @@ def prototype():
     seed = base / "seed"
     (seed / "dot_local/share/instances").mkdir(parents=True)
     shutil.copytree(DOTFILES / "dot_local/share/instances/launchd", seed / "dot_local/share/instances/launchd")
-    shutil.copytree(DOTFILES / ".chezmoitemplates", seed / ".chezmoitemplates")
     (seed / "dot_local/user_scripts").mkdir(parents=True)
     shutil.copy(DOTFILES / "dot_local/user_scripts/executable_instances_reconcile.sh", seed / "dot_local/user_scripts/")
     shutil.copy(DOTFILES / "run_after_75_instances_reconcile.sh.tmpl", seed)
     shutil.copy(DOTFILES / ".chezmoiignore", seed)
+    copy_included_templates(seed)
     (seed / "dot_decoy").write_text("decoy\n")  # a file that a full apply would create; the script must never apply it
     write_exec(seed / "run_after_99_decoy.sh", '#!/bin/sh\necho ran > "$HOME/DECOY_RAN"\n')
     write_exec(seed / ".install-password-manager.sh", '#!/bin/sh\npwd > "$STUB_DIR/HOOK_PWD"\n')

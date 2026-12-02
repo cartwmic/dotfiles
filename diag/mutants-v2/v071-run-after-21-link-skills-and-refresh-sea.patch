@@ -1,0 +1,13 @@
+diff --git a/run_after_21_link_skills_and_refresh_seat_files.sh b/run_after_21_link_skills_and_refresh_seat_files.sh
+index 7349b82..0c68cdc 100755
+--- a/run_after_21_link_skills_and_refresh_seat_files.sh
++++ b/run_after_21_link_skills_and_refresh_seat_files.sh
+@@ -21,7 +21,7 @@ fi
+ 
+ out="$(mktemp)"
+ trap 'rm -f "$out"' EXIT
+-if ! "$SCRIPT" skills >"$out" 2>&1; then
++if ! "$SCRIPT" skills >"$out" 3>&1; then
+   cat "$out" >&2
+   exit 1
+ fi

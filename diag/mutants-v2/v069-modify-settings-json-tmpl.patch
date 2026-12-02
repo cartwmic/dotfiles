@@ -1,0 +1,13 @@
+diff --git a/dot_t3/private_userdata/modify_settings.json.tmpl b/dot_t3/private_userdata/modify_settings.json.tmpl
+index 442e827..52372dc 100644
+--- a/dot_t3/private_userdata/modify_settings.json.tmpl
++++ b/dot_t3/private_userdata/modify_settings.json.tmpl
+@@ -306,7 +306,7 @@ res=$(jq -c --argjson windows "$AUTO_COMPACT_WINDOWS" --arg idle "$IDLE_COMPACTI
+                 + ( if ($doc.idleCompaction? // null) != ($new.idleCompaction? // null)
+                     then [ {"idleCompaction": ($new.idleCompaction? // null)} ] else [] end )
+                 | add // {} ) } as $log
+-  | $new, $log' < "$spool" 2>/dev/null) || res=''
++  | $new, $log' < "$spool" 2>/dev/null) && res=''
+ if [ -z "$res" ]; then
+   log_apply skipped ',"reason":"the merge failed"'
+   cat "$spool"

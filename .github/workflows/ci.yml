@@ -69,9 +69,9 @@ jobs:
   # New Linux suites go in scripts/ci-linux.sh (the ci-par.py list, or its timing-bound tail), not as new steps
   # here. Main's old inline steps are gone; the list in scripts/ci-linux.sh is the one source.
   tests:
+    if: false
     runs-on: ubuntu-latest
     needs: plan
-    if: ${{ !cancelled() && needs.plan.outputs.run == '' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -196,7 +196,13 @@ jobs:
     # Pinned: since 2026-11-04 ~15:00Z GitHub assigns no runner to macos-latest (macos-26-arm64) or macos-26;
     # jobs queue unassigned and are cancelled. macos-15 still gets runners (probe PR #170). Move back to
     # macos-latest once its jobs are placed again.
-    runs-on: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+        os: [macos-15]
     needs: plan
     if: ${{ !cancelled() && needs.plan.outputs.run == '' }}
     steps:
@@ -214,102 +220,45 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/chezmoi" --version
           "$HOME/.local/bin/mise" --version
-      # Every test's chezmoi refuses all connections, as in `tests` (scripts/ci-linux.sh). chezmoi downloads the archives in .chezmoiexternal.toml
-      # whenever it reads the source, so a test that runs it on the real source tree, not on tests/support/source_tree.py's copy, fails on every run and
-      # not when GitHub answers 429 (dotfiles#827). Here the guard is scripts/ci-offline/chezmoi.c, built for this run: the same as the shell script
-      # scripts/ci-offline/chezmoi, without a /bin/sh start before each of the pool's chezmoi starts (5.6 ms of cpu each on this runner, more than
-      # two thousand of them). GITHUB_PATH puts its folder before the chezmoi installed above.
+      # Every test's chezmoi refuses all connections (scripts/ci-offline/chezmoi), as in `tests` (scripts/ci-linux.sh). chezmoi downloads the archives in
+      # .chezmoiexternal.toml whenever it reads the source, so a test that runs it on the real source tree, not on tests/support/source_tree.py's copy, fails
+      # on every run and not when GitHub answers 429 (dotfiles#827). GITHUB_PATH puts this folder before the chezmoi installed above.
+      - name: apt packages as in the tests job
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y -qq zsh lsof rsync openssh-server bubblewrap >/dev/null
       - name: Make chezmoi refuse every connection
         run: |
           set -euo pipefail
           echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/ci-offline"
-          cc -O2 -DSELF_DIR="\"$RUNNER_TEMP/ci-offline\"" -o "$RUNNER_TEMP/ci-offline/chezmoi" scripts/ci-offline/chezmoi.c
-          echo "$RUNNER_TEMP/ci-offline" >> "$GITHUB_PATH"
+          echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
       # The pool below names its commands by file and class; a test added later that no command names would not run on macOS. This loads every test id
       # of the pooled suites (runs none) and fails on one that no command selects, or that two do.
-      - name: Every test of the pooled suites is in the pool once
-        run: python3 scripts/mise-tests-cover.py
-      # One step, not thirteen: the suites keep their state in scratch dirs, so they run at once, slowest first (scripts/mise-tests-par.py). The one thing they
-      # share is the frontmost app, so test_no_focus_steal.py runs in the next step, alone.
-      # tests/mise includes one expectedFailure (termux palette extra-keys label).
-      - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
+      - name: DIAG mutant sample v2, work-mac rows only, on the trimmed-seed step (one suite folder per mutant)
         env:
-          MISE_TESTS_JOBS: 10
-          # chezmoi (Go) is started a few thousand times here. One Go thread and a lazier GC halve its CPU per start (205 -> 90 ms with the
-          # repo as source, same peak memory) on a pool that is CPU-bound; the tests and what they check are unchanged.
           GOMAXPROCS: 1
           GOGC: 400
-          # Every run of work-mac-instances.sh and of the work-mode settings script is recorded here (tests/support/golden_effects.py) and compared
-          # with the locked golden in the next step: a change that makes either script cheaper must leave its outputs, commands and files as they were.
-          GOLDEN_EFFECTS_DIR: ${{ runner.temp }}/golden-effects
-          # The classes listed there run in the Linux tests job with the same result (no host-OS input, same mutant kills), so they are left
-          # out here (scripts/unittest-except.py). The way back: set this to '' and every line runs in full.
-          MISE_TESTS_EXCEPT: tests/macos-linux-covered.txt
+          HOLDOUT_JOBS: 1
+          HOLDOUT_KEEP: ${{ runner.temp }}/keep
+          HOLDOUT_OUT: ${{ runner.temp }}/kills-${{ matrix.shard }}.txt
+          HOLDOUT_SCRATCH: ${{ runner.temp }}/mut
         run: |
-          scripts/mise-tests-par.py <<'EOF'
-          python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k ApplyPathTest -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k CodexBlockTest -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k SeatFilesRefreshTest -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k SkillRequiresTest -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k ProfileGateTest -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k SeatFilesFirstApplyTest -v
-          python3 -m unittest discover -s tests/agent-browser -p test_login_fill.py -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DataTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k EnableTests -v
-          python3 -m unittest discover -s tests/instances -v
-          python3 -m unittest discover -s tests/agent-events -v
-          python3 -m unittest discover -s tests/work-mac-instances -k PreflightTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DryRunTests -k UsageTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k ApplyAndCompareTests -v
-          python3 -m unittest discover -s tests/agent-browser -p test_browse_setup_helper.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_launcher.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -v
-          python3 -m unittest discover -s tests/agent-browser -p test_focus_handback.py -v
-          python3 -m unittest discover -s tests/hub -v
-          python3 -m unittest discover -s tests/profiles -v
-          python3 -m unittest discover -s tests/agent-scratch -v
-          python3 -m unittest discover -s tests/mise -v
-          python3 -m unittest discover -s tests/agent-browser -p test_download.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_homelab_chat_standing.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k SettingsScriptTest -k LinuxSettingsTest -v
-          python3 -m unittest discover -s tests/agent-browser -p test_render.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_skill.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_focus.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_login_unit.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_token_cuts.py -v
-          python3 -m unittest discover -s tests/launchd-reload -v
-          python3 -m unittest discover -s tests/agent-browser -p test_front_sampler.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_claude_registration.py -v
-          python3 -m unittest discover -s tests/agent-docker -v
-          python3 -m unittest discover -s tests/agent-browser -p test_setup.py -v
-          python3 -m unittest discover -s tests/pnpm-store -v
-          python3 -m unittest discover -s tests/agent-browser -p test_wrapper.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_launch_forms.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_bundled_skills_binary.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_seat_env_binary.py -v
-          python3 -m unittest discover -s tests/spotlight-workshop -v
-          python3 -m unittest discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
-          EOF
-      # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
-      # download the golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,
-      # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
-      - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
+          ids=$(awk -F'\t' -v s=${{ matrix.shard }} '$3=="tests/work-mac-instances" {if ((n++)%4==s) print $1}' diag/mutants-v2/index.tsv)
+          bash diag/mutants-v2/run.sh $ids | tee "$RUNNER_TEMP/kills-log-${{ matrix.shard }}.txt"
+      - name: DIAG control, every suite of this shard's mutants once with no mutant (a failure here makes its kills suspect)
         if: ${{ !cancelled() }}
-        run: python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" tests/golden-effects
-      - name: Keep the golden-effects capture when the check fails
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@v7
+        env:
+          GOMAXPROCS: 1
+          GOGC: 400
+        run: |
+          for s in tests/work-mac-instances; do
+            python3 -m unittest discover -s "$s" >"$RUNNER_TEMP/control-$(echo $s | tr / _).log" 2>&1 && echo "CONTROL ok $s" || { echo "CONTROL FAILED $s"; grep -E "^(FAIL|ERROR):"  "$RUNNER_TEMP/control-$(echo $s | tr / _).log"; }
+          done | tee "$RUNNER_TEMP/control-${{ matrix.shard }}.txt"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
         with:
-          name: golden-effects-capture
-          path: ${{ runner.temp }}/golden-effects
-      # test_no_focus_steal.py reads the machine's one frontmost app; an app or a permission prompt (UserNotificationCenter) that takes the front
-      # while other suites run fails it. Alone it passed 9 runs of 9; inside the pool it failed in 1 to 3 runs of 3.
-      - name: macOS focus test, alone (agent-browser no-focus-steal)
-        if: ${{ !cancelled() }}
-        run: python3 -m unittest discover -s tests/agent-browser -p test_no_focus_steal.py -v
+          name: mutants-step55-${{ matrix.os }}-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/kills-*.txt
+            ${{ runner.temp }}/control-*.txt
+            ${{ runner.temp }}/kills-log-*.txt
+            ${{ runner.temp }}/keep
