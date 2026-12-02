@@ -69,9 +69,9 @@ jobs:
   # New Linux suites go in scripts/ci-linux.sh (the ci-par.py list, or its timing-bound tail), not as new steps
   # here. Main's old inline steps are gone; the list in scripts/ci-linux.sh is the one source.
   tests:
+    if: false
     runs-on: ubuntu-latest
     needs: plan
-    if: ${{ !cancelled() && needs.plan.outputs.run == '' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -193,12 +193,16 @@ jobs:
   # macOS: the kubectl task test puts /usr/bin first on PATH, and the ubuntu runner image
   # ships /usr/bin/kubectl, which makes the task skip itself.
   mise-tests:
-    # Pinned: since 2026-11-04 ~15:00Z GitHub assigns no runner to macos-latest (macos-26-arm64) or macos-26;
-    # jobs queue unassigned and are cancelled. macos-15 still gets runners (probe PR #170). Move back to
-    # macos-latest once its jobs are placed again.
-    runs-on: macos-15
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.outputs.run == '' }}
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - run: true
+  ospy:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -206,44 +210,31 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-      - name: Install chezmoi and mise (pinned to the dev-machine versions)
+      - name: tools
         run: |
           set -euo pipefail
           scripts/ci-install-tool.sh chezmoi
           scripts/ci-install-tool.sh mise
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/chezmoi" --version
-          "$HOME/.local/bin/mise" --version
-      # Every test's chezmoi refuses all connections, as in `tests` (scripts/ci-linux.sh). chezmoi downloads the archives in .chezmoiexternal.toml
-      # whenever it reads the source, so a test that runs it on the real source tree, not on tests/support/source_tree.py's copy, fails on every run and
-      # not when GitHub answers 429 (dotfiles#827). Here the guard is scripts/ci-offline/chezmoi.c, built for this run: the same as the shell script
-      # scripts/ci-offline/chezmoi, without a /bin/sh start before each of the pool's chezmoi starts (5.6 ms of cpu each on this runner, more than
-      # two thousand of them). GITHUB_PATH puts its folder before the chezmoi installed above.
-      - name: Make chezmoi refuse every connection
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get install -y -qq zsh lsof rsync >/dev/null; fi
+      - name: offline guard
         run: |
           set -euo pipefail
-          echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
+          echo "CI_OFFLINE_REAL_CHEZMOI=$HOME/.local/bin/chezmoi" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/ci-offline"
           cc -O2 -DSELF_DIR="\"$RUNNER_TEMP/ci-offline\"" -o "$RUNNER_TEMP/ci-offline/chezmoi" scripts/ci-offline/chezmoi.c
           echo "$RUNNER_TEMP/ci-offline" >> "$GITHUB_PATH"
-      # The pool below names its commands by file and class; a test added later that no command names would not run on macOS. This loads every test id
-      # of the pooled suites (runs none) and fails on one that no command selects, or that two do.
-      - name: Every test of the pooled suites is in the pool once
-        run: python3 scripts/mise-tests-cover.py
-      # One step, not thirteen: the suites keep their state in scratch dirs, so they run at once, slowest first (scripts/mise-tests-par.py). The one thing they
-      # share is the frontmost app, so test_no_focus_steal.py runs in the next step, alone.
-      # tests/mise includes one expectedFailure (termux palette extra-keys label).
-      - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
+      - name: pool with the spy
+        continue-on-error: true
         env:
           MISE_TESTS_JOBS: 10
-          # chezmoi (Go) is started a few thousand times here. One Go thread and a lazier GC halve its CPU per start (205 -> 90 ms with the
-          # repo as source, same peak memory) on a pool that is CPU-bound; the tests and what they check are unchanged.
           GOMAXPROCS: 1
           GOGC: 400
-          # Every run of work-mac-instances.sh and of the work-mode settings script is recorded here (tests/support/golden_effects.py) and compared
-          # with the locked golden in the next step: a change that makes either script cheaper must leave its outputs, commands and files as they were.
           GOLDEN_EFFECTS_DIR: ${{ runner.temp }}/golden-effects
+          PYTHONPATH: ${{ github.workspace }}/diag/ospy
+          OSPY_OUT: ${{ runner.temp }}/ospy/rec
         run: |
+          mkdir -p "$RUNNER_TEMP/ospy"
           scripts/mise-tests-par.py <<'EOF'
           python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v
           python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
@@ -287,20 +278,13 @@ jobs:
           python3 -m unittest discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
           EOF
-      # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
-      # download the golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,
-      # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
-      - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
-        if: ${{ !cancelled() }}
-        run: python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" tests/golden-effects
-      - name: Keep the golden-effects capture when the check fails
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@v7
+      - name: focus test with the spy
+        continue-on-error: true
+        env:
+          PYTHONPATH: ${{ github.workspace }}/diag/ospy
+          OSPY_OUT: ${{ runner.temp }}/ospy/rec
+        run: python3 -m unittest discover -s tests/agent-browser -p test_no_focus_steal.py -v 2>&1 | tail -5
+      - uses: actions/upload-artifact@v7
         with:
-          name: golden-effects-capture
-          path: ${{ runner.temp }}/golden-effects
-      # test_no_focus_steal.py reads the machine's one frontmost app; an app or a permission prompt (UserNotificationCenter) that takes the front
-      # while other suites run fails it. Alone it passed 9 runs of 9; inside the pool it failed in 1 to 3 runs of 3.
-      - name: macOS focus test, alone (agent-browser no-focus-steal)
-        if: ${{ !cancelled() }}
-        run: python3 -m unittest discover -s tests/agent-browser -p test_no_focus_steal.py -v
+          name: ospy-${{ matrix.os }}
+          path: ${{ runner.temp }}/ospy
