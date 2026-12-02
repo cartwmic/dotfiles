@@ -225,8 +225,7 @@ if command -v iconv >/dev/null 2>&1 && ! iconv -f UTF-8 -t UTF-8 < "$spool" >/de
 fi
 jq -c . < "$spool" > "$spool.jq" 2>/dev/null || true
 raw=$(printf '\357\277\275')
-in_fffd=$(( $(LC_ALL=C grep -a -o -F -e "$raw" < "$spool" | wc -l) \
-  + $(LC_ALL=C grep -a -o -i -F -e '\ufffd' < "$spool" | wc -l) ))
+in_fffd=$(( $(LC_ALL=C grep -a -o -i -F -e "$raw" -e '\ufffd' < "$spool" | wc -l) ))   # one grep for both: -i leaves the raw bytes as they are in the C locale
 out_fffd=$(LC_ALL=C grep -a -o -F -e "$raw" < "$spool.jq" | wc -l)
 if [ "$out_fffd" -gt "$in_fffd" ]; then
   log_apply skipped ',"reason":"input is not valid UTF-8"'
@@ -249,13 +248,43 @@ fi
 # second value be dropped (the merge below keeps only the first), so anything else is refused with the input unchanged. Empty
 # input is refused here too, and logged as skipped with this reason.
 # One jq runs the four shape guards in order and prints the first that fails: S (not a single object; also when it prints nothing,
-# as for unparsable input), P (providerInstances), I (an instance), C (an instance config); ok when all hold.
-shape=$(jq -s -r 'if length == 1 and (.[0] | type) == "object" then .[0]
+# as for unparsable input), P (providerInstances), I (an instance), C (an instance config). When all hold it prints ok and then
+# the merge below: the merged document, the log, and the log's keys and values, one per line. A jq error before ok is S; after
+# ok it is the merge failing.
+nl='
+'
+if res=$(jq -s -r -c --argjson windows "$AUTO_COMPACT_WINDOWS" --arg idle "$IDLE_COMPACTION" 'if length == 1 and (.[0] | type) == "object" then .[0]
   | if (.providerInstances? | (. == null or type == "object")) | not then "P"
     elif [.providerInstances[]? | type] | all(. == "object") | not then "I"
     elif [.providerInstances[]? | if type == "object" and has("config") then (.config | type) else "object" end] | all(. == "object") | not then "C"
-    else "ok" end
-  else "S" end' < "$spool" 2>/dev/null) || shape=S
+    else "ok", (
+  . as $doc
+  | ( reduce ($windows | keys[]) as $id (.;
+        if ($doc.providerInstances[$id]? | type) == "object"
+        then (if $windows[$id] == ""
+              then (if ($doc.providerInstances[$id].config | type) == "object"
+                    then del(.providerInstances[$id].config.autoCompactWindow)
+                    else . end)
+              else .providerInstances[$id].config = ((.providerInstances[$id].config // {}) + {autoCompactWindow: $windows[$id]}) end)
+        else . end )) as $merged
+  | ( if $idle == "" then $merged else $merged | .idleCompaction = $idle end ) as $new
+  | { keys: ( [ (if ($doc.idleCompaction? // null) != ($new.idleCompaction? // null) then "idleCompaction" else empty end) ]
+              + [ $windows | keys[] as $id
+                  | select(($doc.providerInstances[$id]?.config.autoCompactWindow? // null) != ($new.providerInstances[$id]?.config.autoCompactWindow? // null))
+                  | ($id + ".autoCompactWindow") ] ),
+      values: ( [ $windows | keys[] as $id
+                  | select(($doc.providerInstances[$id]?.config.autoCompactWindow? // null) != ($new.providerInstances[$id]?.config.autoCompactWindow? // null))
+                  | { ($id + ".autoCompactWindow"): ($new.providerInstances[$id]?.config.autoCompactWindow? // null) } ]
+                + ( if ($doc.idleCompaction? // null) != ($new.idleCompaction? // null)
+                    then [ {"idleCompaction": ($new.idleCompaction? // null)} ] else [] end )
+                | add // {} ) } as $log
+  | $new, $log, $log.keys, $log.values) end
+  else "S" end' < "$spool" 2>/dev/null); then shape=${res%%"$nl"*}; res=${res#*"$nl"}
+else
+  shape=${res%%"$nl"*}
+  [ "$shape" = ok ] || shape=S
+  res=''
+fi
 if [ "$shape" = S ] || [ -z "$shape" ]; then
   log_apply skipped ',"reason":"input is not a single JSON object"'
   cat "$spool"
@@ -282,42 +311,18 @@ if [ "$shape" = C ]; then
   exit 0
 fi
 
-# The one jq that both makes the change and names it: it emits the merged document, then the keys that changed - only the
+# The merge (in the shape jq above) both makes the change and names it: it emits the merged document, then the keys that changed - only the
 # compaction keys, by path, with their new values, and nothing else from the file. No instance is created, no other field is
 # touched, nothing is added or removed.
-res=$(jq -c --argjson windows "$AUTO_COMPACT_WINDOWS" --arg idle "$IDLE_COMPACTION" '
-  . as $doc
-  | ( reduce ($windows | keys[]) as $id (.;
-        if ($doc.providerInstances[$id]? | type) == "object"
-        then (if $windows[$id] == ""
-              then (if ($doc.providerInstances[$id].config | type) == "object"
-                    then del(.providerInstances[$id].config.autoCompactWindow)
-                    else . end)
-              else .providerInstances[$id].config = ((.providerInstances[$id].config // {}) + {autoCompactWindow: $windows[$id]}) end)
-        else . end )) as $merged
-  | ( if $idle == "" then $merged else $merged | .idleCompaction = $idle end ) as $new
-  | { keys: ( [ (if ($doc.idleCompaction? // null) != ($new.idleCompaction? // null) then "idleCompaction" else empty end) ]
-              + [ $windows | keys[] as $id
-                  | select(($doc.providerInstances[$id]?.config.autoCompactWindow? // null) != ($new.providerInstances[$id]?.config.autoCompactWindow? // null))
-                  | ($id + ".autoCompactWindow") ] ),
-      values: ( [ $windows | keys[] as $id
-                  | select(($doc.providerInstances[$id]?.config.autoCompactWindow? // null) != ($new.providerInstances[$id]?.config.autoCompactWindow? // null))
-                  | { ($id + ".autoCompactWindow"): ($new.providerInstances[$id]?.config.autoCompactWindow? // null) } ]
-                + ( if ($doc.idleCompaction? // null) != ($new.idleCompaction? // null)
-                    then [ {"idleCompaction": ($new.idleCompaction? // null)} ] else [] end )
-                | add // {} ) } as $log
-  | $new, $log' < "$spool" 2>/dev/null) || res=''
 if [ -z "$res" ]; then
   log_apply skipped ',"reason":"the merge failed"'
   cat "$spool"
   exit 0
 fi
-nl='
-'
 out=${res%%"$nl"*}
-log=${res#*"$nl"}
-log=${log%%"$nl"*}
-kv=$(printf %s "$log" | jq -c '.keys, .values' 2>/dev/null)
+kv=${res#*"$nl"}
+log=${kv%%"$nl"*}
+kv=${kv#*"$nl"}
 changed=${kv%%"$nl"*}
 values=${kv#*"$nl"}
 # The post-condition that makes "one apply must not be able to wipe the file" true for every input, whatever the guards name:
@@ -326,7 +331,7 @@ values=${kv#*"$nl"}
 # expected value; and require the log to name only allowed keys. If it fails for any reason, print the input byte for byte and
 # log skipped - nothing reaches stderr. The input is spooled to a temp file (removed on exit) so those byte-for-byte fallbacks
 # print its exact bytes: reading it through a command substitution would drop NUL bytes.
-ok=$({ cat "$spool"; printf '\n%s\n' "$out"; } | jq -s --argjson log "$log" --argjson windows "$AUTO_COMPACT_WINDOWS" --arg idle "$IDLE_COMPACTION" '
+ok=$({ cat "$spool"; printf '\n%s\n' "$out"; } | jq -s -S -c --argjson log "$log" --argjson windows "$AUTO_COMPACT_WINDOWS" --arg idle "$IDLE_COMPACTION" '
   def strip:
     delpaths([["idleCompaction"],
               ["providerInstances", "claudeAgent", "config", "autoCompactWindow"],
@@ -342,7 +347,11 @@ ok=$({ cat "$spool"; printf '\n%s\n' "$out"; } | jq -s --argjson log "$log" --ar
              elif $windows[$id] == "" then (($new.providerInstances[$id].config.autoCompactWindow? // null) == null)
              else $new.providerInstances[$id].config.autoCompactWindow == $windows[$id] end ]
          | all)
-    and ($log.keys | all(. == "idleCompaction" or . == "claudeAgent.autoCompactWindow" or . == "coordinator.autoCompactWindow"))' 2>/dev/null) || ok=false
+    and ($log.keys | all(. == "idleCompaction" or . == "claudeAgent.autoCompactWindow" or . == "coordinator.autoCompactWindow")),
+    $doc, $new' 2>/dev/null) || ok=false
+# After the verdict the same jq prints both documents with sorted keys (-S), for the unchanged test below.
+sorted=${ok#*"$nl"}
+ok=${ok%%"$nl"*}
 if [ "$ok" != "true" ]; then
   log_apply skipped ',"reason":"the change would touch more than the three keys"'
   cat "$spool"
@@ -350,9 +359,7 @@ if [ "$ok" != "true" ]; then
 fi
 # T3 writes the file in its own key order, so the bytes would differ on every apply with nothing to change. When the merged
 # result equals the input as data (jq -S sorts object keys; arrays keep their order), print the input as it is.
-sorted_in=$(jq -S . < "$spool" 2>/dev/null)
-sorted_out=$(printf %s "$out" | jq -S . 2>/dev/null)
-if [ "$sorted_in" = "$sorted_out" ]; then
+if [ "${sorted%%"$nl"*}" = "${sorted#*"$nl"}" ]; then
   log_apply unchanged ''
   cat "$spool"
   exit 0

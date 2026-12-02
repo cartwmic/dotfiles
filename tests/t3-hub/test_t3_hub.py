@@ -948,7 +948,7 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         # A second injected fault: the merge itself deletes a non-allowed key. With the post-condition intact the script refuses
         # the wrong merge (output byte for byte, logged skipped); with the post-condition also forced off the corruption reaches
         # stdout, and the corpus check fails on it.
-        wrong_merge = self.script.replace("  | $new, $log'", "  | ($new | del(.theme)), $log'")
+        wrong_merge = self.script.replace("  | $new, $log, $log.keys", "  | ($new | del(.theme)), $log, $log.keys")
         self.assertNotEqual(wrong_merge, self.script, "the merge's emit line was not found")
         for script, expect_input_back in ((wrong_merge, True), (wrong_merge.replace('if [ "$ok" != "true" ]; then', 'if false; then'), False)):
             with tempfile.TemporaryDirectory() as tmp:
