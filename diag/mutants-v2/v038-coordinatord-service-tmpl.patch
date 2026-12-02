@@ -1,0 +1,12 @@
+diff --git a/dot_local/share/instances/systemd/coordinatord.service.tmpl b/dot_local/share/instances/systemd/coordinatord.service.tmpl
+index 85d33bf..617351a 100644
+--- a/dot_local/share/instances/systemd/coordinatord.service.tmpl
++++ b/dot_local/share/instances/systemd/coordinatord.service.tmpl
+@@ -12,7 +12,6 @@ Wants=t3code.service
+ # Home, not the checkout, as in the plist: main.ts is loaded by its absolute path and the daemon does not use its working directory.
+ WorkingDirectory=%h
+ # node, op and git must be found from here (the mise shims, then the user's and T3's bin directories); the coordinator pane's shell has its own PATH.
+-Environment=PATH={{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:{{ $home }}/.t3/bin:/usr/local/bin:/usr/bin:/bin
+ ExecStart=/usr/bin/env node --experimental-strip-types --disable-warning=ExperimentalWarning {{ $repo }}/src/coordinatord/main.ts
+ # KeepAlive SuccessfulExit=false and ThrottleInterval 10 in the plist: restart after a crash or kill -9, stay stopped after a clean `systemctl --user stop`.
+ Restart=on-failure

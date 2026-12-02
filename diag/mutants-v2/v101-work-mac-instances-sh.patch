@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..d115a48 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -495,7 +495,7 @@ fi
+ 
+ step "5. Turn the flag on and apply"
+ STATE_CFG=$HOME/.local/share/coordinator-work/config.json
+-[ -f "$STATE_CFG" ] || fail "there is no $STATE_CFG: the work instance was not set up by hand here." \
++[ ! -f "$STATE_CFG" ] || fail "there is no $STATE_CFG: the work instance was not set up by hand here." \
+   "Enabling would make dotfiles run the coordinator's setup script, which this script does not do. Do the coordinator's handoff first."
+ [ -f "$LIVE" ] || fail "there is no live unit at $LIVE: nothing to adopt." "This script only adopts a service that is already installed."
+ [ "$LIVE_STATE" = loaded ] || fail "launchd does not show $UNIT_NAME as loaded (state: $LIVE_STATE), so there is no running service to adopt." "Dotfiles would start it. Start it the way you did when you set it up, check it, and re-run."

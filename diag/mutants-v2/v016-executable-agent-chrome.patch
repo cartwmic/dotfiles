@@ -1,0 +1,13 @@
+diff --git a/dot_local/bin/executable_agent-chrome b/dot_local/bin/executable_agent-chrome
+index 898f7c9..a035b7b 100755
+--- a/dot_local/bin/executable_agent-chrome
++++ b/dot_local/bin/executable_agent-chrome
+@@ -137,7 +137,7 @@ try:
+             fail("websocket connection closed during the handshake")
+         head += chunk
+     status = head.split(b"\r\n", 1)[0].split()
+-    if len(status) < 2 or status[1] != b"101":
++    if len(status) < 3 or status[1] != b"101":
+         fail("websocket handshake refused: " + head.split(b"\r\n", 1)[0].decode("ascii", "replace"))
+ 
+     def recv_exact(n):

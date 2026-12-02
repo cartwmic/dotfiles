@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..cba1094 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -144,7 +144,7 @@ else
+       *) if [ "$ALLOW_HOOKS" = 1 ]; then info "hook $_h (allowed by --allow-hooks)"; else BADHOOK="$BADHOOK $_h"; fi;;
+     esac
+   done <"$TMP/hooks"
+-  [ -z "$BADHOOK" ] || fail "your chezmoi config has hooks that run on every chezmoi command, and this script cannot show them to be harmless:$BADHOOK" "Read them; if they are fine, re-run with --allow-hooks. Nothing was changed."
++  [ -n "$BADHOOK" ] || fail "your chezmoi config has hooks that run on every chezmoi command, and this script cannot show them to be harmless:$BADHOOK" "Read them; if they are fine, re-run with --allow-hooks. Nothing was changed."
+ fi
+ 
+ SRC=$(chezmoi source-path 2>"$TMP/err") || fail "chezmoi cannot find its source directory." "$(head -n 3 "$TMP/err")"
