@@ -13,6 +13,9 @@ import unittest
 from pathlib import Path
 
 from test_config import BAD, DEFAULT_ENDPOINT, REPO, WORK, render
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import chezmoi_memo  # noqa: E402  (execute-template on only the shared templates a render reaches)
 
 SERVICE = REPO / "dot_config/systemd/user/agent-events.service.tmpl"
 TIMER = REPO / "dot_config/systemd/user/agent-events.timer"
@@ -54,7 +57,7 @@ def ignored(profile, chezmoi_os, data=None, installed=False):
         override = {"profile": profile, "chezmoi": {"os": chezmoi_os, "destDir": str(dest)}}
         if data is not None:
             override["agentEvents"] = data
-        r = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "execute-template", "--override-data", json.dumps(override)],
+        r = chezmoi_memo.execute(["chezmoi", "--source", str(REPO), "--config", str(cfg), "execute-template", "--override-data", json.dumps(override)],
                            input=IGNORE.read_text(), capture_output=True, text=True, timeout=120, env={**os.environ, "HOME": tmp})
     assert r.returncode == 0, r.stderr
     return {line.strip() for line in r.stdout.splitlines() if line.strip() and not line.startswith("#")}

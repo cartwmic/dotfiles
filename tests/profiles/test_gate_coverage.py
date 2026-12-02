@@ -25,6 +25,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_coverage import PROFILES, managed  # noqa: E402
 import source_tree  # noqa: E402  (test_coverage has put tests/support on the path)
+import chezmoi_memo  # noqa: E402  (the same read-only call, asked again in this process, is not run again)
 
 REPO = Path(__file__).resolve().parents[2]
 DOC = REPO / "docs/gate-coverage.md"
@@ -47,8 +48,8 @@ def table():
 def chezmoi(args, data, home, stdin=None):
     cfg = Path(home).parent / ("chezmoi-%s.json" % abs(hash(json.dumps(data, sort_keys=True))))
     cfg.write_text(json.dumps({"data": data}))
-    r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
-                        "--no-tty", *args], input=stdin, capture_output=True, text=True, timeout=120, env=source_tree.chezmoi_env(home))
+    r = chezmoi_memo.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
+                          "--no-tty", *args], home, input=stdin, capture_output=True, text=True, timeout=120, env=source_tree.chezmoi_env(home))
     assert r.returncode == 0, r.stderr
     return r.stdout
 

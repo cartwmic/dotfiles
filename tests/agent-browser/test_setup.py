@@ -6,6 +6,9 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import chezmoi_memo  # noqa: E402  (execute-template on only the shared templates a render reaches)
 
 ROOT = Path(__file__).resolve().parents[2]
 TMPL = ROOT / "run_onchange_after_91_browse_setup.sh.tmpl"
@@ -19,7 +22,7 @@ def render(profile):
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text("data:\n  profile: %s\n" % profile)
-        return subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
+        return chezmoi_memo.execute(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
                               input=TMPL.read_text(), capture_output=True, text=True, timeout=60, check=True,
                               env=dict(os.environ, HOME=tmp)).stdout
 

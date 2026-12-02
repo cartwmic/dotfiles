@@ -26,6 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
+import chezmoi_memo  # noqa: E402  (execute-template on only the shared templates a render reaches)
 FIXTURE = (Path(__file__).parent / "settings.live-shape.json").read_text()  # a copy of the real ~/.t3/userdata/settings.json
 CLAUDE, CODEX, T3 = ("dot_claude/modify_settings.json.tmpl", "dot_codex/modify_private_config.toml.tmpl",
                      "dot_t3/private_userdata/modify_settings.json.tmpl")
@@ -108,7 +109,7 @@ def chezmoi(src, data, *args, stdin=None, home=None, cwd=None):
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": data}))
-        r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml", *args],
+        r = chezmoi_memo.execute(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml", *args],
                            input=stdin, capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home or HOME)))
     assert r.returncode == 0, r.stderr
     return r.stdout

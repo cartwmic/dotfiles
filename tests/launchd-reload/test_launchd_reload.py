@@ -15,6 +15,9 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import chezmoi_memo  # noqa: E402  (execute-template on only the shared templates a render reaches)
 
 REPO = Path(__file__).resolve().parents[2]
 LIB = REPO / "dot_local/share/launchd-reload/launchd_reload.sh"
@@ -171,7 +174,7 @@ class LoaderTest(Scratch):
         super().setUp()
         cfg = Path(self.tmp.name) / "chezmoi.yaml"
         cfg.write_text("data:\n  profile: personal\n")
-        r = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
+        r = chezmoi_memo.execute(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
                            input=LOADER.read_text(), capture_output=True, text=True, timeout=60, env=dict(os.environ, HOME=str(self.home)))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.script = r.stdout

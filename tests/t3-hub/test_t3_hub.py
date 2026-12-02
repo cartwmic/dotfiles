@@ -22,6 +22,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 import golden_effects  # noqa: E402  (records each run of the work-mode settings script when GOLDEN_EFFECTS_DIR is set)
+import chezmoi_memo  # noqa: E402  (the same read-only call, asked again in this process, is not run again)
 golden_effects.install()
 CODEX_BASE = 'model = "gpt-6"\n\n[projects."/x"]\ntrust_level = "trusted"\n'
 FIXTURE = (Path(__file__).parent / "settings.live-shape.json").read_text()
@@ -140,9 +141,9 @@ class Env:
         self.write_config(self.profile, enabled)
 
     def chezmoi(self, *args, stdin=None):
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(self.cfg), "--config-format", "yaml",
-                            "--destination", str(self.home), *args],
-                           input=stdin, capture_output=True, text=True, env=source_tree.chezmoi_env(self.home), timeout=120)
+        r = chezmoi_memo.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(self.cfg), "--config-format", "yaml",
+                              "--destination", str(self.home), *args], self.home,
+                             input=stdin, capture_output=True, text=True, env=source_tree.chezmoi_env(self.home), timeout=120)
         if r.returncode:
             raise AssertionError("chezmoi %s failed: %s" % (" ".join(args), r.stderr))
         return r.stdout

@@ -20,6 +20,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
+import chezmoi_memo  # noqa: E402  (the same read-only call, asked again in this process, is not run again)
 PLIST = REPO / "Library/LaunchAgents/local.agent-events.plist.tmpl"
 LOADER = REPO / "run_onchange_after_70_agent_events_launchd.sh.tmpl"
 IGNORE = REPO / ".chezmoiignore"
@@ -67,9 +68,9 @@ class Chezmoi:
         self.cfg.write_text("data:\n  profile: %s\n%s" % (profile, "".join("  %s\n" % l for l in data.splitlines())))
 
     def run(self, *args, stdin=None, check=True, source=None):
-        r = subprocess.run(["chezmoi", "--source", str(source or source_tree.source()), "--config", str(self.cfg), "--config-format", "yaml",
-                            "--destination", str(self.home), "--no-tty", *args],
-                           input=stdin, capture_output=True, text=True, env=self.env, timeout=120)
+        r = chezmoi_memo.run(["chezmoi", "--source", str(source or source_tree.source()), "--config", str(self.cfg), "--config-format", "yaml",
+                              "--destination", str(self.home), "--no-tty", *args], self.home,
+                             input=stdin, capture_output=True, text=True, env=self.env, timeout=120)
         if check and r.returncode:
             raise AssertionError("chezmoi %s failed: %s" % (args, r.stderr))
         return r
