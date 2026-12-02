@@ -7,9 +7,13 @@ each call sees; the fake gh answers `auth token`. Run: python3 -m unittest disco
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import chezmoi_memo  # noqa: E402  (the same render, asked again in this process, is not run again)
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "run_onchange_after_10_mise_bootstrap.sh.tmpl"
@@ -36,8 +40,8 @@ class MiseGithubTokenTest(unittest.TestCase):
             bin_dir.mkdir()
             cfg = root / "chezmoi.yaml"
             cfg.write_text("data:\n  profile: %s\n" % profile)
-            rendered = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
-                                       "execute-template"], input=SCRIPT.read_text(), capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), check=True).stdout
+            rendered = chezmoi_memo.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
+                                         "execute-template"], home, input=SCRIPT.read_text(), capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), check=True).stdout
             script = root / "script.sh"
             script.write_text(rendered)
             for name, text in (("mise", FAKE_MISE),) + ((("gh", FAKE_GH),) if gh else ()):

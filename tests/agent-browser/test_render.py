@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
+import chezmoi_memo  # noqa: E402  (the same read-only call, asked again in this process, is not run again)
 TMPL = ROOT / "dot_local/share/agent-harness/canonical/mcp/servers.json.tmpl"
 PROFILES = ("personal", "axon-work-computer")
 DARWIN = sys.platform == "darwin"
@@ -42,9 +43,9 @@ def chezmoi(profile, *args, stdin=None):
         home.mkdir()
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text("data:\n  profile: %s\n" % profile + "".join("  %s: %s\n" % kv for kv in (WORK_DATA.items() if profile == "axon-work-computer" else ())))
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml",
-                            "--destination", str(home), *args],
-                           input=stdin, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
+        r = chezmoi_memo.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml",
+                              "--destination", str(home), *args], home,
+                             input=stdin, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
     if r.returncode:
         raise AssertionError("chezmoi %s (%s) failed: %s" % (args[0], profile, r.stderr))
     return r.stdout
