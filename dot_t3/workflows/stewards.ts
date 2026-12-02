@@ -68,15 +68,14 @@ interface StewardSpec {
   brief: string;
 }
 
-const DOTFILES_DIR = path.join(os.homedir(), ".local/share/chezmoi");
-const HOMELAB_DIR = path.join(os.homedir(), "git/cartwmic-homelab-v2");
-const SCOUT_MODEL = { instanceId: "seat-scout", model: "claude-haiku-5-5" };
+const SCRATCH_PROJECT = path.join(os.homedir(), ".t3/scratch");
+const SCOUT_MODEL = { instanceId: "seat-scout", model: "claude-haiku-5-5", options: { effort: "xhigh" } };
 
 const STEWARDS: StewardSpec[] = [
   {
     name: "steward-budget",
     trigger: daily("08:00"),
-    project: DOTFILES_DIR,
+    project: SCRATCH_PROJECT,
     brief:
       "Seat: Scout — Haiku 5.5 xhigh (via Claude Code)\n" +
       "Check ~/.local/state/agent-ops/agent-check.jsonl and recent OpenRouter/model usage logs for anomalies. " +
@@ -85,7 +84,7 @@ const STEWARDS: StewardSpec[] = [
   {
     name: "steward-email",
     trigger: daily("08:30"),
-    project: DOTFILES_DIR,
+    project: SCRATCH_PROJECT,
     brief:
       "Seat: Scout — Haiku 5.5 xhigh (via Claude Code)\n" +
       "Check actionable inbox items needing Michael's attention today. Summarize only urgent items; otherwise reply NONE.",
@@ -93,37 +92,37 @@ const STEWARDS: StewardSpec[] = [
   {
     name: "steward-homelab",
     trigger: daily("07:30"),
-    project: HOMELAB_DIR,
+    project: SCRATCH_PROJECT,
     brief:
       "Seat: Scout — Haiku 5.5 xhigh (via Claude Code)\n" +
-      "Check homelab cluster health (kubectl failed/CrashLoop pods, ArgoCD/Flux sync errors). " +
+      "Check homelab cluster health (kubectl failed/CrashLoop pods, ArgoCD/Flux sync errors; repo ~/git/cartwmic-homelab-v2). " +
       "Report only real issues with exact pod/app names; otherwise reply HEALTHY.",
   },
   {
     name: "steward-backups",
     trigger: daily("07:00"),
-    project: HOMELAB_DIR,
+    project: SCRATCH_PROJECT,
     brief:
       "Seat: Scout — Haiku 5.5 xhigh (via Claude Code)\n" +
-      "Verify latest backup receipts across personal hosts and homelab volumes. " +
+      "Verify latest backup receipts across personal hosts and homelab volumes (repo ~/git/cartwmic-homelab-v2). " +
       "Report any missing or stale (>24h) backup; otherwise reply HEALTHY.",
   },
   {
     name: "steward-security",
     trigger: daily("09:00", { weekdays: [1] }),
-    project: DOTFILES_DIR,
+    project: SCRATCH_PROJECT,
     brief:
       "Seat: Scout — Haiku 5.5 xhigh (via Claude Code)\n" +
-      "Run a weekly security and pinned-dependency hygiene check on dotfiles and homelab. " +
+      "Run a weekly security and pinned-dependency hygiene check on ~/.local/share/chezmoi and ~/git/cartwmic-homelab-v2. " +
       "Report actionable advisories only; otherwise reply HEALTHY.",
   },
   {
     name: "steward-dotfiles-hygiene",
     trigger: daily("09:30", { weekdays: [1, 4] }),
-    project: DOTFILES_DIR,
+    project: SCRATCH_PROJECT,
     brief:
       "Seat: Scout — Haiku 5.5 xhigh (via Claude Code)\n" +
-      "Check stale git worktrees, chezmoi drift, and open dotfiles PRs. " +
+      "Check stale git worktrees, chezmoi drift (~/.local/share/chezmoi), and open dotfiles PRs. " +
       "Report actionable cleanup items only; otherwise reply HEALTHY.",
   },
 ];

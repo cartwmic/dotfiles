@@ -192,7 +192,7 @@ workflow(
     const opusText = String(opusReview?.value ?? "").trim();
     const neonText = String(neonReview?.value ?? "").trim();
     const bothPassed =
-      /\bVERDICT:\s*PASS\b/i.test(opusText) && /\bVERDICT:\s*PASS\b/i.test(neonText);
+      /^VERDICT:\s*PASS\b/im.test(opusText) && /^VERDICT:\s*PASS\b/im.test(neonText);
     const finalOutcome = bothPassed ? "completed" : "review-failed";
 
     yield* step(

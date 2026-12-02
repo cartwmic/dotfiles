@@ -22,13 +22,19 @@ function appendWorkflowLog(entry: Record<string, unknown>): void {
   );
 }
 
-function checksAreClean(rollup: unknown): { ok: boolean; detail: string } {
+export function checksAreClean(rollup: unknown): { ok: boolean; detail: string } {
   if (!Array.isArray(rollup)) return { ok: true, detail: "no-checks" };
   const bad = rollup.filter((c: Record<string, unknown>) => {
-    const status = String(c?.status ?? "").toUpperCase();
-    const conclusion = String(c?.conclusion ?? "").toUpperCase();
-    if (status && status !== "COMPLETED") return true;
-    return conclusion !== "" && !["SUCCESS", "SKIPPED", "NEUTRAL"].includes(conclusion);
+    if (!c || typeof c !== "object") return true;
+    // GitHub StatusContext uses `state` (SUCCESS | FAILURE | ERROR | PENDING | EXPECTED)
+    if ("state" in c && c.state !== undefined) {
+      return String(c.state).toUpperCase() !== "SUCCESS";
+    }
+    // GitHub CheckRun uses `status` + `conclusion` (fail closed on missing/non-passing conclusion)
+    const status = String(c.status ?? "").toUpperCase();
+    const conclusion = String(c.conclusion ?? "").toUpperCase();
+    if (status !== "COMPLETED") return true;
+    return !["SUCCESS", "SKIPPED", "NEUTRAL"].includes(conclusion);
   });
   if (bad.length > 0) {
     return { ok: false, detail: `${bad.length} failing/pending check(s)` };
@@ -76,6 +82,24 @@ workflow(
         }),
       );
       return { merged: false, outcome: "blocked: checks timed out", prUrl: payload.prUrl };
+    }
+
+    const standing = standingOpt.value;
+    if (
+      (standing?.state && standing.state !== "open") ||
+      standing?.checks === "failing" ||
+      standing?.checks === "pending"
+    ) {
+      const reason = `state=${standing?.state ?? "unknown"} checks=${standing?.checks ?? "unknown"}`;
+      yield* step(
+        "log-standing-blocked",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendWorkflowLog({ action: "merge-gate", prUrl: payload.prUrl, bar: payload.bar, outcome: "blocked", detail: reason });
+          return { ok: true };
+        }),
+      );
+      return { merged: false, outcome: `blocked: ${reason}`, prUrl: payload.prUrl };
     }
 
     const prInfo = yield* step(

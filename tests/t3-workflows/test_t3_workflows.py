@@ -136,13 +136,7 @@ const T3 = {
 
 function loadTs(filePath) {
   const src = fs.readFileSync(filePath, 'utf8');
-  // Strip ESM imports/exports for vm execution while keeping real TS syntax stripping
-  let js = stripTypeScriptTypes(src);
-  js = js.replace(/^import \* as (\w+) from "([^"]+)";$/gm, 'const $1 = require("$2");');
-  js = js.replace(/^import \{([^}]+)\} from "([^"]+)";$/gm, 'const {$1} = require("$2");');
-  js = js.replace(/^export function /gm, 'exports_map_fn = exports.');
-  // Simpler: collect exported functions via module.exports
-  js = stripTypeScriptTypes(src)
+  const js = stripTypeScriptTypes(src)
     .replace(/^import \* as (\w+) from "([^"]+)";$/gm, 'const $1 = require("$2");')
     .replace(/^import \{([^}]+)\} from "([^"]+)";$/gm, 'const {$1} = require("$2");')
     .replace(/^export function (\w+)/gm, 'exports.$1 = function $1');
@@ -153,7 +147,7 @@ function loadTs(filePath) {
 }
 
 const stewardsMod = loadTs(path.join(wfDir, 'stewards.ts'));
-loadTs(path.join(wfDir, 'merge-gate.ts'));
+const mergeGateMod = loadTs(path.join(wfDir, 'merge-gate.ts'));
 const catchupMod = loadTs(path.join(wfDir, 'workstream-catchup.ts'));
 loadTs(path.join(wfDir, 'change.ts'));
 
@@ -194,6 +188,27 @@ const mgWf = registered.find((w) => w.name === 'merge-gate');
 const mgTimeout = runEffectSync(mgWf.body({ project: '/tmp', prUrl: 'https://github.com/o/r/pull/1', bar: 'personal' }));
 if (mgTimeout.merged !== false) {
   throw new Error('merge-gate merged on pullRequests.wait Option.none() timeout!');
+}
+
+// Execute merge-gate with failing standing -> must NOT merge
+T3.pullRequests.wait = () => mkYieldable(() => Option.some({ state: 'open', checks: 'failing' }));
+const mgFail = runEffectSync(mgWf.body({ project: '/tmp', prUrl: 'https://github.com/o/r/pull/1', bar: 'personal' }));
+if (mgFail.merged !== false) {
+  throw new Error('merge-gate merged when pullRequests.wait reported checks=failing!');
+}
+
+// Verify checksAreClean fails closed on StatusContext FAILURE/PENDING and CheckRun empty conclusion
+if (mergeGateMod.checksAreClean([{ state: 'FAILURE' }]).ok !== false) {
+  throw new Error('checksAreClean failed open on StatusContext FAILURE!');
+}
+if (mergeGateMod.checksAreClean([{ state: 'PENDING' }]).ok !== false) {
+  throw new Error('checksAreClean failed open on StatusContext PENDING!');
+}
+if (mergeGateMod.checksAreClean([{ status: 'COMPLETED', conclusion: '' }]).ok !== false) {
+  throw new Error('checksAreClean failed open on empty CheckRun conclusion!');
+}
+if (mergeGateMod.checksAreClean([{ state: 'SUCCESS' }, { status: 'COMPLETED', conclusion: 'SUCCESS' }]).ok !== true) {
+  throw new Error('checksAreClean rejected clean checks!');
 }
 
 console.log(JSON.stringify({ ok: true, workflows: registered.map((w) => w.name) }));
