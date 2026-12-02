@@ -15,6 +15,7 @@ REPO = Path(__file__).resolve().parents[2]
 PAR = REPO / "scripts/mise-tests-par.py"
 COVER = REPO / "scripts/mise-tests-cover.py"
 GOLDEN = REPO / "scripts/golden-effects.py"
+EXCEPT = REPO / "scripts/unittest-except.py"
 
 
 # The fixture ci.yml's commands, built from parts: written out whole, they would read as documented single-file test runs to the
@@ -98,10 +99,16 @@ class CoverTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def cover(self, pool, alone=ALONE):
+    def cover(self, pool, alone=ALONE, linux=None):
+        """linux: the lines of tests/macos-linux-covered.txt, set as the pool's MISE_TESTS_EXCEPT; the fake scripts/ci-linux.sh runs tests/hub."""
         (self.root / ".github/workflows").mkdir(parents=True, exist_ok=True)
+        env = ""
+        if linux is not None:
+            (self.root / "tests/macos-linux-covered.txt").write_text("# classes\n" + "".join(l + "\n" for l in linux))
+            (self.root / "scripts/ci-linux.sh").write_text("python3 scripts/ci-par.py \\\n  tests/hub \\\n  tests/agent-browser \\\n  --x\n")
+            env = "        env:\n          MISE_TESTS_EXCEPT: tests/macos-linux-covered.txt\n"
         (self.root / ".github/workflows/ci.yml").write_text(
-            "jobs:\n  mise-tests:\n    steps:\n      - run: |\n          python3 scripts/mise-tests-par.py <<'EOF'\n"
+            "jobs:\n  mise-tests:\n    steps:\n      - " + env.replace("        env:", "env:", 1) + ("        " if env else "") + "run: |\n          python3 scripts/mise-tests-par.py <<'EOF'\n"
             + "".join("          %s\n" % c for c in pool) + "          EOF\n      - name: alone\n" + alone)
         return run([self.root / "scripts/mise-tests-cover.py"], cwd=self.root)
 
@@ -140,6 +147,76 @@ class CoverTest(unittest.TestCase):
         r = self.cover(self.POOL, alone="        run: echo nothing\n")
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("NOT RUN: the step that runs test_no_focus_steal.py alone after the pool is missing", r.stdout)
+
+
+    def test_a_class_left_to_the_linux_job_counts_as_run(self):
+        r = self.cover(self.POOL, linux=["tests/hub test_hub_one.H"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("tests/hub: 0 tests, every one in the pool once (classes left to the Linux job: 1)", r.stdout)
+
+    def test_a_class_left_to_linux_in_a_suite_linux_does_not_run_fails(self):
+        r = self.cover(self.POOL, linux=["tests/mise test_m.AlphaTest"])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("LEFT TO LINUX but scripts/ci-linux.sh does not run tests/mise: test_m.AlphaTest", r.stdout)
+
+    def test_a_stale_class_left_to_linux_fails(self):
+        r = self.cover(self.POOL, linux=["tests/hub test_hub_one.Gone"])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("LEFT TO LINUX but no test of tests/hub is in class test_hub_one.Gone", r.stdout)
+
+    def test_an_empty_except_setting_checks_the_whole_pool(self):
+        """The way back: MISE_TESTS_EXCEPT empty means nothing is left to Linux, so the full pool must run every test."""
+        r = self.cover([c for c in self.POOL if "test_hub_one" not in c], linux=["tests/hub test_hub_one.H"])
+        self.assertEqual(r.returncode, 0, r.stdout)
+        ci = self.root / ".github/workflows/ci.yml"
+        ci.write_text(ci.read_text().replace("MISE_TESTS_EXCEPT: tests/macos-linux-covered.txt", "MISE_TESTS_EXCEPT: ''"))
+        r = run([self.root / "scripts/mise-tests-cover.py"], cwd=self.root)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("NOT RUN by any pool command: tests/hub test_hub_one.H.test_h", r.stdout)
+
+
+class UnittestExceptTest(unittest.TestCase):
+    """scripts/unittest-except.py: discover as unittest does, less the listed classes; mise-tests-par.py uses it when MISE_TESTS_EXCEPT is set."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "scripts").mkdir()
+        shutil.copy(EXCEPT, self.root / "scripts/unittest-except.py")
+        (self.root / "tests/s").mkdir(parents=True)
+        (self.root / "tests/s/test_x.py").write_text(textwrap.dedent("""\
+            import unittest
+            class KeptTest(unittest.TestCase):
+                def test_k(self): print("RAN kept")
+            class LeftTest(unittest.TestCase):
+                def test_l(self): raise AssertionError("RAN left")
+            """))
+        (self.root / "list.txt").write_text("tests/s test_x.LeftTest  # runs on Linux\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_listed_class_does_not_run_and_the_rest_does(self):
+        r = run([self.root / "scripts/unittest-except.py", "list.txt", "discover", "-s", "tests/s", "-v"], cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("RAN kept", r.stdout)
+        self.assertIn("test_k", r.stderr)
+        self.assertNotIn("test_l", r.stderr.replace("unittest-except", ""))
+        self.assertIn("1 tests of tests/s run in the Linux tests job instead", r.stderr)
+
+    def test_a_failure_outside_the_list_fails_and_k_selects_as_unittest_does(self):
+        (self.root / "list.txt").write_text("tests/s test_x.KeptTest\n")
+        r = run([self.root / "scripts/unittest-except.py", "list.txt", "discover", "-s", "tests/s", "-k", "Left", "-v"], cwd=self.root)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("RAN left", r.stderr)
+
+    def test_the_pool_runner_uses_it_only_when_the_setting_is_set(self):
+        line = DISCOVER + " -s tests/s -v\n"
+        for setting, ran_left in (("list.txt", False), ("", True)):
+            r = subprocess.run([sys.executable, str(PAR)], input=line, capture_output=True, text=True, timeout=60, cwd=self.root,
+                               env={"PATH": "/usr/bin:/bin", "MISE_TESTS_JOBS": "1", "MISE_TESTS_EXCEPT": setting})
+            self.assertEqual(r.returncode, 1 if ran_left else 0, r.stdout)
+            self.assertEqual("RAN left" in r.stdout, ran_left, r.stdout)
 
 
 class GoldenEffectsTest(unittest.TestCase):

@@ -1,0 +1,40 @@
+# Test classes the macOS pool leaves to the Linux `tests` job (scripts/ci-linux.sh runs their suites): `<suite dir> <module.Class>`.
+# A class is here only when (1) on macos-15 and ubuntu-24.04 it passes with no test skipped and every subprocess it starts gets the same
+# arguments, input, exit code and output (temp paths aside), so it depends on nothing the host OS gives it (a template rendered with
+# darwin data gets that data injected); and (2) every frozen mutant it kills on macOS the Linux job kills too. The evidence is in the PR
+# that adds a line. Read by scripts/unittest-except.py (the pool, when ci.yml sets MISE_TESTS_EXCEPT) and scripts/mise-tests-cover.py
+# (a listed class counts as run; a stale line, or one whose suite Linux does not run, fails the check).
+# The way back: MISE_TESTS_EXCEPT: '' in ci.yml's pool step.
+tests/agent-browser test_browse_setup_helper.SetupHelperTest
+tests/agent-browser test_claude_registration.ClaudeRetiredTest
+tests/agent-browser test_focus_handback.FocusHandback
+tests/agent-browser test_front_sampler.FrontSamplerUnit
+tests/agent-browser test_setup.PersonalSetupTest
+tests/agent-browser test_setup.WorkSetupTest
+tests/agent-browser test_skill.UsingBrowseSkillTest
+tests/agent-events test_config.ExportTest
+tests/agent-events test_config.RetiredFilesTest
+tests/agent-events test_config.SettingTest
+tests/agent-events test_config.ShimTest
+tests/agent-events test_systemd.GateTest
+tests/hub test_hub.ApplyPathTest
+tests/hub test_hub.ClaudeTest
+tests/hub test_hub.CodexTablesInHubBlockTest
+tests/hub test_hub.CodexTest
+tests/hub test_hub.GateTest
+tests/hub test_hub.SwitchTest
+tests/instances test_instances.CancellationTests
+tests/instances test_instances.MarkerFailureTests
+tests/instances test_instances.MarkerShapeTests
+tests/instances test_instances.QuotingTests
+tests/instances test_instances.SetupScriptTests
+tests/instances test_instances.WorkMatrixTests
+tests/instances test_retired_files.RetiredFilesTest
+tests/instances test_systemd.RenderTests
+tests/launchd-reload test_launchd_reload.DeployTest
+tests/profiles test_windows_rows.CheckLogicTest
+tests/profiles test_windows_rows.RealTreeTest
+tests/t3-hub test_homelab_chat_standing.StandingTest
+tests/t3-hub test_t3_hub.LinuxSettingsTest
+tests/t3-hub test_t3_hub.SeatInstanceTest
+tests/t3-hub test_token_cuts.BuilderAdvisorModelTest

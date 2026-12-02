@@ -17,10 +17,12 @@ import time
 TIME = shutil.which("time") if os.path.exists("/usr/bin/time") else None
 
 
-def run(cmd):
-    """Returns (command, exit code, seconds, output, CPU seconds or None). /usr/bin/time -p adds its real, user and sys lines at the end
-    of the output; all three are cut, so a command's group holds only what the command printed."""
+def run(line):
+    """Returns (command line, exit code, seconds, output, CPU seconds or None). The line is shown as written in ci.yml, also when it runs
+    through unittest-except.py (MISE_TESTS_EXCEPT), so a line keeps one name in every log. /usr/bin/time -p adds its real, user and sys
+    lines at the end of the output; all three are cut, so a command's group holds only what the command printed."""
     t = time.time()
+    cmd = except_form(line)
     argv = [TIME, "-p", "sh", "-c", cmd] if TIME else cmd
     p = subprocess.run(argv, shell=not TIME, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     out, cpu = p.stdout, None
@@ -28,7 +30,14 @@ def run(cmd):
     if m:
         cpu = float(m.group(1)) + float(m.group(2))
         out = out[:m.start()]
-    return cmd, p.returncode, time.time() - t, out, cpu
+    return line, p.returncode, time.time() - t, out, cpu
+
+
+def except_form(line):
+    """MISE_TESTS_EXCEPT (tests/macos-linux-covered.txt): the classes the Linux tests job runs with the same result are left out
+    (scripts/unittest-except.py). Empty or unset: the line runs as written."""
+    lst = os.environ.get("MISE_TESTS_EXCEPT")
+    return line.replace("python3 -m unittest discover", "python3 scripts/unittest-except.py %s discover" % lst, 1) if lst else line
 
 
 def main():

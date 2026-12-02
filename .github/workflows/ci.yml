@@ -243,6 +243,9 @@ jobs:
           # Every run of work-mac-instances.sh and of the work-mode settings script is recorded here (tests/support/golden_effects.py) and compared
           # with the locked golden in the next step: a change that makes either script cheaper must leave its outputs, commands and files as they were.
           GOLDEN_EFFECTS_DIR: ${{ runner.temp }}/golden-effects
+          # The classes listed there run in the Linux tests job with the same result (no host-OS input, same mutant kills), so they are left
+          # out here (scripts/unittest-except.py). The way back: set this to '' and every line runs in full.
+          MISE_TESTS_EXCEPT: tests/macos-linux-covered.txt
         run: |
           scripts/mise-tests-par.py <<'EOF'
           python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v
