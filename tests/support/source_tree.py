@@ -15,6 +15,7 @@ It also puts a stub `op` first on PATH that refuses, so a template or run script
 (or a shim for it) on the machine that runs the tests.
 """
 import atexit
+import contextlib
 import io
 import os
 import re
@@ -149,6 +150,97 @@ def subset_drift(source, tree):
         elif not p.is_dir() or rel.parts[0] != TEMPLATES:
             bad.append(str(rel))
     return bad
+
+
+# Special files chezmoi runs as templates whenever it reads the source state (managed, cat, ...; not execute-template).
+SPECIAL = (".chezmoiignore", ".chezmoiremove", EXTERNALS)
+_PREFIXES = ("create_", "modify_", "remove_", "run_", "symlink_", "encrypted_", "private_", "readonly_", "empty_", "executable_", "exact_", "external_")
+_targets = None
+
+
+def _target_name(name):
+    """The target name of one source path component (chezmoi's attribute prefixes and suffixes off; dot_ is a dot; literal_ ends it)."""
+    if name.endswith(".literal"):
+        return name[:-len(".literal")]
+    if name.endswith(".tmpl"):
+        name = name[:-len(".tmpl")]
+    changed = True
+    while changed:
+        changed = False
+        if name.startswith("literal_"):
+            return name[len("literal_"):]
+        for p in _PREFIXES:
+            if name.startswith(p):
+                name, changed = name[len(p):], True
+        if name.startswith("dot_"):
+            return "." + name[len("dot_"):]
+    return name
+
+
+def target_sources():
+    """{target path relative to the destination: source file} for every file in the copy (`source()`), made once per process."""
+    global _targets
+    if _targets is None:
+        _targets = {}
+        src = source()
+        for root, dirs, files in os.walk(src):
+            rel = Path(root).relative_to(src)
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for f in files:
+                if f.startswith("."):
+                    continue
+                target = Path(*[_target_name(c) for c in rel.parts], _target_name(f))
+                _targets.setdefault(str(target), []).append(Path(root) / f)
+    return _targets
+
+
+def state_templates_needed(targets=()):
+    """The shared templates a source-state read of the copy (managed, or cat of TARGETS) can run: what the special files reach, plus what
+    each target's own template reaches. None when that cannot be told (a target that is no single source file, or a name not literal)."""
+    src = source()
+    texts = [(src / f).read_text() for f in SPECIAL if (src / f).is_file()]
+    for t in targets:
+        files = target_sources().get(t)
+        if not files or len(files) != 1:
+            return None
+        if files[0].name.endswith(".tmpl"):
+            texts.append(files[0].read_text())
+    need = set()
+    for t in texts:
+        n = templates_needed(src, t)
+        if n is None:
+            return None
+        need |= n
+    return frozenset(need)
+
+
+_parked = {}
+
+
+@contextlib.contextmanager
+def trimmed_templates(need):
+    """For the length of the block, the copy's .chezmoitemplates holds only NEED (hard links to the same files, so the same bytes); the full
+    folder is parked beside the copy and put back after, even on an error. The copy is this process's own (`source()`), and a test process
+    runs its chezmoi calls one at a time, so nothing else reads it meanwhile."""
+    src = source()
+    full, park = src / TEMPLATES, src.parent / "templates-full"
+    if need not in _parked:
+        d = src.parent / ("templates-%d" % len(_parked))
+        d.mkdir()
+        for name in need:
+            (d / name).parent.mkdir(parents=True, exist_ok=True)
+            _link_or_copy(full / name, d / name)
+        _parked[need] = d
+    trimmed = _parked[need]
+    os.rename(full, park)
+    try:
+        os.rename(trimmed, full)
+        try:
+            yield
+        finally:
+            os.rename(full, trimmed)
+    finally:
+        os.rename(park, full)
 
 
 _no_op = None

@@ -151,6 +151,20 @@ class Env:
     def render(self, source):
         return self.chezmoi("execute-template", stdin=(REPO / source).read_text())
 
+    def render_many(self, sources):
+        """{source: render(source)} for templates that render, in one execute-template call (chezmoi_memo.batch_text: each template in
+        its own `with` block, so its variables stay its own, and a marker after each). If the joined call fails, each renders on its own,
+        so a failing template fails exactly as render() would."""
+        texts = [(REPO / src).read_text() for src in sources]
+        text, split = chezmoi_memo.batch_text(texts)
+        try:
+            outs = split(self.chezmoi("execute-template", stdin=text))
+        except AssertionError:
+            outs = None
+        if outs is None:
+            outs = [self.render(src) for src in sources]
+        return dict(zip(sources, outs))
+
     def close(self):
         self._tmp.cleanup()
 
@@ -1438,12 +1452,19 @@ class FleetFilesTest(unittest.TestCase):
     def render(self, env, source):
         return json.loads(env.render("dot_claude/fleet/%s.tmpl" % source))
 
+    def render_seats(self, env, seats):
+        """{seat: its seat file} for SEATS, rendered in one chezmoi call (Env.render_many)."""
+        paths = {seat: "dot_claude/fleet/seat-%s.json.tmpl" % seat for seat in seats}
+        out = env.render_many(list(paths.values()))
+        return {seat: json.loads(out[p]) for seat, p in paths.items()}
+
     def test_every_seat_file_denies_artifact_trims_skills_and_keeps_only_its_list(self):
         for profile in ("personal", "axon-work-computer"):
             env = fleet_env(profile)
             try:
+                files = self.render_seats(env, KEEP)
                 for seat, keep in KEEP.items():
-                    f = self.render(env, "seat-%s.json" % seat)
+                    f = files[seat]
                     # the builder seat also carries its Stop hook (tests/stop-running-jobs) and the lead seat its turn-end Stop hook (tests/lead-turn-end); the coordinator seat carries its auto-compact window
                     # every seat file also names its seat in env (COORDINATOR_SEAT)
                     self.assertEqual(set(f), {"permissions", "syncClaudeAiSkills", "disableBundledSkills", "skillOverrides", "env"} | ({"hooks"} if seat in ("builder", "computer") else set()) | ({"advisorModel"} if seat == "builder" else set()) | ({"model", "modelSettings"} if seat == "scout" else set())
@@ -1471,8 +1492,9 @@ class FleetFilesTest(unittest.TestCase):
         for profile in ("personal", "axon-work-computer"):
             env = fleet_env(profile)
             try:
+                files = self.render_seats(env, sorted(KEEP) + ["homelab-chat"])
                 for seat in sorted(KEEP) + ["homelab-chat"]:
-                    f = self.render(env, "seat-%s.json" % seat)
+                    f = files[seat]
                     self.assertEqual(f["env"], {"COORDINATOR_SEAT": seat}, (profile, seat))
             finally:
                 env.close()
