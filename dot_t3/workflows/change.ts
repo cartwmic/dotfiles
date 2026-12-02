@@ -1,5 +1,5 @@
-// Native T3 workflow: change lifecycle (M6).
-// Orchestrates explore -> dual intent-check -> approval (shared) -> implement -> verify -> dual review -> completion log.
+// Native T3 workflow: change lifecycle (M6, hardened in F1.0).
+// Orchestrates explore -> dual intent-check -> approval (shared) -> isolated worktree -> implement -> verify -> dual review -> completion log.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -18,19 +18,23 @@ const BUILDER_MODEL = { instanceId: "seat-builder", model: "claude-sonnet-5-5" }
 const REVIEWER_OPUS = { instanceId: "seat-reviewer", model: "claude-opus-5-5", options: [{ id: "effort", value: "medium" }] };
 const REVIEWER_NEON = { instanceId: "antigravity", model: "gemini-4-neon", options: [{ id: "thought_level", value: "high" }] };
 
-function appendStageLog(runName: string, stage: string, outcome: string): void {
+function appendStageLog(runName: string, stage: string, outcome: string, durationMs?: number): void {
   fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
-  fs.appendFileSync(
-    LOG_PATH,
-    JSON.stringify({
-      utc: new Date().toISOString(),
-      workflow: "change",
-      run: runName,
-      stage,
-      outcome,
-    }) + "\n",
-    "utf8",
-  );
+  const row: Record<string, unknown> = {
+    utc: new Date().toISOString(),
+    workflow: "change",
+    run: runName,
+    stage,
+    outcome,
+  };
+  if (typeof durationMs === "number") {
+    row.duration_ms = Math.max(0, Math.round(durationMs));
+  }
+  fs.appendFileSync(LOG_PATH, JSON.stringify(row) + "\n", "utf8");
+}
+
+function slugify(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "run";
 }
 
 workflow(
@@ -40,43 +44,71 @@ workflow(
     payload: Schema.Struct({
       name: Schema.String,
       project: Schema.String,
+      projectPath: Schema.optionalKey(Schema.String),
       bar: Schema.Literals(["personal", "shared"]),
       goal: Schema.String,
+      ownerIntent: Schema.optionalKey(Schema.String),
+      branch: Schema.optionalKey(Schema.String),
       verifyCommand: Schema.optionalKey(Schema.String),
     }),
     returns: Schema.Struct({
       name: Schema.String,
       outcome: Schema.String,
+      worktreePath: Schema.String,
+      branch: Schema.String,
       summary: Schema.String,
     }),
   },
   Effect.fn(function* (payload: {
     name: string;
     project: string;
+    projectPath?: string;
     bar: "personal" | "shared";
     goal: string;
+    ownerIntent?: string;
+    branch?: string;
     verifyCommand?: string;
   }) {
+    const repoPath = payload.projectPath || payload.project;
+    const ownerIntentBlock = payload.ownerIntent?.trim()
+      ? `\n\n## Owner Intent (verbatim — takes precedence)\n${payload.ownerIntent.trim()}\n`
+      : "";
+
+    const exploreStart = Date.now();
     const plan = yield* agent("explore-and-intent", {
       project: payload.project,
       model: PLANNER_MODEL,
       title: `Explore: ${payload.name}`,
       brief:
         `Seat: Planner — Sonnet 5.5 high (via Claude Code)\n` +
-        `Bar: ${payload.project} = ${payload.bar}\n\n` +
-        `Explore the repository and produce a concise, verifiable intent (goal, constraints, executable checks) for:\n${payload.goal}`,
+        `Bar: ${payload.project} = ${payload.bar}\n` +
+        `Local repo path: ${repoPath}\n\n` +
+        `Explore the repository and produce a concise, verifiable plan (goal, constraints, files to edit, executable checks) for:\n${payload.goal}` +
+        ownerIntentBlock,
       timeout: "15 minutes",
     });
     const planText = String(plan?.value ?? "").trim();
+    yield* step(
+      "log-explore",
+      { returns: Schema.Struct({ ok: Schema.Boolean }) },
+      Effect.gen(function* () {
+        appendStageLog(payload.name, "explore-and-intent", "completed", Date.now() - exploreStart);
+        return { ok: true };
+      }),
+    );
 
-    // Dual fresh-context intent check (Opus 5.5 + Gemini 4 Neon)
+    // Dual fresh-context intent check (Opus 5.5 + Gemini 4 Neon) against Owner Intent verbatim
+    const intentCheckStart = Date.now();
+    const intentCheckPrompt =
+      `Review this plan against the goal (${payload.goal}) and Owner Intent below for missing requirements, edge cases, and weak checks:\n` +
+      ownerIntentBlock +
+      `\n## Proposed Plan\n${planText}`;
+
     const opusIntent = yield* agent("intent-check-opus", {
       project: payload.project,
       model: REVIEWER_OPUS,
       title: `Intent check (Opus): ${payload.name}`,
-      brief:
-        `Seat: Reviewer — Opus 5.5 medium (via Claude Code)\nBar: ${payload.project} = ${payload.bar}\n\n` +
-        `Review this intent against goal (${payload.goal}) for missing requirements, edge cases, and weak checks:\n\n${planText}`,
+      brief: `Seat: Reviewer — Opus 5.5 medium (via Claude Code)\nBar: ${payload.project} = ${payload.bar}\n\n${intentCheckPrompt}`,
       timeout: "10 minutes",
     });
 
@@ -84,13 +116,21 @@ workflow(
       project: payload.project,
       model: REVIEWER_NEON,
       title: `Intent check (Neon): ${payload.name}`,
-      brief:
-        `Seat: Reviewer — Gemini 4 Neon (high)\nBar: ${payload.project} = ${payload.bar}\n\n` +
-        `Review this intent against goal (${payload.goal}) for missing requirements, edge cases, and weak checks:\n\n${planText}`,
+      brief: `Seat: Reviewer — Gemini 4 Neon (high)\nBar: ${payload.project} = ${payload.bar}\n\n${intentCheckPrompt}`,
       timeout: "10 minutes",
     });
 
+    yield* step(
+      "log-intent-check",
+      { returns: Schema.Struct({ ok: Schema.Boolean }) },
+      Effect.gen(function* () {
+        appendStageLog(payload.name, "intent-check", "completed", Date.now() - intentCheckStart);
+        return { ok: true };
+      }),
+    );
+
     if (payload.bar === "shared") {
+      const approvalStart = Date.now();
       const approvalOpt = yield* ask("approve-intent", {
         title: `Approve shared-bar intent for "${payload.name}"?`,
         choices: [
@@ -104,27 +144,107 @@ workflow(
           "log-rejected",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendStageLog(payload.name, "intent-approval", `rejected:${choice}`);
+            appendStageLog(payload.name, "intent-approval", `rejected:${choice}`, Date.now() - approvalStart);
             return { ok: true };
           }),
         );
-        return { name: payload.name, outcome: `rejected:${choice}`, summary: "Intent not approved by owner." };
+        return {
+          name: payload.name,
+          outcome: `rejected:${choice}`,
+          worktreePath: "",
+          branch: "",
+          summary: "Intent not approved by owner.",
+        };
       }
+      yield* step(
+        "log-approved",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendStageLog(payload.name, "intent-approval", "approved", Date.now() - approvalStart);
+          return { ok: true };
+        }),
+      );
     }
 
-    const impl = yield* agent("implement", {
+    // Create an isolated git worktree so main is never edited in-place.
+    const wt = yield* step(
+      "prepare-worktree",
+      {
+        returns: Schema.Struct({
+          ok: Schema.Boolean,
+          worktreePath: Schema.String,
+          branch: Schema.String,
+          detail: Schema.String,
+        }),
+      },
+      Effect.gen(function* () {
+        const t0 = Date.now();
+        const slug = slugify(payload.name);
+        const branch = payload.branch?.trim() || `change/${slug}`;
+        const worktreePath = path.join(os.tmpdir(), `t3-change-${slug}-${Date.now()}`);
+        try {
+          execFileSync("git", ["-C", repoPath, "rev-parse", "--git-dir"], {
+            encoding: "utf8",
+            timeout: 10_000,
+          });
+        } catch {
+          appendStageLog(payload.name, "prepare-worktree", "no-git-repo", Date.now() - t0);
+          return { ok: false, worktreePath: repoPath, branch: "", detail: "not a git repo" };
+        }
+        let baseRef = "HEAD";
+        try {
+          execFileSync("git", ["-C", repoPath, "rev-parse", "--verify", "origin/main"], {
+            encoding: "utf8",
+            timeout: 10_000,
+          });
+          baseRef = "origin/main";
+        } catch {
+          baseRef = "HEAD";
+        }
+        try {
+          execFileSync("git", ["-C", repoPath, "worktree", "add", "-B", branch, worktreePath, baseRef], {
+            encoding: "utf8",
+            timeout: 30_000,
+          });
+          appendStageLog(payload.name, "prepare-worktree", "created", Date.now() - t0);
+          return { ok: true, worktreePath, branch, detail: `created from ${baseRef}` };
+        } catch (err) {
+          appendStageLog(payload.name, "prepare-worktree", "failed", Date.now() - t0);
+          return { ok: false, worktreePath: repoPath, branch, detail: String(err).slice(0, 240) };
+        }
+      }),
+    );
+
+    const workDir = wt.worktreePath || repoPath;
+    const implStart = Date.now();
+    const implOpts: Record<string, unknown> = {
       project: payload.project,
       model: BUILDER_MODEL,
       title: `Implement: ${payload.name}`,
       brief:
-        `Seat: Builder — Sonnet 5.5 high (via Claude Code)\nBar: ${payload.project} = ${payload.bar}\n\n` +
-        `Goal:\n${payload.goal}\n\n` +
-        `Approved intent:\n${planText}\n\n` +
+        `Seat: Builder — Sonnet 5.5 high (via Claude Code)\nBar: ${payload.project} = ${payload.bar}\n` +
+        `Isolated worktree: ${workDir}${wt.branch ? ` (branch ${wt.branch})` : ""}\n\n` +
+        `Edit files ONLY inside ${workDir}. Do not touch main directly.\n\n` +
+        `Goal:\n${payload.goal}` +
+        ownerIntentBlock +
+        `\nApproved plan:\n${planText}\n\n` +
         `Address these intent-check notes and run all verification checks:\n` +
         `Opus: ${String(opusIntent?.value ?? "").slice(0, 1500)}\n` +
         `Neon: ${String(neonIntent?.value ?? "").slice(0, 1500)}`,
       timeout: "30 minutes",
-    });
+    };
+    if (wt.ok && wt.branch) {
+      implOpts.workspace = { type: "existing_worktree", worktreePath: workDir, branch: wt.branch };
+    }
+    const impl = yield* agent("implement", implOpts);
+    yield* step(
+      "log-implement",
+      { returns: Schema.Struct({ ok: Schema.Boolean }) },
+      Effect.gen(function* () {
+        appendStageLog(payload.name, "implement", "completed", Date.now() - implStart);
+        return { ok: true };
+      }),
+    );
 
     const verify = yield* step(
       "verify-change",
@@ -136,9 +256,10 @@ workflow(
         }),
       },
       Effect.gen(function* () {
+        const t0 = Date.now();
         let diffStat = "";
         try {
-          diffStat = execFileSync("git", ["-C", payload.project, "diff", "--stat", "origin/main...HEAD"], {
+          diffStat = execFileSync("git", ["-C", workDir, "diff", "--stat", "origin/main...HEAD"], {
             encoding: "utf8",
             timeout: 10_000,
           }).trim();
@@ -147,7 +268,7 @@ workflow(
         }
         if (!diffStat) {
           try {
-            diffStat = execFileSync("git", ["-C", payload.project, "diff", "--stat", "HEAD"], {
+            diffStat = execFileSync("git", ["-C", workDir, "diff", "--stat", "HEAD"], {
               encoding: "utf8",
               timeout: 10_000,
             }).trim();
@@ -158,29 +279,37 @@ workflow(
         if (payload.verifyCommand) {
           try {
             execFileSync("sh", ["-c", payload.verifyCommand], {
-              cwd: payload.project,
+              cwd: workDir,
               encoding: "utf8",
               timeout: 120_000,
             });
           } catch (err) {
-            appendStageLog(payload.name, "verify", "failed");
+            appendStageLog(payload.name, "verify", "failed", Date.now() - t0);
             return { ok: false, diffStat, detail: String(err).slice(0, 240) };
           }
         }
-        appendStageLog(payload.name, "verify", "passed");
+        appendStageLog(payload.name, "verify", "passed", Date.now() - t0);
         return { ok: true, diffStat, detail: "passed" };
       }),
     );
 
     if (!verify.ok) {
-      return { name: payload.name, outcome: "verify-failed", summary: verify.detail };
+      return {
+        name: payload.name,
+        outcome: "verify-failed",
+        worktreePath: workDir,
+        branch: wt.branch,
+        summary: verify.detail,
+      };
     }
 
-    // Dual fresh-context diff review (Opus 5.5 + Gemini 4 Neon)
+    // Dual fresh-context diff review (Opus 5.5 + Gemini 4 Neon) against Owner Intent verbatim
+    const reviewStart = Date.now();
     const reviewPrompt =
       `Goal: ${payload.goal}\n` +
-      `Diff stat in ${payload.project}:\n${verify.diffStat}\n\n` +
-      `Inspect the git diff in ${payload.project} against the goal and design-principles.md. ` +
+      ownerIntentBlock +
+      `\nDiff stat in worktree ${workDir}:\n${verify.diffStat}\n\n` +
+      `Inspect the git diff in ${workDir} against the goal, Owner Intent above, and design-principles.md. ` +
       `Do not edit files. Begin your reply with VERDICT: PASS or VERDICT: FAIL.`;
 
     const opusReview = yield* agent("diff-review-opus", {
@@ -209,15 +338,17 @@ workflow(
       "record-completion",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
+        appendStageLog(payload.name, "diff-review", finalOutcome, Date.now() - reviewStart);
         appendStageLog(payload.name, "end", finalOutcome);
         return { ok: true };
       }),
     );
 
     const summary =
-      `Impl: ${String(impl?.value ?? "").slice(0, 200)} | ` +
-      `Opus: ${opusText.slice(0, 200)} | ` +
-      `Neon: ${neonText.slice(0, 200)}`;
-    return { name: payload.name, outcome: finalOutcome, summary };
+      `Worktree: ${workDir} (${wt.branch}) | ` +
+      `Impl: ${String(impl?.value ?? "").slice(0, 180)} | ` +
+      `Opus: ${opusText.slice(0, 180)} | ` +
+      `Neon: ${neonText.slice(0, 180)}`;
+    return { name: payload.name, outcome: finalOutcome, worktreePath: workDir, branch: wt.branch, summary };
   }),
 );

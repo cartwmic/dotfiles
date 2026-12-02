@@ -104,6 +104,7 @@ function runEffectSync(eff) {
   return next.value;
 }
 
+const agentCalls = [];
 const T3 = {
   workflow: (name, opts, body) => {
     if (typeof body !== 'function') throw new Error(`${name}: workflow body must be Effect.fn`);
@@ -141,6 +142,13 @@ const T3 = {
         }
       }
     }
+    if (opts.workspace !== undefined) {
+      const ws = opts.workspace;
+      if (!ws || typeof ws !== 'object' || ws.type !== 'existing_worktree' || typeof ws.worktreePath !== 'string' || !ws.worktreePath.trim()) {
+        throw new Error(`agent(${name}) workspace must be { type: 'existing_worktree', worktreePath, branch? }, got ${JSON.stringify(ws)}`);
+      }
+    }
+    agentCalls.push({ name, opts });
     return mkYieldable(() => ({ value: 'VERDICT: PASS', thread: { id: 't-1' } }));
   },
   ask: (_name, _opts) => mkYieldable(() => Option.some({ choice: 'approve' })),
@@ -177,12 +185,12 @@ const catchupMod = loadTs(path.join(wfDir, 'workstream-catchup.ts'));
 loadTs(path.join(wfDir, 'change.ts'));
 
 // 1. Verify JS isScheduleEnabledInText works for EVERY scheduled workflow including last entry (watchdog-hourly)
+// Active schedules in F1.0: steward-budget, steward-homelab, watchdog-hourly.
+// Disabled unasked-for stewards in F1.0: steward-email, steward-backups, steward-security, steward-dotfiles-hygiene.
 const approvalsRaw = fs.readFileSync(approvalsPath, 'utf8');
-const expected = [
-  'steward-budget', 'steward-email', 'steward-homelab', 'steward-backups',
-  'steward-security', 'steward-dotfiles-hygiene', 'watchdog-hourly'
-];
-for (const name of expected) {
+const enabledExpected = ['steward-budget', 'steward-homelab', 'watchdog-hourly'];
+const disabledExpected = ['steward-email', 'steward-backups', 'steward-security', 'steward-dotfiles-hygiene'];
+for (const name of enabledExpected) {
   if (!stewardsMod.isScheduleEnabledInText(approvalsRaw, name)) {
     throw new Error(`isScheduleEnabledInText returned false for enabled entry: ${name}`);
   }
@@ -192,6 +200,18 @@ for (const name of expected) {
   );
   if (stewardsMod.isScheduleEnabledInText(disabled, name)) {
     throw new Error(`isScheduleEnabledInText returned true for disabled entry: ${name}`);
+  }
+}
+for (const name of disabledExpected) {
+  if (stewardsMod.isScheduleEnabledInText(approvalsRaw, name)) {
+    throw new Error(`isScheduleEnabledInText returned true for F1.0-disabled entry: ${name}`);
+  }
+  const reenabled = approvalsRaw.replace(
+    new RegExp(`(  ${name}:\\n[\\s\\S]*?enabled:\\s*)false`),
+    '$1true'
+  );
+  if (!stewardsMod.isScheduleEnabledInText(reenabled, name)) {
+    throw new Error(`isScheduleEnabledInText returned false for re-enabled entry: ${name}`);
   }
 }
 
@@ -211,9 +231,48 @@ if (stewardRes.outcome !== 'healthy' && stewardRes.outcome !== 'flagged') {
 }
 
 const changeWf = registered.find((w) => w.name === 'change');
-const changeRes = runEffectSync(changeWf.body({ name: 't', project: '/tmp', bar: 'shared', goal: 'test goal' }));
+const { execFileSync } = require('node:child_process');
+const tmpRepo = path.join(tmpRoot, 'repo');
+fs.mkdirSync(tmpRepo, { recursive: true });
+execFileSync('git', ['-C', tmpRepo, 'init', '-b', 'main'], { stdio: 'ignore' });
+execFileSync('git', ['-C', tmpRepo, 'config', 'user.email', 't@example.com'], { stdio: 'ignore' });
+execFileSync('git', ['-C', tmpRepo, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
+fs.writeFileSync(path.join(tmpRepo, 'README.md'), 'hi\n', 'utf8');
+execFileSync('git', ['-C', tmpRepo, 'add', 'README.md'], { stdio: 'ignore' });
+execFileSync('git', ['-C', tmpRepo, 'commit', '-m', 'init'], { stdio: 'ignore' });
+
+const sentinelIntent = 'OWNER-INTENT-VERBATIM-SENTINEL-F1-0';
+const changeRes = runEffectSync(changeWf.body({
+  name: 'f1-test',
+  project: '/registered/mac/path',
+  projectPath: tmpRepo,
+  bar: 'shared',
+  goal: 'test goal',
+  ownerIntent: sentinelIntent,
+}));
 if (changeRes.outcome !== 'completed') {
   throw new Error(`change workflow failed under strict mock: ${JSON.stringify(changeRes)}`);
+}
+if (!changeRes.worktreePath || !changeRes.worktreePath.includes('t3-change-f1-test-')) {
+  throw new Error(`change workflow did not create isolated worktree: ${JSON.stringify(changeRes)}`);
+}
+try {
+  execFileSync('git', ['-C', tmpRepo, 'worktree', 'remove', '--force', changeRes.worktreePath], { stdio: 'ignore' });
+} catch {}
+for (const stage of ['explore-and-intent', 'intent-check-opus', 'intent-check-neon', 'implement', 'diff-review-opus', 'diff-review-neon']) {
+  const call = agentCalls.find((c) => c.name === stage);
+  if (!call || !String(call.opts.brief || '').includes(sentinelIntent)) {
+    throw new Error(`change stage ${stage} did not receive ownerIntent verbatim`);
+  }
+}
+const implCall = agentCalls.find((c) => c.name === 'implement');
+if (!implCall.opts.workspace || implCall.opts.workspace.type !== 'existing_worktree') {
+  throw new Error(`implement did not receive existing_worktree workspace: ${JSON.stringify(implCall.opts.workspace)}`);
+}
+const logLines = fs.readFileSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+const changeDurationRow = logLines.find((r) => r.workflow === 'change' && typeof r.duration_ms === 'number');
+if (!changeDurationRow) {
+  throw new Error('change workflow did not log duration_ms to workflows.jsonl');
 }
 
 // Execute merge-gate with Option.none() timeout -> must NOT merge
