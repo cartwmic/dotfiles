@@ -74,7 +74,7 @@ class OpenRouterDecisionAdapter:
                 "state": {"text": text},
                 "questions": {
                     "q1": {
-                        "type": "bool",
+                        "type": "noul",
                         "instructions": question,
                         "criteria": {
                             "true": "yes, the condition holds",

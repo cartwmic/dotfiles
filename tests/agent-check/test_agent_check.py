@@ -54,7 +54,7 @@ class _StubHandler(BaseHTTPRequestHandler):
         # Strict OpenRouter TypeSafe System One wire-format check
         assert isinstance(body.get("state"), dict) and "text" in body["state"], f"bad state: {body}"
         q1 = body["questions"]["q1"]
-        assert q1.get("type") == "bool" and "instructions" in q1, f"bad question: {q1}"
+        assert q1.get("type") == "noul" and "instructions" in q1, f"bad question: {q1}"
         text = body["state"]["text"]
         question = q1["instructions"]
         if "factual claim" in question:

@@ -26,7 +26,7 @@ Standalone personal-only CLI (`~/.local/bin/agent-check`) and layered Python std
     "state": {"text": "<text>"},
     "questions": {
       "q1": {
-        "type": "bool",
+        "type": "noul",
         "instructions": "<question>",
         "criteria": {"true": "yes, the condition holds", "false": "no, the condition does not hold"}
       }
