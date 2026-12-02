@@ -1,4 +1,4 @@
-diff --git adot_t3/private_userdata/modify_settings.json.tmpl bdot_t3/private_userdata/modify_settings.json.tmpl
+diff --git a/dot_t3/private_userdata/modify_settings.json.tmpl b/dot_t3/private_userdata/modify_settings.json.tmpl
 index 442e827..d6b71a2 100644
 --- a/dot_t3/private_userdata/modify_settings.json.tmpl
 +++ b/dot_t3/private_userdata/modify_settings.json.tmpl

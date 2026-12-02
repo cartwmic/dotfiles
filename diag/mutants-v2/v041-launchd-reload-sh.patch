@@ -1,4 +1,4 @@
-diff --git adot_local/share/launchd-reload/launchd_reload.sh bdot_local/share/launchd-reload/launchd_reload.sh
+diff --git a/dot_local/share/launchd-reload/launchd_reload.sh b/dot_local/share/launchd-reload/launchd_reload.sh
 index ef4611f..7459af8 100644
 --- a/dot_local/share/launchd-reload/launchd_reload.sh
 +++ b/dot_local/share/launchd-reload/launchd_reload.sh

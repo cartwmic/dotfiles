@@ -1,7 +1,5 @@
-diff --git adot_local/bin/executable_agent-browse-setup bdot_local/bin/executable_agent-browse-setup
-old mode 100755
-new mode 100644
-index be833b6..2ff45c3
+diff --git a/dot_local/bin/executable_agent-browse-setup b/dot_local/bin/executable_agent-browse-setup
+index be833b6..2ff45c3 100755
 --- a/dot_local/bin/executable_agent-browse-setup
 +++ b/dot_local/bin/executable_agent-browse-setup
 @@ -63,7 +63,7 @@ connected() { browse status --json 2>/dev/null | python3 -c 'import json, sys; s

@@ -1,7 +1,5 @@
-diff --git adot_local/user_scripts/executable_apply_harness_config.sh bdot_local/user_scripts/executable_apply_harness_config.sh
-old mode 100755
-new mode 100644
-index 18b75ff..d26c39b
+diff --git a/dot_local/user_scripts/executable_apply_harness_config.sh b/dot_local/user_scripts/executable_apply_harness_config.sh
+index 18b75ff..d26c39b 100755
 --- a/dot_local/user_scripts/executable_apply_harness_config.sh
 +++ b/dot_local/user_scripts/executable_apply_harness_config.sh
 @@ -106,7 +106,7 @@ canonical = json.loads(mcp_file.read_text())

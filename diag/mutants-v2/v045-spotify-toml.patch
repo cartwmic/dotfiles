@@ -1,4 +1,4 @@
-diff --git adot_config/mise/conf.d/spotify.toml bdot_config/mise/conf.d/spotify.toml
+diff --git a/dot_config/mise/conf.d/spotify.toml b/dot_config/mise/conf.d/spotify.toml
 index b3796f1..147ca4c 100644
 --- a/dot_config/mise/conf.d/spotify.toml
 +++ b/dot_config/mise/conf.d/spotify.toml

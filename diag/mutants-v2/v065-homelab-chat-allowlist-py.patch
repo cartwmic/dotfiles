@@ -1,4 +1,4 @@
-diff --git adot_local/share/agent-harness/hooks/homelab_chat_allowlist.py bdot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
+diff --git a/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py b/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
 index 1570acf..dcd6841 100644
 --- a/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py
 +++ b/dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py

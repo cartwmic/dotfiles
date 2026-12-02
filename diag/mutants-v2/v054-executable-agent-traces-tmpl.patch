@@ -1,4 +1,4 @@
-diff --git adot_local/bin/executable_agent-traces.tmpl bdot_local/bin/executable_agent-traces.tmpl
+diff --git a/dot_local/bin/executable_agent-traces.tmpl b/dot_local/bin/executable_agent-traces.tmpl
 index 8b0619e..5ea29a4 100644
 --- a/dot_local/bin/executable_agent-traces.tmpl
 +++ b/dot_local/bin/executable_agent-traces.tmpl

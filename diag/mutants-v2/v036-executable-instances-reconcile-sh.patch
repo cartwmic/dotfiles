@@ -1,7 +1,5 @@
-diff --git adot_local/user_scripts/executable_instances_reconcile.sh bdot_local/user_scripts/executable_instances_reconcile.sh
-old mode 100755
-new mode 100644
-index 4fde35d..23912c2
+diff --git a/dot_local/user_scripts/executable_instances_reconcile.sh b/dot_local/user_scripts/executable_instances_reconcile.sh
+index 4fde35d..23912c2 100755
 --- a/dot_local/user_scripts/executable_instances_reconcile.sh
 +++ b/dot_local/user_scripts/executable_instances_reconcile.sh
 @@ -66,7 +66,7 @@ have() { # have TOOL: found on the daemon's PATH (the unit's PATH: per-instance

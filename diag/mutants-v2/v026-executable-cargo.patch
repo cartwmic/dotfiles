@@ -1,7 +1,5 @@
-diff --git adot_local/share/agent-scratch/bin/executable_cargo bdot_local/share/agent-scratch/bin/executable_cargo
-old mode 100755
-new mode 100644
-index 7ca6e61..a8cd3b0
+diff --git a/dot_local/share/agent-scratch/bin/executable_cargo b/dot_local/share/agent-scratch/bin/executable_cargo
+index 7ca6e61..a8cd3b0 100755
 --- a/dot_local/share/agent-scratch/bin/executable_cargo
 +++ b/dot_local/share/agent-scratch/bin/executable_cargo
 @@ -20,7 +20,7 @@ for d in $PATH; do

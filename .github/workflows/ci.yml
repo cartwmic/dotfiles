@@ -201,7 +201,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0]
+        shard: [0, 1, 2, 3]
     needs: plan
     if: ${{ !cancelled() && needs.plan.outputs.run == '' }}
     steps:
@@ -229,12 +229,6 @@ jobs:
           echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
       # The pool below names its commands by file and class; a test added later that no command names would not run on macOS. This loads every test id
       # of the pooled suites (runs none) and fails on one that no command selects, or that two do.
-      - name: DIAG probe, do exported bash functions reach a script run as sh (macOS bash 3.2)?
-        run: |
-          /bin/sh --version | head -1
-          printf '%s\n' 'echo "direct: $(fakecmd a b)"' '( fakecmd subshell )' 'sh -c "fakecmd nested-sh"' 'command -v fakecmd' 'echo "type: $(type fakecmd | head -1)"' > "$RUNNER_TEMP/probe.sh"
-          bash -c 'fakecmd() { echo "fake $*"; }; export -f fakecmd; env | grep -a -i "func.*fakecmd" | head -2; sh "$RUNNER_TEMP/probe.sh"'
-          python3 -c "import subprocess,os; env=dict(os.environ, **{k:v for k,v in (l.split('=',1) for l in subprocess.run(['bash','-c','fakecmd() { echo fake \$*; }; export -f fakecmd; env'],capture_output=True,text=True).stdout.splitlines() if '=' in l and 'fakecmd' in l)}); print(subprocess.run(['sh', os.environ['RUNNER_TEMP']+'/probe.sh'],env=env,capture_output=True,text=True))"
       - name: DIAG mutant sample v2, baseline kills (today's suites; one suite folder per mutant)
         env:
           GOMAXPROCS: 1
@@ -244,7 +238,7 @@ jobs:
           HOLDOUT_OUT: ${{ runner.temp }}/kills-${{ matrix.shard }}.txt
           HOLDOUT_SCRATCH: ${{ runner.temp }}/mut
         run: |
-          ids=$(awk -F'\t' '$3=="tests/agent-browser" {print $1}' diag/mutants-v2/index.tsv)
+          ids=$(awk -F'\t' -v s=${{ matrix.shard }} '(NR-1)%4==s {print $1}' diag/mutants-v2/index.tsv)
           bash diag/mutants-v2/run.sh $ids | tee "$RUNNER_TEMP/kills-log-${{ matrix.shard }}.txt"
       - name: DIAG control, every suite of this shard's mutants once with no mutant (a failure here makes its kills suspect)
         if: ${{ !cancelled() }}
@@ -252,7 +246,7 @@ jobs:
           GOMAXPROCS: 1
           GOGC: 400
         run: |
-          for s in tests/agent-browser tests/agent-browser; do
+          for s in $(awk -F'\t' -v s=${{ matrix.shard }} '(NR-1)%4==s {print $3}' diag/mutants-v2/index.tsv | sort -u); do
             python3 -m unittest discover -s "$s" >"$RUNNER_TEMP/control-$(echo $s | tr / _).log" 2>&1 && echo "CONTROL ok $s" || { echo "CONTROL FAILED $s"; grep -E "^(FAIL|ERROR):"  "$RUNNER_TEMP/control-$(echo $s | tr / _).log"; }
           done | tee "$RUNNER_TEMP/control-${{ matrix.shard }}.txt"
       - uses: actions/upload-artifact@v7

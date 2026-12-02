@@ -1,7 +1,5 @@
-diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
-old mode 100755
-new mode 100644
-index bf70871..45a533a
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..45a533a 100755
 --- a/docs/work-mac/work-mac-instances.sh
 +++ b/docs/work-mac/work-mac-instances.sh
 @@ -440,7 +440,6 @@ if [ "$CMP" = path ] && [ -z "$EXTRA" ]; then

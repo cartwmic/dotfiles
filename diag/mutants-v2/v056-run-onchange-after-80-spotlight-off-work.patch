@@ -1,7 +1,5 @@
-diff --git arun_onchange_after_80_spotlight_off_workshop.sh brun_onchange_after_80_spotlight_off_workshop.sh
-old mode 100755
-new mode 100644
-index dae16ef..cdba15c
+diff --git a/run_onchange_after_80_spotlight_off_workshop.sh b/run_onchange_after_80_spotlight_off_workshop.sh
+index dae16ef..cdba15c 100755
 --- a/run_onchange_after_80_spotlight_off_workshop.sh
 +++ b/run_onchange_after_80_spotlight_off_workshop.sh
 @@ -22,4 +22,3 @@ if enabled; then

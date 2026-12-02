@@ -1,4 +1,4 @@
-diff --git arun_after_75_instances_reconcile.sh.tmpl brun_after_75_instances_reconcile.sh.tmpl
+diff --git a/run_after_75_instances_reconcile.sh.tmpl b/run_after_75_instances_reconcile.sh.tmpl
 index 015cb0f..9610a7d 100644
 --- a/run_after_75_instances_reconcile.sh.tmpl
 +++ b/run_after_75_instances_reconcile.sh.tmpl

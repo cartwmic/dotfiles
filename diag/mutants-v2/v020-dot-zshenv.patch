@@ -1,4 +1,4 @@
-diff --git adot_zshenv bdot_zshenv
+diff --git a/dot_zshenv b/dot_zshenv
 index d92b7d5..552b79b 100644
 --- a/dot_zshenv
 +++ b/dot_zshenv

@@ -1,7 +1,5 @@
-diff --git arun_once_after_69_retire_research_mise_install.sh brun_once_after_69_retire_research_mise_install.sh
-old mode 100755
-new mode 100644
-index b0b3e4c..a77992e
+diff --git a/run_once_after_69_retire_research_mise_install.sh b/run_once_after_69_retire_research_mise_install.sh
+index b0b3e4c..a77992e 100755
 --- a/run_once_after_69_retire_research_mise_install.sh
 +++ b/run_once_after_69_retire_research_mise_install.sh
 @@ -33,7 +33,7 @@ done

@@ -1,4 +1,4 @@
-diff --git adot_config/mise/config.toml bdot_config/mise/config.toml
+diff --git a/dot_config/mise/config.toml b/dot_config/mise/config.toml
 index 96115e4..d64dc10 100644
 --- a/dot_config/mise/config.toml
 +++ b/dot_config/mise/config.toml

@@ -1,4 +1,4 @@
-diff --git aLibrary/Preferences/pnpm/config.yaml bLibrary/Preferences/pnpm/config.yaml
+diff --git a/Library/Preferences/pnpm/config.yaml b/Library/Preferences/pnpm/config.yaml
 index 89d375f..e69de29 100644
 --- a/Library/Preferences/pnpm/config.yaml
 +++ b/Library/Preferences/pnpm/config.yaml

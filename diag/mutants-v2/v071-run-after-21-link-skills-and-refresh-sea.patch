@@ -1,7 +1,5 @@
-diff --git arun_after_21_link_skills_and_refresh_seat_files.sh brun_after_21_link_skills_and_refresh_seat_files.sh
-old mode 100755
-new mode 100644
-index 7349b82..0c68cdc
+diff --git a/run_after_21_link_skills_and_refresh_seat_files.sh b/run_after_21_link_skills_and_refresh_seat_files.sh
+index 7349b82..0c68cdc 100755
 --- a/run_after_21_link_skills_and_refresh_seat_files.sh
 +++ b/run_after_21_link_skills_and_refresh_seat_files.sh
 @@ -21,7 +21,7 @@ fi

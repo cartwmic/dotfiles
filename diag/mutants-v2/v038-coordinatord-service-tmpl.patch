@@ -1,4 +1,4 @@
-diff --git adot_local/share/instances/systemd/coordinatord.service.tmpl bdot_local/share/instances/systemd/coordinatord.service.tmpl
+diff --git a/dot_local/share/instances/systemd/coordinatord.service.tmpl b/dot_local/share/instances/systemd/coordinatord.service.tmpl
 index 85d33bf..617351a 100644
 --- a/dot_local/share/instances/systemd/coordinatord.service.tmpl
 +++ b/dot_local/share/instances/systemd/coordinatord.service.tmpl

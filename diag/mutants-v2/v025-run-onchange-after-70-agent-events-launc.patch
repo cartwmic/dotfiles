@@ -1,4 +1,4 @@
-diff --git arun_onchange_after_70_agent_events_launchd.sh.tmpl brun_onchange_after_70_agent_events_launchd.sh.tmpl
+diff --git a/run_onchange_after_70_agent_events_launchd.sh.tmpl b/run_onchange_after_70_agent_events_launchd.sh.tmpl
 index c3824ae..b1c2990 100644
 --- a/run_onchange_after_70_agent_events_launchd.sh.tmpl
 +++ b/run_onchange_after_70_agent_events_launchd.sh.tmpl

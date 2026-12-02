@@ -1,7 +1,5 @@
-diff --git adot_local/bin/executable_agent-chrome bdot_local/bin/executable_agent-chrome
-old mode 100755
-new mode 100644
-index 898f7c9..225f47f
+diff --git a/dot_local/bin/executable_agent-chrome b/dot_local/bin/executable_agent-chrome
+index 898f7c9..225f47f 100755
 --- a/dot_local/bin/executable_agent-chrome
 +++ b/dot_local/bin/executable_agent-chrome
 @@ -187,7 +187,7 @@ for t in json.load(sys.stdin):

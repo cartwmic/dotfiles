@@ -1,4 +1,4 @@
-diff --git adot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md bdot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md
+diff --git a/dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md b/dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md
 index b671b51..23b7af0 100644
 --- a/dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md
 +++ b/dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md

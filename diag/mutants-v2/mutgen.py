@@ -8,6 +8,7 @@ repo root) and OUTDIR/index.tsv in the holdout's format: id, file, suite, what c
 import collections
 import random
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -126,9 +127,10 @@ def main():
                 scratch = out / ".work" / mid / f
                 scratch.parent.mkdir(parents=True)
                 scratch.write_text("\n".join(lines))
+                shutil.copymode(repo / f, scratch)  # same mode: a patch that also drops the exec bit kills by "permission denied" (first sample)
                 d = subprocess.run(["git", "diff", "--no-index", "--", str(repo / f), str(scratch)], capture_output=True, text=True).stdout
                 d = d.replace(str(repo) + "/", "").replace(str(out / ".work" / mid) + "/", "")
-                d = re.sub(r"^diff --git a/\S+ b/\S+", "diff --git a/%s b/%s" % (f, f), d, flags=re.M)
+                d = re.sub(r"^diff --git \S+ \S+", "diff --git a/%s b/%s" % (f, f), d, flags=re.M)
                 d = re.sub(r"^--- \S+", "--- a/" + f, d, flags=re.M)
                 d = re.sub(r"^\+\+\+ \S+", "+++ b/" + f, d, flags=re.M)
                 slug = re.sub(r"[^a-z0-9]+", "-", Path(f).name.lower()).strip("-")[:40]

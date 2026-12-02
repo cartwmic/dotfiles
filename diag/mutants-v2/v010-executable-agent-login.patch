@@ -1,7 +1,5 @@
-diff --git adot_local/bin/executable_agent-login bdot_local/bin/executable_agent-login
-old mode 100755
-new mode 100644
-index 07e99ef..9982dbf
+diff --git a/dot_local/bin/executable_agent-login b/dot_local/bin/executable_agent-login
+index 07e99ef..9982dbf 100755
 --- a/dot_local/bin/executable_agent-login
 +++ b/dot_local/bin/executable_agent-login
 @@ -16,7 +16,6 @@

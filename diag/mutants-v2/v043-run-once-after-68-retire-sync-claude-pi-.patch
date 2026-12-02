@@ -1,7 +1,5 @@
-diff --git arun_once_after_68_retire_sync_claude_pi_auth_launchd.sh brun_once_after_68_retire_sync_claude_pi_auth_launchd.sh
-old mode 100755
-new mode 100644
-index 83dc0fb..2c98afd
+diff --git a/run_once_after_68_retire_sync_claude_pi_auth_launchd.sh b/run_once_after_68_retire_sync_claude_pi_auth_launchd.sh
+index 83dc0fb..2c98afd 100755
 --- a/run_once_after_68_retire_sync_claude_pi_auth_launchd.sh
 +++ b/run_once_after_68_retire_sync_claude_pi_auth_launchd.sh
 @@ -13,7 +13,7 @@ uid=$(id -u)

@@ -1,7 +1,5 @@
-diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
-old mode 100755
-new mode 100644
-index bf70871..43d9547
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..43d9547 100755
 --- a/docs/work-mac/work-mac-instances.sh
 +++ b/docs/work-mac/work-mac-instances.sh
 @@ -523,7 +523,7 @@ chezmoi apply --no-tty -P --recursive=false "$T_UNIT" "$T_SCRIPT" "$T_WRAPPER" >

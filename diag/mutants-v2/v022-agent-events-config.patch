@@ -1,4 +1,4 @@
-diff --git a.chezmoitemplates/agent_events_config b.chezmoitemplates/agent_events_config
+diff --git a/.chezmoitemplates/agent_events_config b/.chezmoitemplates/agent_events_config
 index ccb160a..89b121c 100644
 --- a/.chezmoitemplates/agent_events_config
 +++ b/.chezmoitemplates/agent_events_config

@@ -1,4 +1,4 @@
-diff --git adot_claude/modify_settings.json.tmpl bdot_claude/modify_settings.json.tmpl
+diff --git a/dot_claude/modify_settings.json.tmpl b/dot_claude/modify_settings.json.tmpl
 index a7a631c..63e019f 100644
 --- a/dot_claude/modify_settings.json.tmpl
 +++ b/dot_claude/modify_settings.json.tmpl

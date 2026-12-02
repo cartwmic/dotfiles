@@ -1,4 +1,4 @@
-diff --git adot_config/agent-scratch/workshop.env bdot_config/agent-scratch/workshop.env
+diff --git a/dot_config/agent-scratch/workshop.env b/dot_config/agent-scratch/workshop.env
 index 29425ef..66c29e3 100644
 --- a/dot_config/agent-scratch/workshop.env
 +++ b/dot_config/agent-scratch/workshop.env

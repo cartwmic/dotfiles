@@ -1,7 +1,5 @@
-diff --git arun_onchange_after_10_mise_bootstrap.sh.tmpl brun_onchange_after_10_mise_bootstrap.sh.tmpl
-old mode 100755
-new mode 100644
-index 2c585f7..478a5fc
+diff --git a/run_onchange_after_10_mise_bootstrap.sh.tmpl b/run_onchange_after_10_mise_bootstrap.sh.tmpl
+index 2c585f7..478a5fc 100755
 --- a/run_onchange_after_10_mise_bootstrap.sh.tmpl
 +++ b/run_onchange_after_10_mise_bootstrap.sh.tmpl
 @@ -56,7 +56,7 @@ token_source=env

@@ -1,4 +1,4 @@
-diff --git adocs/profiles.md bdocs/profiles.md
+diff --git a/docs/profiles.md b/docs/profiles.md
 index d12d98d..f764ba8 100644
 --- a/docs/profiles.md
 +++ b/docs/profiles.md

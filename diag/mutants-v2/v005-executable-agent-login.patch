@@ -1,7 +1,5 @@
-diff --git adot_local/bin/executable_agent-login bdot_local/bin/executable_agent-login
-old mode 100755
-new mode 100644
-index 07e99ef..4b4aa62
+diff --git a/dot_local/bin/executable_agent-login b/dot_local/bin/executable_agent-login
+index 07e99ef..4b4aa62 100755
 --- a/dot_local/bin/executable_agent-login
 +++ b/dot_local/bin/executable_agent-login
 @@ -28,7 +28,6 @@ const RUN_ID = `${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}-${pr

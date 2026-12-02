@@ -1,7 +1,5 @@
-diff --git adot_local/bin/executable_browse bdot_local/bin/executable_browse
-old mode 100755
-new mode 100644
-index b1e192b..510257b
+diff --git a/dot_local/bin/executable_browse b/dot_local/bin/executable_browse
+index b1e192b..510257b 100755
 --- a/dot_local/bin/executable_browse
 +++ b/dot_local/bin/executable_browse
 @@ -16,7 +16,7 @@ if [ -n "${BROWSE_PATH_WRAPPER:-}" ]; then

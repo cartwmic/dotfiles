@@ -1,4 +1,4 @@
-diff --git arun_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl brun_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl
+diff --git a/run_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl b/run_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl
 index 6713143..5458031 100644
 --- a/run_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl
 +++ b/run_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl

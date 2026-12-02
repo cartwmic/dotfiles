@@ -1,7 +1,5 @@
-diff --git adocs/work-mac/work-mac-instances.sh bdocs/work-mac/work-mac-instances.sh
-old mode 100755
-new mode 100644
-index bf70871..d00615a
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..d00615a 100755
 --- a/docs/work-mac/work-mac-instances.sh
 +++ b/docs/work-mac/work-mac-instances.sh
 @@ -359,7 +359,7 @@ write_config() {

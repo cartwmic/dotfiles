@@ -1,4 +1,4 @@
-diff --git adot_codex/modify_private_config.toml.tmpl bdot_codex/modify_private_config.toml.tmpl
+diff --git a/dot_codex/modify_private_config.toml.tmpl b/dot_codex/modify_private_config.toml.tmpl
 index 4f4e51e..fc43de5 100644
 --- a/dot_codex/modify_private_config.toml.tmpl
 +++ b/dot_codex/modify_private_config.toml.tmpl

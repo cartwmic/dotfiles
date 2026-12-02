@@ -1,4 +1,4 @@
-diff --git adot_local/user_scripts/executable_instances_reconcile_systemd.sh bdot_local/user_scripts/executable_instances_reconcile_systemd.sh
+diff --git a/dot_local/user_scripts/executable_instances_reconcile_systemd.sh b/dot_local/user_scripts/executable_instances_reconcile_systemd.sh
 index dede17d..54cb588 100644
 --- a/dot_local/user_scripts/executable_instances_reconcile_systemd.sh
 +++ b/dot_local/user_scripts/executable_instances_reconcile_systemd.sh

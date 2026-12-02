@@ -1,7 +1,5 @@
-diff --git adot_local/bin/executable_agent-events.tmpl bdot_local/bin/executable_agent-events.tmpl
-old mode 100755
-new mode 100644
-index af75eca..8641355
+diff --git a/dot_local/bin/executable_agent-events.tmpl b/dot_local/bin/executable_agent-events.tmpl
+index af75eca..8641355 100755
 --- a/dot_local/bin/executable_agent-events.tmpl
 +++ b/dot_local/bin/executable_agent-events.tmpl
 @@ -10,4 +10,3 @@ case "$0" in
