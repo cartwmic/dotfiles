@@ -1,0 +1,12 @@
+diff --git a/dot_local/bin/executable_agent-login b/dot_local/bin/executable_agent-login
+index 07e99ef..4b4aa62 100755
+--- a/dot_local/bin/executable_agent-login
++++ b/dot_local/bin/executable_agent-login
+@@ -28,7 +28,6 @@ const RUN_ID = `${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}-${pr
+ const START = Date.now();
+ const STATE = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local/state'), 'agent-login');
+ 
+-class Refusal extends Error {}
+ 
+ const seen = { field: '-', host: '-', item: '-' };   // what the log line names; filled in as the run learns it
+ 

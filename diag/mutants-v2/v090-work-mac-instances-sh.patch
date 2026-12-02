@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index 42df712d..e89b714b 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -410,7 +410,7 @@ else
+     [ -z "$DATA_REPO" ] && set -- "$@" 'repo={{ dig "instances" "coordinator" "repo" "" . }}'
+     if [ $# -gt 0 ]; then
+       if tmpls "$@"; then
+-        [ -z "$PROFILE" ] && check_config profile "$WORK_PROFILE" "$(tval profile)"
++        [ -n "$PROFILE" ] && check_config profile "$WORK_PROFILE" "$(tval profile)"
+         [ -z "$DATA_REPO" ] && check_config instances.coordinator.repo "$COORD_REAL" "$(tval repo)"
+       else # the read failed: one read per key, exactly as before (it restores the backup)
+         [ -z "$PROFILE" ] && verify_config profile "$WORK_PROFILE" profile

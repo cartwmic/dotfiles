@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index 42df712d..ece36cc2 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -83,7 +83,7 @@ BACKUP=''; DERIVED_EXTRA=0; LIVE_NOTE=''
+ if [ "$DRY" = 1 ]; then say "work-mac-instances: DRY RUN, nothing is changed"; else say "work-mac-instances: applying"; fi
+ if [ "$ENABLE" = 1 ]; then say "(--enable: step 5 will turn the flag on)"; else say "(no --enable: this script does not change instances.coordinator.enabled; step 5 is not run)"; fi
+ 
+-rp() { (cd "$1" 2>/dev/null && pwd -P); }
++rp() { (cd "$1" 2>/dev/null || pwd -P); }
+ NL='
+ '
+ LIVE=$HOME/Library/LaunchAgents/$UNIT_NAME.plist

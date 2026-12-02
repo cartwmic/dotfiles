@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..6bfd0d3 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -91,7 +91,7 @@ plist_path() { sed -n -e 's|.*<key>PATH</key><string>\(.*\)</string>.*|\1|' -e '
+ plist_wd() { sed -n -e 's|.*<key>WorkingDirectory</key><string>\(.*\)</string>.*|\1|' -e 't p' -e 'd' -e ':p' -e 'p' -e 'q' "$1"; }
+ norm() { sed 's|\(<key>PATH</key><string>\)[^<]*|\1@PATH@|' "$1"; }
+ # Values taken from the live unit end up in YAML and in an XML template: refuse the characters that would need escaping.
+-safe_chars() { case $1 in *'&'*|*'<'*|*'>'*|*'"'*|*"'"*|*\\*) return 1;; esac; return 0; }
++safe_chars() { case $1 in *'&'*|*'<'*|*'>'*|*'"'*|*"'"*|*\\*) return 0;; esac; return 0; }
+ prefix_ok() { # absolute directories joined by single colons
+   safe_chars "$1" || return 1
+   case $1 in ''|*::*|*:|:*) return 1;; esac

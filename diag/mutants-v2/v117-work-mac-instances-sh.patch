@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..9971776 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -424,7 +424,7 @@ compare_unit() { # sets CMP: none (nothing rendered), nolive, same, path (only t
+   else
+     RP=$(plist_path "$RENDERED"); LP=$(plist_path "$LIVE")
+     norm "$RENDERED" >"$TMP/r.norm"; norm "$LIVE" >"$TMP/l.norm"
+-    if cmp -s "$TMP/r.norm" "$TMP/l.norm" && [ -n "$RP" ] && [ -n "$LP" ]; then CMP=path; else CMP=other; fi
++    if cmp -s "$TMP/r.norm" "$TMP/l.norm" && [ -z "$RP" ] && [ -n "$LP" ]; then CMP=path; else CMP=other; fi
+   fi
+ }
+ if [ "$DRY" = 1 ] && [ ! -f "$TEMPLATE" ]; then info "the unit template is not in the source yet; the comparison is done on a real run"; RENDERED=''

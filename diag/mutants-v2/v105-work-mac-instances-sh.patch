@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..b38c999 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -372,7 +372,7 @@ verify_config() { # verify_config LABEL EXPECTED KEY...: read the value back thr
+     fail "after the edit chezmoi reads $_lab as [$_got], not [$_exp], AND RESTORING $CONFIG FROM $BACKUP FAILED." "$CONFIG may be damaged. Put it back by hand: cp $BACKUP $CONFIG"
+   fi
+ }
+-if [ -z "$EDITS" ]; then
++if [ -n "$EDITS" ]; then
+   ok "profile and coordinator checkout are already set; nothing to add"
+ else
+   info "to add:$EDITS"

@@ -1,0 +1,13 @@
+diff --git a/.chezmoitemplates/fleet_seat b/.chezmoitemplates/fleet_seat
+index e4eaf1d..ed6c53b 100644
+--- a/.chezmoitemplates/fleet_seat
++++ b/.chezmoitemplates/fleet_seat
+@@ -50,7 +50,7 @@
+ {{-   if not (has $name $keep) -}}{{- $_ := set $off $name "off" -}}{{- end -}}
+ {{- end -}}
+ {{- if stat (joinPath (includeTemplate "instance_repo" (dict "root" .ctx "name" "coordinator")) "skills/model-fit/SKILL.md") -}}
+-{{-   if not (has "model-fit" $keep) -}}{{- $_ := set $off "model-fit" "off" -}}{{- end -}}
++{{-   if (has "model-fit" $keep) -}}{{- $_ := set $off "model-fit" "off" -}}{{- end -}}
+ {{- end -}}
+ {{- /* ~/.claude/skills: a directory or a symlink to one (omarchy's skills are symlinks, which a glob through them would not match) */ -}}
+ {{- range $p := glob (joinPath .ctx.chezmoi.homeDir ".claude/skills/*") -}}

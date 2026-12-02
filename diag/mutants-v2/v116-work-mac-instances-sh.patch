@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index 42df712d..49540280 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -393,7 +393,7 @@ verify_config() { # verify_config LABEL EXPECTED KEY...: read the value back thr
+ }
+ check_config() { # check_config LABEL EXPECTED GOT: on a mismatch put the backup back
+   _lab=$1; _exp=$2; _got=$3
+-  if [ "$_got" != "$_exp" ]; then
++  if [ "$_got" = "$_exp" ]; then
+     if restore_config; then fail "after the edit chezmoi reads $_lab as [$_got], not [$_exp]; $CONFIG was restored from $BACKUP (checked)."; fi
+     fail "after the edit chezmoi reads $_lab as [$_got], not [$_exp], AND RESTORING $CONFIG FROM $BACKUP FAILED." "$CONFIG may be damaged. Put it back by hand: cp $BACKUP $CONFIG"
+   fi
