@@ -1,0 +1,53 @@
+# Approved recurring schedules for personal hosts (~/.t3/workflows/).
+# Set `enabled: false` on any entry to pause it immediately without editing workflow code.
+version: 1
+schedules:
+  steward-budget:
+    kind: t3-workflow
+    schedule: "daily 08:00"
+    enabled: true
+    approved_by: michael
+    approved_at: "2026-12-01"
+    notes: "Daily spend and model-usage anomaly check."
+  steward-email:
+    kind: t3-workflow
+    schedule: "daily 08:30"
+    enabled: true
+    approved_by: michael
+    approved_at: "2026-12-01"
+    notes: "Daily actionable inbox digest."
+  steward-homelab:
+    kind: t3-workflow
+    schedule: "daily 07:30"
+    enabled: true
+    approved_by: michael
+    approved_at: "2026-12-01"
+    notes: "Daily cluster health, failed pods, and Flux reconciliation check."
+  steward-backups:
+    kind: t3-workflow
+    schedule: "daily 07:00"
+    enabled: true
+    approved_by: michael
+    approved_at: "2026-12-01"
+    notes: "Daily backup receipt verification across hosts."
+  steward-security:
+    kind: t3-workflow
+    schedule: "daily 09:00 weekdays=[1]"
+    enabled: true
+    approved_by: michael
+    approved_at: "2026-12-01"
+    notes: "Weekly security and dependency sweep (Mondays)."
+  steward-dotfiles-hygiene:
+    kind: t3-workflow
+    schedule: "daily 09:30 weekdays=[1,4]"
+    enabled: true
+    approved_by: michael
+    approved_at: "2026-12-01"
+    notes: "Twice-weekly worktree, drift, and CI health check."
+  watchdog-hourly:
+    kind: t3-workflow
+    schedule: "every 1 hour"
+    enabled: true
+    approved_by: michael
+    approved_at: "2026-12-01"
+    notes: "Deterministic hourly check for stalled runs or repeated errors (no model call when healthy)."

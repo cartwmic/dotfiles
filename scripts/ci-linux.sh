@@ -178,6 +178,7 @@ python3 scripts/ci-par.py \
   tests/rustdesk \
   tests/agent-browser \
   tests/agent-check \
+  tests/t3-workflows \
   tests/dotfiles-update \
   tests/dotfiles-apply \
   tests/op-install \
