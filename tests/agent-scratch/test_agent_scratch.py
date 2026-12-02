@@ -280,6 +280,25 @@ class MoveScriptTest(unittest.TestCase):
         self.assertIn("HOLD        cwd", r.stdout)
         self.assertFalse((self.src / "cwd").is_symlink())
 
+    def test_the_scan_finds_every_path_a_full_lsof_finds(self):
+        # The scan reads this user's processes only (lsof -u). It must find what a scan of every process finds: an open file deep in a
+        # tree, a working directory, and an open file on the destination side.
+        a, b = self.tree("deep"), self.tree("here")
+        (self.dst / "there").mkdir()
+        (self.dst / "there/x.md").write_text("x\n")
+        self.hold_open(a / "sub/f2.md")
+        self.hold_cwd(b / "sub")
+        self.hold_open(self.dst / "there/x.md")
+        load = ("import importlib.util, sys; s = importlib.util.spec_from_file_location('m', sys.argv[1]); m = importlib.util.module_from_spec(s); "
+                "s.loader.exec_module(m); print('\\n'.join(m.open_paths()))")
+        scan = subprocess.run([sys.executable, "-B", "-c", load, str(MOVE)], capture_output=True, text=True, timeout=60, check=True).stdout
+        mine = {q for q in scan.splitlines() if q.startswith(str(self.t) + "/")}
+        out = subprocess.run(["lsof", "-n", "-P", "-w", "-F", "n"], capture_output=True, text=True).stdout
+        every = {ln[1:] for ln in out.splitlines() if ln.startswith("n" + str(self.t) + "/")}
+        for q in (a / "sub/f2.md", b / "sub", self.dst / "there/x.md"):
+            self.assertIn(str(q), mine)
+        self.assertEqual(mine, every)
+
     def test_a_recent_mtime_holds_a_tree_back(self):
         self.tree("fresh", hours=0.5)
         r = self.run_move("--apply")

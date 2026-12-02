@@ -71,8 +71,9 @@ def walk_stats(path):
 
 
 def open_paths():
-    """Sorted list of every path any of this user's processes has open or as its current directory (one lsof call)."""
-    out = subprocess.run(["lsof", "-n", "-P", "-w", "-F", "n"], capture_output=True, text=True).stdout
+    """Sorted list of every path any of this user's processes has open or as its current directory (one lsof call). -u: only this
+    user's processes are read (lsof run as a user cannot read another user's open files anyway; on macOS each one it tries costs time)."""
+    out = subprocess.run(["lsof", "-n", "-P", "-w", "-u", str(os.getuid()), "-F", "n"], capture_output=True, text=True).stdout
     return sorted({ln[1:] for ln in out.splitlines() if ln.startswith("n/")})
 
 
@@ -228,7 +229,7 @@ class Mover:
             names = [n for n in names if n in only]
         moved = held = failed = 0
         moved_bytes = 0
-        paths = open_paths()
+        paths = None if self.apply else open_paths()  # a dry run reads one snapshot; an apply run takes its own before each move
         for name in names:
             if self.apply:
                 paths = open_paths()  # a fresh snapshot right before each move
