@@ -380,6 +380,17 @@ class PodSpec(unittest.TestCase):
                 {"labelSelector": {"matchLabels": {"app": "agent-host"}}, "topologyKey": "kubernetes.io/hostname",
                  "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "agent-host"}}}]})
 
+    def test_an_unpinned_pod_waiting_for_room_does_not_block_a_pod_pinned_to_a_pin_only_node(self):
+        # blocks() answers "does the wait of `ahead` mean `mine` cannot be placed either"; an unpinned pod can never use the G14, so it does not
+        shape = lambda node: K.pod_shape(self.pod(node=node)[0])
+        unpinned, g14, agent1 = shape(None), shape(G14), shape("ubuntu-server-k8s-agent-1")
+        self.assertFalse(K.blocks(unpinned, g14))
+        self.assertFalse(K.holds_back({"shape": unpinned}, g14))     # a local queue ticket
+        self.assertTrue(K.blocks(unpinned, agent1))                   # a node that takes unpinned pods is still shared
+        self.assertTrue(K.blocks(unpinned, unpinned))
+        self.assertTrue(K.blocks(g14, g14))                           # two jobs pinned to the G14 still queue behind each other
+        self.assertFalse(K.blocks(g14, unpinned))                     # and a G14-pinned wait says nothing about an unpinned job
+
     def test_the_pin_only_node_is_not_a_never_or_overflow_node(self):
         # a node in NEVER_NODES or OVERFLOW_NODES cannot be pinned; the G14 can
         self.assertEqual(K.PINNED_ONLY_NODES, (G14,))
@@ -5591,8 +5602,14 @@ class QueueHomelab(unittest.TestCase):
         other = self.kgate("--node", "ubuntu-server-k8s-agent-1", "--", "true", env=pinned)
         self.assertEqual(other.returncode, 0, other.stdout)
         self.assertNotIn("queued", other.stdout)
-        unpinned_waits = self.kgate("--wait", "1", "--node", "cartwmic-g14-wsl", "--", "true", env=self.full(self.waiting()))   # nothing fits anywhere, so nothing fits there
+        unpinned_waits = self.kgate("--wait", "1", "--node", "ubuntu-server-k8s-agent-1", "--", "true", env=self.full(self.waiting()))   # nothing fits anywhere, so nothing fits there
         self.assertIn("queued: ", unpinned_waits.stdout)
+
+    def test_an_unpinned_waiting_pod_does_not_hold_back_a_job_pinned_to_the_g14(self):
+        # an unpinned pod cannot use the G14 (PINNED_ONLY_NODES), so its wait says nothing about the G14 job
+        done = self.kgate("--wait", "1", "--node", "cartwmic-g14-wsl", "--", "true", env=self.full(self.waiting()))
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertNotIn("queued", done.stdout)
 
     def test_the_main_run_is_not_held_back_by_a_waiting_pr_gate_but_a_pr_gate_is_held_by_the_main_run(self):
         main = self.kgate("--", "true", env={**self.full(self.waiting(cls="kgate")), "KGATE_PRIORITY_CLASS": "kgate-main"})

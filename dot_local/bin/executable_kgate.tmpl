@@ -611,7 +611,10 @@ def pod_shape(pod):
 
 def blocks(ahead, mine):
     """True when a pod of shape `ahead` that cannot be placed means `mine` cannot be placed either, and it would be placed first once room appears: it asks no more
-    of any resource, it is pinned to no node or to the node `mine` is pinned to, and its priority is at least `mine`'s (a lower one is placed after `mine`)."""
+    of any resource, it is pinned to no node or to the node `mine` is pinned to, and its priority is at least `mine`'s (a lower one is placed after `mine`).
+    An unpinned pod competes for the nodes that take unpinned pods, and a pin-only node (PINNED_ONLY_NODES) is not one of them: so it does not block a pod pinned to one."""
+    if ahead["pin"] is None and mine["pin"] in PINNED_ONLY_NODES:
+        return False
     return (ahead["priority"] >= mine["priority"] and ahead["pin"] in (None, mine["pin"])
             and all(ahead[k] <= mine[k] for k in ("cpu", "mem", "disk")))
 
