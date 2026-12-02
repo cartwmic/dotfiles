@@ -19,7 +19,7 @@
 
 # Linux means a host with no macOS-only tests, so this is only ever a Linux check: it runs in a kgate pod (kgate sets KGATE_OUT there), never on
 # the agent host (parallel suite runs there took its load to 42). macOS (the GitHub runner) is not affected.
-if [ "$(uname -s)" = Linux ] && [ -z "${KGATE_OUT:-}" ]; then
+if [ "$(uname -s)" = Linux ] && [ -z "${KGATE_OUT:-}" ] && [ "${GITHUB_ACTIONS:-}" != true ]; then
   echo "run.sh: refusing to run on a Linux host that is not a kgate pod. Run: run-and-wake -- kgate --cpu 4 -- bash <path>/run.sh" >&2
   exit 2
 fi
