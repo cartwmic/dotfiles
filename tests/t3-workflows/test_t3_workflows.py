@@ -116,6 +116,16 @@ const T3 = {
     if (!opts || typeof opts.model !== 'object' || !opts.model.instanceId || !opts.model.model) {
       throw new Error(`agent(${name}) model must be { instanceId, model }, got ${JSON.stringify(opts?.model)}`);
     }
+    if (opts.model.options !== undefined) {
+      if (!Array.isArray(opts.model.options)) {
+        throw new Error(`agent(${name}) model.options must be an array of { id, value }, got ${JSON.stringify(opts.model.options)}`);
+      }
+      for (const entry of opts.model.options) {
+        if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || !('value' in entry)) {
+          throw new Error(`agent(${name}) model.options entry must be { id, value }, got ${JSON.stringify(entry)}`);
+        }
+      }
+    }
     return mkYieldable(() => ({ value: 'VERDICT: PASS', thread: { id: 't-1' } }));
   },
   ask: (_name, _opts) => mkYieldable(() => Option.some({ choice: 'approve' })),

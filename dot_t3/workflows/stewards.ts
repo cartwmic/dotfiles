@@ -69,7 +69,7 @@ interface StewardSpec {
 }
 
 const SCRATCH_PROJECT = path.join(os.homedir(), ".t3/scratch");
-const SCOUT_MODEL = { instanceId: "seat-scout", model: "claude-haiku-5-5", options: { effort: "xhigh" } };
+const SCOUT_MODEL = { instanceId: "seat-scout", model: "claude-haiku-5-5", options: [{ id: "effort", value: "xhigh" }] };
 
 const STEWARDS: StewardSpec[] = [
   {
