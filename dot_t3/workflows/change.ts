@@ -15,8 +15,8 @@ const LOG_PATH = path.join(
 
 const PLANNER_MODEL = { instanceId: "seat-planner", model: "claude-sonnet-5-5" };
 const BUILDER_MODEL = { instanceId: "seat-builder", model: "claude-sonnet-5-5" };
-const REVIEWER_OPUS = { instanceId: "seat-reviewer", model: "claude-opus-5-5", options: { effort: "medium" } };
-const REVIEWER_NEON = { instanceId: "antigravity", model: "gemini-4-neon", options: { thought_level: "high" } };
+const REVIEWER_OPUS = { instanceId: "seat-reviewer", model: "claude-opus-5-5", options: [{ id: "effort", value: "medium" }] };
+const REVIEWER_NEON = { instanceId: "antigravity", model: "gemini-4-neon", options: [{ id: "thought_level", value: "high" }] };
 
 function appendStageLog(runName: string, stage: string, outcome: string): void {
   fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
@@ -138,12 +138,22 @@ workflow(
       Effect.gen(function* () {
         let diffStat = "";
         try {
-          diffStat = execFileSync("git", ["-C", payload.project, "diff", "--stat", "HEAD"], {
+          diffStat = execFileSync("git", ["-C", payload.project, "diff", "--stat", "origin/main...HEAD"], {
             encoding: "utf8",
             timeout: 10_000,
           }).trim();
         } catch {
-          diffStat = "(diff stat unavailable)";
+          diffStat = "";
+        }
+        if (!diffStat) {
+          try {
+            diffStat = execFileSync("git", ["-C", payload.project, "diff", "--stat", "HEAD"], {
+              encoding: "utf8",
+              timeout: 10_000,
+            }).trim();
+          } catch {
+            diffStat = "(diff stat unavailable)";
+          }
         }
         if (payload.verifyCommand) {
           try {
