@@ -1,0 +1,9 @@
+diff --git a/dot_local/bin/executable_agent-events.tmpl b/dot_local/bin/executable_agent-events.tmpl
+index af75eca..8641355 100755
+--- a/dot_local/bin/executable_agent-events.tmpl
++++ b/dot_local/bin/executable_agent-events.tmpl
+@@ -10,4 +10,3 @@ case "$0" in
+ esac
+ script_dir=$(dirname "$script_path")
+ # An absolute path from this file's own directory: launchd's PATH has no ~/.local/bin.
+-exec "$script_dir/agent-traces" pi "$@"

@@ -1,0 +1,13 @@
+diff --git a/dot_config/mise/conf.d/spotify.toml b/dot_config/mise/conf.d/spotify.toml
+index b3796f1..147ca4c 100644
+--- a/dot_config/mise/conf.d/spotify.toml
++++ b/dot_config/mise/conf.d/spotify.toml
+@@ -7,7 +7,7 @@ run = '''
+ OS="$(uname -s)"
+ case "$OS" in
+   Darwin)
+-    if [ -d "${SPOTIFY_APP_DIR:-/Applications/Spotify.app}" ]; then
++    if [ ! -d "${SPOTIFY_APP_DIR:-/Applications/Spotify.app}" ]; then
+       echo "Spotify already installed"
+     else
+       brew install --cask spotify

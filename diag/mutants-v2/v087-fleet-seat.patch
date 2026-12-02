@@ -1,0 +1,13 @@
+diff --git a/.chezmoitemplates/fleet_seat b/.chezmoitemplates/fleet_seat
+index e4eaf1d..7213a8b 100644
+--- a/.chezmoitemplates/fleet_seat
++++ b/.chezmoitemplates/fleet_seat
+@@ -69,7 +69,7 @@
+ {{- /* Every seat but homelab-chat denies the Workflow tool (below), so none has a use for workflow-authoring: it goes in their off list. The homelab chat seat keeps the tool (its allow-list hook decides what runs), so it keeps the skill listed. */ -}}
+ {{- $fourOff := ne .seat "homelab-chat" -}}
+ {{- if $fourOff -}}{{- $bundledOff = append $bundledOff "workflow-authoring" -}}{{- end -}}
+-{{- range $name := $bundledOff -}}{{- if has $name $keep -}}{{ fail (printf "fleet_seat: seat %s keeps %q, which is also a Claude Code bundled skill turned off above; rename the kept skill or drop the name from $bundledOff" $.seat $name) }}{{- end -}}{{- $_ := set $off $name "off" -}}{{- end -}}
++{{- range $name := $bundledOff -}}{{- if not has $name $keep -}}{{ fail (printf "fleet_seat: seat %s keeps %q, which is also a Claude Code bundled skill turned off above; rename the kept skill or drop the name from $bundledOff" $.seat $name) }}{{- end -}}{{- $_ := set $off $name "off" -}}{{- end -}}
+ {{- /* Every seat but homelab-chat: four tools nobody uses are denied, which takes them out of the tools array (4,898 tokens, measured in every request). ReportFindings (typed review findings for a host UI),
+   ScheduleWakeup (/loop pacing; sleeping and polling are against the rules), ListAgents, and Workflow (needs an explicit opt-in; 1,993 tokens even with workflow-authoring on). Counts 2026-11-14..16, main sessions:
+   none of the four called in the planner and reviewer seats; the builder called ScheduleWakeup 8 times and ListAgents 3 times (polling and a listing it can do without), Workflow once. The coordinator

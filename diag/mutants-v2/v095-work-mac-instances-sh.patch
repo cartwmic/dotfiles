@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..aa0e254 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -204,7 +204,7 @@ else
+   COORD=$HOME/coordinator-work; COORD_SRC='default'; LIVE_NOTE='there is no live unit to read it from'
+   if [ -f "$LIVE" ]; then
+     _lwd=$(plist_wd "$LIVE")
+-    if [ -z "$_lwd" ]; then LIVE_NOTE="the live unit $LIVE has no WorkingDirectory"
++    if [ -n "$_lwd" ]; then LIVE_NOTE="the live unit $LIVE has no WorkingDirectory"
+     elif coord_ok "$_lwd"; then COORD=$_lwd; COORD_SRC="derived from the WorkingDirectory of the live unit $LIVE (read-only); nothing was passed and your chezmoi data has no repo"
+     else LIVE_NOTE="the WorkingDirectory of the live unit, [$_lwd], is not a usable coordinator checkout"; fi
+   fi

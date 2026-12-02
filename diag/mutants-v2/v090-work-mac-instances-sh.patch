@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..5b2c5e3 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -378,7 +378,7 @@ else
+   info "to add:$EDITS"
+   write_config 0
+   if [ "$DRY" != 1 ]; then
+-    [ -z "$PROFILE" ] && verify_config profile "$WORK_PROFILE" profile
++    [ -n "$PROFILE" ] && verify_config profile "$WORK_PROFILE" profile
+     [ -z "$DATA_REPO" ] && verify_config instances.coordinator.repo "$COORD_REAL" instances coordinator repo
+     ok "added:$EDITS (read back through chezmoi)"
+   fi

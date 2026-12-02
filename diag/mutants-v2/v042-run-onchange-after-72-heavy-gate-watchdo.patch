@@ -1,0 +1,13 @@
+diff --git a/run_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl b/run_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl
+index 6713143..5458031 100644
+--- a/run_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl
++++ b/run_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl
+@@ -10,7 +10,7 @@
+ set -eu
+ log() { printf '[heavy_gate_watchdog_launchd] %s: %s\n' "$1" "$2"; }
+ 
+-[ "$(uname -s)" = Darwin ] || exit 0
++[ "$(uname -s)" != Darwin ] || exit 0
+ label=local.heavy-gate-watchdog
+ plist="$HOME/Library/LaunchAgents/$label.plist"
+ lib="$HOME/.local/share/launchd-reload/launchd_reload.sh"

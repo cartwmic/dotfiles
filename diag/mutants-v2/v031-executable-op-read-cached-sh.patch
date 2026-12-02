@@ -1,0 +1,12 @@
+diff --git a/dot_local/user_scripts/executable_op_read_cached.sh b/dot_local/user_scripts/executable_op_read_cached.sh
+index f648f50..e3f3b41 100755
+--- a/dot_local/user_scripts/executable_op_read_cached.sh
++++ b/dot_local/user_scripts/executable_op_read_cached.sh
+@@ -181,7 +181,6 @@ note_slow_hit() {
+ 
+ # The hot path: a fresh hit, before anything else.
+ phase=hit
+-if [ "$refresh" = false ] && cache_is_fresh; then
+ 	emit_cache
+ 	note_slow_hit
+ 	exit 0

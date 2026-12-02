@@ -1,0 +1,13 @@
+diff --git a/dot_local/user_scripts/executable_op_read_cached.sh b/dot_local/user_scripts/executable_op_read_cached.sh
+index f648f50..17f945d 100755
+--- a/dot_local/user_scripts/executable_op_read_cached.sh
++++ b/dot_local/user_scripts/executable_op_read_cached.sh
+@@ -103,7 +103,7 @@ EOF
+ refresh=false
+ ref=""
+ 
+-while [ $# -gt 0 ]; do
++while [ $# -ge 0 ]; do
+ 	case "$1" in
+ 	--refresh)
+ 		refresh=true

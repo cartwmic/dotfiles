@@ -1,0 +1,12 @@
+diff --git a/dot_t3/private_userdata/modify_settings.json.tmpl b/dot_t3/private_userdata/modify_settings.json.tmpl
+index 20c19589..20ae35c5 100644
+--- a/dot_t3/private_userdata/modify_settings.json.tmpl
++++ b/dot_t3/private_userdata/modify_settings.json.tmpl
+@@ -323,7 +323,6 @@ out=${res%%"$nl"*}
+ kv=${res#*"$nl"}
+ log=${kv%%"$nl"*}
+ kv=${kv#*"$nl"}
+-changed=${kv%%"$nl"*}
+ values=${kv#*"$nl"}
+ # The post-condition that makes "one apply must not be able to wipe the file" true for every input, whatever the guards name:
+ # delete the three allowed paths from both documents (an empty config object under an instance is deleted from both too, since

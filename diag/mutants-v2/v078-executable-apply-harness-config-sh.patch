@@ -1,0 +1,13 @@
+diff --git a/dot_local/user_scripts/executable_apply_harness_config.sh b/dot_local/user_scripts/executable_apply_harness_config.sh
+index 18b75ff..9b30ab7 100755
+--- a/dot_local/user_scripts/executable_apply_harness_config.sh
++++ b/dot_local/user_scripts/executable_apply_harness_config.sh
+@@ -219,7 +219,7 @@ _link_skills_from() {
+           rm -f "$dest_path"
+           ;;
+         "$EXTERNAL_ROOT"/*)
+-          if [ "$source_root" != "$SKILLS_ROOT" ]; then
++          if [ "$source_root" = "$SKILLS_ROOT" ]; then
+             log "Skill $skill_name already linked from another source, skipping"
+             continue
+           fi
