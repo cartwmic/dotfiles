@@ -48,7 +48,7 @@ def without_guard(settings):
     """The settings without the pattern-kill guard hook (tests/agent-kill-guard covers it) and the lead Stop group (tests/lead-turn-end covers it), which every render adds."""
     stop = settings.get("hooks", {}).get("Stop")
     if stop is not None:
-        kept = [g for g in stop if not any("lead_turn_end.py" in h.get("command", "") for h in g.get("hooks", []))]
+        kept = [g for g in stop if not any("lead_turn_end.py" in h.get("command", "") or "bin/agent-check" in h.get("command", "") for h in g.get("hooks", []))]
         if len(kept) != len(stop):
             if kept:
                 settings["hooks"]["Stop"] = kept

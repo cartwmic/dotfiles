@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""agent-check: standalone CLI for System One OpenRouter decision-model checks."""
+import os
+import sys
+from pathlib import Path
+
+# Support running both from the chezmoi source tree and when deployed to ~/.local/bin.
+_THIS = Path(__file__).resolve()
+for _candidate in (
+    _THIS.parent.parent / "share/agent-harness",
+    _THIS.parent.parent / "dot_local/share/agent-harness",
+    Path.home() / ".local/share/agent-harness",
+):
+    if (_candidate / "agent_check").is_dir():
+        sys.path.insert(0, str(_candidate))
+        break
+
+from agent_check.adapters.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())
