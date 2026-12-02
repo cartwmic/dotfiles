@@ -214,14 +214,18 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/chezmoi" --version
           "$HOME/.local/bin/mise" --version
-      # Every test's chezmoi refuses all connections (scripts/ci-offline/chezmoi), as in `tests` (scripts/ci-linux.sh). chezmoi downloads the archives in
-      # .chezmoiexternal.toml whenever it reads the source, so a test that runs it on the real source tree, not on tests/support/source_tree.py's copy, fails
-      # on every run and not when GitHub answers 429 (dotfiles#827). GITHUB_PATH puts this folder before the chezmoi installed above.
+      # Every test's chezmoi refuses all connections, as in `tests` (scripts/ci-linux.sh). chezmoi downloads the archives in .chezmoiexternal.toml
+      # whenever it reads the source, so a test that runs it on the real source tree, not on tests/support/source_tree.py's copy, fails on every run and
+      # not when GitHub answers 429 (dotfiles#827). Here the guard is scripts/ci-offline/chezmoi.c, built for this run: the same as the shell script
+      # scripts/ci-offline/chezmoi, without a /bin/sh start before each of the pool's chezmoi starts (5.6 ms of cpu each on this runner, more than
+      # two thousand of them). GITHUB_PATH puts its folder before the chezmoi installed above.
       - name: Make chezmoi refuse every connection
         run: |
           set -euo pipefail
           echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
-          echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/ci-offline"
+          cc -O2 -DSELF_DIR="\"$RUNNER_TEMP/ci-offline\"" -o "$RUNNER_TEMP/ci-offline/chezmoi" scripts/ci-offline/chezmoi.c
+          echo "$RUNNER_TEMP/ci-offline" >> "$GITHUB_PATH"
       # The pool below names its commands by file and class; a test added later that no command names would not run on macOS. This loads every test id
       # of the pooled suites (runs none) and fails on one that no command selects, or that two do.
       - name: Every test of the pooled suites is in the pool once
