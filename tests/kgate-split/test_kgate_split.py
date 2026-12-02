@@ -44,6 +44,8 @@ args = sys.argv[1:]
 cmd = args[args.index("--") + 1:]
 state = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "kgate")
 os.makedirs(state, exist_ok=True)
+with open(os.path.join(state, "argv.jsonl"), "a") as f:   # what kgate was given before `--`: the profile and any pin
+    f.write(json.dumps(args[:args.index("--")]) + "\\n")
 kid = "kgate-%d-%d" % (time.time(), os.getpid())
 print("kgate: pod %s on fake" % kid, flush=True)
 pod = next((w.split("=", 1)[1] for w in cmd if w.startswith("KGATE_SPLIT_POD=")), "?")
@@ -343,6 +345,22 @@ class PodOwnId(Base):
 
 
 class Runs(Base):
+    def shard_flags(self):
+        return [json.loads(line) for line in (self.state / "kgate" / "argv.jsonl").read_text().splitlines()]
+
+    def test_a_shard_is_started_unpinned_so_kgate_keeps_it_off_the_g14_unless_the_caller_pins_it(self):
+        # kgate-split makes no pod itself: each shard is one `kgate ... -- CMD` job, and kgate adds the NotIn for cartwmic-g14-wsl to an unpinned pod (tests/kgate: PodSpec)
+        repo = write_repo(self.tmp / "a", {f"t{i}.sh": "exit 0\n" for i in range(4)}, "pods = 2\nlanes = 1\n")
+        done = self.run_split(repo, "run")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        flags = self.shard_flags()
+        self.assertEqual(len(flags), 2)
+        self.assertFalse(any("--node" in f for f in flags), flags)
+        shutil.rmtree(self.state, True)
+        repo = write_repo(self.tmp / "b", {f"t{i}.sh": "exit 0\n" for i in range(4)}, "pods = 2\nlanes = 1\n")
+        self.assertEqual(self.run_split(repo, "run", "--", "--node", "cartwmic-g14-wsl").returncode, 0)
+        self.assertTrue(all(f[-2:] == ["--node", "cartwmic-g14-wsl"] for f in self.shard_flags()))
+
     def test_a_green_run_over_two_pods_and_two_lanes_reports_every_id_once(self):
         repo = write_repo(self.tmp, {f"t{i}.sh": "sleep 0.2\n" for i in range(8)}, "pods = 2\nlanes = 2\n")
         done = self.run_split(repo, "run", "--seed", "11")
