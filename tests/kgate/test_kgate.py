@@ -29,6 +29,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "dot_local/bin/executable_kgate.tmpl"
 DIGEST = "ghcr.io/cartwmic/kgate@sha256:" + "ab" * 32
+G14 = "cartwmic-g14-wsl"
 FAKE_TOKEN = "ops_fake-token-for-tests-only"  # a stand-in service-account token; never a real one
 NO_TOKEN = "1Password service account token not set; refusing to use the desktop app (playbook 78819cbd)"
 
@@ -242,12 +243,12 @@ NODE_AUTH_TOKEN = "op://developer/item/password"
 
 class PodSpec(unittest.TestCase):
     def pod(self, **kw):
-        args = dict(job="kgate-1-2", image=DIGEST, cpu=3, memory="6Gi", node=None, secret_env={}, pull=None, memory_limit=None, prefer_nodes=True,
+        args = dict(job="kgate-1-2", image=DIGEST, cpu=3, memory="6Gi", node=None, secret_env={}, pull=None, memory_limit=None,
                     ephemeral=K.EPHEMERAL_DEFAULT, ephemeral_limit=None)
         extra = {k: kw.pop(k) for k in ("priority_class", "cpu_limit") if k in kw}   # passed only when a test sets them: the defaults are the signature's own
         args.update(kw)
         items = K.pod_manifests(args["job"], args["image"], args["cpu"], args["memory"], args["node"], args["secret_env"], args["pull"],
-                                memory_limit=args["memory_limit"], prefer_nodes=args["prefer_nodes"], ephemeral=args["ephemeral"],
+                                memory_limit=args["memory_limit"], ephemeral=args["ephemeral"],
                                 ephemeral_limit=args["ephemeral_limit"], **extra)["items"]
         return items[-1], items[:-1]
 
@@ -315,12 +316,12 @@ class PodSpec(unittest.TestCase):
 
     def test_default_render_is_byte_identical_to_the_one_before_memory_limit(self):
         # the pins moved once, when every pod gained the compile caches and the worker counts (tuning_env), and again when the compile caches moved from /tmp to /var/tmp (the only change: NODE_COMPILE_CACHE and PYTHONPYCACHEPREFIX); a profile without scratch_tmpfs or tmp_tmpfs still renders no memory volume
-        # sha256 of json.dumps(manifests); re-pinned 2026-11-08 for the G14 preference (the only change from the agent-4 overflow render, #263), 2026-11-16 for the 4 h pod bound (the only change: activeDeadlineSeconds 28800 to 14400, dotfiles#479), and 2026-11-16 for the ephemeral-storage request (the only change: requests gain "ephemeral-storage": "4Gi", dotfiles#484), and 2026-11-16 for the default ephemeral-storage limit (the only changes: the request 3Gi to 4Gi, and limits gain "ephemeral-storage": "12Gi"), and 2026-11-16 for the PriorityClass (the only change: the pod spec gains "priorityClassName": "kgate"), and 2026-11-16 for agent-3 (the only change: the NotIn hostname list gains "ubuntu-server-k8s-agent-3", decision #3311), and 2026-11-22 for the agent host pod anti-affinity (the only change: the affinity gains "podAntiAffinity" against app=agent-host in namespace agent-host)
+        # sha256 of json.dumps(manifests); re-pinned 2026-12-01 for the G14 becoming pin-only (the weight-100 G14 term goes; an unpinned pod gains the G14 in its required NotIn; the only change), 2026-11-08 for the G14 preference (the only change from the agent-4 overflow render, #263), 2026-11-16 for the 4 h pod bound (the only change: activeDeadlineSeconds 28800 to 14400, dotfiles#479), and 2026-11-16 for the ephemeral-storage request (the only change: requests gain "ephemeral-storage": "4Gi", dotfiles#484), and 2026-11-16 for the default ephemeral-storage limit (the only changes: the request 3Gi to 4Gi, and limits gain "ephemeral-storage": "12Gi"), and 2026-11-16 for the PriorityClass (the only change: the pod spec gains "priorityClassName": "kgate"), and 2026-11-16 for agent-3 (the only change: the NotIn hostname list gains "ubuntu-server-k8s-agent-3", decision #3311), and 2026-11-22 for the agent host pod anti-affinity (the only change: the affinity gains "podAntiAffinity" against app=agent-host in namespace agent-host)
         cases = [
-            (K.pod_manifests("kgate-1-2", DIGEST, 3, "6Gi", None, {}, None), "a2bf19c139183b55625e7ae7313677ee7df21ceece144aecc3de8cad150376de"),
+            (K.pod_manifests("kgate-1-2", DIGEST, 3, "6Gi", None, {}, None), "0dd298b41a9c7b0c5d20b750df8533b519b3f1290bc612d199373c809b1e6d06"),
             (K.pod_manifests("kgate-1-2", DIGEST, 2, "1Gi", "ubuntu-server-k8s-agent-1", {"TOK": b"s3cret"}, ("ghcr.io", "u", b"pw")),
-             "7f90c8c9ec950bfff1a8bb2663a0874f2628a037f5eae3149b2b14beee789f17"),
-            (K.pod_manifests("kgate-9-9", DIGEST, 1, "512Mi", None, {}, None, 1000), "6136bdfc756036beb49c99f084bfd22169c019aa934815cc90c81a3d6b6410b1"),
+             "fe3e7dcc0524d544466ec17ba067105a3895d637b950d0988e1ffc92bb2b3321"),
+            (K.pod_manifests("kgate-9-9", DIGEST, 1, "512Mi", None, {}, None, 1000), "120fa9231e83c63a30e521045987e9bf22e696ea7e3abb47ffb52fe60a9d606e"),
         ]
         for manifests, want in cases:
             self.assertEqual(hashlib.sha256(json.dumps(manifests).encode()).hexdigest(), want)
@@ -329,50 +330,61 @@ class PodSpec(unittest.TestCase):
         pod, _ = self.pod()
         exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
         notin = next(e for e in exprs if e["operator"] == "NotIn")
-        self.assertEqual(notin["values"], ["ubuntu-server-k8s-master-1", "mac-mini-worker", "ubuntu-server-k8s-agent-3"])
+        self.assertEqual(notin["values"], ["ubuntu-server-k8s-master-1", "mac-mini-worker", "ubuntu-server-k8s-agent-3", "cartwmic-g14-wsl"])
         self.assertIn({"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]}, exprs)
 
-    def test_g14_is_preferred_and_the_gpu_node_is_overflow_only(self):
+    def test_the_gpu_node_is_overflow_only_and_nothing_prefers_the_g14(self):
         pod, _ = self.pod()
         pref = pod["spec"]["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
         self.assertEqual(pref, [
             {"weight": 100, "preference": {"matchExpressions": [
-                {"key": "kubernetes.io/hostname", "operator": "In", "values": ["cartwmic-g14-wsl"]}]}},
-            {"weight": 100, "preference": {"matchExpressions": [
                 {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": ["ubuntu-server-k8s-agent-4"]}]}}])
 
-    def test_a_profile_can_leave_the_g14_preference_out(self):
-        pod, _ = self.pod(prefer_nodes=False)
-        pref = pod["spec"]["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
-        self.assertEqual(pref, [
-            {"weight": 100, "preference": {"matchExpressions": [
-                {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": ["ubuntu-server-k8s-agent-4"]}]}}])
+    def test_an_unpinned_pod_must_not_land_on_the_g14(self):
+        # required, so a free G14 never attracts a job the caller did not aim there (it holds scored timings)
+        pod, _ = self.pod()
+        exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
+        self.assertIn(G14, next(e for e in exprs if e["operator"] == "NotIn")["values"])
+        self.assertNotIn("nodeName", pod["spec"])
 
-    def test_prefer_nodes_in_a_profile_is_a_bool_and_defaults_true(self):
+    def test_a_pod_pinned_to_the_g14_by_its_full_name_lands_there_and_only_there(self):
+        pod, _ = self.pod(node=G14)
+        exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
+        self.assertEqual(exprs, [{"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]},
+                                 {"key": "kubernetes.io/hostname", "operator": "In", "values": [G14]}])
+
+    def test_a_pod_pinned_to_another_node_does_not_open_the_g14(self):
+        pod, _ = self.pod(node="ubuntu-server-k8s-agent-1")
+        exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
+        self.assertNotIn(G14, json.dumps(exprs))
+
+    def test_prefer_nodes_in_a_profile_is_still_read_so_old_profiles_parse(self):
         base = 'image = "%s"\n' % DIGEST
         self.assertTrue(K.parse_profile(base)["prefer_nodes"])
         self.assertFalse(K.parse_profile(base + "prefer_nodes = false\n")["prefer_nodes"])
         with self.assertRaises(K.Unavailable):
             K.parse_profile(base + 'prefer_nodes = "no"\n')
 
-    def test_the_preference_does_not_widen_the_required_match(self):
+    def test_the_overflow_preference_does_not_widen_the_required_match(self):
         pod, _ = self.pod()
         exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
         self.assertEqual(exprs, [
             {"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]},
-            {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": ["ubuntu-server-k8s-master-1", "mac-mini-worker", "ubuntu-server-k8s-agent-3"]}])
+            {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": ["ubuntu-server-k8s-master-1", "mac-mini-worker", "ubuntu-server-k8s-agent-3", "cartwmic-g14-wsl"]}])
 
     def test_keeps_off_the_live_agent_host_node(self):
         # required, so a busy agent host node never gets a new job; scoped to the live namespace, so the scratch copy does not block a node; pinned jobs too
-        for kw in ({}, {"node": "ubuntu-server-k8s-agent-1"}, {"prefer_nodes": False}):
+        for kw in ({}, {"node": "ubuntu-server-k8s-agent-1"}, {"node": G14}):
             pod, _ = self.pod(**kw)
             self.assertEqual(pod["spec"]["affinity"]["podAntiAffinity"], {"requiredDuringSchedulingIgnoredDuringExecution": [
                 {"labelSelector": {"matchLabels": {"app": "agent-host"}}, "topologyKey": "kubernetes.io/hostname",
                  "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "agent-host"}}}]})
 
-    def test_prefer_and_overflow_nodes_do_not_overlap(self):
-        self.assertFalse(set(K.PREFER_NODES) & set(K.OVERFLOW_NODES))
-        self.assertFalse(set(K.PREFER_NODES) & set(K.NEVER_NODES))
+    def test_the_pin_only_node_is_not_a_never_or_overflow_node(self):
+        # a node in NEVER_NODES or OVERFLOW_NODES cannot be pinned; the G14 can
+        self.assertEqual(K.PINNED_ONLY_NODES, (G14,))
+        self.assertFalse(set(K.PINNED_ONLY_NODES) & set(K.OVERFLOW_NODES))
+        self.assertFalse(set(K.PINNED_ONLY_NODES) & set(K.NEVER_NODES))
 
     def test_pinned_node(self):
         pod, _ = self.pod(node="ubuntu-server-k8s-agent-1")
@@ -1792,17 +1804,36 @@ class Black(unittest.TestCase):
         pref = manifest["items"][-1]["spec"]["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
         return [(t["preference"]["matchExpressions"][0]["operator"], t["preference"]["matchExpressions"][0]["values"]) for t in pref]
 
-    def test_a_job_with_no_profile_file_still_prefers_the_g14(self):
+    def required_not_in(self):
+        manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
+        exprs = manifest["items"][-1]["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
+        return [v for e in exprs if e["operator"] == "NotIn" for v in e["values"]], [v for e in exprs if e["operator"] == "In" and e["key"] == "kubernetes.io/hostname" for v in e["values"]]
+
+    def test_an_unpinned_job_is_sent_with_the_g14_excluded(self):
+        done = self.kgate("--", "true")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        excluded, pinned = self.required_not_in()
+        self.assertIn("cartwmic-g14-wsl", excluded)
+        self.assertEqual(pinned, [])
+        self.assertEqual(self.preferred_hosts(), [("NotIn", ["ubuntu-server-k8s-agent-4"])])
+
+    def test_a_job_with_no_profile_file_also_keeps_off_the_g14(self):
         (self.repo / "kgate.toml").unlink()
         done = self.kgate("--image", "docker.io/library/alpine@sha256:" + "ef" * 32, "--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.preferred_hosts(), [("In", ["cartwmic-g14-wsl"]), ("NotIn", ["ubuntu-server-k8s-agent-4"])])
+        self.assertIn("cartwmic-g14-wsl", self.required_not_in()[0])
 
-    def test_a_profile_with_prefer_nodes_false_sends_no_g14_term(self):
+    def test_a_profile_with_prefer_nodes_false_still_keeps_off_the_g14(self):
         self.profile(extra="prefer_nodes = false")
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.preferred_hosts(), [("NotIn", ["ubuntu-server-k8s-agent-4"])])
+        self.assertIn("cartwmic-g14-wsl", self.required_not_in()[0])
+
+    def test_a_job_pinned_to_the_g14_is_sent_pinned_there(self):
+        done = self.kgate("--node", "cartwmic-g14-wsl", "--", "true")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        excluded, pinned = self.required_not_in()
+        self.assertEqual((excluded, pinned), ([], ["cartwmic-g14-wsl"]))
 
     def test_the_pod_is_sent_the_limits(self):
         self.assertEqual(self.kgate("--cpu", "3", "--mem", "2Gi", "--", "true").returncode, 0)
@@ -2706,7 +2737,7 @@ class KubectlPodSpec(unittest.TestCase):
                 K.tree_roots_for(KCFG, bad)
 
     def test_homelab_render_is_unchanged_by_the_kubectl_adapter(self):
-        want = "a2bf19c139183b55625e7ae7313677ee7df21ceece144aecc3de8cad150376de"  # the same pin as test_default_render_is_byte_identical
+        want = "0dd298b41a9c7b0c5d20b750df8533b519b3f1290bc612d199373c809b1e6d06"  # the same pin as test_default_render_is_byte_identical
         self.assertEqual(hashlib.sha256(json.dumps(K.pod_manifests("kgate-1-2", DIGEST, 3, "6Gi", None, {}, None)).encode()).hexdigest(), want)
 
 
