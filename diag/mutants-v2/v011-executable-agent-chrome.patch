@@ -1,0 +1,13 @@
+diff --git a/dot_local/bin/executable_agent-chrome b/dot_local/bin/executable_agent-chrome
+index 898f7c9..b3b03a9 100755
+--- a/dot_local/bin/executable_agent-chrome
++++ b/dot_local/bin/executable_agent-chrome
+@@ -234,7 +234,7 @@ fi
+ set --
+ if [ "$OS" = Linux ]; then
+   set -- --ozone-platform=wayland
+-  if [ -r "$HOME/.local/share/agent-desktop/session.sh" ]; then
++  if [ ! -r "$HOME/.local/share/agent-desktop/session.sh" ]; then
+     . "$HOME/.local/share/agent-desktop/session.sh"
+     agent_desktop_session
+   fi

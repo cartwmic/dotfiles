@@ -1,0 +1,13 @@
+diff --git a/.chezmoitemplates/fleet_seat b/.chezmoitemplates/fleet_seat
+index e4eaf1d..1a37396 100644
+--- a/.chezmoitemplates/fleet_seat
++++ b/.chezmoitemplates/fleet_seat
+@@ -56,7 +56,7 @@
+ {{- range $p := glob (joinPath .ctx.chezmoi.homeDir ".claude/skills/*") -}}
+ {{-   if stat (joinPath $p "SKILL.md") -}}
+ {{-     $name := base $p -}}
+-{{-     if not (has $name $keep) -}}{{- $_ := set $off $name "off" -}}{{- end -}}
++{{-     if (has $name $keep) -}}{{- $_ := set $off $name "off" -}}{{- end -}}
+ {{-   end -}}
+ {{- end -}}
+ {{- /* Claude Code's bundled skills stay ON, with every one but workflow-authoring turned off below. With disableBundledSkills true the Workflow tool's definition carries the whole

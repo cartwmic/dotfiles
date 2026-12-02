@@ -1,0 +1,12 @@
+diff --git a/dot_local/user_scripts/executable_refresh_seat_files.sh b/dot_local/user_scripts/executable_refresh_seat_files.sh
+index df72d0b8..bc0ea8ce 100755
+--- a/dot_local/user_scripts/executable_refresh_seat_files.sh
++++ b/dot_local/user_scripts/executable_refresh_seat_files.sh
+@@ -35,7 +35,6 @@ xargs "$chezmoi_bin" --source "$CHEZMOI_SOURCE_DIR" --config "$CHEZMOI_CONFIG_FI
+ mkdir "$work/render"
+ tar -xf "$work/all.tar" -C "$work/render"
+ 
+-while IFS= read -r seat; do
+   new="$work/render/${seat#"$CHEZMOI_DEST_DIR"/}"  # the archive's paths are relative to the destination
+   [ -f "$new" ] || { echo "[refresh_seat_files] chezmoi archive has no $seat" >&2; exit 1; }
+   if ! cmp -s "$new" "$seat"; then

@@ -1,0 +1,12 @@
+diff --git a/dot_zshenv b/dot_zshenv
+index d92b7d5..552b79b 100644
+--- a/dot_zshenv
++++ b/dot_zshenv
+@@ -18,7 +18,6 @@ fi
+ # Pi: 1-hour prompt cache (Anthropic default is 5 minutes). Read by every zsh,
+ # so it reaches T3 threads, the coordinator and subagents. Override in
+ # ~/.zshenv.local or the environment (PI_CACHE_RETENTION=short).
+-export PI_CACHE_RETENTION="${PI_CACHE_RETENTION:-long}"
+ 
+ # SSH from kitty sends TERM=xterm-kitty. Kitty only ships that terminfo
+ # inside its app bundle (local windows set TERMINFO to it). A remote SSH

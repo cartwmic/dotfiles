@@ -1,0 +1,13 @@
+diff --git a/dot_local/user_scripts/executable_refresh_seat_files.sh b/dot_local/user_scripts/executable_refresh_seat_files.sh
+index df72d0b8..0197944d 100755
+--- a/dot_local/user_scripts/executable_refresh_seat_files.sh
++++ b/dot_local/user_scripts/executable_refresh_seat_files.sh
+@@ -28,7 +28,7 @@ trap 'rm -rf "$work"' EXIT
+ 
+ # the managed set decides which seat files this profile has (none on a profile that leaves .claude/fleet out)
+ chez managed --include=files --path-style=absolute | grep '/\.claude/fleet/seat-[^/]*\.json$' > "$work/seats" || true
+-[ -s "$work/seats" ] || exit 0
++[ ! -s "$work/seats" ] || exit 0
+ 
+ # one render of every seat file, then each against what is on disk: an equal file is left alone
+ xargs "$chezmoi_bin" --source "$CHEZMOI_SOURCE_DIR" --config "$CHEZMOI_CONFIG_FILE" --destination "$CHEZMOI_DEST_DIR" archive --format=tar < "$work/seats" > "$work/all.tar"

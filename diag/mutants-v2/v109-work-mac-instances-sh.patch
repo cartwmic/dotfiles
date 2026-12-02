@@ -1,0 +1,12 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..816a3b6 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -140,7 +140,6 @@ else
+           else BADHOOK="$BADHOOK $_h (not the installer at the default checkout ~/.local/share/chezmoi, or the chezmoi source is elsewhere)"; fi
+         elif command -v op >/dev/null 2>&1; then ok "hook $_h (the 1Password installer; op is installed, so it does nothing)"
+         elif [ "$ALLOW_HOOKS" = 1 ]; then info "hook $_h would install the 1Password CLI (op is missing); allowed by --allow-hooks"
+-        else BADHOOK="$BADHOOK $_h (would run brew install 1password-cli: op is not on PATH)"; fi;;
+       *) if [ "$ALLOW_HOOKS" = 1 ]; then info "hook $_h (allowed by --allow-hooks)"; else BADHOOK="$BADHOOK $_h"; fi;;
+     esac
+   done <"$TMP/hooks"

@@ -1,0 +1,13 @@
+diff --git a/run_onchange_after_77_agent_events_systemd.sh.tmpl b/run_onchange_after_77_agent_events_systemd.sh.tmpl
+index a42a8e2..0afb643 100644
+--- a/run_onchange_after_77_agent_events_systemd.sh.tmpl
++++ b/run_onchange_after_77_agent_events_systemd.sh.tmpl
+@@ -12,7 +12,7 @@
+ set -eu
+ log() { printf '[agent_events_systemd] %s: %s\n' "$1" "$2"; }
+ 
+-[ "$(uname -s)" = Linux ] || exit 0
++[ "$(uname -s)" = Linux ] && exit 0
+ if [ -f "${AGENT_EVENTS_WSL_MARKER:-/proc/sys/fs/binfmt_misc/WSLInterop}" ]; then log INFO "WSL: not exporting from here"; exit 0; fi
+ if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+   log INFO "no systemd user manager here; agent-events.timer not loaded"

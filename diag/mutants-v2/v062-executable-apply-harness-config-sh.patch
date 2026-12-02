@@ -1,0 +1,13 @@
+diff --git a/dot_local/user_scripts/executable_apply_harness_config.sh b/dot_local/user_scripts/executable_apply_harness_config.sh
+index 18b75ff..1f274e2 100755
+--- a/dot_local/user_scripts/executable_apply_harness_config.sh
++++ b/dot_local/user_scripts/executable_apply_harness_config.sh
+@@ -1113,7 +1113,7 @@ main() {
+             ;;
+           *)
+             log_error "Unsupported harness: $harness"
+-            exit 1
++            exit 0
+             ;;
+         esac
+       done

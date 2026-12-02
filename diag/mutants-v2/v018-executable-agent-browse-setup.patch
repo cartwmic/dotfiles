@@ -1,0 +1,13 @@
+diff --git a/dot_local/bin/executable_agent-browse-setup b/dot_local/bin/executable_agent-browse-setup
+index be833b6..e06c0e3 100755
+--- a/dot_local/bin/executable_agent-browse-setup
++++ b/dot_local/bin/executable_agent-browse-setup
+@@ -66,7 +66,7 @@ extension_worker() {
+   curl -fsS --max-time 5 "http://127.0.0.1:$PORT/json/list" 2>/dev/null | python3 -c '
+ import json, sys
+ prefix = "chrome-extension://" + sys.argv[1] + "/"
+-sys.exit(0 if any(t.get("type") == "service_worker" and t.get("url", "").startswith(prefix) for t in json.load(sys.stdin)) else 1)' "$EXT_ID" 2>/dev/null
++sys.exit(0 if any(t.get("type") != "service_worker" and t.get("url", "").startswith(prefix) for t in json.load(sys.stdin)) else 1)' "$EXT_ID" 2>/dev/null
+ }
+ extension_present() { extension_folder || extension_worker; }
+ 
