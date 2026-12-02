@@ -197,5 +197,76 @@ class SourceTreeTest(unittest.TestCase):
         self.assertEqual((env["HOME"], env["HTTPS_PROXY"], env["KEEP_ME"]), ("/h", "http://127.0.0.1:1", "1"))
 
 
+
+def render_both(text, profile, needed=None):
+    """(exit code, stdout, stderr) of `execute-template TEXT` on the full copy and on its template subset, with each tree's own path
+    replaced by SRC. NEEDED, when given, stands in for templates_needed (to prove a missing template shows)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp) / "home"
+        home.mkdir()
+        cfg = Path(tmp) / "c.yaml"
+        cfg.write_text("data:\n  profile: %s\n" % profile)
+        if needed is None:
+            sub = source_tree.template_subset(source_tree.source(), text)
+        else:
+            with unittest.mock.patch.object(source_tree, "templates_needed", return_value=needed):
+                sub = source_tree.template_subset(source_tree.source(), text)
+        out = []
+        for tree in (source_tree.source(), sub):
+            r = subprocess.run(["chezmoi", "--source", str(tree), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home), "execute-template"],
+                               input=text, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
+            out.append((r.returncode, r.stdout.replace(str(tree), "SRC"), r.stderr.replace(str(tree), "SRC")))
+        return sub, out[0], out[1]
+
+
+class TemplateSubsetTest(unittest.TestCase):
+    """template_subset: a test's execute-template runs on a source whose .chezmoitemplates holds only the shared templates the text reaches."""
+
+    def test_every_repo_template_gets_a_subset_of_links_to_the_real_files_and_one_render_per_subset_prints_the_same(self):
+        src = source_tree.source()
+        firsts = {}
+        for path in sorted(src.rglob("*.tmpl")):
+            if path.relative_to(src).parts[0] in ("tests", "docs"):
+                continue
+            need = source_tree.templates_needed(src, path.read_text())
+            if need is not None:
+                firsts.setdefault(need, path)
+        self.assertGreater(len(firsts), 10, "most templates reach a few shared ones")
+        for need, path in sorted(firsts.items(), key=lambda kv: str(kv[1])):
+            for profile in ("personal", "axon-work-computer"):
+                sub, full, small = render_both(path.read_text(), profile)
+                self.assertNotEqual(sub, src)
+                # each kept template is a link to the real file, and nothing else is there
+                self.assertEqual(source_tree.subset_drift(src, sub), [], path)
+                self.assertEqual(sorted(str(p.relative_to(sub / source_tree.TEMPLATES)) for p in (sub / source_tree.TEMPLATES).rglob("*") if p.is_symlink()), sorted(need), path)
+                self.assertEqual(full, small, (profile, str(path.relative_to(src))))
+
+    def test_a_subset_missing_a_template_the_text_uses_fails_the_render_so_the_compare_above_would_see_it(self):
+        text = '{{ template "shquote" "a b" }}'
+        self.assertEqual(source_tree.templates_needed(source_tree.source(), text), frozenset({"shquote"}))
+        _, full, small = render_both(text, "personal", needed=frozenset())
+        self.assertEqual(full[0], 0, full)
+        self.assertNotEqual(small, full)
+
+    def test_a_name_it_cannot_read_off_the_text_keeps_the_whole_source(self):
+        src = source_tree.source()
+        for text in ('{{ includeTemplate (printf "%s" "shquote") }}', '{{ include ".chezmoitemplates/shquote" }}',
+                     '{{ output "sh" (joinPath .chezmoi.sourceDir ".chezmoitemplates" "op-shim-connect") }}', '{{ template "no-such-template" }}'):
+            self.assertIsNone(source_tree.templates_needed(src, text), text)
+            self.assertEqual(source_tree.template_subset(src, text), src, text)
+        # a name the text defines itself is not looked for in the folder
+        self.assertEqual(source_tree.templates_needed(src, '{{ define "mine" }}x{{ end }}{{ template "mine" }}'), frozenset())
+
+    def test_a_drifted_subset_is_reported(self):
+        sub = source_tree.template_subset(source_tree.source(), '{{ template "shquote" "x" }}')
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "t"
+            shutil.copytree(sub, bad, symlinks=True)
+            target = bad / source_tree.TEMPLATES / "shquote"
+            target.unlink()
+            target.write_text("a copy that can drift")
+            self.assertEqual(source_tree.subset_drift(source_tree.source(), bad), [".chezmoitemplates/shquote"])
+
+
 if __name__ == "__main__":
     unittest.main()

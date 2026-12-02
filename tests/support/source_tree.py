@@ -75,6 +75,82 @@ def source():
     return _source
 
 
+TEMPLATES = ".chezmoitemplates"
+# A literal template name: `template "x"` or `includeTemplate "x"`. The `template` action takes only a literal; includeTemplate can take any
+# expression, and a template can read the folder as files ("...chezmoitemplates..." in a string): for either, `template_subset` gives up.
+_REF = re.compile(r'\b(?:template|includeTemplate)\s+"([^"]+)"')
+_DEFINE = re.compile(r'\bdefine\s+"([^"]+)"')
+_UNTRACEABLE = re.compile(r'\bincludeTemplate\s+[^"\s]|"[^"\n]*chezmoitemplates')
+_subsets = {}
+
+
+def templates_needed(source, text):
+    """The files under SOURCE/.chezmoitemplates that rendering TEXT can reach (relative names), or None when that cannot be read off the text:
+    an includeTemplate whose name is not a literal, a template that reads the folder by path, or a name found nowhere."""
+    source = Path(source)
+    texts = [text]  # execute-template renders only TEXT: unlike managed or apply, it does not run .chezmoiignore or the other special files
+    defined = set(_DEFINE.findall(text))
+    need, seen = set(), set()
+    while texts:
+        t = texts.pop()
+        if _UNTRACEABLE.search(t):
+            return None
+        for name in _REF.findall(t):
+            if name in seen or name in defined:
+                continue
+            seen.add(name)
+            shared, own = source / TEMPLATES / name, source / name  # includeTemplate looks in .chezmoitemplates first, then the source dir
+            if shared.is_file():
+                need.add(name)
+            elif not own.is_file():
+                return None
+            t2 = (shared if shared.is_file() else own).read_text()
+            defined.update(_DEFINE.findall(t2))
+            texts.append(t2)
+    return frozenset(need)
+
+
+def template_subset(source, text):
+    """A source dir for one `chezmoi execute-template` of TEXT on SOURCE that prints the same bytes for less cpu, or SOURCE itself.
+
+    chezmoi parses every file in .chezmoitemplates on every call, whether the template uses it or not, and that is most of a call's cost:
+    on the dev host, with GOMAXPROCS=1, about 60 of 90-110 ms, growing with the number of files (one: 39 ms, 28: 116, without GOMAXPROCS).
+    The subset is SOURCE with its .chezmoitemplates holding only the files TEXT can reach (`templates_needed`): every other top-level entry
+    of SOURCE is a link to it, and each kept template a link to its file, so nothing can differ from the real file (`subset_drift` checks).
+    Made once per process for each SOURCE and set of templates. When the set cannot be read off TEXT, SOURCE is returned unchanged.
+    tests/support/test_source_tree.py renders every template in the repo both ways and fails on any difference."""
+    source = Path(source)
+    need = templates_needed(source, text)
+    if need is None:
+        return source
+    key = (str(source), need)
+    if key not in _subsets:
+        root = Path(tempfile.mkdtemp(prefix="dotfiles-subset-"))
+        atexit.register(shutil.rmtree, root, ignore_errors=True)
+        for entry in source.iterdir():
+            if entry.name != TEMPLATES:
+                (root / entry.name).symlink_to(entry)
+        (root / TEMPLATES).mkdir()  # real folders down to each file: chezmoi does not read templates under a linked folder
+        for name in need:
+            (root / TEMPLATES / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / TEMPLATES / name).symlink_to(source / TEMPLATES / name)
+        _subsets[key] = root
+    return _subsets[key]
+
+
+def subset_drift(source, tree):
+    """Entries of a template_subset TREE that are not links to the same path in SOURCE: [] when the tree is sound."""
+    bad = []
+    for p in sorted(Path(tree).rglob("*")):
+        rel = p.relative_to(tree)
+        if p.is_symlink():
+            if Path(os.readlink(p)) != Path(source) / rel:
+                bad.append(str(rel))
+        elif not p.is_dir() or rel.parts[0] != TEMPLATES:
+            bad.append(str(rel))
+    return bad
+
+
 _no_op = None
 
 

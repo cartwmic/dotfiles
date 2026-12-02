@@ -246,6 +246,7 @@ jobs:
           # The classes listed there run in the Linux tests job with the same result (no host-OS input, same mutant kills), so they are left
           # out here (scripts/unittest-except.py). The way back: set this to '' and every line runs in full.
           MISE_TESTS_EXCEPT: tests/macos-linux-covered.txt
+          TEMPLATE_SUBSET_SHADOW: ${{ runner.temp }}/subset-shadow.txt
         run: |
           scripts/mise-tests-par.py <<'EOF'
           python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v
@@ -296,6 +297,12 @@ jobs:
           python3 -m unittest discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
           EOF
+      - name: DIAG template subset shadow compare
+        if: always()
+        run: |
+          f="$RUNNER_TEMP/subset-shadow.txt"
+          echo "compared: $(grep -c . "$f" || true)  same: $(grep -c '^same$' "$f" || true)  diff: $(grep -c '^DIFF' "$f" || true)"
+          if grep -q '^DIFF' "$f"; then grep '^DIFF' "$f" | cut -c1-3000; exit 1; fi
       # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
       # download the golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,
       # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
