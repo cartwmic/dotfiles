@@ -142,13 +142,10 @@ workflow(
             encoding: "utf8",
             timeout: 10_000,
           }).trim();
-          if (!diffStat) {
-            diffStat = execFileSync("git", ["-C", payload.project, "diff", "--stat", "HEAD"], {
-              encoding: "utf8",
-              timeout: 10_000,
-            }).trim();
-          }
         } catch {
+          diffStat = "";
+        }
+        if (!diffStat) {
           try {
             diffStat = execFileSync("git", ["-C", payload.project, "diff", "--stat", "HEAD"], {
               encoding: "utf8",

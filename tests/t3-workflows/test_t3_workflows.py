@@ -36,6 +36,7 @@ EXPECTED_SCHEDULED = (
 # - ask() and pullRequests.wait() return Option.some(...) / Option.none()
 # - pullRequests.read() and pullRequests.act() fail if called outside step()
 NODE_CONTRACT_HARNESS = r"""
+const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
@@ -43,6 +44,18 @@ const { stripTypeScriptTypes } = require('node:module');
 
 const wfDir = process.argv[1];
 const approvalsPath = process.argv[2];
+
+// Isolate XDG config & state so steward/change workflow executions never touch real ~/.local/state
+// and always see an enabled schedule-approvals.yaml.
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 't3-wf-contract-'));
+const tmpCfg = path.join(tmpRoot, 'cfg');
+const tmpState = path.join(tmpRoot, 'state');
+fs.mkdirSync(path.join(tmpCfg, 'agent-harness'), { recursive: true });
+fs.mkdirSync(tmpState, { recursive: true });
+fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
+process.env.XDG_CONFIG_HOME = tmpCfg;
+process.env.XDG_STATE_HOME = tmpState;
+process.on('exit', () => { try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {} });
 
 const Option = {
   some: (value) => ({ _tag: 'Some', value }),
@@ -121,8 +134,10 @@ const T3 = {
         throw new Error(`agent(${name}) model.options must be an array of { id, value }, got ${JSON.stringify(opts.model.options)}`);
       }
       for (const entry of opts.model.options) {
-        if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || !('value' in entry)) {
-          throw new Error(`agent(${name}) model.options entry must be { id, value }, got ${JSON.stringify(entry)}`);
+        const validId = entry && typeof entry === 'object' && typeof entry.id === 'string' && entry.id.trim().length > 0;
+        const validVal = validId && (typeof entry.value === 'boolean' || (typeof entry.value === 'string' && entry.value.trim().length > 0));
+        if (!validVal) {
+          throw new Error(`agent(${name}) model.options entry must be { id: non-empty string, value: non-empty string|boolean }, got ${JSON.stringify(entry)}`);
         }
       }
     }
@@ -149,7 +164,7 @@ function loadTs(filePath) {
   const js = stripTypeScriptTypes(src)
     .replace(/^import \* as (\w+) from "([^"]+)";$/gm, 'const $1 = require("$2");')
     .replace(/^import \{([^}]+)\} from "([^"]+)";$/gm, 'const {$1} = require("$2");')
-    .replace(/^export function (\w+)/gm, 'exports.$1 = function $1');
+    .replace(/^export function (\w+)/gm, 'const $1 = exports.$1 = function $1');
   const mod = { exports: {} };
   const sandbox = { require, module: mod, exports: mod.exports, process, console, Buffer, Date, RegExp, JSON, Array, Object, String, Number, Boolean, T3, Effect, Schema, Option };
   vm.runInNewContext(js, sandbox, { filename: filePath });
@@ -185,7 +200,16 @@ if (catchupMod.escapeHtml('"a&<b>"') !== '&quot;a&amp;&lt;b&gt;&quot;') {
   throw new Error('escapeHtml failed to escape quotes/entities');
 }
 
-// 3. Execute change and merge-gate workflow bodies against the strict T3 mock to prove step/agent/Option/pullRequests contracts
+// 3. Execute steward, change, and merge-gate workflow bodies against the strict T3 mock to prove step/agent/Option/pullRequests contracts
+const stewardWf = registered.find((w) => w.name === 'steward-budget');
+if (!stewardWf) {
+  throw new Error('steward-budget workflow not registered');
+}
+const stewardRes = runEffectSync(stewardWf.body({}));
+if (stewardRes.outcome !== 'healthy' && stewardRes.outcome !== 'flagged') {
+  throw new Error(`steward-budget workflow failed under strict mock: ${JSON.stringify(stewardRes)}`);
+}
+
 const changeWf = registered.find((w) => w.name === 'change');
 const changeRes = runEffectSync(changeWf.body({ name: 't', project: '/tmp', bar: 'shared', goal: 'test goal' }));
 if (changeRes.outcome !== 'completed') {
