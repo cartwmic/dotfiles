@@ -236,6 +236,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"precision={res.precision:.3f} ({res.reason})"
             )
             return 0 if res.eligible else 2
+    except RuntimeError as exc:
+        print(f"agent-check: {exc}", file=sys.stderr)
+        return 2
     except ValueError as exc:
         log.record_action(
             action_id=_new_id(),

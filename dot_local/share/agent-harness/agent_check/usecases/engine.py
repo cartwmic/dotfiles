@@ -257,22 +257,24 @@ def run_stop_check(
     for name in target_names:
         if name not in STOP_RULES:
             raise ValueError(f"unknown stop rule: {name!r}")
-        outcomes.append(
-            _evaluate_rule(
-                spec=STOP_RULES[name],
-                text=message_text,
-                model=model,
-                session=session,
-                turn_key=turn_key,
-                classifier=classifier,
-                state=state,
-                log=log,
-                now_utc=now_utc,
-                now_ms=now_ms,
-                new_id=new_id,
-                action_name="stop",
-            )
+        outcome = _evaluate_rule(
+            spec=STOP_RULES[name],
+            text=message_text,
+            model=model,
+            session=session,
+            turn_key=turn_key,
+            classifier=classifier,
+            state=state,
+            log=log,
+            now_utc=now_utc,
+            now_ms=now_ms,
+            new_id=new_id,
+            action_name="stop",
         )
+        outcomes.append(outcome)
+        if outcome.outcome == "error-let-through":
+            # Short-circuit remaining stop rules during an OpenRouter outage so turn-end stalls at most once.
+            break
     return outcomes
 
 
@@ -366,9 +368,37 @@ def run_bench(
     spec = ALL_RULES[rule]
     t0 = now_ms()
     pairs: List[Tuple[bool, bool]] = []
-    for text, expected in samples:
-        verdict = classifier.classify(model, spec.question, text)
-        pairs.append((expected, verdict.positive))
+    total_in = 0
+    total_out = 0
+    total_cost = 0.0
+    try:
+        for text, expected in samples:
+            verdict = classifier.classify(model, spec.question, text)
+            pairs.append((expected, verdict.positive))
+            total_in += verdict.input_tokens
+            total_out += verdict.output_tokens
+            total_cost += verdict.cost_usd
+    except Exception as exc:
+        err = scrub_secrets(str(exc))[:240]
+        log.record_action(
+            action_id=new_id(),
+            utc=now_utc(),
+            action="bench",
+            rule=rule,
+            playbook_id=spec.playbook_id,
+            model=model,
+            mode=state.get_mode(rule, spec.default_mode).value,
+            outcome="error",
+            confidence=None,
+            duration_ms=now_ms() - t0,
+            session=session,
+            error=err,
+            input_tokens=total_in,
+            output_tokens=total_out,
+            cost_usd=round(total_cost, 8),
+        )
+        raise RuntimeError(err) from exc
+
     res = evaluate_bench(rule=rule, model=model, pairs=pairs)
     promoted = False
     if promote and res.eligible:
@@ -386,5 +416,8 @@ def run_bench(
         confidence=res.precision,
         duration_ms=now_ms() - t0,
         session=session,
+        input_tokens=total_in,
+        output_tokens=total_out,
+        cost_usd=round(total_cost, 8),
     )
     return res

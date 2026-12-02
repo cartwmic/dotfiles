@@ -134,7 +134,7 @@ def without_lead_stop(settings):
     """The settings without the lead turn-end Stop group, which every render adds (tests/lead-turn-end covers it). Other Stop groups stay."""
     hooks = settings.get("hooks", {})
     stop = [g for g in hooks.get("Stop", [])
-            if not any("lead_turn_end.py" in h.get("command", "") for h in g.get("hooks", []))]
+            if not any("lead_turn_end.py" in h.get("command", "") or "bin/agent-check" in h.get("command", "") for h in g.get("hooks", []))]
     if "Stop" in hooks:
         if stop:
             hooks["Stop"] = stop

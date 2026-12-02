@@ -228,18 +228,21 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
     | .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash|Monitor", hooks: [{type: "command", command: $guardcmd}]}]);
   # Lead turn-end Stop hook: strip every handler of ours from Stop (other handlers and groups stay), then append the current group when wanted.
   def lead_ours: (.command? // "") | contains($leadmarker);
-  def lead_group_has: type == "object" and (.hooks // [] | any(lead_ours));
+  def ac_ours: (.command? // "") | contains($acmarker);
+  def stop_managed_ours: lead_ours or ac_ours;
+  def stop_group_has: type == "object" and (.hooks // [] | any(stop_managed_ours));
   def lead_strip:
-    if (.hooks.Stop | type) == "array" and (.hooks.Stop | any(lead_group_has)) then
-      .hooks.Stop |= map(if lead_group_has
-                         then (.hooks |= map(select(lead_ours | not))) | if (.hooks | length) == 0 then empty else . end
+    if (.hooks.Stop | type) == "array" and (.hooks.Stop | any(stop_group_has)) then
+      .hooks.Stop |= map(if stop_group_has
+                         then (.hooks |= map(select(stop_managed_ours | not))) | if (.hooks | length) == 0 then empty else . end
                          else . end)
       | if (.hooks.Stop | length) == 0 then del(.hooks.Stop) else . end
       | if (.hooks | length) == 0 then del(.hooks) else . end
     else . end;
   def ensure_lead_stop:
     lead_strip
-    | if $leadwant then .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $leadcmd}]}]) else . end;
+    | (if $leadwant then .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $leadcmd}]}]) else . end)
+    | (if $acwant then .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $accmd}]}]) else . end);
   def ensure_hub:
     if $hubwant then
       .env.ANTHROPIC_BASE_URL = $huburl | .apiKeyHelper = $hubhelper
@@ -276,12 +279,4 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   | ensure_t3
   | ensure_guard
   | ensure_lead_stop
-  | (if (.hooks.Stop | type) == "array" then
-       .hooks.Stop |= map(
-         if (.hooks // [] | any((.command? // "") | contains($acmarker)))
-         then (.hooks |= map(select(((.command? // "") | contains($acmarker)) | not))) | if (.hooks | length) == 0 then empty else . end
-         else . end
-       ) | if (.hooks.Stop | length) == 0 then del(.hooks.Stop) else . end | if (.hooks | length) == 0 then del(.hooks) else . end
-     else . end)
-  | (if $acwant then .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $accmd}]}]) else . end)
 '

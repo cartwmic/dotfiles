@@ -4,7 +4,7 @@ Merging and deploying approved work is yours to do: if checks pass and it keeps 
 
 ## Scheduled work
 
-A schedule is agent work if a run starts or messages a model. On personal hosts, standing agent schedules run as native T3 workflows (`~/.t3/workflows/`), and I approve each one first unless it is a one-off less than 24 hours out. Every approved recurring schedule has an approval row in `~/.config/agent-harness/schedule-approvals.yaml`.
+A schedule is agent work if a run starts or messages a model. On personal hosts, standing agent schedules run as native T3 workflows (`~/.t3/workflows/`), and I approve each one first unless it is a one-off less than 24 hours out. A system job (no model) stays on the machine's own scheduler, is defined in the homelab or dotfiles repo, and gets an approval row. Every approved recurring schedule has an approval row in `~/.config/agent-harness/schedule-approvals.yaml`.
 
 ## Agent seats and models
 

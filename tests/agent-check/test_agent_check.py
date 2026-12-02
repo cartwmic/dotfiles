@@ -256,6 +256,34 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(rs.returncode, 2)
         self.assertIn("NOT_ELIGIBLE", rs.stdout)
 
+        # Too few negatives (<40) -> NOT_ELIGIBLE (exit 2)
+        few_neg = self.root / "few_neg.jsonl"
+        few_neg.write_text(
+            "".join(json.dumps({"text": "POSITIVE_CASE", "expected": True}) + "\n" for _ in range(40))
+            + "".join(json.dumps({"text": "clean", "expected": False}) + "\n" for _ in range(10))
+        )
+        rn = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(few_neg))
+        self.assertEqual(rn.returncode, 2)
+        self.assertIn("NOT_ELIGIBLE", rn.stdout)
+
+        # Low precision (<90%, 40 TP + 10 FP = 80%) -> NOT_ELIGIBLE (exit 2)
+        low_prec = self.root / "low_prec.jsonl"
+        low_prec.write_text(
+            "".join(json.dumps({"text": "POSITIVE_CASE", "expected": True}) + "\n" for _ in range(40))
+            + "".join(json.dumps({"text": "POSITIVE_CASE", "expected": False}) + "\n" for _ in range(10))
+            + "".join(json.dumps({"text": "clean", "expected": False}) + "\n" for _ in range(30))
+        )
+        rlp = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(low_prec))
+        self.assertEqual(rlp.returncode, 2)
+        self.assertIn("NOT_ELIGIBLE", rlp.stdout)
+
+        # Missing API key in bench -> clean exit 2 (no traceback) and logged error
+        env_nk = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_DISABLE_OP": "1"}
+        r_err = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(small), env=env_nk)
+        self.assertEqual(r_err.returncode, 2)
+        self.assertNotIn("Traceback", r_err.stderr)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "error")
+
         # 40 positives + 40 negatives with 100% precision -> ELIGIBLE, no auto-mutate without --promote
         good = self.root / "good.jsonl"
         good.write_text(
@@ -265,6 +293,8 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         rg = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(good))
         self.assertEqual(rg.returncode, 0, rg.stdout + rg.stderr)
         self.assertIn("ELIGIBLE", rg.stdout)
+        self.assertGreater(self._action_logs()[-1]["input_tokens"], 0)
+        self.assertGreater(self._action_logs()[-1]["cost_usd"], 0.0)
         self.assertIn("quantitative-show-work\tcount", self._run("mode", "status").stdout)
 
         # With --promote -> promotes to once
