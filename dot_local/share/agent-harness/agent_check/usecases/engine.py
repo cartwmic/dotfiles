@@ -13,6 +13,7 @@ from agent_check.domain.models import (
     INTENT_RULE,
     RuleSpec,
     STOP_RULES,
+    VOUCH_RULE,
     evaluate_bench,
     validate_model,
 )
@@ -312,6 +313,41 @@ def run_intent_check(
         now_ms=now_ms,
         new_id=new_id,
         action_name="intent",
+    )
+
+
+def run_vouch_check(
+    *,
+    claim: str,
+    evidence: str,
+    model: str,
+    session: Optional[str],
+    turn_key: str,
+    classifier: ClassifierPort,
+    state: StatePort,
+    log: LogPort,
+    now_utc: Callable[[], str],
+    now_ms: Callable[[], int],
+    new_id: Callable[[], str],
+) -> CheckOutcome:
+    """Ask whether EVIDENCE actually supports CLAIM. Refuses (exit 2) only when the model says it does not."""
+    validate_model(model)
+    if not claim.strip():
+        raise ValueError("vouch: claim is empty")
+    combined = f"CLAIM:\n{claim}\n\nEVIDENCE:\n{evidence if evidence.strip() else '(none provided)'}"
+    return _evaluate_rule(
+        spec=VOUCH_RULE,
+        text=combined,
+        model=model,
+        session=session,
+        turn_key=turn_key,
+        classifier=classifier,
+        state=state,
+        log=log,
+        now_utc=now_utc,
+        now_ms=now_ms,
+        new_id=new_id,
+        action_name="vouch",
     )
 
 

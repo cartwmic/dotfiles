@@ -333,6 +333,114 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(stop_rows[0]["input_tokens"], 120)
         self.assertGreater(stop_rows[0]["cost_usd"], 0.0)
 
+    def _vouch_files(self, claim, evidence):
+        c = self.root / "claim.txt"
+        e = self.root / "evidence.txt"
+        c.write_text(claim)
+        e.write_text(evidence)
+        return ["vouch", "--claim-file", str(c), "--evidence-file", str(e)]
+
+    def test_vouch_pass_refuse_fail_open_and_log_replay(self):
+        # Pass: model says the evidence supports the claim -> exit 0, `vouch: pass`, one action row
+        args = self._vouch_files("The suite passes.", "pytest: 42 passed in 3.1s")
+        r_pass = self._run(*args)
+        self.assertEqual(r_pass.returncode, 0, r_pass.stderr)
+        self.assertIn("vouch: pass", r_pass.stdout)
+        row = self._action_logs()[-1]
+        self.assertEqual((row["action"], row["rule"], row["outcome"]), ("vouch", "vouch", "pass"))
+        self.assertEqual(row["model"], "liquid/d1.3-ultra")
+        self.assertEqual(row["input_tokens"], 120)
+
+        # The model sees both parts of the input, in the wire format
+        sent = _StubHandler.requests_seen[-1]["state"]["text"]
+        self.assertIn("CLAIM:\nThe suite passes.", sent)
+        self.assertIn("EVIDENCE:\npytest: 42 passed", sent)
+
+        # Refuse: model says the claim is unsupported -> exit 2, names rule/playbook/off-switch, both logs written
+        args = self._vouch_files("The suite passes.", "POSITIVE_CASE: evidence is about something else")
+        r_ref = self._run(*args)
+        self.assertEqual(r_ref.returncode, 2)
+        self.assertIn("vouch", r_ref.stderr)
+        self.assertIn("playbook:5e3b1a97", r_ref.stderr)
+        self.assertIn("agent-check mode vouch off", r_ref.stderr)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "refused")
+        g = self._guard_logs()[-1]
+        self.assertEqual((g["action"], g["tool"], g["exit"]), ("refuse", "agent-check", 2))
+        self.assertTrue(g["rule"].startswith("vouch:"))
+
+        # Empty evidence is sent as (none provided), not skipped
+        args = self._vouch_files("The suite passes.", "")
+        self._run(*args)
+        self.assertIn("(none provided)", _StubHandler.requests_seen[-1]["state"]["text"])
+
+        # Fail-open: HTTP 500, bad JSON, timeout, missing key all exit 0 and log error-let-through
+        args = self._vouch_files("The suite passes.", "POSITIVE_CASE")
+        _StubHandler.behavior = "http500"
+        self.assertEqual(self._run(*args).returncode, 0)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "error-let-through")
+        _StubHandler.behavior = "badjson"
+        self.assertEqual(self._run(*args).returncode, 0)
+        _StubHandler.behavior = "slow"
+        self.assertEqual(self._run(*args, "--timeout", "0.05").returncode, 0)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "error-let-through")
+        _StubHandler.behavior = "ok"
+        env_nokey = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_DISABLE_OP": "1"}
+        r_nk = self._run(*args, env=env_nokey)
+        self.assertEqual(r_nk.returncode, 0)
+        self.assertIn("missing OPENROUTER_API_KEY", self._action_logs()[-1]["error"])
+
+        # Bad inputs exit 2 as invalid-arg: unapproved model, missing file, empty claim
+        self.assertEqual(self._run(*args, "--model", "openai/gpt-5").returncode, 2)
+        r_nf = self._run("vouch", "--claim-file", str(self.root / "nope"), "--evidence-file", str(self.root / "evidence.txt"))
+        self.assertEqual(r_nf.returncode, 2)
+        self.assertNotIn("Traceback", r_nf.stderr)
+        r_ec = self._run(*self._vouch_files("   ", "x"))
+        self.assertEqual(r_ec.returncode, 2)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "invalid-arg")
+
+        # In once mode the default turn key is per claim+evidence: same pair lets through on retry, a different claim still refuses
+        self.assertEqual(self._run("mode", "vouch", "once").returncode, 0)
+        a = self._vouch_files("Claim A.", "POSITIVE_CASE")
+        self.assertEqual(self._run(*a).returncode, 2)
+        self.assertEqual(self._run(*a).returncode, 0)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "let-through")
+        self.assertEqual(self._run(*self._vouch_files("Claim B.", "POSITIVE_CASE")).returncode, 2)
+        self.assertEqual(self._run("mode", "vouch", "always").returncode, 0)
+
+        # Kill switch: mode off skips the call entirely
+        before = len(_StubHandler.requests_seen)
+        self.assertEqual(self._run("mode", "vouch", "off").returncode, 0)
+        r_off = self._run(*self._vouch_files("c", "POSITIVE_CASE"))
+        self.assertEqual(r_off.returncode, 0)
+        self.assertEqual(len(_StubHandler.requests_seen), before)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "skipped-off")
+
+        # Replay from logs alone: counts runs, refusals, failures; no claim/evidence bodies or secrets leak
+        rows = [r for r in self._action_logs() if r["action"] == "vouch"]
+        outcomes = [r["outcome"] for r in rows]
+        self.assertEqual(outcomes.count("pass"), 2)  # first call + the empty-evidence call
+        self.assertEqual(outcomes.count("refused"), 3)  # first refusal + two once-mode refusals
+        self.assertEqual(outcomes.count("error-let-through"), 4)
+        raw = (self.root / "state/agent-check.jsonl").read_text()
+        self.assertNotIn("evidence is about something else", raw)
+        self.assertNotIn("sk-or-v1-test-secret-value-12345", raw)
+
+    def test_unverified_assertion_gold_set_schema(self):
+        gold = PKG / "gold/unverified-assertion.jsonl"
+        rows = [json.loads(line) for line in gold.read_text(encoding="utf-8").splitlines() if line.strip()]
+        for i, row in enumerate(rows, 1):
+            self.assertEqual(set(row), {"text", "expected"}, f"row {i}")
+            self.assertIsInstance(row["text"], str, f"row {i}")
+            self.assertTrue(row["text"].strip(), f"row {i}")
+            self.assertIsInstance(row["expected"], bool, f"row {i}")
+        self.assertGreaterEqual(sum(1 for r in rows if r["expected"]), 40)
+        self.assertGreaterEqual(sum(1 for r in rows if not r["expected"]), 40)
+        self.assertEqual(len({r["text"] for r in rows}), len(rows), "duplicate gold text")
+        # The CLI accepts the file as a bench input (rule exists, rows parse)
+        r = self._run("bench", "--rule", "unverified-assertion", "--gold", str(gold))
+        self.assertIn(r.returncode, (0, 2), r.stderr)
+        self.assertIn("pos=40 neg=40", r.stdout)
+
     def test_claude_settings_stop_hook_is_personal_only(self):
         import shutil
         if not shutil.which("chezmoi") or not shutil.which("jq"):

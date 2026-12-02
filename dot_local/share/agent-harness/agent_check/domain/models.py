@@ -69,7 +69,23 @@ INTENT_RULE = RuleSpec(
     ),
 )
 
-ALL_RULES: Dict[str, RuleSpec] = {**STOP_RULES, INTENT_RULE.name: INTENT_RULE}
+# Standalone `agent-check vouch`: the owner of a claim asks whether the cited evidence backs it.
+# Positive means the claim is NOT supported (refuse). Explicit invocations refuse on first hit, so the default mode is ALWAYS.
+VOUCH_RULE = RuleSpec(
+    name="vouch",
+    playbook_id="5e3b1a97",
+    question=(
+        "Given the CLAIM and the EVIDENCE below, is the claim unsupported by the "
+        "evidence (the evidence is missing, unrelated, too weak, or contradicts it)?"
+    ),
+    default_mode=CheckMode.ALWAYS,
+)
+
+ALL_RULES: Dict[str, RuleSpec] = {
+    **STOP_RULES,
+    INTENT_RULE.name: INTENT_RULE,
+    VOUCH_RULE.name: VOUCH_RULE,
+}
 
 
 @dataclass(frozen=True)
