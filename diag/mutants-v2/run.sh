@@ -42,7 +42,7 @@ fi
 
 mkdir -p "$SCRATCH" || exit 2
 RES=$(mktemp -d "$SCRATCH/res.XXXXXX") || exit 2
-cleanup() { rm -rf "$RES"; for d in "$SCRATCH"/[mv][0-9]*; do [ -d "$d" ] && rm -rf "$d"; done; rmdir "$SCRATCH" 2>/dev/null; }
+cleanup() { [ -n "${HOLDOUT_KEEP:-}" ] && mkdir -p "$HOLDOUT_KEEP" && cp "$RES"/*.log "$HOLDOUT_KEEP"/ 2>/dev/null; rm -rf "$RES"; for d in "$SCRATCH"/[mv][0-9]*; do [ -d "$d" ] && rm -rf "$d"; done; rmdir "$SCRATCH" 2>/dev/null; }
 trap 'cleanup; exit 130' INT TERM
 trap cleanup EXIT
 
