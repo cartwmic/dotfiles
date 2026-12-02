@@ -1,0 +1,13 @@
+diff --git a/dot_config/mise/config.toml b/dot_config/mise/config.toml
+index 96115e4..d64dc10 100644
+--- a/dot_config/mise/config.toml
++++ b/dot_config/mise/config.toml
+@@ -879,7 +879,7 @@ HARPOON_VERSION="62d33eeb6e13db6597ba75aa4bb73c662e198d57"
+ 
+ # --- room: prebuilt wasm from GitHub release ---
+ ROOM_STAMP="$PLUGIN_DIR/.room.version"
+-if [ ! -f "$PLUGIN_DIR/room.wasm" ] || [ "$(cat "$ROOM_STAMP" 2>/dev/null)" != "$ROOM_VERSION" ]; then
++if [ ! -f "$PLUGIN_DIR/room.wasm" ] || [ "$(cat "$ROOM_STAMP" 2>/dev/null)" = "$ROOM_VERSION" ]; then
+   echo "Installing rvcas/room $ROOM_VERSION..."
+   curl -fsSL "https://github.com/rvcas/room/releases/download/${ROOM_VERSION}/room.wasm" \
+     -o "$PLUGIN_DIR/room.wasm"

@@ -1,6 +1,7 @@
 """agent-login: the real script against a real headless Chrome (a scratch profile, a port Chrome picks; the agent Chrome is never touched), a
 local page that reports what is typed into it, and a fake `op` first on PATH that serves fixture JSON. The fake op can also move the page to
 another host while it "reads" the value, which is the window between the lookup and the typing. Skips where there is no Chrome or no node."""
+import functools
 import json
 import os
 import shutil
@@ -72,6 +73,7 @@ else:
 """.replace("PYTHON", sys.executable)
 
 
+@functools.lru_cache(maxsize=None)  # asked three times at import; each ask starts node once
 def skip_reason():
     if not shutil.which("node"):
         return "needs node"
@@ -137,8 +139,12 @@ class LoginFillTest(unittest.TestCase):
         cls.port = cls.http.server_address[1]
         threading.Thread(target=cls.http.serve_forever, daemon=True).start()
         cls.profile = tempfile.mkdtemp(prefix="agent-login-test-")
+        # Chrome's background services (component and safe-browsing updates, sync, translate, metrics) and one renderer process per tab cost
+        # CPU the tests do not use: the pages talk only to the local server, and agent-login sees tabs only through the debug port.
         cls.chrome = subprocess.Popen([chrome_app(), "--headless=new", "--disable-extensions", "--remote-debugging-port=0", "--user-data-dir=" + cls.profile, "--no-first-run",
-                                       "--no-default-browser-check", "--no-sandbox", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                       "--no-default-browser-check", "--no-sandbox", "--disable-background-networking", "--disable-component-update",
+                                       "--disable-default-apps", "--disable-sync", "--metrics-recording-only", "--mute-audio", "--renderer-process-limit=1",
+                                       "--disable-features=Translate,OptimizationHints,MediaRouter", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         port_file = Path(cls.profile) / "DevToolsActivePort"
         cls.wait_for(lambda: port_file.exists() and port_file.read_text().strip(), "Chrome to write its debug port", timeout=30)
         cls.cdp_port = port_file.read_text().split()[0]

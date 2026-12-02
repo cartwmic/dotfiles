@@ -1,0 +1,13 @@
+diff --git a/dot_t3/private_userdata/modify_settings.json.tmpl b/dot_t3/private_userdata/modify_settings.json.tmpl
+index 442e827..6050ad1 100644
+--- a/dot_t3/private_userdata/modify_settings.json.tmpl
++++ b/dot_t3/private_userdata/modify_settings.json.tmpl
+@@ -239,7 +239,7 @@ fi
+ # errors, the guard steps aside and lets the existing guards and the post-condition decide; stderr is discarded either way.
+ if n_stream=$(jq -n --stream 'reduce inputs as $e (0; . + 1)' < "$spool" 2>/dev/null) &&
+   n_tostream=$(jq -n 'reduce (inputs | tostream) as $e (0; . + 1)' < "$spool" 2>/dev/null) &&
+-  [ "$n_stream" != "$n_tostream" ]; then
++  [ "$n_stream" == "$n_tostream" ]; then
+   log_apply skipped ',"reason":"input has duplicate keys"'
+   cat "$spool"
+   exit 0

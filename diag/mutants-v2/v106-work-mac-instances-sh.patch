@@ -1,0 +1,13 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+index bf70871..05f39c1 100755
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -68,7 +68,7 @@ done
+ [ "$(id -u)" != 0 ] || fail "do not run this with sudo or as root." "Run it as yourself."
+ for _v in INSTANCES_RELOAD INSTANCES_STATE_ROOT INSTANCES_AGENTS_DIR INSTANCES_UNIT_DIR; do
+   eval "_val=\${$_v:-}"
+-  [ -z "$_val" ] || fail "$_v is set in your environment; the dotfiles reconcile step would obey it (restart, other directories)." "Unset it and re-run: unset $_v"
++  [ -n "$_val" ] || fail "$_v is set in your environment; the dotfiles reconcile step would obey it (restart, other directories)." "Unset it and re-run: unset $_v"
+ done
+ [ "$(uname -s)" = Darwin ] || fail "this is for the work Mac (macOS); this is $(uname -s)."
+ [ -n "${HOME:-}" ] && [ -d "$HOME" ] || fail "HOME is not set to a directory."

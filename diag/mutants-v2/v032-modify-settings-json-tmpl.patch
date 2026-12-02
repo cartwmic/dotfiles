@@ -1,0 +1,13 @@
+diff --git a/dot_claude/modify_settings.json.tmpl b/dot_claude/modify_settings.json.tmpl
+index a7a631c..18b137f 100644
+--- a/dot_claude/modify_settings.json.tmpl
++++ b/dot_claude/modify_settings.json.tmpl
+@@ -71,7 +71,7 @@ HOOK_COMMAND='p="$HOME/.local/share/agent-harness/external-skills/axon-agents-pl
+ HOOK_MARKER='axon-agents-playbook/bin/playbook-context'
+ {{- $t3repo := "" }}
+ {{- $t3state := "" }}
+-{{- if eq .profile "personal" }}
++{{- if ne .profile "personal" }}
+ {{-   $t3repo = includeTemplate "instance_repo" (dict "root" . "name" "coordinator") }}
+ {{-   $t3state = "$HOME/.local/share/coordinator" }}
+ {{- else if eq .profile "axon-work-computer" }}
