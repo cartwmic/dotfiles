@@ -1,0 +1,59 @@
+{
+ "_why": "Relock 29 (lead, step 55, option b): per-line cpu credits of kept steps (gh_score.line_credit), summed into the score so later steps are scored against them. base_weight: the count of HEAD at the last relock (relock 28 measured 197342 - INPROC 66000), taken off a step's credit so the starts the count already prices are not credited twice. A row is added by the relock that follows each credited keep, with the credit its log printed. Relock 34 (lead, 09:3xZ: re-measure INPROC): INPROC_MS is now measured on the HEAD tree (ed6934b8), which already has steps 58 and 59, so their credits are inside it; they move to folded_into_inproc and are no longer summed, or they would count twice. Relock 36 (builder, 11:4xZ): base_weight was still relock 32's 131033 at relocks 34-35 and after steps 62-63, so step 64's credit took off the count change since relock 32 (18180) instead of since its base pools' tree (about 2.6k): 176633 instead of about 161k. base_weight is now step 63's (HEAD 9856168e) median count, runs 46866238334 (115659) and 46866233993 (115707), from best.txt. base_tree is the sha1 of `git ls-tree HEAD` without the .hill-climb line; line_credit gives no credit, with a message, when HEAD's tree differs (base_weight stale: relock). Relock 37: banks step 65's credit 2642 and moves base_weight to its median count 112825 (runs 46875434891 112834, 46875429807 112816), base_tree to its tree. Relock 38: banks step 70's credit 5438 (memo + template subset; per-line cpu delta 10000 less the count's fall 4562) and moves base_weight to its count 108263 (the scorer's median of runs 46910547786 and 46910555682), base_tree to its tree. Relock 40: banks step 74's credit 1712 (the bundle; per-line cpu delta 2500 less the count's fall 788) and moves base_weight to its count 107474.5 (the scorer's median of runs 46933862229 107448 and 46933859562 107501), base_tree to its tree.",
+ "base_weight": 107474.5,
+ "folded_into_inproc": [
+  {
+   "step": 58,
+   "sha": "879c0a94",
+   "credit_ms": 9020,
+   "runs": [
+    46835950253,
+    46835956196
+   ],
+   "what": "work-mac test seed copies only the templates it includes (step 55)"
+  },
+  {
+   "step": 59,
+   "sha": "ed6934b8",
+   "credit_ms": 3171,
+   "runs": [
+    46839169098,
+    46839174712
+   ],
+   "what": "test_login_fill's headless Chrome without background services, one renderer; probe asked once"
+  }
+ ],
+ "banked": [
+  {
+   "step": 65,
+   "sha": "98e84a7e",
+   "credit_ms": 2642,
+   "runs": [
+    46875434891,
+    46875429807
+   ],
+   "what": "work-mac: one git rev-parse for HEAD, upstream and short id; the post-edit read-back in one execute-template (step 64 retried)"
+  },
+  {
+   "step": 70,
+   "sha": "188054ff",
+   "credit_ms": 5438,
+   "runs": [
+    46910547786,
+    46910555682
+   ],
+   "what": "test-side chezmoi: read-only calls memoised in the test process, and execute-template on only the shared templates its text reaches (tests/support/chezmoi_memo.py, source_tree.template_subset)"
+  },
+  {
+   "step": 74,
+   "sha": "e38da303",
+   "credit_ms": 1712,
+   "runs": [
+    46933862229,
+    46933859562
+   ],
+   "what": "bundle: test_login_fill fake op with python -S and a lazy urllib; FleetFilesTest seat files batched in one execute-template per profile; managed and cat on the test source copy with .chezmoitemplates trimmed to what the special files and cat targets reach"
+  }
+ ],
+ "base_tree": "13125b9f6baf8ac0f43de6ce53eddc7b06914335"
+}

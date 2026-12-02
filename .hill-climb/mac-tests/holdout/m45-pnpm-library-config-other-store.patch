@@ -1,0 +1,6 @@
+diff --git a/Library/Preferences/pnpm/config.yaml b/Library/Preferences/pnpm/config.yaml
+--- a/Library/Preferences/pnpm/config.yaml
++++ b/Library/Preferences/pnpm/config.yaml
+@@ -1 +1 @@
+-storeDir: /Volumes/Workshop/macbook/pnpm-store
++storeDir: /Volumes/Workshop/macmini/pnpm-store

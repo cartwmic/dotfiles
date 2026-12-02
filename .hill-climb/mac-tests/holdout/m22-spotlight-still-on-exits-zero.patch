@@ -1,0 +1,11 @@
+diff --git a/run_onchange_after_80_spotlight_off_workshop.sh b/run_onchange_after_80_spotlight_off_workshop.sh
+--- a/run_onchange_after_80_spotlight_off_workshop.sh
++++ b/run_onchange_after_80_spotlight_off_workshop.sh
+@@ -20,6 +20,6 @@
+ mdutil -i off "$volume" >/dev/null
+ if enabled; then
+   log ERROR "indexing is still on for $volume after mdutil -i off"
+-  exit 1
++  exit 0
+ fi
+ log INFO "indexing off for $volume (undo: mdutil -i on $volume)"
