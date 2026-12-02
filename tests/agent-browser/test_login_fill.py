@@ -152,11 +152,20 @@ class LoginFillTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        import resource
+        u = lambda w: (lambda r: r.ru_utime + r.ru_stime)(resource.getrusage(w))
+        kids, me = u(resource.RUSAGE_CHILDREN), u(resource.RUSAGE_SELF)
+        print("\nDIAGCPU waited-children(node, op, probes)=%.2f self(test python)=%.2f" % (kids, me), flush=True)
+        print(subprocess.run(["ps", "-A", "-o", "time=,command="], capture_output=True, text=True).stdout.count(cls.profile), "processes with the profile", flush=True)
+        for l in subprocess.run(["ps", "-A", "-o", "time=,comm="], capture_output=True, text=True).stdout.splitlines():
+            if "Chrome" in l or "chrome" in l:
+                print("DIAGPS", l.strip()[:120], flush=True)
         cls.chrome.terminate()
         try:
             cls.chrome.wait(timeout=10)
         except subprocess.TimeoutExpired:
             cls.chrome.kill()
+        print("DIAGCPU chrome-tree=%.2f" % (u(resource.RUSAGE_CHILDREN) - kids), flush=True)
         cls.http.shutdown()
         shutil.rmtree(cls.profile, ignore_errors=True)
 
