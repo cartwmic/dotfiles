@@ -1,0 +1,12 @@
+diff --git a/dot_codex/modify_private_config.toml.tmpl b/dot_codex/modify_private_config.toml.tmpl
+--- a/dot_codex/modify_private_config.toml.tmpl
++++ b/dot_codex/modify_private_config.toml.tmpl
+@@ -101,7 +101,7 @@
+     else:
+         top = line + ("" if top.strip() or not rest else "\n") + top
+ else:
+-    top = ours_re.sub("", top)
++    top = key_re.sub("", top)
+ stripped = top + rest
+ if not re.search(r"(?m)^\[hooks\.state", stripped):
+     boundary = re.search(r"(?m)^(?:\[|# BEGIN CHEZMOI|# chezmoi:[a-z-]+:begin)", stripped)

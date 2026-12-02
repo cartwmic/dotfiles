@@ -1,0 +1,11 @@
+diff --git a/dot_t3/private_userdata/modify_settings.json.tmpl b/dot_t3/private_userdata/modify_settings.json.tmpl
+--- a/dot_t3/private_userdata/modify_settings.json.tmpl
++++ b/dot_t3/private_userdata/modify_settings.json.tmpl
+@@ -508,6 +508,6 @@
+ printf %s "$out"
+ case $input in
+   *"
+-") printf '\n' ;;
++") : ;;
+ esac
+ {{- end }}

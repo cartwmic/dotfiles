@@ -1,0 +1,12 @@
+diff --git a/dot_t3/private_userdata/modify_settings.json.tmpl b/dot_t3/private_userdata/modify_settings.json.tmpl
+--- a/dot_t3/private_userdata/modify_settings.json.tmpl
++++ b/dot_t3/private_userdata/modify_settings.json.tmpl
+@@ -393,7 +393,7 @@
+ {{-     $_ := set $inst.config "launchArgs" (replace " --strict-mcp-config" (printf " --add-dir %s/worker --strict-mcp-config" $fleet) $inst.config.launchArgs) }}
+ {{-     $_ := set $inst "environment" (append $inst.environment (dict "name" "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD" "value" "1" "sensitive" false)) }}
+ {{-   end }}
+-{{-   if hasKey $seat "subagent" }}{{ $_ := set $inst "environment" (append $inst.environment (dict "name" "CLAUDE_CODE_SUBAGENT_MODEL" "value" "claude-haiku-5-5" "sensitive" false)) }}{{ end }}
++{{-   if hasKey $seat "subagent" }}{{ $_ := set $inst "environment" (append $inst.environment (dict "name" "CLAUDE_CODE_SUBAGENT_MODEL" "value" "claude-haiku-4-5" "sensitive" false)) }}{{ end }}
+ {{-   $want = set $want (printf "seat-%s" $seat.id) $inst }}
+ {{-   $owned = append $owned (printf "seat-%s" $seat.id) }}
+ {{- end }}

@@ -1,0 +1,12 @@
+diff --git a/.chezmoiignore b/.chezmoiignore
+--- a/.chezmoiignore
++++ b/.chezmoiignore
+@@ -132,7 +132,7 @@
+ .local/bin/git-credential-gitea-op
+ {{- end }}
+ 
+-{{- if ne .profile "personal" }}
++{{- if eq .profile "personal" }}
+ # creating-formal-verification: personal only (docs/profiles.md). It tells agents to install and run statechart (a third-party tool that
+ # fetches Java and a TLA+ jar), which is asked about before it goes on the employer's machine; Termux has no Java. The statechart external
+ # itself (.chezmoiexternal.toml) is gated the same way, so there is nothing to ignore for it here.

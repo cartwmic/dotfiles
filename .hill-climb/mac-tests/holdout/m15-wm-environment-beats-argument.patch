@@ -1,0 +1,12 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -63,7 +63,7 @@
+   esac
+   shift
+ done
+-[ -z "$COORD_ARG" ] && COORD_ARG=${COORDINATOR_DIR:-}
++COORD_ARG=${COORDINATOR_DIR:-$COORD_ARG}
+ 
+ [ "$(id -u)" != 0 ] || fail "do not run this with sudo or as root." "Run it as yourself."
+ for _v in INSTANCES_RELOAD INSTANCES_STATE_ROOT INSTANCES_AGENTS_DIR INSTANCES_UNIT_DIR; do

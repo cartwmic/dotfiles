@@ -1,0 +1,10 @@
+diff --git a/docs/work-mac/work-mac-instances.sh b/docs/work-mac/work-mac-instances.sh
+--- a/docs/work-mac/work-mac-instances.sh
++++ b/docs/work-mac/work-mac-instances.sh
+@@ -527,5 +527,5 @@
+   "coordinator-work: READY"*) ok "$RESULT"; step "Done. The work coordinator instance is managed by dotfiles; the flag is on."; exit 0;;
+   *) printf '   [NOT READY] %s\n' "$RESULT" >&2
+      printf '            The flag stays on and the next apply retries. To turn it off: set instances.coordinator.enabled: false in %s and apply.\n' "$CONFIG" >&2
+-     exit 5;;
++     exit 1;;
+ esac

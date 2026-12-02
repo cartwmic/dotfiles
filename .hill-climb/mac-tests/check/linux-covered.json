@@ -1,0 +1,229 @@
+{
+ "tests/agent-browser test_browse_setup_helper.SetupHelperTest": {
+  "linux_kills": [
+   "v008",
+   "v018"
+  ],
+  "mac_kills": [
+   "v008",
+   "v018"
+  ],
+  "tests": 14
+ },
+ "tests/agent-browser test_claude_registration.ClaudeRetiredTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 2
+ },
+ "tests/agent-browser test_focus_handback.FocusHandback": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 8
+ },
+ "tests/agent-browser test_front_sampler.FrontSamplerUnit": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 3
+ },
+ "tests/agent-browser test_setup.PersonalSetupTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 5
+ },
+ "tests/agent-browser test_setup.WorkSetupTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 5
+ },
+ "tests/agent-browser test_skill.UsingBrowseSkillTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 8
+ },
+ "tests/agent-events test_config.ExportTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 4
+ },
+ "tests/agent-events test_config.RetiredFilesTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 1
+ },
+ "tests/agent-events test_config.SettingTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 6
+ },
+ "tests/agent-events test_config.ShimTest": {
+  "linux_kills": [
+   "v023"
+  ],
+  "mac_kills": [
+   "v023"
+  ],
+  "tests": 5
+ },
+ "tests/agent-events test_systemd.GateTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 5
+ },
+ "tests/hub test_hub.ApplyPathTest": {
+  "linux_kills": [
+   "v030",
+   "v035"
+  ],
+  "mac_kills": [
+   "v030",
+   "v035"
+  ],
+  "tests": 3
+ },
+ "tests/hub test_hub.ClaudeTest": {
+  "linux_kills": [
+   "v031",
+   "v034"
+  ],
+  "mac_kills": [
+   "v031",
+   "v034"
+  ],
+  "tests": 9
+ },
+ "tests/hub test_hub.CodexTablesInHubBlockTest": {
+  "linux_kills": [
+   "v030",
+   "v033",
+   "v035"
+  ],
+  "mac_kills": [
+   "v030",
+   "v033",
+   "v035"
+  ],
+  "tests": 4
+ },
+ "tests/hub test_hub.CodexTest": {
+  "linux_kills": [
+   "v030",
+   "v035"
+  ],
+  "mac_kills": [
+   "v030",
+   "v035"
+  ],
+  "tests": 7
+ },
+ "tests/hub test_hub.GateTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 3
+ },
+ "tests/hub test_hub.SwitchTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 1
+ },
+ "tests/instances test_instances.CancellationTests": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 1
+ },
+ "tests/instances test_instances.MarkerFailureTests": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 1
+ },
+ "tests/instances test_instances.MarkerShapeTests": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 2
+ },
+ "tests/instances test_instances.QuotingTests": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 2
+ },
+ "tests/instances test_instances.SetupScriptTests": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 1
+ },
+ "tests/instances test_instances.WorkMatrixTests": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 10
+ },
+ "tests/instances test_retired_files.RetiredFilesTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 2
+ },
+ "tests/instances test_systemd.RenderTests": {
+  "linux_kills": [
+   "v037",
+   "v038"
+  ],
+  "mac_kills": [
+   "v037",
+   "v038"
+  ],
+  "tests": 7
+ },
+ "tests/launchd-reload test_launchd_reload.DeployTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 2
+ },
+ "tests/profiles test_windows_rows.CheckLogicTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 8
+ },
+ "tests/profiles test_windows_rows.RealTreeTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 6
+ },
+ "tests/t3-hub test_homelab_chat_standing.StandingTest": {
+  "linux_kills": [
+   "v058",
+   "v065",
+   "v074",
+   "v076",
+   "v080",
+   "v081",
+   "v087"
+  ],
+  "mac_kills": [
+   "v058",
+   "v065",
+   "v074",
+   "v076",
+   "v080",
+   "v081",
+   "v087"
+  ],
+  "tests": 8
+ },
+ "tests/t3-hub test_t3_hub.LinuxSettingsTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 6
+ },
+ "tests/t3-hub test_t3_hub.SeatInstanceTest": {
+  "linux_kills": [
+   "v074"
+  ],
+  "mac_kills": [
+   "v074"
+  ],
+  "tests": 1
+ },
+ "tests/t3-hub test_token_cuts.BuilderAdvisorModelTest": {
+  "linux_kills": [],
+  "mac_kills": [],
+  "tests": 1
+ }
+}
