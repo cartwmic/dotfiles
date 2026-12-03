@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""plane-item: move a work item in the personal Plane (https://plane.internal.cartwmic.com) to another state.
+
+usage: plane-item transition PROJECT-SEQ --state STATE
+
+PROJECT-SEQ is the item's short id as Plane shows it (WORK-12: the project's identifier, a dash, the item's sequence number). STATE is the exact
+name of one of that project's states ("In Progress", "Done"; the match ignores case). An item already in that state is left alone and the run still
+succeeds.
+
+Why this exists: the change and merge-gate workflows move the item they work on to In Progress when the build starts and to Done after the merge.
+They call this command; nothing else here needs a model.
+
+It uses Plane's public REST API (v1) with an API key in the X-API-Key header: /api/v1/workspaces/<slug>/projects/, then the project's /states/ and
+/issues/ (paged), then a PATCH of the item's state. Nothing else is written.
+Credentials: the 1Password item "Plane API token" (field credential) through ~/.local/user_scripts/op_read_cached.sh. It is never printed or logged.
+Environment (the tests use these): PLANE_BASE_URL, PLANE_WORKSPACE_SLUG (default personal), PLANE_API_KEY (skips 1Password),
+PLANE_ITEM_OP_HELPER (another helper), PLANE_ITEM_LOG (another log file).
+Log: one JSON line per run in $XDG_STATE_HOME/agent-harness/plane-item.jsonl (default ~/.local/state/agent-harness/): time, command, item, state, outcome
+(`moved`, `unchanged` or `failed`), duration in milliseconds and the error (for an HTTP refusal only the method, path and status, never what Plane sent
+back; that goes to stderr). Never the key or an item's text. A failure to write the log never changes the outcome.
+Exit 0 done, 1 Plane or the key could not be had or reached (nothing is retried), 2 bad arguments.
+"""
+import argparse
+import http.client
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_BASE = "https://plane.internal.cartwmic.com"
+DEFAULT_OP_HELPER = "~/.local/user_scripts/op_read_cached.sh"
+OP_KEY_REF = "op://developer/Plane API token/credential"
+ITEM = re.compile(r"([A-Za-z][A-Za-z0-9]*)-([0-9]+)")
+TIMEOUT_SECONDS = 30
+PAGE_SIZE = 100
+
+
+class Failure(Exception):
+    """Plane (or the key) said no or could not be reached: exit 1. `logged` is the shorter text the log keeps when the message holds what Plane sent back."""
+
+    def __init__(self, message, logged=None):
+        super().__init__(message)
+        self.logged = logged
+
+
+class Usage(Exception):
+    """Bad arguments: exit 2."""
+
+
+def quote(segment):
+    """One URL path segment: nothing in it can add a segment, a query or a fragment."""
+    return urllib.parse.quote(str(segment), safe="")
+
+
+def api_key():
+    key = os.environ.get("PLANE_API_KEY")
+    if key:
+        return key
+    helper = os.path.expanduser(os.environ.get("PLANE_ITEM_OP_HELPER", DEFAULT_OP_HELPER))
+    try:
+        done = subprocess.run([helper, OP_KEY_REF], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Failure("could not run the 1Password helper: %s" % type(exc).__name__)
+    if done.returncode != 0 or not done.stdout.strip():
+        raise Failure("could not read the Plane API key from 1Password (helper exit %d)" % done.returncode)
+    return done.stdout.strip()
+
+
+class Plane:
+    def __init__(self, base, workspace, key):
+        self.base = base.rstrip("/")
+        self.workspace = workspace
+        self.key = key
+
+    def call(self, method, path, body=None):
+        headers = {"Accept": "application/json", "X-API-Key": self.key}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read(300).decode("utf-8", "replace").strip()
+            finally:
+                exc.close()
+            raise Failure("%s %s answered %d: %s" % (method, path, exc.code, detail), "%s %s answered %d" % (method, path, exc.code))
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
+            raise Failure("%s %s could not be reached: %s" % (method, path, getattr(exc, "reason", exc)))
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise Failure("%s %s did not answer JSON" % (method, path))
+
+    def results(self, page):
+        if isinstance(page, dict):
+            page = page.get("results", [])
+        if not isinstance(page, list):
+            raise Failure("Plane answered something that is not a list")
+        return page
+
+    def project(self, identifier):
+        found = self.results(self.call("GET", "/api/v1/workspaces/%s/projects/" % quote(self.workspace)))
+        hits = [p for p in found if str(p.get("identifier", "")).lower() == identifier.lower()]
+        if len(hits) != 1:
+            known = ", ".join(str(p.get("identifier")) for p in found) or "none"
+            raise Failure("%s project has identifier %r; projects here: %s" % ("no" if not hits else "more than one", identifier, known))
+        return hits[0]["id"]
+
+    def state_id(self, project_id, name):
+        found = self.results(self.call("GET", "/api/v1/workspaces/%s/projects/%s/states/" % (quote(self.workspace), quote(project_id))))
+        hits = [s for s in found if str(s.get("name", "")).lower() == name.lower()]
+        if len(hits) != 1:
+            known = ", ".join(str(s.get("name")) for s in found) or "none"
+            raise Failure("%s state is named %r in this project; states here: %s" % ("no" if not hits else "more than one", name, known))
+        return hits[0]["id"]
+
+    def item(self, project_id, sequence):
+        """The item whose sequence number is `sequence`, read page by page (Plane pages with a cursor)."""
+        cursor, seen = None, set()
+        while True:
+            query = {"per_page": PAGE_SIZE}
+            if cursor:
+                query["cursor"] = cursor
+            path = "/api/v1/workspaces/%s/projects/%s/issues/?%s" % (quote(self.workspace), quote(project_id), urllib.parse.urlencode(query))
+            page = self.call("GET", path)
+            for entry in self.results(page):
+                if entry.get("sequence_id") == sequence:
+                    return entry
+            cursor = page.get("next_cursor") if isinstance(page, dict) and page.get("next_page_results") else None
+            if not cursor or cursor in seen:  # a cursor Plane repeats would loop for ever
+                break
+            seen.add(cursor)
+        raise Failure("no item with sequence number %d in this project" % sequence)
+
+    def set_state(self, project_id, item_id, state_id):
+        self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"state": state_id})
+
+
+def transition(plane, item_ref, state_name):
+    """Moves the item; returns `moved` or `unchanged`."""
+    match = ITEM.fullmatch(item_ref)
+    project_id = plane.project(match.group(1))
+    state_id = plane.state_id(project_id, state_name)
+    item = plane.item(project_id, int(match.group(2)))
+    if item.get("state") == state_id:
+        return "unchanged"
+    plane.set_state(project_id, item["id"], state_id)
+    return "moved"
+
+
+def log(args, started, outcome, error):
+    path = Path(os.environ.get("PLANE_ITEM_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/plane-item.jsonl")
+    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "plane-item", "command": args.command, "item": args.item,
+              "state": args.state, "outcome": outcome, "duration_ms": round((time.monotonic() - started) * 1000), "error": error}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as handle:
+            handle.write(json.dumps(record) + "\n")
+    except OSError:
+        pass
+
+
+def parser():
+    top = argparse.ArgumentParser(prog="plane-item", description=__doc__.split("\n\n")[0])
+    sub = top.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("transition")
+    p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
+    p.add_argument("--state", required=True, help='the state\'s name, for example "In Progress"')
+    return top
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    started, error, logged = time.monotonic(), None, None
+    try:
+        if not ITEM.fullmatch(args.item):
+            raise Usage("item must look like PROJECT-12 (the project's identifier, a dash, the sequence number), not %r" % args.item)
+        if not args.state.strip():
+            raise Usage("--state must name a state")
+        plane = Plane(os.environ.get("PLANE_BASE_URL", DEFAULT_BASE), os.environ.get("PLANE_WORKSPACE_SLUG", "personal"), api_key())
+        outcome = transition(plane, args.item, args.state)
+        print("%s %s: %s" % (args.item, outcome, args.state))
+        log(args, started, outcome, None)
+        return 0
+    except Usage as exc:
+        error, code = str(exc), 2
+    except Failure as exc:
+        error, code = str(exc), 1
+        logged = exc.logged
+    log(args, started, "failed", logged or error)
+    print("plane-item: %s" % error, file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
