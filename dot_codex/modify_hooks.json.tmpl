@@ -10,6 +10,45 @@
 #   not a JSON object, no jq  the input unchanged and a warning: the guard is then not installed, and codex_trust_hooks.py says so
 # Codex keeps the trust of a hook in ~/.codex/config.toml (see modify_private_config.toml.tmpl); codex_trust_hooks.py grants it.
 set -eu
+{{- if eq .profile "personal" }}
+
+# Personal profile only: a Stop group that runs `agent-check stop` (the frozen text of .chezmoitemplates/codex_agent_check_stop_command, the same command
+# Claude Code's Stop hook runs; Codex gives a Stop hook `last_assistant_message` and `stop_hook_active` on stdin and takes exit 2 as "keep going"). It is added by a
+# second stage that runs this script's own guard stage first and then adds the group to what that produced, the same way: found by command EQUALITY, APPENDED when
+# missing, the input byte for byte when present, and the file untouched (with a warning) when it is not a JSON object or there is no jq. On the work profile the rendered
+# script has no second stage at all: it is the guard installer alone. codex_trust_stop_hook.py (personal only; it imports the shared codex_trust_hooks.py unchanged) trusts this hook too (run_after_90_codex_hook_trust.sh.tmpl).
+
+if [ -z "${CODEX_HOOKS_GUARD_ONLY:-}" ]; then
+  STOP_CMD={{ includeTemplate "shquote" (includeTemplate "codex_agent_check_stop_command" .) }}
+  stage1=$(mktemp) || exit 1
+  trap 'rm -f "$stage1"' EXIT
+  CODEX_HOOKS_GUARD_ONLY=1 sh "$0" >"$stage1" || exit $?
+  out=$(cat "$stage1"; printf x)
+  out=${out%x}
+  nl=$(printf '\n.')
+  nl=${nl%.}
+  case $out in *"$nl") end_nl=1 ;; *) end_nl= ;; esac
+  stop_group='{hooks: [{type: "command", command: $cmd, timeout: 60}]}'
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "[modify_hooks.json] WARN: jq not found; the agent-check Stop hook was not added to ~/.codex/hooks.json" >&2
+    printf '%s' "$out"
+    exit 0
+  fi
+  if ! printf '%s' "$out" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    printf '%s' "$out"
+    exit 0
+  fi
+  if printf '%s' "$out" | jq -e --arg cmd "$STOP_CMD" '[(.hooks.Stop // [])[]? | (.hooks // [])[]? | select(.command == $cmd)] | length > 0' >/dev/null 2>&1; then
+    printf '%s' "$out"
+    exit 0
+  fi
+  res=$(printf '%s' "$out" | jq --arg cmd "$STOP_CMD" ".hooks.Stop = ((.hooks.Stop // []) + [$stop_group])" 2>/dev/null) \
+    || { echo "[modify_hooks.json] WARN: ~/.codex/hooks.json has an unexpected shape; the agent-check Stop hook was not added" >&2; printf '%s' "$out"; exit 0; }
+  printf '%s' "$res"
+  [ -z "$end_nl" ] || printf '\n'
+  exit 0
+fi
+{{- end }}
 
 CMD={{ includeTemplate "shquote" (includeTemplate "codex_guard_command" .) }}
 

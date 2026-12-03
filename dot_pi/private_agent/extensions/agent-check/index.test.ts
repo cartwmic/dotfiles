@@ -1,0 +1,205 @@
+// Run: node --experimental-strip-types --disable-warning=ExperimentalWarning --test dot_pi/private_agent/extensions/agent-check/index.test.ts
+// Most tests drive the handlers with a fake `run`. Two run the real CLI (dot_local/bin/executable_agent-check) against a stub of the OpenRouter endpoint:
+// that is the proof that the kill switch and a refusal work through the path the extension really takes.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { type TestContext, test } from "node:test";
+import { agentCheckBin, checkStop, lastAssistantText, lastStopReason, register, type Run } from "./index.ts";
+
+const CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "dot_local", "bin", "executable_agent-check");
+
+const scratch = (t: TestContext): string => {
+	const dir = mkdtempSync(join(tmpdir(), "ac-pi-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	return dir;
+};
+
+const reply = (text: string, stopReason = "stop") => ({ role: "assistant", stopReason, content: [{ type: "text", text }] });
+
+interface Call {
+	command: string;
+	args: readonly string[];
+	input: Record<string, unknown>;
+	env: NodeJS.ProcessEnv;
+}
+
+/** A fake `run`: records each call (stdin parsed) and answers from the list, the last answer repeating. */
+const fake = (answers: { status: number | null; stderr?: string }[]): { run: Run; calls: Call[] } => {
+	const calls: Call[] = [];
+	const run: Run = async (command, args, input, env) => {
+		calls.push({ command, args, input: JSON.parse(input) as Record<string, unknown>, env });
+		const a = answers[Math.min(calls.length - 1, answers.length - 1)];
+		return { status: a.status, stderr: a.stderr ?? "" };
+	};
+	return { run, calls };
+};
+
+/** The extension registered on a fake Pi: the handlers it set, and the messages it sent. */
+const rig = (env: NodeJS.ProcessEnv, run: Run) => {
+	const handlers = new Map<string, (event: never, ctx: never) => Promise<unknown>>();
+	const sent: { text: string; options: unknown }[] = [];
+	register(
+		{
+			on: ((name: string, handler: (event: never, ctx: never) => Promise<unknown>) => void handlers.set(name, handler)) as never,
+			sendUserMessage: ((text: string, options: unknown) => void sent.push({ text, options })) as never,
+		},
+		{ env, run },
+	);
+	const notices: { message: string; level?: string }[] = [];
+	const ctx = (hasUI: boolean) => ({ hasUI, sessionManager: { getSessionId: () => "sess-1" }, ui: { notify: (message: string, level?: string) => void notices.push({ message, level }) } });
+	const end = (messages: unknown[], hasUI = false) => (handlers.get("agent_end") as (e: unknown, c: unknown) => Promise<unknown>)({ messages }, ctx(hasUI));
+	const input = (event: { source?: string; text?: string }) => (handlers.get("input") as (e: unknown) => Promise<unknown>)(event);
+	return { end, input, sent, notices };
+};
+
+const adapterLines = (env: NodeJS.ProcessEnv): Record<string, unknown>[] => {
+	const file = join(env.AGENT_OPS_STATE_DIR as string, "agent-check-adapter.jsonl");
+	return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>) : [];
+};
+
+test("the last assistant message gives its text parts and its stop reason", () => {
+	const messages = [{ role: "user", content: "hi" }, reply("older"), { role: "user", content: "again" }, { role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "x" }, { type: "text", text: "one" }, { type: "text", text: "two" }] }];
+	assert.equal(lastAssistantText(messages), "one\ntwo");
+	assert.equal(lastStopReason(messages), "stop");
+	assert.equal(lastAssistantText([{ role: "assistant", content: "plain" }]), "plain");
+	assert.equal(lastAssistantText(undefined), "");
+	assert.equal(lastAssistantText([{ role: "user", content: "only me" }]), "");
+	assert.equal(lastStopReason([{ role: "assistant", stopReason: "aborted" }]), "aborted");
+});
+
+test("the reply goes to `agent-check stop` as the Stop hook payload on stdin", async () => {
+	const f = fake([{ status: 0 }]);
+	const res = await checkStop({ env: { AGENT_CHECK_BIN: "/x/agent-check" }, text: "the reply", sessionId: "s1", continued: false, run: f.run });
+	assert.deepEqual(res, { kind: "pass" });
+	assert.equal(f.calls[0].command, "/x/agent-check");
+	assert.deepEqual(f.calls[0].args, ["stop"]);
+	assert.deepEqual(f.calls[0].input, { hook_event_name: "Stop", session_id: "s1", last_assistant_message: "the reply", stop_hook_active: false });
+	assert.ok(agentCheckBin({}).endsWith("/.local/bin/agent-check"));
+});
+
+test("exit 2 is a refusal with the CLI's own text; any other exit, a timeout or a throw is a failed check", async () => {
+	const base = { env: {}, text: "t", sessionId: undefined, continued: false };
+	assert.deepEqual(await checkStop({ ...base, run: fake([{ status: 2, stderr: "agent-check [unverified-assertion / playbook:752e92b4]: flagged\n" }]).run }), { kind: "refused", message: "agent-check [unverified-assertion / playbook:752e92b4]: flagged" });
+	assert.deepEqual(await checkStop({ ...base, run: fake([{ status: 2, stderr: "" }]).run }), { kind: "failed", reason: "agent-check exited 2" });
+	assert.deepEqual(await checkStop({ ...base, run: fake([{ status: 1, stderr: "Traceback" }]).run }), { kind: "failed", reason: "agent-check exited 1: Traceback" });
+	assert.deepEqual(await checkStop({ ...base, run: fake([{ status: null }]).run }), { kind: "failed", reason: "agent-check did not start or timed out" });
+	const throws: Run = async () => {
+		throw new Error("boom");
+	};
+	assert.deepEqual(await checkStop({ ...base, run: throws }), { kind: "failed", reason: "boom" });
+});
+
+test("a refusal goes back once per user turn, then the next end is checked as a continuation", async (t) => {
+	const env = { AGENT_OPS_STATE_DIR: scratch(t) };
+	const f = fake([{ status: 2, stderr: "REFUSAL TEXT" }, { status: 0 }, { status: 2, stderr: "REFUSAL TEXT" }]);
+	const r = rig(env, f.run);
+	await r.end([reply("first answer")]);
+	assert.deepEqual(r.sent, [{ text: "REFUSAL TEXT", options: { deliverAs: "followUp" } }]);
+	assert.equal(f.calls[0].input.stop_hook_active, false);
+	assert.equal(f.calls[0].input.session_id, "sess-1");
+	// the extension's own follow-up does not start a new turn: the next end is a continuation
+	await r.input({ source: "extension", text: "REFUSAL TEXT" });
+	await r.end([reply("fixed answer")]);
+	assert.equal(f.calls[1].input.stop_hook_active, true);
+	assert.equal(r.sent.length, 1);
+	// even a second refusal on the continuation is not sent again; one line says so
+	await r.end([reply("still bad")]);
+	assert.equal(r.sent.length, 1);
+	assert.deepEqual(adapterLines(env).map((l) => [l.adapter, l.outcome, l.cause]), [["pi-extension", "allowed", "after-refusal"]]);
+	// a real user input starts a new turn: refused again
+	await r.input({ source: "interactive", text: "next question" });
+	await r.end([reply("new answer")]);
+	assert.equal(f.calls[3].input.stop_hook_active, false);
+	assert.equal(r.sent.length, 2);
+});
+
+test("a check that cannot run lets the end stand, writes one line and warns only when there is a UI", async (t) => {
+	const env = { AGENT_OPS_STATE_DIR: scratch(t) };
+	const r = rig(env, fake([{ status: null }]).run);
+	await r.end([reply("answer")], false);
+	await r.end([reply("answer")], true);
+	assert.equal(r.sent.length, 0);
+	assert.equal(r.notices.length, 1);
+	assert.equal(r.notices[0].level, "warning");
+	assert.match(r.notices[0].message, /could not run .*the reply stands/);
+	const lines = adapterLines(env);
+	assert.equal(lines.length, 2);
+	assert.deepEqual([lines[0].adapter, lines[0].outcome, lines[0].cause, lines[0].session], ["pi-extension", "allowed", "check-failed", "sess-1"]);
+	assert.equal(typeof lines[0].duration_ms, "number");
+	assert.ok(!Number.isNaN(Date.parse(String(lines[0].ts))));
+});
+
+test("only a clean end with text is checked", async (t) => {
+	const f = fake([{ status: 0 }]);
+	const r = rig({ AGENT_OPS_STATE_DIR: scratch(t) }, f.run);
+	await r.end([reply("aborted answer", "aborted")]);
+	await r.end([reply("errored answer", "error")]);
+	await r.end([reply("   ")]);
+	await r.end([{ role: "user", content: "no reply at all" }]);
+	await r.end([]);
+	assert.equal(f.calls.length, 0);
+});
+
+/** A stub of the OpenRouter System One endpoint: every question gets `noul`. */
+const stubModel = async (t: TestContext, noul: number) => {
+	const server = createServer((req, res) => {
+		req.resume();
+		req.on("end", () => {
+			res.setHeader("content-type", "application/json");
+			res.end(JSON.stringify({ answers: { q1: { type: "noul", noul } }, usage: { input_tokens: 10, output_tokens: 0 } }));
+		});
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => server.close());
+	return `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1/systemone`;
+};
+
+const cliEnv = (dir: string, base: string): NodeJS.ProcessEnv => ({
+	...process.env,
+	AGENT_CHECK_BIN: CLI,
+	AGENT_OPS_STATE_DIR: join(dir, "state"),
+	AGENT_OPS_LOG: join(dir, "state", "agent-check.jsonl"),
+	AGENT_HARNESS_GUARD_LOG: join(dir, "state", "guard.jsonl"),
+	OPENROUTER_API_BASE: base,
+	OPENROUTER_API_KEY: "sk-or-v1-test-key-not-real-0123456789",
+	T3CODE_THREAD_ID: "thread-ac-pi",
+});
+
+const modeRows = (dir: string): Record<string, unknown>[] => {
+	const file = join(dir, "state", "agent-check.jsonl");
+	return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>) : [];
+};
+
+test("real CLI: a flagged reply in `always` mode is sent back once; the continuation passes", async (t) => {
+	const dir = scratch(t);
+	const env = cliEnv(dir, await stubModel(t, 0.96));
+	mkdirSync(join(dir, "state"));
+	writeFileSync(join(dir, "state", "modes.json"), JSON.stringify({ "unverified-assertion": "always", "quantitative-show-work": "off", "unlinked-report": "off" }));
+	const r = rig(env, undefined as never);
+	// register() got `run: undefined`, so the real runner is used
+	await r.end([reply("Postgres drops slots on disconnect, no cleanup needed.")]);
+	assert.equal(r.sent.length, 1);
+	assert.match(r.sent[0].text, /unverified-assertion \/ playbook:752e92b4/);
+	await r.input({ source: "extension", text: r.sent[0].text });
+	await r.end([reply("Postgres drops slots on disconnect, no cleanup needed.")]);
+	assert.equal(r.sent.length, 1);
+	assert.deepEqual(modeRows(dir).map((row) => row.outcome), ["refused", "skipped-off", "skipped-off", "pass-retry"]);
+});
+
+test("real CLI: `agent-check mode all off` makes every end stand, with a skipped-off row per rule", async (t) => {
+	const dir = scratch(t);
+	const env = cliEnv(dir, await stubModel(t, 0.96));
+	const off = spawnSync(CLI, ["mode", "all", "off"], { env, encoding: "utf8" });
+	assert.equal(off.status, 0, off.stderr);
+	const r = rig(env, undefined as never);
+	await r.end([reply("A confident claim about a tool with no source.")]);
+	assert.equal(r.sent.length, 0);
+	assert.deepEqual(modeRows(dir).filter((row) => row.action === "stop").map((row) => [row.rule, row.outcome]), [["unverified-assertion", "skipped-off"], ["quantitative-show-work", "skipped-off"], ["unlinked-report", "skipped-off"]]);
+	assert.deepEqual(adapterLines(env), []);
+});

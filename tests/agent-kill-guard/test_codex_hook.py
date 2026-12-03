@@ -26,12 +26,20 @@ ROOT = Path(__file__).resolve().parents[2]
 HOOKS_TMPL = ROOT / "dot_codex/modify_hooks.json.tmpl"
 CONFIG_TMPL = ROOT / "dot_codex/modify_private_config.toml.tmpl"
 TRUST = ROOT / "dot_local/user_scripts/executable_codex_trust_hooks.py"
+TRUST_STOP = ROOT / "dot_local/user_scripts/executable_codex_trust_stop_hook.py"  # personal only: trusts the agent-check Stop hook, importing TRUST
 COMMAND = (ROOT / ".chezmoitemplates/codex_guard_command").read_text()
 CODEX = shutil.which("codex") or next(iter(sorted(glob.glob(os.path.expanduser("~/.t3/tools/codex/*/bin/codex")))[::-1]), None)
+STOP_COMMAND = (ROOT / ".chezmoitemplates/codex_agent_check_stop_command").read_text()
+STOP_GROUP = {"hooks": [{"type": "command", "command": STOP_COMMAND, "timeout": 60}]}  # the personal profile's agent-check Stop group
 OWNER_GROUP = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": "echo someone-elses-hook", "timeout": 5}]}
 OURS = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND, "timeout": 20}]}
 PERSONAL_HUB = {"profile": "personal", "hub": {"enabled": True}, "t3Hub": {"enabled": False}}
 WORK = {"profile": "axon-work-computer", "hub": {"enabled": False}}
+
+
+def stop_groups(profile):
+    """The Stop groups our script adds: the agent-check Stop group on the personal profile, nothing at all on work."""
+    return [STOP_GROUP] if profile == "personal" else []
 
 
 def render(template, data):
@@ -69,7 +77,8 @@ class HooksJson(unittest.TestCase):
         for profile, script in self.scripts.items():
             for existing in ("", "  \n"):
                 with self.subTest(profile=profile, existing=existing):
-                    self.assertEqual(json.loads(modify(script, existing)), {"hooks": {"PreToolUse": [OURS]}})
+                    want = {"hooks": {"PreToolUse": [OURS], **({"Stop": stop_groups(profile)} if stop_groups(profile) else {})}}
+                    self.assertEqual(json.loads(modify(script, existing)), want)
 
     def test_ours_is_appended_last_and_everything_else_is_kept(self):
         owner = {"theme": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo done"}]}], "PreToolUse": [OWNER_GROUP]}}
@@ -77,13 +86,14 @@ class HooksJson(unittest.TestCase):
             with self.subTest(profile=profile):
                 out = json.loads(modify(script, json.dumps(owner)))
                 self.assertEqual(out["hooks"]["PreToolUse"], [OWNER_GROUP, OURS])  # appended: the owner's group keeps index 0
-                self.assertEqual(out["hooks"]["Stop"], owner["hooks"]["Stop"])
+                self.assertEqual(out["hooks"]["Stop"], owner["hooks"]["Stop"] + stop_groups(profile))  # the owner's Stop group keeps index 0
                 self.assertEqual(out["theme"], "x")
 
     def test_when_ours_is_already_there_the_input_comes_back_byte_for_byte(self):
-        text = '{\n  "hooks": {"PreToolUse": [%s,   %s]}\n}\n' % (json.dumps(OWNER_GROUP), json.dumps(OURS))  # ours not last, odd spacing
         for profile, script in self.scripts.items():
-            with self.subTest(profile=profile):
+            stop = ', "Stop": [%s]' % ", ".join(json.dumps(g) for g in stop_groups(profile))
+            text = '{\n  "hooks": {"PreToolUse": [%s,   %s]%s}\n}\n' % (json.dumps(OWNER_GROUP), json.dumps(OURS), stop if stop_groups(profile) else "")
+            with self.subTest(profile=profile):  # ours not last, odd spacing
                 self.assertEqual(modify(script, text), text)
 
     def test_second_run_is_idempotent_and_the_trailing_newline_follows_the_file(self):
@@ -94,6 +104,35 @@ class HooksJson(unittest.TestCase):
                 self.assertEqual(modify(script, once), once)
                 self.assertFalse(modify(script, '{"hooks": {}}').endswith("\n"))
 
+    def test_the_agent_check_stop_group_is_personal_only_and_the_work_render_is_the_guard_installer_alone(self):
+        self.assertIn("agent-check", self.scripts["personal"])
+        self.assertNotIn("agent-check", self.scripts["work"])  # WORK-1: no agent-check text reaches the work profile
+        self.assertNotIn("CODEX_HOOKS_GUARD_ONLY", self.scripts["work"])
+        for existing in ("", '{"hooks": {}}\n'):
+            self.assertNotIn("Stop", json.loads(modify(self.scripts["work"], existing) or "{}").get("hooks", {}))
+
+    def test_an_owner_stop_hook_is_kept_and_ours_is_found_by_command_equality_not_position(self):
+        loose = {"hooks": [{"type": "command", "command": "echo agent-check stop"}]}  # mentions agent-check but is not our command
+        out = json.loads(modify(self.scripts["personal"], json.dumps({"hooks": {"Stop": [loose]}})))
+        self.assertEqual(out["hooks"]["Stop"], [loose, STOP_GROUP])
+        again = modify(self.scripts["personal"], json.dumps(out))
+        self.assertEqual(json.loads(again)["hooks"]["Stop"], [loose, STOP_GROUP])  # present: not added twice
+
+    def test_the_stop_command_passes_exit_2_through_and_lets_everything_else_go(self):
+        # The command Codex runs, with a stand-in agent-check: exit 2 keeps Codex going (its refusal on stderr), anything else lets the turn end.
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / ".local/bin").mkdir(parents=True)
+            stub = Path(home) / ".local/bin/agent-check"
+            run = lambda: subprocess.run(["sh", "-c", STOP_COMMAND], input='{"last_assistant_message":"x"}', capture_output=True, text=True,
+                                         env=dict(os.environ, HOME=home), timeout=30)
+            self.assertEqual(run().returncode, 0)  # not installed: nothing happens
+            for code, want in ((0, 0), (1, 0), (2, 2), (127, 0)):
+                stub.write_text("#!/bin/sh\ncat >/dev/null\necho refusal >&2\nexit %d\n" % code)
+                stub.chmod(0o755)
+                r = run()
+                self.assertEqual(r.returncode, want, "agent-check exit %d" % code)
+                self.assertEqual("refusal" in r.stderr, True)
+
     def test_a_loose_mention_of_the_script_is_not_ours(self):
         sneaky = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo agent-harness/hooks/refuse_pattern_kill.py", "statusMessage":
                                                 "mentions refuse_pattern_kill.py"}]}
@@ -101,6 +140,7 @@ class HooksJson(unittest.TestCase):
             with self.subTest(profile=profile):
                 out = json.loads(modify(script, json.dumps({"hooks": {"PreToolUse": [sneaky]}})))
                 self.assertEqual(out["hooks"]["PreToolUse"], [sneaky, OURS])
+                self.assertEqual(out["hooks"].get("Stop", []), stop_groups(profile))
 
     def test_not_json_or_not_an_object_or_no_jq_leaves_the_file_as_it_is(self):
         no_jq = dict(os.environ, PATH="/usr/bin:/bin")  # no jq on this PATH when jq lives elsewhere; checked below
@@ -198,6 +238,43 @@ class Trust(unittest.TestCase):
             checked = self.trust("--check")
             self.assertEqual(checked.returncode, 0, checked.stdout)
             self.assertIn("hooks.json:pre_tool_use:0:0 trusted", checked.stdout)
+
+    def trust_stop(self, *args):
+        shutil.copy(TRUST, self.home / "codex_trust_hooks.py")  # deployed side by side, as in ~/.local/user_scripts
+        shutil.copy(TRUST_STOP, self.home / "codex_trust_stop_hook.py")
+        return subprocess.run([sys.executable, str(self.home / "codex_trust_stop_hook.py"), "--command", STOP_COMMAND, *args], capture_output=True, text=True,
+                              env=self.env, timeout=120)
+
+    def test_real_codex_lists_and_trusts_the_stop_hook_alongside_the_guard_and_keeps_both_trusted_across_applies(self):
+        self.install()
+        before = self.trust_stop("--check")
+        self.assertEqual(before.returncode, 1, before.stdout)
+        self.assertEqual(self.trust().returncode, 0)  # the guard's own script, unchanged, trusts only the guard
+        self.assertEqual(self.trust_stop("--check").returncode, 1)  # the Stop hook is still untrusted
+        r = self.trust_stop()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("1 trusted now", r.stdout)
+        self.assertIn("0 trusted now, 1 already were", self.trust_stop().stdout)  # nothing written when already trusted
+        for _ in range(2):
+            self.apply_again()
+            checked = self.trust_stop("--check")
+            self.assertEqual(checked.returncode, 0, checked.stdout)
+            self.assertIn("hooks.json:stop:0:0 trusted", checked.stdout)
+            self.assertEqual(self.trust("--check").returncode, 0)
+        self.assertEqual(len(tomllib.loads((self.home / "config.toml").read_text())["hooks"]["state"]), 2)
+
+    def test_the_shared_trust_script_knows_nothing_of_agent_check_so_the_work_profile_gets_it_unchanged(self):
+        text = TRUST.read_text()
+        for word in ("agent-check", "agent_check", "stop-command", "STOP"):
+            self.assertNotIn(word, text)
+
+    def test_a_missing_stop_hook_is_a_loud_failure_for_the_stop_script_only(self):
+        (self.home / "config.toml").write_text(modify(self.config_script, 'model = "x"\n'))
+        (self.home / "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": [OURS]}}))  # a hooks.json with the guard but no Stop group
+        r = self.trust_stop()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no agent-check Stop hook", r.stdout)
+        self.assertEqual(self.trust().returncode, 0)  # the guard is trusted all the same
 
     def test_the_hub_block_last_in_config_toml_does_not_take_the_trust_with_it(self):
         # The comparer's finding: Codex wrote the trust tables before the file's last comment, inside the hub block, and the next apply
@@ -325,7 +402,8 @@ for line in sys.stdin:
     if msg["method"] == "hooks/list":
         hook = {"command": os.environ["GUARD_COMMAND"], "eventName": "preToolUse", "sourcePath": "/x/hooks.json", "key": "k",
                 "currentHash": "h", "trustStatus": "trusted"}
-        result = {"data": [{"hooks": [hook]}]}
+        stop = dict(hook, command=os.environ.get("STOP_COMMAND", ""), eventName="stop", key="k2")
+        result = {"data": [{"hooks": [hook, stop]}]}
     else:
         result = {}
     print(json.dumps({"id": msg["id"], "result": result}), flush=True)
@@ -343,10 +421,11 @@ class Wrapper(unittest.TestCase):
         self.home = Path(tempfile.mkdtemp())
         (self.home / ".local/user_scripts").mkdir(parents=True)
         shutil.copy(TRUST, self.home / ".local/user_scripts/codex_trust_hooks.py")
+        shutil.copy(TRUST_STOP, self.home / ".local/user_scripts/codex_trust_stop_hook.py")
         self.wrapper = self.home / "wrapper.sh"
         self.wrapper.write_text(self.script)
         self.fake = self.home / "fake-codex"
-        self.env = dict(os.environ, HOME=str(self.home), GUARD_COMMAND=COMMAND)
+        self.env = dict(os.environ, HOME=str(self.home), GUARD_COMMAND=COMMAND, STOP_COMMAND=STOP_COMMAND)
 
     def tearDown(self):
         shutil.rmtree(self.home, ignore_errors=True)
@@ -376,6 +455,21 @@ class Wrapper(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("ERROR", r.stdout)
         self.assertIn("Codex guard hook trusted", r.stdout)
+        self.assertIn("Codex agent-check Stop hook trusted", r.stdout)  # personal: both are confirmed
+
+    def test_the_work_wrapper_has_no_stop_hook_step_at_all(self):
+        work = render(WRAPPER_TMPL, WORK)
+        self.assertNotIn("agent-check", work)
+        self.assertNotIn("stop_hook", work)
+        self.assertIn("codex_trust_stop_hook.py", self.script)
+
+    def test_a_missing_stop_hook_fails_the_wrapper_loudly_but_the_guard_is_still_confirmed_first(self):
+        r = self.run_wrapper(FAKE_TRUSTED.replace('"hooks": [hook, stop]', '"hooks": [hook]'))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Codex guard hook trusted", r.stdout)  # the guard step ran and passed before the Stop step failed
+        self.assertIn("no agent-check Stop hook", r.stdout)
+        self.assertIn("ERROR: the Codex agent-check Stop hook is not confirmed trusted", r.stdout)
+        self.assertNotIn("ERROR: the Codex guard hook", r.stdout)
 
 
 class ScriptOrder(unittest.TestCase):
@@ -412,6 +506,16 @@ class NoCodex(unittest.TestCase):
         self.assertEqual((r.returncode, "INFO" in r.stdout), (0, True))
         r = subprocess.run([sys.executable, str(TRUST), "--command", COMMAND, "--check"], capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(r.returncode, 1)
+
+
+class IgnoredOnWork(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
+    def test_the_stop_trust_script_is_ignored_on_work_and_kept_on_personal(self):
+        ignore = ROOT / ".chezmoiignore"
+        work = render(ignore, WORK)
+        personal = render(ignore, PERSONAL_HUB)
+        self.assertIn(".local/user_scripts/codex_trust_stop_hook.py", work.split())
+        self.assertNotIn(".local/user_scripts/codex_trust_stop_hook.py", personal.split())
 
 
 if __name__ == "__main__":

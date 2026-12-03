@@ -1,6 +1,6 @@
 #!/bin/sh
-# Install or refresh the shell guard in ~/.gemini/config/hooks.json (agy's user hooks file; personal profile). The file is a JSON object of named hooks:
-# only the one named below is ours; every other named hook is kept. A file that is empty is treated as {}. The command runs the adapter beside the
+# Install or refresh the shell guard and the agent-check Stop hook in ~/.gemini/config/hooks.json (agy's user hooks file; personal profile). The file is a JSON object of named hooks:
+# only the two named below are ours (agent-harness-shell-guard, agent-check-stop; a Stop entry has no matcher group: agy takes {type, command, timeout} directly); every other named hook is kept. A file that is empty is treated as {}. The command runs the adapter beside the
 # shared classifier (~/.local/share/agent-harness/hooks/antigravity_guard.py); agy runs it through `sh -c`, so $HOME expands. T3's antigravity
 # instances link their profile's config/hooks.json to this file (dot_local/user_scripts/executable_antigravity_bridge.py).
 set -eu
@@ -11,5 +11,9 @@ exec jq -s '
   | .["agent-harness-shell-guard"] = {
       enabled: true,
       PreToolUse: [{matcher: "run_command", hooks: [{type: "command", command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/antigravity_guard.py\"", timeout: 30}]}]
+    }
+  | .["agent-check-stop"] = {
+      enabled: true,
+      Stop: [{type: "command", command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/antigravity_agent_check.py\"", timeout: 60}]
     }
 '

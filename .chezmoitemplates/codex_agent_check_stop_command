@@ -1,0 +1,1 @@
+c="$HOME/.local/bin/agent-check"; [ -x "$c" ] || exit 0; "$c" stop; [ $? -eq 2 ] && exit 2; exit 0

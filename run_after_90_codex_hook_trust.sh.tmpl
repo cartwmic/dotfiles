@@ -8,11 +8,30 @@
 # A machine with no codex binary at all is INFO and exit 0 (codex_trust_hooks.py).
 # `chezmoi apply <path>` runs no scripts at all: run ~/.local/user_scripts/codex_trust_hooks.py by hand after a scoped apply.
 CMD={{ includeTemplate "shquote" (includeTemplate "codex_guard_command" .) }}
+{{- if eq .profile "personal" }}
+# Personal profile only: the agent-check Stop hook (dot_codex/modify_hooks.json.tmpl) is trusted the same way. The work render has none of this.
+STOP_CMD={{ includeTemplate "shquote" (includeTemplate "codex_agent_check_stop_command" .) }}
+{{- end }}
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 script="$HOME/.local/user_scripts/codex_trust_hooks.py"
 [ -f "$script" ] || exit 0
+{{- if eq .profile "personal" }}
+failed=0
+if ! python3 "$script" --command "$CMD"; then
+  echo "[codex_hook_trust] ERROR: the Codex guard hook is not confirmed trusted. Next step: read the WARN line above. If codex app-server did not answer, make it start on this machine, then run dotfiles-update again; this script runs again and trusts the hook."
+  failed=1
+fi
+# The agent-check Stop hook has its own script (personal only), run after the guard's so a Stop-hook failure can never leave the guard untrusted.
+stop_script="$HOME/.local/user_scripts/codex_trust_stop_hook.py"
+if [ -f "$stop_script" ] && ! python3 "$stop_script" --command "$STOP_CMD"; then
+  echo "[codex_hook_trust] ERROR: the Codex agent-check Stop hook is not confirmed trusted. Next step: read the WARN line above, then run dotfiles-update again; this script runs again and trusts the hook."
+  failed=1
+fi
+exit $failed
+{{- else }}
 if ! python3 "$script" --command "$CMD"; then
   echo "[codex_hook_trust] ERROR: the Codex guard hook is not confirmed trusted. Next step: read the WARN line above. If codex app-server did not answer, make it start on this machine, then run dotfiles-update again; this script runs again and trusts the hook."
   exit 1
 fi
 exit 0
+{{- end }}

@@ -22,10 +22,18 @@
 .local/share/agent-harness/hooks/__pycache__/**
 .pi/agent/extensions/anthropic-stall-retry/*.test.*
 .pi/agent/extensions/axon-playbook/*.test.*
+.pi/agent/extensions/agent-check/*.test.*
 # Source-only instructions for work in the standing-reminder extension tree.
 .pi/agent/extensions/standing-reminder/AGENTS.md
 .local/share/passage-review/__pycache__
 .local/share/passage-review/__pycache__/**
+# Python bytecode caches that tests and the CLIs leave inside the source packages: never deployed, never prompted on at apply.
+.local/share/agent-harness/agent_check/**/__pycache__
+.local/share/agent-harness/agent_check/**/__pycache__/**
+.local/share/agent-harness/agent_check/**/*.pyc
+.local/share/vouch/**/__pycache__
+.local/share/vouch/**/__pycache__/**
+.local/share/vouch/**/*.pyc
 # Repo-only docs at source root. Patterns match DESTINATION names.
 # ./ anchors these patterns to $HOME/AGENTS.md and $HOME/README.md without
 # confusing them with nested files such as .codex/AGENTS.md. Leading slash
@@ -156,6 +164,9 @@ bin/**
 .local/share/vouch
 .local/share/vouch/**
 .local/bin/vouch
+.pi/agent/extensions/agent-check
+.pi/agent/extensions/agent-check/**
+.local/user_scripts/codex_trust_stop_hook.py
 .t3/workflows
 .t3/workflows/**
 .config/agent-harness/schedule-approvals.yaml
@@ -398,6 +409,7 @@ Library/**
 .gemini
 .gemini/**
 .local/share/agent-harness/hooks/antigravity_guard.py
+.local/share/agent-harness/hooks/antigravity_agent_check.py
 .local/share/agent-harness/canonical/mcp/antigravity-exclude.txt
 .local/user_scripts/antigravity_bridge.py
 .local/bin/agy

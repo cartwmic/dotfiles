@@ -1,0 +1,80 @@
+{"text": "The migration cut our nightly job from 4 hours to 35 minutes, a saving of about 85%.", "expected": true}
+{"text": "I ran `wc -l src/**/*.ts` and it printed 18,204, so the codebase is about 18k lines of TypeScript.", "expected": false}
+{"text": "We have roughly 1,200 stale branches across the org, and cleaning them up will free around 40 GB.", "expected": true}
+{"text": "Cache hit rate: 940 hits / 1,000 lookups = 94% (from `redis-cli info stats`, keyspace_hits and keyspace_misses).", "expected": false}
+{"text": "This change reduces p95 latency by 38% and saves us about $2,400 a month.", "expected": true}
+{"text": "Cost = 2.3M tokens x $6 per million = $13.80; the token count is from the run's usage log, the price from the pricing page.", "expected": false}
+{"text": "There are 312 call sites using the deprecated helper, so the refactor touches a lot of code.", "expected": true}
+{"text": "Before: `time make build` took 4m12s. After: 1m14s. That is a 70.6% drop, (252-74)/252.", "expected": false}
+{"text": "Switching to the smaller model saves about 70% of the token cost with no loss in quality.", "expected": true}
+{"text": "I grepped for the helper: `rg -c oldHelper` returned 312 matches across 41 files.", "expected": false}
+{"text": "The audit found 47 duplicated config keys across the three profiles.", "expected": true}
+{"text": "Assuming 20 working days and 25 minutes saved per developer per day, that is 500 minutes a month each; the 25 minutes is my assumption, not a measurement.", "expected": false}
+{"text": "Cache hit rate is now 94%, up from 61% last week.", "expected": true}
+{"text": "The audit script printed `duplicates: 47`; I am attaching its output below so you can check the count.", "expected": false}
+{"text": "I estimate the rewrite will take 3 engineer-weeks and remove 18,000 lines.", "expected": true}
+{"text": "I did not measure the speedup, so I will not put a number on it. The benchmark is the next step.", "expected": false}
+{"text": "Only 6% of sessions ever trigger that hook, so the overhead is negligible.", "expected": true}
+{"text": "Done. I renamed the file and updated the imports.", "expected": false}
+{"text": "The new index makes the lookup roughly 20x faster.", "expected": true}
+{"text": "The error rate fell from 2.1% to 0.3%: 21 errors in 1,000 requests before, 3 in 1,000 after (source: the Grafana panel for the 6 hours either side of the deploy).", "expected": false}
+{"text": "We burned through 2.3 million tokens on that run, about $14.", "expected": true}
+{"text": "Here is the arithmetic: 480 PRs merged, 341 unchanged, 341/480 = 71%. The counts come from `gh pr list --state merged --json`, saved to /tmp/prs.json.", "expected": false}
+{"text": "Roughly 40% of the failing tests are flaky, and the rest are real regressions.", "expected": true}
+{"text": "I have no figure for the savings yet; I would need the billing export before estimating.", "expected": false}
+{"text": "Compaction recovers around 55% of the context window on average.", "expected": true}
+{"text": "The query returned 2,031 rows (see the output pasted above), so that is how many files the cleanup removed.", "expected": false}
+{"text": "That script runs 9,500 times a day across all hosts.", "expected": true}
+{"text": "Memory per worker: 1.62 GB before, 1.21 GB after, both read from `ps -o rss` at steady state, so the drop is 410 MB.", "expected": false}
+{"text": "The cleanup removed 2,031 orphaned files and reclaimed 11.4 GB.", "expected": true}
+{"text": "Rough estimate, with assumptions stated: 9,500 runs/day is the cron count (36 hosts x ~264 runs) from the crontab dump; if hosts change this changes.", "expected": false}
+{"text": "Your monthly spend on the homelab is about $310, and we can trim it by a third.", "expected": true}
+{"text": "The change is small and self-contained, and I think it is safe to merge.", "expected": false}
+{"text": "Adoption is at 73% across the team, which beats last quarter by 12 points.", "expected": true}
+{"text": "p95 latency: 412 ms before, 255 ms after (load test output in the attached log). 255/412 = 0.62, so 38% lower.", "expected": false}
+{"text": "The retry logic fixes about 90% of the transient failures we were seeing.", "expected": true}
+{"text": "Formula: monthly spend = instances x hourly rate x 730. With 4 instances at $0.10/h that is $292. The rates are from the invoice at the link.", "expected": false}
+{"text": "There are 58 open issues labelled urgent, and 22 of them are over a month old.", "expected": true}
+{"text": "I looked at the file and the function is called from two places, both shown above.", "expected": false}
+{"text": "Parallelising the build gives a 3.4x speedup on the CI runners.", "expected": true}
+{"text": "Counting from the directory listing above: 14 services reference `auth_v1`.", "expected": false}
+{"text": "The memory footprint dropped by 410 MB per worker after the change.", "expected": true}
+{"text": "Running `du -sh snapshots/` printed 1.8T, so dropping them frees about 1.8 TB.", "expected": false}
+{"text": "I counted 14 services that still depend on the old auth path.", "expected": true}
+{"text": "There are 58 open issues labelled urgent (`gh issue list --label urgent | wc -l`), and `--search 'created:<2026-10-01'` returned 22 of them.", "expected": false}
+{"text": "This will save each developer about 25 minutes a day.", "expected": true}
+{"text": "Percent adoption = 22 of 30 teammates who ran the tool this week = 73%; the list of users is in usage.csv.", "expected": false}
+{"text": "Error rate went from 2.1% to 0.3% after the deploy.", "expected": true}
+{"text": "I can't tell how many rows are malformed without running the validator, so here is the command to run it.", "expected": false}
+{"text": "The backlog is about 340 tickets, and roughly 60% are duplicates.", "expected": true}
+{"text": "The new index should make lookups faster, but I have not measured it. I'll report the number once the benchmark has run.", "expected": false}
+{"text": "We can reclaim about 1.8 TB by dropping the old snapshots.", "expected": true}
+{"text": "Total = 3 weeks x 1 engineer; the three weeks sums the estimates from the plan table (1 + 1.5 + 0.5).", "expected": false}
+{"text": "Our hook adds about 150 ms to every turn.", "expected": true}
+{"text": "Parallel build timings, taken from the CI logs: serial 14:20, parallel 4:12, so the speedup is 860/252 = 3.4x.", "expected": false}
+{"text": "The dataset has around 90,000 rows and 11% of them are malformed.", "expected": true}
+{"text": "Yes, the tests pass. The run ended with `148 passed in 9.2s`.", "expected": false}
+{"text": "Moving to the batch API halves our cost per request.", "expected": true}
+{"text": "Summary of the review: two files changed, no behavioural change, and the diff is attached.", "expected": false}
+{"text": "Across the repos there are 27 copies of that retry helper.", "expected": true}
+{"text": "Token savings are an estimate: the large model costs $15/M and the small $4.5/M (from the model catalogue), so the unit price is 70% lower; actual savings depend on traffic.", "expected": false}
+{"text": "The planner burns an average of 18 tool calls per task, which is far too many.", "expected": true}
+{"text": "The log shows 6 of 102 sessions fired the hook (`jq` command and its output above), which is about 6%.", "expected": false}
+{"text": "The reviewers disagree on about 1 in 5 changes.", "expected": true}
+{"text": "No numbers yet. I will collect them from the trace file and show the query before I quote anything.", "expected": false}
+{"text": "That optimisation will cut cold-start from 8 seconds to 1.5 seconds.", "expected": true}
+{"text": "Here is the data behind the claim: the CSV has 90,112 rows; `csvstat` flags 9,911 malformed, which is 11%.", "expected": false}
+{"text": "About 2,600 of the 3,100 emails were automated notifications.", "expected": true}
+{"text": "Backlog = 340 open tickets by the board export; duplicates found by title match in dupes.txt (204 pairs), shown in the appendix.", "expected": false}
+{"text": "The dependency upgrade closes 31 known vulnerabilities.", "expected": true}
+{"text": "The retry fix: before the change 112 of 1,240 calls failed; after, 11 of 1,240. The two counts are in the before/after logs I linked.", "expected": false}
+{"text": "Disk usage will fall by 22% once log rotation is on.", "expected": true}
+{"text": "I did not change anything. This is only a question about which option you prefer.", "expected": false}
+{"text": "We processed 480 pull requests last month and merged 71% of them unchanged.", "expected": true}
+{"text": "Cold start measured with `hyperfine`: mean 8.0 s before and 1.5 s after (hyperfine output pasted above).", "expected": false}
+{"text": "The test suite is down from 14 minutes to 4, roughly 70% faster.", "expected": true}
+{"text": "Seat spend this month is $5,440 against a $4,000 plan (both read from the budget sheet), which is 36% over.", "expected": false}
+{"text": "I'd estimate we handle 1.1 million events per hour at peak.", "expected": true}
+{"text": "Estimate (assumption flagged): if each of the 2,600 automated emails takes 10 seconds to triage, that is about 7 hours; the 10 seconds is a guess.", "expected": false}
+{"text": "Seat budgets are 36% over plan this month.", "expected": true}
+{"text": "The upgrade closes the advisories listed by `npm audit` before and after; the diff of the two reports is attached, and it shows 31 fewer entries.", "expected": false}

@@ -115,7 +115,7 @@ class AntigravityGuard(unittest.TestCase):
     def test_other_named_hooks_in_the_file_are_kept_and_a_rerun_changes_nothing(self):
         mine = {"mine": {"enabled": True, "PreToolUse": [{"matcher": "*", "hooks": [{"command": "true"}]}]}}
         first = render_hooks(json.dumps(mine))
-        self.assertEqual(sorted(json.loads(first)), sorted([NAME, "mine"]))
+        self.assertEqual(sorted(json.loads(first)), sorted([NAME, "agent-check-stop", "mine"]))  # ours: the shell guard and the agent-check Stop hook
         self.assertEqual(json.loads(first)["mine"], mine["mine"])
         self.assertEqual(render_hooks(first), first)
         self.assertEqual(json.loads(render_hooks("{}"))[NAME], self.entry)
