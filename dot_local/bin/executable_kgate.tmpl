@@ -1450,10 +1450,13 @@ def prepare_user(job, euid=None, chown=os.lchown, root=""):
         chown(root + path, uid, gid)
     # the compile caches too: this runner started as root with PYTHONPYCACHEPREFIX already set, so its own imports made the bytecode folder
     # root-owned, and the user's Python could write nothing there (every start compiled every module it imported, and with a prefix set it
-    # does not read the stdlib .pyc beside the sources either)
+    # does not read the stdlib .pyc beside the sources either). A cache the image made a link is left alone: the walk would follow it.
+    caches = []
     for path in (PYCACHE_DIR, NODE_CACHE_DIR):
         os.makedirs(root + path, exist_ok=True)
-    for top in list(job["own"]) + [root + PYCACHE_DIR, root + NODE_CACHE_DIR]:
+        if not os.path.islink(root + path):
+            caches.append(root + path)
+    for top in list(job["own"]) + caches:
         chown(top, uid, gid)
         for here, dirs, files in os.walk(top):
             for name in dirs + files:
