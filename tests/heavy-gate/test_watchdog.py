@@ -279,24 +279,38 @@ class Watchdog(WatchdogBase):
         self.assertGreaterEqual(time.monotonic() - began, 4.5, "two readings (about 2 s) plus the 3 s grace period")
         self.gone_soon(pid, child)
 
-    def test_a_job_that_waits_for_its_children_is_not_reported_passed_when_killed(self):
-        # dotfiles#1339: a shell's bare `wait` returns 0 when its children die. If the KILL reaches the child first and the shell runs
-        # before its own KILL, the job exits 0 and heavy-gate keeps that 0 for a job it stopped. One kill call gives no order among its pids,
-        # so this fake `kill` (a shell function the watchdog's builtin calls resolve to) takes the worst one: in each KILL call, every other
-        # pid first, then a second, then the job's shell. The job must still end 137.
-        job = self.gate("a", "trap '' TERM\necho $$ > pid.a\n(trap '' TERM; exec sleep 300) &\necho $! > child.a\nwait")
-        pid, child = self.pid_of("pid.a"), self.pid_of("child.a")
-        wrapper = self.root / "watchdog-late-kill.sh"
+    def late_signal_daemon(self, pid):
+        # One kill call gives no order among its pids, so this fake `kill` takes the worst one: in each TERM or KILL call, every other pid
+        # first, then a second, then PID (the job's shell). It works because the watchdog calls the shell's `kill` builtin by name, which a
+        # function overrides in sh; if the watchdog ever calls /bin/kill or `command kill`, these tests stop forcing the order.
+        wrapper = self.root / "watchdog-late-signal.sh"
         wrapper.write_text(
             "kill() {\n"
-            "  if [ \"$1\" = -KILL ]; then\n"
-            "    shift; late=\n"
-            "    for p in \"$@\"; do if [ \"$p\" = \"$LATE_PID\" ]; then late=$p; else command kill -KILL \"$p\"; fi; done\n"
-            "    [ -z \"$late\" ] || { sleep 1; command kill -KILL \"$late\"; }\n"
-            "  else command kill \"$@\"; fi\n"
+            "  case $1 in -TERM|-KILL) sig=$1; shift; late=\n"
+            "    for p in \"$@\"; do if [ \"$p\" = \"$LATE_PID\" ]; then late=$p; else command kill $sig \"$p\"; fi; done\n"
+            "    [ -z \"$late\" ] || { sleep 1; command kill $sig \"$late\"; } ;;\n"
+            "  *) command kill \"$@\" ;; esac\n"
             "}\n"
             f". '{DAEMON}'\n")
         self.daemon(env={"LATE_PID": str(pid)}, script=wrapper)
+
+    def test_a_job_that_waits_for_its_children_is_not_reported_passed_when_killed(self):
+        # dotfiles#1339: a shell's bare `wait` returns 0 when its children die. If the KILL reaches the child first and the shell runs
+        # before its own KILL, the job exits 0 and heavy-gate keeps that 0 for a job it stopped. The job must still end 137.
+        job = self.gate("a", "trap '' TERM\necho $$ > pid.a\n(trap '' TERM; exec sleep 300) &\necho $! > child.a\nwait")
+        pid, child = self.pid_of("pid.a"), self.pid_of("child.a")
+        self.late_signal_daemon(pid)
+        self.set(memory_pressure=self.LOW)
+        job.wait(timeout=30)
+        self.assertEqual(job.returncode, 137, self.err("a"))
+        self.gone_soon(pid, child)
+
+    def test_a_job_that_waits_for_its_children_is_not_reported_passed_when_termed(self):
+        # The same race one step earlier: a shell that keeps the default TERM action and waits for a child that dies on TERM exits 0 if the
+        # child's TERM lands first. The job must still end 137.
+        job = self.gate("a", "echo $$ > pid.a\nsleep 300 &\necho $! > child.a\nwait")
+        pid, child = self.pid_of("pid.a"), self.pid_of("child.a")
+        self.late_signal_daemon(pid)
         self.set(memory_pressure=self.LOW)
         job.wait(timeout=30)
         self.assertEqual(job.returncode, 137, self.err("a"))
