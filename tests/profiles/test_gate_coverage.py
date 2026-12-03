@@ -157,7 +157,7 @@ class WorkHookTest(Base):
     def test_the_rendered_files_name_the_work_profile_and_checkout(self):
         self.assertEqual((self.hooks / "profile").read_text().strip(), WORK)
         lines = (self.hooks.parent / "coordinator-instance").read_text().splitlines()
-        self.assertEqual(lines, [str(self.home / "coordinator-work"), str(self.home / ".local/share/coordinator-work")])
+        self.assertEqual(lines, [str(self.home / "coordinator-work"), str(self.home / ".local/share/coordinator-work"), "host"])
 
     def test_each_bash_rule_row_fires_or_not_on_work_as_the_table_says(self):
         bash_rows = [row for row in table() if row[0].startswith("Bash rule:")]

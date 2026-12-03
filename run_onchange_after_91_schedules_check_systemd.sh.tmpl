@@ -1,6 +1,6 @@
 #!/bin/sh
 # Load, reload or unload the schedules-check timer (schedules-check.timer) when its units or its setting change. Linux only, and only while chezmoi data
-# schedulesCheck.enabled is true (default: personal profile on Linux) or the units are still installed (.chezmoiignore). Same shape as the session-cost
+# schedulesCheck.enabled is true (default: personal profile on Linux on a coordinator host) or the units are still installed (.chezmoiignore). Same shape as the session-cost
 # loader (run_onchange_after_86_session_cost_systemd.sh.tmpl): the timer runs `coordinator schedules check` once a day.
 # service: {{ include "dot_config/systemd/user/schedules-check.service.tmpl" | sha256sum }}
 # coordinator checkout: {{ includeTemplate "instance_repo" (dict "root" . "name" "coordinator") }}

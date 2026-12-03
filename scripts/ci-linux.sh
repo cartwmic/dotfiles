@@ -160,6 +160,7 @@ python3 scripts/ci-par.py \
   tests/workstream-rank \
   tests/session-cost \
   tests/schedules-check \
+  tests/coordinator-host \
   tests/agent-events \
   tests/session-keepalive \
   tests/mistakes-report \
