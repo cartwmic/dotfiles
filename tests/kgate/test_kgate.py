@@ -417,6 +417,9 @@ class RunAsUser(unittest.TestCase):
             tree = Path(d) / "wt"
             (tree / "sub").mkdir(parents=True)
             (tree / "sub" / "f").write_text("x")
+            made_by_root = Path(d + K.PYCACHE_DIR) / "usr/lib/python3/json"   # what the runner's own imports leave before CMD's user exists
+            made_by_root.mkdir(parents=True)
+            (made_by_root / "__init__.cpython-314.pyc").write_bytes(b"")
             owned = []
             job = {"uid": 1000, "gid": 1001, "own": [str(tree)]}
             how, env = K.prepare_user(job, euid=0, chown=lambda p, u, g: owned.append((p, u, g)), root=d)
@@ -424,6 +427,8 @@ class RunAsUser(unittest.TestCase):
             self.assertEqual(env, {"HOME": "/cache/u1000/home", "npm_config_cache": "/cache/u1000/npm", "CARGO_HOME": "/cache/u1000/cargo"})
             paths = {p for p, u, g in owned}
             self.assertTrue({str(tree), str(tree / "sub"), str(tree / "sub" / "f"), d + "/out", d + "/cache/u1000/home"} <= paths)
+            # the compile caches are the user's, with what root already wrote in them, so CMD's Python and node can write their caches
+            self.assertTrue({d + K.PYCACHE_DIR, str(made_by_root), str(made_by_root / "__init__.cpython-314.pyc"), d + K.NODE_CACHE_DIR} <= paths, paths)
             self.assertTrue(all((u, g) == (1000, 1001) for p, u, g in owned))
 
     def test_uid_zero_or_a_non_root_pod_changes_nothing(self):

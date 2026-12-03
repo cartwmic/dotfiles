@@ -1448,7 +1448,12 @@ def prepare_user(job, euid=None, chown=os.lchown, root=""):
     for path in (cache, home, cache + "/npm", cache + "/cargo", "/out"):
         os.makedirs(root + path, exist_ok=True)
         chown(root + path, uid, gid)
-    for top in job["own"]:
+    # the compile caches too: this runner started as root with PYTHONPYCACHEPREFIX already set, so its own imports made the bytecode folder
+    # root-owned, and the user's Python could write nothing there (every start compiled every module it imported, and with a prefix set it
+    # does not read the stdlib .pyc beside the sources either)
+    for path in (PYCACHE_DIR, NODE_CACHE_DIR):
+        os.makedirs(root + path, exist_ok=True)
+    for top in list(job["own"]) + [root + PYCACHE_DIR, root + NODE_CACHE_DIR]:
         chown(top, uid, gid)
         for here, dirs, files in os.walk(top):
             for name in dirs + files:
@@ -1487,6 +1492,7 @@ def install_result(result):
 
 def pod_main(jobfile):
     """Inside the pod: verify the tree hash, check the tool versions, run CMD, report peak memory and its exit code."""
+    sys.dont_write_bytecode = True   # root's later imports add nothing to the bytecode folder that prepare_user hands to CMD's user
     with open(jobfile) as f:
         job = json.load(f)
     tag = "kgate[%s]" % job["id"]
