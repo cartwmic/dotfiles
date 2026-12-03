@@ -30,6 +30,7 @@ SEATS = REPO / "dot_local/share/agent-harness/seats"
 MODELS = SEATS / "models.json"
 TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
 AGENT_CHECK_DIR = REPO / "dot_local/share/agent-harness/agent_check"
+PLANE_CLIENT = REPO / "dot_local/share/agent-harness/workflow_clients/plane-item.ts"
 
 EXPECTED_FILES = (
     "merge-gate.ts",
@@ -126,6 +127,17 @@ const intentBin = fakeBin('agent-check-intent', [
 ].join('\n'));
 process.env.CHANGE_AGENT_CHECK_BIN = intentBin;
 process.env.MERGE_GATE_AGENT_CHECK_BIN = intentBin;
+
+// `plane-item transition` as change and merge-gate call it. Every scenario gets this stand-in for both variables, so no run can reach the real binary or Plane.
+// It records its arguments, one call per line joined with `|`, and answers as the plane-item mode says: `ok` exits 0, `fail` exits 1.
+const planeMode = path.join(tmpRoot, 'plane-mode');
+const planeCallsFile = path.join(tmpRoot, 'plane-calls.log');
+fs.writeFileSync(planeMode, 'ok');
+const setPlaneMode = (mode) => fs.writeFileSync(planeMode, mode);
+const planeCalls = () => (fs.existsSync(planeCallsFile) ? fs.readFileSync(planeCallsFile, 'utf8').trim().split('\n') : []);
+const planeBin = fakeBin('plane-item', `echo "$1|$2|$3|$4" >> '${planeCallsFile}'\n[ "$(cat '${planeMode}')" = ok ]`);
+process.env.CHANGE_PLANE_ITEM_BIN = planeBin;
+process.env.MERGE_GATE_PLANE_ITEM_BIN = planeBin;
 
 const Option = {
   some: (value) => ({ _tag: 'Some', value }),
@@ -1182,6 +1194,125 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+PLANE = r"""
+runScenario(async () => {
+const repo = newRepo();
+const ITEM = 'WORK-12';
+const IN_PROGRESS = 'transition|WORK-12|--state|In Progress';
+const planeRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === 'plane-in-progress');
+
+// change: no planeItem (unset or blank), no call and no step
+for (const extra of [{}, { planeItem: '  ' }]) {
+  const p = changePayload(repo, extra);
+  const r = await runAsync('change', p);
+  dropWorktree(repo, r.result);
+  same(planeCalls(), [], 'plane-item was not called without a planeItem');
+  same(planeRows(p.name), [], 'no plane row without a planeItem');
+  if (stepNames.includes('plane-in-progress')) fail('a plane step was journaled without a planeItem');
+}
+
+// change: with a planeItem the item moves to In Progress once, before the builder starts, and the run goes on to complete
+let planeCallsWhenBuilding = null;
+script.reply = (name) => { if (name === 'implement') planeCallsWhenBuilding = planeCalls().slice(); return 'VERDICT: PASS'; };
+const p1 = changePayload(repo, { planeItem: ITEM });
+const r1 = await runAsync('change', p1);
+dropWorktree(repo, r1.result);
+same(r1.result.outcome, 'completed', 'a run with a planeItem');
+same(planeCalls(), [IN_PROGRESS], 'plane-item was called once with the exact arguments');
+same(planeCallsWhenBuilding, [IN_PROGRESS], 'the item moved before the builder started');
+same(planeRows(p1.name).map((x) => x.outcome), ['moved'], 'the move is logged');
+
+// change: with slices, still one move, before any slice builder starts
+const before = planeCalls().length;
+let seenAtSlice = null;
+script.reply = (name) => { if (name.startsWith('implement-slice-') && seenAtSlice === null) seenAtSlice = planeCalls().length - before; return 'VERDICT: PASS'; };
+const p2 = changePayload(repo, { planeItem: ITEM, slices: [{ name: 'a', goal: 'ga' }, { name: 'b', goal: 'gb' }] });
+const r2 = await runAsync('change', p2);
+dropWorktree(repo, r2.result);
+same(planeCalls().length - before, 1, 'a sliced run moves the item once');
+same(seenAtSlice, 1, 'the item moved before the first slice builder');
+script.reply = () => 'VERDICT: PASS';
+
+// change: Plane down (a failing command, a missing binary) is logged and never changes the outcome
+for (const [what, apply, undo, detail] of [
+  ['a failing plane-item', () => setPlaneMode('fail'), () => setPlaneMode('ok'), 'failed:exit 1'],
+  ['a missing plane-item', () => { process.env.CHANGE_PLANE_ITEM_BIN = '/nonexistent/plane-item'; }, () => { process.env.CHANGE_PLANE_ITEM_BIN = planeBin; }, 'failed:could not run (missing binary or timeout)'],
+]) {
+  apply();
+  const p = changePayload(repo, { planeItem: ITEM });
+  const r = await runAsync('change', p);
+  undo();
+  dropWorktree(repo, r.result);
+  same(r.result.outcome, 'completed', `${what} must not stop the run`);
+  same(planeRows(p.name).map((x) => x.outcome), [detail], `${what} is logged`);
+  if (!r.calls.some((c) => c.name === 'implement')) fail(`${what}: the builder never started`);
+}
+
+// change: the command runs without blocking the event loop
+const slow = fakeBin('slow-plane', 'sleep 0.6');
+process.env.CHANGE_PLANE_ITEM_BIN = slow;
+let ticks = 0;
+const timer = setInterval(() => { ticks += 1; }, 50);
+const p3 = changePayload(repo, { planeItem: ITEM });
+const r3 = await runAsync('change', p3);
+clearInterval(timer);
+process.env.CHANGE_PLANE_ITEM_BIN = planeBin;
+dropWorktree(repo, r3.result);
+if (ticks < 6) fail(`the event loop ran only ${ticks} ticks while plane-item ran: it was blocked`);
+
+// merge-gate: a fake gh reads the PR as open and mergeable; the stand-in records merges and how many plane calls had happened when each ran
+const ghDir = path.join(tmpRoot, 'gh-bin');
+fs.mkdirSync(ghDir);
+fs.writeFileSync(path.join(ghDir, 'gh'), `#!/bin/sh\necho '{"state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}'\n`, { mode: 0o755 });
+process.env.PATH = `${ghDir}:${process.env.PATH}`;
+const merges = [];
+let standing = { state: 'open', checks: 'passed' };
+T3.pullRequests.wait = () => mkYieldable(() => Option.some(standing));
+T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push([action, planeCalls().length]); return { ok: true }; });
+const PR = 'https://github.com/o/r/pull/9';
+const doneRows = () => logRows().filter((r) => r.workflow === 'merge-gate' && r.prUrl === PR && r.action === 'plane-done');
+const gate = async (extra) => { merges.length = 0; asks.length = 0; return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, bar: 'personal', ...extra })).result; };
+const DONE = 'transition|WORK-12|--state|Done';
+
+// no planeItem: merged, no call
+let n = planeCalls().length;
+same(await gate({}), { merged: true, outcome: 'merged', prUrl: PR }, 'merge without a planeItem');
+same(planeCalls().length, n, 'plane-item was not called without a planeItem');
+
+// planeItem: merged, then the item moves to Done, once, with the exact arguments
+n = planeCalls().length;
+same(await gate({ planeItem: ITEM }), { merged: true, outcome: 'merged', prUrl: PR }, 'merge with a planeItem');
+same(planeCalls().slice(n), [DONE], 'the item moved to Done');
+same(merges, [['merge', n]], 'the merge ran first: no plane call had happened when it did');
+same(doneRows().map((r) => r.outcome), ['moved'], 'the move is logged');
+
+// Plane down after the merge: still merged, the failure is logged
+for (const [what, apply, undo] of [
+  ['a failing plane-item', () => setPlaneMode('fail'), () => setPlaneMode('ok')],
+  ['a missing plane-item', () => { process.env.MERGE_GATE_PLANE_ITEM_BIN = '/nonexistent/plane-item'; }, () => { process.env.MERGE_GATE_PLANE_ITEM_BIN = planeBin; }],
+]) {
+  apply();
+  const rowsBefore = doneRows().length;
+  const out = await gate({ planeItem: ITEM });
+  undo();
+  same(out, { merged: true, outcome: 'merged', prUrl: PR }, `${what} must not change the merge result`);
+  same(doneRows().slice(rowsBefore).map((r) => r.outcome), ['failed'], `${what} is logged`);
+}
+
+// nothing merged, nothing moved: checks failing, a PR that is not mergeable, the owner holding it
+n = planeCalls().length;
+standing = { state: 'open', checks: 'failing' };
+same((await gate({ planeItem: ITEM })).merged, false, 'failing checks');
+standing = { state: 'open', checks: 'passed' };
+script.answer = () => 'hold';
+same((await gate({ planeItem: ITEM, bar: 'shared' })).outcome, 'held:hold', 'the owner held the merge');
+same(merges, [], 'nothing was merged');
+same(planeCalls().length, n, 'plane-item was not called when nothing merged');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
 def run_harness(scenario, body, models=MODELS, extra=()):
     node = shutil.which("node")
     if not node:
@@ -1266,6 +1397,19 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_agent_check_intent_is_wired_into_change_and_merge_gate_without_blocking_the_event_loop(self):
         run_harness("intent", INTENT, extra=(str(AGENT_CHECK_DIR),))
+
+    def test_plane_item_moves_the_work_item_before_the_build_and_after_the_merge_and_never_stops_a_run(self):
+        run_harness("plane", PLANE)
+
+    def test_plane_item_client_never_blocks_the_event_loop(self):
+        client = PLANE_CLIENT.read_text(encoding="utf-8")
+        self.assertNotIn("execFileSync", client)
+        for name, step_name in (("change.ts", "plane-in-progress"), ("merge-gate.ts", "plane-done")):
+            source = workflow_source(name)
+            step = source[source.index(f'"{step_name}"'):]
+            step = step[: step.index("\n      );")]
+            self.assertIn("Effect.promise", step, f"{name}: {step_name} must await the command through Effect.promise")
+            self.assertNotIn("execFileSync", step, f"{name}: {step_name} must not block the event loop")
 
     def test_workflow_code_never_blocks_the_event_loop_on_agent_check(self):
         # T3 runs workflows on the server's single Node event loop: the client and the steps that call it use async execFile, never execFileSync.

@@ -172,6 +172,8 @@ bin/**
 .local/share/agent-harness/seats/**
 .local/share/agent-harness/agent_check
 .local/share/agent-harness/agent_check/**
+.local/share/agent-harness/workflow_clients
+.local/share/agent-harness/workflow_clients/**
 .local/bin/agent-check
 .local/share/vouch
 .local/share/vouch/**

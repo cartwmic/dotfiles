@@ -4,6 +4,7 @@
 // When `notifyThreadId` is set, every way the run can end sends one short notice to that thread; a failed notice never changes the run's outcome.
 // Reviewers of one stage run in parallel (payload `parallel: false` is the one-line way back to one after another). With `slices` of two or more, each slice is built in its own
 // git worktree at the same time and merged back into the run's branch by a journaled step that fails closed on a conflict (outcome `slice-merge-conflict`); with none or one, a single builder works in the run's worktree.
+// When `planeItem` (PROJECT-SEQ) is set, `plane-item transition` (CHANGE_PLANE_ITEM_BIN overrides the binary) moves that Plane work item to In Progress in a journaled step right before the builder starts; Plane being down is logged and never stops the run.
 // When `ownerIntent` is set, `agent-check intent` (CHANGE_AGENT_CHECK_BIN overrides the binary) compares the proposed plan with it in a journaled step; its outcome is logged and passed to the builder, never a reason to end the run.
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -11,7 +12,8 @@ import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
-import { agentCheckBin, runAgentCheckIntent } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { agentCheckBin, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { planeItemBin, transitionPlaneItem } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 
 const { workflow, step, agent, ask } = T3;
 
@@ -153,6 +155,7 @@ workflow(
       bar: Schema.Literals(["personal", "shared"]),
       goal: Schema.String,
       ownerIntent: Schema.optionalKey(Schema.String),
+      planeItem: Schema.optionalKey(Schema.String),
       branch: Schema.optionalKey(Schema.String),
       verifyCommand: Schema.optionalKey(Schema.String),
       notifyThreadId: Schema.optionalKey(Schema.String),
@@ -174,6 +177,7 @@ workflow(
     bar: "personal" | "shared";
     goal: string;
     ownerIntent?: string;
+    planeItem?: string;
     branch?: string;
     verifyCommand?: string;
     notifyThreadId?: string;
@@ -410,6 +414,24 @@ workflow(
       extra +
       `Address these intent-check notes and run all verification checks:\n` +
       intentNotes.join("\n");
+
+    // The Plane work item moves to In Progress once the build is about to start, before either build path. The call is async and fail-open: the step records
+    // that it ran, and a failure is a log row, never a reason to end the run.
+    const planeItem = payload.planeItem?.trim() ?? "";
+    if (planeItem) {
+      yield* step(
+        "plane-in-progress",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const res = yield* Effect.promise(() =>
+            transitionPlaneItem(runCommand, { bin: planeItemBin(process.env.CHANGE_PLANE_ITEM_BIN), item: planeItem, state: "In Progress" }),
+          );
+          appendStageLog(payload.name, "plane-in-progress", res.ok ? "moved" : `failed:${res.detail}`, Date.now() - t0);
+          return { ok: res.ok };
+        }),
+      );
+    }
 
     let implSummary = "";
     if (!useSlices) {
