@@ -1,6 +1,6 @@
 # Approved recurring schedules for personal hosts (~/.t3/workflows/).
 # Set `enabled: false` on any entry to pause it immediately without editing workflow code.
-# The six stewards were approved by Michael in Owner Intent v9 (D4); each runs on its own durable T3 thread.
+# Michael approved the six stewards on 2026-12-02; each runs on its own durable T3 thread.
 version: 1
 schedules:
   steward-alert:
