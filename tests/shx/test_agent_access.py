@@ -137,7 +137,8 @@ class AgentAccessTest(unittest.TestCase):
     def test_coverage_table_has_no_row_and_the_note_records_the_decision(self):
         doc = PROFILES_DOC.read_text()
         table = doc.split("\n## Local data keys")[0]
-        rows = [line for line in table.splitlines() if line.startswith("| `") and re.search(r"shx|shartifacts", line)]
+        # the path cell only: a row for another personal-only tool may name the shartifacts host in its description (comment-sync, #1338)
+        rows = [line for line in table.splitlines() if line.startswith("| `") and re.search(r"shx|shartifacts", line.split("|")[1])]
         self.assertEqual(rows, [], "a row means one profile is left out; the picture command, the skill and the MCP entry are on both")
         self.assertIn("work profile should get sharitfacts as well", table)
 
