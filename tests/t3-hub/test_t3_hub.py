@@ -413,7 +413,8 @@ class ProfileGateTest(unittest.TestCase):
             managed = set(env.chezmoi("managed").split())
         finally:
             env.close()
-        return {p for p in managed if p == ".t3" or p.startswith(".t3/") or p == CLAUDE_FILE}
+        # .t3/workflows (personal only) is tests/t3-workflows' to check, not the hub's
+        return {p for p in managed if (p == ".t3" or p.startswith(".t3/") or p == CLAUDE_FILE) and not (p == ".t3/workflows" or p.startswith(".t3/workflows/"))}
 
     def test_only_personal_macos_manages_the_hub_files(self):
         for profile in ("axon-work-computer", "termux"):

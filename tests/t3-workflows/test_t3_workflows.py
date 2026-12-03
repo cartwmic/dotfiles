@@ -1528,6 +1528,9 @@ class T3WorkflowsTests(unittest.TestCase):
             for name in ("models.json", "load-seat-models.ts"):
                 self.assertIn(f".local/share/agent-harness/seats/{name}", personal)
 
+            # termux gets no workflows (tests/t3-hub checks the rest of .t3 there and leaves the workflows to this test)
+            self.assertEqual([p for p in managed("termux") if p == ".t3/workflows" or p.startswith(".t3/workflows/")], [])
+
 
 if __name__ == "__main__":
     unittest.main()
