@@ -361,6 +361,31 @@ for (const name of JSON.parse(process.argv[7])) {
   if (stewardsMod.isScheduleEnabledInText(approvalsRaw, name)) fail(`removed steward still approved: ${name}`);
 }
 
+// `hosts:` on an entry: it runs only on a listed host (case ignored); without `hosts:` it runs anywhere; a damaged list is never "everywhere"
+const entry = (lines) => `version: 1\nschedules:\n  other:\n    enabled: true\n    hosts: [elsewhere]\n  mine:\n${lines.map((l) => `    ${l}`).join('\n')}\n  after:\n    enabled: true\n`;
+const on = (lines, host) => stewardsMod.isScheduleEnabledInText(entry(lines), 'mine', host);
+same(on(['enabled: true'], 'any-host'), true, 'no hosts: runs on any host');
+same(on(['enabled: true'], undefined), true, 'no hosts: needs no hostname');
+same(on(['enabled: true', 'hosts: [agent-host, omarchy]'], 'omarchy'), true, 'an inline list names this host');
+same(on(['enabled: true', 'hosts: [agent-host, omarchy]'], 'agent-host'), true, 'an inline list names this host (first)');
+same(on(['enabled: true', 'hosts: [agent-host, omarchy]'], 'Omarchy'), true, 'the match ignores case');
+same(on(['enabled: true', 'hosts: [agent-host, omarchy]'], 'laptop'), false, 'a host not on the list');
+same(on(['enabled: true', 'hosts: [agent-host, omarchy]'], 'omarchy2'), false, 'a prefix of a listed name is not a match');
+same(on(['hosts: [omarchy]', 'enabled: true'], 'omarchy'), true, 'hosts: before enabled:');
+same(on(['hosts: [omarchy]', 'enabled: true'], 'laptop'), false, 'hosts: before enabled: still refuses another host');
+same(on(['enabled: true', 'hosts: ["agent-host", \'omarchy\']  # where it runs'], 'omarchy'), true, 'quotes and a comment');
+same(on(['enabled: true', 'hosts:', '  - agent-host', '  - omarchy', 'notes: x'], 'omarchy'), true, 'a block list names this host');
+same(on(['enabled: true', 'hosts:', '  - agent-host', '  - omarchy', 'notes: x'], 'laptop'), false, 'a block list without this host');
+same(on(['enabled: false', 'hosts: [omarchy]'], 'omarchy'), false, 'enabled: false wins over a listed host');
+same(on(['enabled: true', 'hosts: [omarchy]'], undefined), false, 'hosts: with no hostname matches nothing');
+for (const bad of ['hosts: []', 'hosts:', 'hosts: omarchy', 'hosts: {omarchy: 1}', 'hosts: [ , ]']) {
+  same(on(['enabled: true', bad], 'omarchy'), false, `a damaged list (${bad}) never means everywhere`);
+}
+same(stewardsMod.isScheduleEnabledInText(entry(['enabled: true']), 'other', 'omarchy'), false, 'the neighbour entry list is its own');
+same(stewardsMod.isScheduleEnabledInText(entry(['enabled: true']), 'after', 'omarchy'), true, 'the entry after one with hosts: is unaffected');
+// the repo's own approvals file has no hosts: key, so every approved schedule still runs on any personal host
+if (/^\s+hosts:/m.test(approvalsRaw)) fail('the shipped schedule-approvals.yaml must not name hosts (a host name is the owner\'s to give)');
+
 // 2. escapeHtml escapes quotes
 if (catchupMod.escapeHtml('"a&<b>"') !== '&quot;a&amp;&lt;b&gt;&quot;') fail('escapeHtml failed to escape quotes/entities');
 
@@ -921,6 +946,25 @@ const off = approvalsRaw => approvalsRaw.replace(/(  steward-x-list:\n[\s\S]*?en
 fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), off(fs.readFileSync(approvalsPath, 'utf8')));
 const disabled = run('steward-x-list', {});
 if (disabled.result.outcome !== 'skipped-disabled' || disabled.calls.length !== 0) fail(`a disabled steward ran: ${JSON.stringify(disabled)}`);
+
+// STEWARD_HOSTNAME decides where an entry with hosts: runs: a listed host runs the steward, another host starts nothing and says why in the log
+const withHosts = (list) => fs.readFileSync(approvalsPath, 'utf8').replace(/(  steward-x-list:\n[\s\S]*?enabled:\s*true\n)/, `$1    hosts: [${list}]\n`);
+fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), withHosts('agent-host'));
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const elsewhere = run('steward-x-list', {});
+if (elsewhere.result.outcome !== 'skipped-disabled' || elsewhere.calls.length !== 0) fail(`a steward ran on a host that is not listed: ${JSON.stringify(elsewhere)}`);
+const skipRow = logRows().filter((r) => r.workflow === 'steward-x-list' && r.outcome === 'skipped-disabled').pop();
+if (!skipRow || !skipRow.detail.includes('omarchy')) fail(`the skip does not say which host it was: ${JSON.stringify(skipRow)}`);
+process.env.STEWARD_HOSTNAME = 'agent-host';
+const listed = run('steward-x-list', {});
+if (listed.result.outcome === 'skipped-disabled' || listed.calls.length === 0) fail(`a steward did not run on its listed host: ${JSON.stringify(listed)}`);
+// an entry without hosts: runs on any host, and the watchdog follows the same rule
+fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), fs.readFileSync(approvalsPath, 'utf8'));
+process.env.STEWARD_HOSTNAME = 'some-other-host';
+if (run('steward-x-list', {}).result.outcome === 'skipped-disabled') fail('an entry without hosts: was skipped');
+fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), fs.readFileSync(approvalsPath, 'utf8').replace(/(  watchdog-hourly:\n[\s\S]*?enabled:\s*true\n)/, '$1    hosts: [agent-host]\n'));
+same((await runAsync('watchdog-hourly', {})).result.outcome, 'skipped-disabled', 'the watchdog on a host that is not listed');
+delete process.env.STEWARD_HOSTNAME;
 
 console.log(JSON.stringify({ ok: true, names, triggers: Object.fromEntries(registered.filter((w) => names.includes(w.name)).map((w) => [w.name, w.opts.triggers])) }));
 });

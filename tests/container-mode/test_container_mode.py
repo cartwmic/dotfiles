@@ -195,6 +195,10 @@ class T3SettingsMerge(unittest.TestCase):
         self.assertIs(out["compactIdleThreads"], True)
         self.assertEqual(out["usageLimitSources"]["x"], {"kind": "cliproxy"})
 
+    def test_a_switched_off_workflows_switch_is_turned_back_on_in_the_pod(self):   # the pod's T3 runs the approved schedules that name its host
+        config, home = self.setup_home("  container:\n    enabled: true\n", {"workflowsEnabled": False})
+        self.assertIs(self.cat(config, home)["workflowsEnabled"], True)
+
     def test_outside_container_mode_the_key_is_not_added(self):
         config, home = self.setup_home("", {"compactIdleThreads": True})
         self.assertNotIn("linkedEnvironmentsEnabled", self.cat(config, home))
