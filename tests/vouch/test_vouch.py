@@ -368,14 +368,15 @@ class KitInterop(Base):
     def test_each_record_type_has_the_kits_keys_in_the_kits_order(self):
         f = self.write("k.md")
         self.kit("add", f, "--by", "w", "--level", "answer")
-        self.kit("run", "precision", f, "--by", "r", "--", "true")
+        self.kit("run", "precision", f, "--by", "r", "--", "echo", "café", "naïve")
         self.kit("lower", f, "read-only", "--by", "w", "--reason", "x")
         kit_rows = self.records()
         shutil.rmtree(self.work / ".vouch")
         self.vouch("add", f, "--by", "w", "--level", "answer")
-        self.vouch("run", "precision", f, "--by", "r", "--", "true")
+        self.vouch("run", "precision", f, "--by", "r", "--", "echo", "café", "naïve")
         self.vouch("lower", f, "read-only", "--by", "w", "--reason", "x")
         self.assertEqual([list(r) for r in self.records()], [list(r) for r in kit_rows])
+        self.assertEqual(self.records()[1]["how"], "echo 'café' 'naïve'")  # only ASCII word characters are left bare, as in the kit
         self.assertEqual([{k: v for k, v in r.items() if k != "at"} for r in self.records()], [{k: v for k, v in r.items() if k != "at"} for r in kit_rows])
 
     def test_the_kits_store_conformance_suite_passes_against_this_store(self):

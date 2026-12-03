@@ -144,7 +144,7 @@ workflow(
     const level = payload.level || "sign-off";
     const slug = slugify(payload.name);
     const maxRounds = Math.min(8, Math.max(1, Math.floor(payload.maxRounds ?? 4)));
-    const oneReaderMaxLines = payload.oneReaderMaxLines ?? 10; // "a handful of lines" (checks.md), about 10
+    const oneReaderMaxLines = Math.max(0, Math.min(10, payload.oneReaderMaxLines ?? 10)); // "a handful of lines" (checks.md), about 10: a caller may tighten it, never loosen it
     const file = path.resolve(payload.file);
     const base = path.basename(file);
     const outDir = path.resolve(payload.outDir || path.join(path.dirname(file), "vouch-out"));
@@ -176,6 +176,10 @@ workflow(
         fs.mkdirSync(outDir, { recursive: true });
         const added = sh(vouchBin(), ["add", file, "--by", writer, "--level", level]);
         if (added.code !== 0) return fail("add-failed", added.out.slice(0, 300));
+        // `vouch add` records a level once: bytes already recorded at a lighter level (or lowered) stay there, and would pass there.
+        if (!added.out.includes(` at level ${level} (`)) {
+          return fail("refused-level-mismatch", `these bytes are already recorded at another level than ${level}: ${added.out.trim().slice(0, 200)}`);
+        }
         appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds });
         return { ok: true, outcome: "recorded", detail: added.out.trim().slice(0, 200) };
       }),
@@ -296,7 +300,7 @@ workflow(
       // 4. Record each check against these bytes with `vouch run` (code); then ask `vouch verify`.
       const rec = yield* step(
         `record-r${rd}`,
-        { returns: Schema.Struct({ verdicts: Schema.Number, verifyExit: Schema.Number, detail: Schema.String }) },
+        { returns: Schema.Struct({ verdicts: Schema.Number, verifyExit: Schema.Number, atLevel: Schema.Boolean, detail: Schema.String }) },
         Effect.gen(function* () {
           let verdicts = 0;
           for (const r of readers) {
@@ -305,7 +309,7 @@ workflow(
             }
           }
           if (verdicts === 0) {
-            return { verdicts: 0, verifyExit: -1, detail: "no reader wrote a verdict file" };
+            return { verdicts: 0, verifyExit: -1, atLevel: false, detail: "no reader wrote a verdict file" };
           }
           for (const r of readers) {
             for (const c of r.checks) {
@@ -317,7 +321,9 @@ workflow(
             }
           }
           const v = sh(vouchBin(), ["verify", file]);
-          return { verdicts, verifyExit: v.code, detail: v.out.trim().slice(0, 400) };
+          // A pass is exit 0 AND the words of a pass at the level asked for: "let out at a lowered level" is exit 0 too, and is not a sign-off.
+          const atLevel = v.code === 0 && v.out.trim() === `${file}: passed at level ${level}`;
+          return { verdicts, verifyExit: v.code, atLevel, detail: v.out.trim().slice(0, 400) };
         }),
       );
 
@@ -327,7 +333,7 @@ workflow(
         Effect.gen(function* () {
           const wall = Date.now() - roundMark.startedAtMs;
           const summed = readerMs.reduce((a, b) => a + b, 0);
-          appendLog(payload.name, "round", rec.verifyExit === 0 ? "pass" : "not-passed", wall, {
+          appendLog(payload.name, "round", rec.atLevel ? "pass" : "not-passed", wall, {
             round: rd,
             path: prep.path,
             readers: readers.length,
@@ -336,6 +342,7 @@ workflow(
             speedup: wall > 0 && summed > 0 ? Math.round((summed / wall) * 100) / 100 : null,
             changed_lines: prep.changed,
             verify_exit: rec.verifyExit,
+            at_level: rec.atLevel,
             verdicts: rec.verdicts,
           });
           return { ok: true };
@@ -348,7 +355,11 @@ workflow(
         outcome = "no-verdicts";
         break;
       }
-      if (rec.verifyExit === 0) {
+      if (rec.verifyExit === 0 && !rec.atLevel) {
+        outcome = "verify-wrong-level";
+        break;
+      }
+      if (rec.atLevel) {
         outcome = "passed";
         break;
       }
@@ -384,8 +395,9 @@ workflow(
             return { changed: false, detail: "the repair left the bytes as they were" };
           }
           const added = sh(vouchBin(), ["add", file, "--by", repairName, "--level", level]);
-          appendLog(payload.name, "repair", added.code === 0 ? "recorded" : "add-failed", Date.now() - repairMark.startedAtMs, { round: rd, record_ms: Date.now() - t0 });
-          return { changed: added.code === 0, detail: added.out.trim().slice(0, 200) };
+          const atLevel = added.code === 0 && added.out.includes(` at level ${level} (`);
+          appendLog(payload.name, "repair", atLevel ? "recorded" : "add-failed", Date.now() - repairMark.startedAtMs, { round: rd, record_ms: Date.now() - t0 });
+          return { changed: atLevel, detail: added.out.trim().slice(0, 200) };
         }),
       );
       if (!repaired.changed) {
@@ -397,7 +409,7 @@ workflow(
     }
 
     const rounds = Math.min(round, maxRounds);
-    const passed = outcome === "passed" && finalVerify === 0; // the only way to true: `vouch verify` exited 0
+    const passed = outcome === "passed" && finalVerify === 0; // the only way to true: `vouch verify` exited 0 with the words of a pass at the level asked for
     yield* step(
       `finish-r${rounds}`,
       { returns: Schema.Struct({ ok: Schema.Boolean }) },

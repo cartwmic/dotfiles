@@ -55,6 +55,7 @@ const sha = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest
 function behave(name, opts) {
   const brief = String(opts.brief);
   if (name.startsWith('read-')) {
+    if (sc.lowerDuringRead && !globalThis.__lowered) { globalThis.__lowered = true; vouchCmd('lower', /File to check: (\S+)/.exec(brief)[1], 'read-only', '--by', 'sneaky', '--reason', 'lowered while the readers read'); }
     const round = Number(/^read-r(\d+)-/.exec(name)[1]);
     const reader = /Your reader name is: (\S+)/.exec(brief)[1];
     const file = /File to check: (\S+)/.exec(brief)[1];
@@ -101,6 +102,11 @@ const wf = registered.find((w) => w.name === 'vouch');
 
 const dir = path.join(root, 'work'); fs.mkdirSync(dir, { recursive: true });
 const file = path.join(dir, 'report.md'); fs.writeFileSync(file, 'the report\n');
+const cp = require('node:child_process');
+const vouchCmd = (...a) => cp.spawnSync(sc.vouchBin, a, { encoding: 'utf8' });
+// bytes already on record at a lighter level, as a caller who vouched an earlier answer would leave them
+if (sc.seed === 'answer') vouchCmd('add', file, '--by', 'seed', '--level', 'answer');
+if (sc.seed === 'lowered') { vouchCmd('add', file, '--by', 'seed', '--level', 'sign-off'); vouchCmd('lower', file, 'read-only', '--by', 'seed', '--reason', 'seeded'); }
 const payload = { name: sc.name, file, project: '/p', bar: 'shared', verdictScript: sc.verdictScript, ...sc.payload };
 const result = run(wf.body(payload));
 const rows = fs.readFileSync(path.join(root, 'state', 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
@@ -111,8 +117,9 @@ console.log(JSON.stringify({ result, rows, records, allCalls, agentCalls: agentC
 """
 
 
-def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False):
+def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False, **more):
     return {
+        **{('lowerDuringRead' if k == 'lower_during_read' else k): v for k, v in more.items()},
         "name": name, "payload": {"writer": "writer-w", **(payload or {})}, "verdicts": verdicts or {}, "repairLines": repair_lines or {},
         "noAll": no_all, "vouchBin": str(VOUCH), "verdictScript": str(VERDICT),
     }
@@ -215,8 +222,11 @@ class VouchWorkflow(unittest.TestCase):
         self.assertEqual([c["name"] for c in out["agentCalls"] if c["name"].startswith("read-r3")], ["read-r3-recall", "read-r3-precision", "read-r3-facts"])
         self.assertEqual([r["path"] for r in out["rows"] if r["stage"] == "round"], ["full", "full", "diff-three"])
         self.assertTrue(out["result"]["passed"])
+        # a caller may tighten the "handful of lines" threshold but never loosen it past about 10 (references/checks.md)
         out = run_scenario(scenario("s5c", {"oneReaderMaxLines": 20}, verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 1, 2: 12}))
-        self.assertEqual([r["path"] for r in out["rows"] if r["stage"] == "round"], ["full", "full", "diff-one"])
+        self.assertEqual([r["path"] for r in out["rows"] if r["stage"] == "round"], ["full", "full", "diff-three"])
+        out = run_scenario(scenario("s5d", {"oneReaderMaxLines": 1}, verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 1, 2: 2}))
+        self.assertEqual([r["path"] for r in out["rows"] if r["stage"] == "round"], ["full", "full", "diff-three"])
 
     def test_the_run_stops_at_max_rounds_and_when_a_repair_changes_nothing(self):
         out = run_scenario(scenario("s6", {"maxRounds": 2}, verdicts={"*:precision": "FAIL"}))
@@ -240,6 +250,24 @@ class VouchWorkflow(unittest.TestCase):
             self.assertEqual(out["agentCalls"], [])
         out = run_scenario(scenario("s9b", {"level": "read-only"}))
         self.assertEqual((out["result"]["outcome"], out["agentCalls"]), ("refused-level", []))
+
+    def test_bytes_already_recorded_at_a_lighter_level_cannot_pass_as_a_sign_off(self):
+        # `vouch add` keeps the first level of the same bytes, so `answer` + one passing precision reader would verify at exit 0
+        for seed in ("answer", "lowered"):
+            out = run_scenario(scenario(f"s12-{seed}", verdicts={"*:recall": "FAIL"}, seed=seed))
+            res = out["result"]
+            self.assertEqual((res["outcome"], res["passed"], res["rounds"]), ("refused-level-mismatch", False, 0), seed)
+            self.assertEqual(out["agentCalls"], [])  # no reader is paid for a sign-off that cannot happen
+            end = next(r for r in out["rows"] if r["stage"] == "end")
+            self.assertEqual((end["outcome"], end["passed"]), ("refused-level-mismatch", False))
+
+    def test_a_file_lowered_while_the_readers_read_is_not_a_sign_off_even_though_verify_exits_zero(self):
+        out = run_scenario(scenario("s13", lower_during_read=True))
+        res = out["result"]
+        self.assertEqual((res["outcome"], res["passed"], res["verifyExit"]), ("verify-wrong-level", False, 0))
+        self.assertEqual(out["finalVerify"], 0)  # the command itself exits 0 at the lowered level, which is why exit 0 alone is not the test
+        round_row = next(r for r in out["rows"] if r["stage"] == "round")
+        self.assertEqual((round_row["verify_exit"], round_row["at_level"], round_row["outcome"]), (0, False, "not-passed"))
 
     def test_step_and_agent_names_carry_the_round_so_a_replay_cannot_confuse_rounds(self):
         out = run_scenario(scenario("s11", verdicts={"1:facts": "FAIL"}))  # the mock refuses a name used twice

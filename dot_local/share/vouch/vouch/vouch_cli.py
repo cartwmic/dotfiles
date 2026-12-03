@@ -23,8 +23,8 @@ from vouch.vouch_disk import ports_for
 
 
 def shell_word(text: str) -> str:
-    """A word as a shell would take it whole, so a `Next:` line can be pasted as it stands."""
-    return text if re.fullmatch(r"[\w@%+=:,./-]+", text) else "'" + text.replace("'", "'\\''") + "'"
+    """A word as a shell would take it whole, so a `Next:` line can be pasted as it stands. Only ASCII letters and digits are bare, as in the kit."""
+    return text if re.fullmatch(r"[\w@%+=:,./-]+", text, re.ASCII) else "'" + text.replace("'", "'\\''") + "'"
 
 
 def file_word(path: str) -> str:
