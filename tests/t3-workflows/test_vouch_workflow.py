@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Tests for the native `vouch` workflow (dot_t3/workflows/vouch.ts, F1.1, dotfiles#1324).
+
+The workflow runs against a strict T3 mock, but the commands it shells out to are the real ones: the standalone `vouch` command
+(dot_local/bin/executable_vouch) and the auditing skill's `check_verdict.py`. Only the reader and repair agents are scripted: a scenario says what
+each reader writes to its verdict file. What the tests hold fixed: the workflow passes a file only when `vouch verify` exits 0, never on a reader's reply
+text; a diff-only round still records all three checks; a reader never has the writer's name.
+
+    python3 -m unittest discover -s tests/t3-workflows -v
+"""
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+WF = REPO / "dot_t3/workflows/vouch.ts"
+VOUCH = REPO / "dot_local/bin/executable_vouch"
+VERDICT = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-dropped-asks/scripts/check_verdict.py"
+
+HARNESS = r"""
+const os = require('node:os'); const fs = require('node:fs'); const path = require('node:path'); const vm = require('node:vm');
+const crypto = require('node:crypto');
+const { stripTypeScriptTypes } = require('node:module');
+const [wfPath, scenarioJson] = process.argv.slice(1);
+const sc = JSON.parse(scenarioJson);
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vouch-wf-'));
+process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch {} });
+process.env.XDG_STATE_HOME = path.join(root, 'state'); process.env.HOME = path.join(root, 'home');
+process.env.VOUCH_LOG = path.join(root, 'state', 'vouch.jsonl'); process.env.VOUCH_BIN = sc.vouchBin;
+fs.mkdirSync(process.env.HOME, { recursive: true });
+
+const mkYieldable = (thunk) => ({ _kind: 'yieldable', [Symbol.iterator]: function* () { return yield thunk; } });
+const allCalls = []; const agentCalls = []; const stepNames = [];
+const Effect = {
+  fn: (genFn) => (...args) => ({ _kind: 'effect', genFn, args }),
+  // a real Effect can be yielded from another generator (`yield* readEffect(r)`); so can this one
+  gen: (genFn) => { const eff = { _kind: 'effect', genFn, args: [], [Symbol.iterator]: function* () { return yield () => run(eff); } }; return eff; },
+  all: (effects, opts) => { allCalls.push({ n: effects.length, concurrency: opts && opts.concurrency }); return mkYieldable(() => effects.map((e) => run(e))); },
+};
+if (sc.noAll) delete Effect.all;
+const Schema = { Struct: (x) => x, String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => x, optionalKey: (x) => x };
+const Option = { some: (value) => ({ _tag: 'Some', value }), none: () => ({ _tag: 'None' }) };
+function run(eff) {
+  if (!eff || eff._kind !== 'effect') throw new Error(`Expected Effect object, got ${typeof eff}`);
+  const it = eff.genFn(...eff.args); let next = it.next();
+  while (!next.done) { const y = next.value; next = it.next(typeof y === 'function' ? y() : y); }
+  return next.value;
+}
+const registered = [];
+const sha = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+
+function behave(name, opts) {
+  const brief = String(opts.brief);
+  if (name.startsWith('read-')) {
+    if (sc.lowerDuringRead && !globalThis.__lowered) { globalThis.__lowered = true; vouchCmd('lower', /File to check: (\S+)/.exec(brief)[1], 'read-only', '--by', 'sneaky', '--reason', 'lowered while the readers read'); }
+    const round = Number(/^read-r(\d+)-/.exec(name)[1]);
+    const reader = /Your reader name is: (\S+)/.exec(brief)[1];
+    const file = /File to check: (\S+)/.exec(brief)[1];
+    for (const m of brief.matchAll(/Verdict file for (\w+): (\S+)/g)) {
+      const check = m[1]; const out = m[2];
+      const what = (sc.verdicts[`${round}:${check}`] || sc.verdicts[`*:${check}`] || sc.verdicts['*'] || 'PASS');
+      if (what === 'MISSING') continue;
+      const hash = what === 'WRONG-SHA' ? '0'.repeat(64) : sha(file);
+      const who = what === 'WRITER-NAME' ? sc.payload.writer : reader;
+      fs.writeFileSync(out, `check: ${check}\nfile-sha256: ${hash}\nreader: ${who}\nverdict: ${what === 'FAIL' ? 'FAIL' : 'PASS'}\n\nreason\n`);
+    }
+  } else if (name.startsWith('repair-')) {
+    const round = Number(/^repair-r(\d+)/.exec(name)[1]);
+    const lines = (sc.repairLines || {})[round] ?? 1;
+    const file = /File: (\S+)/.exec(brief)[1];
+    if (sc.writeBinaryInRound === round) {
+      fs.writeFileSync(file, Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe, round]));
+    } else {
+      for (let i = 0; i < lines; i++) fs.appendFileSync(file, `repair r${round} line ${i}\n`);
+    }
+  }
+}
+const T3 = {
+  workflow: (name, opts, body) => { if (typeof body !== 'function') throw new Error('body must be Effect.fn'); registered.push({ name, opts, body }); },
+  step: (name, _o, eff) => {
+    if (typeof eff === 'function') throw new Error(`step(${name}) received a function instead of an Effect`);
+    if (!eff || eff._kind !== 'effect') throw new Error(`step(${name}) did not receive an Effect`);
+    if (stepNames.includes(name)) throw new Error(`step name used twice (the journal is keyed by name): ${name}`);
+    return mkYieldable(() => { stepNames.push(name); return run(eff); });
+  },
+  agent: (name, opts) => {
+    if (agentCalls.some((c) => c.name === name)) throw new Error(`agent name used twice: ${name}`);
+    if (!opts || typeof opts.model !== 'object' || !opts.model.instanceId || !opts.model.model) throw new Error(`agent(${name}) model must be { instanceId, model }`);
+    if (opts.model.options !== undefined) {
+      if (!Array.isArray(opts.model.options)) throw new Error(`agent(${name}) model.options must be an array of { id, value }`);
+      for (const e of opts.model.options) if (!(e && typeof e.id === 'string' && e.id && (typeof e.value === 'boolean' || (typeof e.value === 'string' && e.value)))) throw new Error(`agent(${name}) bad option ${JSON.stringify(e)}`);
+    }
+    agentCalls.push({ name, opts });
+    return mkYieldable(() => { behave(name, opts); return { value: 'VERDICT: PASS', thread: { id: 't-' + name } }; });
+  },
+};
+const src = stripTypeScriptTypes(fs.readFileSync(wfPath, 'utf8'))
+  .replace(/^import \* as (\w+) from "([^"]+)";$/gm, 'const $1 = require("$2");')
+  .replace(/^import \{([^}]+)\} from "([^"]+)";$/gm, 'const {$1} = require("$2");');
+const mod = { exports: {} };
+vm.runInNewContext(src, { require, module: mod, exports: mod.exports, process, console, Buffer, Date, JSON, Math, T3, Effect, Schema, Option }, { filename: wfPath });
+const wf = registered.find((w) => w.name === 'vouch');
+
+const dir = path.join(root, 'work'); fs.mkdirSync(dir, { recursive: true });
+const file = path.join(dir, 'report.md'); fs.writeFileSync(file, 'the report\n');
+const cp = require('node:child_process');
+const vouchCmd = (...a) => cp.spawnSync(sc.vouchBin, a, { encoding: 'utf8' });
+// bytes already on record at a lighter level, as a caller who vouched an earlier answer would leave them
+if (sc.seed === 'answer') vouchCmd('add', file, '--by', 'seed', '--level', 'answer');
+if (sc.seed === 'lowered') { vouchCmd('add', file, '--by', 'seed', '--level', 'sign-off'); vouchCmd('lower', file, 'read-only', '--by', 'seed', '--reason', 'seeded'); }
+if (sc.seedStaleVerdicts) {
+  const staleDir = path.join(dir, 'vouch-out', 'r1');
+  fs.mkdirSync(path.join(staleDir, 'checks'), { recursive: true });
+  for (const c of ['recall', 'precision', 'facts']) {
+    fs.writeFileSync(path.join(staleDir, `VERDICT-${c}-report.md.md`), `check: ${c}\nfile-sha256: ${sha(file)}\nreader: stale-prior-reader-${c}\nverdict: PASS\n\nstale\n`);
+    fs.writeFileSync(path.join(staleDir, 'checks', `${c}-r1.md`), 'stale report\n');
+  }
+}
+const payload = { name: sc.name, file, project: '/p', bar: 'shared', verdictScript: sc.verdictScript, ...sc.payload };
+const result = run(wf.body(payload));
+const rows = fs.readFileSync(path.join(root, 'state', 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+const recPath = path.join(dir, '.vouch', 'records.jsonl');
+const records = fs.existsSync(recPath) ? fs.readFileSync(recPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+const verify = require('node:child_process').spawnSync(sc.vouchBin, ['verify', file], { encoding: 'utf8' });
+console.log(JSON.stringify({ result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, finalVerify: verify.status, finalSha: sha(file) }));
+"""
+
+
+def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False, **more):
+    return {
+        **{('lowerDuringRead' if k == 'lower_during_read' else k): v for k, v in more.items()},
+        "name": name, "payload": {"writer": "writer-w", **(payload or {})}, "verdicts": verdicts or {}, "repairLines": repair_lines or {},
+        "noAll": no_all, "vouchBin": str(VOUCH), "verdictScript": str(VERDICT),
+    }
+
+
+def run_scenario(sc):
+    node = shutil.which("node")
+    if not node:
+        raise unittest.SkipTest("node not installed")
+    r = subprocess.run([node, "-e", HARNESS, str(WF), json.dumps(sc)], capture_output=True, text=True, timeout=240)
+    if r.returncode != 0:
+        raise AssertionError(f"harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def checks_for_final_bytes(out):
+    return [x for x in out["records"] if x["t"] == "check" and x["fp"] == out["finalSha"]]
+
+
+class VouchWorkflow(unittest.TestCase):
+    def test_three_readers_run_in_parallel_and_the_pass_is_vouch_verify_exit_zero(self):
+        out = run_scenario(scenario("s1"))
+        res = out["result"]
+        self.assertEqual((res["outcome"], res["passed"], res["rounds"], res["verifyExit"]), ("passed", True, 1, 0))
+        self.assertEqual(out["finalVerify"], 0)  # the real command, run again from outside, agrees
+        self.assertEqual([c["name"] for c in out["agentCalls"]], ["read-r1-recall", "read-r1-precision", "read-r1-facts"])
+        self.assertEqual(out["allCalls"], [{"n": 3, "concurrency": "unbounded"}])
+        self.assertEqual({c["model"]["instanceId"] for c in out["agentCalls"]}, {"seat-reviewer"})
+        names = [x["by"] for x in checks_for_final_bytes(out)]
+        self.assertEqual(sorted(names), sorted(f"vouch-reader-s1-r1-{c}" for c in ("recall", "precision", "facts")))
+        self.assertNotIn("writer-w", names)
+        round_row = next(r for r in out["rows"] if r["stage"] == "round")
+        self.assertEqual((round_row["path"], round_row["parallel"], round_row["readers"], round_row["verify_exit"]), ("full", True, 3, 0))
+        self.assertIn("summed_reader_ms", round_row)
+        self.assertIn("duration_ms", round_row)
+        self.assertEqual(sum(1 for r in out["rows"] if r["stage"] == "reader"), 3)  # per-reader time is logged
+        end = next(r for r in out["rows"] if r["stage"] == "end")
+        self.assertEqual((end["outcome"], end["passed"], end["rounds"]), ("passed", True, 1))
+
+    def test_parallel_false_runs_the_readers_one_after_another_with_the_same_result(self):
+        out = run_scenario(scenario("s8", {"parallel": False}))
+        self.assertEqual((out["result"]["passed"], out["allCalls"]), (True, []))
+        self.assertEqual(len(out["agentCalls"]), 3)
+        round_row = next(r for r in out["rows"] if r["stage"] == "round")
+        self.assertFalse(round_row["parallel"])
+        # without the parallel primitive in the runtime it falls back the same way
+        out = run_scenario(scenario("s8b", no_all=True))
+        self.assertEqual((out["result"]["passed"], out["allCalls"]), (True, []))
+
+    def test_a_failed_check_goes_to_a_repair_agent_that_is_not_the_writer_or_a_reader_and_fresh_readers_check_again(self):
+        out = run_scenario(scenario("s2", verdicts={"1:recall": "FAIL"}))
+        res = out["result"]
+        self.assertEqual((res["outcome"], res["passed"], res["rounds"]), ("passed", True, 2))
+        names = [c["name"] for c in out["agentCalls"]]
+        self.assertEqual(names, ["read-r1-recall", "read-r1-precision", "read-r1-facts", "repair-r1", "read-r2-recall", "read-r2-precision", "read-r2-facts"])
+        content = [x for x in out["records"] if x["t"] == "content"]
+        self.assertEqual([x["by"] for x in content], ["writer-w", "vouch-repair-s2-r1"])  # the new bytes are recorded in code, by the repairer
+        self.assertEqual(out["finalVerify"], 0)
+        repair = next(c for c in out["agentCalls"] if c["name"] == "repair-r1")
+        self.assertIn("not its writer and not a reader", repair["brief"])
+        self.assertIn("Do not write verdict files or run vouch", repair["brief"])
+        self.assertIn("/vouch-out/r2/report.md", next(c for c in out["agentCalls"] if c["name"] == "read-r2-recall")["brief"])
+
+    def test_readers_who_wrote_no_verdict_file_never_pass_whatever_their_reply_says(self):
+        out = run_scenario(scenario("s3", verdicts={"*": "MISSING"}))  # every reader replies "VERDICT: PASS" in text
+        res = out["result"]
+        self.assertEqual((res["outcome"], res["passed"], res["verifyExit"]), ("no-verdicts", False, -1))
+        self.assertEqual([x["t"] for x in out["records"]], ["content"])
+        self.assertNotEqual(out["finalVerify"], 0)
+
+    def test_a_reader_with_the_writers_name_or_the_wrong_bytes_does_not_pass(self):
+        for tag, what in (("s4", "WRITER-NAME"), ("s4b", "WRONG-SHA")):
+            out = run_scenario(scenario(tag, {"maxRounds": 1}, verdicts={"*:facts": what}))
+            res = out["result"]
+            self.assertEqual((res["outcome"], res["passed"], res["verifyExit"]), ("max-rounds", False, 1), what)
+            facts = [x for x in checks_for_final_bytes(out) if x["check"] == "facts"]
+            self.assertEqual([(x["passed"], x["exit"]) for x in facts], [(False, 1)], what)
+            self.assertNotEqual(out["finalVerify"], 0)
+
+    def test_a_small_change_in_round_three_is_read_by_one_reader_who_makes_all_three_checks_and_all_three_are_recorded(self):
+        out = run_scenario(scenario("s5", verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 2, 2: 2}))
+        res = out["result"]
+        self.assertEqual((res["outcome"], res["passed"], res["rounds"]), ("passed", True, 3))
+        r3 = [c["name"] for c in out["agentCalls"] if c["name"].startswith("read-r3")]
+        self.assertEqual(r3, ["read-r3-all"])
+        brief = next(c for c in out["agentCalls"] if c["name"] == "read-r3-all")["brief"]
+        self.assertIn("CHANGE.diff", brief)
+        self.assertIn("Read only the change", brief)
+        for check in ("recall", "precision", "facts"):
+            self.assertIn(f"Verdict file for {check}:", brief)
+        # round 3 changed 2 lines (the repair of round 2): the one reader's three checks are all recorded against the final bytes
+        final = checks_for_final_bytes(out)
+        self.assertEqual(sorted((x["check"], x["passed"], x["by"]) for x in final), sorted((c, True, "vouch-reader-s5-r3-all") for c in ("recall", "precision", "facts")))
+        paths = [r["path"] for r in out["rows"] if r["stage"] == "round"]
+        self.assertEqual(paths, ["full", "full", "diff-one"])
+        self.assertEqual(next(r for r in out["rows"] if r["stage"] == "round" and r["round"] == 3)["changed_lines"], 2)
+
+    def test_a_bigger_change_in_round_three_is_read_by_three_readers_and_the_threshold_is_a_payload_setting(self):
+        out = run_scenario(scenario("s5b", verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 1, 2: 12}))
+        self.assertEqual([c["name"] for c in out["agentCalls"] if c["name"].startswith("read-r3")], ["read-r3-recall", "read-r3-precision", "read-r3-facts"])
+        self.assertEqual([r["path"] for r in out["rows"] if r["stage"] == "round"], ["full", "full", "diff-three"])
+        self.assertTrue(out["result"]["passed"])
+        # a caller may tighten the "handful of lines" threshold but never loosen it past about 10 (references/checks.md)
+        out = run_scenario(scenario("s5c", {"oneReaderMaxLines": 20}, verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 1, 2: 12}))
+        self.assertEqual([r["path"] for r in out["rows"] if r["stage"] == "round"], ["full", "full", "diff-three"])
+        out = run_scenario(scenario("s5d", {"oneReaderMaxLines": 1}, verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 1, 2: 2}))
+        self.assertEqual([r["path"] for r in out["rows"] if r["stage"] == "round"], ["full", "full", "diff-three"])
+
+    def test_the_run_stops_at_max_rounds_and_when_a_repair_changes_nothing(self):
+        out = run_scenario(scenario("s6", {"maxRounds": 2}, verdicts={"*:precision": "FAIL"}))
+        res = out["result"]
+        self.assertEqual((res["outcome"], res["passed"], res["rounds"]), ("max-rounds", False, 2))
+        self.assertNotEqual(out["finalVerify"], 0)
+        out = run_scenario(scenario("s10", verdicts={"*:precision": "FAIL"}, repair_lines={1: 0}))
+        res = out["result"]
+        self.assertEqual((res["outcome"], res["passed"], res["rounds"]), ("repair-failed", False, 1))
+
+    def test_answer_level_asks_one_precision_reader_not_three(self):
+        out = run_scenario(scenario("s7", {"level": "answer"}))
+        self.assertEqual([c["name"] for c in out["agentCalls"]], ["read-r1-precision"])
+        self.assertEqual((out["result"]["passed"], out["finalVerify"]), (True, 0))
+        self.assertEqual(out["allCalls"], [])  # one reader: nothing to fan out
+
+    def test_a_writer_named_like_a_reader_is_refused_before_any_agent_runs(self):
+        for writer in ("vouch-reader-s9-r1-recall", "Vouch-Repair-x"):
+            out = run_scenario(scenario("s9", {"writer": writer}))
+            self.assertEqual((out["result"]["outcome"], out["result"]["passed"]), ("refused-writer-is-reader", False))
+            self.assertEqual(out["agentCalls"], [])
+        out = run_scenario(scenario("s9b", {"level": "read-only"}))
+        self.assertEqual((out["result"]["outcome"], out["agentCalls"]), ("refused-level", []))
+
+    def test_bytes_already_recorded_at_a_lighter_level_cannot_pass_as_a_sign_off(self):
+        # `vouch add` keeps the first level of the same bytes, so `answer` + one passing precision reader would verify at exit 0
+        for seed in ("answer", "lowered"):
+            out = run_scenario(scenario(f"s12-{seed}", verdicts={"*:recall": "FAIL"}, seed=seed))
+            res = out["result"]
+            self.assertEqual((res["outcome"], res["passed"], res["rounds"]), ("refused-level-mismatch", False, 0), seed)
+            self.assertEqual(out["agentCalls"], [])  # no reader is paid for a sign-off that cannot happen
+            end = next(r for r in out["rows"] if r["stage"] == "end")
+            self.assertEqual((end["outcome"], end["passed"]), ("refused-level-mismatch", False))
+
+    def test_a_file_lowered_while_the_readers_read_is_not_a_sign_off_even_though_verify_exits_zero(self):
+        out = run_scenario(scenario("s13", lower_during_read=True))
+        res = out["result"]
+        self.assertEqual((res["outcome"], res["passed"], res["verifyExit"]), ("verify-wrong-level", False, 0))
+        self.assertEqual(out["finalVerify"], 0)  # the command itself exits 0 at the lowered level, which is why exit 0 alone is not the test
+        round_row = next(r for r in out["rows"] if r["stage"] == "round")
+        self.assertEqual((round_row["verify_exit"], round_row["at_level"], round_row["outcome"]), (0, False, "not-passed"))
+
+    def test_step_and_agent_names_carry_the_round_so_a_replay_cannot_confuse_rounds(self):
+        out = run_scenario(scenario("s11", verdicts={"1:facts": "FAIL"}))  # the mock refuses a name used twice
+        for name in out["stepNames"]:
+            if "-r" in name:
+                continue
+            self.assertIn(name, ("mark-run-start", "vouch-start"), name)
+        self.assertIn("record-r1", out["stepNames"])
+        self.assertIn("record-r2", out["stepNames"])
+        self.assertIn("mark-r2-recall-start", out["stepNames"])
+
+    def test_stale_verdict_files_in_reused_out_dir_are_cleared_before_readers_run(self):
+        # Prior run left passing VERDICT-*.md for the exact same bytes; if Run 2 readers write nothing, it MUST NOT reuse them.
+        out = run_scenario(scenario("s14-stale", verdicts={"*": "MISSING"}, seedStaleVerdicts=True))
+        res = out["result"]
+        self.assertEqual((res["outcome"], res["passed"]), ("no-verdicts", False))
+        self.assertNotEqual(out["finalVerify"], 0)
+
+    def test_round_three_falls_back_to_full_read_on_binary_diff(self):
+        # Round 3 diff -u emits "Binary files ... differ" (0 +/- lines); must NOT select diff-one, must fall back to full.
+        out = run_scenario(scenario("s15-bin", verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, writeBinaryInRound=2))
+        self.assertEqual([r["path"] for r in out["rows"] if r["stage"] == "round"], ["full", "full", "full"])
+        self.assertEqual([c["name"] for c in out["agentCalls"] if c["name"].startswith("read-r3")], ["read-r3-recall", "read-r3-precision", "read-r3-facts"])
+        self.assertTrue(out["result"]["passed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

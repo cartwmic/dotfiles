@@ -333,21 +333,21 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(stop_rows[0]["input_tokens"], 120)
         self.assertGreater(stop_rows[0]["cost_usd"], 0.0)
 
-    def _vouch_files(self, claim, evidence):
+    def _claim_check_files(self, claim, evidence):
         c = self.root / "claim.txt"
         e = self.root / "evidence.txt"
         c.write_text(claim)
         e.write_text(evidence)
-        return ["vouch", "--claim-file", str(c), "--evidence-file", str(e)]
+        return ["claim-check", "--claim-file", str(c), "--evidence-file", str(e)]
 
-    def test_vouch_pass_refuse_fail_open_and_log_replay(self):
-        # Pass: model says the evidence supports the claim -> exit 0, `vouch: pass`, one action row
-        args = self._vouch_files("The suite passes.", "pytest: 42 passed in 3.1s")
+    def test_claim_check_pass_refuse_fail_open_and_log_replay(self):
+        # Pass: model says the evidence supports the claim -> exit 0, `claim-check: pass`, one action row
+        args = self._claim_check_files("The suite passes.", "pytest: 42 passed in 3.1s")
         r_pass = self._run(*args)
         self.assertEqual(r_pass.returncode, 0, r_pass.stderr)
-        self.assertIn("vouch: pass", r_pass.stdout)
+        self.assertIn("claim-check: pass", r_pass.stdout)
         row = self._action_logs()[-1]
-        self.assertEqual((row["action"], row["rule"], row["outcome"]), ("vouch", "vouch", "pass"))
+        self.assertEqual((row["action"], row["rule"], row["outcome"]), ("claim-check", "claim-check", "pass"))
         self.assertEqual(row["model"], "liquid/d1.3-ultra")
         self.assertEqual(row["input_tokens"], 120)
 
@@ -357,24 +357,24 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertIn("EVIDENCE:\npytest: 42 passed", sent)
 
         # Refuse: model says the claim is unsupported -> exit 2, names rule/playbook/off-switch, both logs written
-        args = self._vouch_files("The suite passes.", "POSITIVE_CASE: evidence is about something else")
+        args = self._claim_check_files("The suite passes.", "POSITIVE_CASE: evidence is about something else")
         r_ref = self._run(*args)
         self.assertEqual(r_ref.returncode, 2)
-        self.assertIn("vouch", r_ref.stderr)
+        self.assertIn("claim-check", r_ref.stderr)
         self.assertIn("playbook:5e3b1a97", r_ref.stderr)
-        self.assertIn("agent-check mode vouch off", r_ref.stderr)
+        self.assertIn("agent-check mode claim-check off", r_ref.stderr)
         self.assertEqual(self._action_logs()[-1]["outcome"], "refused")
         g = self._guard_logs()[-1]
         self.assertEqual((g["action"], g["tool"], g["exit"]), ("refuse", "agent-check", 2))
-        self.assertTrue(g["rule"].startswith("vouch:"))
+        self.assertTrue(g["rule"].startswith("claim-check:"))
 
         # Empty evidence is sent as (none provided), not skipped
-        args = self._vouch_files("The suite passes.", "")
+        args = self._claim_check_files("The suite passes.", "")
         self._run(*args)
         self.assertIn("(none provided)", _StubHandler.requests_seen[-1]["state"]["text"])
 
         # Fail-open: HTTP 500, bad JSON, timeout, missing key all exit 0 and log error-let-through
-        args = self._vouch_files("The suite passes.", "POSITIVE_CASE")
+        args = self._claim_check_files("The suite passes.", "POSITIVE_CASE")
         _StubHandler.behavior = "http500"
         self.assertEqual(self._run(*args).returncode, 0)
         self.assertEqual(self._action_logs()[-1]["outcome"], "error-let-through")
@@ -391,32 +391,34 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
 
         # Bad inputs exit 2 as invalid-arg: unapproved model, missing file, empty claim
         self.assertEqual(self._run(*args, "--model", "openai/gpt-5").returncode, 2)
-        r_nf = self._run("vouch", "--claim-file", str(self.root / "nope"), "--evidence-file", str(self.root / "evidence.txt"))
+        r_nf = self._run("claim-check", "--claim-file", str(self.root / "nope"), "--evidence-file", str(self.root / "evidence.txt"))
         self.assertEqual(r_nf.returncode, 2)
+        self.assertIn("claim-check: cannot read input file", r_nf.stderr)
         self.assertNotIn("Traceback", r_nf.stderr)
-        r_ec = self._run(*self._vouch_files("   ", "x"))
+        r_ec = self._run(*self._claim_check_files("   ", "x"))
         self.assertEqual(r_ec.returncode, 2)
+        self.assertIn("claim-check: claim is empty", r_ec.stderr)
         self.assertEqual(self._action_logs()[-1]["outcome"], "invalid-arg")
 
         # In once mode the default turn key is per claim+evidence: same pair lets through on retry, a different claim still refuses
-        self.assertEqual(self._run("mode", "vouch", "once").returncode, 0)
-        a = self._vouch_files("Claim A.", "POSITIVE_CASE")
+        self.assertEqual(self._run("mode", "claim-check", "once").returncode, 0)
+        a = self._claim_check_files("Claim A.", "POSITIVE_CASE")
         self.assertEqual(self._run(*a).returncode, 2)
         self.assertEqual(self._run(*a).returncode, 0)
         self.assertEqual(self._action_logs()[-1]["outcome"], "let-through")
-        self.assertEqual(self._run(*self._vouch_files("Claim B.", "POSITIVE_CASE")).returncode, 2)
-        self.assertEqual(self._run("mode", "vouch", "always").returncode, 0)
+        self.assertEqual(self._run(*self._claim_check_files("Claim B.", "POSITIVE_CASE")).returncode, 2)
+        self.assertEqual(self._run("mode", "claim-check", "always").returncode, 0)
 
         # Kill switch: mode off skips the call entirely
         before = len(_StubHandler.requests_seen)
-        self.assertEqual(self._run("mode", "vouch", "off").returncode, 0)
-        r_off = self._run(*self._vouch_files("c", "POSITIVE_CASE"))
+        self.assertEqual(self._run("mode", "claim-check", "off").returncode, 0)
+        r_off = self._run(*self._claim_check_files("c", "POSITIVE_CASE"))
         self.assertEqual(r_off.returncode, 0)
         self.assertEqual(len(_StubHandler.requests_seen), before)
         self.assertEqual(self._action_logs()[-1]["outcome"], "skipped-off")
 
         # Replay from logs alone: counts runs, refusals, failures; no claim/evidence bodies or secrets leak
-        rows = [r for r in self._action_logs() if r["action"] == "vouch"]
+        rows = [r for r in self._action_logs() if r["action"] == "claim-check"]
         outcomes = [r["outcome"] for r in rows]
         self.assertEqual(outcomes.count("pass"), 2)  # first call + the empty-evidence call
         self.assertEqual(outcomes.count("refused"), 3)  # first refusal + two once-mode refusals
@@ -424,6 +426,37 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         raw = (self.root / "state/agent-check.jsonl").read_text()
         self.assertNotIn("evidence is about something else", raw)
         self.assertNotIn("sk-or-v1-test-secret-value-12345", raw)
+
+    def test_vouch_is_no_longer_an_agent_check_command_and_an_old_kill_switch_still_holds(self):
+        # --help lists claim-check (not vouch) in its top-level description
+        r_help = self._run("--help")
+        self.assertEqual(r_help.returncode, 0, r_help.stderr)
+        self.assertIn("claim-check", r_help.stdout)
+        self.assertNotIn("vouch", r_help.stdout)
+        # F1.1: `vouch` is the standalone byte-bound command now. Here it is an argparse "invalid choice", not a refusal (both exit 2).
+        r = self._run("vouch", "--claim-file", "x", "--evidence-file", "y")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("invalid choice: 'vouch'", r.stderr)
+        self.assertNotIn("playbook:", r.stderr)  # a refusal names its playbook; this is a usage error
+        # `mode vouch ...` is an unknown rule, not an alias.
+        r_mode = self._run("mode", "vouch", "off")
+        self.assertEqual(r_mode.returncode, 2)
+        self.assertIn("unknown rule", r_mode.stderr)
+        # A kill switch saved under the old name keeps claim-check off after the rename, and the old key is not listed.
+        state = self.root / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "modes.json").write_text(json.dumps({"vouch": "off"}))
+        before = len(_StubHandler.requests_seen)
+        r_off = self._run(*self._claim_check_files("c", "POSITIVE_CASE"))
+        self.assertEqual(r_off.returncode, 0)
+        self.assertEqual(len(_StubHandler.requests_seen), before)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "skipped-off")
+        status = self._run("mode", "status").stdout
+        self.assertIn("claim-check\toff", status)
+        self.assertNotIn("vouch", status)
+        # A mode set under the new name wins over the old key.
+        self.assertEqual(self._run("mode", "claim-check", "always").returncode, 0)
+        self.assertEqual(self._run(*self._claim_check_files("c", "POSITIVE_CASE")).returncode, 2)
 
     def test_unverified_assertion_gold_set_schema(self):
         gold = PKG / "gold/unverified-assertion.jsonl"

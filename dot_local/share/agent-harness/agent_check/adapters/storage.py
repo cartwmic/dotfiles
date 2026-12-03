@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Dict, Optional
 
-from agent_check.domain.models import ALL_RULES, CheckMode
+from agent_check.domain.models import ALL_RULES, LEGACY_MODE_KEYS, CheckMode
 
 
 def _default_state_dir() -> Path:
@@ -51,8 +51,14 @@ class FileStateAdapter:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
+    def _stored_mode(self, data: Dict, rule: str) -> object:
+        """The mode saved for `rule`, else the one saved under its old name (a rename must not undo a kill switch)."""
+        raw = data.get(rule)
+        legacy = LEGACY_MODE_KEYS.get(rule)
+        return data.get(legacy) if raw is None and legacy else raw
+
     def get_mode(self, rule: str, default: CheckMode) -> CheckMode:
-        raw = self._read_json(self.modes_path).get(rule)
+        raw = self._stored_mode(self._read_json(self.modes_path), rule)
         try:
             return CheckMode(raw) if isinstance(raw, str) else default
         except ValueError:
@@ -67,7 +73,7 @@ class FileStateAdapter:
         data = self._read_json(self.modes_path)
         out: Dict[str, CheckMode] = {}
         for name, spec in ALL_RULES.items():
-            raw = data.get(name)
+            raw = self._stored_mode(data, name)
             try:
                 out[name] = CheckMode(raw) if isinstance(raw, str) else spec.default_mode
             except ValueError:

@@ -1,0 +1,142 @@
+"""The rules of vouch, with no I/O: levels, the record shapes, and what makes a file pass.
+
+A record is a plain dict, tied to a file's text by `fp`, the SHA-256 of the file's bytes. The on-disk shape is the one the agent kit's
+`vouch` wrote (CONTRACT.md), so a log written by either command is read by the other. Nothing here imports another vouch module.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from typing import Any, Dict, List, Optional, Sequence
+
+# The levels: what a file recorded at each level needs before it passes. This is the one place the names and their checks are written.
+LEVELS: Dict[str, List[str]] = {
+    "sign-off": ["recall", "precision", "facts"],
+    "answer": ["precision"],
+    "read-only": [],
+}
+
+FILE_WORD = "{file}"
+OUTPUT_LIMIT = 16384  # the most output bytes kept from a check's command; when there is more, the start is dropped
+
+PASSED = "passed"
+NOT_PASSED = "Not passed"
+NOT_RECORDED = "not recorded"
+BYTES_CHANGED = "not recorded (its bytes changed)"
+
+
+class VouchError(Exception):
+    """A refusal the caller can fix: a blank name, a file that cannot be read, a log line that is not JSON. The message says what to change."""
+
+
+class Usage(VouchError):
+    """The command was typed wrong (exit 2)."""
+
+
+class LowerRefused(VouchError):
+    def __init__(self, message: str, why: str) -> None:
+        super().__init__(message)
+        self.why = why
+
+
+Record = Dict[str, Any]
+
+
+def fingerprint(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def name_of(path: str) -> str:
+    """The file's name without its folder: two files with one name are not told apart, a moved file is still the same file."""
+    parts = [part for part in re.split(r"[\\/]", path) if part != ""]
+    return parts[-1] if parts else path
+
+
+def cut_marker(cut: int) -> str:
+    return f"[vouch: the first {cut} bytes of the output were dropped; this is the end of it]\n"
+
+
+def contents(records: Sequence[Record]) -> List[Record]:
+    return [r for r in records if r.get("t") == "content"]
+
+
+def is_command_check(record: Record) -> bool:
+    return record.get("kind") == "command"
+
+
+def choosable_levels() -> List[str]:
+    """The levels `add` accepts: those that need at least one check. `read-only` is reached only by lowering a recorded level."""
+    return [name for name, needs in LEVELS.items() if needs]
+
+
+def is_level(level: Any) -> bool:
+    return isinstance(level, str) and level in LEVELS
+
+
+def has_level(record: Record) -> bool:
+    return is_level(record.get("level"))
+
+
+def needs_of(level: str) -> List[str]:
+    return LEVELS.get(level, [])
+
+
+def recorded_level(records: Sequence[Record], fp: str) -> Optional[str]:
+    """The level of the earliest content record of these bytes that has one (a record with none, or an unknown one, is skipped)."""
+    for record in records:
+        if record.get("fp") == fp and has_level(record):
+            return record["level"]
+    return None
+
+
+def latest_check(records: Sequence[Record], fp: str, check: str) -> Optional[Record]:
+    for record in reversed(records):
+        if record.get("t") == "check" and record.get("fp") == fp and record.get("check") == check:
+            return record
+    return None
+
+
+def lacking(records: Sequence[Record], fp: str, needs: Sequence[str]) -> List[str]:
+    """The checks in `needs` whose latest record for these bytes is not a pass, or that have none."""
+    return [check for check in needs if (latest_check(records, fp, check) or {}).get("passed") is not True]
+
+
+def lighter_than(level: str) -> List[str]:
+    """The levels that need strictly fewer checks than `level`, every one of which `level` needs too: where it can be lowered to."""
+    needs = needs_of(level)
+    return [name for name in LEVELS if len(needs_of(name)) < len(needs) and all(c in needs for c in needs_of(name))]
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and value.strip() != ""
+
+
+def lowering(records: Sequence[Record], fp: str) -> Optional[Record]:
+    """The last `lower` record for these bytes that is whole: a known level, and who, why and from which level, each as text."""
+    for record in reversed(records):
+        if (record.get("t") == "lower" and record.get("fp") == fp and is_level(record.get("level"))
+                and _is_text(record.get("by")) and _is_text(record.get("reason")) and _is_text(record.get("from"))):
+            return record
+    return None
+
+
+def level_of(records: Sequence[Record], fp: str) -> Optional[str]:
+    """The level that governs these bytes: the last lowering, else the earliest recorded level. None when the bytes have no level."""
+    recorded = recorded_level(contents(records), fp)
+    if recorded is None:
+        return None
+    low = lowering(records, fp)
+    return low["level"] if low else recorded
+
+
+def checks_run(records: Sequence[Record], fp: str) -> List[str]:
+    """The checks that ran for these bytes, each once, in the order they first appear."""
+    seen: List[str] = []
+    for record in records:
+        if record.get("t") == "check" and record.get("fp") == fp and record.get("check") not in seen:
+            seen.append(record.get("check"))
+    return seen
+
+
+def failed_checks(records: Sequence[Record], fp: str) -> List[str]:
+    return [check for check in checks_run(records, fp) if (latest_check(records, fp, check) or {}).get("passed") is not True]

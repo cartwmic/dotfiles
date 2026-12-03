@@ -20,7 +20,7 @@ from agent_check.usecases.engine import (
     run_intent_check,
     run_mode_set,
     run_stop_check,
-    run_vouch_check,
+    run_claim_check,
 )
 
 
@@ -85,7 +85,7 @@ def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent-check",
-        description="System One OpenRouter decision-model checks (stop, intent, vouch, mode, bench).",
+        description="System One OpenRouter decision-model checks (stop, intent, claim-check, mode, bench).",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -108,12 +108,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_intent.add_argument("--turn-key", default="intent", help="Refuse-once turn key.")
     p_intent.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds.")
 
-    p_vouch = sub.add_parser("vouch", help="Check that cited evidence actually supports a claim.")
-    p_vouch.add_argument("--claim-file", type=Path, required=True, help="File holding the claim text.")
-    p_vouch.add_argument("--evidence-file", type=Path, required=True, help="File holding the cited evidence.")
-    p_vouch.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
-    p_vouch.add_argument("--turn-key", default="", help="Refuse-once turn key (default: hash of claim + evidence).")
-    p_vouch.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds.")
+    p_claim = sub.add_parser("claim-check", help="Check that cited evidence actually supports a claim.")
+    p_claim.add_argument("--claim-file", type=Path, required=True, help="File holding the claim text.")
+    p_claim.add_argument("--evidence-file", type=Path, required=True, help="File holding the cited evidence.")
+    p_claim.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
+    p_claim.add_argument("--turn-key", default="", help="Refuse-once turn key (default: hash of claim + evidence).")
+    p_claim.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds.")
 
     p_bench = sub.add_parser("bench", help="Evaluate a rule against a >=40y/40n gold set (>=90%% precision).")
     p_bench.add_argument("--rule", required=True, help="Rule name to benchmark.")
@@ -221,14 +221,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"intent-preservation: {outcome.outcome}")
             return 0
 
-        if args.cmd == "vouch":
+        if args.cmd == "claim-check":
             try:
                 claim = args.claim_file.read_text(encoding="utf-8")
                 evidence = args.evidence_file.read_text(encoding="utf-8")
             except OSError as exc:
-                raise ValueError(f"vouch: cannot read input file: {exc}") from exc
+                raise ValueError(f"claim-check: cannot read input file: {exc}") from exc
             turn_key = args.turn_key or hashlib.sha256((claim + "\0" + evidence).encode("utf-8")).hexdigest()[:12]
-            outcome = run_vouch_check(
+            outcome = run_claim_check(
                 claim=claim,
                 evidence=evidence,
                 model=args.model,
@@ -244,7 +244,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if outcome.exit_code != 0:
                 print(outcome.message, file=sys.stderr)
                 return outcome.exit_code
-            print(f"vouch: {outcome.outcome}")
+            print(f"claim-check: {outcome.outcome}")
             return 0
 
         if args.cmd == "bench":

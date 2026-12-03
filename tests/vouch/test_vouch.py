@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""Black-box and contract tests for the standalone `vouch` command (dot_local/bin/executable_vouch, F1.1, dotfiles#1140).
+
+The spec is the agent kit's own `vouch` (same records file, commands and exit codes): the kit is run against the same files in both
+directions and through its own store conformance suite. Those cases skip when the kit is not installed.
+
+    python3 -m unittest discover -s tests/vouch -v
+"""
+from __future__ import annotations
+
+import ast
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+VOUCH = REPO / "dot_local/bin/executable_vouch"
+PKG = REPO / "dot_local/share/vouch/vouch"
+KIT = Path.home() / ".local/share/agent-kit/node_modules/@cartwmic/agent-kit/dist/vouch"
+FAKE_CHECK = "sh -c 'exit 0'"
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.log = self.tmp / "state" / "vouch.jsonl"
+        self.env = {**os.environ, "VOUCH_LOG": str(self.log), "HOME": str(self.tmp)}
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+
+    def vouch(self, *args, cwd=None):
+        return subprocess.run([sys.executable, str(VOUCH), *args], capture_output=True, text=True, env=self.env, cwd=cwd or self.work, timeout=60)
+
+    def write(self, name, text="a report\n"):
+        path = self.work / name
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def records(self, directory=None):
+        path = Path(directory or self.work) / ".vouch/records.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def log_rows(self):
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def sign_off(self, name="r.md", checks=("recall", "precision", "facts")):
+        f = self.write(name)
+        self.assertEqual(self.vouch("add", f, "--by", "writer", "--level", "sign-off").returncode, 0)
+        for check in checks:
+            self.assertEqual(self.vouch("run", check, f, "--by", f"reader-{check}", "--", "true").returncode, 0)
+        return f
+
+
+class AddRunVerify(Base):
+    def test_sign_off_needs_all_three_checks_for_the_exact_bytes(self):
+        f = self.sign_off(checks=("recall", "precision"))
+        r = self.vouch("verify", f)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Not passed (level sign-off)", r.stderr)
+        self.assertIn("lacking: facts", r.stderr)
+        self.assertIn("Next: vouch run facts", r.stderr)
+        self.assertEqual(self.vouch("run", "facts", f, "--by", "r3", "--", "true").returncode, 0)
+        r = self.vouch("verify", f)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, f"{f}: passed at level sign-off"))
+        # one changed byte: nothing recorded for the new bytes, and `run` refuses to record a check for them
+        Path(f).write_text("a report!\n")
+        r = self.vouch("verify", f)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not recorded (its bytes changed)", r.stderr)
+        r = self.vouch("run", "recall", f, "--", "true")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not recorded (its bytes changed)", r.stderr)
+        self.assertIn("Next: vouch add", r.stderr)
+        self.assertEqual(len(self.records()), 4)  # nothing was written for the new bytes
+
+    def test_record_shapes_and_key_order_match_the_kit(self):
+        f = self.sign_off(checks=("recall",))
+        content, check = self.records()
+        self.assertEqual(list(content), ["t", "fp", "name", "by", "at", "level"])
+        self.assertEqual(list(check), ["t", "fp", "check", "passed", "by", "at", "kind", "how", "exit", "out"])
+        self.assertEqual((content["name"], content["by"], content["level"]), ("r.md", "writer", "sign-off"))
+        self.assertRegex(content["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+        self.assertEqual(len(content["fp"]), 64)
+        self.assertEqual((check["check"], check["passed"], check["kind"], check["how"], check["exit"]), ("recall", True, "command", "true", 0))
+        first = (self.work / ".vouch/records.jsonl").read_text().splitlines()[0]
+        self.assertTrue(first.startswith('{"t":"content","fp":"'), first)  # compact separators, as JSON.stringify writes
+
+    def test_add_is_recorded_once_and_refuses_what_cannot_be_chosen(self):
+        f = self.write("r.md")
+        self.assertIn("recorded by w at level answer", self.vouch("add", f, "--by", "w", "--level", "answer").stdout)
+        again = self.vouch("add", f, "--by", "w", "--level", "sign-off")
+        self.assertIn("already recorded at level answer", again.stdout)  # the level is recorded once
+        self.assertEqual(len(self.records()), 1)
+        for level, words in (("read-only", "cannot be chosen"), ("", "name a level"), ("bogus", "cannot be chosen")):
+            r = self.vouch("add", f, "--by", "w", "--level", level)
+            self.assertEqual(r.returncode, 2, level)
+            self.assertIn(words, r.stderr)
+        self.assertEqual(self.vouch("add", f, "--level", "answer").returncode, 2)  # no --by
+        self.assertEqual(self.vouch("add", f, "--by", "  ", "--level", "answer").returncode, 2)
+        self.assertEqual(self.vouch("add", str(self.work / "nope.md"), "--by", "w", "--level", "answer").returncode, 1)
+
+    def test_a_failed_check_is_the_latest_word_and_a_later_pass_replaces_it(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "w", "--level", "answer")
+        r = self.vouch("run", "precision", f, "--", "sh", "-c", "echo found a fault; exit 3")
+        self.assertEqual(r.returncode, 0)  # `run` records; `verify` decides
+        self.assertIn("precision failed (command exited 3: found a fault)", r.stdout)
+        r = self.vouch("verify", f)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("failed: precision (command exited 3)", r.stderr)
+        self.assertIn("Next: vouch run precision", r.stderr)
+        self.vouch("run", "precision", f, "--", "true")
+        self.assertEqual(self.vouch("verify", f).returncode, 0)
+
+    def test_file_placeholder_and_the_tail_of_long_output_are_kept(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "w", "--level", "answer")
+        self.vouch("run", "precision", f, "--", "sh", "-c", "wc -c < '{file}' >&2; head -c 20000 /dev/zero | tr '\\0' x; echo END")
+        out = self.records()[-1]["out"]
+        self.assertTrue(out.startswith("[vouch: the first "), out[:80])
+        self.assertTrue(out.endswith("END\n"))
+        self.assertEqual(len(out.encode()) - len(out.split("\n", 1)[0].encode()) - 1, 16384)
+
+    def test_a_file_that_changes_while_its_check_runs_gets_no_result(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "w", "--level", "answer")
+        r = self.vouch("run", "precision", f, "--", "sh", "-c", "echo more >> '{file}'")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("changed while the command ran, so no result was recorded", r.stderr)
+        self.assertEqual([x["t"] for x in self.records()], ["content"])
+
+    def test_a_command_that_cannot_start_or_dies_by_signal_is_a_failed_check(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "w", "--level", "answer")
+        self.vouch("run", "precision", f, "--", "/no/such/program")
+        self.assertEqual(self.records()[-1]["exit"], 127)
+        self.vouch("run", "facts", f, "--", "sh", "-c", "kill -9 $$")
+        last = self.records()[-1]
+        self.assertEqual((last["exit"], last["passed"]), (137, False))
+
+    def test_run_usage_errors(self):
+        f = self.sign_off(checks=())
+        for args, words in (
+            (("run", "recall", f), "run needs -- before the command"),
+            (("run", "recall", f, "--"), "no command given after --"),
+            (("run", "recall", "--", "true"), "run needs a check name and a file before --"),
+            (("run", "recall", f, "extra", "--", "true"), "run takes one check name and one file before --, got 3 words"),
+        ):
+            r = self.vouch(*args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn(words, r.stderr)
+            self.assertIn("Next: vouch run", r.stderr)
+
+    def test_dir_keeps_the_log_apart_from_the_file(self):
+        f = self.write("r.md")
+        logs = self.tmp / "elsewhere"
+        self.assertEqual(self.vouch("add", f, "--by", "w", "--level", "answer", f"--dir={logs}").returncode, 0)
+        self.assertTrue((logs / ".vouch/records.jsonl").is_file())
+        self.assertFalse((self.work / ".vouch").exists())
+        self.assertEqual(self.vouch("verify", f).returncode, 1)  # the default folder holds nothing
+        self.vouch("run", "precision", f, "--dir", str(logs), "--", "true")
+        self.assertEqual(self.vouch("verify", f, "--dir", str(logs)).returncode, 0)
+
+    def test_a_relative_path_uses_the_current_folder(self):
+        self.write("r.md")
+        self.assertEqual(self.vouch("add", "r.md", "--by", "w", "--level", "answer").returncode, 0)
+        self.assertTrue((self.work / ".vouch/records.jsonl").is_file())
+
+    def test_same_name_in_one_log_keeps_old_bytes_valid(self):
+        f = self.sign_off()
+        old = Path(f).read_text()
+        Path(f).write_text("second version\n")
+        self.vouch("add", f, "--by", "w", "--level", "answer")
+        self.assertEqual(self.vouch("verify", f).returncode, 1)  # answer needs precision for the new bytes
+        Path(f).write_text(old)
+        self.assertEqual(self.vouch("verify", f).returncode, 0)  # the first bytes are still recorded and passed
+
+
+class Lower(Base):
+    def test_lowering_is_refused_after_a_failed_check_and_for_levels_that_are_not_lighter(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "w", "--level", "sign-off")
+        r = self.vouch("lower", f, "sign-off", "--by", "w", "--reason", "x")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('level "sign-off" is not lighter than "sign-off" (lighter levels: answer, read-only)', r.stderr)
+        r = self.vouch("lower", f, "answer", "--by", "w")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("a reason is required to lower a level", r.stderr)
+        self.vouch("run", "recall", f, "--", "false")
+        r = self.vouch("lower", f, "answer", "--by", "w", "--reason", "no time")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("a check ran and found faults (recall)", r.stderr)
+        self.assertIn("the failed check goes to the file's owner to fix", r.stderr)
+        self.assertEqual([x["t"] for x in self.records()], ["content", "check"])
+
+    def test_a_lowered_file_passes_with_its_reason_and_read_only_only_by_lowering(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "w", "--level", "sign-off")
+        r = self.vouch("lower", f, "read-only", "--by", "w", "--reason", "could   not\nbe checked")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("lowered from level sign-off to read-only by w: could not be checked", r.stdout)
+        r = self.vouch("verify", f)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("let out at a lowered level read-only (from sign-off) by w", r.stdout)
+        self.assertEqual(self.vouch("lower", f, "read-only", "--by", "w", "--reason", "again").returncode, 1)  # lightest
+        # a check that fails after lowering makes it not a pass again
+        self.vouch("run", "recall", f, "--", "false")
+        self.assertEqual(self.vouch("verify", f).returncode, 1)
+        # read-only recorded directly is never a pass, and cannot be chosen
+        g = self.write("g.md", "other\n")
+        self.assertEqual(self.vouch("add", g, "--by", "w", "--level", "read-only").returncode, 2)
+        self.assertEqual(self.vouch("lower", g, "answer", "--by", "w", "--reason", "x").returncode, 1)  # not recorded
+
+    def test_a_record_with_an_unknown_level_does_not_count(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "w", "--level", "answer")
+        records = self.records()
+        records[0]["level"] = "mystery"
+        (self.work / ".vouch/records.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records))
+        r = self.vouch("verify", f)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("recorded with no level this release knows", r.stderr)
+        again = self.vouch("add", f, "--by", "w", "--level", "answer")  # recording again gives the bytes a level
+        self.assertIn("recorded by w at level answer", again.stdout)
+        self.assertEqual(self.vouch("run", "precision", f, "--", "true").returncode, 0)
+        self.assertEqual(self.vouch("verify", f).returncode, 0)
+
+
+class LogFile(Base):
+    def test_a_torn_last_line_is_skipped_with_one_warning_and_removed_by_the_next_append(self):
+        f = self.sign_off(checks=("recall", "precision", "facts"))
+        log = self.work / ".vouch/records.jsonl"
+        with log.open("a") as fh:
+            fh.write('{"t":"content","fp":"abc","na')
+        r = self.vouch("verify", f)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.stderr.count("half-written line"), 1)
+        self.vouch("run", "recall", f, "--", "true")
+        text = log.read_text()
+        self.assertNotIn('"fp":"abc"', text)
+        self.assertTrue(text.endswith("\n"))
+        self.assertEqual(len(self.records()), 5)
+
+    def test_a_whole_last_line_without_a_newline_is_kept(self):
+        f = self.sign_off(checks=())
+        log = self.work / ".vouch/records.jsonl"
+        log.write_text(log.read_text().rstrip("\n"))
+        self.assertEqual(self.vouch("run", "recall", f, "--", "true").returncode, 0)
+        self.assertEqual([x["t"] for x in self.records()], ["content", "check"])
+
+    def test_a_bad_line_in_the_middle_is_an_error(self):
+        f = self.sign_off(checks=())
+        log = self.work / ".vouch/records.jsonl"
+        log.write_text("not json\n" + log.read_text())
+        r = self.vouch("verify", f)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("line 1 is not JSON", r.stderr)
+
+
+class Cli(Base):
+    def test_help_unknown_command_and_unknown_option(self):
+        r = self.vouch("--help")
+        self.assertEqual(r.returncode, 0)
+        for verb in ("add", "lower", "run", "verify"):
+            self.assertIn(f"vouch {verb} ", r.stdout)
+        r = self.vouch("verify", "--help")
+        self.assertEqual(r.returncode, 0)
+        self.assertNotIn("vouch add", r.stdout)
+        r = self.vouch("frob")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('unknown command "frob" (commands: add, lower, run, verify)', r.stderr)
+        self.assertEqual(self.vouch().returncode, 2)
+        r = self.vouch("verify", "--nope", "x")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("Unknown option '--nope'", r.stderr)
+        self.assertEqual(self.vouch("verify").returncode, 2)
+        self.assertEqual(self.vouch("verify", "a", "b").returncode, 2)
+
+    def test_next_line_reuses_what_was_typed(self):
+        f = self.write("-odd name.md")
+        r = self.vouch("verify", "./-odd name.md")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Next: vouch add './-odd name.md' --by WHO --level LEVEL", r.stderr)
+        r = self.vouch("verify", f, "--dir", "/tmp/x y")
+        self.assertIn("--by WHO --level LEVEL --dir '/tmp/x y'", r.stderr)
+
+    def test_every_run_leaves_one_json_line_without_file_text_or_output(self):
+        f = self.write("r.md", "SECRET-TEXT-IN-THE-FILE\n")
+        self.vouch("add", f, "--by", "w", "--level", "answer")
+        self.vouch("run", "precision", f, "--", "sh", "-c", "echo SECRET-COMMAND-OUTPUT; exit 4")
+        self.vouch("verify", f)
+        self.vouch("frob")
+        self.vouch("add", f, "--by", "w", "--level", "read-only")
+        rows = self.log_rows()
+        self.assertEqual([(r["action"], r["outcome"], r["exit"]) for r in rows], [
+            ("add", "recorded", 0), ("run", "check-failed", 0), ("verify", "not-passed", 1), ("usage", "usage-error", 2), ("add", "usage-error", 2)])
+        for row in rows:
+            self.assertRegex(row["utc"], r"^\d{4}-\d\d-\d\dT.*Z$")
+            self.assertIsInstance(row["duration_ms"], int)
+        self.assertEqual((rows[1]["check"], rows[1]["command_exit"], rows[1]["name"], len(rows[1]["fp"])), ("precision", 4, "r.md", 12))
+        self.assertEqual(rows[2]["failed"], ["precision"])
+        raw = self.log.read_text()
+        self.assertNotIn("SECRET", raw)
+        self.assertNotIn(str(self.work), raw)
+
+    def test_passing_verify_is_logged_and_an_unwritable_log_changes_nothing(self):
+        f = self.sign_off()
+        self.assertEqual(self.log_rows()[-1]["action"], "run")  # sign_off ran add and run; verify has not run yet
+        self.assertEqual(self.vouch("verify", f).returncode, 0)
+        self.assertEqual(self.log_rows()[-1]["outcome"], "pass")
+        self.env["VOUCH_LOG"] = "/proc/nope/never/vouch.jsonl"
+        r = self.vouch("verify", f)
+        self.assertEqual((r.returncode, "passed at level" in r.stdout, r.stderr), (0, True, ""))
+
+
+class Layering(unittest.TestCase):
+    def test_rules_and_actions_do_no_io_and_nothing_imports_agent_check_or_the_kit(self):
+        # §2/§3/§7: the inner modules import no I/O module and only each other; no module reaches into agent_check
+        forbidden = {"urllib", "os", "sys", "subprocess", "pathlib", "json", "shutil", "socket"}
+        for name in ("vouch_rules.py", "vouch_actions.py"):
+            tree = ast.parse((PKG / name).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                modules = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+                for module in modules:
+                    self.assertNotIn(module.split(".")[0], forbidden, f"{name} imports {module}")
+                    self.assertFalse(module.startswith(("vouch.vouch_disk", "vouch.vouch_cli")) or module in ("vouch.vouch_disk", "vouch.vouch_cli"), f"{name} imports {module}")
+        for py in PKG.glob("*.py"):
+            for node in ast.walk(ast.parse(py.read_text(encoding="utf-8"))):
+                modules = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+                for module in modules:
+                    self.assertNotIn(module.split(".")[0], {"agent_check", "agent_kit"}, f"{py.name} imports {module}")
+
+
+@unittest.skipUnless(shutil.which("node") and (KIT / "cli.js").is_file(), "the agent kit's vouch is not installed")
+class KitInterop(Base):
+    def kit(self, *args):
+        return subprocess.run(["node", str(KIT / "cli.js"), *args], capture_output=True, text=True, cwd=self.work, timeout=60)
+
+    def test_records_the_command_wrote_pass_the_kits_verify(self):
+        f = self.sign_off()
+        r = self.kit("verify", f)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, f"{f}: passed at level sign-off"), r.stderr)
+        Path(f).write_text("changed\n")
+        self.assertEqual(self.kit("verify", f).returncode, 1)
+
+    def test_records_the_kit_wrote_pass_this_verify_and_the_two_agree_on_every_state(self):
+        f = self.write("k.md", "kit text\nünï\n")
+        self.assertEqual(self.kit("add", f, "--by", "w", "--level", "sign-off").returncode, 0)
+        states = []
+        for check, command in (("recall", ["true"]), ("precision", ["sh", "-c", "echo ünï; exit 3"]), ("precision", ["true"]), ("facts", ["true"])):
+            self.assertEqual(self.kit("run", check, f, "--by", "r", "--", *command).returncode, 0)
+            states.append((self.kit("verify", f).returncode, self.vouch("verify", f).returncode))
+        self.assertEqual([a == b for a, b in states], [True] * 4, states)
+        self.assertEqual(states[-1], (0, 0))
+        self.assertEqual(states[1], (1, 1))
+        # lower: each one's refusal and success are the other's
+        g = self.write("g.md", "lowered\n")
+        self.vouch("add", g, "--by", "w", "--level", "answer")
+        self.assertEqual(self.kit("lower", g, "read-only", "--by", "w", "--reason", "r").returncode, 0)
+        self.assertEqual(self.vouch("verify", g).returncode, 0)
+
+    def test_each_record_type_has_the_kits_keys_in_the_kits_order(self):
+        f = self.write("k.md")
+        self.kit("add", f, "--by", "w", "--level", "answer")
+        self.kit("run", "precision", f, "--by", "r", "--", "echo", "café", "naïve")
+        self.kit("lower", f, "read-only", "--by", "w", "--reason", "x")
+        kit_rows = self.records()
+        shutil.rmtree(self.work / ".vouch")
+        self.vouch("add", f, "--by", "w", "--level", "answer")
+        self.vouch("run", "precision", f, "--by", "r", "--", "echo", "café", "naïve")
+        self.vouch("lower", f, "read-only", "--by", "w", "--reason", "x")
+        self.assertEqual([list(r) for r in self.records()], [list(r) for r in kit_rows])
+        self.assertEqual(self.records()[1]["how"], "echo 'café' 'naïve'")  # only ASCII word characters are left bare, as in the kit
+        self.assertEqual([{k: v for k, v in r.items() if k != "at"} for r in self.records()], [{k: v for k, v in r.items() if k != "at"} for r in kit_rows])
+
+    def test_the_kits_store_conformance_suite_passes_against_this_store(self):
+        shim = r"""
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path');
+const [kit, pkg] = process.argv.slice(1);
+const PY = `
+import sys, json
+sys.dont_write_bytecode = True
+sys.path.insert(0, ${JSON.stringify('PKG')})
+from vouch.vouch_disk import FileStore
+store = FileStore(sys.argv[1], lambda m: None)
+if sys.argv[2] == 'append': store.append(json.loads(sys.argv[3]))
+else: print(json.dumps(store.records()))
+`.replace('PKG', pkg);
+const py = (...a) => execFileSync('python3', ['-I', '-c', PY, ...a], { encoding: 'utf8' });
+const store = (dir) => ({ append: async (r) => { py(dir, 'append', JSON.stringify(r)); }, records: async () => JSON.parse(py(dir, 'records')) });
+const subject = { fresh: () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vouch-conf-'));
+  return { store: store(dir), reopen: async () => store(dir),
+    tearTail: async () => fs.appendFileSync(path.join(dir, '.vouch', 'records.jsonl'), '{"t":"content","fp":"abc","na') };
+} };
+import(kit + '/conformance/index.js').then(async (m) => {
+  const results = await m.runStoreConformance(subject);
+  console.log(JSON.stringify(results));
+  process.exit(results.every((r) => r.status === 'pass') ? 0 : 1);
+});
+"""
+        r = subprocess.run(["node", "-e", shim, "--", KIT.as_uri(), str(PKG.parent)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        results = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(results), 4)
+        self.assertEqual({x["status"] for x in results}, {"pass"})
+
+
+if __name__ == "__main__":
+    unittest.main()
