@@ -182,6 +182,21 @@ live() {
   }'
 }
 ids() { for e in $1; do printf '%s ' "${e%%|*}"; done; }
+# kids HOLDER < snapshot: the pids whose parent is HOLDER now (the job heavy-gate runs, plus any helper it has forked at that moment)
+kids() { awk -v holder="$1" "$AWK_TREE"' END { out = ""; for (c in P) if (P[c] == holder) out = out " " c; print out }'; }
+# signal SIG: SIG to the holder's direct children first, then to everything live under it (sets $pids). One kill call gives no order
+# among its pids, and a job that waits for its children (a shell's bare `wait`) could see them die and exit 0 before its own signal
+# lands; heavy-gate keeps a job's 0, so a stopped job would read as passed (dotfiles#1339). The second call repeats the first's pids,
+# which is harmless.
+signal() {
+  snap=$(snapshot)
+  pids=$(printf '%s\n' "$snap" | live "$h" "$victims")
+  jobs=$(printf '%s\n' "$snap" | kids "$h")
+  # shellcheck disable=SC2086  # lists of pids
+  [ -z "$(printf '%s' "$jobs" | tr -d ' ')" ] || kill "-$1" $jobs 2>/dev/null || true
+  # shellcheck disable=SC2086
+  [ -z "$(printf '%s' "$pids" | tr -d ' ')" ] || kill "-$1" $pids 2>/dev/null || true
+}
 
 # stop HOLDER FREE: TERM, a grace period of re-reading, then KILL, for the largest tree (picked by the caller: $victims, $first, $rss)
 stop_tree() {
@@ -190,9 +205,7 @@ stop_tree() {
   write_marker "$h" "$reason"
   log WARN "heavy-gate-watchdog stopped pid $first (heavy-gate $h): free memory ${free}%, tree RSS $((rss / 1024)) MB: $(job_command "$h")"
   # TERM goes to what a fresh snapshot shows under the holder now (the snapshot that chose it may be a moment old)
-  pids=$(snapshot | live "$h" "$victims")
-  # shellcheck disable=SC2086  # a list of pids
-  [ -z "$pids" ] || kill -TERM $pids 2>/dev/null || true
+  signal TERM
   t=0
   while [ "$t" -lt "$GRACE" ]; do
     sleep 1 || true
@@ -202,9 +215,7 @@ stop_tree() {
     [ -n "$(printf '%s' "$pids" | tr -d ' ')" ] || break
   done
   if [ -n "$(printf '%s' "$pids" | tr -d ' ')" ]; then
-    pids=$(snapshot | live "$h" "$victims")
-    # shellcheck disable=SC2086
-    [ -z "$pids" ] || kill -KILL $pids 2>/dev/null || true
+    signal KILL
   fi
   # an older heavy-gate never removes the marker; a newer one has read it by the time the job and it are gone
   if ! gate_pid "$h"; then rm -f "$LOCK.stopped.$h" 2>/dev/null || true; fi
