@@ -12,6 +12,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 ADAPTER_MODULES = ("adapter_claude", "adapter_codex", "adapter_cursor", "adapter_antigravity")
+ROOT = Path(__file__).resolve().parents[2]
+# The adapter scripts chezmoi deploys (the Claude, Codex and Pi wirings are a command line or a TypeScript extension, tested above and in index.test.ts).
+ADAPTER_SCRIPTS = (
+    "dot_cursor/hooks/executable_browse_only_guard.py",
+    "dot_local/share/agent-harness/hooks/executable_browse_only_antigravity.py",
+)
 
 for _name in ADAPTER_MODULES:
     _module = importlib.import_module(_name)
@@ -29,6 +35,17 @@ class EveryAdapterIsLoaded(unittest.TestCase):
             self.assertTrue(classes, name + " holds no test class")
             for cls in classes:
                 self.assertIs(globals().get(cls.__name__), cls, cls.__name__ + " is not run by this file")
+
+
+class AdapterScripts(unittest.TestCase):
+    def test_each_script_runs_the_shared_hook_and_answers_in_its_harness_shape(self):
+        # browse_only_guard (Cursor) and browse_only_antigravity (Antigravity) are replayed over every case by the adapter classes above;
+        # this checks the one thing those do not name: each script hands the decision to the shared hook command and imports no rule of its own.
+        for rel in ADAPTER_SCRIPTS:
+            text = (ROOT / rel).read_text()
+            self.assertIn("browse_only_hook.py", text, rel)
+            self.assertNotIn("import browse_only", text, rel)
+            self.assertIn("--harness", text, rel)
 
 
 if __name__ == "__main__":
