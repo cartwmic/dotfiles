@@ -14,7 +14,7 @@ from typing import List, Optional, Tuple
 
 from agent_check.adapters.openrouter import DEFAULT_TIMEOUT_S, OpenRouterDecisionAdapter
 from agent_check.adapters.storage import FileStateAdapter, JsonlLogAdapter
-from agent_check.domain.models import APPROVED_MODELS, CheckMode, DEFAULT_MODEL
+from agent_check.domain.models import APPROVED_MODELS, CheckMode, DEFAULT_MODEL, parse_candidates
 from agent_check.usecases.engine import (
     run_bench,
     run_intent_check,
@@ -22,6 +22,7 @@ from agent_check.usecases.engine import (
     run_stop_check,
     run_claim_check,
 )
+from agent_check.usecases.triage import run_watchdog_triage
 
 
 def _utc_now() -> str:
@@ -85,7 +86,7 @@ def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent-check",
-        description="System One OpenRouter decision-model checks (stop, intent, claim-check, mode, bench).",
+        description="System One OpenRouter decision-model checks (stop, intent, claim-check, triage, mode, bench).",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -114,6 +115,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_claim.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
     p_claim.add_argument("--turn-key", default="", help="Refuse-once turn key (default: hash of claim + evidence).")
     p_claim.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds.")
+
+    p_triage = sub.add_parser("triage", help="Triage the hourly watchdog's candidates (JSON on stdin) into severity and action; prints JSON.")
+    p_triage.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
+    p_triage.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds per question.")
 
     p_bench = sub.add_parser("bench", help="Evaluate a rule against a >=40y/40n gold set (>=90%% precision).")
     p_bench.add_argument("--rule", required=True, help="Rule name to benchmark.")
@@ -245,6 +250,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(outcome.message, file=sys.stderr)
                 return outcome.exit_code
             print(f"claim-check: {outcome.outcome}")
+            return 0
+
+        if args.cmd == "triage":
+            try:
+                candidates = parse_candidates(json.loads(sys.stdin.read()))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"triage: stdin is not JSON: {exc}") from exc
+            result = run_watchdog_triage(
+                candidates=candidates,
+                model=args.model,
+                session=session,
+                classifier=classifier,
+                log=log,
+                now_utc=_utc_now,
+                now_ms=_ms_now,
+                new_id=_new_id,
+            )
+            print(
+                json.dumps(
+                    {"severity": result.severity, "summary": result.summary, "recommended_action": result.recommended_action}
+                )
+            )
             return 0
 
         if args.cmd == "bench":

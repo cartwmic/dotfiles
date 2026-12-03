@@ -92,6 +92,78 @@ ALL_RULES: Dict[str, RuleSpec] = {
 }
 
 
+# `agent-check triage` (F1.3): the hourly watchdog hands over what its deterministic scan found, and the decision model says how bad it is.
+# The decision model answers yes/no questions only, so severity and action come from a few of them. Triage is not a rule: it has no mode,
+# so `agent-check mode all off` never switches it off, and it fails closed (no verdict, non-zero exit) instead of letting anything through.
+TRIAGE_SEVERITIES: Tuple[str, ...] = ("info", "warn", "critical")
+TRIAGE_ACTIONS: Tuple[str, ...] = ("ack", "investigate", "disable-all", "upgrade-model")
+TRIAGE_Q_CRITICAL = (
+    "Do these watchdog signals show a fault that is still actively breaking agent work "
+    "and needs action now?"
+)
+TRIAGE_Q_REAL = "Do these watchdog signals show a real problem rather than harmless noise?"
+TRIAGE_Q_MODEL = (
+    "Are these watchdog signals caused by a decision model being wrong, too weak or "
+    "unavailable, rather than by workflows, infrastructure or the T3 server?"
+)
+TRIAGE_Q_CHECKS = "Would switching off all agent checks stop the harm these watchdog signals describe?"
+
+
+@dataclass(frozen=True)
+class WatchdogCandidates:
+    """What the watchdog's deterministic scan found in the last hour."""
+
+    agent_check_errors: int
+    workflow_failures: int
+    crashed_runs: int
+    trace_errors: int
+    details: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TriageResult:
+    severity: str
+    summary: str
+    recommended_action: str
+
+
+def parse_candidates(obj: object) -> WatchdogCandidates:
+    """Parse the watchdog's JSON summary (already decoded). Anything malformed is a ValueError: triage never guesses."""
+    if not isinstance(obj, dict):
+        raise ValueError("triage: input must be a JSON object")
+    counts = {}
+    for key in ("agentCheckErrors", "workflowFailures", "crashedRuns", "traceErrors"):
+        val = obj.get(key)
+        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+            raise ValueError(f"triage: {key} must be a non-negative integer")
+        counts[key] = val
+    details = obj.get("details", [])
+    if not isinstance(details, list) or not all(isinstance(d, str) for d in details):
+        raise ValueError("triage: details must be a list of strings")
+    return WatchdogCandidates(
+        agent_check_errors=counts["agentCheckErrors"],
+        workflow_failures=counts["workflowFailures"],
+        crashed_runs=counts["crashedRuns"],
+        trace_errors=counts["traceErrors"],
+        details=tuple(details),
+    )
+
+
+def summarize_candidates(c: WatchdogCandidates) -> str:
+    """One plain sentence built from the counts alone (mechanism, not judgment)."""
+    parts = [
+        f"{n} {label}"
+        for n, label in (
+            (c.agent_check_errors, "agent-check errors"),
+            (c.workflow_failures, "workflow failures"),
+            (c.crashed_runs, "paused or crashed runs"),
+            (c.trace_errors, "server trace errors"),
+        )
+        if n
+    ]
+    return (", ".join(parts) or "no signals") + " in the last hour"
+
+
 @dataclass(frozen=True)
 class DecisionVerdict:
     positive: bool

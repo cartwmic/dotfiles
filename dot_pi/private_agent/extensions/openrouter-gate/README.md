@@ -120,7 +120,7 @@ It preserves native classifier type, API, inputs, limits, cost and headers;
 chat routing and plus headers remain unchanged. Refresh hooks restore typed
 entries after plus overlays the catalog.
 
-Decision models that Pi does not ship (for example `liquid/d1-ultra`) come
+Decision models that Pi does not ship (for example `liquid/d1.3-ultra`) come
 from the live list (`/models?output_modalities=text,decisions`). An allowed
 one registers as a System One classifier: `api: "typesafe-system-one"`,
 OpenRouter's base URL, text input, price from the live list. Pi's builtin
