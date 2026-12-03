@@ -12,10 +12,10 @@ schedules:
   steward-email:
     kind: t3-workflow
     schedule: "daily 08:30"
-    enabled: true
+    enabled: false
     approved_by: michael
     approved_at: "2026-12-01"
-    notes: "Daily actionable inbox digest."
+    notes: "Disabled in F1.0 (unasked-for steward; scheduled for removal in F1.2)."
   steward-homelab:
     kind: t3-workflow
     schedule: "daily 07:30"
@@ -26,24 +26,24 @@ schedules:
   steward-backups:
     kind: t3-workflow
     schedule: "daily 07:00"
-    enabled: true
+    enabled: false
     approved_by: michael
     approved_at: "2026-12-01"
-    notes: "Daily backup receipt verification across hosts."
+    notes: "Disabled in F1.0 (unasked-for steward; scheduled for removal in F1.2)."
   steward-security:
     kind: t3-workflow
     schedule: "daily 09:00 weekdays=[1]"
-    enabled: true
+    enabled: false
     approved_by: michael
     approved_at: "2026-12-01"
-    notes: "Weekly security and dependency sweep (Mondays)."
+    notes: "Disabled in F1.0 (unasked-for steward; scheduled for removal in F1.2)."
   steward-dotfiles-hygiene:
     kind: t3-workflow
     schedule: "daily 09:30 weekdays=[1,4]"
-    enabled: true
+    enabled: false
     approved_by: michael
     approved_at: "2026-12-01"
-    notes: "Twice-weekly worktree, drift, and CI health check."
+    notes: "Disabled in F1.0 (unasked-for steward; scheduled for removal in F1.2)."
   watchdog-hourly:
     kind: t3-workflow
     schedule: "every 1 hour"
