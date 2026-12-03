@@ -393,9 +393,11 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(self._run(*args, "--model", "openai/gpt-5").returncode, 2)
         r_nf = self._run("claim-check", "--claim-file", str(self.root / "nope"), "--evidence-file", str(self.root / "evidence.txt"))
         self.assertEqual(r_nf.returncode, 2)
+        self.assertIn("claim-check: cannot read input file", r_nf.stderr)
         self.assertNotIn("Traceback", r_nf.stderr)
         r_ec = self._run(*self._claim_check_files("   ", "x"))
         self.assertEqual(r_ec.returncode, 2)
+        self.assertIn("claim-check: claim is empty", r_ec.stderr)
         self.assertEqual(self._action_logs()[-1]["outcome"], "invalid-arg")
 
         # In once mode the default turn key is per claim+evidence: same pair lets through on retry, a different claim still refuses

@@ -68,7 +68,7 @@ function sh(cmd: string, args: string[]): { code: number; out: string } {
     return { code: 0, out: String(out) };
   } catch (err) {
     const e = err as { status?: number | null; stdout?: unknown; stderr?: unknown };
-    return { code: typeof e.status === "number" ? e.status : 1, out: String(e.stdout ?? "") + String(e.stderr ?? "") };
+    return { code: typeof e.status === "number" ? e.status : 127, out: String(e.stdout ?? "") + String(e.stderr ?? "") };
   }
 }
 

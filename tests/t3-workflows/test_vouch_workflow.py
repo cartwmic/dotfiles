@@ -71,7 +71,11 @@ function behave(name, opts) {
     const round = Number(/^repair-r(\d+)/.exec(name)[1]);
     const lines = (sc.repairLines || {})[round] ?? 1;
     const file = /File: (\S+)/.exec(brief)[1];
-    for (let i = 0; i < lines; i++) fs.appendFileSync(file, `repair r${round} line ${i}\n`);
+    if (sc.writeBinaryInRound === round) {
+      fs.writeFileSync(file, Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe, round]));
+    } else {
+      for (let i = 0; i < lines; i++) fs.appendFileSync(file, `repair r${round} line ${i}\n`);
+    }
   }
 }
 const T3 = {
@@ -111,7 +115,7 @@ if (sc.seedStaleVerdicts) {
   const staleDir = path.join(dir, 'vouch-out', 'r1');
   fs.mkdirSync(path.join(staleDir, 'checks'), { recursive: true });
   for (const c of ['recall', 'precision', 'facts']) {
-    fs.writeFileSync(path.join(staleDir, `VERDICT-${c}-report.md`), `check: ${c}\nfile-sha256: ${sha(file)}\nreader: stale-prior-reader-${c}\nverdict: PASS\n\nstale\n`);
+    fs.writeFileSync(path.join(staleDir, `VERDICT-${c}-report.md.md`), `check: ${c}\nfile-sha256: ${sha(file)}\nreader: stale-prior-reader-${c}\nverdict: PASS\n\nstale\n`);
     fs.writeFileSync(path.join(staleDir, 'checks', `${c}-r1.md`), 'stale report\n');
   }
 }
@@ -293,6 +297,13 @@ class VouchWorkflow(unittest.TestCase):
         res = out["result"]
         self.assertEqual((res["outcome"], res["passed"]), ("no-verdicts", False))
         self.assertNotEqual(out["finalVerify"], 0)
+
+    def test_round_three_falls_back_to_full_read_on_binary_diff(self):
+        # Round 3 diff -u emits "Binary files ... differ" (0 +/- lines); must NOT select diff-one, must fall back to full.
+        out = run_scenario(scenario("s15-bin", verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, writeBinaryInRound=2))
+        self.assertEqual([r["path"] for r in out["rows"] if r["stage"] == "round"], ["full", "full", "full"])
+        self.assertEqual([c["name"] for c in out["agentCalls"] if c["name"].startswith("read-r3")], ["read-r3-recall", "read-r3-precision", "read-r3-facts"])
+        self.assertTrue(out["result"]["passed"])
 
 
 if __name__ == "__main__":
