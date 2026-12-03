@@ -1,8 +1,18 @@
 #!/usr/bin/env python3
-"""Black-box and runtime-contract tests for native ~/.t3/workflows/ (M3, M4, M6)."""
+"""Black-box and runtime-contract tests for native ~/.t3/workflows/ (M3, M4, M6, F1.2).
+
+The workflows run against a strict stand-in for the T3 runtime (the PRELUDE below). It follows the rules T3's own loader enforces:
+step() takes an Effect, not a function; agent() takes only the options T3 knows; an agent that continues a `thread` may not also name
+`project`, `model`, `title` or `workspace`; agent.try() returns { outcome: "failed" } instead of pausing the run; step and agent names
+are unique within a run. Only the agents' replies are scripted; the seat models are read from the repo's real seats/models.json by the
+repo's real loader.
+
+    python3 tests/t3-workflows/test_t3_workflows.py
+"""
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,6 +22,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 WF_DIR = REPO / "dot_t3/workflows"
 APPROVALS = REPO / "dot_config/private_agent-harness/schedule-approvals.yaml"
+SEATS = REPO / "dot_local/share/agent-harness/seats"
+MODELS = SEATS / "models.json"
+TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
 
 EXPECTED_FILES = (
     "merge-gate.ts",
@@ -21,33 +34,32 @@ EXPECTED_FILES = (
     "vouch.ts",
 )
 
-EXPECTED_SCHEDULED = (
-    "steward-budget",
-    "steward-email",
-    "steward-homelab",
-    "steward-backups",
-    "steward-security",
-    "steward-dotfiles-hygiene",
-    "watchdog-hourly",
-)
+# name -> the trigger it registers (daily(time, options) as the stand-in prints it)
+EXPECTED_STEWARDS = {
+    "steward-alert": {"kind": "daily", "t": "08:15"},
+    "steward-budget": {"kind": "daily", "t": "08:00"},
+    "steward-retro": {"kind": "daily", "t": "09:00", "o": {"weekdays": [1]}},
+    "steward-board-grooming": {"kind": "daily", "t": "08:30"},
+    "steward-homelab": {"kind": "daily", "t": "07:30"},
+    "steward-x-list": {"kind": "daily", "t": "09:00"},
+}
+EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, "watchdog-hourly")
+REMOVED_STEWARDS = ("steward-email", "steward-backups", "steward-security", "steward-dotfiles-hygiene")
+SEAT_NAMES = ("coordinator", "lead", "planner", "builder", "builder_small", "scout")
 
-# Node harness that loads each TypeScript workflow against a strict T3 API contract mock:
-# - step() rejects function arguments (requires an Effect from Effect.gen, not Effect.fn)
-# - agent() requires model to be { instanceId, model } and returns { value, thread }
-# - ask() and pullRequests.wait() return Option.some(...) / Option.none()
-# - pullRequests.read() and pullRequests.act() fail if called outside step()
-NODE_CONTRACT_HARNESS = r"""
+PRELUDE = r"""
 const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
-const { stripTypeScriptTypes } = require('node:module');
+const { execFileSync } = require('node:child_process');
+const { loadTs } = require(process.argv[3]);
 
 const wfDir = process.argv[1];
 const approvalsPath = process.argv[2];
+const modelsPath = process.argv[4];
+const scenario = process.argv[5];
 
-// Isolate XDG config & state so steward/change workflow executions never touch real ~/.local/state
-// and always see an enabled schedule-approvals.yaml.
+// Isolate XDG config & state so workflow executions never touch the real ~/.local/state and always see an enabled schedule-approvals.yaml.
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 't3-wf-contract-'));
 const tmpCfg = path.join(tmpRoot, 'cfg');
 const tmpState = path.join(tmpRoot, 'state');
@@ -56,6 +68,8 @@ fs.mkdirSync(tmpState, { recursive: true });
 fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 process.env.XDG_CONFIG_HOME = tmpCfg;
 process.env.XDG_STATE_HOME = tmpState;
+process.env.SEAT_MODELS_PATH = modelsPath;
+process.env.STEWARD_THREADS_PATH = path.join(tmpRoot, 'steward-threads.json');
 process.on('exit', () => { try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {} });
 
 const Option = {
@@ -66,96 +80,109 @@ const Option = {
 };
 
 function mkYieldable(thunk) {
-  return {
-    _kind: 'yieldable',
-    [Symbol.iterator]: function* () {
-      return yield thunk;
-    },
-  };
+  return { _kind: 'yieldable', [Symbol.iterator]: function* () { return yield thunk; } };
 }
 
-const Effect = {
-  fn: (genFn) => (...args) => ({ _kind: 'effect', genFn, args }),
-  gen: (genFn) => ({ _kind: 'effect', genFn, args: [] }),
-};
-
-const Schema = {
-  Struct: (x) => x,
-  String: 'string',
-  Boolean: 'boolean',
-  Number: 'number',
-  Literals: (x) => x,
-  optionalKey: (x) => x,
-};
-
-let inStep = false;
-const registered = [];
-
 function runEffectSync(eff) {
-  if (!eff || eff._kind !== 'effect') {
-    throw new Error(`Expected Effect object, got ${typeof eff}`);
-  }
+  if (!eff || eff._kind !== 'effect') throw new Error(`Expected Effect object, got ${typeof eff}`);
   const it = eff.genFn(...eff.args);
   let next = it.next();
   while (!next.done) {
     const yielded = next.value;
-    const res = typeof yielded === 'function' ? yielded() : yielded;
-    next = it.next(res);
+    next = it.next(typeof yielded === 'function' ? yielded() : yielded);
   }
   return next.value;
 }
 
+const Effect = {
+  fn: (genFn) => (...args) => ({ _kind: 'effect', genFn, args }),
+  // a real Effect can be yielded from another generator (`yield* finish(...)`); so can this one
+  gen: (genFn) => { const eff = { _kind: 'effect', genFn, args: [], [Symbol.iterator]: function* () { return yield () => runEffectSync(eff); } }; return eff; },
+};
+const Schema = { Struct: (x) => x, String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => x, optionalKey: (x) => x };
+
+let inStep = false;
+const registered = [];
 const agentCalls = [];
 const stepNames = [];
+let seenSteps = new Set();
+let seenAgents = new Set();
+// Scripted by each scenario: what an agent replies, whether one fails, how an ask is answered, which saved threads are gone.
+const script = { reply: () => 'VERDICT: PASS', fails: () => null, answer: () => 'approve', deadThreads: new Set() };
+let threadSeq = 0;
+
+const AGENT_OPTIONS = ['brief', 'returns', 'model', 'project', 'environment', 'thread', 'issue', 'timeout', 'quiet', 'title', 'workspace', 'runtimeMode', 'interactionMode'];
+const NEW_THREAD_OPTIONS = ['project', 'environment', 'model', 'title', 'workspace', 'runtimeMode', 'interactionMode'];
+
+function checkAgent(name, opts) {
+  if (seenAgents.has(name)) throw new Error(`agent name used twice in one run (the journal is keyed by name): ${name}`);
+  seenAgents.add(name);
+  if (!opts || typeof opts !== 'object') throw new Error(`agent(${name}) needs options`);
+  for (const key of Object.keys(opts)) if (!AGENT_OPTIONS.includes(key)) throw new Error(`agent(${name}) does not take \`${key}\``);
+  if (opts.thread !== undefined) {
+    if (!opts.thread || typeof opts.thread.threadId !== 'string' || !opts.thread.threadId) throw new Error(`agent(${name}) thread must be { threadId }, got ${JSON.stringify(opts.thread)}`);
+    const shaping = NEW_THREAD_OPTIONS.filter((k) => opts[k] !== undefined);
+    if (shaping.length) throw new Error(`agent("${name}") continues \`thread\`, which keeps how it started. Drop ${shaping.join(', ')}.`);
+    return;
+  }
+  if (!opts.model || typeof opts.model !== 'object' || !opts.model.instanceId || !opts.model.model) {
+    throw new Error(`agent(${name}) model must be { instanceId, model }, got ${JSON.stringify(opts.model)}`);
+  }
+  if (opts.model.options !== undefined) {
+    if (!Array.isArray(opts.model.options)) throw new Error(`agent(${name}) model.options must be an array of { id, value }, got ${JSON.stringify(opts.model.options)}`);
+    for (const entry of opts.model.options) {
+      const validId = entry && typeof entry === 'object' && typeof entry.id === 'string' && entry.id.trim().length > 0;
+      const validVal = validId && (typeof entry.value === 'boolean' || (typeof entry.value === 'string' && entry.value.trim().length > 0));
+      if (!validVal) throw new Error(`agent(${name}) model.options entry must be { id: non-empty string, value: non-empty string|boolean }, got ${JSON.stringify(entry)}`);
+    }
+  }
+  if (opts.workspace !== undefined) {
+    const ws = opts.workspace;
+    if (!ws || typeof ws !== 'object' || ws.type !== 'existing_worktree' || typeof ws.worktreePath !== 'string' || !ws.worktreePath.trim()) {
+      throw new Error(`agent(${name}) workspace must be { type: 'existing_worktree', worktreePath, branch? }, got ${JSON.stringify(ws)}`);
+    }
+  }
+}
+
+// What the run gets back: a failed turn on a thread that is gone, a scripted failure, or the scripted reply on a thread (new or continued).
+function runAgent(name, opts) {
+  agentCalls.push({ name, opts });
+  const gone = opts.thread && script.deadThreads.has(opts.thread.threadId);
+  const why = gone ? `thread ${opts.thread.threadId} was not found` : script.fails(name, opts);
+  if (why) return { outcome: 'failed', reason: why };
+  return { outcome: 'done', value: script.reply(name, opts), thread: { threadId: opts.thread ? opts.thread.threadId : `thr-${++threadSeq}` } };
+}
+
 const T3 = {
   workflow: (name, opts, body) => {
     if (typeof body !== 'function') throw new Error(`${name}: workflow body must be Effect.fn`);
     registered.push({ name, opts, body });
   },
   step: (name, _opts, eff) => {
-    if (typeof eff === 'function') {
-      throw new Error(`step(${name}) received a function (Effect.fn) instead of an Effect (Effect.gen)`);
-    }
-    if (!eff || eff._kind !== 'effect') {
-      throw new Error(`step(${name}) did not receive an Effect`);
-    }
+    if (typeof eff === 'function') throw new Error(`step(${name}) received a function (Effect.fn) instead of an Effect (Effect.gen)`);
+    if (!eff || eff._kind !== 'effect') throw new Error(`step(${name}) did not receive an Effect`);
+    if (seenSteps.has(name)) throw new Error(`step name used twice in one run (the journal is keyed by name): ${name}`);
+    seenSteps.add(name);
     return mkYieldable(() => {
       stepNames.push(name);
       inStep = true;
-      try {
-        return runEffectSync(eff);
-      } finally {
-        inStep = false;
-      }
+      try { return runEffectSync(eff); } finally { inStep = false; }
     });
   },
-  agent: (name, opts) => {
-    if (!opts || typeof opts.model !== 'object' || !opts.model.instanceId || !opts.model.model) {
-      throw new Error(`agent(${name}) model must be { instanceId, model }, got ${JSON.stringify(opts?.model)}`);
-    }
-    if (opts.model.options !== undefined) {
-      if (!Array.isArray(opts.model.options)) {
-        throw new Error(`agent(${name}) model.options must be an array of { id, value }, got ${JSON.stringify(opts.model.options)}`);
-      }
-      for (const entry of opts.model.options) {
-        const validId = entry && typeof entry === 'object' && typeof entry.id === 'string' && entry.id.trim().length > 0;
-        const validVal = validId && (typeof entry.value === 'boolean' || (typeof entry.value === 'string' && entry.value.trim().length > 0));
-        if (!validVal) {
-          throw new Error(`agent(${name}) model.options entry must be { id: non-empty string, value: non-empty string|boolean }, got ${JSON.stringify(entry)}`);
-        }
-      }
-    }
-    if (opts.workspace !== undefined) {
-      const ws = opts.workspace;
-      if (!ws || typeof ws !== 'object' || ws.type !== 'existing_worktree' || typeof ws.worktreePath !== 'string' || !ws.worktreePath.trim()) {
-        throw new Error(`agent(${name}) workspace must be { type: 'existing_worktree', worktreePath, branch? }, got ${JSON.stringify(ws)}`);
-      }
-    }
-    agentCalls.push({ name, opts });
-    return mkYieldable(() => ({ value: 'VERDICT: PASS', thread: { id: 't-1' } }));
-  },
-  ask: (_name, _opts) => mkYieldable(() => Option.some({ choice: 'approve' })),
-  daily: (t, o) => ({ kind: 'daily', t, o }),
+  // agent() pauses the run when the agent fails; agent.try() hands the failure back and the run goes on.
+  agent: Object.assign(
+    (name, opts) => {
+      checkAgent(name, opts);
+      return mkYieldable(() => {
+        const r = runAgent(name, opts);
+        if (r.outcome === 'failed') throw new Error(`run paused: agent ${name} failed: ${r.reason}`);
+        return { value: r.value, thread: r.thread };
+      });
+    },
+    { try: (name, opts) => { checkAgent(name, opts); return mkYieldable(() => runAgent(name, opts)); } },
+  ),
+  ask: (_name, _opts) => mkYieldable(() => Option.some({ choice: script.answer(_name) })),
+  daily: (t, o) => (o === undefined ? { kind: 'daily', t } : { kind: 'daily', t, o }),
   every: (i) => ({ kind: 'every', i }),
   pullRequests: {
     wait: () => mkYieldable(() => Option.some({ checks: 'passed' })),
@@ -169,237 +196,422 @@ const T3 = {
     }),
   },
 };
+const globals = { T3, Effect, Schema, Option };
 
-function loadTs(filePath) {
-  const src = fs.readFileSync(filePath, 'utf8');
-  const js = stripTypeScriptTypes(src)
-    .replace(/^import \* as (\w+) from "([^"]+)";$/gm, 'const $1 = require("$2");')
-    .replace(/^import \{([^}]+)\} from "([^"]+)";$/gm, 'const {$1} = require("$2");')
-    .replace(/^export function (\w+)/gm, 'const $1 = exports.$1 = function $1');
-  const mod = { exports: {} };
-  const sandbox = { require, module: mod, exports: mod.exports, process, console, Buffer, Date, RegExp, JSON, Array, Object, String, Number, Boolean, T3, Effect, Schema, Option };
-  vm.runInNewContext(js, sandbox, { filename: filePath });
-  return mod.exports;
+const stewardsMod = loadTs(path.join(wfDir, 'stewards.ts'), globals);
+const mergeGateMod = loadTs(path.join(wfDir, 'merge-gate.ts'), globals);
+const catchupMod = loadTs(path.join(wfDir, 'workstream-catchup.ts'), globals);
+loadTs(path.join(wfDir, 'change.ts'), globals);
+loadTs(path.join(wfDir, 'vouch.ts'), globals);
+
+// One run of a registered workflow: a fresh journal (names unique within the run), the agent calls it made returned beside the result.
+function run(name, payload) {
+  const wf = registered.find((w) => w.name === name);
+  if (!wf) throw new Error(`${name} workflow not registered`);
+  seenSteps = new Set();
+  seenAgents = new Set();
+  const from = agentCalls.length;
+  const result = runEffectSync(wf.body(payload));
+  return { result, calls: agentCalls.slice(from) };
 }
 
-const stewardsMod = loadTs(path.join(wfDir, 'stewards.ts'));
-const mergeGateMod = loadTs(path.join(wfDir, 'merge-gate.ts'));
-const catchupMod = loadTs(path.join(wfDir, 'workstream-catchup.ts'));
-loadTs(path.join(wfDir, 'change.ts'));
-loadTs(path.join(wfDir, 'vouch.ts'));
+function fail(msg) { throw new Error(msg); }
+function same(actual, expected, what) {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) fail(`${what}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+}
 
-// 1. Verify JS isScheduleEnabledInText works for EVERY scheduled workflow including last entry (watchdog-hourly)
-// Active schedules in F1.0: steward-budget, steward-homelab, watchdog-hourly.
-// Disabled unasked-for stewards in F1.0: steward-email, steward-backups, steward-security, steward-dotfiles-hygiene.
+const seatModels = JSON.parse(fs.readFileSync(modelsPath, 'utf8'));
+const modelOf = (s) => ({ instanceId: s.instanceId, model: s.model, options: s.options });
+
+function newRepo() {
+  const repo = fs.mkdtempSync(path.join(tmpRoot, 'repo-'));
+  execFileSync('git', ['-C', repo, 'init', '-b', 'main'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 't@example.com'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
+  fs.writeFileSync(path.join(repo, 'README.md'), 'hi\n', 'utf8');
+  execFileSync('git', ['-C', repo, 'add', 'README.md'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', repo, 'commit', '-m', 'init'], { stdio: 'ignore' });
+  return repo;
+}
+const dropWorktree = (repo, res) => { if (res.worktreePath) execFileSync('git', ['-C', repo, 'worktree', 'remove', '--force', res.worktreePath], { stdio: 'ignore' }); };
+const logRows = () => {
+  const f = path.join(tmpState, 'agent-ops', 'workflows.jsonl');
+  return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
+};
+// A seat file for one scenario: the repo's real file, changed.
+function seatFile(edit) {
+  const copy = JSON.parse(JSON.stringify(seatModels));
+  edit(copy);
+  const f = path.join(tmpRoot, `models-${Math.random().toString(36).slice(2)}.json`);
+  fs.writeFileSync(f, JSON.stringify(copy));
+  return f;
+}
+const changePayload = (repo, extra = {}) => ({ name: 'n' + Math.random().toString(36).slice(2, 8), project: '/registered/path', projectPath: repo, bar: 'personal', goal: 'goal', ...extra });
+"""
+
+CONTRACT = r"""
+// 1. isScheduleEnabledInText works for every scheduled workflow, including the last entry (watchdog-hourly)
 const approvalsRaw = fs.readFileSync(approvalsPath, 'utf8');
-const enabledExpected = ['steward-budget', 'steward-homelab', 'watchdog-hourly'];
-const disabledExpected = ['steward-email', 'steward-backups', 'steward-security', 'steward-dotfiles-hygiene'];
-for (const name of enabledExpected) {
-  if (!stewardsMod.isScheduleEnabledInText(approvalsRaw, name)) {
-    throw new Error(`isScheduleEnabledInText returned false for enabled entry: ${name}`);
-  }
-  const disabled = approvalsRaw.replace(
-    new RegExp(`(  ${name}:\\n[\\s\\S]*?enabled:\\s*)true`),
-    '$1false'
-  );
-  if (stewardsMod.isScheduleEnabledInText(disabled, name)) {
-    throw new Error(`isScheduleEnabledInText returned true for disabled entry: ${name}`);
-  }
+const scheduled = JSON.parse(process.argv[6]);
+for (const name of scheduled) {
+  if (!stewardsMod.isScheduleEnabledInText(approvalsRaw, name)) fail(`isScheduleEnabledInText returned false for enabled entry: ${name}`);
+  const disabled = approvalsRaw.replace(new RegExp(`(  ${name}:\\n[\\s\\S]*?enabled:\\s*)true`), '$1false');
+  if (stewardsMod.isScheduleEnabledInText(disabled, name)) fail(`isScheduleEnabledInText returned true for disabled entry: ${name}`);
 }
-for (const name of disabledExpected) {
-  if (stewardsMod.isScheduleEnabledInText(approvalsRaw, name)) {
-    throw new Error(`isScheduleEnabledInText returned true for F1.0-disabled entry: ${name}`);
-  }
-  const reenabled = approvalsRaw.replace(
-    new RegExp(`(  ${name}:\\n[\\s\\S]*?enabled:\\s*)false`),
-    '$1true'
-  );
-  if (!stewardsMod.isScheduleEnabledInText(reenabled, name)) {
-    throw new Error(`isScheduleEnabledInText returned false for re-enabled entry: ${name}`);
-  }
+for (const name of JSON.parse(process.argv[7])) {
+  if (stewardsMod.isScheduleEnabledInText(approvalsRaw, name)) fail(`removed steward still approved: ${name}`);
 }
 
-// 2. Verify escapeHtml escapes quotes
-if (catchupMod.escapeHtml('"a&<b>"') !== '&quot;a&amp;&lt;b&gt;&quot;') {
-  throw new Error('escapeHtml failed to escape quotes/entities');
-}
+// 2. escapeHtml escapes quotes
+if (catchupMod.escapeHtml('"a&<b>"') !== '&quot;a&amp;&lt;b&gt;&quot;') fail('escapeHtml failed to escape quotes/entities');
 
-// 3. Execute steward, change, and merge-gate workflow bodies against the strict T3 mock to prove step/agent/Option/pullRequests contracts
-const stewardWf = registered.find((w) => w.name === 'steward-budget');
-if (!stewardWf) {
-  throw new Error('steward-budget workflow not registered');
-}
-const stewardRes = runEffectSync(stewardWf.body({}));
-if (stewardRes.outcome !== 'healthy' && stewardRes.outcome !== 'flagged') {
-  throw new Error(`steward-budget workflow failed under strict mock: ${JSON.stringify(stewardRes)}`);
-}
+// 3. A steward body runs under the strict mock
+const stewardRes = run('steward-budget', {});
+if (stewardRes.result.outcome !== 'healthy' && stewardRes.result.outcome !== 'flagged') fail(`steward-budget failed under strict mock: ${JSON.stringify(stewardRes.result)}`);
 
-const changeWf = registered.find((w) => w.name === 'change');
-const { execFileSync } = require('node:child_process');
-const tmpRepo = path.join(tmpRoot, 'repo');
-fs.mkdirSync(tmpRepo, { recursive: true });
-execFileSync('git', ['-C', tmpRepo, 'init', '-b', 'main'], { stdio: 'ignore' });
-execFileSync('git', ['-C', tmpRepo, 'config', 'user.email', 't@example.com'], { stdio: 'ignore' });
-execFileSync('git', ['-C', tmpRepo, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
-fs.writeFileSync(path.join(tmpRepo, 'README.md'), 'hi\n', 'utf8');
-execFileSync('git', ['-C', tmpRepo, 'add', 'README.md'], { stdio: 'ignore' });
-execFileSync('git', ['-C', tmpRepo, 'commit', '-m', 'init'], { stdio: 'ignore' });
-
+// 4. change: a full shared-bar run, models from seats/models.json, Owner Intent verbatim, isolated worktree
+const tmpRepo = newRepo();
 const sentinelIntent = 'OWNER-INTENT-VERBATIM-SENTINEL-F1-0';
 const customBranch = 'feat/f1-test-branch';
-const changeRes = runEffectSync(changeWf.body({
-  name: 'f1-test',
-  project: '/registered/mac/path',
-  projectPath: tmpRepo,
-  bar: 'shared',
-  goal: 'test goal',
-  branch: customBranch,
-  ownerIntent: sentinelIntent,
-}));
-if (changeRes.outcome !== 'completed') {
-  throw new Error(`change workflow failed under strict mock: ${JSON.stringify(changeRes)}`);
+const changeRun = run('change', { name: 'f1-test', project: '/registered/mac/path', projectPath: tmpRepo, bar: 'shared', goal: 'test goal', branch: customBranch, ownerIntent: sentinelIntent });
+const changeRes = changeRun.result;
+if (changeRes.outcome !== 'completed') fail(`change workflow failed under strict mock: ${JSON.stringify(changeRes)}`);
+if (!changeRes.worktreePath || !changeRes.worktreePath.includes('t3-change-f1-test-')) fail(`change workflow did not create isolated worktree: ${JSON.stringify(changeRes)}`);
+if (changeRes.branch !== customBranch) fail(`change workflow ignored custom branch: got ${changeRes.branch}`);
+dropWorktree(tmpRepo, changeRes);
+same(changeRun.calls.map((c) => c.name), ['explore-and-intent', 'intent-check-opus', 'intent-check-neon', 'implement', 'diff-review-opus', 'diff-review-neon'], 'change agent order');
+for (const c of changeRun.calls) {
+  if (!String(c.opts.brief || '').includes(sentinelIntent)) fail(`change stage ${c.name} did not receive ownerIntent verbatim`);
 }
-if (!changeRes.worktreePath || !changeRes.worktreePath.includes('t3-change-f1-test-')) {
-  throw new Error(`change workflow did not create isolated worktree: ${JSON.stringify(changeRes)}`);
-}
-if (changeRes.branch !== customBranch) {
-  throw new Error(`change workflow ignored custom branch: got ${changeRes.branch}`);
-}
-execFileSync('git', ['-C', tmpRepo, 'worktree', 'remove', '--force', changeRes.worktreePath], { stdio: 'ignore' });
-for (const stage of ['explore-and-intent', 'intent-check-opus', 'intent-check-neon', 'implement', 'diff-review-opus', 'diff-review-neon']) {
-  const call = agentCalls.find((c) => c.name === stage);
-  if (!call || !String(call.opts.brief || '').includes(sentinelIntent)) {
-    throw new Error(`change stage ${stage} did not receive ownerIntent verbatim`);
-  }
-}
-const implCall = agentCalls.find((c) => c.name === 'implement');
-if (!implCall.opts.workspace || implCall.opts.workspace.type !== 'existing_worktree'
-    || implCall.opts.workspace.worktreePath !== changeRes.worktreePath
-    || implCall.opts.workspace.branch !== customBranch) {
-  throw new Error(`implement did not receive matching existing_worktree workspace: ${JSON.stringify(implCall.opts.workspace)}`);
+const by = (n) => changeRun.calls.find((c) => c.name === n);
+same(by('explore-and-intent').opts.model, modelOf(seatModels.planner), 'planner model');
+same(by('implement').opts.model, modelOf(seatModels.builder), 'builder model');
+seatModels.reviewers.forEach((r) => {
+  same(by(`intent-check-${r.name}`).opts.model, modelOf(r), `${r.name} intent-check model`);
+  same(by(`diff-review-${r.name}`).opts.model, modelOf(r), `${r.name} diff-review model`);
+  if (!by(`diff-review-${r.name}`).opts.brief.includes(`Seat: Reviewer — ${r.label}`)) fail(`${r.name} brief does not name its seat from the config`);
+});
+const implCall = by('implement');
+if (!implCall.opts.workspace || implCall.opts.workspace.type !== 'existing_worktree' || implCall.opts.workspace.worktreePath !== changeRes.worktreePath || implCall.opts.workspace.branch !== customBranch) {
+  fail(`implement did not receive matching existing_worktree workspace: ${JSON.stringify(implCall.opts.workspace)}`);
 }
 for (const mark of ['mark-explore-start', 'mark-intent-check-start', 'mark-approval-start', 'mark-implement-start', 'mark-review-start']) {
-  if (!stepNames.includes(mark)) {
-    throw new Error(`missing journaled start-timestamp step: ${mark}`);
-  }
+  if (!stepNames.includes(mark)) fail(`missing journaled start-timestamp step: ${mark}`);
 }
-const logLines = fs.readFileSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 for (const st of ['explore-and-intent', 'intent-check', 'intent-approval', 'prepare-worktree', 'implement', 'verify', 'diff-review']) {
-  const row = logLines.find((r) => r.workflow === 'change' && r.run === 'f1-test' && r.stage === st && typeof r.duration_ms === 'number');
-  if (!row) {
-    throw new Error(`change workflow did not log duration_ms for stage ${st}`);
-  }
+  if (!logRows().find((r) => r.workflow === 'change' && r.run === 'f1-test' && r.stage === st && typeof r.duration_ms === 'number')) fail(`change workflow did not log duration_ms for stage ${st}`);
 }
 
-// Fail-closed test: existing branch ('main' or customBranch) MUST NOT invoke implement or edit main
-const callsBeforeFail = agentCalls.length;
-const existingBranchRes = runEffectSync(changeWf.body({
-  name: 'f1-fail-closed',
-  project: '/registered/mac/path',
-  projectPath: tmpRepo,
-  bar: 'personal',
-  goal: 'must fail closed on existing branch',
-  branch: customBranch,
-}));
-if (existingBranchRes.outcome !== 'worktree-failed') {
-  throw new Error(`expected worktree-failed on existing branch, got ${JSON.stringify(existingBranchRes)}`);
-}
-const implAfterFail = agentCalls.slice(callsBeforeFail).find((c) => c.name === 'implement');
-if (implAfterFail) {
-  throw new Error('change workflow invoked implement after prepare-worktree failed (fail-open onto main)!');
-}
+// 5. Fail closed: an existing branch must NOT invoke implement or edit main
+const existing = run('change', { name: 'f1-fail-closed', project: '/registered/mac/path', projectPath: tmpRepo, bar: 'personal', goal: 'must fail closed on existing branch', branch: customBranch });
+if (existing.result.outcome !== 'worktree-failed') fail(`expected worktree-failed on existing branch, got ${JSON.stringify(existing.result)}`);
+if (existing.calls.find((c) => c.name === 'implement')) fail('change workflow invoked implement after prepare-worktree failed (fail-open onto main)!');
 
-// Execute merge-gate with Option.none() timeout -> must NOT merge
+// 6. merge-gate never merges on a timeout or failing checks
 T3.pullRequests.wait = () => mkYieldable(() => Option.none());
-const mgWf = registered.find((w) => w.name === 'merge-gate');
-const mgTimeout = runEffectSync(mgWf.body({ project: '/tmp', prUrl: 'https://github.com/o/r/pull/1', bar: 'personal' }));
-if (mgTimeout.merged !== false) {
-  throw new Error('merge-gate merged on pullRequests.wait Option.none() timeout!');
-}
-
-// Execute merge-gate with failing standing -> must NOT merge
+if (run('merge-gate', { project: '/tmp', prUrl: 'https://github.com/o/r/pull/1', bar: 'personal' }).result.merged !== false) fail('merge-gate merged on pullRequests.wait Option.none() timeout!');
 T3.pullRequests.wait = () => mkYieldable(() => Option.some({ state: 'open', checks: 'failing' }));
-const mgFail = runEffectSync(mgWf.body({ project: '/tmp', prUrl: 'https://github.com/o/r/pull/1', bar: 'personal' }));
-if (mgFail.merged !== false) {
-  throw new Error('merge-gate merged when pullRequests.wait reported checks=failing!');
+if (run('merge-gate', { project: '/tmp', prUrl: 'https://github.com/o/r/pull/1', bar: 'personal' }).result.merged !== false) fail('merge-gate merged when pullRequests.wait reported checks=failing!');
+if (mergeGateMod.checksAreClean([{ state: 'FAILURE' }]).ok !== false) fail('checksAreClean failed open on StatusContext FAILURE!');
+if (mergeGateMod.checksAreClean([{ state: 'PENDING' }]).ok !== false) fail('checksAreClean failed open on StatusContext PENDING!');
+if (mergeGateMod.checksAreClean([{ status: 'COMPLETED', conclusion: '' }]).ok !== false) fail('checksAreClean failed open on empty CheckRun conclusion!');
+if (mergeGateMod.checksAreClean([{ state: 'SUCCESS' }, { status: 'COMPLETED', conclusion: 'SUCCESS' }]).ok !== true) fail('checksAreClean rejected clean checks!');
+
+console.log(JSON.stringify({ ok: true, workflows: registered.map((w) => w.name), triggers: Object.fromEntries(registered.map((w) => [w.name, w.opts.triggers])) }));
+"""
+
+REVIEWERS = r"""
+const repo = newRepo();
+const called = (calls, prefix) => calls.filter((c) => c.name.startsWith(prefix)).map((c) => c.name);
+
+// the seat file with exactly one reviewer: one intent check and one diff review, nothing else
+process.env.SEAT_MODELS_PATH = seatFile((m) => { m.reviewers = [m.reviewers[1]]; });
+let one = run('change', changePayload(repo));
+dropWorktree(repo, one.result);
+same(called(one.calls, 'intent-check'), ['intent-check-neon'], 'intent checks with one reviewer');
+same(called(one.calls, 'diff-review'), ['diff-review-neon'], 'diff reviews with one reviewer');
+if (one.result.outcome !== 'completed') fail(`one reviewer, PASS: ${JSON.stringify(one.result)}`);
+same(one.calls.find((c) => c.name === 'diff-review-neon').opts.model, modelOf(seatModels.reviewers[1]), 'the one reviewer runs on its configured model');
+
+// the repo's own file: both reviewers, and the change passes only if every one of them passes
+process.env.SEAT_MODELS_PATH = modelsPath;
+const both = run('change', changePayload(repo));
+dropWorktree(repo, both.result);
+same(called(both.calls, 'intent-check'), ['intent-check-opus', 'intent-check-neon'], 'intent checks with two reviewers');
+same(called(both.calls, 'diff-review'), ['diff-review-opus', 'diff-review-neon'], 'diff reviews with two reviewers');
+if (both.result.outcome !== 'completed') fail(`two reviewers, both PASS: ${JSON.stringify(both.result)}`);
+script.reply = (name) => (name === 'diff-review-neon' ? 'VERDICT: FAIL\nnope' : 'VERDICT: PASS');
+const split = run('change', changePayload(repo));
+dropWorktree(repo, split.result);
+if (split.result.outcome !== 'review-failed') fail(`one of two reviewers FAIL must be review-failed, got ${JSON.stringify(split.result)}`);
+script.reply = () => 'VERDICT: PASS';
+
+// fail closed: no seat file, an unreadable one, a bad option, and no reviewers each end the run before any agent starts, with the workflow's own outcome
+const broken = {
+  'missing file': '/nonexistent/models.json',
+  'empty reviewers': seatFile((m) => { m.reviewers = []; }),
+  'reviewers not a list': seatFile((m) => { m.reviewers = 'opus'; }),
+  'options not an array': seatFile((m) => { m.planner.options = { effort: 'high' }; }),
+  'option without a value': seatFile((m) => { m.builder.options = [{ id: 'effort' }]; }),
+  'duplicate reviewer name': seatFile((m) => { m.reviewers[1].name = m.reviewers[0].name; }),
+  'a seat is missing': seatFile((m) => { delete m.scout; }),
+};
+for (const [what, file] of Object.entries(broken)) {
+  process.env.SEAT_MODELS_PATH = file;
+  const r = run('change', changePayload(repo));
+  if (r.result.outcome !== 'config-failed') fail(`${what}: expected config-failed, got ${JSON.stringify(r.result)}`);
+  if (r.calls.length !== 0) fail(`${what}: an agent started although the seat file is unusable: ${JSON.stringify(r.calls.map((c) => c.name))}`);
+}
+process.env.SEAT_MODELS_PATH = modelsPath;
+console.log(JSON.stringify({ ok: true }));
+"""
+
+NOTIFY = r"""
+const repo = newRepo();
+const NOTE = 'thread-for-the-coordinator';
+const notices = (calls) => calls.filter((c) => c.name === 'notify-coordinator');
+function expectNotice(what, runOut, outcome) {
+  if (!String(runOut.result.outcome).startsWith(outcome)) fail(`${what}: expected outcome ${outcome}, got ${JSON.stringify(runOut.result)}`);
+  const n = notices(runOut.calls);
+  if (n.length !== 1) fail(`${what}: expected one notice, got ${n.length}`);
+  same(Object.keys(n[0].opts).sort(), ['brief', 'thread', 'timeout'], `${what}: notice options (thread only, no project/model/title/workspace)`);
+  same(n[0].opts.thread, { threadId: NOTE }, `${what}: notice thread`);
+  if (!n[0].opts.brief.includes(runOut.result.outcome)) fail(`${what}: notice does not say the outcome: ${n[0].opts.brief}`);
 }
 
-// Verify checksAreClean fails closed on StatusContext FAILURE/PENDING and CheckRun empty conclusion
-if (mergeGateMod.checksAreClean([{ state: 'FAILURE' }]).ok !== false) {
-  throw new Error('checksAreClean failed open on StatusContext FAILURE!');
-}
-if (mergeGateMod.checksAreClean([{ state: 'PENDING' }]).ok !== false) {
-  throw new Error('checksAreClean failed open on StatusContext PENDING!');
-}
-if (mergeGateMod.checksAreClean([{ status: 'COMPLETED', conclusion: '' }]).ok !== false) {
-  throw new Error('checksAreClean failed open on empty CheckRun conclusion!');
-}
-if (mergeGateMod.checksAreClean([{ state: 'SUCCESS' }, { status: 'COMPLETED', conclusion: 'SUCCESS' }]).ok !== true) {
-  throw new Error('checksAreClean rejected clean checks!');
-}
+// each way the run can end sends one notice to the thread it was given
+const completed = run('change', changePayload(repo, { notifyThreadId: NOTE }));
+dropWorktree(repo, completed.result);
+expectNotice('completed', completed, 'completed');
 
-console.log(JSON.stringify({ ok: true, workflows: registered.map((w) => w.name) }));
+script.reply = (name) => (name.startsWith('diff-review') ? 'VERDICT: FAIL' : 'VERDICT: PASS');
+const reviewFailed = run('change', changePayload(repo, { notifyThreadId: NOTE }));
+dropWorktree(repo, reviewFailed.result);
+expectNotice('review-failed', reviewFailed, 'review-failed');
+script.reply = () => 'VERDICT: PASS';
+
+execFileSync('git', ['-C', repo, 'branch', 'taken'], { stdio: 'ignore' });
+expectNotice('worktree-failed', run('change', changePayload(repo, { notifyThreadId: NOTE, branch: 'taken' })), 'worktree-failed');
+
+const verifyFailed = run('change', changePayload(repo, { notifyThreadId: NOTE, verifyCommand: 'exit 3' }));
+dropWorktree(repo, verifyFailed.result);
+expectNotice('verify-failed', verifyFailed, 'verify-failed');
+
+script.answer = () => 'revise';
+expectNotice('rejected', run('change', changePayload(repo, { notifyThreadId: NOTE, bar: 'shared' })), 'rejected');
+script.answer = () => 'approve';
+
+process.env.SEAT_MODELS_PATH = '/nonexistent/models.json';
+expectNotice('config-failed', run('change', changePayload(repo, { notifyThreadId: NOTE })), 'config-failed');
+process.env.SEAT_MODELS_PATH = modelsPath;
+
+// without notifyThreadId nothing is sent
+const quiet = run('change', changePayload(repo));
+dropWorktree(repo, quiet.result);
+if (notices(quiet.calls).length !== 0) fail('a run with no notifyThreadId sent a notice');
+
+// a notice that cannot be delivered never changes what the run reports, and the failure is logged
+script.fails = (name) => (name === 'notify-coordinator' ? 'thread not found' : null);
+const lost = run('change', changePayload(repo, { name: 'notice-lost', notifyThreadId: NOTE }));
+dropWorktree(repo, lost.result);
+if (lost.result.outcome !== 'completed') fail(`a failed notice masked the real outcome: ${JSON.stringify(lost.result)}`);
+const row = logRows().find((r) => r.run === 'notice-lost' && r.stage === 'notify');
+if (!row || row.outcome !== 'notify-failed') fail(`notice failure not logged as notify-failed: ${JSON.stringify(row)}`);
+script.fails = () => null;
+const sent = logRows().find((r) => r.run === completed.result.name && r.stage === 'notify');
+if (!sent || sent.outcome !== 'sent') fail(`a delivered notice is not logged as sent: ${JSON.stringify(sent)}`);
+console.log(JSON.stringify({ ok: true }));
+"""
+
+STEWARDS = r"""
+const names = registered.map((w) => w.name).filter((n) => n.startsWith('steward-') || n === 'watchdog-hourly').sort();
+const threadsFile = process.env.STEWARD_THREADS_PATH;
+const saved = () => (fs.existsSync(threadsFile) ? JSON.parse(fs.readFileSync(threadsFile, 'utf8')) : {});
+const scoutModel = modelOf(seatModels.scout);
+const outcomes = [];
+
+// first run: a new thread on the scout model; its id is saved
+const first = run('steward-alert', {});
+same(first.calls.map((c) => c.name), ['run-steward'], 'first run agent calls');
+const c1 = first.calls[0].opts;
+same(c1.model, scoutModel, 'steward runs on the scout seat model from seats/models.json');
+if (c1.thread !== undefined || !c1.project || c1.title !== 'steward-alert') fail(`first run must start a new thread: ${JSON.stringify(c1)}`);
+if (!c1.brief.startsWith(`Seat: Scout — ${seatModels.scout.label}\n`)) fail(`brief does not open with the scout seat line: ${c1.brief.slice(0, 80)}`);
+const id1 = saved()['steward-alert'];
+if (!id1) fail(`first run did not save the thread id: ${JSON.stringify(saved())}`);
+
+// second run: continues that thread, with thread only
+const second = run('steward-alert', {});
+const c2 = second.calls[0].opts;
+same(Object.keys(c2).sort(), ['brief', 'thread', 'timeout'], 'second run options (thread only)');
+same(c2.thread, { threadId: id1 }, 'second run continues the saved thread');
+same(saved()['steward-alert'], id1, 'the saved id is unchanged when the thread is continued');
+
+// another steward has its own thread
+run('steward-budget', {});
+const idBudget = saved()['steward-budget'];
+if (!idBudget || idBudget === id1) fail(`each steward needs its own thread: ${JSON.stringify(saved())}`);
+same(saved()['steward-alert'], id1, 'a second steward leaves the first one\'s thread alone');
+
+// the saved thread is gone: start a new one, save its id, keep going
+script.deadThreads.add(id1);
+const recovered = run('steward-alert', {});
+same(recovered.calls.map((c) => c.name), ['run-steward', 'run-steward-new-thread'], 'recovery agent calls');
+if (recovered.calls[1].opts.thread !== undefined || !recovered.calls[1].opts.project) fail(`recovery must start a new thread: ${JSON.stringify(recovered.calls[1].opts)}`);
+const id2 = saved()['steward-alert'];
+if (!id2 || id2 === id1) fail(`recovery did not save the new thread id: ${JSON.stringify(saved())}`);
+if (!['healthy', 'flagged'].includes(recovered.result.outcome)) fail(`recovery run outcome: ${JSON.stringify(recovered.result)}`);
+if (!logRows().some((r) => r.workflow === 'steward-alert' && r.outcome === 'thread-reuse-failed')) fail('lost thread not logged');
+const after = run('steward-alert', {});
+same(after.calls[0].opts.thread, { threadId: id2 }, 'the run after recovery continues the new thread');
+
+// the file is written whole: no temp file is left beside it, and it parses
+const leftovers = fs.readdirSync(path.dirname(threadsFile)).filter((f) => f.includes('steward-threads.json') && f !== 'steward-threads.json');
+same(leftovers, [], 'temp files left beside steward-threads.json');
+
+// a damaged thread file is the same as none: a new thread, no crash
+fs.writeFileSync(threadsFile, '{not json');
+const healed = run('steward-homelab', {});
+if (healed.calls[0].opts.thread !== undefined || !saved()['steward-homelab']) fail('a damaged steward-threads.json must lead to a new thread and a rewritten file');
+
+// a stored reply that is not HEALTHY/NONE is flagged
+script.reply = () => 'pod x is in CrashLoopBackOff';
+if (run('steward-homelab', {}).result.outcome !== 'flagged') fail('a real finding was not flagged');
+script.reply = () => 'HEALTHY';
+if (run('steward-homelab', {}).result.outcome !== 'healthy') fail('HEALTHY was flagged');
+
+// the steward briefs
+const homelab = (run('steward-homelab', {}).calls[0].opts.brief);
+if (!/read-only/i.test(homelab) || !/NEVER[^.]*kubectl\.sh/.test(homelab)) fail(`steward-homelab brief must say read-only and never kubectl.sh: ${homelab}`);
+
+// no usable seat file: this steward ends with its own outcome and starts no agent; watchdog-hourly is not touched
+process.env.SEAT_MODELS_PATH = '/nonexistent/models.json';
+const noSeats = run('steward-budget', {});
+if (noSeats.result.outcome !== 'config-failed' || noSeats.calls.length !== 0) fail(`no seat file: ${JSON.stringify(noSeats)}`);
+const wd = run('watchdog-hourly', {});
+if (!['healthy', 'skipped-disabled'].includes(wd.result.outcome) && !String(wd.result.outcome).startsWith('alerted')) fail(`watchdog broke without a seat file: ${JSON.stringify(wd.result)}`);
+process.env.SEAT_MODELS_PATH = modelsPath;
+
+// a steward switched off in schedule-approvals.yaml starts nothing
+const off = approvalsRaw => approvalsRaw.replace(/(  steward-x-list:\n[\s\S]*?enabled:\s*)true/, '$1false');
+fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), off(fs.readFileSync(approvalsPath, 'utf8')));
+const disabled = run('steward-x-list', {});
+if (disabled.result.outcome !== 'skipped-disabled' || disabled.calls.length !== 0) fail(`a disabled steward ran: ${JSON.stringify(disabled)}`);
+
+console.log(JSON.stringify({ ok: true, names, triggers: Object.fromEntries(registered.filter((w) => names.includes(w.name)).map((w) => [w.name, w.opts.triggers])) }));
 """
 
 
+def run_harness(scenario, body, models=MODELS, extra=()):
+    node = shutil.which("node")
+    if not node:
+        raise unittest.SkipTest("node not installed")
+    with tempfile.TemporaryDirectory() as td:
+        r = subprocess.run(
+            [node, "-e", PRELUDE + body, str(WF_DIR), str(APPROVALS), str(TS_LOADER), str(models), scenario, *extra],
+            capture_output=True, text=True, timeout=60, env={**dict(subprocess.os.environ), "XDG_STATE_HOME": td},
+        )
+    if r.returncode != 0:
+        raise AssertionError(f"{scenario} harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def workflow_source(name):
+    return (WF_DIR / name).read_text(encoding="utf-8")
+
+
+class SeatModelsFile(unittest.TestCase):
+    def setUp(self):
+        self.models = json.loads(MODELS.read_text(encoding="utf-8"))
+
+    def assert_selection(self, where, seat):
+        self.assertTrue(seat["instanceId"].strip() and seat["model"].strip() and seat["label"].strip(), where)
+        self.assertIsInstance(seat["options"], list, f"{where}.options is a list of {{id, value}}, as T3's ProviderOptionSelection")
+        for option in seat["options"]:
+            self.assertEqual(sorted(option), ["id", "value"], where)
+            self.assertTrue(option["id"].strip(), where)
+            self.assertTrue(isinstance(option["value"], bool) or (isinstance(option["value"], str) and option["value"].strip()), where)
+
+    def test_every_seat_has_an_instance_a_model_and_provider_option_selections(self):
+        for seat in SEAT_NAMES:
+            self.assert_selection(seat, self.models[seat])
+
+    def test_reviewers_default_to_opus_medium_and_gemini_neon_high(self):
+        reviewers = self.models["reviewers"]
+        self.assertEqual([r["name"] for r in reviewers], ["opus", "neon"])
+        for r in reviewers:
+            self.assert_selection(f"reviewers.{r['name']}", r)
+        self.assertEqual((reviewers[0]["model"], reviewers[0]["options"]), ("claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
+        self.assertEqual((reviewers[1]["model"], reviewers[1]["options"]), ("gemini-4-neon", [{"id": "thought_level", "value": "high"}]))
+
+    def test_seats_follow_the_seat_table(self):
+        m = self.models
+        self.assertEqual((m["coordinator"]["model"], m["coordinator"]["options"]), ("claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
+        for seat in ("lead", "planner", "builder"):
+            self.assertEqual((m[seat]["model"], m[seat]["options"]), ("claude-sonnet-5-5", [{"id": "effort", "value": "high"}]), seat)
+        for seat in ("builder_small", "scout"):
+            self.assertEqual((m[seat]["model"], m[seat]["options"]), ("claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]), seat)
+
+
 class T3WorkflowsTests(unittest.TestCase):
+    def test_no_workflow_writes_a_model_or_instance_id(self):
+        for name in ("change.ts", "stewards.ts", "vouch.ts"):
+            hits = re.findall(r"""["'`](?:claude|gemini|seat)-[\w.-]*""", workflow_source(name))
+            self.assertEqual(hits, [], f"{name} hardcodes {hits}: take the model from seats/models.json")
+
     def test_workflows_satisfy_t3_runtime_contract_and_js_schedule_parser(self):
-        node = shutil.which("node")
-        if not node:
-            self.skipTest("node not installed")
         for name in EXPECTED_FILES:
             self.assertTrue((WF_DIR / name).is_file(), f"missing workflow file: {name}")
-        with tempfile.TemporaryDirectory() as td:
-            env = {**dict(subprocess.os.environ), "XDG_STATE_HOME": td}
-            r = subprocess.run(
-                [node, "-e", NODE_CONTRACT_HARNESS, str(WF_DIR), str(APPROVALS)],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                env=env,
-            )
-            self.assertEqual(r.returncode, 0, f"contract harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
-            data = json.loads(r.stdout.strip().splitlines()[-1])
-            for name in (*EXPECTED_SCHEDULED, "merge-gate", "workstream-catchup", "change"):
-                self.assertIn(name, data["workflows"])
-            self.assertIn("vouch", data["workflows"])
+        data = run_harness("contract", CONTRACT, extra=(json.dumps(EXPECTED_SCHEDULED), json.dumps(REMOVED_STEWARDS)))
+        for name in (*EXPECTED_SCHEDULED, "merge-gate", "workstream-catchup", "change", "vouch"):
+            self.assertIn(name, data["workflows"])
+        for name in REMOVED_STEWARDS:
+            self.assertNotIn(name, data["workflows"])
 
-    def test_work_profile_excludes_workflows_and_schedule_approvals(self):
+    def test_change_runs_every_configured_reviewer_and_fails_closed_without_a_usable_seat_file(self):
+        run_harness("reviewers", REVIEWERS)
+
+    def test_change_tells_the_notify_thread_how_every_run_ended_and_a_lost_notice_never_changes_the_outcome(self):
+        run_harness("notify", NOTIFY)
+
+    def test_stewards_are_the_six_requested_each_on_a_durable_thread(self):
+        data = run_harness("stewards", STEWARDS)
+        self.assertEqual(data["names"], sorted((*EXPECTED_STEWARDS, "watchdog-hourly")))
+        for name, trigger in EXPECTED_STEWARDS.items():
+            self.assertEqual(data["triggers"][name], [trigger], name)
+        self.assertEqual(data["triggers"]["watchdog-hourly"], [{"kind": "every", "i": "1 hour"}])
+
+    def test_approvals_list_exactly_the_stewards_and_the_watchdog_all_enabled(self):
+        text = APPROVALS.read_text(encoding="utf-8")
+        names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
+        self.assertEqual(sorted(names), sorted(EXPECTED_SCHEDULED))
+        self.assertEqual(text.count("    enabled: true\n"), len(EXPECTED_SCHEDULED))
+        self.assertIsNone(re.search(r"^\s+enabled: false", text, re.M))
+        self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), len(EXPECTED_SCHEDULED))
+
+    def test_work_profile_excludes_workflows_seat_models_and_schedule_approvals(self):
         if not shutil.which("chezmoi"):
             self.skipTest("chezmoi not installed")
         with tempfile.TemporaryDirectory() as td:
             cfg = Path(td) / "chezmoi.yaml"
             cfg.write_text("{}\n", encoding="utf-8")
 
-            work = subprocess.run(
-                [
-                    "chezmoi", "--source", str(REPO), "--config", str(cfg),
-                    "--override-data", json.dumps({"profile": "axon-work-computer"}),
-                    "managed",
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout.splitlines()
-            leaked = [
-                p for p in work
-                if ".t3/workflows" in p or "schedule-approvals.yaml" in p
-            ]
+            def managed(profile):
+                return subprocess.run(
+                    ["chezmoi", "--source", str(REPO), "--config", str(cfg), "--override-data", json.dumps({"profile": profile}), "managed"],
+                    capture_output=True, text=True, check=True,
+                ).stdout.splitlines()
+
+            work = managed("axon-work-computer")
+            leaked = [p for p in work if ".t3/workflows" in p or "schedule-approvals.yaml" in p or "agent-harness/seats" in p]
             self.assertEqual(leaked, [], f"leaked to work profile: {leaked}")
 
-            personal = subprocess.run(
-                [
-                    "chezmoi", "--source", str(REPO), "--config", str(cfg),
-                    "--override-data", json.dumps({"profile": "personal"}),
-                    "managed",
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout.splitlines()
+            personal = managed("personal")
             for name in EXPECTED_FILES:
                 self.assertIn(f".t3/workflows/{name}", personal)
             self.assertIn(".config/agent-harness/schedule-approvals.yaml", personal)
+            for name in ("models.json", "load-seat-models.ts"):
+                self.assertIn(f".local/share/agent-harness/seats/{name}", personal)
 
 
 if __name__ == "__main__":

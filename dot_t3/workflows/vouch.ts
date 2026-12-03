@@ -6,12 +6,15 @@
 //    took is logged. A diff-only round still records all three checks, each against the final bytes;
 //  - every shell step (`vouch add|run|verify`, the diff, the copies) runs in code. An agent never records a verdict and never says "pass":
 //    the pass is `vouch verify` exit 0, and nothing else returns passed:true.
-// Readers are fresh reviewer-seat agents with their own names; the file's writer and its repairer are never readers.
+// Readers are fresh scout-seat agents with their own names, and the repairer is a builder-seat agent; both models come from seats/models.json
+// (no model id is written here). The file's writer and its repairer are never readers.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import type { SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 
 const { workflow, step, agent } = T3;
 
@@ -20,9 +23,6 @@ const LOG_PATH = path.join(
   "agent-ops",
   "workflows.jsonl",
 );
-
-const REVIEWER_OPUS = { instanceId: "seat-reviewer", model: "claude-opus-5-5", options: [{ id: "effort", value: "medium" }] };
-const REPAIR_MODEL = { instanceId: "seat-builder", model: "claude-sonnet-5-5" };
 
 const LEVEL_CHECKS: Record<string, string[]> = {
   "sign-off": ["recall", "precision", "facts"],
@@ -155,16 +155,23 @@ workflow(
     const runStart = yield* markStageStart("mark-run-start");
 
     // 1. Refuse what cannot be vouched, then record the file's bytes (code, never an agent).
+    // The seat models are read here, in the same journaled step; a missing or invalid seats/models.json refuses the run before anything is recorded.
     const start = yield* step(
       "vouch-start",
-      { returns: Schema.Struct({ ok: Schema.Boolean, outcome: Schema.String, detail: Schema.String }) },
+      { returns: Schema.Struct({ ok: Schema.Boolean, outcome: Schema.String, detail: Schema.String, seatsJson: Schema.String }) },
       Effect.gen(function* () {
         const t0 = Date.now();
         const fail = (outcome: string, detail: string) => {
           appendLog(payload.name, "start", outcome, Date.now() - t0, { level, file: base });
           appendLog(payload.name, "end", outcome, Date.now() - runStart.startedAtMs, { rounds: 0, verify_exit: -1, passed: false, level, file: base });
-          return { ok: false, outcome, detail };
+          return { ok: false, outcome, detail, seatsJson: "" };
         };
+        let seatsJson = "";
+        try {
+          seatsJson = JSON.stringify(loadSeatModels());
+        } catch (err) {
+          return fail("refused-no-seat-models", String((err as Error).message ?? err).slice(0, 240));
+        }
         if (!LEVEL_CHECKS[level]) return fail("refused-level", `level ${level} cannot be vouched here`);
         const writer = payload.writer.trim();
         if (!writer) return fail("refused-no-writer", "name the file's writer");
@@ -181,12 +188,13 @@ workflow(
           return fail("refused-level-mismatch", `these bytes are already recorded at another level than ${level}: ${added.out.trim().slice(0, 200)}`);
         }
         appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds });
-        return { ok: true, outcome: "recorded", detail: added.out.trim().slice(0, 200) };
+        return { ok: true, outcome: "recorded", detail: added.out.trim().slice(0, 200), seatsJson };
       }),
     );
     if (!start.ok) {
       return { name: payload.name, file, outcome: start.outcome, passed: false, rounds: 0, verifyExit: -1, summary: start.detail };
     }
+    const seats = JSON.parse(start.seatsJson) as SeatModels;
 
     let round = 1;
     let fullBase = ""; // the last version every reader of its round read whole
@@ -246,7 +254,7 @@ workflow(
       if (prep.path === "full") fullBase = path.join(prep.roundDir, base);
       lastSha = prep.sha;
 
-      // 3. The readers: fresh Opus agents, in parallel when `parallel` is not false.
+      // 3. The readers: fresh scout-seat agents, in parallel when `parallel` is not false.
       const readEffect = (r: { tag: string; name: string; checks: string[] }) =>
         Effect.gen(function* () {
           const t0 = yield* markStageStart(`mark-r${rd}-${r.tag}-start`);
@@ -264,10 +272,10 @@ workflow(
             .join("\n");
           yield* agent(`read-r${rd}-${r.tag}`, {
             project: payload.project,
-            model: REVIEWER_OPUS,
+            model: modelOf(seats.scout),
             title: `Vouch r${rd} ${r.tag}: ${payload.name}`,
             brief:
-              `Seat: Reviewer — Opus 5.5 medium (via Claude Code)\nBar: ${payload.project} = ${payload.bar}\n\n` +
+              `Seat: Scout — ${seats.scout.label}\nBar: ${payload.project} = ${payload.bar}\n\n` +
               `You are a fresh vouch reader. You wrote none of the file and have seen none of its work.\n` +
               `Your reader name is: ${r.name}\n` +
               `File to check: ${file}\n` +
@@ -381,10 +389,10 @@ workflow(
       const repairMark = yield* markStageStart(`mark-r${rd}-repair-start`);
       yield* agent(`repair-r${rd}`, {
         project: payload.project,
-        model: REPAIR_MODEL,
+        model: modelOf(seats.builder),
         title: `Vouch repair r${rd}: ${payload.name}`,
         brief:
-          `Seat: Builder — Sonnet 5.5 high (via Claude Code)\nBar: ${payload.project} = ${payload.bar}\n\n` +
+          `Seat: Builder — ${seats.builder.label}\nBar: ${payload.project} = ${payload.bar}\n\n` +
           `You repair a file that did not pass its vouch checks. Your name is: ${repairName}. You are not its writer and not a reader.\n` +
           `File: ${file}\nRound ${rd} reports (each ends with a numbered "Repairs" list, most serious first): ${path.join(prep.roundDir, "checks")}\n` +
           `Verdict files for the round: ${prep.roundDir}\nWhere it stands: ${rec.detail}\n\n` +
