@@ -1,0 +1,379 @@
+"""The command line: arguments, what is printed, and one JSON log line per run (design principle 14).
+
+Exit codes: 0 pass or recorded; 1 not passed or refused; 2 typed wrong. A refusal prints the reason and a `Next:` line on stderr.
+The log is `${XDG_STATE_HOME:-~/.local/state}/agent-ops/vouch.jsonl` (`VOUCH_LOG` moves it). A line holds the action, the outcome, the
+exit code, the duration, the file's name and a 12-character fingerprint, the level and the check. It never holds a file's text, a command or its output.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+from vouch import vouch_rules as d
+from vouch import vouch_actions as u
+from vouch.vouch_rules import LowerRefused, Usage, VouchError
+from vouch.vouch_disk import ports_for
+
+# ---- shared words for `Next:` lines -------------------------------------------------------------------------------------------------
+
+
+def shell_word(text: str) -> str:
+    """A word as a shell would take it whole, so a `Next:` line can be pasted as it stands."""
+    return text if re.fullmatch(r"[\w@%+=:,./-]+", text) else "'" + text.replace("'", "'\\''") + "'"
+
+
+def file_word(path: str) -> str:
+    return shell_word("./" + path if path.startswith("-") else path)
+
+
+def option_word(flag: str, value: str) -> str:
+    return f"{flag}={shell_word(value)}" if value.startswith("-") else f"{flag} {shell_word(value)}"
+
+
+def squash(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def text_of(value: Any) -> Optional[str]:
+    return value.strip() if isinstance(value, str) and value.strip() != "" else None
+
+
+class Typed:
+    """What was typed after a known command, as far as it can be read, so a `Next:` line can reuse the file, the name and the folder."""
+
+    def __init__(self, program: str, positionals: List[str], values: Dict[str, str], after: Optional[List[str]]) -> None:
+        self.program, self.positionals, self.values, self.after = program, positionals, values, after
+
+
+def file_of(t: Typed) -> str:
+    return "FILE" if not t.positionals else file_word(t.positionals[0])
+
+
+def dir_of(t: Typed) -> str:
+    return " " + option_word("--dir", t.values["dir"]) if "dir" in t.values else ""
+
+
+def add_next(t: Typed) -> str:
+    level = text_of(t.values.get("level"))
+    by = text_of(t.values.get("by")) or "WHO"
+    shown = level if level is not None and level in d.choosable_levels() else "LEVEL"
+    return f"{t.program} add {file_of(t)} {option_word('--by', by)} {option_word('--level', shown)}{dir_of(t)}"
+
+
+def lower_next(t: Typed, level: Optional[str] = None) -> str:
+    level = level if level is not None else (t.positionals[1] if len(t.positionals) > 1 else None)
+    by = text_of(t.values.get("by")) or "WHO"
+    reason = text_of(t.values.get("reason")) or "TEXT"
+    return f"{t.program} lower {file_of(t)} {'LEVEL' if level is None else shell_word(level)} {option_word('--by', by)} {option_word('--reason', reason)}{dir_of(t)}"
+
+
+def faults_next(t: Typed) -> str:
+    plain = Typed(t.program, t.positionals, {k: v for k, v in t.values.items() if k != "by"}, t.after)
+    return f"the failed check goes to the file's owner to fix; the fixed file is recorded again with {add_next(plain)}"
+
+
+def run_line(program: str, check: Optional[str], path: Optional[str], directory: str, words: str) -> str:
+    return f"{program} run {'CHECK' if check is None else shell_word(check)} {'FILE' if path is None else file_word(path)}{directory} -- {words}"
+
+
+def _before_dashes(t: Typed) -> List[str]:
+    return t.positionals if t.after is None else t.positionals[: len(t.positionals) - len(t.after)]
+
+
+def run_next(t: Typed) -> str:
+    before = _before_dashes(t)
+    return run_line(t.program, before[0] if before else None, before[1] if len(before) > 1 else None, dir_of(t), f"COMMAND {d.FILE_WORD}")
+
+
+def verify_next(t: Typed) -> str:
+    return f"{t.program} verify {file_of(t)}{dir_of(t)}"
+
+
+# ---- argument reading ---------------------------------------------------------------------------------------------------------------
+
+OPTIONS = {
+    "add": ("by", "level", "dir"),
+    "lower": ("by", "reason", "dir"),
+    "run": ("by", "dir"),
+    "verify": ("dir",),
+}
+ALL_OPTIONS = ("by", "level", "dir", "reason")
+USAGE = {
+    "add": "FILE --by WHO --level LEVEL [--dir DIR]   record the file's exact bytes, who recorded it, when, and its level",
+    "lower": "FILE LEVEL --by WHO --reason TEXT [--dir DIR]   record that the file goes out at a lighter level, with a reason; refused if a check ran and found faults",
+    "run": "CHECK FILE [--by WHO] [--dir DIR] -- COMMAND...   run the command ({file} is the file), record its exit code as the check: 0 is a pass",
+    "verify": "FILE [--dir DIR]   has every check its recorded level needs passed for exactly these bytes?",
+}
+
+
+class Parsed:
+    def __init__(self) -> None:
+        self.positionals: List[str] = []
+        self.values: Dict[str, str] = {}
+        self.after: Optional[List[str]] = None
+        self.flags: List[str] = []  # every `--name` seen before `--`, known or not
+        self.dashes_at: Optional[int] = None
+
+
+def scan(args: Sequence[str], allowed: Sequence[str], strict: bool) -> Parsed:
+    """Read `--name value`, `--name=value`, positionals and a bare `--` (what follows is the command). Strict refuses what it cannot read;
+    lenient reads as much as it can, so a `Next:` line can reuse what was typed."""
+    out = Parsed()
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            out.after = list(args[i + 1:])
+            out.dashes_at = i
+            break
+        if arg.startswith("--") and len(arg) > 2:
+            name, eq, inline = arg[2:].partition("=")
+            out.flags.append(name)
+            if name in allowed:
+                if eq:
+                    out.values[name] = inline
+                elif i + 1 < len(args) and not (strict and args[i + 1].startswith("-") and args[i + 1] != "-"):
+                    out.values[name] = args[i + 1]
+                    i += 1
+                elif strict:
+                    nxt = i + 1 < len(args)
+                    raise Usage(f"Option '--{name} <value>' argument {'is ambiguous; use --' + name + '=VALUE for a value that starts with -' if nxt else 'missing'}")
+            elif strict and name != "help":
+                raise Usage(f"Unknown option '--{name}'")
+        elif arg.startswith("-") and arg != "-":
+            if strict:
+                raise Usage(f"Unknown option '{arg}'")
+        else:
+            out.positionals.append(arg)
+        i += 1
+    if out.after is not None:  # the words after `--` are positionals too, as in the kit; `run` takes them back off
+        out.positionals.extend(out.after)
+    return out
+
+
+def usage_text(program: str, name: Optional[str]) -> str:
+    return "\n".join(f"{program} {row} {text}" for row, text in USAGE.items() if name is None or row == name)
+
+
+# ---- the commands -------------------------------------------------------------------------------------------------------------------
+
+
+class Call:
+    def __init__(self, program: str, parsed: Parsed, out: Callable[[str], None], warn: Callable[[str], None],
+                 stop: Callable[[str, int, str], int], stats: Dict[str, Any]) -> None:
+        self.program, self.positionals, self.values, self.after = program, parsed.positionals, parsed.values, parsed.after
+        self.out, self.warn, self.stop, self.stats = out, warn, stop, stats
+
+    def typed(self) -> Typed:
+        return Typed(self.program, self.positionals, self.values, self.after)
+
+
+def _one_file(verb: str, positionals: Sequence[str]) -> str:
+    if len(positionals) != 1:
+        raise Usage(f"{verb} needs a file" if not positionals else f"{verb} takes one file, got {len(positionals)}")
+    return positionals[0]
+
+
+def _ports(call: Call, path: str) -> u.Ports:
+    return ports_for(path, call.values.get("dir"), call.warn)
+
+
+def _note(call: Call, path: str, fp: str = "", **more: Any) -> None:
+    call.stats.update({"name": d.name_of(path), "fp": fp[:12], **more})
+
+
+def cmd_add(call: Call) -> int:
+    path = _one_file("add", call.positionals)
+    if "by" not in call.values:
+        raise Usage("add needs --by WHO, the name of who recorded it")
+    added = u.add_file(_ports(call, path), path, call.values["by"], call.values.get("level", ""))
+    sha = f"sha-256 {added.fp[:12]}"
+    by = text_of(call.values.get("by"))
+    call.out(f"{path}: recorded by {by} at level {added.level} ({sha})" if added.appended else f"{path}: already recorded at level {added.level} ({sha})")
+    _note(call, path, added.fp, outcome="recorded" if added.appended else "already-recorded", level=added.level)
+    return 0
+
+
+def cmd_lower(call: Call) -> int:
+    if len(call.positionals) != 2:
+        raise Usage("lower needs a file and a level" if len(call.positionals) < 2 else f"lower takes a file and a level, got {len(call.positionals)} words")
+    path, level = call.positionals
+    if "by" not in call.values:
+        raise Usage("lower needs --by WHO, the name of who lowered it")
+    try:
+        lowered = u.lower_file(_ports(call, path), path, level, call.values["by"], call.values.get("reason", ""))
+    except LowerRefused as error:
+        _note(call, path, outcome="refused", why=error.why)
+        t = call.typed()
+        if error.why == "faults":
+            return call.stop(str(error), 1, faults_next(t))
+        if error.why == "not-lighter":
+            return call.stop(str(error), 1, lower_next(t, "LEVEL"))
+        if error.why == "lightest":
+            return call.stop(str(error), 1, "nothing to lower: this file is at the lightest level")
+        return call.stop(str(error), 1, add_next(t))
+    _note(call, path, lowered["fp"], outcome="lowered", level=lowered["level"])
+    call.out(f"{path}: lowered from level {lowered['from']} to {lowered['level']} by {lowered['by']}: {squash(lowered['reason'])}")
+    return 0
+
+
+def cmd_run(call: Call) -> int:
+    if call.after is None:
+        raise Usage("run needs -- before the command: run CHECK FILE -- COMMAND...")
+    if len(call.after) == 0:
+        raise Usage("no command given after --")
+    before = _before_dashes(call.typed())
+    if len(before) != 2:
+        raise Usage("run needs a check name and a file before --" if len(before) < 2 else f"run takes one check name and one file before --, got {len(before)} words")
+    check, path = before
+    by = text_of(call.values.get("by")) or "command"
+    how = " ".join(shell_word(word) for word in call.after)
+    result = u.run_check(_ports(call, path), path, check, by, call.after, how)
+    if not result.ran:
+        _note(call, path, check=check.strip(), outcome="refused", why="bytes-changed" if result.bytes_changed else "not-recorded")
+        t = Typed(call.program, [path], call.values, None)
+        return call.stop(f"{path}: {d.BYTES_CHANGED if result.bytes_changed else d.NOT_RECORDED}", 1, add_next(t))
+    tail = "" if result.passed or result.reason == "" else f": {result.reason[:99] + '…' if len(result.reason) > 100 else result.reason}"
+    call.out(f"{path}: {check.strip()} {'passed' if result.passed else 'failed'} (command exited {result.exit}{tail})")
+    _note(call, path, result.fp, check=check.strip(), outcome="check-passed" if result.passed else "check-failed", command_exit=result.exit)
+    return 0
+
+
+def _lacking_next(t: Typed, path: str, lacking: List[str], failed: List[Dict[str, Any]], lowered: bool) -> str:
+    directory = dir_of(t)
+    if lowered and failed:
+        return faults_next(t)
+    if not lacking:
+        return "this level needs no check and is a pass only when it was reached with the lower command, so this file cannot pass as recorded"
+    again = next((one for one in failed if one.get("how") is not None), None)
+    if again is not None:
+        return run_line(t.program, again["check"], path, directory, again["how"] or "")
+    return run_line(t.program, lacking[0], path, directory, f"COMMAND {d.FILE_WORD}")
+
+
+def cmd_verify(call: Call) -> int:
+    path = _one_file("verify", call.positionals)
+    result = u.verify_file(_ports(call, path), path)
+    low = result.lowered
+    _note(call, path, result.fp, level=result.level)
+    if result.passed:
+        call.stats["outcome"] = "pass"
+        if low is None:
+            call.out(f"{path}: passed at level {result.level}")
+        else:
+            call.out(f"{path}: let out at a lowered level {result.level} (from {low['from']}) by {low['by']}: {squash(low['reason'])}")
+        return 0
+    t = call.typed()
+    call.stats.update(outcome="not-passed", says=result.says, lacking=result.lacking, failed=[f["check"] for f in result.failed])
+    if result.says != d.NOT_PASSED:
+        return call.stop(f"{path}: {result.says}", 1, add_next(t))
+    if result.level is None:
+        return call.stop(f"{path}: {d.NOT_PASSED} (recorded with no level this release knows)", 1, add_next(t))
+    failed = {f["check"]: f for f in result.failed}
+
+    def mark(check: str) -> str:
+        if check in failed:
+            exit_code = failed[check].get("exit")
+            return f"\n  failed: {check}" + ("" if exit_code is None else f" (command exited {exit_code})")
+        return f"\n  lacking: {check}"
+
+    outside = "".join(mark(f["check"]) for f in result.failed if f["check"] not in result.lacking)
+    suffix = "" if low is None else f", lowered from {low['from']}"
+    return call.stop(f"{path}: {d.NOT_PASSED} (level {result.level}{suffix}){''.join(mark(c) for c in result.lacking)}{outside}", 1,
+                     _lacking_next(t, path, result.lacking, result.failed, low is not None))
+
+
+COMMANDS: Dict[str, Callable[[Call], int]] = {"add": cmd_add, "lower": cmd_lower, "run": cmd_run, "verify": cmd_verify}
+NEXT: Dict[str, Callable[[Typed], str]] = {"add": add_next, "lower": lambda t: lower_next(t), "run": run_next, "verify": verify_next}
+
+
+# ---- the log ------------------------------------------------------------------------------------------------------------------------
+
+
+def log_path() -> str:
+    env = os.environ.get("VOUCH_LOG")
+    if env:
+        return env
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(state, "agent-ops", "vouch.jsonl")
+
+
+def write_log(row: Dict[str, Any]) -> None:
+    """One JSON line per run. A log that cannot be written never changes what the command did."""
+    try:
+        path = log_path()
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8", errors="replace") as fh:
+            fh.write(json.dumps(row, separators=(",", ":"), ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def main(argv: Optional[Sequence[str]] = None, program: str = "vouch") -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    started = time.monotonic()
+    stats: Dict[str, Any] = {}
+    code = 1
+    try:
+        code = _run(args, program, stats)
+        return code
+    except BaseException as error:  # a crash leaves a line too; the exception goes on
+        stats.update(outcome="crashed", error=type(error).__name__)
+        code = 1
+        raise
+    finally:
+        now = datetime.now(timezone.utc)
+        row = {"utc": now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z",
+               "action": stats.pop("action", args[0] if args and args[0] in COMMANDS else "usage"), "outcome": stats.pop("outcome", "ok" if code == 0 else "refused"),
+               "exit": code, "duration_ms": round((time.monotonic() - started) * 1000), **stats}
+        write_log(row)
+
+
+def _run(args: List[str], program: str, stats: Dict[str, Any]) -> int:
+    def out(text: str) -> None:
+        print(text)
+
+    def err(text: str) -> None:
+        print(text, file=sys.stderr)
+
+    word = args[0] if args else ""
+    rest = args[1:]
+    known = word in COMMANDS
+    everything = scan(args, ALL_OPTIONS, strict=False)
+    named = everything.positionals[0] if everything.positionals else None
+    if "help" in everything.flags and (named is None or named in COMMANDS):
+        out("usage:\n" + usage_text(program, named))
+        stats.update(action="help", outcome="help")
+        return 0
+    lenient = scan(rest if known else [], ALL_OPTIONS, strict=False)
+    typed = Typed(program, lenient.positionals, lenient.values, lenient.after)
+
+    def stop(message: str, code: int, nxt: str) -> int:
+        err(f"{program}: {message}")
+        err(f"Next: {nxt}")
+        return code
+
+    try:
+        if not known:
+            names = ", ".join(COMMANDS)
+            raise Usage(f"no command given (commands: {names})" if word == "" else f'unknown command "{word}" (commands: {names})')
+        parsed = scan(rest, OPTIONS[word], strict=True)
+        call = Call(program, parsed, out, err, stop, stats)
+        stats["action"] = word
+        return COMMANDS[word](call)
+    except Exception as error:  # a refusal (Usage exits 2, VouchError 1) or an unforeseen failure (1): said on stderr, never a traceback
+        usage = isinstance(error, Usage)
+        stats.update(outcome="usage-error" if usage else "error", reason=str(error)[:200])
+        if not isinstance(error, VouchError):
+            stats["error"] = type(error).__name__
+        return stop(str(error) if isinstance(error, VouchError) else f"{type(error).__name__}: {error}", 2 if usage else 1,
+                    NEXT[word](typed) if known else f"{program} verify FILE")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
