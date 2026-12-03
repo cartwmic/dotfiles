@@ -6,7 +6,7 @@
 //    took is logged. A diff-only round still records all three checks, each against the final bytes;
 //  - every shell step (`vouch add|run|verify`, the diff, the copies) runs in code. An agent never records a verdict and never says "pass":
 //    the pass is `vouch verify` exit 0, and nothing else returns passed:true.
-// Readers are fresh scout-seat agents with their own names, and the repairer is a builder-seat agent; both models come from seats/models.json
+// Readers are fresh Haiku builder-seat agents (`builder_small`, because the scout seat denies Write/Edit and readers write verdict files), and the repairer is a builder-seat agent; both models come from seats/models.json
 // (no model id is written here). The file's writer and its repairer are never readers.
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -272,10 +272,10 @@ workflow(
             .join("\n");
           yield* agent(`read-r${rd}-${r.tag}`, {
             project: payload.project,
-            model: modelOf(seats.scout),
+            model: modelOf(seats.builder_small),
             title: `Vouch r${rd} ${r.tag}: ${payload.name}`,
             brief:
-              `Seat: Scout — ${seats.scout.label}\nBar: ${payload.project} = ${payload.bar}\n\n` +
+              `Seat: Builder (small) — ${seats.builder_small.label}\nBar: ${payload.project} = ${payload.bar}\n\n` +
               `You are a fresh vouch reader. You wrote none of the file and have seen none of its work.\n` +
               `Your reader name is: ${r.name}\n` +
               `File to check: ${file}\n` +

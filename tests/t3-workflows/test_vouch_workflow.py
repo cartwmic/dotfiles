@@ -161,9 +161,9 @@ class VouchWorkflow(unittest.TestCase):
         self.assertEqual(out["finalVerify"], 0)  # the real command, run again from outside, agrees
         self.assertEqual([c["name"] for c in out["agentCalls"]], ["read-r1-recall", "read-r1-precision", "read-r1-facts"])
         self.assertEqual(out["allCalls"], [{"n": 3, "concurrency": "unbounded"}])
-        scout = SEATS["scout"]
-        self.assertEqual({json.dumps(c["model"], sort_keys=True) for c in out["agentCalls"]}, {json.dumps({k: scout[k] for k in ("instanceId", "model", "options")}, sort_keys=True)})  # readers run on the scout seat
-        self.assertTrue(all(c["brief"].startswith(f"Seat: Scout — {scout['label']}\n") for c in out["agentCalls"]))
+        reader_seat = SEATS["builder_small"]
+        self.assertEqual({json.dumps(c["model"], sort_keys=True) for c in out["agentCalls"]}, {json.dumps({k: reader_seat[k] for k in ("instanceId", "model", "options")}, sort_keys=True)})  # readers run on builder_small so verdict writes are permitted
+        self.assertTrue(all(c["brief"].startswith(f"Seat: Builder (small) — {reader_seat['label']}\n") for c in out["agentCalls"]))
         names = [x["by"] for x in checks_for_final_bytes(out)]
         self.assertEqual(sorted(names), sorted(f"vouch-reader-s1-r1-{c}" for c in ("recall", "precision", "facts")))
         self.assertNotIn("writer-w", names)
