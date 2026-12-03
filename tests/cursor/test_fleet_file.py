@@ -18,12 +18,15 @@ FLEET_TMPL = ROOT / "dot_claude/fleet/mcp.json.tmpl"
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
 class FleetFile(unittest.TestCase):
-    def test_the_claude_fleet_file_has_the_same_two_servers_as_the_canonical_file(self):
+    def test_the_claude_fleet_file_has_the_canonical_servers_hindsight_and_shartifacts_plus_plane_on_personal(self):
         for profile in PROFILES:
             with self.subTest(profile=profile):
                 canonical = access.servers(profile)
                 fleet = json.loads(access.chezmoi(profile, "execute-template", stdin=FLEET_TMPL.read_text()))["mcpServers"]
-                self.assertEqual(fleet, {k: canonical[k] for k in ("hindsight", "shartifacts")})
+                self.assertEqual({k: fleet[k] for k in ("hindsight", "shartifacts")}, {k: canonical[k] for k in ("hindsight", "shartifacts")})
+                self.assertEqual(set(fleet), {"hindsight", "shartifacts"} | ({"plane"} if profile == "personal" else set()))
+                if profile == "personal":  # each render has its own throwaway home, so only the path under it is the same
+                    self.assertTrue(fleet["plane"]["command"].endswith("/.local/bin/plane-mcp"))
                 self.assertEqual(fleet["shartifacts"]["headers"]["X-Thread"], "${T3CODE_THREAD_ID:-}")  # Claude keeps the shell form
 
 

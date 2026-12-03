@@ -205,6 +205,7 @@ python3 scripts/ci-par.py \
   tests/agent-host \
   tests/t3-hub \
   tests/seat-context \
+  tests/plane-page \
   tests/t3-pin \
   tests/t3-pin-check \
   tests/t3-service \

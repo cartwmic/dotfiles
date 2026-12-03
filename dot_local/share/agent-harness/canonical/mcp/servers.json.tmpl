@@ -34,6 +34,9 @@
       "args": [
         "mcp"
       ]
+    }{{ end }}{{ if and (eq .profile "personal") (not (includeTemplate "container" . | fromJson).enabled) }},
+    "plane": {
+      "command": "{{ .chezmoi.homeDir }}/.local/bin/plane-mcp"
     }{{ end }}{{ if eq .profile "axon-work-computer" }},
     "jira": {
       "type": "http",

@@ -61,7 +61,7 @@
 #               --strict-mcp-config keeps T3's own t3-code server: T3 hands it to Claude through the SDK, not through --mcp-config, and a
 #               session started by T3 on a seat instance lists the t3-code, hindsight and shartifacts tools (checked on a scratch T3 server).
 #               The seat file (source dot_claude/fleet/seat-<seat>.json.tmpl, built by .chezmoitemplates/fleet_seat) removes the Artifact tool and
-#               trims the skills listing; the shared MCP file keeps only hindsight and shartifacts (T3 adds t3-code itself). The files are read when
+#               trims the skills listing; the shared MCP file keeps hindsight and shartifacts, plus plane on the personal profile (T3 adds t3-code itself). The files are read when
 #               a session starts, so an edit reaches the next session only. The instance id is what a caller passes: delegate_task
 #               target.providerInstanceId, t3_thread_launch modelSelection.instanceId. Table (docs/profiles.md "Agent seat instances"):
 #                 seat-lead      window 200000  advisor OFF (CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1)

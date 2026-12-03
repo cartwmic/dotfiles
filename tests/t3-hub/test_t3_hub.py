@@ -1529,12 +1529,12 @@ class FleetFilesTest(unittest.TestCase):
             finally:
                 env.close()
 
-    def test_the_mcp_file_has_only_hindsight_and_shartifacts(self):
+    def test_the_mcp_file_has_hindsight_and_shartifacts_and_plane_on_personal(self):
         for profile, bank, origin in (("personal", "cartwmic", "personal"), ("axon-work-computer", "work", "work")):
             env = fleet_env(profile)
             try:
                 servers = self.render(env, "mcp.json")["mcpServers"]
-                self.assertEqual(set(servers), {"hindsight", "shartifacts"}, profile)
+                self.assertEqual(set(servers), {"hindsight", "shartifacts"} | ({"plane"} if profile == "personal" else set()), profile)
                 self.assertTrue(servers["hindsight"]["url"].endswith("/mcp/%s/" % bank))
                 self.assertEqual(servers["shartifacts"]["headers"], {"X-Origin": origin, "X-Thread": "${T3CODE_THREAD_ID:-}"})
             finally:

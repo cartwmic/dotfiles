@@ -1,3 +1,3 @@
-{{- /* The two MCP servers every Claude fleet seat keeps: hindsight and shartifacts, taken from the canonical file so the URLs and headers have one home. */ -}}
+{{- /* The MCP servers every Claude fleet seat keeps: hindsight and shartifacts, plus plane where the profile renders it (personal; `pick` skips a name that is absent), taken from the canonical file so the URLs and headers have one home. */ -}}
 {{- $all := includeTemplate "dot_local/share/agent-harness/canonical/mcp/servers.json.tmpl" . | fromJson -}}
-{{- dict "mcpServers" (pick $all.mcpServers "hindsight" "shartifacts") | toPrettyJson }}
+{{- dict "mcpServers" (pick $all.mcpServers "hindsight" "shartifacts" "plane") | toPrettyJson }}

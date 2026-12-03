@@ -1,0 +1,48 @@
+#!/bin/sh
+# plane-mcp: starts the official Plane MCP server (makeplane/plane-mcp-server) in stdio mode for the personal Plane at
+# https://plane.internal.cartwmic.com, workspace "personal". MCP clients run this as the server's command.
+#
+# The API key is read at start from 1Password through the cached helper (op://developer/Plane API token/credential) and handed to the
+# server in its environment only: it is never printed, logged or written to a file. The server version is pinned here, the one place to
+# bump it.
+#
+# Record: one JSON line per run in $XDG_STATE_HOME/agent-harness/plane-mcp.jsonl (default ~/.local/state/...): event `refused` (with a reason:
+# uvx-missing, helper-failed with the exit code, or empty-key) or `launch` (written right before the server is started). Never the key.
+# Best effort: a write that fails changes nothing. Personal profile only (.chezmoiignore keeps it off the work machine and Termux).
+#
+# uvx comes from uv, which the repo's mise `install-uv` task puts in ~/.local/bin (a mise shim also works): both folders are searched. PLANE_MCP_OP_HELPER
+# and PLANE_MCP_UVX replace the helper and the uvx command (the tests use them).
+set -eu
+
+record() {   # $1 event, $2 extra JSON fields (no leading comma), optional
+	state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness"
+	(umask 077 && mkdir -p "$state_dir") 2>/dev/null || return 0
+	printf '{"ts":"%s","event":"%s",%s"script":"plane-mcp"}\n' \
+		"$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "${2:+$2,}" >> "$state_dir/plane-mcp.jsonl" 2>/dev/null || true
+}
+
+PLANE_MCP_VERSION=0.3.7
+helper="${PLANE_MCP_OP_HELPER:-$HOME/.local/user_scripts/op_read_cached.sh}"
+PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
+uvx_cmd="${PLANE_MCP_UVX:-uvx}"
+
+if ! command -v "$uvx_cmd" >/dev/null 2>&1; then
+	record refused '"reason":"uvx-missing"'
+	echo "plane-mcp: uvx is not installed (run the mise install-uv task)" >&2
+	exit 1
+fi
+
+rc=0
+key=$("$helper" 'op://developer/Plane API token/credential' 2>/dev/null) || rc=$?
+if [ "$rc" -ne 0 ] || [ -z "$key" ]; then
+	if [ "$rc" -ne 0 ]; then record refused "\"reason\":\"helper-failed\",\"exit\":$rc"; else record refused '"reason":"empty-key"'; fi
+	echo "plane-mcp: could not read the Plane API key from 1Password (op://developer/Plane API token/credential)" >&2
+	exit 1
+fi
+
+PLANE_API_KEY=$key
+PLANE_BASE_URL=https://plane.internal.cartwmic.com
+PLANE_WORKSPACE_SLUG=personal
+export PLANE_API_KEY PLANE_BASE_URL PLANE_WORKSPACE_SLUG
+record launch "\"version\":\"$PLANE_MCP_VERSION\""
+exec "$uvx_cmd" "plane-mcp-server==$PLANE_MCP_VERSION" stdio
