@@ -3,7 +3,7 @@
 //   idle:     three decision models Pi does not ship are already allowed; the live list
 //             arrives 1.5 s after startup. With no prompt and no command, all three must
 //             become classifiers once it lands.
-//   commands: /openrouter allow registers d1-ultra as a classifier, classify() reaches the
+//   commands: /openrouter allow registers d1.3-ultra as a classifier, classify() reaches the
 //             mocked System One endpoint, an unknown id stays chat, deny removes it.
 // Real Pi SDK and the real extension. Isolated HOME, fake key, every network call mocked
 // (the /models list is a fixture): no OpenRouter credit, no live call.
@@ -19,14 +19,14 @@ const modes = (process.argv[3] ?? "all") === "all" ? ["idle", "commands"] : [pro
 const piRoot = process.env.PI_ROOT ?? join(process.env.HOME, ".pi/agent/install/releases/1.2.0/node_modules/@earendil-works/pi-coding-agent");
 const { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } = await import(pathToFileURL(join(piRoot, "dist/index.js")).href);
 
-const NEW_DECISION_IDS = ["liquid/d1-ultra", "baseten/elephant-1", "nace-ai/drex-max"];
+const NEW_DECISION_IDS = ["liquid/d1.3-ultra", "baseten/elephant-1", "nace-ai/drex-max"];
 const decision = (id, prompt) => ({
 	id, name: id, context_length: 32768,
 	architecture: { input_modalities: ["text"], output_modalities: ["decisions"] },
 	pricing: { prompt, completion: "0" },
 });
 const MODELS_FIXTURE = { data: [
-	decision("liquid/d1-ultra", "0.000000042"),
+	decision("liquid/d1.3-ultra", "0.000000042"),
 	decision("baseten/elephant-1", "0.000000035"),
 	decision("nace-ai/drex-max", "0.00000006"),
 	{ id: "z-ai/glm-5.3-flash", name: "Z.ai: GLM 5.3 Flash", context_length: 1048576,
@@ -88,27 +88,27 @@ async function journey(mode) {
 				assert.equal(m.api, "typesafe-system-one");
 				assert.equal(m.baseUrl, "https://openrouter.ai/api/v1");
 			}
-			assert.equal(rt.getModelOfType("classifier", "openrouter", "liquid/d1-ultra").cost.input, 0.042);
+			assert.equal(rt.getModelOfType("classifier", "openrouter", "liquid/d1.3-ultra").cost.input, 0.042);
 			assert.ok(classifiers.includes("typesafe/jev-1.13"), "Pi's builtin classifier stays");
 			assert.ok(chatIds().includes("z-ai/glm-5.3-flash"), "chat model stays chat");
 			console.log(`ok idle: ${NEW_DECISION_IDS.join(", ")} are classifiers with no prompt`);
 			return;
 		}
 		await listLanded;
-		await session.prompt("/openrouter allow liquid/d1-ultra");
-		const d1 = rt.getModelOfType("classifier", "openrouter", "liquid/d1-ultra");
-		assert.ok(d1, "allow registers d1-ultra as a classifier");
+		await session.prompt("/openrouter allow liquid/d1.3-ultra");
+		const d1 = rt.getModelOfType("classifier", "openrouter", "liquid/d1.3-ultra");
+		assert.ok(d1, "allow registers d1.3-ultra as a classifier");
 		const res = await rt.classify(d1, { state: { ask: "journey" }, questions: { q: { type: "bool", instructions: "Approve?", criteria: { true: "yes", false: "no" } } } });
 		assert.equal(res.stopReason, "stop", JSON.stringify(res));
 		assert.equal(calls.length, 1);
 		assert.equal(calls[0].url, "https://openrouter.ai/api/v1/systemone");
-		assert.equal(calls[0].body.model, "liquid/d1-ultra");
+		assert.equal(calls[0].body.model, "liquid/d1.3-ultra");
 		assert.equal(calls[0].auth, "Bearer sk-or-fake-journey");
 		await session.prompt("/openrouter allow acme/not-a-model");
 		assert.ok(chatIds().includes("acme/not-a-model"), "unknown id stays a chat stub");
 		assert.ok(!(await classifierIds()).includes("acme/not-a-model"));
-		await session.prompt("/openrouter deny liquid/d1-ultra");
-		assert.ok(!(await classifierIds()).includes("liquid/d1-ultra"), "deny removes the classifier");
+		await session.prompt("/openrouter deny liquid/d1.3-ultra");
+		assert.ok(!(await classifierIds()).includes("liquid/d1.3-ultra"), "deny removes the classifier");
 		console.log("ok commands: allow -> classifier, classify -> mocked /systemone, unknown -> chat, deny -> gone");
 	} finally {
 		session.dispose();

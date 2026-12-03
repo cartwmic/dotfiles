@@ -61,6 +61,14 @@ class _StubHandler(BaseHTTPRequestHandler):
             positive = "doesn't have workflows" in text.lower() or "has no built-in" in text.lower()
         elif "owner intent dropped" in question:
             positive = "DROPPED_EXPLICIT" in text or "DROPPED_IMPLICIT" in text
+        elif "actively breaking" in question:  # watchdog triage questions
+            positive = "SIGNAL_CRITICAL" in text
+        elif "real problem rather than" in question:
+            positive = "SIGNAL_REAL" in text
+        elif "decision model being wrong" in question:
+            positive = "SIGNAL_MODEL" in text
+        elif "switching off all agent checks" in question:
+            positive = "SIGNAL_CHECKS" in text
         else:
             positive = "POSITIVE_CASE" in text
 
@@ -426,6 +434,81 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         raw = (self.root / "state/agent-check.jsonl").read_text()
         self.assertNotIn("evidence is about something else", raw)
         self.assertNotIn("sk-or-v1-test-secret-value-12345", raw)
+
+    def _triage(self, details=(), counts=None, env=None, *args):
+        payload = {"agentCheckErrors": 5, "workflowFailures": 0, "crashedRuns": 0, "traceErrors": 0, "details": list(details), **(counts or {})}
+        return self._run("triage", *args, env=env, stdin_text=json.dumps(payload))
+
+    def test_triage_turns_candidates_into_severity_and_action_with_a_summary_built_from_the_counts(self):
+        cases = [
+            # (details, severity, action, questions asked)
+            (["nothing odd"], "info", "ack", 2),
+            (["SIGNAL_REAL"], "warn", "investigate", 3),
+            (["SIGNAL_REAL", "SIGNAL_MODEL"], "warn", "upgrade-model", 3),
+            (["SIGNAL_CRITICAL"], "critical", "investigate", 3),
+            (["SIGNAL_CRITICAL", "SIGNAL_CHECKS"], "critical", "disable-all", 3),
+            (["SIGNAL_CRITICAL", "SIGNAL_MODEL", "SIGNAL_CHECKS"], "critical", "upgrade-model", 2),
+        ]
+        for details, severity, action, asked in cases:
+            _StubHandler.requests_seen = []
+            res = self._triage(details, {"workflowFailures": 2, "crashedRuns": 1})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            out = json.loads(res.stdout)
+            self.assertEqual(sorted(out), ["recommended_action", "severity", "summary"])
+            self.assertEqual((out["severity"], out["recommended_action"]), (severity, action), details)
+            self.assertEqual(out["summary"], f"5 agent-check errors, 2 workflow failures, 1 paused or crashed runs in the last hour (triage: {severity})")
+            self.assertEqual(len(_StubHandler.requests_seen), asked, details)
+            self.assertTrue(all(r["model"] == "liquid/d1.3-ultra" for r in _StubHandler.requests_seen))
+            row = self._action_logs()[-1]
+            self.assertEqual((row["action"], row["rule"], row["outcome"]), ("triage", "watchdog-triage", severity))
+            self.assertEqual(row["input_tokens"], 120 * asked)
+
+        # It is not a rule: no mode, so the kill switch for every check leaves it running, and an approved model can be chosen
+        self.assertEqual(self._run("mode", "all", "off").returncode, 0)
+        _StubHandler.requests_seen = []
+        res = self._triage(["SIGNAL_REAL"], None, None, "--model", "nace-ai/drex-max")
+        self.assertEqual(json.loads(res.stdout)["severity"], "warn")
+        self.assertEqual({r["model"] for r in _StubHandler.requests_seen}, {"nace-ai/drex-max"})
+
+        # What the model sees is the counts and the details, with secrets scrubbed; the log keeps neither the details nor the secret
+        _StubHandler.requests_seen = []
+        self._triage(["DETAIL-BODY token sk-or-v1-test-secret-value-12345"])
+        sent = _StubHandler.requests_seen[0]["state"]["text"]
+        self.assertIn("agent-check errors: 5", sent)
+        self.assertIn("DETAIL-BODY token [REDACTED]", sent)
+        self.assertNotIn("sk-or-v1-test-secret-value-12345", sent)
+        raw = (self.root / "state/agent-check.jsonl").read_text()
+        self.assertNotIn("DETAIL-BODY", raw)
+        self.assertNotIn("sk-or-v1-test-secret-value-12345", raw)
+
+    def test_triage_fails_closed_no_verdict_and_a_non_zero_exit_when_anything_goes_wrong(self):
+        def assert_closed(res, what, log_outcome):
+            self.assertEqual(res.returncode, 2, f"{what}: {res.stdout!r} {res.stderr!r}")
+            self.assertEqual(res.stdout, "", f"{what} printed a verdict")
+            self.assertNotIn("Traceback", res.stderr)
+            self.assertEqual(self._action_logs()[-1]["outcome"], log_outcome, what)
+
+        for behavior in ("http500", "badjson"):
+            _StubHandler.behavior = behavior
+            assert_closed(self._triage(["SIGNAL_REAL"]), behavior, "error")
+        _StubHandler.behavior = "slow"
+        assert_closed(self._triage(["SIGNAL_REAL"], None, None, "--timeout", "0.05"), "timeout", "error")
+        _StubHandler.behavior = "ok"
+        env_nokey = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_DISABLE_OP": "1"}
+        res = self._triage(["x"], None, env_nokey)
+        assert_closed(res, "no key", "error")
+        self.assertIn("missing OPENROUTER_API_KEY", self._action_logs()[-1]["error"])
+
+        # Bad input is refused as invalid-arg, and the model is never asked
+        before = len(_StubHandler.requests_seen)
+        assert_closed(self._run("triage", stdin_text="{not json"), "not json", "invalid-arg")
+        assert_closed(self._run("triage", stdin_text="[]"), "not an object", "invalid-arg")
+        assert_closed(self._run("triage", stdin_text=json.dumps({"agentCheckErrors": 1})), "missing counts", "invalid-arg")
+        assert_closed(self._triage([], {"crashedRuns": -1}), "negative count", "invalid-arg")
+        assert_closed(self._triage([], {"traceErrors": True}), "boolean count", "invalid-arg")
+        assert_closed(self._run("triage", stdin_text=json.dumps({"agentCheckErrors": 0, "workflowFailures": 0, "crashedRuns": 0, "traceErrors": 0, "details": [1]})), "details not strings", "invalid-arg")
+        assert_closed(self._triage(["x"], None, None, "--model", "openai/gpt-5"), "unapproved model", "invalid-arg")
+        self.assertEqual(len(_StubHandler.requests_seen), before)
 
     def test_vouch_is_no_longer_an_agent_check_command_and_an_old_kill_switch_still_holds(self):
         # --help lists claim-check (not vouch) in its top-level description

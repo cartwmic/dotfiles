@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Black-box and runtime-contract tests for native ~/.t3/workflows/ (M3, M4, M6, F1.2).
+"""Black-box and runtime-contract tests for native ~/.t3/workflows/ (M3, M4, M6, F1.2, F1.3).
 
 The workflows run against a strict stand-in for the T3 runtime (the PRELUDE below). It follows the rules T3's own loader enforces:
 step() takes an Effect, not a function; agent() takes only the options T3 knows; an agent that continues a `thread` may not also name
@@ -72,6 +72,31 @@ process.env.SEAT_MODELS_PATH = modelsPath;
 process.env.STEWARD_THREADS_PATH = path.join(tmpRoot, 'steward-threads.json');
 process.on('exit', () => { try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {} });
 
+// watchdog-hourly reads the T3 server, its trace and agent-check, and calls the triage helper. Every scenario gets stand-ins for all of them,
+// so no run touches the real `t3`, the real trace or OpenRouter. A scenario changes a stand-in by setting the env var again.
+const binDir = path.join(tmpRoot, 'bin');
+fs.mkdirSync(binDir, { recursive: true });
+const triageCalls = path.join(tmpRoot, 'triage-calls.log');
+const triageInput = path.join(tmpRoot, 'triage-input.json');
+const agentCheckCalls = path.join(tmpRoot, 'agent-check-calls.log');
+const verdictFile = path.join(tmpRoot, 'verdict.json');
+const t3ListFile = path.join(tmpRoot, 't3-list.txt');
+const tracePath = path.join(tmpRoot, 'server.trace.ndjson');
+function fakeBin(name, body) {
+  const f = path.join(binDir, name + '-' + Math.random().toString(36).slice(2, 8));
+  fs.writeFileSync(f, '#!/bin/sh\n' + body + '\n', { mode: 0o755 });
+  return f;
+}
+const okVerdict = { severity: 'warn', summary: 'TRIAGE-SUMMARY-SENTINEL', recommended_action: 'investigate' };
+fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
+const triageOk = () => fakeBin('triage', `echo "$@" >> '${triageCalls}'\ncat > '${triageInput}'\ncat '${verdictFile}'`);
+fs.writeFileSync(t3ListFile, '');
+process.env.WATCHDOG_T3_LIST_FILE = t3ListFile;
+process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
+process.env.WATCHDOG_TRACE_PATH = tracePath;
+process.env.WATCHDOG_TRIAGE_BIN = triageOk();
+process.env.WATCHDOG_AGENT_CHECK_BIN = fakeBin('agent-check', `echo "$@" >> '${agentCheckCalls}'`);
+
 const Option = {
   some: (value) => ({ _tag: 'Some', value }),
   none: () => ({ _tag: 'None' }),
@@ -105,6 +130,7 @@ let inStep = false;
 const registered = [];
 const agentCalls = [];
 const stepNames = [];
+const asks = [];
 let seenSteps = new Set();
 let seenAgents = new Set();
 // Scripted by each scenario: what an agent replies, whether one fails, how an ask is answered, which saved threads are gone.
@@ -181,7 +207,7 @@ const T3 = {
     },
     { try: (name, opts) => { checkAgent(name, opts); return mkYieldable(() => runAgent(name, opts)); } },
   ),
-  ask: (_name, _opts) => mkYieldable(() => Option.some({ choice: script.answer(_name) })),
+  ask: (_name, _opts) => mkYieldable(() => { asks.push({ name: _name, opts: _opts }); return Option.some({ choice: script.answer(_name) }); }),
   daily: (t, o) => (o === undefined ? { kind: 'daily', t } : { kind: 'daily', t, o }),
   every: (i) => ({ kind: 'every', i }),
   pullRequests: {
@@ -519,6 +545,183 @@ if (disabled.result.outcome !== 'skipped-disabled' || disabled.calls.length !== 
 console.log(JSON.stringify({ ok: true, names, triggers: Object.fromEntries(registered.filter((w) => names.includes(w.name)).map((w) => [w.name, w.opts.triggers])) }));
 """
 
+WATCHDOG = r"""
+const WD = 'watchdog-hourly';
+const opsDir = path.join(tmpState, 'agent-ops');
+const wfLog = path.join(opsDir, 'workflows.jsonl');
+const acLog = path.join(opsDir, 'agent-check.jsonl');
+const iso = (msAgo) => new Date(Date.now() - msAgo).toISOString();
+const HOUR = 3_600_000;
+const writeJsonl = (file, rows) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n'); };
+const nano = (msAgo) => String(BigInt(Date.now() - msAgo) * 1000000n);
+const calls = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean) : []);
+const wdRows = () => logRows().filter((r) => r.workflow === WD);
+const scans = () => wdRows().filter((r) => r.action === 'watchdog-scan');
+
+function reset() {
+  for (const f of [wfLog, acLog, tracePath, triageCalls, triageInput, agentCheckCalls]) fs.rmSync(f, { force: true });
+  fs.writeFileSync(t3ListFile, '');
+  process.env.WATCHDOG_T3_LIST_FILE = t3ListFile;
+  process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
+  process.env.WATCHDOG_TRIAGE_BIN = triageOk();
+  fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
+  asks.length = 0;
+  script.answer = () => 'ack';
+}
+// The invariant: with a candidate the watchdog never says "healthy", in what it returns or in what it logs.
+function neverHealthy(what, r) {
+  if (r.result.outcome === 'healthy' || !String(r.result.outcome).startsWith('alerted:')) fail(`${what}: expected an alert, got ${JSON.stringify(r.result)}`);
+  if (wdRows().some((row) => row.outcome === 'healthy')) fail(`${what}: logged healthy: ${JSON.stringify(wdRows())}`);
+  if (r.result.candidateCount <= 0) fail(`${what}: candidateCount ${r.result.candidateCount}`);
+  if (r.calls.length !== 0) fail(`${what}: the watchdog started an agent: ${JSON.stringify(r.calls.map((c) => c.name))}`);
+}
+
+// 1. A quiet hour: the scan is logged, no model is called, no question is asked, and the outcome is healthy.
+reset();
+writeJsonl(acLog, [1, 2, 3, 4].map(() => ({ utc: iso(60_000), action: 'stop', outcome: 'error-let-through' })));
+writeJsonl(wfLog, [
+  { utc: iso(2 * HOUR), workflow: 'change', outcome: 'turn-failed' },
+  { utc: iso(3 * HOUR), workflow: 'change', outcome: 'refused-bar' },
+]);
+fs.writeFileSync(tracePath, JSON.stringify({ name: 'old', level: 'error', endTimeUnixNano: nano(2 * HOUR) }) + '\n' + JSON.stringify({ name: 'ok-span', endTimeUnixNano: nano(1000), exit: { _tag: 'Success' } }) + '\n');
+fs.writeFileSync(t3ListFile, ['a1  completed  change  change x', 'b2  running  watchdog-hourly  watchdog-hourly t', 'c3  waiting  steward-budget  steward-budget y', 'd4  cancelled  steward-email  steward-email z'].join('\n') + '\n');
+// (the error rows above are 4 recent agent-check errors: below the threshold of 5, and failures and trace errors older than the window)
+const quiet = run(WD, {});
+same(quiet.result, { outcome: 'healthy', errorsLastHour: 4, candidateCount: 0, triage: 'skipped' }, 'quiet hour result');
+same(calls(triageCalls), [], 'quiet hour model calls');
+same(asks.map((a) => a.name), [], 'quiet hour questions');
+same(quiet.calls.length, 0, 'quiet hour agent calls');
+const quietScan = scans();
+same(quietScan.length, 1, 'quiet hour scan rows');
+for (const [k, v] of Object.entries({ outcome: 'quiet', agentCheckErrors: 4, workflowFailures: 0, crashedRuns: 0, traceErrors: 0, candidateCount: 0 })) same(quietScan[0][k], v, `quiet scan row ${k}`);
+if (!wdRows().some((r) => r.action === 'scheduled-run' && r.outcome === 'healthy')) fail('quiet hour did not log healthy');
+// its own rows (the scan and the healthy line) never count as failures on the next run
+same(run(WD, {}).result.outcome, 'healthy', 'second quiet hour');
+
+// 2. A paused or failed T3 run: the scan is on disk before the question is asked, triage runs once, the outcome is an alert.
+for (const status of ['paused', 'failed']) {
+  reset();
+  fs.writeFileSync(t3ListFile, `a1b2c3d4e5f6  completed  change  change fine\nf0e1d2c3b4a5  ${status}  change  change f1-3-run  agent implement\n`);
+  let seenAtAsk;
+  script.answer = () => { seenAtAsk = scans().map((r) => ({ outcome: r.outcome, crashedRuns: r.crashedRuns, candidateCount: r.candidateCount })); return 'ack'; };
+  const r = run(WD, {});
+  neverHealthy(`${status} run`, r);
+  same(r.result.outcome, 'alerted:ack', `${status} outcome`);
+  same(seenAtAsk, [{ outcome: 'candidates', crashedRuns: 1, candidateCount: 1 }], `${status}: scan rows on disk when the question was asked`);
+  same(calls(triageCalls), ['triage'], `${status}: triage calls`);
+  const sent = JSON.parse(fs.readFileSync(triageInput, 'utf8'));
+  same([sent.agentCheckErrors, sent.workflowFailures, sent.crashedRuns, sent.traceErrors], [0, 0, 1, 0], `${status}: counts sent to triage`);
+  if (!sent.details.some((d) => d.includes('f0e1d2c3') && d.includes(status))) fail(`${status}: triage got no detail naming the run: ${JSON.stringify(sent.details)}`);
+  same(asks.map((a) => a.name), ['watchdog-alert'], `${status}: questions`);
+  if (!asks[0].opts.title.includes('TRIAGE-SUMMARY-SENTINEL') || !asks[0].opts.title.includes('warn')) fail(`${status}: the question does not carry the triage verdict: ${asks[0].opts.title}`);
+  same(asks[0].opts.choices.map((c) => c.value), ['ack', 'investigate', 'disable-all'], `${status}: choices`);
+  same(asks[0].opts.choices.find((c) => c.value === 'investigate').requireReason, true, `${status}: investigate needs a reason`);
+  same(r.result.triage, 'ok', `${status}: triage result`);
+  const done = wdRows().find((row) => row.outcome === 'alerted:ack');
+  if (!done || done.triageOk !== true || done.candidateCount !== 1) fail(`${status}: alert row: ${JSON.stringify(done)}`);
+}
+
+// 3. `t3 workflow list` itself failing is a crash: fail closed, never healthy.
+for (const [what, bin] of Object.entries({ 'exits non-zero': fakeBin('t3-bad', 'echo boom >&2; exit 3'), 'is missing': '/nonexistent/t3' })) {
+  reset();
+  process.env.WATCHDOG_T3_LIST_FILE = '';
+  process.env.WATCHDOG_T3_BIN = bin;
+  const r = run(WD, {});
+  neverHealthy(`t3 list ${what}`, r);
+  same(scans()[0].crashedRuns, 1, `t3 list ${what}: crashedRuns`);
+  same(calls(triageCalls), ['triage'], `t3 list ${what}: triage calls`);
+}
+// ...and the real command path works when it succeeds: the real arguments reach the binary, and a paused run in its output is found
+reset();
+process.env.WATCHDOG_T3_LIST_FILE = '';
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-good', '[ "$1" = workflow ] && [ "$2" = list ] || exit 9\necho "aa11bb22cc33  paused  vouch  vouch run-1"');
+const viaBin = run(WD, {});
+neverHealthy('t3 list via binary', viaBin);
+same(scans()[0].crashedRuns, 1, 't3 list via binary: crashedRuns');
+reset();
+process.env.WATCHDOG_T3_LIST_FILE = '';
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-clean2', '[ "$1" = workflow ] && [ "$2" = list ] || exit 9\necho "aa11bb22cc33  completed  vouch  vouch run-1"');
+same(run(WD, {}).result.outcome, 'healthy', 'a clean t3 list through the binary is healthy');
+
+// 4. Failures the workflows logged themselves, inside the window, each trigger triage and an alert.
+for (const outcome of ['turn-failed', 'worktree-failed', 'config-failed', 'verify-failed', 'notify-failed', 'review-failed', 'threads-file-corrupt', 'refused-open-door']) {
+  reset();
+  writeJsonl(wfLog, [{ utc: iso(10 * 60_000), workflow: 'steward-alert', outcome }]);
+  const r = run(WD, {});
+  neverHealthy(outcome, r);
+  same([scans()[0].workflowFailures, scans()[0].candidateCount], [1, 1], `${outcome}: scan counts`);
+  same(calls(triageCalls), ['triage'], `${outcome}: triage calls`);
+}
+
+// 5. Five recent agent-check errors (both error outcomes) are candidates
+reset();
+writeJsonl(acLog, [...Array(3)].map(() => ({ utc: iso(1000), outcome: 'error' })).concat([...Array(2)].map(() => ({ utc: iso(1000), outcome: 'error-let-through' }))));
+const spike = run(WD, {});
+neverHealthy('agent-check error spike', spike);
+same(spike.result.errorsLastHour, 5, 'agent-check errors counted');
+
+// 6. A fatal, error or unhandled marker in the server trace, inside the window
+for (const [what, rec] of Object.entries({
+  'level error': { name: 'x', level: 'error', endTimeUnixNano: nano(1000) },
+  'level fatal': { name: 'x', level: 'fatal', startTimeUnixNano: nano(1000) },
+  'unhandled rejection': { name: 'UnhandledPromiseRejection', utc: iso(1000) },
+  'uncaught exception': { name: 'uncaughtException', timestamp: iso(1000) },
+})) {
+  reset();
+  fs.writeFileSync(tracePath, JSON.stringify({ name: 'fine', endTimeUnixNano: nano(500) }) + '\n' + JSON.stringify(rec) + '\n');
+  const r = run(WD, {});
+  neverHealthy(`trace ${what}`, r);
+  same([scans()[0].traceErrors, scans()[0].candidateCount], [1, 1], `trace ${what}: scan counts`);
+}
+
+// 7. Triage that fails (non-zero exit, no JSON, unusable verdict) fails closed: still an alert from the deterministic summary, never healthy.
+for (const [what, body] of Object.entries({
+  'exits 1': `echo "$@" >> '${triageCalls}'\ncat > /dev/null\necho nope >&2\nexit 1`,
+  'prints invalid JSON': `echo "$@" >> '${triageCalls}'\ncat > /dev/null\necho '{not json'`,
+  'prints an unknown severity': `echo "$@" >> '${triageCalls}'\ncat > /dev/null\necho '{"severity":"fine","summary":"all good","recommended_action":"ack"}'`,
+  'prints an unknown action': `echo "$@" >> '${triageCalls}'\ncat > /dev/null\necho '{"severity":"info","summary":"s","recommended_action":"reboot"}'`,
+  'prints an empty summary': `echo "$@" >> '${triageCalls}'\ncat > /dev/null\necho '{"severity":"info","summary":" ","recommended_action":"ack"}'`,
+  'is missing': null,
+})) {
+  reset();
+  process.env.WATCHDOG_TRIAGE_BIN = body === null ? '/nonexistent/triage' : fakeBin('triage-bad', body);
+  writeJsonl(wfLog, [{ utc: iso(1000), workflow: 'change', outcome: 'worktree-failed' }]);
+  const r = run(WD, {});
+  neverHealthy(`triage ${what}`, r);
+  same(r.result.triage, 'failed', `triage ${what}: triage result`);
+  if (!asks[0].opts.title.includes('1 workflow failures in the last hour') || !asks[0].opts.title.includes('triage unavailable')) fail(`triage ${what}: the question lost the deterministic summary: ${asks[0].opts.title}`);
+  const done = wdRows().find((row) => row.outcome === 'alerted:ack');
+  if (!done || done.triageOk !== false || !done.triageError) fail(`triage ${what}: alert row: ${JSON.stringify(done)}`);
+}
+
+// 8. disable-all runs `agent-check mode all off`; if that fails the alert is still logged and says so
+reset();
+script.answer = () => 'disable-all';
+writeJsonl(wfLog, [{ utc: iso(1000), workflow: 'change', outcome: 'turn-failed' }]);
+const off = run(WD, {});
+same(off.result.outcome, 'alerted:disable-all', 'disable-all outcome');
+same(calls(agentCheckCalls), ['mode all off'], 'disable-all runs agent-check mode all off');
+same(wdRows().find((row) => row.outcome === 'alerted:disable-all').disableOk, true, 'disable-all row');
+reset();
+script.answer = () => 'disable-all';
+process.env.WATCHDOG_AGENT_CHECK_BIN = '/nonexistent/agent-check';
+writeJsonl(wfLog, [{ utc: iso(1000), workflow: 'change', outcome: 'turn-failed' }]);
+const offFail = run(WD, {});
+same(offFail.result.outcome, 'alerted:disable-all', 'a failed disable-all still ends as an alert');
+const offRow = wdRows().find((row) => row.outcome === 'alerted:disable-all');
+if (offRow.disableOk !== false || !offRow.detail.includes('disable-all failed')) fail(`failed disable-all not logged: ${JSON.stringify(offRow)}`);
+process.env.WATCHDOG_AGENT_CHECK_BIN = fakeBin('agent-check', `echo "$@" >> '${agentCheckCalls}'`);
+
+// 9. Switched off in schedule-approvals.yaml: no scan, no model call
+reset();
+fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), fs.readFileSync(approvalsPath, 'utf8').replace(/(  watchdog-hourly:\n[\s\S]*?enabled:\s*)true/, '$1false'));
+writeJsonl(wfLog, [{ utc: iso(1000), workflow: 'change', outcome: 'turn-failed' }]);
+const disabled = run(WD, {});
+same(disabled.result.outcome, 'skipped-disabled', 'a disabled watchdog');
+same([scans().length, calls(triageCalls).length, asks.length], [0, 0, 0], 'a disabled watchdog scans, triages and asks nothing');
+console.log(JSON.stringify({ ok: true }));
+"""
+
 
 def run_harness(scenario, body, models=MODELS, extra=()):
     node = shutil.which("node")
@@ -598,6 +801,14 @@ class T3WorkflowsTests(unittest.TestCase):
         for name, trigger in EXPECTED_STEWARDS.items():
             self.assertEqual(data["triggers"][name], [trigger], name)
         self.assertEqual(data["triggers"]["watchdog-hourly"], [{"kind": "every", "i": "1 hour"}])
+
+    def test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates(self):
+        run_harness("watchdog", WATCHDOG)
+
+    def test_watchdog_hardcodes_no_decision_model(self):
+        # The triage helper picks its own model (agent-check's default); the workflow names none and gives no --model.
+        source = workflow_source("stewards.ts")
+        self.assertNotRegex(source, r"liquid/|nace-ai|baseten|--model")
 
     def test_approvals_list_exactly_the_stewards_and_the_watchdog_all_enabled(self):
         text = APPROVALS.read_text(encoding="utf-8")

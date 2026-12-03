@@ -218,8 +218,8 @@ test("filterModels and buildAllowedModels: drop others, stub missing exact ids",
 const LIVE_LIST = {
 	data: [
 		{
-			id: "liquid/d1-ultra",
-			name: "LiquidAI: d1-ultra",
+			id: "liquid/d1.3-ultra",
+			name: "LiquidAI: d1.3-ultra",
 			context_length: 32768,
 			architecture: { input_modalities: ["text", "image"], output_modalities: ["decisions"] },
 			pricing: { prompt: "0.000000042", completion: "0", input_cache_read: "0.000000042" },
@@ -244,15 +244,15 @@ const LIVE_LIST = {
 
 test("buildAllowedModels: allowed live decision model registers as a classifier; chat and unknown ids do not", () => {
 	const decisions = parseDecisionModels(LIVE_LIST);
-	assert.deepEqual(decisions.map((m) => m.id), ["liquid/d1-ultra", "typesafe/jev-1.13"]);
+	assert.deepEqual(decisions.map((m) => m.id), ["liquid/d1.3-ultra", "typesafe/jev-1.13"]);
 	const builtinJev = { ...decisions[1]!, name: "Builtin Jev", contextWindow: 64000 };
 	const catalog = mergeClassifierCatalog([model("z-ai/glm-5.3-flash")], [builtinJev, ...decisions]);
-	const built = buildAllowedModels(catalog, ["liquid/d1-ultra", "typesafe/jev-1.13", "z-ai/glm-5.3-flash", "acme/unknown"]);
+	const built = buildAllowedModels(catalog, ["liquid/d1.3-ultra", "typesafe/jev-1.13", "z-ai/glm-5.3-flash", "acme/unknown"]);
 	const byId = new Map(built.map((m) => [m.id, m]));
-	assert.deepEqual(byId.get("liquid/d1-ultra"), {
+	assert.deepEqual(byId.get("liquid/d1.3-ultra"), {
 		type: "classifier",
-		id: "liquid/d1-ultra",
-		name: "LiquidAI: d1-ultra",
+		id: "liquid/d1.3-ultra",
+		name: "LiquidAI: d1.3-ultra",
 		api: "typesafe-system-one",
 		baseUrl: "https://openrouter.ai/api/v1",
 		input: ["text"],
@@ -458,8 +458,8 @@ test("fetchOpenRouterModels: caches, skips plus variants, throws on HTTP error",
 	}) as unknown as typeof fetch;
 	await fetchOpenRouterModels({ fetch: fetchLive, now: () => 1 });
 	assert.match(url, /\/models\?output_modalities=text,decisions$/);
-	assert.deepEqual(getCachedDecisionModels().map((m) => m.id), ["liquid/d1-ultra", "typesafe/jev-1.13"]);
-	assert.ok(getCachedPickerModels().some((m) => m.id === "liquid/d1-ultra"));
+	assert.deepEqual(getCachedDecisionModels().map((m) => m.id), ["liquid/d1.3-ultra", "typesafe/jev-1.13"]);
+	assert.ok(getCachedPickerModels().some((m) => m.id === "liquid/d1.3-ultra"));
 
 	resetPickerCache();
 	assert.deepEqual(getCachedDecisionModels(), []);

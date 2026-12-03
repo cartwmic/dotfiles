@@ -1,4 +1,4 @@
-// Native T3 workflows: 6 standing stewards, each on its own durable T3 thread, + 1 deterministic hourly watchdog (M4, F1.2).
+// Native T3 workflows: 6 standing stewards, each on its own durable T3 thread, + 1 crash-aware hourly watchdog (M4, F1.2, F1.3).
 // The scout model comes from seats/models.json. Every workflow checks ~/.config/agent-harness/schedule-approvals.yaml inside a journaled step (one-line kill switch).
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -47,7 +47,8 @@ function isScheduleEnabled(name: string): boolean {
   }
 }
 
-function appendWorkflowLog(name: string, outcome: string, detail = ""): void {
+// The one writer of workflows.jsonl. `extra` adds fields to the row and may name a different `action` (the watchdog logs its scans as "watchdog-scan").
+function appendWorkflowLog(name: string, outcome: string, detail = "", extra: Record<string, unknown> = {}): void {
   fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
   fs.appendFileSync(
     LOG_PATH,
@@ -57,6 +58,7 @@ function appendWorkflowLog(name: string, outcome: string, detail = ""): void {
       action: "scheduled-run",
       outcome,
       detail: detail.slice(0, 240),
+      ...extra,
     }) + "\n",
     "utf8",
   );
@@ -275,13 +277,197 @@ for (const spec of STEWARDS) {
   );
 }
 
-// Deterministic hourly watchdog: zero model calls unless a threshold is breached.
+
+// ---- watchdog-hourly: crash-aware, deterministic scan first, cheap semantic triage only when something fired (F1.3) ----
+
+// One hour, plus two minutes of overlap: the hourly trigger drifts by seconds, and a failure logged in the gap between two scans must not be missed.
+const WATCHDOG_WINDOW_MS = 3_600_000 + 120_000;
+const AGENT_CHECK_ERROR_THRESHOLD = 5;
+const WORKFLOW_FAILURE_OUTCOMES = ["config-failed", "turn-failed", "verify-failed", "worktree-failed", "notify-failed", "review-failed", "threads-file-corrupt"];
+const TRACE_CRASH_MARKER = /"level"\s*:\s*"(?:fatal|error)"|UnhandledPromiseRejection|uncaughtException/;
+const TRIAGE_SEVERITIES = ["info", "warn", "critical"];
+const TRIAGE_ACTIONS = ["ack", "investigate", "disable-all", "upgrade-model"];
+const MAX_DETAIL_LINES = 20;
+
+interface Candidates {
+  agentCheckErrors: number;
+  workflowFailures: number;
+  crashedRuns: number;
+  traceErrors: number;
+  details: string[];
+}
+
+// Every path and command can be replaced by an env var, so tests run the whole watchdog without the real T3 server, trace or OpenRouter.
+function watchdogPaths() {
+  const agentCheckBin = process.env.WATCHDOG_AGENT_CHECK_BIN || path.join(os.homedir(), ".local/bin/agent-check");
+  return {
+    agentCheckLog: path.join(path.dirname(LOG_PATH), "agent-check.jsonl"),
+    t3Bin: process.env.WATCHDOG_T3_BIN || path.join(os.homedir(), ".local/bin/t3"),
+    t3ListFile: process.env.WATCHDOG_T3_LIST_FILE || "",
+    tracePath: process.env.WATCHDOG_TRACE_PATH || path.join(os.homedir(), ".t3/userdata/logs/server.trace.ndjson"),
+    agentCheckBin,
+    triageBin: process.env.WATCHDOG_TRIAGE_BIN || agentCheckBin,
+  };
+}
+
+// The number that decides between "healthy" and an alert. It is the only place that decides it.
+function candidateCountOf(c: Candidates): number {
+  return (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.workflowFailures + c.crashedRuns + c.traceErrors;
+}
+
+function readLines(file: string): string[] {
+  return fs.readFileSync(file, "utf8").split("\n").filter((line) => line.trim());
+}
+
+// A JSONL row's time in ms, or NaN.
+function rowTime(row: Record<string, unknown>): number {
+  return Date.parse(String(row.utc ?? ""));
+}
+
+function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string): { count: number; details: string[] } {
+  let count = 0;
+  const details: string[] = [];
+  for (const line of readLines(file)) {
+    let row: Record<string, unknown>;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue; // a half-written or foreign line is not a failure row
+    }
+    if (rowTime(row) >= cutoff && isCandidate(row)) {
+      count += 1;
+      details.push(describe(row));
+    }
+  }
+  return { count, details };
+}
+
+// A trace line's time in ms: T3's spans carry nanosecond timestamps; a plain ISO `utc`/`timestamp` is accepted too.
+function traceTime(row: Record<string, unknown>): number {
+  const nano = row.endTimeUnixNano ?? row.startTimeUnixNano;
+  if (typeof nano === "string" || typeof nano === "number") {
+    try {
+      return Number(BigInt(nano) / 1_000_000n);
+    } catch {
+      return Number.NaN;
+    }
+  }
+  return Date.parse(String(row.utc ?? row.timestamp ?? row.time ?? ""));
+}
+
+// Scans the four sources. Nothing throws: a source that cannot be read is itself a crash of the watchdog's own check, so it counts as one (fail closed).
+function scanCandidates(now: number): Candidates {
+  const p = watchdogPaths();
+  const cutoff = now - WATCHDOG_WINDOW_MS;
+  const found: Candidates = { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, traceErrors: 0, details: [] };
+  const crash = (what: string, err: unknown) => {
+    found.crashedRuns += 1;
+    found.details.push(`${what}: ${String((err as Error).message ?? err).split("\n")[0]}`);
+  };
+
+  // 1. agent-check errors
+  try {
+    if (fs.existsSync(p.agentCheckLog)) {
+      const r = scanJsonl(p.agentCheckLog, cutoff, (row) => row.outcome === "error" || row.outcome === "error-let-through", (row) => `agent-check ${row.action ?? "?"} ${row.rule ?? ""} ${row.outcome}`.replace(/\s+/g, " ").trim());
+      found.agentCheckErrors = r.count;
+      // Below the threshold they are noise: counted and logged, not shown.
+      if (r.count >= AGENT_CHECK_ERROR_THRESHOLD) found.details.push(`${r.count} agent-check errors, e.g. ${r.details[0]}`);
+    }
+  } catch (err) {
+    crash("cannot read agent-check.jsonl", err);
+  }
+
+  // 2. failures the workflows logged themselves
+  try {
+    if (fs.existsSync(LOG_PATH)) {
+      const r = scanJsonl(
+        LOG_PATH,
+        cutoff,
+        (row) => typeof row.outcome === "string" && (WORKFLOW_FAILURE_OUTCOMES.includes(row.outcome) || row.outcome.startsWith("refused-")),
+        (row) => `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`,
+      );
+      found.workflowFailures = r.count;
+      found.details.push(...r.details);
+    }
+  } catch (err) {
+    crash("cannot read workflows.jsonl", err);
+  }
+
+  // 3. live T3 workflow runs: a paused or failed run is waiting for the owner. If the list itself cannot be had, that is a crash.
+  try {
+    const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : execFileSync(p.t3Bin, ["workflow", "list"], { timeout: 5_000, encoding: "utf8" });
+    for (const line of text.split("\n")) {
+      const [id, status, name] = line.trim().split(/\s+/);
+      if (id && (status === "paused" || status === "failed")) {
+        found.crashedRuns += 1;
+        found.details.push(`run ${name ?? "?"} ${id.slice(0, 8)} is ${status}`);
+      }
+    }
+  } catch (err) {
+    crash("`t3 workflow list` failed", err);
+  }
+
+  // 4. the T3 server's own trace, when there is one
+  try {
+    if (fs.existsSync(p.tracePath)) {
+      for (const line of readLines(p.tracePath)) {
+        if (!TRACE_CRASH_MARKER.test(line)) continue;
+        let row: Record<string, unknown>;
+        try {
+          row = JSON.parse(line);
+        } catch {
+          continue; // no time, so it cannot be placed in the window
+        }
+        if (traceTime(row) >= cutoff) {
+          found.traceErrors += 1;
+          if (found.traceErrors === 1) found.details.push(`server trace: ${String(row.name ?? line.slice(0, 80))}`);
+        }
+      }
+    }
+  } catch (err) {
+    crash("cannot read server.trace.ndjson", err);
+  }
+  return found;
+}
+
+function summarizeCandidates(c: Candidates): string {
+  const parts = [
+    c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? `${c.agentCheckErrors} agent-check errors` : "",
+    c.workflowFailures ? `${c.workflowFailures} workflow failures` : "",
+    c.crashedRuns ? `${c.crashedRuns} paused or crashed runs` : "",
+    c.traceErrors ? `${c.traceErrors} server trace errors` : "",
+  ].filter(Boolean);
+  return `${parts.join(", ")} in the last hour`;
+}
+
+// Asks the triage helper (a small decision-model call) what the signals mean. Any failure is a result, never a throw, and never reads as healthy.
+function runTriage(c: Candidates): { ok: boolean; severity: string; summary: string; action: string; detail: string } {
+  const failed = (detail: string) => ({ ok: false, severity: "", summary: "", action: "", detail: detail.slice(0, 240) });
+  try {
+    const { triageBin } = watchdogPaths();
+    const out = execFileSync(triageBin, ["triage"], {
+      input: JSON.stringify({ ...c, details: c.details.slice(0, MAX_DETAIL_LINES) }),
+      timeout: 30_000,
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const verdict = JSON.parse(out);
+    if (!TRIAGE_SEVERITIES.includes(verdict?.severity) || !TRIAGE_ACTIONS.includes(verdict?.recommended_action) || typeof verdict?.summary !== "string" || !verdict.summary.trim()) {
+      return failed("triage returned an unusable verdict");
+    }
+    return { ok: true, severity: verdict.severity, summary: verdict.summary.trim(), action: verdict.recommended_action, detail: "" };
+  } catch (err) {
+    return failed(`triage failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
+  }
+}
+
+// Crash-aware hourly watchdog. Zero model calls when the deterministic scan finds nothing; the scan is always logged before anything can pause the run.
 workflow(
   "watchdog-hourly",
   {
     version: 1,
     payload: Schema.Struct({}),
-    returns: Schema.Struct({ outcome: Schema.String, errorsLastHour: Schema.Number }),
+    returns: Schema.Struct({ outcome: Schema.String, errorsLastHour: Schema.Number, candidateCount: Schema.Number, triage: Schema.String }),
     triggers: [every("1 hour")],
   },
   Effect.fn(function* () {
@@ -291,72 +477,111 @@ workflow(
         returns: Schema.Struct({
           enabled: Schema.Boolean,
           errorsLastHour: Schema.Number,
+          workflowFailures: Schema.Number,
+          crashedRuns: Schema.Number,
+          traceErrors: Schema.Number,
+          candidateCount: Schema.Number,
+          details: Schema.String,
         }),
       },
       Effect.gen(function* () {
         if (!isScheduleEnabled("watchdog-hourly")) {
           appendWorkflowLog("watchdog-hourly", "skipped-disabled");
-          return { enabled: false, errorsLastHour: 0 };
+          return { enabled: false, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, traceErrors: 0, candidateCount: 0, details: "" };
         }
-        const cutoff = Date.now() - 3_600_000;
-        const logFile = path.join(path.dirname(LOG_PATH), "agent-check.jsonl");
-        let errors = 0;
-        if (fs.existsSync(logFile)) {
-          for (const line of fs.readFileSync(logFile, "utf8").split("\n")) {
-            if (!line.trim()) continue;
-            try {
-              const row = JSON.parse(line);
-              const ts = Date.parse(row.utc || "");
-              if (ts >= cutoff && (row.outcome === "error-let-through" || row.outcome === "error")) {
-                errors += 1;
-              }
-            } catch {
-              // ignore malformed lines
-            }
-          }
-        }
-        return { enabled: true, errorsLastHour: errors };
+        const found = scanCandidates(Date.now());
+        const candidateCount = candidateCountOf(found);
+        // Logged here, inside the scan, so a run that later pauses or waits on a question has still left its record.
+        appendWorkflowLog("watchdog-hourly", candidateCount > 0 ? "candidates" : "quiet", found.details.join("; "), {
+          action: "watchdog-scan",
+          agentCheckErrors: found.agentCheckErrors,
+          workflowFailures: found.workflowFailures,
+          crashedRuns: found.crashedRuns,
+          traceErrors: found.traceErrors,
+          candidateCount,
+        });
+        return {
+          enabled: true,
+          errorsLastHour: found.agentCheckErrors,
+          workflowFailures: found.workflowFailures,
+          crashedRuns: found.crashedRuns,
+          traceErrors: found.traceErrors,
+          candidateCount,
+          details: found.details.join("\n"),
+        };
       }),
     );
 
     if (!check.enabled) {
-      return { outcome: "skipped-disabled", errorsLastHour: 0 };
+      return { outcome: "skipped-disabled", errorsLastHour: 0, candidateCount: 0, triage: "skipped" };
     }
 
-    if (check.errorsLastHour >= 5) {
-      const choiceOpt = yield* ask("watchdog-error-spike", {
-        title: `Watchdog: ${check.errorsLastHour} agent-check errors in the last hour`,
-        choices: [
-          { value: "ack", description: "Acknowledge" },
-          { value: "disable-all", description: "Disable all checks (`agent-check mode all off`)" },
-        ],
-      });
-      const choice = Option.isSome(choiceOpt) ? choiceOpt.value.choice : "timeout";
+    if (check.candidateCount === 0) {
       yield* step(
-        "handle-watchdog-choice",
+        "log-healthy",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          if (choice === "disable-all") {
-            const bin = path.join(os.homedir(), ".local/bin/agent-check");
-            if (fs.existsSync(bin)) {
-              execFileSync(bin, ["mode", "all", "off"], { timeout: 5_000 });
-            }
-          }
-          appendWorkflowLog("watchdog-hourly", `alerted:${choice}`, `errors=${check.errorsLastHour}`);
+          appendWorkflowLog("watchdog-hourly", "healthy", `errors=${check.errorsLastHour}`);
           return { ok: true };
         }),
       );
-      return { outcome: `alerted:${choice}`, errorsLastHour: check.errorsLastHour };
+      return { outcome: "healthy", errorsLastHour: check.errorsLastHour, candidateCount: 0, triage: "skipped" };
     }
 
+    const found: Candidates = {
+      agentCheckErrors: check.errorsLastHour,
+      workflowFailures: check.workflowFailures,
+      crashedRuns: check.crashedRuns,
+      traceErrors: check.traceErrors,
+      details: check.details ? check.details.split("\n") : [],
+    };
+    const triage = yield* step(
+      "semantic-triage",
+      { returns: Schema.Struct({ ok: Schema.Boolean, severity: Schema.String, summary: Schema.String, action: Schema.String, detail: Schema.String }) },
+      Effect.gen(function* () {
+        return runTriage(found);
+      }),
+    );
+
+    // On a triage failure the alert keeps the deterministic summary: the candidates never shrink to "healthy".
+    const deterministic = summarizeCandidates(found);
+    const title = triage.ok
+      ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ${triage.summary}`
+      : `Watchdog (triage unavailable): ${deterministic}`;
+    const choiceOpt = yield* ask("watchdog-alert", {
+      title: title.slice(0, 280),
+      choices: [
+        { value: "ack", description: "Acknowledge" },
+        { value: "investigate", description: "Needs follow-up", requireReason: true },
+        { value: "disable-all", description: "Disable all checks (`agent-check mode all off`)" },
+      ],
+    });
+    const choice = Option.isSome(choiceOpt) ? choiceOpt.value.choice : "timeout";
     yield* step(
-      "log-healthy",
+      "handle-watchdog-choice",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        appendWorkflowLog("watchdog-hourly", "healthy", `errors=${check.errorsLastHour}`);
+        let disableDetail = "";
+        let disableOk = true;
+        if (choice === "disable-all") {
+          try {
+            const { agentCheckBin } = watchdogPaths();
+            if (!fs.existsSync(agentCheckBin)) throw new Error(`${agentCheckBin} not found`);
+            execFileSync(agentCheckBin, ["mode", "all", "off"], { timeout: 5_000 });
+          } catch (err) {
+            disableOk = false;
+            disableDetail = ` disable-all failed: ${String((err as Error).message ?? err).split("\n")[0]}`;
+          }
+        }
+        appendWorkflowLog("watchdog-hourly", `alerted:${choice}`, `${deterministic}${disableDetail}`, {
+          candidateCount: check.candidateCount,
+          triageOk: triage.ok,
+          ...(triage.ok ? { triageSeverity: triage.severity, triageAction: triage.action } : { triageError: triage.detail }),
+          ...(choice === "disable-all" ? { disableOk } : {}),
+        });
         return { ok: true };
       }),
     );
-    return { outcome: "healthy", errorsLastHour: check.errorsLastHour };
+    return { outcome: `alerted:${choice}`, errorsLastHour: check.errorsLastHour, candidateCount: check.candidateCount, triage: triage.ok ? "ok" : "failed" };
   }),
 );
