@@ -256,7 +256,7 @@ class PodSpec(unittest.TestCase):
         pod, _ = self.pod()
         c = pod["spec"]["containers"][0]
         self.assertEqual(c["resources"]["requests"], {"cpu": "3", "memory": "6Gi", "ephemeral-storage": "4Gi"})
-        self.assertEqual(c["resources"]["limits"], {"memory": "6Gi", "ephemeral-storage": "12Gi"})
+        self.assertEqual(c["resources"]["limits"], {"memory": "6Gi", "ephemeral-storage": "12Gi", "cpu": "3"})
         env = {e["name"]: e.get("value") for e in c["env"]}
         self.assertEqual((env["CARGO_BUILD_JOBS"], env["RAYON_NUM_THREADS"], env["MAKEFLAGS"]), ("3", "3", "-j3"))
         self.assertEqual(c["image"], DIGEST)
@@ -265,7 +265,7 @@ class PodSpec(unittest.TestCase):
     def test_request_and_limit_render_separately(self):
         pod, _ = self.pod(memory="256Mi", memory_limit="512Mi")
         c = pod["spec"]["containers"][0]
-        self.assertEqual(c["resources"], {"requests": {"cpu": "3", "memory": "256Mi", "ephemeral-storage": "4Gi"}, "limits": {"memory": "512Mi", "ephemeral-storage": "12Gi"}})
+        self.assertEqual(c["resources"], {"requests": {"cpu": "3", "memory": "256Mi", "ephemeral-storage": "4Gi"}, "limits": {"memory": "512Mi", "ephemeral-storage": "12Gi", "cpu": "3"}})
 
     def test_the_pod_asks_for_ephemeral_storage_and_a_profile_can_change_it(self):
         # dotfiles#484: a pod with no request is the first one the kubelet evicts when the node is short on disk, and the scheduler cannot keep it off a full node.
@@ -291,7 +291,7 @@ class PodSpec(unittest.TestCase):
 
     def test_an_ephemeral_storage_limit_is_rendered_when_set(self):
         pod, _ = self.pod(ephemeral="1Gi", ephemeral_limit="2Gi")
-        self.assertEqual(pod["spec"]["containers"][0]["resources"]["limits"], {"memory": "6Gi", "ephemeral-storage": "2Gi"})
+        self.assertEqual(pod["spec"]["containers"][0]["resources"]["limits"], {"memory": "6Gi", "ephemeral-storage": "2Gi", "cpu": "3"})
 
     def test_the_pod_runs_in_the_kgate_priority_class_and_only_on_the_homelab(self):
         # A PriorityClass orders scheduling, preemption and eviction: below every app and system pod (homelab `k8s/kgate/priorityclass.yaml`, -100, preemptionPolicy Never).
@@ -306,22 +306,24 @@ class PodSpec(unittest.TestCase):
         pod, _ = self.pod(priority_class="kgate")
         self.assertEqual(pod["spec"]["priorityClassName"], "kgate")
 
-    def test_a_cpu_limit_is_rendered_only_when_set(self):
-        # no CPU limit by default (docs/kgate.md "Placement"); a profile that sets cpu_limit gets limits.cpu equal to it, a string like the request.
+    def test_the_cpu_limit_defaults_to_the_request_and_a_profile_value_replaces_it(self):
+        # a pod can never use more CPU than the slot it asked for (docs/kgate.md "CPU slots"); a profile that sets cpu_limit gets limits.cpu equal to it, a string like the request.
         pod, _ = self.pod()
-        self.assertEqual(pod["spec"]["containers"][0]["resources"]["limits"], {"memory": "6Gi", "ephemeral-storage": "12Gi"})
-        pod, _ = self.pod(cpu_limit=3)
-        self.assertEqual(pod["spec"]["containers"][0]["resources"]["limits"], {"memory": "6Gi", "ephemeral-storage": "12Gi", "cpu": "3"})
-        self.assertEqual(pod["spec"]["containers"][0]["resources"]["requests"]["cpu"], "3")
+        res = pod["spec"]["containers"][0]["resources"]
+        self.assertEqual(res["limits"], {"memory": "6Gi", "ephemeral-storage": "12Gi", "cpu": "3"})
+        self.assertEqual(res["limits"]["cpu"], res["requests"]["cpu"])
+        pod, _ = self.pod(cpu_limit=5)
+        res = pod["spec"]["containers"][0]["resources"]
+        self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("3", "5"))
 
     def test_default_render_is_byte_identical_to_the_one_before_memory_limit(self):
         # the pins moved once, when every pod gained the compile caches and the worker counts (tuning_env), and again when the compile caches moved from /tmp to /var/tmp (the only change: NODE_COMPILE_CACHE and PYTHONPYCACHEPREFIX); a profile without scratch_tmpfs or tmp_tmpfs still renders no memory volume
-        # sha256 of json.dumps(manifests); re-pinned 2026-12-01 for the G14 becoming pin-only (the weight-100 G14 term goes; an unpinned pod gains the G14 in its required NotIn; the only change), 2026-11-08 for the G14 preference (the only change from the agent-4 overflow render, #263), 2026-11-16 for the 4 h pod bound (the only change: activeDeadlineSeconds 28800 to 14400, dotfiles#479), and 2026-11-16 for the ephemeral-storage request (the only change: requests gain "ephemeral-storage": "4Gi", dotfiles#484), and 2026-11-16 for the default ephemeral-storage limit (the only changes: the request 3Gi to 4Gi, and limits gain "ephemeral-storage": "12Gi"), and 2026-11-16 for the PriorityClass (the only change: the pod spec gains "priorityClassName": "kgate"), and 2026-11-16 for agent-3 (the only change: the NotIn hostname list gains "ubuntu-server-k8s-agent-3", decision #3311), and 2026-11-22 for the agent host pod anti-affinity (the only change: the affinity gains "podAntiAffinity" against app=agent-host in namespace agent-host)
+        # sha256 of json.dumps(manifests); re-pinned 2026-12-03 for the default CPU limit (limits.cpu = the request) and the removal of the agent-host pod anti-affinity (the only two changes), 2026-12-01 for the G14 becoming pin-only (the weight-100 G14 term goes; an unpinned pod gains the G14 in its required NotIn; the only change), 2026-11-08 for the G14 preference (the only change from the agent-4 overflow render, #263), 2026-11-16 for the 4 h pod bound (the only change: activeDeadlineSeconds 28800 to 14400, dotfiles#479), and 2026-11-16 for the ephemeral-storage request (the only change: requests gain "ephemeral-storage": "4Gi", dotfiles#484), and 2026-11-16 for the default ephemeral-storage limit (the only changes: the request 3Gi to 4Gi, and limits gain "ephemeral-storage": "12Gi"), and 2026-11-16 for the PriorityClass (the only change: the pod spec gains "priorityClassName": "kgate"), and 2026-11-16 for agent-3 (the only change: the NotIn hostname list gains "ubuntu-server-k8s-agent-3", decision #3311), and 2026-11-22 for the agent host pod anti-affinity (the only change: the affinity gains "podAntiAffinity" against app=agent-host in namespace agent-host)
         cases = [
-            (K.pod_manifests("kgate-1-2", DIGEST, 3, "6Gi", None, {}, None), "0dd298b41a9c7b0c5d20b750df8533b519b3f1290bc612d199373c809b1e6d06"),
+            (K.pod_manifests("kgate-1-2", DIGEST, 3, "6Gi", None, {}, None), "705d8bdf04c17b75d444cc85dc6c6043bde9f6f2e301ca67be18f2aaa81a7ae0"),
             (K.pod_manifests("kgate-1-2", DIGEST, 2, "1Gi", "ubuntu-server-k8s-agent-1", {"TOK": b"s3cret"}, ("ghcr.io", "u", b"pw")),
-             "fe3e7dcc0524d544466ec17ba067105a3895d637b950d0988e1ffc92bb2b3321"),
-            (K.pod_manifests("kgate-9-9", DIGEST, 1, "512Mi", None, {}, None, 1000), "120fa9231e83c63a30e521045987e9bf22e696ea7e3abb47ffb52fe60a9d606e"),
+             "2a1f503f06c78eeab6ba241b05f188095cef5b88e8917f6dffe071a37ba6aa1e"),
+            (K.pod_manifests("kgate-9-9", DIGEST, 1, "512Mi", None, {}, None, 1000), "006591b64d94eb07a3aea8dc625dd0485923bdafac4c3b5f772ed110dd86a365"),
         ]
         for manifests, want in cases:
             self.assertEqual(hashlib.sha256(json.dumps(manifests).encode()).hexdigest(), want)
@@ -372,13 +374,12 @@ class PodSpec(unittest.TestCase):
             {"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]},
             {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": ["ubuntu-server-k8s-master-1", "mac-mini-worker", "ubuntu-server-k8s-agent-3", "cartwmic-g14-wsl"]}])
 
-    def test_keeps_off_the_live_agent_host_node(self):
-        # required, so a busy agent host node never gets a new job; scoped to the live namespace, so the scratch copy does not block a node; pinned jobs too
+    def test_a_pod_may_share_a_node_with_the_agent_host(self):
+        # the required pod anti-affinity against the agent host (2026-11-22, agent-1 load 82) is gone: each pod's CPU limit equals its request, so it cannot take the host's headroom; pinned jobs too
         for kw in ({}, {"node": "ubuntu-server-k8s-agent-1"}, {"node": G14}):
             pod, _ = self.pod(**kw)
-            self.assertEqual(pod["spec"]["affinity"]["podAntiAffinity"], {"requiredDuringSchedulingIgnoredDuringExecution": [
-                {"labelSelector": {"matchLabels": {"app": "agent-host"}}, "topologyKey": "kubernetes.io/hostname",
-                 "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "agent-host"}}}]})
+            self.assertNotIn("podAntiAffinity", pod["spec"]["affinity"])
+            self.assertNotIn("agent-host", json.dumps(pod))
 
     def test_an_unpinned_pod_waiting_for_room_does_not_block_a_pod_pinned_to_a_pin_only_node(self):
         # blocks() answers "does the wait of `ahead` mean `mine` cannot be placed either"; an unpinned pod can never use the G14, so it does not
@@ -1508,8 +1509,67 @@ class Black(unittest.TestCase):
         self.assertIn({"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": K.DEFAULT_SHM}}, spec["volumes"])
         c = spec["containers"][0]
         self.assertIn({"name": "shm", "mountPath": "/dev/shm"}, c["volumeMounts"])
-        self.assertEqual(c["resources"]["requests"]["memory"], K.plus_mem("1Gi", K.DEFAULT_SHM), "the profile's memory is 1Gi")
-        self.assertEqual(c["resources"]["limits"]["memory"], K.plus_mem("1Gi", K.DEFAULT_SHM))
+        on_top = K.plus_mem(K.plus_mem("1Gi", K.DEFAULT_SHM), "256Mi")   # the profile's memory is 1Gi; the default TMPDIR folder (256Mi at a 1Gi limit) rides on top too
+        self.assertEqual(c["resources"]["requests"]["memory"], on_top)
+        self.assertEqual(c["resources"]["limits"]["memory"], on_top)
+
+    def sent(self):
+        (self.fake / "calls.jsonl").unlink(missing_ok=True)
+        done = self.kgate("--", "true")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        return self.pod_spec_sent(), done
+
+    def test_a_profile_that_sets_no_tmpfs_gets_a_memory_backed_tmpdir_on_top_of_its_memory(self):
+        spec, done = self.sent()
+        self.assertIn({"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": "256Mi"}}, spec["volumes"])
+        c = spec["containers"][0]
+        self.assertIn({"name": "scratch", "mountPath": "/kgate-scratch"}, c["volumeMounts"])
+        self.assertIn({"name": "TMPDIR", "value": "/kgate-scratch"}, c["env"])
+        self.assertNotIn("/tmp", [m["mountPath"] for m in c["volumeMounts"]], "/tmp itself stays on the pod's disk unless the profile asks for tmp_tmpfs")
+        self.assertEqual(c["resources"]["requests"]["memory"], "1536Mi", "1Gi + 256Mi shm + 256Mi TMPDIR folder: the job keeps all of its own 1Gi")
+        self.assertEqual(c["resources"]["limits"]["memory"], "1536Mi")
+        self.assertIn("1536Mi memory request", done.stdout)
+        self.assertEqual(self.records()[-1]["scratch_tmpfs"], "256Mi", "the effective size is in the job record")
+
+    def test_the_default_tmpdir_folder_follows_the_memory_limit_with_a_floor_and_a_cap(self):
+        for limit, want in (("512Mi", "256Mi"), ("1Gi", "256Mi"), ("2Gi", "512Mi"), ("4Gi", "1Gi"), ("16Gi", "1Gi")):
+            self.profile(extra='memory_limit = "%s"' % limit, memory="512Mi")
+            spec, _ = self.sent()
+            self.assertIn({"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": want}}, spec["volumes"], limit)
+            self.assertEqual(self.records()[-1]["scratch_tmpfs"], want, limit)
+
+    def test_an_explicit_scratch_tmpfs_keeps_its_size_and_counts_inside_the_memory_limit_as_before(self):
+        self.profile(extra='scratch_tmpfs = "128Mi"')
+        spec, _ = self.sent()
+        self.assertIn({"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": "128Mi"}}, spec["volumes"])
+        self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], "1280Mi", "1Gi + 256Mi shm and nothing for the explicit folder")
+        self.assertEqual(self.records()[-1]["scratch_tmpfs"], "128Mi")
+
+    def test_a_profile_with_tmp_tmpfs_gets_no_default_tmpdir_folder(self):
+        self.profile(extra='tmp_tmpfs = "256Mi"')
+        spec, _ = self.sent()
+        self.assertEqual([v["name"] for v in spec["volumes"] if "emptyDir" in v and v["emptyDir"].get("medium")], ["tmp", "shm"])
+        self.assertNotIn("TMPDIR", [e["name"] for e in spec["containers"][0]["env"]])
+        self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], "1280Mi")
+        self.assertIsNone(self.records()[-1]["scratch_tmpfs"])
+
+    def test_scratch_tmpfs_false_is_the_way_out_of_the_default(self):
+        self.profile(extra="scratch_tmpfs = false")
+        spec, _ = self.sent()
+        self.assertNotIn("scratch", [v["name"] for v in spec["volumes"]])
+        self.assertNotIn("TMPDIR", [e["name"] for e in spec["containers"][0]["env"]])
+        self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], "1280Mi", "only the shm rides on top")
+        self.assertIsNone(self.records()[-1]["scratch_tmpfs"])
+
+    def test_a_repo_with_no_kgate_toml_gets_the_defaults_too(self):
+        (self.repo / "kgate.toml").unlink()
+        git(self.repo, "rm", "-q", "--cached", "kgate.toml")
+        done = self.kgate("--image", DIGEST, "--", "true")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        spec = self.pod_spec_sent()
+        self.assertIn("scratch", [v["name"] for v in spec["volumes"]])
+        res = spec["containers"][0]["resources"]
+        self.assertEqual(res["limits"]["cpu"], res["requests"]["cpu"])
 
     def test_a_profile_shm_replaces_the_default_in_the_pod_the_client_sends(self):
         self.profile(extra='shm = "512Mi"')
@@ -1517,14 +1577,14 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         spec = self.pod_spec_sent()
         self.assertIn({"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "512Mi"}}, spec["volumes"])
-        self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], "1536Mi")
-        self.assertIn("1536Mi memory request", done.stdout)
+        self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], "1792Mi", "1Gi + 512Mi shm + the 256Mi default TMPDIR folder")
+        self.assertIn("1792Mi memory request", done.stdout)
 
-    def test_a_homelab_cpu_limit_sets_limits_cpu_and_none_leaves_no_cpu_limit(self):
+    def test_a_homelab_cpu_limit_sets_limits_cpu_and_none_defaults_it_to_the_request(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         res = self.pod_spec_sent()["containers"][0]["resources"]
-        self.assertNotIn("cpu", res["limits"])
+        self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("4", "4"), "no profile cpu_limit: the limit is the request, after the round-up to a slot")
         self.profile(extra="cpu_limit = 6")
         (self.fake / "calls.jsonl").unlink()
         done = self.kgate("--", "true")
@@ -1539,7 +1599,7 @@ class Black(unittest.TestCase):
         self.assertNotIn("cpu limit", done.stdout)
         rec = self.records()[-1]
         self.assertEqual(rec["priority_class"], "kgate")
-        self.assertNotIn("cpu_limit", rec)
+        self.assertEqual(rec["cpu_limit"], 4, "the effective limit is recorded even when it defaults")
         self.profile(extra='priority_class = "kgate-first"\ncpu_limit = 5')
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -1880,8 +1940,12 @@ class Black(unittest.TestCase):
         self.assertEqual(self.kgate("--cpu", "3", "--mem", "2Gi", "--", "true").returncode, 0)
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
         c = manifest["items"][-1]["spec"]["containers"][0]
-        self.assertEqual(c["resources"]["limits"], {"memory": K.plus_mem("2Gi", K.DEFAULT_SHM), "ephemeral-storage": "12Gi"})   # the profile's memory and the default /dev/shm
-        self.assertEqual(c["resources"]["requests"], {"cpu": "4", "memory": K.plus_mem("2Gi", K.DEFAULT_SHM), "ephemeral-storage": "4Gi"})   # 3 is raised to the slot
+        self.assertEqual(c["resources"]["limits"], {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"})   # the profile's memory, the default /dev/shm and the default TMPDIR folder
+        self.assertEqual(c["resources"]["requests"], {"cpu": "4", "memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "4Gi"})   # 3 is raised to the slot
+
+    def on_top(self, size, limit):
+        """`size` plus what the pod adds on top of the profile's memory: the default /dev/shm and the default TMPDIR folder (a quarter of `limit`, the memory limit)."""
+        return K.plus_mem(size, K.plus_mem(K.default_scratch(limit), K.DEFAULT_SHM))
 
     def pod_resources(self):
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
@@ -1891,18 +1955,18 @@ class Black(unittest.TestCase):
         self.profile(memory="256Mi", extra='memory_limit = "512Mi"')
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": K.plus_mem("256Mi", K.DEFAULT_SHM), "ephemeral-storage": "4Gi"}, "limits": {"memory": K.plus_mem("512Mi", K.DEFAULT_SHM), "ephemeral-storage": "12Gi"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.on_top("256Mi", "512Mi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("512Mi", "512Mi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
         rec = self.records()[-1]
-        self.assertEqual((rec["mem"], rec["mem_limit"]), ("256Mi", "512Mi"), "the record keeps the profile's figures; the pod adds the /dev/shm")
-        self.assertIn("%s memory request, %s limit" % (K.plus_mem("256Mi", K.DEFAULT_SHM), K.plus_mem("512Mi", K.DEFAULT_SHM)), done.stdout)
+        self.assertEqual((rec["mem"], rec["mem_limit"]), ("256Mi", "512Mi"), "the record keeps the profile's figures; the pod adds the /dev/shm and the TMPDIR folder")
+        self.assertIn("%s memory request, %s limit" % (self.on_top("256Mi", "512Mi"), self.on_top("512Mi", "512Mi")), done.stdout)
 
     def test_without_memory_limit_the_limit_is_the_request(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": K.plus_mem("1Gi", K.DEFAULT_SHM), "ephemeral-storage": "4Gi"}, "limits": {"memory": K.plus_mem("1Gi", K.DEFAULT_SHM), "ephemeral-storage": "12Gi"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.on_top("1Gi", "1Gi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("1Gi", "1Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
         rec = self.records()[-1]
         self.assertEqual((rec["mem"], rec["mem_limit"]), ("1Gi", "1Gi"))
-        self.assertIn("%s memory request, priority class kgate\n" % K.plus_mem("1Gi", K.DEFAULT_SHM), done.stdout)
+        self.assertIn("%s memory request, priority class kgate\n" % self.on_top("1Gi", "1Gi"), done.stdout)
 
     def test_limit_below_request_is_refused_before_anything_is_created(self):
         marker = self.tmp / "cmd-ran"
@@ -1924,7 +1988,7 @@ class Black(unittest.TestCase):
     def test_mem_sets_the_request_and_the_profile_limit_stays(self):
         self.profile(memory="1Gi", extra='memory_limit = "2Gi"')
         self.assertEqual(self.kgate("--mem", "512Mi", "--", "true").returncode, 0)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": K.plus_mem("512Mi", K.DEFAULT_SHM), "ephemeral-storage": "4Gi"}, "limits": {"memory": K.plus_mem("2Gi", K.DEFAULT_SHM), "ephemeral-storage": "12Gi"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.on_top("512Mi", "2Gi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
 
     def test_mem_above_the_profile_limit_is_refused(self):
         self.profile(memory="1Gi", extra='memory_limit = "2Gi"')
@@ -1935,7 +1999,7 @@ class Black(unittest.TestCase):
 
     def test_mem_limit_flag_sets_the_limit(self):
         self.assertEqual(self.kgate("--mem-limit", "3Gi", "--", "true").returncode, 0)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": K.plus_mem("1Gi", K.DEFAULT_SHM), "ephemeral-storage": "4Gi"}, "limits": {"memory": K.plus_mem("3Gi", K.DEFAULT_SHM), "ephemeral-storage": "12Gi"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.on_top("1Gi", "3Gi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("3Gi", "3Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
 
     # -- a homelab pod's CPU request is a whole number of 4-cpu slots (the nodes are split into slots that kgate pods and the pinned CI runners share)
 
@@ -2778,7 +2842,7 @@ class KubectlPodSpec(unittest.TestCase):
                 K.tree_roots_for(KCFG, bad)
 
     def test_homelab_render_is_unchanged_by_the_kubectl_adapter(self):
-        want = "0dd298b41a9c7b0c5d20b750df8533b519b3f1290bc612d199373c809b1e6d06"  # the same pin as test_default_render_is_byte_identical
+        want = "705d8bdf04c17b75d444cc85dc6c6043bde9f6f2e301ca67be18f2aaa81a7ae0"  # the same pin as test_default_render_is_byte_identical
         self.assertEqual(hashlib.sha256(json.dumps(K.pod_manifests("kgate-1-2", DIGEST, 3, "6Gi", None, {}, None)).encode()).hexdigest(), want)
 
 
@@ -2854,6 +2918,15 @@ class PodTuning(unittest.TestCase):
             self.assertEqual((c["resources"]["requests"]["memory"], c["resources"]["limits"]["memory"]), (request, limit),
                              "a full /dev/shm is charged to the container's memory, so the request and the limit both carry it")
 
+    def test_a_scratch_extra_is_added_to_the_memory_request_and_the_limit_with_the_shm(self):
+        pod = self.homelab(scratch="256Mi", shm="256Mi", scratch_extra="256Mi")
+        res = pod["spec"]["containers"][0]["resources"]
+        self.assertEqual((res["requests"]["memory"], res["limits"]["memory"]), ("6656Mi", "6656Mi"), "6Gi + 256Mi shm + 256Mi scratch")
+        pod = self.homelab(scratch="256Mi", scratch_extra="256Mi")
+        self.assertEqual(pod["spec"]["containers"][0]["resources"]["requests"]["memory"], "6400Mi", "with no shm the scratch alone rides on top")
+        pod = self.homelab(scratch="256Mi", shm="256Mi")
+        self.assertEqual(pod["spec"]["containers"][0]["resources"]["requests"]["memory"], "6400Mi", "an explicit scratch (no extra) stays inside the limit")
+
     def test_a_pod_built_without_shm_has_no_dev_shm_mount_and_keeps_its_memory(self):
         for pod, request, limit in ((self.homelab(), "6Gi", "6Gi"), (self.kubectl(), "6Gi", "10Gi")):
             self.assertNotIn("/dev/shm", [m["mountPath"] for m in pod["spec"]["containers"][0]["volumeMounts"]])
@@ -2872,6 +2945,10 @@ class PodTuning(unittest.TestCase):
             with self.assertRaises(K.Unavailable, msg=text):
                 K.parse_profile(text)
 
+    def test_the_default_scratch_size_is_a_quarter_of_the_limit_between_256Mi_and_1Gi(self):
+        for limit, want in (("256Mi", "256Mi"), ("1Gi", "256Mi"), ("1536Mi", "384Mi"), ("3Gi", "768Mi"), ("4Gi", "1Gi"), ("64Gi", "1Gi")):
+            self.assertEqual(K.default_scratch(limit), want, limit)
+
     def test_plus_mem_adds_in_whole_mi(self):
         self.assertEqual(K.plus_mem("4Gi", "256Mi"), "4352Mi")
         self.assertEqual(K.plus_mem("512Mi", "1Gi"), "1536Mi")
@@ -2882,9 +2959,10 @@ class PodTuning(unittest.TestCase):
         self.assertEqual((prof["scratch_tmpfs"], prof["tmp_tmpfs"], prof["workers_per_cpu"]), ("256Mi", "2Gi", 2))
         prof = K.parse_profile('image = "x"\n')
         self.assertEqual((prof["scratch_tmpfs"], prof["tmp_tmpfs"], prof["workers_per_cpu"]), (None, None, 1))
+        self.assertIs(K.parse_profile('image = "x"\nscratch_tmpfs = false\n')["scratch_tmpfs"], False, "false is the opt-out, distinct from unset")
 
     def test_bad_profile_values_are_refused(self):
-        for text in ('scratch_tmpfs = 256', 'scratch_tmpfs = "lots"', 'tmp_tmpfs = 2', 'tmp_tmpfs = "lots"', 'tmp_tmpfs = "0Gi"', 'workers_per_cpu = 0', 'workers_per_cpu = 1.5', 'workers_per_cpu = true'):
+        for text in ('scratch_tmpfs = 256', 'scratch_tmpfs = true', 'scratch_tmpfs = "lots"', 'tmp_tmpfs = 2', 'tmp_tmpfs = "lots"', 'tmp_tmpfs = "0Gi"', 'workers_per_cpu = 0', 'workers_per_cpu = 1.5', 'workers_per_cpu = true'):
             with self.assertRaises(K.Unavailable, msg=text):
                 K.parse_profile(text)
 
@@ -4319,6 +4397,14 @@ class KubectlBlack(unittest.TestCase):
         done = self.run_kgate("--", "true", env={"KGATE_PRIORITY_CLASS": "kgate-main"})
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertIn("KGATE_PRIORITY_CLASS is for the homelab only", self.records()[-1]["reason"])
+
+    def test_a_kubectl_cluster_gets_no_default_tmpdir_folder(self):   # its quota is its own; the homelab default is not pushed onto it
+        self.assertEqual(self.run_kgate("--", "true").returncode, 0)
+        pod = next(c["manifest"] for c in self.kcalls() if "manifest" in c)["items"][0]["spec"]
+        self.assertNotIn("scratch", [v["name"] for v in pod["volumes"]])
+        self.assertNotIn("TMPDIR", [e["name"] for e in pod["containers"][0]["env"]])
+        self.assertEqual(pod["containers"][0]["resources"]["requests"]["memory"], K.plus_mem("1Gi", K.DEFAULT_SHM))
+        self.assertIsNone(self.records()[-1]["scratch_tmpfs"])
 
     def test_the_record_carries_the_effective_cpu_limit_even_when_it_defaults(self):
         self.run_kgate("--", "true")

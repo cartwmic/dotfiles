@@ -21,8 +21,8 @@ Contract
 - Tree hash: the git tree hash of the shipped files is computed here and again in the pod after unpacking. A
   difference fails the job before CMD runs.
 - Profile (kgate.toml at the worktree root, or --profile FILE): image (pinned by digest), cpu (homelab: rounded up to whole 4-CPU slots, 1-3 -> 4, 6 -> 8; the client says so when it does), memory (the request),
-  memory_limit (optional: the limit, default equal to memory), ephemeral_storage (the disk request, default 4Gi; ephemeral_storage_limit optional, default 12Gi or the request if larger), cpu_limit (optional, at least cpu; the pod's CPU limit, default none),
-  workers_per_cpu (default 1: VITEST_MAX_WORKERS and CI_PAR_JOBS are the pod's CPUs times this), scratch_tmpfs (optional size, e.g. 256Mi: a memory-backed folder, TMPDIR points at it; counts toward the memory limit),
+  memory_limit (optional: the limit, default equal to memory), ephemeral_storage (the disk request, default 4Gi; ephemeral_storage_limit optional, default 12Gi or the request if larger), cpu_limit (optional, at least cpu; the pod's CPU limit, default cpu: a pod never uses more than the slot it booked),
+  workers_per_cpu (default 1: VITEST_MAX_WORKERS and CI_PAR_JOBS are the pod's CPUs times this), scratch_tmpfs (optional size, e.g. 256Mi: a memory-backed folder, TMPDIR points at it; counts toward the memory limit; unset on the homelab, a quarter of the limit between 256Mi and 1Gi is added on top of the memory; false: none),
   tmp_tmpfs (optional size, e.g. 2Gi: /tmp itself is memory-backed, for a suite that names /tmp in code; counts toward the memory limit),
   shm (optional size, default 256Mi: /dev/shm is memory-backed at that size, not the container's 64 MiB; unlike the two above, its size is added to the pod's memory request and limit),
   priority_class (homelab, optional: kgate, kgate-first or kgate-main; env KGATE_PRIORITY_CLASS overrides it), the exact tool
@@ -124,12 +124,6 @@ PRIORITY_CLASSES = (PRIORITY_CLASS, "kgate-first", "kgate-main")
 # (Before 2026-12-01 the G14 was preferred instead, with a weight-100 term; Michael, ask 765, 2026-11-08.)
 G14_NODE = "cartwmic-g14-wsl"
 PINNED_ONLY_NODES = (G14_NODE,)
-# The live agent host (namespace agent-host, label app=agent-host: the coordinator, T3 and every agent session in one pod) moves between nodes, so a fixed
-# NEVER_NODES entry cannot follow it. Every pod carries a required pod anti-affinity against it instead: no new kgate pod lands on the node the agent host runs on.
-# 2026-11-22: agent-1 hit load 82 on 16 cores with two 4-CPU kgate pods beside the agent host, whose t3 container requests far less CPU, and coordinator turns
-# crawled (Michael asked for this fix). Running jobs are left alone. The rule works both ways: a running kgate pod also keeps a new agent-host pod off its
-# node, so an agent-host restart can land on agent-4, or preempt a kgate job there (homelab-critical priority; that job ends exit 69, not rerun). docs/kgate.md.
-AGENT_HOST_NAMESPACE, AGENT_HOST_LABELS = "agent-host", {"app": "agent-host"}
 # image registries that need a pull credential: host -> (user, 1Password reference of the token)
 PULL = {"ghcr.io": ("cartwmic", "op://developer/kgate-github-packages-read/password")}
 # The API server's ResourceQuota admission: `Error from server (Forbidden): ... pods "x" is forbidden: exceeded quota: NAME, requested: ..., used: ..., limited: ...`.
@@ -415,7 +409,7 @@ def parse_profile(text):
     if user is not None and (not isinstance(user, str) or not re.fullmatch(r"[0-9]+:[0-9]+", user)):
         raise Unavailable("profile user must look like 1000:1000, got %r" % (user,))
     github_ci = parse_github_ci(raw.get("github_ci"))
-    scratch = tmpfs_size(raw, "scratch_tmpfs")
+    scratch = False if raw.get("scratch_tmpfs") is False else tmpfs_size(raw, "scratch_tmpfs")   # false opts out of the default TMPDIR folder; unset (None) takes it
     tmp = tmpfs_size(raw, "tmp_tmpfs")
     shm = tmpfs_size(raw, "shm")
     per_cpu = raw.get("workers_per_cpu", 1)
@@ -430,7 +424,7 @@ def parse_profile(text):
 
 
 def tmpfs_size(raw, key):
-    """The size of a memory-backed folder key (scratch_tmpfs, tmp_tmpfs): None when the profile does not set it."""
+    """The size of a memory-backed folder key (scratch_tmpfs, tmp_tmpfs): None when the profile does not set it. (scratch_tmpfs = false is read in parse_profile.)"""
     size = raw.get(key)
     if size is not None and (not isinstance(size, str) or not re.fullmatch(MEM_SIZE, size)):
         raise Unavailable("profile %s must look like 256Mi, got %r" % (key, size))
@@ -691,6 +685,7 @@ SCRATCH_PATH = "/kgate-scratch"   # where a profile's scratch_tmpfs is mounted; 
 TMP_PATH = "/tmp"                 # where a profile's tmp_tmpfs is mounted; TMPDIR stays unset
 SHM_PATH = "/dev/shm"             # where a profile's shm is mounted: the container default is 64 MiB, and tests that keep their scratch here fill it (ENOSPC)
 DEFAULT_SHM = "256Mi"             # the /dev/shm size of a profile that sets no shm
+DEFAULT_SCRATCH_MIN, DEFAULT_SCRATCH_MAX = "256Mi", "1Gi"   # the TMPDIR folder of a profile that sets neither scratch_tmpfs nor tmp_tmpfs: a quarter of the memory limit, between these
 PYCACHE_DIR = "/var/tmp/kgate-pycache"       # the compile caches are on the pod's disk on purpose (large), and /var/tmp is not /tmp, which tmp_tmpfs can put in memory
 NODE_CACHE_DIR = "/var/tmp/kgate-node-cache"
 
@@ -714,21 +709,30 @@ def tmpfs_volumes(scratch=None, tmp=None, shm=None):
             for name, size, path in (("scratch", scratch, SCRATCH_PATH), ("tmp", tmp, TMP_PATH), ("shm", shm, SHM_PATH)) if size]
 
 
+def default_scratch(memory_limit):
+    """The size of the default memory-backed TMPDIR folder: a quarter of `memory_limit`, at least DEFAULT_SCRATCH_MIN and at most DEFAULT_SCRATCH_MAX, in whole Mi."""
+    quarter = mem_bytes(memory_limit) // 4
+    if quarter >= mem_bytes(DEFAULT_SCRATCH_MAX):
+        return DEFAULT_SCRATCH_MAX
+    return DEFAULT_SCRATCH_MIN if quarter <= mem_bytes(DEFAULT_SCRATCH_MIN) else "%dMi" % (quarter >> 20)
+
+
 def plus_mem(size, extra):
     """`size` plus `extra` (both like 4Gi or 256Mi), in whole Mi; `size` itself when there is no extra."""
     return size if not extra else "%dMi" % ((mem_bytes(size) + mem_bytes(extra)) >> 20)
 
 
-def shm_resources(memory, memory_limit, shm):
+def shm_resources(memory, memory_limit, shm, scratch_extra=None):
     """The memory request and limit of a pod whose /dev/shm is `shm` (a memory-backed folder): both carry its full size, so the scheduler places the pod for the memory it may fill and the limit
-    leaves the job its own. Unset (a caller that has no shm), both are as given."""
-    return plus_mem(memory, shm), plus_mem(memory_limit or memory, shm)
+    leaves the job its own. `scratch_extra` is the default TMPDIR folder (default_scratch), which rides on top the same way. Unset (a caller that has neither), both are as given."""
+    extra = plus_mem(scratch_extra, shm) if scratch_extra else shm
+    return plus_mem(memory, extra), plus_mem(memory_limit or memory, extra)
 
 
-def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None):
+def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None, scratch_extra=None):
     """The Secrets and the Pod for one job, as one List. job = the id (also the pod's name). `ephemeral` is the pod's ephemeral-storage request (with `docker`, the pod's total: the sidecar's share is taken out for the job container);
     `ephemeral_limit` is the limit (the kubelet evicts a pod that writes past it); unset, it is EPHEMERAL_LIMIT_DEFAULT, or the request when that is larger.
-    `priority_class` is the pod's PriorityClass; `cpu_limit` is the CPU limit, unset by default (no CPU limit). `docker` is the profile's [docker] table: the pod then has a
+    `priority_class` is the pod's PriorityClass; `cpu_limit` is the CPU limit, default `cpu` (the request). `docker` is the profile's [docker] table: the pod then has a
     privileged dind sidecar and the job container finds its daemon (docker_container)."""
     labels = {"app": "kgate", "kgate-job": job}
     items = []
@@ -748,13 +752,12 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
            {"name": "MAKEFLAGS", "value": "-j%d" % cpu}] + tuning_env(cpu, per_cpu, scratch, taken=secret_env or ())
     if docker:
         env.append({"name": "DOCKER_HOST", "value": DOCKER_HOST})
-    memory, memory_limit = shm_resources(memory, memory_limit, shm)
+    memory, memory_limit = shm_resources(memory, memory_limit, shm, scratch_extra)
     limits = {"memory": memory_limit}
     limits["ephemeral-storage"] = disk_limit = ephemeral_limit or max(EPHEMERAL_LIMIT_DEFAULT, ephemeral, key=mem_bytes)
     if docker:   # the profile's disk is the pod's total: the sidecar's share comes out of it, and the job container gets the rest
         ephemeral, limits["ephemeral-storage"] = size_minus(ephemeral, DOCKER_SIDECAR_DISK), size_minus(disk_limit, DOCKER_SIDECAR_DISK_LIMIT)
-    if cpu_limit is not None:
-        limits["cpu"] = str(cpu_limit)
+    limits["cpu"] = str(cpu if cpu_limit is None else cpu_limit)   # always set: a pod never uses more CPU than the slot it asked for
     container = {"name": "job", "image": image, "imagePullPolicy": "IfNotPresent",
                  "command": ["tini", "--", "sleep", "infinity"], "env": env,
                  "resources": {"requests": {"cpu": str(cpu), "memory": memory, "ephemeral-storage": ephemeral}, "limits": limits},
@@ -770,10 +773,7 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
            "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
                "nodeSelectorTerms": [{"matchExpressions": match}]},
                "preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 100, "preference": {"matchExpressions": [
-                   {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": list(OVERFLOW_NODES)}]}}]},
-                        "podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [
-                            {"labelSelector": {"matchLabels": dict(AGENT_HOST_LABELS)}, "topologyKey": "kubernetes.io/hostname",
-                             "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": AGENT_HOST_NAMESPACE}}}]}},
+                   {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": list(OVERFLOW_NODES)}]}}]}},
            "tolerations": [{"key": "homelab.cartwmic.com/optional", "operator": "Exists", "effect": "NoSchedule"}],
            "volumes": [{"name": "cache", "hostPath": {"path": "/var/lib/kgate/cache", "type": "DirectoryOrCreate"}},
                        {"name": "out", "emptyDir": {}}],
@@ -2311,7 +2311,14 @@ class Job:
         mem = o.mem or prof["memory"] or "4Gi"
         mem_limit = o.mem_limit or prof["memory_limit"] or mem
         check_settings(image, cpu, mem, mem_limit)
-        check_tmpfs(mem_limit, scratch_tmpfs=prof["scratch_tmpfs"], tmp_tmpfs=prof["tmp_tmpfs"])
+        prof["scratch_extra"] = None
+        if prof["scratch_tmpfs"] is False:   # scratch_tmpfs = false: no TMPDIR folder at all
+            prof["scratch_tmpfs"] = None
+        elif prof["scratch_tmpfs"] is None and prof["tmp_tmpfs"] is None and not self.kcfg:
+            # the homelab default: TMPDIR is memory-backed. The folder rides on top of the memory request and limit like /dev/shm (an explicit size counts inside the limit), so the job keeps all of
+            # its own memory. A profile that asks for tmp_tmpfs already has memory-backed temp files; a kubectl cluster has its own quota, so it takes no default.
+            prof["scratch_tmpfs"] = prof["scratch_extra"] = default_scratch(mem_limit)
+        check_tmpfs(mem_limit, scratch_tmpfs=None if prof["scratch_extra"] else prof["scratch_tmpfs"], tmp_tmpfs=prof["tmp_tmpfs"])
         prof["shm"] = prof["shm"] or DEFAULT_SHM   # /dev/shm is always sized: a profile that sets no shm gets DEFAULT_SHM, not the container's 64 MiB
         env_class = os.environ.get("KGATE_PRIORITY_CLASS")   # wins over the profile key, like the flag over KGATE_SCHED_WAIT
         if env_class:
@@ -2330,8 +2337,7 @@ class Job:
                 self.note("cpu request raised from %d to %d: a homelab pod takes whole %d-cpu slots%s" % (asked, cpu, SLOT_CPU, " (with the docker sidecar's %d)" % sidecar_cpu if sidecar_cpu else ""))
             check_cpu_limit(prof, cpu)
             self.rec["priority_class"] = prof["priority_class"] or PRIORITY_CLASS   # the class the pod runs in; a kubectl cluster's own policy decides there, so the record stays null
-            if prof["cpu_limit"] is not None:
-                self.rec["cpu_limit"] = prof["cpu_limit"]   # only when the profile sets one (a kubectl cluster always records the effective limit)
+            self.rec["cpu_limit"] = prof["cpu_limit"] or cpu   # the effective limit: the profile's, else the (rounded-up) request
         unoffered = sorted(set(prof["services"]) - set(HOMELAB_SERVICES))
         if unoffered and not self.kcfg:     # a kubectl cluster offers SERVICES (checked when the profile is read); the homelab offers HOMELAB_SERVICES
             raise Unavailable("the gate needs %s, which kgate cannot provide; this gate cannot run on kgate" % ", ".join(unoffered))
@@ -2339,7 +2345,7 @@ class Job:
             raise Unavailable("node %s is excluded from kgate" % o.node)
         if o.node in OVERFLOW_NODES:
             raise Unavailable("node %s only takes kgate overflow; it cannot be pinned" % o.node)
-        self.rec.update(image=image, cpu=cpu, mem=mem, mem_limit=mem_limit)
+        self.rec.update(image=image, cpu=cpu, mem=mem, mem_limit=mem_limit, scratch_tmpfs=prof["scratch_tmpfs"])
         return image, cpu, mem, mem_limit, prof
 
     def github_receipt(self, wt, table):
@@ -2881,7 +2887,7 @@ class Job:
         pull = None
         if host in PULL and self.cluster.kind != "kubectl":
             pull = (host, PULL[host][0], op_read(PULL[host][1]))
-        req, req_limit = shm_resources(mem, mem_limit, prof["shm"])   # what the pod asks for: the profile's memory and /dev/shm
+        req, req_limit = shm_resources(mem, mem_limit, prof["shm"], prof["scratch_extra"])   # what the pod asks for: the profile's memory, /dev/shm and the default TMPDIR folder
         limit = "" if req_limit == req else ", %s limit" % req_limit
         if prof["cpu_limit"] is not None:
             limit += ", %d cpu limit" % prof["cpu_limit"]
@@ -2910,7 +2916,7 @@ class Job:
             manifests = pod_manifests(self.id, image, cpu, mem, o.node, secret_env, pull, job["uid"], memory_limit=mem_limit,
                                       ephemeral=prof["ephemeral_storage"] or EPHEMERAL_DEFAULT, ephemeral_limit=prof["ephemeral_storage_limit"],
                                       priority_class=prof["priority_class"] or PRIORITY_CLASS, cpu_limit=prof["cpu_limit"],
-                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"])
+                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"], scratch_extra=prof["scratch_extra"])
             if prof["docker"]:
                 self.sidecar = "dind"
                 self.rec["services"] = ["docker"]
