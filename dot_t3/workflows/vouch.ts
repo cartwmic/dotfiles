@@ -254,7 +254,7 @@ workflow(
       if (prep.path === "full") fullBase = path.join(prep.roundDir, base);
       lastSha = prep.sha;
 
-      // 3. The readers: fresh scout-seat agents, in parallel when `parallel` is not false.
+      // 3. The readers: fresh Haiku builder-seat agents (`builder_small`), in parallel when `parallel` is not false.
       const readEffect = (r: { tag: string; name: string; checks: string[] }) =>
         Effect.gen(function* () {
           const t0 = yield* markStageStart(`mark-r${rd}-${r.tag}-start`);

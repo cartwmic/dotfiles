@@ -8,7 +8,7 @@ text; a diff-only round still records all three checks; a reader never has the w
 
     python3 tests/t3-workflows/test_vouch_workflow.py
 
-The reader and repair models come from the repo's real seats/models.json (the scout and builder seats), read by the repo's real loader.
+The reader and repair models come from the repo's real seats/models.json (the builder_small and builder seats), read by the repo's real loader.
 """
 import json
 import shutil

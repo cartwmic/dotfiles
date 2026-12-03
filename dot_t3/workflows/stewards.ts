@@ -80,10 +80,13 @@ function stewardThreadsPath(): string {
 }
 
 function readStewardThreads(): Record<string, string> {
+  const file = stewardThreadsPath();
+  if (!fs.existsSync(file)) return {};
   try {
-    const raw = JSON.parse(fs.readFileSync(stewardThreadsPath(), "utf8"));
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  } catch {
+  } catch (err) {
+    appendWorkflowLog("stewards", "threads-file-corrupt", String((err as Error).message ?? err));
     return {};
   }
 }
@@ -183,7 +186,9 @@ for (const spec of STEWARDS) {
         Effect.gen(function* () {
           try {
             const scout = loadSeatModels().scout;
-            return { ok: true, detail: "", scoutJson: JSON.stringify(modelOf(scout)), label: scout.label, threadId: readStewardThreads()[spec.name] || "" };
+            const rawId = readStewardThreads()[spec.name];
+            const threadId = typeof rawId === "string" ? rawId.trim() : "";
+            return { ok: true, detail: "", scoutJson: JSON.stringify(modelOf(scout)), label: scout.label, threadId };
           } catch (err) {
             const detail = String((err as Error).message ?? err).slice(0, 240);
             appendWorkflowLog(spec.name, "config-failed", detail);
@@ -198,12 +203,26 @@ for (const spec of STEWARDS) {
       const brief = `Seat: Scout — ${loaded.label}\n${spec.task}`;
       const fresh = { project: spec.project, model: scoutModel, title: spec.name, brief, timeout: "10 minutes" };
 
-      // Continue the saved thread. If that cannot be done (the thread was deleted, say), start a new thread under a new step name: the journal is keyed by name.
+      // Continue the saved thread.
+      // - If the turn failed on a live thread (`reused.thread` is attached, e.g. 10-minute timeout or transient provider error),
+      //   keep the saved threadId, log `turn-failed`, and stop without spawning a second thread.
+      // - Only when the thread itself could not be started (`!reused.thread`, e.g. deleted thread) fall back to `run-steward-new-thread`.
       let res: { value?: unknown; thread?: { threadId?: string } } | undefined;
       if (loaded.threadId) {
         const reused = yield* agent.try("run-steward", { thread: { threadId: loaded.threadId }, brief, timeout: "10 minutes" });
         if (reused.outcome === "done") {
           res = reused;
+        } else if (reused.thread?.threadId) {
+          const reason = String(reused.reason ?? "turn failed");
+          yield* step(
+            "log-turn-failed",
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendWorkflowLog(spec.name, "turn-failed", reason);
+              return { ok: true };
+            }),
+          );
+          return { outcome: "failed", summary: reason.slice(0, 500) };
         } else {
           yield* step(
             "log-thread-lost",

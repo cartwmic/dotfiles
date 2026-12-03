@@ -149,7 +149,7 @@ function runAgent(name, opts) {
   agentCalls.push({ name, opts });
   const gone = opts.thread && script.deadThreads.has(opts.thread.threadId);
   const why = gone ? `thread ${opts.thread.threadId} was not found` : script.fails(name, opts);
-  if (why) return { outcome: 'failed', reason: why };
+  if (why) return { outcome: 'failed', reason: why, ...(!gone && opts.thread ? { thread: { threadId: opts.thread.threadId } } : {}) };
   return { outcome: 'done', value: script.reply(name, opts), thread: { threadId: opts.thread ? opts.thread.threadId : `thr-${++threadSeq}` } };
 }
 
@@ -428,7 +428,6 @@ const names = registered.map((w) => w.name).filter((n) => n.startsWith('steward-
 const threadsFile = process.env.STEWARD_THREADS_PATH;
 const saved = () => (fs.existsSync(threadsFile) ? JSON.parse(fs.readFileSync(threadsFile, 'utf8')) : {});
 const scoutModel = modelOf(seatModels.scout);
-const outcomes = [];
 
 // first run: a new thread on the scout model; its id is saved
 const first = run('steward-alert', {});
@@ -464,6 +463,25 @@ if (!['healthy', 'flagged'].includes(recovered.result.outcome)) fail(`recovery r
 if (!logRows().some((r) => r.workflow === 'steward-alert' && r.outcome === 'thread-reuse-failed')) fail('lost thread not logged');
 const after = run('steward-alert', {});
 same(after.calls[0].opts.thread, { threadId: id2 }, 'the run after recovery continues the new thread');
+
+// a turn failure (e.g. 10-minute timeout) on a live thread keeps the saved threadId and never spawns a second thread
+script.fails = (n) => (n === 'run-steward' ? 'turn timed out after 10 minutes' : null);
+const timedOut = run('steward-alert', {});
+script.fails = () => null;
+same(timedOut.calls.map((c) => c.name), ['run-steward'], 'timeout on live thread must not start a new thread');
+if (timedOut.result.outcome !== 'failed') fail(`timeout outcome must be failed: ${JSON.stringify(timedOut.result)}`);
+same(saved()['steward-alert'], id2, 'timeout on live thread must keep the saved thread id');
+if (!logRows().some((r) => r.workflow === 'steward-alert' && r.outcome === 'turn-failed')) fail('live-thread turn failure not logged');
+
+// non-array options in models.json are rejected by loadSeatModels()
+const badModels = path.join(path.dirname(threadsFile), 'bad-options-models.json');
+const badData = JSON.parse(fs.readFileSync(modelsPath, 'utf8'));
+badData.scout.options = { effort: 'xhigh' };
+fs.writeFileSync(badModels, JSON.stringify(badData));
+process.env.SEAT_MODELS_PATH = badModels;
+const badOpts = run('steward-budget', {});
+if (badOpts.result.outcome !== 'config-failed' || badOpts.calls.length !== 0) fail(`object options must be rejected: ${JSON.stringify(badOpts)}`);
+process.env.SEAT_MODELS_PATH = modelsPath;
 
 // the file is written whole: no temp file is left beside it, and it parses
 const leftovers = fs.readdirSync(path.dirname(threadsFile)).filter((f) => f.includes('steward-threads.json') && f !== 'steward-threads.json');
