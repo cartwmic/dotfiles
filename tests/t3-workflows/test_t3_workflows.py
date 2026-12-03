@@ -105,6 +105,7 @@ function runEffectSync(eff) {
 }
 
 const agentCalls = [];
+const stepNames = [];
 const T3 = {
   workflow: (name, opts, body) => {
     if (typeof body !== 'function') throw new Error(`${name}: workflow body must be Effect.fn`);
@@ -118,6 +119,7 @@ const T3 = {
       throw new Error(`step(${name}) did not receive an Effect`);
     }
     return mkYieldable(() => {
+      stepNames.push(name);
       inStep = true;
       try {
         return runEffectSync(eff);
@@ -242,12 +244,14 @@ execFileSync('git', ['-C', tmpRepo, 'add', 'README.md'], { stdio: 'ignore' });
 execFileSync('git', ['-C', tmpRepo, 'commit', '-m', 'init'], { stdio: 'ignore' });
 
 const sentinelIntent = 'OWNER-INTENT-VERBATIM-SENTINEL-F1-0';
+const customBranch = 'feat/f1-test-branch';
 const changeRes = runEffectSync(changeWf.body({
   name: 'f1-test',
   project: '/registered/mac/path',
   projectPath: tmpRepo,
   bar: 'shared',
   goal: 'test goal',
+  branch: customBranch,
   ownerIntent: sentinelIntent,
 }));
 if (changeRes.outcome !== 'completed') {
@@ -256,9 +260,10 @@ if (changeRes.outcome !== 'completed') {
 if (!changeRes.worktreePath || !changeRes.worktreePath.includes('t3-change-f1-test-')) {
   throw new Error(`change workflow did not create isolated worktree: ${JSON.stringify(changeRes)}`);
 }
-try {
-  execFileSync('git', ['-C', tmpRepo, 'worktree', 'remove', '--force', changeRes.worktreePath], { stdio: 'ignore' });
-} catch {}
+if (changeRes.branch !== customBranch) {
+  throw new Error(`change workflow ignored custom branch: got ${changeRes.branch}`);
+}
+execFileSync('git', ['-C', tmpRepo, 'worktree', 'remove', '--force', changeRes.worktreePath], { stdio: 'ignore' });
 for (const stage of ['explore-and-intent', 'intent-check-opus', 'intent-check-neon', 'implement', 'diff-review-opus', 'diff-review-neon']) {
   const call = agentCalls.find((c) => c.name === stage);
   if (!call || !String(call.opts.brief || '').includes(sentinelIntent)) {
@@ -266,13 +271,40 @@ for (const stage of ['explore-and-intent', 'intent-check-opus', 'intent-check-ne
   }
 }
 const implCall = agentCalls.find((c) => c.name === 'implement');
-if (!implCall.opts.workspace || implCall.opts.workspace.type !== 'existing_worktree') {
-  throw new Error(`implement did not receive existing_worktree workspace: ${JSON.stringify(implCall.opts.workspace)}`);
+if (!implCall.opts.workspace || implCall.opts.workspace.type !== 'existing_worktree'
+    || implCall.opts.workspace.worktreePath !== changeRes.worktreePath
+    || implCall.opts.workspace.branch !== customBranch) {
+  throw new Error(`implement did not receive matching existing_worktree workspace: ${JSON.stringify(implCall.opts.workspace)}`);
+}
+for (const mark of ['mark-explore-start', 'mark-intent-check-start', 'mark-approval-start', 'mark-implement-start', 'mark-review-start']) {
+  if (!stepNames.includes(mark)) {
+    throw new Error(`missing journaled start-timestamp step: ${mark}`);
+  }
 }
 const logLines = fs.readFileSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-const changeDurationRow = logLines.find((r) => r.workflow === 'change' && typeof r.duration_ms === 'number');
-if (!changeDurationRow) {
-  throw new Error('change workflow did not log duration_ms to workflows.jsonl');
+for (const st of ['explore-and-intent', 'intent-check', 'intent-approval', 'prepare-worktree', 'implement', 'verify', 'diff-review']) {
+  const row = logLines.find((r) => r.workflow === 'change' && r.run === 'f1-test' && r.stage === st && typeof r.duration_ms === 'number');
+  if (!row) {
+    throw new Error(`change workflow did not log duration_ms for stage ${st}`);
+  }
+}
+
+// Fail-closed test: existing branch ('main' or customBranch) MUST NOT invoke implement or edit main
+const callsBeforeFail = agentCalls.length;
+const existingBranchRes = runEffectSync(changeWf.body({
+  name: 'f1-fail-closed',
+  project: '/registered/mac/path',
+  projectPath: tmpRepo,
+  bar: 'personal',
+  goal: 'must fail closed on existing branch',
+  branch: customBranch,
+}));
+if (existingBranchRes.outcome !== 'worktree-failed') {
+  throw new Error(`expected worktree-failed on existing branch, got ${JSON.stringify(existingBranchRes)}`);
+}
+const implAfterFail = agentCalls.slice(callsBeforeFail).find((c) => c.name === 'implement');
+if (implAfterFail) {
+  throw new Error('change workflow invoked implement after prepare-worktree failed (fail-open onto main)!');
 }
 
 // Execute merge-gate with Option.none() timeout -> must NOT merge

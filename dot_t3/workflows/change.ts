@@ -37,6 +37,16 @@ function slugify(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "run";
 }
 
+function markStageStart(stepName: string) {
+  return step(
+    stepName,
+    { returns: Schema.Struct({ startedAtMs: Schema.Number }) },
+    Effect.gen(function* () {
+      return { startedAtMs: Date.now() };
+    }),
+  );
+}
+
 workflow(
   "change",
   {
@@ -74,7 +84,7 @@ workflow(
       ? `\n\n## Owner Intent (verbatim — takes precedence)\n${payload.ownerIntent.trim()}\n`
       : "";
 
-    const exploreStart = Date.now();
+    const exploreMark = yield* markStageStart("mark-explore-start");
     const plan = yield* agent("explore-and-intent", {
       project: payload.project,
       model: PLANNER_MODEL,
@@ -92,13 +102,13 @@ workflow(
       "log-explore",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        appendStageLog(payload.name, "explore-and-intent", "completed", Date.now() - exploreStart);
+        appendStageLog(payload.name, "explore-and-intent", "completed", Date.now() - exploreMark.startedAtMs);
         return { ok: true };
       }),
     );
 
     // Dual fresh-context intent check (Opus 5.5 + Gemini 4 Neon) against Owner Intent verbatim
-    const intentCheckStart = Date.now();
+    const intentCheckMark = yield* markStageStart("mark-intent-check-start");
     const intentCheckPrompt =
       `Review this plan against the goal (${payload.goal}) and Owner Intent below for missing requirements, edge cases, and weak checks:\n` +
       ownerIntentBlock +
@@ -124,13 +134,13 @@ workflow(
       "log-intent-check",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        appendStageLog(payload.name, "intent-check", "completed", Date.now() - intentCheckStart);
+        appendStageLog(payload.name, "intent-check", "completed", Date.now() - intentCheckMark.startedAtMs);
         return { ok: true };
       }),
     );
 
     if (payload.bar === "shared") {
-      const approvalStart = Date.now();
+      const approvalMark = yield* markStageStart("mark-approval-start");
       const approvalOpt = yield* ask("approve-intent", {
         title: `Approve shared-bar intent for "${payload.name}"?`,
         choices: [
@@ -144,7 +154,8 @@ workflow(
           "log-rejected",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendStageLog(payload.name, "intent-approval", `rejected:${choice}`, Date.now() - approvalStart);
+            appendStageLog(payload.name, "intent-approval", `rejected:${choice}`, Date.now() - approvalMark.startedAtMs);
+            appendStageLog(payload.name, "end", `rejected:${choice}`);
             return { ok: true };
           }),
         );
@@ -160,13 +171,14 @@ workflow(
         "log-approved",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendStageLog(payload.name, "intent-approval", "approved", Date.now() - approvalStart);
+          appendStageLog(payload.name, "intent-approval", "approved", Date.now() - approvalMark.startedAtMs);
           return { ok: true };
         }),
       );
     }
 
     // Create an isolated git worktree so main is never edited in-place.
+    // Fails closed if git worktree creation fails or if the target branch already exists (-b, never -B).
     const wt = yield* step(
       "prepare-worktree",
       {
@@ -189,7 +201,8 @@ workflow(
           });
         } catch {
           appendStageLog(payload.name, "prepare-worktree", "no-git-repo", Date.now() - t0);
-          return { ok: false, worktreePath: repoPath, branch: "", detail: "not a git repo" };
+          appendStageLog(payload.name, "end", "worktree-failed");
+          return { ok: false, worktreePath: "", branch, detail: `not a git repo: ${repoPath}` };
         }
         let baseRef = "HEAD";
         try {
@@ -202,7 +215,7 @@ workflow(
           baseRef = "HEAD";
         }
         try {
-          execFileSync("git", ["-C", repoPath, "worktree", "add", "-B", branch, worktreePath, baseRef], {
+          execFileSync("git", ["-C", repoPath, "worktree", "add", "-b", branch, worktreePath, baseRef], {
             encoding: "utf8",
             timeout: 30_000,
           });
@@ -210,20 +223,32 @@ workflow(
           return { ok: true, worktreePath, branch, detail: `created from ${baseRef}` };
         } catch (err) {
           appendStageLog(payload.name, "prepare-worktree", "failed", Date.now() - t0);
-          return { ok: false, worktreePath: repoPath, branch, detail: String(err).slice(0, 240) };
+          appendStageLog(payload.name, "end", "worktree-failed");
+          return { ok: false, worktreePath: "", branch, detail: String(err).slice(0, 240) };
         }
       }),
     );
 
-    const workDir = wt.worktreePath || repoPath;
-    const implStart = Date.now();
-    const implOpts: Record<string, unknown> = {
+    if (!wt.ok || !wt.worktreePath) {
+      return {
+        name: payload.name,
+        outcome: "worktree-failed",
+        worktreePath: "",
+        branch: wt.branch,
+        summary: wt.detail,
+      };
+    }
+
+    const workDir = wt.worktreePath;
+    const implMark = yield* markStageStart("mark-implement-start");
+    const impl = yield* agent("implement", {
       project: payload.project,
       model: BUILDER_MODEL,
       title: `Implement: ${payload.name}`,
+      workspace: { type: "existing_worktree", worktreePath: workDir, branch: wt.branch },
       brief:
         `Seat: Builder — Sonnet 5.5 high (via Claude Code)\nBar: ${payload.project} = ${payload.bar}\n` +
-        `Isolated worktree: ${workDir}${wt.branch ? ` (branch ${wt.branch})` : ""}\n\n` +
+        `Isolated worktree: ${workDir} (branch ${wt.branch})\n\n` +
         `Edit files ONLY inside ${workDir}. Do not touch main directly.\n\n` +
         `Goal:\n${payload.goal}` +
         ownerIntentBlock +
@@ -232,16 +257,12 @@ workflow(
         `Opus: ${String(opusIntent?.value ?? "").slice(0, 1500)}\n` +
         `Neon: ${String(neonIntent?.value ?? "").slice(0, 1500)}`,
       timeout: "30 minutes",
-    };
-    if (wt.ok && wt.branch) {
-      implOpts.workspace = { type: "existing_worktree", worktreePath: workDir, branch: wt.branch };
-    }
-    const impl = yield* agent("implement", implOpts);
+    });
     yield* step(
       "log-implement",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        appendStageLog(payload.name, "implement", "completed", Date.now() - implStart);
+        appendStageLog(payload.name, "implement", "completed", Date.now() - implMark.startedAtMs);
         return { ok: true };
       }),
     );
@@ -285,6 +306,7 @@ workflow(
             });
           } catch (err) {
             appendStageLog(payload.name, "verify", "failed", Date.now() - t0);
+            appendStageLog(payload.name, "end", "verify-failed");
             return { ok: false, diffStat, detail: String(err).slice(0, 240) };
           }
         }
@@ -304,7 +326,7 @@ workflow(
     }
 
     // Dual fresh-context diff review (Opus 5.5 + Gemini 4 Neon) against Owner Intent verbatim
-    const reviewStart = Date.now();
+    const reviewMark = yield* markStageStart("mark-review-start");
     const reviewPrompt =
       `Goal: ${payload.goal}\n` +
       ownerIntentBlock +
@@ -338,7 +360,7 @@ workflow(
       "record-completion",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        appendStageLog(payload.name, "diff-review", finalOutcome, Date.now() - reviewStart);
+        appendStageLog(payload.name, "diff-review", finalOutcome, Date.now() - reviewMark.startedAtMs);
         appendStageLog(payload.name, "end", finalOutcome);
         return { ok: true };
       }),
