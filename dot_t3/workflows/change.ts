@@ -58,6 +58,13 @@ function sliceKey(index: number, name: string): string {
   return `${index + 1}-${slugify(name).slice(0, 24)}`;
 }
 
+// What a failed git call said, stdout and stderr together: a merge conflict names its files on stdout (`CONFLICT (content): Merge conflict in README.md`).
+function gitErrorText(err: unknown): string {
+  const e = err as { stdout?: unknown; stderr?: unknown };
+  const text = [e.stdout, e.stderr].map((x) => String(x ?? "").trim()).filter(Boolean).join("\n");
+  return text || String(err);
+}
+
 function git(dir: string, args: string[], timeout = 30_000): string {
   return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", timeout, stdio: ["ignore", "pipe", "pipe"] });
 }
@@ -491,31 +498,47 @@ workflow(
         }),
       );
 
-      // Merge every slice back into the run's branch, in the order given. A conflict aborts the merge, removes the slice worktrees (the branches stay, so no work is lost) and ends the run.
+      // Merge every slice back into the run's branch, in the order given, in two passes. Pass 1 commits whatever each builder left uncommitted, on every slice, before any merge can fail,
+      // so a conflict never leaves work that exists only in a worktree. Pass 2 merges. A conflict (or a failed commit) aborts the merge, removes only the worktrees whose work is committed
+      // (the branches all stay, so no work is lost) and ends the run.
       const merged = yield* step(
         "merge-slices",
         { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
         Effect.gen(function* () {
           const t0 = Date.now();
-          try {
-            for (const sl of sliceRuns) {
+          const committed: SliceRun[] = [];
+          let failure = "";
+          for (const sl of sliceRuns) {
+            try {
               if (git(sl.worktreePath, ["status", "--porcelain"]).trim()) {
                 git(sl.worktreePath, ["add", "-A"]);
                 git(sl.worktreePath, ["commit", "-m", `slice ${sl.name}: builder changes left uncommitted`]);
               }
-              git(workDir, ["merge", "--no-ff", "-m", `Merge slice ${sl.name}`, sl.branch], 60_000);
+              committed.push(sl);
+            } catch (err) {
+              failure ||= `could not commit slice ${sl.name}: ${gitErrorText(err)} (its worktree ${sl.worktreePath} is kept)`;
             }
-          } catch (err) {
+          }
+          if (!failure) {
             try {
-              git(workDir, ["merge", "--abort"]);
-            } catch {
-              // no merge in progress
+              for (const sl of sliceRuns) {
+                git(workDir, ["merge", "--no-ff", "-m", `Merge slice ${sl.name}`, sl.branch], 60_000);
+              }
+            } catch (err) {
+              failure = gitErrorText(err);
+              try {
+                git(workDir, ["merge", "--abort"]);
+              } catch {
+                // no merge in progress
+              }
             }
-            removeSliceWorktrees(workDir, sliceRuns, false);
+          }
+          if (failure) {
+            removeSliceWorktrees(workDir, committed, false);
             appendStageLog(payload.name, "merge-slices", "slice-merge-conflict", Date.now() - t0);
             appendStageLog(payload.name, "end", "slice-merge-conflict");
             const branches = sliceRuns.map((s) => s.branch).join(", ");
-            return { ok: false, detail: `${String((err as { stderr?: string }).stderr || err).slice(0, 200)} (slice branches kept: ${branches})` };
+            return { ok: false, detail: `${failure.slice(0, 400)} (slice branches kept: ${branches})` };
           }
           removeSliceWorktrees(workDir, sliceRuns, true);
           appendStageLog(payload.name, "merge-slices", "merged", Date.now() - t0);

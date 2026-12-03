@@ -28,13 +28,20 @@ class PlaneMcpLauncher(unittest.TestCase):
         path.chmod(0o755)
         return str(path)
 
+    def path(self):   # PATH with agent-refuse first, as on a machine where chezmoi has applied dot_local/bin: the launcher refuses through it
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        if not (bin_dir / "agent-refuse").exists():
+            (bin_dir / "agent-refuse").symlink_to(LAUNCHER.parent / "executable_agent-refuse")
+        return "%s:%s" % (bin_dir, os.environ["PATH"])
+
     def run_launcher(self, helper_body, uvx_missing=False):
         helper = self.stub("helper.sh", helper_body)
         uvx = self.stub("uvx", """exec python3 -I -c 'import json, os, sys
 names = ("PLANE_API_KEY", "PLANE_BASE_URL", "PLANE_WORKSPACE_SLUG")
 json.dump({"argv": sys.argv[2:], "env": {k: os.environ[k] for k in names if k in os.environ}}, open(sys.argv[1], "w"))' "%s" "$@"
 """ % self.seen)
-        env = {"PATH": os.environ["PATH"], "HOME": self.tmp.name, "PLANE_MCP_OP_HELPER": helper, "PLANE_MCP_UVX": "/nonexistent/uvx" if uvx_missing else uvx}
+        env = {"PATH": self.path(), "HOME": self.tmp.name, "PLANE_MCP_OP_HELPER": helper, "PLANE_MCP_UVX": "/nonexistent/uvx" if uvx_missing else uvx}
         return subprocess.run(["sh", str(LAUNCHER)], capture_output=True, text=True, timeout=30, env=env)
 
     def test_starts_the_pinned_server_in_stdio_mode_with_the_key_in_the_environment_only(self):
@@ -86,7 +93,7 @@ json.dump({"argv": sys.argv[2:], "env": {k: os.environ[k] for k in names if k in
     def test_an_unwritable_state_folder_changes_nothing(self):
         state = Path(self.tmp.name) / "blocked"
         state.write_text("a file where the folder should be")
-        env = {"PATH": os.environ["PATH"], "HOME": self.tmp.name, "XDG_STATE_HOME": str(state), "PLANE_MCP_OP_HELPER": self.stub("h.sh", "exit 1\n"), "PLANE_MCP_UVX": "/nonexistent/uvx"}
+        env = {"PATH": self.path(), "HOME": self.tmp.name, "XDG_STATE_HOME": str(state), "PLANE_MCP_OP_HELPER": self.stub("h.sh", "exit 1\n"), "PLANE_MCP_UVX": "/nonexistent/uvx"}
         done = subprocess.run(["sh", str(LAUNCHER)], capture_output=True, text=True, timeout=30, env=env)
         self.assertEqual(done.returncode, 1)
         self.assertIn("uvx is not installed", done.stderr)

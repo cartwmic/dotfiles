@@ -61,7 +61,8 @@ export function sinceFor(state: CatchupState, workstream: string, nowMs: number)
 export function saveLastRead(workstream: string, readAtMs: number, file: string = catchupStatePath()): string {
   const state = readCatchupState(file);
   const prev = Date.parse(String(state[workstream]?.lastReadUtc ?? ""));
-  const next = Number.isNaN(prev) ? readAtMs : Math.max(prev, readAtMs);
+  // A saved time in the future is as invalid as an unreadable one: keeping it would pin the mark there for good.
+  const next = Number.isNaN(prev) || prev > Date.now() ? readAtMs : Math.max(prev, readAtMs);
   const lastReadUtc = new Date(next).toISOString();
   state[workstream] = { lastReadUtc };
   fs.mkdirSync(path.dirname(file), { recursive: true });

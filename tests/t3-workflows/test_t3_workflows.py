@@ -15,9 +15,13 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_tree  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 WF_DIR = REPO / "dot_t3/workflows"
@@ -594,7 +598,30 @@ if (names(bad.calls, 'notify-coordinator').length !== 1) fail('a conflict still 
 const conflictRows = logRows().filter((r) => r.run === bad.result.name).map((r) => `${r.stage}:${r.outcome}`);
 for (const want of ['merge-slices:slice-merge-conflict', 'end:slice-merge-conflict']) if (!conflictRows.includes(want)) fail(`log lacks ${want}: ${conflictRows.join(', ')}`);
 if (conflictRows.some((r) => r.startsWith('verify:'))) fail('verify ran after a conflict');
+if (!bad.result.summary.includes('CONFLICT (content)') || !bad.result.summary.includes('README.md')) fail(`summary should name the conflicting file: ${bad.result.summary}`);
 dropWorktree(repo, bad.result);
+
+// three slices, the first two conflict and the third leaves a new file uncommitted: the third's work is committed on its kept branch, not lost with its worktree
+const slicesOf3 = [...slicePair, { name: 'Docs', goal: 'write the docs' }];
+script.reply = (name, opts) => {
+  if (name.startsWith('implement-slice-')) {
+    const dir = opts.workspace.worktreePath;
+    const key = name.slice('implement-slice-'.length);
+    const mine = { '1-api': ['README.md', 'api version\n'], '2-ui': ['README.md', 'ui version\n'], '3-docs': ['DOCS.md', 'docs\n'] }[key];
+    fs.writeFileSync(path.join(dir, mine[0]), mine[1]);
+    if (key !== '3-docs') { gitIn(dir, 'add', '-A'); gitIn(dir, 'commit', '-m', `slice ${key}`); }
+    return `built ${key}`;
+  }
+  return 'VERDICT: PASS';
+};
+const bad3 = run('change', changePayload(repo, { slices: slicesOf3 }));
+if (bad3.result.outcome !== 'slice-merge-conflict') fail(`three slices, two conflicting: ${JSON.stringify(bad3.result)}`);
+for (const d of sliceWorktrees(bad3.calls)) if (fs.existsSync(d)) fail(`slice worktree ${d} left behind after a conflict`);
+const docsBranch = gitIn(repo, 'branch', '--list', '*-3-docs').trim().replace(/^[*+]?\s*/, '');
+if (!docsBranch) fail('the third slice branch should be kept');
+if (!gitIn(repo, 'ls-tree', '-r', '--name-only', docsBranch).split('\n').includes('DOCS.md')) fail('slice 3 DOCS.md was lost: it must be committed on its kept branch');
+if (gitIn(repo, 'status', '--porcelain', '--untracked-files=no').trim().includes('DOCS.md')) fail('DOCS.md should not be pending anywhere');
+dropWorktree(repo, bad3.result);
 console.log(JSON.stringify({ ok: true }));
 """
 
@@ -669,6 +696,7 @@ const future = new Date(Date.now() + 86400000).toISOString();
 fs.writeFileSync(statePath, JSON.stringify({ gamma: { lastReadUtc: future } }));
 const g = runCatch({ workstream: 'gamma' });
 if (Date.parse(g.sinceUtc) > Date.now() - 23 * 3600000) fail(`a future saved time must fall back to 24h, got ${g.sinceUtc}`);
+if (Date.parse(saved().gamma.lastReadUtc) > Date.now()) fail(`a future saved time must heal to the run time, not stick: ${saved().gamma.lastReadUtc}`);
 // the real default location is under agent-ops
 delete process.env.CATCHUP_STATE_PATH;
 if (catchupMod.catchupStatePath() !== path.join(tmpState, 'agent-ops', 'catchup-state.json')) fail(`default state path is ${catchupMod.catchupStatePath()}`);
@@ -1281,11 +1309,15 @@ class T3WorkflowsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = Path(td) / "chezmoi.yaml"
             cfg.write_text("{}\n", encoding="utf-8")
+            home = Path(td) / "home"
+            home.mkdir()
 
+            # The network-free copy of the source: chezmoi downloads every .chezmoiexternal archive when it reads the real one (see source_tree.py).
             def managed(profile):
                 return subprocess.run(
-                    ["chezmoi", "--source", str(REPO), "--config", str(cfg), "--override-data", json.dumps({"profile": profile}), "managed"],
-                    capture_output=True, text=True, check=True,
+                    ["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--destination", str(home),
+                     "--override-data", json.dumps({"profile": profile}), "managed"],
+                    capture_output=True, text=True, check=True, env=source_tree.chezmoi_env(home), timeout=120,
                 ).stdout.splitlines()
 
             work = managed("axon-work-computer")

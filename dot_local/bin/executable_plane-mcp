@@ -28,16 +28,14 @@ uvx_cmd="${PLANE_MCP_UVX:-uvx}"
 
 if ! command -v "$uvx_cmd" >/dev/null 2>&1; then
 	record refused '"reason":"uvx-missing"'
-	echo "plane-mcp: uvx is not installed (run the mise install-uv task)" >&2
-	exit 1
+	exec agent-refuse plane-mcp uvx-missing 1 "uvx is not installed (run the mise install-uv task)"
 fi
 
 rc=0
 key=$("$helper" 'op://developer/Plane API token/credential' 2>/dev/null) || rc=$?
 if [ "$rc" -ne 0 ] || [ -z "$key" ]; then
 	if [ "$rc" -ne 0 ]; then record refused "\"reason\":\"helper-failed\",\"exit\":$rc"; else record refused '"reason":"empty-key"'; fi
-	echo "plane-mcp: could not read the Plane API key from 1Password (op://developer/Plane API token/credential)" >&2
-	exit 1
+	exec agent-refuse plane-mcp key-unreadable 1 "could not read the Plane API key from 1Password (op://developer/Plane API token/credential)"
 fi
 
 PLANE_API_KEY=$key
