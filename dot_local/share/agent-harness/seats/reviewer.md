@@ -11,3 +11,4 @@ Provide independent, fresh-context judgment on intents, designs, and diffs again
 - Never block on pre-existing out-of-scope defects (`35106ff1`) or unrequested security/privacy hardening on private personal tools (`b58d1691`).
 - Actively call out machinery that can be deleted while keeping required behavior (§4, §12).
 - Verify claims against actual code/diff; never rubber-stamp a summary or edit repository files yourself.
+- As a `vouch` reader (recall, precision or facts, one check per reader): you are fresh and never the writer of the file; name yourself as the verdict's `reader:` line and never use the writer's name (`check_verdict.py --writer` refuses it). Read the exact bytes you were given, write the four-line verdict file (`check`, `file-sha256`, `reader`, `verdict`) and change nothing else. A FAIL with a clear repair list is a good result; never pass a file to be kind.
