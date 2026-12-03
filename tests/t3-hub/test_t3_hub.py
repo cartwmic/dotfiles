@@ -107,6 +107,7 @@ def seated(home):
     """SETTLED plus the six seat instances: what the settings file holds once the hub is off (the seats are not part of the hub switch)."""
     data = json.loads(SETTLED)
     data["providerInstances"].update(seat_instances(str(home)))
+    data["workflowsEnabled"] = True  # the personal merge turns T3's workflows switch on, after the keys T3 wrote
     return json.dumps(data, indent=2, ensure_ascii=False)
 
 
@@ -464,6 +465,14 @@ class LinuxSettingsTest(unittest.TestCase):
         self.assertNotIn("displayName", out["providerInstances"]["coordinator"])
         self.assertNotIn("usageLimitSources", out)
 
+    def test_the_workflows_switch_is_turned_on_and_a_switched_off_one_is_turned_back_on(self):
+        """Personal desktops turn T3's Workflows switch (Settings -> Labs) on, so the approved schedules in ~/.t3/workflows can run."""
+        script, _ = self.render()
+        self.assertIs(json.loads(run_script(script, FIXTURE))["workflowsEnabled"], True)
+        off = json.loads(FIXTURE)
+        off["workflowsEnabled"] = False
+        self.assertIs(json.loads(run_script(script, json.dumps(off)))["workflowsEnabled"], True)
+
     def reordered(self, script, **edit):
         """The script's own output as T3 would rewrite it: other key order and indent, same data. edit sets top-level keys first."""
         data = json.loads(run_script(script, FIXTURE))
@@ -546,6 +555,14 @@ class WorkModeTest(unittest.TestCase):
         self.assertEqual(out, expected)
         self.assertEqual(out["providerInstances"]["claudeAgent"]["config"]["autoCompactWindow"], "300000")
         self.assertEqual(out["providerInstances"]["coordinator"]["config"]["autoCompactWindow"], "200000")
+
+    def test_the_workflows_switch_is_never_written_and_never_changed(self):
+        """Workflows must not run on the work computer: the work mode adds no workflowsEnabled and leaves one the person set exactly as it is."""
+        self.assertNotIn("workflowsEnabled", json.loads(self.apply(FIXTURE)))
+        for value in (True, False):
+            data = json.loads(FIXTURE)
+            data["workflowsEnabled"] = value
+            self.assertIs(json.loads(self.apply(json.dumps(data)))["workflowsEnabled"], value)
 
     def test_a_present_claude_agent_keeps_its_other_config_fields(self):
         data = json.loads(FIXTURE)
@@ -1088,6 +1105,21 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         self.addCleanup(shutil.rmtree, base.parent, ignore_errors=True)
         return base
 
+    @staticmethod
+    def without_workflows_switch(script):
+        """The personal script minus the one line that turns T3's workflows switch on: that line is the change this guard knew was coming (the work mode never writes it)."""
+        return script.replace("\n  | .workflowsEnabled = true", "")
+
+    @staticmethod
+    def outcome(done):
+        """(return code, stdout, stderr) of a personal run, with the workflows switch the personal merge adds taken out of a JSON answer."""
+        try:
+            out = json.loads(done.stdout)
+            out.pop("workflowsEnabled", None)
+        except (ValueError, AttributeError):
+            out = done.stdout
+        return done.returncode, out, done.stderr
+
     def run_personal_over_malformed(self, script, bad='{"usageLimitSources": "x"}'):
         """Run a personal script over a malformed section and return the result."""
         return subprocess.run(["sh", "-c", script], input=bad, capture_output=True, text=True,
@@ -1107,10 +1139,10 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
             self.assertIn("WANT=", head, os_name)  # sanity: this is the unrestricted personal script
             self.assertNotIn("Work mode (axon-work-computer)", head, os_name)
             marker = "\nset -eu\n"
-            self.assertEqual(head[head.index(marker) + 1:], base_script[base_script.index(marker) + 1:], os_name)
+            self.assertEqual(self.without_workflows_switch(head[head.index(marker) + 1:]), self.without_workflows_switch(base_script[base_script.index(marker) + 1:]), os_name)
             r = self.run_personal_over_malformed(head)
             base_r = self.run_personal_over_malformed(base_script)
-            self.assertEqual((r.returncode, r.stdout, r.stderr), (base_r.returncode, base_r.stdout, base_r.stderr), os_name)
+            self.assertEqual(self.outcome(r), self.outcome(base_r), os_name)
 
     def test_the_personal_stderr_matches_the_merge_base_on_a_malformed_section(self):
         """The personal script over a malformed section prints exactly what the merge base printed: over a bad usageLimitSources
@@ -1122,8 +1154,7 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
                 home.mkdir()
                 for bad in ('{"usageLimitSources": "x"}', '{"providerInstances": "x"}'):
                     outs = [self.run_personal_over_malformed(self.render_personal(source, os_name, home), bad) for source in (REPO, base)]
-                    self.assertEqual((outs[0].returncode, outs[0].stdout, outs[0].stderr),
-                                     (outs[1].returncode, outs[1].stdout, outs[1].stderr), os_name)
+                    self.assertEqual(self.outcome(outs[0]), self.outcome(outs[1]), os_name)
                 r = self.run_personal_over_malformed(self.render_personal(REPO, os_name, home), '{"providerInstances": "x"}')
                 self.assertIn("jq: error", r.stderr, os_name)
 

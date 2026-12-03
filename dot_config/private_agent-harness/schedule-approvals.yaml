@@ -1,5 +1,7 @@
 # Approved recurring schedules for personal hosts (~/.t3/workflows/).
 # Set `enabled: false` on any entry to pause it immediately without editing workflow code.
+# `hosts:` pins an entry to the machines it may run on (hostname, or STEWARD_HOSTNAME), so two personal hosts never run one steward twice.
+# All entries run on omarchy for now; to cut over to the agent-host pod, change each list to [agent-host] and set STEWARD_HOSTNAME=agent-host on the pod.
 # Michael approved the six stewards on 2026-12-02; each runs on its own durable T3 thread.
 version: 1
 schedules:
@@ -7,6 +9,7 @@ schedules:
     kind: t3-workflow
     schedule: "daily 08:15"
     enabled: true
+    hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Daily triage of homelab and agent alerts and anomalies (read-only)."
@@ -14,6 +17,7 @@ schedules:
     kind: t3-workflow
     schedule: "daily 08:00"
     enabled: true
+    hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Daily spend and model-usage anomaly check."
@@ -21,6 +25,7 @@ schedules:
     kind: t3-workflow
     schedule: "daily 09:00 weekdays=[1]"
     enabled: true
+    hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Weekly retro of recurring mistakes and friction (Mondays, read-only)."
@@ -28,6 +33,7 @@ schedules:
     kind: t3-workflow
     schedule: "daily 08:30"
     enabled: true
+    hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Daily GitHub and Plane board hygiene and stale PR/issue check (read-only)."
@@ -35,6 +41,7 @@ schedules:
     kind: t3-workflow
     schedule: "daily 07:30"
     enabled: true
+    hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Daily cluster health, failed pods, and Flux/ArgoCD reconciliation check (read-only kubectl only)."
@@ -42,6 +49,7 @@ schedules:
     kind: t3-workflow
     schedule: "daily 09:00"
     enabled: true
+    hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Daily reading digest from the X list (read-only)."
@@ -49,6 +57,7 @@ schedules:
     kind: t3-workflow
     schedule: "every 1 hour"
     enabled: true
+    hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Deterministic hourly check for stalled runs or repeated errors (no model call when healthy)."

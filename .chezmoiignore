@@ -136,9 +136,15 @@ bin/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
-# Plane (the personal project tracker at plane.internal.cartwmic.com): the MCP launcher and the Pages helper read 1Password items for it and are personal only (WORK-1: nothing for Plane reaches axon-work-computer or Termux; servers.json.tmpl renders the `plane` entry on personal only).
+# Plane (the personal project tracker at plane.internal.cartwmic.com): the MCP launcher, the Pages helper and the item-state helper read 1Password items for it and are personal only (WORK-1: nothing for Plane reaches axon-work-computer or Termux; servers.json.tmpl renders the `plane` entry on personal only).
 .local/bin/plane-mcp
 .local/bin/plane-page
+.local/bin/plane-item
+{{- end }}
+
+{{- if ne .profile "personal" }}
+# comment-sync: the write-time gate on PR and shartifacts comments. It names the personal shartifacts host and writes agent-ops state that only the personal coordinator's workflows read (docs/profiles.md).
+.local/bin/comment-sync
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -166,6 +172,8 @@ bin/**
 .local/share/agent-harness/seats/**
 .local/share/agent-harness/agent_check
 .local/share/agent-harness/agent_check/**
+.local/share/agent-harness/workflow_clients
+.local/share/agent-harness/workflow_clients/**
 .local/bin/agent-check
 .local/share/vouch
 .local/share/vouch/**

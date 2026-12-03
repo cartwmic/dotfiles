@@ -1,4 +1,4 @@
-"""Plane stays off the work machine and Termux (WORK-1): the work and termux profiles ignore plane-mcp and plane-page and renders no `plane` MCP server, while personal gets all three.
+"""Plane stays off the work machine and Termux (WORK-1): the work and termux profiles ignore plane-mcp, plane-page and plane-item (and comment-sync, which names the personal shartifacts host) and render no `plane` MCP server, while personal gets them all.
 
 Renders .chezmoiignore and the canonical MCP file with real chezmoi from a temporary .yaml config, the way tests/mcp-pins does.
 Run directly: python3 tests/plane-page/test_work_isolation.py
@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MCP_TMPL = ROOT / "dot_local/share/agent-harness/canonical/mcp/servers.json.tmpl"
 IGNORE = ROOT / ".chezmoiignore"
-PLANE_FILES = (".local/bin/plane-mcp", ".local/bin/plane-page")
+PLANE_FILES = (".local/bin/plane-mcp", ".local/bin/plane-page", ".local/bin/plane-item", ".local/bin/comment-sync")
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 

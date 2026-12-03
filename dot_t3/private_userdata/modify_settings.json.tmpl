@@ -37,6 +37,10 @@
 #               docs/user/usage.md "Connect a CLIProxyAPI hub".
 # linkedEnvironmentsEnabled (container mode only): true. T3's Settings -> Labs "Linked environments" switch; a peer's `t3 environment link` to the pod's T3 fails while it is off
 #   (the coordinator on omarchy reaches the pod this way). Set on every apply, so a fresh pod has it before anyone opens T3. The work profile has no agent host, and its work mode (below) writes no instance.
+# workflowsEnabled: true (personal profile on every host that applies this file: the desktops and the agent host pod in container mode). T3's Settings -> Labs "Workflows" switch: the native
+#   workflows in ~/.t3/workflows (merge gate, change, the stewards and the watchdog) do not start while it is off. Set on every apply, so a fresh pod has it before anyone opens T3. A schedule
+#   in schedule-approvals.yaml that names `hosts:` runs only on the listed machines, which is how one approved schedule avoids running on both the desktop and the pod. The work profile's
+#   restricted work mode (below) never writes it: the work Mac has no workflows (.chezmoiignore).
 # worktreesDirectory: new T3 worktrees go to <dir>/<repo>/<branch> on the Workshop SSD (/Volumes/Workshop exists only on the personal Mac,
 #   and personal mode writes this key only there; the work mode below writes no worktreesDirectory). It affects new worktrees only: T3 keeps managing the ones under ~/.t3/worktrees where they
 #   are, and nothing here moves them. Workshop unmounted: /Volumes is root-owned, so `git worktree add` fails with an error; there is
@@ -507,6 +511,7 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
         .providerInstances[$id] |= reduce $envvars[$id][] as $e (.; .environment = upsertEnv($e)) else . end);
     setCompact | setIdle | setEnvVars
   | .worktreesDirectory = $worktrees
+  | .workflowsEnabled = true
 {{- if (includeTemplate "container" . | fromJson).enabled }}
   | .linkedEnvironmentsEnabled = true
 {{- end }}')

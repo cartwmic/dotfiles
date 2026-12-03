@@ -2,11 +2,13 @@
 // Waits for checks, runs deterministic repo/CI check inside step(), asks Michael on shared repos, and merges only when checks pass.
 // When the payload names an `intentFile` that exists, `agent-check intent` (MERGE_GATE_AGENT_CHECK_BIN overrides the binary) compares the PR's changed files
 // with the owner's intent before the merge, and before the owner is asked. Only its refusal stops the merge ("intent-blocked"); an error or a warning is logged and the merge goes on.
+// When the payload names a `planeItem` (PROJECT-SEQ), `plane-item transition` (MERGE_GATE_PLANE_ITEM_BIN overrides the binary) moves it to Done after a successful merge; Plane being down is logged and never changes the merge result.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { agentCheckBin, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { planeItemBin, transitionPlaneItem } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 
 const { workflow, step, ask, pullRequests } = T3;
 
@@ -55,6 +57,7 @@ workflow(
       bar: Schema.Literals(["personal", "shared"]),
       mergeMethod: Schema.optionalKey(Schema.Literals(["squash", "merge", "rebase"])),
       intentFile: Schema.optionalKey(Schema.String),
+      planeItem: Schema.optionalKey(Schema.String),
     }),
     returns: Schema.Struct({
       merged: Schema.Boolean,
@@ -68,6 +71,7 @@ workflow(
     bar: "personal" | "shared";
     mergeMethod?: "squash" | "merge" | "rebase";
     intentFile?: string;
+    planeItem?: string;
   }) {
     const prRef = { project: payload.project, url: payload.prUrl };
     const method = payload.mergeMethod ?? "squash";
@@ -235,6 +239,30 @@ workflow(
         return { ok: true };
       }),
     );
+
+    // After the merge, in a step of its own so a replay never merges twice and never moves the item twice. Async and fail-open.
+    const planeItem = payload.planeItem?.trim() ?? "";
+    if (planeItem) {
+      yield* step(
+        "plane-done",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const res = yield* Effect.promise(() =>
+            transitionPlaneItem(runCommand, { bin: planeItemBin(process.env.MERGE_GATE_PLANE_ITEM_BIN), item: planeItem, state: "Done" }),
+          );
+          appendWorkflowLog({
+            action: "plane-done",
+            prUrl: payload.prUrl,
+            bar: payload.bar,
+            outcome: res.ok ? "moved" : "failed",
+            detail: res.ok ? planeItem : `${planeItem}: ${res.detail}`,
+            duration_ms: Date.now() - t0,
+          });
+          return { ok: res.ok };
+        }),
+      );
+    }
 
     return { merged: true, outcome: "merged", prUrl: payload.prUrl };
   }),

@@ -1,5 +1,6 @@
 // Native T3 workflows: 6 standing stewards, each on its own durable T3 thread, + 1 crash-aware hourly watchdog (M4, F1.2, F1.3).
 // The scout model comes from seats/models.json. Every workflow checks ~/.config/agent-harness/schedule-approvals.yaml inside a journaled step (one-line kill switch).
+// An entry may add `hosts: [name, ...]`: it then runs only on a machine whose hostname (STEWARD_HOSTNAME overrides it) is listed; without `hosts:` it runs on any personal host.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -19,29 +20,52 @@ const LOG_PATH = path.join(
   "workflows.jsonl",
 );
 
-export function isScheduleEnabledInText(raw: string, name: string): boolean {
-  const lines = raw.split(/\r?\n/);
+// The host list of one schedule entry: `hosts: [a, b]` on one line, or `hosts:` with `- a` lines under it. Returns null when the entry has no `hosts:` key (it runs on any
+// personal host), and an empty list when the key is there but names nothing or is not a list this reads, which never matches a host (a damaged list never means "everywhere").
+function scheduleHosts(entry: string[]): string[] | null {
+  const at = entry.findIndex((l) => /^\s+hosts:/.test(l));
+  if (at < 0) return null;
+  const unquote = (h: string) => h.trim().replace(/^(["'])(.*)\1$/, "$2").trim().toLowerCase();
+  const inline = /^\s+hosts:\s*(.*?)\s*(?:#.*)?$/.exec(entry[at])?.[1] ?? "";
+  if (inline.startsWith("[") && inline.endsWith("]")) return inline.slice(1, -1).split(",").map(unquote).filter(Boolean);
+  if (inline !== "") return [];
+  const listed: string[] = [];
+  for (const l of entry.slice(at + 1)) {
+    const item = /^\s+-\s+(\S.*?)\s*(?:#.*)?$/.exec(l)?.[1];
+    if (item === undefined) break;
+    listed.push(unquote(item));
+  }
+  return listed.filter(Boolean);
+}
+
+// Whether schedule `name` is approved to run on host `hostname`: `enabled: true`, and, when the entry has `hosts:`, the hostname is on that list (case ignored).
+// An entry without `hosts:` runs on any personal host. With `hosts:` and no hostname given, nothing matches. The whole entry is read before deciding, so key order does not matter.
+export function isScheduleEnabledInText(raw: string, name: string, hostname?: string): boolean {
+  const entry: string[] = [];
   let inTarget = false;
-  for (const line of lines) {
+  for (const line of raw.split(/\r?\n/)) {
     const header = line.match(/^  ([A-Za-z0-9_-]+):\s*$/);
     if (header) {
-      if (inTarget) return false;
+      if (inTarget) break;
       inTarget = header[1] === name;
       continue;
     }
-    if (inTarget && /^\S/.test(line)) {
-      return false;
-    }
-    if (inTarget && /^\s+enabled:\s*true\s*$/.test(line)) {
-      return true;
-    }
+    if (inTarget && /^\S/.test(line)) break;
+    if (inTarget) entry.push(line);
   }
-  return false;
+  if (!entry.some((l) => /^\s+enabled:\s*true\s*$/.test(l))) return false;
+  const hosts = scheduleHosts(entry);
+  return hosts === null || (hostname !== undefined && hosts.includes(hostname.trim().toLowerCase()));
+}
+
+// This machine's name; STEWARD_HOSTNAME replaces it (the tests).
+function stewardHostname(): string {
+  return process.env.STEWARD_HOSTNAME || os.hostname();
 }
 
 function isScheduleEnabled(name: string): boolean {
   try {
-    return isScheduleEnabledInText(fs.readFileSync(APPROVALS_PATH, "utf8"), name);
+    return isScheduleEnabledInText(fs.readFileSync(APPROVALS_PATH, "utf8"), name, stewardHostname());
   } catch {
     return false;
   }
@@ -172,7 +196,7 @@ for (const spec of STEWARDS) {
         { returns: Schema.Struct({ enabled: Schema.Boolean }) },
         Effect.gen(function* () {
           const enabled = isScheduleEnabled(spec.name);
-          if (!enabled) appendWorkflowLog(spec.name, "skipped-disabled");
+          if (!enabled) appendWorkflowLog(spec.name, "skipped-disabled", `not enabled for host ${stewardHostname()}`);
           return { enabled };
         }),
       );
@@ -542,7 +566,7 @@ workflow(
       },
       Effect.gen(function* () {
         if (!isScheduleEnabled("watchdog-hourly")) {
-          appendWorkflowLog("watchdog-hourly", "skipped-disabled");
+          appendWorkflowLog("watchdog-hourly", "skipped-disabled", `not enabled for host ${stewardHostname()}`);
           return { enabled: false, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, traceErrors: 0, candidateCount: 0, details: "" };
         }
         const found = yield* Effect.promise(() => scanCandidates(Date.now()));
