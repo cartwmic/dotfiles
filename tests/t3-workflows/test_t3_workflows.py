@@ -25,6 +25,7 @@ APPROVALS = REPO / "dot_config/private_agent-harness/schedule-approvals.yaml"
 SEATS = REPO / "dot_local/share/agent-harness/seats"
 MODELS = SEATS / "models.json"
 TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
+AGENT_CHECK_DIR = REPO / "dot_local/share/agent-harness/agent_check"
 
 EXPECTED_FILES = (
     "merge-gate.ts",
@@ -96,6 +97,31 @@ process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
 process.env.WATCHDOG_TRACE_PATH = tracePath;
 process.env.WATCHDOG_TRIAGE_BIN = triageOk();
 process.env.WATCHDOG_AGENT_CHECK_BIN = fakeBin('agent-check', `echo "$@" >> '${agentCheckCalls}'`);
+
+// `agent-check intent` as change and merge-gate call it. The stand-in records its arguments and the files it was given (the client deletes them afterwards),
+// then answers as the real CLI does for the mode in intent-mode: `pass`, `counted`, `let-through`, `skipped-off` and `error-let-through` print
+// `intent-preservation: <mode>` and exit 0; `refused` exits 2 with the refusal text; `invalid` exits 2 with an argument error; `exit1` exits 1; `garbage` prints nothing known.
+const intentMode = path.join(tmpRoot, 'intent-mode');
+const intentCapture = path.join(tmpRoot, 'intent-capture');
+fs.mkdirSync(intentCapture);
+fs.writeFileSync(intentMode, 'pass');
+const setIntentMode = (mode) => fs.writeFileSync(intentMode, mode);
+const intentCalls = () => (fs.existsSync(path.join(intentCapture, 'calls.log')) ? fs.readFileSync(path.join(intentCapture, 'calls.log'), 'utf8').trim().split('\n') : []);
+const intentCaptured = (name) => fs.readFileSync(path.join(intentCapture, name), 'utf8');
+const intentBin = fakeBin('agent-check-intent', [
+  `echo "$@" >> '${intentCapture}/calls.log'`,
+  `while [ $# -gt 0 ]; do case "$1" in --messages) cp "$2" '${intentCapture}/messages';; --diff-stat) cp "$2" '${intentCapture}/delivered';; --asks) cp "$2" '${intentCapture}/asks';; esac; shift; done`,
+  `mode=$(cat '${intentMode}')`,
+  `case "$mode" in`,
+  `  refused) echo "agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with \`agent-check mode intent-preservation off\`" >&2; exit 2;;`,
+  `  invalid) echo "agent-check: unapproved model" >&2; exit 2;;`,
+  `  exit1) exit 1;;`,
+  `  garbage) echo "hello"; exit 0;;`,
+  `  *) echo "intent-preservation: $mode"; exit 0;;`,
+  `esac`,
+].join('\n'));
+process.env.CHANGE_AGENT_CHECK_BIN = intentBin;
+process.env.MERGE_GATE_AGENT_CHECK_BIN = intentBin;
 
 const Option = {
   some: (value) => ({ _tag: 'Some', value }),
@@ -303,6 +329,7 @@ const changePayload = (repo, extra = {}) => ({ name: 'n' + Math.random().toStrin
 """
 
 CONTRACT = r"""
+runScenario(async () => {
 // 1. isScheduleEnabledInText works for every scheduled workflow, including the last entry (watchdog-hourly)
 const approvalsRaw = fs.readFileSync(approvalsPath, 'utf8');
 const scheduled = JSON.parse(process.argv[6]);
@@ -326,12 +353,19 @@ if (stewardRes.result.outcome !== 'healthy' && stewardRes.result.outcome !== 'fl
 const tmpRepo = newRepo();
 const sentinelIntent = 'OWNER-INTENT-VERBATIM-SENTINEL-F1-0';
 const customBranch = 'feat/f1-test-branch';
-const changeRun = run('change', { name: 'f1-test', project: '/registered/mac/path', projectPath: tmpRepo, bar: 'shared', goal: 'test goal', branch: customBranch, ownerIntent: sentinelIntent });
+const changeRun = await runAsync('change', { name: 'f1-test', project: '/registered/mac/path', projectPath: tmpRepo, bar: 'shared', goal: 'test goal', branch: customBranch, ownerIntent: sentinelIntent });
 const changeRes = changeRun.result;
 if (changeRes.outcome !== 'completed') fail(`change workflow failed under strict mock: ${JSON.stringify(changeRes)}`);
 if (!changeRes.worktreePath || !changeRes.worktreePath.includes('t3-change-f1-test-')) fail(`change workflow did not create isolated worktree: ${JSON.stringify(changeRes)}`);
 if (changeRes.branch !== customBranch) fail(`change workflow ignored custom branch: got ${changeRes.branch}`);
 dropWorktree(tmpRepo, changeRes);
+if (!stepNames.includes('check-intent')) fail('change with an ownerIntent did not run the journaled check-intent step');
+if (stepNames.indexOf('check-intent') < stepNames.indexOf('log-explore') || stepNames.indexOf('check-intent') > stepNames.indexOf('mark-intent-check-start')) fail('check-intent must run after explore-and-intent and before the reviewers');
+same(intentCaptured('messages'), sentinelIntent, 'agent-check intent was given the owner intent verbatim');
+same(intentCaptured('delivered'), 'VERDICT: PASS', 'agent-check intent was given the proposed plan');
+same(intentCaptured('asks'), 'test goal', 'agent-check intent was given the goal as the asks');
+if (intentCalls().length !== 1 || !/--turn-key change:f1-test\b/.test(intentCalls()[0]) || /--model/.test(intentCalls()[0])) fail(`unexpected agent-check intent call: ${JSON.stringify(intentCalls())}`);
+if (!logRows().find((r) => r.workflow === 'change' && r.run === 'f1-test' && r.stage === 'check-intent' && r.outcome === 'passed' && typeof r.duration_ms === 'number')) fail('change did not log the check-intent outcome');
 same(changeRun.calls.map((c) => c.name), ['explore-and-intent', 'intent-check-opus', 'intent-check-neon', 'implement', 'diff-review-opus', 'diff-review-neon'], 'change agent order');
 for (const c of changeRun.calls) {
   if (!String(c.opts.brief || '').includes(sentinelIntent)) fail(`change stage ${c.name} did not receive ownerIntent verbatim`);
@@ -356,8 +390,10 @@ for (const st of ['explore-and-intent', 'intent-check', 'intent-approval', 'prep
 }
 
 // 5. Fail closed: an existing branch must NOT invoke implement or edit main
+const callsBefore = intentCalls().length;
 const existing = run('change', { name: 'f1-fail-closed', project: '/registered/mac/path', projectPath: tmpRepo, bar: 'personal', goal: 'must fail closed on existing branch', branch: customBranch });
 if (existing.result.outcome !== 'worktree-failed') fail(`expected worktree-failed on existing branch, got ${JSON.stringify(existing.result)}`);
+if (stepNames.filter((n) => n === 'check-intent').length !== 1 || intentCalls().length !== callsBefore) fail('a change with no ownerIntent ran agent-check intent');
 if (existing.calls.find((c) => c.name === 'implement')) fail('change workflow invoked implement after prepare-worktree failed (fail-open onto main)!');
 
 // 6. merge-gate never merges on a timeout or failing checks
@@ -371,6 +407,7 @@ if (mergeGateMod.checksAreClean([{ status: 'COMPLETED', conclusion: '' }]).ok !=
 if (mergeGateMod.checksAreClean([{ state: 'SUCCESS' }, { status: 'COMPLETED', conclusion: 'SUCCESS' }]).ok !== true) fail('checksAreClean rejected clean checks!');
 
 console.log(JSON.stringify({ ok: true, workflows: registered.map((w) => w.name), triggers: Object.fromEntries(registered.map((w) => [w.name, w.opts.triggers])) }));
+});
 """
 
 REVIEWERS = r"""
@@ -474,6 +511,119 @@ script.fails = () => null;
 const sent = logRows().find((r) => r.run === completed.result.name && r.stage === 'notify');
 if (!sent || sent.outcome !== 'sent') fail(`a delivered notice is not logged as sent: ${JSON.stringify(sent)}`);
 console.log(JSON.stringify({ ok: true }));
+"""
+
+INTENT = r"""
+runScenario(async () => {
+const repo = newRepo();
+const INTENT = 'OWNER-INTENT-SENTINEL-F1-4';
+const checkRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === 'check-intent');
+
+// change: every way `agent-check intent` can answer maps to one of passed, warn, blocked, error; the outcome is logged, the run is never stopped by it,
+// and a blocked or warned plan is passed on to the builder
+const expected = { pass: 'passed', 'skipped-off': 'passed', counted: 'warn', 'let-through': 'warn', 'error-let-through': 'error', refused: 'blocked', invalid: 'error', exit1: 'error', garbage: 'error' };
+for (const [mode, outcome] of Object.entries(expected)) {
+  setIntentMode(mode);
+  const payload = changePayload(repo, { ownerIntent: INTENT });
+  const r = await runAsync('change', payload);
+  dropWorktree(repo, r.result);
+  if (r.result.outcome !== 'completed') fail(`${mode}: agent-check intent must never end the run, got ${JSON.stringify(r.result)}`);
+  const rows = checkRows(payload.name);
+  same(rows.map((x) => x.outcome), [outcome], `${mode}: logged outcome`);
+  const noted = r.calls.find((c) => c.name === 'implement').opts.brief.includes('agent-check intent:');
+  if (noted !== (outcome === 'blocked' || outcome === 'warn')) fail(`${mode} (${outcome}): builder note present=${noted}`);
+}
+// a missing binary is an error, not a crash
+setIntentMode('pass');
+process.env.CHANGE_AGENT_CHECK_BIN = '/nonexistent/agent-check';
+const gone = changePayload(repo, { ownerIntent: INTENT });
+const goneRun = await runAsync('change', gone);
+dropWorktree(repo, goneRun.result);
+same(checkRows(gone.name).map((x) => x.outcome), ['error'], 'a missing agent-check binary');
+if (goneRun.result.outcome !== 'completed') fail('a missing agent-check binary stopped the run');
+process.env.CHANGE_AGENT_CHECK_BIN = intentBin;
+
+// no ownerIntent, or only blanks: the check is not run and no step is journaled for it
+const before = intentCalls().length;
+for (const ownerIntent of [undefined, '   \n']) {
+  const payload = changePayload(repo, ownerIntent === undefined ? {} : { ownerIntent });
+  const r = await runAsync('change', payload);
+  dropWorktree(repo, r.result);
+  same(checkRows(payload.name), [], 'no check row without an owner intent');
+}
+same(intentCalls().length, before, 'agent-check intent was not called without an owner intent');
+
+// the client: a command that hangs is an error after its timeout, and while it runs the event loop keeps turning
+const client = loadTs(path.join(process.argv[6], 'intent-check.ts'), globals);
+const slow = fakeBin('slow-intent', 'sleep 5');
+const hung = await client.runAgentCheckIntent({ bin: slow, ownerIntent: 'x', delivered: 'y', turnKey: 'k', timeoutMs: 300 });
+same(hung, { outcome: 'error', detail: 'could not run (missing binary or timeout)' }, 'a hung agent-check');
+const waits = fakeBin('wait-intent', 'sleep 0.6\necho "intent-preservation: pass"');
+let ticks = 0;
+const timer = setInterval(() => { ticks += 1; }, 50);
+const waited = await client.runAgentCheckIntent({ bin: waits, ownerIntent: 'x', delivered: 'y', turnKey: 'k' });
+clearInterval(timer);
+same(waited.outcome, 'passed', 'a slow agent-check that passes');
+if (ticks < 6) fail(`the event loop ran only ${ticks} ticks while agent-check ran: it was blocked`);
+const leftovers = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('agent-check-intent-'));
+same(leftovers.length, 0, 'the client removes its temp files');
+
+// merge-gate: a fake gh gives the PR's files and the verify read; the stand-in records merges
+const ghDir = path.join(tmpRoot, 'gh-bin');
+fs.mkdirSync(ghDir);
+const ghFiles = path.join(tmpRoot, 'gh-files.json');
+fs.writeFileSync(ghFiles, JSON.stringify({ files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }, { path: 'README.md', additions: 2, deletions: 0 }] }));
+fs.writeFileSync(path.join(ghDir, 'gh'), `#!/bin/sh\ncase "$*" in *files*) cat '${ghFiles}';; *) echo '{"state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}';; esac\n`, { mode: 0o755 });
+process.env.PATH = `${ghDir}:${process.env.PATH}`;
+const merges = [];
+T3.pullRequests.wait = () => mkYieldable(() => Option.some({ state: 'open', checks: 'passed' }));
+T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push(action); return { ok: true }; });
+const intentFile = path.join(tmpRoot, 'owner-intent.txt');
+fs.writeFileSync(intentFile, INTENT);
+const PR = 'https://github.com/o/r/pull/7';
+const gateRows = () => logRows().filter((r) => r.workflow === 'merge-gate' && r.prUrl === PR && r.action === 'check-intent');
+const gate = async (extra, mode = 'pass') => {
+  setIntentMode(mode);
+  merges.length = 0;
+  asks.length = 0;
+  return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, bar: 'personal', ...extra })).result;
+};
+
+// no intentFile, or one that does not exist: no check, the merge goes ahead as before
+let callsAt = intentCalls().length;
+same(await gate({}), { merged: true, outcome: 'merged', prUrl: PR }, 'merge without an intentFile');
+same(await gate({ intentFile: path.join(tmpRoot, 'no-such-file') }), { merged: true, outcome: 'merged', prUrl: PR }, 'merge with an intentFile that does not exist');
+same(intentCalls().length, callsAt, 'agent-check intent was not called without an existing intentFile');
+
+// pass, warn and error let the merge go ahead and are logged; blocked stops it before anything is merged
+const ran = [];
+for (const [mode, outcome] of Object.entries({ pass: 'passed', counted: 'warn', 'error-let-through': 'error' })) {
+  const before = gateRows().length;
+  same(await gate({ intentFile }, mode), { merged: true, outcome: 'merged', prUrl: PR }, `merge-gate with ${mode}`);
+  same(gateRows().slice(before).map((r) => r.outcome), [outcome], `merge-gate logged ${mode}`);
+  same(merges, ['merge'], `${mode}: merged once`);
+  ran.push(outcome);
+}
+same(intentCaptured('messages'), INTENT, 'merge-gate gave agent-check the intent file text');
+same(intentCaptured('delivered'), 'src/a.ts | +3 -1\nREADME.md | +2 -0', 'merge-gate gave agent-check the PR files');
+if (!intentCalls().pop().includes(`--turn-key merge-gate:${PR}`)) fail('merge-gate turn key is not scoped to the PR');
+const blockedBefore = gateRows().length;
+same(await gate({ intentFile }, 'refused'), { merged: false, outcome: 'intent-blocked', prUrl: PR }, 'a refusal stops the merge');
+same(merges, [], 'a refused PR was never merged');
+same(gateRows().slice(blockedBefore).map((r) => r.outcome), ['blocked'], 'the refusal is logged');
+// on a shared repo the check comes before the question to the owner, so a blocked PR is never offered for approval
+same(await gate({ intentFile, bar: 'shared' }, 'refused'), { merged: false, outcome: 'intent-blocked', prUrl: PR }, 'a refusal on a shared repo');
+same(asks.length, 0, 'the owner was not asked to approve a PR that agent-check refused');
+script.answer = () => 'merge';
+same(await gate({ intentFile, bar: 'shared' }, 'pass'), { merged: true, outcome: 'merged', prUrl: PR }, 'a pass on a shared repo goes on to the owner');
+same(asks.map((a) => a.name), ['approve-merge'], 'the owner was asked after the check passed');
+// a PR whose files cannot be read is an error (logged), not a block
+fs.writeFileSync(ghFiles, '{"files":[]}');
+const emptyBefore = gateRows().length;
+same(await gate({ intentFile }), { merged: true, outcome: 'merged', prUrl: PR }, 'an unreadable diff does not block');
+same(gateRows().slice(emptyBefore).map((r) => [r.outcome, r.detail]), [['error', 'diff stat unavailable']], 'an unreadable diff is logged as an error');
+console.log(JSON.stringify({ ok: true }));
+});
 """
 
 STEWARDS = r"""
@@ -895,7 +1045,7 @@ class SeatModelsFile(unittest.TestCase):
 
 class T3WorkflowsTests(unittest.TestCase):
     def test_no_workflow_writes_a_model_or_instance_id(self):
-        for name in ("change.ts", "stewards.ts", "vouch.ts"):
+        for name in ("change.ts", "merge-gate.ts", "stewards.ts", "vouch.ts"):
             hits = re.findall(r"""["'`](?:claude|gemini|seat)-[\w.-]*""", workflow_source(name))
             self.assertEqual(hits, [], f"{name} hardcodes {hits}: take the model from seats/models.json")
 
@@ -910,6 +1060,19 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_change_runs_every_configured_reviewer_and_fails_closed_without_a_usable_seat_file(self):
         run_harness("reviewers", REVIEWERS)
+
+    def test_agent_check_intent_is_wired_into_change_and_merge_gate_without_blocking_the_event_loop(self):
+        run_harness("intent", INTENT, extra=(str(AGENT_CHECK_DIR),))
+
+    def test_workflow_code_never_blocks_the_event_loop_on_agent_check(self):
+        # T3 runs workflows on the server's single Node event loop: the client and the steps that call it use async execFile, never execFileSync.
+        self.assertNotIn("execFileSync", (AGENT_CHECK_DIR / "intent-check.ts").read_text(encoding="utf-8"))
+        for name in ("change.ts", "merge-gate.ts"):
+            source = workflow_source(name)
+            step = source[source.index('"check-intent"'):]
+            step = step[: step.index("\n      );")]
+            self.assertIn("Effect.promise", step, f"{name}: check-intent must await the command through Effect.promise")
+            self.assertNotIn("execFileSync", step, f"{name}: check-intent must not block the event loop")
 
     def test_change_tells_the_notify_thread_how_every_run_ended_and_a_lost_notice_never_changes_the_outcome(self):
         run_harness("notify", NOTIFY)

@@ -73,6 +73,7 @@ node --test tests/pi-patches/btw_pi_160.test.mjs
 # A Pi extension is TypeScript: node 22.6 or newer runs it by stripping the types (CI's setup-node step gives it).
 # Every test file is run here or named, with the reason it cannot run, in scripts/ci-not-run.txt: tests/ci-coverage fails on one that is neither.
 node --experimental-strip-types --disable-warning=ExperimentalWarning --test \
+  dot_pi/private_agent/extensions/agent-check/index.test.ts \
   dot_pi/private_agent/extensions/anthropic-stall-retry/index.test.ts \
   dot_pi/private_agent/extensions/axon-playbook/index.test.ts \
   dot_pi/private_agent/extensions/bash-default-timeout/index.test.ts \

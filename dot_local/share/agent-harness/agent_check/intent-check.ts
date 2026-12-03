@@ -1,0 +1,105 @@
+// The T3 workflows' client for `agent-check intent` (CONTRACT.md, "Workflow client"). Personal profile only, like the workflows that import it.
+//
+// T3 runs a workflow in-process on the server's single Node event loop, so nothing here blocks it: the command runs through async `execFile`
+// (the caller wraps the promise in Effect.promise), never the synchronous variant. It never rejects and never throws: a missing binary, a timeout or a bad
+// answer is the outcome "error", so a broken check cannot stop a workflow by itself. Only "blocked" is a refusal.
+//
+// Outcomes: passed (the check ran and nothing was dropped, or its kill switch is off), warn (it flagged something but did not refuse: shadow `count`
+// mode, or a refusal already given once), blocked (it refused, exit 2), error (it could not run or its answer was not understood).
+import { execFile } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+export type IntentOutcome = "passed" | "warn" | "blocked" | "error";
+
+export interface IntentResult {
+  outcome: IntentOutcome;
+  /** One short machine-readable reason: the check's own outcome word, or why it could not run. Never the owner's text. */
+  detail: string;
+}
+
+export interface CommandResult {
+  /** The exit code, or null when the command could not start or was killed (timeout). */
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+/** Runs a command without blocking the event loop. Never rejects: a failure to start, a timeout and a non-zero exit all come back as a result. */
+export function runCommand(bin: string, args: string[], opts: { timeout: number }): Promise<CommandResult> {
+  return new Promise((resolve) => {
+    const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const code = err ? (typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : null) : 0;
+      resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+    });
+    child.stdin?.on("error", () => {});
+    child.stdin?.end();
+  });
+}
+
+/** The agent-check binary: `override` (a test's stand-in) when set, else the personal install. */
+export function agentCheckBin(override: string | undefined): string {
+  return override || path.join(os.homedir(), ".local/bin/agent-check");
+}
+
+/** Maps what `agent-check intent` printed and exited with to an outcome. Exit 0 prints `intent-preservation: <outcome>`; exit 2 is a refusal or a bad argument. */
+export function classifyIntentResult(res: CommandResult): IntentResult {
+  if (res.code === null) return { outcome: "error", detail: "could not run (missing binary or timeout)" };
+  if (res.code === 2) {
+    // A refusal names its rule and playbook on stderr; any other exit-2 message is an invalid argument.
+    return /intent-preservation \/ playbook:/.test(res.stderr)
+      ? { outcome: "blocked", detail: "refused" }
+      : { outcome: "error", detail: "invalid-arg" };
+  }
+  if (res.code !== 0) return { outcome: "error", detail: `exit ${res.code}` };
+  const word = /^intent-preservation:\s*(\S+)/m.exec(res.stdout)?.[1];
+  switch (word) {
+    case "pass":
+    case "skipped-off":
+      return { outcome: "passed", detail: word };
+    case "counted":
+    case "let-through":
+      return { outcome: "warn", detail: word };
+    case "error-let-through":
+      return { outcome: "error", detail: word };
+    default:
+      return { outcome: "error", detail: "unreadable answer" };
+  }
+}
+
+/**
+ * Asks `agent-check intent` whether any owner intent was dropped between `ownerIntent` and what was `delivered` (a plan, or a diff stat).
+ * `turnKey` scopes refuse-once: pass something unique to the run (its name or the PR URL), or one refusal would silence every later run.
+ * The default model and timeout are the CLI's own; no model is named here.
+ */
+export function runAgentCheckIntent(opts: {
+  bin: string;
+  ownerIntent: string;
+  asks?: string;
+  delivered: string;
+  turnKey: string;
+  timeoutMs?: number;
+}): Promise<IntentResult> {
+  return (async () => {
+    let dir: string | undefined;
+    try {
+      dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "agent-check-intent-"));
+      const messages = path.join(dir, "messages.txt");
+      const delivered = path.join(dir, "delivered.txt");
+      await fs.promises.writeFile(messages, opts.ownerIntent, "utf8");
+      await fs.promises.writeFile(delivered, opts.delivered, "utf8");
+      const args = ["intent", "--messages", messages, "--diff-stat", delivered, "--turn-key", opts.turnKey];
+      if (opts.asks?.trim()) {
+        const asks = path.join(dir, "asks.txt");
+        await fs.promises.writeFile(asks, opts.asks, "utf8");
+        args.push("--asks", asks);
+      }
+      return classifyIntentResult(await runCommand(opts.bin, args, { timeout: opts.timeoutMs ?? 30_000 }));
+    } catch (err) {
+      return { outcome: "error" as const, detail: String((err as Error)?.message ?? err).slice(0, 120) };
+    } finally {
+      if (dir) await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  })();
+}

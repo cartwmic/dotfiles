@@ -1,9 +1,12 @@
 // Native T3 workflow: PR merge gate (M3).
 // Waits for checks, runs deterministic repo/CI check inside step(), asks Michael on shared repos, and merges only when checks pass.
+// When the payload names an `intentFile` that exists, `agent-check intent` (MERGE_GATE_AGENT_CHECK_BIN overrides the binary) compares the PR's changed files
+// with the owner's intent before the merge, and before the owner is asked. Only its refusal stops the merge ("intent-blocked"); an error or a warning is logged and the merge goes on.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
+import { agentCheckBin, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 
 const { workflow, step, ask, pullRequests } = T3;
 
@@ -51,6 +54,7 @@ workflow(
       prUrl: Schema.String,
       bar: Schema.Literals(["personal", "shared"]),
       mergeMethod: Schema.optionalKey(Schema.Literals(["squash", "merge", "rebase"])),
+      intentFile: Schema.optionalKey(Schema.String),
     }),
     returns: Schema.Struct({
       merged: Schema.Boolean,
@@ -63,6 +67,7 @@ workflow(
     prUrl: string;
     bar: "personal" | "shared";
     mergeMethod?: "squash" | "merge" | "rebase";
+    intentFile?: string;
   }) {
     const prRef = { project: payload.project, url: payload.prUrl };
     const method = payload.mergeMethod ?? "squash";
@@ -154,6 +159,42 @@ workflow(
         }),
       );
       return { merged: false, outcome: `blocked: ${prInfo.detail}`, prUrl: payload.prUrl };
+    }
+
+    // The owner's intent, when the caller gave a file: ask `agent-check intent` before the owner is asked to approve, so a PR that dropped intent is not offered for merge.
+    // The file's existence is read inside the step, so a durable replay after the owner's answer reads the recorded result, not the disk.
+    if (payload.intentFile) {
+      const intentFile = payload.intentFile;
+      const intent = yield* step(
+        "check-intent",
+        { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String }) },
+        Effect.gen(function* () {
+          if (!fs.existsSync(intentFile)) return { outcome: "skipped", detail: "intent file does not exist" };
+          const t0 = Date.now();
+          const res = yield* Effect.promise(async () => {
+            try {
+              // What the PR delivered: its changed files with their line counts, read without blocking the event loop.
+              const view = await runCommand("gh", ["pr", "view", payload.prUrl, "--json", "files"], { timeout: 15_000 });
+              const files = JSON.parse(view.stdout).files as Array<{ path: string; additions: number; deletions: number }>;
+              const delivered = files.map((f) => `${f.path} | +${f.additions} -${f.deletions}`).join("\n");
+              if (!delivered) return { outcome: "error" as const, detail: "diff stat unavailable" };
+              return await runAgentCheckIntent({
+                bin: agentCheckBin(process.env.MERGE_GATE_AGENT_CHECK_BIN),
+                ownerIntent: await fs.promises.readFile(intentFile, "utf8"),
+                delivered,
+                turnKey: `merge-gate:${payload.prUrl}`,
+              });
+            } catch {
+              return { outcome: "error" as const, detail: "diff stat or intent file unreadable" };
+            }
+          });
+          appendWorkflowLog({ action: "check-intent", prUrl: payload.prUrl, bar: payload.bar, outcome: res.outcome, detail: res.detail, duration_ms: Date.now() - t0 });
+          return { outcome: res.outcome, detail: res.detail };
+        }),
+      );
+      if (intent.outcome === "blocked") {
+        return { merged: false, outcome: "intent-blocked", prUrl: payload.prUrl };
+      }
     }
 
     if (payload.bar === "shared") {

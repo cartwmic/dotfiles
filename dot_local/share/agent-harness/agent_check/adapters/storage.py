@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -48,8 +49,21 @@ class FileStateAdapter:
             return {}
 
     def _write_json(self, path: Path, data: Dict) -> None:
+        """Write atomically: a unique temp file in the same directory, then os.replace. A reader (every harness hook reads modes.json) sees the
+        old file or the new one, never half of one, and a failed write leaves the old file and no temp file behind."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+            os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def _stored_mode(self, data: Dict, rule: str) -> object:
         """The mode saved for `rule`, else the one saved under its old name (a rename must not undo a kill switch)."""

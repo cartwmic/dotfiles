@@ -2,12 +2,14 @@
 // Orchestrates explore -> intent-check (every configured reviewer) -> approval (shared) -> isolated worktree -> implement -> verify -> review (every configured reviewer) -> completion log.
 // Models come from ~/.local/share/agent-harness/seats/models.json: no model id is written in this file. A missing or invalid file fails the run closed before any agent starts.
 // When `notifyThreadId` is set, every way the run can end sends one short notice to that thread; a failed notice never changes the run's outcome.
+// When `ownerIntent` is set, `agent-check intent` (CHANGE_AGENT_CHECK_BIN overrides the binary) compares the proposed plan with it in a journaled step; its outcome is logged and passed to the builder, never a reason to end the run.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import { agentCheckBin, runAgentCheckIntent } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 
 const { workflow, step, agent, ask } = T3;
 
@@ -168,6 +170,34 @@ workflow(
       }),
     );
 
+    // `agent-check intent`: one cheap decision-model call asking whether the plan drops any owner intent. Only when the owner gave one. It runs without blocking
+    // the event loop and never throws, so the outcome (passed, warn, blocked or error) is journaled and logged; the run goes on whatever it says, and the builder is told.
+    const ownerIntentText = payload.ownerIntent?.trim() ?? "";
+    const intentCheckNotes: string[] = [];
+    if (ownerIntentText) {
+      const agentCheck = yield* step(
+        "check-intent",
+        { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String }) },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const res = yield* Effect.promise(() =>
+            runAgentCheckIntent({
+              bin: agentCheckBin(process.env.CHANGE_AGENT_CHECK_BIN),
+              ownerIntent: ownerIntentText,
+              asks: payload.goal,
+              delivered: planText,
+              turnKey: `change:${payload.name}`,
+            }),
+          );
+          appendStageLog(payload.name, "check-intent", res.outcome, Date.now() - t0);
+          return { outcome: res.outcome, detail: res.detail };
+        }),
+      );
+      if (agentCheck.outcome === "blocked" || agentCheck.outcome === "warn") {
+        intentCheckNotes.push(`agent-check intent: ${agentCheck.outcome} (${agentCheck.detail}): the plan may have dropped part of the Owner Intent`);
+      }
+    }
+
     // Fresh-context intent check by every configured reviewer, against Owner Intent verbatim.
     const intentCheckMark = yield* markStageStart("mark-intent-check-start");
     const intentCheckPrompt =
@@ -175,7 +205,7 @@ workflow(
       ownerIntentBlock +
       `\n## Proposed Plan\n${planText}`;
 
-    const intentNotes: string[] = [];
+    const intentNotes: string[] = [...intentCheckNotes];
     for (const r of seats.reviewers) {
       const res = yield* agent(`intent-check-${r.name}`, {
         project: payload.project,

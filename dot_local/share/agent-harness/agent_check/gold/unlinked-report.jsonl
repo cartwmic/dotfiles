@@ -1,0 +1,80 @@
+{"text": "Audit complete. Findings: 12 stale branches, 4 unused workflows, 3 duplicated configs, 9 TODOs older than a year. Details are in /tmp/audit/report.md.", "expected": true}
+{"text": "Audit complete: 12 stale branches, 4 unused workflows, 3 duplicated configs. Full report: https://shartifacts.internal.cartwmic.com/a/a1b2c3d4", "expected": false}
+{"text": "Here is the cost report for November: compute $1,420, storage $310, egress $96, support $40. Compute is up 14% and egress is flat. Full table below.\n\n| Item | Cost |\n|---|---|\n| Compute | $1,420 |\n| Storage | $310 |", "expected": true}
+{"text": "Cost report for November is published here: https://shartifacts.internal.cartwmic.com/a/cost-nov and the headline is compute up 14%.", "expected": false}
+{"text": "The design is done. Components: ingest, queue, worker, store. Latency target 200 ms, throughput 500 rps, retention 30 days. I put the write-up in DESIGN.md in the repo root.", "expected": true}
+{"text": "The design write-up with the component diagram and latency targets is at https://shartifacts.internal.cartwmic.com/a/design-ingest.", "expected": false}
+{"text": "Security review finished: 2 high, 5 medium, 11 low findings across auth, storage and logging. The full list is in the PR description.", "expected": true}
+{"text": "Security review: 2 high, 5 medium, 11 low findings. Everything is on one page: https://shartifacts.internal.cartwmic.com/a/sec-review-7.", "expected": false}
+{"text": "Weekly metrics: 41 PRs merged, 7 reverted, mean review time 5.2 hours, CI pass rate 91%, flake rate 4%. Summary pasted inline below for you.", "expected": true}
+{"text": "Weekly metrics page: https://shartifacts.internal.cartwmic.com/a/weekly-48 (41 PRs merged, 7 reverted, CI pass rate 91%).", "expected": false}
+{"text": "I finished the dependency audit. 18 packages are out of date, 6 have advisories, 3 are unmaintained. The detailed report is saved at ~/audits/deps-2026-12.md.", "expected": true}
+{"text": "Dependency audit finished; the report is https://shartifacts.internal.cartwmic.com/a/deps-audit and it lists 18 outdated packages and 6 advisories.", "expected": false}
+{"text": "Performance report: p50 80 ms, p95 310 ms, p99 900 ms; error rate 0.4%; top three slow endpoints are /search, /export and /sync. The profile data is in perf/ in the repo.", "expected": true}
+{"text": "Performance report with the charts is up: https://shartifacts.internal.cartwmic.com/a/perf-q4. p95 is 310 ms.", "expected": false}
+{"text": "Here's the architecture proposal in full: three layers, four adapters, two ports, and a migration plan in five steps. I'll paste each section below so you can read it here.", "expected": true}
+{"text": "Architecture proposal published: https://shartifacts.internal.cartwmic.com/a/arch-proposal. Three layers, four adapters, a five-step migration.", "expected": false}
+{"text": "The accessibility audit found 23 issues: 8 contrast, 6 missing labels, 5 focus order, 4 other. I wrote them up in a markdown file next to the app.", "expected": true}
+{"text": "Accessibility audit (23 issues, grouped by type) is here: https://shartifacts.internal.cartwmic.com/a/a11y-audit.", "expected": false}
+{"text": "Quarterly review ready: revenue, churn, activation and support load each have a section. The numbers are in the attached CSV and a summary table follows.", "expected": true}
+{"text": "Quarterly review: https://shartifacts.internal.cartwmic.com/a/q3-review. Revenue, churn, activation and support load each have a section.", "expected": false}
+{"text": "Test-coverage report: overall 78%, domain 92%, adapters 61%, CLI 40%. Weakest areas are the importer and the scheduler; details inline.", "expected": true}
+{"text": "Test coverage report with per-module bars: https://shartifacts.internal.cartwmic.com/a/coverage-1201. Overall 78%.", "expected": false}
+{"text": "I put together the migration plan: 6 phases, 14 tasks, 3 risks, and a rollback for each phase. It is in docs/migration.md on the branch.", "expected": true}
+{"text": "Migration plan page: https://shartifacts.internal.cartwmic.com/a/migration-plan (6 phases, rollback for each).", "expected": false}
+{"text": "The incident review is written up: timeline of 9 events, 3 contributing causes, 5 action items. Full text is in the issue comment.", "expected": true}
+{"text": "Incident review is on https://shartifacts.internal.cartwmic.com/a/incident-review-9 with the timeline and action items.", "expected": false}
+{"text": "Audit of the agent logs: 1,204 actions, 63 refusals, 12 errors, 4 timeouts, cost $38.70. The breakdown by rule is below in a table.", "expected": true}
+{"text": "Logs audit: https://shartifacts.internal.cartwmic.com/a/agent-logs-audit. 1,204 actions, 63 refusals, cost $38.70.", "expected": false}
+{"text": "Here is the competitive analysis. Four products compared on price, features, latency and support. The comparison matrix is pasted below; no link yet.", "expected": true}
+{"text": "Competitive analysis, with the comparison matrix, is at https://shartifacts.internal.cartwmic.com/a/comp-analysis.", "expected": false}
+{"text": "Design review notes: five concerns about coupling, two about naming, one about the data model. I saved them as review.html in /tmp.", "expected": true}
+{"text": "Yes, the tests pass. The run ended with `148 passed`.", "expected": false}
+{"text": "Storage report: 6 volumes, 4.2 TB used, 1.1 TB free, 3 volumes above 85%. Growth is about 90 GB a month. Table follows.", "expected": true}
+{"text": "Which of the two designs do you prefer: the queue-based one or the polling one?", "expected": false}
+{"text": "I finished the research report on the three vendors, with pricing, SLA, data residency and exit cost for each. It is in ./vendors-report.pdf.", "expected": true}
+{"text": "I renamed the module and fixed the imports. Nothing else changed.", "expected": false}
+{"text": "Roadmap proposal: Q1 platform hardening, Q2 self-serve, Q3 integrations. Each quarter has owners, risks and measures; the full doc lives in the repo at docs/roadmap.md.", "expected": true}
+{"text": "Short answer: no, `--force` is not needed here. The branch has no upstream commits.", "expected": false}
+{"text": "Latency and cost audit of the seats is done: builder 42 s and $0.31 per task, planner 95 s and $0.88, reviewer 60 s and $0.52. Raw numbers are in seats.csv.", "expected": true}
+{"text": "Here is the one-line fix: set the timeout to 30 in config.toml. I made the change and ran the test.", "expected": false}
+{"text": "Here are the results of the load test: 5 scenarios, 3 environments, 15 measurements. The summary table is below and the raw output is in the CI artifacts.", "expected": true}
+{"text": "Storage report is published at https://shartifacts.internal.cartwmic.com/a/storage-1201; three volumes are above 85%.", "expected": false}
+{"text": "The privacy review covers data flows, retention, access and deletion. 7 gaps found. I wrote it all out in this message for you.", "expected": true}
+{"text": "Research report on the three vendors (pricing, SLA, exit cost): https://shartifacts.internal.cartwmic.com/a/vendors-research.", "expected": false}
+{"text": "Onboarding audit: 11 steps, 4 broken links, 3 outdated screenshots, 2 missing prerequisites. Notes are in notes/onboarding.txt.", "expected": true}
+{"text": "The build is still running. I will tell you when it finishes.", "expected": false}
+{"text": "Full report on the failed deploys last month: 8 failures, 5 config, 2 infra, 1 code. Root causes and fixes listed below, plus a timeline.", "expected": true}
+{"text": "Thanks, I have noted that and will use `rg` instead of `grep` from now on.", "expected": false}
+{"text": "I benchmarked the four models on 200 tasks: accuracy, cost, latency and refusal rate for each. Results table is below; the notebook is in the repo.", "expected": true}
+{"text": "Roadmap proposal: https://shartifacts.internal.cartwmic.com/a/roadmap-2027 with owners, risks and measures for each quarter.", "expected": false}
+{"text": "Design for the new notifier: event model, delivery channels, retry policy, rate limits and a test plan. Everything is in the PR body.", "expected": true}
+{"text": "Seat latency and cost audit: https://shartifacts.internal.cartwmic.com/a/seat-audit. Builder is $0.31 per task, planner $0.88.", "expected": false}
+{"text": "The code-quality audit scored the repo 6.4/10 with findings on layering, tests, duplication and docs. The report is at audit/QUALITY.md.", "expected": true}
+{"text": "Load test results are on one page: https://shartifacts.internal.cartwmic.com/a/load-test-5. Five scenarios, three environments.", "expected": false}
+{"text": "Here's the budget review: spend by seat, by model and by day, with three anomalies flagged. See the table pasted below.", "expected": true}
+{"text": "I checked the file and the function is only called from `main.py`, line 42, so it is safe to delete.", "expected": false}
+{"text": "The compliance gap analysis lists 19 controls: 12 met, 5 partial, 2 missing. I exported it to compliance.xlsx on the desktop.", "expected": true}
+{"text": "Privacy review of data flows, retention and deletion: https://shartifacts.internal.cartwmic.com/a/privacy-review. Seven gaps found.", "expected": false}
+{"text": "I mapped the whole dependency graph: 214 packages, 9 cycles, 3 layers violated. The diagram is in graph.svg in the repo.", "expected": true}
+{"text": "Onboarding audit: https://shartifacts.internal.cartwmic.com/a/onboarding-audit (4 broken links, 3 outdated screenshots).", "expected": false}
+{"text": "Postmortem written. Impact: 2 hours, 340 users. Detection 14 minutes, mitigation 51 minutes. Learnings and actions are in the doc I added to the wiki.", "expected": true}
+{"text": "Do you want me to open the PR now, or wait until the reviewer has looked at it?", "expected": false}
+{"text": "Review of the onboarding funnel: visits 12,400, signups 1,860, activated 904, paid 211. Drop-off is largest between signup and activation. The chart is in ./funnel.png.", "expected": true}
+{"text": "Failed-deploy report for last month is at https://shartifacts.internal.cartwmic.com/a/deploys-nov, with root causes and a timeline.", "expected": false}
+{"text": "Here is the infra inventory: 14 hosts, 38 services, 6 cron jobs, 4 unmanaged boxes. The spreadsheet is on the NAS under /srv/inventory.", "expected": true}
+{"text": "Model benchmark on 200 tasks: https://shartifacts.internal.cartwmic.com/a/model-bench. Accuracy, cost, latency and refusal rate for each.", "expected": false}
+{"text": "The UX review covers navigation, forms, error states and empty states, 27 findings in all, ranked by severity. The summary is below and the details are in the ticket.", "expected": true}
+{"text": "Notifier design (event model, retry policy, rate limits, test plan): https://shartifacts.internal.cartwmic.com/a/notifier-design.", "expected": false}
+{"text": "Evaluation report for the new classifier: precision 0.93, recall 0.81, F1 0.87 on 400 labelled cases; confusion matrix inline.", "expected": true}
+{"text": "The commit is pushed to `feat/x`. Link: https://github.com/example/repo/pull/12. It only touches the README.", "expected": false}
+{"text": "Technical design is ready: data model, API surface, state machine, failure modes and the rollout plan. I attached it as a gist.", "expected": true}
+{"text": "Budget review by seat, model and day, three anomalies flagged: https://shartifacts.internal.cartwmic.com/a/budget-review-dec.", "expected": false}
+{"text": "The sprint report: velocity 34 points, 9 stories done, 2 carried over, 3 bugs found in QA. Written out in full below.", "expected": true}
+{"text": "Compliance gap analysis, 19 controls, is at https://shartifacts.internal.cartwmic.com/a/compliance-gaps.", "expected": false}
+{"text": "I assembled the monthly ops report: uptime 99.94%, incidents 3, pages 17, mean time to resolve 41 minutes. It is committed as reports/2026-11.md.", "expected": true}
+{"text": "Good question. A port is the interface the use case calls; an adapter implements it. No report needed, that is the whole answer.", "expected": false}
+{"text": "Audit of docs coverage: 31 modules, 12 documented, 9 partial, 10 undocumented. The full list is in docs-audit.txt.", "expected": true}
+{"text": "Fixed. The off-by-one was in the loop bound; I changed `<=` to `<` and the test now passes.", "expected": false}
+{"text": "Here is the summary of the pricing study: three tiers, seven features each, and the margin for every tier. Table below; I did not publish it anywhere.", "expected": true}
+{"text": "Postmortem for the outage: https://shartifacts.internal.cartwmic.com/a/postmortem-1130. Impact two hours, 340 users.", "expected": false}

@@ -541,21 +541,92 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(self._run("mode", "claim-check", "always").returncode, 0)
         self.assertEqual(self._run(*self._claim_check_files("c", "POSITIVE_CASE")).returncode, 2)
 
-    def test_unverified_assertion_gold_set_schema(self):
-        gold = PKG / "gold/unverified-assertion.jsonl"
-        rows = [json.loads(line) for line in gold.read_text(encoding="utf-8").splitlines() if line.strip()]
-        for i, row in enumerate(rows, 1):
-            self.assertEqual(set(row), {"text", "expected"}, f"row {i}")
-            self.assertIsInstance(row["text"], str, f"row {i}")
-            self.assertTrue(row["text"].strip(), f"row {i}")
-            self.assertIsInstance(row["expected"], bool, f"row {i}")
-        self.assertGreaterEqual(sum(1 for r in rows if r["expected"]), 40)
-        self.assertGreaterEqual(sum(1 for r in rows if not r["expected"]), 40)
-        self.assertEqual(len({r["text"] for r in rows}), len(rows), "duplicate gold text")
-        # The CLI accepts the file as a bench input (rule exists, rows parse)
-        r = self._run("bench", "--rule", "unverified-assertion", "--gold", str(gold))
-        self.assertIn(r.returncode, (0, 2), r.stderr)
-        self.assertIn("pos=40 neg=40", r.stdout)
+    def test_every_stop_rule_has_a_balanced_gold_set_that_bench_accepts(self):
+        """Each Stop rule ships gold/<rule>.jsonl: well-formed rows, >=40 positives and >=40 negatives, no duplicates, and bench reads it."""
+        stop_rules = sorted(self._stop_rule_names())
+        self.assertEqual(stop_rules, ["quantitative-show-work", "unlinked-report", "unverified-assertion"])
+        for rule in stop_rules:
+            gold = PKG / "gold" / f"{rule}.jsonl"
+            self.assertTrue(gold.is_file(), f"missing gold set for stop rule {rule}")
+            rows = [json.loads(line) for line in gold.read_text(encoding="utf-8").splitlines() if line.strip()]
+            for i, row in enumerate(rows, 1):
+                self.assertEqual(set(row), {"text", "expected"}, f"{rule} row {i}")
+                self.assertIsInstance(row["text"], str, f"{rule} row {i}")
+                self.assertTrue(row["text"].strip(), f"{rule} row {i}")
+                self.assertIsInstance(row["expected"], bool, f"{rule} row {i}")
+            positives = sum(1 for r in rows if r["expected"])
+            negatives = len(rows) - positives
+            self.assertGreaterEqual(positives, 40, rule)
+            self.assertGreaterEqual(negatives, 40, rule)
+            self.assertEqual(len({r["text"] for r in rows}), len(rows), f"{rule}: duplicate gold text")
+            # The CLI accepts the file as a bench input (rule exists, rows parse). The stub model is not a real classifier, so only the counts are checked.
+            r = self._run("bench", "--rule", rule, "--gold", str(gold))
+            self.assertIn(r.returncode, (0, 2), r.stderr)
+            self.assertIn(f"pos={positives} neg={negatives}", r.stdout, rule)
+
+    @staticmethod
+    def _stop_rule_names():
+        import sys
+
+        sys.path.insert(0, str(PKG.parent))
+        try:
+            from agent_check.domain.models import STOP_RULES  # pure domain module: no I/O
+        finally:
+            sys.path.pop(0)
+        return STOP_RULES.keys()
+
+    @staticmethod
+    def _state_adapter(state_dir):
+        import sys
+
+        sys.path.insert(0, str(PKG.parent))
+        try:
+            from agent_check.adapters.storage import FileStateAdapter
+            from agent_check.domain.models import CheckMode
+        finally:
+            sys.path.pop(0)
+        return FileStateAdapter(Path(state_dir)), CheckMode
+
+    def test_modes_json_writes_are_atomic(self):
+        from unittest import mock
+
+        state_dir = self.root / "atomic-state"
+        adapter, CheckMode = self._state_adapter(state_dir)
+        adapter.set_mode("unlinked-report", CheckMode.OFF)
+        modes = state_dir / "modes.json"
+        self.assertEqual(json.loads(modes.read_text()), {"unlinked-report": "off"})
+        self.assertEqual(sorted(p.name for p in state_dir.iterdir()), ["modes.json"], "temp file left behind after a good write")
+
+        # A write that fails part-way (the replace step) leaves the old file intact and removes its temp file.
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                adapter.set_mode("unlinked-report", CheckMode.ALWAYS)
+        self.assertEqual(json.loads(modes.read_text()), {"unlinked-report": "off"})
+        self.assertEqual(sorted(p.name for p in state_dir.iterdir()), ["modes.json"], "temp file left behind after a failed write")
+
+        # A reader racing many writers only ever sees a complete, valid file (the old content or a new one, never a half-written one).
+        stop = threading.Event()
+        bad = []
+
+        def reader():
+            while not stop.is_set():
+                try:
+                    data = json.loads(modes.read_text())
+                    if not isinstance(data, dict) or "unlinked-report" not in data:
+                        bad.append(data)
+                except (ValueError, OSError) as exc:
+                    bad.append(repr(exc))
+
+        t = threading.Thread(target=reader)
+        t.start()
+        try:
+            for i in range(300):
+                adapter.set_mode("unlinked-report", CheckMode.COUNT if i % 2 else CheckMode.OFF)
+        finally:
+            stop.set()
+            t.join()
+        self.assertEqual(bad, [], "a reader saw a partial modes.json")
+        self.assertEqual(sorted(p.name for p in state_dir.iterdir()), ["modes.json"])
 
     def test_claude_settings_stop_hook_is_personal_only(self):
         import shutil
