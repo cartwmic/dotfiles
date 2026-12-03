@@ -417,6 +417,9 @@ class RunAsUser(unittest.TestCase):
             tree = Path(d) / "wt"
             (tree / "sub").mkdir(parents=True)
             (tree / "sub" / "f").write_text("x")
+            made_by_root = Path(d + K.PYCACHE_DIR) / "usr/lib/python3/json"   # what the runner's own imports leave before CMD's user exists
+            made_by_root.mkdir(parents=True)
+            (made_by_root / "__init__.cpython-314.pyc").write_bytes(b"")
             owned = []
             job = {"uid": 1000, "gid": 1001, "own": [str(tree)]}
             how, env = K.prepare_user(job, euid=0, chown=lambda p, u, g: owned.append((p, u, g)), root=d)
@@ -424,7 +427,34 @@ class RunAsUser(unittest.TestCase):
             self.assertEqual(env, {"HOME": "/cache/u1000/home", "npm_config_cache": "/cache/u1000/npm", "CARGO_HOME": "/cache/u1000/cargo"})
             paths = {p for p, u, g in owned}
             self.assertTrue({str(tree), str(tree / "sub"), str(tree / "sub" / "f"), d + "/out", d + "/cache/u1000/home"} <= paths)
+            # the compile caches are the user's, with what root already wrote in them, so CMD's Python and node can write their caches
+            self.assertTrue({d + K.PYCACHE_DIR, str(made_by_root), str(made_by_root / "__init__.cpython-314.pyc"), d + K.NODE_CACHE_DIR} <= paths, paths)
             self.assertTrue(all((u, g) == (1000, 1001) for p, u, g in owned))
+
+    def test_a_cache_the_image_made_a_link_is_not_walked(self):
+        with tempfile.TemporaryDirectory() as d:
+            elsewhere = Path(d) / "elsewhere"
+            elsewhere.mkdir()
+            (elsewhere / "f").write_text("x")
+            link = Path(d + K.PYCACHE_DIR)
+            link.parent.mkdir(parents=True)
+            link.symlink_to(elsewhere)
+            owned = []
+            K.prepare_user({"uid": 1000, "gid": 1001, "own": []}, euid=0, chown=lambda p, u, g: owned.append(p), root=d)
+            self.assertNotIn(str(link), owned)
+            self.assertFalse([p for p in owned if p.startswith(str(link) + "/")], owned)
+            self.assertIn(d + K.NODE_CACHE_DIR, owned)
+
+    def test_the_pod_runner_writes_no_bytecode_even_when_it_stops_early(self):
+        """Root's imports after prepare_user would put root-owned folders back into the cache it handed over."""
+        keep = sys.dont_write_bytecode
+        try:
+            sys.dont_write_bytecode = False
+            with tempfile.TemporaryDirectory() as d, self.assertRaises(OSError):
+                K.pod_main(os.path.join(d, "no-such-job.json"))
+            self.assertTrue(sys.dont_write_bytecode)
+        finally:
+            sys.dont_write_bytecode = keep
 
     def test_uid_zero_or_a_non_root_pod_changes_nothing(self):
         self.assertEqual(K.prepare_user({"uid": 0, "gid": 0, "own": []}, euid=0), ({}, {}))
