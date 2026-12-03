@@ -120,7 +120,10 @@ BAR_ROWS = {
         "| `github.com/cartwmic/dotfiles`, `gitea.internal.cartwmic.com/cartwmic/dotfiles` | shared |",
         "| `github.com/cartwmic/*`, `gitea.internal.cartwmic.com/cartwmic/*` | personal |",
     ),
-    "axon-work-computer": ("| `git.example.test/*`, `github.com/axon-*` | shared |",),
+    "axon-work-computer": (
+        "| `git.example.test/*`, `github.com/axon-*` | shared |",
+        "| `github.com/cartwmic/dotfiles` | shared |",
+    ),
 }
 CURSOR = ROOT / "dot_cursor" / "rules" / "agent-harness.mdc.tmpl"
 ENFORCEMENT_HEADING = "## Enforcement: the inverted pyramid (stopgap)"

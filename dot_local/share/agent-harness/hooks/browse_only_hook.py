@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Browse-only guard hook CLI: the one adapter entry every harness wiring runs.
+
+Usage: python3 -I browse_only_hook.py --harness claude|codex|cursor|pi|antigravity
+stdin:  the harness's PreToolUse JSON ({"tool_name": ..., "tool_input": {...}}).
+
+Refusal: the message on stderr, exit 2. Allow: exit 0, no output. Exit 2 means a refusal and
+nothing else - the Claude and Antigravity adapters read exit 2 as "deny" - so no argparse here
+(argparse exits 2 on bad usage and would deny every command): --harness is parsed by hand, any
+value is accepted and logged as given, and every parse or runtime error - including a missing
+or unreadable core - exits 0 (fail open) after writing one "error" line to the log.
+
+Log: one JSON line per refusal or error, appended to
+    ${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/browse-only.log
+    {"ts": UTC ISO, "harness", "tool", "rule", "fragment" (<=80 chars), "outcome": "refused"|"error"}
+No full command and no secret is logged. A log write that fails is ignored.
+
+The decision core is browse_only.py beside this file (the one rule table); this file is the
+adapter: it reads stdin, supplies the read_text port and HOME, and answers in exit codes.
+"""
+import json
+import os
+import sys
+from datetime import datetime, timezone
+
+try:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I strips the script dir from sys.path
+    import browse_only
+except Exception:
+    browse_only = None
+
+LOG_SUBDIR = "agent-harness"
+LOG_NAME = "browse-only.log"
+MAX_SCRIPT_BYTES = 2 * 1024 * 1024
+
+
+def read_text(path):
+    """The port the core uses to read a script file a command would run; None if unreadable."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read(MAX_SCRIPT_BYTES)
+    except (OSError, ValueError):
+        return None
+
+
+def log_path(home):
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+    return os.path.join(base, LOG_SUBDIR, LOG_NAME)
+
+
+def write_log(home, harness, tool, rule, fragment, outcome):
+    try:
+        path = log_path(home)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        line = json.dumps({
+            "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "harness": harness,
+            "tool": tool,
+            "rule": rule,
+            "fragment": (fragment or "")[:80],
+            "outcome": outcome,
+        })
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def harness_flag(argv):
+    """--harness VALUE (or --harness=VALUE) from argv; None when absent. Never an error."""
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--harness" and i + 1 < len(argv):
+            return argv[i + 1]
+        if argv[i].startswith("--harness="):
+            return argv[i].split("=", 1)[1]
+        i += 1
+    return None
+
+
+def main(argv):
+    harness = harness_flag(argv) or "unknown"
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    tool = ""
+    try:
+        raw = sys.stdin.read()
+        data = json.loads(raw) if raw.strip() else {}
+        if not isinstance(data, dict):
+            data = {}
+        tool_name = data.get("tool_name")
+        tool_input = data.get("tool_input")
+        tool = tool_name if isinstance(tool_name, str) else ""
+        if browse_only is None:
+            write_log(home, harness, tool, "error", "core unavailable", "error")
+            return 0
+        refusal = browse_only.decide(tool_name, tool_input, read_text, home)
+    except Exception:
+        write_log(home, harness, tool, "error", "", "error")
+        return 0
+    if refusal:
+        rule, fragment, message = refusal
+        write_log(home, harness, tool, rule, fragment, "refused")
+        sys.stderr.write(message + "\n")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

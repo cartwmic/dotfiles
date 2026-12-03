@@ -423,6 +423,7 @@ Library/**
 .gemini
 .gemini/**
 .local/share/agent-harness/hooks/antigravity_guard.py
+.local/share/agent-harness/hooks/browse_only_antigravity.py
 .local/share/agent-harness/hooks/antigravity_agent_check.py
 .local/share/agent-harness/canonical/mcp/antigravity-exclude.txt
 .local/user_scripts/antigravity_bridge.py

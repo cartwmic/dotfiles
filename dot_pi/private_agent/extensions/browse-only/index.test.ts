@@ -1,0 +1,89 @@
+// Run: node --test dot_pi/private_agent/extensions/browse-only/index.test.ts
+import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+// The hook logs refusals under XDG_STATE_HOME; point it at a scratch dir so the real state log is never touched.
+process.env.XDG_STATE_HOME = mkdtempSync(join(tmpdir(), "browse-only-state-"));
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import extension, { guard, payload, refuse } from "./index.ts";
+
+const REAL = join(dirname(fileURLToPath(import.meta.url)), "../../../../dot_local/share/agent-harness/hooks/browse_only_hook.py");
+
+test("Pi tool calls map to the payload the shared core's rule table speaks", () => {
+	assert.deepEqual(payload("bash", { command: "open -a 'Google Chrome'" }), { tool_name: "Bash", tool_input: { command: "open -a 'Google Chrome'" } });
+	assert.deepEqual(payload("powershell", { command: "curl 127.0.0.1:9333/json" }), { tool_name: "Bash", tool_input: { command: "curl 127.0.0.1:9333/json" } });
+	assert.deepEqual(payload("write", { path: "/tmp/x", content: "hi" }), { tool_name: "Write", tool_input: { file_path: "/tmp/x" } });
+	assert.deepEqual(payload("edit", { path: "/tmp/x", edits: [] }), { tool_name: "Edit", tool_input: { file_path: "/tmp/x" } });
+	assert.deepEqual(payload("read", { path: "/tmp/x" }), { tool_name: "Read", tool_input: { file_path: "/tmp/x" } });
+	assert.deepEqual(payload("mcp__t3-code__preview_open", { url: "http://x" }), { tool_name: "mcp__t3-code__preview_open", tool_input: { url: "http://x" } });
+	assert.deepEqual(payload("mcp__browse__browse", { url: "http://x" }), { tool_name: "mcp__browse__browse", tool_input: { url: "http://x" } });
+});
+
+test("tools the guard does not cover, and malformed input, map to nothing", () => {
+	for (const [name, input] of [["grep", { pattern: "x" }], ["find", { pattern: "x" }], ["ls", { path: "/" }], ["web_search", { query: "x" }], ["web_fetch", { url: "http://x" }], ["bash", {}], ["write", {}]] as const)
+		assert.equal(payload(name, input), undefined, name);
+	assert.equal(payload("bash", undefined), undefined);
+});
+
+test("a stub hook shows the mapped payload reaches the hook and its stderr becomes the reason", () => {
+	const dir = mkdtempSync(join(tmpdir(), "browse-only-stub-"));
+	const stub = join(dir, "stub.py");
+	writeFileSync(stub, "import json, sys\npayload = json.load(sys.stdin)\nsys.stderr.write('refused: ' + payload['tool_name'] + ' ' + json.dumps(payload['tool_input']))\nsys.exit(2)\n");
+	chmodSync(stub, 0o644);
+	assert.equal(refuse({ tool_name: "Bash", tool_input: { command: "open -a Chrome" } }, stub), "refused: Bash {\"command\": \"open -a Chrome\"}");
+});
+
+test("fails open: a missing script, a missing python3 and an erroring script allow the call", () => {
+	assert.equal(refuse({ tool_name: "Bash", tool_input: { command: "open -a Chrome" } }, join(tmpdir(), "browse-only-missing.py")), undefined);
+	const dir = mkdtempSync(join(tmpdir(), "browse-only-broken-"));
+	const broken = join(dir, "broken.py");
+	// An internal error is the hook's own fail-open (exit 0, logged); any other non-refusal exit, like this crash, allows too.
+	writeFileSync(broken, "import sys\nsys.stderr.write('boom')\nsys.exit(1)\n");
+	chmodSync(broken, 0o644);
+	assert.equal(refuse({ tool_name: "Bash", tool_input: { command: "open -a Chrome" } }, broken), undefined);
+});
+
+test("the tool_call handler blocks only a covered call the hook refuses", () => {
+	const dir = mkdtempSync(join(tmpdir(), "browse-only-handler-"));
+	const stub = join(dir, "stub.py");
+	writeFileSync(stub, "import json, sys\npayload = json.load(sys.stdin)\nif payload['tool_name'] == 'Bash' and 'open -a' in payload['tool_input']['command']: sys.stderr.write('refused'); sys.exit(2)\n");
+	chmodSync(stub, 0o644);
+	const handler = guard(stub);
+	assert.equal(handler({ toolName: "grep", input: { pattern: "open -a" } }), undefined);
+	assert.equal(handler({ toolName: "bash", input: {} }), undefined);
+	assert.equal(handler({ toolName: "bash", input: { command: "browse status" } }), undefined);
+	const blocked = handler({ toolName: "bash", input: { command: "open -a 'Google Chrome'" } });
+	assert.equal(blocked?.block, true);
+	assert.equal(blocked?.reason, "refused");
+});
+
+test("the extension registers one tool_call handler", () => {
+	const seen: string[] = [];
+	extension({ on: (name: string) => seen.push(name) } as any);
+	assert.deepEqual(seen, ["tool_call"]);
+});
+
+// The rest runs the real hook from the clone (step B1's browse_only_hook.py + browse_only.py).
+
+test("the real hook refuses the routes Browse must own, through the Pi adapter", () => {
+	const handler = guard(REAL);
+	for (const [toolName, input] of [
+		["bash", { command: "open -a \"Google Chrome\"" }],
+		["bash", { command: "python3 - <<'EOF'\nimport playwright\nEOF" }],
+		["bash", { command: "curl 127.0.0.1:9333/json" }],
+		["mcp__t3-code__preview_open", { url: "http://localhost:4173" }],
+	] as const) {
+		const blocked = handler({ toolName, input } as any);
+		assert.equal(blocked?.block, true, toolName);
+		assert.ok(blocked?.reason.includes("Browse"), String(blocked?.reason));
+	}
+});
+
+test("the real hook allows ordinary work through the Pi adapter", () => {
+	const handler = guard(REAL);
+	assert.equal(handler({ toolName: "bash", input: { command: "browse status" } }), undefined);
+	assert.equal(handler({ toolName: "bash", input: { command: "rg playwright ." } }), undefined);
+	assert.equal(handler({ toolName: "mcp__browse__browse", input: { url: "http://example.com" } }), undefined);
+});

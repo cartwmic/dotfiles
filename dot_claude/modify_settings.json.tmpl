@@ -48,6 +48,12 @@
 # cannot hit another agent's jobs (the script is dot_local/share/agent-harness/hooks/refuse_pattern_kill.py, agent-harness README,
 # "Pattern-kill guard"). The entry is found by that script's path in its command: each apply drops it and appends the current one.
 # A hook that cannot run (python3 missing) exits non-2, so it never blocks. Michael's own terminal is not an agent session.
+# Browse-only guard (both desktop profiles): a PreToolUse hook on Bash, Monitor, the file-editing tools, Read and every mcp__ tool that refuses
+# every route to a web page except Browse (the browse MCP server and extension, which drive the agent Chrome): launching a browser from a shell,
+# browser automation tools, a Chrome DevTools debugging port, reading or copying browser cookies and profiles, and browser-driving MCP tools
+# (the script is dot_local/share/agent-harness/hooks/browse_only_hook.py over the pure core browse_only.py, agent-harness README,
+# "Browse-only guard"). The entry is found by that script's path in its command: each apply drops it and appends the current one.
+# A hook that cannot run (python3 missing) exits non-2, so it never blocks; the hook itself fails open on an internal error.
 # Hub (personal profile on macOS and Linux, and only while hub.enabled in .chezmoidata.toml is true): points every Claude Code session at the
 # homelab CLIProxyAPI hub. hub.enabled is one switch for Claude, Codex and the T3 codex instance. Sets env.ANTHROPIC_BASE_URL (no /v1)
 # and apiKeyHelper (op_read_cached.sh printing the hub key). Neither ANTHROPIC_AUTH_TOKEN nor ANTHROPIC_API_KEY is set: either would
@@ -126,6 +132,9 @@ HUB_WANT=false
 # Only the script's own exit 2 blocks: a missing or unreadable script exits 0 here (python3 would exit 2 on a missing file and block every command).
 GUARD_COMMAND='g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py"; [ -r "$g" ] || exit 0; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
 GUARD_MARKER='g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py";'
+# Single quotes on purpose: $HOME expands when the hook runs, not here. -I isolates python from the caller's environment.
+BROWSE_COMMAND='g="$HOME/.local/share/agent-harness/hooks/browse_only_hook.py"; [ -r "$g" ] || exit 0; python3 -I "$g" --harness claude; [ $? -eq 2 ] && exit 2; exit 0'
+BROWSE_MARKER='g="$HOME/.local/share/agent-harness/hooks/browse_only_hook.py";'
 
 {{ if $container.enabled -}}
 HUB_URL={{ includeTemplate "shquote" $container.cliproxyUrl }}
@@ -154,6 +163,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   --arg t3repo "$T3_REPO" --arg t3state "$T3_STATE" --arg t3marker "$T3_MARKER" \
   --argjson hubwant "$HUB_WANT" --arg huburl "$HUB_URL" --arg hubhelper "$HUB_HELPER" \
   --arg guardcmd "$GUARD_COMMAND" --arg guardmarker "$GUARD_MARKER" \
+  --arg browsecmd "$BROWSE_COMMAND" --arg browsemarker "$BROWSE_MARKER" \
   --argjson leadwant "$LEAD_STOP_WANT" --arg leadcmd "$LEAD_STOP_COMMAND" --arg leadmarker "$LEAD_STOP_MARKER" \
   --argjson acwant "$AGENT_CHECK_STOP_WANT" --arg accmd "$AGENT_CHECK_STOP_COMMAND" --arg acmarker "$AGENT_CHECK_STOP_MARKER" '
   def ours: (.command? // "") | contains($marker);
@@ -226,6 +236,20 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   def ensure_guard:
     guard_strip
     | .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash|Monitor", hooks: [{type: "command", command: $guardcmd}]}]);
+  # Browse-only guard: one PreToolUse group on Bash, Monitor, the file tools, Read and every mcp__ tool. Strip every handler of ours
+  # (other handlers and groups stay), then append the current one.
+  def browse_ours: (.command? // "") | startswith($browsemarker);
+  def browse_group_has: type == "object" and (.hooks // [] | any(browse_ours));
+  def browse_strip:
+    if (.hooks.PreToolUse | type) == "array" and (.hooks.PreToolUse | any(browse_group_has)) then
+      .hooks.PreToolUse |= map(if browse_group_has
+                               then (.hooks |= map(select(browse_ours | not))) | if (.hooks | length) == 0 then empty else . end
+                               else . end)
+      | if (.hooks.PreToolUse | length) == 0 then del(.hooks.PreToolUse) else . end
+    else . end;
+  def ensure_browse:
+    browse_strip
+    | .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*", hooks: [{type: "command", command: $browsecmd}]}]);
   # Lead turn-end Stop hook: strip every handler of ours from Stop (other handlers and groups stay), then append the current group when wanted.
   def lead_ours: (.command? // "") | contains($leadmarker);
   def ac_ours: (.command? // "") | contains($acmarker);
@@ -278,5 +302,6 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   | ensure_hook
   | ensure_t3
   | ensure_guard
+  | ensure_browse
   | ensure_lead_stop
 '

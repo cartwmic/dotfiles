@@ -365,6 +365,22 @@ The Claude adapter stores a server's `env` with `claude mcp add -e`. When a cano
 
 Tests: `tests/agent-browser`, `tests/mcp-pins`, `tests/pi-mcp-lazy`, `tests/profiles`, `tests/container-mode`, `tests/mise/test_install_google_chrome.py`.
 
+### Browse only
+
+Agents open or act on a web page only through Browse. A guard in every harness refuses the other routes: launching a Chrome-family browser (`open -a`, a binary, `webbrowser`, `open` or `xdg-open` of a URL or an HTML file, `gh browse`, `gh ... --web`), Playwright, Puppeteer, Selenium and the like, a script or `curl` against a DevTools debugging port, copying a browser profile or its cookie files, the T3 `preview_*` tools, the `rea` web and Electron tools, and an agent edit of the guard's own files. These stay allowed by exact name: `agent-chrome`, `browse`, `shx-note-image`, `mmdc` and the `splunk-search` helper.
+
+| Piece | Source | Notes |
+|---|---|---|
+| Decision core (pure, one rule table) | `dot_local/share/agent-harness/hooks/browse_only.py` | `decide(tool_name, tool_input, read_text, home)`; the docstring is the contract and lists the limits |
+| Hook command | `dot_local/share/agent-harness/hooks/browse_only_hook.py --harness NAME` | exit 2 plus a message on stderr refuses; every error exits 0 and logs (fails open); one JSON line per refusal in `${XDG_STATE_HOME:-~/.local/state}/agent-harness/browse-only.log` |
+| Claude Code | `dot_claude/modify_settings.json.tmpl` | one PreToolUse entry on `Bash`, `Monitor`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Read` and `mcp__.*`; fleet seat sessions read the user-level hooks, so no seat copy |
+| Pi | `dot_pi/private_agent/extensions/browse-only` | shells out to the hook command |
+| Cursor | `dot_cursor/hooks/executable_browse_only_guard.py`, `dot_cursor/modify_hooks.json.tmpl` | Shell, Read, Write, Edit and MCP |
+| Codex | `.chezmoitemplates/codex_guard_command`, `dot_codex/rules/browse-only.rules` | Codex hooks see Bash only; the rules file adds the plain browser commands. The hook command is trusted by the same step as before |
+| Antigravity (personal only) | `dot_local/share/agent-harness/hooks/executable_browse_only_antigravity.py`, `dot_gemini/config/modify_hooks.json.tmpl` | `run_command` only |
+
+This is text matching. A command built at run time, a script written and then run, an unknown wrapper or anything reached through an allowed name gets past it. A real wall would remove the TCP debug port or run agents as a separate macOS user; neither is built. Non-browsing tools that start their own headless Chromium (`shx-note-image`, `mmdc`, the `~/.local/bin/chromium` wrapper) are on the allowed list or run outside an agent tool call. Tests: `tests/browse-only`, and the Pi extension's `index.test.ts`.
+
 ## Add A Canonical Skill
 
 Create a new directory under [`canonical/skills/`](./canonical/skills/) and place a `SKILL.md` file inside it.
