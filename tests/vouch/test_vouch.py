@@ -385,6 +385,7 @@ const fs = require('node:fs'); const os = require('node:os'); const path = requi
 const [kit, pkg] = process.argv.slice(1);
 const PY = `
 import sys, json
+sys.dont_write_bytecode = True
 sys.path.insert(0, ${JSON.stringify('PKG')})
 from vouch.vouch_disk import FileStore
 store = FileStore(sys.argv[1], lambda m: None)
