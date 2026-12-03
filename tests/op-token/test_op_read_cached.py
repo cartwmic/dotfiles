@@ -211,7 +211,7 @@ class OpReadCached(unittest.TestCase):
         proc = subprocess.Popen(["sh", str(SCRIPT), REF], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         pid_file = Path(str(self.calls) + ".pid")
         deadline = time.monotonic() + 10
-        while not pid_file.exists() and time.monotonic() < deadline:
+        while not (pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline:   # the redirect makes it empty first
             time.sleep(0.05)
         self.assertTrue(pid_file.exists(), "op started")
         proc.terminate()  # SIGTERM, as execSync's timeout sends
@@ -262,6 +262,75 @@ class OpReadCached(unittest.TestCase):
         record = json.loads([l for l in self.records() if '"event":"caller-killed"' in l][0])
         self.assertEqual(record["phase"], "hit", record)
         self.assertEqual(record["ref"], REF, record)
+
+
+# The gaps between a `&` and the `x_pid=$!` after it, and before `wait`, where a caller's SIGTERM can land. Each test runs a copy of the
+# script with a gate in one gap: the copy marks that it is in the gap, then spins on builtins (no command the shell would wait out) until
+# the test has sent SIGTERM, so the signal lands there every run instead of once in a while under load.
+GATE = ': > "$KILL_GAP_IN"; while [ ! -e "$KILL_GAP_GO" ]; do :; done\n\t'
+GAPS = {
+    "after_op_starts": '\t"$@" &\n\t',
+    "before_the_watchdog_starts": '\tcmd_pid=$!\n\t',
+    "after_the_watchdog_starts": '2>/dev/null ) >/dev/null 2>&1 &\n\t',
+    "before_wait": '\twatchdog_pid=$!\n\t',
+}
+
+
+class CallerKillInEveryGap(unittest.TestCase):
+    """pi's SIGTERM in any gap of the bounded read: the script exits 143 at once, records the kill, stops op, and leaves nothing
+    holding the caller's pipe (dotfiles: a SIGTERM between the watchdog's `&` and `watchdog_pid=$!` left the watchdog subshell
+    holding stdout for the 20 s bound, and one between op's `&` and `cmd_pid=$!` left op running)."""
+
+    def run_gap(self, anchor):
+        src = SCRIPT.read_text()
+        self.assertEqual(src.count(anchor), 1, "the gap's anchor must match the script once; update GAPS when the script changes")
+        tmp = Path(tempfile.mkdtemp(prefix="op-gap-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        bindir, calls, gate_in, gate_go = tmp / "bin", tmp / "op-calls", tmp / "in-gap", tmp / "go"
+        bindir.mkdir()
+        (bindir / "op").write_text('#!/bin/sh\necho "$$" > "$FAKE_CALLS.pid"\nexec sleep 30\n')
+        (bindir / "op").chmod(0o755)
+        copy = tmp / "op_read_cached.sh"
+        copy.write_text(src.replace(anchor, anchor + GATE))
+        env = {"PATH": "%s:/usr/bin:/bin" % bindir, "HOME": str(tmp / "home"), "OP_READ_CACHE_DIR": str(tmp / "cache"),
+               "XDG_STATE_HOME": str(tmp / "state"), "FAKE_CALLS": str(calls), "OP_SERVICE_ACCOUNT_TOKEN": TOKEN,
+               "KILL_GAP_IN": str(gate_in), "KILL_GAP_GO": str(gate_go)}
+        proc = subprocess.Popen(["sh", str(copy), REF], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: proc.poll() is None and (proc.kill(), proc.communicate()))
+        pid_file = Path(str(calls) + ".pid")
+        deadline = time.monotonic() + 20
+        while not (gate_in.exists() and pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(gate_in.exists() and pid_file.read_text().strip(), "the copy reached the gap and op started")
+        op_pid = int(pid_file.read_text())
+        self.addCleanup(lambda: subprocess.run(["kill", "-9", str(op_pid)], capture_output=True))
+        proc.terminate()
+        start = time.monotonic()
+        gate_go.touch()
+        try:
+            out, _ = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail("the caller's pipe was still open 10 s after SIGTERM: something the script started holds it")
+        self.assertLess(time.monotonic() - start, 3, "the script and everything it started let go of the caller's pipe at once")
+        self.assertEqual((proc.returncode, out), (143, b""))
+        log = tmp / "state" / "agent-harness" / "op-read-cached.jsonl"
+        self.assertIn('"reason":"caller-killed"', log.read_text())
+        time.sleep(0.2)
+        with self.assertRaises(ProcessLookupError, msg="op was stopped too"):
+            os.kill(op_pid, 0)
+        self.assertEqual([p for p in (tmp / "cache").rglob("*") if p.is_file()], [], "no temp output left behind")
+
+    def test_after_op_starts(self):
+        self.run_gap(GAPS["after_op_starts"])
+
+    def test_before_the_watchdog_starts(self):
+        self.run_gap(GAPS["before_the_watchdog_starts"])
+
+    def test_after_the_watchdog_starts(self):
+        self.run_gap(GAPS["after_the_watchdog_starts"])
+
+    def test_before_wait(self):
+        self.run_gap(GAPS["before_wait"])
 
 
 if __name__ == "__main__":

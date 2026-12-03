@@ -298,7 +298,13 @@ op_rc=0
 # `wait` at once. The caller may kill this script before the bound: pi's execSync sends SIGTERM at 10 s, inside the
 # 20 s no-cache bound. Record that read as failed, stop `op` and the watchdog, and exit, so the log still shows it.
 op_out="$cache_file.out.$$"
+# A signal runs the trap at the first command after a `&`, before the `x_pid=$!` that names what it started. `$!` is already
+# set then, so the handler takes it from there: missing the watchdog leaves a subshell that holds the caller's stdout (dash's
+# saved copy of it) for the whole bound, and missing `op` leaves it running. bang_before tells a new `$!` from an older one.
+bang_before=${!:-}
 on_caller_kill() {
+	[ -n "$cmd_pid" ] || { [ "${!:-}" != "$bang_before" ] && cmd_pid=$!; } || true
+	[ -n "$watchdog_pid" ] || { [ -n "$cmd_pid" ] && [ "${!:-}" != "$cmd_pid" ] && watchdog_pid=$!; } || true
 	[ -n "$cmd_pid" ] && kill -9 "$cmd_pid" 2>/dev/null || true
 	[ -n "$watchdog_pid" ] && kill "$watchdog_pid" 2>/dev/null || true
 	rm -f "$op_out"
