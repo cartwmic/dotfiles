@@ -426,6 +426,11 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertNotIn("sk-or-v1-test-secret-value-12345", raw)
 
     def test_vouch_is_no_longer_an_agent_check_command_and_an_old_kill_switch_still_holds(self):
+        # --help lists claim-check (not vouch) in its top-level description
+        r_help = self._run("--help")
+        self.assertEqual(r_help.returncode, 0, r_help.stderr)
+        self.assertIn("claim-check", r_help.stdout)
+        self.assertNotIn("vouch", r_help.stdout)
         # F1.1: `vouch` is the standalone byte-bound command now. Here it is an argparse "invalid choice", not a refusal (both exit 2).
         r = self._run("vouch", "--claim-file", "x", "--evidence-file", "y")
         self.assertEqual(r.returncode, 2)

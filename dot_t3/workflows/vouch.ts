@@ -214,17 +214,25 @@ workflow(
         Effect.gen(function* () {
           const roundDir = path.join(outDir, `r${rd}`);
           fs.mkdirSync(path.join(roundDir, "checks"), { recursive: true });
+          // Clear any stale verdict or report files from a prior run in a reused outDir so readers must produce fresh files.
+          for (const c of checksForLevel) {
+            fs.rmSync(path.join(roundDir, `VERDICT-${c}-${base}.md`), { force: true });
+            fs.rmSync(path.join(roundDir, "checks", `${c}-r${rd}.md`), { force: true });
+          }
           fs.copyFileSync(file, path.join(roundDir, base));
           const sha = sha256(file);
           let readPath = "full";
           let diffPath = "";
           let changed = 0;
           if (rd >= 3 && fullBase) {
-            const d = sh("diff", ["-u", fullBase, file]); // exit 1 means they differ
-            diffPath = path.join(roundDir, "CHANGE.diff");
-            fs.writeFileSync(diffPath, d.out, "utf8");
-            changed = changedLines(d.out);
-            readPath = changed <= oneReaderMaxLines || checksForLevel.length === 1 ? "diff-one" : "diff-three";
+            const d = sh("diff", ["-u", fullBase, file]); // exit 0 = identical, 1 = differ, >=2 = error
+            const isBinary = /^Binary files .* differ$/m.test(d.out);
+            if ((d.code === 0 || d.code === 1) && !isBinary) {
+              diffPath = path.join(roundDir, "CHANGE.diff");
+              fs.writeFileSync(diffPath, d.out, "utf8");
+              changed = changedLines(d.out);
+              readPath = changed <= oneReaderMaxLines || checksForLevel.length === 1 ? "diff-one" : "diff-three";
+            }
           }
           const readers =
             readPath === "diff-one" && checksForLevel.length > 1

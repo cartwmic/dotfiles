@@ -107,6 +107,14 @@ const vouchCmd = (...a) => cp.spawnSync(sc.vouchBin, a, { encoding: 'utf8' });
 // bytes already on record at a lighter level, as a caller who vouched an earlier answer would leave them
 if (sc.seed === 'answer') vouchCmd('add', file, '--by', 'seed', '--level', 'answer');
 if (sc.seed === 'lowered') { vouchCmd('add', file, '--by', 'seed', '--level', 'sign-off'); vouchCmd('lower', file, 'read-only', '--by', 'seed', '--reason', 'seeded'); }
+if (sc.seedStaleVerdicts) {
+  const staleDir = path.join(dir, 'vouch-out', 'r1');
+  fs.mkdirSync(path.join(staleDir, 'checks'), { recursive: true });
+  for (const c of ['recall', 'precision', 'facts']) {
+    fs.writeFileSync(path.join(staleDir, `VERDICT-${c}-report.md`), `check: ${c}\nfile-sha256: ${sha(file)}\nreader: stale-prior-reader-${c}\nverdict: PASS\n\nstale\n`);
+    fs.writeFileSync(path.join(staleDir, 'checks', `${c}-r1.md`), 'stale report\n');
+  }
+}
 const payload = { name: sc.name, file, project: '/p', bar: 'shared', verdictScript: sc.verdictScript, ...sc.payload };
 const result = run(wf.body(payload));
 const rows = fs.readFileSync(path.join(root, 'state', 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
@@ -278,6 +286,13 @@ class VouchWorkflow(unittest.TestCase):
         self.assertIn("record-r1", out["stepNames"])
         self.assertIn("record-r2", out["stepNames"])
         self.assertIn("mark-r2-recall-start", out["stepNames"])
+
+    def test_stale_verdict_files_in_reused_out_dir_are_cleared_before_readers_run(self):
+        # Prior run left passing VERDICT-*.md for the exact same bytes; if Run 2 readers write nothing, it MUST NOT reuse them.
+        out = run_scenario(scenario("s14-stale", verdicts={"*": "MISSING"}, seedStaleVerdicts=True))
+        res = out["result"]
+        self.assertEqual((res["outcome"], res["passed"]), ("no-verdicts", False))
+        self.assertNotEqual(out["finalVerify"], 0)
 
 
 if __name__ == "__main__":
