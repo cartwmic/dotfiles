@@ -56,7 +56,10 @@ class Usage(Exception):
 
 def quote(segment):
     """One URL path segment: nothing in it can add a segment, a query or a fragment."""
-    return urllib.parse.quote(str(segment), safe="")
+    text = str(segment)
+    if text in ("", ".", ".."):  # an empty or dot segment would drop or climb a level of the API path
+        raise Failure("refusing to put %r in a Plane API path" % text)
+    return urllib.parse.quote(text, safe="")
 
 
 def api_key():

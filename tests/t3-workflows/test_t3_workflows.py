@@ -74,6 +74,7 @@ fs.mkdirSync(tmpState, { recursive: true });
 fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 process.env.XDG_CONFIG_HOME = tmpCfg;
 process.env.XDG_STATE_HOME = tmpState;
+process.env.STEWARD_HOSTNAME = 'omarchy'; // the shipped approvals pin every entry to hosts: [omarchy]; the real hostname must not decide the tests
 process.env.SEAT_MODELS_PATH = modelsPath;
 process.env.STEWARD_THREADS_PATH = path.join(tmpRoot, 'steward-threads.json');
 process.on('exit', () => { try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {} });
@@ -353,9 +354,9 @@ runScenario(async () => {
 const approvalsRaw = fs.readFileSync(approvalsPath, 'utf8');
 const scheduled = JSON.parse(process.argv[6]);
 for (const name of scheduled) {
-  if (!stewardsMod.isScheduleEnabledInText(approvalsRaw, name)) fail(`isScheduleEnabledInText returned false for enabled entry: ${name}`);
+  if (!stewardsMod.isScheduleEnabledInText(approvalsRaw, name, 'omarchy')) fail(`isScheduleEnabledInText returned false for enabled entry: ${name}`);
   const disabled = approvalsRaw.replace(new RegExp(`(  ${name}:\\n[\\s\\S]*?enabled:\\s*)true`), '$1false');
-  if (stewardsMod.isScheduleEnabledInText(disabled, name)) fail(`isScheduleEnabledInText returned true for disabled entry: ${name}`);
+  if (stewardsMod.isScheduleEnabledInText(disabled, name, 'omarchy')) fail(`isScheduleEnabledInText returned true for disabled entry: ${name}`);
 }
 for (const name of JSON.parse(process.argv[7])) {
   if (stewardsMod.isScheduleEnabledInText(approvalsRaw, name)) fail(`removed steward still approved: ${name}`);
@@ -383,8 +384,14 @@ for (const bad of ['hosts: []', 'hosts:', 'hosts: omarchy', 'hosts: {omarchy: 1}
 }
 same(stewardsMod.isScheduleEnabledInText(entry(['enabled: true']), 'other', 'omarchy'), false, 'the neighbour entry list is its own');
 same(stewardsMod.isScheduleEnabledInText(entry(['enabled: true']), 'after', 'omarchy'), true, 'the entry after one with hosts: is unaffected');
-// the repo's own approvals file has no hosts: key, so every approved schedule still runs on any personal host
-if (/^\s+hosts:/m.test(approvalsRaw)) fail('the shipped schedule-approvals.yaml must not name hosts (a host name is the owner\'s to give)');
+// the repo's own approvals file pins every entry to hosts: [omarchy], so turning workflows on at the agent-host pod never runs a steward on both machines
+const shippedEntries = (approvalsRaw.match(/^  [A-Za-z0-9_-]+:\s*$/gm) || []).length;
+const shippedHosts = approvalsRaw.match(/^    hosts: \[omarchy\]\s*$/gm) || [];
+if (shippedEntries < 1 || shippedHosts.length !== shippedEntries) fail(`every shipped schedule needs hosts: [omarchy]: ${shippedHosts.length} of ${shippedEntries}`);
+for (const [, entryName] of approvalsRaw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)) {
+  same(stewardsMod.isScheduleEnabledInText(approvalsRaw, entryName, 'omarchy'), true, `${entryName} runs on omarchy`);
+  same(stewardsMod.isScheduleEnabledInText(approvalsRaw, entryName, 'agent-host'), false, `${entryName} never runs on agent-host while pinned to omarchy`);
+}
 
 // 2. escapeHtml escapes quotes
 if (catchupMod.escapeHtml('"a&<b>"') !== '&quot;a&amp;&lt;b&gt;&quot;') fail('escapeHtml failed to escape quotes/entities');
@@ -948,7 +955,7 @@ const disabled = run('steward-x-list', {});
 if (disabled.result.outcome !== 'skipped-disabled' || disabled.calls.length !== 0) fail(`a disabled steward ran: ${JSON.stringify(disabled)}`);
 
 // STEWARD_HOSTNAME decides where an entry with hosts: runs: a listed host runs the steward, another host starts nothing and says why in the log
-const withHosts = (list) => fs.readFileSync(approvalsPath, 'utf8').replace(/(  steward-x-list:\n[\s\S]*?enabled:\s*true\n)/, `$1    hosts: [${list}]\n`);
+const withHosts = (list) => fs.readFileSync(approvalsPath, 'utf8').replace(/(  steward-x-list:\n[\s\S]*?)    hosts: \[omarchy\]\n/, `$1    hosts: [${list}]\n`);
 fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), withHosts('agent-host'));
 process.env.STEWARD_HOSTNAME = 'omarchy';
 const elsewhere = run('steward-x-list', {});
@@ -959,12 +966,14 @@ process.env.STEWARD_HOSTNAME = 'agent-host';
 const listed = run('steward-x-list', {});
 if (listed.result.outcome === 'skipped-disabled' || listed.calls.length === 0) fail(`a steward did not run on its listed host: ${JSON.stringify(listed)}`);
 // an entry without hosts: runs on any host, and the watchdog follows the same rule
-fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), fs.readFileSync(approvalsPath, 'utf8'));
+const noHosts = fs.readFileSync(approvalsPath, 'utf8').replace(/^    hosts: \[omarchy\]\n/gm, '');
+fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), noHosts);
 process.env.STEWARD_HOSTNAME = 'some-other-host';
 if (run('steward-x-list', {}).result.outcome === 'skipped-disabled') fail('an entry without hosts: was skipped');
-fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), fs.readFileSync(approvalsPath, 'utf8').replace(/(  watchdog-hourly:\n[\s\S]*?enabled:\s*true\n)/, '$1    hosts: [agent-host]\n'));
+fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), fs.readFileSync(approvalsPath, 'utf8').replace(/(  watchdog-hourly:\n[\s\S]*?)    hosts: \[omarchy\]\n/, '$1    hosts: [agent-host]\n'));
 same((await runAsync('watchdog-hourly', {})).result.outcome, 'skipped-disabled', 'the watchdog on a host that is not listed');
-delete process.env.STEWARD_HOSTNAME;
+process.env.STEWARD_HOSTNAME = 'omarchy';
+fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 
 console.log(JSON.stringify({ ok: true, names, triggers: Object.fromEntries(registered.filter((w) => names.includes(w.name)).map((w) => [w.name, w.opts.triggers])) }));
 });

@@ -2,24 +2,27 @@
 """comment-sync: the write-time gate that stops an agent overwriting or launching on top of comments it has not read.
 
 usage: comment-sync check --pr OWNER/REPO#N | --shartifact ID
-       comment-sync ack   --pr OWNER/REPO#N | --shartifact ID
+       comment-sync ack   --pr OWNER/REPO#N | --shartifact ID [--ids ID,ID,...]
 
 `check` reads the comments on a pull request (its conversation comments and its inline review comments, through `gh api`) or on a shartifacts page
 (https://shartifacts.internal.cartwmic.com/api/artifacts/<id>/comments) and compares their ids with the ids recorded as seen. Unread comments are listed
 on stdout (author, time, a short excerpt) and the exit is 1: the caller must read them and stop. None unread: exit 0.
-`ack` records every comment now on the target as seen, then exits 0. Run it after reading and answering, before the next `check`.
+`check` also saves the ids it observed on that target as its pending list (every comment it saw, read or not).
+`ack` never fetches. It marks as seen exactly the ids the last `check` saved (or, with `--ids`, exactly those ids), then exits 0. A comment posted after
+the last `check` is therefore never acked: the next `check` still lists it. With no saved `check` and no `--ids`, `ack` records nothing and exits 2.
+Run `check`, read and answer, then `ack`.
 
 On a shartifacts page the comments written by the agent itself (author `agent`) are not unread; the owner's (author `you`) are.
-A failed read never passes the gate: if the comments cannot be fetched or understood, `check` and `ack` exit 3 and `ack` records nothing.
+A failed read never passes the gate: if the comments cannot be fetched or understood, `check` exits 3 and saves nothing; an unreadable or unwritable state file makes `check` and `ack` exit 3.
 
 State: ${XDG_STATE_HOME:-~/.local/state}/agent-ops/comment-sync-state.json (COMMENT_SYNC_STATE_PATH replaces the path), written to a temporary file and
-renamed over the old one, so a crash never leaves half a file. It holds comment ids per target and nothing else: never a comment's text.
+renamed over the old one, so a crash never leaves half a file. It holds comment ids per target (`<target>`: seen; `pending:<target>`: what the last `check` saw) and nothing else: never a comment's text.
 Environment (the tests use these): COMMENT_SYNC_GH_BIN (the gh binary), COMMENT_SYNC_SHARTIFACTS_URL (the page's comments URL; the page id is
 added as <url>/<id>/comments, default https://shartifacts.internal.cartwmic.com/api/artifacts), COMMENT_SYNC_LOG (another log file).
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/comment-sync.jsonl: time, command, target, outcome (`clean`, `unread`,
-`acked`, `failed`), the counts of comments seen and unread, duration in milliseconds and, on a failure, the reason. Never a comment's text, author or an
+`acked`, `failed`), the counts of comments seen (or acked) and unread, duration in milliseconds and, on a failure, the reason. Never a comment's text, author or an
 excerpt (those go to stdout only) and never a token. A failure to write the log never changes the outcome.
-Exit 0 clean (check) or recorded (ack), 1 unread comments, 2 bad arguments, 3 the comments could not be read.
+Exit 0 clean (check) or recorded (ack), 1 unread comments, 2 bad arguments or nothing to ack, 3 the comments could not be read.
 """
 import argparse
 import json
@@ -38,6 +41,8 @@ from pathlib import Path
 DEFAULT_SHARTIFACTS = "https://shartifacts.internal.cartwmic.com/api/artifacts"
 PR_REF = re.compile(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([0-9]+)")
 SHARTIFACT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+PENDING_PREFIX = "pending:"
+UNSAFE_SEGMENTS = (".", "..")  # a dot segment would climb out of repos/OWNER/REPO/ in the API path
 EXCERPT = 100
 TIMEOUT_SECONDS = 30
 AGENT_AUTHOR = "agent"  # a shartifacts comment the agent itself wrote
@@ -158,44 +163,70 @@ def shartifact_comments(page_id):
     return found
 
 
-def fetch(args):
-    """(target key, comments that count as the other side's)."""
-    if args.pr:
-        return "pr:%s" % args.pr, pr_comments(args.pr)
-    comments = shartifact_comments(args.shartifact)
-    return "shartifact:%s" % args.shartifact, [c for c in comments if c["author"] != AGENT_AUTHOR]
-
-
 def excerpt(body):
     flat = " ".join(body.split())
     return flat if len(flat) <= EXCERPT else flat[: EXCERPT - 1] + "…"
 
 
+def id_list(state, key):
+    ids = state.get(key, [])
+    if not isinstance(ids, list):
+        raise Unreadable("state for %s is not a list" % key)
+    return {str(i) for i in ids}
+
+
+def target_key(args):
+    return ("pr:%s" % args.pr) if args.pr else ("shartifact:%s" % args.shartifact)
+
+
 def run(args):
     """Returns (exit code, outcome, seen count, unread count)."""
-    key, comments = fetch(args)
+    key = target_key(args)
     path = state_path()
     state = read_state(path)
-    seen = state.get(key, [])
-    if not isinstance(seen, list):
-        raise Unreadable("state for %s is not a list" % key)
+    seen = id_list(state, key)
     if args.command == "ack":
-        state[key] = sorted({*map(str, seen), *(c["id"] for c in comments)})
+        # Never fetches: what the last check saw (or what --ids names) is what gets acked, so a comment posted since is still unread.
+        if args.ids is not None:
+            acked = {i for i in args.ids.split(",") if i}
+            if not acked:
+                raise Usage("--ids needs at least one comment id")
+        else:
+            acked = id_list(state, PENDING_PREFIX + key)
+            if not acked:
+                raise Usage("nothing to ack on %s: run `comment-sync check` first (or pass --ids)" % key)
+        state[key] = sorted(seen | acked)
+        left = id_list(state, PENDING_PREFIX + key) - acked
+        if left:
+            state[PENDING_PREFIX + key] = sorted(left)
+        else:
+            state.pop(PENDING_PREFIX + key, None)
         write_state(path, state)
-        return 0, "acked", len(comments), 0
-    unread = [c for c in comments if c["id"] not in set(map(str, seen))]
+        return 0, "acked", len(acked), 0
+    if args.pr:
+        comments = pr_comments(args.pr)
+    else:
+        comments = [c for c in shartifact_comments(args.shartifact) if c["author"] != AGENT_AUTHOR]
+    observed = sorted({c["id"] for c in comments})
+    if state.get(PENDING_PREFIX + key) != observed:
+        if observed:
+            state[PENDING_PREFIX + key] = observed
+        else:
+            state.pop(PENDING_PREFIX + key, None)
+        write_state(path, state)
+    unread = [c for c in comments if c["id"] not in seen]
     if not unread:
         return 0, "clean", len(comments), 0
     print("comment-sync: %d unread comment(s) on %s; read them, then `comment-sync ack`:" % (len(unread), key))
     for c in unread:
-        print("  %s  %s  %s" % (c["author"], c["at"], excerpt(c["body"])))
+        print("  %s  %s  %s  %s" % (c["id"], c["author"], c["at"], excerpt(c["body"])))
     return 1, "unread", len(comments), len(unread)
 
 
 def log(args, started, outcome, seen, unread, error):
     path = Path(os.environ.get("COMMENT_SYNC_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/comment-sync.jsonl")
     record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "comment-sync", "command": args.command,
-              "target": ("pr:%s" % args.pr) if args.pr else ("shartifact:%s" % args.shartifact), "outcome": outcome, "seen": seen, "unread": unread,
+              "target": target_key(args), "outcome": outcome, "seen": seen, "unread": unread,
               "duration_ms": round((time.monotonic() - started) * 1000), "error": error}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -213,6 +244,7 @@ def parser():
         group = p.add_mutually_exclusive_group(required=True)
         group.add_argument("--pr", metavar="OWNER/REPO#N")
         group.add_argument("--shartifact", metavar="ID")
+    sub.choices["ack"].add_argument("--ids", metavar="ID,ID", help="ack exactly these comment ids instead of the ones the last check saw")
     return top
 
 
@@ -222,6 +254,8 @@ def main(argv=None):
     try:
         if args.pr and not PR_REF.fullmatch(args.pr):
             raise Usage("--pr must look like OWNER/REPO#123, not %r" % args.pr)
+        if args.pr and any(part in UNSAFE_SEGMENTS for part in PR_REF.fullmatch(args.pr).groups()[:2]):
+            raise Usage("--pr owner and repo must not be . or .. (%r)" % args.pr)
         if args.shartifact and not SHARTIFACT_ID.fullmatch(args.shartifact):
             raise Usage("--shartifact must be a page id (letters, digits, - or _), not %r" % args.shartifact)
         code, outcome, seen, unread = run(args)

@@ -150,6 +150,14 @@ class PlaneItemTests(unittest.TestCase):
                 self.assertEqual(self.run_script(*args).returncode, 2)
         self.assertEqual(self.state["requests"], [])
 
+    def test_a_dot_or_empty_workspace_segment_is_refused_before_anything_is_sent(self):
+        for slug in ("..", ".", ""):
+            with self.subTest(slug=slug):
+                r = self.run_script("transition", "WORK-1", "--state", "Done", PLANE_WORKSPACE_SLUG=slug)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("refusing", r.stderr)
+        self.assertEqual(self.state["requests"], [])
+
     def test_key_is_read_from_1password_when_not_in_the_environment(self):
         helper = Path(self.tmp.name) / "op-helper"
         helper.write_text('#!/bin/sh\n[ "$1" = "op://developer/Plane API token/credential" ] || exit 9\nprintf "%s\\n" "' + KEY + '"\n')

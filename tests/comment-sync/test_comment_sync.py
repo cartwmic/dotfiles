@@ -101,12 +101,13 @@ class CommentSyncTests(unittest.TestCase):
         self.assertIn("reviewer", refused.stdout)
         self.assertIn("other", refused.stdout)
         self.assertIn("please rename the flag", refused.stdout)
-        self.assertFalse(self.state.exists(), "check alone records nothing")
+        self.assertEqual(json.loads(self.state.read_text()), {"pending:pr:" + PR: ["issue:11", "review:12"]}, "check alone marks nothing seen; it saves what it saw")
         self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
 
     def test_a_new_comment_after_ack_is_the_only_one_listed(self):
         self.set_gh(issue=[gh_comment(11, body="first one")])
+        self.run_script("check", "--pr", PR)
         self.run_script("ack", "--pr", PR)
         self.set_gh(issue=[gh_comment(11, body="first one"), gh_comment(13, "late", body="second one")])
         again = self.run_script("check", "--pr", PR)
@@ -117,6 +118,7 @@ class CommentSyncTests(unittest.TestCase):
 
     def test_conversation_and_review_comments_with_the_same_number_are_two_comments(self):
         self.set_gh(issue=[gh_comment(5, body="on the conversation")])
+        self.run_script("check", "--pr", PR)
         self.run_script("ack", "--pr", PR)
         self.set_gh(issue=[gh_comment(5, body="on the conversation")], review=[gh_comment(5, body="inline on a line")])
         again = self.run_script("check", "--pr", PR)
@@ -129,12 +131,13 @@ class CommentSyncTests(unittest.TestCase):
         self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
         self.assertIn("5 unread", refused.stdout)
 
-    def test_a_failed_read_never_passes_and_ack_records_nothing(self):
+    def test_a_failed_read_never_passes_and_saves_nothing(self):
         self.set_gh(issue=[gh_comment(11)])
-        for command in ("check", "ack"):
-            with self.subTest(command=command):
-                r = self.run_script(command, "--pr", PR, FAKE_GH_FAIL="1")
-                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        r = self.run_script("check", "--pr", PR, FAKE_GH_FAIL="1")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertFalse(self.state.exists())
+        r = self.run_script("ack", "--pr", PR, FAKE_GH_FAIL="1")
+        self.assertEqual(r.returncode, 2, "ack never fetches and has nothing saved to ack: " + r.stdout + r.stderr)
         self.assertFalse(self.state.exists())
         r = self.run_script("check", "--pr", PR, COMMENT_SYNC_GH_BIN=str(self.dir / "no-such-gh"))
         self.assertEqual(r.returncode, 3)
@@ -150,6 +153,7 @@ class CommentSyncTests(unittest.TestCase):
 
     def test_state_is_replaced_whole_and_holds_ids_only(self):
         self.set_gh(issue=[gh_comment(11)], review=[gh_comment(12)])
+        self.run_script("check", "--pr", PR)
         self.run_script("ack", "--pr", PR)
         state = json.loads(self.state.read_text())
         self.assertEqual(state, {"pr:" + PR: ["issue:11", "review:12"]})
@@ -157,9 +161,50 @@ class CommentSyncTests(unittest.TestCase):
         self.assertNotIn("rename", self.state.read_text())
 
     def test_bad_arguments_exit_2(self):
-        for args in (["check", "--pr", "not-a-pr"], ["check", "--shartifact", "../x"], ["check"], ["check", "--pr", PR, "--shartifact", "abc"]):
+        for args in (["check", "--pr", "not-a-pr"], ["check", "--shartifact", "../x"], ["check"], ["check", "--pr", PR, "--shartifact", "abc"],
+                     ["check", "--pr", "../..#1"], ["check", "--pr", "octo/..#1"], ["check", "--pr", "./repo#1"], ["ack", "--pr", "../..#1", "--ids", "issue:1"],
+                     ["ack", "--pr", PR], ["ack", "--pr", PR, "--ids", ","]):
             with self.subTest(args=args):
                 self.assertEqual(self.run_script(*args).returncode, 2)
+
+    def test_dot_segment_refs_never_reach_gh(self):
+        calls = self.dir / "gh-calls"
+        spy = self.dir / "spy-gh"
+        spy.write_text('#!/bin/sh\necho "$@" >> %s\nexit 1\n' % calls)
+        spy.chmod(0o755)
+        for ref in ("../..#1", "octo/..#1", "./repo#1"):
+            r = self.run_script("check", "--pr", ref, COMMENT_SYNC_GH_BIN=str(spy))
+            self.assertEqual(r.returncode, 2, ref)
+        self.assertFalse(calls.exists(), "gh was run for a dot-segment ref")
+
+    def test_ack_marks_only_what_check_saw_and_a_later_comment_stays_unread(self):
+        self.set_gh(issue=[gh_comment(1, body="c1"), gh_comment(2, body="c2")])
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 1)
+        self.set_gh(issue=[gh_comment(1, body="c1"), gh_comment(2, body="c2"), gh_comment(3, "late", body="c3 arrived after check")])  # posted between check and ack
+        self.assertEqual(self.run_script("ack", "--pr", PR, FAKE_GH_FAIL="1").returncode, 0, "ack does not fetch, so a dead gh cannot matter")
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1", "issue:2"]})
+        again = self.run_script("check", "--pr", PR)
+        self.assertEqual(again.returncode, 1, again.stdout + again.stderr)
+        self.assertIn("1 unread", again.stdout)
+        self.assertIn("c3 arrived after check", again.stdout)
+        self.assertNotIn("c1", again.stdout)
+        self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+
+    def test_ack_with_ids_marks_exactly_those_and_keeps_the_rest_pending(self):
+        self.set_gh(issue=[gh_comment(1), gh_comment(2)])
+        self.run_script("check", "--pr", PR)
+        self.assertEqual(self.run_script("ack", "--pr", PR, "--ids", "issue:1").returncode, 0)
+        self.assertEqual(json.loads(self.state.read_text()), {"pr:" + PR: ["issue:1"], "pending:pr:" + PR: ["issue:2"]})
+        again = self.run_script("check", "--pr", PR)
+        self.assertEqual(again.returncode, 1)
+        self.assertIn("1 unread", again.stdout)
+
+    def test_a_second_ack_has_nothing_left_to_ack(self):
+        self.set_gh(issue=[gh_comment(1)])
+        self.run_script("check", "--pr", PR)
+        self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
+        self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 2)
 
     # shartifacts
 
