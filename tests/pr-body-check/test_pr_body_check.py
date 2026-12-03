@@ -223,6 +223,12 @@ class ShimOlderCoordinatorCheckout(ShimGhEnvironment):
         self.assertEqual(self.node_args.read_text(encoding="utf-8").strip(), " ".join(args))
         self.assertNotIn("older than", result.stderr)
 
+    def test_a_comment_that_reads_like_the_old_usage_does_not_make_a_current_check_look_old(self):
+        args = ("--repo", "cartwmic/dotfiles", "--body-file", "/tmp/b")
+        result = self.shim("  /** The files of an existing PR (--pr N [--repo R]). */\n" + self.NEW_USAGE, *args)
+        self.assertEqual(self.node_args.read_text(encoding="utf-8").strip(), " ".join(args))
+        self.assertNotIn("older than", result.stderr)
+
     def test_the_forms_that_pair_repo_with_pr_are_never_changed_for_an_older_check(self):
         for args in (("--body-file", "/tmp/b", "--pr", "12", "--repo", "cartwmic/dotfiles"), ("--body-file", "/tmp/b"), ("cartwmic/dotfiles", "12", "--skip-intent-review")):
             result = self.shim(self.OLD_USAGE, *args)

@@ -59,7 +59,8 @@ has_body=0; has_pr=0; has_repo=0
 for a in "$@"; do
   case $a in --body-file|--body-file=*) has_body=1 ;; --pr|--pr=*) has_pr=1 ;; --repo|--repo=*) has_repo=1 ;; esac
 done
-if [ "$has_body$has_repo$has_pr" = 110 ] && grep -qF -- '--pr N [--repo R]' "$script"; then
+# Only the script's USAGE line says which parser it has: a comment elsewhere in a current script also reads `--pr N [--repo R]`.
+if [ "$has_body$has_repo$has_pr" = 110 ] && grep -F 'const USAGE' "$script" | grep -qF -- '--pr N [--repo R]'; then
   echo "pr-body-check: the coordinator checkout $repo is older than the --repo form pr-open uses; leaving --repo out of this check (pull that checkout to read it)" >&2
   n=$#; skip=0
   while [ "$n" -gt 0 ]; do
