@@ -192,5 +192,49 @@ class ShimThreadCheck(ShimGhEnvironment):
         self.assertEqual([line for line in self.order() if line.startswith("stack-map-merge-check")], [])
 
 
+class ShimOlderCoordinatorCheckout(ShimGhEnvironment):
+    """`pr-open` passes `--repo R` with `--body-file` and no `--pr`. A current coordinator check reads that; an older one (usage `--pr N [--repo R]`) answers with a usage error."""
+
+    OLD_USAGE = "const USAGE = 'usage: pr-body-check.ts <repo> <pr>   or   pr-body-check.ts --body-file F [--files-file F | --pr N [--repo R] | --base REF] [--title T]';\n"
+    NEW_USAGE = "const USAGE = 'usage: pr-body-check.ts <repo> <pr>   or   pr-body-check.ts --body-file F [--files-file F | --pr N | --base REF] [--repo R] [--title T]';\n"
+
+    def shim(self, usage, *args):
+        (self.home / "git/coordinator/scripts/pr-body-check.ts").write_text(usage, encoding="utf-8")
+        (self.bin / "node").write_text('#!/bin/sh\nshift 3\necho "$*" > "$FAKE_NODE_ARGS"\n', encoding="utf-8")  # drops the two node flags and the script path
+        self.node_args = self.dir / "node-args.log"
+        env = {"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "FAKE_NODE_ARGS": str(self.node_args), "FAKE_ORDER_LOG": str(self.order_log)}
+        return subprocess.run(["sh", str(SHIM), *args], env=env, capture_output=True, text=True, timeout=60)
+
+    def test_an_older_check_gets_the_edit_and_create_forms_without_the_repo_flag_and_stderr_says_so(self):
+        for args, expect in (
+            (("--repo", "cartwmic/dotfiles", "--body-file", "/tmp/pr-12-body.x"), "--body-file /tmp/pr-12-body.x"),
+            (("--repo", "cartwmic/dotfiles", "--body-file", "/tmp/b", "--base", "origin/main", "--title", "A title"), "--body-file /tmp/b --base origin/main --title A title"),
+            (("--repo=cartwmic/dotfiles", "--body-file", "/tmp/b", "--claims-out", "/tmp/o", "--head", "abc"), "--body-file /tmp/b --claims-out /tmp/o --head abc"),
+        ):
+            result = self.shim(self.OLD_USAGE, *args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.node_args.read_text(encoding="utf-8").strip(), expect)
+            self.assertIn("older than the --repo form", result.stderr)
+
+    def test_a_current_check_gets_every_argument_untouched(self):
+        args = ("--repo", "cartwmic/dotfiles", "--body-file", "/tmp/pr-12-body.x", "--title", "T")
+        result = self.shim(self.NEW_USAGE, *args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.node_args.read_text(encoding="utf-8").strip(), " ".join(args))
+        self.assertNotIn("older than", result.stderr)
+
+    def test_a_comment_that_reads_like_the_old_usage_does_not_make_a_current_check_look_old(self):
+        args = ("--repo", "cartwmic/dotfiles", "--body-file", "/tmp/b")
+        result = self.shim("  /** The files of an existing PR (--pr N [--repo R]). */\n" + self.NEW_USAGE, *args)
+        self.assertEqual(self.node_args.read_text(encoding="utf-8").strip(), " ".join(args))
+        self.assertNotIn("older than", result.stderr)
+
+    def test_the_forms_that_pair_repo_with_pr_are_never_changed_for_an_older_check(self):
+        for args in (("--body-file", "/tmp/b", "--pr", "12", "--repo", "cartwmic/dotfiles"), ("--body-file", "/tmp/b"), ("cartwmic/dotfiles", "12", "--skip-intent-review")):
+            result = self.shim(self.OLD_USAGE, *args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.node_args.read_text(encoding="utf-8").strip(), " ".join(args), args)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -12,13 +12,17 @@ name: CI
 # The macOS job has no path filter: a path list goes stale.
 # `~/.local/bin/ci-main-status` (source: dot_local/bin/executable_ci-main-status) reads the main runs.
 
-# MANUAL ONLY. Nothing runs on a pull request or a push to main: the full suite is slow, so it stays off until the test inefficiencies are
-# fixed, and each pull request carries its own curated checks (its Proven claims) instead. To run the whole suite by hand:
+# FAST ON EVERY PULL REQUEST, FULL SUITE BY HAND. A pull request runs only job `fast` (about two minutes: the test-edit and refusal-baseline checks, the CI-coverage check, and the
+# agent-check, T3 workflow, vouch, seat-rule, profile and PR-check-shim suites). Nothing runs on a push to main, and the whole suite stays off pull requests: it is slow, so it
+# stays off until the test inefficiencies are fixed, and each pull request carries its own curated checks (its Proven claims) as well. To run the whole suite by hand:
 #   gh workflow run ci.yml --ref <branch>        (a person or an agent)
-# Every `github.event_name == 'pull_request'` or `'push'` condition below is now dead on a manual run: the PR-only steps (test edits, refusal
-# baseline, untested hunks) and job `plan` are skipped, and the suite runs in full. The way back: revert the change that made this file manual only.
+# Every other job below is skipped on a pull request (`github.event_name != 'pull_request'`), and every `github.event_name == 'pull_request'` or `'push'` condition inside them is
+# dead on a manual run: the PR-only steps (test edits, refusal baseline, untested hunks) and job `plan` are skipped, and the suite runs in full.
+# The way back from the fast job: delete the `pull_request:` trigger below (job `fast` then never runs). The way back to the full suite on every pull request: delete the
+# `github.event_name != 'pull_request'` conditions and the `fast` job, and revert the change that made this file manual only.
 on:
   workflow_dispatch:
+  pull_request:
 
 permissions:
   contents: read
@@ -35,9 +39,73 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
+  # The fast check every pull request gets. It runs the cheap unit and contract suites by file, so a red names the file; the full Linux suite is `tests` below (manual).
+  # Each command is one file run directly (no `unittest discover`, no pool), the same files scripts/ci-linux.sh and the macOS job also run in the full suite.
+  fast:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the two commit-walk steps below read every commit of the PR
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24" # the T3 workflow tests run the TypeScript workflows (node 22.6+ strips the types)
+      - name: Install chezmoi (the profile tests render with it)
+        run: |
+          set -euo pipefail
+          scripts/ci-install-tool.sh chezmoi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/chezmoi" --version
+      # As in `tests` (scripts/ci-linux.sh): chezmoi refuses every connection, so a test that renders the real source tree never waits on GitHub (dotfiles#827).
+      - name: Make chezmoi refuse every connection
+        run: |
+          set -euo pipefail
+          echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
+          echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
+      - name: apt packages for the profile tests (zsh)
+        run: sudo apt-get install -y -qq zsh >/dev/null
+      - name: "Test edits: fail when a commit removes text from an existing test and says nothing (scripts/check-test-edits.py)"
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/check-test-edits.py "$BASE_SHA" "$HEAD_SHA"
+      # The refusal baseline (scripts/refusal-log-baseline.txt) only shrinks: scripts/ci-linux.sh checks each command against it, and this step checks the baseline
+      # against its copy at the merge base, so a change cannot add an exit and raise the count together. PRs only: it needs the PR's base, and main has none.
+      - name: "Refusal baseline: fail when it gains a line or raises a count since the base (scripts/check-refusal-log.py --base)"
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/check-refusal-log.py --base "$BASE_SHA"
+      - name: "CI coverage: fail on a test file that neither CI runs nor scripts/ci-not-run.txt names (scripts/check-ci-coverage.py)"
+        run: python3 scripts/check-ci-coverage.py
+      # Every command runs even if an earlier one fails, and the step fails at the end naming each failed file, so one red does not hide another.
+      - name: "Fast suites: agent-check, T3 workflows, vouch, seat rules, profile coverage, PR-check shim"
+        run: |
+          failed=""
+          for t in \
+            tests/agent-check/test_agent_check.py \
+            tests/t3-workflows/test_t3_workflows.py \
+            tests/t3-workflows/test_vouch_workflow.py \
+            tests/vouch/test_seat_rules.py \
+            tests/profiles/test_coverage.py \
+            tests/profiles/test_gate_coverage.py \
+            tests/pr-body-check/test_pr_body_check.py; do
+            echo "::group::$t"
+            python3 -u "$t" || failed="$failed $t"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then echo "FAILED:$failed" >&2; exit 1; fi
+
   # Is this exact tree already tested in full by a pull_request run? Only a push to main asks; the answer is the id of that run, or empty.
   # permissions: actions read for the artifact and run lookups; the checkout is only for the tree hash.
   plan:
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -71,7 +139,7 @@ jobs:
   tests:
     runs-on: ubuntu-latest
     needs: plan
-    if: ${{ !cancelled() && needs.plan.outputs.run == '' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -99,13 +167,6 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/check-test-edits.py "$BASE_SHA" "$HEAD_SHA"
-      # The refusal baseline (scripts/refusal-log-baseline.txt) only shrinks: scripts/ci-linux.sh checks each command against it, and this step checks the baseline
-      # against its copy at the merge base, so a change cannot add an exit and raise the count together. PRs only: it needs the PR's base, and main has none.
-      - name: "Refusal baseline: fail when it gains a line or raises a count since the base (scripts/check-refusal-log.py --base)"
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python3 scripts/check-refusal-log.py --base "$BASE_SHA"
       - name: "Linux checks: scripts/ci-linux.sh (the node tests, then every Linux Python suite via scripts/ci-par.py)"
         run: scripts/ci-linux.sh
       # A pull request that changes what a Python script does needs a test that notices each changed hunk (dotfiles#641: two fix
@@ -152,6 +213,7 @@ jobs:
   # On main a lagging pin opens or updates one `pin-lag` issue and closes it when the pins match, and the run stays green; a manual run
   # on another branch changes nothing. Branch protection requires `tests` and `mise-tests`, not this job.
   release-pins:
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     # A job's own permissions replace the top-level block, so this lists every scope the job uses:
     # packages reads the agent-kit versions; issues writes the pin-lag issue (main runs only).
@@ -198,7 +260,7 @@ jobs:
     # macos-latest once its jobs are placed again.
     runs-on: macos-15
     needs: plan
-    if: ${{ !cancelled() && needs.plan.outputs.run == '' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}
     steps:
       - uses: actions/checkout@v6
         with:

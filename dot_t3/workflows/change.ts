@@ -2,6 +2,8 @@
 // Orchestrates explore -> intent-check (every configured reviewer) -> approval (shared) -> isolated worktree -> implement -> verify -> review (every configured reviewer) -> completion log.
 // Models come from ~/.local/share/agent-harness/seats/models.json: no model id is written in this file. A missing or invalid file fails the run closed before any agent starts.
 // When `notifyThreadId` is set, every way the run can end sends one short notice to that thread; a failed notice never changes the run's outcome.
+// Reviewers of one stage run in parallel (payload `parallel: false` is the one-line way back to one after another). With `slices` of two or more, each slice is built in its own
+// git worktree at the same time and merged back into the run's branch by a journaled step that fails closed on a conflict (outcome `slice-merge-conflict`); with none or one, a single builder works in the run's worktree.
 // When `ownerIntent` is set, `agent-check intent` (CHANGE_AGENT_CHECK_BIN overrides the binary) compares the proposed plan with it in a journaled step; its outcome is logged and passed to the builder, never a reason to end the run.
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -36,6 +38,64 @@ function appendStageLog(runName: string, stage: string, outcome: string, duratio
 
 function slugify(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "run";
+}
+
+interface SliceSpec {
+  name: string;
+  goal: string;
+}
+interface SliceRun {
+  key: string;
+  name: string;
+  goal: string;
+  branch: string;
+  worktreePath: string;
+}
+const SliceRunsJson = Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, json: Schema.String });
+
+// The unique part of a slice's branch and worktree name: its position plus its slug, so two slices called alike never collide.
+function sliceKey(index: number, name: string): string {
+  return `${index + 1}-${slugify(name).slice(0, 24)}`;
+}
+
+// What a failed git call said, stdout and stderr together: a merge conflict names its files on stdout (`CONFLICT (content): Merge conflict in README.md`).
+function gitErrorText(err: unknown): string {
+  const e = err as { stdout?: unknown; stderr?: unknown };
+  const text = [e.stdout, e.stderr].map((x) => String(x ?? "").trim()).filter(Boolean).join("\n");
+  return text || String(err);
+}
+
+function git(dir: string, args: string[], timeout = 30_000): string {
+  return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", timeout, stdio: ["ignore", "pipe", "pipe"] });
+}
+
+function removeSliceWorktrees(repoDir: string, slices: SliceRun[], deleteBranches: boolean): void {
+  for (const s of slices) {
+    try {
+      git(repoDir, ["worktree", "remove", "--force", s.worktreePath]);
+    } catch {
+      // already gone
+    }
+    if (deleteBranches) {
+      try {
+        git(repoDir, ["branch", "-d", s.branch]);
+      } catch {
+        // kept: unmerged work is never thrown away
+      }
+    }
+  }
+}
+
+// Runs the effects together when asked and there is more than one; otherwise one after another. The answers come back in the order given.
+function runAll<T>(payload: { parallel?: boolean }, effects: ReturnType<typeof Effect.gen>[]) {
+  return Effect.gen(function* () {
+    if (payload.parallel !== false && effects.length > 1 && typeof Effect.all === "function") {
+      return (yield* Effect.all(effects, { concurrency: "unbounded" })) as T[];
+    }
+    const out: T[] = [];
+    for (const e of effects) out.push((yield* e) as T);
+    return out;
+  });
 }
 
 function markStageStart(stepName: string) {
@@ -96,6 +156,8 @@ workflow(
       branch: Schema.optionalKey(Schema.String),
       verifyCommand: Schema.optionalKey(Schema.String),
       notifyThreadId: Schema.optionalKey(Schema.String),
+      parallel: Schema.optionalKey(Schema.Boolean),
+      slices: Schema.optionalKey(Schema.Array(Schema.Struct({ name: Schema.String, goal: Schema.String }))),
     }),
     returns: Schema.Struct({
       name: Schema.String,
@@ -115,6 +177,8 @@ workflow(
     branch?: string;
     verifyCommand?: string;
     notifyThreadId?: string;
+    parallel?: boolean;
+    slices?: SliceSpec[];
   }) {
     const repoPath = payload.projectPath || payload.project;
     const ownerIntentBlock = payload.ownerIntent?.trim()
@@ -206,16 +270,22 @@ workflow(
       `\n## Proposed Plan\n${planText}`;
 
     const intentNotes: string[] = [...intentCheckNotes];
-    for (const r of seats.reviewers) {
-      const res = yield* agent(`intent-check-${r.name}`, {
-        project: payload.project,
-        model: modelOf(r),
-        title: `Intent check (${r.name}): ${payload.name}`,
-        brief: `Seat: Reviewer — ${r.label}\nBar: ${payload.project} = ${payload.bar}\n\n${intentCheckPrompt}`,
-        timeout: "10 minutes",
-      });
-      intentNotes.push(`${r.name}: ${String(res?.value ?? "").slice(0, 1500)}`);
-    }
+    const intentReplies = yield* runAll<string>(
+      payload,
+      seats.reviewers.map((r) =>
+        Effect.gen(function* () {
+          const res = yield* agent(`intent-check-${r.name}`, {
+            project: payload.project,
+            model: modelOf(r),
+            title: `Intent check (${r.name}): ${payload.name}`,
+            brief: `Seat: Reviewer — ${r.label}\nBar: ${payload.project} = ${payload.bar}\n\n${intentCheckPrompt}`,
+            timeout: "10 minutes",
+          });
+          return `${r.name}: ${String(res?.value ?? "").slice(0, 1500)}`;
+        }),
+      ),
+    );
+    intentNotes.push(...intentReplies);
 
     yield* step(
       "log-intent-check",
@@ -328,22 +398,163 @@ workflow(
 
     const workDir = wt.worktreePath;
     const implMark = yield* markStageStart("mark-implement-start");
-    const impl = yield* agent("implement", {
-      project: payload.project,
-      model: modelOf(seats.builder),
-      title: `Implement: ${payload.name}`,
-      workspace: { type: "existing_worktree", worktreePath: workDir, branch: wt.branch },
-      brief:
-        `Seat: Builder — ${seats.builder.label}\nBar: ${payload.project} = ${payload.bar}\n` +
-        `Isolated worktree: ${workDir} (branch ${wt.branch})\n\n` +
-        `Edit files ONLY inside ${workDir}. Do not touch main directly.\n\n` +
-        `Goal:\n${payload.goal}` +
-        ownerIntentBlock +
-        `\nApproved plan:\n${planText}\n\n` +
-        `Address these intent-check notes and run all verification checks:\n` +
-        intentNotes.join("\n"),
-      timeout: "30 minutes",
-    });
+    const sliceSpecs = payload.slices ?? [];
+    const useSlices = sliceSpecs.length >= 2;
+    const builderBrief = (where: string, branch: string, goal: string, extra: string) =>
+      `Seat: Builder — ${seats.builder.label}\nBar: ${payload.project} = ${payload.bar}\n` +
+      `Isolated worktree: ${where} (branch ${branch})\n\n` +
+      `Edit files ONLY inside ${where}. Do not touch main directly.\n\n` +
+      `Goal:\n${goal}` +
+      ownerIntentBlock +
+      `\nApproved plan:\n${planText}\n\n` +
+      extra +
+      `Address these intent-check notes and run all verification checks:\n` +
+      intentNotes.join("\n");
+
+    let implSummary = "";
+    if (!useSlices) {
+      const impl = yield* agent("implement", {
+        project: payload.project,
+        model: modelOf(seats.builder),
+        title: `Implement: ${payload.name}`,
+        workspace: { type: "existing_worktree", worktreePath: workDir, branch: wt.branch },
+        brief: builderBrief(workDir, wt.branch, payload.goal, ""),
+        timeout: "30 minutes",
+      });
+      implSummary = String(impl?.value ?? "");
+    } else {
+      // One isolated worktree per slice, branched from the run's branch. Any failure here removes what was made and ends the run.
+      const prep = yield* step(
+        "prepare-slices",
+        { returns: SliceRunsJson },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const made: SliceRun[] = [];
+          const stamp = Date.now();
+          try {
+            sliceSpecs.forEach((spec, i) => {
+              const key = sliceKey(i, spec.name);
+              const run: SliceRun = {
+                key,
+                name: spec.name,
+                goal: spec.goal,
+                branch: `${wt.branch}-slice-${key}`,
+                worktreePath: path.join(os.tmpdir(), `t3-change-slice-${slugify(payload.name)}-${key}-${stamp}`),
+              };
+              git(workDir, ["worktree", "add", "-b", run.branch, run.worktreePath, wt.branch]);
+              made.push(run);
+            });
+          } catch (err) {
+            removeSliceWorktrees(workDir, made, true);
+            appendStageLog(payload.name, "prepare-slices", "failed", Date.now() - t0);
+            appendStageLog(payload.name, "end", "slice-worktree-failed");
+            return { ok: false, detail: String(err).slice(0, 240), json: "" };
+          }
+          appendStageLog(payload.name, "prepare-slices", `created:${made.length}`, Date.now() - t0);
+          return { ok: true, detail: `${made.length} slices`, json: JSON.stringify(made) };
+        }),
+      );
+      if (!prep.ok) {
+        return yield* finish(payload, {
+          name: payload.name,
+          outcome: "slice-worktree-failed",
+          worktreePath: workDir,
+          branch: wt.branch,
+          summary: prep.detail,
+        });
+      }
+      const sliceRuns = JSON.parse(prep.json) as SliceRun[];
+      const others = (self: SliceRun) =>
+        sliceRuns.filter((o) => o.key !== self.key).map((o) => `- ${o.name}: ${o.goal}`).join("\n");
+      const replies = yield* runAll<string>(
+        payload,
+        sliceRuns.map((sl) =>
+          Effect.gen(function* () {
+            const res = yield* agent(`implement-slice-${sl.key}`, {
+              project: payload.project,
+              model: modelOf(seats.builder),
+              title: `Implement slice ${sl.name}: ${payload.name}`,
+              workspace: { type: "existing_worktree", worktreePath: sl.worktreePath, branch: sl.branch },
+              brief: builderBrief(
+                sl.worktreePath,
+                sl.branch,
+                `${payload.goal}\n\nYour slice: ${sl.name}\n${sl.goal}`,
+                `You build ONE slice of this change; other slices are built at the same time in their own worktrees, so stay inside your slice and do not edit what they own:\n${others(sl)}\n` +
+                  `Commit your finished work on branch ${sl.branch}; the run merges the slice branches afterwards and a conflict ends the run.\n\n`,
+              ),
+              timeout: "30 minutes",
+            });
+            return `${sl.name}: ${String(res?.value ?? "").slice(0, 120)}`;
+          }),
+        ),
+      );
+      implSummary = replies.join("; ");
+      yield* step(
+        "log-implement-slices",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendStageLog(payload.name, "implement-slices", "completed", Date.now() - implMark.startedAtMs);
+          return { ok: true };
+        }),
+      );
+
+      // Merge every slice back into the run's branch, in the order given, in two passes. Pass 1 commits whatever each builder left uncommitted, on every slice, before any merge can fail,
+      // so a conflict never leaves work that exists only in a worktree. Pass 2 merges. A conflict (or a failed commit) aborts the merge, removes only the worktrees whose work is committed
+      // (the branches all stay, so no work is lost) and ends the run.
+      const merged = yield* step(
+        "merge-slices",
+        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const committed: SliceRun[] = [];
+          let failure = "";
+          for (const sl of sliceRuns) {
+            try {
+              if (git(sl.worktreePath, ["status", "--porcelain"]).trim()) {
+                git(sl.worktreePath, ["add", "-A"]);
+                git(sl.worktreePath, ["commit", "-m", `slice ${sl.name}: builder changes left uncommitted`]);
+              }
+              committed.push(sl);
+            } catch (err) {
+              failure ||= `could not commit slice ${sl.name}: ${gitErrorText(err)} (its worktree ${sl.worktreePath} is kept)`;
+            }
+          }
+          if (!failure) {
+            try {
+              for (const sl of sliceRuns) {
+                git(workDir, ["merge", "--no-ff", "-m", `Merge slice ${sl.name}`, sl.branch], 60_000);
+              }
+            } catch (err) {
+              failure = gitErrorText(err);
+              try {
+                git(workDir, ["merge", "--abort"]);
+              } catch {
+                // no merge in progress
+              }
+            }
+          }
+          if (failure) {
+            removeSliceWorktrees(workDir, committed, false);
+            appendStageLog(payload.name, "merge-slices", "slice-merge-conflict", Date.now() - t0);
+            appendStageLog(payload.name, "end", "slice-merge-conflict");
+            const branches = sliceRuns.map((s) => s.branch).join(", ");
+            return { ok: false, detail: `${failure.slice(0, 400)} (slice branches kept: ${branches})` };
+          }
+          removeSliceWorktrees(workDir, sliceRuns, true);
+          appendStageLog(payload.name, "merge-slices", "merged", Date.now() - t0);
+          return { ok: true, detail: `merged ${sliceRuns.length} slices` };
+        }),
+      );
+      if (!merged.ok) {
+        return yield* finish(payload, {
+          name: payload.name,
+          outcome: "slice-merge-conflict",
+          worktreePath: workDir,
+          branch: wt.branch,
+          summary: merged.detail,
+        });
+      }
+    }
     yield* step(
       "log-implement",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
@@ -420,17 +631,21 @@ workflow(
       `Inspect the git diff in ${workDir} against the goal, Owner Intent above, and design-principles.md. ` +
       `Do not edit files. Begin your reply with VERDICT: PASS or VERDICT: FAIL.`;
 
-    const reviews: { name: string; text: string }[] = [];
-    for (const r of seats.reviewers) {
-      const res = yield* agent(`diff-review-${r.name}`, {
-        project: payload.project,
-        model: modelOf(r),
-        title: `Diff review (${r.name}): ${payload.name}`,
-        brief: `Seat: Reviewer — ${r.label}\nBar: ${payload.project} = ${payload.bar}\n\n${reviewPrompt}`,
-        timeout: "15 minutes",
-      });
-      reviews.push({ name: r.name, text: String(res?.value ?? "").trim() });
-    }
+    const reviews = yield* runAll<{ name: string; text: string }>(
+      payload,
+      seats.reviewers.map((r) =>
+        Effect.gen(function* () {
+          const res = yield* agent(`diff-review-${r.name}`, {
+            project: payload.project,
+            model: modelOf(r),
+            title: `Diff review (${r.name}): ${payload.name}`,
+            brief: `Seat: Reviewer — ${r.label}\nBar: ${payload.project} = ${payload.bar}\n\n${reviewPrompt}`,
+            timeout: "15 minutes",
+          });
+          return { name: r.name, text: String(res?.value ?? "").trim() };
+        }),
+      ),
+    );
     const allPassed = reviews.every((r) => /^VERDICT:\s*PASS\b/im.test(r.text));
     const finalOutcome = allPassed ? "completed" : "review-failed";
 
@@ -446,7 +661,7 @@ workflow(
 
     const summary =
       `Worktree: ${workDir} (${wt.branch}) | ` +
-      `Impl: ${String(impl?.value ?? "").slice(0, 180)} | ` +
+      `Impl: ${implSummary.slice(0, 180)} | ` +
       reviews.map((r) => `${r.name}: ${r.text.slice(0, 180)}`).join(" | ");
     return yield* finish(payload, { name: payload.name, outcome: finalOutcome, worktreePath: workDir, branch: wt.branch, summary });
   }),
