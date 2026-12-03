@@ -3,7 +3,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 
 const { workflow, step, agent, ask, daily, every } = T3;
@@ -283,8 +283,10 @@ for (const spec of STEWARDS) {
 // One hour, plus two minutes of overlap: the hourly trigger drifts by seconds, and a failure logged in the gap between two scans must not be missed.
 const WATCHDOG_WINDOW_MS = 3_600_000 + 120_000;
 const AGENT_CHECK_ERROR_THRESHOLD = 5;
-const WORKFLOW_FAILURE_OUTCOMES = ["config-failed", "turn-failed", "verify-failed", "worktree-failed", "notify-failed", "review-failed", "threads-file-corrupt"];
-const TRACE_CRASH_MARKER = /"level"\s*:\s*"(?:fatal|error)"|UnhandledPromiseRejection|uncaughtException/;
+const MAX_TRACE_FILES = 20; // server.trace.ndjson plus rotated siblings .1 ... .20; T3 rotates every 10-13 minutes, so the 62-minute window spans several files
+// Only a real defect counts as a server crash: routine failures (a missing workspace, git, favicon, a signed-out forge) do not.
+// T3's spans carry `exit.cause` as a stack-trace string; an Effect cause object is searched as JSON.
+const TRACE_DEFECT_MARKER = /"_tag"\s*:\s*"Die"|\bDefect\b|UnhandledPromiseRejection|uncaughtException|\bFatal\b|^(?:TypeError|ReferenceError|RangeError):/m;
 const TRIAGE_SEVERITIES = ["info", "warn", "critical"];
 const TRIAGE_ACTIONS = ["ack", "investigate", "disable-all", "upgrade-model"];
 const MAX_DETAIL_LINES = 20;
@@ -319,6 +321,47 @@ function readLines(file: string): string[] {
   return fs.readFileSync(file, "utf8").split("\n").filter((line) => line.trim());
 }
 
+// A failed run of a workflow: its own "...-failed" outcomes (turn-failed, add-failed, publish-failed: timeout), a refusal, or a corrupt threads file.
+function isWorkflowFailureOutcome(outcome: string): boolean {
+  return outcome.endsWith("-failed") || outcome.startsWith("publish-failed") || outcome.startsWith("refused-") || outcome === "threads-file-corrupt";
+}
+
+// Runs a command without blocking the event loop. T3 runs these workflows on its own server's single Node event loop, and `t3 workflow list`
+// calls back into that same server over HTTP: a blocking execFileSync would deadlock it. Rejects on non-zero exit and on timeout.
+function runCommand(bin: string, args: string[], opts: { timeout: number; input?: string }): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+      if (err) reject(err);
+      else resolve(String(stdout));
+    });
+    child.stdin?.on("error", () => {}); // a command that exits before reading its input is reported by its exit code
+    child.stdin?.end(opts.input ?? "");
+  });
+}
+
+// Which T3 workflow runs are waiting on the owner. `--json` gives an array of runs; the plain-text form ("<id> <status> <name>") is kept for tests and old servers.
+// "paused" and "failed" count. "waiting" does not: a run waiting on an unanswered watchdog alert would otherwise raise a new alert every hour and the alerts would pile up.
+function parseRunList(text: string): string[] {
+  const rows: Array<{ id: string; status: string; name: string }> = [];
+  const trimmed = text.trim();
+  if (trimmed.startsWith("[")) {
+    const parsed = JSON.parse(trimmed);
+    if (!Array.isArray(parsed)) throw new Error("`t3 workflow list --json` did not return an array");
+    for (const run of parsed) {
+      if (!run || typeof run !== "object") continue;
+      rows.push({ id: String(run.id ?? run.runId ?? ""), status: String(run.status ?? ""), name: String(run.workflow ?? run.name ?? "?") });
+    }
+  } else if (trimmed && trimmed.startsWith("{")) {
+    throw new Error("`t3 workflow list --json` did not return an array");
+  } else {
+    for (const line of text.split("\n")) {
+      const [id, status, name] = line.trim().split(/\s+/);
+      if (id) rows.push({ id, status: status ?? "", name: name ?? "?" });
+    }
+  }
+  return rows.filter((r) => r.id && (r.status === "paused" || r.status === "failed")).map((r) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`);
+}
+
 // A JSONL row's time in ms, or NaN.
 function rowTime(row: Record<string, unknown>): number {
   return Date.parse(String(row.utc ?? ""));
@@ -334,6 +377,7 @@ function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<strin
     } catch {
       continue; // a half-written or foreign line is not a failure row
     }
+    if (!row || typeof row !== "object") continue;
     if (rowTime(row) >= cutoff && isCandidate(row)) {
       count += 1;
       details.push(describe(row));
@@ -345,7 +389,7 @@ function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<strin
 // A trace line's time in ms: T3's spans carry nanosecond timestamps; a plain ISO `utc`/`timestamp` is accepted too.
 function traceTime(row: Record<string, unknown>): number {
   const nano = row.endTimeUnixNano ?? row.startTimeUnixNano;
-  if (typeof nano === "string" || typeof nano === "number") {
+  if ((typeof nano === "string" && nano !== "") || typeof nano === "number") {
     try {
       return Number(BigInt(nano) / 1_000_000n);
     } catch {
@@ -355,8 +399,30 @@ function traceTime(row: Record<string, unknown>): number {
   return Date.parse(String(row.utc ?? row.timestamp ?? row.time ?? ""));
 }
 
+// The trace file and its rotated siblings (.1 ... .20) that were written to inside the window; a file last written before the cutoff holds nothing newer.
+function traceFilesInWindow(tracePath: string, cutoff: number): string[] {
+  const files: string[] = [];
+  for (const file of [tracePath, ...Array.from({ length: MAX_TRACE_FILES }, (_, i) => `${tracePath}.${i + 1}`)]) {
+    try {
+      if (fs.statSync(file).mtimeMs >= cutoff) files.push(file);
+    } catch {
+      // not there: fewer rotations than the maximum
+    }
+  }
+  return files;
+}
+
+// A T3 `effect-span` row that ended in a defect. The exit is checked first: a Success span whose attributes mention an error is not a crash.
+function isTraceCrash(row: unknown): boolean {
+  if (!row || typeof row !== "object") return false;
+  const exit = (row as { exit?: { _tag?: unknown; cause?: unknown } }).exit;
+  if (!exit || typeof exit !== "object" || exit._tag !== "Failure") return false;
+  const cause = exit.cause ?? exit;
+  return TRACE_DEFECT_MARKER.test(typeof cause === "string" ? cause : JSON.stringify(cause));
+}
+
 // Scans the four sources. Nothing throws: a source that cannot be read is itself a crash of the watchdog's own check, so it counts as one (fail closed).
-function scanCandidates(now: number): Candidates {
+async function scanCandidates(now: number): Promise<Candidates> {
   const p = watchdogPaths();
   const cutoff = now - WATCHDOG_WINDOW_MS;
   const found: Candidates = { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, traceErrors: 0, details: [] };
@@ -383,7 +449,7 @@ function scanCandidates(now: number): Candidates {
       const r = scanJsonl(
         LOG_PATH,
         cutoff,
-        (row) => typeof row.outcome === "string" && (WORKFLOW_FAILURE_OUTCOMES.includes(row.outcome) || row.outcome.startsWith("refused-")),
+        (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome),
         (row) => `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`,
       );
       found.workflowFailures = r.count;
@@ -395,33 +461,28 @@ function scanCandidates(now: number): Candidates {
 
   // 3. live T3 workflow runs: a paused or failed run is waiting for the owner. If the list itself cannot be had, that is a crash.
   try {
-    const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : execFileSync(p.t3Bin, ["workflow", "list"], { timeout: 5_000, encoding: "utf8" });
-    for (const line of text.split("\n")) {
-      const [id, status, name] = line.trim().split(/\s+/);
-      if (id && (status === "paused" || status === "failed")) {
-        found.crashedRuns += 1;
-        found.details.push(`run ${name ?? "?"} ${id.slice(0, 8)} is ${status}`);
-      }
+    const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runCommand(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
+    for (const detail of parseRunList(text)) {
+      found.crashedRuns += 1;
+      found.details.push(detail);
     }
   } catch (err) {
     crash("`t3 workflow list` failed", err);
   }
 
-  // 4. the T3 server's own trace, when there is one
+  // 4. the T3 server's own trace (and its rotated files), when there is one
   try {
-    if (fs.existsSync(p.tracePath)) {
-      for (const line of readLines(p.tracePath)) {
-        if (!TRACE_CRASH_MARKER.test(line)) continue;
-        let row: Record<string, unknown>;
+    for (const file of traceFilesInWindow(p.tracePath, cutoff)) {
+      for (const line of readLines(file)) {
+        let row: unknown;
         try {
           row = JSON.parse(line);
         } catch {
-          continue; // no time, so it cannot be placed in the window
+          continue; // a half-written or foreign line has no time, so it cannot be placed in the window
         }
-        if (traceTime(row) >= cutoff) {
-          found.traceErrors += 1;
-          if (found.traceErrors === 1) found.details.push(`server trace: ${String(row.name ?? line.slice(0, 80))}`);
-        }
+        if (!isTraceCrash(row) || !(traceTime(row) >= cutoff)) continue;
+        found.traceErrors += 1;
+        if (found.traceErrors === 1) found.details.push(`server trace: ${String((row as Record<string, unknown>).name ?? "?")}`);
       }
     }
   } catch (err) {
@@ -441,16 +502,11 @@ function summarizeCandidates(c: Candidates): string {
 }
 
 // Asks the triage helper (a small decision-model call) what the signals mean. Any failure is a result, never a throw, and never reads as healthy.
-function runTriage(c: Candidates): { ok: boolean; severity: string; summary: string; action: string; detail: string } {
+async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string; summary: string; action: string; detail: string }> {
   const failed = (detail: string) => ({ ok: false, severity: "", summary: "", action: "", detail: detail.slice(0, 240) });
   try {
     const { triageBin } = watchdogPaths();
-    const out = execFileSync(triageBin, ["triage"], {
-      input: JSON.stringify({ ...c, details: c.details.slice(0, MAX_DETAIL_LINES) }),
-      timeout: 30_000,
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    const out = await runCommand(triageBin, ["triage"], { input: JSON.stringify({ ...c, details: c.details.slice(0, MAX_DETAIL_LINES) }), timeout: 30_000 });
     const verdict = JSON.parse(out);
     if (!TRIAGE_SEVERITIES.includes(verdict?.severity) || !TRIAGE_ACTIONS.includes(verdict?.recommended_action) || typeof verdict?.summary !== "string" || !verdict.summary.trim()) {
       return failed("triage returned an unusable verdict");
@@ -489,7 +545,7 @@ workflow(
           appendWorkflowLog("watchdog-hourly", "skipped-disabled");
           return { enabled: false, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, traceErrors: 0, candidateCount: 0, details: "" };
         }
-        const found = scanCandidates(Date.now());
+        const found = yield* Effect.promise(() => scanCandidates(Date.now()));
         const candidateCount = candidateCountOf(found);
         // Logged here, inside the scan, so a run that later pauses or waits on a question has still left its record.
         appendWorkflowLog("watchdog-hourly", candidateCount > 0 ? "candidates" : "quiet", found.details.join("; "), {
@@ -539,7 +595,7 @@ workflow(
       "semantic-triage",
       { returns: Schema.Struct({ ok: Schema.Boolean, severity: Schema.String, summary: Schema.String, action: Schema.String, detail: Schema.String }) },
       Effect.gen(function* () {
-        return runTriage(found);
+        return yield* Effect.promise(() => runTriage(found));
       }),
     );
 
@@ -564,13 +620,20 @@ workflow(
         let disableDetail = "";
         let disableOk = true;
         if (choice === "disable-all") {
-          try {
-            const { agentCheckBin } = watchdogPaths();
-            if (!fs.existsSync(agentCheckBin)) throw new Error(`${agentCheckBin} not found`);
-            execFileSync(agentCheckBin, ["mode", "all", "off"], { timeout: 5_000 });
-          } catch (err) {
+          const { agentCheckBin } = watchdogPaths();
+          // The promise never rejects (Effect.promise turns a rejection into a defect): the failure comes back as a message.
+          const failure = yield* Effect.promise(async () => {
+            try {
+              if (!fs.existsSync(agentCheckBin)) throw new Error(`${agentCheckBin} not found`);
+              await runCommand(agentCheckBin, ["mode", "all", "off"], { timeout: 5_000 });
+              return "";
+            } catch (err) {
+              return String((err as Error).message ?? err).split("\n")[0] || "failed";
+            }
+          });
+          if (failure) {
             disableOk = false;
-            disableDetail = ` disable-all failed: ${String((err as Error).message ?? err).split("\n")[0]}`;
+            disableDetail = ` disable-all failed: ${failure}`;
           }
         }
         appendWorkflowLog("watchdog-hourly", `alerted:${choice}`, `${deterministic}${disableDetail}`, {
