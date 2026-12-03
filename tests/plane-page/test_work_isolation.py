@@ -1,4 +1,4 @@
-"""Plane stays off the work machine (WORK-1): the work profile ignores plane-mcp and plane-page and renders no `plane` MCP server, while personal gets all three.
+"""Plane stays off the work machine and Termux (WORK-1): the work and termux profiles ignore plane-mcp and plane-page and renders no `plane` MCP server, while personal gets all three.
 
 Renders .chezmoiignore and the canonical MCP file with real chezmoi from a temporary .yaml config, the way tests/mcp-pins does.
 Run directly: python3 tests/plane-page/test_work_isolation.py
@@ -43,6 +43,11 @@ class WorkOneIsolation(unittest.TestCase):
                 text = render(MCP_TMPL, "axon-work-computer", os_name)
                 self.assertNotIn("plane", json.loads(text)["mcpServers"])
                 self.assertNotIn("plane", text.lower(), "no Plane host, path or key reference in the work render")
+
+    def test_termux_profile_ignores_both_plane_files_and_renders_no_plane_server(self):
+        self.assertTrue(set(PLANE_FILES) <= ignored("termux", "linux"))
+        text = render(MCP_TMPL, "termux", "linux")
+        self.assertNotIn("plane", text.lower(), "no Plane host, path or key reference in the Termux render")
 
     def test_personal_profile_keeps_the_files_and_renders_the_plane_server(self):
         for os_name in ("darwin", "linux"):

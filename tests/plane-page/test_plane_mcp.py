@@ -60,6 +60,37 @@ json.dump({"argv": sys.argv[2:], "env": {k: os.environ[k] for k in names if k in
         self.assertIn("uvx is not installed", done.stderr)
         self.assertNotIn(KEY, done.stdout + done.stderr)
 
+    def log_rows(self):
+        path = Path(self.tmp.name) / ".local/state/agent-harness/plane-mcp.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_every_run_appends_one_json_line_and_never_the_key(self):
+        cases = (("launch", "success", 'printf "%s"\n' % KEY, False, {"event": "launch"}),
+                 ("helper-failed", "refused", "exit 69\n", False, {"event": "refused", "reason": "helper-failed", "exit": 69}),
+                 ("empty-key", "refused", 'printf ""\n', False, {"event": "refused", "reason": "empty-key"}),
+                 ("uvx-missing", "refused", 'printf "%s"\n' % KEY, True, {"event": "refused", "reason": "uvx-missing"}))
+        for name, _, body, uvx_missing, want in cases:
+            with self.subTest(case=name):
+                self.tmp.cleanup()
+                self.tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(self.tmp.cleanup)
+                self.seen = Path(self.tmp.name) / "seen.json"
+                done = self.run_launcher(body, uvx_missing=uvx_missing)
+                rows = self.log_rows()
+                self.assertEqual(len(rows), 1, done.stderr)
+                self.assertEqual({k: rows[0].get(k) for k in want}, want)
+                self.assertEqual(rows[0]["script"], "plane-mcp")
+                self.assertRegex(rows[0]["ts"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+                self.assertNotIn(KEY, (Path(self.tmp.name) / ".local/state/agent-harness/plane-mcp.jsonl").read_text())
+
+    def test_an_unwritable_state_folder_changes_nothing(self):
+        state = Path(self.tmp.name) / "blocked"
+        state.write_text("a file where the folder should be")
+        env = {"PATH": os.environ["PATH"], "HOME": self.tmp.name, "XDG_STATE_HOME": str(state), "PLANE_MCP_OP_HELPER": self.stub("h.sh", "exit 1\n"), "PLANE_MCP_UVX": "/nonexistent/uvx"}
+        done = subprocess.run(["sh", str(LAUNCHER)], capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("uvx is not installed", done.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

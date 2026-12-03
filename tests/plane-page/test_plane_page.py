@@ -71,7 +71,7 @@ class FakePlane(BaseHTTPRequestHandler):
         pages = state["pages"]
         prefix = base + PROJECT_ID + "/pages/"
         if path == prefix and method == "GET":
-            return self.reply(200, list(pages.values()))
+            return self.reply(200, {"results": list(pages.values())} if state.get("wrap_pages") else list(pages.values()))
         if path == prefix and method == "POST":
             body = json.loads(self.read())
             page = {"id": "page-%d" % (len(pages) + 1), "name": body["name"], "description_html": body["description_html"], "access": body["access"], "updated_at": "2026-12-03T01:02:03Z"}
@@ -239,6 +239,52 @@ class PlanePageTests(unittest.TestCase):
         raw = self.log.read_text()
         for secret in (PASSWORD, EMAIL, SESSION, CSRF, "secret body text"):
             self.assertNotIn(secret, raw)
+
+    def test_a_page_id_that_is_not_a_plain_id_is_refused_before_any_request_and_logged(self):
+        for bad in ("../projects", "My Plan", "a/b", "..", "x\ty", "a?b=1", "a#b", "x" * 65):
+            for command in ("get", "update"):
+                with self.subTest(page_id=bad, command=command):
+                    self.server.state["requests"].clear()
+                    self.log.unlink(missing_ok=True)
+                    extra = ["--name", "n"] if command == "update" else []
+                    done = self.run_script(command, "--project", "WORK", bad, *extra)
+                    self.assertEqual(done.returncode, 2, done.stderr)
+                    self.assertIn("page id must be", done.stderr)
+                    self.assertNotIn("Traceback", done.stderr)
+                    self.assertEqual(self.server.state["requests"], [], "no sign-in and no path traversal")
+                    rows = self.log_lines()
+                    self.assertEqual([(r["command"], r["ok"], r["page_id"]) for r in rows], [(command, False, bad)])
+                    self.assertIn("page id must be", rows[0]["error"])
+
+    def test_a_workspace_slug_and_project_id_cannot_add_path_segments(self):
+        done = self.run_script("list", "--project", PROJECT_ID, PLANE_WORKSPACE_SLUG="personal/../x?y#z")
+        self.assertEqual(done.returncode, 1)
+        paths = [r[1] for r in self.server.state["requests"] if r[1].startswith("/api/workspaces")]
+        self.assertEqual(paths, ["/api/workspaces/personal%2F..%2Fx%3Fy%23z/projects/" + PROJECT_ID + "/pages/"])
+
+    def test_a_malformed_base_url_exits_1_cleanly_and_is_logged(self):
+        done = self.run_script("list", "--project", "WORK", PLANE_BASE_URL="http://127.0.0.1:notaport")
+        self.assertEqual(done.returncode, 1)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertIn("could not be reached", done.stderr)
+        rows = self.log_lines()
+        self.assertEqual([(r["command"], r["ok"]) for r in rows], [("list", False)])
+
+    def test_the_log_keeps_the_http_status_but_not_the_body_plane_sent_back(self):
+        self.server.state["break_pages"] = True
+        done = self.run_script("list", "--project", "WORK")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("boom", done.stderr)
+        rows = self.log_lines()
+        self.assertIn("answered 500", rows[0]["error"])
+        self.assertNotIn("boom", self.log.read_text())
+
+    def test_list_accepts_a_paged_answer_with_results(self):
+        self.run_script("create", "--project", "WORK", "--name", "First", "--file", self.write("a.md", "x"))
+        self.server.state["wrap_pages"] = True
+        done = self.run_script("list", "--project", "WORK")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([line.split("  ")[-1] for line in done.stdout.splitlines()], ["First"])
 
 
 if __name__ == "__main__":
