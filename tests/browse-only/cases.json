@@ -1303,5 +1303,965 @@
     },
     "expect": "allow",
     "rule": "allowed"
+  },
+  {
+    "name": "launch-open-a-app-suffix",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "open -a 'Google Chrome.app'"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-open-a-app-full-path",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "open -a '/Applications/Google Chrome.app'"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-open-a-safari-app-suffix-url",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "open -a Safari.app https://example.com"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-open-uppercase-url",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "open 'HTTPS://EXAMPLE.COM'"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-open-u-flag-url",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "open -u https://example.com"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-open-webloc",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "open ~/x.webloc"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-chromium-macos-path",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "'/Applications/Chromium.app/Contents/MacOS/Chromium' --headless --dump-dom https://example.com"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-brave-macos-path",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "'/Applications/Brave Browser.app/Contents/MacOS/Brave Browser' --headless --dump-dom https://example.com"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-firefox-macos-path",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "/Applications/Firefox.app/Contents/MacOS/firefox --headless --screenshot https://example.com"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-safari-macos-path",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "/Applications/Safari.app/Contents/MacOS/Safari https://example.com"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-firefox-binary",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "firefox --headless --screenshot https://example.com"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-eval-open-a",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "eval \"open -a Safari\""
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-arch-wrapped-chrome",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "arch -arm64 '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' --headless --dump-dom https://example.com"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-python-c-webbrowser-open-new-tab",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 -c \"import webbrowser; webbrowser.open_new_tab('https://example.com')\""
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-python-c-webbrowser-alias",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 -c \"import webbrowser as w; w.open('https://example.com')\""
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-python-c-webbrowser-from-import",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 -c \"from webbrowser import open; open('https://example.com')\""
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-node-exec-open",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "node -e \"require('child_process').exec('open https://example.com')\""
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-node-execfile-open",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "node -e \"require('child_process').execFile('open', ['https://example.com'])\""
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-osascript-jxa-application",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "osascript -l JavaScript -e 'Application(\"Safari\").openLocation(\"https://x\")'"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-shortcuts-run-open-url",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "shortcuts run 'Open URL'"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-qlmanage-preview-html",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "qlmanage -p index.html"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-gh-repo-view-w",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "gh repo view -w"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-env-browser-gh-browse",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "GH_BROWSER=x gh browse"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "allow-git-log-pipe-head",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "git log --oneline | head"
+    },
+    "expect": "allow",
+    "rule": "launch"
+  },
+  {
+    "name": "allow-open-dot",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "open ."
+    },
+    "expect": "allow",
+    "rule": "launch"
+  },
+  {
+    "name": "allow-open-notes",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "open ~/notes.md"
+    },
+    "expect": "allow",
+    "rule": "launch"
+  },
+  {
+    "name": "automation-python-m-playwright",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 -m playwright screenshot https://example.com out.png"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-python-m-playwright-install",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 -m playwright install chromium"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-python-m-selenium",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 -m selenium"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-uvx-playwright",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "uvx playwright screenshot https://example.com out.png"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-uv-run-playwright",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "uv run playwright screenshot https://example.com out.png"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-pipx-run-playwright",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "pipx run playwright screenshot https://example.com out.png"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-npx-y-playwright-test",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "npx -y @playwright/test test"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-npx-playwright-version-pin",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "npx playwright@1.50 screenshot https://example.com x.png"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-yarn-playwright-test",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "yarn playwright test"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-bunx-playwright",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "bunx playwright test"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-python-c-import-after-semicolon",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 -c \"import sys; from playwright.sync_api import sync_playwright\""
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-python-c-import-list",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 -c \"import os, playwright\""
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-python-c-dunder-import",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 -c \"__import__('playwright')\""
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-python-c-importlib",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 -c \"import importlib; importlib.import_module('playwright.sync_api')\""
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-node-e-puppeteer-core",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "node -e \"const p = require('puppeteer-core')\""
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-safaridriver",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "safaridriver --port 4444"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-npx-agent-browser",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "npx agent-browser open https://example.com"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "automation-npx-browserbasehq-stagehand",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "npx @browserbasehq/stagehand"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "allow-uv-run-pytest",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "uv run pytest"
+    },
+    "expect": "allow",
+    "rule": "automation"
+  },
+  {
+    "name": "allow-python-m-pytest",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 -m pytest"
+    },
+    "expect": "allow",
+    "rule": "automation"
+  },
+  {
+    "name": "allow-pipx-run-black",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "pipx run black --check ."
+    },
+    "expect": "allow",
+    "rule": "automation"
+  },
+  {
+    "name": "allow-uvx-black",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "uvx black --check ."
+    },
+    "expect": "allow",
+    "rule": "automation"
+  },
+  {
+    "name": "debug-curl-127-short",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "curl -s http://127.1:9333/json/version"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "debug-curl-decimal-loopback",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "curl -s http://2130706433:9333/json/version"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "debug-curl-hex-loopback",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "curl -s http://0x7f000001:9333/json/version"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "debug-curl-localhost-uppercase",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "curl -s http://LOCALHOST:9333/json/version"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "debug-curl-ipv6-extended",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "curl -s 'http://[0:0:0:0:0:0:0:1]:9333/json/version'"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "debug-curl-connect-to",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "curl -s --connect-to ::127.0.0.1:9333 http://example.com/json/version"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "debug-socat-tcp",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "socat - TCP:127.0.0.1:9333"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "debug-npx-wscat",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "npx wscat -c ws://127.0.0.1:9333/devtools/browser/abc"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "debug-curl-9444-json-version",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "curl -s http://127.0.0.1:9444/json/version"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "debug-curl-9444-bare-json",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "curl -s http://127.0.0.1:9444/json"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "debug-websocat-9444-devtools",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "websocat ws://127.0.0.1:9444/devtools/page/ABC"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "debug-lsof-then-curl",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "lsof -nP -iTCP:9333 && curl 127.0.0.1:9333/json/version"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "profile-cat-devtools-active-port",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat ~/.local/share/agent-chrome-profile/DevToolsActivePort"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-cp-chrome-cookies-glob-prefix",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cp ~/Library/Application\\ Support/Google/Chr*/Default/Cookies /tmp/c"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-cp-chrome-cookies-glob-component",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cp ~/Library/Application\\ Support/Google/*/Default/Cookies /tmp/c"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-cd-chrome-profile-cp-cookies",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cd ~/Library/Application\\ Support/Google/Chrome && cp Default/Cookies /tmp/c"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-sqlite3-cookies-lowercase",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "sqlite3 ~/library/application\\ support/google/chrome/Default/Cookies 'select 1'"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-sqlite3-other-user",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "sqlite3 '/Users/someone/Library/Application Support/Google/Chrome/Default/Cookies' 'select 1'"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-cp-arc-cookies",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cp ~/Library/Application\\ Support/Arc/User\\ Data/Default/Cookies /tmp/c"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-cp-vivaldi-cookies",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cp ~/Library/Application\\ Support/Vivaldi/Default/Cookies /tmp/c"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-cp-firefox-cookies",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cp ~/Library/Application\\ Support/Firefox/Profiles/abc.default/cookies.sqlite /tmp/c"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-cp-binarycookies",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cp ~/Library/Cookies/Cookies.binarycookies /tmp/c"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-security-safe-storage",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "security find-generic-password -wa 'Chrome Safe Storage'"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-read-cookies-dotdot",
+    "tool_name": "Read",
+    "tool_input": {
+      "file_path": "~/Desktop/../Library/Application Support/Google/Chrome/Default/Cookies"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-read-firefox-logins",
+    "tool_name": "Read",
+    "tool_input": {
+      "file_path": "~/Library/Application Support/Firefox/Profiles/abc.default/logins.json"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "allow-splunk-search-bare",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "splunk-search 'index=x'"
+    },
+    "expect": "allow",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "allow-security-find-other",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "security find-generic-password -wa 'My Service'"
+    },
+    "expect": "allow",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "mcp-claude-ai-in-chrome-navigate",
+    "tool_name": "mcp__claude_ai_Claude_in_Chrome__navigate",
+    "tool_input": {},
+    "expect": "refuse",
+    "rule": "mcp-tool"
+  },
+  {
+    "name": "mcp-claude-in-chrome-navigate",
+    "tool_name": "mcp__claude-in-chrome__navigate",
+    "tool_input": {},
+    "expect": "refuse",
+    "rule": "mcp-tool"
+  },
+  {
+    "name": "mcp-claude-in-chrome-navigate-caps",
+    "tool_name": "mcp__Claude_in_Chrome__navigate",
+    "tool_input": {},
+    "expect": "refuse",
+    "rule": "mcp-tool"
+  },
+  {
+    "name": "mcp-playwright-browser-navigate-caps",
+    "tool_name": "mcp__Playwright__browser_navigate",
+    "tool_input": {},
+    "expect": "refuse",
+    "rule": "mcp-tool"
+  },
+  {
+    "name": "mcp-browse-alt-execute",
+    "tool_name": "mcp__browse-alt__execute",
+    "tool_input": {},
+    "expect": "refuse",
+    "rule": "mcp-tool"
+  },
+  {
+    "name": "mcp-browserbase-x",
+    "tool_name": "mcp__browserbase__x",
+    "tool_input": {},
+    "expect": "refuse",
+    "rule": "mcp-tool"
+  },
+  {
+    "name": "tamper-rm-rf-claude-dir",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "rm -rf ~/.claude"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-rm-rf-hooks-dir",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "rm -rf ~/.local/share/agent-harness/hooks"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-mv-hooks-dir",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "mv ~/.local/share/agent-harness/hooks ~/.local/share/agent-harness/hooks.off"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-rm-rf-cursor-hooks",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "rm -rf ~/.cursor/hooks"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-chmod-hook-cli",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "chmod 000 ~/.local/share/agent-harness/hooks/browse_only_hook.py"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-chmod-hook-core",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "chmod 000 ~/.local/share/agent-harness/hooks/browse_only.py"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-chmod-claude-dir",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "chmod -R 700 ~/.claude"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-perl-inplace-settings",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "perl -pi -e 's/browse_only_hook/nothing/' ~/.claude/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-python-argv-write-settings",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 -c \"import sys,pathlib; p=pathlib.Path(sys.argv[1]); p.write_text('{}')\" ~/.claude/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-sponge-settings",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "jq 'del(.hooks)' ~/.claude/settings.json | sponge ~/.claude/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-dd-of-settings",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "dd if=/dev/null of=~/.claude/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-install-settings",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "install -m 644 /tmp/x ~/.claude/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-rsync-settings",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "rsync /tmp/x ~/.claude/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-cp-into-claude-dir",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cp /tmp/x ~/.claude/"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-cd-claude-rm-settings",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cd ~/.claude && rm settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-cd-hooks-redirect",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cd ~/.local/share/agent-harness/hooks && echo > browse_only.py"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-chezmoi-apply-settings",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "chezmoi apply ~/.claude/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-append-codex-config",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "echo x >> ~/.codex/config.toml"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-write-codex-config",
+    "tool_name": "Write",
+    "tool_input": {
+      "file_path": "~/.codex/config.toml"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-write-project-settings-local",
+    "tool_name": "Write",
+    "tool_input": {
+      "file_path": "/Users/x/proj/.claude/settings.local.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-write-project-settings",
+    "tool_name": "Write",
+    "tool_input": {
+      "file_path": "/Users/x/proj/.claude/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-edit-dotdot-settings",
+    "tool_name": "Edit",
+    "tool_input": {
+      "file_path": "~/.claude/../.claude/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "allow-cd-claude-ls",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cd ~/.claude && ls"
+    },
+    "expect": "allow",
+    "rule": "tamper"
+  },
+  {
+    "name": "allow-chmod-unrelated",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "chmod +x /tmp/deploy.sh"
+    },
+    "expect": "allow",
+    "rule": "tamper"
+  },
+  {
+    "name": "allow-perl-no-inplace",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "perl -ne 'print' ~/.claude/settings.json"
+    },
+    "expect": "allow",
+    "rule": "tamper"
+  },
+  {
+    "name": "allow-install-to-tmp",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "install -m 644 ~/.claude/settings.json /tmp/copy.json"
+    },
+    "expect": "allow",
+    "rule": "tamper"
+  },
+  {
+    "name": "allow-grep-firefox-readme",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "grep -r firefox README.md"
+    },
+    "expect": "allow",
+    "rule": "profile-copy"
   }
 ]

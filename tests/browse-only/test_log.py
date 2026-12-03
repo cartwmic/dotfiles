@@ -67,6 +67,7 @@ class LogCases(HookCase):
                                hook=deployed / HOOK.name)
         self.assert_allowed(result, "raising decide fails open")
         self.assertEqual(self.log_lines()[0]["outcome"], "error")
+        self.assertEqual(self.log_lines()[0]["fragment"], "RuntimeError")
 
     def test_bogus_flag_directly(self):
         import os, subprocess, sys
@@ -99,6 +100,7 @@ class LogCases(HookCase):
                            input="not json at all", capture_output=True, text=True, timeout=60, env=env)
         self.assertEqual(r.returncode, 0, "garbage stdin must not exit 2")
         self.assertEqual(self.log_lines()[0]["outcome"], "error")
+        self.assertEqual(self.log_lines()[0]["fragment"], "JSONDecodeError")
 
 
 if __name__ == "__main__":

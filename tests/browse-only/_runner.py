@@ -46,14 +46,15 @@ class HookCase(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self._tmp, ignore_errors=True)
 
-    def run_hook(self, payload, harness="claude", hook=None):
+    def run_hook(self, payload, harness="claude", hook=None, cwd=None):
         env = dict(os.environ, HOME=str(self.home), XDG_STATE_HOME=str(self.state))
         return subprocess.run([sys.executable, "-I", str(hook or HOOK), "--harness", harness],
                               input=json.dumps(payload), capture_output=True, text=True,
-                              timeout=60, env=env)
+                              timeout=60, env=env, cwd=str(cwd) if cwd else None)
 
-    def run_command(self, command, harness="claude", tool="Bash"):
-        return self.run_hook({"tool_name": tool, "tool_input": {"command": command}}, harness=harness)
+    def run_command(self, command, harness="claude", tool="Bash", cwd=None):
+        return self.run_hook({"tool_name": tool, "tool_input": {"command": command}},
+                             harness=harness, cwd=cwd)
 
     def assert_refused(self, result, name="case"):
         self.assertEqual(result.returncode, 2,

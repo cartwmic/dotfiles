@@ -35,6 +35,24 @@ class DebugPortCases(HookCase):
                             "urllib.request.urlopen('https://api.github.com')\n")
         self.assert_allowed(self.run_command("python3 %s" % path), "script github")
 
+    def test_the_loopback_spellings_are_refused(self):
+        for url in ("http://127.1:9333/json/version", "http://2130706433:9333/json/version",
+                    "http://0x7f000001:9333/json/version", "http://LOCALHOST:9333/json/version",
+                    "http://[0:0:0:0:0:0:0:1]:9333/json/version"):
+            self.assert_refused(self.run_command("curl -s %s" % url), url)
+
+    def test_the_network_tools_and_bare_json_are_refused(self):
+        self.assert_refused(self.run_command("socat - TCP:127.0.0.1:9333"), "socat")
+        self.assert_refused(self.run_command("npx wscat -c ws://127.0.0.1:9333/devtools/browser/abc"),
+                            "npx wscat")
+        self.assert_refused(self.run_command("curl -s http://127.0.0.1:9444/json"), "bare /json")
+        self.assert_refused(self.run_command("lsof -nP -iTCP:9333 && curl 127.0.0.1:9333/json/version"),
+                            "lsof then curl")
+
+    def test_ordinary_loopback_work_is_allowed(self):
+        self.assert_allowed(self.run_command("curl -s http://127.0.0.1:8080/health"), "health")
+        self.assert_allowed(self.run_command("git commit -m 'fix 127.0.0.1:9333 handling'"), "commit msg")
+
 
 if __name__ == "__main__":
     unittest.main()

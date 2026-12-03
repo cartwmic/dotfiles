@@ -31,6 +31,41 @@ class AutomationCases(HookCase):
         path = write_script(self.home, "ok.js", "require('fs');\n")
         self.assert_allowed(self.run_command("node %s" % path), "script fs")
 
+    def test_a_shebang_script_run_directly_importing_playwright_is_refused(self):
+        path = write_script(self.home, "y.py", "#!/usr/bin/env python3\nimport playwright\n")
+        self.assert_refused(self.run_command("./y.py", cwd=self.home), "direct shebang")
+
+    def test_a_direct_node_script_requiring_puppeteer_is_refused(self):
+        path = write_script(self.home, "u.js", "const p = require('puppeteer');\n")
+        self.assert_refused(self.run_command("./u.js", cwd=self.home), "direct node")
+
+    def test_the_automation_module_forms_are_refused(self):
+        self.assert_refused(self.run_command("python3 -m playwright --version"), "-m playwright")
+        self.assert_refused(self.run_command("python3 -m selenium"), "-m selenium")
+
+    def test_the_extra_runner_forms_are_refused(self):
+        self.assert_refused(self.run_command("uvx playwright --version"), "uvx")
+        self.assert_refused(self.run_command("uv run playwright --version"), "uv run")
+        self.assert_refused(self.run_command("pipx run playwright --version"), "pipx run")
+        self.assert_refused(self.run_command("npx agent-browser open https://example.com"),
+                            "agent-browser")
+        self.assert_refused(self.run_command("npx @browserbasehq/stagehand"), "scoped stagehand")
+
+    def test_the_runner_near_misses_are_allowed(self):
+        self.assert_allowed(self.run_command("uv run pytest"), "uv run pytest")
+        self.assert_allowed(self.run_command("python3 -m pytest"), "python -m pytest")
+        self.assert_allowed(self.run_command("uvx black --check ."), "uvx black")
+        self.assert_allowed(self.run_command("pip show playwright"), "pip show")
+
+    def test_the_import_spellings_are_refused(self):
+        self.assert_refused(self.run_command("python3 -c \"import sys; from playwright.sync_api import sync_playwright\""),
+                            "import after semicolon")
+        self.assert_refused(self.run_command("python3 -c \"import os, playwright\""), "import list")
+        self.assert_refused(self.run_command("python3 -c \"__import__('playwright')\""), "__import__")
+        self.assert_refused(self.run_command("python3 -c \"import importlib; importlib.import_module('playwright.sync_api')\""),
+                            "importlib")
+        self.assert_refused(self.run_command("safaridriver --port 4444"), "safaridriver")
+
 
 if __name__ == "__main__":
     unittest.main()

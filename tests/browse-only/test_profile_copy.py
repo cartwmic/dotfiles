@@ -19,6 +19,45 @@ class ProfileCopyCases(HookCase):
         command = "~/.local/share/agent-skills-local/splunk-search/scripts/splunk-search 'index=main | head 5'"
         self.assert_allowed(self.run_command(command), "splunk-search")
 
+    def test_the_other_browsers_profiles_are_refused(self):
+        self.assert_refused(self.run_command(
+            "cp ~/Library/Application\\ Support/Firefox/Profiles/abc.default/cookies.sqlite /tmp/c"),
+            "firefox cookies")
+        self.assert_refused(self.run_command("cp ~/Library/Cookies/Cookies.binarycookies /tmp/c"),
+                            "binarycookies")
+        self.assert_refused(self.run_command(
+            "cp ~/Library/Application\\ Support/Arc/User\\ Data/Default/Cookies /tmp/c"), "arc")
+        self.assert_refused(self.run_command(
+            "cp ~/Library/Application\\ Support/Vivaldi/Default/Cookies /tmp/c"), "vivaldi")
+
+    def test_case_and_glob_and_dotdot_spellings_are_refused(self):
+        self.assert_refused(self.run_command(
+            "sqlite3 ~/library/application\\ support/google/chrome/Default/Cookies 'select 1'"),
+            "lowercase path")
+        self.assert_refused(self.run_command(
+            "cp ~/Library/Application\\ Support/Google/Chr*/Default/Cookies /tmp/c"), "glob prefix")
+        self.assert_refused(self.run_command(
+            "cp ~/Library/Application\\ Support/Google/*/Default/Cookies /tmp/c"), "glob component")
+        self.assert_refused(self.run_hook({"tool_name": "Read", "tool_input": {
+            "file_path": "~/Desktop/../Library/Application Support/Google/Chrome/Default/Cookies"}}),
+            "read dotdot")
+
+    def test_a_profile_dir_under_another_user_is_refused(self):
+        self.assert_refused(self.run_command(
+            "sqlite3 '/Users/someone/Library/Application Support/Google/Chrome/Default/Cookies' 'select 1'"),
+            "other user")
+
+    def test_a_relative_name_after_cd_is_resolved(self):
+        self.assert_refused(self.run_command(
+            "cd ~/Library/Application\\ Support/Google/Chrome && cp Default/Cookies /tmp/c"),
+            "cd then cp")
+
+    def test_the_browser_cookie_keychain_key_is_refused_but_others_allowed(self):
+        self.assert_refused(self.run_command("security find-generic-password -wa 'Chrome Safe Storage'"),
+                            "safe storage")
+        self.assert_allowed(self.run_command("security find-generic-password -wa 'My Service'"),
+                            "other key")
+
 
 if __name__ == "__main__":
     unittest.main()

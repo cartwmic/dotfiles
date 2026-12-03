@@ -21,6 +21,21 @@ class McpToolCases(HookCase):
             with self.subTest(case=case["name"]):
                 self.assert_refused(result, case["name"])
 
+    def test_the_server_name_test_ignores_case(self):
+        for name in ("mcp__claude_ai_Claude_in_Chrome__navigate", "mcp__Claude_in_Chrome__navigate",
+                     "mcp__Playwright__browser_navigate", "mcp__Chrome_DevTools__x"):
+            self.assert_refused(self.run_hook({"tool_name": name, "tool_input": {}}), name)
+
+    def test_a_browse_near_miss_server_is_refused(self):
+        for name in ("mcp__browse-alt__execute", "mcp__browserbase__x"):
+            self.assert_refused(self.run_hook({"tool_name": name, "tool_input": {}}), name)
+
+    def test_the_t3_list_and_close_pair_is_allowed(self):
+        self.assert_allowed(self.run_hook({"tool_name": "mcp__t3-code__t3_preview_list", "tool_input": {}}),
+                            "t3_preview_list")
+        self.assert_allowed(self.run_hook({"tool_name": "mcp__t3-code__t3_preview_close", "tool_input": {}}),
+                            "t3_preview_close")
+
 
 if __name__ == "__main__":
     unittest.main()

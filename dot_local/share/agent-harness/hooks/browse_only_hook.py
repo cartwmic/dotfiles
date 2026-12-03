@@ -12,7 +12,7 @@ or unreadable core - exits 0 (fail open) after writing one "error" line to the l
 
 Log: one JSON line per refusal or error, appended to
     ${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/browse-only.log
-    {"ts": UTC ISO, "harness", "tool", "rule", "fragment" (<=80 chars), "outcome": "refused"|"error"}
+    {"ts": UTC ISO, "harness", "tool", "rule", "fragment" (<=80 chars; for an error, the exception class name), "outcome": "refused"|"error"}
 No full command and no secret is logged. A log write that fails is ignored.
 
 The decision core is browse_only.py beside this file (the one rule table); this file is the
@@ -94,8 +94,8 @@ def main(argv):
             write_log(home, harness, tool, "error", "core unavailable", "error")
             return 0
         refusal = browse_only.decide(tool_name, tool_input, read_text, home)
-    except Exception:
-        write_log(home, harness, tool, "error", "", "error")
+    except Exception as error:
+        write_log(home, harness, tool, "error", type(error).__name__, "error")  # the class name, never the message: it may hold command text
         return 0
     if refusal:
         rule, fragment, message = refusal

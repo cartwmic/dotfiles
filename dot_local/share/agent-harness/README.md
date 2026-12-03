@@ -376,10 +376,10 @@ Agents open or act on a web page only through Browse. A guard in every harness r
 | Claude Code | `dot_claude/modify_settings.json.tmpl` | one PreToolUse entry on `Bash`, `Monitor`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Read` and `mcp__.*`; fleet seat sessions read the user-level hooks, so no seat copy |
 | Pi | `dot_pi/private_agent/extensions/browse-only` | shells out to the hook command |
 | Cursor | `dot_cursor/hooks/executable_browse_only_guard.py`, `dot_cursor/modify_hooks.json.tmpl` | Shell, Read, Write, Edit and MCP |
-| Codex | `.chezmoitemplates/codex_guard_command`, `dot_codex/rules/browse-only.rules` | Codex hooks see Bash only; the rules file adds the plain browser commands. The hook command is trusted by the same step as before |
+| Codex | `.chezmoitemplates/codex_guard_command` | Codex hooks see Bash only; the one hook command carries the whole guard (pattern-kill and browse-only), with no second rule table beside it. The hook command is trusted by the same step as before |
 | Antigravity (personal only) | `dot_local/share/agent-harness/hooks/executable_browse_only_antigravity.py`, `dot_gemini/config/modify_hooks.json.tmpl` | `run_command` only |
 
-This is text matching. A command built at run time, a script written and then run, an unknown wrapper or anything reached through an allowed name gets past it. A real wall would remove the TCP debug port or run agents as a separate macOS user; neither is built. Non-browsing tools that start their own headless Chromium (`shx-note-image`, `mmdc`, the `~/.local/bin/chromium` wrapper) are on the allowed list or run outside an agent tool call. Tests: `tests/browse-only`, and the Pi extension's `index.test.ts`.
+This is text matching. Scripts a command runs through an interpreter (`sh x.sh`, `python3 x.py`, `node x.js`) or by direct path are read and scanned, but a script written and run by the same command, a script built at run time, an unknown wrapper, a command assembled from `$VAR`s or anything reached through an allowed name gets past it. A real wall would remove the TCP debug port or run agents as a separate macOS user; neither is built. Non-browsing tools that start their own headless Chromium (`shx-note-image`, `mmdc`, the `~/.local/bin/chromium` wrapper) are on the allowed list or run outside an agent tool call. Tests: `tests/browse-only`, and the Pi extension's `index.test.ts`.
 
 ## Add A Canonical Skill
 

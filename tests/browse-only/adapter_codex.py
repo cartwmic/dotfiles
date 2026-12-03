@@ -3,7 +3,9 @@
 and then browse_only_hook.py --harness codex, failing open on errors and preserving exit 2 from either. One command keeps the
 trust handling unchanged: Codex skips a hook it has not trusted, and codex_trust_hooks.py (run after every apply by
 run_after_90_codex_hook_trust.sh.tmpl) trusts the hook whose command EQUALS the rendered guard command, so the new command is
-re-granted by the existing step and no second trust entry is needed. The rendered command is run against the shared cases file
+re-granted by the existing step and no second trust entry is needed. When the command itself changes, the previous texts move to
+.chezmoitemplates/codex_guard_command_previous and the installer replaces a group holding one of them in place with the new one (same
+position, owner groups untouched, never a second group); CodexAdapterUpgrade proves that upgrade. The rendered command is run against the shared cases file
 with a scratch HOME and XDG_STATE_HOME: refuse exits 2 with the reason on stderr, allow exits 0. Real chezmoi and jq, no real
 HOME, no browser, and no real Codex session: Codex has no usable session here (no OpenAI models for now), so the hook is proven
 with the rendered command and real Codex-shaped payloads only, the same way tests/agent-kill-guard/test_codex_hook.py does it.
@@ -48,6 +50,8 @@ HOOKS_TMPL = ROOT / "dot_codex/modify_hooks.json.tmpl"
 CONFIG_TMPL = ROOT / "dot_codex/modify_private_config.toml.tmpl"
 TRUST_TMPL = ROOT / "run_after_90_codex_hook_trust.sh.tmpl"
 COMMAND = (ROOT / ".chezmoitemplates/codex_guard_command").read_text().strip()
+PREVIOUS_COMMANDS = [line for line in (ROOT / ".chezmoitemplates/codex_guard_command_previous").read_text().splitlines() if line.strip()]
+OLD_COMMAND = PREVIOUS_COMMANDS[0]  # the pattern-kill-only command a live hooks.json made before the browse-only guard was added
 CASES = ROOT / "tests/browse-only/cases.json"
 HOOK = ROOT / "dot_local/share/agent-harness/hooks/browse_only_hook.py"
 HOOK_CORE = ROOT / "dot_local/share/agent-harness/hooks/browse_only.py"
@@ -108,6 +112,53 @@ class CodexAdapterWiring(unittest.TestCase):
                 self.assertEqual([h["command"] for h in once["hooks"]["PreToolUse"][0]["hooks"]], ["echo someone-elses-hook"])
                 self.assertEqual(our_groups(once), our_groups(json.loads(modify(profile, json.dumps(once)))))
 
+
+def old_group():
+    """The group a live hooks.json holds from before the command changed: the old installer's exact output."""
+    return {"matcher": "^Bash$", "hooks": [{"type": "command", "command": OLD_COMMAND, "timeout": 20}]}
+
+def new_group():
+    return {"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND, "timeout": 20}]}
+
+@unittest.skipUnless(shutil.which("chezmoi") and shutil.which("jq"), "chezmoi and jq needed")
+class CodexAdapterUpgrade(unittest.TestCase):
+    """The installer's upgrade path: a hooks.json holding a previous guard command is upgraded in place, never appended to."""
+
+    def owner_group(self, command):
+        return {"matcher": "^Read$", "hooks": [{"type": "command", "command": command, "timeout": 9}]}
+
+    def assert_upgraded(self, profile, groups_in):
+        """One group of ours, the new command, in the old group's position; every other group back exactly as it went in."""
+        before = json.loads(modify(profile, json.dumps({"hooks": {"PreToolUse": groups_in}})))
+        out_groups = before["hooks"]["PreToolUse"]
+        ours = [i for i, g in enumerate(out_groups) if any(h.get("command") == COMMAND for h in g.get("hooks", []))]
+        stale = [i for i, g in enumerate(out_groups) if any(h.get("command") in PREVIOUS_COMMANDS for h in g.get("hooks", []))]
+        self.assertEqual(ours, [groups_in.index(old_group())], out_groups)
+        self.assertEqual(stale, [], out_groups)
+        self.assertEqual(out_groups[ours[0]], new_group(), out_groups)
+        for i, g in enumerate(groups_in):
+            if i != ours[0]:
+                self.assertEqual(out_groups[i], g, out_groups)
+        # A second render of the upgraded file is the identity.
+        self.assertEqual(json.loads(modify(profile, json.dumps(before))), before)
+        return before
+
+    def test_an_old_group_between_owner_groups_is_replaced_in_place(self):
+        for profile in PROFILES:
+            with self.subTest(profile=profile):
+                self.assert_upgraded(profile, [self.owner_group("echo before"), old_group(), self.owner_group("echo after")])
+
+    def test_an_old_group_beside_an_unrelated_owner_group_is_replaced_in_place(self):
+        for profile in PROFILES:
+            with self.subTest(profile=profile):
+                self.assert_upgraded(profile, [old_group(), self.owner_group("echo someone-elses-hook")])
+
+    def test_a_file_already_holding_the_new_group_is_left_byte_for_byte(self):
+        owner = self.owner_group("echo someone-elses-hook")
+        for profile in PROFILES:
+            with self.subTest(profile=profile):
+                once = json.loads(modify(profile, json.dumps({"hooks": {"PreToolUse": [owner, new_group()]}})))
+                self.assertEqual(json.loads(modify(profile, json.dumps(once))), once)
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("jq"), "chezmoi and jq needed")
 class CodexAdapterCases(unittest.TestCase):

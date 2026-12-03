@@ -23,6 +23,7 @@
 .pi/agent/extensions/anthropic-stall-retry/*.test.*
 .pi/agent/extensions/axon-playbook/*.test.*
 .pi/agent/extensions/agent-check/*.test.*
+.pi/agent/extensions/browse-only/*.test.*
 # Source-only instructions for work in the standing-reminder extension tree.
 .pi/agent/extensions/standing-reminder/AGENTS.md
 .local/share/passage-review/__pycache__

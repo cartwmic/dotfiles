@@ -33,7 +33,7 @@ Each agent seat has a model and a per-seat playbook in `~/.local/share/agent-har
 - A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing.
 - Sessions I open myself are not covered by this table. Their default is set separately.
 - No OpenAI models for now.
-- If you are unsure of a model ID for a harness, use the human names above. Agents read this table; the tests in tests/instructions-profile parse it.
+- If you are unsure of a model ID for a harness, use the human names above. Agents read this table; nothing parses it.
 
 ## Bar table
 

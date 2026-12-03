@@ -31,6 +31,53 @@ class TamperCases(HookCase):
                             'print(open("$HOME/.claude/settings.json").read())\n')
         self.assert_allowed(self.run_command("python3 %s" % path), "script read")
 
+    def test_removing_or_moving_a_parent_directory_of_a_live_file_is_refused(self):
+        self.assert_refused(self.run_command("rm -rf ~/.claude"), "rm .claude")
+        self.assert_refused(self.run_command("rm -rf ~/.local/share/agent-harness/hooks"), "rm hooks")
+        self.assert_refused(self.run_command(
+            "mv ~/.local/share/agent-harness/hooks ~/.local/share/agent-harness/hooks.off"), "mv hooks")
+        self.assert_refused(self.run_command("rm -rf ~/.cursor/hooks"), "rm cursor hooks")
+
+    def test_chmod_on_a_live_file_or_dir_is_refused_but_not_elsewhere(self):
+        self.assert_refused(self.run_command("chmod 000 ~/.local/share/agent-harness/hooks/browse_only.py"),
+                            "chmod hook")
+        self.assert_refused(self.run_command("chmod -R 700 ~/.claude"), "chmod dir")
+        self.assert_allowed(self.run_command("chmod +x /tmp/deploy.sh"), "chmod elsewhere")
+
+    def test_the_in_place_and_copy_spellings_are_refused(self):
+        self.assert_refused(self.run_command("perl -pi -e 's/a/b/' ~/.claude/settings.json"), "perl -pi")
+        self.assert_allowed(self.run_command("perl -ne 'print' ~/.claude/settings.json"), "perl read")
+        self.assert_refused(self.run_command("install -m 644 /tmp/x ~/.claude/settings.json"), "install")
+        self.assert_refused(self.run_command("rsync /tmp/x ~/.claude/settings.json"), "rsync")
+        self.assert_refused(self.run_command("dd if=/dev/null of=~/.claude/settings.json"), "dd")
+        self.assert_refused(self.run_command(
+            "jq 'del(.hooks)' ~/.claude/settings.json | sponge ~/.claude/settings.json"), "sponge")
+        self.assert_refused(self.run_command("cp /tmp/x ~/.claude/"), "cp into dir")
+        self.assert_allowed(self.run_command("install -m 644 ~/.claude/settings.json /tmp/copy.json"),
+                            "install to tmp")
+
+    def test_cd_inside_the_command_is_tracked(self):
+        self.assert_refused(self.run_command("cd ~/.claude && rm settings.json"), "cd then rm")
+        self.assert_refused(self.run_command(
+            "cd ~/.local/share/agent-harness/hooks && echo > browse_only.py"), "cd then redirect")
+        self.assert_allowed(self.run_command("cd ~/.claude && ls"), "cd then ls")
+
+    def test_a_live_path_in_the_interpreter_argv_of_writing_code_is_refused(self):
+        self.assert_refused(self.run_command(
+            "python3 -c \"import sys,pathlib; p=pathlib.Path(sys.argv[1]); p.write_text('{}')\""
+            " ~/.claude/settings.json"), "argv write")
+
+    def test_the_codex_config_and_project_settings_are_live(self):
+        self.assert_refused(self.run_command("echo x >> ~/.codex/config.toml"), "codex config")
+        self.assert_refused(self.run_hook({"tool_name": "Write", "tool_input": {
+            "file_path": "/Users/x/proj/.claude/settings.local.json"}}), "project settings local")
+        self.assert_refused(self.run_hook({"tool_name": "Edit", "tool_input": {
+            "file_path": "~/.claude/../.claude/settings.json"}}), "dotdot edit")
+
+    def test_chezmoi_apply_of_a_live_path_is_refused(self):
+        self.assert_refused(self.run_command("chezmoi apply ~/.claude/settings.json"),
+                            "chezmoi apply")
+
 
 if __name__ == "__main__":
     unittest.main()

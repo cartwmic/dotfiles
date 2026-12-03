@@ -18,33 +18,45 @@ home        the live home directory the guard protects (~ and $HOME in the input
 The refusal is (rule_id, fragment<=80 chars, message). Rule ids, one row per route:
 
     launch        a shell command that launches a browser or opens a web page outside Browse:
-                  a Chromium-family browser binary; `open` with -a/-b naming a browser, with an
-                  http(s) or file:// URL, or with a .html/.htm/.xhtml/.svg target; xdg-open;
-                  osascript telling a browser application or calling open location; python
-                  -m webbrowser; gh browse and gh --web|-w; and the same launch shapes inside
-                  code the command runs (webbrowser.open, open/xdg-open on a URL or browser app).
-    automation    Playwright, Puppeteer, Selenium, chromedriver, geckodriver, browser-harness,
-                  browser_use, stagehand, chrome-devtools-mcp: run as a command (npx playwright),
-                  or imported by inline code (-c/-e, a heredoc) or a script file the command runs.
+                  a Chromium-family, Firefox or Safari browser binary (names compared
+                  case-insensitively); `open` with -a/-b naming a browser (bare name, .app
+                  suffix or full app path), with an http(s) or file:// URL, or with a
+                  .html/.htm/.xhtml/.svg/.webloc target; xdg-open; osascript telling a browser,
+                  calling open location, or a JXA Application("..."); eval of a literal;
+                  python -m webbrowser; gh browse and gh --web|-w; and the same launch shapes
+                  inside code the command runs (webbrowser or an alias of it, exec/execFile of
+                  open, open/xdg-open on a URL or browser app) or in a script file it runs,
+                  whether by interpreter, shell or directly by path (read through read_text).
+    automation    Playwright, Puppeteer, Selenium, chromedriver, geckodriver, safaridriver,
+                  browser-harness, browser_use, stagehand, chrome-devtools-mcp, agent-browser:
+                  run as a command (npx/uvx/pipx/bunx playwright, uv run, pnpm/yarn dlx), as a
+                  python -m module, or imported by inline code (-c/-e, a heredoc, __import__,
+                  importlib) or a script file the command runs.
     debug-port    a call to a Chrome DevTools debugging port: --remote-debugging-port/pipe on any
                   command; a loopback :9333 URL, or a loopback /json/version|list|new|activate or
                   /devtools/ URL on any port, in the arguments or code of a network tool or
                   interpreter (curl, wget, websocat, nc, python, node, bun, deno, ruby, perl).
-    profile-copy  reading or copying browser cookies, logins or profiles: any path under a
-                  Chromium-family profile directory (Chrome, Chromium, BraveSoftware, Microsoft
-                  Edge under ~/Library/Application Support, ~/.config/google-chrome,
-                  ~/.config/chromium, ~/.local/share/agent-chrome-profile), --user-data-dir
-                  pointing at one, or the Read tool reading one.
-    mcp-tool      browser-driving MCP tools: mcp__t3-code__preview_* (t3_preview_list and
-                  t3_preview_close excepted), the rea server's browser/web/Electron tools, the
-                  exact rea tool names listed below, and any server whose name contains
-                  playwright, puppeteer, selenium, chrome, chromium or browser except exactly
+    profile-copy  reading or copying browser cookies, logins or profiles: any path (shell
+                  globs included, matched case-insensitively) under a browser profile directory
+                  (Chrome, Chromium, BraveSoftware, Microsoft Edge, Arc, Vivaldi, Firefox under
+                  ~/Library/Application Support, ~/Library/Cookies, the Safari container,
+                  ~/.config/google-chrome, ~/.config/chromium,
+                  ~/.local/share/agent-chrome-profile), --user-data-dir pointing at one, the
+                  Read tool touching one, or the keychain's browser Safe Storage.
+    mcp-tool      browser-driving MCP tools: mcp__t3-code__preview_* tools
+                  (t3_preview_list and t3_preview_close excepted), the rea server's
+                  browser/web/Electron tools, the exact rea tool names listed below, and any
+                  server whose name contains playwright, puppeteer, selenium, chrome, chromium,
+                  browser (case-insensitive), or browse when it is not exactly
                   browse. mcp__browse__* is always allowed.
     tamper        an agent action that would remove or rewrite the live guard, its hook files or
                   the settings that hold its hook entry: Write/Edit/MultiEdit/NotebookEdit of
-                  them, or a shell write (redirect, tee, sed -i, mv, cp onto, rm, truncate,
-                  ln, or an interpreter writing) under them. The chezmoi source and the repo
-                  clone are not live and stay allowed.
+                  them (paths normalised, so . and .. spellings are caught), or a shell write
+                  (redirect, tee, sponge, sed -i, perl -i, install, rsync, dd of=, cp onto a
+                  live file or directory, rm, mv, truncate, ln, chmod/chown/chflags/chgrp/
+                  setfacl/xattr, chezmoi apply of a live path, or an interpreter writing) under
+                  them or their parent directories, with cd/pushd inside the command tracked.
+                  The chezmoi source and the repo clone are not live and stay allowed.
 
 Allowed by exact executable name, per the owner's picks: agent-chrome, browse, shx-note-image,
 mmdc and the splunk-search helper. No allowlist mechanism is needed: no rule matches them.
@@ -78,6 +90,10 @@ REASONS = {
 
 SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash"})
 
+# Script file extensions a directly-executed path is scanned as code for; a shebang counts too.
+_SCRIPT_EXTS = frozenset({"py", "sh", "bash", "zsh", "command", "js", "mjs", "cjs", "ts",
+                          "rb", "pl", "php", "lua", "perl"})
+
 # wrapper -> (options that take a value, positional arguments to skip before the command)
 WRAPPERS = {
     "env": ({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"}, 0),
@@ -90,6 +106,7 @@ WRAPPERS = {
     "time": ({"-f", "-o", "-p"}, 0), "timeout": ({"-s", "-k", "--signal", "--kill-after"}, 1),
     "stdbuf": ({"-i", "-o", "-e"}, 0), "setsid": ({"-w", "-c"}, 0),
     "caffeinate": ({"-t", "-w", "-d", "-i", "-s", "-u"}, 0),
+    "arch": ({"-arch"}, 0),
     "xargs": ({"-n", "-I", "-P", "-L", "-d", "-s", "-E", "-a", "-J", "-R", "-S", "--max-args",
                "--max-procs", "--delimiter", "--max-lines", "--arg-file", "--eof", "--max-chars"}, 0),
 }
@@ -97,21 +114,30 @@ WRAPPERS = {
 INTERPRETERS = frozenset({"python", "python2", "python3", "pypy", "pypy3",
                           "node", "nodejs", "bun", "deno", "ruby", "perl"})
 
-# npx/bunx X, pnpm/yarn dlx X, npm exec X
-RUNNERS = frozenset({"npx", "bunx", "pnpm", "yarn", "npm"})
-RUNNER_SKIP = frozenset({"dlx", "exec"})
+# npx/bunx/uvx/pipx X, uv run X, pnpm/yarn dlx X, npm/pnpm/yarn exec|run X
+RUNNERS = frozenset({"npx", "bunx", "pnpm", "yarn", "npm", "pnpx", "uvx", "pipx", "uv"})
+RUNNER_SKIP = frozenset({"dlx", "exec", "run"})
 
 AUTOMATION_BINS = frozenset({"playwright", "puppeteer", "selenium", "selenium-webdriver",
-                             "pyppeteer", "chromedriver", "geckodriver", "browser-harness",
-                             "browser_use", "stagehand", "chrome-devtools-mcp", "webdriver"})
+                             "pyppeteer", "chromedriver", "geckodriver", "safaridriver",
+                             "browser-harness", "browser_use", "stagehand",
+                             "chrome-devtools-mcp", "webdriver", "agent-browser"})
+
+# python -m X: the automation packages, by their top-level module name
+AUTOMATION_MODULES = frozenset({"playwright", "selenium", "pyppeteer", "browser_use",
+                                "browser_harness", "stagehand", "webdriver"})
 
 BROWSER_BINS = frozenset({
     "chrome", "Chrome", "google-chrome", "google-chrome-stable", "google-chrome-beta",
     "google-chrome-unstable", "chromium", "chromium-browser", "chrome-headless-shell",
     "chrome-for-testing", "Chrome for Testing", "Google Chrome", "Google Chrome for Testing",
     "microsoft-edge", "microsoft-edge-stable", "microsoft-edge-beta", "Microsoft Edge",
-    "brave", "brave-browser", "Brave", "vivaldi", "vivaldi-stable", "Vivaldi", "arc", "Arc",
+    "brave", "brave-browser", "Brave", "brave browser", "vivaldi", "vivaldi-stable", "Vivaldi",
+    "arc", "Arc", "firefox", "firefox-bin", "firefox developer edition", "safari",
 })
+
+# Browser binaries are matched case-insensitively (the macOS app paths capitalise).
+_BROWSER_BINS_LOWER = frozenset(b.lower() for b in BROWSER_BINS)
 
 OPEN_APPS = frozenset({"chrome", "google chrome", "google-chrome", "chromium",
                        "chrome for testing", "chrome headless", "chrome-headless-shell",
@@ -122,16 +148,22 @@ OPEN_BUNDLE_IDS = frozenset({"com.google.chrome", "org.chromium.chromium", "com.
                              "com.brave.browser", "company.thebrowser.browser", "com.vivaldi.vivaldi",
                              "com.apple.safari", "org.mozilla.firefox"})
 
-NET_TOOLS = frozenset({"curl", "wget", "websocat", "nc", "ncat", "netcat", "http", "https",
-                       "python", "python2", "python3", "pypy", "pypy3",
+NET_TOOLS = frozenset({"curl", "wget", "websocat", "wscat", "socat", "nc", "ncat", "netcat",
+                       "http", "https", "python", "python2", "python3", "pypy", "pypy3",
                        "node", "nodejs", "bun", "deno", "ruby", "perl"})
 
-# Chromium-family profile directories under the home; any path inside one is cookies or profile.
+# Browser profile directories under the home; any path inside one is cookies or profile.
+# Paths are matched case-insensitively (APFS) and may carry shell globs.
 PROFILE_DIRS = (
     "Library/Application Support/Google/Chrome",
     "Library/Application Support/Chromium",
     "Library/Application Support/BraveSoftware",
     "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Arc",
+    "Library/Application Support/Vivaldi",
+    "Library/Application Support/Firefox",
+    "Library/Cookies",
+    "Library/Containers/com.apple.Safari",
     ".config/google-chrome",
     ".config/chromium",
     ".local/share/agent-chrome-profile",
@@ -144,25 +176,77 @@ LIVE_FILES = (
     ".cursor/hooks.json",
     ".cursor/hooks/browse_only_guard.py",
     ".codex/hooks.json",
+    ".codex/config.toml",
     ".gemini/config/hooks.json",
 )
 LIVE_DIRS = (".pi/agent/extensions/browse-only",)
 LIVE_HOOKS_DIR = ".local/share/agent-harness/hooks"
 LIVE_HOOKS_NAME = re.compile(r"browse_only.+\.py$|browse_only\.py$")
+# A project-level Claude settings file holds disableAllHooks, so it is live under any directory.
+_PROJECT_CLAUDE_SETTINGS = re.compile(r"(?:^|/)\.claude/settings(?:\.local)?\.json$")
 
-_DEVTOOLS_PORT = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0):9333(?:\D|$)")
-_DEVTOOLS_JSON = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\]):\d+/(?:json/(?:version|list|new|activate)|devtools/)")
+# Every parent directory of a live file or dir: removing or moving one removes the guard.
+_TAMPER_SEEDS = LIVE_FILES + LIVE_DIRS + (LIVE_HOOKS_DIR + "/browse_only.py",)
+_PROTECTED_DIRS = frozenset(
+    "/".join(seed.split("/")[:i]).lower()
+    for seed in _TAMPER_SEEDS
+    for i in range(1, len(seed.split("/")) + 1)
+)
+_LIVE_FILES_LOWER = frozenset(f.lower() for f in LIVE_FILES)
+_LIVE_DIRS_LOWER = tuple(d.lower() for d in LIVE_DIRS)
+_LIVE_HOOKS_DIR_LOWER = LIVE_HOOKS_DIR.lower()
+
+# Executables with their own rule handling: a directly-executed path is only read as a script
+# when its command word is not one of these (a rule table row, a wrapper or a shell).
+_KNOWN_EXES = (INTERPRETERS | SHELLS | NET_TOOLS | RUNNERS | set(WRAPPERS)
+               | _BROWSER_BINS_LOWER | set(AUTOMATION_BINS)
+               | {"open", "xdg-open", "gh", "osascript", "cd", "pushd", "eval", "tee", "sponge",
+                  "install", "dd", "truncate", "shred", "unlink", "rmdir", "mv", "cp", "ln",
+                  "rm", "sed", "perl", "chmod", "chown", "chflags", "chgrp", "setfacl", "xattr",
+                  "security", "chezmoi", "qlmanage", "shortcuts", "sqlite3", "tar", "ditto",
+                  "rsync", "cat", "ls", "echo", "printf", "head", "tail", "grep", "rg", "find",
+                  "git", "mkdir", "touch", "which", "wc", "sort", "uniq", "diff"})
+
+# Loopback spellings that reach 127.0.0.1: the dotted forms (127.1 is 127.0.0.1), localhost
+# in any case, IPv6 loopback, and the integer and hex forms of 2130706433.
+_LOOPBACK = (r"(?:127(?:\.\d+){1,3}|localhost|\[::1\]|\[0:0:0:0:0:0:0:1\]"
+             r"|2130706433|0x7f000001)")
+_DEVTOOLS_PORT = re.compile(_LOOPBACK + r":9333(?!\d)", re.IGNORECASE)
+_DEVTOOLS_JSON = re.compile(
+    _LOOPBACK + r"(?::\d+)?/(?:json(?:/(?:version|list|new|activate))?(?![\w-])|devtools/)",
+    re.IGNORECASE)
 DEBUG_FLAGS = ("--remote-debugging-port", "--remote-debugging-pipe")
 
 _Q = r"[\x22\x27]"  # either quote character, as a regex class
 _AUTO_IMPORT_PY = re.compile(
-    r"(?m)^\s*(?:import|from)\s+(playwright|selenium|pyppeteer|browser_use|browser_harness|stagehand)\b")
+    r"(?m)(?:^\s*|;\s*)(?:import|from)\s+[^#\n]*?\b"
+    r"(playwright|selenium|pyppeteer|browser_use|browser_harness|stagehand)\b")
+# __import__('playwright') and importlib.import_module('playwright...')
+_AUTO_DYN_IMPORT = re.compile(
+    r"\b(?:__import__\s*\(\s*|importlib\s*\.\s*import_module\s*\(\s*)" + _Q
+    + r"[\w.]*\b(playwright|selenium|pyppeteer|browser_use|browser_harness|stagehand)\b")
 _AUTO_IMPORT_JS = re.compile(
     r"(?:require\s*\(\s*|import\s*\(\s*|from\s+|import\s+)" + _Q + r"[^\x22\x27]*\b"
     r"(playwright|puppeteer|selenium|stagehand|browser-harness|chrome-devtools-mcp|webdriver)"
     r"[^\x22\x27]*" + _Q)
 
-_WEBBROWSER_CALL = re.compile(r"\bwebbrowser\.open\s*\(")
+_WEBBROWSER_CALL = re.compile(r"\bwebbrowser\s*\.\s*\w+\s*\(")
+# import webbrowser as w, then any call on the alias
+_WEBBROWSER_ALIAS = re.compile(r"\bimport\s+webbrowser\s+as\s+(\w+)")
+_WEBBROWSER_FROM_OPEN = re.compile(r"\bfrom\s+webbrowser\s+import\s+[^#\n]*\bopen\b")
+_OPEN_CALL_URL = re.compile(r"\bopen\s*\(\s*" + _Q + r"(?:https?://|file://)")
+# child_process exec/execFile of open
+_CODE_EXEC_OPEN = re.compile(r"\bexec(?:File)?\s*\(\s*" + _Q + r"open(?:\s|" + _Q + r")")
+# JXA: Application("Safari") - any method on a browser application object
+_JXA_BROWSER_APP = re.compile(
+    r"\bApplication\s*\(\s*" + _Q
+    + r"(?:google chrome|chrome|chromium|chrome for testing|safari|firefox|microsoft edge|edge|brave|arc|vivaldi)"
+    + _Q + r"\s*\)", re.IGNORECASE)
+# security find-generic-password for a browser's cookie key
+_SAFE_STORAGE = re.compile(
+    r"(?:chrome|chromium|brave|microsoft edge|\bedge\b|arc|vivaldi|firefox|safari)\s+safe\s+storage",
+    re.IGNORECASE)
+_SHORTCUT_WEB = re.compile(r"url|web|browser", re.IGNORECASE)
 _OSASCRIPT_BROWSER = re.compile(
     r"tell\s+(?:application|app)\s+" + _Q
     + r"(google chrome|chrome|chromium|chrome for testing|safari|firefox|microsoft edge|edge|brave|arc|vivaldi)"
@@ -171,7 +255,7 @@ _OSASCRIPT_OPEN_LOCATION = re.compile(r"open\s+location\s+" + _Q + r"(?:https?:/
 # A line of code that runs open/xdg-open on a URL: at a command position (line start, after
 # ; && || | then do else) or inside os.system(...)/subprocess.*(...)/exec(...). A mention in a
 # string that is printed or a comment does not match.
-_LAUNCH_PREFIX = r"(?m)(?:(?:^|[;&|]+\s*|then\s+|do\s+|else\s+)(?:os\.system\s*\(\s*|subprocess\.(?:run|call|check_call|check_output|Popen)\s*\(\s*|exec\s*\(\s*)?)"
+_LAUNCH_PREFIX = r"(?m)(?:(?:^[ \t]*|[;&|]+\s*|then\s+|do\s+|else\s+)(?:os\.system\s*\(\s*|subprocess\.(?:run|call|check_call|check_output|Popen)\s*\(\s*|exec\s*\(\s*)?)"
 SCRIPT_OPEN_URL = re.compile(_LAUNCH_PREFIX + _Q + r"?(?:open|xdg-open)\s+(?:-\S+\s+)*" + _Q + r"?(?:https?://|file://)")
 SCRIPT_OPEN_APP = re.compile(
     _LAUNCH_PREFIX + _Q + r"?open\s+-a\s*" + _Q + r"?"
@@ -180,9 +264,10 @@ SCRIPT_OPEN_APP = re.compile(
 SCRIPT_OPEN_BUNDLE = re.compile(
     _LAUNCH_PREFIX + _Q + r"?open\s+-b\s*" + _Q + r"?"
     r"(com\.google\.chrome|org\.chromium\.chromium|com\.microsoft\.edgemac|com\.brave\.browser|company\.thebrowser\.browser|com\.vivaldi\.vivaldi|com\.apple\.safari|org\.mozilla\.firefox)\b")
-SCRIPT_SUBPROC_OPEN = re.compile(_Q + r"(?:open|xdg-open)" + _Q + r"\s*,\s*" + _Q + r"(?:https?://|file://)")
-LAUNCH_IN_CODE = (_WEBBROWSER_CALL, SCRIPT_OPEN_URL, SCRIPT_OPEN_APP, SCRIPT_OPEN_BUNDLE,
-                  SCRIPT_SUBPROC_OPEN, _OSASCRIPT_BROWSER, _OSASCRIPT_OPEN_LOCATION)
+SCRIPT_SUBPROC_OPEN = re.compile(_Q + r"(?:open|xdg-open)" + _Q + r"\s*,\s*\[?\s*" + _Q + r"(?:https?://|file://)")
+LAUNCH_IN_CODE = (_WEBBROWSER_CALL, _CODE_EXEC_OPEN, _JXA_BROWSER_APP, SCRIPT_OPEN_URL,
+                  SCRIPT_OPEN_APP, SCRIPT_OPEN_BUNDLE, SCRIPT_SUBPROC_OPEN,
+                  _OSASCRIPT_BROWSER, _OSASCRIPT_OPEN_LOCATION)
 
 _WRITE_MARKERS = re.compile(
     r"\bopen\s*\([^)]*" + _Q + r"[wa]"
@@ -224,20 +309,74 @@ def _relative(path, home):
     return path
 
 
+def _normalize(path):
+    """Resolve . and .. segments in a path (the spellings code and tools use to dodge a check)."""
+    absolute = path.startswith("/")
+    out = []
+    for part in path.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if out and out[-1] != "..":
+                out.pop()
+            elif not absolute:
+                out.append("..")
+        else:
+            out.append(part)
+    return ("/" if absolute else "") + "/".join(out)
+
+
+def _comp_glob_matches(pattern, value):
+    """One path component (which may carry * or ?) against one literal component."""
+    rx = "".join("[^/]*" if ch == "*" else "." if ch == "?" else re.escape(ch) for ch in pattern)
+    return re.fullmatch(rx, value) is not None
+
+
+def _in_cwd(path, cwd):
+    """A relative name resolved against the cd/pushd target earlier in the same command."""
+    if cwd and path and not path.startswith(("/", "~", "$")):
+        return _normalize(cwd + "/" + path)
+    return path
+
+
 def _is_live(path, home):
-    p = _relative(path, home)
-    if p in LIVE_FILES:
+    p = _relative(_normalize(_expand(path, home)), home).lower()
+    if p in _LIVE_FILES_LOWER or _PROJECT_CLAUDE_SETTINGS.search(p):
         return True
-    if any(p == d or p.startswith(d + "/") for d in LIVE_DIRS):
+    if any(p == d or p.startswith(d + "/") for d in _LIVE_DIRS_LOWER):
         return True
-    if p.startswith(LIVE_HOOKS_DIR + "/") and LIVE_HOOKS_NAME.match(p[len(LIVE_HOOKS_DIR) + 1:]):
+    if p.startswith(_LIVE_HOOKS_DIR_LOWER + "/") and LIVE_HOOKS_NAME.match(p[len(_LIVE_HOOKS_DIR_LOWER) + 1:]):
         return True
     return False
 
 
+def _is_protected_dir(path, home):
+    """A parent directory of a live file, or the live directory itself; removing it removes the guard."""
+    p = _relative(_normalize(_expand(path, home)), home).lower()
+    return p in ("", "/") or p in _PROTECTED_DIRS
+
+
 def _under_profile(path, home):
-    p = _relative(path, home)
-    return any(p == d or p.startswith(d + "/") for d in PROFILE_DIRS)
+    p = _relative(_normalize(_expand(path, home)), home).lower()
+    comps = [c for c in p.split("/") if c]
+    for d in PROFILE_DIRS:
+        dcomps = d.lower().split("/")
+        if len(comps) < len(dcomps):
+            continue
+        # The profile dir may sit at the start (paths under home) or after a prefix
+        # (an absolute path to another user's profile).
+        for offset in range(len(comps) - len(dcomps) + 1):
+            if all(_comp_glob_matches(pc, dcomps[k])
+                   for k, pc in enumerate(comps[offset:offset + len(dcomps)])):
+                return True
+    return False
+
+
+def _tamper_hit(path, home, cwd):
+    for p in (path, _in_cwd(path, cwd)):
+        if _is_live(p, home) or _is_protected_dir(p, home):
+            return True
+    return False
 
 
 def _live_text_hits(text, home):
@@ -477,8 +616,8 @@ def _resolve_exe(words):
                 continue
             break
     if i >= len(words):
-        return None, []
-    return words[i].rsplit("/", 1)[-1], words[i + 1:]
+        return None, [], ""
+    return words[i].rsplit("/", 1)[-1], words[i + 1:], words[i]
 
 
 def _reads_stdin(args):
@@ -530,6 +669,9 @@ def _osascript_texts(args, read_text):
                 texts.append(args[j + 1])
             j += 2
             continue
+        if a == "-l":  # the language name, not a script file
+            j += 2
+            continue
         if a.startswith("-"):
             j += 1
             continue
@@ -541,21 +683,21 @@ def _osascript_texts(args, read_text):
     return texts
 
 
+def _app_name(value):
+    """The -a/-b value as a bare app name: quotes, a full path and the .app suffix removed."""
+    v = value.strip(QUOTES).lower()
+    if v.endswith(".app"):
+        v = v[:-4]
+    return v.rsplit("/", 1)[-1]
+
+
 def _check_open(args):
     i = 0
     while i < len(args):
         a = args[i]
-        if a in ("-a", "-b") and i + 1 < len(args):
-            value = args[i + 1].strip(QUOTES).lower()
-            if a == "-a" and value in OPEN_APPS:
-                return _refuse("launch", "open -a " + args[i + 1])
-            if a == "-b" and value in OPEN_BUNDLE_IDS:
-                return _refuse("launch", "open -b " + args[i + 1])
-            i += 2
-            continue
         m = re.fullmatch(r"-[A-Za-z]*([ab])", a)
         if m and i + 1 < len(args):
-            value = args[i + 1].strip(QUOTES).lower()
+            value = _app_name(args[i + 1])
             if m.group(1) == "a" and value in OPEN_APPS:
                 return _refuse("launch", "open -a " + args[i + 1])
             if m.group(1) == "b" and value in OPEN_BUNDLE_IDS:
@@ -566,7 +708,8 @@ def _check_open(args):
             i += 1
             continue
         low = a.lower()
-        if low.startswith(("http://", "https://", "file://")) or low.endswith((".html", ".htm", ".xhtml", ".svg")):
+        if low.startswith(("http://", "https://", "file://")) or low.endswith(
+                (".html", ".htm", ".xhtml", ".svg", ".webloc")):
             return _refuse("launch", a)
         i += 1
     return None
@@ -589,14 +732,21 @@ def _check_automation_exe(exe, args):
                 j += 1
                 continue
             name = a.split("@")[0].split("/")[-1]
-            if name in AUTOMATION_BINS or a.startswith(("@playwright/", "@puppeteer/")):
+            last = a.split("/")[-1].split("@")[0]
+            if name in AUTOMATION_BINS or last in AUTOMATION_BINS or a.lower().startswith(
+                    ("@playwright/", "@puppeteer/", "@browserbasehq/")):
                 return _refuse("automation", a)
+            if name in INTERPRETERS:
+                rest = args[j + 1:]
+                for k, b in enumerate(rest):
+                    if b == "-m" and k + 1 < len(rest) and rest[k + 1].split(".")[0] in AUTOMATION_MODULES:
+                        return _refuse("automation", rest[k + 1])
             break
     return None
 
 
 def _check_launch_exe(exe, args, codes, modules, read_text, home):
-    if exe in BROWSER_BINS:
+    if exe.lower() in _BROWSER_BINS_LOWER:
         target = next((a for a in args if not a.startswith("-")), "")
         return _refuse("launch", (exe + " " + target).strip())
     if exe == "open":
@@ -611,9 +761,20 @@ def _check_launch_exe(exe, args, codes, modules, read_text, home):
             return _refuse("launch", "gh browse")
         if "--web" in args or "-w" in args:
             return _refuse("launch", "gh --web" if "--web" in args else "gh -w")
+    if exe == "qlmanage" and any(a == "-p" for a in args) and any(
+            a.lower().endswith((".html", ".htm", ".xhtml", ".svg", ".webloc"))
+            for a in args if not a.startswith("-")):
+        return _refuse("launch", "qlmanage -p")
+    if exe == "shortcuts" and len(args) >= 2 and args[0] == "run" and _SHORTCUT_WEB.search(args[1]):
+        return _refuse("launch", "shortcuts run " + args[1])
     if exe in INTERPRETERS and "webbrowser" in modules:
         return _refuse("launch", "-m webbrowser")
     for code in codes:
+        m = _WEBBROWSER_ALIAS.search(code)
+        if m and re.search(r"\b%s\s*\.\s*\w+\s*\(" % re.escape(m.group(1)), code):
+            return _refuse("launch", m.group(0).strip()[:80])
+        if _WEBBROWSER_FROM_OPEN.search(code) and _OPEN_CALL_URL.search(code):
+            return _refuse("launch", "webbrowser open")
         for pattern in LAUNCH_IN_CODE:
             m = pattern.search(code)
             if m:
@@ -621,21 +782,40 @@ def _check_launch_exe(exe, args, codes, modules, read_text, home):
     return None
 
 
-def _check_tamper(exe, args, codes, home):
+def _check_tamper(exe, args, codes, home, cwd=None):
     positional = [a for a in args if not a.startswith("-")]
-    if exe in ("tee", "rm", "rmdir", "unlink", "truncate", "shred", "mv", "ln"):
+    if exe in ("tee", "sponge", "rm", "rmdir", "unlink", "truncate", "shred", "mv", "ln",
+               "chmod", "chown", "chflags", "chgrp", "setfacl", "xattr"):
         for a in positional:
-            if _is_live(a, home):
+            if _tamper_hit(a, home, cwd):
                 return _refuse("tamper", a)
-    elif exe == "cp":
-        if positional and _is_live(positional[-1], home):
+    elif exe in ("cp", "install", "rsync"):
+        if positional and _tamper_hit(positional[-1], home, cwd):
             return _refuse("tamper", positional[-1])
+    elif exe == "dd":
+        for a in args:
+            if a.startswith("of=") and _tamper_hit(a[3:], home, cwd):
+                return _refuse("tamper", a)
     elif exe == "sed":
         in_place = any(a == "-i" or a.startswith("-i.") or a.startswith("--in-place") for a in args)
         if in_place:
             for a in positional:
-                if _is_live(a, home):
+                if _tamper_hit(a, home, cwd):
                     return _refuse("tamper", a)
+    elif exe == "perl":
+        if any(a.startswith("-") and a != "-" and "i" in a.lower() for a in args):
+            for a in positional:
+                if _tamper_hit(a, home, cwd):
+                    return _refuse("tamper", a)
+    elif exe == "chezmoi" and any(a in ("apply", "import") for a in args):
+        for a in positional:
+            if _tamper_hit(a, home, cwd):
+                return _refuse("tamper", a)
+    if exe in INTERPRETERS and codes and any(_WRITE_MARKERS.search(c) for c in codes):
+        # a live path named only in the interpreter's argv, while its code writes or deletes
+        for a in positional:
+            if _tamper_hit(a, home, cwd):
+                return _refuse("tamper", a)
     for code in codes:
         hits = _live_text_hits(code, home)
         if hits and _WRITE_MARKERS.search(code):
@@ -643,11 +823,22 @@ def _check_tamper(exe, args, codes, home):
     return None
 
 
-def _check_rules(exe, args, words, codes, modules, read_text, home):
+def _net_scan_args(exe, args):
+    """The arguments to scan for devtools URLs: a network tool's own, or npx wscat's."""
+    if exe in NET_TOOLS:
+        return args
+    if exe in RUNNERS:
+        rest = [a for a in args if a not in RUNNER_SKIP and not a.startswith("-")]
+        if rest and rest[0] in NET_TOOLS:
+            return args
+    return None
+
+
+def _check_rules(exe, args, words, codes, modules, read_text, home, cwd=None):
     # profile-copy first: a browser launch that points at a profile dir is a profile refusal.
     for w in words:
         v = w.split("=", 1)[1] if w.startswith("--user-data-dir=") else w
-        if _under_profile(v, home):
+        if _under_profile(v, home) or _under_profile(_in_cwd(v, cwd), home):
             return _refuse("profile-copy", v)
     r = _check_launch_exe(exe, args, codes, modules, read_text, home)
     if r:
@@ -655,19 +846,53 @@ def _check_rules(exe, args, words, codes, modules, read_text, home):
     r = _check_automation_exe(exe, args)
     if r:
         return r
+    if exe in INTERPRETERS:
+        for m in modules:
+            if m.split(".")[0] in AUTOMATION_MODULES:
+                return _refuse("automation", m)
     for code in codes:
-        m = _AUTO_IMPORT_PY.search(code) or _AUTO_IMPORT_JS.search(code)
+        m = (_AUTO_IMPORT_PY.search(code) or _AUTO_IMPORT_JS.search(code)
+             or _AUTO_DYN_IMPORT.search(code))
         if m:
             return _refuse("automation", m.group(0).strip()[:80])
     for w in words:
         if w.split("=", 1)[0] in DEBUG_FLAGS:
             return _refuse("debug-port", w)
-    if exe in NET_TOOLS:
-        for text in list(args) + list(codes):
+    net_args = _net_scan_args(exe, args)
+    if net_args is not None:
+        for text in list(net_args) + list(codes):
             m = _DEVTOOLS_PORT.search(text) or _DEVTOOLS_JSON.search(text)
             if m:
                 return _refuse("debug-port", m.group(0))
-    return _check_tamper(exe, args, codes, home)
+    if exe == "security" and _SAFE_STORAGE.search(" ".join(args)):
+        return _refuse("profile-copy", "security find-generic-password")
+    return _check_tamper(exe, args, codes, home, cwd)
+
+
+def _change_cwd(args, cwd, home):
+    """The cd/pushd target: absolute, or relative to the cwd this command string already set."""
+    target = next((a for a in args if not a.startswith("-")), None)
+    if target is None:
+        return home
+    if target == "-" or target.startswith("$"):
+        return cwd
+    if target.startswith("/"):
+        return _normalize(target)
+    return _normalize((cwd or home) + "/" + target)
+
+
+def _direct_script_code(fullword, exe, read_text):
+    """The text of a script the command runs directly by path (./x.sh, /tmp/x.py); None otherwise."""
+    if read_text is None or "/" not in fullword or exe in _KNOWN_EXES:
+        return None
+    content = read_text(fullword)
+    if not content:
+        return None
+    base = fullword.rsplit("/", 1)[-1]
+    ext = base.rsplit(".", 1)[-1].lower() if "." in base else ""
+    if ext in _SCRIPT_EXTS or content.startswith("#!"):
+        return content
+    return None
 
 
 def _decide_shell(text, read_text, home):
@@ -677,18 +902,34 @@ def _decide_shell(text, read_text, home):
         if r:
             return r
     earlier = []  # words and heredoc bodies of the commands before this one: what a pipe feeds an interpreter's stdin
+    cwd = None  # the cd/pushd target inside this command string, for relative names in later commands
     for cmd in commands:
         words = [_expand(w, home) for w in cmd["words"]]
         feeds = [" ".join(words[1:])] + list(cmd["heredocs"])
         for _op, target in cmd["redirects"]:
-            if _is_live(target, home):
+            if _is_live(_in_cwd(_expand(target, home), cwd), home):
                 return _refuse("tamper", target)
         if not words:
             continue
-        exe, args = _resolve_exe(words)
+        exe, args, fullword = _resolve_exe(words)
         if exe is None:
             earlier.extend(feeds)
             continue
+        if exe in ("cd", "pushd"):
+            cwd = _change_cwd(args, cwd, home)
+            earlier.extend(feeds)
+            continue
+        if exe == "eval":
+            r = _decide_shell(" ".join(args), read_text, home)
+            if r:
+                return r
+            earlier.extend(feeds)
+            continue
+        script_code = _direct_script_code(fullword, exe, read_text)
+        if script_code is not None:
+            r = _decide_shell(script_code, read_text, home)
+            if r:
+                return r
         if exe in SHELLS:
             for body in cmd["heredocs"]:
                 r = _decide_shell(body, read_text, home)
@@ -706,7 +947,9 @@ def _decide_shell(text, read_text, home):
                 codes.extend(earlier)
         elif exe == "osascript":
             codes = _osascript_texts(args, read_text) + list(cmd["heredocs"])
-        r = _check_rules(exe, args, words, codes, modules, read_text, home)
+        if script_code is not None:
+            codes.append(script_code)
+        r = _check_rules(exe, args, words, codes, modules, read_text, home, cwd)
         if r:
             return r
         earlier.extend(feeds)
@@ -742,7 +985,8 @@ _MCP_REFUSED_TOOLS = frozenset({
     "export_web_scripts", "analyze_web_bundle", "discover_webmcp_tools",
     "analyze_javascript_application",
 })
-_MCP_BAD_SERVER = re.compile(r"playwright|puppeteer|selenium|chrome|chromium|browser")
+_MCP_BAD_SERVER = re.compile(
+    r"playwright|puppeteer|selenium|chrome|chromium|browser", re.IGNORECASE)
 _MCP_REA_TOOL = re.compile(r"browser|web|electron")
 
 
@@ -751,13 +995,15 @@ def _decide_mcp(tool_name):
     if len(parts) < 3:
         return None
     server, tool = parts[1], "__".join(parts[2:])
-    if server == "browse":
+    if server.lower() == "browse":
         return None
     if server == "t3-code":
         if tool in ("t3_preview_list", "t3_preview_close"):
             return None
         if tool.startswith("preview"):
             return _refuse("mcp-tool", tool_name)
+    if "browse" in server.lower():
+        return _refuse("mcp-tool", tool_name)
     if _MCP_BAD_SERVER.search(server):
         return _refuse("mcp-tool", tool_name)
     if tool in _MCP_REFUSED_TOOLS:
@@ -791,8 +1037,8 @@ def decide(tool_name, tool_input, read_text, home):
             return _refuse("tamper", path.strip())
         return None
     if tool_name == "Read":
-        path = tool_input.get("file_path")
-        if isinstance(path, str) and path.strip() and _under_profile(_expand(path.strip(), home), home):
+        path = tool_input.get("file_path") or tool_input.get("path")
+        if isinstance(path, str) and path.strip() and _under_profile(path.strip(), home):
             return _refuse("profile-copy", path.strip())
         return None
     return None
