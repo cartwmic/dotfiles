@@ -26,6 +26,22 @@ printf 'secret-value'
 '''
 
 
+def stopped(pid, within=5):
+    """True once `pid` has exited, or is a zombie waiting for a parent that does not reap (PID 1 in some containers); False if it
+    still runs `within` seconds later. A poll with a deadline, not a fixed sleep, so a busy machine cannot fail it."""
+    deadline = time.monotonic() + within
+    while True:
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    return True
+        except FileNotFoundError:
+            return True
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.02)
+
+
 class OpReadCached(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="op-token-")).resolve()
@@ -222,9 +238,7 @@ class OpReadCached(unittest.TestCase):
         record = json.loads([l for l in self.records() if '"event":"op-failed"' in l][0])
         self.assertEqual(record["reason"], "caller-killed", record)
         op_pid = int(pid_file.read_text())
-        time.sleep(0.2)
-        with self.assertRaises(ProcessLookupError, msg="op was stopped too"):
-            os.kill(op_pid, 0)
+        self.assertTrue(stopped(op_pid), "op was stopped too")
         self.assertEqual([p for p in (self.tmp / "cache").rglob("*") if p.is_file()], [], "no temp output left behind")
 
     def stalled_find(self, seconds):
@@ -315,9 +329,7 @@ class CallerKillInEveryGap(unittest.TestCase):
         self.assertEqual((proc.returncode, out), (143, b""))
         log = tmp / "state" / "agent-harness" / "op-read-cached.jsonl"
         self.assertIn('"reason":"caller-killed"', log.read_text())
-        time.sleep(0.2)
-        with self.assertRaises(ProcessLookupError, msg="op was stopped too"):
-            os.kill(op_pid, 0)
+        self.assertTrue(stopped(op_pid), "op was stopped too")
         self.assertEqual([p for p in (tmp / "cache").rglob("*") if p.is_file()], [], "no temp output left behind")
 
     def test_after_op_starts(self):
