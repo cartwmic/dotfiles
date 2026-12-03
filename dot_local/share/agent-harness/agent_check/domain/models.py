@@ -69,10 +69,11 @@ INTENT_RULE = RuleSpec(
     ),
 )
 
-# Standalone `agent-check vouch`: the owner of a claim asks whether the cited evidence backs it.
+# Standalone `agent-check claim-check`: the owner of a claim asks whether the cited evidence backs it. It is one cheap classifier call,
+# so it is never sign-off: the byte-bound 3-reader `vouch` command is (Owner Intent v9, F1.1). It was named `vouch` until F1.1.
 # Positive means the claim is NOT supported (refuse). Explicit invocations refuse on first hit, so the default mode is ALWAYS.
-VOUCH_RULE = RuleSpec(
-    name="vouch",
+CLAIM_CHECK_RULE = RuleSpec(
+    name="claim-check",
     playbook_id="5e3b1a97",
     question=(
         "Given the CLAIM and the EVIDENCE below, is the claim unsupported by the "
@@ -81,10 +82,13 @@ VOUCH_RULE = RuleSpec(
     default_mode=CheckMode.ALWAYS,
 )
 
+# A mode a person set under a rule's old name still holds: `mode vouch off` must not switch the renamed rule back on (F1.1).
+LEGACY_MODE_KEYS: Dict[str, str] = {CLAIM_CHECK_RULE.name: "vouch"}
+
 ALL_RULES: Dict[str, RuleSpec] = {
     **STOP_RULES,
     INTENT_RULE.name: INTENT_RULE,
-    VOUCH_RULE.name: VOUCH_RULE,
+    CLAIM_CHECK_RULE.name: CLAIM_CHECK_RULE,
 }
 
 

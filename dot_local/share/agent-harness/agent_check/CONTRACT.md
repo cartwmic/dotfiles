@@ -48,19 +48,19 @@ The three stop rules and `intent-preservation` start in `count` mode (shadow log
 - `quantitative-show-work` (playbook `8c62d5fa`)
 - `unlinked-report` (playbook `bb26e236`)
 - `intent-preservation` (playbook `cd5df9fd`, invoked via `agent-check intent`)
-- `vouch` (playbook `5e3b1a97`, invoked via `agent-check vouch`; default mode `always`, because it only runs when called on purpose)
+- `claim-check` (playbook `5e3b1a97`, invoked via `agent-check claim-check`; default mode `always`, because it only runs when called on purpose). It was `agent-check vouch` until F1.1; the name `vouch` now belongs to the standalone byte-bound 3-reader command (`dot_local/share/vouch/vouch/CONTRACT.md`). `claim-check` is one cheap classifier call and is never sign-off.
 
-`vouch` starts in `always`. `agent-check mode all <mode>` changes `vouch` too, so after a kill-switch `agent-check mode vouch always` restores it.
+`claim-check` starts in `always`. `agent-check mode all <mode>` changes `claim-check` too, so after a kill-switch `agent-check mode claim-check always` restores it. A mode saved under the old name (`vouch`) still holds for `claim-check` until a mode is set under the new name; `agent-check mode vouch ...` is now an unknown rule (no alias), and `mode status` lists only `claim-check`.
 
 Modes: `off` | `count` | `once` | `always`. One-command kill switch: `agent-check mode all off` or `agent-check mode <rule> off`.
 
-## Vouch (`agent-check vouch`)
-`agent-check vouch --claim-file <path> --evidence-file <path> [--model M] [--turn-key K] [--timeout S]` asks the System One model whether the cited evidence supports the claim. The model sees `CLAIM:\n<claim>\n\nEVIDENCE:\n<evidence>` (an empty evidence file is sent as `(none provided)`).
-- Positive (`noul >= 0.5`) means the claim is **unsupported**: refuse, exit `2`, stderr names rule `vouch`, playbook `5e3b1a97` and the off-switch; refusal also appended to `guard.jsonl`.
-- Negative: prints `vouch: pass`, exit `0`. Fail-open (missing key, timeout, HTTP error, bad JSON) logs `error-let-through`, exit `0`.
+## Claim check (`agent-check claim-check`)
+`agent-check claim-check --claim-file <path> --evidence-file <path> [--model M] [--turn-key K] [--timeout S]` asks the System One model whether the cited evidence supports the claim. The model sees `CLAIM:\n<claim>\n\nEVIDENCE:\n<evidence>` (an empty evidence file is sent as `(none provided)`).
+- Positive (`noul >= 0.5`) means the claim is **unsupported**: refuse, exit `2`, stderr names rule `claim-check`, playbook `5e3b1a97` and the off-switch; refusal also appended to `guard.jsonl`.
+- Negative: prints `claim-check: pass`, exit `0`. Fail-open (missing key, timeout, HTTP error, bad JSON) logs `error-let-through`, exit `0`.
 - An empty claim, an unreadable file or an unapproved model exits `2` as `invalid-arg`.
-- Logs one `action: "vouch"` row per call (§14 fields). Claim and evidence bodies are never logged.
-- Kill switch: `agent-check mode vouch off`. In `once` mode the refuse-once key defaults to a hash of claim + evidence, so a different claim still refuses.
+- Logs one `action: "claim-check"` row per call (§14 fields). Claim and evidence bodies are never logged.
+- Kill switch: `agent-check mode claim-check off`. In `once` mode the refuse-once key defaults to a hash of claim + evidence, so a different claim still refuses.
 
 ## Stop Hook & Exit Codes
 - `0` — pass, `skipped-off`, `counted`, `let-through`, `pass-retry` (`stop_hook_active: true`), or `error-let-through` (fail-open on missing key, timeout, HTTP error, invalid JSON).
