@@ -37,7 +37,6 @@ First match wins. (`cartwmic/coordinator` and `cartwmic/agent-kit` are frozen fo
 
 | Remote | Bar |
 |---|---|
-| `github.com/StoryCraftTW/storycraft` | shared |
 | `github.com/cartwmic/loop-engine`, `gitea.internal.cartwmic.com/cartwmic/loop-engine` | shared |
 | `github.com/cartwmic/dotfiles`, `gitea.internal.cartwmic.com/cartwmic/dotfiles` | shared |
 | `github.com/cartwmic/*`, `gitea.internal.cartwmic.com/cartwmic/*` | personal |

@@ -50,11 +50,11 @@ This is a stopgap until I decide what to do with pstack as a whole.
 Every repo is held to one of two bars. `personal`: my own project; good enough is the standard and design-principles.md §10 applies; the lead approves a Loop Engine run's intent itself and starts the run, without my sign-off. `shared`: work I share with other people and want to be proud of; §10 does not apply; I sign off a Loop Engine run's intent before it starts. The plan follows from the bar.
 
 Before you plan, change or review anything in a repo, find its bar:
-1. A brief's `Bar:` line for that repo gives it (`Bar: StoryCraftTW/storycraft = shared`). It covers only the repo it names. Use it.
+1. A brief's `Bar:` line for that repo gives it (`Bar: cartwmic/loop-engine = shared`). It covers only the repo it names. Use it.
 2. Otherwise match `git remote get-url origin` (scheme and `.git` removed) against the bar table below. The first matching row wins. A worktree has its repo's remote.
 3. No match, or no remote: the bar is not known.
 
-Say the bar in one line before your first plan, change or review in the repo ("Bar: StoryCraftTW/storycraft = shared"), so I can correct it.
+Say the bar in one line before your first plan, change or review in the repo ("Bar: cartwmic/loop-engine = shared"), so I can correct it.
 
 When it is not known, do not guess:
 - In a session I opened myself, ask on the first turn that will plan, change or review something in that repo (not for a plain question): "What is the bar for <repo>? Personal (my own project, good enough) or shared (work I share and want to be proud of)?" After I answer, add a row to the table with a dotfiles PR, so it is not asked again. With no remote there is nothing to record: the answer holds for the session.

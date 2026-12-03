@@ -73,7 +73,7 @@
    0.001,
    0.0
   ],
-  "test_t3_hub.FleetFilesTest.test_the_mcp_file_has_only_hindsight_and_shartifacts": [
+  "test_t3_hub.FleetFilesTest.test_the_mcp_file_has_hindsight_and_shartifacts_and_plane_on_personal": [
    0.152,
    0.156
   ],

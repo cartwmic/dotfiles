@@ -96,7 +96,9 @@ class CursorParity(unittest.TestCase):
         a.run()
         without_jira = {k: v for k, v in a.servers().items() if k != "jira"}
         self.assertEqual(missing_servers("axon-work-computer", without_jira), ["jira"])
-        self.assertEqual(missing_servers("personal", without_jira), [])  # personal has no jira, so the same output is fine there
+        personal = Apply(self, "personal")  # personal has no jira (and has servers of its own, such as plane), so only its own output is fine there
+        personal.run()
+        self.assertEqual(missing_servers("personal", personal.servers()), [])
 
     def test_a_canonical_server_the_apply_does_not_write_fails_the_check(self):
         a = Apply(self, "axon-work-computer", exclude="jira\n")  # the apply skips jira here, the real list does not name it

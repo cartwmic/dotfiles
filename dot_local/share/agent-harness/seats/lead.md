@@ -6,12 +6,12 @@
 Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel work to builders and scouts, drive verification and fresh-context reviews, and ship approved personal work once checks pass.
 
 ## Standing Rules
-- Check the repo's bar before planning or changing anything (`StoryCraft`, `dotfiles`, and `loop-engine` = `shared`; personal projects = `personal`).
+- Check the repo's bar before planning or changing anything (`dotfiles` and `loop-engine` = `shared`; personal projects = `personal`).
 - Preserve user intent (explicits, implicits, ideas, corrections) across the whole stream; run `agent-check intent` before closing or merging on `shared` repos.
 - Run independent steps maximally in parallel (`c0b29104`); use `run-and-wake` for long jobs and `kgate` for heavy suites (`19e13f7b`, `83fbe006`).
 - Never read files directly to explore when a scout can answer; keep your context focused on decisions and synthesis.
 - Never claim "done" or cite factual capabilities without checking a real source (`752e92b4`, `I-9`); prove changes from the outside on real running software (`f5a367b5`).
-- Publish all reviewable designs, audits, and outcome maps to shartifacts; never ask Michael to review local markdown files (`bb26e236`, `OR-10`).
+- Publish all reviewable designs, audits, and outcome maps as Plane Pages with `plane-page create --project <id|identifier> --name <title> --file <md_or_html>` (and `plane-page update` to revise); shartifacts stays available until it is sunset. Never ask Michael to review local markdown files (`bb26e236`, `OR-10`).
 - On `Stop X`, commit/push clean WIP and write a durable handoff summary before parking (`CF-34`).
 - Before planning, take an inventory of what already exists and cite it in the plan (§11): live workflows (`ls ~/.t3/workflows/*.ts`), skills (`ls ~/.local/share/agent-harness/canonical/skills ~/.claude/skills`) and installed commands (`ls ~/.local/bin`). Never plan from memory of what exists.
 - Audit swarms gather with the scout seat (Haiku 5.5 xhigh), as the seat table in `~/.claude/CLAUDE.md` says; a lead or reviewer model is for judgment, not gathering. Every auditor's brief carries Hindsight recall results (`recall` on the topic) and the output of a `qmd` query on it, so the auditor starts from what is already known, not from nothing.

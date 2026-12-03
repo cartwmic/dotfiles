@@ -130,7 +130,7 @@ class SeatComputerFilesTest(unittest.TestCase):
                 servers = json.loads(h.render("dot_claude/fleet/mcp-computer.json.tmpl", os_name))["mcpServers"]
                 self.assertEqual(set(servers), {"hindsight", "shartifacts", browser}, (profile, os_name))
                 shared = json.loads(h.render("dot_claude/fleet/mcp.json.tmpl", os_name))["mcpServers"]
-                self.assertEqual(set(shared), {"hindsight", "shartifacts"}, "the shared MCP file stays as it was")
+                self.assertEqual(set(shared), {"hindsight", "shartifacts"} | ({"plane"} if profile == "personal" else set()), "the shared MCP file keeps its servers, plus plane on personal")
                 for name in ("hindsight", "shartifacts"):
                     self.assertEqual(servers[name], shared[name])
             finally:
