@@ -52,6 +52,23 @@ script="$repo/scripts/pr-body-check.ts"
 if [ ! -f "$script" ]; then
   exec agent-refuse pr-body-check script-missing 2 "$script is missing: pull ~/git/coordinator (the check ships there; on the work profile, the coordinator checkout named in ~/.local/share/agent-harness/coordinator-instance) and run again"
 fi
+# `--repo R` with `--body-file` and no `--pr` (what pr-open passes, so the check knows whether the repository is public) is read by a current coordinator checkout. An older one
+# accepts --repo only with --pr (its usage line reads `--pr N [--repo R]`) and answers `usage: pr-body-check.ts <repo> <pr> ...` with exit 2, which stopped every
+# `pr-open --edit N --body-file F` and `pr-open --title T --body-file F` run against it. For that older check the flag is left out (it has no public-text rule to give it to) and stderr says so.
+has_body=0; has_pr=0; has_repo=0
+for a in "$@"; do
+  case $a in --body-file|--body-file=*) has_body=1 ;; --pr|--pr=*) has_pr=1 ;; --repo|--repo=*) has_repo=1 ;; esac
+done
+if [ "$has_body$has_repo$has_pr" = 110 ] && grep -qF -- '--pr N [--repo R]' "$script"; then
+  echo "pr-body-check: the coordinator checkout $repo is older than the --repo form pr-open uses; leaving --repo out of this check (pull that checkout to read it)" >&2
+  n=$#; skip=0
+  while [ "$n" -gt 0 ]; do
+    a=$1; shift; n=$((n - 1))
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    case $a in --repo) skip=1; continue ;; --repo=*) continue ;; esac
+    set -- "$@" "$a"
+  done
+fi
 node --experimental-strip-types --disable-warning=ExperimentalWarning "$script" "$@" || exit $?
 [ "$merge_form" = 1 ] || exit 0
 exec ci-main-status --threads "$1" "$2"

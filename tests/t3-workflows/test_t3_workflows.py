@@ -159,8 +159,11 @@ const Effect = {
   promise: (thunk) => mkYieldable(() => thunk()),
   tryPromise: (opts) => mkYieldable(() => Promise.resolve().then(() => (typeof opts === 'function' ? opts() : opts.try())).catch((e) => { throw typeof opts === 'function' || !opts.catch ? e : opts.catch(e); })),
   gen: (genFn) => { const eff = { _kind: 'effect', genFn, args: [], [Symbol.iterator]: function* () { return yield () => runEffectSync(eff); } }; return eff; },
+  // Effect.all: the stand-in runs the effects one after another, in order, and records how it was asked (a scenario reads allCalls to see the concurrency a workflow requested).
+  all: (effects, opts) => { allCalls.push({ n: effects.length, concurrency: opts && opts.concurrency }); return mkYieldable(() => effects.map((e) => runEffectSync(e))); },
 };
-const Schema = { Struct: (x) => x, String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => x, optionalKey: (x) => x };
+const allCalls = [];
+const Schema = { Struct: (x) => x, String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => x, optionalKey: (x) => x, Array: (x) => [x] };
 
 let inStep = false;
 const registered = [];
@@ -510,6 +513,165 @@ if (!row || row.outcome !== 'notify-failed') fail(`notice failure not logged as 
 script.fails = () => null;
 const sent = logRows().find((r) => r.run === completed.result.name && r.stage === 'notify');
 if (!sent || sent.outcome !== 'sent') fail(`a delivered notice is not logged as sent: ${JSON.stringify(sent)}`);
+console.log(JSON.stringify({ ok: true }));
+"""
+
+SLICES = r"""
+const repo = newRepo();
+const gitIn = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
+const names = (calls, prefix) => calls.filter((c) => c.name.startsWith(prefix)).map((c) => c.name);
+const slicePair = [{ name: 'API', goal: 'build the api' }, { name: 'UI', goal: 'build the ui' }];
+// What a slice builder does: write a file in the worktree the agent was given (and commit it, unless told to leave it).
+function builds(files, { commit = true } = {}) {
+  script.reply = (name, opts) => {
+    if (name.startsWith('implement-slice-')) {
+      const dir = opts.workspace.worktreePath;
+      const key = name.slice('implement-slice-'.length);
+      for (const [file, text] of Object.entries(files[key] || {})) fs.writeFileSync(path.join(dir, file), text);
+      if (commit) { gitIn(dir, 'add', '-A'); gitIn(dir, 'commit', '-m', `slice ${key}`); }
+      return `built ${key}`;
+    }
+    return 'VERDICT: PASS';
+  };
+}
+const sliceWorktrees = (calls) => calls.filter((c) => c.name.startsWith('implement-slice-')).map((c) => c.opts.workspace.worktreePath);
+
+// no slices, and one slice: the single builder in the run's worktree, as before
+for (const slices of [undefined, [], [slicePair[0]]]) {
+  script.reply = () => 'VERDICT: PASS';
+  const before = allCalls.length;
+  const r = run('change', changePayload(repo, slices === undefined ? {} : { slices }));
+  dropWorktree(repo, r.result);
+  same(names(r.calls, 'implement'), ['implement'], `slices ${JSON.stringify(slices)}: one builder`);
+  if (r.result.outcome !== 'completed') fail(`slices ${JSON.stringify(slices)}: ${JSON.stringify(r.result)}`);
+  same(r.calls.find((c) => c.name === 'implement').opts.workspace.worktreePath, r.result.worktreePath, 'the single builder works in the run worktree');
+}
+
+// two slices that touch different files: built in their own worktrees, in parallel, merged into the run's branch before verify and review
+builds({ '1-api': { 'api.txt': 'api\n' }, '2-ui': { 'ui.txt': 'ui\n' } });
+const allBefore = allCalls.length;
+const ok = run('change', changePayload(repo, { slices: slicePair, verifyCommand: 'test -f api.txt && test -f ui.txt' }));
+same(names(ok.calls, 'implement'), ['implement-slice-1-api', 'implement-slice-2-ui'], 'one builder per slice, no whole-change builder');
+if (ok.result.outcome !== 'completed') fail(`two clean slices: ${JSON.stringify(ok.result)}`);
+const dirs = sliceWorktrees(ok.calls);
+if (new Set(dirs).size !== 2 || dirs.includes(ok.result.worktreePath)) fail(`each slice needs its own worktree apart from the run's: ${JSON.stringify(dirs)}`);
+for (const d of dirs) if (fs.existsSync(d)) fail(`slice worktree ${d} was not cleaned up after the merge`);
+same(allCalls.slice(allBefore).map((c) => c.concurrency), ['unbounded', 'unbounded', 'unbounded'], 'intent reviewers, slice builders and diff reviewers each run together');
+same(allCalls.slice(allBefore).map((c) => c.n), [2, 2, 2], 'two of each');
+for (const f of ['api.txt', 'ui.txt']) if (!fs.existsSync(path.join(ok.result.worktreePath, f))) fail(`${f} did not reach the run's worktree`);
+if (gitIn(ok.result.worktreePath, 'log', '--merges', '--oneline').trim().split('\n').length !== 2) fail('each slice should come in by a --no-ff merge commit');
+const leftover = gitIn(repo, 'branch', '--list', '*-slice-*').trim();
+if (leftover) fail(`merged slice branches should be deleted, found: ${leftover}`);
+const names2 = logRows().filter((r) => r.run === ok.result.name).map((r) => `${r.stage}:${r.outcome}`);
+for (const want of ['prepare-slices:created:2', 'merge-slices:merged', 'verify:passed']) if (!names2.includes(want)) fail(`log lacks ${want}: ${names2.join(', ')}`);
+dropWorktree(repo, ok.result);
+
+// the way back: parallel false builds and reviews one after another and gets the same result
+builds({ '1-api': { 'api2.txt': 'api\n' }, '2-ui': { 'ui2.txt': 'ui\n' } });
+const seqBefore = allCalls.length;
+const seq = run('change', changePayload(repo, { slices: slicePair, parallel: false }));
+dropWorktree(repo, seq.result);
+if (seq.result.outcome !== 'completed') fail(`parallel false: ${JSON.stringify(seq.result)}`);
+if (allCalls.length !== seqBefore) fail('parallel: false must not call Effect.all');
+
+// builder left its work uncommitted: the merge step commits it rather than dropping it
+builds({ '1-api': { 'api3.txt': 'api\n' }, '2-ui': { 'ui3.txt': 'ui\n' } }, { commit: false });
+const dirty = run('change', changePayload(repo, { slices: slicePair }));
+if (dirty.result.outcome !== 'completed') fail(`uncommitted slice work: ${JSON.stringify(dirty.result)}`);
+for (const f of ['api3.txt', 'ui3.txt']) if (!fs.existsSync(path.join(dirty.result.worktreePath, f))) fail(`${f} was dropped`);
+dropWorktree(repo, dirty.result);
+
+// two slices that edit the same file differently: fail closed, no verify, no review, no slice worktree left, merge aborted, slice branches kept
+builds({ '1-api': { 'README.md': 'api version\n' }, '2-ui': { 'README.md': 'ui version\n' } });
+const bad = run('change', changePayload(repo, { slices: slicePair, notifyThreadId: 'thread-x' }));
+if (bad.result.outcome !== 'slice-merge-conflict') fail(`conflicting slices: ${JSON.stringify(bad.result)}`);
+if (names(bad.calls, 'diff-review').length !== 0) fail('a conflicting merge must not reach review');
+for (const d of sliceWorktrees(bad.calls)) if (fs.existsSync(d)) fail(`slice worktree ${d} left behind after a conflict`);
+if (gitIn(bad.result.worktreePath, 'status', '--porcelain').trim()) fail('the run worktree is left mid-merge');
+if (!gitIn(repo, 'branch', '--list', '*-slice-*').includes('slice-')) fail('slice branches should be kept after a conflict so no work is lost');
+if (!bad.result.summary.includes('slice branches kept')) fail(`summary should name the kept branches: ${bad.result.summary}`);
+if (names(bad.calls, 'notify-coordinator').length !== 1) fail('a conflict still sends the one notice');
+const conflictRows = logRows().filter((r) => r.run === bad.result.name).map((r) => `${r.stage}:${r.outcome}`);
+for (const want of ['merge-slices:slice-merge-conflict', 'end:slice-merge-conflict']) if (!conflictRows.includes(want)) fail(`log lacks ${want}: ${conflictRows.join(', ')}`);
+if (conflictRows.some((r) => r.startsWith('verify:'))) fail('verify ran after a conflict');
+dropWorktree(repo, bad.result);
+console.log(JSON.stringify({ ok: true }));
+"""
+
+CATCHUP = r"""
+const opsDir = path.join(tmpState, 'agent-ops');
+fs.mkdirSync(opsDir, { recursive: true });
+const statePath = path.join(tmpRoot, 'catchup-state.json');
+process.env.CATCHUP_STATE_PATH = statePath;
+// gh and curl stand-ins: no open PRs; the page service answers with an id, or fails when told to.
+const catchBin = path.join(tmpRoot, 'catch-bin');
+fs.mkdirSync(catchBin);
+const curlFail = path.join(tmpRoot, 'curl-fail');
+fs.writeFileSync(path.join(catchBin, 'gh'), '#!/bin/sh\necho "[]"\n', { mode: 0o755 });
+fs.writeFileSync(path.join(catchBin, 'curl'), `#!/bin/sh\n[ ! -e '${curlFail}' ] || exit 22\necho '{"id":"page-1"}'\n`, { mode: 0o755 });
+process.env.PATH = `${catchBin}:${process.env.PATH}`;
+
+const MIN = 60000;
+const ago = (ms) => new Date(Date.now() - ms).toISOString();
+const checks = path.join(opsDir, 'agent-check.jsonl');
+const addCheck = (utc) => fs.appendFileSync(checks, JSON.stringify({ utc }) + '\n');
+const saved = () => JSON.parse(fs.readFileSync(statePath, 'utf8'));
+const runCatch = (payload = {}) => run('workstream-catchup', payload).result;
+const rowsFor = () => logRows().filter((r) => r.workflow === 'workstream-catchup');
+
+// first run of a workstream: 24 hours back; the file did not exist and now holds that workstream's read time
+addCheck(ago(30 * 3600000)); // too old
+addCheck(ago(3 * 3600000));  // inside the first-run day
+if (fs.existsSync(statePath)) fail('the state file should not exist before the first run');
+const t0 = Date.now();
+const first = runCatch({ workstream: 'alpha' });
+same([first.checkEvents, first.workstream, first.markedRead], [1, 'alpha', true], 'first run reads 24h and marks read');
+if (Math.abs(Date.parse(first.sinceUtc) - (t0 - 24 * 3600000)) > 5000) fail(`first run since should be 24h back, got ${first.sinceUtc}`);
+const mark1 = Date.parse(saved().alpha.lastReadUtc);
+if (mark1 < t0 || mark1 > Date.now()) fail(`alpha lastReadUtc should be the time of the run, got ${saved().alpha.lastReadUtc}`);
+if (fs.readdirSync(tmpRoot).some((f) => f.startsWith('catchup-state.json.') && f.endsWith('.tmp'))) fail('a temp file was left behind: the write must rename it');
+
+// second run: only what came after the saved time; an older row is no longer counted
+addCheck(new Date(mark1 + 5000).toISOString());
+const second = runCatch({ workstream: 'alpha' });
+same(second.checkEvents, 1, 'second run counts only what came after the saved time');
+if (Date.parse(second.sinceUtc) !== mark1) fail(`second run since ${second.sinceUtc} should equal the saved ${new Date(mark1).toISOString()}`);
+if (Date.parse(saved().alpha.lastReadUtc) < mark1) fail('the read time went backwards');
+
+// another workstream has its own time: it still sees the day
+const other = runCatch({ workstream: 'beta' });
+same([other.checkEvents, other.markedRead], [2, true], 'a second workstream starts from its own first-run day');
+if (!saved().alpha || !saved().beta) fail('both workstreams are kept in the file');
+
+// a page that could not be delivered does not move the time
+fs.writeFileSync(curlFail, '');
+const alphaBefore = saved().alpha.lastReadUtc;
+const lost = runCatch({ workstream: 'alpha' });
+same([lost.url, lost.markedRead, saved().alpha.lastReadUtc], ['publish-failed', false, alphaBefore], 'a failed publish leaves the read time alone');
+fs.unlinkSync(curlFail);
+
+// a fixed look-back is a peek: it reads that span and leaves the time alone
+const peek = runCatch({ workstream: 'alpha', windowHours: 48 });
+same([peek.checkEvents, peek.markedRead, saved().alpha.lastReadUtc], [3, false, alphaBefore], 'windowHours looks back without marking read');
+
+// the default workstream, and a corrupt file: treated as empty, kept aside, then rewritten
+fs.writeFileSync(statePath, '{not json');
+const def = runCatch();
+same([def.workstream, def.checkEvents, def.markedRead], ['default', 2, true], 'default workstream after a corrupt state file');
+if (!fs.existsSync(statePath + '.corrupt')) fail('a corrupt state file should be kept as .corrupt');
+same(Object.keys(saved()), ['default'], 'the rewritten file is valid');
+
+// the journal and the log say which workstream and since
+const last = rowsFor().slice(-1)[0];
+if (last.workstream !== 'default' || !last.since) fail(`log row should name workstream and since: ${JSON.stringify(last)}`);
+// a time in the future (clock moved back) is not trusted
+const future = new Date(Date.now() + 86400000).toISOString();
+fs.writeFileSync(statePath, JSON.stringify({ gamma: { lastReadUtc: future } }));
+const g = runCatch({ workstream: 'gamma' });
+if (Date.parse(g.sinceUtc) > Date.now() - 23 * 3600000) fail(`a future saved time must fall back to 24h, got ${g.sinceUtc}`);
+// the real default location is under agent-ops
+delete process.env.CATCHUP_STATE_PATH;
+if (catchupMod.catchupStatePath() !== path.join(tmpState, 'agent-ops', 'catchup-state.json')) fail(`default state path is ${catchupMod.catchupStatePath()}`);
 console.log(JSON.stringify({ ok: true }));
 """
 
@@ -1060,6 +1222,19 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_change_runs_every_configured_reviewer_and_fails_closed_without_a_usable_seat_file(self):
         run_harness("reviewers", REVIEWERS)
+
+    def test_change_builds_slices_in_their_own_worktrees_merges_them_and_fails_closed_on_a_conflict(self):
+        run_harness("slices", SLICES)
+
+    def test_change_has_no_model_id_and_runs_reviewers_together_with_a_way_back(self):
+        source = workflow_source("change.ts")
+        self.assertIn('Effect.all(effects, { concurrency: "unbounded" })', source)
+        self.assertIn("payload.parallel !== false", source)
+        self.assertRegex(source, r"parallel: Schema\.optionalKey\(Schema\.Boolean\)")
+        self.assertRegex(source, r"slices: Schema\.optionalKey\(Schema\.Array\(Schema\.Struct\(\{ name: Schema\.String, goal: Schema\.String \}\)\)\)")
+
+    def test_workstream_catchup_reads_since_each_workstreams_last_read_and_marks_it_after_delivery(self):
+        run_harness("catchup", CATCHUP)
 
     def test_agent_check_intent_is_wired_into_change_and_merge_gate_without_blocking_the_event_loop(self):
         run_harness("intent", INTENT, extra=(str(AGENT_CHECK_DIR),))

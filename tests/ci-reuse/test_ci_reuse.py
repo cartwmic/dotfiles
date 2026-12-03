@@ -209,7 +209,8 @@ class Workflow(unittest.TestCase):
 
     def test_the_heavy_jobs_wait_for_plan_and_run_only_without_a_found_run(self):
         self.assertEqual(self.TEXT.count("needs: plan"), 2)
-        self.assertEqual(self.TEXT.count("if: ${{ !cancelled() && needs.plan.outputs.run == '' }}"), 2)
+        # and never on a pull request, which gets only the fast job
+        self.assertEqual(self.TEXT.count("if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}"), 2)
 
 
 if __name__ == "__main__":
