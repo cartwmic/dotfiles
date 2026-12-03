@@ -18,6 +18,7 @@ EXPECTED_FILES = (
     "stewards.ts",
     "workstream-catchup.ts",
     "change.ts",
+    "vouch.ts",
 )
 
 EXPECTED_SCHEDULED = (
@@ -185,6 +186,7 @@ const stewardsMod = loadTs(path.join(wfDir, 'stewards.ts'));
 const mergeGateMod = loadTs(path.join(wfDir, 'merge-gate.ts'));
 const catchupMod = loadTs(path.join(wfDir, 'workstream-catchup.ts'));
 loadTs(path.join(wfDir, 'change.ts'));
+loadTs(path.join(wfDir, 'vouch.ts'));
 
 // 1. Verify JS isScheduleEnabledInText works for EVERY scheduled workflow including last entry (watchdog-hourly)
 // Active schedules in F1.0: steward-budget, steward-homelab, watchdog-hourly.
@@ -360,6 +362,7 @@ class T3WorkflowsTests(unittest.TestCase):
             data = json.loads(r.stdout.strip().splitlines()[-1])
             for name in (*EXPECTED_SCHEDULED, "merge-gate", "workstream-catchup", "change"):
                 self.assertIn(name, data["workflows"])
+            self.assertIn("vouch", data["workflows"])
 
     def test_work_profile_excludes_workflows_and_schedule_approvals(self):
         if not shutil.which("chezmoi"):
