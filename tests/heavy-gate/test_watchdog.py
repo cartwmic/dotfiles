@@ -149,12 +149,12 @@ class WatchdogBase(unittest.TestCase):
         return (self.root / f"{name}.err").read_text()
 
     # --- the daemon ---
-    def daemon(self, env=None, **popen):
+    def daemon(self, env=None, script=None, **popen):
         log = open(self.root / "daemon.log", "a")
         self.addCleanup(log.close)
         popen.setdefault("stdout", log)
         popen.setdefault("stderr", log)
-        proc = subprocess.Popen(["sh", str(DAEMON)], env={**self.env, **(env or {})}, start_new_session=True, **popen)
+        proc = subprocess.Popen(["sh", str(script or DAEMON)], env={**self.env, **(env or {})}, start_new_session=True, **popen)
         self.procs.append(proc)
         return proc
 
@@ -277,6 +277,29 @@ class Watchdog(WatchdogBase):
         job.wait(timeout=30)
         self.assertEqual(job.returncode, 137, self.err("a"))
         self.assertGreaterEqual(time.monotonic() - began, 4.5, "two readings (about 2 s) plus the 3 s grace period")
+        self.gone_soon(pid, child)
+
+    def test_a_job_that_waits_for_its_children_is_not_reported_passed_when_killed(self):
+        # dotfiles#1339: a shell's bare `wait` returns 0 when its children die. If the KILL reaches the child first and the shell runs
+        # before its own KILL, the job exits 0 and heavy-gate keeps that 0 for a job it stopped. One kill call gives no order among its pids,
+        # so this fake `kill` (a shell function the watchdog's builtin calls resolve to) takes the worst one: in each KILL call, every other
+        # pid first, then a second, then the job's shell. The job must still end 137.
+        job = self.gate("a", "trap '' TERM\necho $$ > pid.a\n(trap '' TERM; exec sleep 300) &\necho $! > child.a\nwait")
+        pid, child = self.pid_of("pid.a"), self.pid_of("child.a")
+        wrapper = self.root / "watchdog-late-kill.sh"
+        wrapper.write_text(
+            "kill() {\n"
+            "  if [ \"$1\" = -KILL ]; then\n"
+            "    shift; late=\n"
+            "    for p in \"$@\"; do if [ \"$p\" = \"$LATE_PID\" ]; then late=$p; else command kill -KILL \"$p\"; fi; done\n"
+            "    [ -z \"$late\" ] || { sleep 1; command kill -KILL \"$late\"; }\n"
+            "  else command kill \"$@\"; fi\n"
+            "}\n"
+            f". '{DAEMON}'\n")
+        self.daemon(env={"LATE_PID": str(pid)}, script=wrapper)
+        self.set(memory_pressure=self.LOW)
+        job.wait(timeout=30)
+        self.assertEqual(job.returncode, 137, self.err("a"))
         self.gone_soon(pid, child)
 
     def test_a_child_whose_parent_died_on_term_is_still_killed(self):

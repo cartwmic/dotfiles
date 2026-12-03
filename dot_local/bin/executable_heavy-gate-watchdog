@@ -203,6 +203,9 @@ stop_tree() {
   done
   if [ -n "$(printf '%s' "$pids" | tr -d ' ')" ]; then
     pids=$(snapshot | live "$h" "$victims")
+    # The job itself first (heavy-gate's child, $first), then the rest: killed after its children, a job that waits for them (a shell's
+    # bare `wait`) could see them die and exit 0 in between, and heavy-gate keeps a job's 0 (dotfiles#1339).
+    case " $pids " in *" $first "*) kill -KILL "$first" 2>/dev/null || true ;; esac
     # shellcheck disable=SC2086
     [ -z "$pids" ] || kill -KILL $pids 2>/dev/null || true
   fi
