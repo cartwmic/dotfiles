@@ -134,6 +134,7 @@ def render(path, case, home=None):
     text = re.sub(r"(?m)^(WANT|OWNED)='(.*)'$", drop_seats, text)
     text = re.sub(r"(?m)^AUTO_COMPACT_WINDOWS=.*$", "AUTO_COMPACT_WINDOWS='{}'", text)
     text = re.sub(r"(?m)^ENV_VARS=.*$", "ENV_VARS='{}'", text)  # the CLAUDE_CODE_FIZZY_GROVE environment entry is tests/t3-hub's too
+    text = text.replace("\n  | .workflowsEnabled = true", "")  # the personal merge's workflows switch is tests/t3-hub's too
     return re.sub(r"(?m)^IDLE_COMPACTION=.*$", "IDLE_COMPACTION=''", text)
 
 
@@ -561,6 +562,7 @@ class ApplyPathTest(unittest.TestCase):
             settled["providerInstances"][i]["environment"] = [{"name": "CLAUDE_CODE_FIZZY_GROVE", "sensitive": False, "value": "1"}]  # tests/t3-hub covers it
         settled["idleCompaction"] = "beforeCacheExpires"
         settled["worktreesDirectory"] = "/Volumes/Workshop/macbook/t3-worktrees" if sys.platform == "darwin" else "%s/t3-worktrees" % self.home
+        settled["workflowsEnabled"] = True  # the personal merge turns T3's workflows switch on (tests/t3-hub covers it)
         # the six seat-* instances are there too (tests/t3-hub covers them); everything else is byte for byte what the hub-off script leaves
         no_seats = json.loads(baseline[".t3/userdata/settings.json"])
         for sid in ("seat-lead", "seat-builder", "seat-planner", "seat-reviewer", "seat-scout", "seat-computer") + (("pi", "pi-lead", "seat-homelab-chat") if sys.platform == "linux" else ()):

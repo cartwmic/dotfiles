@@ -608,8 +608,9 @@ class SignalTest(Base):
                     qpid = self.e.qmd_pid()
                     self.assertTrue(self.e.assert_started)
                 else:
-                    self.assertTrue(until((self.e.fake / "gate.pid").exists))
-                    qpid = int((self.e.fake / "gate.pid").read_text())
+                    gate = self.e.fake / "gate.pid"
+                    self.assertTrue(until(lambda: gate.exists() and gate.read_text().strip()))   # the fake creates the file, then writes the pid: wait for the pid
+                    qpid = int(gate.read_text())
                 time.sleep(0.5)
                 os.killpg(p.pid, signal.SIGINT)
                 p.communicate(timeout=30)
@@ -716,7 +717,7 @@ class SignalTest(Base):
     def test_signal_while_still_waiting_for_the_gate(self):
         p = self.e.popen(FAKE_GATE_SLEEP="60")
         gate = self.e.fake / "gate.pid"
-        self.assertTrue(until(gate.exists))
+        self.assertTrue(until(lambda: gate.exists() and gate.read_text().strip()))   # the fake creates the file, then writes the pid: wait for the pid
         gpid = int(gate.read_text())
         p.send_signal(signal.SIGTERM)
         p.communicate(timeout=30)

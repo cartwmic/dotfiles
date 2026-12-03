@@ -227,7 +227,7 @@ class SettingsScriptTest(unittest.TestCase):
         del data["providerInstances"]["coordinator"]
         inst = json.loads(self.apply(json.dumps(data, indent=2), want="{}"))["providerInstances"]
         self.assertNotIn("coordinator", inst)
-        self.assertEqual(json.loads(self.apply('{"a": 1}', want="{}")), {"a": 1, "idleCompaction": IDLE, "worktreesDirectory": WORKTREES})
+        self.assertEqual(json.loads(self.apply('{"a": 1}', want="{}")), {"a": 1, "idleCompaction": IDLE, "worktreesDirectory": WORKTREES, "workflowsEnabled": True})
 
     def test_empty_auto_compact_window_removes_only_our_key(self):
         data = json.loads(self.apply(FIXTURE))
@@ -249,7 +249,7 @@ class SettingsScriptTest(unittest.TestCase):
 
     def test_removing_the_definition_removes_only_these_two(self):
         with_ours = self.apply(FIXTURE)
-        self.assertEqual(json.loads(self.apply(with_ours, want="{}")), with_window(json.loads(FIXTURE)))
+        self.assertEqual(json.loads(self.apply(with_ours, want="{}")), {**with_window(json.loads(FIXTURE)), "workflowsEnabled": True})
         only_claude = json.loads(self.apply(with_ours, want=json.dumps({"claude-hub": {"driver": "claudeAgent"}})))
         self.assertEqual(list(only_claude["providerInstances"]), ["codex", "claudeAgent", "coordinator", "claude-hub"])
 
@@ -413,7 +413,8 @@ class ProfileGateTest(unittest.TestCase):
             managed = set(env.chezmoi("managed").split())
         finally:
             env.close()
-        return {p for p in managed if p == ".t3" or p.startswith(".t3/") or p == CLAUDE_FILE}
+        # .t3/workflows (personal only) is tests/t3-workflows' to check, not the hub's
+        return {p for p in managed if (p == ".t3" or p.startswith(".t3/") or p == CLAUDE_FILE) and not (p == ".t3/workflows" or p.startswith(".t3/workflows/"))}
 
     def test_only_personal_macos_manages_the_hub_files(self):
         for profile in ("axon-work-computer", "termux"):
