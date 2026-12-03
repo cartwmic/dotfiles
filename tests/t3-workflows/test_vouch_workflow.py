@@ -6,7 +6,9 @@ The workflow runs against a strict T3 mock, but the commands it shells out to ar
 each reader writes to its verdict file. What the tests hold fixed: the workflow passes a file only when `vouch verify` exits 0, never on a reader's reply
 text; a diff-only round still records all three checks; a reader never has the writer's name.
 
-    python3 -m unittest discover -s tests/t3-workflows -v
+    python3 tests/t3-workflows/test_vouch_workflow.py
+
+The reader and repair models come from the repo's real seats/models.json (the builder_small and builder seats), read by the repo's real loader.
 """
 import json
 import shutil
@@ -19,17 +21,21 @@ REPO = Path(__file__).resolve().parents[2]
 WF = REPO / "dot_t3/workflows/vouch.ts"
 VOUCH = REPO / "dot_local/bin/executable_vouch"
 VERDICT = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-dropped-asks/scripts/check_verdict.py"
+MODELS = REPO / "dot_local/share/agent-harness/seats/models.json"
+TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
+SEATS = json.loads(MODELS.read_text(encoding="utf-8"))
 
 HARNESS = r"""
-const os = require('node:os'); const fs = require('node:fs'); const path = require('node:path'); const vm = require('node:vm');
+const os = require('node:os'); const fs = require('node:fs'); const path = require('node:path');
 const crypto = require('node:crypto');
-const { stripTypeScriptTypes } = require('node:module');
-const [wfPath, scenarioJson] = process.argv.slice(1);
+const [wfPath, scenarioJson, tsLoaderPath] = process.argv.slice(1);
+const { loadTs } = require(tsLoaderPath);
 const sc = JSON.parse(scenarioJson);
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vouch-wf-'));
 process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch {} });
 process.env.XDG_STATE_HOME = path.join(root, 'state'); process.env.HOME = path.join(root, 'home');
 process.env.VOUCH_LOG = path.join(root, 'state', 'vouch.jsonl'); process.env.VOUCH_BIN = sc.vouchBin;
+process.env.SEAT_MODELS_PATH = sc.seatModels;
 fs.mkdirSync(process.env.HOME, { recursive: true });
 
 const mkYieldable = (thunk) => ({ _kind: 'yieldable', [Symbol.iterator]: function* () { return yield thunk; } });
@@ -97,11 +103,7 @@ const T3 = {
     return mkYieldable(() => { behave(name, opts); return { value: 'VERDICT: PASS', thread: { id: 't-' + name } }; });
   },
 };
-const src = stripTypeScriptTypes(fs.readFileSync(wfPath, 'utf8'))
-  .replace(/^import \* as (\w+) from "([^"]+)";$/gm, 'const $1 = require("$2");')
-  .replace(/^import \{([^}]+)\} from "([^"]+)";$/gm, 'const {$1} = require("$2");');
-const mod = { exports: {} };
-vm.runInNewContext(src, { require, module: mod, exports: mod.exports, process, console, Buffer, Date, JSON, Math, T3, Effect, Schema, Option }, { filename: wfPath });
+loadTs(wfPath, { T3, Effect, Schema, Option });
 const wf = registered.find((w) => w.name === 'vouch');
 
 const dir = path.join(root, 'work'); fs.mkdirSync(dir, { recursive: true });
@@ -129,11 +131,11 @@ console.log(JSON.stringify({ result, rows, records, allCalls, agentCalls: agentC
 """
 
 
-def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False, **more):
+def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False, seat_models=None, **more):
     return {
         **{('lowerDuringRead' if k == 'lower_during_read' else k): v for k, v in more.items()},
         "name": name, "payload": {"writer": "writer-w", **(payload or {})}, "verdicts": verdicts or {}, "repairLines": repair_lines or {},
-        "noAll": no_all, "vouchBin": str(VOUCH), "verdictScript": str(VERDICT),
+        "noAll": no_all, "vouchBin": str(VOUCH), "verdictScript": str(VERDICT), "seatModels": seat_models or str(MODELS),
     }
 
 
@@ -141,7 +143,7 @@ def run_scenario(sc):
     node = shutil.which("node")
     if not node:
         raise unittest.SkipTest("node not installed")
-    r = subprocess.run([node, "-e", HARNESS, str(WF), json.dumps(sc)], capture_output=True, text=True, timeout=240)
+    r = subprocess.run([node, "-e", HARNESS, str(WF), json.dumps(sc), str(TS_LOADER)], capture_output=True, text=True, timeout=240)
     if r.returncode != 0:
         raise AssertionError(f"harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
     return json.loads(r.stdout.strip().splitlines()[-1])
@@ -159,7 +161,9 @@ class VouchWorkflow(unittest.TestCase):
         self.assertEqual(out["finalVerify"], 0)  # the real command, run again from outside, agrees
         self.assertEqual([c["name"] for c in out["agentCalls"]], ["read-r1-recall", "read-r1-precision", "read-r1-facts"])
         self.assertEqual(out["allCalls"], [{"n": 3, "concurrency": "unbounded"}])
-        self.assertEqual({c["model"]["instanceId"] for c in out["agentCalls"]}, {"seat-reviewer"})
+        reader_seat = SEATS["builder_small"]
+        self.assertEqual({json.dumps(c["model"], sort_keys=True) for c in out["agentCalls"]}, {json.dumps({k: reader_seat[k] for k in ("instanceId", "model", "options")}, sort_keys=True)})  # readers run on builder_small so verdict writes are permitted
+        self.assertTrue(all(c["brief"].startswith(f"Seat: Builder (small) — {reader_seat['label']}\n") for c in out["agentCalls"]))
         names = [x["by"] for x in checks_for_final_bytes(out)]
         self.assertEqual(sorted(names), sorted(f"vouch-reader-s1-r1-{c}" for c in ("recall", "precision", "facts")))
         self.assertNotIn("writer-w", names)
@@ -170,6 +174,23 @@ class VouchWorkflow(unittest.TestCase):
         self.assertEqual(sum(1 for r in out["rows"] if r["stage"] == "reader"), 3)  # per-reader time is logged
         end = next(r for r in out["rows"] if r["stage"] == "end")
         self.assertEqual((end["outcome"], end["passed"], end["rounds"]), ("passed", True, 1))
+
+    def test_the_repairer_runs_on_the_builder_seat_model(self):
+        out = run_scenario(scenario("s2m", verdicts={"1:recall": "FAIL"}))
+        repair = next(c for c in out["agentCalls"] if c["name"] == "repair-r1")
+        builder = SEATS["builder"]
+        self.assertEqual(repair["model"], {k: builder[k] for k in ("instanceId", "model", "options")})
+        self.assertTrue(repair["brief"].startswith(f"Seat: Builder — {builder['label']}\n"))
+
+    def test_a_missing_or_invalid_seat_file_refuses_the_run_before_anything_is_recorded_or_any_agent_runs(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "models.json"
+            bad.write_text(json.dumps({**SEATS, "scout": {**SEATS["scout"], "options": {"effort": "xhigh"}}}), encoding="utf-8")
+            for what, where in (("missing", "/nonexistent/models.json"), ("options not an array", str(bad))):
+                out = run_scenario(scenario("s16", seat_models=where))
+                self.assertEqual((out["result"]["outcome"], out["result"]["passed"], out["agentCalls"], out["records"]), ("refused-no-seat-models", False, [], []), what)
+                end = next(r for r in out["rows"] if r["stage"] == "end")
+                self.assertEqual((end["outcome"], end["passed"]), ("refused-no-seat-models", False), what)
 
     def test_parallel_false_runs_the_readers_one_after_another_with_the_same_result(self):
         out = run_scenario(scenario("s8", {"parallel": False}))

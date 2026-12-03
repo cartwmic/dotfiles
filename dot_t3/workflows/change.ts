@@ -1,9 +1,13 @@
-// Native T3 workflow: change lifecycle (M6, hardened in F1.0).
-// Orchestrates explore -> dual intent-check -> approval (shared) -> isolated worktree -> implement -> verify -> dual review -> completion log.
+// Native T3 workflow: change lifecycle (M6, hardened in F1.0, seat models from seats/models.json in F1.2).
+// Orchestrates explore -> intent-check (every configured reviewer) -> approval (shared) -> isolated worktree -> implement -> verify -> review (every configured reviewer) -> completion log.
+// Models come from ~/.local/share/agent-harness/seats/models.json: no model id is written in this file. A missing or invalid file fails the run closed before any agent starts.
+// When `notifyThreadId` is set, every way the run can end sends one short notice to that thread; a failed notice never changes the run's outcome.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
+import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import type { SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 
 const { workflow, step, agent, ask } = T3;
 
@@ -12,11 +16,6 @@ const LOG_PATH = path.join(
   "agent-ops",
   "workflows.jsonl",
 );
-
-const PLANNER_MODEL = { instanceId: "seat-planner", model: "claude-sonnet-5-5" };
-const BUILDER_MODEL = { instanceId: "seat-builder", model: "claude-sonnet-5-5" };
-const REVIEWER_OPUS = { instanceId: "seat-reviewer", model: "claude-opus-5-5", options: [{ id: "effort", value: "medium" }] };
-const REVIEWER_NEON = { instanceId: "antigravity", model: "gemini-4-neon", options: [{ id: "thought_level", value: "high" }] };
 
 function appendStageLog(runName: string, stage: string, outcome: string, durationMs?: number): void {
   fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
@@ -47,6 +46,40 @@ function markStageStart(stepName: string) {
   );
 }
 
+interface ChangeResult {
+  name: string;
+  outcome: string;
+  worktreePath: string;
+  branch: string;
+  summary: string;
+}
+
+// Every way the run can end goes through here, so the notice is sent once and never skipped.
+// agent.try returns { outcome: "failed" } instead of pausing the run, so a notice that cannot be delivered is logged and the real result is still returned.
+function finish(payload: { name: string; notifyThreadId?: string }, result: ChangeResult) {
+  return Effect.gen(function* () {
+    const threadId = payload.notifyThreadId?.trim();
+    if (!threadId) return result;
+    const sent = yield* agent.try("notify-coordinator", {
+      thread: { threadId },
+      brief:
+        `Change run "${payload.name}" ended: ${result.outcome}.\n` +
+        `Branch: ${result.branch || "(none)"}\nWorktree: ${result.worktreePath || "(none)"}\n` +
+        `Summary: ${result.summary.slice(0, 600)}\n\nReply with one line that you have noted it.`,
+      timeout: "2 minutes",
+    });
+    yield* step(
+      "log-notify",
+      { returns: Schema.Struct({ ok: Schema.Boolean }) },
+      Effect.gen(function* () {
+        appendStageLog(payload.name, "notify", sent.outcome === "done" ? "sent" : "notify-failed");
+        return { ok: true };
+      }),
+    );
+    return result;
+  });
+}
+
 workflow(
   "change",
   {
@@ -60,6 +93,7 @@ workflow(
       ownerIntent: Schema.optionalKey(Schema.String),
       branch: Schema.optionalKey(Schema.String),
       verifyCommand: Schema.optionalKey(Schema.String),
+      notifyThreadId: Schema.optionalKey(Schema.String),
     }),
     returns: Schema.Struct({
       name: Schema.String,
@@ -78,19 +112,46 @@ workflow(
     ownerIntent?: string;
     branch?: string;
     verifyCommand?: string;
+    notifyThreadId?: string;
   }) {
     const repoPath = payload.projectPath || payload.project;
     const ownerIntentBlock = payload.ownerIntent?.trim()
       ? `\n\n## Owner Intent (verbatim — takes precedence)\n${payload.ownerIntent.trim()}\n`
       : "";
 
+    // Seat models come from seats/models.json, read once in a journaled step. A missing or invalid file ends the run before any agent starts.
+    const cfg = yield* step(
+      "load-seat-models",
+      { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, json: Schema.String }) },
+      Effect.gen(function* () {
+        try {
+          return { ok: true, detail: "", json: JSON.stringify(loadSeatModels()) };
+        } catch (err) {
+          const detail = String((err as Error).message ?? err).slice(0, 240);
+          appendStageLog(payload.name, "load-seat-models", "failed");
+          appendStageLog(payload.name, "end", "config-failed");
+          return { ok: false, detail, json: "" };
+        }
+      }),
+    );
+    if (!cfg.ok) {
+      return yield* finish(payload, {
+        name: payload.name,
+        outcome: "config-failed",
+        worktreePath: "",
+        branch: "",
+        summary: cfg.detail,
+      });
+    }
+    const seats = JSON.parse(cfg.json) as SeatModels;
+
     const exploreMark = yield* markStageStart("mark-explore-start");
     const plan = yield* agent("explore-and-intent", {
       project: payload.project,
-      model: PLANNER_MODEL,
+      model: modelOf(seats.planner),
       title: `Explore: ${payload.name}`,
       brief:
-        `Seat: Planner — Sonnet 5.5 high (via Claude Code)\n` +
+        `Seat: Planner — ${seats.planner.label}\n` +
         `Bar: ${payload.project} = ${payload.bar}\n` +
         `Local repo path: ${repoPath}\n\n` +
         `Explore the repository and produce a concise, verifiable plan (goal, constraints, files to edit, executable checks) for:\n${payload.goal}` +
@@ -107,28 +168,24 @@ workflow(
       }),
     );
 
-    // Dual fresh-context intent check (Opus 5.5 + Gemini 4 Neon) against Owner Intent verbatim
+    // Fresh-context intent check by every configured reviewer, against Owner Intent verbatim.
     const intentCheckMark = yield* markStageStart("mark-intent-check-start");
     const intentCheckPrompt =
       `Review this plan against the goal (${payload.goal}) and Owner Intent below for missing requirements, edge cases, and weak checks:\n` +
       ownerIntentBlock +
       `\n## Proposed Plan\n${planText}`;
 
-    const opusIntent = yield* agent("intent-check-opus", {
-      project: payload.project,
-      model: REVIEWER_OPUS,
-      title: `Intent check (Opus): ${payload.name}`,
-      brief: `Seat: Reviewer — Opus 5.5 medium (via Claude Code)\nBar: ${payload.project} = ${payload.bar}\n\n${intentCheckPrompt}`,
-      timeout: "10 minutes",
-    });
-
-    const neonIntent = yield* agent("intent-check-neon", {
-      project: payload.project,
-      model: REVIEWER_NEON,
-      title: `Intent check (Neon): ${payload.name}`,
-      brief: `Seat: Reviewer — Gemini 4 Neon (high)\nBar: ${payload.project} = ${payload.bar}\n\n${intentCheckPrompt}`,
-      timeout: "10 minutes",
-    });
+    const intentNotes: string[] = [];
+    for (const r of seats.reviewers) {
+      const res = yield* agent(`intent-check-${r.name}`, {
+        project: payload.project,
+        model: modelOf(r),
+        title: `Intent check (${r.name}): ${payload.name}`,
+        brief: `Seat: Reviewer — ${r.label}\nBar: ${payload.project} = ${payload.bar}\n\n${intentCheckPrompt}`,
+        timeout: "10 minutes",
+      });
+      intentNotes.push(`${r.name}: ${String(res?.value ?? "").slice(0, 1500)}`);
+    }
 
     yield* step(
       "log-intent-check",
@@ -159,13 +216,13 @@ workflow(
             return { ok: true };
           }),
         );
-        return {
+        return yield* finish(payload, {
           name: payload.name,
           outcome: `rejected:${choice}`,
           worktreePath: "",
           branch: "",
           summary: "Intent not approved by owner.",
-        };
+        });
       }
       yield* step(
         "log-approved",
@@ -230,32 +287,31 @@ workflow(
     );
 
     if (!wt.ok || !wt.worktreePath) {
-      return {
+      return yield* finish(payload, {
         name: payload.name,
         outcome: "worktree-failed",
         worktreePath: "",
         branch: wt.branch,
         summary: wt.detail,
-      };
+      });
     }
 
     const workDir = wt.worktreePath;
     const implMark = yield* markStageStart("mark-implement-start");
     const impl = yield* agent("implement", {
       project: payload.project,
-      model: BUILDER_MODEL,
+      model: modelOf(seats.builder),
       title: `Implement: ${payload.name}`,
       workspace: { type: "existing_worktree", worktreePath: workDir, branch: wt.branch },
       brief:
-        `Seat: Builder — Sonnet 5.5 high (via Claude Code)\nBar: ${payload.project} = ${payload.bar}\n` +
+        `Seat: Builder — ${seats.builder.label}\nBar: ${payload.project} = ${payload.bar}\n` +
         `Isolated worktree: ${workDir} (branch ${wt.branch})\n\n` +
         `Edit files ONLY inside ${workDir}. Do not touch main directly.\n\n` +
         `Goal:\n${payload.goal}` +
         ownerIntentBlock +
         `\nApproved plan:\n${planText}\n\n` +
         `Address these intent-check notes and run all verification checks:\n` +
-        `Opus: ${String(opusIntent?.value ?? "").slice(0, 1500)}\n` +
-        `Neon: ${String(neonIntent?.value ?? "").slice(0, 1500)}`,
+        intentNotes.join("\n"),
       timeout: "30 minutes",
     });
     yield* step(
@@ -316,16 +372,16 @@ workflow(
     );
 
     if (!verify.ok) {
-      return {
+      return yield* finish(payload, {
         name: payload.name,
         outcome: "verify-failed",
         worktreePath: workDir,
         branch: wt.branch,
         summary: verify.detail,
-      };
+      });
     }
 
-    // Dual fresh-context diff review (Opus 5.5 + Gemini 4 Neon) against Owner Intent verbatim
+    // Fresh-context diff review by every configured reviewer, against Owner Intent verbatim. The change passes only if all of them say PASS.
     const reviewMark = yield* markStageStart("mark-review-start");
     const reviewPrompt =
       `Goal: ${payload.goal}\n` +
@@ -334,27 +390,19 @@ workflow(
       `Inspect the git diff in ${workDir} against the goal, Owner Intent above, and design-principles.md. ` +
       `Do not edit files. Begin your reply with VERDICT: PASS or VERDICT: FAIL.`;
 
-    const opusReview = yield* agent("diff-review-opus", {
-      project: payload.project,
-      model: REVIEWER_OPUS,
-      title: `Diff review (Opus): ${payload.name}`,
-      brief: `Seat: Reviewer — Opus 5.5 medium (via Claude Code)\nBar: ${payload.project} = ${payload.bar}\n\n${reviewPrompt}`,
-      timeout: "15 minutes",
-    });
-
-    const neonReview = yield* agent("diff-review-neon", {
-      project: payload.project,
-      model: REVIEWER_NEON,
-      title: `Diff review (Neon): ${payload.name}`,
-      brief: `Seat: Reviewer — Gemini 4 Neon (high)\nBar: ${payload.project} = ${payload.bar}\n\n${reviewPrompt}`,
-      timeout: "15 minutes",
-    });
-
-    const opusText = String(opusReview?.value ?? "").trim();
-    const neonText = String(neonReview?.value ?? "").trim();
-    const bothPassed =
-      /^VERDICT:\s*PASS\b/im.test(opusText) && /^VERDICT:\s*PASS\b/im.test(neonText);
-    const finalOutcome = bothPassed ? "completed" : "review-failed";
+    const reviews: { name: string; text: string }[] = [];
+    for (const r of seats.reviewers) {
+      const res = yield* agent(`diff-review-${r.name}`, {
+        project: payload.project,
+        model: modelOf(r),
+        title: `Diff review (${r.name}): ${payload.name}`,
+        brief: `Seat: Reviewer — ${r.label}\nBar: ${payload.project} = ${payload.bar}\n\n${reviewPrompt}`,
+        timeout: "15 minutes",
+      });
+      reviews.push({ name: r.name, text: String(res?.value ?? "").trim() });
+    }
+    const allPassed = reviews.every((r) => /^VERDICT:\s*PASS\b/im.test(r.text));
+    const finalOutcome = allPassed ? "completed" : "review-failed";
 
     yield* step(
       "record-completion",
@@ -369,8 +417,7 @@ workflow(
     const summary =
       `Worktree: ${workDir} (${wt.branch}) | ` +
       `Impl: ${String(impl?.value ?? "").slice(0, 180)} | ` +
-      `Opus: ${opusText.slice(0, 180)} | ` +
-      `Neon: ${neonText.slice(0, 180)}`;
-    return { name: payload.name, outcome: finalOutcome, worktreePath: workDir, branch: wt.branch, summary };
+      reviews.map((r) => `${r.name}: ${r.text.slice(0, 180)}`).join(" | ");
+    return yield* finish(payload, { name: payload.name, outcome: finalOutcome, worktreePath: workDir, branch: wt.branch, summary });
   }),
 );

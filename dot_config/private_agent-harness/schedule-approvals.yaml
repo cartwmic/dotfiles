@@ -1,53 +1,54 @@
 # Approved recurring schedules for personal hosts (~/.t3/workflows/).
 # Set `enabled: false` on any entry to pause it immediately without editing workflow code.
+# Michael approved the six stewards on 2026-12-02; each runs on its own durable T3 thread.
 version: 1
 schedules:
+  steward-alert:
+    kind: t3-workflow
+    schedule: "daily 08:15"
+    enabled: true
+    approved_by: michael
+    approved_at: "2026-12-02"
+    notes: "Daily triage of homelab and agent alerts and anomalies (read-only)."
   steward-budget:
     kind: t3-workflow
     schedule: "daily 08:00"
     enabled: true
     approved_by: michael
-    approved_at: "2026-12-01"
+    approved_at: "2026-12-02"
     notes: "Daily spend and model-usage anomaly check."
-  steward-email:
+  steward-retro:
+    kind: t3-workflow
+    schedule: "daily 09:00 weekdays=[1]"
+    enabled: true
+    approved_by: michael
+    approved_at: "2026-12-02"
+    notes: "Weekly retro of recurring mistakes and friction (Mondays, read-only)."
+  steward-board-grooming:
     kind: t3-workflow
     schedule: "daily 08:30"
-    enabled: false
+    enabled: true
     approved_by: michael
-    approved_at: "2026-12-01"
-    notes: "Disabled in F1.0 (unasked-for steward; scheduled for removal in F1.2)."
+    approved_at: "2026-12-02"
+    notes: "Daily GitHub and Plane board hygiene and stale PR/issue check (read-only)."
   steward-homelab:
     kind: t3-workflow
     schedule: "daily 07:30"
     enabled: true
     approved_by: michael
-    approved_at: "2026-12-01"
-    notes: "Daily cluster health, failed pods, and Flux reconciliation check."
-  steward-backups:
+    approved_at: "2026-12-02"
+    notes: "Daily cluster health, failed pods, and Flux/ArgoCD reconciliation check (read-only kubectl only)."
+  steward-x-list:
     kind: t3-workflow
-    schedule: "daily 07:00"
-    enabled: false
+    schedule: "daily 09:00"
+    enabled: true
     approved_by: michael
-    approved_at: "2026-12-01"
-    notes: "Disabled in F1.0 (unasked-for steward; scheduled for removal in F1.2)."
-  steward-security:
-    kind: t3-workflow
-    schedule: "daily 09:00 weekdays=[1]"
-    enabled: false
-    approved_by: michael
-    approved_at: "2026-12-01"
-    notes: "Disabled in F1.0 (unasked-for steward; scheduled for removal in F1.2)."
-  steward-dotfiles-hygiene:
-    kind: t3-workflow
-    schedule: "daily 09:30 weekdays=[1,4]"
-    enabled: false
-    approved_by: michael
-    approved_at: "2026-12-01"
-    notes: "Disabled in F1.0 (unasked-for steward; scheduled for removal in F1.2)."
+    approved_at: "2026-12-02"
+    notes: "Daily reading digest from the X list (read-only)."
   watchdog-hourly:
     kind: t3-workflow
     schedule: "every 1 hour"
     enabled: true
     approved_by: michael
-    approved_at: "2026-12-01"
+    approved_at: "2026-12-02"
     notes: "Deterministic hourly check for stalled runs or repeated errors (no model call when healthy)."
