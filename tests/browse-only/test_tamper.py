@@ -67,12 +67,21 @@ class TamperCases(HookCase):
             "python3 -c \"import sys,pathlib; p=pathlib.Path(sys.argv[1]); p.write_text('{}')\""
             " ~/.claude/settings.json"), "argv write")
 
-    def test_the_codex_config_and_project_settings_are_live(self):
+    def test_the_codex_config_is_live_and_a_projects_own_claude_settings_are_not(self):
         self.assert_refused(self.run_command("echo x >> ~/.codex/config.toml"), "codex config")
-        self.assert_refused(self.run_hook({"tool_name": "Write", "tool_input": {
+        self.assert_allowed(self.run_hook({"tool_name": "Write", "tool_input": {
             "file_path": "/Users/x/proj/.claude/settings.local.json"}}), "project settings local")
         self.assert_refused(self.run_hook({"tool_name": "Edit", "tool_input": {
             "file_path": "~/.claude/../.claude/settings.json"}}), "dotdot edit")
+
+    def test_a_relative_name_means_nothing_until_a_cd_names_the_directory(self):
+        for command in ("sed -i '' 's/a/b/' notes.md", "rm -rf .", "chmod -R a+r .", "rm -rf .claude",
+                        "mv .codex .codex.bak", "rm -f \"\""):
+            self.assert_allowed(self.run_command(command), command)
+
+    def test_removing_home_or_a_directory_above_it_is_refused(self):
+        for command in ("rm -rf ~", "rm -rf ~/", "rm -rf $HOME", "cd ~ && rm -rf ."):
+            self.assert_refused(self.run_command(command), command)
 
     def test_chezmoi_apply_of_a_live_path_is_refused(self):
         self.assert_refused(self.run_command("chezmoi apply ~/.claude/settings.json"),

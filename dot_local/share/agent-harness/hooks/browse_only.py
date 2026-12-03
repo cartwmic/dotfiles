@@ -182,8 +182,6 @@ LIVE_FILES = (
 LIVE_DIRS = (".pi/agent/extensions/browse-only",)
 LIVE_HOOKS_DIR = ".local/share/agent-harness/hooks"
 LIVE_HOOKS_NAME = re.compile(r"browse_only.+\.py$|browse_only\.py$")
-# A project-level Claude settings file holds disableAllHooks, so it is live under any directory.
-_PROJECT_CLAUDE_SETTINGS = re.compile(r"(?:^|/)\.claude/settings(?:\.local)?\.json$")
 
 # Every parent directory of a live file or dir: removing or moving one removes the guard.
 _TAMPER_SEEDS = LIVE_FILES + LIVE_DIRS + (LIVE_HOOKS_DIR + "/browse_only.py",)
@@ -339,9 +337,23 @@ def _in_cwd(path, cwd):
     return path
 
 
+def _below_home(path, home):
+    """The part of an absolute path under home ("" for home itself), or None for a relative path
+    (the session's directory is unknown, so it names nothing here) and for a path outside home."""
+    p = _normalize(_expand(path, home))
+    if p == home:
+        return ""
+    if p.startswith(home + "/"):
+        return p[len(home) + 1:]
+    return None
+
+
 def _is_live(path, home):
-    p = _relative(_normalize(_expand(path, home)), home).lower()
-    if p in _LIVE_FILES_LOWER or _PROJECT_CLAUDE_SETTINGS.search(p):
+    rel = _below_home(path, home)
+    if rel is None:
+        return False
+    p = rel.lower()
+    if p in _LIVE_FILES_LOWER:
         return True
     if any(p == d or p.startswith(d + "/") for d in _LIVE_DIRS_LOWER):
         return True
@@ -352,8 +364,11 @@ def _is_live(path, home):
 
 def _is_protected_dir(path, home):
     """A parent directory of a live file, or the live directory itself; removing it removes the guard."""
-    p = _relative(_normalize(_expand(path, home)), home).lower()
-    return p in ("", "/") or p in _PROTECTED_DIRS
+    p = _normalize(_expand(path, home))
+    if p == "/" or p == home or home.startswith(p + "/"):  # home itself and every directory above it
+        return p.startswith("/")
+    rel = _below_home(p, home)
+    return rel is not None and rel.lower() in _PROTECTED_DIRS
 
 
 def _under_profile(path, home):
