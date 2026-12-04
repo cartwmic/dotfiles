@@ -5,6 +5,8 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 /** The shared browse-only hook (one guard, four harness adapters); Claude, Cursor and Codex run the same script. */
+/** The system interpreter by absolute path: a bare `python3` is looked up on PATH, and an agent can write to folders that come first. */
+export const PYTHON = "/usr/bin/python3";
 export const HOOK_SCRIPT = join(homedir(), ".local/share/agent-harness/hooks/browse_only_hook.py");
 
 /**
@@ -38,8 +40,8 @@ export function payload(toolName: string, input: unknown): { tool_name: string; 
  * checked first and the stderr text must be non-empty).
  */
 export function refuse(mapped: { tool_name: string; tool_input: Record<string, unknown> }, script: string = HOOK_SCRIPT): string | undefined {
-	if (!existsSync(script)) return undefined;
-	const run = spawnSync("python3", ["-I", script, "--harness", "pi"], { input: JSON.stringify(mapped), encoding: "utf8", timeout: 20_000 });
+	if (!existsSync(script) || !existsSync(PYTHON)) return undefined;
+	const run = spawnSync(PYTHON, ["-I", script, "--harness", "pi"], { input: JSON.stringify(mapped), encoding: "utf8", timeout: 20_000 });
 	return run.status === 2 && run.stderr.trim() ? run.stderr.trim() : undefined;
 }
 

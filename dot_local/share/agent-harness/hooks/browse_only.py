@@ -194,6 +194,8 @@ _PROTECTED_DIRS = frozenset(
 _LIVE_FILES_LOWER = frozenset(f.lower() for f in LIVE_FILES)
 _LIVE_DIRS_LOWER = tuple(d.lower() for d in LIVE_DIRS)
 _LIVE_HOOKS_DIR_LOWER = LIVE_HOOKS_DIR.lower()
+# T3's Antigravity sessions read a symlink to .gemini/config/hooks.json at this path; a write through it empties the real file.
+_LIVE_ALIAS = re.compile(r"\.t3/userdata/providers/antigravity/[^/]+/config/hooks\.json$")
 
 # Executables with their own rule handling: a directly-executed path is only read as a script
 # when its command word is not one of these (a rule table row, a wrapper or a shell).
@@ -362,7 +364,7 @@ def _is_live(path, home):
     if rel is None:
         return False
     p = rel.lower()
-    if p in _LIVE_FILES_LOWER:
+    if p in _LIVE_FILES_LOWER or _LIVE_ALIAS.match(p):
         return True
     if any(p == d or p.startswith(d + "/") for d in _LIVE_DIRS_LOWER):
         return True

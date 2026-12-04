@@ -1,1 +1,2 @@
 f=$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py; [ -r "$f" ] || exit 0; command -v python3 >/dev/null || exit 0; exec python3 "$f"
+command -v python3 >/dev/null 2>&1 || exit 0; i=$(cat; printf x); i=${i%x}; p=$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py; b=$HOME/.local/share/agent-harness/hooks/browse_only_hook.py; if [ -r "$p" ]; then printf '%s' "$i" | python3 "$p"; [ $? -eq 2 ] && exit 2; fi; if [ -r "$b" ]; then printf '%s' "$i" | python3 -I "$b" --harness codex; [ $? -eq 2 ] && exit 2; fi; exit 0

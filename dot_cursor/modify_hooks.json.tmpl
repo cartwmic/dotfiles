@@ -66,7 +66,7 @@ exec jq -s --arg mode "$T3_MODE" --argjson printed "$T3_JSON" --arg repo "$T3_RE
   def add_browse_guard:
     .version = (.version // 1)
     | .hooks = (.hooks // {})
-    | .hooks.preToolUse = ((.hooks.preToolUse // []) + [{command: "python3 -I \"$HOME/.cursor/hooks/browse_only_guard.py\"", matcher: "^(Shell|Read|Write|Edit|MCP:.*|CallDynamicTool)$"}]);
+    | .hooks.preToolUse = ((.hooks.preToolUse // []) + [{command: "/usr/bin/python3 -I \"$HOME/.cursor/hooks/browse_only_guard.py\"", matcher: "^(Shell|Read|Write|Edit|MCP:.*|CallDynamicTool)$"}]);
   def target_path($t): if $t == "coordinator" then ($repo + "/src/t3-coordinator/hook.ts") else ($repo + "/src/t3-hook/hook.ts") end;
   def entry_cmd($e):
     ("COORDINATOR_STATE_DIR=\"" + $state + "\" node --experimental-strip-types --disable-warning=ExperimentalWarning " + (target_path($e.target) | sq)

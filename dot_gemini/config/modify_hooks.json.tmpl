@@ -12,7 +12,7 @@ exec jq -s '
       enabled: true,
       PreToolUse: [{matcher: "run_command", hooks: [
         {type: "command", command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/antigravity_guard.py\"", timeout: 30},
-        {type: "command", command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/browse_only_antigravity.py\"", timeout: 30}
+        {type: "command", command: "/usr/bin/python3 -I \"$HOME/.local/share/agent-harness/hooks/browse_only_antigravity.py\"", timeout: 30}
       ]}]
     }
   | .["agent-check-stop"] = {
