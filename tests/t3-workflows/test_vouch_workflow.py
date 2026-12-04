@@ -11,6 +11,7 @@ text; a diff-only round still records all three checks; a reader never has the w
 The reader and repair models come from the repo's real seats/models.json (the builder_small and builder seats), read by the repo's real loader.
 """
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -24,6 +25,8 @@ VERDICT = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-droppe
 MODELS = REPO / "dot_local/share/agent-harness/seats/models.json"
 TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
 SEATS = json.loads(MODELS.read_text(encoding="utf-8"))
+CHECKS_MD = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-dropped-asks/references/checks.md"
+GOLDEN = json.loads((Path(__file__).resolve().parent / "vouch_main_briefs.json").read_text(encoding="utf-8"))  # the briefs main wrote before `fast` existed
 
 HARNESS = r"""
 const os = require('node:os'); const fs = require('node:fs'); const path = require('node:path');
@@ -39,7 +42,7 @@ process.env.SEAT_MODELS_PATH = sc.seatModels;
 fs.mkdirSync(process.env.HOME, { recursive: true });
 
 const mkYieldable = (thunk) => ({ _kind: 'yieldable', [Symbol.iterator]: function* () { return yield thunk; } });
-const allCalls = []; const agentCalls = []; const stepNames = [];
+const allCalls = []; const agentCalls = []; const stepNames = []; const diffs = {};
 const Effect = {
   fn: (genFn) => (...args) => ({ _kind: 'effect', genFn, args }),
   // a real Effect can be yielded from another generator (`yield* readEffect(r)`); so can this one
@@ -63,6 +66,7 @@ function behave(name, opts) {
   if (name.startsWith('read-')) {
     if (sc.lowerDuringRead && !globalThis.__lowered) { globalThis.__lowered = true; vouchCmd('lower', /File to check: (\S+)/.exec(brief)[1], 'read-only', '--by', 'sneaky', '--reason', 'lowered while the readers read'); }
     const round = Number(/^read-r(\d+)-/.exec(name)[1]);
+    const dm = /(\S+CHANGE\.diff)/.exec(brief); if (dm && fs.existsSync(dm[1])) diffs[name] = fs.readFileSync(dm[1], 'utf8'); // the diff as the reader sees it
     const reader = /Your reader name is: (\S+)/.exec(brief)[1];
     const file = /File to check: (\S+)/.exec(brief)[1];
     for (const m of brief.matchAll(/Verdict file for (\w+): (\S+)/g)) {
@@ -71,12 +75,14 @@ function behave(name, opts) {
       if (what === 'MISSING') continue;
       const hash = what === 'WRONG-SHA' ? '0'.repeat(64) : sha(file);
       const who = what === 'WRITER-NAME' ? sc.payload.writer : reader;
+      if (sc.writeReports || sc.driftReport) { const rm = new RegExp(`Report: (\\S+${check}-r${round}\\.md)`).exec(brief); if (rm) fs.writeFileSync(rm[1], `Repairs\n1. fix it\n${sc.driftReport ? '\n## Drift (not repairs)\n- moved later\n' : ''}`); }
       fs.writeFileSync(out, `check: ${check}\nfile-sha256: ${hash}\nreader: ${who}\nverdict: ${what === 'FAIL' ? 'FAIL' : 'PASS'}\n\nreason\n`);
     }
   } else if (name.startsWith('repair-')) {
     const round = Number(/^repair-r(\d+)/.exec(name)[1]);
     const lines = (sc.repairLines || {})[round] ?? 1;
     const file = /File: (\S+)/.exec(brief)[1];
+    if (sc.breakBaseInRound === round) fs.rmSync(path.join(path.dirname(file), 'vouch-out', 'r1', 'report.md'), { force: true }); // `diff` then exits 2
     if (sc.writeBinaryInRound === round) {
       fs.writeFileSync(file, Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe, round]));
     } else {
@@ -107,7 +113,8 @@ loadTs(wfPath, { T3, Effect, Schema, Option });
 const wf = registered.find((w) => w.name === 'vouch');
 
 const dir = path.join(root, 'work'); fs.mkdirSync(dir, { recursive: true });
-const file = path.join(dir, 'report.md'); fs.writeFileSync(file, 'the report\n');
+const file = path.join(dir, 'report.md'); fs.writeFileSync(file, sc.fileLines ? Array.from({ length: sc.fileLines }, (_, i) => `line ${i}\n`).join('') : 'the report\n');
+for (const [rel, body] of Object.entries(sc.ctxFiles || {})) { const f = path.join(root, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, typeof body === 'string' ? body : 'x'.repeat(body.repeat)); }
 const cp = require('node:child_process');
 const vouchCmd = (...a) => cp.spawnSync(sc.vouchBin, a, { encoding: 'utf8' });
 // bytes already on record at a lighter level, as a caller who vouched an earlier answer would leave them
@@ -122,12 +129,15 @@ if (sc.seedStaleVerdicts) {
   }
 }
 const payload = { name: sc.name, file, project: '/p', bar: 'shared', verdictScript: sc.verdictScript, ...sc.payload };
+if (payload.contextPaths) payload.contextPaths = payload.contextPaths.split('{ROOT}').join(root);
 const result = run(wf.body(payload));
 const rows = fs.readFileSync(path.join(root, 'state', 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 const recPath = path.join(dir, '.vouch', 'records.jsonl');
 const records = fs.existsSync(recPath) ? fs.readFileSync(recPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
 const verify = require('node:child_process').spawnSync(sc.vouchBin, ['verify', file], { encoding: 'utf8' });
-console.log(JSON.stringify({ result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, finalVerify: verify.status, finalSha: sha(file) }));
+const ctxDir = path.join(dir, 'vouch-out', 'context');
+const context = fs.existsSync(ctxDir) ? Object.fromEntries(fs.readdirSync(ctxDir).map((n) => [n, fs.readFileSync(path.join(ctxDir, n), 'utf8').split(root).join('<ROOT>')])) : {};
+console.log(JSON.stringify({ diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, finalVerify: verify.status, finalSha: sha(file) }));
 """
 
 
@@ -203,7 +213,7 @@ class VouchWorkflow(unittest.TestCase):
         self.assertEqual((out["result"]["passed"], out["allCalls"]), (True, []))
 
     def test_a_failed_check_goes_to_a_repair_agent_that_is_not_the_writer_or_a_reader_and_fresh_readers_check_again(self):
-        out = run_scenario(scenario("s2", verdicts={"1:recall": "FAIL"}))
+        out = run_scenario(scenario("s2", {"fast": False}, verdicts={"1:recall": "FAIL"}))
         res = out["result"]
         self.assertEqual((res["outcome"], res["passed"], res["rounds"]), ("passed", True, 2))
         names = [c["name"] for c in out["agentCalls"]]
@@ -233,7 +243,7 @@ class VouchWorkflow(unittest.TestCase):
             self.assertNotEqual(out["finalVerify"], 0)
 
     def test_a_small_change_in_round_three_is_read_by_one_reader_who_makes_all_three_checks_and_all_three_are_recorded(self):
-        out = run_scenario(scenario("s5", verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 2, 2: 2}))
+        out = run_scenario(scenario("s5", {"fast": False}, verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 2, 2: 2}))
         res = out["result"]
         self.assertEqual((res["outcome"], res["passed"], res["rounds"]), ("passed", True, 3))
         r3 = [c["name"] for c in out["agentCalls"] if c["name"].startswith("read-r3")]
@@ -251,14 +261,14 @@ class VouchWorkflow(unittest.TestCase):
         self.assertEqual(next(r for r in out["rows"] if r["stage"] == "round" and r["round"] == 3)["changed_lines"], 2)
 
     def test_a_bigger_change_in_round_three_is_read_by_three_readers_and_the_threshold_is_a_payload_setting(self):
-        out = run_scenario(scenario("s5b", verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 1, 2: 12}))
+        out = run_scenario(scenario("s5b", {"fast": False}, verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 1, 2: 12}))
         self.assertEqual([c["name"] for c in out["agentCalls"] if c["name"].startswith("read-r3")], ["read-r3-recall", "read-r3-precision", "read-r3-facts"])
         self.assertEqual([r["path"] for r in out["rows"] if r["stage"] == "round"], ["full", "full", "diff-three"])
         self.assertTrue(out["result"]["passed"])
         # a caller may tighten the "handful of lines" threshold but never loosen it past about 10 (references/checks.md)
-        out = run_scenario(scenario("s5c", {"oneReaderMaxLines": 20}, verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 1, 2: 12}))
+        out = run_scenario(scenario("s5c", {"oneReaderMaxLines": 20, "fast": False}, verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 1, 2: 12}))
         self.assertEqual([r["path"] for r in out["rows"] if r["stage"] == "round"], ["full", "full", "diff-three"])
-        out = run_scenario(scenario("s5d", {"oneReaderMaxLines": 1}, verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 1, 2: 2}))
+        out = run_scenario(scenario("s5d", {"oneReaderMaxLines": 1, "fast": False}, verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 1, 2: 2}))
         self.assertEqual([r["path"] for r in out["rows"] if r["stage"] == "round"], ["full", "full", "diff-three"])
 
     def test_the_run_stops_at_max_rounds_and_when_a_repair_changes_nothing(self):
@@ -303,7 +313,7 @@ class VouchWorkflow(unittest.TestCase):
         self.assertEqual((round_row["verify_exit"], round_row["at_level"], round_row["outcome"]), (0, False, "not-passed"))
 
     def test_step_and_agent_names_carry_the_round_so_a_replay_cannot_confuse_rounds(self):
-        out = run_scenario(scenario("s11", verdicts={"1:facts": "FAIL"}))  # the mock refuses a name used twice
+        out = run_scenario(scenario("s11", {"fast": False}, verdicts={"1:facts": "FAIL"}))  # the mock refuses a name used twice
         for name in out["stepNames"]:
             if "-r" in name:
                 continue
@@ -321,10 +331,219 @@ class VouchWorkflow(unittest.TestCase):
 
     def test_round_three_falls_back_to_full_read_on_binary_diff(self):
         # Round 3 diff -u emits "Binary files ... differ" (0 +/- lines); must NOT select diff-one, must fall back to full.
-        out = run_scenario(scenario("s15-bin", verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, writeBinaryInRound=2))
+        out = run_scenario(scenario("s15-bin", {"fast": False}, verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, writeBinaryInRound=2))
         self.assertEqual([r["path"] for r in out["rows"] if r["stage"] == "round"], ["full", "full", "full"])
         self.assertEqual([c["name"] for c in out["agentCalls"] if c["name"].startswith("read-r3")], ["read-r3-recall", "read-r3-precision", "read-r3-facts"])
         self.assertTrue(out["result"]["passed"])
+
+
+def paths(out):
+    return [r["path"] for r in out["rows"] if r["stage"] == "round"]
+
+
+def agent_names(out, prefix):
+    return [c["name"] for c in out["agentCalls"] if c["name"].startswith(prefix)]
+
+
+def brief_of(out, name):
+    return next(c for c in out["agentCalls"] if c["name"] == name)["brief"]
+
+
+def normalise(text):
+    return re.sub(r"/\S*?vouch-wf-\w+", "<ROOT>", text)
+
+
+FAIL_R1_R2 = {"1:facts": "FAIL", "2:precision": "FAIL"}
+EXTRA = {"contextPaths": "/ctx/a.md\n/ctx/b.md", "instructions": "Check the numbers."}
+
+
+class VouchFast(unittest.TestCase):
+    """`fast` (payload, default true): the slow-model-call fixes of Phase 4 step 1.1a. `fast: false` is the way back."""
+
+    def test_fast_false_writes_the_briefs_main_wrote_before_fast_existed(self):
+        out = run_scenario(scenario("golden", {**EXTRA, "fast": False}, verdicts=FAIL_R1_R2, repair_lines={1: 2, 2: 2}))
+        for name in ("read-r1-recall", "repair-r1", "read-r2-facts", "read-r3-all"):
+            self.assertEqual(normalise(brief_of(out, name)), GOLDEN[name], name)
+        out = run_scenario(scenario("golden3", {**EXTRA, "fast": False}, verdicts=FAIL_R1_R2, repair_lines={1: 1, 2: 12}))
+        self.assertEqual(normalise(brief_of(out, "read-r3-recall")), GOLDEN["3:read-r3-recall"])
+        self.assertNotIn("build-context-r1", out["stepNames"])
+        self.assertEqual(out["context"], {})
+        self.assertEqual(paths(out), ["full", "full", "diff-three"])
+
+    def test_round_two_is_one_reader_for_a_small_repair_and_all_three_checks_are_recorded_against_the_final_bytes(self):
+        out = run_scenario(scenario("f1", verdicts={"1:recall": "FAIL"}, repair_lines={1: 2}))
+        self.assertEqual((out["result"]["outcome"], out["result"]["rounds"]), ("passed", 2))
+        self.assertEqual([c["name"] for c in out["agentCalls"]], ["read-r1-recall", "read-r1-precision", "read-r1-facts", "repair-r1", "read-r2-all"])
+        self.assertEqual(paths(out), ["full", "diff-one"])
+        final = checks_for_final_bytes(out)
+        self.assertEqual(sorted((x["check"], x["passed"], x["by"]) for x in final), sorted((c, True, "vouch-reader-f1-r2-all") for c in ("recall", "precision", "facts")))
+        self.assertEqual(out["finalVerify"], 0)
+        for check in ("recall", "precision", "facts"):
+            self.assertIn(f"Verdict file for {check}:", brief_of(out, "read-r2-all"))
+        self.assertIn("Read only the change", brief_of(out, "read-r2-all"))
+
+    def test_a_bigger_repair_in_round_two_is_three_readers_and_the_one_reader_threshold_cannot_be_loosened(self):
+        out = run_scenario(scenario("f2", verdicts={"1:recall": "FAIL"}, repair_lines={1: 12}))
+        self.assertEqual(agent_names(out, "read-r2"), ["read-r2-recall", "read-r2-precision", "read-r2-facts"])
+        self.assertEqual(paths(out), ["full", "diff-three"])
+        out = run_scenario(scenario("f2b", {"oneReaderMaxLines": 20}, verdicts={"1:recall": "FAIL"}, repair_lines={1: 12}))
+        self.assertEqual(paths(out), ["full", "diff-three"])
+        out = run_scenario(scenario("f2c", {"oneReaderMaxLines": 1}, verdicts={"1:recall": "FAIL"}, repair_lines={1: 2}))
+        self.assertEqual(paths(out), ["full", "diff-three"])
+
+    def test_a_diff_that_cannot_be_made_or_is_too_big_falls_back_to_a_full_read(self):
+        out = run_scenario(scenario("f3-bin", verdicts={"1:recall": "FAIL"}, writeBinaryInRound=1))
+        self.assertEqual(paths(out), ["full", "full"])
+        out = run_scenario(scenario("f3-err", verdicts={"1:recall": "FAIL"}, breakBaseInRound=1))  # `diff` exits 2: there is no base to diff against
+        self.assertEqual(paths(out), ["full", "full"])
+        out = run_scenario(scenario("f3-big", verdicts={"1:recall": "FAIL"}, repair_lines={1: 61}))  # over 60 changed lines
+        self.assertEqual(paths(out), ["full", "full"])
+        out = run_scenario(scenario("f3-half", verdicts={"1:recall": "FAIL"}, repair_lines={1: 20}, fileLines=30))  # 20 changed of a base of 30 lines
+        self.assertEqual(paths(out), ["full", "full"])
+        out = run_scenario(scenario("f3-small", verdicts={"1:recall": "FAIL"}, repair_lines={1: 5}, fileLines=30))  # 5 of 30 stays a diff
+        self.assertEqual(paths(out), ["full", "diff-one"])
+
+    def test_a_full_fallback_moves_the_diff_base_to_that_rounds_copy_and_a_diff_base_stays_the_last_full_read(self):
+        out = run_scenario(scenario("f4-move", verdicts=FAIL_R1_R2, breakBaseInRound=1, repair_lines={1: 2, 2: 2}))
+        self.assertEqual(paths(out), ["full", "full", "diff-one"])
+        self.assertIn("/vouch-out/r2/report.md", brief_of(out, "read-r3-all"))  # the base is round 2's copy
+        self.assertEqual(out["diffs"]["read-r3-all"].count("+repair r2 line"), 2)
+        self.assertNotIn("+repair r1 line", out["diffs"]["read-r3-all"])  # only context lines, not changes
+
+    def test_the_diff_is_cumulative_so_round_three_sees_both_repairs(self):
+        out = run_scenario(scenario("f5", verdicts=FAIL_R1_R2, repair_lines={1: 2, 2: 2}))
+        self.assertEqual(paths(out), ["full", "diff-one", "diff-one"])
+        self.assertIn("repair r1 line 0", out["diffs"]["read-r2-all"])
+        self.assertNotIn("repair r2 line", out["diffs"]["read-r2-all"])
+        self.assertIn("/vouch-out/r1/report.md", brief_of(out, "read-r3-all"))
+        self.assertIn("repair r1 line 0", out["diffs"]["read-r3-all"])
+        self.assertIn("repair r2 line 0", out["diffs"]["read-r3-all"])
+
+    def test_a_diff_round_audits_the_diff_and_the_failed_repair_list_and_a_full_round_keeps_the_original_meaning(self):
+        out = run_scenario(scenario("f6", {**EXTRA}, verdicts={"1:recall": "FAIL"}, repair_lines={1: 12}, writeReports=True))
+        full = brief_of(out, "read-r1-precision")
+        self.assertIn("Take a sample you did not choose", brief_of(out, "read-r1-recall"))
+        self.assertNotIn("Do not re-sample", full)
+        recall = brief_of(out, "read-r2-recall")
+        self.assertIn("Do not re-sample the rest of the file", recall)
+        self.assertIn("Was every item of the previous round's repair list", recall)
+        self.assertNotIn("Take a sample you did not choose", recall)
+        self.assertIn("open the evidence for every statement the diff adds or changes", brief_of(out, "read-r2-precision"))
+        facts = brief_of(out, "read-r2-facts")
+        self.assertIn("Recount over the whole file any total, count or numbered list the change touches", facts)
+        self.assertIn("Recheck line citations into this same file below a changed line", facts)
+        # only the failed check's report is named, never a passed check's
+        self.assertIn("/vouch-out/r1/checks/recall-r1.md", recall)
+        self.assertNotIn("checks/precision-r1.md", recall)
+        self.assertNotIn("checks/facts-r1.md", recall)
+
+    def test_round_one_is_exhaustive_and_live_state_that_moved_after_the_snapshot_is_drift_in_every_fast_brief(self):
+        out = run_scenario(scenario("f7", verdicts={"1:recall": "FAIL"}, repair_lines={1: 2}))
+        for name in ("read-r1-recall", "read-r2-all"):
+            brief = brief_of(out, name)
+            self.assertIn("List every repair in one pass, most serious first", brief)
+            self.assertIn("Batch your commands", brief)
+            self.assertIn("`Live state read at:`", brief)
+            self.assertIn("Drift (not repairs)", brief)
+            self.assertIn("never makes a check fail", brief)
+            self.assertIn("(facts) a live-state claim was already wrong at the snapshot time", brief)
+            self.assertIn("(precision) the file states a live-state claim with no snapshot time", brief)
+            self.assertIn("(recall or precision) the file misstates the snapshot itself", brief)
+        self.assertIn("This is the only full read of this file.", brief_of(out, "read-r1-recall"))
+        self.assertNotIn("This is the only full read", brief_of(out, "read-r2-all"))
+        for name in ("read-r1-recall", "read-r1-precision", "read-r1-facts", "read-r2-all"):  # the regexes the mock and the workflow rely on stay
+            self.assertRegex(brief_of(out, name), r"Your reader name is: \S+")
+            self.assertRegex(brief_of(out, name), r"File to check: \S+")
+
+    def test_drift_a_reader_reports_is_counted_in_the_round_row_so_it_is_not_silently_dropped(self):
+        out = run_scenario(scenario("f8", driftReport=True))
+        round_row = next(r for r in out["rows"] if r["stage"] == "round")
+        self.assertEqual(round_row["drift_noted"], 3)
+        out = run_scenario(scenario("f8b"))
+        self.assertEqual(next(r for r in out["rows"] if r["stage"] == "round")["drift_noted"], 0)
+
+    def test_the_context_is_copied_once_with_a_manifest_and_secrets_and_oversize_files_are_handled(self):
+        files = {"ctx/ok.md": "evidence\n", "ctx/big.md": {"repeat": 50000}, "ctx/.env": "KEY=1\n", "ctx/k.pem": "x", "ctx/.git/config": "x", "ctx/my-token.txt": "x"}
+        paths_in = "\n".join("{ROOT}/" + p for p in [*files, "ctx/absent.md"])
+        out = run_scenario(scenario("f9", {"contextPaths": paths_in}, ctxFiles=files))
+        self.assertEqual(out["stepNames"].count("build-context-r1"), 1)
+        manifest = out["context"]["MANIFEST.md"]
+        self.assertIn("-> <ROOT>/work/vouch-out/context/01-ok.md", manifest)
+        self.assertIn("TRUNCATED at 40000 of 50000 bytes", manifest)
+        self.assertTrue(out["context"]["02-big.md"].endswith("[TRUNCATED]\n"))
+        for refused in (".env", "k.pem", ".git/config", "my-token.txt"):
+            self.assertRegex(manifest, re.escape(refused) + r": NOT COPIED")
+        self.assertEqual(sorted(k for k in out["context"] if k != "MANIFEST.md"), ["01-ok.md", "02-big.md"])
+        self.assertIn("ctx/absent.md: NOT FOUND", manifest)
+        self.assertTrue(out["result"]["passed"])  # a missing path never aborts the run
+        for c in out["agentCalls"]:
+            self.assertIn("vouch-out/context/MANIFEST.md", c["brief"])
+            self.assertIn("report.md.numbered", c["brief"])
+
+    def test_the_repairer_is_told_only_the_failed_and_the_lacking_checks_and_still_runs_on_the_builder_seat(self):
+        out = run_scenario(scenario("f10", verdicts={"1:recall": "FAIL"}, writeReports=True))
+        brief = brief_of(out, "repair-r1")
+        self.assertIn("/vouch-out/r1/checks/recall-r1.md", brief)
+        self.assertNotIn("precision-r1.md", brief)
+        self.assertNotIn("facts-r1.md", brief)
+        self.assertIn("Do not write verdict files or run vouch", brief)
+        self.assertIn("not its writer and not a reader", brief)
+        builder = SEATS["builder"]
+        self.assertEqual(next(c for c in out["agentCalls"] if c["name"] == "repair-r1")["model"], {k: builder[k] for k in ("instanceId", "model", "options")})
+        # a check whose reader wrote no verdict is lacking (and not run), and one that failed the verdict script's rules is failed
+        out = run_scenario(scenario("f10b", {"maxRounds": 1}, verdicts={"1:recall": "WRONG-SHA", "1:facts": "MISSING"}, writeReports=True))
+        self.assertEqual(out["result"]["outcome"], "max-rounds")
+        out = run_scenario(scenario("f10c", verdicts={"1:recall": "WRONG-SHA", "1:facts": "MISSING"}, writeReports=True))
+        brief = brief_of(out, "repair-r1")
+        self.assertIn("- recall failed: apply", brief)
+        self.assertIn("- facts has no verdict and no report: nothing to apply for it", brief)
+        self.assertNotIn("precision-r1.md", brief)
+        first_fp = next(x for x in out["records"] if x["t"] == "content")["fp"]
+        self.assertEqual([x["check"] for x in out["records"] if x["t"] == "check" and x["fp"] == first_fp and x["check"] == "facts"], [])  # never run, never recorded
+
+    def test_a_failure_parsed_from_the_run_words_not_its_exit_code_is_what_names_a_failed_check(self):
+        # `vouch run` exits 0 for a FAIL verdict: the repair brief must still call the check failed
+        out = run_scenario(scenario("f11", verdicts={"1:precision": "FAIL"}, writeReports=True))
+        run_exit = subprocess.run([str(VOUCH), "verify", "/nonexistent"], capture_output=True, text=True).returncode
+        self.assertNotEqual(run_exit, 0)
+        self.assertIn("- precision failed: apply", brief_of(out, "repair-r1"))
+
+    def test_exact_bytes_survive_fast_all_three_checks_fail_then_a_diff_round_passes_them_all_against_the_final_sha(self):
+        out = run_scenario(scenario("f12", verdicts={"1:recall": "FAIL", "1:precision": "FAIL", "1:facts": "FAIL"}, repair_lines={1: 3}))
+        self.assertEqual((out["result"]["passed"], out["result"]["rounds"], paths(out)), (True, 2, ["full", "diff-one"]))
+        final = checks_for_final_bytes(out)
+        self.assertEqual(len(final), 3)
+        self.assertTrue(all(x["passed"] for x in final))
+        first = next(x for x in out["records"] if x["t"] == "content")["fp"]
+        self.assertNotEqual(first, out["finalSha"])
+        self.assertEqual(sum(1 for x in out["records"] if x["t"] == "check" and x["fp"] == first), 3)  # round 1's records stay against the old bytes
+        self.assertEqual(out["finalVerify"], 0)
+        # a facts FAIL in the diff round never passes, and a missing verdict never passes either
+        out = run_scenario(scenario("f12b", {"maxRounds": 2}, verdicts={"1:recall": "FAIL", "2:facts": "FAIL"}))
+        self.assertEqual((out["result"]["outcome"], out["result"]["passed"]), ("max-rounds", False))
+        self.assertNotEqual(out["finalVerify"], 0)
+        out = run_scenario(scenario("f12c", verdicts={"1:recall": "FAIL", "2:recall": "MISSING", "2:precision": "MISSING", "2:facts": "MISSING"}))
+        self.assertEqual((out["result"]["outcome"], out["result"]["passed"]), ("no-verdicts", False))
+
+    def test_the_log_rows_carry_fast_and_the_end_row_carries_the_fingerprint_that_joins_vouch_jsonl(self):
+        out = run_scenario(scenario("f13", verdicts={"1:recall": "FAIL"}, repair_lines={1: 2}))
+        for stage in ("start", "round", "end"):
+            self.assertTrue(all(r["fast"] is True for r in out["rows"] if r["stage"] == stage), stage)
+        end = next(r for r in out["rows"] if r["stage"] == "end")
+        self.assertEqual(end["fp"], out["finalSha"][:12])
+        out = run_scenario(scenario("f13b", {"maxRounds": 1, "fast": False}, verdicts={"1:recall": "FAIL"}))
+        end = next(r for r in out["rows"] if r["stage"] == "end")
+        self.assertEqual((end["outcome"], end["fast"], end["fp"]), ("max-rounds", False, out["finalSha"][:12]))
+        self.assertTrue(all(r["fast"] is False for r in out["rows"] if r["stage"] in ("start", "round")))
+        out = run_scenario(scenario("f13c", {"writer": ""}))  # an early refusal records no bytes, so no fp
+        end = next(r for r in out["rows"] if r["stage"] == "end")
+        self.assertEqual(end["outcome"], "refused-no-writer")
+        self.assertNotIn("fp", end)
+        self.assertIs(end["fast"], True)
+
+    def test_the_departure_from_checks_md_is_written_down_and_checks_md_itself_is_untouched(self):
+        self.assertIn("DEVIATION from references/checks.md", WF.read_text(encoding="utf-8"))
+        self.assertIn("the three read the whole repaired report again", CHECKS_MD.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
