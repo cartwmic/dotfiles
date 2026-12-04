@@ -5,13 +5,15 @@
     vouch-bench.py stage CORPUS.json --root DIR [--batch B]  copy each document into its own fresh directory
     vouch-bench.py run BATCH --root DIR [--shadow]           start one `vouch` workflow per staged document, 3 at a time, and wait
     vouch-bench.py shadow-stage BATCH --root DIR             stage the final bytes of each fast-passed document as batch BATCH-shadow
-    vouch-bench.py report BATCH [--shadow]                   the gate: pass rate within 2 rounds and median runtime, joined to vouch.jsonl
+    vouch-bench.py report BATCH [--shadow] [--root DIR]        the gate: pass rate within 2 rounds and median runtime, joined to vouch.jsonl
 
 Corpus: a JSON list of {"name", "source", "project", "instructions", "contextPaths"}; `source` must be the writer's first-submission bytes
 (a run's `outDir/r1/<file>`), never a version that already passed. A fresh directory per document means an earlier `.vouch` record cannot
 decide a result. `run` starts `t3 workflow start vouch` with level sign-off, maxRounds 2 and fast true, so "passes within 2 rounds" is the
 runtime's own stop condition. `shadow-stage` (after a batch) copies the FINAL bytes of each fast-passed document into batch BATCH-shadow, and `run BATCH-shadow --shadow`
-runs them with fast false and maxRounds 1 (named vouch-bench-BATCH-sNN): three full readers on the exact bytes that passed. The escape rate is the share of fast passes that the shadow run does not pass.
+runs them with fast false and maxRounds 1 (named vouch-bench-BATCH-sNN): three full readers on the exact bytes that passed. `shadow_not_passed_rate` is the share of fast passes that the shadow run does not pass. It is an UPPER BOUND on escapes, not the escape rate: the shadow readers use the original
+prompts (no drift rule) and read hours after the document's snapshot, so a drift finding fails them too. `report --shadow` lists each shadow run's reports so a real escape (a wrong count,
+verdict or fact) can be told from drift by reading them.
 
 The gate (the Owner Intent): at least 90% of runs pass within 2 rounds and the median runtime is under 15 minutes, over at least 10 runs;
 fewer than 10 runs is "unproven". A pass counts only when it joins a vouch.jsonl `verify` row (outcome pass, exit 0, same file name and fp) made inside
@@ -127,24 +129,33 @@ def analyze_session(rows):
 
 
 BUCKETS = (
-    ("drift", re.compile(r"after the snapshot|since the snapshot|has since|now open|now merged|moved after|drift", re.I)),
-    ("pre-existing", re.compile(r"does not exist|never (was|existed)|was never|already wrong|missed|not in the source|no such", re.I)),
+    ("drift", re.compile(r"snapshot|out of date|mtime|has since|now open|now merged|moved after|drift", re.I)),
+    ("pre-existing", re.compile(r"has no step|does not exist|never (was|existed)|round 1'?s? (copy|file|text)|is not done|still waiting|already wrong|not in the source|no such", re.I)),
     ("nit", re.compile(r"typo|wording|phrasing|style|formatting|capitali[sz]", re.I)),
 )
 
 
 def bucket(item):
-    """A keyword guess at what a round-2+ repair item is: drift, an error round 1 missed, a nit, or a defect in the repaired text. Spot-check by hand."""
+    """A keyword guess at what a round-2+ repair item is: drift, an error round 1 missed, or a nit; anything else is "unclassified" (a defect in the repaired text, or a round-1 miss the words do not show). Spot-check by hand."""
     for name, pattern in BUCKETS:
         if pattern.search(item):
             return name
-    return "defect"
+    return "unclassified"
 
 
 def repair_items(markdown):
-    after = re.split(r"^#*\s*Repairs\b.*$", markdown, maxsplit=1, flags=re.I | re.M)
-    body = after[1] if len(after) > 1 else ""
-    return [m.group(1).strip() for m in re.finditer(r"^\s*\d+[.)]\s+(.+)$", body, re.M)]
+    """Each numbered item of the `## Repairs` section, with its continuation lines, up to the next heading (notes after it are not repairs)."""
+    section = re.split(r"^(?:#+\s*)?Repairs\s*:?\s*$", markdown, maxsplit=1, flags=re.I | re.M)
+    if len(section) < 2:
+        return []
+    body = re.split(r"^#+\s", section[1], maxsplit=1, flags=re.M)[0]
+    items = []
+    for line in body.splitlines():
+        if re.match(r"^\d+[.)]\s+", line):
+            items.append(line)
+        elif items and line.strip():
+            items[-1] += "\n" + line
+    return [i.strip() for i in items]
 
 
 def cmd_profile(args):
@@ -377,10 +388,14 @@ def cmd_report(args):
         shadow = run_rows(workflow_rows, r"vouch-bench-%s-s\d+" % re.escape(args.batch))
         fast_passed = [r for r in main if joined_pass(r, verify_rows) and r.get("rounds", 99) <= 2]
         shadow_passed = {"vouch-bench-%s-%s" % (args.batch, r["run"].rsplit("-s", 1)[1]) for r in shadow if joined_pass(r, verify_rows)}
-        escaped = [r for r in fast_passed if r["run"] not in shadow_passed]
+        not_passed = [r for r in fast_passed if r["run"] not in shadow_passed]
         summary["shadow_runs"] = len(shadow)
-        summary["escape_rate"] = (len(escaped) / len(fast_passed)) if fast_passed else None
-        summary["escape_over_20_percent"] = bool(fast_passed) and len(escaped) / len(fast_passed) > 0.2
+        summary["shadow_not_passed_rate"] = (len(not_passed) / len(fast_passed)) if fast_passed else None
+        summary["shadow_not_passed_over_20_percent"] = bool(fast_passed) and len(not_passed) / len(fast_passed) > 0.2
+        if args.root:  # the reports of each shadow run that did not pass, to read for a real escape
+            summary["shadow_reports_to_read"] = sorted(
+                os.path.join(batch_dir(args.root, args.batch + "-shadow"), r["run"].rsplit("-s", 1)[1], "vouch-out", "r1", "checks") for r in shadow if not joined_pass(r, verify_rows)
+            )
     print(json.dumps(summary, indent=1, sort_keys=True))
     return 0 if summary["gate"] == "pass" else 1
 
@@ -407,6 +422,7 @@ def main(argv):
     p = sub.add_parser("report")
     p.add_argument("batch")
     p.add_argument("--shadow", action="store_true")
+    p.add_argument("--root")
     args = parser.parse_args(argv)
     return {"profile": cmd_profile, "stage": cmd_stage, "run": cmd_run, "shadow-stage": cmd_shadow_stage, "report": cmd_report}[args.cmd](args)
 

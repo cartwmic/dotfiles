@@ -92,13 +92,15 @@ class Profile(unittest.TestCase):
         got = json.loads(out)
         self.assertEqual((code, got["reader_sessions"], got["median_wall_s"], got["median_tool_wait_s"], got["commands"]), (0, 1, 60, 10, {"sha256sum": 1}))
         self.assertEqual(got["tool_wait_share"], 10 / 60)
-        self.assertEqual(got["round2_plus_repair_buckets"], {"pre-existing": 1, "drift": 1, "nit": 1, "defect": 1})  # round 1 items are not counted
+        self.assertEqual(got["round2_plus_repair_buckets"], {"pre-existing": 1, "drift": 1, "nit": 1, "unclassified": 1})  # round 1 items are not counted
 
     def test_bucket_and_repair_items(self):
-        self.assertEqual(bench.bucket("this was missed by round 1"), "pre-existing")
-        self.assertEqual(bench.bucket("Change 5 to 6"), "defect")
+        self.assertEqual(bench.bucket("the report has no step 0"), "pre-existing")
+        self.assertEqual(bench.bucket("Change 5 to 6"), "unclassified")
         self.assertEqual(bench.repair_items("no list here"), [])
-        self.assertEqual(bench.repair_items("## Repairs\n1) a\n2. b\n"), ["a", "b"])
+        self.assertEqual(bench.repair_items("## Repairs\n1) a\n2. b\n"), ["1) a", "2. b"])
+        self.assertEqual(bench.repair_items("## Repairs\n\n1. **Big** title\n   - sub line\n2. next\n\n## Notes (not repairs)\n3. not an item\n"), ["1. **Big** title\n   - sub line", "2. next"])
+        self.assertEqual(bench.bucket("1. **Header**\n   - Line 4: the snapshot is 06:55Z"), "drift")  # the words of the whole item count, not its first line
 
 
 class Gate(unittest.TestCase):
@@ -150,11 +152,12 @@ class Gate(unittest.TestCase):
             try:
                 code, out = call(["report", "z"])
                 self.assertEqual((code, json.loads(out)["gate"], json.loads(out)["runs"]), (0, "pass", 10))
-                code, out = call(["report", "z", "--shadow"])
+                code, out = call(["report", "z", "--shadow", "--root", "/r"])
             finally:
                 del os.environ["WORKFLOWS_LOG"], os.environ["VOUCH_LOG"]
         got = json.loads(out)
-        self.assertEqual((got["shadow_runs"], got["escape_rate"], got["escape_over_20_percent"]), (5, 0.7, True))  # 10 fast passes, only runs 1-3 passed the full read
+        self.assertEqual(got["shadow_reports_to_read"], ["/r/z-shadow/%02d/vouch-out/r1/checks" % n for n in (4, 5)])
+        self.assertEqual((got["shadow_runs"], got["shadow_not_passed_rate"], got["shadow_not_passed_over_20_percent"]), (5, 0.7, True))  # 10 fast passes, only runs 1-3 passed the full read
 
 
 class Stage(unittest.TestCase):

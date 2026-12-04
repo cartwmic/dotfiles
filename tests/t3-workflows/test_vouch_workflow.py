@@ -350,7 +350,11 @@ def brief_of(out, name):
 
 
 def normalise(text):
-    return re.sub(r"/\S*?vouch-wf-\w+", "<ROOT>", text)
+    """The temp root and the seat labels (a models.json change must not break the byte-for-byte test) are replaced by placeholders."""
+    text = re.sub(r"/\S*?vouch-wf-\w+", "<ROOT>", text)
+    for seat in ("builder_small", "builder"):
+        text = text.replace(SEATS[seat]["label"], "<%s label>" % seat)
+    return text
 
 
 FAIL_R1_R2 = {"1:facts": "FAIL", "2:precision": "FAIL"}
@@ -363,9 +367,9 @@ class VouchFast(unittest.TestCase):
     def test_fast_false_writes_the_briefs_main_wrote_before_fast_existed(self):
         out = run_scenario(scenario("golden", {**EXTRA, "fast": False}, verdicts=FAIL_R1_R2, repair_lines={1: 2, 2: 2}))
         for name in ("read-r1-recall", "repair-r1", "read-r2-facts", "read-r3-all"):
-            self.assertEqual(normalise(brief_of(out, name)), GOLDEN[name], name)
+            self.assertEqual(normalise(brief_of(out, name)), normalise(GOLDEN[name]), name)
         out = run_scenario(scenario("golden3", {**EXTRA, "fast": False}, verdicts=FAIL_R1_R2, repair_lines={1: 1, 2: 12}))
-        self.assertEqual(normalise(brief_of(out, "read-r3-recall")), GOLDEN["3:read-r3-recall"])
+        self.assertEqual(normalise(brief_of(out, "read-r3-recall")), normalise(GOLDEN["3:read-r3-recall"]))
         self.assertNotIn("build-context-r1", out["stepNames"])
         self.assertEqual(out["context"], {})
         self.assertEqual(paths(out), ["full", "full", "diff-three"])
@@ -473,6 +477,9 @@ class VouchFast(unittest.TestCase):
         self.assertTrue(out["context"]["02-big.md"].endswith("[TRUNCATED]\n"))
         for refused in (".env", "k.pem", ".git/config", "my-token.txt"):
             self.assertRegex(manifest, re.escape(refused) + r": NOT COPIED")
+        for refused in (".env", "k.pem", ".git/config"):
+            self.assertRegex(manifest, re.escape(refused) + r": NOT COPIED \([^)]*\); do not open it")
+        self.assertRegex(manifest, r"my-token\.txt: NOT COPIED \([^)]*\); it may be real evidence")
         self.assertEqual(sorted(k for k in out["context"] if k != "MANIFEST.md"), ["01-ok.md", "02-big.md"])
         self.assertIn("ctx/absent.md: NOT FOUND", manifest)
         self.assertTrue(out["result"]["passed"])  # a missing path never aborts the run

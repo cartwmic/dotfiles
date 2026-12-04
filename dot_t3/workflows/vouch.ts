@@ -72,6 +72,7 @@ const CONTEXT_FILE_CAP = 40_000;
 const CONTEXT_TOTAL_CAP = 200_000;
 const FULL_FALLBACK_LINES = 60;
 
+// Why a context path is not copied: a key, a secret file or .git must not be opened; a name that only looks secret may be real evidence.
 function refusedContext(p: string): string {
   const parts = p.split(path.sep);
   const b = path.basename(p);
@@ -277,7 +278,11 @@ workflow(
             const why = refusedContext(src);
             if (why) {
               refused += 1;
-              lines.push(`- ${raw}: NOT COPIED (${why}); open it yourself only if you must, and never print a secret.`);
+              lines.push(
+                /token|secret|password/.test(why)
+                  ? `- ${raw}: NOT COPIED (${why}); it may be real evidence, so open the original only if you need it, and never print a secret.`
+                  : `- ${raw}: NOT COPIED (${why}); do not open it.`,
+              );
             } else if (!fs.existsSync(src)) {
               lines.push(`- ${raw}: NOT FOUND when the context was copied.`);
             } else if (!fs.statSync(src).isFile()) {
