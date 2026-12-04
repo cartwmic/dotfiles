@@ -947,7 +947,7 @@ def rollout_rule(walk, ctx):
     if ctx.profile != "personal":
         return None
     for cmd in walk.cmds:
-        if _base(cmd.words[0]) != "kubectl":
+        if _base(cmd.words[0]) not in ("kubectl", "kubectl.sh"):
             continue
         args = cmd.words[1:]
         read = normalise([("kubectl", ""), ("kubectl", "rollout")], args)

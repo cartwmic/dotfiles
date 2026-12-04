@@ -182,6 +182,19 @@ def gh_list(path):
     return comments
 
 
+AGENT_COMMENT_MARKERS = ("<!-- agent-comment -->", "<!-- comment-sync:agent -->", "<!-- merge-gate-review -->")
+
+
+def is_ignored_pr_comment(comment):
+    user = comment.get("user") or {}
+    login = str(user.get("login", ""))
+    user_type = str(user.get("type", "")).lower()
+    if user_type == "bot" or login.endswith("[bot]"):
+        return True
+    body = str(comment.get("body") or "")
+    return any(m in body for m in AGENT_COMMENT_MARKERS)
+
+
 def pr_comments(ref):
     owner, repo, number = PR_REF.fullmatch(ref).groups()
     base = "repos/%s/%s" % (urllib.parse.quote(owner, safe=""), urllib.parse.quote(repo, safe=""))
@@ -191,6 +204,8 @@ def pr_comments(ref):
         for c in gh_list(path):
             if not isinstance(c, dict) or "id" not in c:
                 raise Unreadable("a comment from %s has no id" % path)
+            if is_ignored_pr_comment(c):
+                continue
             found.append({"id": "%s:%s" % (kind, c["id"]), "author": str((c.get("user") or {}).get("login", "?")),
                           "at": str(c.get("created_at", "")), "body": str(c.get("body") or "")})
     return found
@@ -436,14 +451,19 @@ def run(args):
     return 1, "unread", len(comments), len(unread)
 
 
-def branch_pr(directory, timeout):
-    """OWNER/REPO#N of the pull request the folder's branch heads, else None (no branch, a default branch, no pull request, or gh could not say)."""
+def current_branch(directory):
     try:
-        branch = subprocess.run(["git", "-C", directory, "symbolic-ref", "--short", "-q", "HEAD"], capture_output=True, text=True, timeout=3, stdin=subprocess.DEVNULL).stdout.strip()
+        return subprocess.run(["git", "-C", directory, "symbolic-ref", "--short", "-q", "HEAD"], capture_output=True, text=True, timeout=3, stdin=subprocess.DEVNULL).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def branch_pr(directory, timeout, branch=None):
+    """OWNER/REPO#N of the pull request the folder's branch heads, else None (no branch, a default branch, no pull request, or gh could not say)."""
+    if branch is None:
+        branch = current_branch(directory)
+    if not branch or branch in DEFAULT_BRANCHES:
         return None, ""
-    if branch in DEFAULT_BRANCHES:
-        return None, branch
     gh = os.environ.get("COMMENT_SYNC_GH_BIN") or "gh"
     try:
         done = subprocess.run([gh, "pr", "view", "--json", "url", "-q", ".url"], capture_output=True, text=True, timeout=max(timeout, 1), cwd=directory, stdin=subprocess.DEVNULL)
@@ -465,8 +485,10 @@ def check_all(directory, budget):
     targets = sorted((entry.get("targets") or {}).values(), key=lambda t: -t.get("at", 0))
     recent = entry.get("discover") or {}
     found, branch = (None, "")
-    if os.path.isdir(directory) and not any(now - t < DISCOVER_RECHECK for t in recent.values()):
-        found, branch = branch_pr(directory, budget / 2)
+    if os.path.isdir(directory):
+        cur = current_branch(directory)
+        if cur and cur not in DEFAULT_BRANCHES and now - recent.get(cur, 0) >= DISCOVER_RECHECK:
+            found, branch = branch_pr(directory, budget / 2, branch=cur)
     if found:
         entry = watches.setdefault(root, entry)
         entry.setdefault("targets", {})[key_of("pr", found)] = {"kind": "pr", "ref": found, "at": int(now)}

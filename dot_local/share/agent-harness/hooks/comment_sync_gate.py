@@ -115,7 +115,9 @@ def bash_targets(command, cwd):
                     found.append(("gh pr " + gh.verb,) + target)
         elif name == "merge-pr.sh":
             positional = [w for w in cmd.words[1:] if not w.startswith("-")]
-            script_dir = os.path.dirname(os.path.realpath(os.path.expanduser(cmd.words[0])))
+            raw_script = os.path.expanduser(cmd.words[0])
+            resolved_script = raw_script if os.path.isabs(raw_script) else os.path.join(directory, raw_script)
+            script_dir = os.path.dirname(os.path.realpath(resolved_script))
             target = pr_target(None, positional[:1], script_dir, "merge-pr.sh")
             if target:
                 found.append(("merge-pr.sh",) + target)
@@ -124,7 +126,7 @@ def bash_targets(command, cwd):
             target = pr_target(flag_value(cmd.words[1:], "--repo", "-R"), [number] if number else [], directory, "pr-open --edit")
             if target:
                 found.append(("pr-open --edit",) + target)
-        elif name == "plane-page" and "update" in cmd.words[1:]:
+        elif name == "plane-page" and cmd.words[1:2] == ["update"]:
             found.append(("plane-page update",) + plane_page_target(cmd.words[1:]))
     return found
 

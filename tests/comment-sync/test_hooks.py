@@ -113,6 +113,10 @@ class Gate(HookBase):
         merged = self.gate("%s 7" % (scripts / "merge-pr.sh"))
         self.assertEqual(merged.returncode, 2, merged.stderr)
         self.assertIn("octo/repo#7", merged.stderr)
+        rel = self.gate("./scripts/merge-pr.sh 7", cwd=str(scripts.parent))
+        self.assertEqual(rel.returncode, 2, rel.stderr)
+        self.assertIn("octo/repo#7", rel.stderr)
+        self.assertEqual(self.gate("plane-page create --project WORK --name update --file new.md").returncode, 0)
 
     def test_a_plane_page_update_is_blocked_until_the_page_is_recorded_then_edits_block_again(self):
         update = "plane-page update --project WORK %s --file new.md" % PAGE

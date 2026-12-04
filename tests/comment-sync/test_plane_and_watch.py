@@ -344,5 +344,24 @@ class CheckAll(Base):
         self.assertNotIn(SECRET, self.log.read_text())
 
 
+    def test_bot_and_agent_marked_pr_comments_are_ignored(self):
+        self.set_gh(issue=[
+            {"id": 1, "user": {"login": "dependabot[bot]", "type": "Bot"}, "created_at": "t", "body": "bump"},
+            {"id": 2, "user": {"login": "cartwmic", "type": "User"}, "created_at": "t", "body": "Review PASS\n<!-- agent-comment -->"},
+        ])
+        self.assertEqual(self.run_script("check", "--pr", PR).returncode, 0)
+
+    def test_main_turn_does_not_poison_pr_branch_discovery(self):
+        repo = self.dir / "repo-switch"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        self.set_gh(issue=[{"id": 9, "user": {"login": "o"}, "created_at": "t", "body": "owner note"}])
+        self.assertEqual(self.run_script("check-all", "--cwd", str(repo)).returncode, 0)
+        subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "feat/pr-7"], check=True)
+        res = self.run_script("check-all", "--cwd", str(repo), FAKE_GH_PR_URL="https://github.com/octo/repo/pull/7")
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("owner note", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

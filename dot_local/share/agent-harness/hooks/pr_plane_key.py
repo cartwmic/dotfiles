@@ -33,7 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 TOOL = "pr-body-check"
-KEY_LINE = re.compile(r"^\s*Plane:[ \t]*(.*?)[ \t]*$", re.I | re.M)
+KEY_LINE = re.compile(r"^\s*Plane:[ \t]*(.*?)[ \t\r]*$", re.I | re.M)
 KEY = re.compile(r"[A-Za-z][A-Za-z0-9]*-[0-9]+")
 VALUE_FLAGS = {"body-file", "claims-out", "commits-file", "diff-file", "files-file", "head", "pr", "repo", "base", "title", "owner-approved"}
 TIMEOUT = int(os.environ.get("PR_BODY_CHECK_TIMEOUT") or 90)  # seconds for one gh or plane-item call; the tests shorten it

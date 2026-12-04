@@ -401,5 +401,11 @@ class WorkProfile(Gate):
         self.assertIn(".local/share/agent-harness/hooks/pr_plane_key.py", managed("personal"))
 
 
+    def test_crlf_body_with_valid_plane_key_passes(self):
+        result = self.run_shim("--body-file", self.body_file("Summary.\r\n\r\nPlane: AGENT-12\r\n"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("exists AGENT-12", "\n".join(self.lines("plane")))
+
+
 if __name__ == "__main__":
     unittest.main()
