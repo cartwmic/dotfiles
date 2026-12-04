@@ -301,10 +301,16 @@ op_out="$cache_file.out.$$"
 # A signal runs the trap at the first command after a `&`, before the `x_pid=$!` that names what it started. `$!` is already
 # set then, so the handler takes it from there: missing the watchdog leaves a subshell that holds the caller's stdout (dash's
 # saved copy of it) for the whole bound, and missing `op` leaves it running. bang_before tells a new `$!` from an older one.
-bang_before=${!:-}
+# Read $! without ${!:-}: macOS /bin/sh (Bash 3.2) parses ${!...} as indirect expansion and fails with bad substitution.
+set +u
+bang_before=$!
+set -u
 on_caller_kill() {
-	[ -n "$cmd_pid" ] || { [ "${!:-}" != "$bang_before" ] && cmd_pid=$!; } || true
-	[ -n "$watchdog_pid" ] || { [ -n "$cmd_pid" ] && [ "${!:-}" != "$cmd_pid" ] && watchdog_pid=$!; } || true
+	set +u
+	cur_bang=$!
+	set -u
+	[ -n "$cmd_pid" ] || { [ "$cur_bang" != "$bang_before" ] && cmd_pid=$cur_bang; } || true
+	[ -n "$watchdog_pid" ] || { [ -n "$cmd_pid" ] && [ "$cur_bang" != "$cmd_pid" ] && watchdog_pid=$cur_bang; } || true
 	[ -n "$cmd_pid" ] && kill -9 "$cmd_pid" 2>/dev/null || true
 	[ -n "$watchdog_pid" ] && kill "$watchdog_pid" 2>/dev/null || true
 	rm -f "$op_out"
