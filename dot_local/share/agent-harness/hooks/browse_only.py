@@ -103,7 +103,7 @@ WRAPPERS = {
     "doas": ({"-u", "-C"}, 0),
     "command": (set(), 0), "exec": ({"-a"}, 0), "nohup": (set(), 0), "builtin": (set(), 0),
     "nice": ({"-n", "--adjustment"}, 0), "ionice": ({"-c", "-n", "-p"}, 0),
-    "time": ({"-f", "-o", "-p"}, 0), "timeout": ({"-s", "-k", "--signal", "--kill-after"}, 1),
+    "time": ({"-f", "-o"}, 0), "noglob": (set(), 0), "nocorrect": (set(), 0), "timeout": ({"-s", "-k", "--signal", "--kill-after"}, 1),
     "stdbuf": ({"-i", "-o", "-e"}, 0), "setsid": ({"-w", "-c"}, 0),
     "caffeinate": ({"-t", "-w", "-d", "-i", "-s", "-u"}, 0),
     "arch": ({"-arch"}, 0),
@@ -462,6 +462,26 @@ def _match_paren(text, j):
     return j
 
 
+def _expansions(text):
+    """The $( ) and backtick texts inside text, for a body the shell expands (an unquoted here-document, an arithmetic command)."""
+    found, i, n = [], 0, len(text)
+    while i < n:
+        if text.startswith("$(", i):
+            k = _match_paren(text, i + 2)
+            found.append(text[i + 2:k - 1] if k <= n and text[k - 1] == ")" else text[i + 2:k])
+            i = k
+        elif text[i] == "`":
+            k = text.find("`", i + 1)
+            k = n if k < 0 else k
+            found.append(text[i + 1:k])
+            i = k + 1
+        elif text[i] == "\\":
+            i += 2
+        else:
+            i += 1
+    return found
+
+
 def _scan_shell(text):
     """Split shell text into simple commands and nested shell texts.
 
@@ -480,7 +500,10 @@ def _scan_shell(text):
         if word:
             w = "".join(word)
             del word[:]
-            if pending:
+            if pending and pending[0] == "<<<":
+                heredocs.append(w)  # a here-string feeds stdin like a here-document
+                del pending[:]
+            elif pending:
                 redirects.append((pending[0], w))
                 del pending[:]
             else:
@@ -600,14 +623,38 @@ def _scan_shell(text):
             flush_nested(text[i + 2:j - 1] if depth == 0 else text[i + 2:])
             i = j
             continue
+        if c == "<" and text[i:i + 3] == "<<<":
+            end_word()
+            pending.append("<<<")
+            i += 3
+            continue
         if c == "<" and text[i:i + 2] == "<<":
             end_word()
-            m = re.match(r"<<-\s*([A-Za-z0-9_.\-]+)|<<\s*[\x22\x27]?([A-Za-z0-9_.\-]+)", text[i:])
-            if not m:
+            j = i + 2
+            if text[j:j + 1] == "-":
+                j += 1
+            while j < n and text[j] in " \t":
+                j += 1
+            delim, quoted = [], False
+            while j < n and text[j] not in " \t\n;&|<>()":
+                if text[j] == "\\" and j + 1 < n:
+                    quoted = True
+                    delim.append(text[j + 1])
+                    j += 2
+                elif text[j] in QUOTES:
+                    quoted = True
+                    k = text.find(text[j], j + 1)
+                    k = n if k < 0 else k
+                    delim.append(text[j + 1:k])
+                    j = k + 1
+                else:
+                    delim.append(text[j])
+                    j += 1
+            delim = "".join(delim)
+            if not delim:
                 pending.append("<")
                 i += 2
                 continue
-            delim = m.group(1) or m.group(2)
             line_end = text.find("\n", i)
             if line_end < 0:
                 i = n
@@ -624,16 +671,17 @@ def _scan_shell(text):
                     body_end = n
                     break
                 pos = nl + 1
-            heredocs.append(text[body_start:body_end])
+            body = text[body_start:body_end]
+            heredocs.append(body)
+            if not quoted:
+                nested.extend(_expansions(body))  # an unquoted body is expanded: its $( ) and backticks run
             nl = text.find("\n", body_end)
             body_ends[line_end] = n if nl < 0 else nl + 1
-            i += m.end()
-            if i < n and text[i] in "\x22\x27":
-                i += 1  # the closing quote of a quoted delimiter
-            continue  # the rest of the heredoc's line (a pipe into python3 -) is scanned as commands
+            i = j  # the rest of the heredoc's line (a pipe into python3 -) is scanned as commands
+            continue
         if c == "#" and not word and not pending and (i == 0 or text[i - 1] in " \t\n;|&("):
             nl = text.find("\n", i)
-            i = n if nl < 0 else nl + 1
+            i = n if nl < 0 else nl  # the newline still ends the command: the next line is not part of the commented one
             continue
         if c in " \t":
             end_word()
@@ -676,6 +724,16 @@ def _scan_shell(text):
             end_command()
             i += 1
             continue
+        if c == "(" and text[i:i + 2] == "((" and not word and not words and not pending:
+            depth, j = 2, i + 2
+            while j < n and depth:
+                depth += 1 if text[j] == "(" else -1 if text[j] == ")" else 0
+                j += 1
+            inner = text[i + 2:j - 2]
+            if depth == 0 and text[j - 2:j] == "))" and ";" not in inner:
+                nested.extend(_expansions(inner))  # an arithmetic command runs only the substitutions inside it
+                i = j
+                continue
         if c in "()":
             end_word()
             end_command()
@@ -699,6 +757,8 @@ def _resolve_exe(words):
         w = words[i]
         if _ASSIGN.match(w) or w in _SHELL_KEYWORDS:
             i += 1
+        elif w == "repeat":  # zsh: repeat N cmd
+            i += 2
         elif w == "function":  # function NAME { cmd; }
             i += 2
         elif w == "coproc":  # coproc cmd, or coproc NAME { cmd; }
@@ -1061,12 +1121,17 @@ def _decide_shell(text, read_text, home, cwd=None):
     stack = []  # pushd directories, for popd
     for cmd in commands:
         words = [_expand(w, home) for w in cmd["words"]]
-        feeds = [" ".join(words[1:])] + list(cmd["heredocs"])
+        feeds = [" ".join(words[1:])] + words[1:] + list(cmd["heredocs"])
         for _op, target in cmd["redirects"]:
             if _is_live(_in_cwd(_expand(target, home), cwd), home):
                 return _refuse("tamper", target)
         if not words:
             continue
+        for k, w in enumerate(words[:-1]):
+            if w.rsplit("/", 1)[-1] == "env" and words[k + 1] in ("-S", "--split-string") and k + 2 < len(words):
+                r = _decide_shell(words[k + 2], read_text, home, cwd)  # env -S 'cmd args' runs the string
+                if r:
+                    return r
         exe, args, fullword = _resolve_exe(words)
         if exe is None:
             earlier.extend(feeds)
@@ -1081,6 +1146,10 @@ def _decide_shell(text, read_text, home, cwd=None):
             seen.append(cwd)
             earlier.extend(feeds)
             continue
+        if exe == "trap" and args:
+            r = _decide_shell(args[0], read_text, home, cwd)
+            if r:
+                return r
         if exe == "eval":
             r = _decide_shell(" ".join(args), read_text, home, cwd)
             if r:
@@ -1092,11 +1161,16 @@ def _decide_shell(text, read_text, home, cwd=None):
             r = _decide_shell(script_code, read_text, home, cwd)
             if r:
                 return r
-        if exe in SHELLS:
+        if exe in SHELLS or (exe in (".", "source") and args[:1] in (["/dev/stdin"], ["/dev/fd/0"], ["-"])):
             for body in cmd["heredocs"]:
                 r = _decide_shell(body, read_text, home, cwd)
                 if r:
                     return r
+            if (exe not in SHELLS or _reads_stdin(args)) and not any(_SHELL_C_FLAG.fullmatch(a) for a in args):
+                for fed in earlier:  # the shell reads its program from a pipe: echo 'cmd' | sh
+                    r = _decide_shell(fed, read_text, home, cwd)
+                    if r:
+                        return r
             r = _check_shell(exe, args, read_text, home, cwd)
             if r:
                 return r
@@ -1129,8 +1203,13 @@ def _check_shell(exe, args, read_text, home, cwd=None):
     while j < len(args):
         a = args[j]
         if _SHELL_C_FLAG.fullmatch(a):
-            if j + 1 < len(args):
-                return _decide_shell(args[j + 1], read_text, home, cwd)
+            k = j + 1
+            while k < len(args) and args[k].startswith(("-", "+")) and len(args[k]) > 1:
+                k += 2 if args[k] in ("-o", "+o", "-O", "+O") else 1
+                if args[k - 1] == "--":
+                    break
+            if k < len(args):
+                return _decide_shell(args[k], read_text, home, cwd)
             return None
         j += 1
     for a in args:

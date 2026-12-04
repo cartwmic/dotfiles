@@ -2722,5 +2722,154 @@
       "command": "echo $'a\\tb'"
     },
     "expect": "allow"
+  },
+  {
+    "name": "automation-after-trailing-comment",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "npm ci  # install\nnpx playwright test"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "launch-after-trailing-comment",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cd web # the app\nopen -a Safari"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "tamper-after-trailing-comment",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "ls # look\nrm ~/.claude/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "launch-after-quoted-dash-heredoc",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat <<-'EOF'\n\tbody\n\tEOF\nopen -a Safari"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-after-arithmetic-shift",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "(( x = 1 << 2 ))\nopen -a Safari"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-in-unquoted-heredoc-substitution",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat <<EOF\n$(open -a Safari)\nEOF"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-via-here-string-shell",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "bash <<< 'open -a Safari'"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-via-pipe-into-shell",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "echo 'open -a Safari' | sh"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "automation-via-trap",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "trap 'npx playwright test' EXIT"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "launch-bash-c-double-dash",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "bash -c -- 'open -a Safari'"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "debug-port-time-dash-p",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "time -p curl http://127.0.0.1:9333/json/version"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "launch-env-split-string",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "env -S 'open -a Safari'"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-noglob",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "noglob open -a Safari"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "allow-comment-then-ls",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "npm ci  # install\nls"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-quoted-heredoc-body",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat <<'EOF'\nopen -a Safari is how not to do it\nEOF"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-time-dash-p",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "time -p ls"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-trap-cleanup",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "trap 'rm -f /tmp/x' EXIT"
+    },
+    "expect": "allow"
   }
 ]
