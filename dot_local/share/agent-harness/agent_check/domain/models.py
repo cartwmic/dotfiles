@@ -125,6 +125,11 @@ class WatchdogCandidates:
     crashed_runs: int
     trace_errors: int
     details: Tuple[str, ...]
+    # Added with the plane-sync, link-expiry and missed-wake checks. Optional in the input (an older watchdog omits them): absent means 0.
+    plane_sync_failures: int = 0
+    plane_sync_stale: int = 0
+    links_expiring: int = 0
+    missed_wakes: int = 0
 
 
 @dataclass(frozen=True)
@@ -144,6 +149,11 @@ def parse_candidates(obj: object) -> WatchdogCandidates:
         if not isinstance(val, int) or isinstance(val, bool) or val < 0:
             raise ValueError(f"triage: {key} must be a non-negative integer")
         counts[key] = val
+    for key in ("planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes"):
+        val = obj.get(key, 0)
+        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+            raise ValueError(f"triage: {key} must be a non-negative integer")
+        counts[key] = val
     details = obj.get("details", [])
     if not isinstance(details, list) or not all(isinstance(d, str) for d in details):
         raise ValueError("triage: details must be a list of strings")
@@ -153,6 +163,10 @@ def parse_candidates(obj: object) -> WatchdogCandidates:
         crashed_runs=counts["crashedRuns"],
         trace_errors=counts["traceErrors"],
         details=tuple(details),
+        plane_sync_failures=counts["planeSyncFailures"],
+        plane_sync_stale=counts["planeSyncStale"],
+        links_expiring=counts["linksExpiring"],
+        missed_wakes=counts["missedWakes"],
     )
 
 
@@ -165,6 +179,10 @@ def summarize_candidates(c: WatchdogCandidates) -> str:
             (c.workflow_failures, "workflow failures"),
             (c.crashed_runs, "paused or crashed runs"),
             (c.trace_errors, "server trace errors"),
+            (c.plane_sync_failures, "plane-sync sources failing twice in a row"),
+            (c.plane_sync_stale, "stale plane-sync logs"),
+            (c.links_expiring, "T3 links within 5 days of expiry"),
+            (c.missed_wakes, "missed scheduled wakes"),
         )
         if n
     ]

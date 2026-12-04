@@ -1,6 +1,6 @@
 #!/bin/sh
 # Load, reload or unload the Linux qmd-refresh timer (qmd-refresh.timer) when its units or its setting change. Linux only, personal profile only
-# (.chezmoiignore). Same shape as the schedules-check loader (run_onchange_after_91_schedules_check_systemd.sh.tmpl); the macOS twin is
+# (.chezmoiignore). Same shape as the session-cost loader (run_onchange_after_86_session_cost_systemd.sh.tmpl); the macOS twin is
 # run_onchange_after_71_qmd_refresh_launchd.sh.tmpl. The timer runs qmd-refresh-scheduled every qmd.refresh.intervalMinutes (docs/qmd.md "Linux timer").
 # service: {{ include "dot_config/systemd/user/qmd-refresh.service.tmpl" | sha256sum }}
 # timer: {{ include "dot_config/systemd/user/qmd-refresh.timer.tmpl" | sha256sum }}

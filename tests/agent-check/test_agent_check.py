@@ -513,6 +513,33 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertNotIn("DETAIL-BODY", raw)
         self.assertNotIn("sk-or-v1-test-secret-value-12345", raw)
 
+    def test_triage_reads_plane_sync_link_expiry_and_missed_wake_candidates_and_names_them(self):
+        # A watchdog scan that found only these signals must not read as "no signals in the last hour".
+        extra = {"agentCheckErrors": 0, "planeSyncFailures": 1, "planeSyncStale": 1, "linksExpiring": 2, "missedWakes": 3}
+        _StubHandler.requests_seen = []
+        res = self._triage(["plane-sync github failed twice in a row"], extra)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        summary = json.loads(res.stdout)["summary"]
+        for text in ("1 plane-sync sources failing twice in a row", "1 stale plane-sync logs", "2 T3 links within 5 days of expiry", "3 missed scheduled wakes"):
+            self.assertIn(text, summary)
+        self.assertNotIn("no signals", summary)
+        sent = _StubHandler.requests_seen[0]["state"]["text"]
+        self.assertIn("plane-sync sources failing twice in a row: 1", sent)
+        self.assertIn("plane-sync github failed twice in a row", sent)
+        self.assertIn("missed scheduled wakes: 3", sent)
+
+    def test_triage_still_takes_an_older_watchdogs_input_without_the_new_counts(self):
+        res = self._triage(["x"], {"agentCheckErrors": 5})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["summary"].split(" in the last hour")[0], "5 agent-check errors")
+
+    def test_triage_refuses_a_bad_new_count(self):
+        for key in ("planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes"):
+            for bad in (-1, True, "2"):
+                res = self._triage([], {key: bad})
+                self.assertEqual(res.returncode, 2, (key, bad))
+                self.assertEqual(res.stdout, "")
+
     def test_triage_fails_closed_no_verdict_and_a_non_zero_exit_when_anything_goes_wrong(self):
         def assert_closed(res, what, log_outcome):
             self.assertEqual(res.returncode, 2, f"{what}: {res.stdout!r} {res.stderr!r}")

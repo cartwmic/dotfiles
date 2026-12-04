@@ -1,0 +1,94 @@
+# T3 link renewal, the stewards on the pod, and parking coordinatord
+
+Phase 4, Slice 2.3 and Slice 3 (steps 3.1 and 3.2). The shared stewards, the link renewal and the watchdog's new alerts all run as native T3 workflows
+(`dot_t3/workflows/stewards.ts`) on the agent host pod. The coordinator's `schedules check` timer is retired. This page says what runs where, how a link is
+renewed, how to park coordinatord, and what to watch.
+
+## What runs where
+
+| Schedule (`~/.config/agent-harness/schedule-approvals.yaml`) | When | Host | What it does |
+|---|---|---|---|
+| `steward-x-list` | daily 06:00 PT | pod | X list scan for blocklist and bot-phrase candidates (read-only) |
+| `steward-x-list-audit` | Sundays (fires daily 12:00, skips other days) | pod | blocklist audit |
+| `steward-token-efficiency` | daily 08:00 | pod | token and weekly-limit audit; the `burn-daily` reading is added when the limits hub answers |
+| `steward-token-burn-rate` | every 30 min | pod | wakes the scout only when the burn-rate check finds a new gap |
+| `steward-token-lead-upgrade` | hourly | pod | wakes the scout only when the lead-upgrade check flags a lead |
+| `steward-retro` | daily 17:30 (weekly retro Mondays) | pod | retro of recurring mistakes; reads `~/git/retro` |
+| `steward-retro-mistakes-report` | Mondays 07:30 | pod | runs `mistakes-report`, logs the page URL; no model |
+| `steward-retro-token-audit`, `steward-retro-intent-replay` | Mondays 07:00, 08:00 | pod | weekly rerun of the token audit; replay of merged PRs against the intent they cite |
+| `steward-board-grooming` | daily 07:00 | pod | board hygiene |
+| `steward-board-gaps` | every third day (fires daily 07:20) | pod | review gaps |
+| `link-renew-daily` | daily 05:15 | pod | `t3-link-renew --json`: renews every link within 10 days of expiry. No model |
+| `watchdog-hourly` | hourly | omarchy and pod | scans for failures (see below) |
+
+Stewards that share a family share one T3 thread (`steward-retro` family; `steward-board-grooming` family; `steward-x-list` family), so two turns never
+run on one thread at once. Every other steward has its own.
+
+A steward that has a model-free check runs it first (`precheck`): the legacy `burn-check-main.ts` and `lead-upgrade-main.ts` from `~/git/coordinator`
+(run by node, read-only) and `mistakes-report`. A "no" costs no model call. A check that cannot run logs `precheck-failed`, which the watchdog counts as a
+failure. The one optional check (`burn-daily` on `steward-token-efficiency`) logs `precheck-unavailable` and the steward still runs without it.
+
+Every steward task is read-only and tells the scout to run no `coordinator` or `ledger` command (those stop working once coordinatord is parked).
+
+## Renewing links: `t3-link-renew`
+
+`~/.local/bin/t3-link-renew [--check] [--force] [--link NAME] [--json]`. A link lives 30 days. For each link whose `expiresAt` is within 10 days (or unknown, or
+with `--force`) it runs what the coordinator's `renew.ts` ran: `t3 pair` on the pairing side, `t3 environment link <url> --pairing-code <code> --access full-access`
+on the holder side, then reads `t3 environment list --json` again. It is a success only if `expiresAt` moved later. Pairing codes are replaced by `[hidden]` in
+everything it prints or logs. Old pairing sessions are never revoked.
+
+Config, host-local and not in this repo: `~/.config/agent-harness/t3-links.json`:
+
+```json
+{"links": [
+  {"environment": "<environment id>", "link_url": "<url the holder links to>",
+   "holder": "pod", "host_exec": [], "holder_exec": [],
+   "host_timeout_ms": 60000}
+]}
+```
+
+`host_exec` is the command prefix that reaches the pairing side (`["ssh", "omarchy"]`, empty for this machine); `holder_exec` reaches the machine that holds the link.
+Links are unique on (environment, holder). Each run appends rows to `~/.local/state/agent-ops/t3-link-renew.jsonl` (`link`, `outcome`, `forced`, `expires_at`).
+`link-renew-daily` logs `link-renewed:<link>`, `link-not-due` or `link-renew-failed` per link in `workflows.jsonl`.
+
+Seeding `t3-links.json` on the pod is a one-time runtime step after the merge (it holds environment ids and link URLs, which are not committed). Until it exists,
+`link-renew-daily` logs `link-renew-failed: config not found`, the watchdog alerts, and `coordinatord-keeper disable` refuses.
+
+Not covered by the config, on purpose: the work Mac's link (the "AM" link). Pairing on the work Mac needs the owner's confirmation for that action; the watchdog still alerts on that link's expiry.
+
+## What the watchdog now alerts on
+
+All three run inside the hourly scan (`scanCandidates` in `stewards.ts`), count once per fault, and clear when it clears. State is in `~/.local/state/agent-ops/watchdog-alerted.json`.
+
+- Plane sync: a source (`github`, `ticktick`) whose newest real attempt in `~/.local/state/agent-ops/plane-sync.jsonl` shows `consecutive_failures >= 2` (read directly; no copy), or a log
+  whose newest row is older than 6 hours. Only on a host that runs the `plane-sync` timer (its approval row, today `omarchy`).
+- T3 links: any link in `t3 environment list --json` within 5 days of `expiresAt`, whatever `t3-links.json` says. It runs on every host that runs the watchdog.
+- Missed wakes: a schedule approved and enabled on this host with no `workflows.jsonl` row for longer than its period plus slack (daily: 26 h, `every`: 1.5 periods).
+
+Measures and where they are logged: `workflows.jsonl` (every steward, link and watchdog row), `plane-sync.jsonl`, `t3-link-renew.jsonl`, `coordinatord-keeper.jsonl`, and the bridge's `/var/lib/bridge/bridge.jsonl`.
+Course-change thresholds: a plane-sync source at 2 failures in a row, any missed steward wake, any forward failure or dropped #homelab reply.
+
+## Parking coordinatord: `coordinatord-keeper` (pod only)
+
+`coordinatord-keeper disable --reason TEXT`, `enable`, `status [--json]`. State is on the pod's persistent volume, in `~/.local/state/coordinatord-keeper/`:
+
+- `disabled` — the marker, what we want: JSON `{"at", "by", "reason"}`. The keeper writes and removes it.
+- `parked` — the acknowledgement, what is true: written by the coordinatord container's supervisor **after the daemon has exited**, removed **before** it starts the daemon again. The keeper never writes it.
+
+`disable` succeeds only with the marker set, `parked` present and nothing answering on `127.0.0.1:8400`; otherwise it exits 1 (`UNCONFIRMED`) and the marker stays. `enable` removes the marker, then waits for
+the acknowledgement to go and the port to answer. `status` shows both files and the port.
+
+**Ordering rule.** `disable` refuses (exit 2) until `t3-link-renew --force` has renewed every link in `t3-links.json` since that file last changed (a `renewed` row with `forced: true` per link). There is no override. Run it
+once per link, check `t3-link-renew --check`, then park.
+
+**Companion change (cartwmic-homelab-v2, not in this repo).** The coordinatord container's `deployment.yaml` must run a supervisor that follows the contract above: start the daemon only when
+`$HOME/.local/state/coordinatord-keeper/disabled` is absent; when the marker appears, stop the daemon, wait for the process to exit, then write `parked`; when the marker goes, remove `parked`, then start the daemon.
+The container and the t3 container must share `$HOME` (the persistent volume). The watchdog's missed-wake check and the keeper's `status` are the proof the contract holds after rollout.
+
+Rollback for the whole slice: `coordinatord-keeper enable`; revert the PR and run `dotfiles-apply`.
+
+## What the retirement dropped
+
+- `schedules-check.timer` and its service are gone (`91_retire_schedules_check_timer.sh` removes them where they are still installed). Its `coordinator schedules check` has nothing left to check: every approved schedule is a T3 workflow or a systemd timer on the approvals file, and the watchdog's missed-wake rule reads that file.
+- The T3 pin check (`t3_pin_check.py --notify`) ran as that unit's `ExecStopPost`. It has no scheduler now; run `t3_pin_check.py` by hand after a `t3 update`. A scheduled replacement is a follow-up.
+- `lead-upgrade` still reads the coordinator's ledger read-only. After coordinatord is parked the ledger stops moving, so that check goes quiet for new leads; parity is kept, and the check should be retired or rebuilt on T3 data once the ledger is gone.

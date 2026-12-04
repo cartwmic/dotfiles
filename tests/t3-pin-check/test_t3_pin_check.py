@@ -730,12 +730,10 @@ class Notify(Case):
 
 
 class Wiring(unittest.TestCase):
-    def test_the_schedules_check_unit_runs_the_check_after_every_run_whatever_its_result(self):
-        unit = (ROOT / "dot_config/systemd/user/schedules-check.service.tmpl").read_text()
-        line = [l for l in unit.splitlines() if l.startswith("ExecStopPost=")]
-        self.assertEqual(len(line), 1, "ExecStopPost runs after a failed schedules check too; ExecStartPost would be skipped")
-        self.assertIn("t3_pin_check.py --notify", line[0])
-        self.assertNotIn("--open-prs", line[0], "a timer-run check reports; it opens no PR")
+    def test_the_retired_schedules_check_unit_is_gone_and_nothing_else_schedules_the_check(self):
+        # The daily schedules-check unit (which ran the check as its ExecStopPost) was retired with the coordinator's schedules check (2026-12-04).
+        self.assertFalse((ROOT / "dot_config/systemd/user/schedules-check.service.tmpl").exists())
+        self.assertFalse((ROOT / "dot_config/systemd/user/schedules-check.timer").exists())
 
     def test_no_new_timer_or_recurring_job_was_added(self):
         units = sorted(p.name for p in (ROOT / "dot_config/systemd/user").glob("*pin*"))
