@@ -1652,9 +1652,18 @@ for (const st of ['steward-x-list', 'steward-token-efficiency', 'steward-retro',
 }
 const teBrief = run('steward-token-efficiency', {}).calls[0].opts.brief;
 if (!/token/i.test(teBrief) || !/weekly limit/i.test(teBrief)) fail('steward-token-efficiency brief must name tokens and the weekly limit');
-// the Monday retro: the daily brief gains the weekly retro on a Monday only
-const retroBrief = run('steward-retro', {}).calls[0].opts.brief;
-if (/weekly retro/i.test(retroBrief) !== (new Date().getDay() === 1)) fail(`steward-retro adds the weekly retro on Mondays only: ${retroBrief}`);
+// the Monday retro: deterministically exercise both Monday (getDay=1) and non-Monday (getDay=2)
+const origGetDay = Date.prototype.getDay;
+try {
+  Date.prototype.getDay = () => 1;
+  const monBrief = run('steward-retro', {}).calls[0].opts.brief;
+  if (!/weekly retro/i.test(monBrief)) fail(`steward-retro must include weekly retro on Mondays: ${monBrief}`);
+  Date.prototype.getDay = () => 2;
+  const tueBrief = run('steward-retro', {}).calls[0].opts.brief;
+  if (/weekly retro/i.test(tueBrief)) fail(`steward-retro must omit weekly retro on non-Mondays: ${tueBrief}`);
+} finally {
+  Date.prototype.getDay = origGetDay;
+}
 
 // no usable seat file: this steward ends with its own outcome and starts no agent; watchdog-hourly is not touched
 process.env.SEAT_MODELS_PATH = '/nonexistent/models.json';

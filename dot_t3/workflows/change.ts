@@ -49,11 +49,15 @@ async function publishPlanePage(file: string, name: string): Promise<{ url: stri
     if (res.code !== 0) return { url: "", status: `exit-${res.code}` };
     const line = res.stdout.split("\n").map((l) => l.trim()).filter(Boolean).pop() ?? "";
     if (!line) return { url: "", status: "no-url" };
-    const parsed = new URL(line);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { url: "", status: "bad-url" };
+    try {
+      const parsed = new URL(line);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { url: "", status: "bad-url" };
+    } catch {
+      return { url: "", status: "bad-url" };
+    }
     return { url: line, status: "published" };
   } catch {
-    return { url: "", status: "bad-url" };
+    return { url: "", status: "error" };
   }
 }
 
