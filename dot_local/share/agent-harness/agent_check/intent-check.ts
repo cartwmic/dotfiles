@@ -26,10 +26,10 @@ export interface CommandResult {
   stderr: string;
 }
 
-/** Runs a command without blocking the event loop. Never rejects: a failure to start, a timeout and a non-zero exit all come back as a result. */
-export function runCommand(bin: string, args: string[], opts: { timeout: number }): Promise<CommandResult> {
+/** Runs a command without blocking the event loop. Never rejects: a failure to start, a timeout and a non-zero exit all come back as a result. `cwd` runs it in that folder. */
+export function runCommand(bin: string, args: string[], opts: { timeout: number; cwd?: string }): Promise<CommandResult> {
   return new Promise((resolve) => {
-    const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: 4 * 1024 * 1024, ...(opts.cwd ? { cwd: opts.cwd } : {}) }, (err, stdout, stderr) => {
       const code = err ? (typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : null) : 0;
       resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
     });
@@ -102,4 +102,62 @@ export function runAgentCheckIntent(opts: {
       if (dir) await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
     }
   })();
+}
+
+export type Verdict = "pass" | "fail" | "unknown";
+
+/** True when `agent-check intent` refused the plan or diff, including `once`-mode `let-through` on a repeat call. */
+export function isIntentRefusal(res: { outcome: string; detail?: string }): boolean {
+  return res.outcome === "blocked" || (res.outcome === "warn" && res.detail === "let-through");
+}
+
+/**
+ * What a reviewer's reply decided. Only a word that follows the label `verdict` counts (markdown, `*`, `_`, `#`, `>` and a colon or dash are ignored),
+ * so "tests pass ... VERDICT: NEEDS REVISION" is a fail, not a pass. Fenced code blocks and mid-sentence inline code spans are ignored so quoting
+ * `` `VERDICT: FAIL` `` in a passing review does not flip it, while a standalone backtick-wrapped verdict line (`` `VERDICT: PASS` ``) still counts.
+ * PASS is "pass"; FAIL, NEEDS REVISION and GAPS are "fail". A reply with two different labelled verdicts is a "fail", and one with none is "unknown":
+ * every caller treats anything but "pass" as a failure. It reads the whole reply: slice after parsing, never before.
+ */
+export function parseVerdict(text: string): Verdict {
+  const withoutFences = String(text ?? "").replace(/```[\s\S]*?```/g, " ");
+  const cleanedLines = withoutFences.split("\n").map((line) => {
+    const trimmed = line.trim();
+    const standalone = /^`([^`]+)`$/.exec(trimmed);
+    if (standalone) return standalone[1];
+    return line.replace(/`[^`]*`/g, " ");
+  });
+  const flat = cleanedLines.join("\n").replace(/[*_#>]/g, " ");
+  const found = [...flat.matchAll(/\bverdict\b\s*[:\-\u2013\u2014]?\s*(pass|needs\s+revision|fail|gaps)\b/gi)].map((m) => m[1].toLowerCase().replace(/\s+/g, " "));
+  if (found.length === 0) return "unknown";
+  return found.every((v) => v === "pass") ? "pass" : "fail";
+}
+
+export interface CheckinVerdict {
+  /** True only for a labelled PASS, with at least one ask row and no row that is dropped, half-wired or deviated. */
+  pass: boolean;
+  /** How many `ASK | explicit/implicit | status | file:line` rows the reply held. */
+  rows: number;
+  /** How many of those rows were dropped, half-wired or deviated. */
+  gaps: number;
+}
+
+/** Reads a dropped-asks check-in: `VERDICT: PASS|GAPS`, then one row per ask (`ASK | explicit/implicit | status | file:line`). A PASS with a gap row, or with no data rows at all, is not a pass. */
+export function parseCheckin(text: string): CheckinVerdict {
+  const withoutFences = String(text ?? "").replace(/```[\s\S]*?```/g, " ");
+  let rows = 0;
+  let gaps = 0;
+  for (const rawLine of withoutFences.split("\n")) {
+    if ((rawLine.match(/\|/g) ?? []).length < 2) continue;
+    const parts = rawLine.split("|").map((c) => c.trim());
+    if (parts.length > 0 && parts[0] === "") parts.shift();
+    if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
+    if (parts.length < 3) continue;
+    if (parts.every((c) => /^:?-{2,}:?$/.test(c))) continue;
+    const statusCell = parts[2].replace(/[*_`]/g, "").trim().toLowerCase().replace(/\s+/g, " ");
+    const match = /^(done|dropped|half[- ]wired|deviated)$/.exec(statusCell);
+    if (!match) continue;
+    rows += 1;
+    if (match[1] !== "done") gaps += 1;
+  }
+  return { pass: parseVerdict(text) === "pass" && rows > 0 && gaps === 0, rows, gaps };
 }

@@ -1,13 +1,21 @@
-// Native T3 workflow: PR merge gate (M3).
-// Waits for checks, runs deterministic repo/CI check inside step(), asks Michael on shared repos, and merges only when checks pass.
-// When the payload names an `intentFile` that exists, `agent-check intent` (MERGE_GATE_AGENT_CHECK_BIN overrides the binary) compares the PR's changed files
-// with the owner's intent before the merge, and before the owner is asked. Only its refusal stops the merge ("intent-blocked"); an error or a warning is logged and the merge goes on.
-// When the payload names a `planeItem` (PROJECT-SEQ), `plane-item transition` (MERGE_GATE_PLANE_ITEM_BIN overrides the binary) moves it to Done after a successful merge; Plane being down is logged and never changes the merge result.
+// Native T3 workflow: PR merge gate (M3, hardened in Phase 3 slice 1a).
+// A PR merges only if it came through `change` (payload `changeRecord`, the record that run wrote) and passes here: the record's head is the PR's head, every reviewer passed, the dropped-asks check-in passed or was signed off
+// for that head, the owner's intent file (when there is one) is still the vouched file, no owner comment is unread (`comment-sync check`), and `agent-check intent` did not refuse.
+// The gate posts one GitHub commit status, context `merge-gate/passed`, `success` or `failure`, so branch protection can require it, and one dual-reviewer summary comment on the PR.
+// There is no second context: GitHub keeps the latest state per context, so a pass after a failure on the same commit overwrites it. `checksAreClean` ignores every `merge-gate/*` context,
+// and the gate waits for the PR's other checks itself (an async poll, not T3's `pullRequests.wait`), so its own failure never blocks its own rerun.
+// TRUST BOUNDARY: a commit status is accepted from any caller that holds the same `gh` token, and `gh_surface.py` allows `gh api -X POST repos/O/R/statuses/<sha>`. So this lock stops the careless bypass, not a deliberate agent.
+// The change record is an unsigned file and can be forged the same way. The measure: the gate logs the id of every status it posts (`status-posted`); any `merge-gate/*` status on the head that is not in that log is
+// logged as `foreign-status` in workflows.jsonl. Closing it needs a `gh_surface.py` row refusing status and check-run writes, and a GitHub App or token only the gate holds (follow-ups).
+// `agent-check intent` (MERGE_GATE_AGENT_CHECK_BIN overrides the binary) compares the PR's changed files with the owner's intent before the owner is asked. Only its refusal stops the merge ("intent-blocked").
+// MERGE_GATE_VOUCH_BIN and MERGE_GATE_COMMENT_SYNC_BIN override `vouch` and `comment-sync`. MERGE_GATE_POLL_MS, MERGE_GATE_SETTLE_MS and MERGE_GATE_WAIT_MS set the poll interval, how long an empty check list counts as pending, and the longest wait.
+// When the payload names a `planeItem` (PROJECT-SEQ), `plane-item transition` (MERGE_GATE_PLANE_ITEM_BIN overrides the binary) moves it to Done after a successful merge; it retries once, and a second failure returns `merged-plane-failed`, never silence.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { execFileSync } from "node:child_process";
-import { agentCheckBin, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import * as crypto from "node:crypto";
+import * as timers from "node:timers/promises";
+import { agentCheckBin, isIntentRefusal, parseVerdict, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { planeItemBin, transitionPlaneItem } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 
 const { workflow, step, ask, pullRequests } = T3;
@@ -17,6 +25,7 @@ const LOG_PATH = path.join(
   "agent-ops",
   "workflows.jsonl",
 );
+const STATUS_CONTEXT = "merge-gate/passed";
 
 function appendWorkflowLog(entry: Record<string, unknown>): void {
   fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
@@ -27,9 +36,27 @@ function appendWorkflowLog(entry: Record<string, unknown>): void {
   );
 }
 
+/** A check that the gate itself posted: its own status must never count for or against it. */
+export function isGateCheck(c: unknown): boolean {
+  const x = (c ?? {}) as Record<string, unknown>;
+  return String(x.context ?? x.name ?? "").startsWith("merge-gate/");
+}
+
+function isPending(c: Record<string, unknown>): boolean {
+  if ("state" in c && c.state !== undefined) return ["PENDING", "EXPECTED"].includes(String(c.state).toUpperCase());
+  return String(c.status ?? "").toUpperCase() !== "COMPLETED";
+}
+
+/** True when any check other than the gate's own is still running. */
+export function checksPending(rollup: unknown): boolean {
+  if (!Array.isArray(rollup)) return false;
+  return rollup.filter((c) => !isGateCheck(c)).some((c: Record<string, unknown>) => !c || typeof c !== "object" || isPending(c));
+}
+
 export function checksAreClean(rollup: unknown): { ok: boolean; detail: string } {
   if (!Array.isArray(rollup)) return { ok: true, detail: "no-checks" };
-  const bad = rollup.filter((c: Record<string, unknown>) => {
+  const others = rollup.filter((c) => !isGateCheck(c));
+  const bad = others.filter((c: Record<string, unknown>) => {
     if (!c || typeof c !== "object") return true;
     // GitHub StatusContext uses `state` (SUCCESS | FAILURE | ERROR | PENDING | EXPECTED)
     if ("state" in c && c.state !== undefined) {
@@ -44,7 +71,159 @@ export function checksAreClean(rollup: unknown): { ok: boolean; detail: string }
   if (bad.length > 0) {
     return { ok: false, detail: `${bad.length} failing/pending check(s)` };
   }
-  return { ok: true, detail: `${rollup.length} check(s) passed` };
+  return { ok: true, detail: `${others.length} check(s) passed` };
+}
+
+/** What a change record must say for this PR head: pure, so a test can read each rule. Intent-file checks need the disk and `vouch`, and run in the workflow. */
+export function validateChangeRecord(rec: unknown, prHead: string): { ok: boolean; reason: string } {
+  const r = rec as Record<string, any> | null;
+  if (!r || typeof r !== "object" || Array.isArray(r)) return { ok: false, reason: "change record is not an object" };
+  if (r.outcome !== "completed") return { ok: false, reason: `change record outcome is ${JSON.stringify(r.outcome)}, not completed` };
+  if (typeof r.head !== "string" || !/^[0-9a-f]{40}$/i.test(r.head)) return { ok: false, reason: "change record head is not a 40-hex commit" };
+  if (r.head.toLowerCase() !== String(prHead).toLowerCase()) return { ok: false, reason: "change record head is not the PR head: the PR changed since the change run" };
+  if (!Array.isArray(r.reviews) || r.reviews.length === 0) return { ok: false, reason: "change record holds no reviews" };
+  const failed = r.reviews.filter((x: any) => !x || x.verdict !== "pass").map((x: any) => String(x?.name ?? "?"));
+  if (failed.length > 0) return { ok: false, reason: `reviewer(s) did not pass: ${failed.join(", ")}` };
+  const c = r.checkin;
+  if (!c || typeof c !== "object") return { ok: false, reason: "change record has no check-in" };
+  if (!["passed", "signed-off", "not-applicable"].includes(c.state)) return { ok: false, reason: `check-in state is ${JSON.stringify(c.state)}` };
+  if (c.state !== "not-applicable" && String(c.head ?? "").toLowerCase() !== r.head.toLowerCase()) return { ok: false, reason: "check-in covered a different head than the record" };
+  if (c.state === "signed-off" && !String(c.reason ?? "").trim()) return { ok: false, reason: "check-in was signed off with no reason" };
+  if (r.intentOverride && !String(r.intentOverride.reason ?? "").trim()) return { ok: false, reason: "intent override has no reason" };
+  return { ok: true, reason: "record ok" };
+}
+
+function parsePr(url: string): { owner: string; repo: string; number: string } | null {
+  const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)/.exec(url);
+  return m ? { owner: m[1], repo: m[2], number: m[3] } : null;
+}
+
+const sleep = (ms: number) => timers.setTimeout(ms);
+const envMs = (name: string, fallback: number): number => {
+  const n = Number(process.env[name]);
+  return process.env[name] !== undefined && Number.isFinite(n) && n >= 0 ? n : fallback;
+};
+const sha256Text = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
+const vouchBin = () => process.env.MERGE_GATE_VOUCH_BIN || path.join(os.homedir(), ".local/bin/vouch");
+const commentSyncBin = () => process.env.MERGE_GATE_COMMENT_SYNC_BIN || path.join(os.homedir(), ".local/bin/comment-sync");
+
+/** Ids the gate itself logged for `action` (a status or a comment it posted); the log is the only record of what the gate wrote. */
+function loggedIds(action: string, match: (row: Record<string, unknown>) => boolean): Set<string> {
+  const ids = new Set<string>();
+  try {
+    for (const line of fs.readFileSync(LOG_PATH, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const row = JSON.parse(line) as Record<string, unknown>;
+        if (row.action === action && row.id !== undefined && match(row)) ids.add(String(row.id));
+      } catch {
+        // a half-written line
+      }
+    }
+  } catch {
+    // no log yet
+  }
+  return ids;
+}
+
+/** Reads the PR's head commit and state without blocking the event loop. */
+async function readHead(prUrl: string): Promise<{ ok: boolean; head: string; state: string }> {
+  const res = await runCommand("gh", ["pr", "view", prUrl, "--json", "headRefOid,state"], { timeout: 30_000 });
+  try {
+    if (res.code !== 0) return { ok: false, head: "", state: "" };
+    const j = JSON.parse(res.stdout);
+    return { ok: typeof j.headRefOid === "string" && /^[0-9a-f]{40}$/i.test(j.headRefOid), head: String(j.headRefOid ?? ""), state: String(j.state ?? "") };
+  } catch {
+    return { ok: false, head: "", state: "" };
+  }
+}
+
+/**
+ * Posts `merge-gate/passed` on the PR's current head, after re-reading that head and its state in this same call. Success needs the head to be `expectHead`.
+ * Before it posts, it lists the commit's statuses and logs any `merge-gate/*` status whose id the gate never logged as its own (`foreign-status`).
+ * Never throws; a status that was not posted says why.
+ */
+async function postGateStatus(prUrl: string, state: "success" | "failure", description: string, expectHead?: string): Promise<{ posted: boolean; detail: string; head: string }> {
+  const pr = parsePr(prUrl);
+  if (!pr) return { posted: false, detail: "pr url not understood", head: "" };
+  const now = await readHead(prUrl);
+  if (!now.ok) return { posted: false, detail: "head unreadable", head: "" };
+  if (now.state !== "OPEN") return { posted: false, detail: `state=${now.state}`, head: now.head };
+  if (expectHead && now.head.toLowerCase() !== expectHead.toLowerCase()) return { posted: false, detail: "head moved since the record", head: now.head };
+  const base = `repos/${pr.owner}/${pr.repo}`;
+  const listed = await runCommand("gh", ["api", `${base}/commits/${now.head}/statuses?per_page=100`], { timeout: 30_000 });
+  try {
+    if (listed.code !== 0) throw new Error("list failed");
+    const own = loggedIds("status-posted", () => true);
+    for (const s of JSON.parse(listed.stdout) as Array<Record<string, any>>) {
+      if (String(s?.context ?? "").startsWith("merge-gate/") && !own.has(String(s.id))) {
+        appendWorkflowLog({ action: "foreign-status", prUrl, sha: now.head, id: s.id, context: s.context, state: s.state, creator: s.creator?.login ?? "?" });
+      }
+    }
+  } catch {
+    appendWorkflowLog({ action: "status-list-failed", prUrl, sha: now.head });
+  }
+  // GitHub rejects a description over 140 characters or with a line break.
+  const flat = description.replace(/\s+/g, " ").trim().slice(0, 140);
+  const posted = await runCommand(
+    "gh",
+    ["api", "-X", "POST", `${base}/statuses/${now.head}`, "-f", `state=${state}`, "-f", `context=${STATUS_CONTEXT}`, "-f", `description=${flat}`, "-f", `target_url=${prUrl}`],
+    { timeout: 30_000 },
+  );
+  if (posted.code !== 0) return { posted: false, detail: "status post failed", head: now.head };
+  try {
+    appendWorkflowLog({ action: "status-posted", prUrl, sha: now.head, id: JSON.parse(posted.stdout).id, state, context: STATUS_CONTEXT });
+  } catch {
+    appendWorkflowLog({ action: "status-posted", prUrl, sha: now.head, state, context: STATUS_CONTEXT, detail: "no id in the answer" });
+  }
+  return { posted: true, detail: "posted", head: now.head };
+}
+
+/** Waits for every check except the gate's own to finish. An empty list counts as pending for the settle window, because CI registers a moment after a push. */
+async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed" | "timeout" | "error"; detail: string }> {
+  const poll = envMs("MERGE_GATE_POLL_MS", 30_000);
+  const settle = envMs("MERGE_GATE_SETTLE_MS", 60_000);
+  const max = envMs("MERGE_GATE_WAIT_MS", 30 * 60_000);
+  const t0 = Date.now();
+  let failures = 0;
+  for (;;) {
+    const res = await runCommand("gh", ["pr", "view", prUrl, "--json", "state,statusCheckRollup"], { timeout: 30_000 });
+    let parsed: Record<string, any> | null = null;
+    try {
+      parsed = res.code === 0 ? JSON.parse(res.stdout) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!parsed) {
+      if (++failures >= 3) return { state: "error", detail: "gh pr view failed 3 times" };
+    } else {
+      failures = 0;
+      if (parsed.state !== "OPEN") return { state: "closed", detail: `state=${parsed.state}` };
+      const others = Array.isArray(parsed.statusCheckRollup) ? parsed.statusCheckRollup.filter((c: unknown) => !isGateCheck(c)) : [];
+      const settling = others.length === 0 && Date.now() - t0 < settle;
+      if (!checksPending(parsed.statusCheckRollup) && !settling) return { state: "ready", detail: `${others.length} check(s)` };
+    }
+    if (Date.now() - t0 >= max) return { state: "timeout", detail: "checks did not finish" };
+    await sleep(poll);
+  }
+}
+
+function logPlaneDone(payload: { prUrl: string; bar: string }, item: string, res: { ok: boolean; detail: string }, outcome: string, t0: number): void {
+  appendWorkflowLog({ action: "plane-done", prUrl: payload.prUrl, bar: payload.bar, outcome, detail: res.ok ? item : `${item}: ${res.detail}`, duration_ms: Date.now() - t0 });
+}
+
+function reviewComment(rec: Record<string, any>, prUrl: string): string {
+  const lines = [
+    "## merge-gate: dual-reviewer summary",
+    "",
+    `Head: \`${rec.head}\`  Intent sha: \`${rec.intentSha ?? "(none)"}\`  Fix rounds: ${rec.fixRounds ?? 0}`,
+    `Dropped-asks check-in: ${rec.checkin?.state ?? "?"}${rec.checkin?.reason ? ` (${String(rec.checkin.reason).replace(/\s+/g, " ").slice(0, 300)})` : ""}`,
+    ...(rec.intentOverride ? [`Intent gate override by the owner: ${String(rec.intentOverride.reason).replace(/\s+/g, " ").slice(0, 300)}`] : []),
+    "",
+    ...(Array.isArray(rec.reviews) ? rec.reviews.flatMap((x: any) => [`### ${x.name}: ${String(x.verdict).toUpperCase()}`, "", String(x.text ?? "").slice(0, 1500), ""]) : []),
+    `PR: ${prUrl}`,
+  ];
+  return lines.join("\n");
 }
 
 workflow(
@@ -56,6 +235,7 @@ workflow(
       prUrl: Schema.String,
       bar: Schema.Literals(["personal", "shared"]),
       mergeMethod: Schema.optionalKey(Schema.Literals(["squash", "merge", "rebase"])),
+      changeRecord: Schema.optionalKey(Schema.String),
       intentFile: Schema.optionalKey(Schema.String),
       planeItem: Schema.optionalKey(Schema.String),
     }),
@@ -70,45 +250,53 @@ workflow(
     prUrl: string;
     bar: "personal" | "shared";
     mergeMethod?: "squash" | "merge" | "rebase";
+    changeRecord?: string;
     intentFile?: string;
     planeItem?: string;
   }) {
     const prRef = { project: payload.project, url: payload.prUrl };
     const method = payload.mergeMethod ?? "squash";
+    const pr = parsePr(payload.prUrl);
 
-    const standingOpt = yield* pullRequests.wait("wait-checks", prRef, {
-      until: "checks",
-      timeout: "30 minutes",
-    });
+    // A definitive block: log it, post `merge-gate/passed` = failure on the PR's current head (when one can be read), return it. A timeout, a closed PR or a hold post nothing.
+    const blockWith = (key: string, detail: string, outcome?: string) =>
+      Effect.gen(function* () {
+        yield* step(
+          `block-${key}`,
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            appendWorkflowLog({ action: "merge-gate", prUrl: payload.prUrl, bar: payload.bar, outcome: "blocked", detail: `${key}: ${detail}`.slice(0, 300) });
+            const res = yield* Effect.promise(() => postGateStatus(payload.prUrl, "failure", `${key}: ${detail}`));
+            appendWorkflowLog({ action: "status", prUrl: payload.prUrl, state: "failure", posted: res.posted, detail: res.detail });
+            return { ok: true };
+          }),
+        );
+        return { merged: false, outcome: outcome ?? `blocked: ${key}`, prUrl: payload.prUrl };
+      });
 
-    if (Option.isNone(standingOpt)) {
+    // Waits for the PR's other checks itself: T3's pullRequests.wait is not told to ignore this gate's own status, which would make a failure block its own rerun.
+    const waited = yield* step(
+      "wait-checks",
+      { returns: Schema.Struct({ state: Schema.String, detail: Schema.String }) },
+      Effect.gen(function* () {
+        return yield* Effect.promise(() => waitForChecks(payload.prUrl));
+      }),
+    );
+    if (waited.state !== "ready") {
+      const timedOut = waited.state === "timeout";
       yield* step(
-        "log-timeout",
+        timedOut ? "log-timeout" : "log-standing-blocked",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendWorkflowLog({ action: "merge-gate", prUrl: payload.prUrl, bar: payload.bar, outcome: "checks-timeout" });
+          appendWorkflowLog(
+            timedOut
+              ? { action: "merge-gate", prUrl: payload.prUrl, bar: payload.bar, outcome: "checks-timeout" }
+              : { action: "merge-gate", prUrl: payload.prUrl, bar: payload.bar, outcome: "blocked", detail: waited.detail },
+          );
           return { ok: true };
         }),
       );
-      return { merged: false, outcome: "blocked: checks timed out", prUrl: payload.prUrl };
-    }
-
-    const standing = standingOpt.value;
-    if (
-      (standing?.state && standing.state !== "open") ||
-      standing?.checks === "failing" ||
-      standing?.checks === "pending"
-    ) {
-      const reason = `state=${standing?.state ?? "unknown"} checks=${standing?.checks ?? "unknown"}`;
-      yield* step(
-        "log-standing-blocked",
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
-        Effect.gen(function* () {
-          appendWorkflowLog({ action: "merge-gate", prUrl: payload.prUrl, bar: payload.bar, outcome: "blocked", detail: reason });
-          return { ok: true };
-        }),
-      );
-      return { merged: false, outcome: `blocked: ${reason}`, prUrl: payload.prUrl };
+      return { merged: false, outcome: timedOut ? "blocked: checks timed out" : `blocked: ${waited.detail}`, prUrl: payload.prUrl };
     }
 
     const prInfo = yield* step(
@@ -118,62 +306,114 @@ workflow(
           ok: Schema.Boolean,
           title: Schema.String,
           detail: Schema.String,
+          head: Schema.String,
         }),
       },
       Effect.gen(function* () {
-        const pr = yield* pullRequests.read(prRef);
-        const title = String(pr?.title ?? payload.prUrl);
+        const prRead = yield* pullRequests.read(prRef);
+        const title = String(prRead?.title ?? payload.prUrl);
+        const res = yield* Effect.promise(() => runCommand("gh", ["pr", "view", payload.prUrl, "--json", "mergeable,state,statusCheckRollup,headRefOid"], { timeout: 30_000 }));
         try {
-          const out = execFileSync(
-            "gh",
-            ["pr", "view", payload.prUrl, "--json", "mergeable,state,statusCheckRollup"],
-            { encoding: "utf8", timeout: 15_000 },
-          );
-          const parsed = JSON.parse(out);
+          if (res.code !== 0) return { ok: false, title, detail: "gh pr view failed", head: "" };
+          const parsed = JSON.parse(res.stdout);
+          const head = String(parsed.headRefOid ?? "");
           if (parsed.state !== "OPEN") {
-            return { ok: false, title, detail: `state=${parsed.state}` };
+            return { ok: false, title, detail: `state=${parsed.state}`, head };
           }
           if (parsed.mergeable !== "MERGEABLE") {
-            return { ok: false, title, detail: `mergeable=${parsed.mergeable}` };
+            return { ok: false, title, detail: `mergeable=${parsed.mergeable}`, head };
           }
           const chk = checksAreClean(parsed.statusCheckRollup);
           if (!chk.ok) {
-            return { ok: false, title, detail: chk.detail };
+            return { ok: false, title, detail: chk.detail, head };
           }
-          return { ok: true, title, detail: `mergeable; ${chk.detail}` };
+          return { ok: true, title, detail: `mergeable; ${chk.detail}`, head };
         } catch (err) {
-          return { ok: false, title, detail: String(err).slice(0, 200) };
+          return { ok: false, title, detail: String(err).slice(0, 200), head: "" };
         }
       }),
     );
 
     if (!prInfo.ok) {
-      yield* step(
-        "log-blocked",
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
-        Effect.gen(function* () {
-          appendWorkflowLog({
-            action: "merge-gate",
-            prUrl: payload.prUrl,
-            bar: payload.bar,
-            outcome: "blocked",
-            detail: prInfo.detail,
-          });
-          return { ok: true };
-        }),
-      );
-      return { merged: false, outcome: `blocked: ${prInfo.detail}`, prUrl: payload.prUrl };
+      return yield* blockWith("pr-not-ready", prInfo.detail, `blocked: ${prInfo.detail}`);
     }
 
-    // The owner's intent, when the caller gave a file: ask `agent-check intent` before the owner is asked to approve, so a PR that dropped intent is not offered for merge.
-    // The file's existence is read inside the step, so a durable replay after the owner's answer reads the recorded result, not the disk.
-    if (payload.intentFile) {
-      const intentFile = payload.intentFile;
+    // The record `change` wrote: the proof that this PR's head went through intent, dual review and the dropped-asks check-in. No record, or a record for another head, blocks (both bars).
+    // The intent file is read here and checked against the sha the record holds and against `vouch verify` at sign-off, so an edit after the run is caught.
+    const recordFile = payload.changeRecord?.trim() ?? "";
+    const rec = yield* step(
+      "check-record",
+      { returns: Schema.Struct({ ok: Schema.Boolean, reason: Schema.String, json: Schema.String, intentFile: Schema.String }) },
+      Effect.gen(function* () {
+        return yield* Effect.promise(async () => {
+          const fail = (reason: string) => ({ ok: false, reason, json: "", intentFile: "" });
+          if (!recordFile) return fail("no change record: the PR did not come through the change workflow");
+          let record: Record<string, any>;
+          try {
+            record = JSON.parse(await fs.promises.readFile(recordFile, "utf8"));
+          } catch {
+            return fail("change record unreadable");
+          }
+          const valid = validateChangeRecord(record, prInfo.head);
+          if (!valid.ok) return fail(valid.reason);
+          const file = payload.intentFile?.trim() || String(record.intentFile ?? "");
+          if (payload.intentFile?.trim() && !record.intentSha) return fail("an intent file was named but the change record holds no intent digest");
+          if (file || record.intentSha) {
+            if (!file) return fail("change record has an intent digest but no intent file");
+            let text: string;
+            try {
+              text = await fs.promises.readFile(file, "utf8");
+            } catch {
+              return fail(`intent file missing: ${file}`);
+            }
+            if (!record.intentSha || sha256Text(text) !== record.intentSha) return fail("intent file changed since the change run (digest differs from the record)");
+            const v = await runCommand(vouchBin(), ["verify", file], { timeout: 60_000 });
+            if (v.code !== 0 || v.stdout.trim() !== `${file}: passed at level sign-off`) return fail("intent file is not vouched at sign-off");
+          }
+          return { ok: true, reason: "record ok", json: JSON.stringify(record), intentFile: file };
+        });
+      }),
+    );
+    if (!rec.ok) {
+      return yield* blockWith("change-record", rec.reason);
+    }
+    const record = JSON.parse(rec.json) as Record<string, any>;
+
+    // Owner comments: any unread comment on the PR (including ones that arrived after the change run) stops the merge. The gate's own earlier summary comments are acked first, so a rerun never blocks on them.
+    const comments = yield* step(
+      "comment-sync-gate",
+      { returns: Schema.Struct({ code: Schema.Number, detail: Schema.String }) },
+      Effect.gen(function* () {
+        return yield* Effect.promise(async () => {
+          if (!pr) return { code: 3, detail: "pr url not understood" };
+          const target = `${pr.owner}/${pr.repo}#${pr.number}`;
+          const own = [...loggedIds("comment-posted", (r) => r.prUrl === payload.prUrl)].map((id) => `issue:${id}`);
+          if (own.length > 0) {
+            const acked = await runCommand(commentSyncBin(), ["ack", "--pr", target, "--ids", own.join(",")], { timeout: 60_000 });
+            if (acked.code !== 0) appendWorkflowLog({ action: "comment-ack-failed", prUrl: payload.prUrl, exit: acked.code });
+          }
+          const res = await runCommand(commentSyncBin(), ["check", "--pr", target], { timeout: 120_000 });
+          return { code: res.code === null ? 3 : res.code, detail: res.stdout.trim().slice(0, 400) };
+        });
+      }),
+    );
+    if (comments.code === 1) {
+      return yield* blockWith("comments-unread", comments.detail || "unread owner comments");
+    }
+    if (comments.code !== 0) {
+      return yield* blockWith("comment-sync-failed", comments.detail || `comment-sync exit ${comments.code}`);
+    }
+
+    // The owner's intent, when there is a file: ask `agent-check intent` before the owner is asked to approve, so a PR that dropped intent is not offered for merge.
+    // A named file that does not exist blocks (it used to be skipped). The file's existence is read inside the step, so a durable replay reads the recorded result, not the disk.
+    const gateIntentFile = payload.intentFile?.trim() || rec.intentFile;
+    if (gateIntentFile) {
+      const intentFile = gateIntentFile;
       const intent = yield* step(
         "check-intent",
         { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String }) },
         Effect.gen(function* () {
-          if (!fs.existsSync(intentFile)) return { outcome: "skipped", detail: "intent file does not exist" };
+          if (!fs.existsSync(intentFile)) return { outcome: "missing", detail: "intent file does not exist" };
           const t0 = Date.now();
           const res = yield* Effect.promise(async () => {
             try {
@@ -186,7 +426,7 @@ workflow(
                 bin: agentCheckBin(process.env.MERGE_GATE_AGENT_CHECK_BIN),
                 ownerIntent: await fs.promises.readFile(intentFile, "utf8"),
                 delivered,
-                turnKey: `merge-gate:${payload.prUrl}`,
+                turnKey: `merge-gate:${payload.prUrl}:${Date.now()}`,
               });
             } catch {
               return { outcome: "error" as const, detail: "diff stat or intent file unreadable" };
@@ -196,9 +436,43 @@ workflow(
           return { outcome: res.outcome, detail: res.detail };
         }),
       );
-      if (intent.outcome === "blocked") {
-        return { merged: false, outcome: "intent-blocked", prUrl: payload.prUrl };
+      if (intent.outcome === "missing") {
+        return yield* blockWith("intent-file-missing", intent.detail);
       }
+      if (isIntentRefusal(intent)) {
+        return yield* blockWith("intent-blocked", `agent-check refused (${intent.outcome}: ${intent.detail})`, "intent-blocked");
+      }
+    }
+
+    // The dual-reviewer summary on the PR, before the owner is asked. A comment that cannot be posted blocks. It is acked at once, so the next run's comment-sync check does not count it as unread.
+    const posted = yield* step(
+      "post-review-comment",
+      { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+      Effect.gen(function* () {
+        return yield* Effect.promise(async () => {
+          if (!pr) return { ok: false, detail: "pr url not understood" };
+          let dir: string | undefined;
+          try {
+            dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "merge-gate-comment-"));
+            const bodyFile = path.join(dir, "body.md");
+            await fs.promises.writeFile(bodyFile, reviewComment(record, payload.prUrl), "utf8");
+            const res = await runCommand("gh", ["api", "-X", "POST", `repos/${pr.owner}/${pr.repo}/issues/${pr.number}/comments`, "-F", `body=@${bodyFile}`], { timeout: 30_000 });
+            if (res.code !== 0) return { ok: false, detail: "gh could not post the review comment" };
+            const id = JSON.parse(res.stdout).id;
+            appendWorkflowLog({ action: "comment-posted", prUrl: payload.prUrl, id });
+            const acked = await runCommand(commentSyncBin(), ["ack", "--pr", `${pr.owner}/${pr.repo}#${pr.number}`, "--ids", `issue:${id}`], { timeout: 60_000 });
+            if (acked.code !== 0) appendWorkflowLog({ action: "comment-ack-failed", prUrl: payload.prUrl, exit: acked.code });
+            return { ok: true, detail: "posted" };
+          } catch {
+            return { ok: false, detail: "review comment could not be posted" };
+          } finally {
+            if (dir) await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+          }
+        });
+      }),
+    );
+    if (!posted.ok) {
+      return yield* blockWith("review-comment-failed", posted.detail);
     }
 
     if (payload.bar === "shared") {
@@ -224,10 +498,29 @@ workflow(
       }
     }
 
-    yield* step(
-      "merge-pr",
-      { returns: Schema.Struct({ ok: Schema.Boolean }) },
+    // The pass: `merge-gate/passed` = success on the head the record covers, posted only if the PR is still open on that head. Branch protection can now let the merge through.
+    const passed = yield* step(
+      "post-status-success",
+      { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
       Effect.gen(function* () {
+        const res = yield* Effect.promise(() => postGateStatus(payload.prUrl, "success", `change record ok; reviewers passed; check-in ${record.checkin?.state}`, record.head));
+        appendWorkflowLog({ action: "status", prUrl: payload.prUrl, state: "success", posted: res.posted, detail: res.detail });
+        return { ok: res.posted, detail: res.detail };
+      }),
+    );
+    if (!passed.ok) {
+      return yield* blockWith("status-not-posted", passed.detail);
+    }
+
+    const merged = yield* step(
+      "merge-pr",
+      { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+      Effect.gen(function* () {
+        // The head is read again right before the merge: a push since the pass would otherwise merge code nobody reviewed.
+        const now = yield* Effect.promise(() => readHead(payload.prUrl));
+        if (!now.ok || now.head.toLowerCase() !== String(record.head).toLowerCase()) {
+          return { ok: false, detail: "head moved after the pass" };
+        }
         yield* pullRequests.act(prRef, "merge", { mergeMethod: method });
         appendWorkflowLog({
           action: "merge-gate",
@@ -236,14 +529,17 @@ workflow(
           outcome: "merged",
           detail: prInfo.detail,
         });
-        return { ok: true };
+        return { ok: true, detail: "merged" };
       }),
     );
+    if (!merged.ok) {
+      return yield* blockWith("head-moved", merged.detail);
+    }
 
-    // After the merge, in a step of its own so a replay never merges twice and never moves the item twice. Async and fail-open.
+    // After the merge, in steps of their own so a replay never merges twice and never moves the item twice. A failure is retried once; a second failure is returned, never silent.
     const planeItem = payload.planeItem?.trim() ?? "";
     if (planeItem) {
-      yield* step(
+      const first = yield* step(
         "plane-done",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
@@ -251,17 +547,25 @@ workflow(
           const res = yield* Effect.promise(() =>
             transitionPlaneItem(runCommand, { bin: planeItemBin(process.env.MERGE_GATE_PLANE_ITEM_BIN), item: planeItem, state: "Done" }),
           );
-          appendWorkflowLog({
-            action: "plane-done",
-            prUrl: payload.prUrl,
-            bar: payload.bar,
-            outcome: res.ok ? "moved" : "failed",
-            detail: res.ok ? planeItem : `${planeItem}: ${res.detail}`,
-            duration_ms: Date.now() - t0,
-          });
+          logPlaneDone(payload, planeItem, res, res.ok ? "moved" : "retrying", t0);
           return { ok: res.ok };
         }),
       );
+      if (!first.ok) {
+        const second = yield* step(
+          "plane-done-retry",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const t0 = Date.now();
+            const res = yield* Effect.promise(() =>
+              transitionPlaneItem(runCommand, { bin: planeItemBin(process.env.MERGE_GATE_PLANE_ITEM_BIN), item: planeItem, state: "Done" }),
+            );
+            logPlaneDone(payload, planeItem, res, res.ok ? "moved" : "failed", t0);
+            return { ok: res.ok };
+          }),
+        );
+        if (!second.ok) return { merged: true, outcome: "merged-plane-failed", prUrl: payload.prUrl };
+      }
     }
 
     return { merged: true, outcome: "merged", prUrl: payload.prUrl };
