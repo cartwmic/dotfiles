@@ -10,7 +10,7 @@ For each it runs `comment-sync check` on that target. Exit 0 lets the call run. 
 comment-sync or a crash deny it: exit 2 and the reason on stderr (the listing of what is unread, and the `comment-sync ack` to run once it is read). A guarded command
 whose target cannot be named (`gh pr merge` with no number, or a branch name instead of a number) is denied with "name it". An origin that is not on GitHub is not a comment-sync
 target, so it passes. A command that matches nothing above passes untouched, and a crash while reading a command that looks guarded denies; a crash on any other command allows.
-Not covered: `gh api` writes, other hosts' pull requests, and the Antigravity, Codex and Cursor harnesses (Slice 2).
+Not covered: `gh api` writes and other hosts' pull requests. The other harnesses reach this script through hooks/comment_sync_adapter.py (docs/gate-coverage.md, "Comment-sync and the vouch gate on the other harnesses").
 
 Every decision on a guarded command is one JSON line in ~/.local/state/agent-harness/guard.jsonl (AGENT_HARNESS_GUARD_LOG moves it): {ts, action allow|deny, rule comment-sync,
 tool, cwd, matched (the guarded command's name), reason}. Never the command text or a comment.

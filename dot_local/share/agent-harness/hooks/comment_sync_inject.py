@@ -26,7 +26,7 @@ HEADER = ("comment-sync: the owner has written since you last read. Read this be
 
 def log(outcome, started, error=None):
     path = Path(os.environ.get("COMMENT_SYNC_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/comment-sync.jsonl")
-    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "comment_sync_inject", "command": "inject", "outcome": outcome,
+    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "comment_sync_inject", "command": "inject", "outcome": outcome, "delivered_via": os.environ.get("COMMENT_SYNC_VIA") or "claude",
               "duration_ms": round((time.monotonic() - started) * 1000), "error": error}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

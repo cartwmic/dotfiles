@@ -24,6 +24,7 @@
 .pi/agent/extensions/axon-playbook/*.test.*
 .pi/agent/extensions/agent-check/*.test.*
 .pi/agent/extensions/browse-only/*.test.*
+.pi/agent/extensions/comment-sync/*.test.*
 # Source-only instructions for work in the standing-reminder extension tree.
 .pi/agent/extensions/standing-reminder/AGENTS.md
 .local/share/passage-review/__pycache__
@@ -158,6 +159,10 @@ bin/**
 .local/bin/shartifact-publish
 .local/share/agent-harness/hooks/shartifact_vouch.py
 .local/share/agent-harness/hooks/shartifact_vouch_gate.py
+# One adapter that runs both gates (and the comment-sync inject) for Codex, Cursor, Antigravity, Vibe and Pi (docs/gate-coverage.md).
+.local/share/agent-harness/hooks/comment_sync_adapter.py
+# Vibe's hooks file holds the adapter's two hooks, so it is personal only (dot_vibe/modify_hooks.toml.tmpl).
+.vibe/hooks.toml
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -194,6 +199,8 @@ bin/**
 .local/bin/vouch
 .pi/agent/extensions/agent-check
 .pi/agent/extensions/agent-check/**
+.pi/agent/extensions/comment-sync
+.pi/agent/extensions/comment-sync/**
 .local/user_scripts/codex_trust_stop_hook.py
 .t3/workflows
 .t3/workflows/**

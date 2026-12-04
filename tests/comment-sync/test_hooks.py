@@ -187,6 +187,7 @@ class Inject(HookBase):
         self.assertIn(SECRET[:30], out["additionalContext"])
         self.assertIn("comment-sync ack", out["additionalContext"])
         self.assertEqual(self.log_rows()[-1]["outcome"], "injected")
+        self.assertEqual(self.log_rows()[-1]["delivered_via"], "claude", "the Claude hook logs no harness name, so the default names it")
         self.assertNotIn(SECRET, self.log.read_text())
 
     def test_a_pull_request_the_agent_never_checked_is_still_found_from_the_branch(self):

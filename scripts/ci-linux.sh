@@ -78,6 +78,7 @@ node --experimental-strip-types --disable-warning=ExperimentalWarning --test \
   dot_pi/private_agent/extensions/anthropic-stall-retry/index.test.ts \
   dot_pi/private_agent/extensions/axon-playbook/index.test.ts \
   dot_pi/private_agent/extensions/browse-only/index.test.ts \
+  dot_pi/private_agent/extensions/comment-sync/index.test.ts \
   dot_pi/private_agent/extensions/bash-default-timeout/index.test.ts \
   dot_pi/private_agent/extensions/coordinator-helper-gate/index.test.ts \
   dot_pi/private_agent/extensions/hindsight/index.test.ts \

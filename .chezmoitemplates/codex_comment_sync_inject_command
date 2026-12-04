@@ -1,0 +1,1 @@
+command -v python3 >/dev/null 2>&1 || exit 0; a=$HOME/.local/share/agent-harness/hooks/comment_sync_adapter.py; [ -r "$a" ] || exit 0; python3 -I -X pycache_prefix=/var/empty "$a" --harness codex --event inject; exit 0

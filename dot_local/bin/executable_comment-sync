@@ -30,8 +30,8 @@ renamed over the old one, so a crash never leaves half a file. It holds comment 
 Environment (the tests use these): COMMENT_SYNC_GH_BIN (the gh binary), COMMENT_SYNC_SHARTIFACTS_URL (the page's comments URL; the page id is
 added as <url>/<id>/comments, default https://shartifacts.internal.cartwmic.com/api/artifacts), COMMENT_SYNC_WATCHES_PATH, COMMENT_SYNC_LOG (another log file).
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/comment-sync.jsonl: time, command, target, outcome (`clean`, `unread`,
-`acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, duration in milliseconds and, on a failure, the reason. Never a comment's text, author or an
-excerpt (those go to stdout only) and never a token. A failure to write the log never changes the outcome.
+`acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the ids of the unread comments (`unread_ids`, `<target>:<id>`, on `check` and `check-all`) or the acked ones (`acked_ids`, on `ack`), duration in milliseconds and, on a failure, the reason.
+Never a comment's text, author or an excerpt (those go to stdout only) and never a token. The ids are what lets docs/gate-coverage.md's missed-comment query tell a comment that reached the agent from one that did not. A failure to write the log never changes the outcome.
 Exit 0 clean (check) or recorded (ack, watch), 1 unread comments, 2 bad arguments or nothing to ack, 3 the comments could not be read.
 """
 import argparse
@@ -64,6 +64,7 @@ WATCH_MAX = 5  # targets one check-all looks at
 DISCOVER_RECHECK = 300  # seconds before a branch with no pull request is asked about again
 DEFAULT_BUDGET = 8
 CALL_TIMEOUT = 120  # seconds one fetch may take; check-all lowers it to its budget
+LOG_IDS = {}  # comment ids of this run for its log row: unread_ids (`<target>:<id>`) on check and check-all, acked_ids on ack. Ids only, never text.
 DEFAULT_BRANCHES = ("main", "master", "")
 PR_URL = re.compile(r"https?://[^/]+/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)")
 
@@ -379,6 +380,7 @@ def run(args):
             acked = id_list(state, PENDING_PREFIX + key)
             if not acked:
                 raise Usage("nothing to ack on %s: run `comment-sync check` first (or pass --ids)" % key)
+        LOG_IDS["acked_ids"] = sorted("%s:%s" % (key, i) for i in acked)
         state[key] = sorted(seen | acked)
         left = id_list(state, PENDING_PREFIX + key) - acked
         if left:
@@ -396,6 +398,7 @@ def run(args):
     if not unread:
         return 0, "clean", len(comments), 0
     show_unread(key, unread)
+    LOG_IDS["unread_ids"] = sorted("%s:%s" % (key, c["id"]) for c in unread)
     return 1, "unread", len(comments), len(unread)
 
 
@@ -473,6 +476,7 @@ def check_all(directory, budget):
         unread_total += len(unread)
         if unread:
             show_unread(key, unread)
+            LOG_IDS.setdefault("unread_ids", []).extend("%s:%s" % (key, c["id"]) for c in unread)
     for future in late:
         t = futures[future]
         notes.append("comment-sync could not check %s: no answer within %s seconds" % (key_of(t["kind"], t["ref"]), budget))
@@ -493,7 +497,7 @@ def check_all(directory, budget):
 
 def log(args, started, outcome, seen, unread, error):
     log_record({"command": args.command, "target": target_key(args), "outcome": outcome, "seen": seen, "unread": unread,
-                "duration_ms": round((time.monotonic() - started) * 1000), "error": error})
+                "duration_ms": round((time.monotonic() - started) * 1000), "error": error, **LOG_IDS})
 
 
 def log_record(fields):

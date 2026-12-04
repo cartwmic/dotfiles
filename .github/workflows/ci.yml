@@ -102,6 +102,7 @@ jobs:
             tests/plane-page/test_work_isolation.py \
             tests/comment-sync/test_watch.py \
             tests/comment-sync/test_hooks.py \
+            tests/comment-sync/test_adapter.py \
             tests/comment-sync/test_settings.py \
             tests/shartifact-vouch/test_shartifact_vouch.py \
             tests/agent-kill-guard/test_bash_rules.py; do

@@ -3,6 +3,7 @@
 # only the two named below are ours (agent-harness-shell-guard, agent-check-stop; a Stop entry has no matcher group: agy takes {type, command, timeout} directly); every other named hook is kept. A file that is empty is treated as {}. The commands run the adapters beside the
 # shared classifier (~/.local/share/agent-harness/hooks/antigravity_guard.py) and the shared browse-only guard (~/.local/share/agent-harness/hooks/browse_only_antigravity.py, which runs browse_only_hook.py --harness antigravity); agy runs each through `sh -c`, so $HOME expands. T3's antigravity
 # instances link their profile's config/hooks.json to this file (dot_local/user_scripts/executable_antigravity_bridge.py).
+{{- /* The comment-sync and shartifacts vouch adapter (comment_sync_adapter.py --harness antigravity) is a third command of the run_command PreToolUse group, personal only, decided here so any other profile renders none of it. agy has no hook for an MCP call and no way to add context, so the MCP part and the inject do not exist here (a documented gap). */}}
 set -eu
 exec jq -s '
   if length == 0 then {}
@@ -13,6 +14,9 @@ exec jq -s '
       PreToolUse: [{matcher: "run_command", hooks: [
         {type: "command", command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/antigravity_guard.py\"", timeout: 30},
         {type: "command", command: "/usr/bin/python3 -I \"$HOME/.local/share/agent-harness/hooks/browse_only_antigravity.py\"", timeout: 30}
+{{- if eq .profile "personal" }},
+        {type: "command", command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/comment_sync_adapter.py\" --harness antigravity", timeout: 90}
+{{- end }}
       ]}]
     }
   | .["agent-check-stop"] = {
