@@ -131,6 +131,10 @@ interface StewardSpec {
   weekday?: number;
   // Runs only when this workflow has no completed run (healthy, flagged, flag-timeout or flag-answered) in the last N days; otherwise logs `skipped-interval`.
   minDaysSinceLastRun?: number;
+  // Seat from seats/models.json (default "scout"; Monday retro publishing jobs use "lead").
+  seat?: "scout" | "lead";
+  // Per-turn timeout string (default "10 minutes"; longer for multi-PR Monday retro jobs).
+  timeout?: string;
   precheck?: Precheck;
 }
 
@@ -167,7 +171,7 @@ function saveStewardThread(name: string, threadId: string): void {
 }
 
 const REPLY_RULE = "Reply HEALTHY if there is nothing to report, otherwise report only what needs Michael, with exact names and sources.";
-// Every task is a read-only scout's: none of them tells it to run the retired `coordinator` or `ledger` commands (the legacy leads' prompts did; they stop working once coordinatord is parked).
+// Most tasks are read-only scouts; the two Monday retro jobs run on the Lead seat and publish one shartifacts page each. None of them tells a model to run the retired `coordinator` or `ledger` commands (the legacy leads' prompts did; they stop working once coordinatord is parked).
 const SCOUT_RULE = "Read-only: change nothing and run no `coordinator` or `ledger` command.";
 // The Monday retro tasks publish exactly one page on shartifacts (as the legacy retro lead did); everything else stays forbidden.
 const PUBLISH_PAGE_RULE = "Edit no repo or file, open no PR, and run no `coordinator` or `ledger` command; the one page on shartifacts is the only thing you publish.";
@@ -260,6 +264,8 @@ const STEWARDS: StewardSpec[] = [
     trigger: daily("07:00"),
     period: DAILY,
     weekday: 1,
+    seat: "lead",
+    timeout: "20 minutes",
     project: SCRATCH_PROJECT,
     task:
       "Weekly token audit rerun (Mondays): rerun the audit-1116 scripts in ~/.local/share/coordinator-workspace/token-efficiency/audit-1116/ for the 7 days ending now, and post a one-page before/after on shartifacts; put the page link in your reply. " +
@@ -271,6 +277,8 @@ const STEWARDS: StewardSpec[] = [
     trigger: daily("08:00"),
     period: DAILY,
     weekday: 1,
+    seat: "lead",
+    timeout: "60 minutes",
     project: SCRATCH_PROJECT,
     task:
       "Weekly intent replay (Mondays): pick up to 10 PRs merged in the last 7 days that cite asks or touch leads, briefs or permissions. " +
@@ -497,10 +505,11 @@ for (const spec of STEWARDS) {
         { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, scoutJson: Schema.String, label: Schema.String, threadId: Schema.String, monday: Schema.Boolean }) },
         Effect.gen(function* () {
           try {
-            const scout = loadSeatModels().scout;
+            const seatKey = spec.seat ?? "scout";
+            const seatEntry = loadSeatModels()[seatKey];
             const rawId = readStewardThreads()[spec.threadKey];
             const threadId = typeof rawId === "string" ? rawId.trim() : "";
-            return { ok: true, detail: "", scoutJson: JSON.stringify(modelOf(scout)), label: scout.label, threadId, monday: new Date().getDay() === 1 };
+            return { ok: true, detail: "", scoutJson: JSON.stringify(modelOf(seatEntry)), label: seatEntry.label, threadId, monday: new Date().getDay() === 1 };
           } catch (err) {
             const detail = String((err as Error).message ?? err).slice(0, 240);
             appendWorkflowLog(spec.name, "config-failed", detail);
@@ -511,17 +520,19 @@ for (const spec of STEWARDS) {
       if (!loaded.ok) {
         return { outcome: "config-failed", summary: loaded.detail };
       }
-      const scoutModel = JSON.parse(loaded.scoutJson);
-      const brief = `Seat: Scout — ${loaded.label}\n${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
-      const fresh = { project: spec.project, model: scoutModel, title: spec.name, brief, timeout: "10 minutes" };
+      const seatModel = JSON.parse(loaded.scoutJson);
+      const seatTitle = spec.seat === "lead" ? "Lead" : "Scout";
+      const turnTimeout = spec.timeout ?? "10 minutes";
+      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
+      const fresh = { project: spec.project, model: seatModel, title: spec.name, brief, timeout: turnTimeout };
 
       // Continue the saved thread.
-      // - If the turn failed on a live thread (`reused.thread` is attached, e.g. 10-minute timeout or transient provider error),
+      // - If the turn failed on a live thread (`reused.thread` is attached, e.g. turn timeout or transient provider error),
       //   keep the saved threadId, log `turn-failed`, and stop without spawning a second thread.
       // - Only when the thread itself could not be started (`!reused.thread`, e.g. deleted thread) fall back to `run-steward-new-thread`.
       let res: { value?: unknown; thread?: { threadId?: string } } | undefined;
       if (loaded.threadId) {
-        const reused = yield* agent.try("run-steward", { thread: { threadId: loaded.threadId }, brief, timeout: "10 minutes" });
+        const reused = yield* agent.try("run-steward", { thread: { threadId: loaded.threadId }, brief, timeout: turnTimeout });
         if (reused.outcome === "done") {
           res = reused;
         } else if (reused.thread?.threadId) {
