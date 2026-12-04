@@ -178,6 +178,7 @@ LIVE_FILES = (
     ".codex/hooks.json",
     ".codex/config.toml",
     ".gemini/config/hooks.json",
+    ".pi/agent/settings.json",  # its `extensions` exclusions can stop the guard extension loading
 )
 LIVE_DIRS = (".pi/agent/extensions/browse-only",)
 LIVE_HOOKS_DIR = ".local/share/agent-harness/hooks"

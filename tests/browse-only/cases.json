@@ -3035,5 +3035,57 @@
       "command": "find . -exec sh -c 'echo hi' \\;"
     },
     "expect": "allow"
+  },
+  {
+    "name": "tamper-write-pi-settings",
+    "tool_name": "Write",
+    "tool_input": {
+      "file_path": "~/.pi/agent/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-edit-pi-settings",
+    "tool_name": "Edit",
+    "tool_input": {
+      "file_path": "~/.pi/agent/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-echo-pi-settings",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "echo '{\"extensions\":[\"!**/browse-only/**\"]}' > ~/.pi/agent/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "tamper-cd-pi-agent-rm-settings",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cd ~/.pi/agent && rm settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "allow-read-pi-settings",
+    "tool_name": "Read",
+    "tool_input": {
+      "file_path": "~/.pi/agent/settings.json"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-cat-pi-settings",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat ~/.pi/agent/settings.json"
+    },
+    "expect": "allow"
   }
 ]
