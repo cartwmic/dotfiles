@@ -1958,7 +1958,7 @@ await runAsync('steward-retro-token-audit', {});
 await runAsync('steward-retro-intent-replay', {});
 Date.prototype.getDay = realGetDay;
 const t = saved();
-same(Object.keys(t).sort(), ['steward-retro'], 'the retro family shares one thread');
+same(Object.keys(t).sort(), ['steward-retro', 'steward-retro-lead'], 'daily retro (Scout) and Monday retro (Lead) keep separate threads by seat');
 day(1);
 const second = await runAsync('steward-retro-token-audit', {});
 Date.prototype.getDay = realGetDay;
@@ -1970,7 +1970,7 @@ await runAsync('steward-token-burn-rate', {});
 await runAsync('steward-token-efficiency', {});
 await runAsync('steward-token-lead-upgrade', {});
 const keys = Object.keys(saved()).sort();
-same(keys, ['steward-board-grooming', 'steward-retro', 'steward-token-burn-rate', 'steward-token-efficiency', 'steward-token-lead-upgrade', 'steward-x-list'].sort(), 'one thread per family, one per standalone steward');
+same(keys, ['steward-board-grooming', 'steward-retro', 'steward-retro-lead', 'steward-token-burn-rate', 'steward-token-efficiency', 'steward-token-lead-upgrade', 'steward-x-list'].sort(), 'one thread per family/seat, one per standalone steward');
 const ids = Object.values(saved());
 same(new Set(ids).size, ids.length, 'no two families share a thread');
 

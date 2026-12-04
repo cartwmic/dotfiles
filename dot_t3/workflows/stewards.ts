@@ -260,7 +260,7 @@ const STEWARDS: StewardSpec[] = [
   },
   {
     name: "steward-retro-token-audit",
-    threadKey: "steward-retro",
+    threadKey: "steward-retro-lead",
     trigger: daily("07:00"),
     period: DAILY,
     weekday: 1,
@@ -273,7 +273,7 @@ const STEWARDS: StewardSpec[] = [
   },
   {
     name: "steward-retro-intent-replay",
-    threadKey: "steward-retro",
+    threadKey: "steward-retro-lead",
     trigger: daily("08:00"),
     period: DAILY,
     weekday: 1,
