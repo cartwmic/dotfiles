@@ -9,7 +9,7 @@ The rule itself (what a sign-off title is, the marker, the hash binding, `vouch 
   update_artifact   the stored artifact is fetched (a failed fetch denies). The effective title is the new one, else the stored one; the effective content is the call's own, else the stored one.
                     If the effective title is sign-off class and not draft, the effective content must pass the same check. An `edits` call on such an artifact is denied (edits cannot be
                     hash-checked: republish the full content). Calls that add no revision (archiving, `ids`, `share` alone) pass.
-  Bash              a `curl` write (POST, PUT, PATCH, or a body flag) to /api/artifacts or /api/artifacts/<id> is refused: use `shartifact-publish` or the MCP tool. Comments, storage and /api/media are not touched.
+  Bash              a `curl` write (POST, PUT, PATCH, or a body flag) to /api/artifacts or /api/artifacts/<id> is refused: use `shartifact-publish` or the MCP tool. Comments, storage and /api/media are not touched. Not seen: a `python3`, `wget` or `node` script that POSTs there (a known limit, docs/gate-coverage.md).
   mcp__plane__page  only `list`, `retrieve` and `list_workitem_pages` pass (rule `plane-page-deny`): agents publish artifacts only on shartifacts, and Plane is Work Items & Boards only.
                     Existing pages are left alone.
   Write, Edit      a write to the kill-switch file ~/.config/agent-harness/disable-shartifact-vouch is refused (the switch is the operator's; the Bash side is in bash_rules.py).

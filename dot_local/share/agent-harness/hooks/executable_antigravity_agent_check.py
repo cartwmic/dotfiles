@@ -72,8 +72,10 @@ def decide(raw):
     if not text:
         return {}
     session = data.get("conversationId") if isinstance(data.get("conversationId"), str) else ""
-    stdin = json.dumps({"hook_event_name": "Stop", "session_id": session, "last_assistant_message": text,
-                        "stop_hook_active": continuing(data)})
+    payload = {"hook_event_name": "Stop", "session_id": session, "last_assistant_message": text, "stop_hook_active": continuing(data)}
+    if isinstance(data.get("cwd"), str) and data["cwd"]:
+        payload["cwd"] = data["cwd"]  # a relative path in the reply is resolved against it (unvouched-artifact)
+    stdin = json.dumps(payload)
     result = subprocess.run([agent_check_bin(), "stop"], input=stdin, capture_output=True, text=True, timeout=TIMEOUT)
     if result.returncode == 2 and result.stderr.strip():
         return {"decision": "continue", "reason": result.stderr.strip()}

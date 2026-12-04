@@ -113,6 +113,16 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(self.adapter_rows(), [])
         self.assert_reply_in_no_log()
 
+    def test_the_first_workspace_root_is_forwarded_as_cwd_for_relative_paths(self):
+        self.after()
+        out, _ = self.relay("stop", dict(self.stop_payload(), workspace_roots=["/work/repo", "/other"]))
+        self.assertEqual(out, {})
+        (call,) = self.calls()
+        self.assertEqual(call["stdin"]["cwd"], "/work/repo")
+        self.after(conv="c2")
+        self.relay("stop", self.stop_payload(conv="c2"))
+        self.assertNotIn("cwd", self.calls()[-1]["stdin"], "no workspace root, no cwd")
+
     def test_a_pass_is_an_empty_answer(self):
         self.after()
         out, _ = self.relay("stop", self.stop_payload())

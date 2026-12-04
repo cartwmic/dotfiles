@@ -82,7 +82,7 @@ class AntigravityStop(unittest.TestCase):
 
     def test_the_last_model_reply_is_sent_to_agent_check_stop_in_claudes_shape(self):
         self.assertEqual(self.run_hook(self.payload(self.transcript(self.REPLY))), {})
-        self.assertEqual(self.sent(), [{"hook_event_name": "Stop", "session_id": "c-1", "last_assistant_message": "All tests pass.", "stop_hook_active": False}])
+        self.assertEqual(self.sent(), [{"hook_event_name": "Stop", "session_id": "c-1", "last_assistant_message": "All tests pass.", "stop_hook_active": False, "cwd": "/tmp"}])
 
     def test_an_exit_2_refusal_asks_agy_to_continue_with_agent_checks_message(self):
         self.stub(2, "agent-check [unverified-assertion / playbook:x]: flagged: show your work")
