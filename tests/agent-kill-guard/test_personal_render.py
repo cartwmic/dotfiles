@@ -48,7 +48,7 @@ class PersonalRender(unittest.TestCase):
     def test_every_line_of_the_personal_render_is_in_the_work_render(self):
         """The personal render only leaves lines out (the dead rule, its header entry, its flag row, its name in RULES and the count in the first line)."""
         work = set(self.work.splitlines())
-        self.assertEqual([l for l in self.personal.splitlines() if l not in work and not l.startswith(("RULES = (", '"""Twelve refusals'))], [])
+        self.assertEqual([l for l in self.personal.splitlines() if l not in work and not l.startswith(("RULES = (", '"""Thirteen refusals'))], [])
 
 
     # Test files of the rules that are on every profile. Run on the personal render they fail when any of those rules, or a constant they read, is gone from it.

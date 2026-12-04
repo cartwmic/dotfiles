@@ -1,0 +1,474 @@
+{
+ "version": 1,
+ "definition": "actual is the layer that refuses a breach of the rule's main prohibition today, not the layer it was meant for: a rule that only a model reads is 4. should_be is where it ought to be (1 codebase, 2 static analysis, 3 verification, 4 prose, 5 human review). A rule tagged 1-3 names an enforcer, path:line in this repo. Rules in seats/*.md and profile-personal.md carry an inline [tier: ...] tag; AGENTS.md rules and table rows are listed here by the sha256 of their whitespace-normalised text. max_lag is the count of rules whose actual is worse than should_be; it may only fall.",
+ "max_lag": 35,
+ "notes": {
+  "S-SCOUT-01": "The swarm model rows (Gemini 4 Hydrogen workers, Gemini 4 Neon synthesis) and the scout model line are prose. seats/models.json is read by the change, vouch and steward workflows for the seats it names (scout, reviewers, leads), and has no entry for swarm workers or swarm synthesis. should_be 3 is a launch check that the swarm's model is the one the table names.",
+  "T-SEATS-12": "The swarm model rows (Gemini 4 Hydrogen workers, Gemini 4 Neon synthesis) and the scout model line are prose. seats/models.json is read by the change, vouch and steward workflows for the seats it names (scout, reviewers, leads), and has no entry for swarm workers or swarm synthesis. should_be 3 is a launch check that the swarm's model is the one the table names.",
+  "T-SEATS-13": "The swarm model rows (Gemini 4 Hydrogen workers, Gemini 4 Neon synthesis) and the scout model line are prose. seats/models.json is read by the change, vouch and steward workflows for the seats it names (scout, reviewers, leads), and has no entry for swarm workers or swarm synthesis. should_be 3 is a launch check that the swarm's model is the one the table names.",
+  "A-09": "No hook counts words or checks glosses in a final reply; should_be 3 is a Stop hook over the last message (a word count and a ban on bare ids), run after the turn.",
+  "A-15": "AGENTS.md says the coordinator asks the owner directly with the harness's question tool, but .chezmoitemplates/fleet_seat:83 denies AskUserQuestion on seat-coordinator (playbook rule 8c5b8ab2: every ask goes through the ledger). The prose and the Tier 3 deny disagree; the deny is what refuses today and covers only the coordinator. A lead, planner, builder or reviewer is told not to ask; the lead and worker threads' denial lives in the coordinator repo (ask-gate.ts), not here, so this rule is tagged 4."
+ },
+ "rules": [
+  {
+   "id": "T-SEATS-05",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "table-row",
+   "text_sha256": "8de1ef44842f71610461191178a78df8c91189c543c1109f55a90dcf4ea9a7b8",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "T-SEATS-06",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "table-row",
+   "text_sha256": "197f6f037f0827a3a80c2a50ebda581ccdfd013bc1b8e9ad4b5a9258fee842e6",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "T-SEATS-07",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "table-row",
+   "text_sha256": "7f62254f4176779f57065bdff0940efbe90eeba1366f42b34d11e37fcc772b55",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "T-SEATS-08",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "table-row",
+   "text_sha256": "4bf271511518252f1cc93952370d59dbb91b27249413b6bffdd14f12aec4399e",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "T-SEATS-09",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "table-row",
+   "text_sha256": "7e54e482b016778d63068308d0f11a60c634d45958b8827334c5ec6482dced05",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "T-SEATS-10",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "table-row",
+   "text_sha256": "f900a4ee7fc4062698869ad800674671b62d4a33ccb83f2771ed3e3dbef4b6d1",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "T-SEATS-11",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "table-row",
+   "text_sha256": "ee290f6c9a47025cbe0ac5c09a1f1e99323f49c86019d86e57acf9a3e404f5be",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "T-SEATS-12",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "table-row",
+   "text_sha256": "514cff4834771af72a4cea6fffe490b1756cb3ea1aa337442f8d8eff46ed273e",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": "R16"
+  },
+  {
+   "id": "T-SEATS-13",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "table-row",
+   "text_sha256": "323c47709dc68157216e6e711fb3596c43a34ca978f2b539efdafa9110fd96f0",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": "R16"
+  },
+  {
+   "id": "T-BAR-23",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "table-row",
+   "text_sha256": "879975e44228033046dbda8022037b44bcd4526d36d52bb7d334a663bc03bd10",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "T-BAR-24",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "table-row",
+   "text_sha256": "0c17f91da604e29a5071c866131db4ad37d014b8653a32449f8360aa4230169a",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "T-BAR-25",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "table-row",
+   "text_sha256": "4e9c6ff492334a55027d8d200d0efb55800bb39a8741cd0d7de880eb3e853cbb",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-01",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "a80f5d0e2663ff80bce85b9c3d6f5d6c321c0e95c423b764153400be0d5e6457",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-02",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "65d3e191b733e40a85b732b3641bf0855db7b4124f20977a5c97f9034c5e62ec",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-03",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "81aa51fb68d224c1c9741cb75abaa13391cf5221e8e0a3786572c6d9ada49007",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-04",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "item",
+   "text_sha256": "4d44afd6d3e4bb614cb5f00e850038b1fb4efe5538a2db44c10004db71c76790",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-05",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "item",
+   "text_sha256": "89c9a1afc864c0fca611f1d78bc08e5e1d3002ed6e121298a42dc95cc990e362",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-06",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "be0743e320498e44bec796759761c7f4dd7320abd4ec04e2c07f2a6d1a16dfb0",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-07",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "148507526b866f5bc70201b70c8329395f544078bc2b172adfd5cbecec1768a8",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-08",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "b17c5d25d02953a573b2bfa5b684b5e229888d1ec939838c8c8585fd96c1a6f3",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-09",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "d0cf945a26f5d3c11d5d0fac196adbff198c6d38759aababaad5d984ddc2dcdf",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": "L23"
+  },
+  {
+   "id": "A-10",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "2727dc52648b0553bab79821a781ee0f69cc6f6e4fcc2c7b2e6dcba0d40d9eb5",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-11",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "675a2162c5e5b7b08e0091859bd144a8015f69d75b5f641d19a39355c43539b5",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-12",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "4ad69c93a8e8d3da227d053f0c71d9f8043a8e9e379928a0e444643b62a8c865",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-13",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "3c20baecd429e7553b33237626c15b7b8458c315a7b98be4d823763178838e7f",
+   "actual": 3,
+   "should_be": 3,
+   "enforcer": "dot_local/share/agent-harness/hooks/bash_rules.py.tmpl:839",
+   "audit_id": null
+  },
+  {
+   "id": "A-14",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "6bd991f3dd83fbb5f36f2d4f4755d6f98c3d8828653003bde740c6b387aae900",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-15",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "755e4d4fbc7ecf3ee38c67ce773e4beb0820e91ac4cf7dc18845483b5a524cb4",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": "L22"
+  },
+  {
+   "id": "A-16",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "1f357f16810806563a3e5983a4096b214de9f66953c46653576aa15bf58b7f4d",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-17",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "b4e3e14e2f0c15b952c33df85a49ff06a04efc17fa497826ad437eb1d0f87d67",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-18",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "item",
+   "text_sha256": "6847994c8fd6de34094240cf38af886fa28ebc3aaa0a573029fbfead1930cc7a",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-19",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "item",
+   "text_sha256": "d465a62bdf88de28ba06d1a95699ca7d785138025fcff82c97696a6da60f880e",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-20",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "item",
+   "text_sha256": "cc3a0708e4bdfd1dbe99e7b89b772b21fd863d83418be89d53c251ec3db74b76",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-21",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "item",
+   "text_sha256": "da716e876dc81bb2011d49293c07092913d4dedbc45d94eea082e6c567be9690",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-22",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "item",
+   "text_sha256": "549f2b7d44d99336db379b3aec00b5115a6c35bfb511e950a0cd72097ff76e98",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-23",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "79f7a71576705a55693ff4656123288cc7be2f00a9ead941dcbede4c24433198",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-24",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "d426a0ea60d63ad85d5fdf13eac301061daf7ddf8998a922cce0bd9a070d62f5",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-25",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "4de6ffdb9a2c9cdbc3a56eee990a94b7ef119474b0a7255da09c7dbd77fe8259",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-26",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "759fc02ee42618cdd010c20bc1e17e9919a98bae6a1396a82bdad66b370cc167",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-27",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "item",
+   "text_sha256": "c7f8ac2e8cf4e460472a5d0969fdc437a18233b19a7bc923c691a5f65425893c",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-28",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "item",
+   "text_sha256": "fd23e145674b10174fbf1a097755b9c60fbb147748332b8b0990d244e01854cc",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-29",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "item",
+   "text_sha256": "28c633c49691b92848cd53fce927cdee4418236aac8f6aefc40318c116f221ea",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-30",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "be32fe9de4dfea908bb550380a673f47fc3c446fd78c2038a97579901c24df95",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-31",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "paragraph",
+   "text_sha256": "3d982d321a68da8f7c92513d3389f36537836d65e11d94176ed73b380e141458",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-32",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "item",
+   "text_sha256": "ddd8aa915cb62ec6e0ea99bc679f799594ca2040f68d74e54db012ceb7992747",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-33",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "item",
+   "text_sha256": "364297365a3d3f60ec1e0b476b38c5fee1d89721c0e1f285ca19ce0589d1dd9c",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "A-34",
+   "file": "canonical/instructions/AGENTS.md",
+   "kind": "item",
+   "text_sha256": "30bb0aebda24a9c92300b2db500405064c0f4cb88b2996b9cc86514393fc28b9",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  }
+ ]
+}

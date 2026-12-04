@@ -3,9 +3,18 @@
 
     python3 -m unittest discover -s tests/vouch -v
 """
+import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rule_tiers  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 SEATS = REPO / "dot_local/share/agent-harness/seats"
@@ -58,6 +67,176 @@ class SeatRules(unittest.TestCase):
         self.assertTrue(block.startswith('{{- if ne .profile "personal" }}'), block[:60])
         for path in (".local/share/vouch\n", ".local/share/vouch/**", ".local/bin/vouch\n", ".t3/workflows\n", ".t3/workflows/**"):
             self.assertIn(path, block + "\n", f"{path.strip()} must be in the personal-only ignore block")
+
+
+REAL = rule_tiers.REPO
+
+
+class RuleTiers(unittest.TestCase):
+    """Every standing rule carries an `actual` and a `should_be` tier (tests/vouch/rule_tiers.py): the labels are whole, and the numbers the audit asked for are in them."""
+
+    def test_every_rule_is_labelled_and_the_labels_hold_together(self):
+        self.assertEqual(rule_tiers.check(), [])
+
+    def test_the_report_prints_the_matrix_and_every_lagging_rule(self):
+        out = rule_tiers.report()
+        print("\n" + out)
+        rows, problems, sidecar = rule_tiers.records(REAL)
+        self.assertEqual(problems, [])
+        self.assertIn("rules: %d" % len(rows), out)
+        self.assertEqual(out.count("\n  lag  "), len(rule_tiers.lagging(rows)))
+        self.assertEqual(len(rule_tiers.lagging(rows)), sidecar["max_lag"], "lower max_lag in seats/rule-tiers.json when rules improve (and raise nothing)")
+
+    def test_the_audited_rules_are_seeded_below_their_target(self):
+        rows, _, _ = rule_tiers.records(REAL)
+        by_audit = {}
+        for row in rows:
+            if row["audit"]:
+                by_audit.setdefault(row["audit"], []).append(row)
+        self.assertEqual(sorted(by_audit), ["L22", "L23", "R16"])
+        for audit, found in by_audit.items():
+            for row in found:
+                self.assertEqual((row["actual"], row["should"]), (4, 3), "%s %s" % (audit, row["id"]))
+        self.assertEqual(len(by_audit["R16"]), 3, "the scout model line and the two swarm rows of the seat table")
+        self.assertEqual([r["file"] for r in by_audit["L22"] + by_audit["L23"]], ["canonical/instructions/AGENTS.md"] * 2)
+
+    def test_the_log_gets_one_line_per_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "log/rule-tiers.jsonl"
+            env = dict(os.environ, RULE_TIERS_LOG=str(log))
+            for _ in range(2):
+                done = subprocess.run([sys.executable, "-I", str(Path(rule_tiers.__file__)), "report", "--log"], capture_output=True, text=True, env=env, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr)
+            lines = [json.loads(line) for line in log.read_text().splitlines()]
+            rows, _, sidecar = rule_tiers.records(REAL)
+            self.assertEqual([(l["total"], l["lag"]) for l in lines], [(len(rows), sidecar["max_lag"])] * 2)
+            self.assertIn("4>3", lines[0]["matrix"])
+
+    def test_agents_md_is_untouched_by_the_labels_so_the_work_render_is_too(self):
+        self.assertNotIn("[tier:", (REAL / rule_tiers.BASE / "canonical/instructions/AGENTS.md").read_text(encoding="utf-8"))
+        self.assertNotIn("[tier:", (REAL / rule_tiers.BASE / "canonical/instructions/profile-work.md").read_text(encoding="utf-8"))
+
+    def test_the_command_line_check_exits_0_when_whole(self):
+        done = subprocess.run([sys.executable, "-I", str(Path(rule_tiers.__file__)), "check"], capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "rule-tiers: every rule is labelled"))
+
+
+class RuleTiersCatchBreaches(unittest.TestCase):
+    """The check goes red on each way the labels can rot. Each test edits a copy of the real tree and runs the real checker over it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name)
+        base = self.repo / rule_tiers.BASE
+        for name in rule_tiers.INLINE_FILES + rule_tiers.SIDECAR_FILES + (rule_tiers.SIDECAR, "canonical/instructions/profile-work.md"):
+            (base / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(REAL / rule_tiers.BASE / name, base / name)
+        for enforcer in {r["enforcer"].split(":")[0] for r in rule_tiers.records(REAL)[0] if r["enforcer"]}:
+            (self.repo / enforcer).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(REAL / enforcer, self.repo / enforcer)
+        self.base = base
+
+    def edit(self, name, old, new, count=1):
+        path = self.base / name
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(old, text, "the fixture edit needs %r in %s" % (old, name))
+        path.write_text(text.replace(old, new, count), encoding="utf-8")
+
+    def sidecar(self, change):
+        path = self.base / rule_tiers.SIDECAR
+        data = json.loads(path.read_text(encoding="utf-8"))
+        change(data)
+        path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+
+    def problems(self):
+        return rule_tiers.check(self.repo)
+
+    def assertProblem(self, fragment):
+        found = self.problems()
+        self.assertTrue(any(fragment in p for p in found), "%r not in %s" % (fragment, found))
+
+    def test_the_copy_starts_whole(self):
+        self.assertEqual(self.problems(), [])
+
+    def test_a_new_untagged_rule_in_a_seat_file(self):
+        self.edit("seats/builder.md", "- Report exactly what you ran", "- A brand new rule nobody labelled.\n- Report exactly what you ran")
+        self.assertProblem("no tier tag")
+
+    def test_a_new_untagged_paragraph_and_an_unlabelled_table_row(self):
+        self.edit("canonical/instructions/profile-personal.md", "## Bar table", "A new paragraph of rules.\n\n## Bar table")
+        self.edit("canonical/instructions/profile-personal.md", "| Scout | Haiku", "| Spy | Haiku 5.5 xhigh |\n| Scout | Haiku")
+        found = self.problems()
+        self.assertTrue(any("A new paragraph" in p and "no tier tag" in p for p in found), found)
+        self.assertTrue(any("Spy" in p and "no label" in p for p in found), found)
+
+    def test_an_edit_anywhere_in_a_sidecar_rule_orphans_it(self):
+        self.edit("canonical/instructions/AGENTS.md", "Voice. Write simply, concisely, and in plain English. Do not mince words.", "Voice. Write simply, concisely, and in plain English. Mince words.")
+        found = self.problems()
+        self.assertTrue(any("Voice." in p and "no label" in p for p in found), found)
+        self.assertTrue(any("orphaned" in p for p in found), found)
+
+    def test_a_new_rule_in_agents_md_needs_a_sidecar_entry_and_not_an_inline_tag(self):
+        self.edit("canonical/instructions/AGENTS.md", "## The bar", "A new rule for every harness.\n\n## The bar")
+        self.assertProblem("no label")
+        self.edit("canonical/instructions/AGENTS.md", "A new rule for every harness.", "A new rule for every harness. [tier: actual=4 should=4 id=A-99]")
+        self.assertProblem("belongs in the sidecar")
+
+    def test_a_tier_outside_1_to_5(self):
+        self.edit("seats/scout.md", "actual=4 should=4 id=S-SCOUT-04", "actual=6 should=4 id=S-SCOUT-04")
+        self.assertProblem("tiers must be 1-5")
+        self.edit("seats/scout.md", "actual=6 should=4 id=S-SCOUT-04", "actual=four should=4 id=S-SCOUT-04")
+        self.assertProblem("must be numbers")
+
+    def test_a_target_worse_than_today(self):
+        self.edit("seats/scout.md", "actual=4 should=4 id=S-SCOUT-04", "actual=4 should=5 id=S-SCOUT-04")
+        self.assertProblem("the target (should=5) is worse than today (actual=4)")
+
+    def test_a_tier_1_to_3_without_a_real_enforcer(self):
+        self.edit("seats/scout.md", "actual=4 should=4 id=S-SCOUT-04", "actual=3 should=3 id=S-SCOUT-04")
+        self.assertProblem("needs an enforcer")
+        self.edit("seats/scout.md", "actual=3 should=3 id=S-SCOUT-04", "actual=3 should=3 id=S-SCOUT-04 enf=no/such/file.py:3")
+        self.assertProblem("no such file")
+        self.edit("seats/scout.md", "enf=no/such/file.py:3", "enf=dot_local/bin/executable_pr-body-check.tmpl:99999")
+        self.assertProblem("the file has no such line")
+        self.edit("seats/scout.md", "enf=dot_local/bin/executable_pr-body-check.tmpl:99999", "enf=dot_local/bin/executable_pr-body-check.tmpl:110")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_tier_3_enforcer_file_that_is_removed(self):
+        (self.repo / "dot_local/share/agent-harness/hooks/bash_rules.py.tmpl").unlink()
+        self.assertProblem("no such file")
+
+    def test_a_duplicate_id_and_a_bad_id(self):
+        self.edit("seats/scout.md", "id=S-SCOUT-05", "id=S-SCOUT-04")
+        self.assertProblem("id S-SCOUT-04 is used 2 times")
+        self.edit("seats/scout.md", "id=S-SCOUT-06", "id=lowercase")
+        self.assertProblem("must look like")
+
+    def test_the_hydrogen_line_losing_its_audit_label(self):
+        self.edit("seats/scout.md", " audit=R16", "")
+        self.assertProblem("carries audit=R16")
+
+    def test_the_audited_text_moving_away_from_its_label(self):
+        self.edit("canonical/instructions/AGENTS.md", "Replies to me.", "Replies.")
+        found = self.problems()
+        self.assertTrue(any("audit L23: no unit holds 'about 120 words'" in p for p in found), found)
+        self.assertTrue(any("orphaned" in p for p in found), found)
+
+    def test_lag_above_max_lag(self):
+        self.edit("seats/scout.md", "actual=4 should=4 id=S-SCOUT-04", "actual=4 should=3 id=S-SCOUT-04")
+        self.assertProblem("lag is %d, above max_lag %d" % (json.loads((self.base / rule_tiers.SIDECAR).read_text())["max_lag"] + 1, json.loads((self.base / rule_tiers.SIDECAR).read_text())["max_lag"]))
+
+    def test_a_note_for_an_id_nobody_has(self):
+        self.sidecar(lambda d: d["notes"].update({"S-GONE-01": "x"}))
+        self.assertProblem("a note names S-GONE-01")
+
+    def test_a_sidecar_entry_for_text_that_is_gone(self):
+        self.sidecar(lambda d: d["rules"].append({"id": "A-99", "file": "canonical/instructions/AGENTS.md", "kind": "paragraph", "text_sha256": "0" * 64, "actual": 4, "should_be": 4, "enforcer": None, "audit_id": None}))
+        self.assertProblem("A-99 is orphaned")
+
+    def test_a_tag_with_a_stray_token(self):
+        self.edit("seats/scout.md", "id=S-SCOUT-04]", "id=S-SCOUT-04 colour=red]")
+        self.assertProblem("is not one of")
 
 
 if __name__ == "__main__":

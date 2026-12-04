@@ -85,7 +85,7 @@ jobs:
       - name: "CI coverage: fail on a test file that neither CI runs nor scripts/ci-not-run.txt names (scripts/check-ci-coverage.py)"
         run: python3 scripts/check-ci-coverage.py
       # Every command runs even if an earlier one fails, and the step fails at the end naming each failed file, so one red does not hide another.
-      - name: "Fast suites: agent-check, T3 workflows, vouch, seat rules, profile coverage, PR-check shim"
+      - name: "Fast suites: agent-check, T3 workflows, vouch, seat rules, profile coverage, PR-check shim and Plane gate, Plane item, Bash rules"
         run: |
           failed=""
           for t in \
@@ -95,7 +95,14 @@ jobs:
             tests/vouch/test_seat_rules.py \
             tests/profiles/test_coverage.py \
             tests/profiles/test_gate_coverage.py \
-            tests/pr-body-check/test_pr_body_check.py; do
+            tests/pr-body-check/test_pr_body_check.py \
+            tests/pr-body-check/test_plane_gate.py \
+            tests/plane-page/test_plane_item.py \
+            tests/plane-page/test_work_isolation.py \
+            tests/comment-sync/test_plane_and_watch.py \
+            tests/comment-sync/test_hooks.py \
+            tests/comment-sync/test_settings.py \
+            tests/agent-kill-guard/test_bash_rules.py; do
             echo "::group::$t"
             python3 -u "$t" || failed="$failed $t"
             echo "::endgroup::"

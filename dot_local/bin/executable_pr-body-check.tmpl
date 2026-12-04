@@ -25,6 +25,34 @@ if [ -n "${1:-}" ] && [ "${1#-}" = "$1" ]; then
     case "$arg" in --skip-intent-review|--body-file) merge_form=0 ;; esac
   done
 fi
+{{- if eq .profile "personal" }}
+# Personal profile only (this block is rendered by chezmoi on `personal`; the work render holds none of it): the Plane key gate. Every PR body must hold a `Plane: PROJ-N` line naming a work item
+# that exists in the personal Plane, checked with `plane-item exists` by ~/.local/share/agent-harness/hooks/pr_plane_key.py. A script-made pin or release PR (title, branch and files all matching) may
+# carry `Plane: none` or no line, in the forms that name a PR. A missing key, a key Plane does not have and any Plane error is a refusal, never a pass. The gate runs first, before the stack map,
+# public-text and coordinator work, in the merge form and in the --body-file form alike.
+# The profile is also read at run time: a missing, unreadable or other value is a refusal (agent-refuse rule profile-unknown), never a fall back to the work behaviour.
+pbc_profile=$(cat "$HOME/.local/share/agent-harness/hooks/profile" 2>/dev/null) || pbc_profile=
+[ "$pbc_profile" = personal ] || exec agent-refuse pr-body-check profile-unknown 2 "the rendered profile file ~/.local/share/agent-harness/hooks/profile is missing, unreadable or does not say personal: apply the dotfiles (chezmoi renders it); the Plane gate never falls back to a pass"
+pbc_helper="$HOME/.local/share/agent-harness/hooks/pr_plane_key.py"
+[ -f "$pbc_helper" ] || exec agent-refuse pr-body-check helper-missing 127 "$pbc_helper is missing (it ships with the dotfiles on personal): apply them"
+command -v python3 >/dev/null 2>&1 || exec agent-refuse pr-body-check helper-missing 127 "python3 is not on PATH: the Plane gate cannot run"
+# `--body-file -` reads the body from stdin, which the gate and the coordinator check would both need: buffer it in a temp file once and give both the file.
+pbc_tmp=
+trap 'rm -f "$pbc_tmp"' EXIT
+n=$#; prev=
+while [ "$n" -gt 0 ]; do
+  a=$1; shift; n=$((n - 1)); was=$a
+  if [ "$a" = --body-file=- ] || { [ "$a" = - ] && [ "$prev" = --body-file ]; }; then
+    if [ -z "$pbc_tmp" ]; then
+      pbc_tmp=$(mktemp "${TMPDIR:-/tmp}/pr-body-check-stdin.XXXXXX") && cat > "$pbc_tmp" || exec agent-refuse pr-body-check stdin-unreadable 2 "cannot buffer the body read from stdin"
+    fi
+    case "$a" in --body-file=-) a=--body-file=$pbc_tmp ;; *) a=$pbc_tmp ;; esac
+  fi
+  prev=$was
+  set -- "$@" "$a"
+done
+python3 "$pbc_helper" gate "$@" || exit $?
+{{- end }}
 if [ "$merge_form" = 1 ]; then
   case "$1" in cartwmic/dotfiles|dotfiles) stack-map-merge-check "$1" "$2" || exit $? ;; esac
 fi
@@ -50,6 +78,15 @@ fi
 [ -n "$repo" ] || repo="$HOME/git/coordinator"
 script="$repo/scripts/pr-body-check.ts"
 if [ ! -f "$script" ]; then
+{{- if eq .profile "personal" }}
+  # Personal profile only: no coordinator checkout, and COORDINATOR_REPO does not name one (an explicit path that is missing is a misconfiguration and still refuses below). The rules that need only
+  # text or GitHub still run (pr_plane_key.py degraded): raw claim tokens, --claims-out for pr-open, the head's own check runs in the merge form, then the thread check. It says which rules it did not run.
+  if [ -z "${COORDINATOR_REPO:-}" ] && [ ! -d "$repo" ]; then
+    python3 "$pbc_helper" degraded "$@" || exit $?
+    [ "$merge_form" = 1 ] || exit 0
+    exec ci-main-status --threads "$1" "$2"
+  fi
+{{- end }}
   exec agent-refuse pr-body-check script-missing 2 "$script is missing: pull ~/git/coordinator (the check ships there; on the work profile, the coordinator checkout named in ~/.local/share/agent-harness/coordinator-instance) and run again"
 fi
 # `--repo R` with `--body-file` and no `--pr` (what pr-open passes, so the check knows whether the repository is public) is read by a current coordinator checkout. An older one
