@@ -8,5 +8,5 @@ import { dispatchByPiVersion } from "../pi-select.mjs";
 
 dispatchByPiVersion(import.meta.url, {
 	name: "btw-native-session",
-	variants: { "1.1": "patch.pi-1.1.mjs", "1.2": "patch.pi-1.2.mjs", "1.3": "patch.pi-1.3.mjs", "1.4": "patch.pi-1.4.mjs", "1.5": "patch.pi-1.5.mjs", "1.5.1": "patch.pi-1.5.1.mjs", "1.6.0": "patch.pi-1.6.0.mjs" },
+	variants: { "1.1": "patch.pi-1.1.mjs", "1.2": "patch.pi-1.2.mjs", "1.3": "patch.pi-1.3.mjs", "1.4": "patch.pi-1.4.mjs", "1.5": "patch.pi-1.5.mjs", "1.5.1": "patch.pi-1.5.1.mjs", "1.6.0": "patch.pi-1.6.0.mjs", "1.8": "patch.pi-1.8.mjs" },
 });
