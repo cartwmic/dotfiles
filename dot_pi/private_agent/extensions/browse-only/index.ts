@@ -11,8 +11,8 @@ export const HOOK_SCRIPT = join(homedir(), ".local/share/agent-harness/hooks/bro
  * The PreToolUse payload the hook expects, built from a Pi tool_call event, or undefined when this
  * tool is not covered by the guard. Pi names its tools lowercase and paths `path`; the core's rule
  * table speaks Claude names and `file_path`. MCP tools keep their `mcp__server__tool` name so the
- * core can decide them by name. Pi's web_search/web_fetch (the web-search extension) are not a
- * browser and are deliberately not covered.
+ * core can decide them by name. Pi's own browser tools are handed over as `mcp__pi-browser__<tool>`. Pi's web_search/web_fetch
+ * (the web-search extension) are not a browser and are deliberately not covered.
  */
 export function payload(toolName: string, input: unknown): { tool_name: string; tool_input: Record<string, unknown> } | undefined {
 	const input_ = (input ?? {}) as Record<string, unknown>;
@@ -25,6 +25,9 @@ export function payload(toolName: string, input: unknown): { tool_name: string; 
 		return { tool_name: toolName[0].toUpperCase() + toolName.slice(1), tool_input: { file_path: input_.path } };
 	}
 	if (toolName.startsWith("mcp__")) return { tool_name: toolName, tool_input: input_ };
+	// Pi's own browser tools (launch_browser, navigate_browser, evaluate_browser) are not MCP tools. Hand them to the
+	// core under a server name that holds "browser", which its MCP rule refuses; Browse itself arrives as mcp__browse__*.
+	if (/browser/i.test(toolName)) return { tool_name: `mcp__pi-browser__${toolName}`, tool_input: input_ };
 	return undefined;
 }
 

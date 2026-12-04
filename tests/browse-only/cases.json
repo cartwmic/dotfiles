@@ -2434,5 +2434,109 @@
     },
     "expect": "refuse",
     "rule": "tamper"
+  },
+  {
+    "name": "launch-after-then",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "if true; then open -a 'Google Chrome'; fi"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "automation-after-do",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "for i in 1; do npx playwright test; done"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "launch-in-brace-group",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "{ open -a Safari; }"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "debug-port-after-and-brace",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "true && { curl http://127.0.0.1:9333/json/version; }"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "launch-after-bang",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "! open -a Firefox"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "launch-after-while-do",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "while true; do open -a Chromium; done"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "tamper-rm-after-then",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "if true; then rm ~/.claude/settings.json; fi"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "allow-if-then-ls",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "if test -d build; then ls build; fi"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-for-do-rg",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "for f in a b; do rg playwright $f; done"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-brace-group-git",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "{ git status; git diff; }"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-gh-run-list-workflow-flag",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "gh run list -w CI --limit 5"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "launch-gh-run-view-web-short",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "gh run view 123 -w"
+    },
+    "expect": "refuse",
+    "rule": "launch"
   }
 ]

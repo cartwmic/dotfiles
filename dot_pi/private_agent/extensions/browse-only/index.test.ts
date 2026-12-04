@@ -21,6 +21,14 @@ test("Pi tool calls map to the payload the shared core's rule table speaks", () 
 	assert.deepEqual(payload("mcp__browse__browse", { url: "http://x" }), { tool_name: "mcp__browse__browse", tool_input: { url: "http://x" } });
 });
 
+test("Pi's own browser tools reach the hook as a browser MCP server and the real hook refuses them", () => {
+	for (const name of ["launch_browser", "navigate_browser", "evaluate_browser"]) {
+		const mapped = payload(name, { url: "https://example.com" });
+		assert.deepEqual(mapped, { tool_name: `mcp__pi-browser__${name}`, tool_input: { url: "https://example.com" } });
+		assert.ok(refuse(mapped!, REAL), name);
+	}
+});
+
 test("tools the guard does not cover, and malformed input, map to nothing", () => {
 	for (const [name, input] of [["grep", { pattern: "x" }], ["find", { pattern: "x" }], ["ls", { path: "/" }], ["web_search", { query: "x" }], ["web_fetch", { url: "http://x" }], ["bash", {}], ["write", {}]] as const)
 		assert.equal(payload(name, input), undefined, name);

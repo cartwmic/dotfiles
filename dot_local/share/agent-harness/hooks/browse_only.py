@@ -635,12 +635,20 @@ def _scan_shell(text):
     return commands, nested
 
 
+# Reserved words and braces that may stand before a command: `if true; then open -a X; fi`,
+# `for i in 1; do ...; done`, `{ cmd; }`, `! cmd`. The command after one is the program.
+_SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!", "{", "}", "fi", "done"})
+
+
 def _resolve_exe(words):
     """(executable basename, its arguments) after skipping leading assignments and wrappers."""
     i = 0
-    while i < len(words) and _ASSIGN.match(words[i]):
+    while i < len(words) and (_ASSIGN.match(words[i]) or words[i] in _SHELL_KEYWORDS):
         i += 1
     while i < len(words):
+        if words[i] in _SHELL_KEYWORDS:  # `time ! cmd`, `sudo ! cmd` are not shell syntax, but skipping is harmless
+            i += 1
+            continue
         base = words[i].rsplit("/", 1)[-1]
         if base not in WRAPPERS:
             break
@@ -809,7 +817,9 @@ def _check_launch_exe(exe, args, codes, modules, read_text, home):
         positional = [a for a in args if not a.startswith("-")]
         if positional and positional[0] == "browse":
             return _refuse("launch", "gh browse")
-        if "--web" in args or "-w" in args:
+        # `gh run list -w NAME` is --workflow, not --web; everywhere else -w opens the browser.
+        short_w = "-w" in args and positional[:2] != ["run", "list"]
+        if "--web" in args or short_w:
             return _refuse("launch", "gh --web" if "--web" in args else "gh -w")
     if exe == "qlmanage" and any(a == "-p" for a in args) and any(
             a.lower().endswith((".html", ".htm", ".xhtml", ".svg", ".webloc"))
