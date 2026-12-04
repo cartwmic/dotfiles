@@ -328,6 +328,14 @@ class CoordinatorAbsent(Gate):
                 self.assertIn("head", result.stderr)
         self.assertEqual(self.merge([{"context": "ci", "state": "SUCCESS"}]).returncode, 0)
 
+    def test_skipped_and_neutral_check_runs_and_a_mix_with_commit_statuses_are_green(self):
+        mixed = [{"name": "path-filtered", "status": "COMPLETED", "conclusion": "SKIPPED"}, {"name": "bot review", "status": "COMPLETED", "conclusion": "NEUTRAL"},
+                 {"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"context": "merge-gate/passed", "state": "SUCCESS"}]
+        self.assertEqual(self.merge(mixed).returncode, 0)
+        for label, state in (("failed status", "FAILURE"), ("errored status", "ERROR"), ("pending status", "PENDING")):
+            with self.subTest(label=label):
+                self.assertEqual(self.merge(mixed[:3] + [{"context": "merge-gate/failed", "state": state}]).returncode, 1)
+
     def test_a_check_before_a_review_round_and_a_body_check_do_not_read_the_head_runs(self):
         self.set_pr(pr(body="Plane: AGENT-12\n"), [])
         self.assertEqual(self.run_shim("cartwmic/dotfiles", "12", "--skip-intent-review").returncode, 0)
