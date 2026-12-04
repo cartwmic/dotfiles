@@ -169,6 +169,8 @@ function saveStewardThread(name: string, threadId: string): void {
 const REPLY_RULE = "Reply HEALTHY if there is nothing to report, otherwise report only what needs Michael, with exact names and sources.";
 // Every task is a read-only scout's: none of them tells it to run the retired `coordinator` or `ledger` commands (the legacy leads' prompts did; they stop working once coordinatord is parked).
 const SCOUT_RULE = "Read-only: change nothing and run no `coordinator` or `ledger` command.";
+// The Monday retro tasks publish exactly one page on shartifacts (as the legacy retro lead did); everything else stays forbidden.
+const PUBLISH_PAGE_RULE = "Edit no repo or file, open no PR, and run no `coordinator` or `ledger` command; the one page on shartifacts is the only thing you publish.";
 
 const STEWARDS: StewardSpec[] = [
   {
@@ -260,8 +262,8 @@ const STEWARDS: StewardSpec[] = [
     weekday: 1,
     project: SCRATCH_PROJECT,
     task:
-      "Weekly token audit rerun (Mondays): rerun the audit-1116 scripts in ~/.local/share/coordinator-workspace/token-efficiency/audit-1116/ for the 7 days ending now, and report a one-page before/after in your reply. " +
-      `If the scripts are not on this machine, say so in one line and use \`session-cost\` for the same two windows. ${SCOUT_RULE} Publish nothing.`,
+      "Weekly token audit rerun (Mondays): rerun the audit-1116 scripts in ~/.local/share/coordinator-workspace/token-efficiency/audit-1116/ for the 7 days ending now, and post a one-page before/after on shartifacts; put the page link in your reply. " +
+      `If the scripts are not on this machine, say so in one line and use \`session-cost\` for the same two windows. ${PUBLISH_PAGE_RULE}`,
   },
   {
     name: "steward-retro-intent-replay",
@@ -271,8 +273,10 @@ const STEWARDS: StewardSpec[] = [
     weekday: 1,
     project: SCRATCH_PROJECT,
     task:
-      "Weekly intent replay (Mondays): pick up to 10 PRs merged in the last 7 days that cite asks or touch leads, briefs or permissions. For each, compare the merged change with the owner intent it cites and list every departure with the PR link. " +
-      `${SCOUT_RULE} Publish nothing and open no PR. Reply NONE if no PR departs from its intent.`,
+      "Weekly intent replay (Mondays): pick up to 10 PRs merged in the last 7 days that cite asks or touch leads, briefs or permissions. " +
+      "For each, generate the Owner intent block with `review-intent` and run one fresh Opus reviewer on its merged head against that block. " +
+      "Publish one page of the departures on shartifacts, each with its PR link, and put the page link in your reply. " +
+      `${PUBLISH_PAGE_RULE} Reply NONE, and publish no page, if no PR departs from its intent.`,
   },
   {
     name: "steward-board-grooming",

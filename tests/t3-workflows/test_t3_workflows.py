@@ -1710,7 +1710,14 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     const r = await runAsync(st, {});
     if (r.calls.length === 0) fail(`${st} did not wake the model: ${JSON.stringify(r.result)}`);
     const brief = r.calls[0].opts.brief;
-    if (!/read-only/i.test(brief) && !/change nothing/i.test(brief)) fail(`${st} brief must say it is read-only: ${brief}`);
+    // The two Monday retro stewards publish exactly one shartifacts page (legacy retro lead parity); every other steward is read-only.
+    if (st === 'steward-retro-token-audit' || st === 'steward-retro-intent-replay') {
+      if (!/shartifacts/.test(brief)) fail(`${st} must post its page on shartifacts: ${brief}`);
+      if (/publish nothing/i.test(brief)) fail(`${st} must not say "Publish nothing": ${brief}`);
+      if (!/Edit no repo or file, open no PR/.test(brief)) fail(`${st} must still forbid repo edits and PRs: ${brief}`);
+    } else if (!/read-only/i.test(brief) && !/change nothing/i.test(brief)) fail(`${st} brief must say it is read-only: ${brief}`);
+    if (st === 'steward-retro-token-audit' && !/audit-1116/.test(brief)) fail(`${st} must rerun the audit-1116 scripts: ${brief}`);
+    if (st === 'steward-retro-intent-replay' && !(/review-intent/.test(brief) && /fresh Opus reviewer/.test(brief) && /merged head/.test(brief))) fail(`${st} must run review-intent and a fresh Opus reviewer on the merged head: ${brief}`);
     if (/run (the )?`?(coordinator|ledger)\b/i.test(brief) && !/run no `coordinator` or `ledger` command/.test(brief)) fail(`${st} brief tells the scout to run a retired command: ${brief}`);
   } finally {
     Date.prototype.getDay = origDay;

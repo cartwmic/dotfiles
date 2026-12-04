@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -222,11 +223,49 @@ class KeeperTest(unittest.TestCase):
             self.assertEqual(r.returncode, 2, what)
             self.assertIn("cannot check the link renewals", r.stderr, what)
 
-    def test_the_names_the_keeper_expects_are_the_names_t3_link_renew_logs(self):
-        # The keeper and t3-link-renew are two scripts that must agree on `link:<environment>@<holder or local>` and on the `forced` field.
-        source = LINK_RENEW.read_text()
-        self.assertIn('"link:%s@%s" % (link["environment"], link.get("holder") or "local")', source)
-        self.assertIn('"forced": bool(force)', source)
+    def test_a_real_forced_renewal_in_the_same_second_the_config_was_written_is_accepted(self):
+        # The contract between the two scripts, end to end: t3-link-renew logs whole-second UTC, the config's mtime has a fraction.
+        # Write the config, run the real `t3-link-renew --force` straight away (a fake `t3` on its PATH), and `disable` must accept the row it wrote.
+        t = Path(self.tmp.name)
+        self.cfg.write_text(json.dumps({"links": [{"environment": "env-a", "link_url": "https://a.example"}]}))
+        state = t / "fake-t3.json"
+        fake = t / "t3"
+        fake.write_text("#!/usr/bin/env python3\n" + (
+            "import json, sys, os\n"
+            "from datetime import datetime, timedelta, timezone\n"
+            "st = os.environ['FAKE_T3_STATE']\n"
+            "def when(d): return (datetime.now(timezone.utc) + timedelta(days=d)).strftime('%Y-%m-%dT%H:%M:%S.000Z')\n"
+            "if not os.path.exists(st): json.dump({'exp': when(3)}, open(st, 'w'))\n"
+            "a = sys.argv[1:]\n"
+            "if a[:2] == ['environment', 'list']: print(json.dumps([{'environmentId': 'env-a', 'expiresAt': json.load(open(st))['exp']}]))\n"
+            "elif a[:1] == ['pair']: print('Token: FAKECODE')\n"
+            "elif a[:2] == ['environment', 'link']: json.dump({'exp': when(30)}, open(st, 'w'))\n"
+            "else: sys.exit(3)\n"))
+        fake.chmod(0o755)
+        env = {**self.env, "FAKE_T3_STATE": str(state), "T3_LINK_RENEW_BIN": str(fake), "T3_LINK_RENEW_CONFIG": str(self.cfg), "T3_LINK_RENEW_LOG": str(self.linklog)}
+        time.sleep(1 - time.time() % 1 + 0.01)   # start of a fresh second: the config's mtime is x.01, the renewal's logged second is x
+        self.cfg.write_text(self.cfg.read_text())
+        written = os.path.getmtime(self.cfg)
+        r = subprocess.run([sys.executable, str(LINK_RENEW), "--force"], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        row = json.loads(self.linklog.read_text().splitlines()[-1])
+        self.assertEqual((row["outcome"], row["forced"], row["link"]), ("renewed", True, "link:env-a@local"))
+        logged = datetime.strptime(row["utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        self.assertLess(logged, written, "the premise: the logged whole second is earlier than the config's fractional mtime")
+        self.assertEqual(int(logged), int(written), "and in the same wall-clock second")
+        self.supervise()
+        d = self.keeper("disable", "--reason", "x", "--timeout", "10")
+        self.assertEqual(d.returncode, 0, d.stderr + d.stdout)
+
+    def test_the_comparison_is_at_whole_second_resolution(self):
+        # A renewal logged in the same whole second as the config's (fractional) mtime counts; one logged the second before does not.
+        now = int(time.time())
+        os.utime(self.cfg, (now + 0.9, now + 0.9))
+        self.renewed("link:env-a@omarchy", "link:env-b@local", seconds_ago=time.time() - now)
+        self.assertEqual(self.keeper("disable", "--reason", "x", "--timeout", "1").returncode, 1, "the same-second renewal is accepted (then the unsupervised park is unconfirmed, not refused)")
+        self.linklog.unlink()
+        self.renewed("link:env-a@omarchy", "link:env-b@local", seconds_ago=time.time() - now + 1)
+        self.assertEqual(self.keeper("disable", "--reason", "x", "--timeout", "1").returncode, 2)
 
     # ---- unpark ----
     def test_enable_removes_the_marker_and_waits_for_the_daemon_to_answer(self):
@@ -287,6 +326,24 @@ class KeeperTest(unittest.TestCase):
         (self.dir / "parked").write_text("{}")
         snap = json.loads(self.keeper("status", "--json").stdout)
         self.assertEqual(snap["marker"], {"error": "marker is not JSON"})
+        self.assertIs(snap["parked"], False)
+        self.assertEqual(snap["state"], "pending-park")
+
+    def test_every_command_logs_a_row_with_a_run_id_and_a_duration(self):
+        self.both_renewed()
+        self.supervise()
+        self.assertEqual(self.keeper("status").returncode, 0)
+        self.assertEqual(self.keeper("status", "--json").returncode, 0)
+        self.assertEqual(self.keeper("disable", "--reason", "x", "--timeout", "10").returncode, 0)
+        self.assertEqual(self.keeper("enable", "--timeout", "10").returncode, 0)
+        self.container.write_text("false\n")
+        self.assertEqual(self.keeper("enable").returncode, 2)
+        rows = self.log_rows()
+        self.assertEqual([r["command"] for r in rows], ["status", "status", "disable", "enable", "enable"])
+        self.assertEqual(len({r["run_id"] for r in rows}), len(rows), "one run_id per invocation")
+        for r in rows:
+            self.assertRegex(r["run_id"], r"^[0-9a-f]{12}$")
+            self.assertIsInstance(r["duration_ms"], int)
 
 
 if __name__ == "__main__":

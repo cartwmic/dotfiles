@@ -21,7 +21,7 @@ since that file last changed (a `renewed` row with `forced: true` per link in ~/
 The legacy `lead-renew` died with the daemon, so a link the new job has never renewed would lapse unseen. There is no override.
 
 Exit codes: 0 done; 1 not confirmed or the daemon did not return; 2 refused (not the pod, the order rule, bad arguments).
-Every command appends one JSON line to ~/.local/state/agent-ops/coordinatord-keeper.jsonl.
+Every command (disable, enable, status, and each refusal) appends one JSON line, with a `run_id` and `duration_ms`, to ~/.local/state/agent-ops/coordinatord-keeper.jsonl.
 Env overrides, for tests: COORDINATORD_KEEPER_DIR, COORDINATORD_KEEPER_LOG, COORDINATORD_KEEPER_CONTAINER_FILE, COORDINATORD_KEEPER_PORT, COORDINATORD_KEEPER_HOST,
 COORDINATORD_KEEPER_LINKS_CONFIG, COORDINATORD_KEEPER_LINK_LOG, COORDINATORD_KEEPER_POLL_MS.
 Rollback: `coordinatord-keeper enable`.
@@ -33,6 +33,7 @@ import os
 import socket
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 
 DEFAULT_PORT = 8400
@@ -133,7 +134,11 @@ def read_ack():
 
 def snapshot():
     marker, ack, listening = read_marker(), read_ack(), port_open()
-    return {"marker": marker, "ack": ack, "port_open": listening, "port": port(), "parked": marker is not None and ack is not None and not listening}
+    return {"marker": marker, "ack": ack, "port_open": listening, "port": port(), "parked": isinstance(marker, dict) and "error" not in marker and ack is not None and not listening}
+
+
+RUN_ID = uuid.uuid4().hex[:12]
+STARTED = time.monotonic()
 
 
 def append_log(row):
@@ -141,7 +146,7 @@ def append_log(row):
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(dict({"utc": now_iso(), "by": getpass.getuser()}, **row), sort_keys=True) + "\n")
+            f.write(json.dumps(dict({"utc": now_iso(), "by": getpass.getuser(), "run_id": RUN_ID, "duration_ms": int((time.monotonic() - STARTED) * 1000)}, **row), sort_keys=True) + "\n")
     except OSError as err:
         print("coordinatord-keeper: could not write %s: %s" % (path, err), file=sys.stderr)
 
@@ -170,7 +175,9 @@ def links_not_proven():
     """Names of the configured links with no forced real renewal since the config last changed. Raises ValueError when that cannot be told."""
     cfg = links_config()
     names = link_names(cfg)
-    since = os.path.getmtime(cfg)
+    # t3-link-renew logs whole-second UTC; the file's mtime has a fraction. Compare at whole-second resolution so a renewal started in the same second
+    # the config was written is not refused. (It can also accept a run that began earlier in that same second: a second of slack, accepted.)
+    since = int(os.path.getmtime(cfg))
     proven = set()
     try:
         with open(link_log(), encoding="utf-8") as f:
@@ -269,6 +276,7 @@ def cmd_status(args):
     else:
         state = "running" if snap["port_open"] else "down"   # down: not parked on purpose, yet nothing answers (starting, or crashed)
     snap["state"] = state
+    append_log({"command": "status", "outcome": state, "port_open": snap["port_open"]})
     if args.json:
         print(json.dumps(snap, sort_keys=True))
     else:

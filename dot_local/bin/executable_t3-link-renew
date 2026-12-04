@@ -175,7 +175,7 @@ class Renewer:
         return True, None
 
     def renew(self, link, force, check_only):
-        name, started = link["name"], time.monotonic()
+        name = link["name"]
         result = {"link": name, "environment": link["environment"], "forced": bool(force)}
         ok, before = self.expiry(link)
         if not ok:
@@ -211,7 +211,7 @@ class Renewer:
         moved_to = parse_when(after) if after else None
         if moved_to is None or (when is not None and moved_to <= when):
             return dict(result, outcome="failed", reason="the link's expiry did not move later (%s)" % (after or "not linked"))
-        return dict(result, outcome="renewed", expires_at=after, days_left=round((moved_to - utcnow()).total_seconds() / 86400, 2), previous_expires_at=before, duration_ms=int((time.monotonic() - started) * 1000))
+        return dict(result, outcome="renewed", expires_at=after, days_left=round((moved_to - utcnow()).total_seconds() / 86400, 2), previous_expires_at=before)
 
 
 def append_log(rows, scrub):
