@@ -199,10 +199,125 @@ class OpReadCached(unittest.TestCase):
     def test_a_failed_read_with_no_cache_is_recorded(self):
         (self.bin / "op").write_text("#!/bin/sh\nexit 1\n")
         done = self.run_script(REF, token_env=TOKEN)
-        self.assertEqual(done.returncode, 1)
+        self.assertEqual(done.returncode, 75, "op failed and said nothing: unavailable, try again later")
         self.assertEqual(len([l for l in self.records() if '"event":"op-failed"' in l]), 1, self.records())
         record = json.loads([l for l in self.records() if '"event":"op-failed"' in l][0])
-        self.assertEqual((record["reason"], record["op_exit"]), ("error", 1), record)
+        self.assertEqual((record["reason"], record["op_exit"], record["class"]), ("error", 1, "unavailable"), record)
+
+    def fake_op_says(self, text, rc=1):
+        """A fake `op` that prints `text` on stderr (one printf per line given) and exits rc, as the real op does for every failure (it exits 1 for all)."""
+        lines = "".join("printf '%%s\\n' '%s' >&2\n" % l.replace("'", "'\\''") for l in text.split("\n"))
+        (self.bin / "op").write_text("#!/bin/sh\necho \"$*\" >> \"$FAKE_CALLS\"\n" + lines + "exit %d\n" % rc)
+        (self.bin / "op").chmod(0o755)
+
+    def failed_class(self):
+        return json.loads([l for l in self.records() if '"event":"op-failed"' in l][-1])["class"]
+
+    # What the real op printed on 2026-12-04 for each failure (op exits 1 for all of them).
+    MISSING_FIELD = "[ERROR] 2026/12/04 14:01:20 could not read secret 'op://developer/item/nope': item 'developer/item' does not have a field 'nope'"
+    MISSING_ITEM = "[ERROR] 2026/12/04 14:01:21 could not read secret 'op://developer/Nope/x': could not get item developer/Nope: \"Nope\" isn't an item in the \"developer\" vault. Specify the item with its UUID, name, or domain."
+    MISSING_VAULT = "[ERROR] 2026/12/04 14:01:22 could not read secret 'op://nope/x/y': could not get item nope/x: \"nope\" isn't a vault in this account. Specify the vault with its ID or name."
+    BAD_TOKEN = "[ERROR] 2026/12/04 14:01:22 could not read secret 'op://developer/item/password': error initializing client: Validation: (failed to session.DecodeSACredentials), Server: (failed to DecodeSACredentials), illegal base64 data at input byte 12"
+    REJECTED = "[ERROR] 2026/12/04 14:01:22 could not read secret 'op://developer/item/password': error initializing client: (401) Unauthorized"
+    OUTAGE = "[ERROR] 2026/12/04 14:01:22 could not read secret 'op://developer/item/password': error initializing client: Get \"https://my.1password.com\": dial tcp: lookup my.1password.com: no such host"
+    CONNECT_NOTE = "op: 1Password Connect (https://op-connect.example) failed, exit 1: [ERROR] 2026/12/04 14:01:23 could not read secret 'op://developer/item/password': could not find field or file password on item item in vault developer; retrying on the service account"
+
+    def test_a_missing_item_field_or_vault_is_66(self):
+        for text in (self.MISSING_FIELD, self.MISSING_ITEM, self.MISSING_VAULT):
+            self.fake_op_says(text)
+            done = self.run_script(REF, token_env=TOKEN)
+            self.assertEqual((done.returncode, done.stdout), (66, ""), (text, done.stderr))
+            self.assertEqual(self.failed_class(), "missing")
+
+    def test_a_refused_credential_is_77(self):
+        for text in (self.BAD_TOKEN, self.REJECTED):
+            self.fake_op_says(text)
+            done = self.run_script(REF, token_env=TOKEN)
+            self.assertEqual((done.returncode, done.stdout), (77, ""), (text, done.stderr))
+            self.assertEqual(self.failed_class(), "auth")
+
+    def test_an_outage_or_any_other_op_error_is_75(self):
+        for text in (self.OUTAGE, "something op has never said before", ""):
+            self.fake_op_says(text)
+            done = self.run_script(REF, token_env=TOKEN)
+            self.assertEqual((done.returncode, done.stdout), (75, ""), (text, done.stderr))
+            self.assertEqual(self.failed_class(), "unavailable")
+
+    def test_a_bare_not_found_is_an_outage_not_a_missing_item(self):
+        """DNS "host not found", a proxy's "404 page not found" and a shell's "op: not found" (exit 127) say nothing about the item: unavailable, so a caller fails closed."""
+        for text, rc in (("Get https://my.1password.com: host not found", 1), ("<html>404 page not found</html>", 1), ("sh: 1: /opt/real-op: not found", 127), ("permission denied", 126)):
+            self.fake_op_says(text, rc)
+            done = self.run_script(REF, token_env=TOKEN)
+            self.assertEqual((done.returncode, done.stdout), (75, ""), (text, rc, done.stderr))
+            self.assertEqual(self.failed_class(), "unavailable", (text, rc))
+
+    def test_exit_127_is_unavailable_even_when_op_printed_a_missing_field_line(self):
+        self.fake_op_says(self.MISSING_FIELD, 127)
+        self.assertEqual(self.run_script(REF, token_env=TOKEN).returncode, 75)
+
+    def test_a_hung_op_with_nothing_cached_is_75_and_still_logged_as_a_timeout(self):
+        self.slow_tool("op")
+        done = subprocess.run(["sh", str(SCRIPT), REF], env={"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "OP_READ_CACHE_DIR": str(self.tmp / "cache"),
+                              "XDG_STATE_HOME": str(self.tmp / "state"), "FAKE_CALLS": str(self.calls), "OP_SERVICE_ACCOUNT_TOKEN": TOKEN, "OP_READ_TIMEOUT_SECONDS": "1"},
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 75, done.stderr)
+        record = json.loads([l for l in self.records() if '"event":"op-failed"' in l][0])
+        self.assertEqual((record["reason"], record["op_exit"], record["class"]), ("timeout", 137, "unavailable"), record)
+
+    def test_a_timeout_is_a_timeout_whatever_op_printed_first(self):
+        """The watchdog's kill (137) is judged before stderr: an op that printed a missing-field line and then hung is still unavailable."""
+        (self.bin / "op").write_text("#!/bin/sh\necho \"item 'a/b' does not have a field 'c'\" >&2\nexec sleep 30\n")
+        (self.bin / "op").chmod(0o755)
+        done = subprocess.run(["sh", str(SCRIPT), REF], env={"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "OP_READ_CACHE_DIR": str(self.tmp / "cache"),
+                              "XDG_STATE_HOME": str(self.tmp / "state"), "OP_SERVICE_ACCOUNT_TOKEN": TOKEN, "OP_READ_TIMEOUT_SECONDS": "1"},
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 75, done.stderr)
+        self.assertEqual(self.failed_class(), "unavailable")
+
+    def test_the_connect_fallback_note_is_ignored_for_the_class(self):
+        """On personal the op shim tries Connect first and prints a note that can say "could not find field" before it retries on the service account: only the real op's own answer counts."""
+        self.fake_op_says(self.CONNECT_NOTE + "\n" + self.OUTAGE)
+        done = self.run_script(REF, token_env=TOKEN)
+        self.assertEqual(done.returncode, 75, "Connect said missing, the real op had an outage: unavailable, not missing")
+        self.assertEqual(self.failed_class(), "unavailable")
+        self.fake_op_says(self.CONNECT_NOTE + "\n" + self.MISSING_FIELD)
+        self.assertEqual(self.run_script(REF, token_env=TOKEN).returncode, 66)
+        self.fake_op_says(self.CONNECT_NOTE + "\n" + self.BAD_TOKEN)
+        self.assertEqual(self.run_script(REF, token_env=TOKEN).returncode, 77)
+
+    def test_op_missing_from_path_is_75(self):
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.home), "OP_READ_CACHE_DIR": str(self.tmp / "cache"), "XDG_STATE_HOME": str(self.tmp / "state"),
+               "OP_SERVICE_ACCOUNT_TOKEN": TOKEN}
+        if shutil.which("op", path="/usr/bin:/bin"):
+            self.skipTest("a real op is in /usr/bin")
+        done = subprocess.run(["sh", str(SCRIPT), REF], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 75, done.stderr)
+        self.assertIn("1Password CLI (op) not found on PATH", done.stderr)
+
+    def test_an_empty_answer_with_exit_0_is_not_cached_and_keeps_its_own_code(self):
+        (self.bin / "op").write_text("#!/bin/sh\nexit 0\n")
+        (self.bin / "op").chmod(0o755)
+        done = self.run_script(REF, token_env=TOKEN)
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+        self.assertEqual(self.failed_class(), "empty")
+        self.assertEqual([p for p in (self.tmp / "cache").rglob("*") if p.is_file()], [])
+
+    def test_a_stale_value_still_wins_over_every_failure_class_and_the_class_is_logged(self):
+        self.assertEqual(self.run_script(REF, token_env=TOKEN).returncode, 0)
+        self.make_age(self.cache_entry(), 3 * 24 * 3600)
+        for text, expect in ((self.MISSING_FIELD, "missing"), (self.BAD_TOKEN, "auth"), (self.OUTAGE, "unavailable")):
+            self.fake_op_says(text)
+            done = self.run_script(REF, token_env=TOKEN)
+            self.assertEqual((done.returncode, done.stdout), (0, "secret-value"), (text, done.stderr))
+            record = json.loads([l for l in self.records() if "op-failed-stale-served" in l][-1])
+            self.assertEqual(record["class"], expect, record)
+            self.make_age(self.cache_entry(), 3 * 24 * 3600)
+
+    def test_no_stderr_text_or_value_reaches_the_log_and_no_temp_file_stays(self):
+        self.fake_op_says(self.MISSING_FIELD)
+        self.run_script(REF, token_env=TOKEN)
+        self.assertNotIn("does not have a field", "\n".join(self.records()))
+        self.assertEqual([p for p in (self.tmp / "cache").rglob("*") if p.is_file()], [], "the stderr and output temp files are removed")
 
     def test_a_field_and_a_section_of_the_same_name_do_not_collide(self):
         (self.bin / "op").write_text('#!/bin/sh\necho "$*" >> "$FAKE_CALLS"\nprintf "value-of-%s" "$2"\n')

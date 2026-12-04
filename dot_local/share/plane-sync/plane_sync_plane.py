@@ -110,7 +110,8 @@ def quote(segment):
 
 def op_read(ref, refresh=False):
     """The one place a secret is read: ~/.local/user_scripts/op_read_cached.sh (12 h cache), `--refresh` to bypass the cache once. Raises Failure
-    secret-unavailable:<item name> on any failure, exit 69 (no service-account token, desktop prompt refused) included. The value is never printed or logged."""
+    secret-unavailable:<item name> on any failure, with the helper's exit code in `status` (66 missing item or field, 77 credential refused, 75 outage or timeout, 69 no service-account token,
+    see op_read_cached.sh's header; no status when the helper is missing or hangs). The value is never printed or logged."""
     helper = os.path.expanduser(os.environ.get("PLANE_SYNC_OP_HELPER", DEFAULT_OP_HELPER))
     item = ref.split("/")[3] if ref.count("/") >= 3 else "secret"
     argv = [helper] + (["--refresh"] if refresh else []) + [ref]

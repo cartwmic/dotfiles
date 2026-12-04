@@ -50,8 +50,19 @@
 # new path, with their age, on first use; the old file is kept, so rolling this
 # script back still finds its cache.
 #
-# Exit 69 when a read would need `op` and there is no service-account token (OP_SERVICE_ACCOUNT_TOKEN, else the token
-# file): `op` is not run, because without the token it would fall back to the desktop app.
+# Exit codes (a caller reads the code, never the stderr text). A value is served (fresh hit, a read, or a stale entry when `op` fails) with exit 0.
+# With nothing cached, a failed read says why:
+#   66  the item, field or vault does not exist ("isn't an item", "does not have a field", ...)
+#   77  1Password refused the credential (unauthorized, invalid or malformed token, 401/403)
+#   75  `op` is not installed, timed out (the watchdog's kill), or failed in any other way (network, outage): try again later
+#   69  no service-account token (OP_SERVICE_ACCOUNT_TOKEN, else the token file): `op` is not run, because without the token it would
+#       fall back to the desktop app
+#   1   `op` exited 0 but printed nothing (an empty value): nothing is cached
+#   2   usage error   143  killed by the caller
+# `op` itself exits 1 for all of its failures, so 66/77/75 come from its stderr (the helper keeps it in a private temp file that is
+# removed on every exit path). The Connect fallback note the op shim prints first ("op: 1Password Connect (...) failed ...; retrying on
+# the service account") is ignored: the answer of the real `op` that ran after it is what counts. The jsonl log line of a failed read
+# carries the class as "class":"missing|auth|unavailable|empty" (and "reason":"timeout|error" as before); never a value.
 #
 # Cache entries are plaintext secrets in a 0700 directory with 0600 files,
 # outside any git tree. They are NOT in this repository.
@@ -190,7 +201,7 @@ phase=miss
 
 if ! command -v op >/dev/null 2>&1; then
 	log "ERROR: 1Password CLI (op) not found on PATH"
-	exit 1
+	exit 75
 fi
 
 # Rotation-proof: the file always wins when the env var is absent. Some callers
@@ -298,6 +309,7 @@ op_rc=0
 # `wait` at once. The caller may kill this script before the bound: pi's execSync sends SIGTERM at 10 s, inside the
 # 20 s no-cache bound. Record that read as failed, stop `op` and the watchdog, and exit, so the log still shows it.
 op_out="$cache_file.out.$$"
+op_err="$cache_file.err.$$"
 # A signal runs the trap at the first command after a `&`, before the `x_pid=$!` that names what it started. `$!` is already
 # set then, so the handler takes it from there: missing the watchdog leaves a subshell that holds the caller's stdout (dash's
 # saved copy of it) for the whole bound, and missing `op` leaves it running. bang_before tells a new `$!` from an older one.
@@ -313,18 +325,49 @@ on_caller_kill() {
 	[ -n "$watchdog_pid" ] || { [ -n "$cmd_pid" ] && [ "$cur_bang" != "$cmd_pid" ] && watchdog_pid=$cur_bang; } || true
 	[ -n "$cmd_pid" ] && kill -9 "$cmd_pid" 2>/dev/null || true
 	[ -n "$watchdog_pid" ] && kill "$watchdog_pid" 2>/dev/null || true
-	rm -f "$op_out"
+	rm -f "$op_out" "$op_err"
 	record_event op-failed "$ref" "$(printf '"reason":"caller-killed","op_exit":null,"op_seconds":%s' "$(($(date +%s) - op_started))")"
 	exit 143
 }
 trap on_caller_kill TERM INT HUP
-trap 'rm -f "$op_out"' EXIT
-(umask 077 && : >"$op_out")
-run_bounded op_sa read "$ref" --no-newline >"$op_out" 2>/dev/null || op_rc=$?
+trap 'rm -f "$op_out" "$op_err"' EXIT
+(umask 077 && : >"$op_out" && : >"$op_err")
+run_bounded op_sa read "$ref" --no-newline >"$op_out" 2>"$op_err" || op_rc=$?
 phase=after-op
 trap on_kill TERM INT HUP
 value="$(cat "$op_out")"
-rm -f "$op_out"
+
+# Why a failed read failed, from op's stderr (op exits 1 for everything). The watchdog's kill (137) is a timeout whatever op printed.
+# Patterns are what the real op prints (read 2026-12-04): a missing field "item 'v/i' does not have a field 'f'", a missing item
+# "\"i\" isn't an item in the \"v\" vault", a missing vault "\"v\" isn't a vault in this account", a malformed token "error initializing
+# client: Validation: (failed to session.DecodeSACredentials)". A bare "not found" is not a missing-item sign (DNS "host not found", a proxy's "404 page not found", a shell's "op: not found"). `error initializing client` alone also covers a network failure, so it is not an auth sign.
+classify_failure() {
+	op_class=unavailable
+	op_exit_code=75
+	if [ "$op_rc" -eq 137 ] || [ "$op_rc" -eq 126 ] || [ "$op_rc" -eq 127 ]; then
+		# 137: the watchdog's kill. 126/127: the shell could not run `op` (a broken wrapper), whatever its "not found" text says.
+		return 0
+	elif [ "$op_rc" -eq 0 ]; then
+		op_class=empty
+		op_exit_code=1
+		return 0
+	fi
+	# Leave out the shim's Connect-fallback note; what is left is the real op's own answer.
+	real_err=$(grep -v '^op: 1Password Connect ' "$op_err" 2>/dev/null || true)
+	if printf '%s\n' "$real_err" | grep -Eqi 'unauthorized|forbidden|invalid token|invalid service.account|not signed in|decodesacredentials|\((http )?40[13]\)|(http|status)[ :/]*40[13]'; then
+		op_class=auth
+		op_exit_code=77
+	elif printf '%s\n' "$real_err" | grep -Eqi "does not have a field|isn't an item|isn't a vault|isn't a field|could not find (the )?(item|field|vault)|no such (item|field|vault)"; then
+		op_class=missing
+		op_exit_code=66
+	fi
+}
+op_class=""
+op_exit_code=""
+if [ "$op_rc" -ne 0 ] || [ -z "$value" ]; then
+	classify_failure
+fi
+rm -f "$op_out" "$op_err"
 trap - EXIT
 if [ "$op_rc" -eq 0 ] && [ -n "$value" ]; then
 	tmp_file="$cache_file.$$"
@@ -341,7 +384,7 @@ case "$op_rc" in
 137) op_failure=timeout ;;
 *) op_failure=error ;;
 esac
-op_detail=$(printf '"reason":"%s","op_exit":%s,"op_seconds":%s' "$op_failure" "$op_rc" "$(($(date +%s) - op_started))")
+op_detail=$(printf '"reason":"%s","class":"%s","op_exit":%s,"op_seconds":%s' "$op_failure" "$op_class" "$op_rc" "$(($(date +%s) - op_started))")
 
 if [ -s "$cache_file" ]; then
 	log "WARN: op read failed ($op_failure) for $ref; serving stale cached value"
@@ -350,6 +393,6 @@ if [ -s "$cache_file" ]; then
 	exit 0
 fi
 
-log "ERROR: op read failed ($op_failure) for $ref and no cached value is available"
+log "ERROR: op read failed ($op_failure, $op_class) for $ref and no cached value is available"
 record_event op-failed "$ref" "$op_detail"
-exit 1
+exit "$op_exit_code"
