@@ -26,6 +26,9 @@ def printing_hook(payload):
 
 OLDER_SRC = "process.exit(1);\n"
 GUARD = {"command": 'python3 -I "$HOME/.cursor/hooks/shell_guard.py"', "matcher": "Shell"}
+# The personal profile also gets the agent-check relay (afterAgentResponse saves the reply, stop checks it); the work profile gets neither entry.
+RELAY_AFTER = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" after-response', "timeout": 10}
+RELAY_STOP = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" stop', "timeout": 30}
 
 PRINTED = {
     "schema": 1,
@@ -105,7 +108,10 @@ class CursorHooksModifyTest(unittest.TestCase):
         script = render({"profile": PERSONAL, "instances": {"coordinator": {"repo": MISSING}}})
         r = subprocess.run(["sh", "-c", script], input=json.dumps(existing), capture_output=True, text=True, timeout=30)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
-        self.assertEqual(json.loads(r.stdout), {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": "echo user"}], "preToolUse": [GUARD]}})
+        self.assertEqual(
+            json.loads(r.stdout),
+            {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": "echo user"}], "preToolUse": [GUARD], "afterAgentResponse": [RELAY_AFTER], "stop": [RELAY_STOP]}},
+        )
 
     def test_one_shell_guard_entry_beside_the_t3_entries_and_a_foreign_one_on_every_checkout(self):
         foreign = {"command": "echo mine", "matcher": "Read"}
@@ -123,6 +129,32 @@ class CursorHooksModifyTest(unittest.TestCase):
                     self.assertEqual(any("src/t3-hook/hook.ts" in h["command"] for h in pre), name == "new")  # the T3 entries stay as they were
                     r2 = subprocess.run(["sh", "-c", script], input=r.stdout, capture_output=True, text=True, timeout=30)
                     self.assertEqual(r2.stdout, r.stdout)
+
+    def test_the_agent_check_relay_is_personal_only_added_once_and_keeps_foreign_and_t3_stop_hooks(self):
+        foreign = {"command": "echo mine"}
+        stale_relay = {"command": "python3 /old/hooks/cursor_agent_check.py stop"}  # an older spelling of ours: replaced, not duplicated
+        user = {"version": 1, "hooks": {"stop": [foreign, stale_relay], "afterAgentResponse": [foreign]}}
+        for name, repo in (("new", NEW), ("missing", MISSING)):
+            personal = render({"profile": PERSONAL, "instances": {"coordinator": {"repo": repo}}})
+            work = render({"profile": WORK, "instances": {"coordinator": {"repo": repo}}})
+            with self.subTest(checkout=name):
+                # The work script has no trace of the relay: the gate is in the template, not in the jq program.
+                for word in ("cursor_agent_check", "agent-check", "afterAgentResponse"):
+                    self.assertNotIn(word, work)
+                r = subprocess.run(["sh", "-c", personal], input=json.dumps(user), capture_output=True, text=True, timeout=30)
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                hooks = json.loads(r.stdout)["hooks"]
+                self.assertEqual([h for h in hooks["stop"] if "cursor_agent_check" in h["command"]], [RELAY_STOP])
+                self.assertEqual(hooks["afterAgentResponse"], [foreign, RELAY_AFTER])
+                self.assertIn(foreign, hooks["stop"])
+                self.assertEqual(any("src/t3-coordinator/hook.ts" in h["command"] for h in hooks["stop"]), name == "new")  # the T3 stop entry stays
+                r2 = subprocess.run(["sh", "-c", personal], input=r.stdout, capture_output=True, text=True, timeout=30)
+                self.assertEqual(r2.stdout, r.stdout)
+                # The work render leaves a relay entry another profile wrote alone only if it is not ours; it never adds one.
+                w = subprocess.run(["sh", "-c", work], input=json.dumps(user), capture_output=True, text=True, timeout=30)
+                self.assertEqual((w.returncode, w.stderr), (0, ""))
+                self.assertNotIn(RELAY_STOP, json.loads(w.stdout)["hooks"]["stop"])
+                self.assertNotIn(RELAY_AFTER, json.loads(w.stdout)["hooks"].get("afterAgentResponse", []))
 
 
 if __name__ == "__main__":
