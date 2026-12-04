@@ -85,7 +85,8 @@
 {{- /* Homelab chat seat runs at approval-required (the bridge cannot drive full-access), so pre-allow the tool patterns its PreToolUse allowlist hook already permits; the hook still runs on every call and enforces exact verbs, quoting, and event-id rules. */ -}}
 {{- if eq .seat "homelab-chat" -}}
 {{-   $bot := joinPath .ctx.chezmoi.homeDir "git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py" -}}
-{{-   $_ := set $perms "allow" (list (printf "Bash(HOMELAB_BOT_EVENT_ID=* python3 %s *)" $bot) (printf "Bash(python3 %s *)" $bot) "WebSearch" "WebFetch" "mcp__hindsight__*") -}}
+{{-   $botTilde := "~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py" -}}
+{{-   $_ := set $perms "allow" (list (printf "Bash(HOMELAB_BOT_EVENT_ID=* python3 %s *)" $bot) (printf "Bash(python3 %s *)" $bot) (printf "Bash(HOMELAB_BOT_EVENT_ID=* python3 %s *)" $botTilde) (printf "Bash(python3 %s *)" $botTilde) "WebSearch" "WebFetch" "mcp__hindsight__*") -}}
 {{- end -}}
 {{- $seatFile := dict "permissions" $perms "syncClaudeAiSkills" false "disableBundledSkills" false "skillOverrides" $off -}}
 {{- /* Builder only: its advisor runs on Opus 5.5, not on the global advisorModel in ~/.claude/settings.json (Fable 5.2). A --settings file is read over the user settings, so the key here wins for this seat's sessions only (checked on the installed binary: the advisor tool in the request carried claude-opus-5-5, and the usage iterations list an advisor_message from claude-opus-5-5). Every other seat keeps the global advisor. */ -}}

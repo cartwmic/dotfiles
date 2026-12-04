@@ -285,6 +285,29 @@ class StandingTest(unittest.TestCase):
                 self.assertIn(old, script)
                 self.assertNotEqual(launch_args_problems(launch_args(script.replace(old, new)), home), [])
 
+    def test_seat_permissions_allow_covers_both_home_and_tilde_homelab_bot_paths(self):
+        env = hub.fleet_env("personal")
+        try:
+            seat = json.loads(env.render("dot_claude/fleet/seat-homelab-chat.json.tmpl"))
+            allow = seat.get("permissions", {}).get("allow", [])
+            bot_abs = f"{env.home}/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
+            bot_tilde = "~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
+            expected = [
+                f"Bash(HOMELAB_BOT_EVENT_ID=* python3 {bot_abs} *)",
+                f"Bash(python3 {bot_abs} *)",
+                f"Bash(HOMELAB_BOT_EVENT_ID=* python3 {bot_tilde} *)",
+                f"Bash(python3 {bot_tilde} *)",
+                "WebSearch",
+                "WebFetch",
+                "mcp__hindsight__*",
+            ]
+            self.assertEqual(allow, expected)
+            # Other seats (e.g. lead) do not receive permissions.allow from fleet_seat.
+            lead = json.loads(env.render("dot_claude/fleet/seat-lead.json.tmpl"))
+            self.assertNotIn("allow", lead.get("permissions", {}))
+        finally:
+            env.close()
+
 
 if __name__ == "__main__":
     unittest.main()
