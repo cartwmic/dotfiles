@@ -44,7 +44,7 @@ Standalone personal-only CLI (`~/.local/bin/agent-check`) and layered Python std
   `noul >= 0.5` is positive (`confidence = noul`).
 
 ## Built-in Rules & Modes
-The three stop rules and `intent-preservation` start in `count` mode (shadow logging, exit 0) until promoted to `once` (via `agent-check bench --promote` or `agent-check mode <rule> once`):
+The three stop rules and `intent-preservation` start in `once` mode: the first flagged reply or intent check of a turn is refused (exit 2) and the retry of that turn goes through (`let-through`). Each was graduated rule by rule (`default_mode=CheckMode.ONCE` on its `RuleSpec` in `domain/models.py`) after its gold set benched `ELIGIBLE` against the real model (2026-12-03: unverified-assertion, quantitative-show-work and unlinked-report precision 1.000 on 40y/40n; intent-preservation 0.961 precision, 98.0% recall on 50y/50n). The `RuleSpec` dataclass default stays `count`, so a new rule starts in shadow mode (logging, exit 0) until it earns its own line.
 - `unverified-assertion` (playbook `752e92b4`)
 - `quantitative-show-work` (playbook `8c62d5fa`)
 - `unlinked-report` (playbook `bb26e236`)
@@ -54,6 +54,8 @@ The three stop rules and `intent-preservation` start in `count` mode (shadow log
 `claim-check` starts in `always`. `agent-check mode all <mode>` changes `claim-check` too, so after a kill-switch `agent-check mode claim-check always` restores it. A mode saved under the old name (`vouch`) still holds for `claim-check` until a mode is set under the new name; `agent-check mode vouch ...` is now an unknown rule (no alias), and `mode status` lists only `claim-check`.
 
 Modes: `off` | `count` | `once` | `always`. One-command kill switch: `agent-check mode all off` or `agent-check mode <rule> off`.
+
+**Rollback** of the graduation: one rule `agent-check mode intent-preservation count` (or any rule name); all of them `agent-check mode all count`, then `agent-check mode claim-check always` (because `all` also moves `claim-check`). **Re-graduate**: `agent-check mode all default`. A false-positive refusal from `intent-preservation` ends a `change` run as `intent-blocked` and stops a `merge-gate` merge, so roll that rule back first.
 
 `agent-check mode <rule>|all default` drops the saved mode (and one saved under a rule's old name, such as `vouch` for `claim-check`) so the built-in default applies again, and logs one `action: "mode"`, `outcome: "mode-reset"` row per rule with that default as its `mode`. A missing file or key is a no-op that still logs. `mode status` shows the mode in effect.
 
@@ -113,8 +115,8 @@ The Pi extension logs a hook that could not run (missing binary, timeout, odd ex
 
 ## Workflow client (`agent-check intent`)
 `intent-check.ts` (beside this file) is the T3 workflows' client. It runs `agent-check intent --messages <owner intent> --diff-stat <delivered> [--asks <goal>] --turn-key <key>` through async `execFile` (T3 runs workflows on one Node event loop, so nothing here may block it), with a 30 s timeout and no `--model`. It never rejects: a missing binary, a timeout, an unreadable answer or `error-let-through` is outcome `error`. Outcomes: `passed` (`pass`, `skipped-off`), `warn` (`counted`, `let-through`), `blocked` (exit 2 naming `intent-preservation / playbook:`), `error`.
-- `change.ts`: after `explore-and-intent`, when an Owner Intent exists, the journaled step `check-intent` compares it with the plan. It never ends the run: a `blocked` or `warn` result adds a note to the implement brief. `CHANGE_AGENT_CHECK_BIN` overrides the binary (tests).
-- `merge-gate.ts`: an optional `intentFile` in the payload. When given, the step `check-intent` compares it with the PR's file list (`gh pr view --json files`, as `path | +added -deleted` lines) before the merge. Only `blocked` stops the merge, with `{merged: false, outcome: "intent-blocked", prUrl}`; every other outcome continues. `MERGE_GATE_AGENT_CHECK_BIN` overrides the binary.
+- `change.ts`: after `explore-and-intent`, when an Owner Intent exists, the journaled step `check-intent` compares it with the plan. A refusal ends the run as `intent-blocked` (the plan dropped part of the Owner Intent). A `warn` (or `error`) result only adds a note to the implement brief. `CHANGE_AGENT_CHECK_BIN` overrides the binary (tests).
+- `merge-gate.ts`: an optional `intentFile` in the payload. When given, the step `check-intent` compares it with the PR's file list (`gh pr view --json files`, as `path | +added -deleted` lines) before the merge. Only a refusal (`blocked`, and a once-mode `let-through` too) stops the merge, with `{merged: false, outcome: "intent-blocked", prUrl}`; every other outcome continues. `MERGE_GATE_AGENT_CHECK_BIN` overrides the binary.
 - The turn key is per run (`change:<name>`, `merge-gate:<prUrl>`), because refuse-once is keyed on session, rule and turn key.
 - Both log one row per check to `workflows.jsonl` (the stage log for change, `action: "check-intent"` for merge-gate): the outcome, a short detail and the duration. Never the owner's text.
 
@@ -122,7 +124,7 @@ The Pi extension logs a hook that could not run (missing binary, timeout, odd ex
 `modes.json` is written atomically (temp file in the same directory, `chmod 0644`, `os.replace`), so a reader never sees a half-written file and a failed write leaves the old one and no temp file. `tests/agent-check` has a test that races a reader against 300 writes.
 
 ## Bench Promotion Gate
-- Shipped gold sets, one per Stop rule: `gold/unverified-assertion.jsonl`, `gold/quantitative-show-work.jsonl`, `gold/unlinked-report.jsonl`, each 40 positives and 40 negatives (the positives are the flagged case for that rule: unverified claims, a number with no working shown, a report with no link; the negatives are the same kind of text done properly). A test checks each file's schema, balance and duplicates and that `bench` reads it. Run `agent-check bench --rule <rule> --gold <path>`.
+- Shipped gold sets, four: one per Stop rule (`gold/unverified-assertion.jsonl`, `gold/quantitative-show-work.jsonl`, `gold/unlinked-report.jsonl`, each 40 positives and 40 negatives: the positives are the flagged case for that rule, unverified claims, a number with no working shown, a report with no link; the negatives are the same kind of text done properly) and `gold/intent-preservation.jsonl` (50 and 50, owner intent beside a delivery that dropped part of it or kept all of it). A test checks each file's schema, balance and duplicates and that `bench` reads it. Run `agent-check bench --rule <rule> --gold <path>`.
 - Gold JSONL rows: `{"text": "...", "expected": true|false}`.
 - Eligible iff `positives >= 40`, `negatives >= 40`, and `precision = tp / (tp + fp) >= 0.90`.
 - Does not mutate modes unless `--promote` is passed (which promotes the rule to `once`).

@@ -167,7 +167,8 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         msg = self.root / "s201.txt"
         msg.write_text("No - T3 Code doesn't have workflows and has no built-in state machine.")
 
-        # Default mode is count -> logs counted, exits 0
+        # Count mode (set explicitly: the stop rules default to once) -> logs counted, exits 0
+        self.assertEqual(self._run("mode", "unverified-assertion", "count").returncode, 0)
         r0 = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "t1")
         self.assertEqual(r0.returncode, 0, r0.stderr)
         self.assertEqual(self._action_logs()[-1]["outcome"], "counted")
@@ -328,6 +329,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             "".join(json.dumps({"text": "POSITIVE_CASE", "expected": True}) + "\n" for _ in range(40))
             + "".join(json.dumps({"text": "clean", "expected": False}) + "\n" for _ in range(40))
         )
+        self.assertEqual(self._run("mode", "quantitative-show-work", "count").returncode, 0)  # the rule defaults to once; bench must not change a mode
         rg = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(good))
         self.assertEqual(rg.returncode, 0, rg.stdout + rg.stderr)
         self.assertIn("ELIGIBLE", rg.stdout)
@@ -761,6 +763,31 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         bad = self._run("mode", "no-such-rule", "default")
         self.assertEqual(bad.returncode, 2)
         self.assertIn("unknown rule", bad.stderr)
+
+    def test_graduated_defaults_once_per_rule_while_the_dataclass_default_stays_count(self):
+        rules = self._all_rules()
+        modes = self._modes()  # an empty state dir: the code defaults
+        for rule in ("unverified-assertion", "quantitative-show-work", "unlinked-report", "intent-preservation"):
+            self.assertEqual(modes[rule], "once", rule)
+            self.assertEqual(rules[rule].default_mode.value, "once", rule)
+        self.assertEqual(modes["claim-check"], "always")
+        # The graduation is per rule: a rule that is not listed above still starts in shadow mode.
+        self.assertEqual(type(rules["claim-check"])("x", "y", "z").default_mode.value, "count")
+        self.assertEqual(self._run("mode", "all", "count").returncode, 0)
+        self.assertEqual(set(self._modes().values()), {"count"}, "a saved mode beats the default")
+        self.assertEqual(self._run("mode", "all", "default").returncode, 0)
+        self.assertEqual(self._modes()["intent-preservation"], "once")
+        self.assertEqual(self._modes()["claim-check"], "always")
+
+    def test_a_stop_rule_refuses_on_its_default_once_with_no_modes_file(self):
+        msg = self.root / "flag.txt"
+        msg.write_text("T3 Code doesn't have workflows.")
+        r = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "g1")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self._action_logs()[-1]["mode"], "once")
+        again = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "g1")
+        self.assertEqual(again.returncode, 0)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "let-through")
 
     def test_modes_json_writes_are_atomic(self):
         from unittest import mock
