@@ -223,6 +223,17 @@ class TokenTest(Base):
         self.assertEqual(self.e.last()["parts"]["ticktick"]["outcome"], "skipped-unconfigured")
 
 
+    def test_all_with_an_unconfigured_ticktick_and_no_tt_project_does_not_touch_plane_for_it_or_fail_check(self):
+        from support import FakePlane
+        self.e.plane.close()
+        self.e.plane = FakePlane(idents=("GH", "AGENT"))
+        self.tasks([task("a", "A", "p1")])
+        code, out, _ = self.e.run("all", "--sources", "ticktick", PLANE_SYNC_TICKTICK_TOKEN="")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.e.last()["parts"]["ticktick"]["outcome"], "skipped-unconfigured")
+        self.assertEqual(self.e.plane.requests, [], "an unconfigured source costs no Plane request, in sync or in check")
+
+
 class ProbeTest(Base):
     def test_the_probe_reports_what_answers_and_writes_nothing_anywhere(self):
         self.tasks([task("a", "A", "p1", createdTime="x", modifiedTime="y")], inbox=[task("c", "C", "inbox123")])

@@ -217,6 +217,21 @@ class GithubSyncTest(Base):
         self.sync()
         self.assertEqual(len(self.plane.projects["GH"].comments), 5, "one comment each, not repeated")
 
+    def test_flagging_an_item_never_duplicates_the_owners_own_label_ids(self):
+        self.world(("o/gone", [gh_issue(1, "One", repo="o/gone")]))
+        self.sync()
+        project = self.plane.projects["GH"]
+        project.labels.append({"id": "lb-mine", "name": "mine"})
+        self.plane.by_key("GH", "o/gone#1")["labels"].append("lb-mine")
+        self.world(("o/other", []))
+        self.e.gh.world["repo_info"]["o/gone"] = {"full_name": "o/gone", "archived": True, "fork": False}
+        self.e.gh.save()
+        self.assertEqual(self.sync()[0], 0)
+        labels = self.plane.by_key("GH", "o/gone#1")["labels"]
+        self.assertEqual(len(labels), len(set(labels)), labels)
+        self.assertIn("lb-mine", labels)
+        self.assertIn("upstream-out-of-scope", self.plane.label_names("GH", "o/gone#1"))
+
     def test_a_transfer_to_a_repo_outside_the_scope_is_out_of_scope_not_a_rekey(self):
         self.world(("o/r", [gh_issue(1, "One", repo="o/r")]))
         self.sync()
@@ -399,6 +414,21 @@ class DraftTest(Base):
         self.assertIn("project-archived", self.plane.label_names("GH", "PVT_1:PVTI_1", "github-project-draft"))
         self.assertEqual(self.plane.group("GH", "PVT_1:PVTI_2", "github-project-draft"), "backlog")
         self.assertIn("upstream-vanished", self.plane.label_names("GH", "PVT_1:PVTI_2", "github-project-draft"))
+
+    def test_an_already_archived_draft_is_created_done_and_a_stuck_open_one_is_closed_on_the_next_run(self):
+        self.world(("o/r", []))
+        self.e.gh.world["projects"] = [self.project([self.draft("PVTI_9", "Old", archived=True)])]
+        self.e.gh.save()
+        self.assertEqual(self.sync()[0], 0)
+        self.assertEqual(self.plane.group("GH", "PVT_1:PVTI_9", "github-project-draft"), "completed")
+        self.assertIn("project-archived", self.plane.label_names("GH", "PVT_1:PVTI_9", "github-project-draft"))
+        # an item an earlier version created Open with the closed marker already written is closed, not left as unchanged
+        self.plane.set_group("GH", "PVT_1:PVTI_9", "backlog", "github-project-draft")
+        self.assertEqual(self.sync()[0], 0)
+        self.assertEqual(self.plane.group("GH", "PVT_1:PVTI_9", "github-project-draft"), "completed")
+        writes = len(self.plane.writes())
+        self.assertEqual(self.sync()[0], 0)
+        self.assertEqual(len(self.plane.writes()), writes, "settled: a further run writes nothing")
 
     def test_a_draft_converted_to_an_issue_is_rekeyed_in_place(self):
         self.world(("o/r", []))

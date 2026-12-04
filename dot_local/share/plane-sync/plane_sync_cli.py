@@ -244,6 +244,8 @@ def run_check(sources, plane, started_at=None, seen=None, hidden=None, budget_st
         adapter = make_adapter(name)
         counts = blank_counts()
         try:
+            if hasattr(adapter, "configured"):
+                adapter.configured()   # same order as sync: an unconfigured source is skipped before Plane is touched
             project = open_project(plane, adapter.project_ident)
             scope = adapter.fetch()
             items = plane.issues(project.id)

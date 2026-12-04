@@ -142,6 +142,8 @@ def build_plan(adapter, scope, items, project, counts):
                 acts.append(Act("unvanish", 3, item, rec, key=k))
             elif group in DONE_GROUPS and target == "open":
                 acts.append(Act("done_upstream_open", 3, item, rec, key=k))
+            elif group in OPEN_GROUPS and target != "open":
+                acts.append(Act("update", 3, item, rec, key=k))   # a closed record mirrored while still open (created before it was closed): set its state
             else:
                 counts["unchanged"] += 1
         else:
@@ -177,6 +179,8 @@ def execute(plane, project, acts, counts, hidden_keys, dry_run, today):
                 continue
             labels = project.ensure_labels(desired_labels(rec))
             payload = {"name": plane_name(rec["title"]), "description_html": build_body(rec), "labels": labels, "external_source": rec["source"], "external_id": rec["key"]}
+            if plane_group(rec) != "open":
+                payload["state"] = project.state_for(plane_group(rec))   # an already-archived draft is created Done, not Open
             try:
                 made = plane.create_issue(project.id, payload)
             except Failure as exc:
@@ -238,7 +242,7 @@ def execute(plane, project, acts, counts, hidden_keys, dry_run, today):
                 continue
             counts["vanished" if flag == "upstream-vanished" else "out_of_scope"] += 1
             if not dry_run:
-                names = label_names(project, item) | {flag}
+                names = {n for n in label_names(project, item) if is_owned_label(n)} | {flag}
                 plane.patch_issue(project.id, item["id"], {"labels": merged_label_ids(project, item, names, True)})
                 what = ("upstream item not found on %s; left open until you say" if flag == "upstream-vanished"
                         else "upstream item is outside the synced scope (archived, forked or another owner) as of %s; left open") % today
