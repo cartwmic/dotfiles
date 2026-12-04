@@ -140,6 +140,8 @@ bin/**
 .local/bin/plane-mcp
 .local/bin/plane-page
 .local/bin/plane-item
+# The PR gate's Plane half: pr-body-check (a template) renders its call to it on personal only; the helper checks every PR body for a real `Plane: PROJ-N` line with `plane-item exists`.
+.local/share/agent-harness/hooks/pr_plane_key.py
 {{- end }}
 
 {{- if ne .profile "personal" }}

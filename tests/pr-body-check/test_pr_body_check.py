@@ -1,4 +1,4 @@
-"""Black-box test for dot_local/bin/executable_pr-body-check, the shim the merge chains run before a merge or a PR body edit.
+"""Black-box test for dot_local/bin/executable_pr-body-check.tmpl (its work render), the shim the merge chains run before a merge or a PR body edit.
 
 The shim execs `node` on $HOME/git/coordinator/scripts/pr-body-check.ts. Here HOME is a scratch directory that holds that path,
 `node` is a stand-in that calls `gh` the way the real check reads a PR, and `gh` records the environment it was started with.
@@ -15,7 +15,19 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SHIM = ROOT / "dot_local/bin/executable_pr-body-check"
+TEMPLATE = ROOT / "dot_local/bin/executable_pr-body-check.tmpl"
+
+
+def render_shim(profile):
+    """The shim as chezmoi renders it for `profile` (it is a template: the personal render adds the Plane gate), in a temp file that lives until the process ends."""
+    done = subprocess.run(["chezmoi", "execute-template", "--override-data", '{"profile": "%s"}' % profile], input=TEMPLATE.read_text(), capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    out = Path(tempfile.mkdtemp(prefix="pr-body-check-render-")) / "pr-body-check"
+    out.write_text(done.stdout)
+    return out
+
+
+SHIM = render_shim("axon-work-computer")  # the work render is the shim as it was before the Plane gate: every test below is about that behaviour (tests/pr-body-check/test_plane_gate.py covers personal)
 
 FAKE_GH = r'''#!/bin/sh
 printf 'urgent=%s caller=%s\n' "${GH_URGENT-unset}" "${GH_CALLER-unset}" >> "$FAKE_GH_ENV_LOG"

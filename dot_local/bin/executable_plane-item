@@ -2,10 +2,14 @@
 """plane-item: move a work item in the personal Plane (https://plane.internal.cartwmic.com) to another state.
 
 usage: plane-item transition PROJECT-SEQ --state STATE
+       plane-item exists PROJECT-SEQ
 
 PROJECT-SEQ is the item's short id as Plane shows it (WORK-12: the project's identifier, a dash, the item's sequence number). STATE is the exact
 name of one of that project's states ("In Progress", "Done"; the match ignores case). An item already in that state is left alone and the run still
 succeeds.
+
+`exists` reads only: exit 0 and `KEY exists` when the project and the item are there; exit 1 when the project, the item or the key is missing or Plane could not be reached (the
+message says which; nothing is retried and nothing passes on an error). The pr-body-check Plane gate calls it.
 
 Why this exists: the change and merge-gate workflows move the item they work on to In Progress when the build starts and to Done after the merge.
 They call this command; nothing else here needs a model.
@@ -16,9 +20,9 @@ Credentials: the 1Password item "Plane API token" (field credential) through ~/.
 Environment (the tests use these): PLANE_BASE_URL, PLANE_WORKSPACE_SLUG (default personal), PLANE_API_KEY (skips 1Password),
 PLANE_ITEM_OP_HELPER (another helper), PLANE_ITEM_LOG (another log file).
 Log: one JSON line per run in $XDG_STATE_HOME/agent-harness/plane-item.jsonl (default ~/.local/state/agent-harness/): time, command, item, state, outcome
-(`moved`, `unchanged` or `failed`), duration in milliseconds and the error (for an HTTP refusal only the method, path and status, never what Plane sent
+(`moved`, `unchanged`, `exists` or `failed`), duration in milliseconds and the error (for an HTTP refusal only the method, path and status, never what Plane sent
 back; that goes to stderr). Never the key or an item's text. A failure to write the log never changes the outcome.
-Exit 0 done, 1 Plane or the key could not be had or reached (nothing is retried), 2 bad arguments.
+Exit 0 done (`exists`: the item is there), 1 Plane or the key could not be had or reached, or `exists` found no such item (nothing is retried), 2 bad arguments.
 """
 import argparse
 import http.client
@@ -162,10 +166,17 @@ def transition(plane, item_ref, state_name):
     return "moved"
 
 
+def exists(plane, item_ref):
+    """Reads the project and the item; Failure when either is missing. Returns `exists`."""
+    match = ITEM.fullmatch(item_ref)
+    plane.item(plane.project(match.group(1)), int(match.group(2)))
+    return "exists"
+
+
 def log(args, started, outcome, error):
     path = Path(os.environ.get("PLANE_ITEM_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/plane-item.jsonl")
     record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "plane-item", "command": args.command, "item": args.item,
-              "state": args.state, "outcome": outcome, "duration_ms": round((time.monotonic() - started) * 1000), "error": error}
+              "state": getattr(args, "state", None), "outcome": outcome, "duration_ms": round((time.monotonic() - started) * 1000), "error": error}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a") as handle:
@@ -180,6 +191,8 @@ def parser():
     p = sub.add_parser("transition")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--state", required=True, help='the state\'s name, for example "In Progress"')
+    p = sub.add_parser("exists", help="exit 0 when PROJECT-SEQ is an item in Plane, 1 when it is not or Plane cannot be read")
+    p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     return top
 
 
@@ -189,11 +202,15 @@ def main(argv=None):
     try:
         if not ITEM.fullmatch(args.item):
             raise Usage("item must look like PROJECT-12 (the project's identifier, a dash, the sequence number), not %r" % args.item)
-        if not args.state.strip():
+        if args.command == "transition" and not args.state.strip():
             raise Usage("--state must name a state")
         plane = Plane(os.environ.get("PLANE_BASE_URL", DEFAULT_BASE), os.environ.get("PLANE_WORKSPACE_SLUG", "personal"), api_key())
-        outcome = transition(plane, args.item, args.state)
-        print("%s %s: %s" % (args.item, outcome, args.state))
+        if args.command == "exists":
+            outcome = exists(plane, args.item)
+            print("%s %s" % (args.item, outcome))
+        else:
+            outcome = transition(plane, args.item, args.state)
+            print("%s %s: %s" % (args.item, outcome, args.state))
         log(args, started, outcome, None)
         return 0
     except Usage as exc:
