@@ -211,6 +211,7 @@ python3 scripts/ci-par.py \
   tests/plane-page \
   tests/plane-sync \
   tests/comment-sync \
+  tests/shartifact-vouch \
   tests/t3-pin \
   tests/t3-pin-check \
   tests/t3-link-renew \

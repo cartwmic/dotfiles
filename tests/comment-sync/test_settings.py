@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parents[2]
 MODIFY = ROOT / "dot_claude/modify_settings.json.tmpl"
 IGNORE = ROOT / ".chezmoiignore"
 HOOKS = ".local/share/agent-harness/hooks/"
-PERSONAL_ONLY = (".local/bin/comment-sync", HOOKS + "comment_sync_gate.py", HOOKS + "comment_sync_inject.py")
+PERSONAL_ONLY = (".local/bin/comment-sync", HOOKS + "comment_sync_gate.py", HOOKS + "comment_sync_inject.py",
+                 ".local/bin/shartifact-publish", HOOKS + "shartifact_vouch.py", HOOKS + "shartifact_vouch_gate.py")
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 USER_PRE = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user pre"}]}
@@ -61,6 +62,29 @@ class Settings(unittest.TestCase):
         self.assertEqual(first["hooks"]["UserPromptSubmit"][0], USER_PROMPT)
         self.assertEqual([g["matcher"] for g in first["hooks"]["PreToolUse"] if "comment_sync_gate.py" in json.dumps(g)], ["Bash", "mcp__shartifacts__update_artifact"])
         self.assertEqual(self.apply("personal", first), first, "applying again changes nothing")
+
+    def test_personal_registers_the_vouch_gate_on_the_publish_tools_plane_pages_and_bash_write_edit_once(self):
+        first = self.apply("personal", {"hooks": {"PreToolUse": [USER_PRE]}})
+        groups = [g for g in first["hooks"]["PreToolUse"] if "shartifact_vouch_gate.py" in json.dumps(g)]
+        self.assertEqual([g["matcher"] for g in groups], ["mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page", "Bash|Write|Edit"])
+        self.assertEqual(self.apply("personal", first), first)
+        work = self.apply("axon-work-computer", first)
+        self.assertNotIn("shartifact_vouch", json.dumps(work))
+
+    def test_the_vouch_gate_command_refuses_a_publish_when_its_script_is_missing_and_passes_other_tools(self):
+        mcp, bash = ours(self.apply("personal", {}), "PreToolUse", "shartifact_vouch_gate.py")
+        env = dict(os.environ, HOME=str(self.root / "nohome"))
+        run = lambda command: subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True, input="{}")
+        self.assertEqual(run(mcp).returncode, 2)
+        self.assertIn("is missing", run(mcp).stderr)
+        self.assertEqual(run(bash).returncode, 0, "a missing script must not stop dotfiles-apply, the fix")
+        self.assertIn("is missing", run(bash).stderr)
+        for command, exit_code, expected in ((mcp, 0, 0), (mcp, 2, 2), (mcp, 1, 0), (bash, 2, 2), (bash, 1, 0)):
+            home = self.root / ("vg%s%d" % (command is mcp, exit_code))
+            hook = home / ".local/share/agent-harness/hooks/shartifact_vouch_gate.py"
+            hook.parent.mkdir(parents=True, exist_ok=True)
+            hook.write_text("import sys\nsys.exit(%d)\n" % exit_code)
+            self.assertEqual(subprocess.run(["sh", "-c", command], env=dict(os.environ, HOME=str(home)), capture_output=True, input="{}", text=True).returncode, expected)
 
     def test_the_gate_command_blocks_only_on_its_own_exit_2(self):
         for command in ours(self.apply("personal", {}), "PreToolUse", "comment_sync_gate.py"):

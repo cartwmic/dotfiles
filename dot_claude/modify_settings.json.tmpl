@@ -137,6 +137,11 @@ COMMENT_SYNC_MCP_COMMAND='g="$HOME/.local/share/agent-harness/hooks/comment_sync
 COMMENT_SYNC_GATE_MARKER='hooks/comment_sync_gate.py'
 COMMENT_SYNC_INJECT_COMMAND='g="$HOME/.local/share/agent-harness/hooks/comment_sync_inject.py"; [ -r "$g" ] || exit 0; python3 "$g"; exit 0'
 COMMENT_SYNC_INJECT_MARKER='hooks/comment_sync_inject.py'
+# Lock 3 (personal profile only, with the comment-sync groups): hooks/shartifact_vouch_gate.py refuses an unvouched sign-off publish on shartifacts, a raw curl write to /api/artifacts, any Plane Pages write and the kill-switch write.
+# The MCP group refuses when the script is missing (the publish gate must not open); the Bash/Write/Edit group passes with a note on stderr (a blanket refusal would also refuse dotfiles-apply, the fix).
+SHARTIFACT_VOUCH_MCP_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; [ -r "$g" ] || { echo "shartifact-vouch gate: $g is missing, so this shartifacts or Plane page write is refused: apply the dotfiles" >&2; exit 2; }; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+SHARTIFACT_VOUCH_BASH_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; if [ ! -r "$g" ]; then echo "shartifact-vouch gate: $g is missing, so raw shartifacts writes are not checked" >&2; exit 0; fi; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+SHARTIFACT_VOUCH_MARKER='hooks/shartifact_vouch_gate.py'
 
 {{- $container := includeTemplate "container" . | fromJson }}
 {{ if or $container.enabled (eq (includeTemplate "hub" .) "on") -}}
@@ -183,7 +188,8 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   --argjson leadwant "$LEAD_STOP_WANT" --arg leadcmd "$LEAD_STOP_COMMAND" --arg leadmarker "$LEAD_STOP_MARKER" \
   --argjson acwant "$AGENT_CHECK_STOP_WANT" --arg accmd "$AGENT_CHECK_STOP_COMMAND" --arg acmarker "$AGENT_CHECK_STOP_MARKER" \
   --argjson cswant "$COMMENT_SYNC_WANT" --arg csgatecmd "$COMMENT_SYNC_GATE_COMMAND" --arg csmcpcmd "$COMMENT_SYNC_MCP_COMMAND" --arg csgatemarker "$COMMENT_SYNC_GATE_MARKER" \
-  --arg csinjectcmd "$COMMENT_SYNC_INJECT_COMMAND" --arg csinjectmarker "$COMMENT_SYNC_INJECT_MARKER" '
+  --arg csinjectcmd "$COMMENT_SYNC_INJECT_COMMAND" --arg csinjectmarker "$COMMENT_SYNC_INJECT_MARKER" \
+  --arg svmcpcmd "$SHARTIFACT_VOUCH_MCP_COMMAND" --arg svbashcmd "$SHARTIFACT_VOUCH_BASH_COMMAND" --arg svmarker "$SHARTIFACT_VOUCH_MARKER" '
   def ours: (.command? // "") | contains($marker);
   def count_ours: [.hooks.SessionStart[]?.hooks[]? | select(ours)] | length;
   def strip_ours:
@@ -286,7 +292,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
     | (if $leadwant then .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $leadcmd}]}]) else . end)
     | (if $acwant then .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $accmd}]}]) else . end);
   # comment-sync hooks: strip every handler of ours from PreToolUse and UserPromptSubmit (other handlers and groups stay), then append the current groups when wanted.
-  def cs_ours: (.command? // "") | (contains($csgatemarker) or contains($csinjectmarker));
+  def cs_ours: (.command? // "") | (contains($csgatemarker) or contains($csinjectmarker) or contains($svmarker));
   def cs_group_has: type == "object" and (.hooks // [] | any(cs_ours));
   def cs_strip($event):
     if (.hooks[$event] | type) == "array" and (.hooks[$event] | any(cs_group_has)) then
@@ -299,7 +305,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   def strip_comment_sync: cs_strip("PreToolUse") | cs_strip("UserPromptSubmit");  # first in the pipeline: an event that holds only ours must not keep its place while the hook entries below are re-added after it
   def ensure_comment_sync:
     if $cswant then
-        .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash", hooks: [{type: "command", command: $csgatecmd}]}, {matcher: "mcp__shartifacts__update_artifact", hooks: [{type: "command", command: $csmcpcmd}]}])
+        .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash", hooks: [{type: "command", command: $csgatecmd}]}, {matcher: "mcp__shartifacts__update_artifact", hooks: [{type: "command", command: $csmcpcmd}]}, {matcher: "mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page", hooks: [{type: "command", command: $svmcpcmd}]}, {matcher: "Bash|Write|Edit", hooks: [{type: "command", command: $svbashcmd}]}])
         | .hooks.UserPromptSubmit = ((.hooks.UserPromptSubmit // []) + [{hooks: [{type: "command", command: $csinjectcmd}]}])
       else . end;
   def ensure_hub:

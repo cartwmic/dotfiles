@@ -6,12 +6,16 @@
 // Reviewers of one stage run in parallel (payload `parallel: false` is the one-line way back to one after another). With `slices` of two or more, each slice is built in its own
 // git worktree at the same time and merged back into the run's branch by a journaled step that fails closed on a conflict (outcome `slice-merge-conflict`); with none or one, a single builder works in the run's worktree.
 // Fail closed: `ownerIntentFile` must pass `vouch verify` at sign-off (a lowered pass is not one) before anything runs, again after the owner approves, and again before the record is written (`vouch-failed`, `intent-mismatch`);
-// `commentSync` targets (pr, shartifact, planePage) must have no unread owner comment at the start and before the record (`comments-unread`, `comment-sync-failed`);
+// `commentSync` targets (pr, shartifact) and every shartifact this run publishes must have no unread owner comment at the start and before the record (`comments-unread`, `comment-sync-failed`);
+// a payload that still carries `commentSync.planePage` ends the run (`bad-payload`): Plane Pages are retired, shartifacts is the only artifact surface;
 // a `planeItem` that cannot move to In Progress ends the run (`plane-failed`); `agent-check intent` refusing the plan ends it (`intent-blocked`); a reviewer that fails or gives no verdict on the plan gets one auto-revise, then the owner is asked (`intent-failed`).
 // The dropped-asks check-in runs after the build and before verify: fresh reviewers audit the diff against every ask in the owner intent; a gap pauses on an ask (fix, sign-off with a reason, or abort); `checkin-failed` ends it.
 // A fix round (a check-in fix or a failed review) is capped at 2 per run. Only a run that completes writes a change record to $XDG_STATE_HOME/agent-ops/change-records/<slug>.json, which `merge-gate` requires.
-// CHANGE_VOUCH_BIN, CHANGE_COMMENT_SYNC_BIN, CHANGE_AGENT_CHECK_BIN, CHANGE_PLANE_ITEM_BIN and CHANGE_PLANE_PAGE_BIN override the binaries.
-// CHANGE_PLANE_PAGE_TIMEOUT_MS (default 60000) caps the best-effort publish of the intent review to a Plane Page.
+// Lock 3: when the caller names `closeoutFile`, it must pass `vouch verify` at sign-off after `vouch-recheck-final` (`vouch-failed`), is then published with `shartifact-publish --sign-off` (`shartifact-publish-failed` ends the
+// run: no draft fallback for a sign-off), watched with `comment-sync watch --shartifact`, and checked in `comment-sync-final`. The change record holds `closeoutFile`, `closeoutShartifactId` and `intentShartifactId`.
+// The intent review is published as a draft (`shartifact-publish --draft`) and watched; a failed publish keeps the local file and is logged `publish: failed:<reason>` on the `intent-artifact` stage row of workflows.jsonl.
+// CHANGE_VOUCH_BIN, CHANGE_COMMENT_SYNC_BIN, CHANGE_AGENT_CHECK_BIN, CHANGE_PLANE_ITEM_BIN and CHANGE_SHARTIFACT_BIN override the binaries.
+// CHANGE_SHARTIFACT_TIMEOUT_MS (default 60000) caps one publish.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -31,33 +35,51 @@ const LOG_PATH = path.join(
   "workflows.jsonl",
 );
 
-// The intent review as a clickable Plane Page, best effort. Never throws and never fails the run: a missing binary, a non-zero exit, a timeout or an answer that is not an http(s) URL
-// all come back as no url plus the reason, and the caller falls back to the local file path. `plane-page create` prints `created <name>` then the page URL, so the last line is the URL.
-function planePageBin(): string {
-  return process.env.CHANGE_PLANE_PAGE_BIN || path.join(os.homedir(), ".local/bin/plane-page");
+// Artifacts go to shartifacts and nowhere else (Plane is Work Items & Boards only). `shartifact-publish` is the one publisher: it prints the artifact id on the first line and its URL on the second.
+// change.ts never classifies a title as sign-off or not: it calls the publisher with `--draft` (the machine-written intent review, which cannot be vouched) or `--sign-off FILE` (the vouched closeout).
+function shartifactBin(): string {
+  return process.env.CHANGE_SHARTIFACT_BIN || path.join(os.homedir(), ".local/bin/shartifact-publish");
 }
-function planePageTimeoutMs(): number {
-  const n = Number(process.env.CHANGE_PLANE_PAGE_TIMEOUT_MS);
+function shartifactTimeoutMs(): number {
+  const n = Number(process.env.CHANGE_SHARTIFACT_TIMEOUT_MS);
   return Number.isFinite(n) && n > 0 ? n : 60_000;
 }
-async function publishPlanePage(file: string, name: string): Promise<{ url: string; status: string }> {
+const SHARTIFACT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+interface Published {
+  id: string;
+  url: string;
+  status: string; // "published", or the reason: no-binary, timeout-or-start-failed, exit-<n>, no-id, bad-url, error
+}
+/** Publishes `file` with shartifact-publish and watches the new artifact for owner comments. Never throws. A failure comes back as no id plus the reason. */
+async function publishShartifact(args: string[]): Promise<Published> {
   try {
-    const bin = planePageBin();
-    if (!fs.existsSync(bin)) return { url: "", status: "no-binary" };
-    const res = await runCommand(bin, ["create", "--project", "AGENT", "--name", name, "--file", file], { timeout: planePageTimeoutMs() });
-    if (res.code === null) return { url: "", status: "timeout-or-start-failed" };
-    if (res.code !== 0) return { url: "", status: `exit-${res.code}` };
-    const line = res.stdout.split("\n").map((l) => l.trim()).filter(Boolean).pop() ?? "";
-    if (!line) return { url: "", status: "no-url" };
+    const bin = shartifactBin();
+    if (!fs.existsSync(bin)) return { id: "", url: "", status: "no-binary" };
+    const res = await runCommand(bin, args, { timeout: shartifactTimeoutMs() });
+    if (res.code === null) return { id: "", url: "", status: "timeout-or-start-failed" };
+    if (res.code !== 0) return { id: "", url: "", status: `exit-${res.code}` };
+    const lines = res.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+    const id = lines[0] ?? "";
+    if (!SHARTIFACT_ID.test(id)) return { id: "", url: "", status: "no-id" };
+    const url = lines[1] ?? "";
     try {
-      const parsed = new URL(line);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { url: "", status: "bad-url" };
+      const parsed = new URL(url);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { id: "", url: "", status: "bad-url" };
     } catch {
-      return { url: "", status: "bad-url" };
+      return { id: "", url: "", status: "bad-url" };
     }
-    return { url: line, status: "published" };
+    return { id, url, status: "published" };
   } catch {
-    return { url: "", status: "error" };
+    return { id: "", url: "", status: "error" };
+  }
+}
+/** `comment-sync watch --shartifact ID`: the artifact is "commentable inline on shartifacts" and the owner's comments reach the agent. Best effort: the final comment gate still checks the id. */
+async function watchShartifact(id: string): Promise<string> {
+  try {
+    const res = await runCommand(commentSyncBin(), ["watch", "--shartifact", id], { timeout: 60_000 });
+    return res.code === 0 ? "watching" : `watch-exit-${res.code === null ? "timeout" : res.code}`;
+  } catch {
+    return "watch-error";
   }
 }
 
@@ -97,11 +119,10 @@ async function verifyVouchSignOff(file: string): Promise<boolean> {
 }
 
 /** `comment-sync check` on every target the caller named. 0 clean, 1 unread owner comments, anything else (2 bad arguments, 3 unreadable, no binary) a failure. */
-async function checkComments(cs: { pr?: string; shartifact?: string; planePage?: string }): Promise<{ code: number; detail: string }> {
+async function checkComments(cs: { pr?: string; shartifacts: string[] }): Promise<{ code: number; detail: string }> {
   const targets: string[][] = [];
   if (cs.pr?.trim()) targets.push(["--pr", cs.pr.trim()]);
-  if (cs.shartifact?.trim()) targets.push(["--shartifact", cs.shartifact.trim()]);
-  if (cs.planePage?.trim()) targets.push(["--plane-page", cs.planePage.trim()]);
+  for (const id of cs.shartifacts) if (id.trim()) targets.push(["--shartifact", id.trim()]);
   let code = 0;
   const detail: string[] = [];
   for (const t of targets) {
@@ -230,11 +251,12 @@ workflow(
       goal: Schema.String,
       ownerIntent: Schema.optionalKey(Schema.String),
       ownerIntentFile: Schema.optionalKey(Schema.String),
+      closeoutFile: Schema.optionalKey(Schema.String),
       commentSync: Schema.optionalKey(
         Schema.Struct({
           pr: Schema.optionalKey(Schema.String),
           shartifact: Schema.optionalKey(Schema.String),
-          planePage: Schema.optionalKey(Schema.String),
+          planePage: Schema.optionalKey(Schema.String), // retired: kept only so the body can refuse it (`bad-payload`) instead of the decoder dropping it unseen
         }),
       ),
       planeItem: Schema.optionalKey(Schema.String),
@@ -260,6 +282,7 @@ workflow(
     goal: string;
     ownerIntent?: string;
     ownerIntentFile?: string;
+    closeoutFile?: string;
     commentSync?: { pr?: string; shartifact?: string; planePage?: string };
     planeItem?: string;
     branch?: string;
@@ -269,6 +292,25 @@ workflow(
     slices?: SliceSpec[];
   }) {
     const repoPath = payload.projectPath || payload.project;
+
+    // Plane Pages are retired. A payload that still names one fails closed: silently dropping the target would let the run go on without the comments the caller wanted checked.
+    if (payload.commentSync && "planePage" in payload.commentSync) {
+      yield* step(
+        "log-bad-payload",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendStageLog(payload.name, "end", "bad-payload", undefined, { detail: "commentSync.planePage is retired" });
+          return { ok: true };
+        }),
+      );
+      return yield* finish(payload, {
+        name: payload.name,
+        outcome: "bad-payload",
+        worktreePath: "",
+        branch: "",
+        summary: "commentSync.planePage is retired: Plane Pages are gone and shartifacts is the only artifact surface. Name the artifact in commentSync.shartifact instead.",
+      });
+    }
 
     // Seat models come from seats/models.json, read once in a journaled step. A missing or invalid file ends the run before any agent starts.
     const cfg = yield* step(
@@ -313,6 +355,9 @@ workflow(
     // The vouch lock. When the caller names `ownerIntentFile`, that file must pass `vouch verify` at sign-off, and its text IS the owner intent (a different `ownerIntent` in the payload ends the run).
     // The same file is checked again after the owner approves and before the record is written; an edit anywhere in between ends the run.
     const vouchFile = payload.ownerIntentFile?.trim() ?? "";
+    // `~/` is expanded before every vouch call: `vouch verify` echoes its argument verbatim and the pass words are compared against the same string.
+    const closeoutRaw = payload.closeoutFile?.trim() ?? "";
+    const closeoutFile = closeoutRaw.startsWith("~/") ? path.join(os.homedir(), closeoutRaw.slice(2)) : closeoutRaw ? path.resolve(closeoutRaw) : "";
     let ownerIntentText = payload.ownerIntent?.trim() ?? "";
     let intentSha = "";
     if (vouchFile) {
@@ -348,8 +393,15 @@ workflow(
       : "";
 
     // Unread owner comments stop the run before it starts and again before the record: the caller reads them, acks them and reruns.
-    const csTargets = payload.commentSync ?? {};
-    const hasCommentTargets = Boolean(csTargets.pr?.trim() || csTargets.shartifact?.trim() || csTargets.planePage?.trim());
+    // Every shartifact this run watches, in order: the caller's own, then the intent review and the closeout this run publishes (a caller's id is never overwritten). A run with no caller
+    // `commentSync` still checks the artifacts it published. The array is rebuilt the same way on a replay, because the ids come back from journaled steps.
+    const csPr = payload.commentSync?.pr?.trim() ?? "";
+    const shartifactIds: string[] = [];
+    const addShartifactId = (id: string) => {
+      if (id && !shartifactIds.includes(id)) shartifactIds.push(id);
+    };
+    addShartifactId(payload.commentSync?.shartifact?.trim() ?? "");
+    const hasCommentTargets = () => Boolean(csPr || shartifactIds.length > 0);
     const commentGate = (stepName: string) =>
       Effect.gen(function* () {
         const res = yield* step(
@@ -357,14 +409,14 @@ workflow(
           { returns: Schema.Struct({ code: Schema.Number, detail: Schema.String }) },
           Effect.gen(function* () {
             const t0 = Date.now();
-            const out = yield* Effect.promise(() => checkComments(csTargets));
+            const out = yield* Effect.promise(() => checkComments({ pr: csPr, shartifacts: [...shartifactIds] }));
             appendStageLog(payload.name, stepName, out.code === 0 ? "clean" : out.code === 1 ? "unread" : "failed", Date.now() - t0);
             return out;
           }),
         );
         return res;
       });
-    if (hasCommentTargets) {
+    if (hasCommentTargets()) {
       const cs = yield* commentGate("comment-sync-start");
       if (cs.code === 1) return yield* endWith("comments-unread", `Unread owner comments: read and ack them, then rerun.\n${cs.detail}`);
       if (cs.code !== 0) return yield* endWith("comment-sync-failed", `comment-sync could not check the comments: ${cs.detail}`);
@@ -534,7 +586,7 @@ workflow(
     // The readable artifact: the plan and every finding, in full, at an absolute path the owner can open. The approval and the blocker question both name it.
     const artifact = yield* step(
       "write-intent-artifact",
-      { returns: Schema.Struct({ path: Schema.String, url: Schema.String }) },
+      { returns: Schema.Struct({ path: Schema.String, url: Schema.String, id: Schema.String }) },
       Effect.gen(function* () {
         const file = path.join(os.tmpdir(), `t3-change-${slugify(payload.name)}-intent.md`);
         const lines = [
@@ -558,12 +610,21 @@ workflow(
         ];
         fs.writeFileSync(file, lines.join("\n") + "\n", "utf8");
         const t0 = Date.now();
-        const page = yield* Effect.promise(() => publishPlanePage(file, `Intent review: ${payload.name}`));
-        appendStageLog(payload.name, "intent-artifact", "written", Date.now() - t0, { path: file, publish: page.status, ...(page.url ? { url: page.url } : {}) });
-        return { path: file, url: page.url };
+        // Machine-written for each run and never vouched, so it is a draft: the publisher adds `[DRAFT]` to the title and checks nothing. A failure keeps the local file.
+        const page = yield* Effect.promise(() => publishShartifact(["--title", `Intent review: ${payload.name}`, "--draft", file]));
+        const watch = page.id ? yield* Effect.promise(() => watchShartifact(page.id)) : "";
+        appendStageLog(payload.name, "intent-artifact", "written", Date.now() - t0, {
+          path: file,
+          publish: page.status === "published" ? "published" : `failed:${page.status}`,
+          ...(watch ? { watch } : {}),
+          ...(page.id ? { shartifact: page.id } : {}),
+          ...(page.url ? { url: page.url } : {}),
+        });
+        return { path: file, url: page.url, id: page.id };
       }),
     );
-    intentNotes.push(`Full plan and review findings: ${artifact.path}${artifact.url ? ` (Plane Page: ${artifact.url})` : ""}`);
+    addShartifactId(artifact.id);
+    intentNotes.push(`Full plan and review findings: ${artifact.path}${artifact.url ? ` (on shartifacts, commentable inline: ${artifact.url})` : ""}`);
     const reviewLinks = artifact.url ? { links: [{ label: "Intent review", url: artifact.url }] } : {};
     const reviewWhere = artifact.url ? `${artifact.url} (local copy: ${artifact.path})` : artifact.path;
     const verdictLine = lastRound.replies.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ");
@@ -1195,12 +1256,39 @@ workflow(
 
     // Only a run that completes writes the record merge-gate needs. Before it is written the vouched file and the owner comments are checked once more.
     let recordFile = "";
+    let closeoutShartifactId = "";
     if (finalOutcome === "completed") {
       if (vouchFile) {
         const fin = yield* vouchRecheck("vouch-recheck-final");
         if (!fin.ok) return yield* endWith("vouch-failed", fin.detail, workDir, wt.branch);
       }
-      if (hasCommentTargets) {
+      // Lock 3: a closeout reaches shartifacts only vouched. The file must pass `vouch verify` at sign-off here, and `shartifact-publish --sign-off` checks it again and publishes its own bytes.
+      // A failed publish ends the run: there is no draft fallback for a sign-off document.
+      if (closeoutFile) {
+        const closeout = yield* step(
+          "closeout-publish",
+          { returns: Schema.Struct({ ok: Schema.Boolean, outcome: Schema.String, detail: Schema.String, id: Schema.String }) },
+          Effect.gen(function* () {
+            const t0 = Date.now();
+            return yield* Effect.promise(async () => {
+              const no = (outcome: string, detail: string, status: string) => {
+                appendStageLog(payload.name, "closeout-publish", status, Date.now() - t0, { path: closeoutFile });
+                return { ok: false, outcome, detail, id: "" };
+              };
+              if (!(await verifyVouchSignOff(closeoutFile))) return no("vouch-failed", `closeout file ${closeoutFile} does not pass vouch verify at level sign-off`, "vouch-failed");
+              const page = await publishShartifact(["--title", `Closeout: ${payload.name}`, "--sign-off", closeoutFile]);
+              if (!page.id) return no("shartifact-publish-failed", `the closeout could not be published on shartifacts (${page.status}); nothing was recorded`, `failed:${page.status}`);
+              const watch = await watchShartifact(page.id);
+              appendStageLog(payload.name, "closeout-publish", "published", Date.now() - t0, { path: closeoutFile, shartifact: page.id, watch, url: page.url });
+              return { ok: true, outcome: "published", detail: page.url, id: page.id };
+            });
+          }),
+        );
+        if (!closeout.ok) return yield* endWith(closeout.outcome, closeout.detail, workDir, wt.branch);
+        closeoutShartifactId = closeout.id;
+        addShartifactId(closeout.id);
+      }
+      if (hasCommentTargets()) {
         const cs = yield* commentGate("comment-sync-final");
         if (cs.code === 1) return yield* endWith("comments-unread", `Unread owner comments arrived during the run: read and ack them, then rerun.\n${cs.detail}`, workDir, wt.branch);
         if (cs.code !== 0) return yield* endWith("comment-sync-failed", `comment-sync could not check the comments: ${cs.detail}`, workDir, wt.branch);
@@ -1224,6 +1312,9 @@ workflow(
             intentFile: vouchFile,
             intentSha,
             intentOverride,
+            closeoutFile,
+            closeoutShartifactId,
+            intentShartifactId: artifact.id,
             planeItem: planeItem || null,
             utc: new Date().toISOString(),
           };

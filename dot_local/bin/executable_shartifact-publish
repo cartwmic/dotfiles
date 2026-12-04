@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""shartifact-publish: the one way an agent script publishes a readable artifact on shartifacts, with Lock 3 built in (personal profile only).
+
+usage: shartifact-publish --title TITLE [--kind KIND] --sign-off FILE     a sign-off document: FILE must pass `vouch verify` at level sign-off
+       shartifact-publish --title TITLE [--kind KIND] --draft FILE        a draft: the title gets `[DRAFT]` and nothing is checked
+       shartifact-publish --title TITLE [--kind KIND] FILE                anything else (a title of sign-off class is refused: it needs --sign-off or --draft)
+       shartifact-publish --check ID                                      prints `draft`, `vouched` or `unvouched: <why>` for a published artifact
+
+FILE may be `-` (standard input) for --draft and the plain form. Publishing prints the artifact id on the first line and its URL (BASE/view/<id>) on the second.
+`--sign-off FILE` runs the shared rule in hooks/shartifact_vouch.py (the same module the PreToolUse hook and the Stop rule use): the first line published is
+`<!-- vouched-file: /abs/path -->`, then the file's own bytes, and nothing is published when `vouch verify` does not print `<path>: passed at level sign-off`.
+The default kind is `markdown` (`html` for a .html file). A `file` artifact is refused for a sign-off document (a /media/ URL carries no marker).
+Exit 0 published (or draft/vouched for --check), 1 unvouched (--check), 2 refused or bad arguments (nothing published), 3 the publish or the check could not be completed.
+Environment (the tests use these): SHARTIFACT_API_URL, SHARTIFACT_VOUCH_BIN, SHARTIFACT_PUBLISH_TIMEOUT (seconds, default 30).
+"""
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for candidate in (os.environ.get("SHARTIFACT_LIB"), os.path.join(os.path.expanduser("~"), ".local/share/agent-harness/hooks"), os.path.join(HERE, "..", "share", "agent-harness", "hooks")):
+    if candidate and os.path.isfile(os.path.join(candidate, "shartifact_vouch.py")):
+        sys.path.insert(0, candidate)
+        break
+
+import shartifact_vouch as sv  # noqa: E402
+
+
+class Refused(Exception):
+    """Exit 2: nothing was published."""
+
+
+def read_input(name):
+    if name == "-":
+        return sys.stdin.buffer.read()
+    try:
+        with open(os.path.expanduser(name), "rb") as handle:
+            return handle.read()
+    except OSError as exc:
+        raise Refused("%s cannot be read (%s)" % (name, type(exc).__name__))
+
+
+def kind_for(name, wanted):
+    if wanted:
+        return wanted
+    return "html" if name.lower().endswith((".html", ".htm")) else "markdown"
+
+
+def post(title, kind, content):
+    timeout = float(os.environ.get("SHARTIFACT_PUBLISH_TIMEOUT") or 30)
+    body = json.dumps({"title": title, "kind": kind, "content": content}).encode("utf-8")
+    request = urllib.request.Request(sv.api_url(), data=body, method="POST", headers={"Content-Type": "application/json", "X-Thread": "shartifact-publish"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            answer = json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise sv.Unreadable("POST answered %d" % exc.code)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise sv.Unreadable("POST failed (%s)" % type(exc).__name__)
+    artifact_id = answer.get("id") if isinstance(answer, dict) else None
+    if not isinstance(artifact_id, str) or not sv.ID.fullmatch(artifact_id):
+        raise sv.Unreadable("the answer holds no artifact id")
+    return artifact_id
+
+
+def publish(args):
+    if args.sign_off and args.draft:
+        raise Refused("--sign-off and --draft cannot be used together")
+    if args.sign_off:
+        if args.kind == "file":
+            raise Refused("a sign-off document cannot be a `file` artifact: publish a markdown or html version")
+        path = sv.expand(args.sign_off)
+        ok, reason = sv.check_file(path)
+        if not ok:
+            raise Refused("not published: %s" % reason)
+        data = read_input(path)
+        try:
+            content = sv.with_marker(path, data)
+        except UnicodeDecodeError:
+            raise Refused("%s is not UTF-8 text" % path)
+        return post(args.title, kind_for(path, args.kind), content)
+    if not args.file:
+        raise Refused("name the FILE to publish (or `-` for standard input)")
+    data = read_input(args.file)
+    try:
+        content = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused("%s is not UTF-8 text" % args.file)
+    if args.draft:
+        title = sv.draft_title(args.title)
+    elif sv.requires_vouch(args.title):
+        raise Refused("the title %r is a sign-off document (closeout, sign-off, audit, report, plan, intent, design doc or vouched): publish it with --sign-off FILE, or with --draft" % args.title)
+    else:
+        title = args.title
+    return post(title, kind_for(args.file, args.kind), content)
+
+
+def check(artifact_id):
+    state, reason = sv.artifact_state(artifact_id)
+    if state == "unvouched":
+        print("unvouched: %s" % reason)
+        return 1
+    print(state)
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="shartifact-publish", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--title")
+    parser.add_argument("--kind")
+    parser.add_argument("--sign-off", metavar="FILE", dest="sign_off")
+    parser.add_argument("--draft", action="store_true")
+    parser.add_argument("--check", metavar="ID")
+    parser.add_argument("file", nargs="?")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return 2 if exc.code else 0
+    try:
+        if args.check:
+            return check(args.check)
+        if not args.title:
+            raise Refused("--title is required")
+        artifact_id = publish(args)
+    except Refused as exc:
+        print("shartifact-publish: %s" % exc, file=sys.stderr)
+        return 2
+    except sv.Unreadable as exc:
+        print("shartifact-publish: %s" % exc, file=sys.stderr)
+        return 3
+    print(artifact_id)
+    print(sv.view_url(artifact_id))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
