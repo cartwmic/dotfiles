@@ -95,16 +95,16 @@ The merge hook ties the gate's --pr to the PR `gh pr merge` merges. The log is t
 change that added the "receipt" row; to stop only the statuses, remove "statuses" from the row.
 
 --owner-approved ASK (only with --merge-gate OWNER/REPO --pr N, a repo outside the table) is the one-time admin merge Michael has approved
-for a repo whose main has no required status check to verify. A branch that is not protected is refused; a protected branch with no
+for a repo whose main has no required status check to verify. Without the flag a branch that is not protected is refused, and with it waived; a protected branch with no
 required checks: under --pr the PR's own checks decide (below), and the flag waives only their "nothing to verify" verdict — never a
 red or pending check of the PR's own. It runs `ledger approves-pr ASK OWNER/REPO#N`: ask ASK must be answered by Michael himself (not an agent)
 and his answer must name this PR; an ask reused for another PR, an open ask or a missing ledger refuses (exit 1, "--owner-approved ASK is
-refused: <why>"). It waives that one verdict and nothing else: a red or pending required check still exits 1 or 2 exactly as without the flag,
+refused: <why>"). It waives that one verdict and nothing else: a red or pending check (a required one, or the PR's own) still exits 1 or 2 exactly as without the flag,
 and so does an unreadable state (an unknown rule type, a failed read). A waived gate prints one `WAIVED` line, exits 0 and appends one JSON line
 (at, action, gate, pr, head, ask, waived, outcome "waived") to ${XDG_STATE_HOME:-~/.local/state}/coordinator-ci/owner-approved.jsonl (OWNER_APPROVED_LOG
 overrides it), the file `pr-body-check --owner-approved` writes to as well. Every refusal of the flag leaves a line there too (at, action, gate, pr
 when known, ask, outcome "refused", reason): the ledger said no, the flag was used in a shape it does not take, the ledger could not run, or the ledger
-approved and the gate still refused (a red or pending required check, a state it cannot read). A log
+approved and the gate still refused (a red or pending check, required or the PR's own, a state it cannot read). A log
 that cannot be written is reported on stderr and never turns a refusal into a pass. Pass the same ASK to `pr-body-check OWNER/REPO N --owner-approved ASK`
 when a non-required workflow is red on the PR head; the merge is then `gh pr merge N --admin --match-head-commit SHA`.
 
@@ -706,7 +706,7 @@ def own_checks_verdict(repo, pr, sha, where, why, waiver):
     commit status reported on the head is judged with the same readers and verdicts the required checks get, and at least one
     must have detail exactly "success". The status named by CI_MAIN_STATUS_HUMAN_REVIEW_GATE is judged on its own: pending is
     allowed, failing is RED, and it never counts as the passing check; with the setting unset or empty, no status may stay
-    pending. Each workflow on the head is judged by its newest run there (created_at, ties by id): an unfinished run is pending
+    pending. Each workflow on the head (by workflow_id, not by name) is judged by its newest run there (created_at, ties by id): an unfinished run is pending
     (CI registers checks a moment after a push), so is action_required (a fork pull request waiting for approval), and any
     other finished conclusion but success, skipped or neutral is RED, even when it left no check run (a broken workflow file).
     A head with no passing check at all is "nothing to verify", the one verdict a waiver waives (`why` is the
@@ -717,10 +717,11 @@ def own_checks_verdict(repo, pr, sha, where, why, waiver):
         # The workflow runs are read first: a workflow that finishes between the reads cannot hide a missing check.
         newest = {}
         for r in workflow_runs_on(repo, sha):
-            if r["name"] not in newest or (r["created_at"], r["id"]) > newest[r["name"]][0]:
-                newest[r["name"]] = ((r["created_at"], r["id"]), r)
+            if r["workflow_id"] not in newest or (r["created_at"], r["id"]) > newest[r["workflow_id"]][0]:
+                newest[r["workflow_id"]] = ((r["created_at"], r["id"]), r)
         wf_failed, wf_pending = [], []
-        for name, (_, r) in newest.items():
+        for _, r in newest.values():
+            name = r["name"]
             if r["status"] != "completed":
                 wf_pending.append(f"{name} ({r['status']})")
             elif r["conclusion"] == "action_required":
@@ -730,7 +731,9 @@ def own_checks_verdict(repo, pr, sha, where, why, waiver):
         runs = paged(repo, sha, "check-runs?filter=latest", "check_runs")
         statuses = paged(repo, sha, "status", "statuses")
         verdicts = check_verdicts(repo, sha, sorted({c["name"] for c in runs} | {s["context"] for s in statuses}))
-        gate = os.environ.get("CI_MAIN_STATUS_HUMAN_REVIEW_GATE") or None
+        configured = os.environ.get("CI_MAIN_STATUS_HUMAN_REVIEW_GATE") or None
+        # only a commit status of exactly that name gets the allowance: one that is also a check run is ordinary
+        gate = configured if configured in {s["context"] for s in statuses} - {c["name"] for c in runs} else None
         review = verdicts.pop(gate, None) if gate else None
         failed = sorted(n for n, (v, _) in verdicts.items() if v == "fail") + sorted(wf_failed)
         if review is not None and review[0] == "fail":
@@ -741,7 +744,7 @@ def own_checks_verdict(repo, pr, sha, where, why, waiver):
         if pending:
             line = (f"{repo}: UNTESTED  the PR's own check(s) pending on {where}: "
                     f"{', '.join(sorted(pending))}. Not a pass.")
-            if not gate and any(s["state"] == "pending" for s in statuses):
+            if not configured and any(s["state"] == "pending" for s in statuses):
                 line += " set CI_MAIN_STATUS_HUMAN_REVIEW_GATE to the status name that may stay pending"
             return "untested", pending, 2, [line]
         passing = sorted(n for n, (v, _) in verdicts.items() if v == "pass")

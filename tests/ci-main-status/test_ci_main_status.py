@@ -227,7 +227,9 @@ GH_FAKE = textwrap.dedent('''\
         elif "/actions/runs?" in path and "head_sha=" in path:   # the workflow runs on a head: fixture["workflow_runs"][repo][sha]
             sha = path.split("head_sha=")[1].split("&")[0]
             rows = (fixture.get("workflow_runs") or {}).get(repo, {}).get(sha, [])
-            print(json.dumps({"total_count": len(rows), "workflow_runs": rows}))
+            per_page = fixture.get("workflow_runs_per_page") or len(rows) or 1   # a page smaller than 100, to test paging
+            page = int(path.split("&page=")[1].split("&")[0]) if "&page=" in path else 1
+            print(json.dumps({"total_count": len(rows), "workflow_runs": rows[(page - 1) * per_page:page * per_page]}))
         elif "/actions/runs/" in path:
             run_id, n = path.split("/actions/runs/")[1].split("/attempts/")
             attempt = fixture.get("attempts", {}).get(run_id, {}).get(n)
@@ -561,6 +563,7 @@ class Fixture(unittest.TestCase):
              "branch_protection": getattr(self, "branch_protection", {}),
              "check_runs": getattr(self, "check_runs", {}), "statuses": getattr(self, "statuses", {}),
              "workflow_runs": getattr(self, "workflow_runs", {}),
+             "workflow_runs_per_page": getattr(self, "workflow_runs_per_page", None),
              "fail_once": getattr(self, "fail_once", []), "compare_cap": getattr(self, "compare_cap", 10000),
              "compare_drop": getattr(self, "compare_drop", []), "listing_drop": getattr(self, "listing_drop", []),
              "fail_path": getattr(self, "fail_path", {}), "reply": getattr(self, "reply", {}),
@@ -2840,7 +2843,7 @@ class AnyRepo(AnyRepoFixture):
         # moment after a push, and a job that waits on another may have no check run yet.
         head = self.no_required_checks_pr()
         self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
-        self.workflow_runs = {self.any_repo: {head: [{"id": 1, "name": "ci", "status": "in_progress", "conclusion": None,
+        self.workflow_runs = {self.any_repo: {head: [{"id": 1, "workflow_id": 10, "name": "ci", "status": "in_progress", "conclusion": None,
                                                       "created_at": "2026-11-18T10:00:00Z"}]}}
         rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
         self.assertEqual(rc, 2, out)
@@ -2909,7 +2912,7 @@ class AnyRepo(AnyRepoFixture):
         self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
         for conclusion in ("failure", "startup_failure", "timed_out", "cancelled"):
             with self.subTest(conclusion):
-                self.workflow_runs = {self.any_repo: {head: [{"id": 1, "name": "ci", "status": "completed",
+                self.workflow_runs = {self.any_repo: {head: [{"id": 1, "workflow_id": 10, "name": "ci", "status": "completed",
                                                               "conclusion": conclusion,
                                                               "created_at": "2026-11-18T10:00:00Z"}]}}
                 rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
@@ -2921,7 +2924,7 @@ class AnyRepo(AnyRepoFixture):
         # A fork pull request whose workflows wait for approval: action_required is a pending item, not a pass.
         head = self.no_required_checks_pr()
         self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
-        self.workflow_runs = {self.any_repo: {head: [{"id": 1, "name": "ci", "status": "completed",
+        self.workflow_runs = {self.any_repo: {head: [{"id": 1, "workflow_id": 10, "name": "ci", "status": "completed",
                                                       "conclusion": "action_required",
                                                       "created_at": "2026-11-18T10:00:00Z"}]}}
         rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
@@ -2936,23 +2939,65 @@ class AnyRepo(AnyRepoFixture):
         head = self.no_required_checks_pr()
         self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
         self.workflow_runs = {self.any_repo: {head: [
-            {"id": 1, "name": "ci", "status": "completed", "conclusion": "cancelled", "created_at": "2026-11-18T10:00:00Z"},
-            {"id": 2, "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:05:00Z"}]}}
+            {"id": 1, "workflow_id": 10, "name": "ci", "status": "completed", "conclusion": "cancelled", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 2, "workflow_id": 10, "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:05:00Z"}]}}
         rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
         self.assertEqual(rc, 0, out)
         self.assertIn("GREEN", out)
         self.workflow_runs = {self.any_repo: {head: [
-            {"id": 1, "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:00Z"},
-            {"id": 2, "name": "ci", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:05:00Z"}]}}
+            {"id": 1, "workflow_id": 10, "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 2, "workflow_id": 10, "name": "ci", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:05:00Z"}]}}
         rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
         self.assertEqual(rc, 1, out)
         self.assertIn("ci (failure)", out)
         # a tie on created_at is broken by id: run 4 is the newest, and it passed
         self.workflow_runs = {self.any_repo: {head: [
-            {"id": 3, "name": "ci", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:05:00Z"},
-            {"id": 4, "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:05:00Z"}]}}
+            {"id": 3, "workflow_id": 10, "name": "ci", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:05:00Z"},
+            {"id": 4, "workflow_id": 10, "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:05:00Z"}]}}
         rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
         self.assertEqual(rc, 0, out)
+
+    def test_workflows_sharing_a_name_are_judged_apart(self):
+        # Two workflow files may share a display name: a newer success of one never hides the failed run of the other.
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
+        self.workflow_runs = {self.any_repo: {head: [
+            {"id": 1, "workflow_id": 10, "name": "CI", "status": "completed", "conclusion": "startup_failure", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 2, "workflow_id": 11, "name": "CI", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:01Z"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("CI (startup_failure)", out)
+
+    def test_workflow_runs_are_read_page_by_page(self):
+        # The last page holds the failed run: a read that stopped at the first page would call this green.
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
+        self.workflow_runs_per_page = 2
+        self.workflow_runs = {self.any_repo: {head: [
+            {"id": 1, "workflow_id": 10, "name": "a", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 2, "workflow_id": 11, "name": "b", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 3, "workflow_id": 12, "name": "c", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:00:00Z"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("c (failure)", out)
+
+    def test_a_check_run_named_like_the_setting_gets_no_pending_allowance(self):
+        # Only a commit status of exactly the configured name may stay pending; a check run of that name is ordinary.
+        head = self.no_required_checks_pr()
+        self.env["CI_MAIN_STATUS_HUMAN_REVIEW_GATE"] = "Placeholder Review Gate"
+        self.check_runs = {self.any_repo: {head: [self.check_row("build"),
+                                                  self.check_row("Placeholder Review Gate", status="in_progress", rid=2)]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Placeholder Review Gate (in_progress)", out)
+
+    def test_no_required_checks_only_the_pending_human_review_status_is_nothing_to_verify(self):
+        head = self.no_required_checks_pr()
+        self.env["CI_MAIN_STATUS_HUMAN_REVIEW_GATE"] = "Placeholder Review Gate"
+        self.statuses = {self.any_repo: {head: [{"context": "Placeholder Review Gate", "state": "pending"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"no passing check on PR #7 head {head[:7]}: nothing to verify", out)
 
     def test_no_required_checks_judges_the_pr_head_not_the_branch_tip(self):
         # The head commit decides, never the base branch's tip: a red check on the head is red even with a green
@@ -3013,6 +3058,22 @@ class AnyRepo(AnyRepoFixture):
         self.assertEqual(line["checks"], ["test"])
         self.assertIsInstance(line["duration_ms"], int)
         self.assertRegex(line["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+
+    def test_every_outcome_of_the_new_rule_is_logged(self):
+        # One line per decision, whatever the outcome: green, untested and nothing-to-verify as well as red.
+        head = self.no_required_checks_pr()
+        path = Path(self.env["XDG_STATE_HOME"]) / "ci-main-status/pr-own-checks.jsonl"
+        cases = [({head: [self.check_row("build")]}, 0, "green", ["build"]),
+                 ({head: [self.check_row("build"), self.check_row("test", status="in_progress", rid=2)]}, 2, "untested", ["test (in_progress)"]),
+                 ({head: []}, 1, "nothing-to-verify", [])]
+        for runs, want_rc, outcome, checks in cases:
+            with self.subTest(outcome):
+                self.check_runs = {self.any_repo: runs}
+                rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+                self.assertEqual(rc, want_rc, out)
+                last = json.loads(path.read_text().splitlines()[-1])
+                self.assertEqual((last["outcome"], last["checks"]), (outcome, checks))
+        self.assertEqual(len(path.read_text().splitlines()), len(cases))
 
 
 LEDGER_FAKE = textwrap.dedent('''\
