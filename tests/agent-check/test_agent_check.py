@@ -595,6 +595,17 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertIn(f"pos={positives} neg={negatives}", r.stdout, rule)
 
     @staticmethod
+    def _all_rules():
+        import sys
+
+        sys.path.insert(0, str(PKG.parent))
+        try:
+            from agent_check.domain.models import ALL_RULES  # pure domain module: no I/O
+        finally:
+            sys.path.pop(0)
+        return ALL_RULES
+
+    @staticmethod
     def _stop_rule_names():
         import sys
 
@@ -706,6 +717,50 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             h = self._run(cmd, "--help").stdout
             self.assertIn("--timeout", h, cmd)
             self.assertNotIn("--deadline", h, cmd)
+
+    def _modes(self):
+        out = {}
+        for line in self._run("mode", "status").stdout.splitlines():
+            name, _, mode = line.partition("\t")
+            out[name] = mode
+        return out
+
+    def test_mode_default_clears_the_saved_mode_and_the_old_name_and_logs_a_mode_reset(self):
+        modes_file = self.root / "state/modes.json"
+        modes_file.parent.mkdir(parents=True, exist_ok=True)
+        # A kill switch saved under the old name `vouch` still holds for claim-check until it is reset.
+        modes_file.write_text(json.dumps({"vouch": "off", "unlinked-report": "off", "keep-me": "x"}))
+        self.assertEqual(self._modes()["claim-check"], "off")
+        r = self._run("mode", "claim-check", "default")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "reset claim-check -> default")
+        self.assertEqual(self._modes()["claim-check"], "always")
+        saved = json.loads(modes_file.read_text())
+        self.assertNotIn("vouch", saved)
+        self.assertEqual(saved["unlinked-report"], "off", "another rule's mode is untouched")
+        self.assertEqual(saved["keep-me"], "x")
+        row = self._action_logs()[-1]
+        self.assertEqual((row["action"], row["rule"], row["outcome"], row["mode"]), ("mode", "claim-check", "mode-reset", "always"))
+
+    def test_mode_all_default_restores_every_rules_default_and_a_missing_file_is_a_no_op(self):
+        self.assertEqual(self._run("mode", "all", "count").returncode, 0)
+        self.assertEqual(set(self._modes().values()), {"count"})
+        r = self._run("mode", "all", "default")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        modes = self._modes()
+        for rule, spec in self._all_rules().items():
+            self.assertEqual(modes[rule], spec.default_mode.value, rule)
+        self.assertEqual(modes["claim-check"], "always")
+        rows = [x for x in self._action_logs() if x["outcome"] == "mode-reset"]
+        self.assertEqual(sorted(x["rule"] for x in rows), sorted(modes))
+        # No file and no key: nothing is created, but the reset is still logged.
+        (self.root / "state/modes.json").unlink()
+        self.assertEqual(self._run("mode", "intent-preservation", "default").returncode, 0)
+        self.assertFalse((self.root / "state/modes.json").exists())
+        self.assertEqual(self._action_logs()[-1]["outcome"], "mode-reset")
+        bad = self._run("mode", "no-such-rule", "default")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("unknown rule", bad.stderr)
 
     def test_modes_json_writes_are_atomic(self):
         from unittest import mock

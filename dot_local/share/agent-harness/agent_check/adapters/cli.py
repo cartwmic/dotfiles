@@ -24,6 +24,7 @@ from agent_check.domain.models import APPROVED_MODELS, CheckMode, DEFAULT_MODEL,
 from agent_check.usecases.engine import (
     run_bench,
     run_intent_check,
+    run_mode_reset,
     run_mode_set,
     run_stop_check,
     run_claim_check,
@@ -98,7 +99,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mode = sub.add_parser("mode", help="Inspect or change per-rule enforcement mode.")
     p_mode.add_argument("target", help="Rule name, 'all', or 'status'.")
-    p_mode.add_argument("value", nargs="?", choices=[m.value for m in CheckMode], help="New mode.")
+    p_mode.add_argument(
+        "value",
+        nargs="?",
+        choices=[*(m.value for m in CheckMode), "default"],
+        help="New mode, or 'default' to drop the saved mode so the rule's built-in default applies again.",
+    )
 
     p_stop = sub.add_parser("stop", help="Run Stop-hook System One checks on an assistant reply.")
     p_stop.add_argument("--message-file", type=Path, help="File holding the assistant reply text.")
@@ -152,8 +158,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(f"{name}\t{m.value}")
                 return 0
             if not args.value:
-                print("agent-check: mode requires a value (off|count|once|always)", file=sys.stderr)
+                print("agent-check: mode requires a value (off|count|once|always|default)", file=sys.stderr)
                 return 2
+            if args.value == "default":
+                reset = run_mode_reset(
+                    target=args.target,
+                    state=state,
+                    log=log,
+                    now_utc=_utc_now,
+                    new_id=_new_id,
+                    session=session,
+                )
+                print(f"reset {', '.join(reset)} -> default")
+                return 0
             updated = run_mode_set(
                 target=args.target,
                 mode=CheckMode(args.value),

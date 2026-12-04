@@ -55,6 +55,8 @@ The three stop rules and `intent-preservation` start in `count` mode (shadow log
 
 Modes: `off` | `count` | `once` | `always`. One-command kill switch: `agent-check mode all off` or `agent-check mode <rule> off`.
 
+`agent-check mode <rule>|all default` drops the saved mode (and one saved under a rule's old name, such as `vouch` for `claim-check`) so the built-in default applies again, and logs one `action: "mode"`, `outcome: "mode-reset"` row per rule with that default as its `mode`. A missing file or key is a no-op that still logs. `mode status` shows the mode in effect.
+
 ## Claim check (`agent-check claim-check`)
 `agent-check claim-check --claim-file <path> --evidence-file <path> [--model M] [--turn-key K] [--timeout S]` asks the System One model whether the cited evidence supports the claim. The model sees `CLAIM:\n<claim>\n\nEVIDENCE:\n<evidence>` (an empty evidence file is sent as `(none provided)`).
 - Positive (`noul >= 0.5`) means the claim is **unsupported**: refuse, exit `2`, stderr names rule `claim-check`, playbook `5e3b1a97` and the off-switch; refusal also appended to `guard.jsonl`.

@@ -83,6 +83,17 @@ class FileStateAdapter:
         data[rule] = mode.value
         self._write_json(self.modes_path, data)
 
+    def clear_mode(self, rule: str) -> None:
+        """Remove the saved mode for `rule` and the one saved under its old name (LEGACY_MODE_KEYS), in one atomic write.
+        A missing file or key is a no-op: nothing is written, so a reset never creates modes.json."""
+        data = self._read_json(self.modes_path)
+        keys = [k for k in (rule, LEGACY_MODE_KEYS.get(rule)) if k and k in data]
+        if not keys:
+            return
+        for k in keys:
+            del data[k]
+        self._write_json(self.modes_path, data)
+
     def all_modes(self) -> Dict[str, CheckMode]:
         data = self._read_json(self.modes_path)
         out: Dict[str, CheckMode] = {}
