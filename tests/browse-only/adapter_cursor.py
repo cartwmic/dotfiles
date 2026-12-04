@@ -185,6 +185,18 @@ class CursorAdapterCases(unittest.TestCase):
                 else:
                     self.assertEqual((r.returncode, r.stdout), (1, ""), r.stdout + r.stderr)
 
+    @unittest.skipUnless(HOOK.is_file() and HOOK_CORE.is_file(), "browse_only_hook.py / browse_only.py not in the tree yet (core step)")
+    def test_a_direct_mcp_call_with_no_server_name_is_decided_by_its_tool_name(self):
+        # What Cursor really sends: MCP:<tool>, no server. Browser-driving tool names are refused; Browse's own are not.
+        for tool in ("preview_open", "browser_navigate", "navigate_page", "inspect_web_page", "launch_browser", "evaluate_script"):
+            with self.subTest(tool=tool):
+                r = self.run_guard("personal", {"tool_name": "MCP:" + tool, "tool_input": {}})
+                self.assertEqual(json.loads(r.stdout)["permission"], "deny", r.stdout + r.stderr)
+        for tool in ("execute", "status", "tabs", "t3_ping"):
+            with self.subTest(tool=tool):
+                r = self.run_guard("personal", {"tool_name": "MCP:" + tool, "tool_input": {}})
+                self.assertEqual((r.returncode, r.stdout), (1, ""), r.stdout + r.stderr)
+
 
 class CursorPayloadMapping(unittest.TestCase):
     """The adapter's pure payload mapping, imported straight from the deployed file."""

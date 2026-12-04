@@ -442,6 +442,26 @@ def _protected_text_hits(text, home):
     return hits
 
 
+def _match_paren(text, j):
+    """Index just past the ) that closes a ( opened before j, skipping quoted text; len(text) when it never closes."""
+    n, depth = len(text), 1
+    while j < n and depth:
+        cj = text[j]
+        if cj in QUOTES:
+            q = cj
+            j += 1
+            while j < n and text[j] != q:
+                if text[j] == "\\":
+                    j += 1
+                j += 1
+        elif cj == "(":
+            depth += 1
+        elif cj == ")":
+            depth -= 1
+        j += 1
+    return j
+
+
 def _scan_shell(text):
     """Split shell text into simple commands and nested shell texts.
 
@@ -485,11 +505,28 @@ def _scan_shell(text):
     while i < n:
         c = text[i]
         if c == "\\":
-            if i + 1 < n:
+            if i + 1 < n and text[i + 1] == "\n":
+                i += 2  # a line continuation joins the lines; it is not a character of the word
+            elif i + 1 < n:
                 word.append(text[i + 1])
                 i += 2
             else:
                 i += 1
+            continue
+        if c == "$" and text[i + 1:i + 2] == chr(39):  # $'...': ANSI-C quoting, escapes decoded
+            j = i + 2
+            while j < n and text[j] != chr(39):
+                j += 2 if text[j] == "\\" else 1
+            raw = text[i + 2:j]
+            try:
+                raw = raw.encode("latin-1", "backslashreplace").decode("unicode_escape")
+            except (UnicodeError, ValueError):
+                pass
+            word.append(raw)
+            i = j + 1
+            continue
+        if c == "$" and text[i + 1:i + 2] == chr(34):  # $"...": a locale-translated string, scanned as a plain one
+            i += 1
             continue
         if c == chr(39):
             j = text.find(chr(39), i + 1)
@@ -504,8 +541,21 @@ def _scan_shell(text):
             j, buf = i + 1, []
             while j < n and text[j] != chr(34):
                 if text[j] == "\\" and j + 1 < n:
-                    buf.append(text[j + 1])
+                    if text[j + 1] != "\n":
+                        buf.append(text[j + 1])
                     j += 2
+                elif text.startswith("$(", j):
+                    k = _match_paren(text, j + 2)
+                    nested.append(text[j + 2:k - 1] if k <= n and text[k - 1] == ")" else text[j + 2:k])
+                    buf.append(text[j:k])
+                    j = k
+                elif text[j] == "`":
+                    k = text.find("`", j + 1)
+                    if k < 0:
+                        k = n
+                    nested.append(text[j + 1:k])
+                    buf.append(text[j:k + 1])
+                    j = k + 1
                 else:
                     buf.append(text[j])
                     j += 1
@@ -602,6 +652,8 @@ def _scan_shell(text):
             i += 2
             continue
         if c in "<>" or (c == "&" and text[i:i + 2] == "&>"):
+            if word and "".join(word).isdigit():
+                del word[:]  # 2>&1, 2>/dev/null: the number names a file descriptor, it is not a word
             end_word()
             j = i
             if text[j:j + 2] in (">>", ">|", "&>", ">&"):
@@ -643,8 +695,16 @@ _SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until
 def _resolve_exe(words):
     """(executable basename, its arguments) after skipping leading assignments and wrappers."""
     i = 0
-    while i < len(words) and (_ASSIGN.match(words[i]) or words[i] in _SHELL_KEYWORDS):
-        i += 1
+    while i < len(words):
+        w = words[i]
+        if _ASSIGN.match(w) or w in _SHELL_KEYWORDS:
+            i += 1
+        elif w == "function":  # function NAME { cmd; }
+            i += 2
+        elif w == "coproc":  # coproc cmd, or coproc NAME { cmd; }
+            i += 2 if i + 2 < len(words) and words[i + 2] == "{" else 1
+        else:
+            break
     while i < len(words):
         if words[i] in _SHELL_KEYWORDS:  # `time ! cmd`, `sudo ! cmd` are not shell syntax, but skipping is harmless
             i += 1
@@ -1092,6 +1152,9 @@ _MCP_REFUSED_TOOLS = frozenset({
     "export_web_scripts", "analyze_web_bundle", "discover_webmcp_tools",
     "analyze_javascript_application",
 })
+# Tool names of browser-driving servers (chrome-devtools-mcp), refused when a harness gives no server name.
+_MCP_BARE_BROWSER_TOOLS = frozenset({"navigate_page", "new_page", "close_page", "select_page", "take_snapshot",
+                                     "evaluate_script"})
 _MCP_BAD_SERVER = re.compile(
     r"playwright|puppeteer|selenium|chrome|chromium|browser", re.IGNORECASE)
 _MCP_REA_TOOL = re.compile(r"browser|web|electron")
@@ -1099,6 +1162,12 @@ _MCP_REA_TOOL = re.compile(r"browser|web|electron")
 
 def _decide_mcp(tool_name):
     parts = tool_name.split("__")
+    if len(parts) == 2:  # Cursor's direct MCP call names the tool and not the server: judge the tool name alone
+        tool = parts[1]
+        if (tool in _MCP_REFUSED_TOOLS or tool in _MCP_BARE_BROWSER_TOOLS
+                or tool.startswith(("preview_", "browser_")) or re.fullmatch(r"(launch|navigate|evaluate)_browser", tool)):
+            return _refuse("mcp-tool", tool_name)
+        return None
     if len(parts) < 3:
         return None
     server, tool = parts[1], "__".join(parts[2:])
