@@ -121,12 +121,12 @@ class Gate(unittest.TestCase):
 
 
 class PlaneKey(Gate):
-    def test_a_body_file_with_a_real_key_passes_and_the_coordinator_check_still_runs(self):
+    def test_a_body_file_with_a_real_key_passes_and_the_native_rules_run_not_the_coordinator_check(self):
         result = self.run_shim("--body-file", self.body_file("What changes.\n\nPlane: AGENT-12\n"), "--title", "T")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.lines("plane"), ["exists AGENT-12"])
-        self.assertEqual(self.lines("order"), ["node --body-file %s --title T" % (self.dir / "body.md")])
-        self.assertEqual(self.rows()[-1]["outcome"], "ok")
+        self.assertEqual(self.lines("order"), [], "personal never starts node: no coordinator check, no thread check for a body-only form")
+        self.assertEqual([(r["mode"], r["outcome"]) for r in self.rows()], [("gate", "ok"), ("degraded", "degraded")])
 
     def test_crlf_pr_body_from_github_json_passes(self):
         self.set_pr(pr(body="Summary.\r\n\r\nPlane: AGENT-12\r\n"))
@@ -141,7 +141,8 @@ class PlaneKey(Gate):
         self.assertIn("pr view 12 --json body,title,headRefName,files,changedFiles --repo cartwmic/dotfiles", self.lines("gh")[0])
         order = self.lines("order")
         self.assertEqual(order[0], "stack-map-merge-check cartwmic/dotfiles 12", "the gate ran first and passed; the stack map is next")
-        self.assertIn("node cartwmic/dotfiles 12", order)
+        self.assertEqual([x for x in order if x.startswith("node")], [], "personal never starts the coordinator check")
+        self.assertEqual(order[-1], "ci-main-status --threads cartwmic/dotfiles 12", "the thread check runs last")
 
     def test_the_forms_that_name_a_pr_all_read_its_body(self):
         for args in (("cartwmic/dotfiles", "12", "--skip-intent-review"), ("--pr", "12", "--repo", "cartwmic/dotfiles")):
@@ -193,12 +194,13 @@ class PlaneKey(Gate):
         self.assertEqual(self.lines("plane"), ["exists AGENT-12", "exists AGENT-13"])
         self.refused(self.run_shim("--body-file", self.body_file("Plane: AGENT-12\nPlane: AGENT-99\n")), 1, "plane-key")
 
-    def test_stdin_body_is_buffered_once_and_both_the_gate_and_the_coordinator_check_read_it(self):
-        result = self.run_shim("--body-file", "-", "--title", "T", stdin="Body.\n\nPlane: AGENT-12\n")
+    def test_stdin_body_is_buffered_once_and_both_the_gate_and_the_native_body_rules_read_it(self):
+        out = self.dir / "claims-out.md"
+        result = self.run_shim("--body-file", "-", "--title", "T", "--claims-out", str(out), stdin="Body.\n\nPlane: AGENT-12\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.lines("plane"), ["exists AGENT-12"])
-        self.assertIn("Plane: AGENT-12", self.logs["body"].read_text())
-        self.assertNotIn("--body-file -", self.lines("order")[0])
+        self.assertEqual(out.read_text(), "Body.\n\nPlane: AGENT-12\n", "the second reader (the native rules, which copy the body to --claims-out) got the whole buffered body, not an emptied stdin")
+        self.assertEqual(self.lines("order"), [], "no coordinator check started")
         self.assertEqual([p for p in os.listdir(tempfile.gettempdir()) if p.startswith("pr-body-check-stdin.") and (Path(tempfile.gettempdir()) / p).stat().st_mtime > self.dir.stat().st_mtime - 5], [],
                          "the buffer is removed")
         self.refused(self.run_shim("--body-file=-", stdin="Body.\n"), 1, "key-missing")
@@ -211,7 +213,7 @@ class PlaneKey(Gate):
     def test_each_refusal_and_pass_is_logged_without_the_body(self):
         self.run_shim("--body-file", self.body_file("secret words\nPlane: AGENT-12\n"))
         self.run_shim("--body-file", self.body_file("secret words\n"))
-        ok, refused = self.rows()
+        ok, refused = [r for r in self.rows() if r["mode"] == "gate"]
         self.assertEqual((ok["outcome"], ok["keys"], refused["outcome"], refused["reason"]), ("ok", ["AGENT-12"], "refused", "key-missing"))
         self.assertNotIn("secret", self.pbc_log.read_text())
 
@@ -300,6 +302,8 @@ class ProfileFailsClosed(Gate):
 
 
 class CoordinatorAbsent(Gate):
+    """Personal never runs the coordinator's script, so this class holds the personal merge and body behaviour with no checkout under HOME; CoordinatorIgnored holds the same with one present."""
+
     def setUp(self):
         super().setUp()
         shutil.rmtree(self.home / "git")
@@ -311,7 +315,7 @@ class CoordinatorAbsent(Gate):
     def test_the_merge_form_runs_the_native_rules_names_the_ones_it_did_not_run_and_still_reads_threads(self):
         result = self.merge()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("coordinator checkout absent", result.stderr)
+        self.assertIn("native rules only", result.stderr)
         self.assertIn("rules not run", result.stderr)
         self.assertIn("known-limits-record", result.stderr)
         self.assertEqual([x for x in self.lines("order") if x.startswith("node")], [])
@@ -358,24 +362,47 @@ class CoordinatorAbsent(Gate):
         self.assertIn("claim token", result.stderr)
         self.assertFalse((self.dir / "o2.md").exists())
 
-    def test_an_explicit_coordinator_repo_that_is_missing_is_still_a_hard_failure(self):
+    def test_an_explicit_coordinator_repo_is_not_read_on_personal(self):
         result = self.run_shim("cartwmic/dotfiles", "12", env_extra={"COORDINATOR_REPO": str(self.dir / "nope")})
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("pr-body-check.ts is missing", result.stderr)
-        self.assertEqual([r for r in self.rows() if r["mode"] == "degraded"], [])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("pr-body-check.ts is missing", result.stderr)
+        self.assertEqual([r["mode"] for r in self.rows()], ["gate", "degraded"])
 
-    def test_a_checkout_that_exists_without_the_script_is_still_a_hard_failure(self):
+    def test_an_existing_checkout_directory_with_no_script_changes_nothing(self):
         (self.home / "git/coordinator").mkdir(parents=True)
         result = self.run_shim("cartwmic/dotfiles", "12")
-        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([x for x in self.lines("order") if x.startswith("node")], [])
 
-    def test_the_coordinator_present_path_is_unchanged_and_not_degraded(self):
-        (self.home / "git/coordinator/scripts").mkdir(parents=True)
-        (self.home / "git/coordinator/scripts/pr-body-check.ts").write_text("//\n")
+
+class CoordinatorIgnored(Gate):
+    """The Gate setUp puts a coordinator checkout with a stand-in script under HOME. Personal must never run it, read the instance file or start node, whatever it holds."""
+
+    def decoy(self):
+        script = self.home / "git/coordinator/scripts/pr-body-check.ts"
+        script.write_text("// a decoy: running it would fail the check\nprocess.exit(99)\n")
+        instance = self.home / ".local/share/agent-harness/coordinator-instance"
+        other = self.dir / "elsewhere"
+        (other / "scripts").mkdir(parents=True)
+        (other / "scripts/pr-body-check.ts").write_text("process.exit(98)\n")
+        instance.write_text("%s\n%s\n" % (other, self.dir / "state"))
+
+    def test_the_present_checkout_the_instance_file_and_coordinator_repo_are_never_run(self):
+        self.decoy()
         self.set_pr(pr(body="Plane: AGENT-12\n"))
-        self.assertEqual(self.run_shim("cartwmic/dotfiles", "12").returncode, 0)
-        self.assertEqual([r for r in self.rows() if r["mode"] == "degraded"], [])
-        self.assertIn("node cartwmic/dotfiles 12", self.lines("order"))
+        for env_extra in ({}, {"COORDINATOR_REPO": str(self.home / "git/coordinator")}, {"FAKE_NODE_EXIT": "99"}):
+            with self.subTest(env=env_extra):
+                result = self.run_shim("cartwmic/dotfiles", "12", env_extra=env_extra)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual([x for x in self.lines("order") if x.startswith("node")], [], "node was started")
+        self.assertEqual([r["mode"] for r in self.rows()][:2], ["gate", "degraded"])
+
+    def test_the_rendered_personal_shim_names_no_coordinator_checkout_or_node(self):
+        text = PERSONAL.read_text()
+        self.assertNotIn("git/coordinator", text)
+        self.assertNotIn("--experimental-strip-types", text)
+        self.assertNotIn("script-missing", text)
+        self.assertNotIn("coordinator-instance\"", text)
 
 
 class WorkProfile(Gate):

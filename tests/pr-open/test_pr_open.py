@@ -429,6 +429,27 @@ class PrOpen(unittest.TestCase):
         self.assertIn("pr-record src-path cartwmic/scratch#42", last)
         self.assertTrue([c for c in self.calls() if "[pr] [create]" in c])  # the PR does exist
 
+    def test_a_create_with_no_pr_record_or_no_source_path_keeps_the_pr_and_says_no_source_was_kept(self):
+        """Personal no longer needs the legacy coordinator checkout, so pr-record may be absent or name no source path: the PR is open, its URL is printed, the run exits 0."""
+        self.body.write_text(self.SOURCE)
+        stubs = {"pr-record absent": None, "src-path exits non-zero": "#!/bin/sh\n[ \"$1\" != src-path ] || exit 3\necho /records/$2.md\n",
+                 "src-path prints nothing": "#!/bin/sh\n[ \"$1\" != src-path ] || exit 0\necho /records/$2.md\n"}
+        for label, text in stubs.items():
+            with self.subTest(case=label):
+                self.log.unlink(missing_ok=True)
+                if text is None:
+                    (self.bin / "pr-record").unlink(missing_ok=True)
+                else:
+                    (self.bin / "pr-record").write_text(text)
+                    (self.bin / "pr-record").chmod(0o755)
+                result = self.run_open("--title", "T", "--body-file", str(self.body))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("/pull/42", result.stdout)
+                self.assertIn("no description source was kept", result.stderr)
+                self.assertTrue([c for c in self.calls() if "[pr] [create]" in c])
+                self.assertEqual(self.posted.read_text(), "What changed.\n\n## Proven\n\n- EXPANDED\n")
+                self.assertFalse((self.dir / "srcs").exists())
+
     def test_edit_of_a_pr_that_has_a_source_uses_the_claims_form_at_the_prs_head(self):
         self.src_file(7).parent.mkdir(parents=True)
         self.src_file(7).write_text("the earlier source\n")
