@@ -65,6 +65,15 @@ class ProfileCopyCases(HookCase):
             with self.subTest(command=command):
                 self.assert_allowed(self.run_command(command), command)
 
+    def test_short_wildcards_with_a_literal_still_name_a_profile(self):
+        for command in ("cp -r ~/Li*/Co* /tmp/x",
+                        "cat ~/Li*/Co*/Cookies.binarycookies",
+                        "cp ~/*/*/*/*/Default/Cookies /tmp/x",
+                        "cp -r ~/.c*/go* /tmp/x",
+                        "cd ~/Li* && cp -r Co* /tmp/x"):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
+
 
 if __name__ == "__main__":
     unittest.main()

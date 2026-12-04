@@ -387,6 +387,10 @@ def _is_protected_dir(path, home):
 def _under_profile(path, home):
     p = _relative(_normalize(_expand(path, home)), home).lower()
     comps = [c for c in p.split("/") if c]
+    # A path with no literal character at all (`*/*`, as in a shell `case */*)` pattern) names
+    # no profile; any literal in it (`Li*/Co*`, `*/*/Default/Cookies`) keeps the check.
+    if not any(c.replace("*", "").replace("?", "") for c in comps):
+        return False
     for d in PROFILE_DIRS:
         dcomps = d.lower().split("/")
         if len(comps) < len(dcomps):
@@ -394,12 +398,8 @@ def _under_profile(path, home):
         # The profile dir may sit at the start (paths under home) or after a prefix
         # (an absolute path to another user's profile).
         for offset in range(len(comps) - len(dcomps) + 1):
-            window = comps[offset:offset + len(dcomps)]
-            # A path made only of bare wildcards (`*/*`, as in a shell `case */*)` pattern) names
-            # no profile: some component must carry at least 3 literal characters.
-            if not any(len(pc.replace("*", "").replace("?", "")) >= 3 for pc in window):
-                continue
-            if all(_comp_glob_matches(pc, dcomps[k]) for k, pc in enumerate(window)):
+            if all(_comp_glob_matches(pc, dcomps[k])
+                   for k, pc in enumerate(comps[offset:offset + len(dcomps)])):
                 return True
     return False
 
