@@ -7,7 +7,7 @@
 # REPLACES the group holding a previous text in place with the new one - same position, so the other groups keep their positions and their
 # trust - instead of appending a second one (extra previous groups are dropped, so ours is never duplicated). Codex skips the changed hook
 # until it is trusted again; codex_trust_hooks.py (run_after_90_codex_hook_trust.sh.tmpl) grants that for the new command. Previous texts so
-# far: the pattern-kill-only command of 5fe97327 (refuse_pattern_kill.py alone), then two browse-only commands of this change that looked python3 and cat up on PATH.
+# far: the pattern-kill-only command of 5fe97327 (refuse_pattern_kill.py alone), then three browse-only commands of this change (python3 and cat looked up on PATH; no compiled-copy guard).
 #   no file or an empty one     a new document holding only our group
 #   a previous command present  that group is replaced in place with the new one; the other groups keep position and trust
 #   ours already present        the input, byte for byte

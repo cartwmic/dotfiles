@@ -52,7 +52,7 @@ def decide(raw):
     if not os.path.isfile(hook):
         return None  # python exits 2 for a file it cannot open, which would read as a refusal
     cwd = data.get("cwd")
-    result = subprocess.run([sys.executable, "-I", hook, "--harness", "cursor"], input=json.dumps(payload),
+    result = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=/var/empty", hook, "--harness", "cursor"], input=json.dumps(payload),
                             capture_output=True, text=True, timeout=20,
                             cwd=cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None)
     if result.returncode == 2:

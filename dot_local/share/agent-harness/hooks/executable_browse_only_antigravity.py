@@ -35,7 +35,7 @@ def decide(raw):
     if not os.path.isfile(hook):
         return {"decision": "allow"}  # a missing hook must not read as a refusal
     payload = {"tool_name": "Bash", "tool_input": {"command": command}}
-    result = subprocess.run([sys.executable, "-I", hook, "--harness", "antigravity"], input=json.dumps(payload), capture_output=True, text=True, timeout=20)
+    result = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=/var/empty", hook, "--harness", "antigravity"], input=json.dumps(payload), capture_output=True, text=True, timeout=20)
     if result.returncode == 2:
         return {"decision": "deny", "reason": result.stderr.strip()}
     return {"decision": "allow"}

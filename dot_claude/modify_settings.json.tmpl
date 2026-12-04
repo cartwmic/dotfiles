@@ -133,7 +133,7 @@ HUB_WANT=false
 GUARD_COMMAND='g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py"; [ -r "$g" ] || exit 0; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
 GUARD_MARKER='g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py";'
 # Single quotes on purpose: $HOME expands when the hook runs, not here. -I isolates python from the caller's environment.
-BROWSE_COMMAND='g="$HOME/.local/share/agent-harness/hooks/browse_only_hook.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I "$g" --harness claude; [ $? -eq 2 ] && exit 2; exit 0'
+BROWSE_COMMAND='g="$HOME/.local/share/agent-harness/hooks/browse_only_hook.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I -X pycache_prefix=/var/empty "$g" --harness claude; [ $? -eq 2 ] && exit 2; exit 0'
 BROWSE_MARKER='g="$HOME/.local/share/agent-harness/hooks/browse_only_hook.py";'
 
 {{ if $container.enabled -}}

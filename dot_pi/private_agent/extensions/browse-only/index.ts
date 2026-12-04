@@ -41,7 +41,7 @@ export function payload(toolName: string, input: unknown): { tool_name: string; 
  */
 export function refuse(mapped: { tool_name: string; tool_input: Record<string, unknown> }, script: string = HOOK_SCRIPT): string | undefined {
 	if (!existsSync(script) || !existsSync(PYTHON)) return undefined;
-	const run = spawnSync(PYTHON, ["-I", script, "--harness", "pi"], { input: JSON.stringify(mapped), encoding: "utf8", timeout: 20_000 });
+	const run = spawnSync(PYTHON, ["-I", "-X", "pycache_prefix=/var/empty", script, "--harness", "pi"], { input: JSON.stringify(mapped), encoding: "utf8", timeout: 20_000 });
 	return run.status === 2 && run.stderr.trim() ? run.stderr.trim() : undefined;
 }
 
