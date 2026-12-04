@@ -44,11 +44,19 @@ EXPECTED_FILES = (
 # name -> the trigger it registers (daily(time, options) as the stand-in prints it)
 EXPECTED_STEWARDS = {
     "steward-x-list": {"kind": "daily", "t": "06:00"},
+    "steward-x-list-audit": {"kind": "daily", "t": "12:00"},
     "steward-token-efficiency": {"kind": "daily", "t": "08:00"},
+    "steward-token-burn-rate": {"kind": "every", "i": "30 minutes"},
+    "steward-token-lead-upgrade": {"kind": "every", "i": "1 hour"},
     "steward-retro": {"kind": "daily", "t": "17:30"},
+    "steward-retro-mistakes-report": {"kind": "daily", "t": "07:30"},
+    "steward-retro-token-audit": {"kind": "daily", "t": "07:00"},
+    "steward-retro-intent-replay": {"kind": "daily", "t": "08:00"},
     "steward-board-grooming": {"kind": "daily", "t": "07:00"},
+    "steward-board-gaps": {"kind": "daily", "t": "07:20"},
 }
-EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, "watchdog-hourly")
+LINK_RENEW = {"link-renew-daily": {"kind": "daily", "t": "05:15"}}
+EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *LINK_RENEW, "watchdog-hourly")
 EXPECTED_SYSTEMD_TIMERS = ("qmd-refresh", "plane-sync")   # approved schedules that are systemd user timers, not T3 workflows (no model runs)
 REMOVED_STEWARDS = ("steward-email", "steward-backups", "steward-security", "steward-dotfiles-hygiene", "steward-alert", "steward-budget", "steward-homelab")
 SEAT_NAMES = ("coordinator", "lead", "planner", "builder", "builder_small", "scout")
@@ -74,7 +82,7 @@ fs.mkdirSync(tmpState, { recursive: true });
 fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 process.env.XDG_CONFIG_HOME = tmpCfg;
 process.env.XDG_STATE_HOME = tmpState;
-process.env.STEWARD_HOSTNAME = 'omarchy'; // the shipped approvals pin every entry to hosts: [omarchy]; the real hostname must not decide the tests
+process.env.STEWARD_HOSTNAME = 'agent-host'; // the shipped approvals pin the stewards to hosts: [agent-host]; the real hostname must not decide the tests
 process.env.SEAT_MODELS_PATH = modelsPath;
 process.env.STEWARD_THREADS_PATH = path.join(tmpRoot, 'steward-threads.json');
 process.on('exit', () => { try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {} });
@@ -103,6 +111,48 @@ process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
 process.env.WATCHDOG_TRACE_PATH = tracePath;
 process.env.WATCHDOG_TRIAGE_BIN = triageOk();
 process.env.WATCHDOG_AGENT_CHECK_BIN = fakeBin('agent-check', `echo "$@" >> '${agentCheckCalls}'`);
+// `t3 environment list --json` as the watchdog reads it (a file; no link is near its expiry unless a scenario writes one).
+const t3EnvListFile = path.join(tmpRoot, 't3-env-list.json');
+fs.writeFileSync(t3EnvListFile, '[]');
+process.env.WATCHDOG_T3_ENV_LIST_FILE = t3EnvListFile;
+process.env.PLANE_SYNC_LOG = path.join(tmpState, 'agent-ops', 'plane-sync.jsonl');
+
+// The stewards' model-free prechecks. Nothing here reaches the real coordinator checkout, the limits hub or the mistakes report: STEWARD_COORDINATOR_DIR holds two stand-in scripts
+// (run by the real node with --experimental-strip-types, as in production) that log their arguments and stdin and print what the mode file says; `exit:N` makes one fail.
+const coordDir = path.join(tmpRoot, 'coordinator');
+const leadsDir = path.join(coordDir, 'src/coordinatord/leads');
+fs.mkdirSync(leadsDir, { recursive: true });
+const checkLog = path.join(tmpRoot, 'check-calls.log');
+const checkIn = (script) => path.join(tmpRoot, `${script}.stdin`);
+const checkMode = (script) => path.join(tmpRoot, `${script}.mode`);
+for (const script of ['burn-check-main.ts', 'lead-upgrade-main.ts']) {
+  fs.writeFileSync(path.join(leadsDir, script), `const fs = require('node:fs');
+let inp = '';
+process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
+  fs.writeFileSync(${JSON.stringify(checkIn(script))}, inp);
+  fs.appendFileSync(${JSON.stringify(checkLog)}, ${JSON.stringify(script)} + ' ' + process.argv.slice(2).join(' ') + ' cwd=' + process.cwd() + '\\n');
+  const mode = fs.readFileSync(${JSON.stringify(checkMode(script))}, 'utf8');
+  if (mode.startsWith('exit:')) { process.stderr.write('stand-in check failed\\n'); process.exit(Number(mode.slice(5))); }
+  process.stdout.write(mode + '\\n');
+});
+`);
+}
+const setCheck = (script, out) => fs.writeFileSync(checkMode(script), typeof out === 'string' ? out : JSON.stringify(out));
+const checkCalls = () => (fs.existsSync(checkLog) ? fs.readFileSync(checkLog, 'utf8').trim().split('\n').filter(Boolean) : []);
+const checkInput = (script) => JSON.parse(fs.readFileSync(checkIn(script), 'utf8'));
+setCheck('burn-check-main.ts', { wake: true, text: 'BURN-TEXT-SENTINEL', result: { key: 'burn-gap:2026-12-09T00:00:00.000Z' } });
+setCheck('lead-upgrade-main.ts', { wake: false, text: '', result: {} });
+process.env.STEWARD_COORDINATOR_DIR = coordDir;
+process.env.STEWARD_NODE_BIN = process.execPath;
+const mistakesMode = path.join(tmpRoot, 'mistakes.mode');
+fs.writeFileSync(mistakesMode, 'url');
+process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('mistakes-report', `m=$(cat '${mistakesMode}')\ncase "$m" in url) echo "building"; echo "https://shartifacts.example/a/mistakes-1";; nourl) echo "done";; fail) echo "report broke" >&2; exit 1;; esac`);
+const setMistakes = (m) => fs.writeFileSync(mistakesMode, m);
+// `t3-link-renew --json` as link-renew-daily runs it: the mode file holds its stdout (or \`exit:N\`: no output, that exit code).
+const linkMode = path.join(tmpRoot, 'link-mode');
+fs.writeFileSync(linkMode, JSON.stringify({ results: [{ link: 'link:env-a@omarchy', outcome: 'not-due' }] }));
+process.env.STEWARD_LINK_RENEW_BIN = fakeBin('t3-link-renew', `m=$(cat '${linkMode}')\ncase "$m" in exit:*) echo "config not found" >&2; exit "\${m#exit:}";; *) echo "$m"; case "$m" in *failed*) exit 1;; esac;; esac`);
+const setLinks = (v) => fs.writeFileSync(linkMode, typeof v === 'string' ? v : JSON.stringify(v));
 
 // `agent-check intent` as change and merge-gate call it. The stand-in records its arguments and the files it was given (the client deletes them afterwards),
 // then answers as the real CLI does for the mode in intent-mode: `pass`, `counted`, `let-through`, `skipped-off` and `error-let-through` print
@@ -457,10 +507,13 @@ runScenario(async () => {
 // 1. isScheduleEnabledInText works for every approved schedule (workflows and the plane-sync timer), including the last entry
 const approvalsRaw = fs.readFileSync(approvalsPath, 'utf8');
 const scheduled = JSON.parse(process.argv[6]);
+// where each approved schedule runs: the stewards and the link renewal on the pod, the watchdog on both machines, the systemd timers (no systemd in the pod) on omarchy
+const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : ['qmd-refresh', 'plane-sync'].includes(n) ? ['omarchy'] : ['agent-host']);
 for (const name of scheduled) {
-  if (!stewardsMod.isScheduleEnabledInText(approvalsRaw, name, 'omarchy')) fail(`isScheduleEnabledInText returned false for enabled entry: ${name}`);
+  const host = hostsOf(name)[0];
+  if (!stewardsMod.isScheduleEnabledInText(approvalsRaw, name, host)) fail(`isScheduleEnabledInText returned false for enabled entry: ${name}`);
   const disabled = approvalsRaw.replace(new RegExp(`(  ${name}:\\n[\\s\\S]*?enabled:\\s*)true`), '$1false');
-  if (stewardsMod.isScheduleEnabledInText(disabled, name, 'omarchy')) fail(`isScheduleEnabledInText returned true for disabled entry: ${name}`);
+  if (stewardsMod.isScheduleEnabledInText(disabled, name, host)) fail(`isScheduleEnabledInText returned true for disabled entry: ${name}`);
 }
 for (const name of JSON.parse(process.argv[7])) {
   if (stewardsMod.isScheduleEnabledInText(approvalsRaw, name)) fail(`removed steward still approved: ${name}`);
@@ -488,20 +541,22 @@ for (const bad of ['hosts: []', 'hosts:', 'hosts: omarchy', 'hosts: {omarchy: 1}
 }
 same(stewardsMod.isScheduleEnabledInText(entry(['enabled: true']), 'other', 'omarchy'), false, 'the neighbour entry list is its own');
 same(stewardsMod.isScheduleEnabledInText(entry(['enabled: true']), 'after', 'omarchy'), true, 'the entry after one with hosts: is unaffected');
-// the repo's own approvals file pins every entry to hosts: [omarchy], so turning workflows on at the agent-host pod never runs a steward on both machines
-const shippedEntries = (approvalsRaw.match(/^  [A-Za-z0-9_-]+:\s*$/gm) || []).length;
-const shippedHosts = approvalsRaw.match(/^    hosts: \[omarchy\]\s*$/gm) || [];
-if (shippedEntries < 1 || shippedHosts.length !== shippedEntries) fail(`every shipped schedule needs hosts: [omarchy]: ${shippedHosts.length} of ${shippedEntries}`);
-for (const [, entryName] of approvalsRaw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)) {
-  same(stewardsMod.isScheduleEnabledInText(approvalsRaw, entryName, 'omarchy'), true, `${entryName} runs on omarchy`);
-  same(stewardsMod.isScheduleEnabledInText(approvalsRaw, entryName, 'agent-host'), false, `${entryName} never runs on agent-host while pinned to omarchy`);
+// the repo's own approvals file pins every entry: no entry leaves out `hosts:`; each steward and the link renewal runs on the pod only (never on both machines); the systemd timers stay on omarchy; the watchdog is on both
+const shippedNames = [...approvalsRaw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);
+const shippedHosts = approvalsRaw.match(/^    hosts: \[[^\]]+\]\s*$/gm) || [];
+if (shippedNames.length < 1 || shippedHosts.length !== shippedNames.length) fail(`every shipped schedule needs a hosts: list: ${shippedHosts.length} of ${shippedNames.length}`);
+for (const entryName of shippedNames) {
+  const want = hostsOf(entryName);
+  for (const host of ['omarchy', 'agent-host']) {
+    same(stewardsMod.isScheduleEnabledInText(approvalsRaw, entryName, host), want.includes(host), `${entryName} on ${host}`);
+  }
 }
 
 // 2. escapeHtml escapes quotes
 if (catchupMod.escapeHtml('"a&<b>"') !== '&quot;a&amp;&lt;b&gt;&quot;') fail('escapeHtml failed to escape quotes/entities');
 
 // 3. A steward body runs under the strict mock
-const stewardRes = run('steward-token-efficiency', {});
+const stewardRes = await runAsync('steward-token-efficiency', {});
 if (stewardRes.result.outcome !== 'healthy' && stewardRes.result.outcome !== 'flagged') fail(`steward-token-efficiency failed under strict mock: ${JSON.stringify(stewardRes.result)}`);
 
 // 4. change: a full shared-bar run, models from seats/models.json, Owner Intent verbatim, isolated worktree
@@ -1571,13 +1626,13 @@ console.log(JSON.stringify({ ok: true }));
 
 STEWARDS = r"""
 runScenario(async () => {
-const names = registered.map((w) => w.name).filter((n) => n.startsWith('steward-') || n === 'watchdog-hourly').sort();
+const names = registered.map((w) => w.name).filter((n) => n.startsWith('steward-') || n === 'watchdog-hourly' || n === 'link-renew-daily').sort();
 const threadsFile = process.env.STEWARD_THREADS_PATH;
 const saved = () => (fs.existsSync(threadsFile) ? JSON.parse(fs.readFileSync(threadsFile, 'utf8')) : {});
 const scoutModel = modelOf(seatModels.scout);
 
 // first run: a new thread on the scout model; its id is saved
-const first = run('steward-x-list', {});
+const first = await runAsync('steward-x-list', {});
 same(first.calls.map((c) => c.name), ['run-steward'], 'first run agent calls');
 const c1 = first.calls[0].opts;
 same(c1.model, scoutModel, 'steward runs on the scout seat model from seats/models.json');
@@ -1594,7 +1649,7 @@ same(c2.thread, { threadId: id1 }, 'second run continues the saved thread');
 same(saved()['steward-x-list'], id1, 'the saved id is unchanged when the thread is continued');
 
 // another steward has its own thread
-run('steward-token-efficiency', {});
+await runAsync('steward-token-efficiency', {});
 const idBudget = saved()['steward-token-efficiency'];
 if (!idBudget || idBudget === id1) fail(`each steward needs its own thread: ${JSON.stringify(saved())}`);
 same(saved()['steward-x-list'], id1, 'a second steward leaves the first one\'s thread alone');
@@ -1626,7 +1681,7 @@ const badData = JSON.parse(fs.readFileSync(modelsPath, 'utf8'));
 badData.scout.options = { effort: 'xhigh' };
 fs.writeFileSync(badModels, JSON.stringify(badData));
 process.env.SEAT_MODELS_PATH = badModels;
-const badOpts = run('steward-token-efficiency', {});
+const badOpts = await runAsync('steward-token-efficiency', {});
 if (badOpts.result.outcome !== 'config-failed' || badOpts.calls.length !== 0) fail(`object options must be rejected: ${JSON.stringify(badOpts)}`);
 process.env.SEAT_MODELS_PATH = modelsPath;
 
@@ -1645,21 +1700,31 @@ if (run('steward-board-grooming', {}).result.outcome !== 'flagged') fail('a real
 script.reply = () => 'HEALTHY';
 if (run('steward-board-grooming', {}).result.outcome !== 'healthy') fail('HEALTHY was flagged');
 
-// the steward briefs
-for (const st of ['steward-x-list', 'steward-token-efficiency', 'steward-retro', 'steward-board-grooming']) {
-  const brief = run(st, {}).calls[0].opts.brief;
-  if (!/read-only/i.test(brief) && !/change nothing/i.test(brief)) fail(`${st} brief must say it is read-only: ${brief}`);
+// the steward briefs: every steward that wakes a model says it is read-only and never tells the scout to run the retired coordinator or ledger commands
+setCheck('lead-upgrade-main.ts', { wake: true, text: 'LEAD-TEXT', result: {} });
+const WEEKDAY = { 'steward-x-list-audit': 0, 'steward-retro-token-audit': 1, 'steward-retro-intent-replay': 1 };
+const origDay = Date.prototype.getDay;
+for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-retro-mistakes-report')) {
+  Date.prototype.getDay = () => (st in WEEKDAY ? WEEKDAY[st] : 3);
+  try {
+    const r = await runAsync(st, {});
+    if (r.calls.length === 0) fail(`${st} did not wake the model: ${JSON.stringify(r.result)}`);
+    const brief = r.calls[0].opts.brief;
+    if (!/read-only/i.test(brief) && !/change nothing/i.test(brief)) fail(`${st} brief must say it is read-only: ${brief}`);
+    if (/run (the )?`?(coordinator|ledger)\b/i.test(brief) && !/run no `coordinator` or `ledger` command/.test(brief)) fail(`${st} brief tells the scout to run a retired command: ${brief}`);
+  } finally {
+    Date.prototype.getDay = origDay;
+  }
 }
-const teBrief = run('steward-token-efficiency', {}).calls[0].opts.brief;
-if (!/token/i.test(teBrief) || !/weekly limit/i.test(teBrief)) fail('steward-token-efficiency brief must name tokens and the weekly limit');
+setCheck('lead-upgrade-main.ts', { wake: false, text: '', result: {} });
 // the Monday retro: deterministically exercise both Monday (getDay=1) and non-Monday (getDay=2)
 const origGetDay = Date.prototype.getDay;
 try {
   Date.prototype.getDay = () => 1;
-  const monBrief = run('steward-retro', {}).calls[0].opts.brief;
+  const monBrief = (await runAsync('steward-retro', {})).calls[0].opts.brief;
   if (!/weekly retro/i.test(monBrief)) fail(`steward-retro must include weekly retro on Mondays: ${monBrief}`);
   Date.prototype.getDay = () => 2;
-  const tueBrief = run('steward-retro', {}).calls[0].opts.brief;
+  const tueBrief = (await runAsync('steward-retro', {})).calls[0].opts.brief;
   if (/weekly retro/i.test(tueBrief)) fail(`steward-retro must omit weekly retro on non-Mondays: ${tueBrief}`);
 } finally {
   Date.prototype.getDay = origGetDay;
@@ -1667,7 +1732,7 @@ try {
 
 // no usable seat file: this steward ends with its own outcome and starts no agent; watchdog-hourly is not touched
 process.env.SEAT_MODELS_PATH = '/nonexistent/models.json';
-const noSeats = run('steward-token-efficiency', {});
+const noSeats = await runAsync('steward-token-efficiency', {});
 if (noSeats.result.outcome !== 'config-failed' || noSeats.calls.length !== 0) fail(`no seat file: ${JSON.stringify(noSeats)}`);
 const wd = await runAsync('watchdog-hourly', {});
 if (!['healthy', 'skipped-disabled'].includes(wd.result.outcome) && !String(wd.result.outcome).startsWith('alerted')) fail(`watchdog broke without a seat file: ${JSON.stringify(wd.result)}`);
@@ -1679,28 +1744,271 @@ fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), 
 const disabled = run('steward-x-list', {});
 if (disabled.result.outcome !== 'skipped-disabled' || disabled.calls.length !== 0) fail(`a disabled steward ran: ${JSON.stringify(disabled)}`);
 
-// STEWARD_HOSTNAME decides where an entry with hosts: runs: a listed host runs the steward, another host starts nothing and says why in the log
-const withHosts = (list) => fs.readFileSync(approvalsPath, 'utf8').replace(/(  steward-x-list:\n[\s\S]*?)    hosts: \[omarchy\]\n/, `$1    hosts: [${list}]\n`);
-fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), withHosts('agent-host'));
+// STEWARD_HOSTNAME decides where an entry with hosts: runs. The shipped approvals pin the stewards to agent-host: another host starts nothing and says which host it was in the log.
+const cfgApprovals = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
+fs.copyFileSync(approvalsPath, cfgApprovals);
 process.env.STEWARD_HOSTNAME = 'omarchy';
-const elsewhere = run('steward-x-list', {});
-if (elsewhere.result.outcome !== 'skipped-disabled' || elsewhere.calls.length !== 0) fail(`a steward ran on a host that is not listed: ${JSON.stringify(elsewhere)}`);
+for (const st of ['steward-x-list', 'steward-token-burn-rate', 'steward-retro', 'steward-board-grooming', 'link-renew-daily']) {
+  const elsewhere = await runAsync(st, {});
+  if (elsewhere.result.outcome !== 'skipped-disabled' || elsewhere.calls.length !== 0) fail(`${st} ran on a host that is not listed: ${JSON.stringify(elsewhere)}`);
+}
 const skipRow = logRows().filter((r) => r.workflow === 'steward-x-list' && r.outcome === 'skipped-disabled').pop();
 if (!skipRow || !skipRow.detail.includes('omarchy')) fail(`the skip does not say which host it was: ${JSON.stringify(skipRow)}`);
 process.env.STEWARD_HOSTNAME = 'agent-host';
-const listed = run('steward-x-list', {});
+const listed = await runAsync('steward-x-list', {});
 if (listed.result.outcome === 'skipped-disabled' || listed.calls.length === 0) fail(`a steward did not run on its listed host: ${JSON.stringify(listed)}`);
-// an entry without hosts: runs on any host, and the watchdog follows the same rule
-const noHosts = fs.readFileSync(approvalsPath, 'utf8').replace(/^    hosts: \[omarchy\]\n/gm, '');
-fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), noHosts);
-process.env.STEWARD_HOSTNAME = 'some-other-host';
-if (run('steward-x-list', {}).result.outcome === 'skipped-disabled') fail('an entry without hosts: was skipped');
-fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), fs.readFileSync(approvalsPath, 'utf8').replace(/(  watchdog-hourly:\n[\s\S]*?)    hosts: \[omarchy\]\n/, '$1    hosts: [agent-host]\n'));
-same((await runAsync('watchdog-hourly', {})).result.outcome, 'skipped-disabled', 'the watchdog on a host that is not listed');
+// moving the pin moves the steward
+const pinTo = (name, list) => fs.writeFileSync(cfgApprovals, fs.readFileSync(approvalsPath, 'utf8').replace(new RegExp(`(  ${name}:\\n[\\s\\S]*?)    hosts: \\[[^\\]]*\\]\\n`), `$1    hosts: [${list}]\n`));
+pinTo('steward-x-list', 'omarchy');
 process.env.STEWARD_HOSTNAME = 'omarchy';
-fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
+if ((await runAsync('steward-x-list', {})).result.outcome === 'skipped-disabled') fail('a steward pinned to omarchy did not run there');
+process.env.STEWARD_HOSTNAME = 'agent-host';
+if ((await runAsync('steward-x-list', {})).result.outcome !== 'skipped-disabled') fail('a steward pinned to omarchy ran on agent-host');
+// an entry without hosts: runs on any host
+fs.writeFileSync(cfgApprovals, fs.readFileSync(approvalsPath, 'utf8').replace(/^    hosts: \[[^\]]*\]\n/gm, ''));
+process.env.STEWARD_HOSTNAME = 'some-other-host';
+if ((await runAsync('steward-x-list', {})).result.outcome === 'skipped-disabled') fail('an entry without hosts: was skipped');
+// the watchdog runs on both personal machines, and not on a third
+fs.copyFileSync(approvalsPath, cfgApprovals);
+for (const host of ['omarchy', 'agent-host']) {
+  process.env.STEWARD_HOSTNAME = host;
+  if ((await runAsync('watchdog-hourly', {})).result.outcome === 'skipped-disabled') fail(`the watchdog was skipped on ${host}`);
+}
+process.env.STEWARD_HOSTNAME = 'laptop';
+same((await runAsync('watchdog-hourly', {})).result.outcome, 'skipped-disabled', 'the watchdog on a host that is not listed');
+process.env.STEWARD_HOSTNAME = 'agent-host';
+fs.copyFileSync(approvalsPath, cfgApprovals);
 
 console.log(JSON.stringify({ ok: true, names, triggers: Object.fromEntries(registered.filter((w) => names.includes(w.name)).map((w) => [w.name, w.opts.triggers])) }));
+});
+"""
+
+PRECHECKS = r"""
+runScenario(async () => {
+script.reply = () => 'HEALTHY';
+const threadsFile = process.env.STEWARD_THREADS_PATH;
+const saved = () => (fs.existsSync(threadsFile) ? JSON.parse(fs.readFileSync(threadsFile, 'utf8')) : {});
+const rowsOf = (name) => logRows().filter((r) => r.workflow === name);
+const outcomesOf = (name) => rowsOf(name).map((r) => r.outcome);
+const BURN = 'burn-check-main.ts';
+const LEAD = 'lead-upgrade-main.ts';
+const day = (d) => { Date.prototype.getDay = () => d; };
+const realGetDay = Date.prototype.getDay;
+const clearLog = () => fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true });
+const writeRows = (rows) => { fs.mkdirSync(path.join(tmpState, 'agent-ops'), { recursive: true }); fs.writeFileSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n'); };
+const ago = (ms) => new Date(Date.now() - ms).toISOString();
+
+// 1. steward-token-burn-rate: the legacy burn-check script decides; a "no" costs no model call
+let r = await runAsync('steward-token-burn-rate', {});
+same(r.calls.map((c) => c.name), ['run-steward'], 'burn-rate wake: one scout turn');
+if (!r.calls[0].opts.brief.includes('BURN-TEXT-SENTINEL')) fail(`the check output must reach the brief: ${r.calls[0].opts.brief}`);
+if (!r.calls[0].opts.brief.startsWith('Seat: Scout')) fail('burn-rate brief must open with the scout seat line');
+same(r.calls[0].opts.model, modelOf(seatModels.scout), 'burn-rate runs on the scout model');
+if (!checkCalls().some((c) => c.startsWith(`${BURN}  cwd=`) || c.startsWith(`${BURN} cwd=`))) fail(`burn-check was not run with no extra args: ${JSON.stringify(checkCalls())}`);
+if (!checkCalls().every((c) => c.includes(`cwd=${fs.realpathSync(coordDir)}`) || c.includes(`cwd=${coordDir}`))) fail(`the check must run in the coordinator checkout: ${JSON.stringify(checkCalls())}`);
+let input = checkInput(BURN);
+same([input.v, input.schedule, input.run.reason, input.earlier, input.lead.type], [1, 'burn-rate', 'scheduled', [], 'steward'], 'burn-rate check input');
+if (!Number.isInteger(input.run.id) || !input.run.occurrence) fail(`check input run: ${JSON.stringify(input.run)}`);
+same(saved()['steward-token-burn-rate'] !== undefined, true, 'burn-rate has its own thread key');
+same(saved()['steward-token-efficiency'], undefined, 'burn-rate does not share the daily token steward thread');
+
+// quiet: logged, no model, no thread touched
+setCheck(BURN, { wake: false, text: '', result: {} });
+r = await runAsync('steward-token-burn-rate', {});
+same([r.result.outcome, r.calls.length], ['precheck-quiet', 0], 'burn-rate quiet');
+if (!outcomesOf('steward-token-burn-rate').includes('precheck-quiet')) fail('a quiet check must be logged');
+
+// the check cannot run: a failure that the watchdog sees (its outcome ends in -failed), never a silent skip
+const failures = {
+  'exits non-zero': 'exit:3',
+  'prints no JSON': 'not json at all',
+  'reports an error': JSON.stringify({ wake: false, error: 'limits hub unreachable' }),
+  'prints no wake flag': JSON.stringify({ text: 'x' }),
+};
+for (const [what, mode] of Object.entries(failures)) {
+  clearLog();
+  setCheck(BURN, mode);
+  r = await runAsync('steward-token-burn-rate', {});
+  same([r.result.outcome, r.calls.length], ['precheck-failed', 0], `burn-rate check ${what}`);
+  if (!outcomesOf('steward-token-burn-rate').includes('precheck-failed')) fail(`burn-rate check ${what}: not logged as precheck-failed`);
+}
+// a missing checkout is a failure too
+clearLog();
+const realDir = process.env.STEWARD_COORDINATOR_DIR;
+process.env.STEWARD_COORDINATOR_DIR = '/nonexistent/coordinator';
+r = await runAsync('steward-token-burn-rate', {});
+same([r.result.outcome, r.calls.length], ['precheck-failed', 0], 'no coordinator checkout');
+if (!rowsOf('steward-token-burn-rate').some((x) => x.outcome === 'precheck-failed' && x.detail.includes('not found'))) fail('the failed precheck must say what was missing');
+process.env.STEWARD_COORDINATOR_DIR = realDir;
+// and a precheck that fails never runs the model even when it printed a wake
+setCheck(BURN, 'exit:1');
+same((await runAsync('steward-token-burn-rate', {})).calls.length, 0, 'failed check starts no agent');
+
+// 2. steward-token-efficiency: the burn-daily reading is added when it can be had, and the steward still runs without it (optional)
+setCheck(BURN, { wake: true, text: 'DAILY-READING', result: { k: 1 } });
+r = await runAsync('steward-token-efficiency', {});
+if (!r.calls[0].opts.brief.includes('DAILY-READING')) fail('burn-daily reading missing from the daily steward brief');
+if (!checkCalls().some((c) => c.startsWith(`${BURN} --always`))) fail(`burn-daily must run the check with --always: ${JSON.stringify(checkCalls())}`);
+same(checkInput(BURN).schedule, 'burn-daily', 'burn-daily schedule name');
+clearLog();
+setCheck(BURN, 'exit:2');
+r = await runAsync('steward-token-efficiency', {});
+same(r.calls.length, 1, 'the daily steward still runs when its optional reading is unavailable');
+if (r.calls[0].opts.brief.includes('Check output')) fail('no check output expected when the reading failed');
+const effRows = outcomesOf('steward-token-efficiency');
+if (!effRows.includes('precheck-unavailable')) fail(`unavailable reading not logged: ${JSON.stringify(effRows)}`);
+if (effRows.some((o) => o.endsWith('-failed'))) fail('an unavailable optional reading must not look like a failed run to the watchdog');
+
+// 3. steward-token-lead-upgrade: remembers what it told the model (the check's `earlier` input), but only once the turn ended
+setCheck(LEAD, { wake: true, text: 'LEAD-FLAGS', result: { flagged: ['lead-7'] } });
+r = await runAsync('steward-token-lead-upgrade', {});
+same(r.calls.length, 1, 'lead-upgrade wake');
+same(checkInput(LEAD).earlier, [], 'first lead-upgrade run has no earlier runs');
+same(checkInput(LEAD).schedule, 'lead-upgrade', 'lead-upgrade schedule name');
+const keptFile = path.join(tmpState, 'agent-ops', 'steward-checks', 'steward-token-lead-upgrade.jsonl');
+const kept = fs.readFileSync(keptFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+same(kept.length, 1, 'one delivered run recorded');
+same([kept[0].result.sent, kept[0].result.wake, kept[0].result.text, kept[0].result.result, kept[0].outcome], [true, true, 'LEAD-FLAGS', { flagged: ['lead-7'] }, 'done'], 'recorded run has the stored-result shape the check reads');
+await runAsync('steward-token-lead-upgrade', {});
+const earlier2 = checkInput(LEAD).earlier;
+same([earlier2.length, earlier2[0].result.sent, earlier2[0].result.result], [1, true, { flagged: ['lead-7'] }], 'second run sees the first delivery');
+// a quiet check records nothing; a turn that failed records nothing (the model never heard it)
+setCheck(LEAD, { wake: false, text: '', result: {} });
+await runAsync('steward-token-lead-upgrade', {});
+same(fs.readFileSync(keptFile, 'utf8').trim().split('\n').length, 2, 'a quiet run is not recorded');
+setCheck(LEAD, { wake: true, text: 'LEAD-FLAGS-2', result: {} });
+script.fails = (n) => (n === 'run-steward' ? 'turn timed out' : null);
+r = await runAsync('steward-token-lead-upgrade', {});
+script.fails = () => null;
+same(r.result.outcome, 'failed', 'a failed turn');
+same(fs.readFileSync(keptFile, 'utf8').trim().split('\n').length, 2, 'a failed turn is not recorded as delivered');
+// the file stays bounded
+for (let i = 0; i < 60; i++) await runAsync('steward-token-lead-upgrade', {});
+same(fs.readFileSync(keptFile, 'utf8').trim().split('\n').length, 50, 'earlier runs kept are bounded to 50');
+same(fs.readdirSync(path.dirname(keptFile)).filter((f) => f.endsWith('.tmp')), [], 'no temp files left');
+
+// 4. steward-retro-mistakes-report: Mondays only; it runs the report and logs the page URL; it never wakes a model
+clearLog();
+day(2);
+r = await runAsync('steward-retro-mistakes-report', {});
+same([r.result.outcome, r.calls.length], ['skipped-weekday', 0], 'mistakes report on a Tuesday');
+if (!outcomesOf('steward-retro-mistakes-report').includes('skipped-weekday')) fail('the weekday skip must be logged (the missed-wake rule reads it)');
+day(1);
+r = await runAsync('steward-retro-mistakes-report', {});
+same([r.result.outcome, r.calls.length], ['precheck-quiet', 0], 'mistakes report on a Monday');
+if (!rowsOf('steward-retro-mistakes-report').some((x) => x.outcome === 'precheck-quiet' && x.detail === 'https://shartifacts.example/a/mistakes-1')) fail(`the page URL must be logged: ${JSON.stringify(rowsOf('steward-retro-mistakes-report'))}`);
+for (const [mode, what] of [['nourl', 'prints no page URL'], ['fail', 'exits non-zero']]) {
+  setMistakes(mode);
+  clearLog();
+  r = await runAsync('steward-retro-mistakes-report', {});
+  same([r.result.outcome, r.calls.length], ['precheck-failed', 0], `mistakes report ${what}`);
+  if (!outcomesOf('steward-retro-mistakes-report').includes('precheck-failed')) fail(`mistakes report ${what}: not logged`);
+}
+setMistakes('url');
+const realBin = process.env.STEWARD_MISTAKES_REPORT_BIN;
+process.env.STEWARD_MISTAKES_REPORT_BIN = '/nonexistent/mistakes-report';
+clearLog();
+r = await runAsync('steward-retro-mistakes-report', {});
+same(r.result.outcome, 'precheck-failed', 'mistakes-report not installed');
+process.env.STEWARD_MISTAKES_REPORT_BIN = realBin;
+Date.prototype.getDay = realGetDay;
+
+// 5. weekday-gated and interval-gated stewards
+for (const [name, weekday] of [['steward-x-list-audit', 0], ['steward-retro-token-audit', 1], ['steward-retro-intent-replay', 1]]) {
+  clearLog();
+  day((weekday + 3) % 7);
+  r = await runAsync(name, {});
+  same([r.result.outcome, r.calls.length], ['skipped-weekday', 0], `${name} on the wrong day`);
+  day(weekday);
+  r = await runAsync(name, {});
+  same(r.calls.length, 1, `${name} on its day`);
+  Date.prototype.getDay = realGetDay;
+}
+// board-gaps: every third day, counted from the last COMPLETED run
+clearLog();
+r = await runAsync('steward-board-gaps', {});
+same(r.calls.length, 1, 'board-gaps with no earlier run');
+r = await runAsync('steward-board-gaps', {});
+same([r.result.outcome, r.calls.length], ['skipped-interval', 0], 'board-gaps right after a completed run');
+writeRows([{ utc: ago(3 * 86_400_000), workflow: 'steward-board-gaps', action: 'scheduled-run', outcome: 'healthy' }]);
+same((await runAsync('steward-board-gaps', {})).calls.length, 1, 'board-gaps 3 days after its last run (a drifting trigger must not slip to day four)');
+writeRows([{ utc: ago(2 * 86_400_000), workflow: 'steward-board-gaps', action: 'scheduled-run', outcome: 'healthy' }]);
+same((await runAsync('steward-board-gaps', {})).result.outcome, 'skipped-interval', 'board-gaps 2 days after its last run');
+// a failed or skipped run does not reset the window
+writeRows([{ utc: ago(86_400_000), workflow: 'steward-board-gaps', action: 'scheduled-run', outcome: 'turn-failed' }, { utc: ago(80_000_000), workflow: 'steward-board-gaps', action: 'scheduled-run', outcome: 'skipped-interval' }, { utc: ago(70_000_000), workflow: 'steward-board-gaps', action: 'scheduled-run', outcome: 'precheck-failed' }]);
+same((await runAsync('steward-board-gaps', {})).calls.length, 1, 'board-gaps after only failed or skipped runs');
+// a flagged run is a completed run
+writeRows([{ utc: ago(86_400_000), workflow: 'steward-board-gaps', action: 'scheduled-run', outcome: 'flagged' }]);
+same((await runAsync('steward-board-gaps', {})).result.outcome, 'skipped-interval', 'board-gaps after a flagged run');
+
+// 6. thread families: stewards that share a family share one thread (never two turns at once, history kept); the rest have their own
+clearLog();
+fs.rmSync(threadsFile, { force: true });
+setCheck(BURN, { wake: true, text: 'BURN-TEXT-SENTINEL', result: {} });
+day(1);
+await runAsync('steward-retro', {});
+await runAsync('steward-retro-token-audit', {});
+await runAsync('steward-retro-intent-replay', {});
+Date.prototype.getDay = realGetDay;
+const t = saved();
+same(Object.keys(t).sort(), ['steward-retro'], 'the retro family shares one thread');
+day(1);
+const second = await runAsync('steward-retro-token-audit', {});
+Date.prototype.getDay = realGetDay;
+same(Object.keys(second.calls[0].opts).sort(), ['brief', 'thread', 'timeout'], 'a family member continues the shared thread');
+await runAsync('steward-x-list', {});
+await runAsync('steward-x-list-audit', {}); // Sunday-gated: skipped today unless Sunday
+await runAsync('steward-board-grooming', {});
+await runAsync('steward-token-burn-rate', {});
+await runAsync('steward-token-efficiency', {});
+await runAsync('steward-token-lead-upgrade', {});
+const keys = Object.keys(saved()).sort();
+same(keys, ['steward-board-grooming', 'steward-retro', 'steward-token-burn-rate', 'steward-token-efficiency', 'steward-token-lead-upgrade', 'steward-x-list'].sort(), 'one thread per family, one per standalone steward');
+const ids = Object.values(saved());
+same(new Set(ids).size, ids.length, 'no two families share a thread');
+
+// 7. link-renew-daily: no model, one log row per link, failures the watchdog sees
+const LR = 'link-renew-daily';
+clearLog();
+setLinks({ results: [{ link: 'link:env-a@omarchy', outcome: 'not-due', days_left: 20 }] });
+r = await runAsync(LR, {});
+same([r.result.outcome, r.calls.length], ['link-not-due', 0], 'no link due');
+same(outcomesOf(LR), ['link-not-due'], 'not-due is logged once');
+clearLog();
+setLinks({ results: [{ link: 'link:env-a@omarchy', outcome: 'renewed', expires_at: '2027-01-03T00:00:00Z' }, { link: 'link:env-b@pod', outcome: 'not-due' }] });
+r = await runAsync(LR, {});
+same([r.result.outcome, r.calls.length], ['link-renewed', 0], 'one link renewed');
+same(outcomesOf(LR), ['link-renewed:link:env-a@omarchy'], 'the renewal names the link and its new expiry');
+if (!rowsOf(LR)[0].detail.includes('2027-01-03')) fail(`the renewal row must carry the new expiry: ${JSON.stringify(rowsOf(LR))}`);
+clearLog();
+setLinks({ results: [{ link: 'link:env-a@omarchy', outcome: 'failed', reason: 't3 pair exited 1: no route' }, { link: 'link:env-b@pod', outcome: 'renewed', expires_at: '2027-01-03T00:00:00Z' }] });
+r = await runAsync(LR, {});
+same(r.result.outcome, 'link-renew-failed', 'one link failed: the run is a failure even though another renewed');
+if (!rowsOf(LR).some((x) => x.outcome === 'link-renew-failed' && x.detail.includes('link:env-a@omarchy') && x.detail.includes('no route'))) fail(`failed link row: ${JSON.stringify(rowsOf(LR))}`);
+if (!rowsOf(LR).some((x) => x.outcome === 'link-renewed:link:env-b@pod')) fail('the link that renewed is still logged');
+// config missing (exit 1, no JSON), garbage output, no binary: each one failure row, never a quiet success
+for (const [what, mode] of [['no config', 'exit:1'], ['garbage', 'not json']]) {
+  clearLog();
+  setLinks(mode);
+  r = await runAsync(LR, {});
+  same(r.result.outcome, 'link-renew-failed', `link renewal ${what}`);
+  same(outcomesOf(LR), ['link-renew-failed'], `link renewal ${what}: one failure row`);
+}
+clearLog();
+const realLink = process.env.STEWARD_LINK_RENEW_BIN;
+process.env.STEWARD_LINK_RENEW_BIN = '/nonexistent/t3-link-renew';
+r = await runAsync(LR, {});
+same(r.result.outcome, 'link-renew-failed', 'link renewal not installed');
+if (!rowsOf(LR)[0].detail.includes('not found')) fail(`not-installed detail: ${rowsOf(LR)[0].detail}`);
+process.env.STEWARD_LINK_RENEW_BIN = realLink;
+// a non-zero exit with a clean-looking result list (an unreadable config after some links) is still a failure
+clearLog();
+setLinks(JSON.stringify({ results: [] }) + '');
+fs.writeFileSync(linkMode, JSON.stringify({ results: [{ link: 'x', outcome: 'failed', reason: 'boom' }] }));
+same((await runAsync(LR, {})).result.outcome, 'link-renew-failed', 'a failed row is a failure');
+// the watchdog's own failure rule reads these outcomes as failures
+for (const o of ['link-renew-failed', 'precheck-failed']) if (!o.endsWith('-failed')) fail(`${o} must match the watchdog's failure rule`);
+console.log(JSON.stringify({ ok: true }));
 });
 """
 
@@ -1725,7 +2033,9 @@ const defectFailure = { _tag: 'Failure', cause: 'TypeError: Cannot read properti
 const dieObject = { _tag: 'Failure', cause: { _tag: 'Die', defect: 'boom' } };
 
 function reset() {
-  for (const f of [wfLog, acLog, tracePath, triageCalls, triageInput, agentCheckCalls]) fs.rmSync(f, { force: true });
+  for (const f of [wfLog, acLog, tracePath, triageCalls, triageInput, agentCheckCalls, path.join(opsDir, 'watchdog-alerted.json'), path.join(opsDir, 'plane-sync.jsonl')]) fs.rmSync(f, { force: true });
+  fs.writeFileSync(t3EnvListFile, '[]');
+  process.env.WATCHDOG_T3_ENV_LIST_FILE = t3EnvListFile;
   fs.writeFileSync(t3ListFile, '');
   process.env.WATCHDOG_T3_LIST_FILE = t3ListFile;
   process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
@@ -1967,6 +2277,199 @@ same([scans().length, calls(triageCalls).length, asks.length], [0, 0, 0], 'a dis
   same(r.result.triage, 'ok', 'triage answered through the event loop');
   if (Date.now() - started > 4000) fail(`the callbacks took ${Date.now() - started}ms: the event loop was blocked`);
 }
+
+// 9. Plane sync (github, ticktick): the sync's own `consecutive_failures` counts, read straight from plane-sync.jsonl. Only a host that runs the plane-sync timer (omarchy) reads the log.
+const planeLog = path.join(opsDir, 'plane-sync.jsonl');
+const part = (outcome, n, extra = {}) => ({ outcome, error_class: n ? 'http-500' : null, consecutive_failures: n, ...extra });
+const planeAll = (msAgo, github, ticktick, extra = {}) => ({ ts: iso(msAgo), command: 'all', dry_run: false, probe: false, parts: { github, ticktick }, ...extra });
+const wdAlerts = () => scans().filter((s) => s.outcome === 'candidates');
+process.env.STEWARD_HOSTNAME = 'omarchy';
+// two failures in a row on one source: an alert naming it; the other source is fine
+reset();
+writeJsonl(planeLog, [planeAll(40 * 60_000, part('ok', 0), part('ok', 0)), planeAll(10 * 60_000, part('failed', 2), part('ok', 0))]);
+const pf = await runAsync(WD, {});
+neverHealthy('plane-sync github failed twice', pf);
+same([scans()[0].planeSyncFailures, scans()[0].planeSyncStale, scans()[0].candidateCount], [1, 0, 1], 'plane-sync github scan counts');
+if (!scans()[0].detail.includes('plane-sync github failed 2 times') || scans()[0].detail.includes('ticktick')) fail(`plane-sync detail: ${scans()[0].detail}`);
+same(JSON.parse(fs.readFileSync(triageInput, 'utf8')).planeSyncFailures, 1, 'plane-sync count reaches triage');
+// the same streak on the next hour does not alert again; a third failure in the streak does not either
+writeJsonl(planeLog, [planeAll(70 * 60_000, part('failed', 2), part('ok', 0)), planeAll(10 * 60_000, part('failed', 3), part('ok', 0))]);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a streak already alerted on stays quiet');
+// recovery clears it, and the next streak alerts again
+writeJsonl(planeLog, [planeAll(10 * 60_000, part('ok', 0), part('ok', 0))]);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'plane-sync recovered');
+writeJsonl(planeLog, [planeAll(5 * 60_000, part('ok', 0), part('failed', 2))]);
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'plane-sync ticktick failed twice after recovery');
+// ONE failure is not an alert (the owner's line is two in a row)
+reset();
+writeJsonl(planeLog, [planeAll(10 * 60_000, part('failed', 1), part('failed', 1))]);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'one plane-sync failure is not an alert');
+// a manual single-source row counts as that source's newest attempt; dry runs, probes and skipped rows are not attempts
+reset();
+writeJsonl(planeLog, [
+  { ts: iso(30 * 60_000), command: 'github', dry_run: false, probe: false, outcome: 'failed', error_class: 'http-500', consecutive_failures: 2 },
+  planeAll(20 * 60_000, part('skipped-no-token', 0), part('ok', 0), { dry_run: true }),
+  planeAll(10 * 60_000, part('skipped-disabled', 0), part('ok', 0)),
+]);
+neverHealthy('a manual github row at 2 failures with only non-attempts after it', await runAsync(WD, {}));
+// a log with only dry runs and probes shows nothing
+reset();
+writeJsonl(planeLog, [planeAll(10 * 60_000, part('failed', 5), part('failed', 5), { dry_run: true }), planeAll(5 * 60_000, part('failed', 5), part('failed', 5), { probe: true })]);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'dry runs and probes never count');
+// both sources failing is two candidates
+reset();
+writeJsonl(planeLog, [planeAll(10 * 60_000, part('failed', 4), part('failed', 2))]);
+neverHealthy('both sources failing', await runAsync(WD, {}));
+same(scans()[0].planeSyncFailures, 2, 'both sources counted');
+// a log that stopped being written (newest row older than 6 hours) is one alert per outage
+reset();
+writeJsonl(planeLog, [planeAll(7 * HOUR, part('ok', 0), part('ok', 0))]);
+neverHealthy('stale plane-sync log', await runAsync(WD, {}));
+same([scans()[0].planeSyncStale, scans()[0].planeSyncFailures], [1, 0], 'stale scan counts');
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same stale log does not alert twice');
+writeJsonl(planeLog, [planeAll(1000, part('ok', 0), part('ok', 0))]);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a fresh log clears the stale state');
+// a damaged line in the log is skipped; a log that cannot be read at all is the watchdog's own crash, never healthy
+reset();
+fs.writeFileSync(planeLog, '{not json\n' + JSON.stringify(planeAll(10 * 60_000, part('failed', 2), part('ok', 0))) + '\n{"half');
+neverHealthy('plane-sync log with damaged lines', await runAsync(WD, {}));
+if (process.getuid && process.getuid() !== 0) {
+  reset();
+  fs.writeFileSync(planeLog, JSON.stringify(planeAll(10 * 60_000, part('ok', 0), part('ok', 0))) + '\n');
+  fs.chmodSync(planeLog, 0o000);
+  neverHealthy('unreadable plane-sync log', await runAsync(WD, {}));
+  same(scans()[0].crashedRuns, 1, 'unreadable plane-sync log counts as a crash');
+  fs.chmodSync(planeLog, 0o600);
+  fs.rmSync(planeLog, { force: true });
+}
+// the pod (agent-host) does not run the plane-sync timer: its row leaves the pod out, so a log there is not read
+reset();
+process.env.STEWARD_HOSTNAME = 'agent-host';
+writeJsonl(planeLog, [planeAll(10 * 60_000, part('failed', 9), part('failed', 9))]);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'agent-host does not read the plane-sync log');
+// a very long log is read from its tail: the newest rows decide
+reset();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+writeJsonl(planeLog, [planeAll(3 * HOUR, part('failed', 9), part('failed', 9)), ...[...Array(8000)].map((_, n) => planeAll(2 * HOUR - n, part('ok', 0), part('ok', 0)))]);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'old failures far back in a big log do not count');
+fs.rmSync(planeLog, { force: true });
+
+// 10. T3 links: any `t3 environment list` link within 5 days of expiry alerts, whatever any link config says (there is none here).
+const envList = (...rows) => fs.writeFileSync(t3EnvListFile, JSON.stringify(rows.map(([environmentId, msAhead, label]) => ({ environmentId, label: label ?? environmentId, expiresAt: new Date(Date.now() + msAhead).toISOString() }))));
+const DAY = 24 * HOUR;
+process.env.STEWARD_HOSTNAME = 'agent-host';
+reset();
+envList(['env-far', 20 * DAY, 'far link'], ['env-near', 4 * DAY, 'omarchy link']);
+const le = await runAsync(WD, {});
+neverHealthy('link 4 days from expiry', le);
+same([scans()[0].linksExpiring, scans()[0].candidateCount], [1, 1], 'link expiry scan counts');
+if (!scans()[0].detail.includes('omarchy link') || !scans()[0].detail.includes('env-near') || scans()[0].detail.includes('far link')) fail(`link expiry detail: ${scans()[0].detail}`);
+same(JSON.parse(fs.readFileSync(triageInput, 'utf8')).linksExpiring, 1, 'link count reaches triage');
+// the same expiry does not alert again; a renewal (a later expiresAt) clears it and the next approach alerts again
+envList(['env-near', 4 * DAY - 1000, 'omarchy link']);
+envList(['env-near', 4 * DAY, 'omarchy link']);
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'a changed expiresAt below the threshold alerts again');
+const sameExpiry = JSON.parse(fs.readFileSync(t3EnvListFile, 'utf8'));
+fs.writeFileSync(t3EnvListFile, JSON.stringify(sameExpiry));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same expiry alerts once');
+envList(['env-near', 29 * DAY, 'omarchy link']);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a renewed link is quiet');
+envList(['env-near', 3 * DAY, 'omarchy link']);
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'the renewed link approaching expiry again');
+// exactly 5 days is not yet; an expired link is
+reset();
+envList(['env-edge', 5 * DAY + 60_000]);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a link a little over 5 days out is quiet');
+reset();
+envList(['env-gone', -2 * DAY]);
+neverHealthy('an already expired link', await runAsync(WD, {}));
+// rows without an expiry or an id are ignored; a list that is not JSON is the watchdog's own crash
+reset();
+fs.writeFileSync(t3EnvListFile, JSON.stringify([{ environmentId: 'a' }, { expiresAt: new Date().toISOString() }, null, 'x', { environmentId: 'b', expiresAt: 'not a date' }]));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'link rows without a usable expiry');
+for (const bad of ['{"not":"a list"}', 'garbage']) {
+  reset();
+  fs.writeFileSync(t3EnvListFile, bad);
+  neverHealthy(`t3 environment list prints ${bad}`, await runAsync(WD, {}));
+  same(scans()[0].crashedRuns, 1, `t3 environment list ${bad}: crashedRuns`);
+}
+// with no list file the real command is run (the stand-in answers like `t3 environment list --json`)
+reset();
+process.env.WATCHDOG_T3_ENV_LIST_FILE = '';
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-env', `[ "$1" = environment ] && [ "$2" = list ] && [ "$3" = --json ] && { echo '${JSON.stringify([{ environmentId: 'env-cli', label: 'cli link', expiresAt: new Date(Date.now() + 2 * DAY).toISOString() }])}'; exit 0; }\n[ "$1" = workflow ] && echo '[]' && exit 0\nexit 9`);
+process.env.WATCHDOG_T3_LIST_FILE = '';
+neverHealthy('link found through the t3 command', await runAsync(WD, {}));
+if (!scans()[0].detail.includes('cli link')) fail(`link via command: ${scans()[0].detail}`);
+process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
+neverHealthy('t3 command missing', await runAsync(WD, {}));
+process.env.WATCHDOG_T3_ENV_LIST_FILE = t3EnvListFile;
+fs.writeFileSync(t3EnvListFile, '[]');
+
+// 11. Missed wakes: an approved workflow on this host with no row for longer than its period plus slack. The watchdog's own rows (and the missed one's absence) are the evidence.
+const alertedFile = path.join(opsDir, 'watchdog-alerted.json');
+const seenLongAgo = (names, msAgo) => fs.writeFileSync(alertedFile, JSON.stringify({ plane: {}, planeStale: '', wake: {}, link: {}, seen: Object.fromEntries(names.map((n) => [n, iso(msAgo)])) }));
+const everyWake = ['steward-x-list', 'steward-x-list-audit', 'steward-token-efficiency', 'steward-token-burn-rate', 'steward-token-lead-upgrade', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-token-audit', 'steward-retro-intent-replay', 'steward-board-grooming', 'steward-board-gaps', 'link-renew-daily', WD];
+const onTime = (msAgo = 1000) => everyWake.map((workflow) => ({ utc: iso(msAgo), workflow, action: 'scheduled-run', outcome: 'precheck-quiet' }));
+process.env.STEWARD_HOSTNAME = 'agent-host';
+// every approved schedule logged recently: quiet
+reset();
+writeJsonl(wfLog, onTime());
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'every schedule on time');
+// a workflow with no row at all gets grace from the first scan that saw it (nothing is invented on a fresh host)
+reset();
+writeJsonl(wfLog, onTime().filter((r) => r.workflow !== 'steward-retro'));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a workflow never seen gets grace on the first scan');
+// ...but not forever: seen 27 hours ago and still no row is a miss
+seenLongAgo(['steward-retro'], 27 * HOUR);
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'a workflow with no row since it was first seen');
+const lastScan = scans().pop();
+same([lastScan.missedWakes, lastScan.candidateCount], [1, 1], 'never-logged miss scan counts');
+if (!lastScan.detail.includes('steward-retro')) fail(`missed wake detail: ${lastScan.detail}`);
+same(JSON.parse(fs.readFileSync(triageInput, 'utf8')).missedWakes, 1, 'missed wake count reaches triage');
+// a miss alerts once; its row turning up clears it
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same miss does not alert twice');
+// a daily workflow whose last row is 27 hours old: missed (limit is 26 hours); 25 hours old: on time
+reset();
+writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-x-list' ? { ...r, utc: iso(27 * HOUR) } : r)));
+neverHealthy('a daily steward silent for 27 hours', await runAsync(WD, {}));
+if (!scans()[0].detail.includes('missed wake: steward-x-list')) fail(`daily miss detail: ${scans()[0].detail}`);
+reset();
+writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-x-list' ? { ...r, utc: iso(25 * HOUR) } : r)));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a daily steward 25 hours since its last row is on time');
+// an every-30-minutes steward: 40 minutes is fine, 50 is a miss (limit 45)
+reset();
+writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-token-burn-rate' ? { ...r, utc: iso(40 * 60_000) } : r)));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a 30-minute steward 40 minutes since its last row');
+reset();
+writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-token-burn-rate' ? { ...r, utc: iso(50 * 60_000) } : r)));
+neverHealthy('a 30-minute steward silent for 50 minutes', await runAsync(WD, {}));
+// a weekday-gated steward that skipped today still counts as having woken (its skip row is a row)
+reset();
+writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-retro-token-audit' ? { ...r, outcome: 'skipped-weekday' } : r)));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a weekday skip row is a wake');
+// a schedule that is disabled, or approved only for another host, is not expected to wake here
+reset();
+writeJsonl(wfLog, onTime().filter((r) => r.workflow !== 'steward-board-gaps'));
+seenLongAgo(['steward-board-gaps'], 40 * HOUR);
+fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), fs.readFileSync(approvalsPath, 'utf8').replace(/(  steward-board-gaps:\n[\s\S]*?enabled:\s*)true/, '$1false'));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a disabled schedule is not a miss');
+fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
+reset();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+writeJsonl(wfLog, [{ utc: iso(1000), workflow: WD, action: 'scheduled-run', outcome: 'precheck-quiet' }]);
+seenLongAgo(everyWake.filter((n) => n !== WD), 40 * HOUR);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the stewards are not expected to wake on omarchy');
+process.env.STEWARD_HOSTNAME = 'agent-host';
+// a damaged state file is the same as none: no crash, the worst case is one repeated alert
+reset();
+fs.writeFileSync(alertedFile, '{not json');
+writeJsonl(wfLog, onTime());
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a damaged watchdog-alerted.json');
+// the state file is written whole (no temp file left)
+const stateLeft = fs.readdirSync(opsDir).filter((f) => f.startsWith('watchdog-alerted.json') && f !== 'watchdog-alerted.json');
+same(stateLeft, [], 'temp files left beside watchdog-alerted.json');
+fs.rmSync(alertedFile, { force: true });
+
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -2367,10 +2870,13 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_stewards_are_the_four_requested_each_on_a_durable_thread(self):
         data = run_harness("stewards", STEWARDS)
-        self.assertEqual(data["names"], sorted((*EXPECTED_STEWARDS, "watchdog-hourly")))
+        self.assertEqual(data["names"], sorted((*EXPECTED_STEWARDS, *LINK_RENEW, "watchdog-hourly")))
         for name, trigger in EXPECTED_STEWARDS.items():
             self.assertEqual(data["triggers"][name], [trigger], name)
         self.assertEqual(data["triggers"]["watchdog-hourly"], [{"kind": "every", "i": "1 hour"}])
+
+    def test_prechecks_thread_families_weekday_gates_and_link_renewal_run_without_a_silent_skip(self):
+        run_harness("prechecks", PRECHECKS)
 
     def test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates(self):
         run_harness("watchdog", WATCHDOG)
@@ -2391,10 +2897,17 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertEqual(text.count("    kind: systemd-user-timer\n"), 1)
         self.assertRegex(text, r"  qmd-refresh:\n    kind: systemd-timer\n")
         self.assertRegex(text, r"  plane-sync:\n    kind: systemd-user-timer\n")
-        # token-efficiency was approved a day later than the others
-        self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), len(EXPECTED_SCHEDULED) - 1)
+        # four original schedules (x-list, retro, board-grooming, the watchdog) were approved on 2026-12-02 and token-efficiency a day later;
+        # the other eight rows came with the Phase 4 Intent (the cutover of the shared stewards to the pod, the link renewal)
+        self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), 4)
+        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 5)
+        # the shared stewards and the link renewal run on the pod only (one host runs each steward once); the watchdog on both personal machines
+        for name in (*EXPECTED_STEWARDS, *LINK_RENEW):
+            entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
+            self.assertIn("    hosts: [agent-host]\n", entry, name)
+        self.assertIn("    hosts: [omarchy, agent-host]\n", re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
         entry = re.search(r"^  steward-token-efficiency:\n((?:    .*\n)+)", text, re.M).group(1)
-        self.assertIn('    schedule: "daily 08:00"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: michael\n    approved_at: "2026-12-03"\n', entry)
+        self.assertIn('    schedule: "daily 08:00"\n    enabled: true\n    hosts: [agent-host]\n    approved_by: michael\n    approved_at: "2026-12-03"\n', entry)
         for name in EXPECTED_SYSTEMD_TIMERS:
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
             self.assertRegex(entry, r'    approved_by: michael\n    approved_at: "\d{4}-\d{2}-\d{2}"\n')

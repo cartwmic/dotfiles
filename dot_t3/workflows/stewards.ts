@@ -88,13 +88,50 @@ function appendWorkflowLog(name: string, outcome: string, detail = "", extra: Re
   );
 }
 
+// A schedule's period, for the watchdog's missed-wake rule (scanMissedWakes). `dailyMs` is one day for a `daily(...)` trigger; `everyMs` is set for an `every(...)` one.
+// A steward gated to a weekday or an interval still fires, and logs a skip row, every day, so its period here is one day.
+interface SchedulePeriod {
+  everyMs?: number;
+  dailyMs: number;
+}
+const DAY_MS = 86_400_000;
+const DAILY_SLACK_MS = 2 * 3_600_000;
+const DAILY: SchedulePeriod = { dailyMs: DAY_MS };
+const everyMs = (ms: number): SchedulePeriod => ({ everyMs: ms, dailyMs: 0 });
+const SCHEDULE_PERIODS = new Map<string, SchedulePeriod>();
+
+// Where a model-free check runs from. The coordinator checkout still holds the legacy keeper's check scripts (burn-check-main.ts, lead-upgrade-main.ts); the steward runs them directly, as the keeper did.
+function coordinatorDir(): string {
+  return process.env.STEWARD_COORDINATOR_DIR || path.join(os.homedir(), "git", "coordinator");
+}
+function nodeBin(): string {
+  if (process.env.STEWARD_NODE_BIN) return process.env.STEWARD_NODE_BIN;
+  const shim = path.join(os.homedir(), ".local/share/mise/shims/node");
+  return fs.existsSync(shim) ? shim : "node";
+}
+
+// What runs before a steward wakes a model. A check that says "no" costs no model call; a check that cannot run is a failure (`precheck-failed`), never a silent skip.
+type Precheck =
+  // The coordinator's check script: reads a check input on stdin, prints {wake, text, result, error?}. `keepEarlier` keeps what each woken run delivered, so a sign is delivered once.
+  | { kind: "coordinator-check"; script: string; args: string[]; schedule: string; keepEarlier: boolean; optional: boolean; timeoutMs: number }
+  // ~/.local/bin/mistakes-report: publishes the weekly page and prints its URL. It never wakes a model (as the legacy mistakes-weekly check never woke the lead).
+  | { kind: "mistakes-report"; timeoutMs: number };
+
 interface StewardSpec {
   name: string;
+  // The key in steward-threads.json. Schedules of one family share it (one durable thread), so they must fire at different times; a schedule that can fire alongside another gets its own.
+  threadKey: string;
   trigger: unknown;
+  period: SchedulePeriod;
   project: string;
   task: string;
   // Added to the task on Mondays (a steward whose weekly run is the daily run plus more).
   mondayTask?: string;
+  // Runs only on this local weekday (0 = Sunday ... 6 = Saturday); any other day logs `skipped-weekday` and starts nothing.
+  weekday?: number;
+  // Runs only when this workflow has no completed run (healthy, flagged, flag-timeout or flag-answered) in the last N days; otherwise logs `skipped-interval`.
+  minDaysSinceLastRun?: number;
+  precheck?: Precheck;
 }
 
 const SCRATCH_PROJECT = path.join(os.homedir(), ".t3/scratch");
@@ -119,7 +156,7 @@ function readStewardThreads(): Record<string, string> {
   }
 }
 
-// Write to a temp file in the same folder, then rename it over the real one: a reader never sees half a file.
+// Re-read, change one key, write to a temp file in the same folder, then rename it over the real one: a reader never sees half a file, and a save of one key keeps every other key.
 function saveStewardThread(name: string, threadId: string): void {
   const file = stewardThreadsPath();
   const next = { ...readStewardThreads(), [name]: threadId };
@@ -130,11 +167,15 @@ function saveStewardThread(name: string, threadId: string): void {
 }
 
 const REPLY_RULE = "Reply HEALTHY if there is nothing to report, otherwise report only what needs Michael, with exact names and sources.";
+// Every task is a read-only scout's: none of them tells it to run the retired `coordinator` or `ledger` commands (the legacy leads' prompts did; they stop working once coordinatord is parked).
+const SCOUT_RULE = "Read-only: change nothing and run no `coordinator` or `ledger` command.";
 
 const STEWARDS: StewardSpec[] = [
   {
     name: "steward-x-list",
+    threadKey: "steward-x-list",
     trigger: daily("06:00"),
+    period: DAILY,
     project: SCRATCH_PROJECT,
     task:
       "Daily scan of Michael's X list for blocklist and bot-phrase candidates: accounts and posts of the last 24 hours that look like bots, spam or engagement bait (repeated stock phrases, reply-guy templates, crypto or giveaway pitches), each with its link and one line on why. " +
@@ -142,33 +183,241 @@ const STEWARDS: StewardSpec[] = [
       "Reply NONE if there are no candidates.",
   },
   {
-    name: "steward-token-efficiency",
-    trigger: daily("08:00"),
+    name: "steward-x-list-audit",
+    threadKey: "steward-x-list",
+    trigger: daily("12:00"),
+    period: DAILY,
+    weekday: 0,
     project: SCRATCH_PROJECT,
+    task:
+      "Weekly audit of the X blocklist (it runs on Sundays): check that the accounts on it really are AI slop or automated. Take up to 30 names added since the last audit and 10 older ones at random, read each account's bio and recent posts, and give a verdict per name (correct, doubtful, or wrong) with one line on why. " +
+      `${SCOUT_RULE} Never block, unblock, follow, like or post; Michael decides what changes. If you cannot reach X, say so in one line. Reply HEALTHY if every name looks right, otherwise list only the doubtful and wrong ones.`,
+  },
+  {
+    name: "steward-token-efficiency",
+    threadKey: "steward-token-efficiency",
+    trigger: daily("08:00"),
+    period: DAILY,
+    project: SCRATCH_PROJECT,
+    // The legacy `burn-daily` run (burn-check-main.ts --always) woke the lead with the reading every morning. The reading is added to the brief when it can be had; without it the steward still runs from session-cost.
+    precheck: { kind: "coordinator-check", script: "burn-check-main.ts", args: ["--always"], schedule: "burn-daily", keepEarlier: false, optional: true, timeoutMs: 300_000 },
     task:
       "Audit Claude and model token use and the weekly limit burn rate. Run `session-cost` (list-price $/day per seat, last 7 days against the 7 before; `session-cost --refresh` first if the last hour matters) and read ~/.local/state/token-efficiency/log.jsonl. " +
       "Report ONLY a seat or model whose spend jumped against the prior window, a cache-read or cache-write ratio that fell, or a weekly-limit burn rate that would use the limit up before the week ends, with the numbers and the seat. " +
       "Read-only: change nothing. Reply HEALTHY if the burn rate is on track and nothing jumped.",
   },
   {
+    name: "steward-token-burn-rate",
+    // Its own thread: it fires every 30 minutes, including at 08:00 beside steward-token-efficiency, and one thread must never get two turns at once.
+    threadKey: "steward-token-burn-rate",
+    trigger: every("30 minutes"),
+    period: everyMs(30 * 60_000),
+    project: SCRATCH_PROJECT,
+    precheck: { kind: "coordinator-check", script: "burn-check-main.ts", args: [], schedule: "burn-rate", keepEarlier: false, optional: false, timeoutMs: 300_000 },
+    task:
+      "The weekly-limit burn-rate check found a new gap: at the current pace an account's weekly limit runs out before it resets (the check output below has the numbers). " +
+      `Say which account, when it runs out against when it resets, and what spend to cut or defer to close the gap (name the seats or workstreams that burn the most). ${SCOUT_RULE} Reply HEALTHY only if the numbers below show no real gap.`,
+  },
+  {
+    name: "steward-token-lead-upgrade",
+    threadKey: "steward-token-lead-upgrade",
+    trigger: every("1 hour"),
+    period: everyMs(3_600_000),
+    project: SCRATCH_PROJECT,
+    precheck: { kind: "coordinator-check", script: "lead-upgrade-main.ts", args: [], schedule: "lead-upgrade", keepEarlier: true, optional: false, timeoutMs: 300_000 },
+    task:
+      "The lead-upgrade check flagged leads that look like they should move to a stronger model (repeated review rounds, returned asks, or a lead found off its seat's model); the check output below names them with the signs. " +
+      `For each, say whether an upgrade is warranted and why, in one line. ${SCOUT_RULE} Never change a thread's model. Reply HEALTHY if none of the flags holds up.`,
+  },
+  {
     name: "steward-retro",
+    threadKey: "steward-retro",
     trigger: daily("17:30"),
+    period: DAILY,
     project: SCRATCH_PROJECT,
     task:
       "Daily retro of today's agent work: find recurring mistakes and friction (the same correction twice, repeated review findings, failed or stalled runs) " +
-      "from ~/.local/state/agent-ops/*.jsonl and today's session records. Read-only: change nothing. Name each pattern with evidence and a suggested fix; otherwise reply NONE.",
+      "from ~/.local/state/agent-ops/*.jsonl and today's session records, and from the retro repo ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. Name each pattern with evidence and a suggested fix; otherwise reply NONE.",
     mondayTask:
-      "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's.",
+      "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's. The latest weekly mistakes report URL is in the `steward-retro-mistakes-report` row of ~/.local/state/agent-ops/workflows.jsonl (its detail): read that page too.",
+  },
+  {
+    name: "steward-retro-mistakes-report",
+    threadKey: "steward-retro-mistakes-report",
+    trigger: daily("07:30"),
+    period: DAILY,
+    weekday: 1,
+    project: SCRATCH_PROJECT,
+    // Runs the weekly report and logs the page URL. It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
+    precheck: { kind: "mistakes-report", timeoutMs: 15 * 60_000 },
+    task: `Read the weekly mistakes report named below and report the patterns that repeat. ${SCOUT_RULE} Reply NONE if there is nothing new.`,
+  },
+  {
+    name: "steward-retro-token-audit",
+    threadKey: "steward-retro",
+    trigger: daily("07:00"),
+    period: DAILY,
+    weekday: 1,
+    project: SCRATCH_PROJECT,
+    task:
+      "Weekly token audit rerun (Mondays): rerun the audit-1116 scripts in ~/.local/share/coordinator-workspace/token-efficiency/audit-1116/ for the 7 days ending now, and report a one-page before/after in your reply. " +
+      `If the scripts are not on this machine, say so in one line and use \`session-cost\` for the same two windows. ${SCOUT_RULE} Publish nothing.`,
+  },
+  {
+    name: "steward-retro-intent-replay",
+    threadKey: "steward-retro",
+    trigger: daily("08:00"),
+    period: DAILY,
+    weekday: 1,
+    project: SCRATCH_PROJECT,
+    task:
+      "Weekly intent replay (Mondays): pick up to 10 PRs merged in the last 7 days that cite asks or touch leads, briefs or permissions. For each, compare the merged change with the owner intent it cites and list every departure with the PR link. " +
+      `${SCOUT_RULE} Publish nothing and open no PR. Reply NONE if no PR departs from its intent.`,
   },
   {
     name: "steward-board-grooming",
+    threadKey: "steward-board-grooming",
     trigger: daily("07:00"),
+    period: DAILY,
     project: SCRATCH_PROJECT,
     task:
       "Daily board hygiene on GitHub and Plane: stale PRs and issues, items with no owner or no next step, and drift between a PR and its issue. " +
       `Read-only: change nothing. List each item with its link. ${REPLY_RULE}`,
   },
+  {
+    name: "steward-board-gaps",
+    threadKey: "steward-board-grooming",
+    trigger: daily("07:20"),
+    period: DAILY,
+    minDaysSinceLastRun: 3,
+    project: SCRATCH_PROJECT,
+    task:
+      "Review gaps, every third day: find work that is done (a merged PR or a closed Plane item) but has no review and no follow-up ask recorded, and say for each whether a review is needed or why none is. " +
+      `${SCOUT_RULE} List each item with its link. ${REPLY_RULE}`,
+  },
 ];
+for (const spec of STEWARDS) SCHEDULE_PERIODS.set(spec.name, spec.period);
+SCHEDULE_PERIODS.set("link-renew-daily", DAILY);
+
+// ---- model-free prechecks ----
+
+interface PrecheckResult {
+  status: "wake" | "quiet" | "failed" | "unavailable";
+  text: string;
+  detail: string;
+  resultJson: string;
+}
+
+// Runs a command without ever rejecting: a non-zero exit, a hang and a missing program all come back as a code.
+function runCommandResult(bin: string, args: string[], opts: { timeout: number; input?: string; cwd?: string; env?: NodeJS.ProcessEnv }): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, cwd: opts.cwd, env: opts.env }, (err, stdout, stderr) => {
+      const code = err ? (typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : 1) : 0;
+      resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? err?.message ?? "") });
+    });
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(opts.input ?? "");
+  });
+}
+
+const lastLineOf = (text: string): string => text.split("\n").map((l) => l.trim()).filter(Boolean).pop() ?? "";
+
+function checksDir(): string {
+  return path.join(path.dirname(LOG_PATH), "steward-checks");
+}
+const EARLIER_KEPT = 50;
+
+// The earlier runs a check reads (its `earlier` input): one JSON line per woken run, newest last.
+function readEarlier(name: string): unknown[] {
+  try {
+    const lines = fs.readFileSync(path.join(checksDir(), `${name}.jsonl`), "utf8").split("\n").filter((l) => l.trim());
+    return lines.slice(-EARLIER_KEPT).flatMap((l) => {
+      try {
+        return [JSON.parse(l)];
+      } catch {
+        return [];
+      }
+    });
+  } catch {
+    return [];
+  }
+}
+
+// Records one run the model was woken for, in the shape the check's `earlier` input has (a stored result with `sent: true`), once the model's turn has finished.
+function recordEarlier(name: string, occurrence: string, text: string, resultJson: string): void {
+  let result: unknown = null;
+  try {
+    result = JSON.parse(resultJson);
+  } catch {
+    // keep null
+  }
+  const dir = checksDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${name}.jsonl`);
+  const kept = readEarlier(name).slice(-(EARLIER_KEPT - 1));
+  const row = { id: Date.now(), occurrence, attempt: 1, reason: "scheduled", outcome: "done", start: occurrence, result: { v: 1, wake: true, sent: true, text, result, error: null } };
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, [...kept, row].map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+  fs.renameSync(tmp, file);
+}
+
+async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
+  const pre = spec.precheck!;
+  const fail = (detail: string): PrecheckResult => ({ status: pre.kind === "coordinator-check" && pre.optional ? "unavailable" : "failed", text: "", detail: detail.slice(0, 240), resultJson: "" });
+  if (pre.kind === "mistakes-report") {
+    const bin = process.env.STEWARD_MISTAKES_REPORT_BIN || path.join(os.homedir(), ".local/bin/mistakes-report");
+    if (!fs.existsSync(bin)) return fail(`mistakes-report is not installed (${bin})`);
+    const home = os.homedir();
+    const PATH = [path.join(home, ".local/bin"), path.join(home, ".local/share/mise/command-wrappers/bin"), process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"].join(":");
+    const r = await runCommandResult(bin, [], { timeout: pre.timeoutMs, env: { ...process.env, PATH } });
+    if (r.code !== 0) return fail(lastLineOf(r.stderr) || `mistakes-report exited ${r.code}`);
+    const url = lastLineOf(r.stdout);
+    if (!/^https?:\/\/\S+$/.test(url)) return fail("mistakes-report printed no page URL (its last line was not one)");
+    return { status: "quiet", text: "", detail: url, resultJson: JSON.stringify({ url }) };
+  }
+  const script = path.join(coordinatorDir(), "src/coordinatord/leads", pre.script);
+  if (!fs.existsSync(script)) return fail(`${script} not found`);
+  const now = new Date();
+  const input = JSON.stringify({
+    v: 1,
+    lead: { id: 0, name: spec.name, type: "steward" },
+    schedule: pre.schedule,
+    run: { id: now.getTime(), occurrence: now.toISOString(), attempt: 1, reason: "scheduled" },
+    options: {},
+    earlier: pre.keepEarlier ? readEarlier(spec.name) : [],
+  });
+  const r = await runCommandResult(nodeBin(), ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", script, ...pre.args], { timeout: pre.timeoutMs, input, cwd: coordinatorDir() });
+  if (r.code !== 0) return fail(`${pre.script} exited ${r.code}: ${lastLineOf(r.stderr)}`);
+  let out: { wake?: unknown; text?: unknown; result?: unknown; error?: unknown };
+  try {
+    out = JSON.parse(lastLineOf(r.stdout));
+  } catch {
+    return fail(`${pre.script} printed no JSON`);
+  }
+  if (typeof out.error === "string" && out.error) return fail(`${pre.script}: ${out.error}`);
+  if (typeof out.wake !== "boolean") return fail(`${pre.script} printed no wake flag`);
+  const text = typeof out.text === "string" ? out.text.slice(0, 8000) : "";
+  return { status: out.wake ? "wake" : "quiet", text, detail: out.wake ? "" : "no wake", resultJson: JSON.stringify(out.result ?? null) };
+}
+
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const COMPLETED_OUTCOME = /^(healthy|flagged|flag-timeout|flag-answered:.*)$/;
+
+// Whether this workflow completed a run in the last `days` days: a row whose outcome says a model turn ran to the end. A skip, a refusal, `turn-failed` or a failed precheck does not reset the window, so a failed run tries again the next day.
+// The window is `days` days less 2 hours, so a trigger that drifts a few minutes later each day never slips a run to day four.
+function completedWithin(name: string, days: number, now: number): boolean {
+  if (!fs.existsSync(LOG_PATH)) return false;
+  const since = now - days * DAY_MS + DAILY_SLACK_MS;
+  for (const line of readLines(LOG_PATH)) {
+    try {
+      const row = JSON.parse(line);
+      if (row && row.workflow === name && typeof row.outcome === "string" && COMPLETED_OUTCOME.test(row.outcome) && rowTime(row) >= since) return true;
+    } catch {
+      // not a row
+    }
+  }
+  return false;
+}
 
 for (const spec of STEWARDS) {
   workflow(
@@ -193,6 +442,50 @@ for (const spec of STEWARDS) {
         return { outcome: "skipped-disabled", summary: "Disabled in schedule-approvals.yaml" };
       }
 
+      // A weekday- or interval-gated steward fires daily and decides here; the skip is logged, so the watchdog still sees the daily row.
+      if (spec.weekday !== undefined || spec.minDaysSinceLastRun !== undefined) {
+        const due = yield* step(
+          "check-due",
+          { returns: Schema.Struct({ due: Schema.Boolean, outcome: Schema.String, detail: Schema.String }) },
+          Effect.gen(function* () {
+            const now = new Date();
+            if (spec.weekday !== undefined && now.getDay() !== spec.weekday) {
+              const detail = `runs on ${WEEKDAYS[spec.weekday]}s; today is ${WEEKDAYS[now.getDay()]}`;
+              appendWorkflowLog(spec.name, "skipped-weekday", detail);
+              return { due: false, outcome: "skipped-weekday", detail };
+            }
+            if (spec.minDaysSinceLastRun !== undefined && completedWithin(spec.name, spec.minDaysSinceLastRun, now.getTime())) {
+              const detail = `completed a run within the last ${spec.minDaysSinceLastRun} days`;
+              appendWorkflowLog(spec.name, "skipped-interval", detail);
+              return { due: false, outcome: "skipped-interval", detail };
+            }
+            return { due: true, outcome: "", detail: "" };
+          }),
+        );
+        if (!due.due) return { outcome: due.outcome, summary: due.detail };
+      }
+
+      // The model-free check, when the steward has one. Quiet: logged, no model. Failed: logged as `precheck-failed` (the watchdog alerts on it), no model. Wake: its text goes into the brief.
+      let checkText = "";
+      let checkResult = "";
+      if (spec.precheck) {
+        const pre = yield* step(
+          "run-precheck",
+          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, resultJson: Schema.String }) },
+          Effect.gen(function* () {
+            const r = yield* Effect.promise(() => runPrecheck(spec));
+            if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail);
+            else if (r.status === "unavailable") appendWorkflowLog(spec.name, "precheck-unavailable", r.detail);
+            else if (r.status === "quiet") appendWorkflowLog(spec.name, "precheck-quiet", r.detail);
+            return r;
+          }),
+        );
+        if (pre.status === "failed") return { outcome: "precheck-failed", summary: pre.detail };
+        if (pre.status === "quiet") return { outcome: "precheck-quiet", summary: pre.detail };
+        checkText = pre.status === "wake" ? pre.text : "";
+        checkResult = pre.resultJson;
+      }
+
       // The scout seat's model comes from seats/models.json, and the steward's saved thread from steward-threads.json, both read in one journaled step.
       // A missing or invalid seats/models.json ends this run only; the other workflows in this file are not affected.
       const loaded = yield* step(
@@ -201,7 +494,7 @@ for (const spec of STEWARDS) {
         Effect.gen(function* () {
           try {
             const scout = loadSeatModels().scout;
-            const rawId = readStewardThreads()[spec.name];
+            const rawId = readStewardThreads()[spec.threadKey];
             const threadId = typeof rawId === "string" ? rawId.trim() : "";
             return { ok: true, detail: "", scoutJson: JSON.stringify(modelOf(scout)), label: scout.label, threadId, monday: new Date().getDay() === 1 };
           } catch (err) {
@@ -215,7 +508,7 @@ for (const spec of STEWARDS) {
         return { outcome: "config-failed", summary: loaded.detail };
       }
       const scoutModel = JSON.parse(loaded.scoutJson);
-      const brief = `Seat: Scout — ${loaded.label}\n${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}`;
+      const brief = `Seat: Scout — ${loaded.label}\n${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
       const fresh = { project: spec.project, model: scoutModel, title: spec.name, brief, timeout: "10 minutes" };
 
       // Continue the saved thread.
@@ -259,10 +552,26 @@ for (const spec of STEWARDS) {
         { returns: Schema.Struct({ saved: Schema.Boolean }) },
         Effect.gen(function* () {
           if (!threadId || threadId === loaded.threadId) return { saved: false };
-          saveStewardThread(spec.name, threadId);
+          saveStewardThread(spec.threadKey, threadId);
           return { saved: true };
         }),
       );
+
+      // A check that keeps what it delivered (lead-upgrade) is told the model heard it, only now that the turn ended.
+      if (spec.precheck?.kind === "coordinator-check" && spec.precheck.keepEarlier && checkText) {
+        yield* step(
+          "record-check-delivery",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            try {
+              recordEarlier(spec.name, new Date().toISOString(), checkText, checkResult);
+            } catch (err) {
+              appendWorkflowLog(spec.name, "record-failed", String((err as Error).message ?? err));
+            }
+            return { ok: true };
+          }),
+        );
+      }
 
       const reply = String(res?.value ?? "").trim();
       const needsAttention = reply.length > 0 && !/^(HEALTHY|NONE)\b/i.test(reply);
@@ -320,6 +629,82 @@ for (const spec of STEWARDS) {
   );
 }
 
+// ---- link-renew-daily: renews the T3 links this host holds before they expire (replaces the coordinator's lead-renew) ----
+
+const LINK_RENEW_TIMEOUT_MS = 10 * 60_000;
+function linkRenewBin(): string {
+  return process.env.STEWARD_LINK_RENEW_BIN || path.join(os.homedir(), ".local/bin/t3-link-renew");
+}
+
+workflow(
+  "link-renew-daily",
+  {
+    version: 1,
+    payload: Schema.Struct({}),
+    returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
+    triggers: [daily("05:15")],
+  },
+  Effect.fn(function* () {
+    const name = "link-renew-daily";
+    const gate = yield* step(
+      "check-approval",
+      { returns: Schema.Struct({ enabled: Schema.Boolean }) },
+      Effect.gen(function* () {
+        const enabled = isScheduleEnabled(name);
+        if (!enabled) appendWorkflowLog(name, "skipped-disabled", `not enabled for host ${stewardHostname()}`);
+        return { enabled };
+      }),
+    );
+    if (!gate.enabled) return { outcome: "skipped-disabled", summary: "Disabled in schedule-approvals.yaml" };
+
+    // Runs t3-link-renew (no model): it renews each link within 10 days of its expiry and prints one JSON object. Every link gets its own row: `link-renewed:<link>`, `link-not-due`, or `link-renew-failed`
+    // (which matches the watchdog's failure rule, so an alert follows within the hour). A missing script, a hang or output that is not JSON is one `link-renew-failed` row.
+    const done = yield* step(
+      "renew-links",
+      { returns: Schema.Struct({ failed: Schema.Number, renewed: Schema.Number, summary: Schema.String }) },
+      Effect.gen(function* () {
+        const bin = linkRenewBin();
+        const r = yield* Effect.promise(() => (fs.existsSync(bin) ? runCommandResult(bin, ["--json"], { timeout: LINK_RENEW_TIMEOUT_MS }) : Promise.resolve({ code: 127, stdout: "", stderr: `${bin} not found` })));
+        let results: Array<Record<string, unknown>> | undefined;
+        try {
+          const parsed = JSON.parse(lastLineOf(r.stdout));
+          if (Array.isArray(parsed?.results)) results = parsed.results;
+        } catch {
+          // handled below
+        }
+        if (!results) {
+          const detail = (lastLineOf(r.stderr) || lastLineOf(r.stdout) || `exited ${r.code}`).slice(0, 200);
+          appendWorkflowLog(name, "link-renew-failed", detail);
+          return { failed: 1, renewed: 0, summary: detail };
+        }
+        let failed = 0;
+        let renewed = 0;
+        let notDue = 0;
+        for (const row of results) {
+          const link = String(row.link ?? "?");
+          if (row.outcome === "renewed") {
+            renewed += 1;
+            appendWorkflowLog(name, `link-renewed:${link}`, `expires ${String(row.expires_at ?? "?")}`);
+          } else if (row.outcome === "not-due") {
+            notDue += 1;
+          } else {
+            failed += 1;
+            appendWorkflowLog(name, "link-renew-failed", `${link}: ${String(row.reason ?? row.outcome ?? "failed")}`);
+          }
+        }
+        if (notDue > 0 && failed === 0 && renewed === 0) appendWorkflowLog(name, "link-not-due", `${notDue} link(s), none within 10 days of expiry`);
+        // A non-zero exit with no failed row (an unreadable config) must not read as healthy.
+        if (r.code !== 0 && failed === 0) {
+          appendWorkflowLog(name, "link-renew-failed", (lastLineOf(r.stderr) || `exited ${r.code}`).slice(0, 200));
+          failed = 1;
+        }
+        return { failed, renewed, summary: `${renewed} renewed, ${notDue} not due, ${failed} failed` };
+      }),
+    );
+    return { outcome: done.failed > 0 ? "link-renew-failed" : done.renewed > 0 ? "link-renewed" : "link-not-due", summary: done.summary };
+  }),
+);
+
 
 // ---- watchdog-hourly: crash-aware, deterministic scan first, cheap semantic triage only when something fired (F1.3) ----
 
@@ -339,8 +724,21 @@ interface Candidates {
   workflowFailures: number;
   crashedRuns: number;
   traceErrors: number;
+  // Plane work-item sync: a source (github, ticktick) whose newest attempt shows `consecutive_failures >= 2`, and a log that stopped being written.
+  planeSyncFailures: number;
+  planeSyncStale: number;
+  // A T3 environment link (any link `t3 environment list` shows, whatever any config says) that is within 5 days of its expiry.
+  linksExpiring: number;
+  // A scheduled workflow approved on this host whose last row in workflows.jsonl is older than its period plus slack.
+  missedWakes: number;
   details: string[];
 }
+
+const PLANE_SYNC_SOURCES = ["github", "ticktick"];
+const PLANE_SYNC_FAILURE_STREAK = 2;
+const PLANE_SYNC_STALE_MS = 6 * 3_600_000;
+const PLANE_SYNC_TAIL_BYTES = 512 * 1024;
+const LINK_EXPIRY_ALERT_MS = 5 * 86_400_000;
 
 // Every path and command can be replaced by an env var, so tests run the whole watchdog without the real T3 server, trace or OpenRouter.
 function watchdogPaths() {
@@ -352,12 +750,15 @@ function watchdogPaths() {
     tracePath: process.env.WATCHDOG_TRACE_PATH || path.join(os.homedir(), ".t3/userdata/logs/server.trace.ndjson"),
     agentCheckBin,
     triageBin: process.env.WATCHDOG_TRIAGE_BIN || agentCheckBin,
+    planeSyncLog: process.env.PLANE_SYNC_LOG || path.join(path.dirname(LOG_PATH), "plane-sync.jsonl"),
+    t3EnvListFile: process.env.WATCHDOG_T3_ENV_LIST_FILE || "",
+    alertedPath: path.join(path.dirname(LOG_PATH), "watchdog-alerted.json"),
   };
 }
 
 // The number that decides between "healthy" and an alert. It is the only place that decides it.
 function candidateCountOf(c: Candidates): number {
-  return (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.workflowFailures + c.crashedRuns + c.traceErrors;
+  return (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.workflowFailures + c.crashedRuns + c.traceErrors + c.planeSyncFailures + c.planeSyncStale + c.linksExpiring + c.missedWakes;
 }
 
 function readLines(file: string): string[] {
@@ -464,11 +865,185 @@ function isTraceCrash(row: unknown): boolean {
   return TRACE_DEFECT_MARKER.test(typeof cause === "string" ? cause : JSON.stringify(cause));
 }
 
-// Scans the four sources. Nothing throws: a source that cannot be read is itself a crash of the watchdog's own check, so it counts as one (fail closed).
+// What the watchdog already alerted on, so one fault raises one alert and not one an hour. Keys: `plane` (source -> the `ts` of the row that showed the streak), `planeStale` (the newest `ts` of a stale log),
+// `wake` (workflow -> its last row's utc, or "never"), `link` (environment id -> the expiresAt alerted), `seen` (workflow -> when the watchdog first saw it approved with no row, the start of its grace).
+// A fault that clears removes its key, so the next one alerts again. The scan row is still logged every hour.
+interface Alerted {
+  plane: Record<string, string>;
+  planeStale: string;
+  wake: Record<string, string>;
+  link: Record<string, string>;
+  seen: Record<string, string>;
+}
+
+function readAlerted(file: string): Alerted {
+  const empty: Alerted = { plane: {}, planeStale: "", wake: {}, link: {}, seen: {} };
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
+    const map = (v: unknown): Record<string, string> => {
+      const out: Record<string, string> = {};
+      if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, x] of Object.entries(v)) if (typeof x === "string") out[k] = x;
+      return out;
+    };
+    return { plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen) };
+  } catch {
+    return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
+  }
+}
+
+// Temp file then rename. A failure to write is returned, not thrown: it costs a repeated alert, never a missed one.
+function writeAlerted(file: string, alerted: Alerted): string {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(alerted, null, 2) + "\n", "utf8");
+    fs.renameSync(tmp, file);
+    return "";
+  } catch (err) {
+    return String((err as Error).message ?? err).split("\n")[0];
+  }
+}
+
+// The last `bytes` of a JSONL file as parsed objects in file order. A cut first line and any line that is not JSON are skipped.
+function readTailRows(file: string, bytes: number): Record<string, unknown>[] {
+  const fd = fs.openSync(file, "r");
+  try {
+    const size = fs.fstatSync(fd).size;
+    const start = Math.max(0, size - bytes);
+    const buf = Buffer.alloc(size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    let text = buf.toString("utf8");
+    if (start > 0) text = text.slice(text.indexOf("\n") + 1);
+    const rows: Record<string, unknown>[] = [];
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const row = JSON.parse(line);
+        if (row && typeof row === "object" && !Array.isArray(row)) rows.push(row);
+      } catch {
+        // a half-written or foreign line
+      }
+    }
+    return rows;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// Plane work-item sync. It reads `consecutive_failures` the sync itself keeps (`parts.<source>` of an `all` row, or the row of a manual single-source run), from the newest attempt of each source:
+// dry runs, probes and `skipped-*` rows are not attempts. A source at 2 or more in a row counts once until it recovers. A log whose newest row is older than 6 hours counts once per outage.
+// Only a host that runs the plane-sync timer (its own approval row) reads the log; a host the row leaves out has none to read.
+function scanPlaneSync(file: string, now: number, alerted: Alerted, found: Candidates): void {
+  if (!isScheduleEnabled("plane-sync") || !fs.existsSync(file)) return;
+  const rows = readTailRows(file, PLANE_SYNC_TAIL_BYTES);
+  for (const source of PLANE_SYNC_SOURCES) {
+    let entry: Record<string, unknown> | undefined;
+    let ts = "";
+    for (let i = rows.length - 1; i >= 0 && !entry; i--) {
+      const row = rows[i];
+      if (row.dry_run || row.probe) continue;
+      const part = row.command === source ? row : row.command === "all" && row.parts && typeof row.parts === "object" ? (row.parts as Record<string, unknown>)[source] : undefined;
+      if (!part || typeof part !== "object") continue;
+      if (String((part as Record<string, unknown>).outcome ?? "").startsWith("skipped-")) continue;
+      entry = part as Record<string, unknown>;
+      ts = String(row.ts ?? "");
+    }
+    const streak = entry && typeof entry.consecutive_failures === "number" ? entry.consecutive_failures : 0;
+    if (streak < PLANE_SYNC_FAILURE_STREAK) {
+      delete alerted.plane[source];
+      continue;
+    }
+    if (alerted.plane[source] !== undefined) continue;
+    alerted.plane[source] = ts || "unknown";
+    found.planeSyncFailures += 1;
+    found.details.push(`plane-sync ${source} failed ${streak} times in a row (outcome ${String(entry?.outcome ?? "?")}, error ${String(entry?.error_class ?? "?")}, last ${ts || "?"})`);
+  }
+  let newest = "";
+  for (let i = rows.length - 1; i >= 0 && !newest; i--) if (typeof rows[i].ts === "string" && !Number.isNaN(Date.parse(rows[i].ts as string))) newest = rows[i].ts as string;
+  if (newest && now - Date.parse(newest) > PLANE_SYNC_STALE_MS) {
+    if (alerted.planeStale !== newest) {
+      alerted.planeStale = newest;
+      found.planeSyncStale += 1;
+      found.details.push(`plane-sync log is stale: newest row ${newest} (more than 6 hours ago; is plane-sync.timer running?)`);
+    }
+  } else {
+    alerted.planeStale = "";
+  }
+}
+
+// Every T3 environment link the local T3 holds, read from `t3 environment list --json`, with no config in between: a link within 5 days of `expiresAt` (or past it) counts once per (environment, expiresAt).
+// This is the independent check beside t3-link-renew: a link the renewal's config leaves out, or a renewal that quietly fails, still shows here. Runs on every host that runs the watchdog.
+async function scanLinkExpiry(p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, found: Candidates): Promise<void> {
+  const text = p.t3EnvListFile ? fs.readFileSync(p.t3EnvListFile, "utf8") : await runCommand(p.t3Bin, ["environment", "list", "--json"], { timeout: 15_000 });
+  const rows = JSON.parse(text);
+  if (!Array.isArray(rows)) throw new Error("`t3 environment list --json` did not return an array");
+  const live: Record<string, string> = {};
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || typeof row.environmentId !== "string" || typeof row.expiresAt !== "string") continue;
+    const at = Date.parse(row.expiresAt);
+    if (Number.isNaN(at) || at - now >= LINK_EXPIRY_ALERT_MS) continue;
+    live[row.environmentId] = row.expiresAt;
+    if (alerted.link[row.environmentId] === row.expiresAt) continue;
+    alerted.link[row.environmentId] = row.expiresAt;
+    found.linksExpiring += 1;
+    const days = ((at - now) / 86_400_000).toFixed(1);
+    found.details.push(`T3 link "${String(row.label ?? row.environmentId)}" (${row.environmentId}) expires ${row.expiresAt} (${days} days left)`);
+  }
+  for (const env of Object.keys(alerted.link)) if (live[env] !== alerted.link[env]) delete alerted.link[env];
+}
+
+// "Any missed steward wake". Every schedule this host has approved and enabled (SCHEDULE_PERIODS says how often each fires) must have a workflows.jsonl row newer than its period plus slack
+// (a daily one: 26 hours; an `every` one: 1.5 periods). A weekday- or interval-gated steward logs a skip row every day, so its period is one day. A workflow with no row at all gets the same grace from
+// the first scan that saw it approved. A miss counts once per last row (so one miss is one alert) and clears when the workflow is on time again.
+function scanMissedWakes(now: number, alerted: Alerted, found: Candidates): void {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(APPROVALS_PATH, "utf8");
+  } catch {
+    return; // no approvals file: nothing is approved here
+  }
+  const host = stewardHostname();
+  const names = [...raw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]).filter((n) => SCHEDULE_PERIODS.has(n) && isScheduleEnabledInText(raw, n, host));
+  const last: Record<string, number> = {};
+  if (fs.existsSync(LOG_PATH)) {
+    for (const line of readLines(LOG_PATH)) {
+      try {
+        const row = JSON.parse(line);
+        const at = rowTime(row);
+        if (row && typeof row.workflow === "string" && !Number.isNaN(at) && at > (last[row.workflow] ?? 0)) last[row.workflow] = at;
+      } catch {
+        // not a row
+      }
+    }
+  }
+  for (const name of Object.keys(alerted.seen)) if (!names.includes(name)) delete alerted.seen[name];
+  for (const name of names) {
+    const period = SCHEDULE_PERIODS.get(name)!;
+    const limit = period.everyMs ? Math.round(period.everyMs * 1.5) : period.dailyMs + DAILY_SLACK_MS;
+    const lastAt = last[name];
+    if (lastAt === undefined) alerted.seen[name] ??= new Date(now).toISOString();
+    const since = lastAt ?? Date.parse(alerted.seen[name]);
+    if (now - since <= limit) {
+      delete alerted.wake[name];
+      if (lastAt !== undefined) delete alerted.seen[name];
+      continue;
+    }
+    const key = lastAt === undefined ? "never" : new Date(lastAt).toISOString();
+    if (alerted.wake[name] === key) continue;
+    alerted.wake[name] = key;
+    found.missedWakes += 1;
+    found.details.push(`missed wake: ${name} has not logged since ${lastAt === undefined ? "the watchdog first saw it (no row yet)" : key} (expected every ${period.everyMs ? Math.round(period.everyMs / 60_000) + " minutes" : "day"})`);
+  }
+}
+
+// Scans the sources. Nothing throws: a source that cannot be read is itself a crash of the watchdog's own check, so it counts as one (fail closed).
 async function scanCandidates(now: number): Promise<Candidates> {
   const p = watchdogPaths();
   const cutoff = now - WATCHDOG_WINDOW_MS;
-  const found: Candidates = { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, traceErrors: 0, details: [] };
+  const found: Candidates = { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, details: [] };
+  const alerted = readAlerted(p.alertedPath);
+  const alertedBefore = JSON.stringify(alerted);
   const crash = (what: string, err: unknown) => {
     found.crashedRuns += 1;
     found.details.push(`${what}: ${String((err as Error).message ?? err).split("\n")[0]}`);
@@ -531,6 +1106,32 @@ async function scanCandidates(now: number): Promise<Candidates> {
   } catch (err) {
     crash("cannot read server.trace.ndjson", err);
   }
+
+  // 5. Plane work-item sync (github and ticktick): two failures in a row, or a log nobody writes any more
+  try {
+    scanPlaneSync(p.planeSyncLog, now, alerted, found);
+  } catch (err) {
+    crash("cannot read plane-sync.jsonl", err);
+  }
+
+  // 6. T3 links close to their expiry, read straight from `t3 environment list`
+  try {
+    await scanLinkExpiry(p, now, alerted, found);
+  } catch (err) {
+    crash("`t3 environment list` failed", err);
+  }
+
+  // 7. scheduled workflows that stopped waking
+  try {
+    scanMissedWakes(now, alerted, found);
+  } catch (err) {
+    crash("cannot check the scheduled wakes", err);
+  }
+
+  if (JSON.stringify(alerted) !== alertedBefore) {
+    const problem = writeAlerted(p.alertedPath, alerted);
+    if (problem) found.details.push(`could not save ${path.basename(p.alertedPath)} (alerts may repeat): ${problem}`);
+  }
   return found;
 }
 
@@ -540,6 +1141,10 @@ function summarizeCandidates(c: Candidates): string {
     c.workflowFailures ? `${c.workflowFailures} workflow failures` : "",
     c.crashedRuns ? `${c.crashedRuns} paused or crashed runs` : "",
     c.traceErrors ? `${c.traceErrors} server trace errors` : "",
+    c.planeSyncFailures ? `${c.planeSyncFailures} plane-sync sources failing twice in a row` : "",
+    c.planeSyncStale ? `${c.planeSyncStale} stale plane-sync logs` : "",
+    c.linksExpiring ? `${c.linksExpiring} T3 links within 5 days of expiry` : "",
+    c.missedWakes ? `${c.missedWakes} missed scheduled wakes` : "",
   ].filter(Boolean);
   return `${parts.join(", ")} in the last hour`;
 }
@@ -579,6 +1184,10 @@ workflow(
           workflowFailures: Schema.Number,
           crashedRuns: Schema.Number,
           traceErrors: Schema.Number,
+          planeSyncFailures: Schema.Number,
+          planeSyncStale: Schema.Number,
+          linksExpiring: Schema.Number,
+          missedWakes: Schema.Number,
           candidateCount: Schema.Number,
           details: Schema.String,
         }),
@@ -586,7 +1195,7 @@ workflow(
       Effect.gen(function* () {
         if (!isScheduleEnabled("watchdog-hourly")) {
           appendWorkflowLog("watchdog-hourly", "skipped-disabled", `not enabled for host ${stewardHostname()}`);
-          return { enabled: false, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, traceErrors: 0, candidateCount: 0, details: "" };
+          return { enabled: false, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, candidateCount: 0, details: "" };
         }
         const found = yield* Effect.promise(() => scanCandidates(Date.now()));
         const candidateCount = candidateCountOf(found);
@@ -597,6 +1206,10 @@ workflow(
           workflowFailures: found.workflowFailures,
           crashedRuns: found.crashedRuns,
           traceErrors: found.traceErrors,
+          planeSyncFailures: found.planeSyncFailures,
+          planeSyncStale: found.planeSyncStale,
+          linksExpiring: found.linksExpiring,
+          missedWakes: found.missedWakes,
           candidateCount,
         });
         return {
@@ -605,6 +1218,10 @@ workflow(
           workflowFailures: found.workflowFailures,
           crashedRuns: found.crashedRuns,
           traceErrors: found.traceErrors,
+          planeSyncFailures: found.planeSyncFailures,
+          planeSyncStale: found.planeSyncStale,
+          linksExpiring: found.linksExpiring,
+          missedWakes: found.missedWakes,
           candidateCount,
           details: found.details.join("\n"),
         };
@@ -632,6 +1249,10 @@ workflow(
       workflowFailures: check.workflowFailures,
       crashedRuns: check.crashedRuns,
       traceErrors: check.traceErrors,
+      planeSyncFailures: check.planeSyncFailures,
+      planeSyncStale: check.planeSyncStale,
+      linksExpiring: check.linksExpiring,
+      missedWakes: check.missedWakes,
       details: check.details ? check.details.split("\n") : [],
     };
     const triage = yield* step(

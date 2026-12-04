@@ -1,8 +1,11 @@
 # Approved recurring schedules for personal hosts. Two kinds: `t3-workflow` (~/.t3/workflows/) and `systemd-timer` (a user timer under ~/.config/systemd/user/).
-# Set `enabled: false` on any entry to pause it immediately without editing workflow code.
+# Set `enabled: false` on any entry to pause it immediately without editing workflow code. A durable pause is this file in the repo, then `dotfiles-apply`: every pod start re-applies it.
 # `hosts:` pins an entry to the machines it may run on (hostname, or STEWARD_HOSTNAME), so two personal hosts never run one steward twice.
-# All entries run on omarchy for now; to cut over to the agent-host pod, change each list to [agent-host] and set STEWARD_HOSTNAME=agent-host on the pod.
+# The stewards and the link renewal run on the agent-host pod ([agent-host]; the pod sets STEWARD_HOSTNAME=agent-host). watchdog-hourly runs on both machines, because the plane-sync log and each
+# machine's own T3 links are read where they are written. The qmd-refresh and plane-sync timers need systemd, which the pod has not, so they stay on omarchy.
 # Michael approved the stewards on 2026-12-02 (token-efficiency on 2026-12-03); each runs on its own durable T3 thread. The alert, budget and homelab stewards were dropped.
+# The rows with approved_at 2026-12-04 and "Phase 4 Intent" are the sub-schedules of the legacy x-list, token-efficiency, retro and board leads, ported to the pod under the Phase 4 Intent
+# (shartifacts ca78dc4c37b773e42e416476) Michael approved, with link-renew-daily, which replaces the coordinator's lead-renew.
 # The qmd-refresh timer's ExecCondition (qmd_refresh_check.py enabled) reads its `enabled:` and `hosts:` here: `enabled: false` skips every run at once, no apply.
 # `plane-sync` is a systemd user timer, not a T3 workflow: no model runs (docs/plane-sync.md). Its `plane-sync all --scheduled` reads this row on every start.
 version: 1
@@ -11,7 +14,7 @@ schedules:
     kind: t3-workflow
     schedule: "daily 06:00"
     enabled: true
-    hosts: [omarchy]
+    hosts: [agent-host]
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Daily X list scan for blocklist and bot-phrase candidates (read-only)."
@@ -19,7 +22,7 @@ schedules:
     kind: t3-workflow
     schedule: "daily 08:00"
     enabled: true
-    hosts: [omarchy]
+    hosts: [agent-host]
     approved_by: michael
     approved_at: "2026-12-03"
     notes: "Daily audit of Claude and model token use and weekly-limit burn rate (read-only)."
@@ -27,7 +30,7 @@ schedules:
     kind: t3-workflow
     schedule: "daily 17:30"
     enabled: true
-    hosts: [omarchy]
+    hosts: [agent-host]
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Daily retro of recurring mistakes and friction, plus the weekly retro on Mondays (read-only)."
@@ -35,15 +38,79 @@ schedules:
     kind: t3-workflow
     schedule: "daily 07:00"
     enabled: true
-    hosts: [omarchy]
+    hosts: [agent-host]
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Daily GitHub and Plane board hygiene and stale PR/issue check (read-only)."
+  steward-x-list-audit:
+    kind: t3-workflow
+    schedule: "daily 12:00"
+    enabled: true
+    hosts: [agent-host]
+    approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
+    approved_at: "2026-12-04"
+    notes: "Sunday X blocklist audit: runs on Sundays only (the other days log a skip), read-only."
+  steward-token-burn-rate:
+    kind: t3-workflow
+    schedule: "every 30 minutes"
+    enabled: true
+    hosts: [agent-host]
+    approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
+    approved_at: "2026-12-04"
+    notes: "Weekly-limit burn-rate check every 30 minutes (model-free precheck; wakes a scout only on a new gap), read-only."
+  steward-token-lead-upgrade:
+    kind: t3-workflow
+    schedule: "every 1 hour"
+    enabled: true
+    hosts: [agent-host]
+    approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
+    approved_at: "2026-12-04"
+    notes: "Hourly lead-upgrade check (model-free precheck; wakes a scout only on a new sign), read-only."
+  steward-retro-mistakes-report:
+    kind: t3-workflow
+    schedule: "daily 07:30"
+    enabled: true
+    hosts: [agent-host]
+    approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
+    approved_at: "2026-12-04"
+    notes: "Monday weekly mistakes report (model-free; logs the page URL, never wakes a model); other days log a skip."
+  steward-retro-token-audit:
+    kind: t3-workflow
+    schedule: "daily 07:00"
+    enabled: true
+    hosts: [agent-host]
+    approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
+    approved_at: "2026-12-04"
+    notes: "Monday weekly token audit rerun, read-only; other days log a skip."
+  steward-retro-intent-replay:
+    kind: t3-workflow
+    schedule: "daily 08:00"
+    enabled: true
+    hosts: [agent-host]
+    approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
+    approved_at: "2026-12-04"
+    notes: "Monday weekly intent replay of merged PRs, read-only; other days log a skip."
+  steward-board-gaps:
+    kind: t3-workflow
+    schedule: "daily 07:20"
+    enabled: true
+    hosts: [agent-host]
+    approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
+    approved_at: "2026-12-04"
+    notes: "Review-gaps disposition every third day (skipped within 3 days of a completed run), read-only."
+  link-renew-daily:
+    kind: t3-workflow
+    schedule: "daily 05:15"
+    enabled: true
+    hosts: [agent-host]
+    approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
+    approved_at: "2026-12-04"
+    notes: "t3-link-renew: renews each T3 environment link within 10 days of its expiry, so no link lapses (replaces lead-renew). No model call."
   watchdog-hourly:
     kind: t3-workflow
     schedule: "every 1 hour"
     enabled: true
-    hosts: [omarchy]
+    hosts: [omarchy, agent-host]
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Deterministic hourly check for stalled runs or repeated errors (no model call when healthy)."

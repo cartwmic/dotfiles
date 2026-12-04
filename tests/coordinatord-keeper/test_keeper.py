@@ -1,0 +1,293 @@
+"""coordinatord-keeper: the marker, the parked acknowledgement, the port probe and the link-renewal ordering rule.
+A stand-in supervisor (a thread) plays the coordinatord container: it listens on a free port, parks when the marker appears (closes the port, THEN writes the
+acknowledgement) and unparks when it goes (removes the acknowledgement, THEN listens again). Nothing here touches a real container, port 8400 or the real HOME.
+Run: python3 tests/coordinatord-keeper/test_keeper.py
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+KEEPER = REPO / "dot_local/bin/executable_coordinatord-keeper"
+LINK_RENEW = REPO / "dot_local/bin/executable_t3-link-renew"
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Supervisor(threading.Thread):
+    """The container's supervisor loop, with switches for the ways it can misbehave."""
+
+    def __init__(self, keeper_dir, port, ack_after_close=True, write_ack=True, listen=True, delay=0.0):
+        super().__init__(daemon=True)
+        self.dir, self.port, self.stop_flag = Path(keeper_dir), port, threading.Event()
+        self.ack_after_close, self.write_ack, self.delay = ack_after_close, write_ack, delay
+        self.sock = None
+        self.parked_seen = False
+        if listen:
+            self.listen()
+
+    def listen(self):
+        if self.sock is None:
+            self.sock = socket.socket()
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind(("127.0.0.1", self.port))
+            self.sock.listen(8)
+
+    def close(self):
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+    def run(self):
+        marker, ack = self.dir / "disabled", self.dir / "parked"
+        while not self.stop_flag.is_set():
+            time.sleep(0.02)
+            if marker.exists() and self.sock is not None:
+                time.sleep(self.delay)
+                self.close()
+                if self.write_ack:
+                    ack.write_text(json.dumps({"at": "2026-12-04T00:00:00Z"}))
+                self.parked_seen = True
+            elif not marker.exists() and self.sock is None and self.parked_seen:
+                if ack.exists():
+                    ack.unlink()
+                time.sleep(self.delay)
+                self.listen()
+                self.parked_seen = False
+
+    def finish(self):
+        self.stop_flag.set()
+        self.join(timeout=2)
+        self.close()
+
+
+class KeeperTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = Path(self.tmp.name)
+        self.dir, self.log, self.cfg, self.linklog, self.container = t / "keeper", t / "ops/keeper.jsonl", t / "t3-links.json", t / "ops/t3-link-renew.jsonl", t / "container"
+        (t / "ops").mkdir()
+        self.container.write_text("true\n")
+        self.cfg.write_text(json.dumps({"links": [{"environment": "env-a", "link_url": "u", "holder": "omarchy"}, {"environment": "env-b", "link_url": "u2"}]}))
+        os.utime(self.cfg, (time.time() - 3600, time.time() - 3600))   # the config is an hour old: renewals since then count
+        self.port = free_port()
+        self.env = {**os.environ, "HOME": str(t / "home"), "COORDINATORD_KEEPER_DIR": str(self.dir), "COORDINATORD_KEEPER_LOG": str(self.log),
+                    "COORDINATORD_KEEPER_CONTAINER_FILE": str(self.container), "COORDINATORD_KEEPER_PORT": str(self.port),
+                    "COORDINATORD_KEEPER_LINKS_CONFIG": str(self.cfg), "COORDINATORD_KEEPER_LINK_LOG": str(self.linklog), "COORDINATORD_KEEPER_POLL_MS": "50"}
+        self.sup = None
+
+    def tearDown(self):
+        if self.sup:
+            self.sup.finish()
+
+    def supervise(self, **kw):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.sup = Supervisor(self.dir, self.port, **kw)
+        self.sup.start()
+        return self.sup
+
+    def keeper(self, *args):
+        return subprocess.run([sys.executable, str(KEEPER), *args], capture_output=True, text=True, env=self.env, timeout=60)
+
+    def renewed(self, *names, forced=True, action="renew", outcome="renewed", seconds_ago=60):
+        rows = [{"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - seconds_ago)), "action": action, "link": n, "outcome": outcome, "forced": forced} for n in names]
+        with open(self.linklog, "a") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+
+    def both_renewed(self):
+        self.renewed("link:env-a@omarchy", "link:env-b@local")
+
+    def log_rows(self):
+        return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    # ---- park ----
+    def test_disable_writes_the_marker_waits_for_the_acknowledgement_and_exits_0(self):
+        self.both_renewed()
+        self.supervise()
+        r = self.keeper("disable", "--reason", "phase 4 cutover", "--timeout", "10")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        marker = json.loads((self.dir / "disabled").read_text())
+        self.assertEqual(marker["reason"], "phase 4 cutover")
+        self.assertTrue(marker["at"] and marker["by"])
+        self.assertTrue((self.dir / "parked").exists())
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", self.port), timeout=1)
+        self.assertEqual([x["outcome"] for x in self.log_rows()], ["parked"])
+
+    def test_disable_without_an_acknowledgement_is_unconfirmed_and_exit_1(self):
+        # the port closed but nothing acknowledged: the keeper does not take the closed port as proof
+        self.both_renewed()
+        self.supervise(write_ack=False)
+        r = self.keeper("disable", "--reason", "x", "--timeout", "1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("UNCONFIRMED", r.stderr)
+        self.assertIn("acknowledgement missing", r.stderr)
+        self.assertTrue((self.dir / "disabled").exists(), "the marker stays so a slow supervisor still parks it")
+        self.assertEqual(self.log_rows()[-1]["outcome"], "unconfirmed")
+
+    def test_disable_with_the_port_still_open_is_unconfirmed_even_with_a_stale_acknowledgement(self):
+        self.both_renewed()
+        self.dir.mkdir(parents=True)
+        (self.dir / "parked").write_text('{"at": "old"}')
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", self.port))
+        listener.listen(128)
+        self.addCleanup(listener.close)
+        r = self.keeper("disable", "--reason", "x", "--timeout", "1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("still answers", r.stderr)
+
+    def test_the_keeper_never_writes_or_removes_the_acknowledgement(self):
+        self.both_renewed()
+        r = self.keeper("disable", "--reason", "x", "--timeout", "1")
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse((self.dir / "parked").exists())
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "parked").write_text("{}")
+        self.keeper("enable", "--timeout", "1")
+        self.assertTrue((self.dir / "parked").exists(), "enable removes the marker only; the container removes its own acknowledgement")
+
+    def test_a_slow_supervisor_within_the_timeout_still_confirms(self):
+        self.both_renewed()
+        self.supervise(delay=0.5)
+        r = self.keeper("disable", "--reason", "x", "--timeout", "10")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_blank_reason_is_refused(self):
+        self.both_renewed()
+        r = self.keeper("disable", "--reason", "  ")
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse((self.dir / "disabled").exists())
+        self.assertEqual(self.keeper("disable").returncode, 2)
+
+    def test_it_refuses_anywhere_but_the_pod(self):
+        self.both_renewed()
+        for body in ("false\n", ""):
+            self.container.write_text(body)
+            for cmd in (("disable", "--reason", "x"), ("enable",)):
+                r = self.keeper(*cmd)
+                self.assertEqual(r.returncode, 2, (body, cmd))
+                self.assertIn("not the agent host pod", r.stderr)
+        self.container.unlink()
+        self.assertEqual(self.keeper("enable").returncode, 2)
+        self.assertFalse((self.dir / "disabled").exists())
+        self.assertEqual(self.log_rows()[-1]["outcome"], "refused")
+
+    # ---- the ordering rule: a forced real renewal per link first ----
+    def test_disable_is_refused_until_every_configured_link_has_a_forced_renewal(self):
+        cases = {
+            "no renewal log at all": lambda: None,
+            "one link renewed, the other not": lambda: self.renewed("link:env-a@omarchy"),
+            "a renewal that was not forced": lambda: self.renewed("link:env-a@omarchy", "link:env-b@local", forced=False),
+            "a failed forced renewal": lambda: self.renewed("link:env-a@omarchy", "link:env-b@local", outcome="failed"),
+            "a check, not a renewal": lambda: self.renewed("link:env-a@omarchy", "link:env-b@local", action="check"),
+            "renewals older than the config": lambda: self.renewed("link:env-a@omarchy", "link:env-b@local", seconds_ago=7200),
+        }
+        for what, setup in cases.items():
+            if self.linklog.exists():
+                self.linklog.unlink()
+            setup()
+            self.supervise()
+            r = self.keeper("disable", "--reason", "x", "--timeout", "1")
+            self.assertEqual(r.returncode, 2, what)
+            self.assertIn("no forced renewal", r.stderr, what)
+            self.assertFalse((self.dir / "disabled").exists(), "%s: a refused disable writes no marker" % what)
+            self.sup.finish()
+            self.sup = None
+
+    def test_the_refusal_names_the_links_still_missing(self):
+        self.renewed("link:env-a@omarchy")
+        r = self.keeper("disable", "--reason", "x")
+        self.assertIn("link:env-b@local", r.stderr)
+        self.assertNotIn("link:env-a@omarchy", r.stderr)
+
+    def test_a_missing_or_bad_link_config_is_a_refusal_never_a_pass(self):
+        self.both_renewed()
+        for what, setup in {"missing": lambda: self.cfg.unlink(), "not json": lambda: self.cfg.write_text("{nope"), "no links": lambda: self.cfg.write_text('{"links": []}'),
+                            "no environment": lambda: self.cfg.write_text('{"links": [{"link_url": "u"}]}')}.items():
+            setup()
+            r = self.keeper("disable", "--reason", "x")
+            self.assertEqual(r.returncode, 2, what)
+            self.assertIn("cannot check the link renewals", r.stderr, what)
+
+    def test_the_names_the_keeper_expects_are_the_names_t3_link_renew_logs(self):
+        # The keeper and t3-link-renew are two scripts that must agree on `link:<environment>@<holder or local>` and on the `forced` field.
+        source = LINK_RENEW.read_text()
+        self.assertIn('"link:%s@%s" % (link["environment"], link.get("holder") or "local")', source)
+        self.assertIn('"forced": bool(force)', source)
+
+    # ---- unpark ----
+    def test_enable_removes_the_marker_and_waits_for_the_daemon_to_answer(self):
+        self.both_renewed()
+        self.supervise()
+        self.assertEqual(self.keeper("disable", "--reason", "x", "--timeout", "10").returncode, 0)
+        r = self.keeper("enable", "--timeout", "10")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse((self.dir / "disabled").exists())
+        self.assertFalse((self.dir / "parked").exists())
+        socket.create_connection(("127.0.0.1", self.port), timeout=2).close()
+        self.assertEqual([x["outcome"] for x in self.log_rows()], ["parked", "running"])
+
+    def test_enable_works_with_no_link_evidence_and_when_nothing_is_parked(self):
+        self.supervise()   # running
+        r = self.keeper("enable", "--timeout", "5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_enable_when_the_daemon_does_not_come_back_is_exit_1_with_the_marker_gone(self):
+        self.dir.mkdir(parents=True)
+        (self.dir / "disabled").write_text("{}")
+        r = self.keeper("enable", "--timeout", "1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("UNCONFIRMED", r.stderr)
+        self.assertFalse((self.dir / "disabled").exists(), "the marker is removed first, so an unparked supervisor starts the daemon whatever the keeper sees")
+
+    def test_enable_is_idempotent(self):
+        self.supervise()
+        self.assertEqual(self.keeper("enable", "--timeout", "5").returncode, 0)
+        self.assertEqual(self.keeper("enable", "--timeout", "5").returncode, 0)
+
+    # ---- status ----
+    def test_status_shows_marker_acknowledgement_and_port_side_by_side(self):
+        r = self.keeper("status", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(json.loads(r.stdout)["state"], "down")
+        self.supervise()
+        self.assertEqual(json.loads(self.keeper("status", "--json").stdout)["state"], "running")
+        self.sup.finish()
+        self.sup = None
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "disabled").write_text(json.dumps({"at": "t", "by": "u", "reason": "r"}))
+        self.assertEqual(json.loads(self.keeper("status", "--json").stdout)["state"], "pending-park")
+        (self.dir / "parked").write_text("{}")
+        snap = json.loads(self.keeper("status", "--json").stdout)
+        self.assertEqual((snap["state"], snap["parked"]), ("parked", True))
+        (self.dir / "disabled").unlink()
+        self.assertEqual(json.loads(self.keeper("status", "--json").stdout)["state"], "pending-start")
+        self.assertIn("pending-start", self.keeper("status").stdout)
+
+    def test_status_works_outside_the_pod(self):
+        self.container.write_text("false\n")
+        self.assertEqual(self.keeper("status").returncode, 0)
+
+    def test_a_damaged_marker_is_reported_not_trusted_as_parked(self):
+        self.dir.mkdir(parents=True)
+        (self.dir / "disabled").write_text("{nope")
+        (self.dir / "parked").write_text("{}")
+        snap = json.loads(self.keeper("status", "--json").stdout)
+        self.assertEqual(snap["marker"], {"error": "marker is not JSON"})
+
+
+if __name__ == "__main__":
+    unittest.main()

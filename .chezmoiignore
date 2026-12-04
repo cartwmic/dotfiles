@@ -332,16 +332,9 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 86_session_cost_systemd.sh
 {{- end }}
 
-{{- $schedulesCheck := eq (includeTemplate "schedules_check_config" .) "true" }}
-{{- if not $schedulesCheck }}
-# schedules-check (the daily `coordinator schedules check`): the timer units. chezmoi data schedulesCheck.enabled, default true on personal Linux only:
-# the coordinator checkout and its approval list live on that host and the work profile has none of it.
-# Disabled: chezmoi leaves the units alone; the load script below stops the timer and removes them.
-.config/systemd/user/schedules-check.service
-.config/systemd/user/schedules-check.timer
-{{- end }}
-{{- if and (not $schedulesCheck) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/schedules-check.timer"))) }}
-91_schedules_check_systemd.sh
+{{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/schedules-check.timer"))) }}
+# Retires the daily schedules-check timer (2026-12-04): runs only on a Linux host that still has schedules-check.timer; it removes the timer, so later applies skip it.
+91_retire_schedules_check_timer.sh
 {{- end }}
 
 {{- $qmdLinux := and (eq .chezmoi.os "linux") (eq .profile "personal") (not (includeTemplate "container" . | fromJson).enabled) }}
@@ -524,6 +517,8 @@ Library/LaunchAgents/local.session-keepalive.plist
 {{- end }}
 
 {{- if ne .profile "personal" }}
+# The T3 link renewal renews the personal pod's T3 environment links; the work profile holds none (docs/profiles.md).
+.local/bin/t3-link-renew
 # The homelab Connect token seed (agents' op reads through the homelab 1Password Connect server): personal only (docs/profiles.md).
 .local/user_scripts/seed_op_connect_token.sh
 .local/user_scripts/configure_rustdesk.sh
@@ -531,7 +526,7 @@ Library/LaunchAgents/local.session-keepalive.plist
 .local/user_scripts/loop_engine_bump.py
 # dotfiles-apply refuses on any profile but personal (no agent applies on the work Mac), so it is not deployed there; the bump tools above call it (docs/profiles.md).
 .local/bin/dotfiles-apply
-# The T3 pin check reads the personal coordinator's inbox and the budget-steward checkout and runs from the personal Linux schedules-check unit (docs/profiles.md).
+# The T3 pin check reads the personal coordinator's inbox and the budget-steward checkout; run by hand now that the schedules-check unit is retired (docs/profiles.md).
 .local/user_scripts/t3_pin_check.py
 # The stack map generator reads origin/main of the personal checkouts (~/git/dotfiles, coordinator, agent-kit, loop-engine), which the work Mac does not keep: personal only (docs/profiles.md).
 .local/user_scripts/stack_map.py
@@ -703,11 +698,9 @@ Library/Preferences/pnpm/**
 .local/bin/heavy-gate-watchdog
 .local/bin/ntfy-zellij-notify.sh
 .local/bin/le-verify-clean
-.local/bin/mistakes-report
 .local/share/initramfs-ssh-unlock
 .local/share/initramfs-ssh-unlock/**
-.local/share/mistakes-report
-.local/share/mistakes-report/**
+# (mistakes-report stays: steward-retro-mistakes-report runs it on the pod, Mondays 07:30.)
 # No sshd in the pod, and the jump-host aliases need local data the pod does not have.
 .ssh
 .ssh/**
@@ -748,6 +741,8 @@ Library/Preferences/pnpm/**
 {{- else }}
 # Not container mode: the container-only files.
 .config/mise/conf.d/container.toml
+# The coordinatord keeper parks and unparks the coordinatord container beside the pod's T3 (docs/container-mode.md).
+.local/bin/coordinatord-keeper
 05_container_tools.sh
 06_t3_pin_log.sh
 {{- end }}

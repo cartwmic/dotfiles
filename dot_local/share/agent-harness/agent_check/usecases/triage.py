@@ -23,6 +23,10 @@ def _signals_text(c: WatchdogCandidates) -> str:
         f"workflow failures: {c.workflow_failures}",
         f"paused or crashed runs: {c.crashed_runs}",
         f"server trace errors: {c.trace_errors}",
+        f"plane-sync sources failing twice in a row: {c.plane_sync_failures}",
+        f"stale plane-sync logs: {c.plane_sync_stale}",
+        f"T3 links within 5 days of expiry: {c.links_expiring}",
+        f"missed scheduled wakes: {c.missed_wakes}",
     ]
     if c.details:
         lines += ["", "DETAILS:", *(f"- {d}" for d in c.details)]

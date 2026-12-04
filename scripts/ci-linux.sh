@@ -212,6 +212,8 @@ python3 scripts/ci-par.py \
   tests/comment-sync \
   tests/t3-pin \
   tests/t3-pin-check \
+  tests/t3-link-renew \
+  tests/coordinatord-keeper \
   tests/t3-service \
   tests/pi-lead \
   tests/hub \

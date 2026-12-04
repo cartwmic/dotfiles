@@ -1,7 +1,7 @@
 #!/bin/sh
 # Load, reload or unload the plane-sync timer (plane-sync.timer) when its units or its settings change. Linux only, and only while chezmoi data planeSync.enabled is
-# true (default: personal profile on Linux) or the units are still installed (.chezmoiignore). Same shape as the schedules-check loader
-# (run_onchange_after_91_schedules_check_systemd.sh.tmpl): the timer runs `plane-sync all --scheduled` every 15 minutes.
+# true (default: personal profile on Linux) or the units are still installed (.chezmoiignore). Same shape as the session-cost loader
+# (run_onchange_after_86_session_cost_systemd.sh.tmpl): the timer runs `plane-sync all --scheduled` every 15 minutes.
 # service: {{ include "dot_config/systemd/user/plane-sync.service.tmpl" | sha256sum }}
 # timer: {{ include "dot_config/systemd/user/plane-sync.timer" | sha256sum }}
 # setting: {{ includeTemplate "plane_sync_config" . }}

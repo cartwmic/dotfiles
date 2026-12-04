@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""t3-link-renew: renew the T3 environment links this machine holds before they expire (replaces the coordinator's `lead-renew`).
+
+A link from one T3 to another lives 30 days. This reads ~/.config/agent-harness/t3-links.json (host-local, not in the repo; docs/t3-link-renew.md has an
+example), and for each link whose expiry is within 10 days (or that has no expiry, or with --force) runs, as the legacy renew.ts did:
+  1. on the pairing side: `t3 pair --ttl <n>m --label link-renew`, which prints `Token: <code>`;
+  2. on the holder side:  `t3 environment link <link_url> --pairing-code <code> --access full-access`;
+  3. on the holder side:  `t3 environment list --json` again. It is a success only if `expiresAt` moved later.
+Old pairing sessions are never revoked: they expire on their own in 30 days, and a failed revoke can do no harm that way.
+
+Usage: t3-link-renew [--check] [--force] [--link NAME] [--json]
+  --check   read-only: print the days left on each link and change nothing (exit 1 if a link cannot be read).
+  --force   renew every chosen link now, due or not.
+  --link    only this link (its name, or its environment id). Repeatable.
+  --json    print one JSON object ({"results": [...]}) instead of text lines.
+Exit 0 when every chosen link is renewed or not due; 1 when any link failed or the config is missing or bad.
+Every run appends JSON lines to ~/.local/state/agent-ops/t3-link-renew.jsonl (a renewal row carries `forced`: coordinatord-keeper reads it). Pairing codes are replaced by [hidden] everywhere they could be printed or logged.
+
+Config: {"links": [{"environment", "link_url", "host_exec": [...], "holder_exec": [...], "holder": "name", "host_timeout_ms": 60000}]} (a bare list works too).
+`host_exec` is the command prefix that reaches the pairing side (empty: this machine); `holder_exec` is the prefix that reaches the machine that holds the link (empty: this machine).
+Links are unique on (environment, holder). Env overrides, for tests: T3_LINK_RENEW_CONFIG, T3_LINK_RENEW_LOG, T3_LINK_RENEW_BIN (the `t3` command).
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+
+RENEW_WITHIN = timedelta(days=10)
+DEFAULT_TIMEOUT_MS = 60_000
+
+
+def state_dir():
+    return os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+
+
+def config_path():
+    if os.environ.get("T3_LINK_RENEW_CONFIG"):
+        return os.environ["T3_LINK_RENEW_CONFIG"]
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "agent-harness", "t3-links.json")
+
+
+def log_path():
+    return os.environ.get("T3_LINK_RENEW_LOG") or os.path.join(state_dir(), "agent-ops", "t3-link-renew.jsonl")
+
+
+def t3_bin():
+    return os.environ.get("T3_LINK_RENEW_BIN") or "t3"
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+class Scrub:
+    """Replaces every pairing code seen so far with [hidden]."""
+
+    def __init__(self):
+        self.secrets = []
+
+    def hold(self, secret):
+        if secret:
+            self.secrets.append(secret)
+
+    def __call__(self, text):
+        for secret in self.secrets:
+            text = text.replace(secret, "[hidden]")
+        return text
+
+
+class ConfigError(Exception):
+    pass
+
+
+def link_name(link):
+    return "link:%s@%s" % (link["environment"], link.get("holder") or "local")
+
+
+def load_links(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        raise ConfigError("config not found: %s" % path)
+    except (OSError, ValueError) as err:
+        raise ConfigError("config unreadable: %s: %s" % (path, err))
+    rows = data.get("links") if isinstance(data, dict) else data
+    if not isinstance(rows, list) or not rows:
+        raise ConfigError("config has no links: %s" % path)
+    links, seen = [], set()
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ConfigError("link %d is not an object" % i)
+        for key in ("environment", "link_url"):
+            if not isinstance(row.get(key), str) or not row[key].strip():
+                raise ConfigError("link %d has no %s" % (i, key))
+        for key in ("host_exec", "holder_exec"):
+            value = row.get(key, [])
+            if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+                raise ConfigError("link %d: %s must be a list of strings" % (i, key))
+        timeout = row.get("host_timeout_ms", DEFAULT_TIMEOUT_MS)
+        if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
+            raise ConfigError("link %d: host_timeout_ms must be a positive number" % i)
+        link = {
+            "environment": row["environment"].strip(),
+            "link_url": row["link_url"].strip(),
+            "host_exec": list(row.get("host_exec", [])),
+            "holder_exec": list(row.get("holder_exec", [])),
+            "holder": str(row.get("holder") or "").strip(),
+            "host_timeout_ms": timeout,
+        }
+        name = link_name(link)
+        if name in seen:
+            raise ConfigError("duplicate link %s" % name)
+        seen.add(name)
+        link["name"] = name
+        links.append(link)
+    return links
+
+
+def pair_ttl(host_timeout_ms):
+    """As renew.ts: 5 minutes, or the time the pairing command may take plus 1 minute when that is longer."""
+    return "%dm" % max(5, -(-host_timeout_ms // 60_000) + 1)
+
+
+def run(argv, timeout_s):
+    """Returns (code, stdout, stderr); a hang or a missing command is a non-zero code, never an exception."""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "timed out after %ds" % timeout_s
+    except OSError as err:
+        return 127, "", str(err)
+
+
+def parse_when(text):
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return None
+
+
+class Renewer:
+    def __init__(self, scrub):
+        self.scrub = scrub
+
+    def step(self, what, argv, timeout_s=60):
+        code, out, err = run(argv, timeout_s)
+        if code == 0:
+            return True, out
+        last = [x.strip() for x in err.splitlines() if x.strip()]
+        return False, self.scrub("%s exited %d%s" % (what, code, ": " + last[-1][:200] if last else ""))
+
+    def expiry(self, link, timeout_s=60):
+        """(ok, expiresAt-string-or-None-or-reason) read on the holder side."""
+        ok, out = self.step("t3 environment list", link["holder_exec"] + [t3_bin(), "environment", "list", "--json"], timeout_s)
+        if not ok:
+            return False, out
+        try:
+            rows = json.loads(out)
+        except ValueError:
+            return False, "t3 environment list printed no JSON"
+        if not isinstance(rows, list):
+            return False, "t3 environment list printed no list"
+        for row in rows:
+            if isinstance(row, dict) and row.get("environmentId") == link["environment"]:
+                value = row.get("expiresAt")
+                return True, value if isinstance(value, str) else None
+        return True, None
+
+    def renew(self, link, force, check_only):
+        name, started = link["name"], time.monotonic()
+        result = {"link": name, "environment": link["environment"], "forced": bool(force)}
+        ok, before = self.expiry(link)
+        if not ok:
+            return dict(result, outcome="failed", reason=before)
+        when = parse_when(before) if before else None
+        result["expires_at"] = before
+        if when is not None:
+            result["days_left"] = round((when - utcnow()).total_seconds() / 86400, 2)
+        due = before is None or when is None or when - utcnow() <= RENEW_WITHIN
+        if check_only:
+            return dict(result, outcome="due" if due else "not-due")
+        if not force and not due:
+            return dict(result, outcome="not-due")
+
+        host_ms = link["host_timeout_ms"]
+        paired_ok, paired = self.step("t3 pair", link["host_exec"] + [t3_bin(), "pair", "--ttl", pair_ttl(host_ms), "--label", "link-renew"], host_ms / 1000 + 5)
+        if not paired_ok:
+            return dict(result, outcome="failed", reason=paired)
+        m = re.search(r"^\s*Token:\s*(\S+)\s*$", paired, re.M)
+        if not m:
+            return dict(result, outcome="failed", reason="t3 pair printed no code")
+        code = m.group(1)
+        self.scrub.hold(code)
+        linked_ok, linked = self.step(
+            "t3 environment link",
+            link["holder_exec"] + [t3_bin(), "environment", "link", link["link_url"], "--pairing-code", code, "--access", "full-access"],
+        )
+        if not linked_ok:
+            return dict(result, outcome="failed", reason=linked)
+        ok, after = self.expiry(link)
+        if not ok:
+            return dict(result, outcome="failed", reason=after)
+        moved_to = parse_when(after) if after else None
+        if moved_to is None or (when is not None and moved_to <= when):
+            return dict(result, outcome="failed", reason="the link's expiry did not move later (%s)" % (after or "not linked"))
+        return dict(result, outcome="renewed", expires_at=after, days_left=round((moved_to - utcnow()).total_seconds() / 86400, 2), previous_expires_at=before, duration_ms=int((time.monotonic() - started) * 1000))
+
+
+def append_log(rows, scrub):
+    path = log_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            for row in rows:
+                f.write(scrub(json.dumps(row, sort_keys=True)) + "\n")
+    except OSError as err:
+        print("t3-link-renew: could not write %s: %s" % (path, err), file=sys.stderr)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="t3-link-renew", description="Renew T3 environment links before they expire.")
+    ap.add_argument("--check", action="store_true", help="read-only: print the days left, change nothing")
+    ap.add_argument("--force", action="store_true", help="renew the chosen links now, due or not")
+    ap.add_argument("--link", action="append", default=[], help="only this link (name or environment id)")
+    ap.add_argument("--json", action="store_true", help="print one JSON object")
+    args = ap.parse_args(argv)
+    if args.check and args.force:
+        ap.error("--check and --force cannot be used together")
+
+    scrub = Scrub()
+    run_id = uuid.uuid4().hex[:12]
+    started = time.monotonic()
+    base = {"utc": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), "run_id": run_id, "action": "check" if args.check else "renew"}
+    try:
+        links = load_links(config_path())
+    except ConfigError as err:
+        reason = scrub(str(err))
+        append_log([dict(base, link="", outcome="failed", reason=reason, duration_ms=int((time.monotonic() - started) * 1000))], scrub)
+        print("t3-link-renew: %s" % reason, file=sys.stderr)
+        return 1
+    if args.link:
+        chosen = [l for l in links if l["name"] in args.link or l["environment"] in args.link]
+        unknown = [n for n in args.link if not any(n in (l["name"], l["environment"]) for l in links)]
+        if unknown:
+            reason = "unknown link %s" % ", ".join(unknown)
+            append_log([dict(base, link="", outcome="failed", reason=reason, duration_ms=0)], scrub)
+            print("t3-link-renew: %s" % reason, file=sys.stderr)
+            return 1
+        links = chosen
+
+    renewer = Renewer(scrub)
+    results = []
+    for link in links:
+        t0 = time.monotonic()
+        try:
+            res = renewer.renew(link, args.force, args.check)
+        except Exception as err:  # one bad link must not stop the others
+            res = {"link": link["name"], "environment": link["environment"], "outcome": "failed", "reason": scrub("%s: %s" % (type(err).__name__, err))}
+        res["duration_ms"] = int((time.monotonic() - t0) * 1000)
+        res = json.loads(scrub(json.dumps(res)))
+        results.append(res)
+    append_log([dict(base, **r) for r in results], scrub)
+
+    if args.json:
+        print(scrub(json.dumps({"results": results}, sort_keys=True)))
+    else:
+        for r in results:
+            extra = r.get("reason") or ("%s days left" % r["days_left"] if "days_left" in r else "")
+            print(scrub("%s: %s%s" % (r["link"], r["outcome"], " (%s)" % extra if extra else "")))
+    bad = [r for r in results if r["outcome"] == "failed"]
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
