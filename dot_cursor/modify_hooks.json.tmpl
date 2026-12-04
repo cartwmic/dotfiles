@@ -4,6 +4,7 @@
 # entries, preserves unrelated user/team hooks, and leaves existing entries untouched if the checkout does not support --print-cursor-hooks-json yet.
 # The Shell guard (a preToolUse entry running ~/.cursor/hooks/shell_guard.py, which runs the shared pkill/bash-rules classifier) does not depend on the coordinator:
 # it is stripped by its script path and added once at the end in every mode, so a re-apply never duplicates it.
+{{- /* Personal only, decided here in the template so the work and termux renders carry no trace of it: the agent-check relay (afterAgentResponse + stop, running ~/.local/share/agent-harness/hooks/cursor_agent_check.py; agent_check/CONTRACT.md). It is stripped by its script name and added once, like the guard. */}}
 set -eu
 
 {{- $t3repo := "" }}
@@ -55,6 +56,14 @@ exec jq -s --arg mode "$T3_MODE" --argjson printed "$T3_JSON" --arg repo "$T3_RE
       | if (.hooks | length) == 0 then del(.hooks) else . end
     else . end;
   def strip_ours: strip(ours);
+{{- if eq .profile "personal" }}
+  def relay: ((.command? // "") | contains("cursor_agent_check.py"));
+  def add_relay:
+    .version = (.version // 1)
+    | .hooks = (.hooks // {})
+    | .hooks.afterAgentResponse = ((.hooks.afterAgentResponse // []) + [{command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py\" after-response", timeout: 10}])
+    | .hooks.stop = ((.hooks.stop // []) + [{command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py\" stop", timeout: 30}]);
+{{- end }}
   def add_guard:
     .version = (.version // 1)
     | .hooks = (.hooks // {})
@@ -78,8 +87,14 @@ exec jq -s --arg mode "$T3_MODE" --argjson printed "$T3_JSON" --arg repo "$T3_RE
   else
     error("~/.cursor/hooks.json must be a JSON object")
   end
+{{- if eq .profile "personal" }}
+  | strip(relay)
+{{- end }}
   | if $mode == "keep" then .
     else (strip_ours | if $mode == "set" then add_ours else .version = (.version // 1) end)
     end
   | strip(guard) | add_guard
+{{- if eq .profile "personal" }}
+  | add_relay
+{{- end }}
 '

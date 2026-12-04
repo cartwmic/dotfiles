@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -31,6 +31,35 @@ class _StubHandler(BaseHTTPRequestHandler):
         type(self).requests_seen.append(body)
 
         mode = type(self).behavior
+        nth = len(type(self).requests_seen)  # this request's number, 1-based (the handlers run on threads)
+        pass_body = b'{"answers":{"q1":{"type":"noul","noul":0.05}},"usage":{"input_tokens":10,"output_tokens":0}}'
+        if mode == "http400":
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b"bad request")
+            return
+        if mode == "http503_once" and nth == 1:
+            self.send_response(503)
+            self.end_headers()
+            self.wfile.write(b"unavailable")
+            return
+        if mode == "truncated_once" and nth == 1:
+            # Promises 500 bytes and sends 10, then closes: the client's resp.read() raises http.client.IncompleteRead.
+            self.send_response(200)
+            self.send_header("Content-Length", "500")
+            self.end_headers()
+            self.wfile.write(b'{"answers"')
+            return
+        if mode in ("always_slow", "slow_ok") or (mode == "hang_once" and nth == 1):
+            # Answers `pass`, but only after a delay the client's --timeout is shorter than (or, for slow_ok, close to).
+            time.sleep(1.0 if mode == "hang_once" else 0.8)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(pass_body)
+            except OSError:  # the client gave up and closed the socket
+                pass
+            return
         if mode == "http500":
             self.send_response(500)
             self.end_headers()
@@ -87,7 +116,8 @@ class _StubHandler(BaseHTTPRequestHandler):
 class AgentCheckBlackBoxTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.server = HTTPServer(("127.0.0.1", 0), _StubHandler)
+        # Threaded: a request that hangs must not stall the retry that follows it.
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -137,7 +167,8 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         msg = self.root / "s201.txt"
         msg.write_text("No - T3 Code doesn't have workflows and has no built-in state machine.")
 
-        # Default mode is count -> logs counted, exits 0
+        # Count mode (set explicitly: the stop rules default to once) -> logs counted, exits 0
+        self.assertEqual(self._run("mode", "unverified-assertion", "count").returncode, 0)
         r0 = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "t1")
         self.assertEqual(r0.returncode, 0, r0.stderr)
         self.assertEqual(self._action_logs()[-1]["outcome"], "counted")
@@ -298,6 +329,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             "".join(json.dumps({"text": "POSITIVE_CASE", "expected": True}) + "\n" for _ in range(40))
             + "".join(json.dumps({"text": "clean", "expected": False}) + "\n" for _ in range(40))
         )
+        self.assertEqual(self._run("mode", "quantitative-show-work", "count").returncode, 0)  # the rule defaults to once; bench must not change a mode
         rg = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(good))
         self.assertEqual(rg.returncode, 0, rg.stdout + rg.stderr)
         self.assertIn("ELIGIBLE", rg.stdout)
@@ -542,10 +574,10 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(self._run(*self._claim_check_files("c", "POSITIVE_CASE")).returncode, 2)
 
     def test_every_stop_rule_has_a_balanced_gold_set_that_bench_accepts(self):
-        """Each Stop rule ships gold/<rule>.jsonl: well-formed rows, >=40 positives and >=40 negatives, no duplicates, and bench reads it."""
+        """Each Stop rule and intent-preservation ship gold/<rule>.jsonl: well-formed rows, >=40 positives and >=40 negatives, no duplicates, and bench reads it."""
         stop_rules = sorted(self._stop_rule_names())
         self.assertEqual(stop_rules, ["quantitative-show-work", "unlinked-report", "unverified-assertion"])
-        for rule in stop_rules:
+        for rule in [*stop_rules, "intent-preservation"]:
             gold = PKG / "gold" / f"{rule}.jsonl"
             self.assertTrue(gold.is_file(), f"missing gold set for stop rule {rule}")
             rows = [json.loads(line) for line in gold.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -563,6 +595,17 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             r = self._run("bench", "--rule", rule, "--gold", str(gold))
             self.assertIn(r.returncode, (0, 2), r.stderr)
             self.assertIn(f"pos={positives} neg={negatives}", r.stdout, rule)
+
+    @staticmethod
+    def _all_rules():
+        import sys
+
+        sys.path.insert(0, str(PKG.parent))
+        try:
+            from agent_check.domain.models import ALL_RULES  # pure domain module: no I/O
+        finally:
+            sys.path.pop(0)
+        return ALL_RULES
 
     @staticmethod
     def _stop_rule_names():
@@ -586,6 +629,196 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         finally:
             sys.path.pop(0)
         return FileStateAdapter(Path(state_dir)), CheckMode
+
+    # ---- retry wrapper: one retry of a transient failure inside one wall-clock deadline (openrouter.py RetryingClassifier, cli.py --timeout/--deadline) ----
+
+    def _clean_message(self):
+        msg = self.root / "clean.txt"
+        msg.write_text("Checked the file at path:10.")
+        return msg
+
+    def _stop_rows(self):
+        return [r for r in self._action_logs() if r["action"] == "stop"]
+
+    def test_retry_a_hung_first_request_is_retried_and_passes(self):
+        _StubHandler.behavior = "hang_once"
+        r = self._run("stop", "--message-file", str(self._clean_message()), "--rule", "unverified-assertion", "--timeout", "0.3", "--deadline", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([row["outcome"] for row in self._stop_rows()], ["pass"])
+        self.assertEqual(len(_StubHandler.requests_seen), 2)
+
+    def test_retry_a_503_and_a_truncated_body_are_retried_but_a_4xx_and_bad_json_are_not(self):
+        msg = self._clean_message()
+        for behavior in ("http503_once", "truncated_once"):
+            _StubHandler.behavior = behavior
+            _StubHandler.requests_seen = []
+            r = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--timeout", "2", "--deadline", "5")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self._stop_rows()[-1]["outcome"], "pass", behavior)
+            self.assertEqual(len(_StubHandler.requests_seen), 2, behavior)
+        for behavior, cause in (("http400", "openrouter HTTP 400"), ("badjson", "invalid JSON")):
+            _StubHandler.behavior = behavior
+            _StubHandler.requests_seen = []
+            r = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--timeout", "2", "--deadline", "5")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(_StubHandler.requests_seen), 1, behavior)
+            row = self._stop_rows()[-1]
+            self.assertEqual(row["outcome"], "error-let-through", behavior)
+            self.assertIn(cause, row["error"])
+
+    def test_retry_deadline_clamps_the_attempt_so_the_run_ends_inside_it(self):
+        # Each answer takes 0.8 s. --timeout 1 alone would let all three rules finish (2.4 s); --deadline 2 leaves rule 3 about 0.4 s.
+        _StubHandler.behavior = "slow_ok"
+        t0 = time.monotonic()
+        r = self._run("stop", "--message-file", str(self._clean_message()), "--timeout", "1", "--deadline", "2")
+        wall = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = self._stop_rows()
+        self.assertEqual([row["outcome"] for row in rows], ["pass", "pass", "error-let-through"])
+        self.assertEqual(len(_StubHandler.requests_seen), 3)
+        self.assertLessEqual(wall, 3.0)
+
+    def test_retry_a_server_that_always_answers_late_gives_one_error_row_and_stops_the_run(self):
+        _StubHandler.behavior = "always_slow"
+        r = self._run("stop", "--message-file", str(self._clean_message()), "--timeout", "0.3", "--deadline", "5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = self._stop_rows()
+        self.assertEqual([row["outcome"] for row in rows], ["error-let-through"])
+        self.assertEqual(len(_StubHandler.requests_seen), 2, "one try and one retry")
+
+    def test_retry_the_key_lookup_counts_against_the_deadline(self):
+        op_stub = self.root / "slow_op.sh"
+        op_stub.write_text("#!/bin/sh\nsleep 1.2\necho sk-or-v1-from-slow-stub\n", encoding="utf-8")
+        op_stub.chmod(0o755)
+        env = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_OP_HELPER": str(op_stub)}
+        _StubHandler.behavior = "always_slow"  # an `ok` stub would pass in time and prove nothing
+        t0 = time.monotonic()
+        r = self._run("stop", "--message-file", str(self._clean_message()), "--rule", "unverified-assertion", "--timeout", "8", "--deadline", "1.5", env=env)
+        wall = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self._stop_rows()[-1]["outcome"], "error-let-through")
+        self.assertLess(wall, 2.5)
+
+    def test_retry_bench_retries_a_hung_request_and_finishes_without_error(self):
+        _StubHandler.behavior = "hang_once"
+        gold = self.root / "one.jsonl"
+        gold.write_text(json.dumps({"text": "clean", "expected": False}) + "\n")
+        r = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(gold), "--timeout", "0.3", "--deadline", "3")
+        self.assertIn("NOT_ELIGIBLE", r.stdout)  # one sample is too few: the point is that it ran
+        self.assertEqual(self._action_logs()[-1]["outcome"], "not-eligible")
+        self.assertEqual(len(_StubHandler.requests_seen), 2)
+
+    def test_retry_the_stop_defaults_are_a_20_s_deadline_and_an_8_s_attempt(self):
+        r = self._run("stop", "--help")
+        self.assertIn("default 8", r.stdout)
+        self.assertIn("default 20", r.stdout)
+        b = self._run("bench", "--help")
+        self.assertIn("--deadline", b.stdout)
+        # triage, intent and claim-check keep their 5 s timeout and have no wrapper (no --deadline).
+        for cmd in ("triage", "intent", "claim-check"):
+            h = self._run(cmd, "--help").stdout
+            self.assertIn("--timeout", h, cmd)
+            self.assertNotIn("--deadline", h, cmd)
+
+    def _modes(self):
+        out = {}
+        for line in self._run("mode", "status").stdout.splitlines():
+            name, _, mode = line.partition("\t")
+            out[name] = mode
+        return out
+
+    def test_mode_default_clears_the_saved_mode_and_the_old_name_and_logs_a_mode_reset(self):
+        modes_file = self.root / "state/modes.json"
+        modes_file.parent.mkdir(parents=True, exist_ok=True)
+        # A kill switch saved under the old name `vouch` still holds for claim-check until it is reset.
+        modes_file.write_text(json.dumps({"vouch": "off", "unlinked-report": "off", "keep-me": "x"}))
+        self.assertEqual(self._modes()["claim-check"], "off")
+        r = self._run("mode", "claim-check", "default")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "reset claim-check -> default")
+        self.assertEqual(self._modes()["claim-check"], "always")
+        saved = json.loads(modes_file.read_text())
+        self.assertNotIn("vouch", saved)
+        self.assertEqual(saved["unlinked-report"], "off", "another rule's mode is untouched")
+        self.assertEqual(saved["keep-me"], "x")
+        row = self._action_logs()[-1]
+        self.assertEqual((row["action"], row["rule"], row["outcome"], row["mode"]), ("mode", "claim-check", "mode-reset", "always"))
+
+    def test_mode_all_default_restores_every_rules_default_and_a_missing_file_is_a_no_op(self):
+        self.assertEqual(self._run("mode", "all", "count").returncode, 0)
+        self.assertEqual(set(self._modes().values()), {"count"})
+        r = self._run("mode", "all", "default")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        modes = self._modes()
+        for rule, spec in self._all_rules().items():
+            self.assertEqual(modes[rule], spec.default_mode.value, rule)
+        self.assertEqual(modes["claim-check"], "always")
+        rows = [x for x in self._action_logs() if x["outcome"] == "mode-reset"]
+        self.assertEqual(sorted(x["rule"] for x in rows), sorted(modes))
+        # No file and no key: nothing is created, but the reset is still logged.
+        (self.root / "state/modes.json").unlink()
+        self.assertEqual(self._run("mode", "intent-preservation", "default").returncode, 0)
+        self.assertFalse((self.root / "state/modes.json").exists())
+        self.assertEqual(self._action_logs()[-1]["outcome"], "mode-reset")
+        bad = self._run("mode", "no-such-rule", "default")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("unknown rule", bad.stderr)
+
+    def test_graduated_defaults_once_per_rule_while_the_dataclass_default_stays_count(self):
+        rules = self._all_rules()
+        modes = self._modes()  # an empty state dir: the code defaults
+        for rule in ("unverified-assertion", "quantitative-show-work", "unlinked-report", "intent-preservation"):
+            self.assertEqual(modes[rule], "once", rule)
+            self.assertEqual(rules[rule].default_mode.value, "once", rule)
+        self.assertEqual(modes["claim-check"], "always")
+        # The graduation is per rule: a rule that is not listed above still starts in shadow mode.
+        self.assertEqual(type(rules["claim-check"])("x", "y", "z").default_mode.value, "count")
+        self.assertEqual(self._run("mode", "all", "count").returncode, 0)
+        self.assertEqual(set(self._modes().values()), {"count"}, "a saved mode beats the default")
+        self.assertEqual(self._run("mode", "all", "default").returncode, 0)
+        self.assertEqual(self._modes()["intent-preservation"], "once")
+        self.assertEqual(self._modes()["claim-check"], "always")
+
+    def test_a_stop_rule_refuses_on_its_default_once_with_no_modes_file(self):
+        msg = self.root / "flag.txt"
+        msg.write_text("T3 Code doesn't have workflows.")
+        r = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "g1")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self._action_logs()[-1]["mode"], "once")
+        again = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "g1")
+        self.assertEqual(again.returncode, 0)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "let-through")
+
+    def test_engine_run_mode_reset_clears_the_saved_mode_and_logs_one_row_per_rule(self):
+        """The `engine` use case itself (the CLI test above goes through it too): it drops the saved and the legacy key and records the default."""
+        import sys
+
+        sys.path.insert(0, str(PKG.parent))
+        try:
+            from agent_check.adapters.storage import JsonlLogAdapter
+            from agent_check.usecases import engine
+        finally:
+            sys.path.pop(0)
+        state_dir = self.root / "engine-state"
+        adapter, CheckMode = self._state_adapter(state_dir)
+        adapter.set_mode("unlinked-report", CheckMode.OFF)
+        (state_dir / "modes.json").write_text(json.dumps({"vouch": "off", "unlinked-report": "off", "keep": "x"}))
+        log = JsonlLogAdapter(action_log=self.root / "engine-actions.jsonl", guard_log=self.root / "engine-guard.jsonl")
+        ids = iter("abcdefghij")
+        names = engine.run_mode_reset(
+            target="claim-check", state=adapter, log=log, now_utc=lambda: "2026-01-01T00:00:00+00:00", new_id=lambda: next(ids), session="s1"
+        )
+        self.assertEqual(names, ["claim-check"])
+        self.assertEqual(json.loads((state_dir / "modes.json").read_text()), {"unlinked-report": "off", "keep": "x"})
+        rows = [json.loads(line) for line in (self.root / "engine-actions.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["action"], r["rule"], r["outcome"], r["mode"], r["session"]) for r in rows], [("mode", "claim-check", "mode-reset", "always", "s1")])
+        everything = engine.run_mode_reset(
+            target="all", state=adapter, log=log, now_utc=lambda: "2026-01-01T00:00:01+00:00", new_id=lambda: next(ids), session=None
+        )
+        self.assertEqual(sorted(everything), sorted(self._all_rules()))
+        self.assertEqual(json.loads((state_dir / "modes.json").read_text()), {"keep": "x"})
+        with self.assertRaises(ValueError):
+            engine.run_mode_reset(target="nope", state=adapter, log=log, now_utc=lambda: "", new_id=lambda: "z", session=None)
 
     def test_modes_json_writes_are_atomic(self):
         from unittest import mock

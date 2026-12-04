@@ -1,0 +1,16 @@
+{{- /* Renders empty when qmd.refresh.enabled is false, like the service. */ -}}
+{{- $min := includeTemplate "qmd_refresh_minutes" . -}}
+{{- if ne $min "off" -}}
+# Starts qmd-refresh.service {{ $min }} minutes after the timer starts, then {{ $min }} minutes after each run ends (so runs never pile up).
+# Not at boot and not Persistent: loading it does not start a heavy job, and a run missed while the machine was off is not made up.
+[Unit]
+Description=qmd-refresh every {{ $min }} minutes
+
+[Timer]
+OnActiveSec={{ $min }}min
+OnUnitInactiveSec={{ $min }}min
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target
+{{ end -}}

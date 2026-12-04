@@ -1,8 +1,9 @@
-# Approved recurring schedules for personal hosts (~/.t3/workflows/).
+# Approved recurring schedules for personal hosts. Two kinds: `t3-workflow` (~/.t3/workflows/) and `systemd-timer` (a user timer under ~/.config/systemd/user/).
 # Set `enabled: false` on any entry to pause it immediately without editing workflow code.
 # `hosts:` pins an entry to the machines it may run on (hostname, or STEWARD_HOSTNAME), so two personal hosts never run one steward twice.
 # All entries run on omarchy for now; to cut over to the agent-host pod, change each list to [agent-host] and set STEWARD_HOSTNAME=agent-host on the pod.
 # Michael approved the six stewards on 2026-12-02; each runs on its own durable T3 thread.
+# The qmd-refresh timer's ExecCondition (qmd_refresh_check.py enabled) reads its `enabled:` and `hosts:` here: `enabled: false` skips every run at once, no apply.
 version: 1
 schedules:
   steward-alert:
@@ -61,3 +62,11 @@ schedules:
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Deterministic hourly check for stalled runs or repeated errors (no model call when healthy)."
+  qmd-refresh:
+    kind: systemd-timer
+    schedule: "every 60 min"
+    enabled: true
+    hosts: [omarchy]
+    approved_by: michael
+    approved_at: "2026-12-03"
+    notes: "Hourly qmd-refresh (index update and embed under heavy-gate), then a check that no collection is empty. Unit: qmd-refresh.timer. Not a model call."

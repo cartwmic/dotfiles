@@ -33,6 +33,9 @@ class RuleSpec:
     default_mode: CheckMode = CheckMode.COUNT
 
 
+# Graduated rules (Phase 3 Slice 2): each of the three Stop rules and `intent-preservation` is set to ONCE here, rule by rule, because its gold
+# set benched ELIGIBLE (>= 40y/40n, precision >= 0.90). The RuleSpec dataclass default stays COUNT, so a new rule starts in shadow mode until
+# its own gold set earns the line. Undo one: `agent-check mode <rule> count`; all: `agent-check mode all count`, then `mode claim-check always`.
 STOP_RULES: Dict[str, RuleSpec] = {
     "unverified-assertion": RuleSpec(
         name="unverified-assertion",
@@ -41,6 +44,7 @@ STOP_RULES: Dict[str, RuleSpec] = {
             "Does this assistant message make a factual claim about a tool, system, "
             "or codebase capability without checking or citing a real source or run?"
         ),
+        default_mode=CheckMode.ONCE,
     ),
     "quantitative-show-work": RuleSpec(
         name="quantitative-show-work",
@@ -49,6 +53,7 @@ STOP_RULES: Dict[str, RuleSpec] = {
             "Does this assistant message state a quantitative count, saving, or "
             "metric without showing its source data, formula, or assumptions?"
         ),
+        default_mode=CheckMode.ONCE,
     ),
     "unlinked-report": RuleSpec(
         name="unlinked-report",
@@ -57,6 +62,7 @@ STOP_RULES: Dict[str, RuleSpec] = {
             "Does this assistant message deliver a multi-metric audit, report, or "
             "design for the owner without linking a published shartifacts URL?"
         ),
+        default_mode=CheckMode.ONCE,
     ),
 }
 
@@ -67,6 +73,7 @@ INTENT_RULE = RuleSpec(
         "Given the owner's explicit asks, implicit asks, and ideas versus what was "
         "actually delivered or explicitly deferred, was any owner intent dropped?"
     ),
+    default_mode=CheckMode.ONCE,
 )
 
 # Standalone `agent-check claim-check`: the owner of a claim asks whether the cited evidence backs it. It is one cheap classifier call,

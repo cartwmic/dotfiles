@@ -177,6 +177,7 @@ bin/**
 .local/share/agent-harness/seats/**
 .local/share/agent-harness/agent_check
 .local/share/agent-harness/agent_check/**
+.local/share/agent-harness/hooks/cursor_agent_check.py
 .local/share/agent-harness/workflow_clients
 .local/share/agent-harness/workflow_clients/**
 .local/bin/agent-check
@@ -336,6 +337,23 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- end }}
 {{- if and (not $schedulesCheck) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/schedules-check.timer"))) }}
 91_schedules_check_systemd.sh
+{{- end }}
+
+{{- $qmdLinux := and (eq .chezmoi.os "linux") (eq .profile "personal") (not (includeTemplate "container" . | fromJson).enabled) }}
+{{- $qmdOn := and $qmdLinux (ne (includeTemplate "qmd_refresh_minutes" .) "off") }}
+{{- if not $qmdLinux }}
+# Linux qmd-refresh timer (docs/qmd.md "Linux timer"): personal Linux only. macOS has the launchd agent below; the work profile, termux and the pod get neither.
+.config/systemd/user/qmd-refresh.service
+.config/systemd/user/qmd-refresh.timer
+93_qmd_refresh_systemd.sh
+.local/user_scripts/qmd_refresh_check.py
+{{- else if not $qmdOn }}
+# qmd.refresh.enabled is false: chezmoi leaves the units alone; the load script (93) stops the timer and removes them.
+.config/systemd/user/qmd-refresh.service
+.config/systemd/user/qmd-refresh.timer
+{{- end }}
+{{- if and $qmdLinux (not $qmdOn) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/qmd-refresh.timer"))) }}
+93_qmd_refresh_systemd.sh
 {{- end }}
 
 {{- if or (ne .profile "personal") (ne .chezmoi.os "darwin") }}
@@ -681,6 +699,7 @@ Library/Preferences/pnpm/**
 .codex/**
 .cursor
 .cursor/**
+.local/share/agent-harness/hooks/cursor_agent_check.py
 .config/nvim
 .config/nvim/**
 .config/lazygit

@@ -1,0 +1,27 @@
+{{- /* Renders empty when qmd.refresh.enabled is false (docs/qmd.md "Linux timer"): chezmoi then leaves the installed unit alone and run_onchange_after_93 removes it. */ -}}
+{{- $min := includeTemplate "qmd_refresh_minutes" . -}}
+{{- if ne $min "off" -}}
+{{- $secs := mul (atoi $min) 60 -}}
+{{- $home := .chezmoi.homeDir | replace "%" "%%" -}}
+# Scheduled QMD refresh on Linux: one plain qmd-refresh, then a check that no collection is empty. Started by qmd-refresh.timer every {{ $min }} minutes.
+# Output goes to the journal: journalctl --user -u qmd-refresh. Personal Linux only (.chezmoiignore). Interval and on/off: chezmoi data qmd.refresh.
+[Unit]
+Description=qmd-refresh (qmd update and embed, then a collection-count check)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h
+# heavy-gate may wait up to one interval for a quiet machine ({{ $secs }} s); the default start timeout would kill that wait. qmd-refresh bounds its own run.
+TimeoutStartSec=infinity
+# qmd, node and python3 must be found from here (the mise shims, then the user's bin directories); a user service has no shell PATH.
+Environment=PATH={{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=QMD_REFRESH_LOG_DIR=%h/.local/state/qmd-refresh
+# No Nice= here: qmd-refresh already runs its job under nice -n 10, and a second one would add to it.
+# The approval row (qmd-refresh in ~/.config/agent-harness/schedule-approvals.yaml) is the off switch: exit 1 here skips the run quietly.
+ExecCondition=/usr/bin/env python3 -I %h/.local/user_scripts/qmd_refresh_check.py enabled
+# Status 75 (another refresh holds the lock, or heavy-gate gave up waiting) is a skip, not a failure; the next tick tries again.
+SuccessExitStatus=75
+ExecStart=%h/.local/bin/qmd-refresh-scheduled --wait {{ $secs }}
+# A refresh that left a collection empty fails the unit (the journal shows which); the counts are logged to collection-counts.jsonl.
+ExecStart=/usr/bin/env python3 -I %h/.local/user_scripts/qmd_refresh_check.py collections
+{{ end -}}

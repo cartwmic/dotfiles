@@ -39,6 +39,10 @@ class StatePort(Protocol):
     def set_mode(self, rule: str, mode: CheckMode) -> None:
         ...
 
+    def clear_mode(self, rule: str) -> None:
+        """Forget any saved mode for `rule` (and the one saved under its old name), so its code default applies again."""
+        ...
+
     def all_modes(self) -> Dict[str, CheckMode]:
         ...
 
@@ -377,6 +381,39 @@ def run_mode_set(
             model="",
             mode=mode.value,
             outcome="mode-updated",
+            confidence=None,
+            duration_ms=0,
+            session=session,
+        )
+    return names
+
+
+def run_mode_reset(
+    *,
+    target: str,
+    state: StatePort,
+    log: LogPort,
+    now_utc: Callable[[], str],
+    new_id: Callable[[], str],
+    session: Optional[str],
+) -> List[str]:
+    """`mode RULE|all default`: drop the saved mode so each rule's built-in default applies. One `mode-reset` row per rule, with the default as its mode."""
+    names = list(ALL_RULES.keys()) if target == "all" else [target]
+    for name in names:
+        if name not in ALL_RULES:
+            raise ValueError(f"unknown rule: {name!r}")
+    utc = now_utc()
+    for name in names:
+        state.clear_mode(name)
+        log.record_action(
+            action_id=new_id(),
+            utc=utc,
+            action="mode",
+            rule=name,
+            playbook_id=ALL_RULES[name].playbook_id,
+            model="",
+            mode=ALL_RULES[name].default_mode.value,
+            outcome="mode-reset",
             confidence=None,
             duration_ms=0,
             session=session,

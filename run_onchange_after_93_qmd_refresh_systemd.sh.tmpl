@@ -1,0 +1,42 @@
+#!/bin/sh
+# Load, reload or unload the Linux qmd-refresh timer (qmd-refresh.timer) when its units or its setting change. Linux only, personal profile only
+# (.chezmoiignore). Same shape as the schedules-check loader (run_onchange_after_91_schedules_check_systemd.sh.tmpl); the macOS twin is
+# run_onchange_after_71_qmd_refresh_launchd.sh.tmpl. The timer runs qmd-refresh-scheduled every qmd.refresh.intervalMinutes (docs/qmd.md "Linux timer").
+# service: {{ include "dot_config/systemd/user/qmd-refresh.service.tmpl" | sha256sum }}
+# timer: {{ include "dot_config/systemd/user/qmd-refresh.timer.tmpl" | sha256sum }}
+# check: {{ include "dot_local/user_scripts/executable_qmd_refresh_check.py" | sha256sum }}
+# setting: {{ includeTemplate "qmd_refresh_minutes" . }}
+#
+# Fails (and so fails the apply) when systemd does not end up with the timer active: chezmoi records a run_onchange script only when it succeeds,
+# so the next apply tries again. A host with no systemd user manager (a container, WSL without systemd) has nothing to load into: a notice and a clean exit.
+set -eu
+log() { printf '[qmd_refresh_systemd] %s: %s\n' "$1" "$2"; }
+
+[ "$(uname -s)" = Linux ] || exit 0
+if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+  log INFO "no systemd user manager here; qmd-refresh.timer not loaded"
+  exit 0
+fi
+dir="$HOME/.config/systemd/user"
+{{- if ne (includeTemplate "qmd_refresh_minutes" .) "off" }}
+if [ ! -f "$dir/qmd-refresh.service" ] || [ ! -f "$dir/qmd-refresh.timer" ]; then
+  log ERROR "$dir/qmd-refresh.service or qmd-refresh.timer is not installed; apply them too, then apply again"
+  exit 1
+fi
+systemctl --user daemon-reload
+systemctl --user enable qmd-refresh.timer >/dev/null 2>&1 || { log ERROR "could not enable qmd-refresh.timer"; exit 1; }
+systemctl --user restart qmd-refresh.timer || { log ERROR "could not start qmd-refresh.timer; see: journalctl --user -u qmd-refresh.timer"; exit 1; }
+systemctl --user is-active --quiet qmd-refresh.timer || { log ERROR "qmd-refresh.timer is not active after the restart"; exit 1; }
+log INFO "loaded qmd-refresh.timer (every {{ includeTemplate "qmd_refresh_minutes" . }} minutes; journalctl --user -u qmd-refresh)"
+{{- else }}
+# qmd.refresh.enabled is false: .chezmoiignore leaves the units alone, so this script stops the timer, then removes both units.
+# A failed stop fails the apply and keeps the units, so the next apply runs this again.
+systemctl --user disable --now qmd-refresh.timer >/dev/null 2>&1 || :
+if systemctl --user is-active --quiet qmd-refresh.timer; then
+  log ERROR "could not stop qmd-refresh.timer; try: systemctl --user disable --now qmd-refresh.timer, then chezmoi apply again"
+  exit 1
+fi
+rm -f "$dir/qmd-refresh.service" "$dir/qmd-refresh.timer"
+systemctl --user daemon-reload
+log INFO "qmd.refresh.enabled is false: qmd-refresh.timer is stopped and its units removed"
+{{- end }}

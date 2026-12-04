@@ -159,6 +159,49 @@ Turn it off: set `enabled: false` and apply (as above). By hand, until the next 
   `qmd cleanup` on a copy of today's index removed 4,820 such chunks in 4.7 s (115 MB RSS) and shrank it by 15 MB. `qmd-refresh`
   now runs it once a day: [Daily cleanup](#daily-cleanup).
 
+## Linux timer
+
+On personal Linux (the `omarchy` desktop) a systemd user timer, `qmd-refresh.timer`, runs a plain `qmd-refresh` every 60 minutes, the
+twin of the launchd agent above. It uses the same chezmoi data (`qmd.refresh.enabled`, `qmd.refresh.intervalMinutes`) and the same
+`qmd-refresh-scheduled --wait <interval in seconds>` runner. Not on the work profile (a Mac, launchd only), Termux or the pod.
+
+| Piece | Does |
+|---|---|
+| `dot_config/systemd/user/qmd-refresh.timer.tmpl` | `OnActiveSec` and `OnUnitInactiveSec` = interval (so runs never pile up), `RandomizedDelaySec=120`; no `OnBootSec`, no `Persistent`, so loading or booting does not start a heavy job |
+| `dot_config/systemd/user/qmd-refresh.service.tmpl` | `Type=oneshot`, `TimeoutStartSec=infinity` (heavy-gate may wait up to an hour), `SuccessExitStatus=75` (a skip is not a failure), no `Nice=` (qmd-refresh does its own); `ExecCondition` first, then two `ExecStart` lines |
+| `dot_local/user_scripts/executable_qmd_refresh_check.py` | `enabled` (the `ExecCondition`) and `collections` (the second `ExecStart`) |
+| `run_onchange_after_93_qmd_refresh_systemd.sh.tmpl` | daemon-reload, enable, restart, is-active (or, when off, disable, remove both units, reload) |
+
+**Three off switches**, fastest first:
+
+1. The approval row. `qmd-refresh` in `~/.config/agent-harness/schedule-approvals.yaml` has `enabled:` and `hosts:`. The unit's `ExecCondition` reads
+   it at every tick; `enabled: false`, a missing row, or a host not in `hosts:` (the short hostname, or `STEWARD_HOSTNAME`) exits 1 and systemd skips the run quietly.
+   No apply is needed, but the file is chezmoi-managed: edit the source and apply, or an apply restores the row.
+2. `qmd.refresh.enabled: false` in local chezmoi data, then `chezmoi apply`: the units render empty and loader 93 stops the timer and removes them.
+3. By hand, until the next apply: `systemctl --user disable --now qmd-refresh.timer`.
+
+**Collection check.** After each refresh the second `ExecStart` runs `qmd collection list`, prints `collection=<name> files=<N>`, and exits 1
+(failing the unit, which shows in the journal) if any collection has 0 files or the output cannot be read. `QMD_COLLECTIONS_ALLOW_EMPTY`
+(comma-separated names) lists exceptions. A collection that is empty after a refresh is the failure this exists to catch.
+
+**Measures** (all under `~/.local/state/qmd-refresh/`, one JSON line each; the unit sets `QMD_REFRESH_LOG_DIR`):
+
+```sh
+tail -n 1 ~/.local/state/qmd-refresh/collection-counts.jsonl | jq '{ts, outcome, total, empty}'
+jq -s 'group_by(.outcome) | map({outcome: .[0].outcome, n: length})' ~/.local/state/qmd-refresh/collection-counts.jsonl
+jq -s 'group_by(.outcome) | map({outcome: .[0].outcome, n: length})' ~/.local/state/qmd-refresh/qmd-refresh-check.jsonl
+journalctl --user -u qmd-refresh --since today | tail -n 30
+systemctl --user list-timers qmd-refresh
+```
+
+The number that changes course: two `empty` or `error` rows in a row in `collection-counts.jsonl` means turn it off (switch 1) and look.
+
+**Preconditions on this host.** The user manager must keep running with nobody logged in for the timer to fire: `loginctl show-user $USER -p Linger`
+(it read `Linger=yes` on 2026-12-03). The embedding model `embeddinggemma-300M-Q8_0.gguf` was not in `~/.cache/qmd/models` on 2026-12-03 (only the query-expansion model
+was); a refresh that needs it downloads it first, so the first run can be slow, and `notes` and `notes-internal` showed `Files: 0` in `qmd collection list` then. The collection check will fail until they are indexed.
+
+Rollback: set the approval row to `enabled: false` (switch 1); to remove it for good, set `qmd.refresh.enabled: false` and apply, or revert the commit.
+
 ## Daily cleanup
 
 `qmd update` replaces a changed document's text but leaves the vectors of its old version in the index, so the index grows by every
