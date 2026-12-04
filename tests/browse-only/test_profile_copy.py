@@ -59,5 +59,12 @@ class ProfileCopyCases(HookCase):
                             "other key")
 
 
+    def test_a_bare_wildcard_path_names_no_profile(self):
+        # `case */*)` in a script (pr-open has one) must not read as Library/Cookies.
+        for command in ("cp */* /tmp/x", "ls */*/*", "case $x in */*) echo y;; esac"):
+            with self.subTest(command=command):
+                self.assert_allowed(self.run_command(command), command)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -394,8 +394,12 @@ def _under_profile(path, home):
         # The profile dir may sit at the start (paths under home) or after a prefix
         # (an absolute path to another user's profile).
         for offset in range(len(comps) - len(dcomps) + 1):
-            if all(_comp_glob_matches(pc, dcomps[k])
-                   for k, pc in enumerate(comps[offset:offset + len(dcomps)])):
+            window = comps[offset:offset + len(dcomps)]
+            # A path made only of bare wildcards (`*/*`, as in a shell `case */*)` pattern) names
+            # no profile: some component must carry at least 3 literal characters.
+            if not any(len(pc.replace("*", "").replace("?", "")) >= 3 for pc in window):
+                continue
+            if all(_comp_glob_matches(pc, dcomps[k]) for k, pc in enumerate(window)):
                 return True
     return False
 
