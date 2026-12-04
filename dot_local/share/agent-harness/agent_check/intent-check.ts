@@ -26,10 +26,10 @@ export interface CommandResult {
   stderr: string;
 }
 
-/** Runs a command without blocking the event loop. Never rejects: a failure to start, a timeout and a non-zero exit all come back as a result. */
-export function runCommand(bin: string, args: string[], opts: { timeout: number }): Promise<CommandResult> {
+/** Runs a command without blocking the event loop. Never rejects: a failure to start, a timeout and a non-zero exit all come back as a result. `cwd` runs it in that folder. */
+export function runCommand(bin: string, args: string[], opts: { timeout: number; cwd?: string }): Promise<CommandResult> {
   return new Promise((resolve) => {
-    const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: 4 * 1024 * 1024, ...(opts.cwd ? { cwd: opts.cwd } : {}) }, (err, stdout, stderr) => {
       const code = err ? (typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : null) : 0;
       resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
     });
@@ -102,4 +102,36 @@ export function runAgentCheckIntent(opts: {
       if (dir) await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
     }
   })();
+}
+
+export type Verdict = "pass" | "fail" | "unknown";
+
+/**
+ * What a reviewer's reply decided. Only a word that follows the label `verdict` counts (markdown, `*`, `_`, backticks and a colon or dash are ignored),
+ * so "tests pass ... VERDICT: NEEDS REVISION" is a fail, not a pass. PASS is "pass"; FAIL, NEEDS REVISION and GAPS are "fail". A reply with two different
+ * labelled verdicts is a "fail", and one with none is "unknown": every caller treats anything but "pass" as a failure. It reads the whole reply: slice after parsing, never before.
+ */
+export function parseVerdict(text: string): Verdict {
+  const flat = String(text ?? "").replace(/[*_`#>]/g, " ");
+  const found = [...flat.matchAll(/\bverdict\b\s*[:\-\u2013\u2014]?\s*(pass|needs\s+revision|fail|gaps)\b/gi)].map((m) => m[1].toLowerCase().replace(/\s+/g, " "));
+  if (found.length === 0) return "unknown";
+  return found.every((v) => v === "pass") ? "pass" : "fail";
+}
+
+export interface CheckinVerdict {
+  /** True only for a labelled PASS, with at least one ask row and no row that is dropped, half-wired or deviated. */
+  pass: boolean;
+  /** How many `ASK | explicit/implicit | status | file:line` rows the reply held. */
+  rows: number;
+  /** How many of those rows were dropped, half-wired or deviated. */
+  gaps: number;
+}
+
+/** Reads a dropped-asks check-in: `VERDICT: PASS|GAPS`, then one row per ask. A PASS with a gap row, or with no rows at all, is not a pass. */
+export function parseCheckin(text: string): CheckinVerdict {
+  const lines = String(text ?? "").split("\n").filter((l) => (l.match(/\|/g) ?? []).length >= 2);
+  const status = (l: string) => /\b(done|dropped|half[- ]wired|deviated)\b/i.exec(l.replace(/[*_`]/g, " "))?.[1].toLowerCase() ?? "";
+  const rows = lines.filter((l) => status(l) !== "").length;
+  const gaps = lines.filter((l) => ["dropped", "half-wired", "half wired", "deviated"].includes(status(l))).length;
+  return { pass: parseVerdict(text) === "pass" && rows > 0 && gaps === 0, rows, gaps };
 }

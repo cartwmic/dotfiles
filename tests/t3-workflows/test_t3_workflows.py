@@ -860,6 +860,36 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
+VERDICTS = r"""
+runScenario(async () => {
+const client = loadTs(path.join(process.argv[6], 'intent-check.ts'), globals);
+const v = client.parseVerdict;
+// the two real replies from the v1 review: Opus buried its verdict mid-paragraph, Neon led with a provider preamble
+same(v('I used the review-plans skill. **Verdict: needs revision.** The plan is careful and close, but two problems would leave the lock easy to bypass.'), 'fail', 'opus reply');
+same(v('Requested model gemini-4-neon; the provider reported running gemini-4-neon-high.\n\n**VERDICT: NEEDS REVISION** — 2 P0 blockers and 5 P1 gaps'), 'fail', 'neon reply');
+// a verdict word that is not after the label must not count: "tests pass" is not a pass
+same(v('Tests pass and the checks look fine. Two P1s remain. VERDICT: NEEDS REVISION'), 'fail', 'pass earlier in the text');
+same(v('The plan fails to cover rollback.\nVERDICT: PASS'), 'pass', 'fail earlier in the text');
+for (const ok of ['VERDICT: PASS', 'verdict: pass', '**VERDICT: PASS**', '**Verdict:** pass', 'Verdict - PASS', 'Verdict — pass', '`VERDICT: PASS`', 'VERDICT: PASS\nVERDICT: PASS']) same(v(ok), 'pass', ok);
+for (const bad of ['VERDICT: FAIL', 'VERDICT: GAPS', 'Verdict: Needs   Revision', 'VERDICT: PASS\nand later\nVERDICT: FAIL', 'VERDICT: FAIL then VERDICT: PASS']) same(v(bad), 'fail', bad);
+for (const none of ['', 'PASS', 'looks good to me', 'VERDICT: PASSED', 'verdict is pass', undefined, null]) same(v(none), 'unknown', String(none));
+// the check-in reads rows too: a PASS with a gap row, or with no rows, is not a pass
+const c = client.parseCheckin;
+const row = (ask, status) => `${ask} | explicit | ${status} | src/a.ts:12`;
+same(c(`VERDICT: PASS\n${row('A1', 'done')}\n${row('A2', 'done')}`), { pass: true, rows: 2, gaps: 0 }, 'a clean pass');
+same(c(`VERDICT: PASS\n${row('A1', 'done')}\n${row('A2', 'dropped')}`), { pass: false, rows: 2, gaps: 1 }, 'PASS with a dropped row');
+same(c(`VERDICT: PASS\n${row('A1', '**half-wired**')}`).pass, false, 'PASS with a half-wired row');
+same(c(`**VERDICT: PASS**\n${row('A1', 'deviated')}`).pass, false, 'PASS with a deviated row');
+same(c('VERDICT: PASS\nall asks are covered'), { pass: false, rows: 0, gaps: 0 }, 'PASS with no rows');
+same(c(`VERDICT: GAPS\n${row('A1', 'done')}`).pass, false, 'GAPS');
+same(c(`${row('A1', 'done')}`).pass, false, 'rows with no verdict');
+// the runner takes a working folder
+const where = await client.runCommand('pwd', [], { timeout: 5000, cwd: os.tmpdir() });
+same(where.stdout.trim(), fs.realpathSync(os.tmpdir()), 'runCommand cwd');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
 STEWARDS = r"""
 runScenario(async () => {
 const names = registered.map((w) => w.name).filter((n) => n.startsWith('steward-') || n === 'watchdog-hourly').sort();
@@ -1450,6 +1480,9 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_agent_check_intent_is_wired_into_change_and_merge_gate_without_blocking_the_event_loop(self):
         run_harness("intent", INTENT, extra=(str(AGENT_CHECK_DIR),))
+
+    def test_verdict_parser_reads_only_labelled_verdicts_and_the_checkin_rows(self):
+        run_harness("verdicts", VERDICTS, extra=(str(AGENT_CHECK_DIR),))
 
     def test_plane_item_moves_the_work_item_before_the_build_and_after_the_merge_and_never_stops_a_run(self):
         run_harness("plane", PLANE)
