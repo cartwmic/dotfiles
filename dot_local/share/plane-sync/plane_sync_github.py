@@ -279,12 +279,17 @@ class GitHub:
         full = info.get("full_name") or repo
         if full.lower() != repo.lower():   # renamed or transferred repository: same numbers, new name
             new = ("github", "%s#%d" % (full, number))
+            if is_open and not self.in_scope(scope, full):   # moved out of the scope: flag it where it is, never re-key into a repository nobody lists
+                yield Resolution("out_of_scope", item)
+                return
             if taken(new):
                 if is_open:
                     yield Resolution("collision", item, None, new)
                 return
             yield Resolution("rekey", item, None, new)
             old, repo = new, full
+            if is_open and new in scope.records:   # the open list already holds it under the new name: the re-key is all it needs, no per-issue call
+                return
         if not is_open:   # a Done or Cancelled item is re-keyed at most, never reopened or flagged
             return
         if info.get("archived") or info.get("fork"):

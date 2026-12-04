@@ -249,7 +249,23 @@ class GithubSyncTest(Base):
             self.assertEqual(model.read_marker(item["description_html"]), markers[n], "the marker is kept by a re-key")
             self.assertIn("o/new/issues/%d" % n, item["description_html"])
         self.assertEqual({self.plane.group("GH", "o/new#%d" % n) for n in (3, 4, 5)}, {"completed"}, "a re-key never reopens a Done item")
+        for n in range(1, 21):
+            self.assertNotIn("upstream-vanished", self.plane.label_names("GH", "o/new#%d" % n), "the open list holds it under the new name: it is not vanished")
+        self.assertEqual(self.plane.projects["GH"].comments, [], "no vanished comment")
+        self.assertEqual([p for p in self.gh_paths() if p.startswith("repos/o/new/issues")], [], "no per-issue call for an issue the open list holds")
         self.assertEqual(self.sync()[0], 0)
+        self.assertEqual(self.e.last()["counts"]["rekeyed"], 0)
+
+    def test_an_open_item_in_a_repo_renamed_out_of_the_scope_is_flagged_where_it_is_and_never_rekeyed(self):
+        self.world(("o/old", [gh_issue(1, "T1", repo="o/old")]))
+        self.sync()
+        self.world(("o/other", []))
+        self.e.gh.world["repo_info"]["o/old"] = {"full_name": "elsewhere/x", "archived": False, "fork": False}
+        self.e.gh.save()
+        self.assertEqual(self.sync()[0], 0)
+        self.assertIsNotNone(self.plane.by_key("GH", "o/old#1"))
+        self.assertIsNone(self.plane.by_key("GH", "elsewhere/x#1"))
+        self.assertIn("upstream-out-of-scope", self.plane.label_names("GH", "o/old#1"))
         self.assertEqual(self.e.last()["counts"]["rekeyed"], 0)
 
     def test_a_done_item_in_a_renamed_repo_that_is_closed_upstream_is_rekeyed_without_a_lookup_or_a_create(self):
@@ -472,6 +488,48 @@ class HiddenItemTest(Base):
 
 
 class CheckTest(Base):
+    def test_an_item_created_after_the_check_started_is_ignored_new_not_missing(self):
+        self.world(("o/r", [gh_issue(1, "One", repo="o/r")]))
+        self.sync()
+        self.world(("o/r", [gh_issue(1, "One", repo="o/r"), gh_issue(2, "Two", repo="o/r", created="2999-01-01T00:00:00Z")]))
+        code, report = self.check()
+        self.assertEqual(code, 0)
+        self.assertEqual((report["drift"]["ignored_new"], report["drift"]["missing_open"]), (1, 0))
+        self.assertEqual(report["keys"]["ignored_new"], ["o/r#2"])
+
+    def test_an_item_edited_after_the_check_started_is_changed_during_run_not_stale(self):
+        self.world(("o/r", [gh_issue(1, "One", repo="o/r")]))
+        self.sync()
+        self.world(("o/r", [gh_issue(1, "One edited", repo="o/r", updated="2999-01-01T00:00:00Z")]))
+        code, report = self.check()
+        self.assertEqual(code, 0)
+        self.assertEqual((report["drift"]["changed_during_run"], report["drift"]["stale"]), (1, 0))
+        self.world(("o/r", [gh_issue(1, "One edited", repo="o/r")]))   # an edit that is not recent is real drift
+        code, report = self.check()
+        self.assertEqual((code, report["drift"]["stale"]), (1, 1))
+
+    def test_a_standalone_check_takes_its_start_time_before_it_reads_anything(self):
+        import os
+        import plane_sync_cli as cli
+        import plane_sync_runlog as runlog
+        from unittest import mock
+        self.world(("o/r", [gh_issue(1, "One", repo="o/r")]))
+        order = []
+        real_fetch, real_now = cli.GitHub.fetch, runlog.utc_now
+
+        def fetch(adapter):
+            order.append("fetch")
+            return real_fetch(adapter)
+
+        def now():
+            order.append("now")
+            return real_now()
+
+        with mock.patch.dict(os.environ, self.e.env()), mock.patch.object(cli.GitHub, "fetch", fetch), mock.patch.object(runlog, "utc_now", now):
+            cli.run_check(["github"], cli.Run(False, cli.CLOCK).plane())
+        self.assertIn("fetch", order)
+        self.assertLess(order.index("now"), order.index("fetch"))
+
     def test_check_finds_a_deleted_mirror_and_a_sync_repairs_it(self):
         self.world(("o/r", [gh_issue(1, "One", repo="o/r"), gh_issue(2, "Two", repo="o/r")]))
         self.sync()

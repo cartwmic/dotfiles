@@ -257,6 +257,19 @@ class AllowlistTest(unittest.TestCase):
         self.assertNotEqual(kb.title_for("docs/a.md", "x"), kb.title_for("docs/a.md", "y"))
 
 
+class ProjectFlagTest(Base):
+    def test_the_project_flag_names_the_project_every_plane_page_call_targets(self):
+        code, out, _ = self.run_kb("--project", "OTHER")
+        self.assertEqual(code, 0, out)
+        used = {c[c.index("--project") + 1] for c in self.calls()}
+        self.assertEqual(used, {"OTHER"})
+        self.assertGreater(len(self.pages()), 0)
+
+    def test_without_the_flag_the_project_is_agent(self):
+        self.assertEqual(self.run_kb()[0], 0)
+        self.assertEqual({c[c.index("--project") + 1] for c in self.calls()}, {"AGENT"})
+
+
 class BudgetTest(Base):
     def test_the_budget_ends_the_pass_between_plane_page_calls_and_the_next_run_resumes(self):
         class Spent:

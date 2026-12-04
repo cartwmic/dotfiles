@@ -147,10 +147,12 @@ def stop_outcome(exc, writes):
 def sync_source(run, name, ident, adapter):
     part = Part(counts=blank_counts())
     plane = None
+    writes_before = 0
     try:
         if hasattr(adapter, "configured"):
             adapter.configured()   # no token yet: skipped-unconfigured, before anything else is touched
         plane = run.plane()
+        writes_before = plane.writes   # the Plane client is shared by every source of an `all` run: progress is this source's own writes
         project = open_project(plane, ident)
         scope = adapter.fetch()
         items = plane.issues(project.id)
@@ -165,12 +167,12 @@ def sync_source(run, name, ident, adapter):
         part.outcome, part.error_class = "partial-fetch", exc.error_class
     except BudgetStop as exc:
         part.counts["lookups"] = adapter.lookups
-        part.outcome, part.error_class = stop_outcome(exc, plane.writes if plane else 0)
+        part.outcome, part.error_class = stop_outcome(exc, plane.writes - writes_before if plane else 0)
     except Failure as exc:
         part.outcome, part.error_class = "failed", exc.error_class
     except GhError as exc:
         part.outcome, part.error_class = "partial-fetch", exc.error_class
-    part.writes = plane.writes if plane else 0
+    part.writes = plane.writes - writes_before if plane else 0
     run.partial[name] = part.counts
     return part
 
@@ -179,7 +181,7 @@ def run_knowledge(run, args):
     part = Part(counts={"created": 0, "updated": 0, "unchanged": 0, "gone": 0, "warnings": 0})
     source = getattr(args, "source", None) or os.environ.get("PLANE_SYNC_SOURCE_DIR") or knowledge.DEFAULT_SOURCE
     try:
-        sha, fetch_failed = knowledge.sync(source, run.dry_run, run.budget, part.counts)
+        sha, fetch_failed = knowledge.sync(source, run.dry_run, run.budget, part.counts, getattr(args, "project", None) or knowledge.PROJECT)
         part.extra["origin_main_sha"] = sha
         part.extra["fetch_failed"] = fetch_failed
         total = runlog.fetch_failure_streak() + 1 if fetch_failed else 0
@@ -233,6 +235,7 @@ class CheckResult:
 
 def run_check(sources, plane, started_at=None, seen=None, hidden=None, budget_stopped=(), excluded=None):
     result = CheckResult()
+    started_at = started_at or runlog.utc_now()   # taken before any fetch, so an item created while this check reads is not mistaken for drift
     seen, hidden, excluded = seen or {}, hidden or {}, excluded or {}
     for name in sources:
         if name in excluded:
@@ -265,7 +268,7 @@ def run_check(sources, plane, started_at=None, seen=None, hidden=None, budget_st
             continue
         result.covered.append(name)
         result.skipped.extend(scope.skipped)
-        classify(acts, hidden_listed, result.classes, seen.get(name), started_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        classify(acts, hidden_listed, result.classes, seen.get(name), started_at,
                  hidden.get(name, ()), name in budget_stopped)
     if result.classes.counts["pending_sync"] and not result.cannot_prove:
         result.cannot_prove = "sync-budget"

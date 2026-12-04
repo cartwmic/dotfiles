@@ -160,6 +160,22 @@ class BudgetRunTest(Base):
         self.assertEqual(code, 0)
         self.assertEqual(self.e.last()["parts"]["github"]["consecutive_failures"], 0)
 
+    def test_a_later_source_that_makes_no_writes_is_failed_even_after_an_earlier_source_wrote(self):
+        from plane_sync_github import GitHub
+        from unittest import mock
+        self.many(3)
+        clock = FakeClock()
+        with mock.patch.dict(os.environ, self.e.env()):
+            run = cli.Run(False, clock)
+            first = cli.sync_source(run, "github", "GH", GitHub())
+            self.assertEqual(first.outcome, "ok")
+            self.assertGreater(run.plane_client.writes, 0)
+            self.world(("o/r", [gh_issue(n, "T%d" % n, repo="o/r") for n in range(1, 6)]))   # two more to create, but no time left
+            run.budget = plane_mod.Budget(0, clock)
+            second = cli.sync_source(run, "github", "GH", GitHub())
+        self.assertEqual((second.outcome, second.error_class), ("failed", "no-progress"), "progress is the source's own writes, not the shared client's total")
+        self.assertEqual(second.writes, 0)
+
     def test_sources_after_a_budget_stop_are_skipped_budget_not_failed(self):
         self.many(60)
         self.e.extra["PLANE_SYNC_SOURCE_DIR"] = str(self.e.dir / "nope")

@@ -92,7 +92,7 @@ def parse_pages(listing):
     return pages
 
 
-def sync(source, dry_run, budget, counts):
+def sync(source, dry_run, budget, counts, project=PROJECT):
     """Runs the knowledge pass. Returns (sha, fetch_failed). Raises BudgetStop between plane-page calls when the budget is spent, Failure on a hard error."""
     source = Path(os.path.expanduser(str(source)))
     if not (source / ".git").exists() and not source.joinpath("HEAD").exists():
@@ -110,7 +110,7 @@ def sync(source, dry_run, budget, counts):
         raise Failure("origin-missing")
     docs = collect_docs(source, warnings)
     counts["warnings"] += len(warnings)
-    pages = parse_pages(run_plane_page("list", "--project", PROJECT, "--json"))
+    pages = parse_pages(run_plane_page("list", "--project", project, "--json"))
     with tempfile.TemporaryDirectory() as tmp:
         for path in sorted(docs):
             title = title_for(path, docs[path])
@@ -125,11 +125,11 @@ def sync(source, dry_run, budget, counts):
             if have is None:
                 counts["created"] += 1
                 if not dry_run:
-                    run_plane_page("create", "--project", PROJECT, "--name", title, "--file", str(file), "--json")
+                    run_plane_page("create", "--project", project, "--name", title, "--file", str(file), "--json")
             else:
                 counts["updated"] += 1
                 if not dry_run:
-                    run_plane_page("update", "--project", PROJECT, have["id"], "--name", title, "--file", str(file), "--json")
+                    run_plane_page("update", "--project", project, have["id"], "--name", title, "--file", str(file), "--json")
         for path in sorted(set(pages) - set(docs)):
             have = pages[path]
             if have["gone"]:
@@ -138,5 +138,5 @@ def sync(source, dry_run, budget, counts):
                 raise BudgetStop("budget")
             counts["gone"] = counts.get("gone", 0) + 1
             if not dry_run:
-                run_plane_page("update", "--project", PROJECT, have["id"], "--name", "[gone] " + have["name"], "--json")
+                run_plane_page("update", "--project", project, have["id"], "--name", "[gone] " + have["name"], "--json")
     return sha, fetch_failed
