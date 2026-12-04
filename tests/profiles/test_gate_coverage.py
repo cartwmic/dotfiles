@@ -124,6 +124,7 @@ SAMPLES = {
     "live coordinator checkout": "git -C ~/coordinator-work merge origin/main",
     "heavy jobs": "npm test",
     "kubectl on a context": "kubectl --context example-context get pods",
+    "`kubectl rollout restart` of the agent-host": "kubectl rollout restart deploy/agent-host -n agent-host",
     "local `docker run`": "docker run alpine",
     "`git stash` that writes the stash list": "git stash pop",
     "hand-typed `loop-engine` write": "loop-engine append lead-demo-1 --record-id r --kind note",

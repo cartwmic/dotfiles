@@ -1,4 +1,4 @@
-"""The bash_rules checks (sleep-poll, heredoc, kube context, merge, PR body, issue body, local docker, heavy jobs in the agent host pod, git stash, git in the live coordinator checkout, credential config; the Loop Engine write rule has its own file, test_bash_engine_rule.py): what each refuses and what it lets through.
+"""The bash_rules checks (sleep-poll, heredoc, kube context, merge, PR body, issue body, local docker, heavy jobs in the agent host pod, git stash, git in the live coordinator checkout, credential config, kubectl rollout restart of agent-host; the Loop Engine write rule has its own file, test_bash_engine_rule.py): what each refuses and what it lets through.
 
 Most cases call bash_rules.check with a Context (pure); the profile file, the Monitor tool, fail-open and the message the Pi extension
 looks for go through the real hook script in a temp copy. Nothing here writes inside the repo.
@@ -200,6 +200,86 @@ class Kube(unittest.TestCase):
         for profile in ("axon-work-computer", None):
             self.assertIsNone(check("kubectl --context example-context get pods", profile=profile, env={"KUBECONFIG": "/kc/other"}))
             self.assertIsNone(check("kubectl get pods", profile=profile, env={"KUBECONFIG": "/kc/other"}))
+
+
+class Rollout(unittest.TestCase):
+    """The rollout rule: `kubectl rollout restart` of the agent-host Deployment is refused on `personal` (and so in the agent host pod, which renders as personal)."""
+    HOMELAB_ENV = {"KUBECONFIG": "/kc/homelab"}
+
+    def refused(self, text, **kw):
+        message = check(text, **dict({"env": self.HOMELAB_ENV}, **kw))
+        self.assertIsNotNone(message, text)
+        self.assertIn("move-rwo-workload.py", message)
+        self.assertIn("agent-host", message)
+
+    def test_every_spelling_of_the_target_is_refused(self):
+        for text in ["kubectl rollout restart deploy/agent-host -n agent-host", "kubectl rollout restart deployment/agent-host",
+                     "kubectl rollout restart deployments.apps/agent-host", "kubectl rollout restart deployment.apps/agent-host -n agent-host",
+                     "kubectl rollout restart deploy agent-host", "kubectl rollout restart deployment agent-host -n agent-host",
+                     "kubectl rollout restart deploy/other deploy/agent-host", "kubectl rollout restart deploy/other agent-host",
+                     "kubectl rollout restart deploy,sts/agent-host", "kubectl -n agent-host rollout restart deploy/agent-host",
+                     "kubectl rollout restart --namespace=agent-host deploy/agent-host", "kubectl rollout restart -nagent-host deploy/agent-host",
+                     "kubectl rollout restart deploy/agent-host --context %s" % HOMELAB, "kubectl --context %s rollout restart deploy/agent-host" % HOMELAB,
+                     "kubectl --kubeconfig /kc/homelab rollout restart deploy/agent-host", "kubectl rollout restart deploy/agent-host --field-manager x"]:
+            with self.subTest(text=text):
+                self.refused(text)
+
+    def test_the_wrappers_the_walker_unwraps_are_refused_too(self):
+        for text in ["sudo kubectl rollout restart deploy/agent-host", "timeout 30 kubectl rollout restart deploy/agent-host", "sh -c 'kubectl rollout restart deploy/agent-host'",
+                     "bash -lc \"kubectl rollout restart deployment/agent-host -n agent-host\"", "env FOO=1 kubectl rollout restart deploy/agent-host",
+                     "echo go && kubectl rollout restart deploy/agent-host", "kubectl get pods; kubectl rollout restart deploy/agent-host"]:
+            with self.subTest(text=text):
+                self.refused(text)
+
+    def test_the_namespace_alone_refuses_a_restart_that_names_no_target_or_reads_one_from_a_selector(self):
+        for text in ["kubectl rollout restart deployment -n agent-host", "kubectl rollout restart deploy -n agent-host --all", "kubectl rollout restart deploy -l app=x -n agent-host",
+                     "kubectl rollout restart -n agent-host -f manifest.yaml", "kubectl rollout restart -n agent-host -k ./overlay", "kubectl rollout restart -n agent-host",
+                     "kubectl rollout restart -f k8s/agent-host/deploy.yaml", "kubectl rollout restart -k k8s/agent-host"]:
+            with self.subTest(text=text):
+                self.refused(text)
+
+    def test_a_flag_the_table_lacks_cannot_hide_the_target(self):
+        self.refused("kubectl rollout restart --some-new-flag deploy/agent-host")
+        self.refused("kubectl rollout restart --some-new-flag value deploy/agent-host")
+
+    def test_other_restarts_and_other_rollout_verbs_pass(self):
+        for text in ["kubectl rollout restart deploy/cliproxyapi -n cliproxyapi", "kubectl rollout restart deployment/other -n agent-host", "kubectl rollout restart deploy -n other --all",
+                     "kubectl rollout status deploy/agent-host -n agent-host", "kubectl rollout history deploy/agent-host", "kubectl rollout undo deploy/agent-host",
+                     "kubectl get deploy/agent-host -n agent-host", "kubectl scale deploy/agent-host --replicas=0 -n agent-host",
+                     "python3 -I scripts/longhorn/move-rwo-workload.py deployment/agent-host -n agent-host", "echo kubectl rollout restart deploy/agent-host",
+                     "kubectl rollout restart deploy/agent-hosted", "kubectl rollout restart deploy/my-agent-host"]:
+            with self.subTest(text=text):
+                self.assertIsNone(check(text, env=self.HOMELAB_ENV))
+
+    def test_ssh_strings_are_not_inspected_as_for_the_kube_rule(self):
+        self.assertIsNone(check("ssh master-1 'sudo kubectl rollout restart deploy/agent-host'", env=self.HOMELAB_ENV))
+
+    def test_the_agent_host_pod_renders_as_personal_so_the_rule_fires_there(self):
+        self.refused("kubectl rollout restart deploy/agent-host -n agent-host", container=True)
+
+    def test_the_work_profile_is_untouched(self):
+        self.assertIsNone(check("kubectl rollout restart deploy/agent-host -n agent-host", profile="axon-work-computer", env=self.HOMELAB_ENV))
+        self.assertIsNone(check("kubectl rollout restart deploy/agent-host -n agent-host", profile="termux", env=self.HOMELAB_ENV))
+
+    def test_the_rule_is_in_the_personal_render_and_the_work_render(self):
+        for profile in ("personal", "axon-work-computer"):
+            with self.subTest(profile=profile):
+                text = hooks_render.render(profile)
+                self.assertIn("def rollout_rule", text)
+                self.assertRegex(text, r"RULES = \([^\n]*rollout_rule")
+
+    def test_the_real_hook_refuses_it_with_the_rule_logged(self):
+        log = Path(tempfile.mkdtemp()) / "guard.jsonl"
+        self.addCleanup(shutil.rmtree, log.parent, True)
+        payload = {"tool_name": "Bash", "cwd": "/tmp", "tool_input": {"command": "kubectl rollout restart deploy/agent-host -n agent-host"}}
+        env = dict(os.environ, AGENT_HARNESS_PROFILE="personal", AGENT_HARNESS_GUARD_LOG=str(log), KUBECONFIG="/nonexistent")
+        done = subprocess.run([sys.executable, str(HOOKS / "refuse_pattern_kill.py")], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("move-rwo-workload.py", done.stderr)
+        self.assertEqual([json.loads(x)["rule"] for x in log.read_text().splitlines()], ["rollout"])
+        env["AGENT_HARNESS_PROFILE"] = "axon-work-computer"
+        done = subprocess.run([sys.executable, str(HOOKS / "refuse_pattern_kill.py")], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
 
 
 class Merge(unittest.TestCase):

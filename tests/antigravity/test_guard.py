@@ -85,6 +85,18 @@ class AntigravityGuard(unittest.TestCase):
         self.assertEqual(out["decision"], "deny")
         self.assertIn("sleep", out["reason"])
 
+    def test_a_rollout_restart_of_agent_host_is_denied_on_personal_and_passes_on_work(self):
+        # the same rule as Claude Code, Codex, Cursor and Pi: Antigravity's run_command goes through the same classifier (AGENT_HARNESS_PROFILE sets the profile)
+        command = "kubectl rollout restart deploy/agent-host -n agent-host"
+        env = dict(os.environ, HOME=str(self.home), AGENT_HARNESS_PROFILE="personal", KUBECONFIG="/nonexistent")
+        r = subprocess.run(["sh", "-c", self.command], input=payload(command), capture_output=True, text=True, timeout=30, env=env)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["decision"], "deny")
+        self.assertIn("move-rwo-workload.py", out["reason"])
+        env["AGENT_HARNESS_PROFILE"] = "axon-work-computer"
+        r = subprocess.run(["sh", "-c", self.command], input=payload(command), capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(json.loads(r.stdout), {"decision": "allow"})
+
     def test_a_lone_sleep_passes_as_it_does_for_every_other_harness(self):
         # bash_rules.py refuses a sleep inside a while/until loop only (tests/agent-kill-guard/test_bash_rules.py: "sleep 30; echo ok" is allowed).
         self.assertEqual(self.guard(payload("sleep 30; ls")), {"decision": "allow"})

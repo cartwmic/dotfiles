@@ -1,4 +1,4 @@
-"""{{ if ne .profile "personal" }}Thirteen{{ else }}Twelve{{ end }} refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
+"""{{ if ne .profile "personal" }}Fourteen{{ else }}Thirteen{{ end }} refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
 
   sleep-poll  (both profiles)  a `while` or `until` loop whose body runs `sleep`: use `run-and-wake -- <cmd>`. Not refused: anything under
               `run-and-wake`, `for` loops, `while read` loops (they walk items), a lone sleep. Skipped for Claude's Monitor tool.
@@ -7,6 +7,12 @@
   kube        (personal only)  kubectl, helm, k9s, kubectx on a context other than the homelab's: a context flag, `kubectl config
               use-context`, `kubectx X`, or no flag while the current context (--kubeconfig, an inline KUBECONFIG=, the hook's KUBECONFIG,
               else ~/.kube/config) is another. kubectl inside an ssh string is not inspected. No kubeconfig or no current-context: allowed.
+  rollout     (personal only)  `kubectl rollout restart` aimed at the agent-host Deployment: a target named `agent-host` in any spelling (`deploy/agent-host`,
+              `deployment/agent-host`, `deployments.apps/agent-host`, `deploy agent-host`, one of several targets), or, with the namespace `agent-host`, a restart that names no
+              target, or reads its targets from a selector, `--all` or a manifest. The pod holds a ReadWriteOnce Longhorn volume: a rolling restart starts the new pod before the old one
+              lets go of it, and the volume sticks (docs/longhorn.md in the homelab repo, "Moving a pod that has a Longhorn RWO volume"). The refusal names the helper that scales to 0, waits for
+              `detached`, then scales up. The rule is in both renders and returns at run time unless the profile is `personal` (as the kube rule does). A kubectl inside an ssh string is not
+              inspected.
   merge       (personal and work)  `gh pr merge` unless BOTH gates, in their real form, are joined to it by `&&` earlier in the same and-list
               (any order; a check counts only when the command runs on its success: not after `!`, not on either side of `||`, not before a
               `;`, `&` or a pipe, not inside brackets): `ci-main-status --merge-gate <repo> [--pr N]` (a bare one or `--tip` is not the gate) and
@@ -580,6 +586,11 @@ FLAG_ROWS = {
     ("docker-compose", ""): "all-resources,ansi=,compatibility,dry-run,env-file=,f:file=,parallel=,profile=,progress=,project-directory=,p:project-name=,verbose,h:help,"
                             "H:host=,c:context=,log-level=,tls,tlscacert=,tlscert=,tlskey=,tlsverify,skip-hostname-check,no-ansi,v:version",
     ("kubectl", ""): "context=,kubeconfig=",
+    # `kubectl rollout restart`: its own flags and the global ones that take a value (a value must not be read as a target). Read only by rollout_rule, so the row above is unchanged.
+    ("kubectl", "rollout"): ("n:namespace=,l:selector=,all,A:all-namespaces,f:filename=,k:kustomize=,R:recursive,o:output=,field-manager=,s:server=,as=,as-group=,as-uid=,token=,"
+                             "request-timeout=,user=,cluster=,v:v=,cache-dir=,certificate-authority=,client-certificate=,client-key=,tls-server-name=,username=,password=,profile=,"
+                             "profile-output=,insecure-skip-tls-verify,disable-compression,match-server-version,warnings-as-errors,allow-missing-template-keys,show-managed-fields,"
+                             "template=,dry-run=,h:help"),
     ("k9s", ""): "context=,kubeconfig=",
     ("helm", ""): "kube-context=,kubeconfig=",
     ("ci-main-status", ""): "merge-gate,pr=,tip,all,owner-approved=",
@@ -904,6 +915,53 @@ def kube_rule(walk, ctx):
             message = _kube_command(name, cmd, ctx)
             if message:
                 return message
+    return None
+
+
+ROLLOUT_NAME = "agent-host"  # the Deployment, and the namespace it runs in (k8s/agent-host in the homelab repo)
+ROLLOUT_MESSAGE = (
+    "`kubectl rollout restart` of the agent-host Deployment is refused in agent sessions: the pod holds a ReadWriteOnce Longhorn volume, and a rolling restart starts the new pod "
+    "before the old one lets the volume go, so the volume sticks and the pod does not come back (docs/longhorn.md in the homelab repo, \"Moving a pod that has a Longhorn RWO volume\"). "
+    "Use the helper, which scales to 0, waits until the pod is gone and the volume is `detached`, then scales up: "
+    "`python3 -I scripts/longhorn/move-rwo-workload.py deployment/agent-host -n agent-host` (add `--dry-run` to read the plan first; `--pause-argo` when Argo CD syncs it). "
+    "A restart you run for a reason the helper does not cover is the owner's call: ask the coordinator."
+)
+
+
+def _rollout_target(words, argv):
+    """Whether `kubectl rollout restart <words>` reaches the agent-host Deployment. `words` are the targets (types and names), `argv` the flags read from FLAG_ROWS."""
+    for word in words:
+        for part in word.split(","):
+            if part.rsplit("/", 1)[-1] == ROLLOUT_NAME:
+                return True
+    if any(ROLLOUT_NAME in value for value in argv.values("filename") + argv.values("kustomize")):
+        return True
+    if ROLLOUT_NAME not in argv.values("namespace"):
+        return False
+    # in the agent-host namespace: a restart that names no target, or takes them from a selector, --all or a manifest, reaches the Deployment too
+    named = any("/" in w for w in words) or len(words) > 1
+    return not named or argv.has("all") or argv.has("selector") or argv.has("filename") or argv.has("kustomize")
+
+
+def rollout_rule(walk, ctx):
+    if ctx.profile != "personal":
+        return None
+    for cmd in walk.cmds:
+        if _base(cmd.words[0]) != "kubectl":
+            continue
+        args = cmd.words[1:]
+        read = normalise([("kubectl", ""), ("kubectl", "rollout")], args)
+        words = read.positional
+        if words[:2] == ["rollout", "restart"]:
+            targets = words[2:]
+        elif read.unknown and "rollout" in args and "restart" in args:
+            targets = [w for w in args if w not in ("rollout", "restart")]  # a flag this table lacks may take the next word: read every word as a target
+        else:
+            continue
+        if _rollout_target(targets, read) or (read.unknown and any(ROLLOUT_NAME in w for w in args)):
+            refusal = Matched(ROLLOUT_MESSAGE, "kubectl rollout restart")
+            refusal.log = {"reason": "rollout restart of agent-host", "command": "kubectl rollout restart"}
+            return refusal
     return None
 
 
@@ -1871,7 +1929,7 @@ def apply_rule(walk, ctx):
     return None
 
 
-RULES = (poll_rule, heredoc_rule, kube_rule, merge_rule, pr_body_rule, issue_body_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, credential_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ end }}apply_rule, door_rule)
+RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, merge_rule, pr_body_rule, issue_body_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, credential_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ end }}apply_rule, door_rule)
 
 
 def refusal(text, ctx):
