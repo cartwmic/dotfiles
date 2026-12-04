@@ -136,16 +136,42 @@ def json_values(text):
         out.append(value)
 
 
+CHILDREN = []  # helper processes now running; check-all kills the ones left when its budget ends, because os._exit would orphan them
+
+
+def run_child(cmd):
+    """Runs a helper and returns (returncode, stdout). A helper past CALL_TIMEOUT is killed (subprocess.TimeoutExpired)."""
+    child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    CHILDREN.append(child)
+    try:
+        out, _ = child.communicate(timeout=CALL_TIMEOUT)
+    except BaseException:
+        child.kill()
+        child.communicate()
+        raise
+    finally:
+        CHILDREN.remove(child)
+    return child.returncode, out
+
+
+def kill_children():
+    for child in list(CHILDREN):
+        try:
+            child.kill()
+        except OSError:
+            pass
+
+
 def gh_list(path):
     gh = os.environ.get("COMMENT_SYNC_GH_BIN") or "gh"
     try:
-        done = subprocess.run([gh, "api", "--paginate", path], capture_output=True, text=True, timeout=CALL_TIMEOUT)
+        code, stdout = run_child([gh, "api", "--paginate", path])
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise Unreadable("gh could not be run: %s" % type(exc).__name__)
-    if done.returncode != 0:
-        raise Unreadable("gh api %s failed (exit %d)" % (path, done.returncode))
+    if code != 0:
+        raise Unreadable("gh api %s failed (exit %d)" % (path, code))
     try:
-        pages = json_values(done.stdout)
+        pages = json_values(stdout)
     except ValueError:
         raise Unreadable("gh api %s did not answer JSON" % path)
     comments = []
@@ -174,7 +200,7 @@ def shartifact_comments(page_id):
     base = os.environ.get("COMMENT_SYNC_SHARTIFACTS_URL") or DEFAULT_SHARTIFACTS
     url = "%s/%s/comments" % (base.rstrip("/"), urllib.parse.quote(page_id, safe=""))
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=min(TIMEOUT_SECONDS, CALL_TIMEOUT)) as response:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=TIMEOUT_SECONDS) as response:
             data = json.loads(response.read())
     except urllib.error.HTTPError as exc:
         exc.close()
@@ -213,13 +239,13 @@ def plane_page_comments(ref):
     """The page as one pseudo-comment, so check and ack need no second path. The page's own JSON comes from plane-page (it holds the sign-in)."""
     project, page_id = PLANE_PAGE_REF.fullmatch(ref).groups()
     try:
-        done = subprocess.run([plane_page_bin(), "get", "--project", project, page_id, "--json"], capture_output=True, text=True, timeout=CALL_TIMEOUT)
+        code, stdout = run_child([plane_page_bin(), "get", "--project", project, page_id, "--json"])
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise Unreadable("plane-page could not be run: %s" % type(exc).__name__)
-    if done.returncode != 0:
-        raise Unreadable("plane-page get %s failed (exit %d)" % (page_id, done.returncode))
+    if code != 0:
+        raise Unreadable("plane-page get %s failed (exit %d)" % (page_id, code))
     try:
-        page = json.loads(done.stdout)
+        page = json.loads(stdout)
     except ValueError:
         raise Unreadable("plane-page get %s did not answer JSON" % page_id)
     return [{"id": page_fingerprint(page), "author": "owner", "at": str(page["updated_at"]), "body": "the page was edited since you last wrote it"}]
@@ -537,6 +563,7 @@ def main(argv=None):
             outcome = "unread" if code == 1 else ("failed" if code == 3 else "clean")
             log(args, started, outcome, seen, unread, "a target could not be checked" if code == 3 else None)
             sys.stdout.flush()
+            kill_children()
             os._exit(code)  # a fetch that ran past the budget is a thread still waiting on its own timeout: do not wait for it
         if getattr(args, "pr", None):
             if not PR_REF.fullmatch(args.pr):

@@ -28,6 +28,8 @@ with open(os.environ["FAKE_CALLS"], "a") as f:
     f.write("gh " + " ".join(sys.argv[1:]) + "\\n")
 if os.environ.get("FAKE_GH_SLOW"):
     time.sleep(float(os.environ["FAKE_GH_SLOW"]))
+    with open(os.environ["FAKE_CALLS"], "a") as f:
+        f.write("gh-finished\\n")
 if sys.argv[1:3] == ["pr", "view"]:
     url = os.environ.get("FAKE_GH_PR_URL")
     if not url:
@@ -178,6 +180,13 @@ class PlanePage(Base):
         self.assertEqual(len(kept), 50)
         self.assertIn("2026-12-03T10:00:59Z", kept[-1])
 
+    def test_ack_with_many_ids_keeps_the_newest_50(self):
+        ids = ",".join("page:2026-12-03T10:%02d:%02dZ:x" % (i // 60, i % 60) for i in range(60))
+        self.assertEqual(self.run_script("ack", "--plane-page", PAGE_REF, "--ids", ids).returncode, 0)
+        kept = json.loads(self.state.read_text())["plane-page:" + PAGE]
+        self.assertEqual(len(kept), 50)
+        self.assertIn("10:00:59Z", kept[-1])
+
     def test_log_rows_hold_counts_and_never_page_text(self):
         self.set_page(page(body="<p>%s</p>" % SECRET))
         self.run_script("check", "--plane-page", PAGE_REF)
@@ -186,6 +195,20 @@ class PlanePage(Base):
 
 
 class Watches(Base):
+    def test_ack_alone_registers_the_target(self):
+        self.run_script("ack", "--pr", PR, "--ids", "issue:1")
+        self.assertIn("pr:" + PR, self.watches.read_text())
+
+    def test_the_plane_page_binary_is_found_on_PATH_when_none_sits_beside_the_script(self):
+        lone = self.dir / "lone"
+        lone.mkdir()
+        (lone / "comment-sync").write_text(SCRIPT.read_text())
+        env = self.env(PATH=str(self.dir) + os.pathsep + os.environ["PATH"])
+        env.pop("COMMENT_SYNC_PLANE_PAGE_BIN")
+        done = subprocess.run([sys.executable, "-I", str(lone / "comment-sync"), "check", "--plane-page", PAGE_REF], capture_output=True, text=True, timeout=60, env=env, cwd=self.work)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("get --project WORK %s --json" % PAGE, self.calls_text(), "the stand-in on PATH answered")
+
     def test_check_ack_and_record_register_the_target_for_the_toplevel(self):
         repo = self.git_repo("feat")
         self.set_gh(issue=[{"id": 1, "user": {"login": "o"}, "created_at": "x", "body": SECRET}])
@@ -262,6 +285,12 @@ class CheckAll(Base):
         self.assertLess(time.monotonic() - started, 4)
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("could not check pr:%s: no answer within 1.0 seconds" % PR, r.stdout)
+
+    def test_a_slow_gh_child_is_killed_at_the_budget_not_left_running(self):
+        self.run_script("watch", "--pr", PR)
+        self.run_script("check-all", "--cwd", str(self.work), "--timeout", "1", FAKE_GH_SLOW="3")
+        time.sleep(3.5)  # past the stand-in's own sleep: a child left running would have written its finish line by now
+        self.assertNotIn("gh-finished", self.calls_text())
 
     def test_only_five_targets_are_checked_newest_first(self):
         for i in range(7):
