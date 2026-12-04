@@ -2353,6 +2353,17 @@ process.env.STEWARD_HOSTNAME = 'omarchy';
 writeJsonl(planeLog, [planeAll(3 * HOUR, part('failed', 9), part('failed', 9)), ...[...Array(8000)].map((_, n) => planeAll(2 * HOUR - n, part('ok', 0), part('ok', 0)))]);
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'old failures far back in a big log do not count');
 fs.rmSync(planeLog, { force: true });
+// contract: a log written by the real plane-sync CLI (REAL_PLANE_LOG, made by the test) is read the way the sync wrote it (`ts`, `command`, `parts.<source>`)
+if (process.env.REAL_PLANE_LOG) {
+  reset();
+  process.env.STEWARD_HOSTNAME = 'omarchy';
+  fs.copyFileSync(process.env.REAL_PLANE_LOG, planeLog);
+  const real = await runAsync(WD, {});
+  neverHealthy('plane-sync log written by the real CLI', real);
+  same([scans()[0].planeSyncFailures, scans()[0].planeSyncStale], [1, 0], 'real plane-sync rows: github counted once, ticktick not');
+  if (!scans()[0].detail.includes('plane-sync github failed 2 times') || scans()[0].detail.includes('ticktick')) fail(`real plane-sync detail: ${scans()[0].detail}`);
+  fs.rmSync(planeLog, { force: true });
+}
 
 // 10. T3 links: any `t3 environment list` link within 5 days of expiry alerts, whatever any link config says (there is none here).
 const envList = (...rows) => fs.writeFileSync(t3EnvListFile, JSON.stringify(rows.map(([environmentId, msAhead, label]) => ({ environmentId, label: label ?? environmentId, expiresAt: new Date(Date.now() + msAhead).toISOString() }))));
@@ -2880,6 +2891,30 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates(self):
         run_harness("watchdog", WATCHDOG)
+
+    def test_watchdog_reads_the_rows_the_real_plane_sync_cli_writes(self):
+        """Contract: two real `plane-sync all` runs whose github fetch fails give rows the watchdog counts as one failing source (a hand-built row could hide a ts/utc or parts mismatch)."""
+        import os
+        from unittest import mock
+
+        sys.path.insert(0, str(REPO / "tests/plane-sync"))
+        from support import Env  # noqa: E402
+
+        e = Env()
+        try:
+            failing = e.dir / "gh-fails"
+            failing.write_text("#!/bin/sh\necho 'HTTP 500' >&2\nexit 1\n")
+            failing.chmod(0o755)
+            for _ in range(2):
+                e.run("all", "--sources", "github", PLANE_SYNC_GH_BIN=str(failing))
+            rows = e.lines()
+            self.assertEqual(len(rows), 2, rows)
+            self.assertEqual([r["parts"]["github"]["consecutive_failures"] for r in rows], [1, 2])
+            self.assertIn("ts", rows[-1])
+            with mock.patch.dict(os.environ, {"REAL_PLANE_LOG": str(e.log)}):
+                run_harness("watchdog", WATCHDOG)
+        finally:
+            e.close()
 
     def test_watchdog_hardcodes_no_decision_model(self):
         # The triage helper picks its own model (agent-check's default); the workflow names none and gives no --model.
