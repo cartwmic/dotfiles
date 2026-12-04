@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ci-main-status: is main green, red, or untested? Read before every merge.
 
-usage: ci-main-status [--tip | --merge-gate] REPO     (dotfiles, loop-engine, agent-kit, coordinator, homelab, amazon-itemizer, alert-steward, storycraft, retro, eval-cases, budget-steward)
+usage: ci-main-status [--tip | --merge-gate] REPO     (dotfiles, loop-engine, agent-kit, coordinator, homelab, amazon-itemizer, alert-steward, retro, eval-cases, budget-steward)
        ci-main-status [--tip | --merge-gate] --all
        ci-main-status --merge-gate REPO --pr N         (the fix for a red main, below; for eval-cases and budget-steward the PR being merged, below)
        ci-main-status [--merge-gate] OWNER/REPO [--pr N]   (any other GitHub repo: its default branch's required checks)
@@ -55,7 +55,7 @@ reason goes to stderr. A red verdict that is not a GitHub run (the coordinator's
   Every repo: PR N passes when it is tied to the red AND its own full-suite run on its exact head tree succeeded.
   Tied: the PR carries a link line naming the red commit's full 40-digit sha, the same line that handles a hidden red (below):
   `Handles: <sha>` or git's "This reverts commit <sha>", in a commit message of the PR, or in the PR description for a repo that squashes
-  from the PR body (storycraft), the place the squash merge will carry it to main. One line for each red the rule passes; a short sha does not
+  from the PR body (loop-engine), the place the squash merge will carry it to main. One line for each red the rule passes; a short sha does not
   count. A repo whose row has `handles_labels` (dotfiles: `flaky test`, `bug`) ties a `Handles:` line only when the same message also names an issue
   (`#N`) of the repo whose body holds that red's full sha and that carries one of those labels, so every red cleared by hand has an issue on record that
   names it; a revert line needs none, nor a red the pin-fix rule passes (it is judged before this one), nor a link already on main. A green run
@@ -161,7 +161,7 @@ that is private answers 404 to no token: that is an unreadable state (exit 1), n
   evidence ({"gitea_status": state or null, "kgate_job": id or null}) and detail (the verdict line, token scrubbed). The token is never
   written. The GitHub paths leave their record through the gh wrapper; this path makes no gh call, so it writes its own.
 
-Every table repo's full name (the "github" field of its row: cartwmic/dotfiles, cartwmic/coordinator, StoryCraftTW/storycraft, ...,
+Every table repo's full name (the "github" field of its row: cartwmic/dotfiles, cartwmic/coordinator, cartwmic/loop-engine, ...,
 matched without regard to case) is its table entry: it gets the same verdict as the short name, including --merge-gate, --pr,
 --tip and plain status. So `--merge-gate cartwmic/dotfiles` and `--merge-gate dotfiles` read the same CI run and say the same
 thing. (Once the full name took the any-repo path below and read only GitHub's required checks; dotfiles requires only "tests", so
@@ -260,7 +260,7 @@ Where the line lands: the gate asks GitHub (one `gh api repos/OWNER/REPO` read a
 PR_BODY: the line goes in the PR description. COMMIT_MESSAGES: in a commit message of the fix PR. BLANK: a squash commit carries neither, so no line
 can reach main; a fix that needs one (every fix by the named-red rule) is refused with that reason, and the gate prints one "squash-source:" line saying so.
 When the setting cannot be read (a token that cannot write contents does not see it, or the call fails) the gate prints one "squash-source:" line saying so and
-uses the fixed value in the repo's row: `squash_body` ("the PR body": storycraft, loop-engine) or, without it, the commit messages. Every call that needs a link place logs what it used as "squash_source" (null when none was needed): PR_BODY, COMMIT_MESSAGES, BLANK or "fixed:<the row's value>". A plain merge commit also works: the script reads every commit that reaches main, the branch commits a merge brings in included, so the
+uses the fixed value in the repo's row: `squash_body` ("the PR body": loop-engine) or, without it, the commit messages. Every call that needs a link place logs what it used as "squash_source" (null when none was needed): PR_BODY, COMMIT_MESSAGES, BLANK or "fixed:<the row's value>". A plain merge commit also works: the script reads every commit that reaches main, the branch commits a merge brings in included, so the
 line in any of them (or in the merge commit's own message) counts. The coordinator's journal path is not part of
 this rule. A merge driver that passes its own --body must carry the line.
 If the fix merged without the line, do not rerun the old run (the old tree still fails): put the line in the squash message of a later small
@@ -347,14 +347,12 @@ REPOS = {
     "homelab": None,
     "amazon-itemizer": None,
     "alert-steward": {"github": "cartwmic/alert-steward", "workflow": "image.yml", "since": "9b95071dd212360423d2085b1f21098e9612957a"},   # 2026-11-23
-    "storycraft": {"github": "StoryCraftTW/storycraft", "workflow": "ci.yml", "since": "8e81a25fdc1a5c876154ff1294f8dfdf45dec903",   # 2026-11-23
-                  "squash_body": "the PR body"},
     "retro": {"github": "cartwmic/retro", "workflow": "unit.yml", "since": "2c7f2818121de5513b169f1e3d89fc87de689553"},   # 2026-11-22
     "budget-steward": {"gitea": "cartwmic/budget-steward", "kgate": "budget-steward"},   # on the homelab Gitea: no CI runner; gated on Gitea status or a full-suite kgate run
     "eval-cases": {"github": "cartwmic/eval-cases", "no_ci": True},   # private, no CI, no required checks possible: gated on review verify + pr-body-check
 }
 # budget-steward is not in ORDER: --all must not fail on a machine that cannot reach Gitea (the work Mac, a pod with no token).
-ORDER = ["dotfiles", "loop-engine", "agent-kit", "coordinator", "homelab", "amazon-itemizer", "alert-steward", "storycraft", "retro", "eval-cases"]
+ORDER = ["dotfiles", "loop-engine", "agent-kit", "coordinator", "homelab", "amazon-itemizer", "alert-steward", "retro", "eval-cases"]
 JOURNAL = Path(os.environ.get("CI_MAIN_STATUS_JOURNAL")
                or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "coordinator-ci/main-journeys.jsonl")
 LOCK = Path(os.environ.get("CI_MAIN_STATUS_LOCK") or "/tmp/coordinator-main-journeys.lock.d")
@@ -2849,7 +2847,7 @@ def main(argv):
     else:
         if owner_ask is not None:
             owner_refused(owner_ask, None, "usage: --owner-approved ASK goes with --merge-gate OWNER/REPO --pr N and nothing else")
-        print(__doc__.split("\n\n")[0] + "\n\nusage: ci-main-status [--tip | --merge-gate] REPO | [--tip | --merge-gate] --all | --merge-gate REPO --pr N | [--merge-gate] OWNER/REPO [--pr N] | --threads REPO PR  (REPO: dotfiles, loop-engine, agent-kit, coordinator, homelab, amazon-itemizer, alert-steward, storycraft, retro, eval-cases, budget-steward)", file=sys.stderr)
+        print(__doc__.split("\n\n")[0] + "\n\nusage: ci-main-status [--tip | --merge-gate] REPO | [--tip | --merge-gate] --all | --merge-gate REPO --pr N | [--merge-gate] OWNER/REPO [--pr N] | --threads REPO PR  (REPO: dotfiles, loop-engine, agent-kit, coordinator, homelab, amazon-itemizer, alert-steward, retro, eval-cases, budget-steward)", file=sys.stderr)
         return 1
     waiver = None
     if owner_ask is not None:

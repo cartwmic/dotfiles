@@ -780,7 +780,7 @@ class HiddenRed(base.Fixture):
         self.assertIn("coordinator: GREEN", out)   # the journal repo is judged from the journal, as before
         self.assertNotIn("cartwmic/coordinator", {l["repo"] for l in self.log_lines()})
         self.assertEqual({l["repo"] for l in self.log_lines()}, {"cartwmic/dotfiles", "cartwmic/loop-engine", "cartwmic/agent-kit", "cartwmic/alert-steward",
-                                                                "StoryCraftTW/storycraft", "cartwmic/retro"})
+                                                                "cartwmic/retro"})
 
     def test_the_since_table_gives_every_gated_workflow_repo_a_full_sha_and_the_journal_none(self):
         gate = base.PinFixCopiesMatchTheirSources.load("gate_since_under_test", "dot_local/bin/executable_ci-main-status")

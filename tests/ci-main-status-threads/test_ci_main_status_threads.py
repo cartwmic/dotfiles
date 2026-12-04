@@ -146,8 +146,8 @@ class Threads(unittest.TestCase):
         self.assertIn("malformed", out)
 
     def test_a_table_name_and_a_bare_name_name_their_repo_and_the_read_is_urgent_and_named(self):
-        rc, out = self.run_threads({"": page([])}, "storycraft", "5")
-        self.assertEqual((rc, out.split(":")[0]), (0, "StoryCraftTW/storycraft#5"))
+        rc, out = self.run_threads({"": page([])}, "loop-engine", "5")
+        self.assertEqual((rc, out.split(":")[0]), (0, "cartwmic/loop-engine#5"))
         rc, out = self.run_threads({"": page([])}, "other", "5")
         self.assertEqual((rc, out.split(":")[0]), (0, "cartwmic/other#5"))
         for call in self.calls():
