@@ -235,6 +235,20 @@ class Plane:
     def get_issue(self, project_id, issue_id):
         return self.request("GET", self.project_path(project_id, "issues/%s/" % quote(issue_id)))
 
+    def find_by_external(self, project_id, source, external_id):
+        """The item with this external source and id, archived ones included (the list hides them, this lookup does not: Plane CE 1.5.1 answers the item with
+        `archived_at` set, probed 2026-12-04), or None when there is none (404). One GET; never writes."""
+        query = urllib.parse.urlencode({"external_source": source, "external_id": external_id})
+        try:
+            found = self.request("GET", self.project_path(project_id, "issues/?%s" % query))
+        except Failure as exc:
+            if exc.status == 404:
+                return None
+            raise
+        if isinstance(found, dict) and "results" in found:
+            found = next((i for i in found["results"] if (i.get("external_source"), i.get("external_id")) == (source, external_id)), None)
+        return found if isinstance(found, dict) and found.get("id") else None
+
     # -- writes ------------------------------------------------------------------------------------------------------------------------------------------
 
     def create_issue(self, project_id, payload):

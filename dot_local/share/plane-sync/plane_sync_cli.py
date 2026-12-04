@@ -233,6 +233,24 @@ class CheckResult:
         return "partial-fetch" if self.cannot_prove else "ok"
 
 
+MAX_ARCHIVE_LOOKUPS = 50   # one GET each, inside the 40 requests a minute pace: a first import with hundreds missing is not walked item by item
+
+
+def archived_mirrors(plane, project, acts):
+    """The keys of the `create` acts (open upstream, no mirror in the list) whose mirror Plane has, archived: the list hides an archived item, a lookup by external id
+    does not. A standalone check has no sync pass to say so (the sync's own 409 does that inside `all`). Read only. A failed lookup leaves the key a missing_open, which is
+    the safe reading; at most MAX_ARCHIVE_LOOKUPS are made, so a larger gap stays missing_open for the rest."""
+    found = set()
+    for act in [a for a in acts if a.kind == "create"][:MAX_ARCHIVE_LOOKUPS]:
+        try:
+            item = plane.find_by_external(project.id, act.key[0], act.key[1])
+        except Failure:
+            continue
+        if item and item.get("archived_at"):
+            found.add(act.key)
+    return found
+
+
 def run_check(sources, plane, started_at=None, seen=None, hidden=None, budget_stopped=(), excluded=None):
     result = CheckResult()
     started_at = started_at or runlog.utc_now()   # taken before any fetch, so an item created while this check reads is not mistaken for drift
@@ -250,6 +268,7 @@ def run_check(sources, plane, started_at=None, seen=None, hidden=None, budget_st
             scope = adapter.fetch()
             items = plane.issues(project.id)
             acts, hidden_listed = build_plan(adapter, scope, items, project, counts)
+            archived = archived_mirrors(plane, project, acts) if name not in seen else set()
         except NotConfigured:
             result.skipped.append("%s:not-configured" % name)
             continue
@@ -271,7 +290,7 @@ def run_check(sources, plane, started_at=None, seen=None, hidden=None, budget_st
         result.covered.append(name)
         result.skipped.extend(scope.skipped)
         classify(acts, hidden_listed, result.classes, seen.get(name), started_at,
-                 hidden.get(name, ()), name in budget_stopped)
+                 set(hidden.get(name, ())) | archived, name in budget_stopped)
     if result.classes.counts["pending_sync"] and not result.cannot_prove:
         result.cannot_prove = "sync-budget"
     if result.cannot_prove and not result.error_class:

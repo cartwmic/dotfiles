@@ -118,6 +118,11 @@ class FakePlane:
         if tail == ["issues"]:
             if method == "POST":
                 return self.create(project, body)
+            if query.get("external_id"):
+                # Plane CE 1.5.1 (probed 2026-12-04): the one item with this external source and id, archived ones included (`archived_at` set), else 404.
+                found = next((i for i in project.issues if i.get("external_source") == (query.get("external_source") or [None])[0]
+                              and i.get("external_id") == query["external_id"][0]), None)
+                return (200, found) if found else (404, {"error": "The requested resource does not exist."})
             return self.listing(project, query)
         if len(tail) >= 2 and tail[0] == "issues":
             issue = next((i for i in project.issues if i["id"] == tail[1]), None)

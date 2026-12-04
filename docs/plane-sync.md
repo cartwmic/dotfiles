@@ -62,7 +62,7 @@ Pass order is fixed: fetch, resolve the missing, update, create last, so no item
 
 ## Cost
 
-- One paged `/issues/` read per Plane project (100 a page), zero per-item reads, zero `/links/` reads. `/links/` is written once, at create.
+- One paged `/issues/` read per Plane project (100 a page), zero per-item reads, zero `/links/` reads. A standalone `check` adds one GET by external id per missing item (at most 50), to tell an archived mirror from a missing one. `/links/` is written once, at create.
 - GitHub: GraphQL pages are pinned (repos 50, issues 100, labels 50) so a query stays under the 500,000-node cap. The query text is inlined with cursors, so argv is exactly `gh api graphql -f query=...` and the gh wrapper counts it as a read. Wrapper exit 75 (budget spent) is an incomplete fetch.
 - Plane: paced to 40 requests a minute (burst 10) of the 60 it allows. A 429 waits for `Retry-After`, else for `X-RateLimit-Reset`; a second 429 ends the pass as `rate-limited`.
 - One run stops at 600 s of sync work (`PLANE_SYNC_BUDGET_S`) and 780 s in all (`PLANE_SYNC_RUN_DEADLINE_S`); systemd ends it at 840 s. A source that starts with no budget left is `skipped-budget`.
@@ -77,7 +77,7 @@ Grant #30 item 1 only. The program can read GitHub (`gh api`, REST GET paths and
 
 | Class | Meaning | Fails check |
 |---|---|---|
-| `missing_open` | open upstream, no mirror | yes |
+| `missing_open` | open upstream, no mirror (and none archived: a standalone check looks the key up) | yes |
 | `stale` | a mirror whose hash moved, or a transfer not yet re-keyed | yes |
 | `plane_done_upstream_open` | the owner closed it in Plane | no |
 | `plane_hidden` | the owner archived or deleted it; Plane hides it | no |
@@ -140,7 +140,7 @@ A failed run exits 1, so the unit goes to `failed` state (`systemctl --user --fa
 
 ## Known gaps
 
-- A standalone `plane-sync check` cannot tell an item the owner archived (hidden by the Plane list) from one that is missing; it reports it as `missing_open`. Inside `all` the sync's own `409` on the create tells them apart and the check is told. Probed 2026-12-04 against the live Plane CE (read-only GETs, TT and GH projects): `GET .../projects/<id>/archived-issues/` and the Plane MCP's `workitem list_archived` answer `404`; the issue list silently ignores `?archived=true`, `?archived_at__isnull=false` and `?is_archived=true` (the same open items come back, `archived_at` null); a `pql` filter (`isArchived = true`) is refused with "PQL and structured filters are not supported on this Plane edition". No read-only archived filter exists on this edition, so the check keeps reporting `missing_open` and a new request path was not added (every Plane call stays inside `Plane.request`, pinned by `tests/plane-sync/test_read_only.py`). Re-probe after a Plane upgrade; the check never writes either way.
+- A standalone `plane-sync check` tells an archived mirror from a missing one with a read-only lookup by external id. Probed 2026-12-04 against the live Plane CE (a throwaway item in the AGENT project, archived through the web app, deleted afterwards): the list (`issues/`) omits the archived item, `GET issues/<id>/` answers `404`, but `GET issues/?external_source=<s>&external_id=<id>` answers the single item with `archived_at` set (`200`), and `404` for a key that does not exist. For every `create` act (open upstream, no mirror in the list) the check makes that one GET (`Plane.find_by_external`, through `Plane.request`, so pacing, the budget and the read-only pin hold) and reports an archived hit as `plane_hidden`, not `missing_open`. At most 50 lookups a check (`MAX_ARCHIVE_LOOKUPS`); the rest stay `missing_open`, and so does a key whose lookup failed. Inside `all` the sync's own `409` on the create tells them apart and the check is told, so it makes no lookups. Not probed: a mirror Plane deleted but whose key it still blocks; the lookup may answer `404`, which reads as `missing_open`. Still no archived list: `archived-issues/` and the Plane MCP's `workitem list_archived` answer `404`, `?archived=true`, `?archived_at__isnull=false` and `?is_archived=true` are ignored, and a `pql` filter is refused on this edition. The check never writes. Re-probe after a Plane upgrade.
 - When Plane hides an archived mirror, the create for its key is refused by Plane each run (a rejected `POST`, no change). It costs one request.
 - A Done item whose issue is transferred between two in-scope repos while still open upstream appears as a new key and gets a new open mirror (one lookup per Done item per run would cost too much).
 - `plane-sync ticktick --probe` ran against the live TickTick Open API on 2026-12-04 (22:03Z): `project` and `project/{id}/data` answered, the Inbox was reachable, 2 projects and 9 undone tasks were read, statuses `[0]`, timestamp fields `createdTime` and `modifiedTime`. That matches the fixtures, so none were changed. The probe sees only undone tasks, so a completed task (status 2), a cancelled one (-1) and `completedTime` are still fixture-tested only.
