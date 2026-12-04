@@ -2843,7 +2843,7 @@ class AnyRepo(AnyRepoFixture):
         # moment after a push, and a job that waits on another may have no check run yet.
         head = self.no_required_checks_pr()
         self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
-        self.workflow_runs = {self.any_repo: {head: [{"id": 1, "workflow_id": 10, "name": "ci", "status": "in_progress", "conclusion": None,
+        self.workflow_runs = {self.any_repo: {head: [{"id": 1, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "in_progress", "conclusion": None,
                                                       "created_at": "2026-11-18T10:00:00Z"}]}}
         rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
         self.assertEqual(rc, 2, out)
@@ -2912,7 +2912,7 @@ class AnyRepo(AnyRepoFixture):
         self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
         for conclusion in ("failure", "startup_failure", "timed_out", "cancelled"):
             with self.subTest(conclusion):
-                self.workflow_runs = {self.any_repo: {head: [{"id": 1, "workflow_id": 10, "name": "ci", "status": "completed",
+                self.workflow_runs = {self.any_repo: {head: [{"id": 1, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed",
                                                               "conclusion": conclusion,
                                                               "created_at": "2026-11-18T10:00:00Z"}]}}
                 rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
@@ -2924,7 +2924,7 @@ class AnyRepo(AnyRepoFixture):
         # A fork pull request whose workflows wait for approval: action_required is a pending item, not a pass.
         head = self.no_required_checks_pr()
         self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
-        self.workflow_runs = {self.any_repo: {head: [{"id": 1, "workflow_id": 10, "name": "ci", "status": "completed",
+        self.workflow_runs = {self.any_repo: {head: [{"id": 1, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed",
                                                       "conclusion": "action_required",
                                                       "created_at": "2026-11-18T10:00:00Z"}]}}
         rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
@@ -2939,21 +2939,21 @@ class AnyRepo(AnyRepoFixture):
         head = self.no_required_checks_pr()
         self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
         self.workflow_runs = {self.any_repo: {head: [
-            {"id": 1, "workflow_id": 10, "name": "ci", "status": "completed", "conclusion": "cancelled", "created_at": "2026-11-18T10:00:00Z"},
-            {"id": 2, "workflow_id": 10, "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:05:00Z"}]}}
+            {"id": 1, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed", "conclusion": "cancelled", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 2, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:05:00Z"}]}}
         rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
         self.assertEqual(rc, 0, out)
         self.assertIn("GREEN", out)
         self.workflow_runs = {self.any_repo: {head: [
-            {"id": 1, "workflow_id": 10, "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:00Z"},
-            {"id": 2, "workflow_id": 10, "name": "ci", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:05:00Z"}]}}
+            {"id": 1, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 2, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:05:00Z"}]}}
         rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
         self.assertEqual(rc, 1, out)
         self.assertIn("ci (failure)", out)
         # a tie on created_at is broken by id: run 4 is the newest, and it passed
         self.workflow_runs = {self.any_repo: {head: [
-            {"id": 3, "workflow_id": 10, "name": "ci", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:05:00Z"},
-            {"id": 4, "workflow_id": 10, "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:05:00Z"}]}}
+            {"id": 3, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:05:00Z"},
+            {"id": 4, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:05:00Z"}]}}
         rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
         self.assertEqual(rc, 0, out)
 
@@ -2962,11 +2962,27 @@ class AnyRepo(AnyRepoFixture):
         head = self.no_required_checks_pr()
         self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
         self.workflow_runs = {self.any_repo: {head: [
-            {"id": 1, "workflow_id": 10, "name": "CI", "status": "completed", "conclusion": "startup_failure", "created_at": "2026-11-18T10:00:00Z"},
-            {"id": 2, "workflow_id": 11, "name": "CI", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:01Z"}]}}
+            {"id": 1, "workflow_id": 10, "event": "pull_request", "name": "CI", "status": "completed", "conclusion": "startup_failure", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 2, "workflow_id": 11, "event": "pull_request", "name": "CI", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:01Z"}]}}
         rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
         self.assertEqual(rc, 1, out)
         self.assertIn("CI (startup_failure)", out)
+
+    def test_failed_push_run_is_not_hidden_by_a_passing_pull_request_run(self):
+        # One workflow on: [push, pull_request] leaves two runs on the head. The newer run of the other event never hides
+        # the failed one (GitHub shows it red on the PR), even when both runs' check runs carry the same name.
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("test", "success", rid=2), self.check_row("test", "failure", rid=1)]}}
+        self.workflow_runs = {self.any_repo: {head: [
+            {"id": 1, "workflow_id": 10, "event": "push", "name": "ci", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 2, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:01Z"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ci (failure)", out)
+        # both events passing is green
+        self.workflow_runs[self.any_repo][head][0]["conclusion"] = "success"
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 0, out)
 
     def test_workflow_runs_are_read_page_by_page(self):
         # The last page holds the failed run: a read that stopped at the first page would call this green.
@@ -2974,9 +2990,9 @@ class AnyRepo(AnyRepoFixture):
         self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
         self.workflow_runs_per_page = 2
         self.workflow_runs = {self.any_repo: {head: [
-            {"id": 1, "workflow_id": 10, "name": "a", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:00Z"},
-            {"id": 2, "workflow_id": 11, "name": "b", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:00Z"},
-            {"id": 3, "workflow_id": 12, "name": "c", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:00:00Z"}]}}
+            {"id": 1, "workflow_id": 10, "event": "pull_request", "name": "a", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 2, "workflow_id": 11, "event": "pull_request", "name": "b", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 3, "workflow_id": 12, "event": "pull_request", "name": "c", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:00:00Z"}]}}
         rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
         self.assertEqual(rc, 1, out)
         self.assertIn("c (failure)", out)

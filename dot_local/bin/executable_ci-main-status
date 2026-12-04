@@ -199,7 +199,7 @@ and verdicts (success, skipped and neutral pass, as GitHub's merge box passes th
 decides), and at least one must have succeeded: any failed one is RED, 1; any pending one, or a workflow run on
 the head that has not finished (CI registers checks a moment after a push), is UNTESTED, 2. So is a workflow run
 on the head that finished without passing and left no check run behind (a broken workflow file, a fork pull
-request waiting for approval): the newest run per workflow decides. The one status named by the setting
+request waiting for approval): the newest run per workflow and trigger event decides, so a failed push run is not hidden by a passing pull_request run. The one status named by the setting
 CI_MAIN_STATUS_HUMAN_REVIEW_GATE (the human-review status) is judged on its own: it may be pending, never
 failing, and it never counts as the passing check; with no setting, any pending status is UNTESTED and stops
 the gate. A head with no passing check at all is "nothing to verify" and exits 1
@@ -706,7 +706,7 @@ def own_checks_verdict(repo, pr, sha, where, why, waiver):
     commit status reported on the head is judged with the same readers and verdicts the required checks get, and at least one
     must have detail exactly "success". The status named by CI_MAIN_STATUS_HUMAN_REVIEW_GATE is judged on its own: pending is
     allowed, failing is RED, and it never counts as the passing check; with the setting unset or empty, no status may stay
-    pending. Each workflow on the head (by workflow_id, not by name) is judged by its newest run there (created_at, ties by id): an unfinished run is pending
+    pending. Each workflow on the head (by workflow_id and trigger event, not by name: a failed push run is not hidden by a passing pull_request run) is judged by its newest run there (created_at, ties by id): an unfinished run is pending
     (CI registers checks a moment after a push), so is action_required (a fork pull request waiting for approval), and any
     other finished conclusion but success, skipped or neutral is RED, even when it left no check run (a broken workflow file).
     A head with no passing check at all is "nothing to verify", the one verdict a waiver waives (`why` is the
@@ -717,8 +717,9 @@ def own_checks_verdict(repo, pr, sha, where, why, waiver):
         # The workflow runs are read first: a workflow that finishes between the reads cannot hide a missing check.
         newest = {}
         for r in workflow_runs_on(repo, sha):
-            if r["workflow_id"] not in newest or (r["created_at"], r["id"]) > newest[r["workflow_id"]][0]:
-                newest[r["workflow_id"]] = ((r["created_at"], r["id"]), r)
+            key = (r["workflow_id"], r["event"])
+            if key not in newest or (r["created_at"], r["id"]) > newest[key][0]:
+                newest[key] = ((r["created_at"], r["id"]), r)
         wf_failed, wf_pending = [], []
         for _, r in newest.values():
             name = r["name"]
