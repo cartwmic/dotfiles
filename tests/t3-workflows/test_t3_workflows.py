@@ -1159,6 +1159,18 @@ setCs('clean');
 process.env.MERGE_GATE_COMMENT_SYNC_BIN = '/nonexistent/comment-sync';
 await blockedWith('a missing comment-sync', 'blocked: comment-sync-failed');
 process.env.MERGE_GATE_COMMENT_SYNC_BIN = csBin;
+// a closeout `change` published on shartifacts: an unread owner comment on it blocks the merge even when the PR has none; unreadable blocks; clean merges
+const closeoutBin = (answer) => fakeBin(`cs-closeout-${answer}`, `echo "$*" >> '${csCallsFile}'\ncase "$*" in "check --shartifact closeout77") ${answer};; esac\nexit 0`);
+process.env.MERGE_GATE_COMMENT_SYNC_BIN = closeoutBin('echo "comment-sync: 1 unread comment(s) on shartifact:closeout77"; exit 1');
+await blockedWith('an unread owner comment on the closeout shartifact', 'blocked: comments-unread', {}, { closeoutShartifactId: 'closeout77' });
+process.env.MERGE_GATE_COMMENT_SYNC_BIN = closeoutBin('exit 3');
+await blockedWith('an unreadable closeout shartifact', 'blocked: comment-sync-failed', {}, { closeoutShartifactId: 'closeout77' });
+process.env.MERGE_GATE_COMMENT_SYNC_BIN = closeoutBin('exit 1');
+same((await gate({}, {})).outcome, 'merged', 'a record with no closeout id does not check one');
+process.env.MERGE_GATE_COMMENT_SYNC_BIN = csBin;
+fs.writeFileSync(csCallsFile, '');
+same((await gate({}, { closeoutShartifactId: 'closeout77' })).outcome, 'merged', 'a clean closeout shartifact merges');
+if (!csCalls().includes('check --shartifact closeout77')) fail(`the closeout was not checked: ${JSON.stringify(csCalls())}`);
 if (!csCalls().some((c) => c === 'check --pr o/r#7')) fail(`comment-sync check was not run on the PR: ${JSON.stringify(csCalls())}`);
 console.log(JSON.stringify({ ok: true }));
 });
