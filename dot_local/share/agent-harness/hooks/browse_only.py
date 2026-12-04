@@ -276,6 +276,14 @@ _WRITE_MARKERS = re.compile(
     r"|\b(?:writeFileSync|appendFileSync|writeFile|appendFile|rmSync|unlinkSync|renameSync|truncateSync|rmdirSync)\b"
     r"|\bFile\.(?:write|delete|unlink|rename|truncate)\b")
 
+# The subset of the write markers that removes or moves a path: these judge a folder named in the
+# code or its arguments like rm and mv do (live files and the folders above them).
+_REMOVE_MARKERS = re.compile(
+    r"\bshutil\.(?:rmtree|move)\b"
+    r"|\bos\.(?:remove|unlink|rename|replace|rmdir|removedirs)\b"
+    r"|\bunlink\s*\(|\b(?:rmSync|unlinkSync|renameSync|rmdirSync)\b"
+    r"|\bFile\.(?:delete|unlink|rename)\b")
+
 _ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
 _SHELL_C_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
 
@@ -419,6 +427,18 @@ def _live_text_hits(text, home):
                 hits.append(full)
     if LIVE_HOOKS_DIR in text and re.search(r"browse_only[\w.-]*\.py", text):
         hits.append(LIVE_HOOKS_DIR + "/browse_only*.py")
+    return hits
+
+
+def _protected_text_hits(text, home):
+    """Folders above a live file (not the live files themselves) that code names whole, in the
+    spellings code uses: '/Users/x/.claude', "~/.cursor/", "$HOME/.codex"."""
+    hits = []
+    for rel in sorted(_PROTECTED_DIRS):
+        for prefix in (home + "/", "~/", "$HOME/", "${HOME}/"):
+            m = re.search(re.escape(prefix + rel) + r"/?(?=[\x22\x27\s)\],;}]|$)", text, re.IGNORECASE)
+            if m:
+                hits.append(m.group(0))
     return hits
 
 
@@ -828,6 +848,11 @@ def _check_tamper(exe, args, codes, home, cwd=None):
             if _tamper_hit(a, home, cwd):
                 return _refuse("tamper", a)
     elif exe in ("mv", "cp", "install", "rsync", "ln"):
+        if exe == "ln" and len(positional) == 1:
+            # one operand: the link lands in the current directory under the source's name
+            name = positional[0].rstrip("/").rsplit("/", 1)[-1]
+            if name and _live_hit(name, home, cwd):
+                return _refuse("tamper", positional[0])
         if len(positional) >= 2:
             *sources, dest = positional
             if exe == "mv":
@@ -845,7 +870,10 @@ def _check_tamper(exe, args, codes, home, cwd=None):
             if a.startswith("of=") and _live_hit(a[3:], home, cwd):
                 return _refuse("tamper", a)
     elif exe == "sed":
-        in_place = any(a == "-i" or a.startswith("-i.") or a.startswith("--in-place") for a in args)
+        # -i, -i.bak, --in-place, and -i inside a cluster of short flags (-Ei, -ni, -ie)
+        in_place = any(a.startswith("--in-place") or (a.startswith("-") and not a.startswith("--")
+                                                       and "i" in a[1:] and " " not in a)
+                       for a in args)
         if in_place:
             for a in positional:
                 if _live_hit(a, home, cwd):
@@ -860,14 +888,20 @@ def _check_tamper(exe, args, codes, home, cwd=None):
             if _live_hit(a, home, cwd):
                 return _refuse("tamper", a)
     if exe in INTERPRETERS and codes and any(_WRITE_MARKERS.search(c) for c in codes):
-        # a live path named only in the interpreter's argv, while its code writes or deletes
+        # a live path named only in the interpreter's argv, while its code writes or deletes: code
+        # that removes or moves judges it like rm (folders above a live file count)
+        judge = _tamper_hit if any(_REMOVE_MARKERS.search(c) for c in codes) else _live_hit
         for a in positional:
-            if _live_hit(a, home, cwd):
+            if judge(a, home, cwd):
                 return _refuse("tamper", a)
     for code in codes:
         hits = _live_text_hits(code, home)
         if hits and _WRITE_MARKERS.search(code):
             return _refuse("tamper", hits[0])
+        if _REMOVE_MARKERS.search(code):
+            folders = _protected_text_hits(code, home)
+            if folders:
+                return _refuse("tamper", folders[0])
     return None
 
 

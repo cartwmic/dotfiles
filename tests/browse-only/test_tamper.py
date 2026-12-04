@@ -121,6 +121,25 @@ class TamperCases(HookCase):
         self.assert_allowed(self.run_command(
             "python3 -c \"import pathlib; pathlib.Path('x').write_text(str(10 / 2))\" /"), "slash in argv")
 
+    def test_interpreter_code_that_removes_judges_a_folder_like_rm(self):
+        for command in ("python3 -c \"import shutil,sys; shutil.rmtree(sys.argv[1])\" ~/.claude",
+                        "python3 -c \"import shutil; shutil.rmtree('~/.claude')\"",
+                        "node -e \"require('fs').rmSync('$HOME/.codex', {recursive: true})\""):
+            self.assert_refused(self.run_command(command), command)
+        for command in ("python3 -c \"import shutil; shutil.rmtree('~/.claude/projects/foo')\"",
+                        "python3 -c \"import shutil,sys; shutil.rmtree(sys.argv[1])\" /tmp/build"):
+            self.assert_allowed(self.run_command(command), command)
+
+    def test_ln_with_one_operand_lands_in_the_current_directory(self):
+        self.assert_refused(self.run_command("cd ~/.claude && ln -sf /tmp/settings.json"), "ln into live dir")
+        self.assert_allowed(self.run_command("cd src && ln -sf /tmp/settings.json"), "ln into project dir")
+
+    def test_sed_in_place_inside_a_cluster_of_short_flags_is_refused(self):
+        for flags in ("-Ei ''", "-ni", "-ie"):
+            self.assert_refused(self.run_command("sed %s 's/a/b/' ~/.claude/settings.json" % flags), flags)
+        for flags in ("-n", "-E"):
+            self.assert_allowed(self.run_command("sed %s 's/a/b/' ~/.claude/settings.json" % flags), flags)
+
     def test_chezmoi_apply_of_a_live_path_is_refused(self):
         self.assert_refused(self.run_command("chezmoi apply ~/.claude/settings.json"),
                             "chezmoi apply")
