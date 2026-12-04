@@ -360,6 +360,8 @@ class CoordinatorAbsent(Gate):
         result = self.run_shim("--body-file", self.body_file("Plane: AGENT-12\nProof: %s\n" % token), "--claims-out", str(self.dir / "o2.md"))
         self.assertEqual(result.returncode, 1)
         self.assertIn("claim token", result.stderr)
+        self.assertIn("Write the evidence in plain text", result.stderr)
+        self.assertNotIn("git/coordinator", result.stderr, "the refusal no longer sends the writer to restore the legacy checkout")
         self.assertFalse((self.dir / "o2.md").exists())
 
     def test_an_explicit_coordinator_repo_is_not_read_on_personal(self):
