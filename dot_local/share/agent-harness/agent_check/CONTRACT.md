@@ -120,6 +120,9 @@ The Pi extension logs a hook that could not run (missing binary, timeout, odd ex
 - The turn key is per run (`change:<name>`, `merge-gate:<prUrl>`), because refuse-once is keyed on session, rule and turn key.
 - Both log one row per check to `workflows.jsonl` (the stage log for change, `action: "check-intent"` for merge-gate): the outcome, a short detail and the duration. Never the owner's text.
 
+## Removing a synthetic row (`scripts/strip-agent-check-row.py`)
+The action log is append-only, so one test row left in it (the triage row `f19fbb6e6112`) skews every rate. `python3 scripts/strip-agent-check-row.py --id <action_id> [--log PATH] [--dry-run]` (repo-only, never deployed) refuses unless exactly one row matches, backs the log up to `agent-check.jsonl.bak-<utc>`, rewrites the other rows byte for byte, copies any row appended meanwhile, and swaps the file with `os.replace`. It records the removal in `<state>/agent-check-adapter.jsonl` (`adapter: "strip-agent-check-row"`, `action: "log-strip"`, `rows_before`, `rows_after`, `reason`), never in `agent-check.jsonl`, so the log's line count falls by exactly one. A row appended in the milliseconds between its last re-stat and the swap is lost (appenders do not lock; the backup holds it).
+
 ## Storage
 `modes.json` is written atomically (temp file in the same directory, `chmod 0644`, `os.replace`), so a reader never sees a half-written file and a failed write leaves the old one and no temp file. `tests/agent-check` has a test that races a reader against 300 writes.
 
