@@ -37,7 +37,22 @@ class Base(unittest.TestCase):
 
     def run_shim(self, name, *args):
         env = {"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "COORDINATOR_REPO": str(self.home / "checkout"), "AGENT_HARNESS_GUARD_LOG": str(self.log)}
-        return subprocess.run(["sh", str(BIN / ("executable_" + name)), *args], env=env, capture_output=True, text=True, timeout=60)
+        script = BIN / ("executable_" + name)
+        if not script.exists():
+            tmpl = BIN / ("executable_" + name + ".tmpl")
+            if tmpl.exists():
+                rendered = self.dir / ("rendered_" + name)
+                out = subprocess.run(
+                    ["chezmoi", "execute-template", "--override-data", json.dumps({"profile": "axon-work-computer"})],
+                    input=tmpl.read_text(encoding="utf-8"),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=30,
+                )
+                rendered.write_text(out.stdout, encoding="utf-8")
+                script = rendered
+        return subprocess.run(["sh", str(script), *args], env=env, capture_output=True, text=True, timeout=60)
 
     def lines(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()] if self.log.exists() else []
