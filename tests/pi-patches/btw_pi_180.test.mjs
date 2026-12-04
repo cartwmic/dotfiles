@@ -2,8 +2,9 @@
 // btw-native-session against the real, published Pi 1.8.0 package (the one anchor set the other tests cannot fake).
 // Needs the network and npm: it installs @earendil-works/pi-coding-agent@1.8.0 into a temp dir, then copies the tree before each patch run.
 // A failed install fails the test; it is not skipped, so CI cannot pass without the real package.
-// The ticket probe drives the patched hosted select/input/confirm paths and fails unless every dialog kind got its ticket
-// (the 1.8.0 port initially lost the select ticket to a stale five-argument showExtensionSelector call).
+// The ticket probes drive the patched hosted select/input/confirm paths and fail unless every dialog kind got its ticket,
+// once through the unbundled interactive-mode.js and once through the bundle chunk the CLI runs (the 1.8.0 port initially
+// lost the select ticket to a stale five-argument showExtensionSelector call, in both copies).
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -86,12 +87,17 @@ test("Pi 1.8.0: select, input and confirm each hand their dialog a hosted-UI tic
 		});
 		const applied = run();
 		assert.equal(applied.status, 0, applied.stdout + applied.stderr);
-		const r = spawnSync(process.execPath, [join(ROOT, "tests/pi-patches/support/btw-ticket-probe.mjs"), root], { encoding: "utf8", timeout: 30000 });
-		assert.equal(r.status, 0, "ticket probe failed: " + r.stdout + r.stderr);
-		const results = JSON.parse(r.stdout.trim().split("\n").at(-1));
-		for (const kind of ["select", "input", "confirm"]) {
-			assert.equal(results[kind].ticketComponentSet, true, `${kind} dialog got its ticket.component`);
-			assert.equal(results[kind].error, undefined, `${kind} dialog raised no error`);
+		// Both copies must hand over the ticket: the unbundled interactive-mode.js (SDK use) and the
+		// bundle chunk the CLI runs. The round-1 bug was a stale call in both; a probe on only one
+		// copy would let the other regress with CI green.
+		for (const probe of ["btw-ticket-probe.mjs", "btw-ticket-probe-bundle.mjs"]) {
+			const r = spawnSync(process.execPath, [join(ROOT, "tests/pi-patches/support", probe), root], { encoding: "utf8", timeout: 30000 });
+			assert.equal(r.status, 0, probe + " failed: " + r.stdout + r.stderr);
+			const results = JSON.parse(r.stdout.trim().split("\n").at(-1));
+			for (const kind of ["select", "input", "confirm"]) {
+				assert.equal(results[kind].ticketComponentSet, true, `${probe}: ${kind} dialog got its ticket.component`);
+				assert.equal(results[kind].error, undefined, `${probe}: ${kind} dialog raised no error`);
+			}
 		}
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
