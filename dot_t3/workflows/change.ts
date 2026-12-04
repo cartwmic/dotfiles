@@ -195,19 +195,22 @@ function finish(payload: { name: string; notifyThreadId?: string }, result: Chan
   return Effect.gen(function* () {
     const threadId = payload.notifyThreadId?.trim();
     if (!threadId) return result;
+    const notifyMark = yield* markStageStart("mark-notify-start");
     const sent = yield* agent.try("notify-coordinator", {
       thread: { threadId },
       brief:
         `Change run "${payload.name}" ended: ${result.outcome}.\n` +
         `Branch: ${result.branch || "(none)"}\nWorktree: ${result.worktreePath || "(none)"}\n` +
         `Summary: ${result.summary.slice(0, 600)}\n\nReply with one line that you have noted it.`,
-      timeout: "2 minutes",
+      // The coordinator can be mid-turn for several minutes. 2 minutes failed 10 of 11 notices in workflows.jsonl (all 120-122 s), so wait 10 minutes, as the intent-check reviewers do (the build stages wait 15 to 30).
+      timeout: "10 minutes",
     });
     yield* step(
       "log-notify",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        appendStageLog(payload.name, "notify", sent.outcome === "done" ? "sent" : "notify-failed");
+        const sentOk = sent.outcome === "done";
+        appendStageLog(payload.name, "notify", sentOk ? "sent" : "notify-failed", Date.now() - notifyMark.startedAtMs, sentOk ? undefined : { detail: String((sent as { reason?: unknown }).reason ?? "").slice(0, 300) });
         return { ok: true };
       }),
     );

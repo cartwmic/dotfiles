@@ -683,6 +683,7 @@ function expectNotice(what, runOut, outcome) {
   if (n.length !== 1) fail(`${what}: expected one notice, got ${n.length}`);
   same(Object.keys(n[0].opts).sort(), ['brief', 'thread', 'timeout'], `${what}: notice options (thread only, no project/model/title/workspace)`);
   same(n[0].opts.thread, { threadId: NOTE }, `${what}: notice thread`);
+  same(n[0].opts.timeout, '10 minutes', `${what}: the notice waits as long as a stage (2 minutes failed 10 of 11 real notices)`);
   if (!n[0].opts.brief.includes(runOut.result.outcome)) fail(`${what}: notice does not say the outcome: ${n[0].opts.brief}`);
 }
 
@@ -724,9 +725,20 @@ dropWorktree(repo, lost.result);
 if (lost.result.outcome !== 'completed') fail(`a failed notice masked the real outcome: ${JSON.stringify(lost.result)}`);
 const row = logRows().find((r) => r.run === 'notice-lost' && r.stage === 'notify');
 if (!row || row.outcome !== 'notify-failed') fail(`notice failure not logged as notify-failed: ${JSON.stringify(row)}`);
+if (typeof row.duration_ms !== 'number') fail(`a failed notice row has no duration_ms: ${JSON.stringify(row)}`);
+same(row.detail, 'thread not found', 'a failed notice row says why');
+// a long reason is cut to the first 300 characters
+const longWhy = 'w'.repeat(250) + 'END'.repeat(40);
+script.fails = (name) => (name === 'notify-coordinator' ? longWhy : null);
+const lostLong = await runAsync('change', changePayload(repo, { name: 'notice-lost-long', notifyThreadId: NOTE }));
+dropWorktree(repo, lostLong.result);
+const rowLong = logRows().find((r) => r.run === 'notice-lost-long' && r.stage === 'notify');
+same(rowLong.detail, longWhy.slice(0, 300), 'the failure detail is the first 300 characters of the reason');
 script.fails = () => null;
 const sent = logRows().find((r) => r.run === completed.result.name && r.stage === 'notify');
 if (!sent || sent.outcome !== 'sent') fail(`a delivered notice is not logged as sent: ${JSON.stringify(sent)}`);
+if (typeof sent.duration_ms !== 'number') fail(`a sent notice row has no duration_ms: ${JSON.stringify(sent)}`);
+if ('detail' in sent) fail(`a sent notice row carries a failure detail: ${JSON.stringify(sent)}`);
 console.log(JSON.stringify({ ok: true }));
 });
 """
