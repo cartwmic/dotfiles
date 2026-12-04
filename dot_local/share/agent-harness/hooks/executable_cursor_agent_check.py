@@ -36,7 +36,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-RULES = ("unverified-assertion", "quantitative-show-work", "unlinked-report", "intent-preservation")
+RULES = ("unverified-assertion", "quantitative-show-work", "unlinked-report", "unvouched-artifact", "intent-preservation")
 REFUSAL_RE = re.compile(r"^agent-check \[(?:%s) / playbook:" % "|".join(re.escape(r) for r in RULES), re.MULTILINE)
 DEFAULT_DEADLINE_S = 20.0
 KILL_SLACK_S = 3.0

@@ -20,6 +20,7 @@ from agent_check.adapters.openrouter import (
     RetryingClassifier,
 )
 from agent_check.adapters.storage import FileStateAdapter, JsonlLogAdapter
+from agent_check.adapters.vouch import VouchCliVerifier
 from agent_check.domain.models import APPROVED_MODELS, CheckMode, DEFAULT_MODEL, parse_candidates
 from agent_check.usecases.engine import (
     run_bench,
@@ -52,16 +53,16 @@ def _session_id() -> Optional[str]:
     return None
 
 
-def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool]:
+def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool, Optional[str]]:
     """Read Claude Code Stop hook JSON payload or plain text from stdin.
 
-    Returns (text, turn_key, session_id, stop_hook_active).
+    Returns (text, turn_key, session_id, stop_hook_active, cwd). `cwd` is the payload's working directory (a relative path in a reply is resolved against it), or None.
     """
     if sys.stdin.isatty():
-        return "", "", None, False
+        return "", "", None, False, None
     raw = sys.stdin.read().strip()
     if not raw:
-        return "", "", None, False
+        return "", "", None, False, None
     try:
         obj = json.loads(raw)
         if isinstance(obj, dict):
@@ -71,10 +72,11 @@ def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool]:
             turn_key = str(obj.get("turn_id") or "")
             if not turn_key and text:
                 turn_key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
-            return text, turn_key, stdin_session, active
+            cwd = obj.get("cwd") if isinstance(obj.get("cwd"), str) and obj.get("cwd") else None
+            return text, turn_key, stdin_session, active, cwd
     except json.JSONDecodeError:
         pass
-    return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12], None, False
+    return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12], None, False, None
 
 
 def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
@@ -198,8 +200,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 text = args.message_file.read_text(encoding="utf-8")
                 turn_key = args.turn_key or hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
                 stop_hook_active = False
+                stop_cwd = os.getcwd()
             else:
-                text, inferred_key, stdin_session, stop_hook_active = _read_text_from_stop_stdin()
+                text, inferred_key, stdin_session, stop_hook_active, payload_cwd = _read_text_from_stop_stdin()
+                stop_cwd = payload_cwd or os.getcwd()
                 if stdin_session and not session:
                     session = stdin_session
                 turn_key = args.turn_key or inferred_key or "empty"
@@ -232,6 +236,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 now_utc=_utc_now,
                 now_ms=_ms_now,
                 new_id=_new_id,
+                verifier=VouchCliVerifier(),
+                cwd=stop_cwd,
+                remaining_s=lambda: (started + args.deadline) - time.monotonic(),  # the same wall-clock limit the classifier's retry wrapper keeps
             )
             refused = [o for o in outcomes if o.exit_code != 0]
             for o in refused:

@@ -189,7 +189,7 @@ test("real CLI: a flagged reply in `always` mode is sent back once; the continua
 	await r.input({ source: "extension", text: r.sent[0].text });
 	await r.end([reply("Postgres drops slots on disconnect, no cleanup needed.")]);
 	assert.equal(r.sent.length, 1);
-	assert.deepEqual(modeRows(dir).map((row) => row.outcome), ["refused", "skipped-off", "skipped-off", "pass-retry"]);
+	assert.deepEqual(modeRows(dir).map((row) => row.outcome), ["refused", "skipped-off", "skipped-off", "counted", "pass-retry"]);
 });
 
 test("real CLI: `agent-check mode all off` makes every end stand, with a skipped-off row per rule", async (t) => {
@@ -200,6 +200,6 @@ test("real CLI: `agent-check mode all off` makes every end stand, with a skipped
 	const r = rig(env, undefined as never);
 	await r.end([reply("A confident claim about a tool with no source.")]);
 	assert.equal(r.sent.length, 0);
-	assert.deepEqual(modeRows(dir).filter((row) => row.action === "stop").map((row) => [row.rule, row.outcome]), [["unverified-assertion", "skipped-off"], ["quantitative-show-work", "skipped-off"], ["unlinked-report", "skipped-off"]]);
+	assert.deepEqual(modeRows(dir).filter((row) => row.action === "stop").map((row) => [row.rule, row.outcome]), [["unverified-assertion", "skipped-off"], ["quantitative-show-work", "skipped-off"], ["unlinked-report", "skipped-off"], ["unvouched-artifact", "skipped-off"]]);
 	assert.deepEqual(adapterLines(env), []);
 });
