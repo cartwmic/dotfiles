@@ -1279,6 +1279,7 @@ same([timed.merged, timed.outcome], [false, 'blocked: checks timed out'], 'a che
 same(statusPosts().length, 0, 'a timeout posts no status');
 // gh that keeps failing is an error, not a hang
 resetGh(); setGh({ failView: true });
+process.env.MERGE_GATE_WAIT_MS = '60000';  // the 120 ms window of the case above would end before the third failure on a slow machine, and read as a timeout
 same((await gate()).outcome, 'blocked: gh pr view failed 3 times', 'gh down');
 console.log(JSON.stringify({ ok: true }));
 });
