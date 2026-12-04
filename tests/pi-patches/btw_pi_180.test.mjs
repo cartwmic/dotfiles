@@ -2,6 +2,8 @@
 // btw-native-session against the real, published Pi 1.8.0 package (the one anchor set the other tests cannot fake).
 // Needs the network and npm: it installs @earendil-works/pi-coding-agent@1.8.0 into a temp dir, then copies the tree before each patch run.
 // A failed install fails the test; it is not skipped, so CI cannot pass without the real package.
+// The ticket probe drives the patched hosted select/input/confirm paths and fails unless every dialog kind got its ticket
+// (the 1.8.0 port initially lost the select ticket to a stale five-argument showExtensionSelector call).
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -48,14 +50,17 @@ test("Pi 1.8.0: apply patches the real anchors, is idempotent, and rollback rest
 		const check = s.run("personal", "--check");
 		assert.equal(check.status, 0, check.stdout + check.stderr);
 		assert.match(check.stdout, /payload patch\.pi-1\.8\.mjs/, "the dispatcher picks the 1.8 payload");
-		assert.ok(JSON.parse(check.stdout.trim().split("\n").at(-1)).pendingFiles > 0, "--check sees work to do");
+		assert.equal(JSON.parse(check.stdout.trim().split("\n").at(-1)).pendingFiles, 21, "--check sees the 21 files 1.6.0 also patched");
 		assert.deepEqual(tree(s.scope), original, "--check writes nothing");
 
 		const applied = s.run("personal");
 		assert.equal(applied.status, 0, applied.stdout + applied.stderr);
 		const patched = tree(s.scope);
 		const changed = Object.keys(patched).filter((f) => patched[f] !== original[f]);
-		assert.ok(changed.length >= 10, `many files changed, got ${changed.length}`);
+		assert.equal(changed.length, 21, `21 files changed, got ${changed.length}`);
+		for (const f of ["pi-tui/dist/tui.js", "pi-tui/dist/index.js", "pi-tui/dist/index.d.ts"]) {
+			assert.ok(changed.includes(f), `the unbundled pi-tui file ${f} is patched (the five 1.6.0 pi-tui edits must survive the 1.8.0 port)`);
+		}
 
 		const again = s.run("personal");
 		assert.equal(again.status, 0, again.stdout + again.stderr);
@@ -66,6 +71,29 @@ test("Pi 1.8.0: apply patches the real anchors, is idempotent, and rollback rest
 		assert.equal(back.status, 0, back.stdout + back.stderr);
 		assert.deepEqual(tree(s.scope), original, "rollback restores the pristine tree byte for byte");
 	} finally { rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+test("Pi 1.8.0: select, input and confirm each hand their dialog a hosted-UI ticket", () => {
+	// A full install (not the @earendil-works-only copy): the probe imports the unbundled
+	// interactive-mode.js, which pulls pi-ai and its hoisted dependencies.
+	const dir = mkdtempSync(join(tmpdir(), "btw-pi-180-probe-"));
+	try {
+		const install = spawnSync("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", dir, `@earendil-works/pi-coding-agent@1.8.0`], { encoding: "utf8" });
+		assert.equal(install.status, 0, `npm install failed:\n${install.stdout}${install.stderr}`);
+		const root = join(dir, "node_modules/@earendil-works/pi-coding-agent");
+		const run = (...args) => spawnSync(process.execPath, [PATCH, ...args], {
+			encoding: "utf8", env: { PATH: dirname(process.execPath), HOME: dir, PI_ROOT: root, PI_CHEZMOI_PROFILE: "personal" },
+		});
+		const applied = run();
+		assert.equal(applied.status, 0, applied.stdout + applied.stderr);
+		const r = spawnSync(process.execPath, [join(ROOT, "tests/pi-patches/support/btw-ticket-probe.mjs"), root], { encoding: "utf8", timeout: 30000 });
+		assert.equal(r.status, 0, "ticket probe failed: " + r.stdout + r.stderr);
+		const results = JSON.parse(r.stdout.trim().split("\n").at(-1));
+		for (const kind of ["select", "input", "confirm"]) {
+			assert.equal(results[kind].ticketComponentSet, true, `${kind} dialog got its ticket.component`);
+			assert.equal(results[kind].error, undefined, `${kind} dialog raised no error`);
+		}
+	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("Pi 1.8.0: the work profile applies the same payload", () => {
