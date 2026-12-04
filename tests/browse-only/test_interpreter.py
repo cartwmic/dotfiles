@@ -32,6 +32,12 @@ class InterpreterIsAbsolute(unittest.TestCase):
                 self.assertFalse(BARE.search(line), f"{rel}: bare python3 on a guard line: {line[:160]}")
                 self.assertIn("/usr/bin/python3", line, f"{rel}: guard line without /usr/bin/python3")
 
+    def test_codex_command_reads_its_payload_with_an_absolute_cat(self):
+        # `cat` is not a shell builtin: a fake one earlier on PATH leaves the payload empty and the guard allows.
+        text = (ROOT / ".chezmoitemplates/codex_guard_command").read_text()
+        self.assertNotRegex(text, r"\$\(cat\b")
+        self.assertIn("$(/bin/cat;", text)
+
     def test_pi_extension_uses_the_absolute_interpreter(self):
         text = (ROOT / "dot_pi/private_agent/extensions/browse-only/index.ts").read_text()
         self.assertIn('PYTHON = "/usr/bin/python3"', text)

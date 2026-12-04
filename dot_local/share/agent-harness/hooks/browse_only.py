@@ -182,7 +182,8 @@ LIVE_FILES = (
 )
 LIVE_DIRS = (".pi/agent/extensions/browse-only",)
 LIVE_HOOKS_DIR = ".local/share/agent-harness/hooks"
-LIVE_HOOKS_NAME = re.compile(r"browse_only.+\.py$|browse_only\.py$")
+# The guard's files and their compiled copies: Python loads __pycache__/browse_only.*.pyc in place of the source when its header matches.
+LIVE_HOOKS_NAME = re.compile(r"(__pycache__/)?browse_only[\w.-]*\.pyc?$")
 
 # Every parent directory of a live file or dir: removing or moving one removes the guard.
 _TAMPER_SEEDS = LIVE_FILES + LIVE_DIRS + (LIVE_HOOKS_DIR + "/browse_only.py",)
@@ -195,6 +196,7 @@ _LIVE_FILES_LOWER = frozenset(f.lower() for f in LIVE_FILES)
 _LIVE_DIRS_LOWER = tuple(d.lower() for d in LIVE_DIRS)
 _LIVE_HOOKS_DIR_LOWER = LIVE_HOOKS_DIR.lower()
 # T3's Antigravity sessions read a symlink to .gemini/config/hooks.json at this path; a write through it empties the real file.
+_LIVE_ALIAS_TEXT = re.compile(r"\.t3/userdata/providers/antigravity/[^/\s'\"]+/config/hooks\.json")
 _LIVE_ALIAS = re.compile(r"\.t3/userdata/providers/antigravity/[^/]+/config/hooks\.json$")
 
 # Executables with their own rule handling: a directly-executed path is only read as a script
@@ -428,8 +430,11 @@ def _live_text_hits(text, home):
             full = prefix + rel
             if full in text:
                 hits.append(full)
-    if LIVE_HOOKS_DIR in text and re.search(r"browse_only[\w.-]*\.py", text):
+    if LIVE_HOOKS_DIR in text and re.search(r"browse_only[\w.-]*\.pyc?", text):
         hits.append(LIVE_HOOKS_DIR + "/browse_only*.py")
+    m = _LIVE_ALIAS_TEXT.search(text)
+    if m:
+        hits.append(m.group(0))
     return hits
 
 
