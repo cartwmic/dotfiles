@@ -57,6 +57,10 @@ def agent_check_bin():
     return os.environ.get("AGENT_CHECK_BIN") or os.path.join(os.path.expanduser("~"), ".local/bin/agent-check")
 
 
+# Background agents send an empty generation_id on both events; both hooks then use this one name, so the reply file is still found.
+NO_GENERATION = "none"
+
+
 def safe(value):
     """An id as a file-name part: letters, digits, `_` and `-` only, at most 64 characters."""
     return re.sub(r"[^A-Za-z0-9_-]", "_", str(value or ""))[:64]
@@ -102,8 +106,8 @@ def prune(directory):
 
 
 def after_response(data):
-    text, conversation, generation = data.get("text"), data.get("conversation_id"), data.get("generation_id")
-    if not isinstance(text, str) or not conversation or not generation:
+    text, conversation, generation = data.get("text"), data.get("conversation_id"), data.get("generation_id") or NO_GENERATION
+    if not isinstance(text, str) or not conversation:
         miss("after-response", conversation, "bad-json")
         return {}
     directory = reply_dir()
@@ -166,8 +170,8 @@ def run_check(conversation, generation, text, active):
 
 
 def stop(data):
-    conversation, generation = data.get("conversation_id"), data.get("generation_id")
-    if not conversation or not generation:
+    conversation, generation = data.get("conversation_id"), data.get("generation_id") or NO_GENERATION
+    if not conversation:
         miss("stop", conversation, "bad-json")
         return {}
     path = reply_path(conversation, generation)

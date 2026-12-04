@@ -190,6 +190,17 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(out, {})
         self.assertEqual([r["reason"] for r in self.adapter_rows()], ["no-reply-file"])
 
+    def test_ids_with_odd_characters_a_long_id_and_an_empty_generation_id_name_the_same_file_in_both_hooks(self):
+        for conv, gen in (("conv/with:odd chars", "gen:1"), ("c" * 200, "g" * 200), ("conv-empty-gen", "")):
+            with self.subTest(conv=conv[:20], gen=gen[:5]):
+                self.calls_before = len(self.calls())
+                self.after(conv=conv, gen=gen)
+                out, _ = self.relay("stop", self.stop_payload(conv=conv, gen=gen))
+                self.assertEqual(out, {})
+                self.assertEqual(len(self.calls()), self.calls_before + 1, "stop found the reply file written for the same ids")
+                self.assertEqual([r for r in self.adapter_rows() if r["reason"] in ("no-reply-file", "generation-mismatch")], [])
+                self.assertEqual(list((self.state / "cursor-reply").glob("*.txt")), [])
+
     def test_a_reply_file_of_another_generation_is_ignored_and_the_miss_says_so(self):
         self.after(gen="gen-OTHER")
         out, _ = self.relay("stop", self.stop_payload(gen="gen-1"), STUB_MODE="refuse")
