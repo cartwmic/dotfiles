@@ -65,6 +65,11 @@ class BarLookup(unittest.TestCase):
         self.assertEqual(lookup(rows, "github.com/cartwmic/dotfiles"), "shared")
         self.assertEqual(lookup(rows, "git.example.test/acme/app"), "shared")
 
+    def test_pi_response_visibility_is_shared_on_both_profiles(self):
+        for profile, rows in self.tables.items():
+            self.assertEqual(lookup(rows, "github.com/cartwmic/pi-response-visibility"), "shared", profile)
+            self.assertEqual(lookup(rows, "https://github.com/cartwmic/pi-response-visibility.git"), "shared", profile)
+
     def test_an_unmatched_remote_has_no_bar(self):
         self.assertIsNone(lookup(self.tables["personal"], "gitlab.com/some/one"))
         self.assertIsNone(lookup(self.tables["axon-work-computer"], "github.com/cartwmic/other"))
