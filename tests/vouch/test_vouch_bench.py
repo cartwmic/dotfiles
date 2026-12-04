@@ -23,6 +23,23 @@ bench = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(bench)
 
 
+_LOG_DIR = tempfile.TemporaryDirectory()
+
+
+def setUpModule():
+    os.environ["VOUCH_BENCH_LOG"] = os.path.join(_LOG_DIR.name, "vouch-bench.jsonl")  # a test run never writes the real log
+
+
+def tearDownModule():
+    del os.environ["VOUCH_BENCH_LOG"]
+    _LOG_DIR.cleanup()
+
+
+def bench_rows():
+    path = Path(os.environ["VOUCH_BENCH_LOG"])
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
 def iso(seconds):
     return "2026-12-04T12:%02d:%06.3fZ" % (int(seconds // 60), seconds % 60)
 
@@ -226,6 +243,98 @@ class Run(unittest.TestCase):
         self.assertIn('"fast": true', starts[0])
         self.assertEqual(sorted(json.loads(out)), ["vouch-bench-r1-01", "vouch-bench-r1-02"])
         self.assertTrue(any(c.startswith("workflow show --json run-") for c in calls))
+
+
+class Edges(unittest.TestCase):
+    def test_a_stage_or_shadow_stage_with_nothing_to_copy_writes_an_empty_manifest_and_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as td:
+            corpus = Path(td) / "corpus.json"
+            corpus.write_text(json.dumps([{"name": "gone", "source": str(Path(td) / "gone.md"), "project": "/p"}]), encoding="utf-8")
+            code, out = call(["stage", str(corpus), "--root", str(Path(td) / "root"), "--batch", "e1"])
+            self.assertEqual((code, json.loads(out)["staged"], json.loads((Path(td) / "root" / "e1" / "manifest.json").read_text(encoding="utf-8"))), (0, 0, []))
+            logs = Path(td) / "w.jsonl", Path(td) / "v.jsonl"
+            write_jsonl(logs[0], [end_row("vouch-bench-e1-01", 1000, 100, passed=False)])  # nothing passed
+            write_jsonl(logs[1], [])
+            os.environ["WORKFLOWS_LOG"], os.environ["VOUCH_LOG"] = str(logs[0]), str(logs[1])
+            try:
+                (Path(td) / "root" / "e1" / "manifest.json").write_text(json.dumps([{"run": "vouch-bench-e1-01", "n": 1, "file": "x", "base": "x"}]), encoding="utf-8")
+                code, out = call(["shadow-stage", "e1", "--root", str(Path(td) / "root")])
+            finally:
+                del os.environ["WORKFLOWS_LOG"], os.environ["VOUCH_LOG"]
+            self.assertEqual((code, json.loads(out)["staged"], json.loads((Path(td) / "root" / "e1-shadow" / "manifest.json").read_text(encoding="utf-8"))), (0, 0, []))
+
+    def test_a_run_that_t3_reports_stopped_ends_the_wait(self):
+        self.assertIn("stopped", bench.TERMINAL)
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "root" / "s1").mkdir(parents=True)
+            (Path(td) / "root" / "s1" / "manifest.json").write_text(json.dumps([{"run": "vouch-bench-s1-01", "file": "/s/01/doc.md", "project": "/p"}]), encoding="utf-8")
+            wlog = Path(td) / "w.jsonl"
+            write_jsonl(wlog, [])  # no end row: only the status can end the wait
+            stub = Path(td) / "t3"
+            stub.write_text('#!/bin/sh\nif [ "$2" = start ]; then echo \'{"runId":"r-1"}\'; else echo \'{"status":"stopped"}\'; fi\n', encoding="utf-8")
+            stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+            os.environ["T3_BIN"], os.environ["WORKFLOWS_LOG"] = str(stub), str(wlog)
+            try:
+                code, out = call(["run", "s1", "--root", str(Path(td) / "root"), "--poll", "0.01", "--timeout", "30"])
+            finally:
+                del os.environ["T3_BIN"], os.environ["WORKFLOWS_LOG"]
+        self.assertEqual((code, json.loads(out)), (0, {"vouch-bench-s1-01": "stopped"}))
+
+    def test_profile_looks_only_at_the_top_of_each_transcript(self):
+        reader_head = {"type": "user", "timestamp": iso(0), "message": {"content": "Seat: Builder (small) — x\nYou are a fresh vouch reader"}}
+        tail = {"type": "assistant", "timestamp": iso(50), "message": {"content": "done"}}
+        with tempfile.TemporaryDirectory() as td:
+            write_jsonl(Path(td) / "reader.jsonl", [reader_head, tail])
+            # a long transcript that is not a reader and only names the phrase far below its first message is skipped without being parsed whole
+            other = [{"type": "user", "timestamp": iso(0), "message": {"content": "hello"}}] + [{"type": "assistant", "message": {"content": "You are a fresh vouch reader"}}] * 500
+            write_jsonl(Path(td) / "other.jsonl", other)
+            (Path(td) / "junk.jsonl").write_text("not json\n" * 300, encoding="utf-8")
+            self.assertEqual(bench.first_user_row(str(Path(td) / "junk.jsonl")), None)
+            self.assertEqual(bench.first_user_row(str(Path(td) / "reader.jsonl"))["type"], "user")
+            code, out = call(["profile", td])
+        self.assertEqual((code, json.loads(out)["reader_sessions"]), (0, 1))
+
+    def test_a_timestamp_with_or_without_fractional_seconds_parses(self):
+        self.assertEqual(bench.parse_utc("2026-12-04T12:00:01Z") + 0.5, bench.parse_utc("2026-12-04T12:00:01.500Z"))
+
+    def test_every_invocation_leaves_one_json_line_even_a_usage_error_and_an_unwritable_log_is_not_fatal(self):
+        before = len(bench_rows())
+        with tempfile.TemporaryDirectory() as td:
+            logs = Path(td) / "w.jsonl", Path(td) / "v.jsonl"
+            write_jsonl(logs[0], [])
+            write_jsonl(logs[1], [])
+            os.environ["WORKFLOWS_LOG"], os.environ["VOUCH_LOG"] = str(logs[0]), str(logs[1])
+            try:
+                code, _ = call(["report", "lg"])
+            finally:
+                del os.environ["WORKFLOWS_LOG"], os.environ["VOUCH_LOG"]
+            self.assertEqual(code, 1)  # no runs: unproven, not a pass
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                bench.main(["bogus"])
+            with self.assertRaises(FileNotFoundError), contextlib.redirect_stdout(io.StringIO()):
+                bench.main(["shadow-stage", "nope", "--root", str(Path(td) / "none")])
+        rows = bench_rows()[before:]
+        self.assertEqual([(r["cmd"], r["outcome"], r["exit"]) for r in rows], [("report", "failed", 1), ("bogus", "usage", 2), ("shadow-stage", "error", 1)])
+        self.assertEqual((rows[0]["batch"], rows[0]["gate"], rows[0]["runs"]), ("lg", "unproven", 0))
+        self.assertTrue(all("utc" in r and "duration_ms" in r for r in rows))
+        self.assertIn("FileNotFoundError", rows[2]["reason"])
+        os.environ["VOUCH_BENCH_LOG"] = "/proc/nope/never/vouch-bench.jsonl"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                self.assertEqual(call(["profile", td])[0], 0)  # an unwritable log never changes the result
+        finally:
+            os.environ["VOUCH_BENCH_LOG"] = os.path.join(_LOG_DIR.name, "vouch-bench.jsonl")
+
+    def test_stage_and_run_log_their_counts(self):
+        before = len(bench_rows())
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "a.md"
+            src.write_text("A", encoding="utf-8")
+            corpus = Path(td) / "corpus.json"
+            corpus.write_text(json.dumps([{"name": "a", "source": str(src), "project": "/p"}]), encoding="utf-8")
+            call(["stage", str(corpus), "--root", str(Path(td) / "root"), "--batch", "lc"])
+        row = bench_rows()[before:][0]
+        self.assertEqual((row["cmd"], row["batch"], row["staged"], row["outcome"]), ("stage", "lc", 1, "ok"))
 
 
 if __name__ == "__main__":

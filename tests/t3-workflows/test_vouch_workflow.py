@@ -350,8 +350,11 @@ def brief_of(out, name):
 
 
 def normalise(text):
-    """The temp root and the seat labels (a models.json change must not break the byte-for-byte test) are replaced by placeholders."""
+    """The temp root, the checkout path and the seat labels (a models.json change must not break the byte-for-byte test) are replaced by placeholders."""
     text = re.sub(r"/\S*?vouch-wf-\w+", "<ROOT>", text)
+    # `vouch verify` says how to run the failed check again, with the checkout's path to check_verdict.py; the workflow cuts that detail at 400 characters,
+    # so where it ends depends on where the checkout is. The line is not part of what the test compares.
+    text = re.sub(r"(?m)^Next: .*$", "Next: <the vouch run command, which holds the checkout path>", text)
     for seat in ("builder_small", "builder"):
         text = text.replace(SEATS[seat]["label"], "<%s label>" % seat)
     return text
@@ -511,8 +514,8 @@ class VouchFast(unittest.TestCase):
     def test_a_failure_parsed_from_the_run_words_not_its_exit_code_is_what_names_a_failed_check(self):
         # `vouch run` exits 0 for a FAIL verdict: the repair brief must still call the check failed
         out = run_scenario(scenario("f11", verdicts={"1:precision": "FAIL"}, writeReports=True))
-        run_exit = subprocess.run([str(VOUCH), "verify", "/nonexistent"], capture_output=True, text=True).returncode
-        self.assertNotEqual(run_exit, 0)
+        failed = [x for x in out["records"] if x["t"] == "check" and x["check"] == "precision" and not x["passed"]]
+        self.assertEqual([x["exit"] for x in failed], [1])  # the check is recorded as failed
         self.assertIn("- precision failed: apply", brief_of(out, "repair-r1"))
 
     def test_exact_bytes_survive_fast_all_three_checks_fail_then_a_diff_round_passes_them_all_against_the_final_sha(self):
@@ -547,6 +550,42 @@ class VouchFast(unittest.TestCase):
         self.assertEqual(end["outcome"], "refused-no-writer")
         self.assertNotIn("fp", end)
         self.assertIs(end["fast"], True)
+
+    def test_a_check_that_wrote_no_verdict_in_round_one_reads_the_whole_file_in_round_two_not_a_diff_against_a_base_nobody_read_for_it(self):
+        out = run_scenario(scenario("f14", verdicts={"1:recall": "FAIL", "1:facts": "MISSING"}, repair_lines={1: 2}, writeReports=True))
+        self.assertEqual((out["result"]["outcome"], out["result"]["rounds"], paths(out)), ("passed", 2, ["full", "diff-one"]))
+        self.assertEqual(agent_names(out, "read-r2"), ["read-r2-recall", "read-r2-precision", "read-r2-facts"])  # not one reader for the three: facts reads on its own
+        facts, recall = brief_of(out, "read-r2-facts"), brief_of(out, "read-r2-recall")
+        self.assertIn("Read the whole file.", facts)
+        self.assertNotIn("Read only the change", facts)
+        self.assertIn("Check every number, name, time, line citation, count and quoted word against its source", facts)  # the full-read meaning, not the diff one
+        self.assertNotIn("Recount over the whole file any total", facts)
+        self.assertIn("Read only the change", recall)  # the checks that were read stay diff-scoped
+        self.assertIn("Do not re-sample the rest of the file", recall)
+        round2 = next(r for r in out["rows"] if r["stage"] == "round" and r["round"] == 2)
+        self.assertEqual(round2["full_read_checks"], ["facts"])
+        self.assertEqual(next(r for r in out["rows"] if r["stage"] == "round" and r["round"] == 1)["full_read_checks"], [])
+        # all three are still recorded against the final bytes
+        self.assertEqual(sorted((x["check"], x["passed"]) for x in checks_for_final_bytes(out)), [("facts", True), ("precision", True), ("recall", True)])
+        self.assertEqual(out["finalVerify"], 0)
+        # a check that lacks a verdict again in a full-read round is read whole again, and a round with every check read goes back to one reader
+        out = run_scenario(scenario("f14b", verdicts={"1:recall": "FAIL", "1:facts": "MISSING", "2:facts": "MISSING", "2:precision": "FAIL"}, repair_lines={1: 2, 2: 2}, writeReports=True))
+        self.assertEqual(paths(out), ["full", "diff-one", "diff-one"])
+        self.assertEqual(agent_names(out, "read-r3"), ["read-r3-recall", "read-r3-precision", "read-r3-facts"])
+        self.assertIn("Read the whole file.", brief_of(out, "read-r3-facts"))
+        self.assertIn("Read only the change", brief_of(out, "read-r3-recall"))
+        out = run_scenario(scenario("f14c", verdicts={"1:recall": "FAIL", "1:facts": "MISSING", "2:precision": "FAIL"}, repair_lines={1: 2, 2: 2}))
+        self.assertEqual(agent_names(out, "read-r3"), ["read-r3-all"])  # facts was read whole in round 2: nothing lacked, so one reader for the diff again
+
+    def test_fast_false_never_reads_a_lacking_check_differently(self):
+        out = run_scenario(scenario("f14d", {"fast": False}, verdicts={"1:facts": "MISSING", "1:recall": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 2, 2: 2}))
+        self.assertEqual(paths(out), ["full", "full", "diff-one"])  # the schedule of checks.md, unchanged
+        self.assertTrue(all("full_read_checks" in r and r["full_read_checks"] == [] for r in out["rows"] if r["stage"] == "round"))
+
+    def test_a_context_path_starting_with_a_tilde_is_the_home_folder(self):
+        out = run_scenario(scenario("f15", {"contextPaths": "~/evidence.md"}, ctxFiles={"home/evidence.md": "proof\n"}))
+        self.assertEqual(out["context"]["01-evidence.md"], "proof\n")
+        self.assertNotIn("NOT FOUND", out["context"]["MANIFEST.md"])
 
     def test_the_departure_from_checks_md_is_written_down_and_checks_md_itself_is_untouched(self):
         self.assertIn("DEVIATION from references/checks.md", WF.read_text(encoding="utf-8"))

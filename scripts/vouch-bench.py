@@ -18,7 +18,9 @@ verdict or fact) can be told from drift by reading them.
 The gate (the Owner Intent): at least 90% of runs pass within 2 rounds and the median runtime is under 15 minutes, over at least 10 runs;
 fewer than 10 runs is "unproven". A pass counts only when it joins a vouch.jsonl `verify` row (outcome pass, exit 0, same file name and fp) made inside
 that run's own start to end window, so an old pass of the same bytes cannot count. Median runtime is over every run, failures included.
-Logs: ${XDG_STATE_HOME:-~/.local/state}/agent-ops/workflows.jsonl and vouch.jsonl (WORKFLOWS_LOG and VOUCH_LOG move them). T3_BIN names `t3`.
+Logs it reads: ${XDG_STATE_HOME:-~/.local/state}/agent-ops/workflows.jsonl and vouch.jsonl (WORKFLOWS_LOG and VOUCH_LOG move them). T3_BIN names `t3`.
+Log it writes: one JSON line per invocation to ${XDG_STATE_HOME:-~/.local/state}/agent-ops/vouch-bench.jsonl (VOUCH_BENCH_LOG moves it): utc, cmd, batch,
+outcome (ok, failed, error or usage), exit, duration_ms and the command's counts (the gate verdict for `report`). An unwritable log never changes the result.
 """
 import argparse
 import datetime
@@ -35,7 +37,7 @@ GATE_RATE = 0.9
 GATE_MEDIAN_MS = 15 * 60 * 1000
 GATE_MIN_RUNS = 10
 WINDOW_SLACK_S = 2.0
-TERMINAL = {"completed", "succeeded", "success", "failed", "cancelled", "canceled", "error", "errored"}
+TERMINAL = {"completed", "succeeded", "success", "failed", "cancelled", "canceled", "stopped", "error", "errored"}
 
 
 def state_dir():
@@ -48,6 +50,27 @@ def workflows_log():
 
 def vouch_log():
     return os.environ.get("VOUCH_LOG") or os.path.join(state_dir(), "vouch.jsonl")
+
+
+def bench_log():
+    return os.environ.get("VOUCH_BENCH_LOG") or os.path.join(state_dir(), "vouch-bench.jsonl")
+
+
+LOG_EXTRA = {}  # what the running command adds to its log line: counts, the gate verdict
+
+
+def append_bench_log(cmd, batch, outcome, code, started, reason=None):
+    """One JSON line per invocation, so a run of the bench can be replayed and counted after the terminal closes. Never fatal."""
+    row = {"utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z", "cmd": cmd, "batch": batch, "outcome": outcome,
+           "exit": code, "duration_ms": int((time.time() - started) * 1000), **LOG_EXTRA}
+    if reason:
+        row["reason"] = reason[:300]
+    try:
+        os.makedirs(os.path.dirname(bench_log()), exist_ok=True)
+        with open(bench_log(), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row) + "\n")
+    except OSError:
+        pass
 
 
 def read_jsonl(path):
@@ -66,7 +89,9 @@ def read_jsonl(path):
 
 
 def parse_utc(text):
-    return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    """Epoch seconds of an ISO-8601 UTC stamp, with or without fractional seconds."""
+    dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return (dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)).timestamp()
 
 
 def median(values):
@@ -100,6 +125,19 @@ def is_reader_session(rows):
     first = next((r for r in rows if r.get("type") == "user"), None)
     text = message_text(first) if first else ""
     return text.startswith("Seat: Builder (small)") and "You are a fresh vouch reader" in text
+
+
+def first_user_row(path, limit=200):
+    """The first `user` row of a transcript, read from its top only: a transcript is never read whole just to find out what it is."""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for _, line in zip(range(limit), fh):
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("type") == "user":
+                return row
+    return None
 
 
 def analyze_session(rows):
@@ -164,9 +202,9 @@ def cmd_profile(args):
         for name in files:
             if name.endswith(".jsonl"):
                 full = os.path.join(dirpath, name)
-                with open(full, encoding="utf-8", errors="replace") as fh:
-                    if "You are a fresh vouch reader" not in fh.read():  # most transcripts are not readers: skip them before parsing
-                        continue
+                head = first_user_row(full)  # most transcripts are not readers: look at the top of each before parsing any whole
+                if not head or not is_reader_session([head]):
+                    continue
                 rows = read_jsonl(full)
                 if is_reader_session(rows):
                     found = analyze_session(rows)
@@ -197,6 +235,7 @@ def cmd_profile(args):
                         for item in repair_items(fh.read()):
                             counts[bucket(item)] = counts.get(bucket(item), 0) + 1
     summary["round2_plus_repair_buckets"] = counts
+    LOG_EXTRA.update({"reader_sessions": len(sessions)})
     print(json.dumps(summary, indent=1, sort_keys=True))
     return 0
 
@@ -211,6 +250,7 @@ def batch_dir(root, batch):
 def stage_documents(corpus, root, batch):
     """Copy each document into root/batch/NN/<base>; returns the manifest rows."""
     manifest = []
+    os.makedirs(batch_dir(root, batch), exist_ok=True)  # a corpus with no usable document still gets an (empty) manifest
     for i, doc in enumerate(corpus, start=1):
         slot = os.path.join(batch_dir(root, batch), "%02d" % i)
         shutil.rmtree(slot, ignore_errors=True)
@@ -231,6 +271,7 @@ def cmd_stage(args):
     missing = [d["source"] for d in corpus if not os.path.isfile(d.get("source", ""))]
     kept = [d for d in corpus if os.path.isfile(d.get("source", ""))]
     manifest = stage_documents(kept, args.root, batch)
+    LOG_EXTRA.update({"batch": batch, "staged": len(manifest), "dropped_no_source": len(missing)})
     print(json.dumps({"batch": batch, "staged": len(manifest), "dropped_no_source": missing}))
     return 0
 
@@ -238,6 +279,7 @@ def cmd_stage(args):
 def stage_shadow(manifest, passed_runs, root, batch):
     """Copy the final bytes (the staged file, repaired in place) of each fast-passed document into batch BATCH-shadow, named vouch-bench-BATCH-sNN."""
     shadow = []
+    os.makedirs(batch_dir(root, batch + "-shadow"), exist_ok=True)  # no passes means an empty manifest, not a crash
     for doc in manifest:
         if doc["run"] not in passed_runs:
             continue
@@ -259,6 +301,7 @@ def cmd_shadow_stage(args):
     verify_rows = read_jsonl(vouch_log())
     passed = {r["run"] for r in rows if joined_pass(r, verify_rows) and r.get("rounds", 99) <= 2}
     shadow = stage_shadow(manifest, passed, args.root, args.batch)
+    LOG_EXTRA.update({"staged": len(shadow)})
     print(json.dumps({"batch": args.batch + "-shadow", "staged": len(shadow)}))
     return 0
 
@@ -338,6 +381,7 @@ def cmd_run(args):
             time.sleep(args.poll)
     for doc, _ in active:
         results[doc["run"]] = "timeout"
+    LOG_EXTRA.update({"runs": len(results), "not_finished": sum(1 for v in results.values() if v.startswith(("start-failed", "timeout")))})
     print(json.dumps(results, indent=1))
     return 0 if all(not v.startswith(("start-failed", "timeout")) for v in results.values()) else 1
 
@@ -396,6 +440,7 @@ def cmd_report(args):
             summary["shadow_reports_to_read"] = sorted(
                 os.path.join(batch_dir(args.root, args.batch + "-shadow"), r["run"].rsplit("-s", 1)[1], "vouch-out", "r1", "checks") for r in shadow if not joined_pass(r, verify_rows)
             )
+    LOG_EXTRA.update({k: summary[k] for k in ("runs", "passed_within_2_rounds", "pass_rate", "median_ms", "gate")})
     print(json.dumps(summary, indent=1, sort_keys=True))
     return 0 if summary["gate"] == "pass" else 1
 
@@ -423,8 +468,22 @@ def main(argv):
     p.add_argument("batch")
     p.add_argument("--shadow", action="store_true")
     p.add_argument("--root")
-    args = parser.parse_args(argv)
-    return {"profile": cmd_profile, "stage": cmd_stage, "run": cmd_run, "shadow-stage": cmd_shadow_stage, "report": cmd_report}[args.cmd](args)
+    started = time.time()
+    LOG_EXTRA.clear()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:  # a usage error or --help: argparse exits; the attempt is still on record
+        code = exc.code if isinstance(exc.code, int) else 2
+        append_bench_log(next((a for a in argv if not a.startswith("-")), ""), None, "ok" if code == 0 else "usage", code, started)
+        raise
+    batch = getattr(args, "batch", None)
+    try:
+        code = {"profile": cmd_profile, "stage": cmd_stage, "run": cmd_run, "shadow-stage": cmd_shadow_stage, "report": cmd_report}[args.cmd](args)
+    except Exception as exc:
+        append_bench_log(args.cmd, batch, "error", 1, started, "%s: %s" % (type(exc).__name__, exc))
+        raise
+    append_bench_log(args.cmd, batch, "ok" if code == 0 else "failed", code, started)
+    return code
 
 
 if __name__ == "__main__":

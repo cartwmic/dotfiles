@@ -8,6 +8,7 @@
 //    (Phase 4 step 1.1a: readers were 8.5 min median, 10 of 10 runs ended at max-rounds). With fast on:
 //      * round 1 is exhaustive: one complete repair list in one pass, and a post-snapshot change of live state is drift, not a repair (the file's `Live state read at:` line is the snapshot);
 //      * round 2 reads a diff too (against round 1's copy, so later rounds stay cumulative), and a diff round audits the diff, the failed checks' repair list and the totals the diff touches, not the whole file again;
+//      * a check whose reader wrote no verdict in a round is read whole in the next one, never on a diff against a base nobody read for it;
 //      * a diff that is big (over 60 changed lines, or over half of a base of 20+ lines) or cannot be made falls back to a full read;
 //      * the repairer's brief names only the failed or lacking checks' reports;
 //      * one `build-context-r1` step copies the context paths once, and each round gets a line-numbered copy, so no reader re-derives them.
@@ -273,8 +274,9 @@ workflow(
           let refused = 0;
           const wanted = (payload.contextPaths || "").split("\n").map((l) => l.trim().replace(/^[-*]\s+/, "")).filter(Boolean);
           wanted.forEach((raw, i) => {
-            let src = raw;
-            if (!fs.existsSync(src)) src = raw.split(/\s+/)[0]; // a path with a note after it
+            const home = (p: string) => (p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p);
+            let src = home(raw);
+            if (!fs.existsSync(src)) src = home(raw.split(/\s+/)[0]); // a path with a note after it
             const why = refusedContext(src);
             if (why) {
               refused += 1;
@@ -315,6 +317,7 @@ workflow(
     let round = 1;
     let fullBase = ""; // the last version every reader of its round read whole
     let prevReports: string[] = []; // the reports of the checks that failed or lacked a verdict in the round before, for a diff round to confirm applied
+    let prevLacking: string[] = []; // the checks that wrote no verdict in the round before: nobody read the file for them, so a diff round gives each a full read
     let lastSha = "";
     let finalVerify = -1;
     let outcome = "max-rounds";
@@ -374,28 +377,30 @@ workflow(
               }
             }
           }
+          // A check that wrote no verdict last round was never read for: it must not take a diff on trust of a base nobody read for it, so it reads the whole file (a reader of its own).
+          const fullChecks = fast && readPath !== "full" ? checksForLevel.filter((c) => prevLacking.includes(c)) : [];
           const readers =
-            readPath === "diff-one" && checksForLevel.length > 1
-              ? [{ tag: "all", name: readerName(slug, rd, "all"), checks: checksForLevel }]
-              : checksForLevel.map((c) => ({ tag: c, name: readerName(slug, rd, c), checks: [c] }));
+            readPath === "diff-one" && checksForLevel.length > 1 && fullChecks.length === 0
+              ? [{ tag: "all", name: readerName(slug, rd, "all"), checks: checksForLevel, full: false }]
+              : checksForLevel.map((c) => ({ tag: c, name: readerName(slug, rd, c), checks: [c], full: readPath === "full" || fullChecks.includes(c) }));
           return { sha, path: readPath, roundDir, diffPath, changed, numberedPath, readersJson: JSON.stringify(readers) };
         }),
       );
-      const readers = JSON.parse(prep.readersJson) as { tag: string; name: string; checks: string[] }[];
+      const readers = JSON.parse(prep.readersJson) as { tag: string; name: string; checks: string[]; full: boolean }[];
       // State lives outside the steps, set from what they returned, so a replay that skips a step body still has it.
       if (prep.path === "full") fullBase = path.join(prep.roundDir, base);
       lastSha = prep.sha;
 
       // 3. The readers: fresh Haiku builder-seat agents (`builder_small`), in parallel when `parallel` is not false.
-      const readEffect = (r: { tag: string; name: string; checks: string[] }) =>
+      const readEffect = (r: { tag: string; name: string; checks: string[]; full: boolean }) =>
         Effect.gen(function* () {
           const t0 = yield* markStageStart(`mark-r${rd}-${r.tag}-start`);
+          const isDiff = prep.path !== "full" && !r.full; // a reader whose check lacked a verdict last round reads the whole file even in a diff round
           const scope =
-            prep.path === "full"
+            !isDiff
               ? `Read the whole file.`
               : `Read only the change: ${prep.diffPath} is the diff (${prep.changed} changed lines) between the last version every reader read whole (${fullBase}) and the file now, ` +
                 `plus the rows and files that change touches. The rest of the file was read whole by earlier readers.`;
-          const isDiff = prep.path !== "full";
           const meaning = (c: string) => (fast && isDiff ? DIFF_CHECK_MEANING[c] : CHECK_MEANING[c]);
           const perCheck = r.checks
             .map(
@@ -409,7 +414,7 @@ workflow(
               ? `\nThe previous round's repair list for the checks that failed or lacked a verdict is in these reports (confirm each item was applied):\n${prevReports.join("\n")}\n`
               : "";
           const fastBlock = fast
-            ? `\n${isDiff ? "" : FULL_READ_RULE}${EXHAUSTIVE_RULES}\n${SNAPSHOT_POLICY}\n` +
+            ? `\n${prep.path === "full" ? FULL_READ_RULE : ""}${EXHAUSTIVE_RULES}\n${SNAPSHOT_POLICY}\n` +
               `Shared context, already copied for you: ${manifestPath} (read the manifest first; do not re-open what it already holds). ` +
               `A line-numbered copy of the file is ${prep.numberedPath}: use it for line numbers and do not run \`nl\` or \`sed\` on the report.\n`
             : "";
@@ -535,6 +540,7 @@ workflow(
             summed_reader_ms: summed,
             speedup: wall > 0 && summed > 0 ? Math.round((summed / wall) * 100) / 100 : null,
             changed_lines: prep.changed,
+            full_read_checks: readers.filter((r) => r.full && prep.path !== "full").flatMap((r) => r.checks),
             verify_exit: rec.verifyExit,
             at_level: rec.atLevel,
             verdicts: rec.verdicts,
@@ -578,6 +584,7 @@ workflow(
             : `- ${c} has no verdict and no report: nothing to apply for it`,
       );
       prevReports = fast ? [...failedChecks, ...lackingChecks].map(reportOf).filter((f) => fs.existsSync(f)) : [];
+      prevLacking = fast ? lackingChecks : [];
       const repairInput = fast && listed.length
         ? `File: ${file}\nOnly these checks need a repair (each report ends with a numbered "Repairs" list, most serious first); the other checks passed and need nothing:\n${listed.join("\n")}\nWhere it stands: ${rec.detail}\n\n`
         : `File: ${file}\nRound ${rd} reports (each ends with a numbered "Repairs" list, most serious first): ${path.join(prep.roundDir, "checks")}\n` +
