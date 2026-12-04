@@ -1,0 +1,42 @@
+#!/bin/sh
+# Load, reload or unload the plane-sync timer (plane-sync.timer) when its units or its settings change. Linux only, and only while chezmoi data planeSync.enabled is
+# true (default: personal profile on Linux) or the units are still installed (.chezmoiignore). Same shape as the schedules-check loader
+# (run_onchange_after_91_schedules_check_systemd.sh.tmpl): the timer runs `plane-sync all --scheduled` every 15 minutes.
+# service: {{ include "dot_config/systemd/user/plane-sync.service.tmpl" | sha256sum }}
+# timer: {{ include "dot_config/systemd/user/plane-sync.timer" | sha256sum }}
+# setting: {{ includeTemplate "plane_sync_config" . }}
+# planeSync.sources: {{ includeTemplate "plane_sync_sources" . }}
+#
+# Fails (and so fails the apply) when systemd does not end up with the timer active: chezmoi records a run_onchange script only when it succeeds,
+# so the next apply tries again. A host with no systemd user manager (a container, WSL without systemd) has nothing to load into: a notice and a clean exit.
+set -eu
+log() { printf '[plane_sync_systemd] %s: %s\n' "$1" "$2"; }
+
+[ "$(uname -s)" = Linux ] || exit 0
+if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+  log INFO "no systemd user manager here; plane-sync.timer not loaded"
+  exit 0
+fi
+dir="$HOME/.config/systemd/user"
+{{- if eq (includeTemplate "plane_sync_config" .) "true" }}
+if [ ! -f "$dir/plane-sync.service" ] || [ ! -f "$dir/plane-sync.timer" ]; then
+  log ERROR "$dir/plane-sync.service or plane-sync.timer is not installed; apply them too, then apply again"
+  exit 1
+fi
+systemctl --user daemon-reload
+systemctl --user enable plane-sync.timer >/dev/null 2>&1 || { log ERROR "could not enable plane-sync.timer"; exit 1; }
+systemctl --user restart plane-sync.timer || { log ERROR "could not start plane-sync.timer; see: journalctl --user -u plane-sync.timer"; exit 1; }
+systemctl --user is-active --quiet plane-sync.timer || { log ERROR "plane-sync.timer is not active after the restart"; exit 1; }
+log INFO "loaded plane-sync.timer (every 15 minutes; sources {{ includeTemplate "plane_sync_sources" . }}; journalctl --user -u plane-sync)"
+{{- else }}
+# planeSync.enabled is false: .chezmoiignore leaves the units alone, so this script stops the timer, then removes both units.
+# A failed stop fails the apply and keeps the units, so the next apply runs this again.
+systemctl --user disable --now plane-sync.timer >/dev/null 2>&1 || :
+if systemctl --user is-active --quiet plane-sync.timer; then
+  log ERROR "could not stop plane-sync.timer; try: systemctl --user disable --now plane-sync.timer, then chezmoi apply again"
+  exit 1
+fi
+rm -f "$dir/plane-sync.service" "$dir/plane-sync.timer"
+systemctl --user daemon-reload
+log INFO "planeSync.enabled is false: plane-sync.timer is stopped and its units removed"
+{{- end }}

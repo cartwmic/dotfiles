@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""plane-sync: a deterministic mirror of GitHub issues and Projects drafts (project GH), TickTick tasks (project TT) and the dotfiles docs (Pages in AGENT) into the personal Plane.
+
+usage: plane-sync github    [--probe] [--dry-run]
+       plane-sync ticktick  [--probe] [--dry-run]
+       plane-sync knowledge [--dry-run]
+       plane-sync check     [--json] [--sources github,ticktick]
+       plane-sync all       [--scheduled] [--sources github,ticktick,knowledge]
+
+No model call. Upstream (GitHub, TickTick) is read only. It never creates a Plane project: GH, TT and AGENT must exist. A 15-minute systemd user timer runs `all --scheduled`.
+Every run logs one JSON line to ~/.local/state/agent-ops/plane-sync.jsonl. The design, the state table and the log schema are in the module docstrings under
+~/.local/share/plane-sync/ and in docs/plane-sync.md. Exit 0 ok, 1 failed or drift, 2 usage, 3 cannot prove (check).
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for candidate in (os.environ.get("PLANE_SYNC_LIB"), os.path.join(os.path.expanduser("~"), ".local/share/plane-sync"), os.path.join(HERE, "..", "share", "plane-sync")):
+    if candidate and os.path.isfile(os.path.join(candidate, "plane_sync_cli.py")):
+        sys.path.insert(0, candidate)
+        break
+
+import plane_sync_cli  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(plane_sync_cli.main())

@@ -140,6 +140,10 @@ bin/**
 .local/bin/plane-mcp
 .local/bin/plane-page
 .local/bin/plane-item
+# plane-sync (GitHub, TickTick and knowledge docs into Plane; docs/plane-sync.md): the command and its modules read 1Password items for Plane and TickTick and are personal only.
+.local/bin/plane-sync
+.local/share/plane-sync
+.local/share/plane-sync/**
 # The PR gate's Plane half: pr-body-check (a template) renders its call to it on personal only; the helper checks every PR body for a real `Plane: PROJ-N` line with `plane-item exists`.
 .local/share/agent-harness/hooks/pr_plane_key.py
 {{- end }}
@@ -354,6 +358,17 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- end }}
 {{- if and $qmdLinux (not $qmdOn) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/qmd-refresh.timer"))) }}
 93_qmd_refresh_systemd.sh
+{{- end }}
+
+{{- $planeSync := eq (includeTemplate "plane_sync_config" .) "true" }}
+{{- if not $planeSync }}
+# plane-sync (the 15-minute `plane-sync all --scheduled`): the timer units. chezmoi data planeSync.enabled, default true on personal Linux only: it needs the homelab Plane,
+# 1Password and the plane-sync row of schedule-approvals.yaml. Disabled: chezmoi leaves the units alone; the load script below stops the timer and removes them.
+.config/systemd/user/plane-sync.service
+.config/systemd/user/plane-sync.timer
+{{- end }}
+{{- if and (not $planeSync) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/plane-sync.timer"))) }}
+94_plane_sync_systemd.sh
 {{- end }}
 
 {{- if or (ne .profile "personal") (ne .chezmoi.os "darwin") }}

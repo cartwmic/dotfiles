@@ -1,0 +1,12 @@
+# Starts plane-sync.service every 15 minutes (on the quarter hour, up to a minute late so it does not line up with other timers). Persistent: a run missed while the
+# machine was off happens at the next start. The approval row (schedule-approvals.yaml, plane-sync) is what lets a run do anything: see docs/plane-sync.md.
+[Unit]
+Description=plane-sync every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=60
+Persistent=true
+
+[Install]
+WantedBy=timers.target
