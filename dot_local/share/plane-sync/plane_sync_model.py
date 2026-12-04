@@ -18,7 +18,9 @@ both move it.
 
 Plane state group of a record: open -> backlog/unstarted/started; closed + completed -> completed (Done); closed + not_planned or duplicate -> cancelled (Cancelled).
 
-The marker `plane-sync:v1:<hash16>` is the last paragraph of the Plane item's description_html. It is rewritten on every upstream-driven change.
+The marker `plane-sync:v1:<hash16>` is a paragraph of its own in the Plane item's description_html, written last. It is rewritten on every upstream-driven change.
+It is found anywhere in the description (the last one wins), not only at the end, so a note the owner adds after it does not hide it. Sync overwrites the whole
+description whenever upstream changes: a note in Plane survives only until then.
 """
 import hashlib
 import html
@@ -26,7 +28,7 @@ import json
 import re
 
 MARKER_PREFIX = "plane-sync:v1:"
-MARKER_RE = re.compile(r"<p[^>]*>\s*plane-sync:v1:([0-9a-f]{16})\s*</p>\s*$")
+MARKER_RE = re.compile(r"<p[^>]*>\s*plane-sync:v1:([0-9a-f]{16})\s*</p>")
 NAME_LIMIT = 255
 LABEL_LIMIT = 255
 
@@ -91,8 +93,14 @@ def build_body(rec, digest=None):
 
 
 def read_marker(description_html):
-    found = MARKER_RE.search(description_html or "")
-    return found.group(1) if found else None
+    """The digest of the last marker paragraph anywhere in the description, or None. Upstream text is escaped inside <pre>, so it cannot forge a paragraph."""
+    found = MARKER_RE.findall(description_html or "")
+    return found[-1] if found else None
+
+
+def with_marker(description_html, digest):
+    """The description with every marker paragraph dropped and one for `digest` appended; the text around it is kept."""
+    return "%s<p>%s%s</p>" % (MARKER_RE.sub("", description_html or ""), MARKER_PREFIX, digest)
 
 
 def swap_marker_url(description_html, url, digest):
@@ -100,8 +108,7 @@ def swap_marker_url(description_html, url, digest):
     text = description_html or ""
     link = '<p><a href="%s">upstream</a></p>' % html.escape(url, quote=True) if safe_url(url) else ""
     text = re.sub(r'^<p><a href="[^"]*">upstream</a></p>', "", text)
-    text = MARKER_RE.sub("", text)
-    return "%s%s<p>%s%s</p>" % (link, text, MARKER_PREFIX, digest)
+    return link + with_marker(text, digest)
 
 
 # --- GitHub normaliser: one function for the GraphQL and the REST shape -------------------------------------------------------------------------------------

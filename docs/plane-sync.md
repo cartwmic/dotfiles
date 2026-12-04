@@ -29,7 +29,9 @@ plane-sync all       [--scheduled] [--dry-run] [--sources github,ticktick,knowle
 
 It never creates a project. A missing project is a logged `project-missing` failure with zero writes: create `GH` and `TT` in Plane first (an owner step, below).
 
-Each mirrored item stores `external_source` and `external_id` (a GitHub key `owner/repo#12`, a TickTick task id, a draft `PVT_x:PVTI_y`) and a marker as the last paragraph of its description: `plane-sync:v1:<hash16>`. The hash covers title, body, state, close reason, labels, due date and list. It leaves out the key, the URL and every timestamp, so a rename or a transfer is a re-key, never a change. Bodies are HTML-escaped; a hostile issue body cannot add markup or a second marker. Plane may re-serialise the HTML; the marker is read by pattern and survives that.
+Each mirrored item stores `external_source` and `external_id` (a GitHub key `owner/repo#12`, a TickTick task id, a draft `PVT_x:PVTI_y`) and a marker paragraph in its description, written last: `plane-sync:v1:<hash16>`. The hash covers title, body, state, close reason, labels, due date and list. It leaves out the key, the URL and every timestamp, so a rename or a transfer is a re-key, never a change. Bodies are HTML-escaped; a hostile issue body cannot add markup or a second marker. Plane may re-serialise the HTML; the marker is read by pattern, anywhere in the description (the last one wins), so it survives that and a note you add after it.
+
+**Sync overwrites the description whenever upstream changes.** A note or edit you make to a mirrored description lasts until the upstream title, body, state, labels, due date or list next moves; then the whole description is rewritten from upstream. Keep your own notes in a comment, not in the description. An item whose marker you deleted is not reopened: if it is Done and upstream is open, the sync writes the marker back (description only, state kept).
 
 Labels the sync owns: `src:github`, `src:github-draft`, `src:ticktick`, `gh:<label>`, `tt:<tag>`, `list:<name>`, `upstream-vanished`, `upstream-out-of-scope`, `project-archived`. Any other label on an item is the owner's and is never touched.
 
@@ -43,7 +45,8 @@ The owner's rule (ask #1387): a Done item reopens only when the upstream content
 | open | open, same hash | nothing |
 | open | open, hash moved | update fields and marker |
 | Done or Cancelled | open, same hash | nothing: the owner closed it in Plane (`plane_done_upstream_open`, not drift) |
-| Done or Cancelled | open, hash moved | reopen, update |
+| Done or Cancelled | open, marker missing | marker written back, state kept (`plane_done_upstream_open`, not drift) |
+| Done or Cancelled | open, hash moved | reopen, update (the description is overwritten) |
 | open | closed completed or no reason | Done, marker rewritten |
 | open | closed not planned or duplicate | Cancelled, marker rewritten |
 | open, gone from the open list | archived or out of scope | label `upstream-out-of-scope` and one comment |
@@ -124,7 +127,7 @@ A failed run exits 1, so the unit goes to `failed` state (`systemctl --user --fa
    3. Store the access token in 1Password: item `developer/TickTick`, concealed field `access_token`. Optional field `inbox_project_id` if the Inbox is not reachable at `/project/inbox/data`.
    4. Run `plane-sync ticktick --probe` and read what it prints. The API facts in `plane_sync_ticktick.py` come from secondary sources; the probe is the authority.
    5. The token's lifetime and a refresh grant are not documented in what was read. A `401` bypasses the 12-hour op cache once and retries once; a second `401` is `ticktick-auth`, and you re-issue the token.
-   Until the field exists the source is `skipped-unconfigured` (exit 0, named in the log), not a failure.
+   Until the field exists the source is `skipped-unconfigured` (exit 0, named in the log) only when the 1Password helper answers exit 1 on the first read (nothing cached, no value found) or `PLANE_SYNC_TICKTICK_TOKEN` is set to empty. Any other 1Password failure (no service-account token, a timeout, a missing helper) and any failure of the re-read after a `401` is `failed`, exit 1, never a skip. To stop the timer touching TickTick at all, leave it out of `planeSync.sources`.
 3. Approve the schedule: the `ledger approve-schedule` command above.
 
 ## What to change course on
@@ -141,5 +144,6 @@ A failed run exits 1, so the unit goes to `failed` state (`systemctl --user --fa
 - When Plane hides an archived mirror, the create for its key is refused by Plane each run (a rejected `POST`, no change). It costs one request.
 - A Done item whose issue is transferred between two in-scope repos while still open upstream appears as a new key and gets a new open mirror (one lookup per Done item per run would cost too much).
 - The TickTick endpoints, the status codes and the timestamp fields are from secondary sources and fixture-tested only. Nothing here has run against the live TickTick API.
-- A missing 1Password field and a 1Password outage look the same to the program; the logged `error_class` tells them apart (`ticktick-not-configured` or `secret-unavailable:<item>`).
+- A TickTick field that is not set yet and a first-ever read made during a 1Password outage (nothing cached on this host) both come back from the helper as exit 1, so both read as `skipped-unconfigured`. Telling them apart needs a distinct exit code from `op_read_cached.sh`, a shared helper this slice leaves alone. A stale cached token is served on an outage, so this only hits a host that has never read the token.
+- An item already labelled `upstream-vanished` costs no TickTick lookups on later runs; `check` still reports it as `vanished_open`. It is unlabelled only when the task is back in the open listing, so a vanished task that is later found completed is not closed by the sync.
 - Plane CE's public API has no Pages, so knowledge pages go through `plane-page`, which signs in with the web session.

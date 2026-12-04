@@ -14,6 +14,7 @@ State table (Plane group x upstream x did the hash move):
   open                         open     same hash  none                                           ok
   open                         open     moved      update fields + marker                          stale (drift)
   done/cancelled               open     same hash  none (the owner closed it in Plane; ask #1387)  plane_done_upstream_open (not drift)
+  done/cancelled               open     no marker  marker written back, state kept (the owner edited the description)  plane_done_upstream_open (not drift)
   done/cancelled               open     moved      reopen + update + marker                        stale (drift)
   open                         closed completed/null     Done, marker rewritten                    stale (drift)
   open                         closed not_planned/duplicate   Cancelled, marker rewritten          stale (drift)
@@ -29,7 +30,7 @@ import html
 from collections import namedtuple
 
 from plane_sync_model import (DONE_GROUPS, FLAG_LABELS, OPEN_GROUPS, build_body, desired_labels, hash16, is_owned_label, plane_group, plane_name, read_marker,
-                              swap_marker_url)
+                              swap_marker_url, with_marker)
 from plane_sync_plane import Failure
 
 COUNTERS = ("created", "updated", "unchanged", "reopened", "closed", "cancelled", "rekeyed", "vanished", "unvanished", "out_of_scope", "plane_hidden", "lookups", "warnings")
@@ -92,6 +93,12 @@ def build_plan(adapter, scope, items, project, counts):
             counts["plane_hidden"] += 1
             hidden_seen.append(k)
             continue
+        if getattr(adapter, "skip_vanished_lookups", False) and "upstream-vanished" in label_names(project, item):
+            # Already known gone: no per-list lookups (a deleted task would otherwise cost one request per list on every run). The flag act keeps it in `check` as
+            # vanished_open and, being already flagged, writes nothing. It comes back through the open listing (the unvanish path), never through a lookup.
+            if project.group(item.get("state")) in OPEN_GROUPS:
+                acts.append(Act("flag", 2, item, None, key=k, cls="vanished_open", flags=("upstream-vanished", True)))
+            continue
         if adapter.needs_resolution(k, project.group(item.get("state")), scope):
             candidates.append((item, project.group(item.get("state")) in OPEN_GROUPS))
 
@@ -137,7 +144,9 @@ def build_plan(adapter, scope, items, project, counts):
         flagged = names & {"upstream-vanished", "upstream-out-of-scope"}
         marker = read_marker(item.get("description_html"))
         target = plane_group(rec)
-        if marker == hash16(rec):
+        if marker is None and group in DONE_GROUPS and target == "open":
+            acts.append(Act("rewrite_marker", 3, item, rec, key=k))   # a Done item whose marker is gone: the owner closed it, so write the marker back and keep it Done
+        elif marker == hash16(rec):
             if group in OPEN_GROUPS and flagged:
                 acts.append(Act("unvanish", 3, item, rec, key=k))
             elif group in DONE_GROUPS and target == "open":
@@ -253,6 +262,10 @@ def execute(plane, project, acts, counts, hidden_keys, dry_run, today):
                 plane.patch_issue(project.id, item["id"], {"labels": merged_label_ids(project, item, desired_labels(rec), True)})
         elif act.kind == "done_upstream_open":
             counts["unchanged"] += 1
+        elif act.kind == "rewrite_marker":
+            counts["unchanged"] += 1
+            if not dry_run:
+                plane.patch_issue(project.id, item["id"], {"description_html": with_marker(item.get("description_html"), hash16(rec))})
 
 
 # -- check classification (never writes) ----------------------------------------------------------------------------------------------------------------------
@@ -308,7 +321,7 @@ def classify(acts, hidden_in_listing, classes, seen=None, started_at=None, hidde
                 classes.add("pending_sync", name)
             else:
                 classes.add("stale", name)
-        elif act.kind == "done_upstream_open":
+        elif act.kind in ("done_upstream_open", "rewrite_marker"):
             classes.add("plane_done_upstream_open", name)
         elif act.kind == "flag":
             classes.add(act.cls, name)

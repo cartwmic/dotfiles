@@ -106,6 +106,27 @@ class SyncTest(Base):
         self.sync()
         self.assertEqual(len(self.plane.projects["TT"].comments), 1, "one comment, not repeated")
 
+    def test_an_already_vanished_task_costs_no_lookups_on_later_runs_and_stays_reported(self):
+        self.tasks([task("a", "A", "p1"), task("b", "B", "p1")])
+        self.sync()
+        self.tasks([task("b", "B", "p1")])   # a is deleted
+        before = len(self.tick.requests)
+        self.assertEqual(self.sync()[0], 0)
+        first = [r for r in self.tick.requests[before:] if "/task/" in r[1]]
+        self.assertEqual(len(first), 2, "the first run after the deletion tries a in p1 and p2")
+        self.assertIn("upstream-vanished", self.plane.label_names("TT", "a", "ticktick"))
+        for _ in range(2):
+            before, writes = len(self.tick.requests), len(self.plane.writes())
+            self.assertEqual(self.sync()[0], 0)
+            self.assertEqual([r for r in self.tick.requests[before:] if "/task/" in r[1]], [], "no per-list lookup for an item already labelled vanished")
+            self.assertEqual(self.e.last()["counts"]["lookups"], 0)
+            self.assertEqual(len(self.plane.writes()), writes, "and no write")
+        code, out, _ = self.e.run("check", "--json", "--sources", "ticktick")
+        self.assertEqual(json.loads(out)["drift"]["vanished_open"], 1, "check still reports it")
+        self.tasks([task("a", "A", "p1"), task("b", "B", "p1")])   # it is back in the open listing
+        self.sync()
+        self.assertNotIn("upstream-vanished", self.plane.label_names("TT", "a", "ticktick"))
+
     def test_a_vanished_task_that_comes_back_is_unlabelled(self):
         self.tasks([task("a", "A", "p1")])
         self.sync()
@@ -187,6 +208,29 @@ class TokenTest(Base):
         self.assertEqual(code, 0, out)
         self.assertEqual([c for c in self.calls() if "--refresh" in c].__len__(), 1)
         self.assertIsNotNone(self.item("a"))
+
+    def test_a_401_whose_refresh_read_fails_is_a_failure_never_a_skip(self):
+        self.tasks([task("a", "A", "p1")])
+        # the plain read serves a cached (bad) token; the --refresh read finds nothing and exits 1, the exit code of an unset field
+        for refresh_exit in (1, 2, 69):
+            helper = self.helper('case "$*" in *--refresh*) exit %d;; *) echo tok-old;; esac\n' % refresh_exit)
+            code, out, _ = self.sync(PLANE_SYNC_TICKTICK_TOKEN=None, PLANE_SYNC_OP_HELPER=helper)
+            self.assertEqual(code, 1, "refresh exit %d: %s" % (refresh_exit, out))
+            last = self.e.last()
+            self.assertEqual(last["outcome"], "failed", refresh_exit)
+            self.assertEqual(last["error_class"], "secret-unavailable:TickTick")
+        self.assertEqual(self.plane.writes(), [])
+
+    def test_a_1password_read_error_on_the_first_read_is_a_failure_and_only_exit_1_or_an_empty_env_token_is_a_skip(self):
+        self.tasks([task("a", "A", "p1")])
+        for status in (2, 3, 143):
+            code, _, _ = self.sync(PLANE_SYNC_TICKTICK_TOKEN=None, PLANE_SYNC_OP_HELPER=self.helper("exit %d\n" % status))
+            self.assertEqual((code, self.e.last()["outcome"], self.e.last()["error_class"]), (1, "failed", "secret-unavailable:TickTick"), status)
+        code, _, _ = self.sync(PLANE_SYNC_TICKTICK_TOKEN=None)   # the helper does not exist: an OSError, not an unset field
+        self.assertEqual((code, self.e.last()["outcome"], self.e.last()["error_class"]), (1, "failed", "secret-unavailable:TickTick"))
+        code, _, _ = self.sync(PLANE_SYNC_TICKTICK_TOKEN=None, PLANE_SYNC_OP_HELPER=self.helper("exit 1\n"))
+        self.assertEqual((code, self.e.last()["outcome"]), (0, "skipped-unconfigured"))
+        self.assertEqual(self.plane.writes(), [])
 
     def test_a_second_401_is_ticktick_auth_and_does_not_loop(self):
         self.tasks([task("a", "A", "p1")])

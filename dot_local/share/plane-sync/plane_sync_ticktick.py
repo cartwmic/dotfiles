@@ -3,7 +3,10 @@
 TickTick has no password login for the owner (Google sign-in only), so the Open API with an OAuth access token is the only way in. The token lives in 1Password item
 developer/TickTick, concealed field `access_token` (owner-run steps: docs/plane-sync.md). It is read through op_read_cached.sh (12 h cache). On a 401 the cache is bypassed
 once (`--refresh`) and the call retried once; a second 401 is `ticktick-auth` (the owner re-issues the token; the docs give no refresh grant and no lifetime).
-An empty or missing field is `skipped-unconfigured`, not a failure.
+Only an explicitly empty token (PLANE_SYNC_TICKTICK_TOKEN="" in the environment) or the first-ever 1Password read answering exit 1 (nothing cached on this host and
+`op` found no value: the field is not set yet) is `skipped-unconfigured`. Every other secret failure (the helper missing or timing out, exit 69, any other exit code) and
+any failure of the re-read after a 401 is a real failure: `failed`, exit 1, never a skip. The helper cannot tell an unset field from a first read made during a
+1Password outage; that gap is named in docs/plane-sync.md.
 
 The API facts below come from secondary sources (the official page was not reachable when this was written); `plane-sync ticktick --probe` is the authority and prints what
 really answers. Endpoints: GET /open/v1/project (lists), GET /open/v1/project/{id}/data (the project and its undone tasks), GET /open/v1/project/{p}/task/{t} (one task;
@@ -73,9 +76,11 @@ def read_token(refresh=False):
     try:
         return op_read(TOKEN_REF, refresh=refresh)
     except Failure as exc:
-        if exc.status == 69:   # no service-account token on this host: a real failure, not an empty field
-            raise
-        raise NotConfigured("ticktick-not-configured")
+        # Exit 1 on the first read: nothing cached and `op` found no value, so the field is not set yet. Anything else (69 no service-account token, 2 refused, 137 timeout,
+        # no status when the helper is missing or hangs) is a real failure, and so is any failure of a refresh read: a token was already held, the owner did set it up.
+        if exc.status == 1 and not refresh:
+            raise NotConfigured("ticktick-not-configured")
+        raise
 
 
 def normalize_ticktick(task, list_name, project_id):
@@ -92,6 +97,7 @@ class TickTick:
     name = "ticktick"
     project_ident = "TT"
     sources = ("ticktick",)
+    skip_vanished_lookups = True   # an item already labelled upstream-vanished costs no per-list lookups on later runs (it comes back only through the open listing)
 
     def __init__(self):
         self.lookups = 0
@@ -113,7 +119,10 @@ class TickTick:
         if self.refreshed:
             raise Failure("ticktick-auth")
         self.refreshed = True
-        self.token = read_token(refresh=True)
+        try:
+            self.token = read_token(refresh=True)
+        except NotConfigured:   # defensive: read_token never skips a refresh read, but a 401 with a held token is never "unconfigured"
+            raise Failure("ticktick-auth")
         try:
             return tt_get(path, self.token)
         except TickTickHttp as exc:

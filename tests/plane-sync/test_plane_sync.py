@@ -70,6 +70,18 @@ class ModelTest(unittest.TestCase):
         self.assertIsNone(model.read_marker("<p>nothing</p>"))
         self.assertIsNone(model.read_marker(""))
 
+    def test_the_marker_is_found_when_the_owner_adds_a_note_after_it_and_a_rewrite_keeps_one_marker(self):
+        body = model.build_body(rec(body="hello"))
+        noted = body + "<p>my own note</p>"
+        self.assertEqual(model.read_marker(noted), model.hash16(rec(body="hello")))
+        rewritten = model.with_marker(noted, "0123456789abcdef")
+        self.assertEqual(rewritten.count(model.MARKER_PREFIX), 1)
+        self.assertIn("my own note", rewritten)
+        self.assertEqual(model.read_marker(rewritten), "0123456789abcdef")
+        swapped = model.swap_marker_url(noted, "https://github.com/o/new/issues/1", model.hash16(rec(body="hello")))
+        self.assertEqual(swapped.count(model.MARKER_PREFIX), 1)
+        self.assertIn("my own note", swapped)
+
     def test_names_are_cut_to_plane_limit_and_only_sync_owned_labels_are_owned(self):
         self.assertEqual(len(model.plane_name("x" * 400)), 255)
         self.assertEqual(model.plane_name("  "), "(untitled)")
@@ -172,6 +184,49 @@ class GithubSyncTest(Base):
         self.world(("o/r", [gh_issue(1, "One edited", "b", repo="o/r")]))   # upstream really changed
         self.assertEqual(self.sync()[0], 0)
         self.assertEqual(self.plane.group("GH", "o/r#1"), "unstarted")
+
+    def test_a_done_item_with_a_note_added_after_the_marker_is_not_reopened_or_rewritten(self):
+        self.world(("o/r", [gh_issue(1, "One", "b", repo="o/r")]))
+        self.sync()
+        self.plane.set_group("GH", "o/r#1", "completed")
+        issue = self.plane.by_key("GH", "o/r#1")
+        issue["description_html"] += "<p>owner note: shipped by hand</p>"
+        writes = len(self.plane.writes())
+        self.assertEqual(self.sync()[0], 0)
+        self.assertEqual(len(self.plane.writes()), writes, "no write: the marker is still found after the note")
+        self.assertEqual(self.plane.group("GH", "o/r#1"), "completed")
+        self.assertIn("owner note", issue["description_html"])
+        code, report = self.check()
+        self.assertEqual((code, report["drift"]["plane_done_upstream_open"], report["drift"]["stale"]), (0, 1, 0))
+
+    def test_a_done_item_whose_marker_is_gone_stays_done_and_gets_the_marker_back_without_other_changes(self):
+        self.world(("o/r", [gh_issue(1, "One", "b", repo="o/r")]))
+        self.sync()
+        self.plane.set_group("GH", "o/r#1", "completed")
+        issue = self.plane.by_key("GH", "o/r#1")
+        issue["description_html"] = "<p>the owner rewrote the whole description</p>"
+        code, report = self.check()
+        self.assertEqual((code, report["drift"]["plane_done_upstream_open"], report["drift"]["stale"]), (0, 1, 0))
+        self.assertEqual(self.sync()[0], 0)
+        self.assertEqual(self.plane.group("GH", "o/r#1"), "completed")
+        self.assertEqual(self.e.last()["counts"]["reopened"], 0)
+        self.assertEqual(model.read_marker(issue["description_html"]), model.hash16(model.normalize_github(gh_issue(1, "One", "b", repo="o/r"), "graphql", "o/r")))
+        self.assertIn("the owner rewrote the whole description", issue["description_html"])
+        patches = [r[2] for r in self.plane.writes() if r[0] == "PATCH"]
+        self.assertEqual([sorted(p) for p in patches], [["description_html"]], "only the description is patched: no state, name or labels")
+        writes = len(self.plane.writes())
+        self.assertEqual(self.sync()[0], 0)
+        self.assertEqual(len(self.plane.writes()), writes, "the next run is quiet")
+
+    def test_an_open_item_with_a_note_after_the_marker_is_left_alone(self):
+        self.world(("o/r", [gh_issue(1, "One", "b", repo="o/r")]))
+        self.sync()
+        issue = self.plane.by_key("GH", "o/r#1")
+        issue["description_html"] += "<p>owner note</p>"
+        writes = len(self.plane.writes())
+        self.assertEqual(self.sync()[0], 0)
+        self.assertEqual(len(self.plane.writes()), writes)
+        self.assertIn("owner note", issue["description_html"])
 
     def test_close_reasons_not_planned_and_duplicate_cancel_and_null_is_done(self):
         issues = [gh_issue(n, "T%d" % n, repo="o/r") for n in (1, 2, 3)]
