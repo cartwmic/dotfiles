@@ -2,59 +2,43 @@
 # Set `enabled: false` on any entry to pause it immediately without editing workflow code.
 # `hosts:` pins an entry to the machines it may run on (hostname, or STEWARD_HOSTNAME), so two personal hosts never run one steward twice.
 # All entries run on omarchy for now; to cut over to the agent-host pod, change each list to [agent-host] and set STEWARD_HOSTNAME=agent-host on the pod.
-# Michael approved the six stewards on 2026-12-02; each runs on its own durable T3 thread.
+# Michael approved the stewards on 2026-12-02 (token-efficiency on 2026-12-03); each runs on its own durable T3 thread. The alert, budget and homelab stewards were dropped.
 # The qmd-refresh timer's ExecCondition (qmd_refresh_check.py enabled) reads its `enabled:` and `hosts:` here: `enabled: false` skips every run at once, no apply.
 # `plane-sync` is a systemd user timer, not a T3 workflow: no model runs (docs/plane-sync.md). Its `plane-sync all --scheduled` reads this row on every start.
 version: 1
 schedules:
-  steward-alert:
+  steward-x-list:
     kind: t3-workflow
-    schedule: "daily 08:15"
+    schedule: "daily 06:00"
     enabled: true
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-02"
-    notes: "Daily triage of homelab and agent alerts and anomalies (read-only)."
-  steward-budget:
+    notes: "Daily X list scan for blocklist and bot-phrase candidates (read-only)."
+  steward-token-efficiency:
     kind: t3-workflow
     schedule: "daily 08:00"
     enabled: true
     hosts: [omarchy]
     approved_by: michael
-    approved_at: "2026-12-02"
-    notes: "Daily spend and model-usage anomaly check."
+    approved_at: "2026-12-03"
+    notes: "Daily audit of Claude and model token use and weekly-limit burn rate (read-only)."
   steward-retro:
     kind: t3-workflow
-    schedule: "daily 09:00 weekdays=[1]"
+    schedule: "daily 17:30"
     enabled: true
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-02"
-    notes: "Weekly retro of recurring mistakes and friction (Mondays, read-only)."
+    notes: "Daily retro of recurring mistakes and friction, plus the weekly retro on Mondays (read-only)."
   steward-board-grooming:
     kind: t3-workflow
-    schedule: "daily 08:30"
+    schedule: "daily 07:00"
     enabled: true
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Daily GitHub and Plane board hygiene and stale PR/issue check (read-only)."
-  steward-homelab:
-    kind: t3-workflow
-    schedule: "daily 07:30"
-    enabled: true
-    hosts: [omarchy]
-    approved_by: michael
-    approved_at: "2026-12-02"
-    notes: "Daily cluster health, failed pods, and Flux/ArgoCD reconciliation check (read-only kubectl only)."
-  steward-x-list:
-    kind: t3-workflow
-    schedule: "daily 09:00"
-    enabled: true
-    hosts: [omarchy]
-    approved_by: michael
-    approved_at: "2026-12-02"
-    notes: "Daily reading digest from the X list (read-only)."
   watchdog-hourly:
     kind: t3-workflow
     schedule: "every 1 hour"

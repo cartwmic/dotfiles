@@ -10,12 +10,14 @@
 // a `planeItem` that cannot move to In Progress ends the run (`plane-failed`); `agent-check intent` refusing the plan ends it (`intent-blocked`); a reviewer that fails or gives no verdict on the plan gets one auto-revise, then the owner is asked (`intent-failed`).
 // The dropped-asks check-in runs after the build and before verify: fresh reviewers audit the diff against every ask in the owner intent; a gap pauses on an ask (fix, sign-off with a reason, or abort); `checkin-failed` ends it.
 // A fix round (a check-in fix or a failed review) is capped at 2 per run. Only a run that completes writes a change record to $XDG_STATE_HOME/agent-ops/change-records/<slug>.json, which `merge-gate` requires.
-// CHANGE_VOUCH_BIN, CHANGE_COMMENT_SYNC_BIN, CHANGE_AGENT_CHECK_BIN and CHANGE_PLANE_ITEM_BIN override the binaries.
+// CHANGE_VOUCH_BIN, CHANGE_COMMENT_SYNC_BIN, CHANGE_AGENT_CHECK_BIN, CHANGE_PLANE_ITEM_BIN and CHANGE_PLANE_PAGE_BIN override the binaries.
+// CHANGE_PLANE_PAGE_TIMEOUT_MS (default 60000) caps the best-effort publish of the intent review to a Plane Page.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { URL } from "node:url";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { agentCheckBin, isIntentRefusal, parseCheckin, parseVerdict, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
@@ -28,6 +30,32 @@ const LOG_PATH = path.join(
   "agent-ops",
   "workflows.jsonl",
 );
+
+// The intent review as a clickable Plane Page, best effort. Never throws and never fails the run: a missing binary, a non-zero exit, a timeout or an answer that is not an http(s) URL
+// all come back as no url plus the reason, and the caller falls back to the local file path. `plane-page create` prints `created <name>` then the page URL, so the last line is the URL.
+function planePageBin(): string {
+  return process.env.CHANGE_PLANE_PAGE_BIN || path.join(os.homedir(), ".local/bin/plane-page");
+}
+function planePageTimeoutMs(): number {
+  const n = Number(process.env.CHANGE_PLANE_PAGE_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : 60_000;
+}
+async function publishPlanePage(file: string, name: string): Promise<{ url: string; status: string }> {
+  try {
+    const bin = planePageBin();
+    if (!fs.existsSync(bin)) return { url: "", status: "no-binary" };
+    const res = await runCommand(bin, ["create", "--project", "AGENT", "--name", name, "--file", file], { timeout: planePageTimeoutMs() });
+    if (res.code === null) return { url: "", status: "timeout-or-start-failed" };
+    if (res.code !== 0) return { url: "", status: `exit-${res.code}` };
+    const line = res.stdout.split("\n").map((l) => l.trim()).filter(Boolean).pop() ?? "";
+    if (!line) return { url: "", status: "no-url" };
+    const parsed = new URL(line);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { url: "", status: "bad-url" };
+    return { url: line, status: "published" };
+  } catch {
+    return { url: "", status: "bad-url" };
+  }
+}
 
 function appendStageLog(runName: string, stage: string, outcome: string, durationMs?: number, extra?: Record<string, unknown>): void {
   fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
@@ -499,7 +527,7 @@ workflow(
     // The readable artifact: the plan and every finding, in full, at an absolute path the owner can open. The approval and the blocker question both name it.
     const artifact = yield* step(
       "write-intent-artifact",
-      { returns: Schema.Struct({ path: Schema.String }) },
+      { returns: Schema.Struct({ path: Schema.String, url: Schema.String }) },
       Effect.gen(function* () {
         const file = path.join(os.tmpdir(), `t3-change-${slugify(payload.name)}-intent.md`);
         const lines = [
@@ -522,16 +550,21 @@ workflow(
           ]),
         ];
         fs.writeFileSync(file, lines.join("\n") + "\n", "utf8");
-        appendStageLog(payload.name, "intent-artifact", "written", undefined, { path: file });
-        return { path: file };
+        const t0 = Date.now();
+        const page = yield* Effect.promise(() => publishPlanePage(file, `Intent review: ${payload.name}`));
+        appendStageLog(payload.name, "intent-artifact", "written", Date.now() - t0, { path: file, publish: page.status, ...(page.url ? { url: page.url } : {}) });
+        return { path: file, url: page.url };
       }),
     );
-    intentNotes.push(`Full plan and review findings: ${artifact.path}`);
+    intentNotes.push(`Full plan and review findings: ${artifact.path}${artifact.url ? ` (Plane Page: ${artifact.url})` : ""}`);
+    const reviewLinks = artifact.url ? { links: [{ label: "Intent review", url: artifact.url }] } : {};
+    const reviewWhere = artifact.url ? `${artifact.url} (local copy: ${artifact.path})` : artifact.path;
     const verdictLine = lastRound.replies.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ");
 
     if (blockers.length > 0) {
       const blockOpt = yield* ask("intent-blockers", {
-        title: `The plan for "${payload.name}" still has ${blockers.length} blocker(s) after one revise: ${blockers.join("; ")}. Read ${artifact.path} before you decide.`,
+        title: `The plan for "${payload.name}" still has ${blockers.length} blocker(s) after one revise: ${blockers.join("; ")}. Read ${reviewWhere} before you decide.`,
+        ...reviewLinks,
         choices: [
           { value: "override", description: `Go on anyway; your reason is recorded in the log and the change record (findings: ${artifact.path})`, requireReason: true },
           { value: "stop", description: "Stop the run" },
@@ -576,8 +609,9 @@ workflow(
       const approvalMark = yield* markStageStart("mark-approval-start");
       const approvalOpt = yield* ask("approve-intent", {
         title:
-          `Approve shared-bar intent for "${payload.name}"? Read the plan and reviewer findings first: ${artifact.path} — ` +
+          `Approve shared-bar intent for "${payload.name}"? Read the plan and reviewer findings first: ${reviewWhere} — ` +
           `reviewers: ${verdictLine}; agent-check intent: ${agentCheckOutcome}; blockers: ${blockers.length}${intentOverride ? " (you overrode them)" : ""}.`,
+        ...reviewLinks,
         choices: [
           { value: "approve", description: `Intent looks good — proceed to implementation (full text: ${artifact.path})` },
           { value: "revise", description: "Needs changes", requireReason: true },
@@ -975,7 +1009,7 @@ workflow(
           `## Proof (verify command exit ${proof.code}; last output)\n${proof.tail}\n\n` +
           `## Builder's report (do not trust it over the diff)\n${implSummary.slice(0, 1500)}\n\n` +
           `## Intent-gate notes\n${intentNotes.join("\n")}\n\n` +
-          `Use the $auditing-dropped-asks method. For every explicit ask AND every implicit ask or idea in the Owner Intent, decide from the diff and the proof whether it is done, dropped, half-wired or deviated, and cite file:line. Do not edit files.\n` +
+          `Audit like this: first list every explicit ask (said outright) and every implicit ask or idea (implied, hinted or assumed) in the Owner Intent. Then, for each one, decide from the real diff and the proof whether it is done, dropped, half-wired or deviated, and cite file:line. Do not edit files.\n` +
           `Reply with VERDICT: PASS or VERDICT: GAPS on the first line, then one row per ask: ASK | explicit/implicit | done/dropped/half-wired/deviated | file:line. PASS only if every row is done.`;
         const checkinReplies = yield* runAll<{ name: string; text: string; pass: boolean; rows: number; gaps: number }>(
           payload,

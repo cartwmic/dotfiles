@@ -116,7 +116,7 @@ Set `approved_at` in the yaml to the day that ask was answered. Until the ask is
 
 ## Failures: how you find out
 
-A failed run exits 1, so the unit goes to `failed` state (`systemctl --user --failed`, `journalctl --user -u plane-sync`). The only other eyes are the model-read `steward-alert`, which sees that failed unit. Nothing in this program pings you. Drift or three failures in a row is therefore something you read, not something you are told.
+A failed run exits 1, so the unit goes to `failed` state (`systemctl --user --failed`, `journalctl --user -u plane-sync`). No steward reads that failed unit. Nothing in this program pings you. Drift or three failures in a row is therefore something you read, not something you are told.
 
 ## Owner steps (not done by the build)
 
