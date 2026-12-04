@@ -542,10 +542,10 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(self._run(*self._claim_check_files("c", "POSITIVE_CASE")).returncode, 2)
 
     def test_every_stop_rule_has_a_balanced_gold_set_that_bench_accepts(self):
-        """Each Stop rule ships gold/<rule>.jsonl: well-formed rows, >=40 positives and >=40 negatives, no duplicates, and bench reads it."""
+        """Each Stop rule and intent-preservation ship gold/<rule>.jsonl: well-formed rows, >=40 positives and >=40 negatives, no duplicates, and bench reads it."""
         stop_rules = sorted(self._stop_rule_names())
         self.assertEqual(stop_rules, ["quantitative-show-work", "unlinked-report", "unverified-assertion"])
-        for rule in stop_rules:
+        for rule in [*stop_rules, "intent-preservation"]:
             gold = PKG / "gold" / f"{rule}.jsonl"
             self.assertTrue(gold.is_file(), f"missing gold set for stop rule {rule}")
             rows = [json.loads(line) for line in gold.read_text(encoding="utf-8").splitlines() if line.strip()]
