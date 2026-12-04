@@ -1,0 +1,169 @@
+"""qmd_refresh_check.py: the approval gate (`enabled`, the unit's ExecCondition) and the collection-count check (`collections`).
+
+Run as a real process against scratch approval files and a fake qmd.
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from test_qmd import REPO
+
+CHECK = REPO / "dot_local/user_scripts/executable_qmd_refresh_check.py"
+SHIPPED = REPO / "dot_config/private_agent-harness/schedule-approvals.yaml"
+QMD_LIST = "Collections (%d):\n\n%s"
+
+
+def block(name, files):
+    return "%s (qmd://%s/)\n  Pattern:  */*.md\n  Files:    %d\n  Updated:  0s ago\n\n" % (name, name, files)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.logs = self.root / "logs"
+
+    def run_check(self, *args, **env):
+        e = dict(os.environ, HOME=str(self.root), QMD_REFRESH_LOG_DIR=str(self.logs), **env)
+        if "STEWARD_HOSTNAME" not in env:
+            e.pop("STEWARD_HOSTNAME", None)
+        return subprocess.run([sys.executable, "-I", str(CHECK), *args], capture_output=True, text=True, timeout=60, env=e)
+
+    def lines(self, name):
+        f = self.logs / name
+        return [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
+
+
+class EnabledTest(Base):
+    def approvals(self, enabled="true", hosts="[omarchy]"):
+        p = self.root / "approvals.yaml"
+        p.write_text("version: 1\nschedules:\n  other:\n    enabled: false\n    hosts: [elsewhere]\n"
+                     "  qmd-refresh:\n    kind: systemd-timer\n    enabled: %s\n    hosts: %s\n" % (enabled, hosts))
+        return str(p)
+
+    def check(self, path, host="omarchy"):
+        return self.run_check("enabled", SCHEDULE_APPROVALS_FILE=path, STEWARD_HOSTNAME=host)
+
+    def outcome(self):
+        rows = self.lines("qmd-refresh-check.jsonl")
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]["action"], "approval-gate")
+        return rows[0]["outcome"]
+
+    def test_enabled_and_listed_host_runs(self):
+        self.assertEqual(self.check(self.approvals()).returncode, 0)
+        self.assertEqual(self.outcome(), "enabled")
+
+    def test_disabled_skips(self):
+        self.assertEqual(self.check(self.approvals(enabled="false")).returncode, 1)
+        self.assertEqual(self.outcome(), "disabled")
+
+    def test_a_host_not_in_the_list_skips(self):
+        r = self.check(self.approvals(), host="laptop")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.outcome(), "host-not-listed")
+
+    def test_each_listed_host_runs_and_an_unlisted_one_does_not(self):
+        path = self.approvals(hosts="[agent-host, omarchy]")
+        self.assertEqual(self.check(path, host="agent-host").returncode, 0)
+        self.assertEqual(self.check(path, host="omarchy").returncode, 0)
+        self.assertEqual(self.check(path, host="nope").returncode, 1)
+
+    def test_no_hosts_key_never_runs(self):
+        p = self.root / "a.yaml"
+        p.write_text("schedules:\n  qmd-refresh:\n    enabled: true\n")
+        self.assertEqual(self.check(str(p)).returncode, 1)
+        self.assertEqual(self.outcome(), "host-not-listed")
+
+    def test_a_missing_row_skips(self):
+        p = self.root / "a.yaml"
+        p.write_text("schedules:\n  steward-alert:\n    enabled: true\n    hosts: [omarchy]\n")
+        self.assertEqual(self.check(str(p)).returncode, 1)
+        self.assertEqual(self.outcome(), "row-missing")
+
+    def test_a_missing_file_skips(self):
+        self.assertEqual(self.check(str(self.root / "none.yaml")).returncode, 1)
+        self.assertEqual(self.outcome(), "unreadable")
+
+    def test_another_rows_enabled_true_does_not_count(self):
+        p = self.root / "a.yaml"
+        p.write_text("schedules:\n  qmd-refresh:\n    enabled: false\n    hosts: [omarchy]\n  steward-x:\n    enabled: true\n    hosts: [omarchy]\n")
+        self.assertEqual(self.check(str(p)).returncode, 1)
+        self.assertEqual(self.outcome(), "disabled")
+
+    def test_the_default_hostname_is_the_machines_short_name(self):
+        short = socket.gethostname().split(".")[0]
+        path = self.approvals(hosts="[%s]" % short)
+        r = self.run_check("enabled", SCHEDULE_APPROVALS_FILE=path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_shipped_row_allows_omarchy_and_only_it(self):
+        self.assertEqual(self.check(str(SHIPPED), host="omarchy").returncode, 0)
+        self.assertEqual(self.check(str(SHIPPED), host="somewhere-else").returncode, 1)
+
+
+class CollectionsTest(Base):
+    def fake_qmd(self, out, rc=0):
+        p = self.root / "qmd"
+        p.write_text("#!/bin/sh\ncat <<'EOF'\n%s\nEOF\nexit %d\n" % (out, rc))
+        p.chmod(0o755)
+        return str(p)
+
+    def check(self, out, rc=0, **env):
+        return self.run_check("collections", QMD_BIN=self.fake_qmd(out, rc), **env)
+
+    def one_line(self):
+        rows = self.lines("collection-counts.jsonl")
+        self.assertEqual(len(rows), 1, rows)
+        return rows[0]
+
+    def test_twelve_non_empty_collections_pass(self):
+        r = self.check(QMD_LIST % (12, "".join(block("c%d" % i, i + 1) for i in range(12))))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len([l for l in r.stdout.splitlines() if l.startswith("collection=")]), 12)
+        self.assertIn("collection=c0 files=1", r.stdout)
+        row = self.one_line()
+        self.assertEqual((row["outcome"], row["total"], row["empty"], row["action"]), ("pass", 12, [], "collections-check"))
+        self.assertEqual(row["counts"]["c11"], 12)
+        self.assertIn("duration_ms", row)
+
+    def test_one_empty_collection_fails(self):
+        r = self.check(QMD_LIST % (3, block("a", 4) + block("notes", 0) + block("b", 2)))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("notes", r.stderr)
+        row = self.one_line()
+        self.assertEqual((row["outcome"], row["empty"], row["total"]), ("empty", ["notes"], 3))
+
+    def test_an_allowed_empty_collection_passes(self):
+        r = self.check(QMD_LIST % (2, block("a", 4) + block("notes", 0)), QMD_COLLECTIONS_ALLOW_EMPTY="notes, other")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.one_line()["outcome"], "pass")
+
+    def test_unparseable_output_fails(self):
+        r = self.check("something else entirely")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.one_line()["outcome"], "unparseable")
+
+    def test_a_failing_qmd_fails(self):
+        r = self.check("boom", rc=3)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.one_line()["outcome"], "error")
+
+    def test_a_missing_qmd_fails(self):
+        r = self.run_check("collections", QMD_BIN=str(self.root / "no-such-qmd"))
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.one_line()["outcome"], "error")
+
+    def test_bad_arguments(self):
+        self.assertEqual(self.run_check().returncode, 2)
+        self.assertEqual(self.run_check("nope").returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -149,7 +149,8 @@ def without_guard(settings):
     """The settings without the pattern-kill guard hook, which every render adds (tests/agent-kill-guard covers it)."""
     settings = without_lead_stop(settings)
     pre = [g for g in settings.get("hooks", {}).get("PreToolUse", [])
-           if not any("refuse_pattern_kill.py" in h.get("command", "") or "comment_sync_gate.py" in h.get("command", "") for h in g.get("hooks", []))]
+           if not any("refuse_pattern_kill.py" in h.get("command", "") or "comment_sync_gate.py" in h.get("command", "")
+                      or "browse_only_hook.py" in h.get("command", "") for h in g.get("hooks", []))]
     prompt = [g for g in settings.get("hooks", {}).get("UserPromptSubmit", [])  # the comment-sync injector, which every personal render adds (tests/comment-sync covers it)
               if not any("comment_sync_inject.py" in h.get("command", "") for h in g.get("hooks", []))]
     if "hooks" in settings:

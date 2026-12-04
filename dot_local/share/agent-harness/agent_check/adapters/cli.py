@@ -12,12 +12,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from agent_check.adapters.openrouter import DEFAULT_TIMEOUT_S, OpenRouterDecisionAdapter
+from agent_check.adapters.openrouter import (
+    DEFAULT_DEADLINE_S,
+    DEFAULT_TIMEOUT_S,
+    STOP_TIMEOUT_S,
+    OpenRouterDecisionAdapter,
+    RetryingClassifier,
+)
 from agent_check.adapters.storage import FileStateAdapter, JsonlLogAdapter
 from agent_check.domain.models import APPROVED_MODELS, CheckMode, DEFAULT_MODEL, parse_candidates
 from agent_check.usecases.engine import (
     run_bench,
     run_intent_check,
+    run_mode_reset,
     run_mode_set,
     run_stop_check,
     run_claim_check,
@@ -92,14 +99,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mode = sub.add_parser("mode", help="Inspect or change per-rule enforcement mode.")
     p_mode.add_argument("target", help="Rule name, 'all', or 'status'.")
-    p_mode.add_argument("value", nargs="?", choices=[m.value for m in CheckMode], help="New mode.")
+    p_mode.add_argument(
+        "value",
+        nargs="?",
+        choices=[*(m.value for m in CheckMode), "default"],
+        help="New mode, or 'default' to drop the saved mode so the rule's built-in default applies again.",
+    )
 
     p_stop = sub.add_parser("stop", help="Run Stop-hook System One checks on an assistant reply.")
     p_stop.add_argument("--message-file", type=Path, help="File holding the assistant reply text.")
     p_stop.add_argument("--rule", action="append", help="Specific stop rule(s) to run.")
     p_stop.add_argument("--model", default=DEFAULT_MODEL, help=f"Approved model ({', '.join(APPROVED_MODELS)}).")
     p_stop.add_argument("--turn-key", default="", help="Idempotency key for refuse-once scoping.")
-    p_stop.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds (default 5).")
+    p_stop.add_argument("--timeout", type=float, default=STOP_TIMEOUT_S, help=f"HTTP timeout seconds for one attempt (default {STOP_TIMEOUT_S:g}); one transient failure is retried.")
+    p_stop.add_argument("--deadline", type=float, default=DEFAULT_DEADLINE_S, help=f"Wall-clock seconds for the whole run, key lookup included (default {DEFAULT_DEADLINE_S:g}).")
 
     p_intent = sub.add_parser("intent", help="Run generalized user-intent preservation check.")
     p_intent.add_argument("--messages", type=Path, required=True, help="Owner messages file.")
@@ -125,11 +138,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--gold", type=Path, required=True, help="JSONL gold set file.")
     p_bench.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
     p_bench.add_argument("--promote", action="store_true", help="Promote rule to 'once' if eligible.")
-    p_bench.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds.")
+    p_bench.add_argument("--timeout", type=float, default=STOP_TIMEOUT_S, help=f"HTTP timeout seconds for one attempt (default {STOP_TIMEOUT_S:g}); one transient failure is retried.")
+    p_bench.add_argument("--deadline", type=float, default=DEFAULT_DEADLINE_S, help=f"Wall-clock seconds for each question, retries included (default {DEFAULT_DEADLINE_S:g}).")
     return p
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    started = time.monotonic()  # first: the stop deadline counts the key lookup that the adapter's constructor does
     parser = build_parser()
     args = parser.parse_args(argv)
     state = FileStateAdapter()
@@ -143,8 +158,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(f"{name}\t{m.value}")
                 return 0
             if not args.value:
-                print("agent-check: mode requires a value (off|count|once|always)", file=sys.stderr)
+                print("agent-check: mode requires a value (off|count|once|always|default)", file=sys.stderr)
                 return 2
+            if args.value == "default":
+                reset = run_mode_reset(
+                    target=args.target,
+                    state=state,
+                    log=log,
+                    now_utc=_utc_now,
+                    new_id=_new_id,
+                    session=session,
+                )
+                print(f"reset {', '.join(reset)} -> default")
+                return 0
             updated = run_mode_set(
                 target=args.target,
                 mode=CheckMode(args.value),
@@ -158,6 +184,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
         classifier = OpenRouterDecisionAdapter(timeout_s=args.timeout)
+        if args.cmd in ("stop", "bench"):
+            # Shared by both: one retry of a transient failure inside one wall-clock deadline (stop: whole run; bench: each question).
+            classifier = RetryingClassifier(
+                classifier,
+                timeout_s=args.timeout,
+                deadline_s=args.deadline,
+                started_at=started if args.cmd == "stop" else None,
+            )
 
         if args.cmd == "stop":
             if args.message_file:

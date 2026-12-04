@@ -1,24 +1,62 @@
 """OpenRouter System One decision-model HTTP adapter (Python stdlib only)."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import socket
+import ssl
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Callable, Optional
 
 from agent_check.domain.models import DecisionVerdict, validate_model
 
 
 DEFAULT_API_BASE = "https://openrouter.ai/api/v1/systemone"
 DEFAULT_TIMEOUT_S = 5.0
+# `agent-check stop` and `bench` retry one transient failure. One attempt may take this long, and the whole call (every attempt, plus the key
+# lookup for `stop`) must end by DEFAULT_DEADLINE_S, so a hook that waits on the CLI knows its worst case.
+STOP_TIMEOUT_S = 8.0
+DEFAULT_DEADLINE_S = 20.0
+# No retry unless this much of the deadline is left, and no attempt at all when less than the floor is.
+RETRY_MIN_REMAINING_S = 0.5
+ATTEMPT_MIN_REMAINING_S = 0.05
 DEFAULT_OP_REF = "op://developer/OpenRouter key - eval-system-one/credential"
 INPUT_USD_PER_M = {
     "liquid/d1.3-ultra": 0.042,
     "nace-ai/drex-max": 0.05,
     "baseten/elephant-1": 0.05,
 }
+
+
+class TransientError(RuntimeError):
+    """A failure that a second try can fix: a read or connect timeout, a dropped connection, a TLS fault or an HTTP 5xx.
+
+    It is a RuntimeError, so every caller that catches RuntimeError still does. A 4xx, bad JSON and a bad response shape are plain RuntimeErrors."""
+
+
+# Transient by exception TYPE (isinstance, never the message): a timeout, any connection error (reset, refused, aborted, remote disconnect),
+# a TLS fault, or an HTTP protocol fault while reading the body (IncompleteRead, BadStatusLine).
+_TRANSIENT_TYPES = (TimeoutError, socket.timeout, ConnectionError, ssl.SSLError, http.client.HTTPException)
+
+
+def classify_error(exc: BaseException) -> RuntimeError:
+    """Turn what urllib raised into a TransientError or a plain RuntimeError (the caller raises it `from exc`).
+
+    HTTPError subclasses URLError, so it is sorted first: a 5xx is transient and every 4xx is final."""
+    if isinstance(exc, urllib.error.HTTPError):
+        msg = f"openrouter HTTP {exc.code}"
+        return TransientError(msg) if exc.code >= 500 else RuntimeError(msg)
+    msg = f"openrouter request failed: {exc}"
+    if isinstance(exc, urllib.error.URLError):
+        return TransientError(msg) if isinstance(exc.reason, _TRANSIENT_TYPES) else RuntimeError(msg)
+    if isinstance(exc, _TRANSIENT_TYPES):
+        return TransientError(msg)
+    return RuntimeError(msg)
 
 
 def _resolve_api_key() -> str:
@@ -63,7 +101,7 @@ class OpenRouterDecisionAdapter:
         self.api_base = (api_base or os.environ.get("OPENROUTER_API_BASE") or DEFAULT_API_BASE).rstrip("/")
         self.timeout_s = timeout_s
 
-    def classify(self, model: str, question: str, text: str) -> DecisionVerdict:
+    def classify(self, model: str, question: str, text: str, timeout_s: Optional[float] = None) -> DecisionVerdict:
         validate_model(model)
         if not self.api_key:
             raise RuntimeError("missing OPENROUTER_API_KEY")
@@ -95,12 +133,10 @@ class OpenRouterDecisionAdapter:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout_s if timeout_s is None else timeout_s) as resp:
                 raw = resp.read().decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"openrouter HTTP {exc.code}") from exc
         except Exception as exc:
-            raise RuntimeError(f"openrouter request failed: {exc}") from exc
+            raise classify_error(exc) from exc
 
         try:
             data = json.loads(raw)
@@ -132,3 +168,43 @@ class OpenRouterDecisionAdapter:
                 )
 
         raise RuntimeError("unrecognized System One response shape (expected answers.q1.noul)")
+
+
+class RetryingClassifier:
+    """Wrap a classifier: one retry of a TransientError, inside one wall-clock deadline (the shared wrapper of `agent-check stop` and `bench`).
+
+    The deadline ends at `started_at + deadline_s` when `started_at` is given (stop: the clock starts before the key lookup). Without it each
+    classify call has its own deadline (bench: per question). One attempt gets min(timeout_s, time left). With little time left nothing is
+    tried (`deadline exhausted`), and a failed attempt is retried only when more than RETRY_MIN_REMAINING_S is left. A 4xx, bad JSON and a
+    bad shape are never retried. When the tries run out the error is raised: the engine logs `error-let-through` and fails open."""
+
+    def __init__(
+        self,
+        inner,
+        *,
+        timeout_s: float,
+        deadline_s: float,
+        started_at: Optional[float] = None,
+        retries: int = 1,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.inner = inner
+        self.timeout_s = timeout_s
+        self.deadline_s = deadline_s
+        self.started_at = started_at
+        self.retries = retries
+        self.clock = clock
+
+    def classify(self, model: str, question: str, text: str) -> DecisionVerdict:
+        end = (self.started_at if self.started_at is not None else self.clock()) + self.deadline_s
+        failures = 0
+        while True:
+            remaining = end - self.clock()
+            if remaining <= ATTEMPT_MIN_REMAINING_S:
+                raise RuntimeError("deadline exhausted")
+            try:
+                return self.inner.classify(model, question, text, timeout_s=min(self.timeout_s, remaining))
+            except TransientError:
+                failures += 1
+                if failures > self.retries or end - self.clock() <= RETRY_MIN_REMAINING_S:
+                    raise
