@@ -295,6 +295,15 @@ A dotfiles shell command in `dot_local/bin` that refuses on its own (a missing s
 Tests: `tests/agent-kill-guard` (classifier, `test_kill_mine.py` (fake sessions A and B, the caller, harness processes, and a replay of real refused commands),  `test_bash_rules.py`, `run_fixture.py` with recorded tool calls in `fixtures/`, Claude settings on both profiles, the Codex hook block and its trust step against a real `codex app-server`, Codex rules with Codex's own `execpolicy check`, deploy per profile) and
 `node --test dot_pi/private_agent/extensions/refuse-pattern-kill/index.test.ts`. Proof in a real session of each harness: the PR description.
 
+## Comment-sync hooks (personal profile, Claude Code)
+
+Two hooks put `comment-sync` (`.local/bin/comment-sync`) on the agent's path. Both are registered in `~/.claude/settings.json` by `dot_claude/modify_settings.json.tmpl` on the personal profile only; the work profile removes them.
+
+- `hooks/comment_sync_gate.py`, a PreToolUse hook on `Bash` and `mcp__shartifacts__update_artifact`: refuses `gh pr merge|comment|review|edit N`, `merge-pr.sh N`, `pr-open --edit N`, `plane-page update` and a shartifacts page update while the target has comments the agent has not read (for a Plane page: edits since the agent's last write). It reads the command with `bash_rules.Walk` and `gh_command`. Exit 2 and the reason on stderr; each decision is a `guard.jsonl` line (`rule: comment-sync`). A command whose target cannot be named, a missing `comment-sync` and a crash on a command that looks guarded all refuse.
+- `hooks/comment_sync_inject.py`, a UserPromptSubmit hook: runs `comment-sync check-all` for the working folder and gives unread owner comments and page edits to the agent as `additionalContext`. A failure is said in the same place, never swallowed.
+
+Procedure: when the gate refuses, read what it lists, answer it, run the `comment-sync ack` it names, then run the command again. See `docs/gate-coverage.md` ("The comment-sync hooks") for scope, what is not covered, the measures and the way back. Tests: `tests/comment-sync/`.
+
 ## Builder Stop hook
 
 A builder started a run-and-wake or kgate job, ended its session and handed off while the job still ran, so nobody read the result (Retro proposal 12, playbook rule 19e13f7b; alert-steward builders A and B1). The builder seat now refuses to stop while such a job is running.

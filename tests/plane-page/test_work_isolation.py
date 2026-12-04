@@ -13,7 +13,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MCP_TMPL = ROOT / "dot_local/share/agent-harness/canonical/mcp/servers.json.tmpl"
 IGNORE = ROOT / ".chezmoiignore"
-PLANE_FILES = (".local/bin/plane-mcp", ".local/bin/plane-page", ".local/bin/plane-item", ".local/bin/comment-sync", ".local/share/agent-harness/hooks/pr_plane_key.py")
+PLANE_FILES = (".local/bin/plane-mcp", ".local/bin/plane-page", ".local/bin/plane-item", ".local/bin/comment-sync", ".local/share/agent-harness/hooks/pr_plane_key.py",
+               ".local/share/agent-harness/hooks/comment_sync_gate.py", ".local/share/agent-harness/hooks/comment_sync_inject.py")
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 

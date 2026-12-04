@@ -14,6 +14,10 @@ The web app's own API (/api/workspaces/<slug>/projects/<id>/pages/) does, behind
 (a CSRF token from /auth/get-csrf-token/, then /auth/sign-in/ with the account's email and password), checks the session with /api/users/me/, and
 sends the CSRF token and a Referer on every write. Plane CE has no page comments (the comments URL is a 404), so there is no comment check.
 
+After a successful create or update it tells `comment-sync record --plane-page PROJECT:PAGE_ID` the page as Plane answered the write (on stdin), so the agent's own write is not "unread"
+on the next `comment-sync check`. If that fails the write still stands, a warning goes to stderr, and the next check reports the page unread (the gate fails closed).
+PLANE_PAGE_COMMENT_SYNC_BIN names another comment-sync command (default the one beside this script, else the one on PATH).
+
 Credentials: 1Password item developer/plane (fields email and password) through ~/.local/user_scripts/op_read_cached.sh. They are never printed or logged.
 Environment (the tests use these): PLANE_BASE_URL, PLANE_WORKSPACE_SLUG (default personal), PLANE_PAGE_EMAIL and PLANE_PAGE_PASSWORD (skip 1Password),
 PLANE_PAGE_OP_HELPER (another helper), PLANE_PAGE_LOG (another log file).
@@ -28,6 +32,7 @@ import http.cookiejar
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -265,6 +270,22 @@ def run(args, plane):
     return page
 
 
+def record_write(args, page):
+    """Best effort: `comment-sync record` with the write's own answer. Returns a warning text, or None when it recorded."""
+    named = os.environ.get("PLANE_PAGE_COMMENT_SYNC_BIN")
+    beside = Path(os.path.realpath(__file__)).with_name("comment-sync")
+    binary = named or (str(beside) if beside.exists() else shutil.which("comment-sync"))
+    if not binary:
+        return "comment-sync is not installed, so this write was not recorded: the next `comment-sync check` will list the page as unread"
+    try:
+        done = subprocess.run([binary, "record", "--plane-page", "%s:%s" % (args.project, page["id"]), "--page-json", "-"], input=json.dumps(page), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired, KeyError, TypeError) as exc:
+        return "comment-sync record could not run (%s): the next `comment-sync check` will list the page as unread" % type(exc).__name__
+    if done.returncode != 0:
+        return "comment-sync record failed (exit %d): the next `comment-sync check` will list the page as unread" % done.returncode
+    return None
+
+
 def log(args, started, ok, error, page_id):
     path = Path(os.environ.get("PLANE_PAGE_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/plane-page.jsonl")
     record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "plane-page", "command": args.command, "project": args.project,
@@ -312,6 +333,10 @@ def main(argv=None):
         plane.sign_in(*credentials())
         page = run(args, plane)
         page_id = page_id or (page or {}).get("id")
+        if args.command in ("create", "update"):
+            warning = record_write(args, page)
+            if warning:
+                print("plane-page: " + warning, file=sys.stderr)
         log(args, started, True, None, page_id)
         return 0
     except Usage as exc:

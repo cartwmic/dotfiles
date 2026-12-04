@@ -146,7 +146,10 @@ bin/**
 
 {{- if ne .profile "personal" }}
 # comment-sync: the write-time gate on PR and shartifacts comments. It names the personal shartifacts host and writes agent-ops state that only the personal coordinator's workflows read (docs/profiles.md).
+# Its two hooks (the write-time gate and the turn-start injector, registered in dot_claude/modify_settings.json.tmpl) go with it.
 .local/bin/comment-sync
+.local/share/agent-harness/hooks/comment_sync_gate.py
+.local/share/agent-harness/hooks/comment_sync_inject.py
 {{- end }}
 
 {{- if ne .profile "personal" }}
