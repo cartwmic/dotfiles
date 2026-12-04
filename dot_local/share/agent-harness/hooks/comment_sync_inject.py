@@ -21,8 +21,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-HEADER = ("comment-sync: the owner has written since you last read. Read this before you act; answer it, then run `comment-sync ack` with the same target"
-          " (a page edit is acked the same way: `comment-sync ack --plane-page PROJECT:PAGE_ID`).")
+HEADER = ("comment-sync: the owner has written since you last read. Read this before you act; answer it, then run `comment-sync ack` with the same target.")
 
 
 def log(outcome, started, error=None):

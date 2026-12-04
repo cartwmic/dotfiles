@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from support import LIB, Env, FakePlane, gh_issue, rest_issue  # noqa: E402
 
 sys.path.insert(0, str(LIB))
-MODULES = ["plane_sync_cli", "plane_sync_engine", "plane_sync_gate", "plane_sync_github", "plane_sync_knowledge", "plane_sync_model", "plane_sync_plane",
+MODULES = ["plane_sync_cli", "plane_sync_engine", "plane_sync_gate", "plane_sync_github", "plane_sync_model", "plane_sync_plane",
            "plane_sync_runlog", "plane_sync_ticktick", "plane-sync"]
 for _name in MODULES[:-1]:
     importlib.import_module(_name)

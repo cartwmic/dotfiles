@@ -5,7 +5,6 @@ Registered on the `Bash` tool and on `mcp__shartifacts__update_artifact` (dot_cl
   gh pr merge|comment|review|edit N            (the command is read with bash_rules.Walk and gh_command, so -R/--repo, wrappers and `&&` chains are seen)
   merge-pr.sh N                                (the coordinator and homelab merge scripts: the repo is the script's own checkout)
   pr-open --edit N                             (repo: --repo, else the origin of the folder it runs in)
-  plane-page update --project P PAGE_ID        (a Plane page: "unread" means edited since the agent's last write, see comment-sync)
   mcp__shartifacts__update_artifact id=ID      (a shartifacts page; archiving several with `ids` writes no page and passes)
 For each it runs `comment-sync check` on that target. Exit 0 lets the call run. Unread comments (exit 1), a target that cannot be read (3), a usage error (2), a missing
 comment-sync or a crash deny it: exit 2 and the reason on stderr (the listing of what is unread, and the `comment-sync ack` to run once it is read). A guarded command
@@ -26,11 +25,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LOOKS_GUARDED = re.compile(r"\bgh\b.*\bpr\b.*\b(merge|comment|review|edit)\b|\bpr-open\b.*--edit|\bplane-page\b.*\bupdate\b|\bmerge-pr(\.sh)?\b")
+LOOKS_GUARDED = re.compile(r"\bgh\b.*\bpr\b.*\b(merge|comment|review|edit)\b|\bpr-open\b.*--edit|\bmerge-pr(\.sh)?\b")
 PR_VERBS = ("merge", "comment", "review", "edit")
 GITHUB_ORIGIN = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$")
 PR_URL = re.compile(r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)")
-NAME_IT = "comment-sync gate: %s writes to a pull request or page, and the gate cannot tell which one (%s). Name it (a number, `-R OWNER/REPO`, a project and page id) so unread comments can be checked."
+NAME_IT = "comment-sync gate: %s writes to a pull request or page, and the gate cannot tell which one (%s). Name it (a number, `-R OWNER/REPO`, an artifact id) so unread comments can be checked."
 
 
 class Deny(Exception):
@@ -83,22 +82,6 @@ def flag_value(words, *names):
     return None
 
 
-def plane_page_target(words):
-    after = words[words.index("update") + 1:] if "update" in words else []
-    positional, skip = [], False
-    for word in after:
-        if skip:
-            skip = False
-        elif word in ("--project", "--name", "--file"):
-            skip = True
-        elif not word.startswith("-"):
-            positional.append(word)
-    project = flag_value(words, "--project")
-    if not project or not positional:
-        raise Deny(NAME_IT % ("plane-page update", "a project and a page id are both needed"))
-    return "--plane-page", "%s:%s" % (project, positional[0])
-
-
 def bash_targets(command, cwd):
     """[(matched name, flag, ref)] for every guarded command in the text."""
     import bash_rules
@@ -126,8 +109,6 @@ def bash_targets(command, cwd):
             target = pr_target(flag_value(cmd.words[1:], "--repo", "-R"), [number] if number else [], directory, "pr-open --edit")
             if target:
                 found.append(("pr-open --edit",) + target)
-        elif name == "plane-page" and cmd.words[1:2] == ["update"]:
-            found.append(("plane-page update",) + plane_page_target(cmd.words[1:]))
     return found
 
 

@@ -77,11 +77,11 @@ class Settings(unittest.TestCase):
         def run(command, payload):
             return subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True, input=json.dumps(payload))
         for text in ("gh pr merge 7", "ci-main-status --merge-gate x && pr-body-check x 7 && gh pr merge 7", "gh pr comment 7 -R o/r --body hi", "gh pr review 7 --approve", "gh pr edit 7 --body-file f",
-                     "plane-page update --project P x", "pr-open --edit 7 --body-file f", "merge-pr.sh 7"):
+                     "pr-open --edit 7 --body-file f", "merge-pr.sh 7"):
             refused = run(bash, {"tool_name": "Bash", "tool_input": {"command": text}})
             self.assertEqual(refused.returncode, 2, text)
             self.assertIn("is missing", refused.stderr)
-        for text in ("ls", "dotfiles-apply --contains abc", "gh pr view 7", "gh pr list"):
+        for text in ("ls", "dotfiles-apply --contains abc", "gh pr view 7", "gh pr list", "plane-page update --project P x"):
             passed = run(bash, {"tool_name": "Bash", "tool_input": {"command": text}})
             self.assertEqual(passed.returncode, 0, text)
             self.assertIn("is missing", passed.stderr)

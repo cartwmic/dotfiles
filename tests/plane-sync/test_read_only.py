@@ -1,9 +1,9 @@
-"""plane-sync is read only upstream (grant #30 item 1): it may read GitHub, TickTick and git, and write only to Plane and plane-page.
+"""plane-sync is read only upstream (grant #30 item 1): it may read GitHub, TickTick and git, and write only to Plane.
 
 Two layers prove it. The static layer parses every plane-sync source file and pins the exact places that can start a process or make an HTTP request, and the exact
 shape of each. The runtime layer runs the real command against fakes that record every call and asserts none was a write. A test that fails here is a design change that
 needs the owner, not a test to loosen.
-Covers plane_sync_github (guard text), plane_sync_ticktick, plane_sync_knowledge, plane_sync_plane and the plane-sync entry point.
+Covers plane_sync_github (guard text), plane_sync_ticktick, plane_sync_plane and the plane-sync entry point.
 Run directly: python3 tests/plane-sync/test_read_only.py
 """
 import ast
@@ -17,11 +17,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from support import LIB, SCRIPT, Env, FakeTickTick, FakePlane, gh_issue, task  # noqa: E402
-import test_knowledge as tk  # noqa: E402
 
 sys.path.insert(0, str(LIB))
 import plane_sync_github as gh  # noqa: E402
-import plane_sync_knowledge as kb  # noqa: E402
 
 SOURCES = sorted(LIB.glob("*.py")) + [SCRIPT]
 PROCESS_CALLS = {"run", "Popen", "call", "check_call", "check_output", "system", "popen", "execv", "execve", "execvp", "execl", "execlp", "spawnl", "spawnv", "posix_spawn"}
@@ -64,9 +62,9 @@ def call_sites(predicate):
 
 
 class StaticTest(unittest.TestCase):
-    def test_only_four_functions_can_start_a_process_and_each_has_one_call(self):
+    def test_only_two_functions_can_start_a_process_and_each_has_one_call(self):
         found = call_sites(lambda name: name.split(".")[-1] in PROCESS_CALLS and (name.startswith(("subprocess.", "os.")) or name in PROCESS_CALLS))
-        self.assertEqual(found, {("plane_sync_github", "_run"), ("plane_sync_knowledge", "run_git"), ("plane_sync_knowledge", "run_plane_page"), ("plane_sync_plane", "op_read")})
+        self.assertEqual(found, {("plane_sync_github", "_run"), ("plane_sync_plane", "op_read")})
 
     def test_nothing_imports_a_network_or_shell_library_beyond_urllib_and_the_http_exception_type(self):
         banned = {"requests", "httpx", "socket", "ftplib", "smtplib", "telnetlib", "paramiko", "pty", "ctypes", "aiohttp", "urllib3"}
@@ -191,39 +189,10 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual({r[0] for r in self.tick.requests}, {"GET"})
         self.assertTrue(all(a[0] == "api" for a in self.e.gh.calls()))
 
-    def test_the_knowledge_part_makes_only_the_four_git_reads_and_list_create_update(self):
-        class Probe(tk.Base):
-            def runTest(self):
-                pass
-        probe = Probe()
-        probe.setUp()
-        self.addCleanup(lambda: probe.e.close())
-        shim_dir = probe.e.dir / "shim"
-        shim_dir.mkdir()
-        real = subprocess_which("git")
-        log = probe.e.dir / "git-log"
-        shim = shim_dir / "git"
-        shim.write_text("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %s\nexec %s \"$@\"\n" % (log, real))
-        shim.chmod(0o755)
-        env = dict(probe.env, PATH=str(shim_dir) + os.pathsep + os.environ["PATH"])
-        self.assertEqual(probe.e.run("knowledge", **env)[0], 0)
-        probe.e.run("knowledge", **env)
-        argvs = [line.split(" ", 2)[2].split(" ") for line in log.read_text().splitlines() if line.startswith("-C ")]
-        self.assertTrue(argvs)
-        for argv in argvs:
-            self.assertTrue(kb.git_args_ok(argv), argv)
-        self.assertLessEqual({c[0] for c in probe.calls()}, {"list", "create", "update"})
-        self.assertNotIn("push", {a[0] for a in argvs})
-
     def test_options_that_do_not_exist_are_refused_not_guessed(self):
         for args in (("knowledge", "--probe"), ("check", "--dry-run"), ("all", "--probe"), ("github", "--write"), ("github", "--force")):
             self.assertEqual(self.e.run(*args)[0], 2, args)
         self.assertEqual(self.e.plane.requests, [])
-
-
-def subprocess_which(name):
-    import shutil
-    return shutil.which(name)
 
 
 if __name__ == "__main__":

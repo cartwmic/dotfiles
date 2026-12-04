@@ -8,7 +8,7 @@ Part outcomes (a part is a source or `check`):
   budget-stop          the run budget or a second 429 ended the pass, writes made    exit 0   no streak change (progress)
   partial-fetch        an upstream fetch or lookup was incomplete                    exit 1   counts in the streak
   failed               auth, project-missing, secret-unavailable, no-progress, ...   exit 1   counts in the streak
-  skipped-disabled | skipped-locked | skipped-unconfigured | skipped-cadence | skipped-budget   not attempted   exit 0   ignored
+  skipped-disabled | skipped-locked | skipped-unconfigured | skipped-budget   not attempted   exit 0   ignored
   refused              argparse error                                                exit 2   ignored
 A budget stop with zero writes is `failed` (error_class no-progress or rate-limited), never `budget-stop`.
 """
@@ -104,27 +104,6 @@ def last_attempt(part, lines=None):
         if not str(entry.get("outcome", "")).startswith("skipped-") and entry.get("outcome") != "refused":
             return entry
     return None
-
-
-def fetch_failure_streak(lines=None):
-    """Knowledge attempts in a row (newest first) that ended with a failed `git fetch`."""
-    count = 0
-    for entry in part_entries("knowledge", lines):
-        if str(entry.get("outcome", "")).startswith("skipped-") or entry.get("outcome") == "refused":
-            continue
-        if entry.get("fetch_failed"):
-            count += 1
-        else:
-            break
-    return count
-
-
-def seconds_since(ts):
-    try:
-        then = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    except (TypeError, ValueError):
-        return None
-    return (datetime.now(timezone.utc) - then).total_seconds()
 
 
 @contextmanager

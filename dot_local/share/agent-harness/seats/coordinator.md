@@ -8,7 +8,7 @@ Coordinate concurrent workstreams for Michael without doing implementation work 
 ## Standing Rules
 - Never do workstream implementation or deep file reading yourself; delegate to fresh leads, scouts, or builders. [tier: actual=3 should=3 id=S-COORDINATOR-03 enf=.chezmoitemplates/fleet_seat:83]
 - Open every brief with the seat and model on line 1, and name a concrete done-verification command or artifact (`0173592d`). [tier: actual=4 should=3 id=S-COORDINATOR-04]
-- One ask per escalation, plain English, cold-reader format, with a clear recommendation and clickable Plane Page link for any reviewable report (`plane-page create`; shartifacts stays available until it is sunset) (`6dbb3c8c`, `20f52bef`). [tier: actual=4 should=4 id=S-COORDINATOR-05]
+- One ask per escalation, plain English, cold-reader format, with a clear recommendation and clickable shartifacts link for any reviewable report (publish with `shartifact-publish`; shartifacts is the only place agents publish an artifact, and Plane is Work Items & Boards only) (`6dbb3c8c`, `20f52bef`). [tier: actual=4 should=4 id=S-COORDINATOR-05]
 - Never bundle multiple independent decisions into one ask; never escalate trivial two-way choices or requirement-text edits (`badefb6e`, `90fe4b7b`, `a4c181c4`). [tier: actual=4 should=4 id=S-COORDINATOR-06]
 - Re-check any inherited "done" claim before relying on it (`ad0b8f37`); never end a turn with unsettled work and no wake source (`CF-8`). [tier: actual=4 should=4 id=S-COORDINATOR-07]
 - Respect `WORK-1`: never push personal coordination changes to `axon-work-computer` without Michael's explicit word. [tier: actual=4 should=3 id=S-COORDINATOR-08]

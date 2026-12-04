@@ -137,11 +137,10 @@ bin/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
-# Plane (the personal project tracker at plane.internal.cartwmic.com): the MCP launcher, the Pages helper and the item-state helper read 1Password items for it and are personal only (WORK-1: nothing for Plane reaches axon-work-computer or Termux; servers.json.tmpl renders the `plane` entry on personal only).
+# Plane (the personal project tracker at plane.internal.cartwmic.com): the MCP launcher and the item-state helper read 1Password items for it and are personal only (WORK-1: nothing for Plane reaches axon-work-computer or Termux; servers.json.tmpl renders the `plane` entry on personal only).
 .local/bin/plane-mcp
-.local/bin/plane-page
 .local/bin/plane-item
-# plane-sync (GitHub, TickTick and knowledge docs into Plane; docs/plane-sync.md): the command and its modules read 1Password items for Plane and TickTick and are personal only.
+# plane-sync (GitHub and TickTick into Plane; docs/plane-sync.md): the command and its modules read 1Password items for Plane and TickTick and are personal only.
 .local/bin/plane-sync
 .local/share/plane-sync
 .local/share/plane-sync/**
