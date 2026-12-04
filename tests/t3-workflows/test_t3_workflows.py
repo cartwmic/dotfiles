@@ -2244,6 +2244,33 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertIsNone(re.search(r"^\s+enabled: false", text, re.M))
         self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), len(EXPECTED_SCHEDULED))
 
+    def test_parse_verdict_checkin_and_intent_refusal_edge_cases(self):
+        script = r"""
+runScenario(async () => {
+const { isIntentRefusal, parseCheckin, parseVerdict } = await import('file://' + path.join(process.cwd(), 'dot_local/share/agent-harness/agent_check/intent-check.ts'));
+const assertEq = (a, b, msg) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${msg}: got ${JSON.stringify(a)}, want ${JSON.stringify(b)}`); };
+
+// parseVerdict ignores fenced code blocks and mid-sentence inline code spans, while accepting standalone backtick lines
+assertEq(parseVerdict('VERDICT: PASS\n\nVerified `change.ts` handles `VERDICT: FAIL` and `VERDICT: NEEDS REVISION` correctly.'), 'pass', 'inline code quote does not flip PASS');
+assertEq(parseVerdict('VERDICT: PASS\n```ts\n// VERDICT: FAIL\n```'), 'pass', 'fenced code block does not flip PASS');
+assertEq(parseVerdict('`VERDICT: PASS`'), 'pass', 'standalone backtick verdict line');
+assertEq(parseVerdict('VERDICT: PASS\nVERDICT: FAIL'), 'fail', 'conflicting prose verdicts still fail');
+
+// parseCheckin reads only column 2 (status cell) and rejects header-only tables
+assertEq(parseCheckin('VERDICT: PASS\nMove Plane item to Done on merge | explicit | dropped | (missing)'), { pass: false, rows: 1, gaps: 1 }, 'Done in col 1 does not mask dropped in col 3');
+assertEq(parseCheckin('VERDICT: PASS\nAdd dropped-asks check-in | explicit | done | dot_t3/workflows/change.ts:960'), { pass: true, rows: 1, gaps: 0 }, 'dropped in col 1 does not false-fail done in col 3');
+assertEq(parseCheckin('VERDICT: PASS\n| ASK | explicit/implicit | done/dropped/half-wired/deviated | file:line |\n| --- | --- | --- | --- |'), { pass: false, rows: 0, gaps: 0 }, 'header-only table fails');
+
+// isIntentRefusal catches both blocked and once-mode let-through
+assertEq(isIntentRefusal({ outcome: 'blocked', detail: 'dropped' }), true, 'blocked is refusal');
+assertEq(isIntentRefusal({ outcome: 'warn', detail: 'let-through' }), true, 'once-mode let-through is refusal');
+assertEq(isIntentRefusal({ outcome: 'warn', detail: 'other' }), false, 'non-let-through warn is not refusal');
+assertEq(isIntentRefusal({ outcome: 'passed', detail: '' }), false, 'passed is not refusal');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+        run_harness("parse-edge-cases", script)
+
     def test_work_profile_excludes_workflows_seat_models_and_schedule_approvals(self):
         if not shutil.which("chezmoi"):
             self.skipTest("chezmoi not installed")

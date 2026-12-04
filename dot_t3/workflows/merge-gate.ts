@@ -15,7 +15,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import * as timers from "node:timers/promises";
-import { agentCheckBin, parseVerdict, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { agentCheckBin, isIntentRefusal, parseVerdict, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { planeItemBin, transitionPlaneItem } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 
 const { workflow, step, ask, pullRequests } = T3;
@@ -426,7 +426,7 @@ workflow(
                 bin: agentCheckBin(process.env.MERGE_GATE_AGENT_CHECK_BIN),
                 ownerIntent: await fs.promises.readFile(intentFile, "utf8"),
                 delivered,
-                turnKey: `merge-gate:${payload.prUrl}`,
+                turnKey: `merge-gate:${payload.prUrl}:${Date.now()}`,
               });
             } catch {
               return { outcome: "error" as const, detail: "diff stat or intent file unreadable" };
@@ -439,8 +439,8 @@ workflow(
       if (intent.outcome === "missing") {
         return yield* blockWith("intent-file-missing", intent.detail);
       }
-      if (intent.outcome === "blocked") {
-        return yield* blockWith("intent-blocked", "agent-check refused", "intent-blocked");
+      if (isIntentRefusal(intent)) {
+        return yield* blockWith("intent-blocked", `agent-check refused (${intent.outcome}: ${intent.detail})`, "intent-blocked");
       }
     }
 

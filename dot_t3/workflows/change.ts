@@ -18,7 +18,7 @@ import * as crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
-import { agentCheckBin, parseCheckin, parseVerdict, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { agentCheckBin, isIntentRefusal, parseCheckin, parseVerdict, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { planeItemBin, transitionPlaneItem } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 
 const { workflow, step, agent, ask } = T3;
@@ -268,7 +268,7 @@ workflow(
           `log-end-${outcome}`,
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendStageLog(payload.name, "end", outcome);
+            appendStageLog(payload.name, "end", outcome, undefined, summary ? { detail: summary.slice(0, 300) } : undefined);
             return { ok: true };
           }),
         );
@@ -421,7 +421,7 @@ workflow(
         }),
       );
       agentCheckOutcome = agentCheck.outcome;
-      if (agentCheck.outcome === "blocked" || (agentCheck.outcome === "warn" && agentCheck.detail === "let-through")) {
+      if (isIntentRefusal(agentCheck)) {
         return yield* endWith("intent-blocked", `agent-check intent refused the plan (${agentCheck.outcome}: ${agentCheck.detail}): it dropped part of the Owner Intent.`);
       }
       if (agentCheck.outcome === "warn") {
@@ -619,7 +619,8 @@ workflow(
           stepName,
           { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
           Effect.gen(function* () {
-            return yield* Effect.promise(async () => {
+            const t0 = Date.now();
+            const out = yield* Effect.promise(async () => {
               let text = "";
               try {
                 text = await fs.promises.readFile(vouchFile, "utf8");
@@ -630,6 +631,8 @@ workflow(
               if (!(await verifyVouchSignOff(vouchFile))) return { ok: false, detail: "owner intent file no longer passes vouch verify at sign-off" };
               return { ok: true, detail: "vouched and unchanged" };
             });
+            appendStageLog(payload.name, stepName, out.ok ? "ok" : "failed", Date.now() - t0, out.ok ? undefined : { detail: out.detail });
+            return out;
           }),
         );
         return res;
@@ -923,7 +926,8 @@ workflow(
         `commit-work${sfx}`,
         { returns: Schema.Struct({ ok: Schema.Boolean, head: Schema.String, detail: Schema.String }) },
         Effect.gen(function* () {
-          return yield* Effect.promise(async () => {
+          const t0 = Date.now();
+          const out = yield* Effect.promise(async () => {
             const g = (args: string[]) => runCommand("git", ["-C", workDir, ...args], { timeout: 60_000 });
             const st = await g(["status", "--porcelain"]);
             if (st.code !== 0) return { ok: false, head: "", detail: `git status failed: ${st.stderr.slice(0, 200)}` };
@@ -935,6 +939,8 @@ workflow(
             const rev = await g(["rev-parse", "HEAD"]);
             return rev.code === 0 ? { ok: true, head: rev.stdout.trim(), detail: "" } : { ok: false, head: "", detail: "git rev-parse HEAD failed" };
           });
+          appendStageLog(payload.name, `commit-work${sfx}`, out.ok ? "ok" : "failed", Date.now() - t0, out.ok ? { head: out.head } : { detail: out.detail });
+          return out;
         }),
       );
       if (!committed.ok) return yield* endWith("commit-failed", committed.detail, workDir, wt.branch);
