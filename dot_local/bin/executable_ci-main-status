@@ -95,15 +95,16 @@ The merge hook ties the gate's --pr to the PR `gh pr merge` merges. The log is t
 change that added the "receipt" row; to stop only the statuses, remove "statuses" from the row.
 
 --owner-approved ASK (only with --merge-gate OWNER/REPO --pr N, a repo outside the table) is the one-time admin merge Michael has approved
-for a repo whose main has no required status check to verify (protected with none, or not protected: without the flag both exit 1,
-"nothing for this gate to verify"). It runs `ledger approves-pr ASK OWNER/REPO#N`: ask ASK must be answered by Michael himself (not an agent)
+for a repo whose main has no required status check to verify. Without the flag a branch that is not protected is refused, and with it waived; a protected branch with no
+required checks: under --pr the PR's own checks decide (below), and the flag waives only their "nothing to verify" verdict — never a
+red or pending check of the PR's own. It runs `ledger approves-pr ASK OWNER/REPO#N`: ask ASK must be answered by Michael himself (not an agent)
 and his answer must name this PR; an ask reused for another PR, an open ask or a missing ledger refuses (exit 1, "--owner-approved ASK is
-refused: <why>"). It waives that one verdict and nothing else: a red or pending required check still exits 1 or 2 exactly as without the flag,
+refused: <why>"). It waives that one verdict and nothing else: a red or pending check (a required one, or the PR's own) still exits 1 or 2 exactly as without the flag,
 and so does an unreadable state (an unknown rule type, a failed read). A waived gate prints one `WAIVED` line, exits 0 and appends one JSON line
 (at, action, gate, pr, head, ask, waived, outcome "waived") to ${XDG_STATE_HOME:-~/.local/state}/coordinator-ci/owner-approved.jsonl (OWNER_APPROVED_LOG
 overrides it), the file `pr-body-check --owner-approved` writes to as well. Every refusal of the flag leaves a line there too (at, action, gate, pr
 when known, ask, outcome "refused", reason): the ledger said no, the flag was used in a shape it does not take, the ledger could not run, or the ledger
-approved and the gate still refused (a red or pending required check, a state it cannot read). A log
+approved and the gate still refused (a red or pending check, required or the PR's own, a state it cannot read). A log
 that cannot be written is reported on stderr and never turns a refusal into a pass. Pass the same ASK to `pr-body-check OWNER/REPO N --owner-approved ASK`
 when a non-required workflow is red on the PR head; the merge is then `gh pr merge N --admin --match-head-commit SHA`.
 
@@ -175,9 +176,10 @@ protection.enabled and its required_status_checks to a non-admin, and the classi
 admin-only, 404 to a non-admin even when protection exists — are never called). The active rulesets that apply to
 the branch come from rules/branches (org rulesets included, paged at 100, the branch name URL-encoded). A ruleset
 rule type this gate does not know to be check-free (workflows, code_scanning, code_quality, required_deployments,
-or any type GitHub adds later) fails closed: ERROR, never GREEN. So do a protected branch with no required checks
-in either source, a malformed response, or a read that fails: the full set must be known, never a smaller one and
-never "none" unless proven. All of them passed on the tip: GREEN, 0. One failed: RED, 1. One is
+or any type GitHub adds later) fails closed: ERROR, never GREEN. So do a malformed response, or a read that
+fails: the full set must be known, never a smaller one and never "none" unless proven. A protected branch with
+no required checks in either source is not an error under --pr: no required checks: the PR's own checks decide
+(below). All of them passed on the tip: GREEN, 0. One failed: RED, 1. One is
 queued, running or has not reported: UNTESTED, 2 — and UNTESTED never passes the merge gate for these repos:
 --merge-gate exits non-zero on a pending, missing or never-reported required check, where the table repos'
 2-becomes-0 does not apply. A required check passes as GitHub's merge box passes it: a completed check run whose
@@ -190,9 +192,19 @@ computed for the PR's base branch, never gh pr checks --required's list: that ro
 the PR, so a required check that never started is missing from it, and a name with no run on the head fails the
 gate. gh pr checks --required is a cross-check only: a name it marks required that the computed set lacks is an
 ERROR (an under-report); its pending (exit 8) and none-reported (exit 1) states do not end the check, and any
-other exit fails closed. When the required checks cannot be read at all (none required, no permission, a rate
-limit), it says so and exits 1: no silent pass. --tip is not for these repos (a deploy pulls a sha of a repo on
-this machine).
+other exit fails closed. When the required checks cannot be read at all (no permission, a rate limit), it says
+so and exits 1: no silent pass. None required is different under --pr: no required checks: the PR's own checks
+decide — every check run and commit status reported on the PR's exact head commit is judged by the same readers
+and verdicts (success, skipped and neutral pass, as GitHub's merge box passes them; the newest run per name
+decides), and at least one must have succeeded: any failed one is RED, 1; any pending one, or a workflow run on
+the head that has not finished (CI registers checks a moment after a push), is UNTESTED, 2. So is a workflow run
+on the head that finished without passing and left no check run behind (a broken workflow file, a fork pull
+request waiting for approval): the newest run per workflow and trigger event decides, so a failed push run is not hidden by a passing pull_request run. The one status named by the setting
+CI_MAIN_STATUS_HUMAN_REVIEW_GATE (the human-review status) is judged on its own: it may be pending, never
+failing, and it never counts as the passing check; with no setting, any pending status is UNTESTED and stops
+the gate. A head with no passing check at all is "nothing to verify" and exits 1
+— the one verdict --owner-approved waives. Without --pr, and for a branch that is not protected, the refusal
+stands. --tip is not for these repos (a deploy pulls a sha of a repo on this machine).
 
 This is not the flake ruling (that is the coordinator's journal) and it is not a bypass of the merge hook, which still needs
 `ci-main-status ... && pr-body-check ... && gh pr merge`.
@@ -609,6 +621,21 @@ def paged(repo, sha, what, field):
         page += 1
 
 
+def workflow_runs_on(repo, sha):
+    """Every workflow run on commit `sha` (the actions runs endpoint, paged at 100 a page by the same total_count rule
+    paged uses -- gh --paginate cannot merge these object pages either). It returns every run; the caller judges each
+    workflow by its newest run on the head."""
+    rows, page = [], 1
+    while True:
+        data = gh(["api", f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100&page={page}"])
+        rows += data["workflow_runs"]
+        if len(rows) >= data["total_count"]:
+            return rows
+        if not data["workflow_runs"]:
+            raise Unreadable(f"actions/runs page {page} on {sha[:7]} is empty but {data['total_count']} are counted")
+        page += 1
+
+
 WORSE = ("pass", "pending", "fail")   # worst of two verdicts for one required check wins
 
 
@@ -658,6 +685,87 @@ def check_verdicts(repo, sha, contexts):
     return verdicts
 
 
+def own_checks_log_path():
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "ci-main-status/pr-own-checks.jsonl"
+
+
+def log_own_checks(row):
+    """Append one JSON line to pr-own-checks.jsonl. A write that fails is reported on stderr and never changes the verdict."""
+    path = own_checks_log_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps(row) + "\n")
+    except OSError as e:
+        print(f"ci-main-status: could not write {path}: {e}", file=sys.stderr)
+
+
+def own_checks_verdict(repo, pr, sha, where, why, waiver):
+    """The merge gate for a protected branch that lists no required checks, with --pr: the PR's own checks on its exact head
+    commit `sha` decide (Michael's rule: "A PR merges only when its own tests pass on the PR itself"). Every check run and
+    commit status reported on the head is judged with the same readers and verdicts the required checks get, and at least one
+    must have detail exactly "success". The status named by CI_MAIN_STATUS_HUMAN_REVIEW_GATE is judged on its own: pending is
+    allowed, failing is RED, and it never counts as the passing check; with the setting unset or empty, no status may stay
+    pending. Each workflow on the head (by workflow_id and trigger event, not by name: a failed push run is not hidden by a passing pull_request run) is judged by its newest run there (created_at, ties by id): an unfinished run is pending
+    (CI registers checks a moment after a push), so is action_required (a fork pull request waiting for approval), and any
+    other finished conclusion but success, skipped or neutral is RED, even when it left no check run (a broken workflow file).
+    A head with no passing check at all is "nothing to verify", the one verdict a waiver waives (`why` is the
+    NoRequiredChecks message, passed to waived_none unchanged). Every decision leaves one JSON line in pr-own-checks.jsonl."""
+    started = time.monotonic()
+
+    def decide():
+        # The workflow runs are read first: a workflow that finishes between the reads cannot hide a missing check.
+        newest = {}
+        for r in workflow_runs_on(repo, sha):
+            key = (r["workflow_id"], r["event"])
+            if key not in newest or (r["created_at"], r["id"]) > newest[key][0]:
+                newest[key] = ((r["created_at"], r["id"]), r)
+        wf_failed, wf_pending = [], []
+        for _, r in newest.values():
+            name = r["name"]
+            if r["status"] != "completed":
+                wf_pending.append(f"{name} ({r['status']})")
+            elif r["conclusion"] == "action_required":
+                wf_pending.append(f"{name} ({r['conclusion']})")
+            elif r["conclusion"] not in PASSING_CONCLUSIONS:
+                wf_failed.append(f"{name} ({r['conclusion']})")
+        runs = paged(repo, sha, "check-runs?filter=latest", "check_runs")
+        statuses = paged(repo, sha, "status", "statuses")
+        verdicts = check_verdicts(repo, sha, sorted({c["name"] for c in runs} | {s["context"] for s in statuses}))
+        configured = os.environ.get("CI_MAIN_STATUS_HUMAN_REVIEW_GATE") or None
+        # only a commit status of exactly that name gets the allowance: one that is also a check run is ordinary
+        gate = configured if configured in {s["context"] for s in statuses} - {c["name"] for c in runs} else None
+        review = verdicts.pop(gate, None) if gate else None
+        failed = sorted(n for n, (v, _) in verdicts.items() if v == "fail") + sorted(wf_failed)
+        if review is not None and review[0] == "fail":
+            failed.append(gate)
+        if failed:
+            return "red", failed, 1, [f"{repo}: RED  the PR's own check(s) failed on {where}: {', '.join(sorted(failed))}"]
+        pending = sorted(f"{n} ({d})" for n, (v, d) in verdicts.items() if v == "pending") + sorted(wf_pending)
+        if pending:
+            line = (f"{repo}: UNTESTED  the PR's own check(s) pending on {where}: "
+                    f"{', '.join(sorted(pending))}. Not a pass.")
+            if not configured and any(s["state"] == "pending" for s in statuses):
+                line += " set CI_MAIN_STATUS_HUMAN_REVIEW_GATE to the status name that may stay pending"
+            return "untested", pending, 2, [line]
+        passing = sorted(n for n, (v, _) in verdicts.items() if v == "pass")
+        if not any(v == "pass" and d == "success" for v, d in verdicts.values()):
+            if waiver is not None:
+                code, lines = waived_none(repo, pr, sha, where, why, waiver)
+                return "nothing-to-verify", [], code, lines
+            return "nothing-to-verify", [], 1, [f"{repo}: ERROR  no passing check on {where}: nothing to verify"]
+        line = f"{repo}: GREEN  no required checks: the PR's own {len(passing)} checks passed on {where}"
+        if review is not None and review[0] == "pending":
+            line += f"; human-review status pending: {gate}"
+        return "green", passing, 0, [line]
+
+    outcome, checks, code, lines = decide()
+    log_own_checks({"at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                    "action": "pr-own-checks", "gate": "ci-main-status", "pr": f"{repo}#{pr}", "head": sha,
+                    "outcome": outcome, "duration_ms": round((time.monotonic() - started) * 1000), "checks": checks})
+    return code, lines
+
+
 def check_any(repo, pr=None, waiver=None):
     """One GitHub repo not in the table: the required checks on its default branch's tip, or on PR `pr`'s head with --pr.
 
@@ -666,26 +774,29 @@ def check_any(repo, pr=None, waiver=None):
     which holds only checks present in the PR's rollup, so a required check that never started is missing from
     it and a name with no run on the head fails the gate. The rollup is a cross-check only: a name it marks
     required that the computed set lacks is an under-report, unreadable. When the required set cannot be computed
-    (a read failing, a malformed response, an unknown rule type, nothing required), the state is unreadable:
-    exit 1, never a pass.
+    (a read failing, a malformed response, an unknown rule type), the state is unreadable: exit 1, never a pass.
+    The one exception is a protected branch that lists no required checks under --pr: no required checks: the
+    PR's own checks decide (own_checks_verdict).
     """
     if pr:
         pull = gh(["pr", "view", str(pr), "-R", repo, "--json", "headRefOid,baseRefName"])
         sha, base = pull["headRefOid"], pull["baseRefName"]
         where = f"PR #{pr} head {sha[:7]}"
-        none = None   # why nothing is required, when the branch was read in full and nothing is
+
+        def rollup_under_reports(contexts):
+            """The pr_rollup cross-check: a name GitHub's rollup marks required that `contexts` lacks is an under-report."""
+            extra = sorted({c["name"] for c in pr_rollup(repo, pr)} - set(contexts))
+            if extra:
+                raise Unreadable(f"GitHub's required checks for PR #{pr} include {', '.join(extra)}, which {base}'s "
+                                 f"computed required set does not; failing closed")
         try:
             contexts = sorted(required_checks(repo, None, pr))
         except NoRequiredChecks as e:
-            if waiver is None:
-                raise
-            contexts, none = [], str(e)
-        extra = sorted({c["name"] for c in pr_rollup(repo, pr)} - set(contexts))
-        if extra:
-            raise Unreadable(f"GitHub's required checks for PR #{pr} include {', '.join(extra)}, which {base}'s "
-                             f"computed required set does not; failing closed")
-        if not contexts and waiver is not None:   # empty: an unprotected branch (proven) or a protected one with no required check; red or pending required checks never get here
-            return waived_none(repo, pr, sha, where, none or f"nothing requires a status check on {base}", waiver)
+            rollup_under_reports([])   # the cross-check still runs: a rollup name the empty set lacks is an under-report
+            return own_checks_verdict(repo, pr, sha, where, str(e), waiver)
+        rollup_under_reports(contexts)
+        if not contexts and waiver is not None:   # empty: an unprotected branch (proven); red or pending required checks never get here
+            return waived_none(repo, pr, sha, where, f"nothing requires a status check on {base}", waiver)
     else:
         branch = gh(["api", f"repos/{repo}"])["default_branch"]
         sha = gh(["api", f"repos/{repo}/branches/{quote(branch, safe='')}"])["commit"]["sha"]

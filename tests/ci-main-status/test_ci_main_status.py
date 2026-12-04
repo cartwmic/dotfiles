@@ -224,6 +224,12 @@ GH_FAKE = textwrap.dedent('''\
             if full is None:
                 fail("HTTP 404: no ruleset " + rid)
             print(json.dumps(full))
+        elif "/actions/runs?" in path and "head_sha=" in path:   # the workflow runs on a head: fixture["workflow_runs"][repo][sha]
+            sha = path.split("head_sha=")[1].split("&")[0]
+            rows = (fixture.get("workflow_runs") or {}).get(repo, {}).get(sha, [])
+            per_page = fixture.get("workflow_runs_per_page") or len(rows) or 1   # a page smaller than 100, to test paging
+            page = int(path.split("&page=")[1].split("&")[0]) if "&page=" in path else 1
+            print(json.dumps({"total_count": len(rows), "workflow_runs": rows[(page - 1) * per_page:page * per_page]}))
         elif "/actions/runs/" in path:
             run_id, n = path.split("/actions/runs/")[1].split("/attempts/")
             attempt = fixture.get("attempts", {}).get(run_id, {}).get(n)
@@ -556,6 +562,8 @@ class Fixture(unittest.TestCase):
              "branch_rules": getattr(self, "branch_rules", {}), "pr_checks": getattr(self, "pr_checks", {}),
              "branch_protection": getattr(self, "branch_protection", {}),
              "check_runs": getattr(self, "check_runs", {}), "statuses": getattr(self, "statuses", {}),
+             "workflow_runs": getattr(self, "workflow_runs", {}),
+             "workflow_runs_per_page": getattr(self, "workflow_runs_per_page", None),
              "fail_once": getattr(self, "fail_once", []), "compare_cap": getattr(self, "compare_cap", 10000),
              "compare_drop": getattr(self, "compare_drop", []), "listing_drop": getattr(self, "listing_drop", []),
              "fail_path": getattr(self, "fail_path", {}), "reply": getattr(self, "reply", {}),
@@ -2424,6 +2432,8 @@ class AnyRepoFixture(Fixture):
         self.check_runs = {}   # {sha: [check run rows, newest first as GitHub lists them]}
         self.statuses = {}     # {sha: [commit status rows]}
         self.pr_checks = {}    # {repo: {pr: [gh pr checks --required rows]}}
+        self.workflow_runs = {}   # {repo: {sha: [workflow run rows on that head]}}
+        self.env.pop("CI_MAIN_STATUS_HUMAN_REVIEW_GATE", None)   # default unset: no status may stay pending
 
     def check_row(self, name, conclusion="success", status="completed", rid=1,
                   completed="2026-11-18T10:01:00Z", started="2026-11-18T10:00:00Z"):
@@ -2433,6 +2443,16 @@ class AnyRepoFixture(Fixture):
 
     def set_tip_checks(self, *rows):
         self.check_runs = {self.any_repo: {self.c3: list(rows) or [self.check_row("tests"), self.check_row("lint", rid=2)]}}
+
+    def no_required_checks_pr(self, head=None, number="7"):
+        """PR `number` on a protected branch that lists no required checks in either source; its head is `head` (c2 by default)."""
+        head = head or self.c2
+        self.prs = {number: {"headRefOid": head, "headRefName": "fix", "baseRefName": "main"}}
+        self.pr_checks = {self.any_repo: {number: []}}   # gh pr checks --required: none reported
+        self.branch_protection = {self.any_repo: {"protected": True,
+                                                  "protection": {"enabled": True,
+                                                                 "required_status_checks": {"contexts": [], "checks": []}}}}
+        return head
 
 
 class AnyRepo(AnyRepoFixture):
@@ -2756,6 +2776,321 @@ class AnyRepo(AnyRepoFixture):
         for line in self.env_log.read_text().splitlines():
             self.assertEqual(json.loads(line)["caller"], "ci-main-status", line)
 
+    def test_no_required_checks_own_checks_green_human_review_pending_passes(self):
+        # the shape of a real PR that was refused: a protected base with no required checks, every check on the head green
+        # (success, neutral and skipped all pass) plus three passing statuses, and only the human-review status pending.
+        # The status is named by the setting CI_MAIN_STATUS_HUMAN_REVIEW_GATE; the placeholder stands in for the real name.
+        head = self.no_required_checks_pr()
+        self.env["CI_MAIN_STATUS_HUMAN_REVIEW_GATE"] = "Placeholder Review Gate"
+        self.check_runs = {self.any_repo: {head: [self.check_row("build"), self.check_row("test", rid=2),
+                                                  self.check_row("license", "neutral", rid=3),
+                                                  self.check_row("docs", "skipped", rid=4)]}}
+        self.statuses = {self.any_repo: {head: [{"context": "lint", "state": "success"},
+                                                {"context": "typecheck", "state": "success"},
+                                                {"context": "coverage", "state": "success"},
+                                                {"context": "Placeholder Review Gate", "state": "pending"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"{self.any_repo}: GREEN  no required checks: the PR's own 7 checks passed on PR #7 head {head[:7]}", out)
+        self.assertIn("human-review status pending: Placeholder Review Gate", out)
+
+    def test_no_required_checks_failed_check_run_is_red(self):
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build"), self.check_row("test", "failure", rid=2)]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"{self.any_repo}: RED  the PR's own check(s) failed on PR #7 head {head[:7]}: test", out)
+
+    def test_no_required_checks_failed_status_is_red(self):
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
+        self.statuses = {self.any_repo: {head: [{"context": "lint", "state": "failure"},
+                                                {"context": "coverage", "state": "success"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"RED  the PR's own check(s) failed on PR #7 head {head[:7]}: lint", out)
+
+    def test_no_required_checks_failed_human_review_status_is_red(self):
+        # The human-review status is judged on its own and never passes the gate while it fails.
+        head = self.no_required_checks_pr()
+        self.env["CI_MAIN_STATUS_HUMAN_REVIEW_GATE"] = "Placeholder Review Gate"
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
+        self.statuses = {self.any_repo: {head: [{"context": "Placeholder Review Gate", "state": "failure"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("RED", out)
+        self.assertIn("Placeholder Review Gate", out)
+
+    def test_no_required_checks_other_pending_check_run_is_untested(self):
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build"), self.check_row("test", status="in_progress", rid=2)]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("UNTESTED", out)
+        self.assertIn("test (in_progress)", out)
+
+    def test_no_required_checks_other_pending_status_is_untested(self):
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
+        self.statuses = {self.any_repo: {head: [{"context": "lint", "state": "pending"},
+                                                {"context": "coverage", "state": "success"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("lint (pending)", out)
+
+    def test_no_required_checks_unfinished_workflow_run_is_untested(self):
+        # Every reported check passed, but a workflow run on the head has not finished: CI registers checks a
+        # moment after a push, and a job that waits on another may have no check run yet.
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
+        self.workflow_runs = {self.any_repo: {head: [{"id": 1, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "in_progress", "conclusion": None,
+                                                      "created_at": "2026-11-18T10:00:00Z"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("UNTESTED", out)
+        self.assertIn("ci (in_progress)", out)
+
+    def test_no_required_checks_pending_status_with_review_in_name_is_untested(self):
+        # The human-review gate is matched by its exact name in the setting, not by words in a name: a longer name
+        # holding the placeholder's words is an ordinary status, and its pending state is a pending item.
+        head = self.no_required_checks_pr()
+        self.env["CI_MAIN_STATUS_HUMAN_REVIEW_GATE"] = "Placeholder Review Gate"
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
+        self.statuses = {self.any_repo: {head: [{"context": "Placeholder Review Gate Bot", "state": "pending"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Placeholder Review Gate Bot (pending)", out)
+
+    def test_no_required_checks_nothing_reported_is_nothing_to_verify(self):
+        head = self.no_required_checks_pr()
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"no passing check on PR #7 head {head[:7]}: nothing to verify", out)
+
+    def test_no_required_checks_only_skipped_or_neutral_is_nothing_to_verify(self):
+        # Skipped and neutral pass as GitHub passes them, but none of them succeeded: nothing was verified.
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("docs", "skipped"), self.check_row("license", "neutral", rid=2)]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"no passing check on PR #7 head {head[:7]}: nothing to verify", out)
+
+    def test_no_required_checks_human_review_success_alone_is_nothing_to_verify(self):
+        # The human-review status never counts as the passing check, in any state of its own.
+        head = self.no_required_checks_pr()
+        self.env["CI_MAIN_STATUS_HUMAN_REVIEW_GATE"] = "Placeholder Review Gate"
+        self.statuses = {self.any_repo: {head: [{"context": "Placeholder Review Gate", "state": "success"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"no passing check on PR #7 head {head[:7]}: nothing to verify", out)
+
+    def test_no_setting_any_pending_status_is_untested_and_names_the_setting(self):
+        # With no CI_MAIN_STATUS_HUMAN_REVIEW_GATE (the safe default), no status gets the pending allowance: a
+        # pending status is an ordinary pending item, and the output names the setting.
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
+        self.statuses = {self.any_repo: {head: [{"context": "Placeholder Review Gate", "state": "pending"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Placeholder Review Gate (pending)", out)
+        self.assertIn("set CI_MAIN_STATUS_HUMAN_REVIEW_GATE to the status name that may stay pending", out)
+
+    def test_no_setting_a_failing_status_is_still_red(self):
+        # A failing status is RED with or without the setting.
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
+        self.statuses = {self.any_repo: {head: [{"context": "Placeholder Review Gate", "state": "failure"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("RED", out)
+        self.assertIn("Placeholder Review Gate", out)
+
+    def test_finished_failed_workflow_run_is_red(self):
+        # A workflow run that finished without passing stops the gate even when it left no check run (a broken
+        # workflow file): failure, startup_failure, timed_out and cancelled are all RED.
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
+        for conclusion in ("failure", "startup_failure", "timed_out", "cancelled"):
+            with self.subTest(conclusion):
+                self.workflow_runs = {self.any_repo: {head: [{"id": 1, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed",
+                                                              "conclusion": conclusion,
+                                                              "created_at": "2026-11-18T10:00:00Z"}]}}
+                rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+                self.assertEqual(rc, 1, out)
+                self.assertIn("RED", out)
+                self.assertIn(f"ci ({conclusion})", out)
+
+    def test_finished_action_required_workflow_run_is_untested(self):
+        # A fork pull request whose workflows wait for approval: action_required is a pending item, not a pass.
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
+        self.workflow_runs = {self.any_repo: {head: [{"id": 1, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed",
+                                                      "conclusion": "action_required",
+                                                      "created_at": "2026-11-18T10:00:00Z"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("UNTESTED", out)
+        self.assertIn("ci (action_required)", out)
+
+    def test_newest_workflow_run_per_name_decides(self):
+        # For each workflow its newest run on the head (created_at, ties by id) decides: an older cancelled run
+        # replaced by a newer successful one does not stop the gate, and an older success replaced by a newer
+        # failed one does.
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
+        self.workflow_runs = {self.any_repo: {head: [
+            {"id": 1, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed", "conclusion": "cancelled", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 2, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:05:00Z"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("GREEN", out)
+        self.workflow_runs = {self.any_repo: {head: [
+            {"id": 1, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 2, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:05:00Z"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ci (failure)", out)
+        # a tie on created_at is broken by id: run 4 is the newest, and it passed
+        self.workflow_runs = {self.any_repo: {head: [
+            {"id": 3, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:05:00Z"},
+            {"id": 4, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:05:00Z"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 0, out)
+
+    def test_workflows_sharing_a_name_are_judged_apart(self):
+        # Two workflow files may share a display name: a newer success of one never hides the failed run of the other.
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
+        self.workflow_runs = {self.any_repo: {head: [
+            {"id": 1, "workflow_id": 10, "event": "pull_request", "name": "CI", "status": "completed", "conclusion": "startup_failure", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 2, "workflow_id": 11, "event": "pull_request", "name": "CI", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:01Z"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("CI (startup_failure)", out)
+
+    def test_failed_push_run_is_not_hidden_by_a_passing_pull_request_run(self):
+        # One workflow on: [push, pull_request] leaves two runs on the head. The newer run of the other event never hides
+        # the failed one (GitHub shows it red on the PR), even when both runs' check runs carry the same name.
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("test", "success", rid=2), self.check_row("test", "failure", rid=1)]}}
+        self.workflow_runs = {self.any_repo: {head: [
+            {"id": 1, "workflow_id": 10, "event": "push", "name": "ci", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 2, "workflow_id": 10, "event": "pull_request", "name": "ci", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:01Z"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ci (failure)", out)
+        # both events passing is green
+        self.workflow_runs[self.any_repo][head][0]["conclusion"] = "success"
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 0, out)
+
+    def test_workflow_runs_are_read_page_by_page(self):
+        # The last page holds the failed run: a read that stopped at the first page would call this green.
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")]}}
+        self.workflow_runs_per_page = 2
+        self.workflow_runs = {self.any_repo: {head: [
+            {"id": 1, "workflow_id": 10, "event": "pull_request", "name": "a", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 2, "workflow_id": 11, "event": "pull_request", "name": "b", "status": "completed", "conclusion": "success", "created_at": "2026-11-18T10:00:00Z"},
+            {"id": 3, "workflow_id": 12, "event": "pull_request", "name": "c", "status": "completed", "conclusion": "failure", "created_at": "2026-11-18T10:00:00Z"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("c (failure)", out)
+
+    def test_a_check_run_named_like_the_setting_gets_no_pending_allowance(self):
+        # Only a commit status of exactly the configured name may stay pending; a check run of that name is ordinary.
+        head = self.no_required_checks_pr()
+        self.env["CI_MAIN_STATUS_HUMAN_REVIEW_GATE"] = "Placeholder Review Gate"
+        self.check_runs = {self.any_repo: {head: [self.check_row("build"),
+                                                  self.check_row("Placeholder Review Gate", status="in_progress", rid=2)]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Placeholder Review Gate (in_progress)", out)
+
+    def test_no_required_checks_only_the_pending_human_review_status_is_nothing_to_verify(self):
+        head = self.no_required_checks_pr()
+        self.env["CI_MAIN_STATUS_HUMAN_REVIEW_GATE"] = "Placeholder Review Gate"
+        self.statuses = {self.any_repo: {head: [{"context": "Placeholder Review Gate", "state": "pending"}]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"no passing check on PR #7 head {head[:7]}: nothing to verify", out)
+
+    def test_no_required_checks_judges_the_pr_head_not_the_branch_tip(self):
+        # The head commit decides, never the base branch's tip: a red check on the head is red even with a green
+        # tip, and a green head is green even with a red tip.
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build", "failure")],
+                                           self.c3: [self.check_row("build", rid=2)]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"RED  the PR's own check(s) failed on PR #7 head {head[:7]}: build", out)
+        self.check_runs = {self.any_repo: {head: [self.check_row("build")],
+                                           self.c3: [self.check_row("build", "failure", rid=2)]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"GREEN  no required checks: the PR's own 1 checks passed on PR #7 head {head[:7]}", out)
+
+    def test_required_checks_still_decide_and_other_failures_are_ignored(self):
+        # A base that does require checks is judged as before: only the required set counts, so an unrelated
+        # check that failed does not stop the gate.
+        self.prs = {"7": {"headRefOid": self.c2, "headRefName": "fix", "baseRefName": "main"}}
+        self.pr_checks = {self.any_repo: {"7": [{"name": "tests"}]}}
+        self.branch_protection = {self.any_repo: {"protected": True,
+                                                  "protection": {"enabled": True, "required_status_checks": {
+                                                      "checks": [{"context": "tests", "app_id": 1}],
+                                                      "contexts": ["tests"]}}}}
+        self.check_runs = {self.any_repo: {self.c2: [self.check_row("tests"), self.check_row("unrelated", "failure", rid=2)]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"all 1 required checks passed on PR #7 head {self.c2[:7]}", out)
+
+    def test_no_required_checks_without_pr_still_refuses(self):
+        self.branch_protection = {self.any_repo: {"protected": True,
+                                                  "protection": {"enabled": True,
+                                                                 "required_status_checks": {"contexts": [], "checks": []}}}}
+        rc, out = self.status("--merge-gate", self.any_repo)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("nothing for this gate to verify", out)
+
+    def test_unprotected_branch_with_pr_still_refuses(self):
+        self.prs = {"7": {"headRefOid": self.c2, "headRefName": "fix", "baseRefName": "main"}}
+        self.pr_checks = {self.any_repo: {"7": []}}
+        self.branch_protection = {self.any_repo: {"protected": False}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no required checks readable on main", out)
+
+    def test_no_required_checks_decision_is_logged(self):
+        # Each decision of the new rule leaves one JSON line in the state folder (XDG_STATE_HOME here, never the real one).
+        head = self.no_required_checks_pr()
+        self.check_runs = {self.any_repo: {head: [self.check_row("build"), self.check_row("test", "failure", rid=2)]}}
+        rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+        self.assertEqual(rc, 1, out)
+        path = Path(self.env["XDG_STATE_HOME"]) / "ci-main-status/pr-own-checks.jsonl"
+        (line,) = [json.loads(l) for l in path.read_text().splitlines()]
+        self.assertEqual({k: line[k] for k in ("action", "gate", "pr", "head", "outcome")},
+                         {"action": "pr-own-checks", "gate": "ci-main-status", "pr": f"{self.any_repo}#7",
+                          "head": head, "outcome": "red"})
+        self.assertEqual(line["checks"], ["test"])
+        self.assertIsInstance(line["duration_ms"], int)
+        self.assertRegex(line["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+
+    def test_every_outcome_of_the_new_rule_is_logged(self):
+        # One line per decision, whatever the outcome: green, untested and nothing-to-verify as well as red.
+        head = self.no_required_checks_pr()
+        path = Path(self.env["XDG_STATE_HOME"]) / "ci-main-status/pr-own-checks.jsonl"
+        cases = [({head: [self.check_row("build")]}, 0, "green", ["build"]),
+                 ({head: [self.check_row("build"), self.check_row("test", status="in_progress", rid=2)]}, 2, "untested", ["test (in_progress)"]),
+                 ({head: []}, 1, "nothing-to-verify", [])]
+        for runs, want_rc, outcome, checks in cases:
+            with self.subTest(outcome):
+                self.check_runs = {self.any_repo: runs}
+                rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
+                self.assertEqual(rc, want_rc, out)
+                last = json.loads(path.read_text().splitlines()[-1])
+                self.assertEqual((last["outcome"], last["checks"]), (outcome, checks))
+        self.assertEqual(len(path.read_text().splitlines()), len(cases))
+
 
 LEDGER_FAKE = textwrap.dedent('''\
     #!/usr/bin/env python3
@@ -2807,10 +3142,12 @@ class OwnerApproved(AnyRepoFixture):
         return [json.loads(line) for line in self.bypass_log.read_text().splitlines()] if self.bypass_log.exists() else []
 
     def test_without_the_flag_a_protected_main_with_no_required_checks_still_refuses(self):
+        # Test-edit: under --pr the PR's own checks decide, so the refusal for a protected main with no required
+        # checks and nothing on the head is now the "nothing to verify" one, not "nothing for this gate to verify".
         self.protected_with_none()
         rc, out = self.status("--merge-gate", self.any_repo, "--pr", "7")
         self.assertEqual(rc, 1, out)
-        self.assertIn("nothing for this gate to verify", out)
+        self.assertIn(f"no passing check on PR #7 head {self.c2[:7]}: nothing to verify", out)
 
     def test_a_protected_main_with_no_required_checks_passes_with_an_ask_the_ledger_vouches_for(self):
         self.protected_with_none()
@@ -3056,6 +3393,25 @@ class OwnerApproved(AnyRepoFixture):
             self.assertEqual(rc, 1, f"{args}: {out}")
             self.assertNotIn("WAIVED", out)
         self.assertFalse(self.ledger_log.exists())
+
+    def test_a_failed_own_check_stays_red_with_the_flag_when_no_checks_are_required(self):
+        # The waiver waives only "nothing to verify": a failed check of the PR's own still refuses, flag or not.
+        self.protected_with_none()
+        self.check_runs = {self.any_repo: {self.c2: [self.check_row("tests", "failure")]}}
+        rc, out = self.gate()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("RED  the PR's own check(s) failed", out)
+        self.assertNotIn("WAIVED", out)
+        self.assertEqual(self.refused_line()["outcome"], "refused")
+
+    def test_a_pending_own_check_stays_untested_with_the_flag_when_no_checks_are_required(self):
+        self.protected_with_none()
+        self.check_runs = {self.any_repo: {self.c2: [self.check_row("tests", status="in_progress")]}}
+        rc, out = self.gate()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("UNTESTED", out)
+        self.assertNotIn("WAIVED", out)
+        self.assertEqual(self.refused_line()["outcome"], "refused")
 
 
 STEP_FAKE = textwrap.dedent('''\
