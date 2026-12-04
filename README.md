@@ -24,6 +24,8 @@ Two agent-instruction files exist on purpose and must stay different:
   a session whose cwd is under `dot_pi/private_agent/` does not also load the source
   (same text, two paths). Do not also create `~/AGENTS.md`.
 
+**Reference showcase.** `cartwmic/dotfiles` is the reference showcase exemplar repository: the one repo that shows, in public, how a repo run by agents is kept honest. It is held to the shared bar, so its README, docs, tests and CI are meant to be read and copied, not just used.
+
 Humans start at [Quick Start](#quick-start). Agents working in this repo start
 at [AGENTS.md](./AGENTS.md). Phone setup is in [termux/README.md](./termux/README.md).
 Harness internals are in [dot_local/share/agent-harness/README.md](./dot_local/share/agent-harness/README.md).

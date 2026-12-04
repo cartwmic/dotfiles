@@ -1,4 +1,4 @@
-// Native T3 workflows: 6 standing stewards, each on its own durable T3 thread, + 1 crash-aware hourly watchdog (M4, F1.2, F1.3).
+// Native T3 workflows: 4 standing stewards (x-list, token-efficiency, retro, board-grooming), each on its own durable T3 thread, + 1 crash-aware hourly watchdog (M4, F1.2, F1.3).
 // The scout model comes from seats/models.json. Every workflow checks ~/.config/agent-harness/schedule-approvals.yaml inside a journaled step (one-line kill switch).
 // An entry may add `hosts: [name, ...]`: it then runs only on a machine whose hostname (STEWARD_HOSTNAME overrides it) is listed; without `hosts:` it runs on any personal host.
 import * as fs from "node:fs";
@@ -93,6 +93,8 @@ interface StewardSpec {
   trigger: unknown;
   project: string;
   task: string;
+  // Added to the task on Mondays (a steward whose weekly run is the daily run plus more).
+  mondayTask?: string;
 }
 
 const SCRATCH_PROJECT = path.join(os.homedir(), ".t3/scratch");
@@ -131,53 +133,40 @@ const REPLY_RULE = "Reply HEALTHY if there is nothing to report, otherwise repor
 
 const STEWARDS: StewardSpec[] = [
   {
-    name: "steward-alert",
-    trigger: daily("08:15"),
+    name: "steward-x-list",
+    trigger: daily("06:00"),
     project: SCRATCH_PROJECT,
     task:
-      "Triage the homelab and agent alerts and anomalies since yesterday: read ~/.local/state/agent-ops/*.jsonl and any alert logs you can reach. " +
-      `Read-only: change nothing. ${REPLY_RULE}`,
+      "Daily scan of Michael's X list for blocklist and bot-phrase candidates: accounts and posts of the last 24 hours that look like bots, spam or engagement bait (repeated stock phrases, reply-guy templates, crypto or giveaway pitches), each with its link and one line on why. " +
+      "Read-only: never post, like, follow, block, mute or message; Michael decides what goes on the blocklist. If you cannot reach the list, say so in one line. " +
+      "Reply NONE if there are no candidates.",
   },
   {
-    name: "steward-budget",
+    name: "steward-token-efficiency",
     trigger: daily("08:00"),
     project: SCRATCH_PROJECT,
     task:
-      "Check ~/.local/state/agent-ops/agent-check.jsonl and recent OpenRouter/model usage logs for anomalies. " +
-      "Report ONLY if spend or failure rate exceeds the normal baseline; otherwise reply HEALTHY.",
+      "Audit Claude and model token use and the weekly limit burn rate. Run `session-cost` (list-price $/day per seat, last 7 days against the 7 before; `session-cost --refresh` first if the last hour matters) and read ~/.local/state/token-efficiency/log.jsonl. " +
+      "Report ONLY a seat or model whose spend jumped against the prior window, a cache-read or cache-write ratio that fell, or a weekly-limit burn rate that would use the limit up before the week ends, with the numbers and the seat. " +
+      "Read-only: change nothing. Reply HEALTHY if the burn rate is on track and nothing jumped.",
   },
   {
     name: "steward-retro",
-    trigger: daily("09:00", { weekdays: [1] }),
+    trigger: daily("17:30"),
     project: SCRATCH_PROJECT,
     task:
-      "Weekly retro of the last 7 days of agent work: find recurring mistakes and friction (the same correction twice, repeated review findings, failed or stalled runs) " +
-      "from ~/.local/state/agent-ops/*.jsonl and recent session records. Read-only: change nothing. Name each pattern with evidence and a suggested fix; otherwise reply NONE.",
+      "Daily retro of today's agent work: find recurring mistakes and friction (the same correction twice, repeated review findings, failed or stalled runs) " +
+      "from ~/.local/state/agent-ops/*.jsonl and today's session records. Read-only: change nothing. Name each pattern with evidence and a suggested fix; otherwise reply NONE.",
+    mondayTask:
+      "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's.",
   },
   {
     name: "steward-board-grooming",
-    trigger: daily("08:30"),
+    trigger: daily("07:00"),
     project: SCRATCH_PROJECT,
     task:
       "Daily board hygiene on GitHub and Plane: stale PRs and issues, items with no owner or no next step, and drift between a PR and its issue. " +
       `Read-only: change nothing. List each item with its link. ${REPLY_RULE}`,
-  },
-  {
-    name: "steward-homelab",
-    trigger: daily("07:30"),
-    project: SCRATCH_PROJECT,
-    task:
-      "Check homelab cluster health: failed or CrashLoop pods, Flux/ArgoCD reconciliation errors (repo ~/git/cartwmic-homelab-v2). " +
-      "Read-only: use read-only kubectl (get, describe, logs) and inspection only, and NEVER the cluster-admin `kubectl.sh`. " +
-      "Report only real issues with exact pod/app names; otherwise reply HEALTHY.",
-  },
-  {
-    name: "steward-x-list",
-    trigger: daily("09:00"),
-    project: SCRATCH_PROJECT,
-    task:
-      "Daily reading digest from Michael's X list: the posts of the last 24 hours worth his time, each with its link and one line on why. " +
-      "Read-only: never post, like, follow or message. If you cannot reach the list, say so in one line. If nothing is worth reading, reply NONE.",
   },
 ];
 
@@ -208,17 +197,17 @@ for (const spec of STEWARDS) {
       // A missing or invalid seats/models.json ends this run only; the other workflows in this file are not affected.
       const loaded = yield* step(
         "load-steward-thread",
-        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, scoutJson: Schema.String, label: Schema.String, threadId: Schema.String }) },
+        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, scoutJson: Schema.String, label: Schema.String, threadId: Schema.String, monday: Schema.Boolean }) },
         Effect.gen(function* () {
           try {
             const scout = loadSeatModels().scout;
             const rawId = readStewardThreads()[spec.name];
             const threadId = typeof rawId === "string" ? rawId.trim() : "";
-            return { ok: true, detail: "", scoutJson: JSON.stringify(modelOf(scout)), label: scout.label, threadId };
+            return { ok: true, detail: "", scoutJson: JSON.stringify(modelOf(scout)), label: scout.label, threadId, monday: new Date().getDay() === 1 };
           } catch (err) {
             const detail = String((err as Error).message ?? err).slice(0, 240);
             appendWorkflowLog(spec.name, "config-failed", detail);
-            return { ok: false, detail, scoutJson: "", label: "", threadId: "" };
+            return { ok: false, detail, scoutJson: "", label: "", threadId: "", monday: false };
           }
         }),
       );
@@ -226,7 +215,7 @@ for (const spec of STEWARDS) {
         return { outcome: "config-failed", summary: loaded.detail };
       }
       const scoutModel = JSON.parse(loaded.scoutJson);
-      const brief = `Seat: Scout — ${loaded.label}\n${spec.task}`;
+      const brief = `Seat: Scout — ${loaded.label}\n${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}`;
       const fresh = { project: spec.project, model: scoutModel, title: spec.name, brief, timeout: "10 minutes" };
 
       // Continue the saved thread.
@@ -277,26 +266,56 @@ for (const spec of STEWARDS) {
 
       const reply = String(res?.value ?? "").trim();
       const needsAttention = reply.length > 0 && !/^(HEALTHY|NONE)\b/i.test(reply);
-      if (needsAttention) {
-        yield* ask("steward-flag", {
-          title: `${spec.name}: ${reply.slice(0, 140)}`,
-          choices: [
-            { value: "ack", description: "Acknowledge" },
-            { value: "investigate", description: "Needs follow-up", requireReason: true },
-          ],
-        });
+      if (!needsAttention) {
+        yield* step(
+          "log-result",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            appendWorkflowLog(spec.name, "healthy", reply);
+            return { ok: true };
+          }),
+        );
+        return { outcome: "healthy", summary: reply.slice(0, 500) };
       }
 
-      const outcome = needsAttention ? "flagged" : "healthy";
+      // The finding is logged in its own step BEFORE the owner is asked: a flag nobody answers must still leave its record and must not hold the run open forever.
       yield* step(
-        "log-result",
+        "log-flagged",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendWorkflowLog(spec.name, outcome, reply);
+          appendWorkflowLog(spec.name, "flagged", reply);
           return { ok: true };
         }),
       );
-      return { outcome, summary: reply.slice(0, 500) };
+      const flagOpt = yield* ask("steward-flag", {
+        title: `${spec.name}: ${reply.slice(0, 140)}`,
+        timeout: "4 hours",
+        choices: [
+          { value: "ack", description: "Acknowledge" },
+          { value: "investigate", description: "Needs follow-up", requireReason: true },
+        ],
+      });
+      if (Option.isNone(flagOpt)) {
+        yield* step(
+          "log-flag-timeout",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            appendWorkflowLog(spec.name, "flag-timeout", "no answer to steward-flag within 4 hours");
+            return { ok: true };
+          }),
+        );
+        return { outcome: "flag-timeout", summary: reply.slice(0, 500) };
+      }
+      const choice = String(flagOpt.value.choice ?? "");
+      yield* step(
+        "log-flag-answer",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendWorkflowLog(spec.name, `flag-answered:${choice}`, String(flagOpt.value.reason ?? flagOpt.value.note ?? ""));
+          return { ok: true };
+        }),
+      );
+      return { outcome: "flagged", summary: reply.slice(0, 500) };
     }),
   );
 }
