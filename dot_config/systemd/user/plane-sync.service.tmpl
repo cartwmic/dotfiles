@@ -1,0 +1,18 @@
+{{- $home := .chezmoi.homeDir | replace "%" "%%" -}}
+# plane-sync: mirror GitHub issues, TickTick tasks and the knowledge docs into the personal Plane. Deterministic, no model call, read only upstream.
+# Started every 15 minutes by plane-sync.timer. `--scheduled` makes the command read the approval row (~/.config/agent-harness/schedule-approvals.yaml, key plane-sync):
+# a disabled or other-host row is a logged `skipped-disabled`, never a run. Output goes to the journal (journalctl --user -u plane-sync) and one JSON line per run to
+# ~/.local/state/agent-ops/plane-sync.jsonl. Personal Linux only (.chezmoiignore, planeSync.enabled). The sources come from planeSync.sources (docs/plane-sync.md).
+[Unit]
+Description=plane-sync (GitHub, TickTick and knowledge docs into Plane)
+
+[Service]
+Type=oneshot
+Nice=10
+WorkingDirectory=%h
+# A run stops itself at 600 s of sync work and 780 s in all; systemd ends it at 840 s (a SIGTERM the command turns into one logged `timeout` line).
+TimeoutStartSec=840
+Environment=GIT_TERMINAL_PROMPT=0
+# gh goes through the gh wrapper (it counts the API budget and answers 75 when spent), op through the op shim; a user service has no shell PATH.
+Environment=PATH={{ $home }}/.local/share/gh-wrapper/bin:{{ $home }}/.local/share/op-shim:{{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/plane-sync all --scheduled --sources {{ includeTemplate "plane_sync_sources" . }}

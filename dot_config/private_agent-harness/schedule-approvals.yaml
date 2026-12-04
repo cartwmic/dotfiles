@@ -4,6 +4,7 @@
 # All entries run on omarchy for now; to cut over to the agent-host pod, change each list to [agent-host] and set STEWARD_HOSTNAME=agent-host on the pod.
 # Michael approved the six stewards on 2026-12-02; each runs on its own durable T3 thread.
 # The qmd-refresh timer's ExecCondition (qmd_refresh_check.py enabled) reads its `enabled:` and `hosts:` here: `enabled: false` skips every run at once, no apply.
+# `plane-sync` is a systemd user timer, not a T3 workflow: no model runs (docs/plane-sync.md). Its `plane-sync all --scheduled` reads this row on every start.
 version: 1
 schedules:
   steward-alert:
@@ -70,3 +71,11 @@ schedules:
     approved_by: michael
     approved_at: "2026-12-03"
     notes: "Hourly qmd-refresh (index update and embed under heavy-gate), then a check that no collection is empty. Unit: qmd-refresh.timer. Not a model call."
+  plane-sync:
+    kind: systemd-user-timer
+    schedule: "every 15 minutes"
+    enabled: true
+    hosts: [omarchy]
+    approved_by: michael
+    approved_at: "2026-12-03"
+    notes: "Deterministic GitHub, TickTick and knowledge-docs mirror into Plane (plane-sync.timer; no model call, read-only upstream; docs/plane-sync.md)."

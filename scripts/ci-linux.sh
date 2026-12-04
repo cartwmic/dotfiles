@@ -206,6 +206,7 @@ python3 scripts/ci-par.py \
   tests/t3-hub \
   tests/seat-context \
   tests/plane-page \
+  tests/plane-sync \
   tests/comment-sync \
   tests/t3-pin \
   tests/t3-pin-check \

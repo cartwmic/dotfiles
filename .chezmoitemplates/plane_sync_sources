@@ -1,0 +1,30 @@
+{{- /* plane_sync_sources: the comma list of sources the plane-sync timer runs, in the order the command runs them.
+Local chezmoi data planeSync.sources (a comma list or a list). Default: every source that ships: github,ticktick,knowledge. A source with no token yet (ticktick) is
+skipped by the command and named in its log, so it stays in the default. An unknown or empty value fails the render. */ -}}
+{{- $known := list "github" "ticktick" "knowledge" -}}
+{{- $raw := dig "planeSync" "sources" "" . -}}
+{{- $items := list -}}
+{{- if kindIs "string" $raw -}}
+{{-   range $part := splitList "," $raw -}}
+{{-     $items = append $items (trim $part) -}}
+{{-   end -}}
+{{- else -}}
+{{-   range $part := $raw -}}
+{{-     $items = append $items (trim (printf "%v" $part)) -}}
+{{-   end -}}
+{{- end -}}
+{{- if or (eq (len $items) 0) (and (eq (len $items) 1) (eq (index $items 0) "")) -}}
+{{-   $items = $known -}}
+{{- end -}}
+{{- range $item := $items -}}
+{{-   if not (has $item $known) -}}
+{{-     fail (printf "planeSync.sources has %q; it must be a comma list of %s" $item (join ", " $known)) -}}
+{{-   end -}}
+{{- end -}}
+{{- $out := list -}}
+{{- range $name := $known -}}
+{{-   if has $name $items -}}
+{{-     $out = append $out $name -}}
+{{-   end -}}
+{{- end -}}
+{{- join "," $out -}}

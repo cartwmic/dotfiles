@@ -1,0 +1,149 @@
+# plane-sync
+
+`plane-sync` mirrors three things into the personal Plane (`plane.internal.cartwmic.com`, workspace `personal`) so one board shows everything: GitHub issues and Projects drafts, TickTick tasks, and the dotfiles knowledge docs. It is a plain program. No model runs, no agent is started, nothing is asked. It reads upstream and writes only to Plane.
+
+Source: `dot_local/bin/executable_plane-sync` (thin entry) and `dot_local/share/plane-sync/` (Python 3, standard library only). Personal profile only; the 15-minute timer is personal Linux only ([profiles](./profiles.md)). Tests: `tests/plane-sync/`.
+
+## Commands
+
+```sh
+plane-sync github    [--probe] [--dry-run] [--project GH]
+plane-sync ticktick  [--probe] [--dry-run] [--project TT]
+plane-sync knowledge [--dry-run] [--source DIR]
+plane-sync check     [--json] [--sources github,ticktick]     # never writes
+plane-sync all       [--scheduled] [--dry-run] [--sources github,ticktick,knowledge]
+```
+
+- `--probe` is a read-only report of what the upstream really answers. It writes nothing anywhere.
+- `--dry-run` plans and prints; it makes no write to Plane.
+- `all` runs each source in order, then `check` once. `--scheduled` is what the timer passes: it reads the approval row (below) and the knowledge cadence.
+- Exit codes: `0` ok (a budget stop that made progress too), `1` failed or drift, `2` usage or refused, `3` check cannot prove.
+
+## Where things land
+
+| Plane project | Holds | Written by |
+|---|---|---|
+| `GH` | GitHub issues of the owner's repos (not archived, not forks) and Projects v2 draft items | `plane-sync github` |
+| `TT` | TickTick tasks, Inbox included | `plane-sync ticktick` |
+| `AGENT` | the agent tasks, plus the `kb:` Pages | `plane-sync knowledge` (Pages only) |
+
+It never creates a project. A missing project is a logged `project-missing` failure with zero writes: create `GH` and `TT` in Plane first (an owner step, below).
+
+Each mirrored item stores `external_source` and `external_id` (a GitHub key `owner/repo#12`, a TickTick task id, a draft `PVT_x:PVTI_y`) and a marker paragraph in its description, written last: `plane-sync:v1:<hash16>`. The hash covers title, body, state, close reason, labels, due date and list. It leaves out the key, the URL and every timestamp, so a rename or a transfer is a re-key, never a change. Bodies are HTML-escaped; a hostile issue body cannot add markup or a second marker. Plane may re-serialise the HTML; the marker is read by pattern, anywhere in the description (the last one wins), so it survives that and a note you add after it.
+
+**Sync overwrites the description whenever upstream changes.** A note or edit you make to a mirrored description lasts until the upstream title, body, state, labels, due date or list next moves; then the whole description is rewritten from upstream. Keep your own notes in a comment, not in the description. An item whose marker you deleted is not reopened: if it is Done and upstream is open, the sync writes the marker back (description only, state kept).
+
+Labels the sync owns: `src:github`, `src:github-draft`, `src:ticktick`, `gh:<label>`, `tt:<tag>`, `list:<name>`, `upstream-vanished`, `upstream-out-of-scope`, `project-archived`. Any other label on an item is the owner's and is never touched.
+
+## The state table
+
+The owner's rule (ask #1387): a Done item reopens only when the upstream content really moved.
+
+| Plane item | Upstream | Action |
+|---|---|---|
+| none | open | create (one `/links/` write, once) |
+| open | open, same hash | nothing |
+| open | open, hash moved | update fields and marker |
+| Done or Cancelled | open, same hash | nothing: the owner closed it in Plane (`plane_done_upstream_open`, not drift) |
+| Done or Cancelled | open, marker missing | marker written back, state kept (`plane_done_upstream_open`, not drift) |
+| Done or Cancelled | open, hash moved | reopen, update (the description is overwritten) |
+| open | closed completed or no reason | Done, marker rewritten |
+| open | closed not planned or duplicate | Cancelled, marker rewritten |
+| open, gone from the open list | archived or out of scope | label `upstream-out-of-scope` and one comment |
+| open, gone from the open list | renamed or transferred in scope | re-key in place (a Done item stays Done) |
+| open, gone from the open list | new key already mirrored | old one Cancelled plus one comment |
+| open, gone from the open list | 404 or 410 | stays open, label `upstream-vanished`, one comment |
+| open, gone from the open list | the lookup failed | the pass ends `partial-fetch`; nothing is closed |
+| any | TickTick status cancelled | Cancelled |
+
+It never deletes, never closes or cancels an item because it vanished, never unarchives, never creates a project. Absence alone proves nothing.
+
+Pass order is fixed: fetch, resolve the missing, update, create last, so no item is created while its renamed twin is unresolved. A repo rename costs one repo lookup, then N re-keys and no creates.
+
+## Cost
+
+- One paged `/issues/` read per Plane project (100 a page), zero per-item reads, zero `/links/` reads. `/links/` is written once, at create.
+- GitHub: GraphQL pages are pinned (repos 50, issues 100, labels 50) so a query stays under the 500,000-node cap. The query text is inlined with cursors, so argv is exactly `gh api graphql -f query=...` and the gh wrapper counts it as a read. Wrapper exit 75 (budget spent) is an incomplete fetch.
+- Plane: paced to 40 requests a minute (burst 10) of the 60 it allows. A 429 waits for `Retry-After`, else for `X-RateLimit-Reset`; a second 429 ends the pass as `rate-limited`.
+- One run stops at 600 s of sync work (`PLANE_SYNC_BUDGET_S`) and 780 s in all (`PLANE_SYNC_RUN_DEADLINE_S`); systemd ends it at 840 s. A source that starts with no budget left is `skipped-budget`.
+
+## Read only upstream
+
+Grant #30 item 1 only. The program can read GitHub (`gh api`, REST GET paths and GraphQL `query` documents), TickTick (HTTP GET), and git (`fetch`, `ls-tree`, `rev-parse`, `show` on `origin/main`). It writes to Plane (POST and PATCH) and to Plane Pages through `plane-page list|create|update`. `tests/plane-sync/test_read_only.py` pins this twice: a static parse of every source file (the only four places that start a process, the only two that make an HTTP request, the exact `gh` argument shapes, no `mutation` or write verb outside the guard's own text) and a runtime run against fakes that records every call. A new call site fails that test. That is a design change for the owner, not a test to loosen.
+
+## Check
+
+`plane-sync check` reads upstream and Plane and writes nothing, takes no lock, and prints what it covered and what it did not (`skipped: ticktick:not-configured`). Drift classes (counts in `drift`):
+
+| Class | Meaning | Fails check |
+|---|---|---|
+| `missing_open` | open upstream, no mirror | yes |
+| `stale` | a mirror whose hash moved, or a transfer not yet re-keyed | yes |
+| `plane_done_upstream_open` | the owner closed it in Plane | no |
+| `plane_hidden` | the owner archived or deleted it; Plane hides it | no |
+| `vanished_open` | open mirror whose upstream is 404 | no |
+| `out_of_scope_open` | open mirror whose repo is archived or out of scope | no |
+| `pending_sync` | the last sync stopped on its budget, so a missing item is not drift yet | no, exit 3 |
+| `ignored_new`, `changed_during_run` | created or changed after the sync began | no |
+
+An incomplete fetch is exit 3 (`partial-fetch`), never a clean 0. In `all`, the sync passes its in-memory `hidden_keys` and `seen` hashes to the check, so what the sync just did is not reported as drift.
+
+## Run log
+
+One JSON line per run goes to `~/.local/state/agent-ops/plane-sync.jsonl` (`PLANE_SYNC_LOG` moves it). Fields: `ts`, `run_id`, `command`, `scheduled`, `dry_run`, `probe`, `outcome`, `duration_ms`, `deadline_s`, `counts{}`, `drift{}`, `consecutive_failures`, `error_class`, `origin_main_sha`, `fetch_failed`, and for `all` a `parts{name: {outcome, error_class, consecutive_failures, counts}}`. Counts, ids and error classes only: never a title, a body, a token or an email.
+
+Outcomes: `ok`, `budget-stop` (progress made, exit 0, no streak change), `partial-fetch`, `failed`, `skipped-disabled`, `skipped-locked`, `skipped-unconfigured`, `skipped-cadence`, `skipped-budget`, `refused`, `pending-sync` (check). A budget stop with no progress is `failed` (`no-progress`, or `rate-limited`), never `budget-stop`. Failure streaks are per part, counted from the log tail, reset by an `ok`.
+
+Prove the log is written the way the monitors expect with `log-probe --expect` (see `tests/log-probe`); `tests/plane-sync/test_log_probe.py` does it for `check`, `github --dry-run`, a refused call and `all --scheduled`.
+
+## Knowledge pages
+
+`plane-sync knowledge` reads `origin/main` of `~/.local/share/chezmoi` (never the working tree or the checked-out branch), and mirrors `docs/*.md`, `docs/plans/**/*.md`, `AGENTS.md`, `README.md`, the design principles, the seat playbooks and one generated `kb: qmd collections` page into the `AGENT` project as Pages titled `kb: <path> [<hash8>]`. An unchanged run is one `plane-page list` call. A removed doc gets the title prefix `[gone] ` and is never deleted. A failed `git fetch` is a warning and the run continues from the last fetched commit; the third failed fetch in a row is `failed` with `origin-stale`. Scheduled, it runs at most every 6 hours (`PLANE_SYNC_KNOWLEDGE_EVERY_HOURS`).
+
+## The schedule and its approval
+
+The timer (`plane-sync.timer`, every 15 minutes, `Persistent=true`) starts `plane-sync.service`, which runs `plane-sync all --scheduled --sources <planeSync.sources>`. `TimeoutStartSec=840`; `PATH` puts the gh wrapper and the op shim first. Chezmoi data: `planeSync.enabled` (default true on personal Linux only; true anywhere else fails the render) and `planeSync.sources` (default `github,ticktick,knowledge`; the list is written into the unit and into the header of `run_onchange_after_94_plane_sync_systemd.sh.tmpl`, so a change reruns the loader). Both are in [profiles](./profiles.md).
+
+`--scheduled` reads `~/.config/agent-harness/schedule-approvals.yaml`, entry `plane-sync` (`enabled`, `hosts`; same reading as `isScheduleEnabledInText` in `dot_t3/workflows/stewards.ts`). Disabled or another host is a logged `skipped-disabled` and exit 0. A missing or unreadable file, or one with no entry, fails closed with `approvals-unreadable`. To pause the sync without touching the timer: set `enabled: false` on that entry. To remove it entirely: `planeSync.enabled: false` and apply.
+
+The row is in the source (`dot_config/private_agent-harness/schedule-approvals.yaml`) with `approved_at` set to the day it was written. The approval itself is the ledger's. Record it with the exact command below (the native string comes from `coordinator schedules check` once the unit is installed):
+
+```sh
+ledger approve-schedule omarchy/plane-sync --native "<string printed by: coordinator schedules check>" --ask <ledger ask id> --why "plane-sync: deterministic 15-minute GitHub, TickTick and docs mirror into Plane; no model call; read-only upstream"
+```
+
+Set `approved_at` in the yaml to the day that ask was answered. Until the ask is answered, do not apply this change on omarchy.
+
+## Failures: how you find out
+
+A failed run exits 1, so the unit goes to `failed` state (`systemctl --user --failed`, `journalctl --user -u plane-sync`). The only other eyes are the model-read `steward-alert`, which sees that failed unit. Nothing in this program pings you. Drift or three failures in a row is therefore something you read, not something you are told.
+
+## Owner steps (not done by the build)
+
+1. Create the Plane projects `GH` and `TT` (the program never creates a project). Until then `plane-sync github` stops with `project-missing`, zero writes.
+2. TickTick sign-in is Google only, so there is no password login. Use the TickTick Open API:
+   1. Register an app at `developer.ticktick.com` (a client id and secret; redirect URL `http://localhost`).
+   2. Authorise it for the scopes `tasks:read` and run the OAuth code exchange once to get an access token.
+   3. Store the access token in 1Password: item `developer/TickTick`, concealed field `access_token`. Optional field `inbox_project_id` if the Inbox is not reachable at `/project/inbox/data`.
+   4. Run `plane-sync ticktick --probe` and read what it prints. The API facts in `plane_sync_ticktick.py` come from secondary sources; the probe is the authority.
+   5. The token's lifetime and a refresh grant are not documented in what was read. A `401` bypasses the 12-hour op cache once and retries once; a second `401` is `ticktick-auth`, and you re-issue the token.
+   Until the field exists the source is `skipped-unconfigured` (exit 0, named in the log) when the 1Password helper answers exit 1 on the first read (which covers an unset field, and also `op` missing or timing out with no cache — see Known gaps below) or `PLANE_SYNC_TICKTICK_TOKEN` is set to empty. Any other exit code (such as 69 for a missing service-account token, or a missing helper) and any failure of the re-read after a `401` is `failed`, exit 1, never a skip. To stop the timer touching TickTick at all, leave it out of `planeSync.sources`.
+3. Approve the schedule: the `ledger approve-schedule` command above.
+
+## What to change course on
+
+- Three failures in a row for one part (`consecutive_failures` 3): look at that part's `error_class`.
+- A `budget-stop` on more than half of a day's runs: the budget or the pacing needs raising; or the first sync is still going (it is expected for a large first import).
+- `drift.missing_open` or `drift.stale` above 0 on two scheduled runs in a row: the sync is not keeping up.
+- `rate-limited` in two runs of a day: the shared Plane key is busy; lower `PLANE_SYNC_PACE_RPM`.
+- Way back, one command: `systemctl --user disable --now plane-sync.timer`, or set `planeSync.enabled: false` and apply.
+
+## Known gaps
+
+- A standalone `plane-sync check` cannot tell an item the owner archived (hidden by the Plane list) from one that is missing; it reports it as `missing_open`. Inside `all` the sync's own `409` on the create tells them apart and the check is told.
+- When Plane hides an archived mirror, the create for its key is refused by Plane each run (a rejected `POST`, no change). It costs one request.
+- A Done item whose issue is transferred between two in-scope repos while still open upstream appears as a new key and gets a new open mirror (one lookup per Done item per run would cost too much).
+- The TickTick endpoints, the status codes and the timestamp fields are from secondary sources and fixture-tested only. Nothing here has run against the live TickTick API.
+- A TickTick field that is not set yet and a first-ever read made during a 1Password outage (nothing cached on this host) both come back from the helper as exit 1, so both read as `skipped-unconfigured`. Telling them apart needs a distinct exit code from `op_read_cached.sh`, a shared helper this slice leaves alone. A stale cached token is served on an outage, so this only hits a host that has never read the token.
+- An item already labelled `upstream-vanished` costs no TickTick lookups on later runs; `check` still reports it as `vanished_open`. It is unlabelled only when the task is back in the open listing, so a vanished task that is later found completed is not closed by the sync.
+- Plane CE's public API has no Pages, so knowledge pages go through `plane-page`, which signs in with the web session.

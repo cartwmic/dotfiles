@@ -50,6 +50,7 @@ EXPECTED_STEWARDS = {
     "steward-x-list": {"kind": "daily", "t": "09:00"},
 }
 EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, "watchdog-hourly")
+EXPECTED_SYSTEMD_TIMERS = ("qmd-refresh", "plane-sync")   # approved schedules that are systemd user timers, not T3 workflows (no model runs)
 REMOVED_STEWARDS = ("steward-email", "steward-backups", "steward-security", "steward-dotfiles-hygiene")
 SEAT_NAMES = ("coordinator", "lead", "planner", "builder", "builder_small", "scout")
 
@@ -449,7 +450,7 @@ const changePayload = (repo, extra = {}) => ({ name: 'n' + Math.random().toStrin
 
 CONTRACT = r"""
 runScenario(async () => {
-// 1. isScheduleEnabledInText works for every scheduled workflow, including the last entry (watchdog-hourly)
+// 1. isScheduleEnabledInText works for every approved schedule (workflows and the plane-sync timer), including the last entry
 const approvalsRaw = fs.readFileSync(approvalsPath, 'utf8');
 const scheduled = JSON.parse(process.argv[6]);
 for (const name of scheduled) {
@@ -2139,7 +2140,7 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_workflows_satisfy_t3_runtime_contract_and_js_schedule_parser(self):
         for name in EXPECTED_FILES:
             self.assertTrue((WF_DIR / name).is_file(), f"missing workflow file: {name}")
-        data = run_harness("contract", CONTRACT, extra=(json.dumps(EXPECTED_SCHEDULED), json.dumps(REMOVED_STEWARDS)))
+        data = run_harness("contract", CONTRACT, extra=(json.dumps((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS)), json.dumps(REMOVED_STEWARDS)))
         for name in (*EXPECTED_SCHEDULED, "merge-gate", "workstream-catchup", "change", "vouch"):
             self.assertIn(name, data["workflows"])
         for name in REMOVED_STEWARDS:
@@ -2239,12 +2240,26 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_approvals_list_exactly_the_stewards_and_the_watchdog_all_enabled(self):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
-        self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, "qmd-refresh")))
-        self.assertEqual(text.count("    enabled: true\n"), len(EXPECTED_SCHEDULED) + 1)
+        self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS)))
+        self.assertEqual(text.count("    enabled: true\n"), len(names))
         self.assertIsNone(re.search(r"^\s+enabled: false", text, re.M))
-        self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), len(EXPECTED_SCHEDULED))
-        self.assertEqual(len(re.findall(r'^    approved_by: michael\n    approved_at: "\d{4}-\d\d-\d\d"$', text, re.M)), len(EXPECTED_SCHEDULED) + 1)
+        self.assertEqual(text.count("    kind: t3-workflow\n"), len(EXPECTED_SCHEDULED))
+        self.assertEqual(text.count("    kind: systemd-timer\n"), 1)
+        self.assertEqual(text.count("    kind: systemd-user-timer\n"), 1)
         self.assertRegex(text, r"  qmd-refresh:\n    kind: systemd-timer\n")
+        self.assertRegex(text, r"  plane-sync:\n    kind: systemd-user-timer\n")
+        self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), len(EXPECTED_SCHEDULED))
+        for name in EXPECTED_SYSTEMD_TIMERS:
+            entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
+            self.assertRegex(entry, r'    approved_by: michael\n    approved_at: "\d{4}-\d{2}-\d{2}"\n')
+
+    def test_the_plane_sync_row_is_enabled_for_omarchy_only_as_the_timer_reads_it(self):
+        sys.path.insert(0, str(REPO / "dot_local/share/plane-sync"))
+        import plane_sync_gate
+        text = APPROVALS.read_text(encoding="utf-8")
+        self.assertTrue(plane_sync_gate.is_enabled(text, "omarchy"))
+        self.assertTrue(plane_sync_gate.is_enabled(text, "OMARCHY"))
+        self.assertFalse(plane_sync_gate.is_enabled(text, "agent-host"))
 
     def test_parse_verdict_checkin_and_intent_refusal_edge_cases(self):
         script = r"""
