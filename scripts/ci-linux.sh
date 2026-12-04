@@ -50,7 +50,7 @@ if ! command -v bun >/dev/null 2>&1; then
 fi
 
 # The Pi extension tests that load the Pi SDK from the global node_modules. The two packages go into a throwaway prefix at one version, and NODE_PATH and
-# npm_config_prefix point at it (the tests find the SDK by `require` and by `npm root -g`). 1.6.0 is the version tests/pi-patches/btw_pi_160.test.mjs installs.
+# npm_config_prefix point at it (the tests find the SDK by `require` and by `npm root -g`). 1.6.0 and 1.8.0 are the versions tests/pi-patches/btw_pi_160.test.mjs and btw_pi_180.test.mjs install.
 # About 27 CPU seconds and 170 MB, measured on a loaded host. Bump the version here and there together.
 pi_sdk_version=1.6.0
 sdk_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-pi-sdk.XXXXXX")
@@ -70,6 +70,7 @@ node --test tests/pi-patches/apply_no_pi.test.mjs
 node --test tests/pi-patches/patch_failure_chain.test.mjs
 node --test tests/pi-patches/refresh_and_verify.test.mjs
 node --test tests/pi-patches/btw_pi_160.test.mjs
+node --test tests/pi-patches/btw_pi_180.test.mjs
 # A Pi extension is TypeScript: node 22.6 or newer runs it by stripping the types (CI's setup-node step gives it).
 # Every test file is run here or named, with the reason it cannot run, in scripts/ci-not-run.txt: tests/ci-coverage fails on one that is neither.
 node --experimental-strip-types --disable-warning=ExperimentalWarning --test \
