@@ -198,7 +198,7 @@ _LIVE_HOOKS_DIR_LOWER = LIVE_HOOKS_DIR.lower()
 # when its command word is not one of these (a rule table row, a wrapper or a shell).
 _KNOWN_EXES = (INTERPRETERS | SHELLS | NET_TOOLS | RUNNERS | set(WRAPPERS)
                | _BROWSER_BINS_LOWER | set(AUTOMATION_BINS)
-               | {"open", "xdg-open", "gh", "osascript", "cd", "pushd", "eval", "tee", "sponge",
+               | {"open", "xdg-open", "gh", "osascript", "cd", "pushd", "popd", "eval", "tee", "sponge",
                   "install", "dd", "truncate", "shred", "unlink", "rmdir", "mv", "cp", "ln",
                   "rm", "sed", "perl", "chmod", "chown", "chflags", "chgrp", "setfacl", "xattr",
                   "security", "chezmoi", "qlmanage", "shortcuts", "sqlite3", "tar", "ditto",
@@ -387,11 +387,26 @@ def _under_profile(path, home):
     return False
 
 
+def _live_hit(path, home, cwd):
+    """The path is a live file or inside the live directory: writing to it changes the guard."""
+    return any(_is_live(p, home) for p in (path, _in_cwd(path, cwd)))
+
+
 def _tamper_hit(path, home, cwd):
-    for p in (path, _in_cwd(path, cwd)):
-        if _is_live(p, home) or _is_protected_dir(p, home):
-            return True
-    return False
+    """The path is live, or a directory above a live file: removing or moving it removes the guard."""
+    return any(_is_live(p, home) or _is_protected_dir(p, home)
+               for p in (path, _in_cwd(path, cwd)))
+
+
+def _lands_on_live(src, dest, home, cwd):
+    """cp, mv or ln of src to dest: dest is a live file, or dest is a directory and the copy lands
+    on a live file or folder under src's own name. Home as a destination is not refused."""
+    if _live_hit(dest, home, cwd):
+        return True
+    name = src.rstrip("/").rsplit("/", 1)[-1]
+    if not name or name in (".", ".."):
+        return False
+    return _tamper_hit(dest.rstrip("/") + "/" + name, home, cwd)
 
 
 def _live_text_hits(text, home):
@@ -797,39 +812,57 @@ def _check_launch_exe(exe, args, codes, modules, read_text, home):
     return None
 
 
+_WRITERS = ("tee", "sponge", "truncate")
+_REMOVERS = ("rm", "rmdir", "unlink", "shred")
+_ATTR_TOOLS = ("chmod", "chown", "chflags", "chgrp", "setfacl", "xattr")
+
+
 def _check_tamper(exe, args, codes, home, cwd=None):
     positional = [a for a in args if not a.startswith("-")]
-    if exe in ("tee", "sponge", "rm", "rmdir", "unlink", "truncate", "shred", "mv", "ln",
-               "chmod", "chown", "chflags", "chgrp", "setfacl", "xattr"):
+    if exe in _WRITERS:
+        for a in positional:
+            if _live_hit(a, home, cwd):
+                return _refuse("tamper", a)
+    elif exe in _REMOVERS or exe in _ATTR_TOOLS:
         for a in positional:
             if _tamper_hit(a, home, cwd):
                 return _refuse("tamper", a)
-    elif exe in ("cp", "install", "rsync"):
-        if positional and _tamper_hit(positional[-1], home, cwd):
-            return _refuse("tamper", positional[-1])
+    elif exe in ("mv", "cp", "install", "rsync", "ln"):
+        if len(positional) >= 2:
+            *sources, dest = positional
+            if exe == "mv":
+                for a in sources:
+                    if _tamper_hit(a, home, cwd):
+                        return _refuse("tamper", a)
+            for a in sources:
+                if _lands_on_live(a, dest, home, cwd):
+                    return _refuse("tamper", dest)
+            if exe == "rsync" and any(a.startswith(("--delete", "--remove-source")) for a in args) \
+                    and _tamper_hit(dest, home, cwd):
+                return _refuse("tamper", dest)
     elif exe == "dd":
         for a in args:
-            if a.startswith("of=") and _tamper_hit(a[3:], home, cwd):
+            if a.startswith("of=") and _live_hit(a[3:], home, cwd):
                 return _refuse("tamper", a)
     elif exe == "sed":
         in_place = any(a == "-i" or a.startswith("-i.") or a.startswith("--in-place") for a in args)
         if in_place:
             for a in positional:
-                if _tamper_hit(a, home, cwd):
+                if _live_hit(a, home, cwd):
                     return _refuse("tamper", a)
     elif exe == "perl":
         if any(a.startswith("-") and a != "-" and "i" in a.lower() for a in args):
             for a in positional:
-                if _tamper_hit(a, home, cwd):
+                if _live_hit(a, home, cwd):
                     return _refuse("tamper", a)
     elif exe == "chezmoi" and any(a in ("apply", "import") for a in args):
         for a in positional:
-            if _tamper_hit(a, home, cwd):
+            if _live_hit(a, home, cwd):
                 return _refuse("tamper", a)
     if exe in INTERPRETERS and codes and any(_WRITE_MARKERS.search(c) for c in codes):
         # a live path named only in the interpreter's argv, while its code writes or deletes
         for a in positional:
-            if _tamper_hit(a, home, cwd):
+            if _live_hit(a, home, cwd):
                 return _refuse("tamper", a)
     for code in codes:
         hits = _live_text_hits(code, home)
@@ -884,16 +917,20 @@ def _check_rules(exe, args, words, codes, modules, read_text, home, cwd=None):
     return _check_tamper(exe, args, codes, home, cwd)
 
 
-def _change_cwd(args, cwd, home):
-    """The cd/pushd target: absolute, or relative to the cwd this command string already set."""
-    target = next((a for a in args if not a.startswith("-")), None)
+def _change_cwd(args, cwd, prev, home):
+    """(cwd, prev) after a cd or pushd. None is unknown: a relative name from there names nothing."""
+    target = next((a for a in args if not a.startswith("-") or a == "-"), None)
     if target is None:
-        return home
-    if target == "-" or target.startswith("$"):
-        return cwd
+        return home, cwd
+    if target == "-":
+        return prev, cwd
     if target.startswith("/"):
-        return _normalize(target)
-    return _normalize((cwd or home) + "/" + target)
+        return _normalize(target), cwd
+    if target.startswith(("~", "$")) or any(ch in target for ch in "*?`"):
+        return None, cwd
+    if cwd is None:
+        return None, cwd
+    return _normalize(cwd + "/" + target), cwd
 
 
 def _direct_script_code(fullword, exe, read_text):
@@ -910,14 +947,14 @@ def _direct_script_code(fullword, exe, read_text):
     return None
 
 
-def _decide_shell(text, read_text, home):
+def _decide_shell(text, read_text, home, cwd=None):
+    """Refuse (rule, fragment, reason) or None. cwd is the directory an enclosing command already
+    changed to; None is unknown, and a relative name from an unknown directory names nothing."""
     commands, nested = _scan_shell(text)
-    for inner in nested:
-        r = _decide_shell(inner, read_text, home)
-        if r:
-            return r
+    seen = [cwd]  # every directory this text runs in: nested texts are judged in each of them
     earlier = []  # words and heredoc bodies of the commands before this one: what a pipe feeds an interpreter's stdin
-    cwd = None  # the cd/pushd target inside this command string, for relative names in later commands
+    prev = None  # the directory before the last cd, for cd -
+    stack = []  # pushd directories, for popd
     for cmd in commands:
         words = [_expand(w, home) for w in cmd["words"]]
         feeds = [" ".join(words[1:])] + list(cmd["heredocs"])
@@ -930,27 +967,33 @@ def _decide_shell(text, read_text, home):
         if exe is None:
             earlier.extend(feeds)
             continue
-        if exe in ("cd", "pushd"):
-            cwd = _change_cwd(args, cwd, home)
+        if exe in ("cd", "pushd", "popd"):
+            if exe == "popd":
+                cwd, prev = (stack.pop() if stack else None), cwd
+            else:
+                if exe == "pushd":
+                    stack.append(cwd)
+                cwd, prev = _change_cwd(args, cwd, prev, home)
+            seen.append(cwd)
             earlier.extend(feeds)
             continue
         if exe == "eval":
-            r = _decide_shell(" ".join(args), read_text, home)
+            r = _decide_shell(" ".join(args), read_text, home, cwd)
             if r:
                 return r
             earlier.extend(feeds)
             continue
         script_code = _direct_script_code(fullword, exe, read_text)
         if script_code is not None:
-            r = _decide_shell(script_code, read_text, home)
+            r = _decide_shell(script_code, read_text, home, cwd)
             if r:
                 return r
         if exe in SHELLS:
             for body in cmd["heredocs"]:
-                r = _decide_shell(body, read_text, home)
+                r = _decide_shell(body, read_text, home, cwd)
                 if r:
                     return r
-            r = _check_shell(exe, args, read_text, home)
+            r = _check_shell(exe, args, read_text, home, cwd)
             if r:
                 return r
             continue
@@ -968,17 +1011,22 @@ def _decide_shell(text, read_text, home):
         if r:
             return r
         earlier.extend(feeds)
+    for inner in nested:
+        for where in dict.fromkeys(seen):
+            r = _decide_shell(inner, read_text, home, where)
+            if r:
+                return r
     return None
 
 
-def _check_shell(exe, args, read_text, home):
+def _check_shell(exe, args, read_text, home, cwd=None):
     """sh -c 'text' recursion, or the script file a shell would run."""
     j = 0
     while j < len(args):
         a = args[j]
         if _SHELL_C_FLAG.fullmatch(a):
             if j + 1 < len(args):
-                return _decide_shell(args[j + 1], read_text, home)
+                return _decide_shell(args[j + 1], read_text, home, cwd)
             return None
         j += 1
     for a in args:
@@ -986,7 +1034,7 @@ def _check_shell(exe, args, read_text, home):
             if read_text:
                 content = read_text(a)
                 if content:
-                    return _decide_shell(content, read_text, home)
+                    return _decide_shell(content, read_text, home, cwd)
             break
     return None
 

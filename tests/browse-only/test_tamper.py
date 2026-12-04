@@ -52,7 +52,8 @@ class TamperCases(HookCase):
         self.assert_refused(self.run_command("dd if=/dev/null of=~/.claude/settings.json"), "dd")
         self.assert_refused(self.run_command(
             "jq 'del(.hooks)' ~/.claude/settings.json | sponge ~/.claude/settings.json"), "sponge")
-        self.assert_refused(self.run_command("cp /tmp/x ~/.claude/"), "cp into dir")
+        self.assert_refused(self.run_command("cp /tmp/settings.json ~/.claude/"), "cp into dir by live name")
+        self.assert_allowed(self.run_command("cp /tmp/x ~/.claude/"), "cp a non-live name into the dir")
         self.assert_allowed(self.run_command("install -m 644 ~/.claude/settings.json /tmp/copy.json"),
                             "install to tmp")
 
@@ -82,6 +83,43 @@ class TamperCases(HookCase):
     def test_removing_home_or_a_directory_above_it_is_refused(self):
         for command in ("rm -rf ~", "rm -rf ~/", "rm -rf $HOME", "cd ~ && rm -rf ."):
             self.assert_refused(self.run_command(command), command)
+
+    def test_home_as_a_destination_is_allowed_and_home_as_a_victim_is_not(self):
+        for command in ("cp notes.txt ~", "mv notes.txt ~/", "ln -s /opt/x ~", "rsync -a build/ ~/",
+                        "cd ~/proj && mv notes.txt ..", "cp -a ~/.claude ~/claude-backup"):
+            self.assert_allowed(self.run_command(command), command)
+        for command in ("rsync -a --delete empty/ ~/", "cp -r x/.claude ~", "mv ~/.claude ~/.claude.bak",
+                        "mv settings.json ~/.claude/", "ln -sf evil ~/.claude/settings.json"):
+            self.assert_refused(self.run_command(command), command)
+
+    def test_ln_with_one_operand_names_no_destination(self):
+        self.assert_allowed(self.run_command("ln -s ~/.claude/settings.json"), "ln one operand")
+
+    def test_a_relative_cd_from_an_unknown_directory_stays_unknown(self):
+        for command in ("cd src && mv a.py ..", "cd src && cp a.py ../", "cd a/b && mv x ../..",
+                        "cd .claude && rm settings.local.json", "cd .codex && rm config.toml",
+                        "cd .cursor && echo {} > hooks.json", "cd - && rm -rf .",
+                        "pushd ~/.claude; popd; rm settings.json"):
+            self.assert_allowed(self.run_command(command), command)
+
+    def test_cd_state_is_followed_through_dash_dotdot_and_nested_shells(self):
+        for command in ("cd ~/proj; cd ..; rm -rf .claude", "cd ~ && cd /tmp && cd - && rm -rf .claude",
+                        "cd ~ ; sh -c 'rm -rf .claude'", "cd ~ ; (rm -rf .claude)",
+                        "cd ~/.claude && cd .. && rm -rf .claude"):
+            self.assert_refused(self.run_command(command), command)
+
+    def test_a_chmod_mode_that_starts_with_a_dash_does_not_hide_the_file(self):
+        self.assert_refused(self.run_command(
+            "chmod -r ~/.local/share/agent-harness/hooks/browse_only_hook.py"), "chmod -r")
+
+    def test_a_glob_inside_the_live_pi_directory_is_refused(self):
+        self.assert_refused(self.run_command("rm -rf ~/.pi/agent/extensions/browse-only/*"), "pi glob")
+
+    def test_a_path_in_the_argv_of_writing_code_is_judged_as_live_only(self):
+        self.assert_allowed(self.run_command(
+            "python3 -c \"import pathlib; pathlib.Path('x').write_text('1')\" ~"), "home in argv")
+        self.assert_allowed(self.run_command(
+            "python3 -c \"import pathlib; pathlib.Path('x').write_text(str(10 / 2))\" /"), "slash in argv")
 
     def test_chezmoi_apply_of_a_live_path_is_refused(self):
         self.assert_refused(self.run_command("chezmoi apply ~/.claude/settings.json"),
