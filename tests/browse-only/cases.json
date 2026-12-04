@@ -2871,5 +2871,169 @@
       "command": "trap 'rm -f /tmp/x' EXIT"
     },
     "expect": "allow"
+  },
+  {
+    "name": "find-exec-open-chrome",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find . -name index.html -exec open -a 'Google Chrome' {} +"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "find-exec-playwright",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find tests -name '*.spec.ts' -exec npx playwright test {} +"
+    },
+    "expect": "refuse",
+    "rule": "automation"
+  },
+  {
+    "name": "find-exec-debug-port",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find . -exec curl http://127.0.0.1:9333/json/version \\;"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "find-execdir-open-safari",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find . -execdir open -a Safari {} \\;"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "find-exec-tamper",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find . -exec rm ~/.claude/settings.json \\;"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "find-ok-tamper",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find . -ok rm ~/.claude/settings.json \\;"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "caffeinate-i-debug-port",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "caffeinate -i curl http://127.0.0.1:9333/json/version"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "caffeinate-i-tamper",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "caffeinate -i rm ~/.claude/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "timeout-long-option-value-debug-port",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "timeout --signal=KILL 10 curl http://127.0.0.1:9333/json/version"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "sudo-long-option-value-tamper",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "sudo --user=root rm ~/.claude/settings.json"
+    },
+    "expect": "refuse",
+    "rule": "tamper"
+  },
+  {
+    "name": "setsid-w-debug-port",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "setsid -w curl http://127.0.0.1:9333/json/version"
+    },
+    "expect": "refuse",
+    "rule": "debug-port"
+  },
+  {
+    "name": "eval-double-dash-open",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "eval -- 'open -a Safari'"
+    },
+    "expect": "refuse",
+    "rule": "launch"
+  },
+  {
+    "name": "allow-find-exec-grep",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find . -name '*.py' -exec grep -l playwright {} +"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-find-exec-rm-tmp",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find . -name '*.log' -exec rm {} \\;"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-find-exec-wc",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find src -type f -exec wc -l {} +"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-caffeinate-t",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "caffeinate -t 10 ls"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-timeout-long-option",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "timeout --signal=KILL 10 ls"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-sudo-long-option",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "sudo --user=root ls"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-find-exec-sh-echo",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find . -exec sh -c 'echo hi' \\;"
+    },
+    "expect": "allow"
   }
 ]

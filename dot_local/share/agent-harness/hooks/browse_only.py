@@ -104,8 +104,8 @@ WRAPPERS = {
     "command": (set(), 0), "exec": ({"-a"}, 0), "nohup": (set(), 0), "builtin": (set(), 0),
     "nice": ({"-n", "--adjustment"}, 0), "ionice": ({"-c", "-n", "-p"}, 0),
     "time": ({"-f", "-o"}, 0), "noglob": (set(), 0), "nocorrect": (set(), 0), "timeout": ({"-s", "-k", "--signal", "--kill-after"}, 1),
-    "stdbuf": ({"-i", "-o", "-e"}, 0), "setsid": ({"-w", "-c"}, 0),
-    "caffeinate": ({"-t", "-w", "-d", "-i", "-s", "-u"}, 0),
+    "stdbuf": ({"-i", "-o", "-e"}, 0), "setsid": (set(), 0),
+    "caffeinate": ({"-t", "-w"}, 0),
     "arch": ({"-arch"}, 0),
     "xargs": ({"-n", "-I", "-P", "-L", "-d", "-s", "-E", "-a", "-J", "-R", "-S", "--max-args",
                "--max-procs", "--delimiter", "--max-lines", "--arg-file", "--eof", "--max-chars"}, 0),
@@ -462,6 +462,11 @@ def _match_paren(text, j):
     return j
 
 
+def _shell_quote(word):
+    """word quoted so that scanning the joined words again gives back the same words."""
+    return word if re.fullmatch(r"[\w@%+=:,./~-]+", word) else "'" + word.replace("'", "'\\''") + "'"
+
+
 def _expansions(text):
     """The $( ) and backtick texts inside text, for a body the shell expands (an unquoted here-document, an arithmetic command)."""
     found, i, n = [], 0, len(text)
@@ -782,7 +787,7 @@ def _resolve_exe(words):
                 break
             if w.startswith("-") and len(w) > 1:
                 i += 1
-                if w.split("=", 1)[0] in opts:
+                if "=" not in w and w in opts:  # --opt=value carries its value; only a bare option takes the next word
                     i += 1
                 continue
             if base == "env" and _ASSIGN.match(w):
@@ -1150,7 +1155,21 @@ def _decide_shell(text, read_text, home, cwd=None):
             r = _decide_shell(args[0], read_text, home, cwd)
             if r:
                 return r
+        if exe == "find":  # find ... -exec cmd args ;|+  runs cmd
+            for k, a in enumerate(args):
+                if a in ("-exec", "-execdir", "-ok", "-okdir"):
+                    sub = []
+                    for b in args[k + 1:]:
+                        if b in (";", "+"):
+                            break
+                        sub.append(b)
+                    if sub:
+                        r = _decide_shell(" ".join(_shell_quote(b) for b in sub), read_text, home, cwd)
+                        if r:
+                            return r
         if exe == "eval":
+            if args[:1] == ["--"]:
+                args = args[1:]
             r = _decide_shell(" ".join(args), read_text, home, cwd)
             if r:
                 return r
