@@ -15,17 +15,35 @@ Log: one JSON line per refusal or error, appended to
     {"ts": UTC ISO, "harness", "tool", "rule", "fragment" (<=80 chars; for an error, the exception class name), "outcome": "refused"|"error"}
 No full command and no secret is logged. A log write that fails is ignored.
 
-The decision core is browse_only.py beside this file (the one rule table); this file is the
+The decision core is browse_only.py beside this file (the one rule table), loaded by path (load_core); this file is the
 adapter: it reads stdin, supplies the read_text port and HOME, and answers in exit codes.
 """
 import json
 import os
 import sys
+import types
 from datetime import datetime, timezone
 
+
+def load_core():
+    """The core, compiled from browse_only.py beside this file and run as a module of its own.
+
+    Not `import browse_only`: the import system prefers a folder or an extension module of that name
+    over the .py file, and an agent can write to this folder, so a planted browse_only/__init__.py
+    or browse_only.*.so would replace the guard. No sys.path change and no compiled-copy lookup.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browse_only.py")
+    with open(path, "rb") as f:
+        source = f.read()
+    module = types.ModuleType("browse_only")
+    module.__file__ = path
+    sys.modules["browse_only"] = module
+    exec(compile(source, path, "exec"), module.__dict__)
+    return module
+
+
 try:
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I strips the script dir from sys.path
-    import browse_only
+    browse_only = load_core()
 except Exception:
     browse_only = None
 
