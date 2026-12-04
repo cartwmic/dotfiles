@@ -108,7 +108,7 @@
 #               It reaches new sessions only. Not on the work profile: its work mode (below) writes no environment entry, so its T3 sessions keep the old text
 #               until that is decided (docs/profiles.md).
 # Compaction point: Claude Code compacts about 33,000 tokens below the window, so 200000 compacts near 167K and 300000 near 267K.
-# Each personal-mode apply replaces exactly the owned ids under providerInstances, sets worktreesDirectory and idleCompaction; no other key or instance is touched. No file, or a file that is
+# Each personal-mode apply replaces exactly the owned ids under providerInstances, sets worktreesDirectory and idleCompaction; no other key or instance is touched. A "usageAccess" field (T3's per-instance usage permission, "allowed") on any instance this script writes (an owned id, or codex on the hub switch) is carried over, so an apply never strips it; an instance with none is given none. No file, or a file that is
 # not a single JSON object, is passed through unchanged; the work mode (below) refuses a multi-value input, a providerInstances, an instance or an instance config that is not an object the same way, and logs the apply. T3 writes the file with a trailing newline, and this script prints a trailing newline exactly when the input has one.
 # To drop an instance, delete it from WANT: the id is still owned (OWNED), so the next apply removes it.
 # When the merge changes nothing as data (only key order or indentation differ from what T3 wrote), the input is printed byte for byte, so chezmoi shows no drift.
@@ -483,13 +483,14 @@ fi
 out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjson owned "$OWNED" --arg mode "$HUB_MODE" \
   --arg bin "$DEFAULT_BINARY" --argjson original "$ORIGINAL" --arg prefix "$PREFIX" \
   --argjson names "$NAMES" --arg worktrees "$WORKTREES_DIR" --argjson windows "$AUTO_COMPACT_WINDOWS" --argjson envvars "$ENV_VARS" --arg idle "$IDLE_COMPACTION" --arg usageId "$USAGE_ID" --argjson usageSource "$USAGE_SOURCE" '
-  def upsert($id): if $want[$id] then .[$id] = $want[$id] else del(.[$id]) end;
+  def keep($before): if ($before | type) == "object" and ($before | has("usageAccess")) then {usageAccess: $before.usageAccess} else {} end;
+  def upsert($id): if $want[$id] then .[$id] = ($want[$id] + keep(.[$id])) else del(.[$id]) end;
   (.providerInstances // {}) as $before
   | ($before | reduce $owned[] as $id (.; upsert($id))) as $after
   | if ($after | length) == 0 and (.providerInstances | not) then . else .providerInstances = $after end
   | def ours: ((.providerInstances.codex? // {}) | (.driver == "codex" and .config.setupMode? == "existing" and ((.config.binaryPath? // "") | startswith($prefix))));
-    if $mode == "on" then (if $bin != "" then .providerInstances.codex = {driver: "codex", enabled: true, config: {setupMode: "existing", binaryPath: $bin}} else . end)
-    elif (.providerInstances | type) == "object" and ours then .providerInstances.codex = $original
+    if $mode == "on" then (if $bin != "" then .providerInstances.codex = ({driver: "codex", enabled: true, config: {setupMode: "existing", binaryPath: $bin}} + keep(.providerInstances.codex)) else . end)
+    elif (.providerInstances | type) == "object" and ours then .providerInstances.codex = ($original + keep(.providerInstances.codex))
     else . end
   | def setNames: reduce ($names | keys[]) as $id (.; if (.providerInstances[$id]? | type) == "object" then .providerInstances[$id].displayName = $names[$id] else . end);
     def dropNames: reduce ($names | keys[]) as $id (.; if (.providerInstances[$id]? | type) == "object" and .providerInstances[$id].displayName? == $names[$id] then del(.providerInstances[$id].displayName) else . end);

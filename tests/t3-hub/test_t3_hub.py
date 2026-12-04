@@ -120,7 +120,8 @@ def without_codex_guard(text):
 class Env:
     """A throwaway HOME plus a chezmoi config for one profile."""
 
-    def __init__(self, profile="personal", codex_active=True, enabled=True):  # t3Hub is off by default now; these tests are about it being on
+    def __init__(self, profile="personal", codex_active=True, enabled=True, hub_enabled=False):  # t3Hub is off by default now; these tests are about it being on
+        self.hub_enabled = hub_enabled  # the default-provider switch (hub.enabled): False keeps the config every other suite here renders byte for byte
         self._tmp = tempfile.TemporaryDirectory()
         self.home = Path(self._tmp.name) / "home"
         self.home.mkdir()
@@ -134,7 +135,7 @@ class Env:
 
     def write_config(self, profile, enabled=None):
         extra = "" if enabled is None else "  t3Hub:\n    enabled: %s\n" % ("true" if enabled else "false")
-        extra += "  hub:\n    enabled: false\n"  # the default-provider switch is tests/hub-default's; this suite is about the two test instances
+        extra += "  hub:\n    enabled: %s\n" % ("true" if self.hub_enabled else "false")  # the default-provider switch is tests/hub-default's; this suite is about the two test instances, except for the usageAccess tests (LinuxSettingsTest), which turn it on to reach the codex on-assignment
         self.cfg.write_text("data:\n  profile: %s\n%s" % (profile, extra))
 
     def set_enabled(self, enabled):
@@ -444,8 +445,8 @@ class LinuxSettingsTest(unittest.TestCase):
     The chezmoi OS is overridden to linux, so this runs the same on the Mac's CI job.
     """
 
-    def render(self, chezmoi_os="linux", enabled=True):
-        env = Env(codex_active=False, enabled=enabled)
+    def render(self, chezmoi_os="linux", enabled=True, hub_enabled=False):
+        env = Env(codex_active=hub_enabled, enabled=enabled, hub_enabled=hub_enabled)
         try:
             data = json.dumps({"chezmoi": {"os": chezmoi_os}})
             home = str(env.home)
@@ -516,6 +517,50 @@ class LinuxSettingsTest(unittest.TestCase):
             finally:
                 env.close()
             self.assertEqual(".local/user_scripts/pi_lead.sh" in managed, expect, os_name)
+
+    def usage_input(self, ids):
+        """FIXTURE with a "usageAccess": "allowed" on each instance named in ids that it holds (T3 writes it per instance), and a seat-lead / pi-lead the apply owns."""
+        data = json.loads(FIXTURE)
+        data["providerInstances"].update(seat_instances("/x"))
+        data["providerInstances"].update({"pi-lead": {"driver": "pi", "enabled": True}, "pi": {"driver": "pi", "enabled": True}})
+        for i in ids:
+            data["providerInstances"][i]["usageAccess"] = "allowed"
+        return data
+
+    def test_usage_access_survives_every_instance_the_apply_writes(self):
+        """T3 keeps "usageAccess" per instance; an apply replaces whole owned instances and codex, and must never strip it (hub switch on, the codex on-assignment; and off, the restore)."""
+        for hub_enabled in (False, True):
+            script, _ = self.render(chezmoi_os="darwin" if hub_enabled else "linux", hub_enabled=hub_enabled)
+            self.assertEqual(("HUB_MODE='on'" in script), hub_enabled, "the render does not reach the codex on-assignment" if hub_enabled else "hub mode leaked")
+            data = self.usage_input(["claudeAgent", "coordinator", "codex", "pi", "pi-lead", *[s for s in seat_instances("/x")]])
+            out = json.loads(run_script(script, json.dumps(data)))["providerInstances"]
+            for i in ("claudeAgent", "coordinator", "codex", "pi", "pi-lead", *seat_instances("/x")):
+                self.assertEqual(out[i].get("usageAccess"), "allowed", "%s lost usageAccess (hub %s)" % (i, hub_enabled))
+            if hub_enabled:
+                self.assertEqual(out["codex"]["config"]["setupMode"], "existing", "codex was not reassigned, so the test proves nothing")
+            # the second apply on that output is stable: the key is still there
+            again = json.loads(run_script(script, json.dumps({"providerInstances": out})))["providerInstances"]
+            self.assertTrue(all(again[i].get("usageAccess") == "allowed" for i in ("codex", "pi-lead", "seat-lead")))
+
+    def test_the_codex_restore_keeps_usage_access(self):
+        """Hub switched off after it was on: codex goes back to the managed original, and keeps "usageAccess"."""
+        on_script, _ = self.render(chezmoi_os="darwin", hub_enabled=True)
+        off_script = on_script.replace("HUB_MODE='on'", "HUB_MODE='off'")  # same HOME, so the codex binary prefix the restore recognises is the one the on-assignment wrote
+        self.assertNotEqual(on_script, off_script)
+        data = self.usage_input(["codex"])
+        turned_on = run_script(on_script, json.dumps(data))
+        self.assertEqual(json.loads(turned_on)["providerInstances"]["codex"]["config"]["setupMode"], "existing")
+        restored = json.loads(run_script(off_script, turned_on))["providerInstances"]["codex"]
+        self.assertEqual(restored, {"driver": "codex", "enabled": True, "config": {"setupMode": "managed"}, "usageAccess": "allowed"})
+
+    def test_an_instance_without_usage_access_is_given_none(self):
+        for hub_enabled in (False, True):
+            script, _ = self.render(chezmoi_os="darwin" if hub_enabled else "linux", hub_enabled=hub_enabled)
+            data = self.usage_input([])
+            data["providerInstances"]["seat-lead"]["usageAccess"] = "allowed"  # one instance has it, the rest do not
+            out = json.loads(run_script(script, json.dumps(data)))["providerInstances"]
+            self.assertEqual(out["seat-lead"]["usageAccess"], "allowed")
+            self.assertEqual([i for i, v in out.items() if "usageAccess" in v], ["seat-lead"])
 
     def test_the_mac_still_gets_workshop(self):
         script, _ = self.render("darwin")
@@ -1109,7 +1154,13 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
     @staticmethod
     def without_workflows_switch(script):
         """The personal script minus the one line that turns T3's workflows switch on: that line is the change this guard knew was coming (the work mode never writes it)."""
-        return script.replace("\n  | .workflowsEnabled = true", "")
+        script = script.replace("\n  | .workflowsEnabled = true", "")
+        # and the usageAccess carry-over (keep), the other change this guard knows about: put the merge base's three whole-instance writes back
+        script = re.sub(r"(?m)^  def keep\(\$before\):.*\n", "", script)
+        script = script.replace(".[$id] = ($want[$id] + keep(.[$id]))", ".[$id] = $want[$id]")
+        script = script.replace("= ($original + keep(.providerInstances.codex))", "= $original")
+        script = script.replace("= ({driver:", "= {driver:").replace("binaryPath: $bin}} + keep(.providerInstances.codex))", "binaryPath: $bin}}")
+        return script
 
     @staticmethod
     def outcome(done):
