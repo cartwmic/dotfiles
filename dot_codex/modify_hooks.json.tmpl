@@ -2,12 +2,17 @@
 # Install the pattern-kill guard in ~/.codex/hooks.json (agent-harness README, "Pattern-kill guard") without touching anything else there.
 #
 # One PreToolUse group on Bash whose handler command is the frozen text of .chezmoitemplates/codex_guard_command (it runs the shared
-# classifier and fails open). Ours is found by that command compared for EQUALITY, never by a substring. Behaviour changes go in the Python
-# classifier, so this command, and with it the hash Codex trusts, never changes because of us.
-#   no file or an empty one   a new document holding only our group
-#   ours already present      the input, byte for byte
-#   otherwise                 our group is APPENDED (never inserted, so the groups the owner trusted keep their positions and their trust)
-#   not a JSON object, no jq  the input unchanged and a warning: the guard is then not installed, and codex_trust_hooks.py says so
+# classifier and fails open). Ours is found by that command compared for EQUALITY, never by a substring. The command is frozen text, but it
+# can change: when it does, the previous texts move to .chezmoitemplates/codex_guard_command_previous (one per line) and this installer
+# REPLACES the group holding a previous text in place with the new one - same position, so the other groups keep their positions and their
+# trust - instead of appending a second one (extra previous groups are dropped, so ours is never duplicated). Codex skips the changed hook
+# until it is trusted again; codex_trust_hooks.py (run_after_90_codex_hook_trust.sh.tmpl) grants that for the new command. Previous texts so
+# far: the pattern-kill-only command of 5fe97327 (refuse_pattern_kill.py alone), then three browse-only commands of this change (python3 and cat looked up on PATH; no compiled-copy guard).
+#   no file or an empty one     a new document holding only our group
+#   a previous command present  that group is replaced in place with the new one; the other groups keep position and trust
+#   ours already present        the input, byte for byte
+#   otherwise                   our group is APPENDED (never inserted, so the groups the owner trusted keep their positions and their trust)
+#   not a JSON object, no jq    the input unchanged and a warning: the guard is then not installed, and codex_trust_hooks.py says so
 # Codex keeps the trust of a hook in ~/.codex/config.toml (see modify_private_config.toml.tmpl); codex_trust_hooks.py grants it.
 set -eu
 {{- if eq .profile "personal" }}
@@ -70,6 +75,25 @@ if [ -z "$(printf '%s' "$input" | tr -d '[:space:]')" ]; then
 fi
 command -v jq >/dev/null 2>&1 || { warn "jq not found; ~/.codex/hooks.json left as it is"; keep; }
 printf '%s' "$input" | jq -e 'type == "object"' >/dev/null 2>&1 || { warn "~/.codex/hooks.json is not a JSON object; left as it is, so the guard hook is not installed"; keep; }
+# Upgrade: a group holding a PREVIOUS command of ours is replaced in place with the new one (see the header comment). When the new command
+# is present too - a file the pre-upgrade installer already appended to - the previous groups are only dropped, so exactly one group of ours stays.
+PREV_TEXT={{ includeTemplate "shquote" (includeTemplate "codex_guard_command_previous") }}
+PREVS=$(printf '%s' "$PREV_TEXT" | jq -Rs '[rtrimstr("\n") | split("\n")[] | select(length > 0)]')
+if printf '%s' "$input" | jq -e --argjson prevs "$PREVS" '[(.hooks.PreToolUse // [])[]? | (.hooks // [])[]? | .command as $c | select(($prevs | index($c)) != null)] | length > 0' >/dev/null 2>&1; then
+  out=$(printf '%s' "$input" | jq --arg cmd "$CMD" --argjson prevs "$PREVS" '
+    ([(.hooks.PreToolUse // [])[]? | (.hooks // [])[]? | select(.command == $cmd)] | length > 0) as $hasnew
+    | [(.hooks.PreToolUse // []) | to_entries[] | select((.value.hooks // []) | any(.command as $c | ($prevs | index($c)) != null)) | .key] as $old
+    | .hooks.PreToolUse = (
+        [ (.hooks.PreToolUse // []) | to_entries[] | . as $e
+          | if $e.key == $old[0] then (if $hasnew then empty else {matcher: "^Bash$", hooks: [{type: "command", command: $cmd, timeout: 20}]} end)
+            elif ($old[1:] | index($e.key)) != null then empty
+            else $e.value end ])
+  ' 2>/dev/null) \
+    || { warn "~/.codex/hooks.json has an unexpected shape; left as it is, so the guard upgrade did not run"; keep; }
+  printf '%s' "$out"
+  [ -z "$end_nl" ] || printf '\n'
+  exit 0
+fi
 if printf '%s' "$input" | jq -e --arg cmd "$CMD" '[(.hooks.PreToolUse // [])[]? | (.hooks // [])[]? | select(.command == $cmd)] | length > 0' >/dev/null 2>&1; then
   keep
 fi

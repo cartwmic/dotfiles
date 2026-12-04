@@ -23,6 +23,7 @@
 .pi/agent/extensions/anthropic-stall-retry/*.test.*
 .pi/agent/extensions/axon-playbook/*.test.*
 .pi/agent/extensions/agent-check/*.test.*
+.pi/agent/extensions/browse-only/*.test.*
 # Source-only instructions for work in the standing-reminder extension tree.
 .pi/agent/extensions/standing-reminder/AGENTS.md
 .local/share/passage-review/__pycache__
@@ -461,6 +462,7 @@ Library/**
 .gemini
 .gemini/**
 .local/share/agent-harness/hooks/antigravity_guard.py
+.local/share/agent-harness/hooks/browse_only_antigravity.py
 .local/share/agent-harness/hooks/antigravity_agent_check.py
 .local/share/agent-harness/canonical/mcp/antigravity-exclude.txt
 .local/user_scripts/antigravity_bridge.py

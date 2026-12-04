@@ -1,7 +1,7 @@
 #!/bin/sh
-# Install or refresh the shell guard and the agent-check Stop hook in ~/.gemini/config/hooks.json (agy's user hooks file; personal profile). The file is a JSON object of named hooks:
-# only the two named below are ours (agent-harness-shell-guard, agent-check-stop; a Stop entry has no matcher group: agy takes {type, command, timeout} directly); every other named hook is kept. A file that is empty is treated as {}. The command runs the adapter beside the
-# shared classifier (~/.local/share/agent-harness/hooks/antigravity_guard.py); agy runs it through `sh -c`, so $HOME expands. T3's antigravity
+# Install or refresh the shell guard, the browse-only guard and the agent-check Stop hook in ~/.gemini/config/hooks.json (agy's user hooks file; personal profile). The file is a JSON object of named hooks:
+# only the two named below are ours (agent-harness-shell-guard, agent-check-stop; a Stop entry has no matcher group: agy takes {type, command, timeout} directly); every other named hook is kept. A file that is empty is treated as {}. The commands run the adapters beside the
+# shared classifier (~/.local/share/agent-harness/hooks/antigravity_guard.py) and the shared browse-only guard (~/.local/share/agent-harness/hooks/browse_only_antigravity.py, which runs browse_only_hook.py --harness antigravity); agy runs each through `sh -c`, so $HOME expands. T3's antigravity
 # instances link their profile's config/hooks.json to this file (dot_local/user_scripts/executable_antigravity_bridge.py).
 set -eu
 exec jq -s '
@@ -10,7 +10,10 @@ exec jq -s '
   else error("~/.gemini/config/hooks.json must be a JSON object") end
   | .["agent-harness-shell-guard"] = {
       enabled: true,
-      PreToolUse: [{matcher: "run_command", hooks: [{type: "command", command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/antigravity_guard.py\"", timeout: 30}]}]
+      PreToolUse: [{matcher: "run_command", hooks: [
+        {type: "command", command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/antigravity_guard.py\"", timeout: 30},
+        {type: "command", command: "/usr/bin/python3 -I \"$HOME/.local/share/agent-harness/hooks/browse_only_antigravity.py\"", timeout: 30}
+      ]}]
     }
   | .["agent-check-stop"] = {
       enabled: true,

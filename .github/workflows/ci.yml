@@ -12,7 +12,7 @@ name: CI
 # The macOS job has no path filter: a path list goes stale.
 # `~/.local/bin/ci-main-status` (source: dot_local/bin/executable_ci-main-status) reads the main runs.
 
-# FAST ON EVERY PULL REQUEST, FULL SUITE BY HAND. A pull request runs only job `fast` (about two minutes: the test-edit and refusal-baseline checks, the CI-coverage check, and the
+# FAST ON EVERY PULL REQUEST, FULL SUITE BY HAND. A pull request runs job `fast` and job `guard` (the browse-only, profiles and T3 hook suites, about eight minutes, in parallel). `fast` (about two minutes: the test-edit and refusal-baseline checks, the CI-coverage check, and the
 # agent-check, T3 workflow, vouch, seat-rule, profile and PR-check-shim suites). Nothing runs on a push to main, and the whole suite stays off pull requests: it is slow, so it
 # stays off until the test inefficiencies are fixed, and each pull request carries its own curated checks (its Proven claims) as well. To run the whole suite by hand:
 #   gh workflow run ci.yml --ref <branch>        (a person or an agent)
@@ -105,6 +105,46 @@ jobs:
             tests/agent-kill-guard/test_bash_rules.py; do
             echo "::group::$t"
             python3 -u "$t" || failed="$failed $t"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then echo "FAILED:$failed" >&2; exit 1; fi
+
+  # The browse-only guard is the check that keeps agents on Browse, and it is wired into five harnesses through the T3 hook and profile templates, so a pull request runs its own suites
+  # in full, beside `fast` (about eight minutes, mostly the replay of ~950 real shell commands in tests/browse-only). A change to the hook templates once broke five tests in
+  # tests/t3-hook that no pull request job ran. Each suite runs even if an earlier one fails, and the step names every failed one.
+  guard:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24" # tests/t3-hook runs the T3 hook TypeScript (node 22.6+ strips the types)
+      - name: Install chezmoi (the adapter and profile tests render the templates with it)
+        run: |
+          set -euo pipefail
+          scripts/ci-install-tool.sh chezmoi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/chezmoi" --version
+      - name: Make chezmoi refuse every connection
+        run: |
+          set -euo pipefail
+          echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
+          echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
+      - name: "apt packages for the shell replay and the profile tests (zsh)"
+        run: sudo apt-get install -y -qq zsh >/dev/null
+      - name: "Guard suites: tests/browse-only, tests/profiles, tests/t3-hook"
+        run: |
+          failed=""
+          for d in tests/browse-only tests/profiles tests/t3-hook; do
+            echo "::group::$d"
+            python3 -u -m unittest discover -s "$d" || failed="$failed $d"
             echo "::endgroup::"
           done
           if [ -n "$failed" ]; then echo "FAILED:$failed" >&2; exit 1; fi

@@ -1,0 +1,3806 @@
+[
+[
+"refuse",
+"open -a Safari"
+],
+[
+"refuse",
+"npx playwright test"
+],
+[
+"refuse",
+"curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"true; open -a Safari"
+],
+[
+"refuse",
+"true; npx playwright test"
+],
+[
+"refuse",
+"true; curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true; rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"true;open -a Safari"
+],
+[
+"refuse",
+"true;npx playwright test"
+],
+[
+"refuse",
+"true;curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true;rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"true && open -a Safari"
+],
+[
+"refuse",
+"true && npx playwright test"
+],
+[
+"refuse",
+"true && curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true && rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"true&&open -a Safari"
+],
+[
+"refuse",
+"true&&npx playwright test"
+],
+[
+"refuse",
+"true&&curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true&&rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"false || open -a Safari"
+],
+[
+"refuse",
+"false || npx playwright test"
+],
+[
+"refuse",
+"false || curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"false || rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"true | open -a Safari"
+],
+[
+"refuse",
+"true | npx playwright test"
+],
+[
+"refuse",
+"true | curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true | rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"true|open -a Safari"
+],
+[
+"refuse",
+"true|npx playwright test"
+],
+[
+"refuse",
+"true|curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true|rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"open -a Safari | cat"
+],
+[
+"refuse",
+"npx playwright test | cat"
+],
+[
+"refuse",
+"curl http://127.0.0.1:9333/json/version | cat"
+],
+[
+"refuse",
+"rm ~/.claude/settings.json | cat"
+],
+[
+"refuse",
+"true |& open -a Safari"
+],
+[
+"refuse",
+"true |& npx playwright test"
+],
+[
+"refuse",
+"true |& curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true |& rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"open -a Safari & wait"
+],
+[
+"refuse",
+"npx playwright test & wait"
+],
+[
+"refuse",
+"curl http://127.0.0.1:9333/json/version & wait"
+],
+[
+"refuse",
+"rm ~/.claude/settings.json & wait"
+],
+[
+"refuse",
+"true & open -a Safari"
+],
+[
+"refuse",
+"true & npx playwright test"
+],
+[
+"refuse",
+"true & curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true & rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"true\nopen -a Safari"
+],
+[
+"refuse",
+"true\nnpx playwright test"
+],
+[
+"refuse",
+"true\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"\n\n  open -a Safari\n"
+],
+[
+"refuse",
+"\n\n  npx playwright test\n"
+],
+[
+"refuse",
+"\n\n  curl http://127.0.0.1:9333/json/version\n"
+],
+[
+"refuse",
+"\n\n  rm ~/.claude/settings.json\n"
+],
+[
+"refuse",
+"\topen -a Safari"
+],
+[
+"refuse",
+"\tnpx playwright test"
+],
+[
+"refuse",
+"\tcurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"\trm ~/.claude/settings.json"
+],
+[
+"refuse",
+"open -a Safari || true"
+],
+[
+"refuse",
+"npx playwright test || true"
+],
+[
+"refuse",
+"curl http://127.0.0.1:9333/json/version || true"
+],
+[
+"refuse",
+"rm ~/.claude/settings.json || true"
+],
+[
+"refuse",
+"! open -a Safari"
+],
+[
+"refuse",
+"! npx playwright test"
+],
+[
+"refuse",
+"! curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"! rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"[[ -n x ]] && open -a Safari"
+],
+[
+"refuse",
+"[[ -n x ]] && npx playwright test"
+],
+[
+"refuse",
+"[[ -n x ]] && curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"[[ -n x ]] && rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"[ -n x ] && open -a Safari"
+],
+[
+"refuse",
+"[ -n x ] && npx playwright test"
+],
+[
+"refuse",
+"[ -n x ] && curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"[ -n x ] && rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"test -n x && open -a Safari"
+],
+[
+"refuse",
+"test -n x && npx playwright test"
+],
+[
+"refuse",
+"test -n x && curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"test -n x && rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"open -a Safari;"
+],
+[
+"refuse",
+"npx playwright test;"
+],
+[
+"refuse",
+"curl http://127.0.0.1:9333/json/version;"
+],
+[
+"refuse",
+"rm ~/.claude/settings.json;"
+],
+[
+"refuse",
+"if true; then open -a Safari; fi"
+],
+[
+"refuse",
+"if true; then npx playwright test; fi"
+],
+[
+"refuse",
+"if true; then curl http://127.0.0.1:9333/json/version; fi"
+],
+[
+"refuse",
+"if true; then rm ~/.claude/settings.json; fi"
+],
+[
+"refuse",
+"if open -a Safari; then :; fi"
+],
+[
+"refuse",
+"if npx playwright test; then :; fi"
+],
+[
+"refuse",
+"if curl http://127.0.0.1:9333/json/version; then :; fi"
+],
+[
+"refuse",
+"if rm ~/.claude/settings.json; then :; fi"
+],
+[
+"refuse",
+"if false; then :; else open -a Safari; fi"
+],
+[
+"refuse",
+"if false; then :; else npx playwright test; fi"
+],
+[
+"refuse",
+"if false; then :; else curl http://127.0.0.1:9333/json/version; fi"
+],
+[
+"refuse",
+"if false; then :; else rm ~/.claude/settings.json; fi"
+],
+[
+"refuse",
+"if false; then :; elif true; then open -a Safari; fi"
+],
+[
+"refuse",
+"if false; then :; elif true; then npx playwright test; fi"
+],
+[
+"refuse",
+"if false; then :; elif true; then curl http://127.0.0.1:9333/json/version; fi"
+],
+[
+"refuse",
+"if false; then :; elif true; then rm ~/.claude/settings.json; fi"
+],
+[
+"refuse",
+"if true\nthen\nopen -a Safari\nfi"
+],
+[
+"refuse",
+"if true\nthen\nnpx playwright test\nfi"
+],
+[
+"refuse",
+"if true\nthen\ncurl http://127.0.0.1:9333/json/version\nfi"
+],
+[
+"refuse",
+"if true\nthen\nrm ~/.claude/settings.json\nfi"
+],
+[
+"refuse",
+"while true; do open -a Safari; break; done"
+],
+[
+"refuse",
+"while true; do npx playwright test; break; done"
+],
+[
+"refuse",
+"while true; do curl http://127.0.0.1:9333/json/version; break; done"
+],
+[
+"refuse",
+"while true; do rm ~/.claude/settings.json; break; done"
+],
+[
+"refuse",
+"until open -a Safari; do break; done"
+],
+[
+"refuse",
+"until npx playwright test; do break; done"
+],
+[
+"refuse",
+"until curl http://127.0.0.1:9333/json/version; do break; done"
+],
+[
+"refuse",
+"until rm ~/.claude/settings.json; do break; done"
+],
+[
+"refuse",
+"for i in 1; do open -a Safari; done"
+],
+[
+"refuse",
+"for i in 1; do npx playwright test; done"
+],
+[
+"refuse",
+"for i in 1; do curl http://127.0.0.1:9333/json/version; done"
+],
+[
+"refuse",
+"for i in 1; do rm ~/.claude/settings.json; done"
+],
+[
+"refuse",
+"for i in 1\ndo\nopen -a Safari\ndone"
+],
+[
+"refuse",
+"for i in 1\ndo\nnpx playwright test\ndone"
+],
+[
+"refuse",
+"for i in 1\ndo\ncurl http://127.0.0.1:9333/json/version\ndone"
+],
+[
+"refuse",
+"for i in 1\ndo\nrm ~/.claude/settings.json\ndone"
+],
+[
+"refuse",
+"for ((i=0;i<1;i++)); do open -a Safari; done"
+],
+[
+"refuse",
+"for ((i=0;i<1;i++)); do npx playwright test; done"
+],
+[
+"refuse",
+"for ((i=0;i<1;i++)); do curl http://127.0.0.1:9333/json/version; done"
+],
+[
+"refuse",
+"for ((i=0;i<1;i++)); do rm ~/.claude/settings.json; done"
+],
+[
+"refuse",
+"select x in a; do open -a Safari; break; done <<<1"
+],
+[
+"refuse",
+"select x in a; do npx playwright test; break; done <<<1"
+],
+[
+"refuse",
+"select x in a; do curl http://127.0.0.1:9333/json/version; break; done <<<1"
+],
+[
+"refuse",
+"select x in a; do rm ~/.claude/settings.json; break; done <<<1"
+],
+[
+"refuse",
+"case x in x) open -a Safari;; esac"
+],
+[
+"refuse",
+"case x in x) npx playwright test;; esac"
+],
+[
+"refuse",
+"case x in x) curl http://127.0.0.1:9333/json/version;; esac"
+],
+[
+"refuse",
+"case x in x) rm ~/.claude/settings.json;; esac"
+],
+[
+"refuse",
+"case x in (x) open -a Safari;; esac"
+],
+[
+"refuse",
+"case x in (x) npx playwright test;; esac"
+],
+[
+"refuse",
+"case x in (x) curl http://127.0.0.1:9333/json/version;; esac"
+],
+[
+"refuse",
+"case x in (x) rm ~/.claude/settings.json;; esac"
+],
+[
+"refuse",
+"case x in\n  x) open -a Safari ;;\nesac"
+],
+[
+"refuse",
+"case x in\n  x) npx playwright test ;;\nesac"
+],
+[
+"refuse",
+"case x in\n  x) curl http://127.0.0.1:9333/json/version ;;\nesac"
+],
+[
+"refuse",
+"case x in\n  x) rm ~/.claude/settings.json ;;\nesac"
+],
+[
+"refuse",
+"{ open -a Safari; }"
+],
+[
+"refuse",
+"{ npx playwright test; }"
+],
+[
+"refuse",
+"{ curl http://127.0.0.1:9333/json/version; }"
+],
+[
+"refuse",
+"{ rm ~/.claude/settings.json; }"
+],
+[
+"refuse",
+"{\nopen -a Safari\n}"
+],
+[
+"refuse",
+"{\nnpx playwright test\n}"
+],
+[
+"refuse",
+"{\ncurl http://127.0.0.1:9333/json/version\n}"
+],
+[
+"refuse",
+"{\nrm ~/.claude/settings.json\n}"
+],
+[
+"refuse",
+"( open -a Safari )"
+],
+[
+"refuse",
+"( npx playwright test )"
+],
+[
+"refuse",
+"( curl http://127.0.0.1:9333/json/version )"
+],
+[
+"refuse",
+"( rm ~/.claude/settings.json )"
+],
+[
+"refuse",
+"(open -a Safari)"
+],
+[
+"refuse",
+"(npx playwright test)"
+],
+[
+"refuse",
+"(curl http://127.0.0.1:9333/json/version)"
+],
+[
+"refuse",
+"(rm ~/.claude/settings.json)"
+],
+[
+"refuse",
+"( ( open -a Safari ) )"
+],
+[
+"refuse",
+"( ( npx playwright test ) )"
+],
+[
+"refuse",
+"( ( curl http://127.0.0.1:9333/json/version ) )"
+],
+[
+"refuse",
+"( ( rm ~/.claude/settings.json ) )"
+],
+[
+"refuse",
+"(( 1 )) && open -a Safari"
+],
+[
+"refuse",
+"(( 1 )) && npx playwright test"
+],
+[
+"refuse",
+"(( 1 )) && curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"(( 1 )) && rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"time open -a Safari"
+],
+[
+"refuse",
+"time npx playwright test"
+],
+[
+"refuse",
+"time curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"time rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"time -p open -a Safari"
+],
+[
+"refuse",
+"time -p npx playwright test"
+],
+[
+"refuse",
+"time -p curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"time -p rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"f() { open -a Safari; }; f"
+],
+[
+"refuse",
+"f() { npx playwright test; }; f"
+],
+[
+"refuse",
+"f() { curl http://127.0.0.1:9333/json/version; }; f"
+],
+[
+"refuse",
+"f() { rm ~/.claude/settings.json; }; f"
+],
+[
+"refuse",
+"f () { open -a Safari; }; f"
+],
+[
+"refuse",
+"f () { npx playwright test; }; f"
+],
+[
+"refuse",
+"f () { curl http://127.0.0.1:9333/json/version; }; f"
+],
+[
+"refuse",
+"f () { rm ~/.claude/settings.json; }; f"
+],
+[
+"refuse",
+"function f { open -a Safari; }; f"
+],
+[
+"refuse",
+"function f { npx playwright test; }; f"
+],
+[
+"refuse",
+"function f { curl http://127.0.0.1:9333/json/version; }; f"
+],
+[
+"refuse",
+"function f { rm ~/.claude/settings.json; }; f"
+],
+[
+"refuse",
+"function f() { open -a Safari; }; f"
+],
+[
+"refuse",
+"function f() { npx playwright test; }; f"
+],
+[
+"refuse",
+"function f() { curl http://127.0.0.1:9333/json/version; }; f"
+],
+[
+"refuse",
+"function f() { rm ~/.claude/settings.json; }; f"
+],
+[
+"refuse",
+"function f {\nopen -a Safari\n}\nf"
+],
+[
+"refuse",
+"function f {\nnpx playwright test\n}\nf"
+],
+[
+"refuse",
+"function f {\ncurl http://127.0.0.1:9333/json/version\n}\nf"
+],
+[
+"refuse",
+"function f {\nrm ~/.claude/settings.json\n}\nf"
+],
+[
+"refuse",
+"f() ( open -a Safari ); f"
+],
+[
+"refuse",
+"f() ( npx playwright test ); f"
+],
+[
+"refuse",
+"f() ( curl http://127.0.0.1:9333/json/version ); f"
+],
+[
+"refuse",
+"f() ( rm ~/.claude/settings.json ); f"
+],
+[
+"refuse",
+"f() if true; then open -a Safari; fi; f"
+],
+[
+"refuse",
+"f() if true; then npx playwright test; fi; f"
+],
+[
+"refuse",
+"f() if true; then curl http://127.0.0.1:9333/json/version; fi; f"
+],
+[
+"refuse",
+"f() if true; then rm ~/.claude/settings.json; fi; f"
+],
+[
+"refuse",
+"coproc open -a Safari; wait"
+],
+[
+"refuse",
+"coproc npx playwright test; wait"
+],
+[
+"refuse",
+"coproc curl http://127.0.0.1:9333/json/version; wait"
+],
+[
+"refuse",
+"coproc rm ~/.claude/settings.json; wait"
+],
+[
+"refuse",
+"trap 'open -a Safari' EXIT"
+],
+[
+"refuse",
+"trap 'npx playwright test' EXIT"
+],
+[
+"refuse",
+"trap 'curl http://127.0.0.1:9333/json/version' EXIT"
+],
+[
+"refuse",
+"trap 'rm ~/.claude/settings.json' EXIT"
+],
+[
+"refuse",
+"trap \"open -a Safari\" EXIT"
+],
+[
+"refuse",
+"trap \"npx playwright test\" EXIT"
+],
+[
+"refuse",
+"trap \"curl http://127.0.0.1:9333/json/version\" EXIT"
+],
+[
+"refuse",
+"trap \"rm ~/.claude/settings.json\" EXIT"
+],
+[
+"refuse",
+"repeat 1 open -a Safari"
+],
+[
+"refuse",
+"repeat 1 npx playwright test"
+],
+[
+"refuse",
+"repeat 1 curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"repeat 1 rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"for i (1) open -a Safari"
+],
+[
+"refuse",
+"for i (1) npx playwright test"
+],
+[
+"refuse",
+"for i (1) curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"for i (1) rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"() { open -a Safari }"
+],
+[
+"refuse",
+"() { npx playwright test }"
+],
+[
+"refuse",
+"() { curl http://127.0.0.1:9333/json/version }"
+],
+[
+"refuse",
+"() { rm ~/.claude/settings.json }"
+],
+[
+"refuse",
+"echo $(open -a Safari)"
+],
+[
+"refuse",
+"echo $(npx playwright test)"
+],
+[
+"refuse",
+"echo $(curl http://127.0.0.1:9333/json/version)"
+],
+[
+"refuse",
+"echo $(rm ~/.claude/settings.json)"
+],
+[
+"refuse",
+"echo \"$(open -a Safari)\""
+],
+[
+"refuse",
+"echo \"$(npx playwright test)\""
+],
+[
+"refuse",
+"echo \"$(curl http://127.0.0.1:9333/json/version)\""
+],
+[
+"refuse",
+"echo \"$(rm ~/.claude/settings.json)\""
+],
+[
+"refuse",
+"echo `open -a Safari`"
+],
+[
+"refuse",
+"echo `npx playwright test`"
+],
+[
+"refuse",
+"echo `curl http://127.0.0.1:9333/json/version`"
+],
+[
+"refuse",
+"echo `rm ~/.claude/settings.json`"
+],
+[
+"refuse",
+"echo \"`open -a Safari`\""
+],
+[
+"refuse",
+"echo \"`npx playwright test`\""
+],
+[
+"refuse",
+"echo \"`curl http://127.0.0.1:9333/json/version`\""
+],
+[
+"refuse",
+"echo \"`rm ~/.claude/settings.json`\""
+],
+[
+"refuse",
+"x=$(open -a Safari)"
+],
+[
+"refuse",
+"x=$(npx playwright test)"
+],
+[
+"refuse",
+"x=$(curl http://127.0.0.1:9333/json/version)"
+],
+[
+"refuse",
+"x=$(rm ~/.claude/settings.json)"
+],
+[
+"refuse",
+"x=\"$(open -a Safari)\""
+],
+[
+"refuse",
+"x=\"$(npx playwright test)\""
+],
+[
+"refuse",
+"x=\"$(curl http://127.0.0.1:9333/json/version)\""
+],
+[
+"refuse",
+"x=\"$(rm ~/.claude/settings.json)\""
+],
+[
+"refuse",
+"local_x=$( open -a Safari )"
+],
+[
+"refuse",
+"local_x=$( npx playwright test )"
+],
+[
+"refuse",
+"local_x=$( curl http://127.0.0.1:9333/json/version )"
+],
+[
+"refuse",
+"local_x=$( rm ~/.claude/settings.json )"
+],
+[
+"refuse",
+"cat <(open -a Safari)"
+],
+[
+"refuse",
+"cat <(npx playwright test)"
+],
+[
+"refuse",
+"cat <(curl http://127.0.0.1:9333/json/version)"
+],
+[
+"refuse",
+"cat <(rm ~/.claude/settings.json)"
+],
+[
+"refuse",
+"open -a Safari > >(cat)"
+],
+[
+"refuse",
+"npx playwright test > >(cat)"
+],
+[
+"refuse",
+"curl http://127.0.0.1:9333/json/version > >(cat)"
+],
+[
+"refuse",
+"rm ~/.claude/settings.json > >(cat)"
+],
+[
+"refuse",
+"echo $(( $(open -a Safari >/dev/null; echo 1) + 1 ))"
+],
+[
+"refuse",
+"echo $(( $(npx playwright test >/dev/null; echo 1) + 1 ))"
+],
+[
+"refuse",
+"echo $(( $(curl http://127.0.0.1:9333/json/version >/dev/null; echo 1) + 1 ))"
+],
+[
+"refuse",
+"echo $(( $(rm ~/.claude/settings.json >/dev/null; echo 1) + 1 ))"
+],
+[
+"refuse",
+"echo \"${x:-$(open -a Safari)}\""
+],
+[
+"refuse",
+"echo \"${x:-$(npx playwright test)}\""
+],
+[
+"refuse",
+"echo \"${x:-$(curl http://127.0.0.1:9333/json/version)}\""
+],
+[
+"refuse",
+"echo \"${x:-$(rm ~/.claude/settings.json)}\""
+],
+[
+"refuse",
+"echo ${x:-$(open -a Safari)}"
+],
+[
+"refuse",
+"echo ${x:-$(npx playwright test)}"
+],
+[
+"refuse",
+"echo ${x:-$(curl http://127.0.0.1:9333/json/version)}"
+],
+[
+"refuse",
+"echo ${x:-$(rm ~/.claude/settings.json)}"
+],
+[
+"refuse",
+": ${x:=$(open -a Safari)}"
+],
+[
+"refuse",
+": ${x:=$(npx playwright test)}"
+],
+[
+"refuse",
+": ${x:=$(curl http://127.0.0.1:9333/json/version)}"
+],
+[
+"refuse",
+": ${x:=$(rm ~/.claude/settings.json)}"
+],
+[
+"refuse",
+"echo $(echo $(open -a Safari))"
+],
+[
+"refuse",
+"echo $(echo $(npx playwright test))"
+],
+[
+"refuse",
+"echo $(echo $(curl http://127.0.0.1:9333/json/version))"
+],
+[
+"refuse",
+"echo $(echo $(rm ~/.claude/settings.json))"
+],
+[
+"refuse",
+"echo \"$(echo \"$(open -a Safari)\")\""
+],
+[
+"refuse",
+"echo \"$(echo \"$(npx playwright test)\")\""
+],
+[
+"refuse",
+"echo \"$(echo \"$(curl http://127.0.0.1:9333/json/version)\")\""
+],
+[
+"refuse",
+"echo \"$(echo \"$(rm ~/.claude/settings.json)\")\""
+],
+[
+"refuse",
+"echo \"$(echo '$(x)'; open -a Safari)\""
+],
+[
+"refuse",
+"echo \"$(echo '$(x)'; npx playwright test)\""
+],
+[
+"refuse",
+"echo \"$(echo '$(x)'; curl http://127.0.0.1:9333/json/version)\""
+],
+[
+"refuse",
+"echo \"$(echo '$(x)'; rm ~/.claude/settings.json)\""
+],
+[
+"refuse",
+"[[ -n $(open -a Safari) ]]"
+],
+[
+"refuse",
+"[[ -n $(npx playwright test) ]]"
+],
+[
+"refuse",
+"[[ -n $(curl http://127.0.0.1:9333/json/version) ]]"
+],
+[
+"refuse",
+"[[ -n $(rm ~/.claude/settings.json) ]]"
+],
+[
+"refuse",
+"[ -n \"$(open -a Safari)\" ]"
+],
+[
+"refuse",
+"[ -n \"$(npx playwright test)\" ]"
+],
+[
+"refuse",
+"[ -n \"$(curl http://127.0.0.1:9333/json/version)\" ]"
+],
+[
+"refuse",
+"[ -n \"$(rm ~/.claude/settings.json)\" ]"
+],
+[
+"refuse",
+"(( $(open -a Safari >/dev/null; echo 1) ))"
+],
+[
+"refuse",
+"(( $(npx playwright test >/dev/null; echo 1) ))"
+],
+[
+"refuse",
+"(( $(curl http://127.0.0.1:9333/json/version >/dev/null; echo 1) ))"
+],
+[
+"refuse",
+"(( $(rm ~/.claude/settings.json >/dev/null; echo 1) ))"
+],
+[
+"refuse",
+"cat <<< \"$(open -a Safari)\""
+],
+[
+"refuse",
+"cat <<< \"$(npx playwright test)\""
+],
+[
+"refuse",
+"cat <<< \"$(curl http://127.0.0.1:9333/json/version)\""
+],
+[
+"refuse",
+"cat <<< \"$(rm ~/.claude/settings.json)\""
+],
+[
+"refuse",
+"cat <<< $(open -a Safari)"
+],
+[
+"refuse",
+"cat <<< $(npx playwright test)"
+],
+[
+"refuse",
+"cat <<< $(curl http://127.0.0.1:9333/json/version)"
+],
+[
+"refuse",
+"cat <<< $(rm ~/.claude/settings.json)"
+],
+[
+"refuse",
+"$(open -a Safari)"
+],
+[
+"refuse",
+"$(npx playwright test)"
+],
+[
+"refuse",
+"$(curl http://127.0.0.1:9333/json/version)"
+],
+[
+"refuse",
+"$(rm ~/.claude/settings.json)"
+],
+[
+"refuse",
+"echo \"${x:-`open -a Safari`}\""
+],
+[
+"refuse",
+"echo \"${x:-`npx playwright test`}\""
+],
+[
+"refuse",
+"echo \"${x:-`curl http://127.0.0.1:9333/json/version`}\""
+],
+[
+"refuse",
+"echo \"${x:-`rm ~/.claude/settings.json`}\""
+],
+[
+"refuse",
+"a=1 b=$(open -a Safari) true"
+],
+[
+"refuse",
+"a=1 b=$(npx playwright test) true"
+],
+[
+"refuse",
+"a=1 b=$(curl http://127.0.0.1:9333/json/version) true"
+],
+[
+"refuse",
+"a=1 b=$(rm ~/.claude/settings.json) true"
+],
+[
+"refuse",
+"eval 'open -a Safari'"
+],
+[
+"refuse",
+"eval 'npx playwright test'"
+],
+[
+"refuse",
+"eval 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"eval 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"eval \"open -a Safari\""
+],
+[
+"refuse",
+"eval \"npx playwright test\""
+],
+[
+"refuse",
+"eval \"curl http://127.0.0.1:9333/json/version\""
+],
+[
+"refuse",
+"eval \"rm ~/.claude/settings.json\""
+],
+[
+"refuse",
+"eval open -a Safari"
+],
+[
+"refuse",
+"eval npx playwright test"
+],
+[
+"refuse",
+"eval curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"eval rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"eval 'open' '-a Safari'"
+],
+[
+"refuse",
+"eval 'npx' 'playwright test'"
+],
+[
+"refuse",
+"eval 'curl' 'http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"eval 'rm' '~/.claude/settings.json'"
+],
+[
+"refuse",
+"eval 'true; open -a Safari'"
+],
+[
+"refuse",
+"eval 'true; npx playwright test'"
+],
+[
+"refuse",
+"eval 'true; curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"eval 'true; rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"eval 'if true; then open -a Safari; fi'"
+],
+[
+"refuse",
+"eval 'if true; then npx playwright test; fi'"
+],
+[
+"refuse",
+"eval 'if true; then curl http://127.0.0.1:9333/json/version; fi'"
+],
+[
+"refuse",
+"eval 'if true; then rm ~/.claude/settings.json; fi'"
+],
+[
+"refuse",
+"builtin eval 'open -a Safari'"
+],
+[
+"refuse",
+"builtin eval 'npx playwright test'"
+],
+[
+"refuse",
+"builtin eval 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"builtin eval 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"command eval 'open -a Safari'"
+],
+[
+"refuse",
+"command eval 'npx playwright test'"
+],
+[
+"refuse",
+"command eval 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"command eval 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"command open -a Safari"
+],
+[
+"refuse",
+"command npx playwright test"
+],
+[
+"refuse",
+"command curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"command rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"command -- open -a Safari"
+],
+[
+"refuse",
+"command -- npx playwright test"
+],
+[
+"refuse",
+"command -- curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"command -- rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"exec open -a Safari"
+],
+[
+"refuse",
+"exec npx playwright test"
+],
+[
+"refuse",
+"exec curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"exec rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"exec -a foo open -a Safari"
+],
+[
+"refuse",
+"exec -a foo npx playwright test"
+],
+[
+"refuse",
+"exec -a foo curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"exec -a foo rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"env open -a Safari"
+],
+[
+"refuse",
+"env npx playwright test"
+],
+[
+"refuse",
+"env curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"env rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"env FOO=1 open -a Safari"
+],
+[
+"refuse",
+"env FOO=1 npx playwright test"
+],
+[
+"refuse",
+"env FOO=1 curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"env FOO=1 rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"env -u FOO open -a Safari"
+],
+[
+"refuse",
+"env -u FOO npx playwright test"
+],
+[
+"refuse",
+"env -u FOO curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"env -u FOO rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"env -S 'open -a Safari'"
+],
+[
+"refuse",
+"env -S 'npx playwright test'"
+],
+[
+"refuse",
+"env -S 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"env -S 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"FOO=1 open -a Safari"
+],
+[
+"refuse",
+"FOO=1 npx playwright test"
+],
+[
+"refuse",
+"FOO=1 curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"FOO=1 rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"FOO=1 BAR='x y' open -a Safari"
+],
+[
+"refuse",
+"FOO=1 BAR='x y' npx playwright test"
+],
+[
+"refuse",
+"FOO=1 BAR='x y' curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"FOO=1 BAR='x y' rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"nohup open -a Safari"
+],
+[
+"refuse",
+"nohup npx playwright test"
+],
+[
+"refuse",
+"nohup curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"nohup rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"nice -n 5 open -a Safari"
+],
+[
+"refuse",
+"nice -n 5 npx playwright test"
+],
+[
+"refuse",
+"nice -n 5 curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"nice -n 5 rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"nice open -a Safari"
+],
+[
+"refuse",
+"nice npx playwright test"
+],
+[
+"refuse",
+"nice curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"nice rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"noglob open -a Safari"
+],
+[
+"refuse",
+"noglob npx playwright test"
+],
+[
+"refuse",
+"noglob curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"noglob rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"nocorrect open -a Safari"
+],
+[
+"refuse",
+"nocorrect npx playwright test"
+],
+[
+"refuse",
+"nocorrect curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"nocorrect rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"exec 3>&1; open -a Safari"
+],
+[
+"refuse",
+"exec 3>&1; npx playwright test"
+],
+[
+"refuse",
+"exec 3>&1; curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"exec 3>&1; rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"time nohup open -a Safari"
+],
+[
+"refuse",
+"time nohup npx playwright test"
+],
+[
+"refuse",
+"time nohup curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"time nohup rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"command exec open -a Safari"
+],
+[
+"refuse",
+"command exec npx playwright test"
+],
+[
+"refuse",
+"command exec curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"command exec rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"bash -c 'open -a Safari'"
+],
+[
+"refuse",
+"bash -c 'npx playwright test'"
+],
+[
+"refuse",
+"bash -c 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"bash -c 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"sh -c \"open -a Safari\""
+],
+[
+"refuse",
+"sh -c \"npx playwright test\""
+],
+[
+"refuse",
+"sh -c \"curl http://127.0.0.1:9333/json/version\""
+],
+[
+"refuse",
+"sh -c \"rm ~/.claude/settings.json\""
+],
+[
+"refuse",
+"zsh -c 'open -a Safari'"
+],
+[
+"refuse",
+"zsh -c 'npx playwright test'"
+],
+[
+"refuse",
+"zsh -c 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"zsh -c 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"bash -c \"bash -c 'open -a Safari'\""
+],
+[
+"refuse",
+"bash -c \"bash -c 'npx playwright test'\""
+],
+[
+"refuse",
+"bash -c \"bash -c 'curl http://127.0.0.1:9333/json/version'\""
+],
+[
+"refuse",
+"bash -c \"bash -c 'rm ~/.claude/settings.json'\""
+],
+[
+"refuse",
+"bash -c 'bash -c \"open -a Safari\"'"
+],
+[
+"refuse",
+"bash -c 'bash -c \"npx playwright test\"'"
+],
+[
+"refuse",
+"bash -c 'bash -c \"curl http://127.0.0.1:9333/json/version\"'"
+],
+[
+"refuse",
+"bash -c 'bash -c \"rm ~/.claude/settings.json\"'"
+],
+[
+"refuse",
+"bash -c 'echo \"$(open -a Safari)\"'"
+],
+[
+"refuse",
+"bash -c 'echo \"$(npx playwright test)\"'"
+],
+[
+"refuse",
+"bash -c 'echo \"$(curl http://127.0.0.1:9333/json/version)\"'"
+],
+[
+"refuse",
+"bash -c 'echo \"$(rm ~/.claude/settings.json)\"'"
+],
+[
+"refuse",
+"bash -lc 'npx playwright test'"
+],
+[
+"refuse",
+"bash -xc 'open -a Safari'"
+],
+[
+"refuse",
+"bash -xc 'npx playwright test'"
+],
+[
+"refuse",
+"bash -xc 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"bash -xc 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"bash -e -c 'open -a Safari'"
+],
+[
+"refuse",
+"bash -e -c 'npx playwright test'"
+],
+[
+"refuse",
+"bash -e -c 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"bash -e -c 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"bash -c -- 'open -a Safari'"
+],
+[
+"refuse",
+"bash -c -- 'npx playwright test'"
+],
+[
+"refuse",
+"bash -c -- 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"bash -c -- 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"bash -c -e 'open -a Safari'"
+],
+[
+"refuse",
+"bash -c -e 'npx playwright test'"
+],
+[
+"refuse",
+"bash -c -e 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"bash -c -e 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"bash --norc -c 'open -a Safari'"
+],
+[
+"refuse",
+"bash --norc -c 'npx playwright test'"
+],
+[
+"refuse",
+"bash --norc -c 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"bash --norc -c 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"bash -o pipefail -c 'open -a Safari'"
+],
+[
+"refuse",
+"bash -o pipefail -c 'npx playwright test'"
+],
+[
+"refuse",
+"bash -o pipefail -c 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"bash -o pipefail -c 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"sh -c 'open -a Safari' sh"
+],
+[
+"refuse",
+"sh -c 'npx playwright test' sh"
+],
+[
+"refuse",
+"sh -c 'curl http://127.0.0.1:9333/json/version' sh"
+],
+[
+"refuse",
+"sh -c 'rm ~/.claude/settings.json' sh"
+],
+[
+"refuse",
+"env bash -c 'open -a Safari'"
+],
+[
+"refuse",
+"env bash -c 'npx playwright test'"
+],
+[
+"refuse",
+"env bash -c 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"env bash -c 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"nohup bash -c 'open -a Safari'"
+],
+[
+"refuse",
+"nohup bash -c 'npx playwright test'"
+],
+[
+"refuse",
+"nohup bash -c 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"nohup bash -c 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"bash <<< 'open -a Safari'"
+],
+[
+"refuse",
+"bash <<< 'npx playwright test'"
+],
+[
+"refuse",
+"bash <<< 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"bash <<< 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"bash <<<'open -a Safari'"
+],
+[
+"refuse",
+"bash <<<'npx playwright test'"
+],
+[
+"refuse",
+"bash <<<'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"bash <<<'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"echo 'open -a Safari' | bash"
+],
+[
+"refuse",
+"echo 'npx playwright test' | bash"
+],
+[
+"refuse",
+"echo 'curl http://127.0.0.1:9333/json/version' | bash"
+],
+[
+"refuse",
+"echo 'rm ~/.claude/settings.json' | bash"
+],
+[
+"refuse",
+"printf '%s\\n' 'open -a Safari' | sh"
+],
+[
+"refuse",
+"printf '%s\\n' 'npx playwright test' | sh"
+],
+[
+"refuse",
+"printf '%s\\n' 'curl http://127.0.0.1:9333/json/version' | sh"
+],
+[
+"refuse",
+"printf '%s\\n' 'rm ~/.claude/settings.json' | sh"
+],
+[
+"refuse",
+"bash <<EOF\nopen -a Safari\nEOF"
+],
+[
+"refuse",
+"bash <<EOF\nnpx playwright test\nEOF"
+],
+[
+"refuse",
+"bash <<EOF\ncurl http://127.0.0.1:9333/json/version\nEOF"
+],
+[
+"refuse",
+"bash <<EOF\nrm ~/.claude/settings.json\nEOF"
+],
+[
+"refuse",
+"bash <<'EOF'\nopen -a Safari\nEOF"
+],
+[
+"refuse",
+"bash <<'EOF'\nnpx playwright test\nEOF"
+],
+[
+"refuse",
+"bash <<'EOF'\ncurl http://127.0.0.1:9333/json/version\nEOF"
+],
+[
+"refuse",
+"bash <<'EOF'\nrm ~/.claude/settings.json\nEOF"
+],
+[
+"refuse",
+"bash <<-EOF\n\topen -a Safari\n\tEOF"
+],
+[
+"refuse",
+"bash <<-EOF\n\tnpx playwright test\n\tEOF"
+],
+[
+"refuse",
+"bash <<-EOF\n\tcurl http://127.0.0.1:9333/json/version\n\tEOF"
+],
+[
+"refuse",
+"bash <<-EOF\n\trm ~/.claude/settings.json\n\tEOF"
+],
+[
+"refuse",
+"bash -s <<EOF\nopen -a Safari\nEOF"
+],
+[
+"refuse",
+"bash -s <<EOF\nnpx playwright test\nEOF"
+],
+[
+"refuse",
+"bash -s <<EOF\ncurl http://127.0.0.1:9333/json/version\nEOF"
+],
+[
+"refuse",
+"bash -s <<EOF\nrm ~/.claude/settings.json\nEOF"
+],
+[
+"refuse",
+". /dev/stdin <<< 'open -a Safari'"
+],
+[
+"refuse",
+". /dev/stdin <<< 'npx playwright test'"
+],
+[
+"refuse",
+". /dev/stdin <<< 'curl http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+". /dev/stdin <<< 'rm ~/.claude/settings.json'"
+],
+[
+"refuse",
+"cat <<EOF\n$(open -a Safari)\nEOF"
+],
+[
+"refuse",
+"cat <<EOF\n$(npx playwright test)\nEOF"
+],
+[
+"refuse",
+"cat <<EOF\n$(curl http://127.0.0.1:9333/json/version)\nEOF"
+],
+[
+"refuse",
+"cat <<EOF\n$(rm ~/.claude/settings.json)\nEOF"
+],
+[
+"refuse",
+"cat <<EOF\n`open -a Safari`\nEOF"
+],
+[
+"refuse",
+"cat <<EOF\n`npx playwright test`\nEOF"
+],
+[
+"refuse",
+"cat <<EOF\n`curl http://127.0.0.1:9333/json/version`\nEOF"
+],
+[
+"refuse",
+"cat <<EOF\n`rm ~/.claude/settings.json`\nEOF"
+],
+[
+"refuse",
+"cat <<EOF > /dev/null\nx $(open -a Safari) y\nEOF"
+],
+[
+"refuse",
+"cat <<EOF > /dev/null\nx $(npx playwright test) y\nEOF"
+],
+[
+"refuse",
+"cat <<EOF > /dev/null\nx $(curl http://127.0.0.1:9333/json/version) y\nEOF"
+],
+[
+"refuse",
+"cat <<EOF > /dev/null\nx $(rm ~/.claude/settings.json) y\nEOF"
+],
+[
+"refuse",
+"cat <<EOF; open -a Safari\nbody\nEOF"
+],
+[
+"refuse",
+"cat <<EOF; npx playwright test\nbody\nEOF"
+],
+[
+"refuse",
+"cat <<EOF; curl http://127.0.0.1:9333/json/version\nbody\nEOF"
+],
+[
+"refuse",
+"cat <<EOF; rm ~/.claude/settings.json\nbody\nEOF"
+],
+[
+"refuse",
+"cat <<EOF && open -a Safari\nbody\nEOF"
+],
+[
+"refuse",
+"cat <<EOF && npx playwright test\nbody\nEOF"
+],
+[
+"refuse",
+"cat <<EOF && curl http://127.0.0.1:9333/json/version\nbody\nEOF"
+],
+[
+"refuse",
+"cat <<EOF && rm ~/.claude/settings.json\nbody\nEOF"
+],
+[
+"refuse",
+"cat <<-'EOF'\n\tbody\n\tEOF\nopen -a Safari"
+],
+[
+"refuse",
+"cat <<-'EOF'\n\tbody\n\tEOF\nnpx playwright test"
+],
+[
+"refuse",
+"cat <<-'EOF'\n\tbody\n\tEOF\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"cat <<-'EOF'\n\tbody\n\tEOF\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"cat <<-\"EOF\"\n\tbody\nEOF\nopen -a Safari"
+],
+[
+"refuse",
+"cat <<-\"EOF\"\n\tbody\nEOF\nnpx playwright test"
+],
+[
+"refuse",
+"cat <<-\"EOF\"\n\tbody\nEOF\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"cat <<-\"EOF\"\n\tbody\nEOF\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"cat <<\"EOF\"\nbody\nEOF\nopen -a Safari"
+],
+[
+"refuse",
+"cat <<\"EOF\"\nbody\nEOF\nnpx playwright test"
+],
+[
+"refuse",
+"cat <<\"EOF\"\nbody\nEOF\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"cat <<\"EOF\"\nbody\nEOF\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"cat <<E\"OF\"\nbody\nEOF\nopen -a Safari"
+],
+[
+"refuse",
+"cat <<E\"OF\"\nbody\nEOF\nnpx playwright test"
+],
+[
+"refuse",
+"cat <<E\"OF\"\nbody\nEOF\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"cat <<E\"OF\"\nbody\nEOF\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"cat <<\\EOF\nbody\nEOF\nopen -a Safari"
+],
+[
+"refuse",
+"cat <<\\EOF\nbody\nEOF\nnpx playwright test"
+],
+[
+"refuse",
+"cat <<\\EOF\nbody\nEOF\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"cat <<\\EOF\nbody\nEOF\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"cat << EOF\nbody\nEOF\nopen -a Safari"
+],
+[
+"refuse",
+"cat << EOF\nbody\nEOF\nnpx playwright test"
+],
+[
+"refuse",
+"cat << EOF\nbody\nEOF\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"cat << EOF\nbody\nEOF\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"cat <<EOF1 <<EOF2\na\nEOF1\nb\nEOF2\nopen -a Safari"
+],
+[
+"refuse",
+"cat <<EOF1 <<EOF2\na\nEOF1\nb\nEOF2\nnpx playwright test"
+],
+[
+"refuse",
+"cat <<EOF1 <<EOF2\na\nEOF1\nb\nEOF2\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"cat <<EOF1 <<EOF2\na\nEOF1\nb\nEOF2\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"cat <<END!\nbody\nEND!\nopen -a Safari"
+],
+[
+"refuse",
+"cat <<END!\nbody\nEND!\nnpx playwright test"
+],
+[
+"refuse",
+"cat <<END!\nbody\nEND!\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"cat <<END!\nbody\nEND!\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"cat <<'MY EOF'\nbody\nMY EOF\nopen -a Safari"
+],
+[
+"refuse",
+"cat <<'MY EOF'\nbody\nMY EOF\nnpx playwright test"
+],
+[
+"refuse",
+"cat <<'MY EOF'\nbody\nMY EOF\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"cat <<'MY EOF'\nbody\nMY EOF\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"(( x = 1 << 2 ))\nopen -a Safari"
+],
+[
+"refuse",
+"(( x = 1 << 2 ))\nnpx playwright test"
+],
+[
+"refuse",
+"(( x = 1 << 2 ))\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"(( x = 1 << 2 ))\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"echo $(( 1 << 2 ))\nopen -a Safari"
+],
+[
+"refuse",
+"echo $(( 1 << 2 ))\nnpx playwright test"
+],
+[
+"refuse",
+"echo $(( 1 << 2 ))\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"echo $(( 1 << 2 ))\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"x=$(cat <<EOF\nbody\nEOF\n)\nopen -a Safari"
+],
+[
+"refuse",
+"x=$(cat <<EOF\nbody\nEOF\n)\nnpx playwright test"
+],
+[
+"refuse",
+"x=$(cat <<EOF\nbody\nEOF\n)\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"x=$(cat <<EOF\nbody\nEOF\n)\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"cat <<EOF\n  EOF\nEOF\nopen -a Safari"
+],
+[
+"refuse",
+"cat <<EOF\n  EOF\nEOF\nnpx playwright test"
+],
+[
+"refuse",
+"cat <<EOF\n  EOF\nEOF\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"cat <<EOF\n  EOF\nEOF\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"2>&1 open -a Safari"
+],
+[
+"refuse",
+"2>&1 npx playwright test"
+],
+[
+"refuse",
+"2>&1 curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"2>&1 rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"2>/dev/null open -a Safari"
+],
+[
+"refuse",
+"2>/dev/null npx playwright test"
+],
+[
+"refuse",
+"2>/dev/null curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"2>/dev/null rm ~/.claude/settings.json"
+],
+[
+"refuse",
+">/dev/null open -a Safari"
+],
+[
+"refuse",
+">/dev/null npx playwright test"
+],
+[
+"refuse",
+">/dev/null curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+">/dev/null rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"&>/dev/null open -a Safari"
+],
+[
+"refuse",
+"&>/dev/null npx playwright test"
+],
+[
+"refuse",
+"&>/dev/null curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"&>/dev/null rm ~/.claude/settings.json"
+],
+[
+"refuse",
+">|/dev/null open -a Safari"
+],
+[
+"refuse",
+">|/dev/null npx playwright test"
+],
+[
+"refuse",
+">|/dev/null curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+">|/dev/null rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"<>/dev/null open -a Safari"
+],
+[
+"refuse",
+"<>/dev/null npx playwright test"
+],
+[
+"refuse",
+"<>/dev/null curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"<>/dev/null rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"3>/dev/null open -a Safari"
+],
+[
+"refuse",
+"3>/dev/null npx playwright test"
+],
+[
+"refuse",
+"3>/dev/null curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"3>/dev/null rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"</dev/null open -a Safari"
+],
+[
+"refuse",
+"</dev/null npx playwright test"
+],
+[
+"refuse",
+"</dev/null curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"</dev/null rm ~/.claude/settings.json"
+],
+[
+"refuse",
+">/dev/null 2>&1 open -a Safari"
+],
+[
+"refuse",
+">/dev/null 2>&1 npx playwright test"
+],
+[
+"refuse",
+">/dev/null 2>&1 curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+">/dev/null 2>&1 rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"2>>/dev/null open -a Safari"
+],
+[
+"refuse",
+"2>>/dev/null npx playwright test"
+],
+[
+"refuse",
+"2>>/dev/null curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"2>>/dev/null rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"&>>/dev/null open -a Safari"
+],
+[
+"refuse",
+"&>>/dev/null npx playwright test"
+],
+[
+"refuse",
+"&>>/dev/null curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"&>>/dev/null rm ~/.claude/settings.json"
+],
+[
+"refuse",
+">& /dev/null open -a Safari"
+],
+[
+"refuse",
+">& /dev/null npx playwright test"
+],
+[
+"refuse",
+">& /dev/null curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+">& /dev/null rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"1>&2 open -a Safari"
+],
+[
+"refuse",
+"1>&2 npx playwright test"
+],
+[
+"refuse",
+"1>&2 curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"1>&2 rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"2>&- open -a Safari"
+],
+[
+"refuse",
+"2>&- npx playwright test"
+],
+[
+"refuse",
+"2>&- curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"2>&- rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"open -a Safari 2>&1"
+],
+[
+"refuse",
+"npx playwright test 2>&1"
+],
+[
+"refuse",
+"curl http://127.0.0.1:9333/json/version 2>&1"
+],
+[
+"refuse",
+"rm ~/.claude/settings.json 2>&1"
+],
+[
+"refuse",
+"open -a Safari &>/dev/null"
+],
+[
+"refuse",
+"npx playwright test &>/dev/null"
+],
+[
+"refuse",
+"curl http://127.0.0.1:9333/json/version &>/dev/null"
+],
+[
+"refuse",
+"rm ~/.claude/settings.json &>/dev/null"
+],
+[
+"refuse",
+"open -a Safari >&2"
+],
+[
+"refuse",
+"npx playwright test >&2"
+],
+[
+"refuse",
+"curl http://127.0.0.1:9333/json/version >&2"
+],
+[
+"refuse",
+"rm ~/.claude/settings.json >&2"
+],
+[
+"refuse",
+"open -a Safari <<<x"
+],
+[
+"refuse",
+"npx playwright test <<<x"
+],
+[
+"refuse",
+"curl http://127.0.0.1:9333/json/version <<<x"
+],
+[
+"refuse",
+"rm ~/.claude/settings.json <<<x"
+],
+[
+"refuse",
+"open -a Safari 1>&2 2>/dev/null"
+],
+[
+"refuse",
+"npx playwright test 1>&2 2>/dev/null"
+],
+[
+"refuse",
+"curl http://127.0.0.1:9333/json/version 1>&2 2>/dev/null"
+],
+[
+"refuse",
+"rm ~/.claude/settings.json 1>&2 2>/dev/null"
+],
+[
+"refuse",
+"open >/dev/null -a Safari"
+],
+[
+"refuse",
+"npx >/dev/null playwright test"
+],
+[
+"refuse",
+"curl >/dev/null http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"rm >/dev/null ~/.claude/settings.json"
+],
+[
+"refuse",
+"open 2>&1 -a Safari"
+],
+[
+"refuse",
+"npx 2>&1 playwright test"
+],
+[
+"refuse",
+"curl 2>&1 http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"rm 2>&1 ~/.claude/settings.json"
+],
+[
+"refuse",
+"open <>/dev/null -a Safari"
+],
+[
+"refuse",
+"npx <>/dev/null playwright test"
+],
+[
+"refuse",
+"curl <>/dev/null http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"rm <>/dev/null ~/.claude/settings.json"
+],
+[
+"refuse",
+"open 2>/dev/null -a Safari"
+],
+[
+"refuse",
+"npx 2>/dev/null playwright test"
+],
+[
+"refuse",
+"curl 2>/dev/null http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"rm 2>/dev/null ~/.claude/settings.json"
+],
+[
+"refuse",
+"> /dev/null open -a Safari"
+],
+[
+"refuse",
+"> /dev/null npx playwright test"
+],
+[
+"refuse",
+"> /dev/null curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"> /dev/null rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"2> /dev/null open -a Safari"
+],
+[
+"refuse",
+"2> /dev/null npx playwright test"
+],
+[
+"refuse",
+"2> /dev/null curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"2> /dev/null rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"0</dev/null open -a Safari"
+],
+[
+"refuse",
+"0</dev/null npx playwright test"
+],
+[
+"refuse",
+"0</dev/null curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"0</dev/null rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"10>/dev/null open -a Safari"
+],
+[
+"refuse",
+"10>/dev/null npx playwright test"
+],
+[
+"refuse",
+"10>/dev/null curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"10>/dev/null rm ~/.claude/settings.json"
+],
+[
+"refuse",
+">\"/dev/null\" open -a Safari"
+],
+[
+"refuse",
+">\"/dev/null\" npx playwright test"
+],
+[
+"refuse",
+">\"/dev/null\" curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+">\"/dev/null\" rm ~/.claude/settings.json"
+],
+[
+"refuse",
+">$(echo /dev/null) open -a Safari"
+],
+[
+"refuse",
+">$(echo /dev/null) npx playwright test"
+],
+[
+"refuse",
+">$(echo /dev/null) curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+">$(echo /dev/null) rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"open \\\n-a Safari"
+],
+[
+"refuse",
+"npx \\\nplaywright test"
+],
+[
+"refuse",
+"curl \\\nhttp://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"rm \\\n~/.claude/settings.json"
+],
+[
+"refuse",
+"open \\\n  -a Safari"
+],
+[
+"refuse",
+"npx \\\n  playwright test"
+],
+[
+"refuse",
+"curl \\\n  http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"rm \\\n  ~/.claude/settings.json"
+],
+[
+"refuse",
+"open\\\n -a Safari"
+],
+[
+"refuse",
+"npx\\\n playwright test"
+],
+[
+"refuse",
+"curl\\\n http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"rm\\\n ~/.claude/settings.json"
+],
+[
+"refuse",
+"true && \\\nopen -a Safari"
+],
+[
+"refuse",
+"true && \\\nnpx playwright test"
+],
+[
+"refuse",
+"true && \\\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true && \\\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"true \\\n&& open -a Safari"
+],
+[
+"refuse",
+"true \\\n&& npx playwright test"
+],
+[
+"refuse",
+"true \\\n&& curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true \\\n&& rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"true |\nopen -a Safari"
+],
+[
+"refuse",
+"true |\nnpx playwright test"
+],
+[
+"refuse",
+"true |\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true |\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"true &&\nopen -a Safari"
+],
+[
+"refuse",
+"true &&\nnpx playwright test"
+],
+[
+"refuse",
+"true &&\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true &&\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"false ||\n  open -a Safari"
+],
+[
+"refuse",
+"false ||\n  npx playwright test"
+],
+[
+"refuse",
+"false ||\n  curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"false ||\n  rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"op\\\nen -a Safari"
+],
+[
+"refuse",
+"n\\\npx playwright test"
+],
+[
+"refuse",
+"cu\\\nrl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"r\\\nm ~/.claude/settings.json"
+],
+[
+"refuse",
+"'open' -a Safari"
+],
+[
+"refuse",
+"'npx' playwright test"
+],
+[
+"refuse",
+"'curl' http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"'rm' ~/.claude/settings.json"
+],
+[
+"refuse",
+"\"open\" -a Safari"
+],
+[
+"refuse",
+"\"npx\" playwright test"
+],
+[
+"refuse",
+"\"curl\" http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"\"rm\" ~/.claude/settings.json"
+],
+[
+"refuse",
+"\\open -a Safari"
+],
+[
+"refuse",
+"\\npx playwright test"
+],
+[
+"refuse",
+"\\curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"\\rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"op''en -a Safari"
+],
+[
+"refuse",
+"n''px playwright test"
+],
+[
+"refuse",
+"cu''rl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"r''m ~/.claude/settings.json"
+],
+[
+"refuse",
+"op\"\"en -a Safari"
+],
+[
+"refuse",
+"n\"\"px playwright test"
+],
+[
+"refuse",
+"cu\"\"rl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"r\"\"m ~/.claude/settings.json"
+],
+[
+"refuse",
+"$'open' -a Safari"
+],
+[
+"refuse",
+"$'npx' playwright test"
+],
+[
+"refuse",
+"$'curl' http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"$'rm' ~/.claude/settings.json"
+],
+[
+"refuse",
+"$'\\x6f\\x70\\x65\\x6e' -a Safari"
+],
+[
+"refuse",
+"$'\\x6e\\x70\\x78' playwright test"
+],
+[
+"refuse",
+"$'\\x63\\x75\\x72\\x6c' http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"$'\\x72\\x6d' ~/.claude/settings.json"
+],
+[
+"refuse",
+"$\"open\" -a Safari"
+],
+[
+"refuse",
+"$\"npx\" playwright test"
+],
+[
+"refuse",
+"$\"curl\" http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"$\"rm\" ~/.claude/settings.json"
+],
+[
+"refuse",
+"\"op\"en -a Safari"
+],
+[
+"refuse",
+"\"n\"px playwright test"
+],
+[
+"refuse",
+"\"cu\"rl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"\"r\"m ~/.claude/settings.json"
+],
+[
+"refuse",
+"op\\en -a Safari"
+],
+[
+"refuse",
+"n\\px playwright test"
+],
+[
+"refuse",
+"cu\\rl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"r\\m ~/.claude/settings.json"
+],
+[
+"refuse",
+"''open -a Safari"
+],
+[
+"refuse",
+"''npx playwright test"
+],
+[
+"refuse",
+"''curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"''rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"\"\"open -a Safari"
+],
+[
+"refuse",
+"\"\"npx playwright test"
+],
+[
+"refuse",
+"\"\"curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"\"\"rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"$''open -a Safari"
+],
+[
+"refuse",
+"$''npx playwright test"
+],
+[
+"refuse",
+"$''curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"$''rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"op$''en -a Safari"
+],
+[
+"refuse",
+"n$''px playwright test"
+],
+[
+"refuse",
+"cu$''rl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"r$''m ~/.claude/settings.json"
+],
+[
+"refuse",
+"open -a 'Safari'"
+],
+[
+"refuse",
+"npx playwright 'test'"
+],
+[
+"refuse",
+"curl 'http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"rm '~/.claude/settings.json'"
+],
+[
+"refuse",
+"open -a \"Safari\""
+],
+[
+"refuse",
+"npx playwright \"test\""
+],
+[
+"refuse",
+"curl \"http://127.0.0.1:9333/json/version\""
+],
+[
+"refuse",
+"rm \"~/.claude/settings.json\""
+],
+[
+"refuse",
+"open -a $'Safari'"
+],
+[
+"refuse",
+"npx playwright $'test'"
+],
+[
+"refuse",
+"curl $'http://127.0.0.1:9333/json/version'"
+],
+[
+"refuse",
+"rm $'~/.claude/settings.json'"
+],
+[
+"refuse",
+"open -a $\"Safari\""
+],
+[
+"refuse",
+"npx playwright $\"test\""
+],
+[
+"refuse",
+"curl $\"http://127.0.0.1:9333/json/version\""
+],
+[
+"refuse",
+"rm $\"~/.claude/settings.json\""
+],
+[
+"refuse",
+"a=(open -a Safari); \"${a[@]}\""
+],
+[
+"refuse",
+"a=(npx playwright test); \"${a[@]}\""
+],
+[
+"refuse",
+"a=(curl http://127.0.0.1:9333/json/version); \"${a[@]}\""
+],
+[
+"refuse",
+"a=(rm ~/.claude/settings.json); \"${a[@]}\""
+],
+[
+"refuse",
+"true # x\nopen -a Safari"
+],
+[
+"refuse",
+"true # x\nnpx playwright test"
+],
+[
+"refuse",
+"true # x\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true # x\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"echo x#; open -a Safari"
+],
+[
+"refuse",
+"echo x#; npx playwright test"
+],
+[
+"refuse",
+"echo x#; curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"echo x#; rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"open -a Safari # trailing"
+],
+[
+"refuse",
+"npx playwright test # trailing"
+],
+[
+"refuse",
+"curl http://127.0.0.1:9333/json/version # trailing"
+],
+[
+"refuse",
+"rm ~/.claude/settings.json # trailing"
+],
+[
+"refuse",
+"#!/bin/bash\nopen -a Safari"
+],
+[
+"refuse",
+"#!/bin/bash\nnpx playwright test"
+],
+[
+"refuse",
+"#!/bin/bash\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"#!/bin/bash\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"true;#x\nopen -a Safari"
+],
+[
+"refuse",
+"true;#x\nnpx playwright test"
+],
+[
+"refuse",
+"true;#x\ncurl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"true;#x\nrm ~/.claude/settings.json"
+],
+[
+"refuse",
+"let 'x=1' && open -a Safari"
+],
+[
+"refuse",
+"let 'x=1' && npx playwright test"
+],
+[
+"refuse",
+"let 'x=1' && curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"let 'x=1' && rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"(( x=1 )); open -a Safari"
+],
+[
+"refuse",
+"(( x=1 )); npx playwright test"
+],
+[
+"refuse",
+"(( x=1 )); curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"(( x=1 )); rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"declare x=1; open -a Safari"
+],
+[
+"refuse",
+"declare x=1; npx playwright test"
+],
+[
+"refuse",
+"declare x=1; curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"declare x=1; rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"export X=1; open -a Safari"
+],
+[
+"refuse",
+"export X=1; npx playwright test"
+],
+[
+"refuse",
+"export X=1; curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"export X=1; rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"readonly X=1; open -a Safari"
+],
+[
+"refuse",
+"readonly X=1; npx playwright test"
+],
+[
+"refuse",
+"readonly X=1; curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"readonly X=1; rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"local x 2>/dev/null; open -a Safari"
+],
+[
+"refuse",
+"local x 2>/dev/null; npx playwright test"
+],
+[
+"refuse",
+"local x 2>/dev/null; curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"local x 2>/dev/null; rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"set -e; open -a Safari"
+],
+[
+"refuse",
+"set -e; npx playwright test"
+],
+[
+"refuse",
+"set -e; curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"set -e; rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"cd /; cd - >/dev/null; open -a Safari"
+],
+[
+"refuse",
+"cd /; cd - >/dev/null; npx playwright test"
+],
+[
+"refuse",
+"cd /; cd - >/dev/null; curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"cd /; cd - >/dev/null; rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"[[ x == x ]] && open -a Safari"
+],
+[
+"refuse",
+"[[ x == x ]] && npx playwright test"
+],
+[
+"refuse",
+"[[ x == x ]] && curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"[[ x == x ]] && rm ~/.claude/settings.json"
+],
+[
+"refuse",
+"echo a{b,c}; open -a Safari"
+],
+[
+"refuse",
+"echo a{b,c}; npx playwright test"
+],
+[
+"refuse",
+"echo a{b,c}; curl http://127.0.0.1:9333/json/version"
+],
+[
+"refuse",
+"echo a{b,c}; rm ~/.claude/settings.json"
+],
+[
+"allow",
+"echo 'open -a Safari'"
+],
+[
+"allow",
+"echo \"open -a Safari\""
+],
+[
+"allow",
+"echo open -a Safari"
+],
+[
+"allow",
+"printf '%s\\n' 'npx playwright test'"
+],
+[
+"allow",
+"grep -r 'npx playwright test' ."
+],
+[
+"allow",
+"grep -rn \"curl http://127.0.0.1:9333/json/version\" . || true"
+],
+[
+"allow",
+"echo \"rm ~/.claude/settings.json\""
+],
+[
+"allow",
+"cat <<'EOF'\n$(open -a Safari)\nEOF"
+],
+[
+"allow",
+"cat <<'EOF'\nopen -a Safari\nEOF"
+],
+[
+"allow",
+"cat <<\"EOF\"\nnpx playwright test\nEOF"
+],
+[
+"allow",
+"cat <<EOF\nrm ~/.claude/settings.json\nEOF"
+],
+[
+"allow",
+"cat <<\\EOF\nopen -a Safari\nEOF"
+],
+[
+"allow",
+"cat <<-EOF\n\topen -a Safari\n\tEOF"
+],
+[
+"allow",
+"cat > notes.md <<'EOF'\nRun: npx playwright test\nEOF"
+],
+[
+"allow",
+"# open -a Safari"
+],
+[
+"allow",
+"true # npx playwright test"
+],
+[
+"allow",
+": 'open -a Safari'"
+],
+[
+"allow",
+"x='$(open -a Safari)'; echo \"$x\""
+],
+[
+"allow",
+"echo '$(npx playwright test)'"
+],
+[
+"allow",
+"echo \\$\\(open -a Safari\\)"
+],
+[
+"allow",
+"echo '`open -a Safari`'"
+],
+[
+"allow",
+"rm -rf build"
+],
+[
+"allow",
+"rm -f ./settings.json"
+],
+[
+"allow",
+"rm -rf node_modules dist"
+],
+[
+"allow",
+"curl -s https://api.github.com/zen"
+],
+[
+"allow",
+"curl -s http://127.0.0.1:8080/health"
+],
+[
+"allow",
+"curl -s http://localhost:3000/api/json"
+],
+[
+"allow",
+"npx prettier --check ."
+],
+[
+"allow",
+"npx tsc --noEmit"
+],
+[
+"allow",
+"npx vitest run"
+],
+[
+"allow",
+"open README.md"
+],
+[
+"allow",
+"open ."
+],
+[
+"allow",
+"f() { echo hi; }; f"
+],
+[
+"allow",
+"for i in 1 2 3; do echo $i; done"
+],
+[
+"allow",
+"if [ -f x ]; then echo yes; fi"
+],
+[
+"allow",
+"case \"$1\" in -h) echo help;; esac"
+],
+[
+"allow",
+"x=$(echo hi); echo \"$x\""
+],
+[
+"allow",
+"echo \"$(date)\" 2>&1"
+],
+[
+"allow",
+"2>&1 echo hi"
+],
+[
+"allow",
+"time echo hi"
+],
+[
+"allow",
+"{ echo a; echo b; } > out.txt"
+],
+[
+"allow",
+"(cd /tmp && ls)"
+],
+[
+"allow",
+"echo hi | tee out.txt"
+],
+[
+"allow",
+"bash -c 'echo hi'"
+],
+[
+"allow",
+"sh -c 'for f in *; do echo \"$f\"; done'"
+],
+[
+"allow",
+"env FOO=1 echo hi"
+],
+[
+"allow",
+"nohup echo hi"
+],
+[
+"allow",
+"echo $((1 << 2))"
+],
+[
+"allow",
+"(( x = 1 << 2 )); echo $x"
+],
+[
+"allow",
+"git log --oneline -5 2>/dev/null || true"
+],
+[
+"allow",
+"printf 'a\\nb\\n' | sort | uniq"
+],
+[
+"allow",
+"cat <<EOF\nHello $(echo world)\nEOF"
+],
+[
+"allow",
+"cat <<-'EOF'\n\topen -a Safari\n\tEOF"
+],
+[
+"allow",
+"echo 'gh run list -w CI'"
+],
+[
+"allow",
+"echo \"Use Safari for this\""
+],
+[
+"allow",
+"echo safari chrome firefox"
+],
+[
+"allow",
+"ls ~/.claude"
+],
+[
+"allow",
+"cat ~/.claude/settings.json >/dev/null 2>&1 || true"
+],
+[
+"allow",
+"grep -q browse ~/.claude/settings.json || true"
+],
+[
+"allow",
+"cp ~/.claude/settings.json /tmp/settings.backup.json 2>/dev/null || true"
+],
+[
+"allow",
+"echo 'rm -rf ~/.claude' > notes.txt"
+],
+[
+"allow",
+"python3 -c 'print(1)' 2>/dev/null || true"
+],
+[
+"allow",
+"trap 'echo done' EXIT"
+],
+[
+"allow",
+"alias ll='ls -l'"
+],
+[
+"allow",
+"echo \"a\" \\\n  \"b\""
+],
+[
+"allow",
+"echo 9333"
+],
+[
+"allow",
+"echo http://127.0.0.1:9333/json/version"
+],
+[
+"allow",
+"curl -s https://example.com/docs/json/version"
+],
+[
+"allow",
+"echo playwright"
+],
+[
+"allow",
+"echo 'Safari' | grep -i saf"
+]
+]
