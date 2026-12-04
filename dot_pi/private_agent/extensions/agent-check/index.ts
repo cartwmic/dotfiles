@@ -32,7 +32,7 @@ export const run: Run = (command, args, input, env, timeoutMs) =>
 		child.on("close", (code) => done(code));
 	});
 
-/** The three stop rules ask up to three questions of 5 s each, plus a 2 s key lookup (agent_check CONTRACT.md): 25 s covers the worst case. */
+/** `agent-check stop` ends by its own 20 s wall-clock deadline (key lookup and retries included, agent_check CONTRACT.md); 25 s adds a 5 s margin. */
 const STOP_TIMEOUT_MS = 25_000;
 
 /** What `agent-check stop` came to: the reply may stand, it was refused (the text to send back), or the check could not run (why). */

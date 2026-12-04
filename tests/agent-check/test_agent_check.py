@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -31,6 +31,35 @@ class _StubHandler(BaseHTTPRequestHandler):
         type(self).requests_seen.append(body)
 
         mode = type(self).behavior
+        nth = len(type(self).requests_seen)  # this request's number, 1-based (the handlers run on threads)
+        pass_body = b'{"answers":{"q1":{"type":"noul","noul":0.05}},"usage":{"input_tokens":10,"output_tokens":0}}'
+        if mode == "http400":
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b"bad request")
+            return
+        if mode == "http503_once" and nth == 1:
+            self.send_response(503)
+            self.end_headers()
+            self.wfile.write(b"unavailable")
+            return
+        if mode == "truncated_once" and nth == 1:
+            # Promises 500 bytes and sends 10, then closes: the client's resp.read() raises http.client.IncompleteRead.
+            self.send_response(200)
+            self.send_header("Content-Length", "500")
+            self.end_headers()
+            self.wfile.write(b'{"answers"')
+            return
+        if mode in ("always_slow", "slow_ok") or (mode == "hang_once" and nth == 1):
+            # Answers `pass`, but only after a delay the client's --timeout is shorter than (or, for slow_ok, close to).
+            time.sleep(1.0 if mode == "hang_once" else 0.8)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(pass_body)
+            except OSError:  # the client gave up and closed the socket
+                pass
+            return
         if mode == "http500":
             self.send_response(500)
             self.end_headers()
@@ -87,7 +116,8 @@ class _StubHandler(BaseHTTPRequestHandler):
 class AgentCheckBlackBoxTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.server = HTTPServer(("127.0.0.1", 0), _StubHandler)
+        # Threaded: a request that hangs must not stall the retry that follows it.
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -586,6 +616,96 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         finally:
             sys.path.pop(0)
         return FileStateAdapter(Path(state_dir)), CheckMode
+
+    # ---- retry wrapper: one retry of a transient failure inside one wall-clock deadline (openrouter.py RetryingClassifier, cli.py --timeout/--deadline) ----
+
+    def _clean_message(self):
+        msg = self.root / "clean.txt"
+        msg.write_text("Checked the file at path:10.")
+        return msg
+
+    def _stop_rows(self):
+        return [r for r in self._action_logs() if r["action"] == "stop"]
+
+    def test_retry_a_hung_first_request_is_retried_and_passes(self):
+        _StubHandler.behavior = "hang_once"
+        r = self._run("stop", "--message-file", str(self._clean_message()), "--rule", "unverified-assertion", "--timeout", "0.3", "--deadline", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([row["outcome"] for row in self._stop_rows()], ["pass"])
+        self.assertEqual(len(_StubHandler.requests_seen), 2)
+
+    def test_retry_a_503_and_a_truncated_body_are_retried_but_a_4xx_and_bad_json_are_not(self):
+        msg = self._clean_message()
+        for behavior in ("http503_once", "truncated_once"):
+            _StubHandler.behavior = behavior
+            _StubHandler.requests_seen = []
+            r = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--timeout", "2", "--deadline", "5")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self._stop_rows()[-1]["outcome"], "pass", behavior)
+            self.assertEqual(len(_StubHandler.requests_seen), 2, behavior)
+        for behavior, cause in (("http400", "openrouter HTTP 400"), ("badjson", "invalid JSON")):
+            _StubHandler.behavior = behavior
+            _StubHandler.requests_seen = []
+            r = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--timeout", "2", "--deadline", "5")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(_StubHandler.requests_seen), 1, behavior)
+            row = self._stop_rows()[-1]
+            self.assertEqual(row["outcome"], "error-let-through", behavior)
+            self.assertIn(cause, row["error"])
+
+    def test_retry_deadline_clamps_the_attempt_so_the_run_ends_inside_it(self):
+        # Each answer takes 0.8 s. --timeout 1 alone would let all three rules finish (2.4 s); --deadline 2 leaves rule 3 about 0.4 s.
+        _StubHandler.behavior = "slow_ok"
+        t0 = time.monotonic()
+        r = self._run("stop", "--message-file", str(self._clean_message()), "--timeout", "1", "--deadline", "2")
+        wall = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = self._stop_rows()
+        self.assertEqual([row["outcome"] for row in rows], ["pass", "pass", "error-let-through"])
+        self.assertEqual(len(_StubHandler.requests_seen), 3)
+        self.assertLessEqual(wall, 3.0)
+
+    def test_retry_a_server_that_always_answers_late_gives_one_error_row_and_stops_the_run(self):
+        _StubHandler.behavior = "always_slow"
+        r = self._run("stop", "--message-file", str(self._clean_message()), "--timeout", "0.3", "--deadline", "5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = self._stop_rows()
+        self.assertEqual([row["outcome"] for row in rows], ["error-let-through"])
+        self.assertEqual(len(_StubHandler.requests_seen), 2, "one try and one retry")
+
+    def test_retry_the_key_lookup_counts_against_the_deadline(self):
+        op_stub = self.root / "slow_op.sh"
+        op_stub.write_text("#!/bin/sh\nsleep 1.2\necho sk-or-v1-from-slow-stub\n", encoding="utf-8")
+        op_stub.chmod(0o755)
+        env = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_OP_HELPER": str(op_stub)}
+        _StubHandler.behavior = "always_slow"  # an `ok` stub would pass in time and prove nothing
+        t0 = time.monotonic()
+        r = self._run("stop", "--message-file", str(self._clean_message()), "--rule", "unverified-assertion", "--timeout", "8", "--deadline", "1.5", env=env)
+        wall = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self._stop_rows()[-1]["outcome"], "error-let-through")
+        self.assertLess(wall, 2.5)
+
+    def test_retry_bench_retries_a_hung_request_and_finishes_without_error(self):
+        _StubHandler.behavior = "hang_once"
+        gold = self.root / "one.jsonl"
+        gold.write_text(json.dumps({"text": "clean", "expected": False}) + "\n")
+        r = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(gold), "--timeout", "0.3", "--deadline", "3")
+        self.assertIn("NOT_ELIGIBLE", r.stdout)  # one sample is too few: the point is that it ran
+        self.assertEqual(self._action_logs()[-1]["outcome"], "not-eligible")
+        self.assertEqual(len(_StubHandler.requests_seen), 2)
+
+    def test_retry_the_stop_defaults_are_a_20_s_deadline_and_an_8_s_attempt(self):
+        r = self._run("stop", "--help")
+        self.assertIn("default 8", r.stdout)
+        self.assertIn("default 20", r.stdout)
+        b = self._run("bench", "--help")
+        self.assertIn("--deadline", b.stdout)
+        # triage, intent and claim-check keep their 5 s timeout and have no wrapper (no --deadline).
+        for cmd in ("triage", "intent", "claim-check"):
+            h = self._run(cmd, "--help").stdout
+            self.assertIn("--timeout", h, cmd)
+            self.assertNotIn("--deadline", h, cmd)
 
     def test_modes_json_writes_are_atomic(self):
         from unittest import mock

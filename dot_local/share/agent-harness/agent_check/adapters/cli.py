@@ -12,7 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from agent_check.adapters.openrouter import DEFAULT_TIMEOUT_S, OpenRouterDecisionAdapter
+from agent_check.adapters.openrouter import (
+    DEFAULT_DEADLINE_S,
+    DEFAULT_TIMEOUT_S,
+    STOP_TIMEOUT_S,
+    OpenRouterDecisionAdapter,
+    RetryingClassifier,
+)
 from agent_check.adapters.storage import FileStateAdapter, JsonlLogAdapter
 from agent_check.domain.models import APPROVED_MODELS, CheckMode, DEFAULT_MODEL, parse_candidates
 from agent_check.usecases.engine import (
@@ -99,7 +105,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop.add_argument("--rule", action="append", help="Specific stop rule(s) to run.")
     p_stop.add_argument("--model", default=DEFAULT_MODEL, help=f"Approved model ({', '.join(APPROVED_MODELS)}).")
     p_stop.add_argument("--turn-key", default="", help="Idempotency key for refuse-once scoping.")
-    p_stop.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds (default 5).")
+    p_stop.add_argument("--timeout", type=float, default=STOP_TIMEOUT_S, help=f"HTTP timeout seconds for one attempt (default {STOP_TIMEOUT_S:g}); one transient failure is retried.")
+    p_stop.add_argument("--deadline", type=float, default=DEFAULT_DEADLINE_S, help=f"Wall-clock seconds for the whole run, key lookup included (default {DEFAULT_DEADLINE_S:g}).")
 
     p_intent = sub.add_parser("intent", help="Run generalized user-intent preservation check.")
     p_intent.add_argument("--messages", type=Path, required=True, help="Owner messages file.")
@@ -125,11 +132,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--gold", type=Path, required=True, help="JSONL gold set file.")
     p_bench.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
     p_bench.add_argument("--promote", action="store_true", help="Promote rule to 'once' if eligible.")
-    p_bench.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds.")
+    p_bench.add_argument("--timeout", type=float, default=STOP_TIMEOUT_S, help=f"HTTP timeout seconds for one attempt (default {STOP_TIMEOUT_S:g}); one transient failure is retried.")
+    p_bench.add_argument("--deadline", type=float, default=DEFAULT_DEADLINE_S, help=f"Wall-clock seconds for each question, retries included (default {DEFAULT_DEADLINE_S:g}).")
     return p
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    started = time.monotonic()  # first: the stop deadline counts the key lookup that the adapter's constructor does
     parser = build_parser()
     args = parser.parse_args(argv)
     state = FileStateAdapter()
@@ -158,6 +167,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
         classifier = OpenRouterDecisionAdapter(timeout_s=args.timeout)
+        if args.cmd in ("stop", "bench"):
+            # Shared by both: one retry of a transient failure inside one wall-clock deadline (stop: whole run; bench: each question).
+            classifier = RetryingClassifier(
+                classifier,
+                timeout_s=args.timeout,
+                deadline_s=args.deadline,
+                started_at=started if args.cmd == "stop" else None,
+            )
 
         if args.cmd == "stop":
             if args.message_file:

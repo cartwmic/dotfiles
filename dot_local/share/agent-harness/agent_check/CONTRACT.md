@@ -6,7 +6,7 @@ Standalone personal-only CLI (`~/.local/bin/agent-check`) and layered Python std
 - `domain/models.py` — pure value types, approved model allowlist, built-in rule specs, and bench precision math. Zero I/O imports.
 - `usecases/engine.py` — pure orchestration over `ClassifierPort`, `StatePort`, and `LogPort`. Zero I/O imports.
 - `usecases/triage.py` — pure watchdog triage over `ClassifierPort` and `LogPort` (no `StatePort`: triage has no mode). Zero I/O imports.
-- `adapters/openrouter.py` — OpenRouter `/api/v1/systemone` HTTP client (`urllib.request`, 5 s default timeout) + 1Password key fallback.
+- `adapters/openrouter.py` — OpenRouter `/api/v1/systemone` HTTP client (`urllib.request`, 5 s default timeout) + 1Password key fallback, the error classifier (`TransientError`) and `RetryingClassifier`, the shared retry wrapper of `stop` and `bench`.
 - `adapters/storage.py` — XDG state JSON (`modes.json`, `seen-refusals.json`) and append-only JSONL logs (`agent-check.jsonl` + unified `guard.jsonl`).
 - `adapters/cli.py` — CLI parser, Claude Code Stop-hook stdin JSON reader (`stop_hook_active`, `session_id`, `last_assistant_message`), and exit-code mapping.
 
@@ -68,9 +68,22 @@ Modes: `off` | `count` | `once` | `always`. One-command kill switch: `agent-chec
 `{"severity": "info"|"warn"|"critical", "summary": "<text>", "recommended_action": "ack"|"investigate"|"disable-all"|"upgrade-model"}`.
 - Input: `{"agentCheckErrors": n, "workflowFailures": n, "crashedRuns": n, "traceErrors": n, "details": ["..."]}`; the four counts are non-negative integers, `details` is a list of strings. Anything else exits `2` as `invalid-arg`.
 - The decision model answers yes/no questions only, so the verdict comes from up to three of them (is it critical, is it a real problem, is the decision model the cause, would switching the checks off stop the harm). `summary` is built from the counts alone, never written by the model. Secrets in `details` are scrubbed before they are sent.
-- Worst case three questions of `--timeout` seconds each (default 5) plus the 2 s key lookup, which fits the watchdog's 30 s limit.
+- Worst case three questions of `--timeout` seconds each (default 5) plus the 2 s key lookup, which fits the watchdog's 30 s limit. Triage keeps its 5 s timeout and has no retry wrapper.
 - **Fails closed:** a missing key, timeout, HTTP error or bad response prints nothing on stdout and exits `2`. It is not a rule, has no mode, and `agent-check mode all off` does not turn it off.
 - Logs one `action: "triage"`, `rule: "watchdog-triage"` row per call (§14 fields); `outcome` is the severity, or `error`. Candidate bodies are never logged.
+
+## Timeouts, retry and the deadline (`stop`, `bench`)
+`agent-check stop` and `agent-check bench` share one wrapper (`RetryingClassifier`, `adapters/openrouter.py`). `triage`, `intent` and `claim-check` do not use it: they keep a 5 s `--timeout` and no retry.
+- `--timeout S` (default `8`): the HTTP timeout of one attempt. `--deadline S` (default `20`): one wall-clock limit for the whole run. For `stop` the clock starts as the first statement of `main()`, so the up-to-2 s 1Password key lookup counts. For `bench` each question has its own deadline.
+- One retry, only for a transient failure: a read or connect timeout, a dropped or refused connection, a TLS fault, an incomplete body (`http.client.HTTPException`) or an HTTP 5xx. They are told apart by exception type (`isinstance`), never by message; `HTTPError` is checked before `URLError` because it subclasses it. A 4xx, bad JSON and a bad response shape are never retried.
+- An attempt gets `min(--timeout, time left)`. With 0.05 s or less left nothing is tried (`deadline exhausted`); a retry needs more than 0.5 s left. When the tries run out the rule logs `error-let-through` and the run stops, as before (fail open, exit 0).
+- Arithmetic every wrapper checks: the 20 s deadline plus a 3 s margin is below the Antigravity adapter's 25 s, the Pi extension's 25 s, the Cursor `stop` hook's 30 s and the 60 s hook timeouts of Codex and Antigravity. The Claude and Codex Stop commands pass no flag, so they get these defaults.
+- Measures (`~/.local/state/agent-ops/agent-check.jsonl`, `action == "stop"`):
+  - error rate: `jq -s '[.[]|select(.action=="stop")] | (map(select(.outcome=="error-let-through"))|length) / length' agent-check.jsonl`
+  - the causes: `jq -r 'select(.action=="stop" and .outcome=="error-let-through") | .error' agent-check.jsonl | sort | uniq -c | sort -rn`
+  - p99 latency: `jq -s '[.[]|select(.action=="stop")|.duration_ms]|sort|.[(length*0.99|floor)]' agent-check.jsonl`
+  - Before (2214 stop rows since 2026-12-02): 9 transient errors (0.4%: 7 read timeouts, 1 TLS, 1 HTTP 503); p50 0.5 s, p95 1.6 s, p99 2.2 s.
+  - Target: error rate at most 0.1% over 24 h, and no error row in a bench of the four gold sets. Between 0.1% and 2%: read the causes. Mostly timeouts: raise `STOP_TIMEOUT_S` (a constant in `adapters/openrouter.py`; the frozen Claude and Codex commands do not change). Mostly 5xx: provider side, note it. Above 2% in any 24 h: run the rollback in "Built-in Rules & Modes".
 
 ## Stop Hook & Exit Codes
 - `0` — pass, `skipped-off`, `counted`, `let-through`, `pass-retry` (`stop_hook_active: true`), or `error-let-through` (fail-open on missing key, timeout, HTTP error, invalid JSON).
