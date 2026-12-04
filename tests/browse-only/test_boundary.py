@@ -63,7 +63,8 @@ class CorePurity(unittest.TestCase):
     def test_the_hook_is_the_only_file_that_touches_the_log_and_uses_the_shared_core(self):
         hook = HOOK.read_text()
         self.assertIn("browse-only.log", hook)
-        self.assertIn("import browse_only", hook)
+        self.assertIn("browse_only.decide(", hook)
+        self.assertIn("def load_core(", hook)
 
 
 class ScriptNames(unittest.TestCase):
