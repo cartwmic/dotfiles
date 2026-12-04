@@ -81,7 +81,14 @@
 {{- if eq .seat "scout" -}}{{- $deny = concat $deny (list "Edit" "Write" "NotebookEdit" "EnterWorktree" "ExitWorktree" "CronCreate" "CronDelete" "SendMessage" "TaskStop" "DesignSync" "mcp__t3-code") -}}{{- end -}}
 {{- /* Coordinator only: seven tools it did not call in a measured window are denied: the four above, which the coordinator shares with the worker seats, and three more here (decision #6154, narrowing #6147; the session start carried about 17K tokens of tool definitions, about 10.7K of them for tools it never called). Workflow (the coordinator hands work to leads; workflow-authoring goes off with it), AskUserQuestion (playbook rule 8c5b8ab2: the coordinator never uses the question tool, because it holds the pane and blocks every inbox event; every ask goes through the ledger), Edit and Write (it changes no file: builders do). Kept on purpose: Agent (the reader helper), Skill, Read (attachments and images), the T3 MCP tools request_secret, task_status and task_cancel (its seat text tracks and stops the delegates it starts with them, and T3 forbids stopping a delegate any other way), and the advisor. The t3-hook still allows the question tool on the coordinator's thread; this file is what takes it away. */ -}}
 {{- if eq .seat "coordinator" -}}{{- $deny = concat $deny (list "AskUserQuestion" "Edit" "Write") -}}{{- end -}}
-{{- $seatFile := dict "permissions" (dict "deny" $deny) "syncClaudeAiSkills" false "disableBundledSkills" false "skillOverrides" $off -}}
+{{- $perms := dict "deny" $deny -}}
+{{- /* Homelab chat seat runs at approval-required (the bridge cannot drive full-access), so pre-allow the tool patterns its PreToolUse allowlist hook already permits; the hook still runs on every call and enforces exact verbs, quoting, and event-id rules. */ -}}
+{{- if eq .seat "homelab-chat" -}}
+{{-   $bot := joinPath .ctx.chezmoi.homeDir "git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py" -}}
+{{-   $botTilde := "~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py" -}}
+{{-   $_ := set $perms "allow" (list (printf "Bash(HOMELAB_BOT_EVENT_ID=* python3 %s *)" $bot) (printf "Bash(python3 %s *)" $bot) (printf "Bash(HOMELAB_BOT_EVENT_ID=* python3 %s *)" $botTilde) (printf "Bash(python3 %s *)" $botTilde) "WebSearch" "WebFetch" "mcp__hindsight__*") -}}
+{{- end -}}
+{{- $seatFile := dict "permissions" $perms "syncClaudeAiSkills" false "disableBundledSkills" false "skillOverrides" $off -}}
 {{- /* Builder only: its advisor runs on Opus 5.5, not on the global advisorModel in ~/.claude/settings.json (Fable 5.2). A --settings file is read over the user settings, so the key here wins for this seat's sessions only (checked on the installed binary: the advisor tool in the request carried claude-opus-5-5, and the usage iterations list an advisor_message from claude-opus-5-5). Every other seat keeps the global advisor. */ -}}
 {{- if eq .seat "builder" -}}{{- $_ := set $seatFile "advisorModel" "claude-opus-5-5" -}}{{- end -}}
 {{- /* Scout only: the model and effort the seat is meant to run, as a default for a session started without a pick; a caller's pick still wins. */ -}}
