@@ -286,6 +286,47 @@ class PlanePageTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual([line.split("  ")[-1] for line in done.stdout.splitlines()], ["First"])
 
+    # comment-sync record after a write (the write itself always stands)
+
+    def stub_comment_sync(self, exit_code=0):
+        stub = Path(self.tmp.name) / "comment-sync"
+        calls = Path(self.tmp.name) / "record-calls.jsonl"
+        stub.write_text("#!/usr/bin/env python3\nimport json, sys\nopen(%r, 'a').write(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}) + '\\n')\nsys.exit(%d)\n" % (str(calls), exit_code))
+        stub.chmod(0o755)
+        return str(stub), calls
+
+    def test_create_and_update_record_the_page_as_the_write_answered_it(self):
+        stub, calls = self.stub_comment_sync()
+        made = self.run_script("create", "--project", "WORK", "--name", "P", "--file", self.write("a.html", "<p>one</p>"), "--json", PLANE_PAGE_COMMENT_SYNC_BIN=stub)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        page = json.loads(made.stdout)
+        self.run_script("update", "--project", "WORK", page["id"], "--file", self.write("b.html", "<p>two</p>"), PLANE_PAGE_COMMENT_SYNC_BIN=stub)
+        rows = [json.loads(line) for line in calls.read_text().splitlines()]
+        self.assertEqual([r["argv"] for r in rows], [["record", "--plane-page", "WORK:" + page["id"], "--page-json", "-"]] * 2)
+        self.assertEqual(json.loads(rows[0]["stdin"]), page)
+        self.assertEqual(json.loads(rows[1]["stdin"])["description_html"], "<p>two</p>")
+
+    def test_reads_do_not_record(self):
+        stub, calls = self.stub_comment_sync()
+        self.run_script("create", "--project", "WORK", "--name", "P", "--file", self.write("a.html", "<p>one</p>"), PLANE_PAGE_COMMENT_SYNC_BIN=stub)
+        calls.unlink()
+        self.run_script("get", "--project", "WORK", "page-1", PLANE_PAGE_COMMENT_SYNC_BIN=stub)
+        self.run_script("list", "--project", "WORK", PLANE_PAGE_COMMENT_SYNC_BIN=stub)
+        self.assertFalse(calls.exists())
+
+    def test_a_failed_record_warns_and_the_write_still_stands(self):
+        stub, _ = self.stub_comment_sync(exit_code=3)
+        made = self.run_script("create", "--project", "WORK", "--name", "P", "--file", self.write("a.html", "<p>one</p>"), PLANE_PAGE_COMMENT_SYNC_BIN=stub)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertIn("comment-sync record failed (exit 3)", made.stderr)
+        self.assertIn("unread", made.stderr)
+        self.assertEqual(len(self.server.state["pages"]), 1)
+
+    def test_a_missing_comment_sync_warns_too(self):
+        made = self.run_script("create", "--project", "WORK", "--name", "P", "--file", self.write("a.html", "<p>one</p>"), PLANE_PAGE_COMMENT_SYNC_BIN=str(Path(self.tmp.name) / "nope"))
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertIn("comment-sync record could not run", made.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

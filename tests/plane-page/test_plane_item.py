@@ -178,6 +178,33 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(failed["outcome"], "failed")
         self.assertTrue(all("duration_ms" in r and r["ts"].endswith("Z") and r["script"] == "plane-item" for r in (moved, failed)))
 
+    def test_exists_is_a_read_that_passes_for_a_real_item_on_a_later_page(self):
+        r = self.run_script("exists", "WORK-5")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "WORK-5 exists"), r.stdout + r.stderr)
+        self.assertEqual([m for m, _ in self.state["requests"] if m != "GET"], [], "exists writes nothing")
+        self.assertEqual(self.state["patches"], [])
+        row = self.rows()[-1]
+        self.assertEqual((row["command"], row["item"], row["outcome"], row["state"]), ("exists", "WORK-5", "exists", None))
+
+    def test_exists_fails_closed_on_a_missing_item_project_key_and_an_unreachable_plane(self):
+        cases = ((("exists", "WORK-99"), {}, "no item with sequence number 99"), (("exists", "NOPE-1"), {}, "WORK, OTH"),
+                 (("exists", "WORK-1"), {"PLANE_API_KEY": "wrong-key-value"}, "403"),
+                 (("exists", "WORK-1"), {"PLANE_BASE_URL": "http://127.0.0.1:1"}, "could not be reached"))
+        for args, env, expected in cases:
+            with self.subTest(args=args, env=sorted(env)):
+                r = self.run_script(*args, **env)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(expected, r.stderr)
+                self.assertNotIn("WORK-99 exists", r.stdout)
+                self.assertEqual(self.rows()[-1]["outcome"], "failed")
+
+    def test_exists_refuses_a_malformed_key_before_anything_is_sent(self):
+        for key in ("WORK", "../x-1", "WORK-", "-5", "WORK-1x"):
+            with self.subTest(key=key):
+                self.state["requests"].clear()
+                self.assertEqual(self.run_script("exists", key).returncode, 2)
+                self.assertEqual(self.state["requests"], [])
+
     def test_the_record_survives_the_terminal_per_log_probe(self):
         env = {k: v for k, v in self.env().items() if k != "PLANE_ITEM_LOG"}
         done = subprocess.run([sys.executable, str(LOG_PROBE), "--expect", '"script": "plane-item".*"outcome": "moved"', "--env", "PLANE_BASE_URL=" + env["PLANE_BASE_URL"],

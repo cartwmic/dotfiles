@@ -1,18 +1,24 @@
-// Native T3 workflow: change lifecycle (M6, hardened in F1.0, seat models from seats/models.json in F1.2).
-// Orchestrates explore -> intent-check (every configured reviewer) -> approval (shared) -> isolated worktree -> implement -> verify -> review (every configured reviewer) -> completion log.
+// Native T3 workflow: change lifecycle (M6, hardened in F1.0, seat models from seats/models.json in F1.2, locks added in Phase 3 slice 1a).
+// Order: seat models -> vouch lock -> comment-sync -> explore -> intent gate (agent-check, every configured reviewer, one auto-revise, then the owner) -> readable intent artifact -> approval (shared) -> isolated worktree -> Plane -> implement
+//        -> loop { commit -> proof -> dropped-asks check-in by fresh readers -> verify -> dual diff review -> bounded fix } -> change record.
 // Models come from ~/.local/share/agent-harness/seats/models.json: no model id is written in this file. A missing or invalid file fails the run closed before any agent starts.
 // When `notifyThreadId` is set, every way the run can end sends one short notice to that thread; a failed notice never changes the run's outcome.
 // Reviewers of one stage run in parallel (payload `parallel: false` is the one-line way back to one after another). With `slices` of two or more, each slice is built in its own
 // git worktree at the same time and merged back into the run's branch by a journaled step that fails closed on a conflict (outcome `slice-merge-conflict`); with none or one, a single builder works in the run's worktree.
-// When `planeItem` (PROJECT-SEQ) is set, `plane-item transition` (CHANGE_PLANE_ITEM_BIN overrides the binary) moves that Plane work item to In Progress in a journaled step right before the builder starts; Plane being down is logged and never stops the run.
-// When `ownerIntent` is set, `agent-check intent` (CHANGE_AGENT_CHECK_BIN overrides the binary) compares the proposed plan with it in a journaled step; its outcome is logged and passed to the builder, never a reason to end the run.
+// Fail closed: `ownerIntentFile` must pass `vouch verify` at sign-off (a lowered pass is not one) before anything runs, again after the owner approves, and again before the record is written (`vouch-failed`, `intent-mismatch`);
+// `commentSync` targets (pr, shartifact, planePage) must have no unread owner comment at the start and before the record (`comments-unread`, `comment-sync-failed`);
+// a `planeItem` that cannot move to In Progress ends the run (`plane-failed`); `agent-check intent` refusing the plan ends it (`intent-blocked`); a reviewer that fails or gives no verdict on the plan gets one auto-revise, then the owner is asked (`intent-failed`).
+// The dropped-asks check-in runs after the build and before verify: fresh reviewers audit the diff against every ask in the owner intent; a gap pauses on an ask (fix, sign-off with a reason, or abort); `checkin-failed` ends it.
+// A fix round (a check-in fix or a failed review) is capped at 2 per run. Only a run that completes writes a change record to $XDG_STATE_HOME/agent-ops/change-records/<slug>.json, which `merge-gate` requires.
+// CHANGE_VOUCH_BIN, CHANGE_COMMENT_SYNC_BIN, CHANGE_AGENT_CHECK_BIN and CHANGE_PLANE_ITEM_BIN override the binaries.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
-import { agentCheckBin, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { agentCheckBin, isIntentRefusal, parseCheckin, parseVerdict, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { planeItemBin, transitionPlaneItem } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 
 const { workflow, step, agent, ask } = T3;
@@ -23,7 +29,7 @@ const LOG_PATH = path.join(
   "workflows.jsonl",
 );
 
-function appendStageLog(runName: string, stage: string, outcome: string, durationMs?: number): void {
+function appendStageLog(runName: string, stage: string, outcome: string, durationMs?: number, extra?: Record<string, unknown>): void {
   fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
   const row: Record<string, unknown> = {
     utc: new Date().toISOString(),
@@ -35,11 +41,44 @@ function appendStageLog(runName: string, stage: string, outcome: string, duratio
   if (typeof durationMs === "number") {
     row.duration_ms = Math.max(0, Math.round(durationMs));
   }
+  if (extra) Object.assign(row, extra);
   fs.appendFileSync(LOG_PATH, JSON.stringify(row) + "\n", "utf8");
 }
 
 function slugify(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "run";
+}
+
+const sha256Text = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
+const vouchBin = () => process.env.CHANGE_VOUCH_BIN || path.join(os.homedir(), ".local/bin/vouch");
+const commentSyncBin = () => process.env.CHANGE_COMMENT_SYNC_BIN || path.join(os.homedir(), ".local/bin/comment-sync");
+const MAX_FIX_ROUNDS = 2;
+
+function changeRecordPath(name: string): string {
+  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops", "change-records", `${slugify(name)}.json`);
+}
+
+/** A pass is exit 0 AND the words of a pass at sign-off: `vouch lower FILE read-only` is exit 0 too ("let out at a lowered level"), and is not a sign-off. */
+async function verifyVouchSignOff(file: string): Promise<boolean> {
+  const v = await runCommand(vouchBin(), ["verify", file], { timeout: 60_000 });
+  return v.code === 0 && v.stdout.trim() === `${file}: passed at level sign-off`;
+}
+
+/** `comment-sync check` on every target the caller named. 0 clean, 1 unread owner comments, anything else (2 bad arguments, 3 unreadable, no binary) a failure. */
+async function checkComments(cs: { pr?: string; shartifact?: string; planePage?: string }): Promise<{ code: number; detail: string }> {
+  const targets: string[][] = [];
+  if (cs.pr?.trim()) targets.push(["--pr", cs.pr.trim()]);
+  if (cs.shartifact?.trim()) targets.push(["--shartifact", cs.shartifact.trim()]);
+  if (cs.planePage?.trim()) targets.push(["--plane-page", cs.planePage.trim()]);
+  let code = 0;
+  const detail: string[] = [];
+  for (const t of targets) {
+    const res = await runCommand(commentSyncBin(), ["check", ...t], { timeout: 120_000 });
+    const c = res.code === null ? 3 : res.code;
+    if (c !== 0) detail.push(res.stdout.trim().slice(0, 300) || `comment-sync ${t.join(" ")} exit ${c}`);
+    if (c >= 2 || (c === 1 && code === 0)) code = Math.max(code, c);
+  }
+  return { code, detail: detail.join("\n") };
 }
 
 interface SliceSpec {
@@ -155,6 +194,14 @@ workflow(
       bar: Schema.Literals(["personal", "shared"]),
       goal: Schema.String,
       ownerIntent: Schema.optionalKey(Schema.String),
+      ownerIntentFile: Schema.optionalKey(Schema.String),
+      commentSync: Schema.optionalKey(
+        Schema.Struct({
+          pr: Schema.optionalKey(Schema.String),
+          shartifact: Schema.optionalKey(Schema.String),
+          planePage: Schema.optionalKey(Schema.String),
+        }),
+      ),
       planeItem: Schema.optionalKey(Schema.String),
       branch: Schema.optionalKey(Schema.String),
       verifyCommand: Schema.optionalKey(Schema.String),
@@ -177,6 +224,8 @@ workflow(
     bar: "personal" | "shared";
     goal: string;
     ownerIntent?: string;
+    ownerIntentFile?: string;
+    commentSync?: { pr?: string; shartifact?: string; planePage?: string };
     planeItem?: string;
     branch?: string;
     verifyCommand?: string;
@@ -185,9 +234,6 @@ workflow(
     slices?: SliceSpec[];
   }) {
     const repoPath = payload.projectPath || payload.project;
-    const ownerIntentBlock = payload.ownerIntent?.trim()
-      ? `\n\n## Owner Intent (verbatim — takes precedence)\n${payload.ownerIntent.trim()}\n`
-      : "";
 
     // Seat models come from seats/models.json, read once in a journaled step. A missing or invalid file ends the run before any agent starts.
     const cfg = yield* step(
@@ -215,6 +261,80 @@ workflow(
     }
     const seats = JSON.parse(cfg.json) as SeatModels;
 
+    // Every way a run can end after this point goes through here: the end row is logged in a step of its own, then the notice goes out.
+    const endWith = (outcome: string, summary: string, worktreePath = "", branch = "") =>
+      Effect.gen(function* () {
+        yield* step(
+          `log-end-${outcome}`,
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            appendStageLog(payload.name, "end", outcome, undefined, summary ? { detail: summary.slice(0, 300) } : undefined);
+            return { ok: true };
+          }),
+        );
+        return yield* finish(payload, { name: payload.name, outcome, worktreePath, branch, summary });
+      });
+
+    // The vouch lock. When the caller names `ownerIntentFile`, that file must pass `vouch verify` at sign-off, and its text IS the owner intent (a different `ownerIntent` in the payload ends the run).
+    // The same file is checked again after the owner approves and before the record is written; an edit anywhere in between ends the run.
+    const vouchFile = payload.ownerIntentFile?.trim() ?? "";
+    let ownerIntentText = payload.ownerIntent?.trim() ?? "";
+    let intentSha = "";
+    if (vouchFile) {
+      const lock = yield* step(
+        "vouch-lock",
+        { returns: Schema.Struct({ ok: Schema.Boolean, outcome: Schema.String, detail: Schema.String, text: Schema.String, sha: Schema.String }) },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          return yield* Effect.promise(async () => {
+            const no = (outcome: string, detail: string) => {
+              appendStageLog(payload.name, "vouch-lock", outcome, Date.now() - t0);
+              return { ok: false, outcome, detail, text: "", sha: "" };
+            };
+            let text: string;
+            try {
+              text = await fs.promises.readFile(vouchFile, "utf8");
+            } catch {
+              return no("vouch-failed", `owner intent file unreadable: ${vouchFile}`);
+            }
+            if (!(await verifyVouchSignOff(vouchFile))) return no("vouch-failed", `${vouchFile} does not pass vouch verify at level sign-off`);
+            if (ownerIntentText && ownerIntentText !== text.trim()) return no("intent-mismatch", "payload ownerIntent differs from ownerIntentFile: the vouched bytes are not what the agents would see");
+            appendStageLog(payload.name, "vouch-lock", "passed", Date.now() - t0);
+            return { ok: true, outcome: "passed", detail: "vouched", text, sha: sha256Text(text) };
+          });
+        }),
+      );
+      if (!lock.ok) return yield* endWith(lock.outcome, lock.detail);
+      ownerIntentText = lock.text.trim();
+      intentSha = lock.sha;
+    }
+    const ownerIntentBlock = ownerIntentText
+      ? `\n\n## Owner Intent (verbatim — takes precedence)\n${ownerIntentText}\n`
+      : "";
+
+    // Unread owner comments stop the run before it starts and again before the record: the caller reads them, acks them and reruns.
+    const csTargets = payload.commentSync ?? {};
+    const hasCommentTargets = Boolean(csTargets.pr?.trim() || csTargets.shartifact?.trim() || csTargets.planePage?.trim());
+    const commentGate = (stepName: string) =>
+      Effect.gen(function* () {
+        const res = yield* step(
+          stepName,
+          { returns: Schema.Struct({ code: Schema.Number, detail: Schema.String }) },
+          Effect.gen(function* () {
+            const t0 = Date.now();
+            const out = yield* Effect.promise(() => checkComments(csTargets));
+            appendStageLog(payload.name, stepName, out.code === 0 ? "clean" : out.code === 1 ? "unread" : "failed", Date.now() - t0);
+            return out;
+          }),
+        );
+        return res;
+      });
+    if (hasCommentTargets) {
+      const cs = yield* commentGate("comment-sync-start");
+      if (cs.code === 1) return yield* endWith("comments-unread", `Unread owner comments: read and ack them, then rerun.\n${cs.detail}`);
+      if (cs.code !== 0) return yield* endWith("comment-sync-failed", `comment-sync could not check the comments: ${cs.detail}`);
+    }
+
     const exploreMark = yield* markStageStart("mark-explore-start");
     const plan = yield* agent("explore-and-intent", {
       project: payload.project,
@@ -228,7 +348,6 @@ workflow(
         ownerIntentBlock,
       timeout: "15 minutes",
     });
-    const planText = String(plan?.value ?? "").trim();
     yield* step(
       "log-explore",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
@@ -238,10 +357,50 @@ workflow(
       }),
     );
 
-    // `agent-check intent`: one cheap decision-model call asking whether the plan drops any owner intent. Only when the owner gave one. It runs without blocking
-    // the event loop and never throws, so the outcome (passed, warn, blocked or error) is journaled and logged; the run goes on whatever it says, and the builder is told.
-    const ownerIntentText = payload.ownerIntent?.trim() ?? "";
-    const intentCheckNotes: string[] = [];
+    // The intent gate. `agent-check intent` (one cheap decision-model call, only when there is an owner intent) and every configured reviewer judge the plan against the Owner Intent.
+    // `blocked` (or a repeat refusal) ends the run. A reviewer that does not say PASS, or `agent-check` in `count` mode flagging a drop, gets ONE auto-revise by the planner and a second look;
+    // blockers that remain are put to the owner (override with a reason, or stop). The one fail-open left is `agent-check` itself erroring (a timeout, no binary): it is logged and noted, because it times out often.
+    let planText = String(plan?.value ?? "").trim();
+    const intentNotes: string[] = [];
+    interface IntentReply {
+      name: string;
+      verdict: string;
+      text: string;
+    }
+    const intentRounds: Array<{ label: string; agentCheck: string; replies: IntentReply[] }> = [];
+    const gateHistory: string[] = [];
+    let intentOverride: { reason: string } | null = null;
+
+    const intentCheckPrompt = (forPlan: string) =>
+      `Review this plan against the goal (${payload.goal}) and Owner Intent below for missing requirements, edge cases, and weak checks:\n` +
+      ownerIntentBlock +
+      `\n## Proposed Plan\n${forPlan}\n\n` +
+      `Begin your reply with VERDICT: PASS or VERDICT: NEEDS REVISION, then your findings.`;
+    const intentReviewers = (suffix: string, forPlan: string) =>
+      runAll<IntentReply>(
+        payload,
+        seats.reviewers.map((r) =>
+          Effect.gen(function* () {
+            const res = yield* agent(`intent-check-${r.name}${suffix}`, {
+              project: payload.project,
+              model: modelOf(r),
+              title: `Intent check (${r.name}): ${payload.name}`,
+              brief: `Seat: Reviewer — ${r.label}\nBar: ${payload.project} = ${payload.bar}\n\n${intentCheckPrompt(forPlan)}`,
+              timeout: "10 minutes",
+            });
+            const text = String(res?.value ?? "").trim();
+            // The whole reply is parsed; only the note given to the builder is cut short.
+            return { name: r.name, verdict: parseVerdict(text), text };
+          }),
+        ),
+      );
+    // What stops the plan: agent-check flagging a drop, or any reviewer that did not say PASS (a FAIL, NEEDS REVISION, or no verdict at all).
+    const blockersOf = (agentCheck: string, replies: IntentReply[]) => [
+      ...(agentCheck === "warn" ? ["agent-check intent flagged a possible drop of the Owner Intent"] : []),
+      ...replies.filter((r) => r.verdict !== "pass").map((r) => `${r.name}: ${r.verdict === "unknown" ? "no VERDICT line" : "did not pass the plan"}`),
+    ];
+
+    let agentCheckOutcome = "not-run";
     if (ownerIntentText) {
       const agentCheck = yield* step(
         "check-intent",
@@ -254,43 +413,28 @@ workflow(
               ownerIntent: ownerIntentText,
               asks: payload.goal,
               delivered: planText,
-              turnKey: `change:${payload.name}`,
+              turnKey: `change:${payload.name}:${Date.now()}`,
             }),
           );
           appendStageLog(payload.name, "check-intent", res.outcome, Date.now() - t0);
           return { outcome: res.outcome, detail: res.detail };
         }),
       );
-      if (agentCheck.outcome === "blocked" || agentCheck.outcome === "warn") {
-        intentCheckNotes.push(`agent-check intent: ${agentCheck.outcome} (${agentCheck.detail}): the plan may have dropped part of the Owner Intent`);
+      agentCheckOutcome = agentCheck.outcome;
+      if (isIntentRefusal(agentCheck)) {
+        return yield* endWith("intent-blocked", `agent-check intent refused the plan (${agentCheck.outcome}: ${agentCheck.detail}): it dropped part of the Owner Intent.`);
+      }
+      if (agentCheck.outcome === "warn") {
+        intentNotes.push(`agent-check intent: warn (${agentCheck.detail}): the plan may have dropped part of the Owner Intent`);
+      } else if (agentCheck.outcome === "error") {
+        intentNotes.push(`agent-check intent: error (${agentCheck.detail}): the check could not run; it was let through and logged`);
       }
     }
 
     // Fresh-context intent check by every configured reviewer, against Owner Intent verbatim.
     const intentCheckMark = yield* markStageStart("mark-intent-check-start");
-    const intentCheckPrompt =
-      `Review this plan against the goal (${payload.goal}) and Owner Intent below for missing requirements, edge cases, and weak checks:\n` +
-      ownerIntentBlock +
-      `\n## Proposed Plan\n${planText}`;
-
-    const intentNotes: string[] = [...intentCheckNotes];
-    const intentReplies = yield* runAll<string>(
-      payload,
-      seats.reviewers.map((r) =>
-        Effect.gen(function* () {
-          const res = yield* agent(`intent-check-${r.name}`, {
-            project: payload.project,
-            model: modelOf(r),
-            title: `Intent check (${r.name}): ${payload.name}`,
-            brief: `Seat: Reviewer — ${r.label}\nBar: ${payload.project} = ${payload.bar}\n\n${intentCheckPrompt}`,
-            timeout: "10 minutes",
-          });
-          return `${r.name}: ${String(res?.value ?? "").slice(0, 1500)}`;
-        }),
-      ),
-    );
-    intentNotes.push(...intentReplies);
-
+    const firstReplies = yield* intentReviewers("", planText);
+    intentRounds.push({ label: "round 0", agentCheck: agentCheckOutcome, replies: firstReplies });
     yield* step(
       "log-intent-check",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
@@ -300,12 +444,142 @@ workflow(
       }),
     );
 
+    let blockers = blockersOf(agentCheckOutcome, firstReplies);
+    if (blockers.length > 0) {
+      // One auto-revise: the planner gets the findings, the same checks run again on the revised plan (new turn key, new agent names).
+      const findings = firstReplies.map((r) => `### ${r.name} (${r.verdict})\n${r.text}`).join("\n\n");
+      const revised = yield* agent("revise-plan-r1", {
+        project: payload.project,
+        model: modelOf(seats.planner),
+        title: `Revise plan: ${payload.name}`,
+        brief:
+          `Seat: Planner — ${seats.planner.label}\nBar: ${payload.project} = ${payload.bar}\nLocal repo path: ${repoPath}\n\n` +
+          `Your plan for the goal below was judged against the Owner Intent and did not pass. Fix every finding and reply with the full revised plan only.\n\nGoal:\n${payload.goal}` +
+          ownerIntentBlock +
+          `\n## Current plan\n${planText}\n\n## Blockers\n${blockers.join("\n")}\n\n## Reviewer findings\n${findings}`,
+        timeout: "15 minutes",
+      });
+      const revisedText = String(revised?.value ?? "").trim();
+      if (revisedText) planText = revisedText;
+      gateHistory.push(`Auto-revise ran once because: ${blockers.join("; ")}`);
+      let secondCheck = "not-run";
+      if (ownerIntentText) {
+        const again = yield* step(
+          "check-intent-r1",
+          { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String }) },
+          Effect.gen(function* () {
+            const t0 = Date.now();
+            const res = yield* Effect.promise(() =>
+              runAgentCheckIntent({
+                bin: agentCheckBin(process.env.CHANGE_AGENT_CHECK_BIN),
+                ownerIntent: ownerIntentText,
+                asks: payload.goal,
+                delivered: planText,
+                turnKey: `change:${payload.name}:r1:${Date.now()}`,
+              }),
+            );
+            appendStageLog(payload.name, "check-intent-r1", res.outcome, Date.now() - t0);
+            return { outcome: res.outcome, detail: res.detail };
+          }),
+        );
+        secondCheck = again.outcome;
+        if (again.outcome === "blocked" || (again.outcome === "warn" && again.detail === "let-through")) {
+          return yield* endWith("intent-blocked", `agent-check intent refused the revised plan (${again.outcome}: ${again.detail}).`);
+        }
+        if (again.outcome === "error") intentNotes.push(`agent-check intent (revised plan): error (${again.detail}): the check could not run; it was let through and logged`);
+      }
+      const secondReplies = yield* intentReviewers("-r1", planText);
+      intentRounds.push({ label: "round 1 (revised plan)", agentCheck: secondCheck, replies: secondReplies });
+      agentCheckOutcome = secondCheck;
+      blockers = blockersOf(secondCheck, secondReplies);
+    }
+    const lastRound = intentRounds[intentRounds.length - 1];
+    intentNotes.push(...lastRound.replies.map((r) => `${r.name}: ${r.text.slice(0, 1500)}`));
+
+    // The readable artifact: the plan and every finding, in full, at an absolute path the owner can open. The approval and the blocker question both name it.
+    const artifact = yield* step(
+      "write-intent-artifact",
+      { returns: Schema.Struct({ path: Schema.String }) },
+      Effect.gen(function* () {
+        const file = path.join(os.tmpdir(), `t3-change-${slugify(payload.name)}-intent.md`);
+        const lines = [
+          `# Intent review: ${payload.name}`,
+          "",
+          `Goal: ${payload.goal}`,
+          `Bar: ${payload.project} = ${payload.bar}`,
+          `Owner intent sha256: ${intentSha || (ownerIntentText ? sha256Text(ownerIntentText) : "(none)")}${vouchFile ? ` (file ${vouchFile}, vouched at sign-off)` : ""}`,
+          `Blockers left: ${blockers.length === 0 ? "none" : blockers.join("; ")}`,
+          ...gateHistory.map((h) => `History: ${h}`),
+          "",
+          "## Plan" + (intentRounds.length > 1 ? " (revised)" : ""),
+          "",
+          planText,
+          "",
+          ...intentRounds.flatMap((rd) => [
+            `## Reviews: ${rd.label} (agent-check intent: ${rd.agentCheck})`,
+            "",
+            ...rd.replies.flatMap((r) => [`### ${r.name}: ${r.verdict.toUpperCase()}`, "", r.text, ""]),
+          ]),
+        ];
+        fs.writeFileSync(file, lines.join("\n") + "\n", "utf8");
+        appendStageLog(payload.name, "intent-artifact", "written", undefined, { path: file });
+        return { path: file };
+      }),
+    );
+    intentNotes.push(`Full plan and review findings: ${artifact.path}`);
+    const verdictLine = lastRound.replies.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ");
+
+    if (blockers.length > 0) {
+      const blockOpt = yield* ask("intent-blockers", {
+        title: `The plan for "${payload.name}" still has ${blockers.length} blocker(s) after one revise: ${blockers.join("; ")}. Read ${artifact.path} before you decide.`,
+        choices: [
+          { value: "override", description: `Go on anyway; your reason is recorded in the log and the change record (findings: ${artifact.path})`, requireReason: true },
+          { value: "stop", description: "Stop the run" },
+        ],
+      });
+      const blockChoice = Option.isSome(blockOpt) ? blockOpt.value.choice : "timeout";
+      const blockReason = Option.isSome(blockOpt) ? String(blockOpt.value.reason ?? blockOpt.value.note ?? "").trim() : "";
+      if (blockChoice !== "override" || !blockReason) {
+        yield* step(
+          "log-intent-gate-failed",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            appendStageLog(payload.name, "intent-gate", `failed:${blockChoice}`);
+            return { ok: true };
+          }),
+        );
+        return yield* endWith("intent-failed", `The intent gate did not pass (${blockers.join("; ")}) and the owner did not override. Findings: ${artifact.path}`);
+      }
+      intentOverride = { reason: blockReason };
+      yield* step(
+        "log-intent-override",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          fs.appendFileSync(artifact.path, `\n## Owner override\n\nBlockers: ${blockers.join("; ")}\nReason: ${blockReason}\n`, "utf8");
+          appendStageLog(payload.name, "intent-gate", "override", undefined, { blockers: blockers.length, reason: blockReason.slice(0, 200) });
+          return { ok: true };
+        }),
+      );
+      intentNotes.push(`The owner overrode the intent gate (${blockers.join("; ")}): ${blockReason}`);
+    } else {
+      yield* step(
+        "log-intent-gate",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendStageLog(payload.name, "intent-gate", intentRounds.length > 1 ? "passed-after-revise" : "passed");
+          return { ok: true };
+        }),
+      );
+    }
+
     if (payload.bar === "shared") {
       const approvalMark = yield* markStageStart("mark-approval-start");
       const approvalOpt = yield* ask("approve-intent", {
-        title: `Approve shared-bar intent for "${payload.name}"?`,
+        title:
+          `Approve shared-bar intent for "${payload.name}"? Read the plan and reviewer findings first: ${artifact.path} — ` +
+          `reviewers: ${verdictLine}; agent-check intent: ${agentCheckOutcome}; blockers: ${blockers.length}${intentOverride ? " (you overrode them)" : ""}.`,
         choices: [
-          { value: "approve", description: "Intent looks good — proceed to implementation" },
+          { value: "approve", description: `Intent looks good — proceed to implementation (full text: ${artifact.path})` },
           { value: "revise", description: "Needs changes", requireReason: true },
         ],
       });
@@ -338,6 +612,36 @@ workflow(
       );
     }
 
+    // The owner may have edited the intent file while the approval was open: it must still be the same vouched bytes before anything is built.
+    const vouchRecheck = (stepName: string) =>
+      Effect.gen(function* () {
+        const res = yield* step(
+          stepName,
+          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+          Effect.gen(function* () {
+            const t0 = Date.now();
+            const out = yield* Effect.promise(async () => {
+              let text = "";
+              try {
+                text = await fs.promises.readFile(vouchFile, "utf8");
+              } catch {
+                return { ok: false, detail: "owner intent file unreadable" };
+              }
+              if (sha256Text(text) !== intentSha) return { ok: false, detail: "owner intent file changed since the run started" };
+              if (!(await verifyVouchSignOff(vouchFile))) return { ok: false, detail: "owner intent file no longer passes vouch verify at sign-off" };
+              return { ok: true, detail: "vouched and unchanged" };
+            });
+            appendStageLog(payload.name, stepName, out.ok ? "ok" : "failed", Date.now() - t0, out.ok ? undefined : { detail: out.detail });
+            return out;
+          }),
+        );
+        return res;
+      });
+    if (vouchFile) {
+      const again = yield* vouchRecheck("vouch-recheck-approval");
+      if (!again.ok) return yield* endWith("vouch-failed", again.detail);
+    }
+
     // Create an isolated git worktree so main is never edited in-place.
     // Fails closed if git worktree creation fails or if the target branch already exists (-b, never -B).
     const wt = yield* step(
@@ -348,6 +652,7 @@ workflow(
           worktreePath: Schema.String,
           branch: Schema.String,
           detail: Schema.String,
+          baseSha: Schema.String,
         }),
       },
       Effect.gen(function* () {
@@ -363,7 +668,7 @@ workflow(
         } catch {
           appendStageLog(payload.name, "prepare-worktree", "no-git-repo", Date.now() - t0);
           appendStageLog(payload.name, "end", "worktree-failed");
-          return { ok: false, worktreePath: "", branch, detail: `not a git repo: ${repoPath}` };
+          return { ok: false, worktreePath: "", branch, detail: `not a git repo: ${repoPath}`, baseSha: "" };
         }
         let baseRef = "HEAD";
         try {
@@ -381,11 +686,13 @@ workflow(
             timeout: 30_000,
           });
           appendStageLog(payload.name, "prepare-worktree", "created", Date.now() - t0);
-          return { ok: true, worktreePath, branch, detail: `created from ${baseRef}` };
+          // Every later diff is against this commit, not against origin/main: a repo may have no such ref, and main moves under a long run.
+          const baseSha = execFileSync("git", ["-C", worktreePath, "rev-parse", "HEAD"], { encoding: "utf8", timeout: 10_000 }).trim();
+          return { ok: true, worktreePath, branch, detail: `created from ${baseRef}`, baseSha };
         } catch (err) {
           appendStageLog(payload.name, "prepare-worktree", "failed", Date.now() - t0);
           appendStageLog(payload.name, "end", "worktree-failed");
-          return { ok: false, worktreePath: "", branch, detail: String(err).slice(0, 240) };
+          return { ok: false, worktreePath: "", branch, detail: String(err).slice(0, 240), baseSha: "" };
         }
       }),
     );
@@ -415,22 +722,25 @@ workflow(
       `Address these intent-check notes and run all verification checks:\n` +
       intentNotes.join("\n");
 
-    // The Plane work item moves to In Progress once the build is about to start, before either build path. The call is async and fail-open: the step records
-    // that it ran, and a failure is a log row, never a reason to end the run.
+    // The Plane work item moves to In Progress once the build is about to start, before either build path. The call is async. It fails closed: when the item cannot be moved
+    // the run ends as plane-failed before any builder starts, and the worktree is kept and reported.
     const planeItem = payload.planeItem?.trim() ?? "";
     if (planeItem) {
-      yield* step(
+      const moved = yield* step(
         "plane-in-progress",
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
         Effect.gen(function* () {
           const t0 = Date.now();
           const res = yield* Effect.promise(() =>
             transitionPlaneItem(runCommand, { bin: planeItemBin(process.env.CHANGE_PLANE_ITEM_BIN), item: planeItem, state: "In Progress" }),
           );
           appendStageLog(payload.name, "plane-in-progress", res.ok ? "moved" : `failed:${res.detail}`, Date.now() - t0);
-          return { ok: res.ok };
+          return { ok: res.ok, detail: res.detail };
         }),
       );
+      if (!moved.ok) {
+        return yield* endWith("plane-failed", `Plane item ${planeItem} could not be moved to In Progress (${moved.detail}); nothing was built. Worktree kept: ${workDir}`, workDir, wt.branch);
+      }
     }
 
     let implSummary = "";
@@ -586,96 +896,317 @@ workflow(
       }),
     );
 
-    const verify = yield* step(
-      "verify-change",
-      {
-        returns: Schema.Struct({
-          ok: Schema.Boolean,
-          diffStat: Schema.String,
-          detail: Schema.String,
+    // The proof loop. Each pass: commit what the builder left, capture the proof, run the dropped-asks check-in (when there is an owner intent and the head is one no check-in has covered),
+    // verify, then the dual diff review. A check-in gap or a failed review may start one builder fix round; both kinds share one cap (MAX_FIX_ROUNDS), so a run never loops past it.
+    // Names never collide: `fixRounds` only goes up and suffixes every re-run step (`-f<n>`), and `checkinSeq` only goes up and numbers every check-in (`checkin-c<seq>-<reviewer>`).
+    const baseSha = wt.baseSha;
+    const hasIntent = ownerIntentText !== "";
+    let fixRounds = 0;
+    let checkinSeq = 0;
+    let lastCheckedHead = "";
+    let checkin = { state: hasIntent ? "pending" : "not-applicable", head: "", reason: "" };
+    let reviews: Array<{ name: string; verdict: string; text: string }> = [];
+    let finalOutcome = "review-failed";
+    let head = "";
+    const fixAgent = (name: string, title: string, goal: string) =>
+      agent(name, {
+        project: payload.project,
+        model: modelOf(seats.builder),
+        title,
+        workspace: { type: "existing_worktree", worktreePath: workDir, branch: wt.branch },
+        brief: builderBrief(workDir, wt.branch, goal, ""),
+        timeout: "30 minutes",
+      });
+
+    for (;;) {
+      const sfx = fixRounds > 0 ? `-f${fixRounds}` : "";
+
+      // A real commit, so `head` means something and the diff is `baseSha..HEAD`. Async: git runs without blocking the event loop.
+      const committed = yield* step(
+        `commit-work${sfx}`,
+        { returns: Schema.Struct({ ok: Schema.Boolean, head: Schema.String, detail: Schema.String }) },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const out = yield* Effect.promise(async () => {
+            const g = (args: string[]) => runCommand("git", ["-C", workDir, ...args], { timeout: 60_000 });
+            const st = await g(["status", "--porcelain"]);
+            if (st.code !== 0) return { ok: false, head: "", detail: `git status failed: ${st.stderr.slice(0, 200)}` };
+            if (st.stdout.trim()) {
+              const add = await g(["add", "-A"]);
+              const commit = add.code === 0 ? await g(["commit", "-m", `change ${payload.name}: builder changes left uncommitted`]) : add;
+              if (commit.code !== 0) return { ok: false, head: "", detail: `could not commit the builder's work: ${(commit.stderr || commit.stdout).slice(0, 200)}` };
+            }
+            const rev = await g(["rev-parse", "HEAD"]);
+            return rev.code === 0 ? { ok: true, head: rev.stdout.trim(), detail: "" } : { ok: false, head: "", detail: "git rev-parse HEAD failed" };
+          });
+          appendStageLog(payload.name, `commit-work${sfx}`, out.ok ? "ok" : "failed", Date.now() - t0, out.ok ? { head: out.head } : { detail: out.detail });
+          return out;
         }),
-      },
-      Effect.gen(function* () {
-        const t0 = Date.now();
-        let diffStat = "";
-        try {
-          diffStat = execFileSync("git", ["-C", workDir, "diff", "--stat", "origin/main...HEAD"], {
-            encoding: "utf8",
-            timeout: 10_000,
-          }).trim();
-        } catch {
-          diffStat = "";
+      );
+      if (!committed.ok) return yield* endWith("commit-failed", committed.detail, workDir, wt.branch);
+      head = committed.head;
+
+      // The proof the check-in reads: the diff stat and what the verify command printed. Not a gate (verify-change below is); the reader judges it against the asks.
+      const proof = yield* step(
+        `capture-proof${sfx}`,
+        { returns: Schema.Struct({ diffStat: Schema.String, code: Schema.Number, tail: Schema.String }) },
+        Effect.gen(function* () {
+          return yield* Effect.promise(async () => {
+            const stat = await runCommand("git", ["-C", workDir, "diff", "--stat", `${baseSha}..HEAD`], { timeout: 30_000 });
+            const diffStat = stat.code === 0 && stat.stdout.trim() ? stat.stdout.trim() : "(diff stat unavailable)";
+            if (!payload.verifyCommand) return { diffStat, code: -1, tail: "(no verifyCommand was given: nothing ran)" };
+            const out = await runCommand("sh", ["-c", payload.verifyCommand], { timeout: 120_000, cwd: workDir });
+            return { diffStat, code: out.code === null ? -1 : out.code, tail: (out.stdout + out.stderr).slice(-4000) };
+          });
+        }),
+      );
+
+      // The dropped-asks check-in: fresh readers (every configured reviewer, never the builder) audit the real diff and proof against every ask and idea in the Owner Intent.
+      // It runs again whenever the head is not one a check-in already passed or the owner signed off: a sign-off is never carried onto new code.
+      if (hasIntent && head !== lastCheckedHead) {
+        checkinSeq += 1;
+        const c = checkinSeq;
+        const checkinStart = Date.now();
+        const checkinPrompt =
+          `Dropped-asks check-in. You are a fresh reader: you did not write this code.\n\nGoal: ${payload.goal}\n` +
+          ownerIntentBlock +
+          `\n## Approved plan\n${planText}\n\n` +
+          `## What was delivered\nWorktree: ${workDir} (branch ${wt.branch}), head ${head}, base ${baseSha}.\nRead the real diff: git -C ${workDir} diff ${baseSha}..HEAD\nDiff stat:\n${proof.diffStat}\n\n` +
+          `## Proof (verify command exit ${proof.code}; last output)\n${proof.tail}\n\n` +
+          `## Builder's report (do not trust it over the diff)\n${implSummary.slice(0, 1500)}\n\n` +
+          `## Intent-gate notes\n${intentNotes.join("\n")}\n\n` +
+          `Use the $auditing-dropped-asks method. For every explicit ask AND every implicit ask or idea in the Owner Intent, decide from the diff and the proof whether it is done, dropped, half-wired or deviated, and cite file:line. Do not edit files.\n` +
+          `Reply with VERDICT: PASS or VERDICT: GAPS on the first line, then one row per ask: ASK | explicit/implicit | done/dropped/half-wired/deviated | file:line. PASS only if every row is done.`;
+        const checkinReplies = yield* runAll<{ name: string; text: string; pass: boolean; rows: number; gaps: number }>(
+          payload,
+          seats.reviewers.map((r) =>
+            Effect.gen(function* () {
+              const res = yield* agent(`checkin-c${c}-${r.name}`, {
+                project: payload.project,
+                model: modelOf(r),
+                title: `Dropped-asks check-in (${r.name}): ${payload.name}`,
+                brief: `Seat: Reviewer — ${r.label}\nBar: ${payload.project} = ${payload.bar}\n\n${checkinPrompt}`,
+                timeout: "15 minutes",
+              });
+              const text = String(res?.value ?? "").trim();
+              return { name: r.name, text, ...parseCheckin(text) };
+            }),
+          ),
+        );
+        const gapReplies = checkinReplies.filter((r) => !r.pass);
+        yield* step(
+          `log-checkin-c${c}`,
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            appendStageLog(payload.name, "checkin", gapReplies.length === 0 ? "passed" : "gaps", Date.now() - checkinStart, { seq: c, head, fix_rounds: fixRounds });
+            return { ok: true };
+          }),
+        );
+        if (gapReplies.length === 0) {
+          checkin = { state: "passed", head, reason: "" };
+          lastCheckedHead = head;
+        } else {
+          const gapText = gapReplies.map((r) => `${r.name}:\n${r.text}`).join("\n\n");
+          const canFix = fixRounds < MAX_FIX_ROUNDS;
+          const gapOpt = yield* ask(`checkin-gaps-c${c}`, {
+            title:
+              `The dropped-asks check-in found gaps in "${payload.name}" at ${head.slice(0, 12)} (${gapReplies.map((r) => `${r.name}: ${r.rows === 0 ? "no ask rows" : `${r.gaps} gap row(s)`}`).join("; ")}). ` +
+              `Findings: ${gapText.slice(0, 1500)}`,
+            choices: [
+              ...(canFix ? [{ value: "fix", description: "A builder fixes the gaps, then a fresh check-in runs again" }] : []),
+              { value: "sign-off", description: "Accept the gaps as intended; your reason is recorded and holds only for this commit", requireReason: true },
+              { value: "abort", description: "Stop the run" },
+            ],
+          });
+          const gapChoice = Option.isSome(gapOpt) ? gapOpt.value.choice : "timeout";
+          const gapReason = Option.isSome(gapOpt) ? String(gapOpt.value.reason ?? gapOpt.value.note ?? "").trim() : "";
+          if (gapChoice === "fix" && canFix) {
+            const n = fixRounds + 1;
+            const fixed = yield* fixAgent(`fix-gaps-f${n}`, `Fix check-in gaps: ${payload.name}`, `Fix the gaps the dropped-asks check-in found. Do not change what already passes.\n\n${gapText}`);
+            fixRounds = n;
+            implSummary += ` | fix ${n}: ${String(fixed?.value ?? "").slice(0, 120)}`;
+            continue;
+          }
+          if (gapChoice === "sign-off" && gapReason) {
+            checkin = { state: "signed-off", head, reason: gapReason };
+            lastCheckedHead = head;
+            yield* step(
+              `log-checkin-signoff-c${c}`,
+              { returns: Schema.Struct({ ok: Schema.Boolean }) },
+              Effect.gen(function* () {
+                appendStageLog(payload.name, "checkin", "signed-off", undefined, { seq: c, head, reason: gapReason.slice(0, 200) });
+                return { ok: true };
+              }),
+            );
+          } else {
+            return yield* endWith("checkin-failed", `The dropped-asks check-in found gaps and the owner chose ${gapChoice}${gapChoice === "sign-off" ? " with no reason" : ""}.\n${gapText.slice(0, 600)}`, workDir, wt.branch);
+          }
         }
-        if (!diffStat) {
+      }
+
+      const verify = yield* step(
+        `verify-change${sfx}`,
+        {
+          returns: Schema.Struct({
+            ok: Schema.Boolean,
+            diffStat: Schema.String,
+            detail: Schema.String,
+          }),
+        },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          let diffStat = "";
           try {
-            diffStat = execFileSync("git", ["-C", workDir, "diff", "--stat", "HEAD"], {
+            diffStat = execFileSync("git", ["-C", workDir, "diff", "--stat", `${baseSha}...HEAD`], {
               encoding: "utf8",
               timeout: 10_000,
             }).trim();
           } catch {
-            diffStat = "(diff stat unavailable)";
+            diffStat = "";
           }
-        }
-        if (payload.verifyCommand) {
-          try {
-            execFileSync("sh", ["-c", payload.verifyCommand], {
-              cwd: workDir,
-              encoding: "utf8",
-              timeout: 120_000,
-            });
-          } catch (err) {
-            appendStageLog(payload.name, "verify", "failed", Date.now() - t0);
-            appendStageLog(payload.name, "end", "verify-failed");
-            return { ok: false, diffStat, detail: String(err).slice(0, 240) };
+          if (!diffStat) {
+            try {
+              diffStat = execFileSync("git", ["-C", workDir, "diff", "--stat", "HEAD"], {
+                encoding: "utf8",
+                timeout: 10_000,
+              }).trim();
+            } catch {
+              diffStat = "(diff stat unavailable)";
+            }
           }
-        }
-        appendStageLog(payload.name, "verify", "passed", Date.now() - t0);
-        return { ok: true, diffStat, detail: "passed" };
-      }),
-    );
+          if (payload.verifyCommand) {
+            try {
+              execFileSync("sh", ["-c", payload.verifyCommand], {
+                cwd: workDir,
+                encoding: "utf8",
+                timeout: 120_000,
+              });
+            } catch (err) {
+              appendStageLog(payload.name, "verify", "failed", Date.now() - t0);
+              appendStageLog(payload.name, "end", "verify-failed");
+              return { ok: false, diffStat, detail: String(err).slice(0, 240) };
+            }
+          }
+          appendStageLog(payload.name, "verify", "passed", Date.now() - t0);
+          return { ok: true, diffStat, detail: "passed" };
+        }),
+      );
 
-    if (!verify.ok) {
-      return yield* finish(payload, {
-        name: payload.name,
-        outcome: "verify-failed",
-        worktreePath: workDir,
-        branch: wt.branch,
-        summary: verify.detail,
-      });
+      if (!verify.ok) {
+        return yield* finish(payload, {
+          name: payload.name,
+          outcome: "verify-failed",
+          worktreePath: workDir,
+          branch: wt.branch,
+          summary: verify.detail,
+        });
+      }
+
+      // Fresh-context diff review by every configured reviewer, against Owner Intent verbatim. The change passes only if all of them say PASS.
+      const reviewMark = yield* markStageStart(`mark-review-start${sfx}`);
+      const reviewPrompt =
+        `Goal: ${payload.goal}\n` +
+        ownerIntentBlock +
+        `\nDiff stat in worktree ${workDir}:\n${verify.diffStat}\n\n` +
+        `Inspect the git diff in ${workDir} against the goal, Owner Intent above, and design-principles.md. ` +
+        `Do not edit files. Begin your reply with VERDICT: PASS or VERDICT: FAIL.`;
+
+      reviews = yield* runAll<{ name: string; verdict: string; text: string }>(
+        payload,
+        seats.reviewers.map((r) =>
+          Effect.gen(function* () {
+            const res = yield* agent(`diff-review-${r.name}${sfx}`, {
+              project: payload.project,
+              model: modelOf(r),
+              title: `Diff review (${r.name}): ${payload.name}`,
+              brief: `Seat: Reviewer — ${r.label}\nBar: ${payload.project} = ${payload.bar}\n\n${reviewPrompt}`,
+              timeout: "15 minutes",
+            });
+            const text = String(res?.value ?? "").trim();
+            return { name: r.name, verdict: parseVerdict(text), text };
+          }),
+        ),
+      );
+      const allPassed = reviews.every((r) => r.verdict === "pass");
+      const willFix = !allPassed && fixRounds < MAX_FIX_ROUNDS;
+      yield* step(
+        `log-review${sfx}`,
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendStageLog(payload.name, "diff-review", allPassed ? "completed" : willFix ? "review-failed:fixing" : "review-failed", Date.now() - reviewMark.startedAtMs, { fix_rounds: fixRounds });
+          return { ok: true };
+        }),
+      );
+      if (allPassed) {
+        finalOutcome = "completed";
+        break;
+      }
+      if (!willFix) {
+        finalOutcome = "review-failed";
+        break;
+      }
+      const n = fixRounds + 1;
+      const findings = reviews.filter((r) => r.verdict !== "pass").map((r) => `${r.name}:\n${r.text}`).join("\n\n");
+      const fixed = yield* fixAgent(`fix-review-f${n}`, `Fix review findings: ${payload.name}`, `Fix what the diff review found. Do not change what already passes.\n\n${findings}`);
+      fixRounds = n;
+      implSummary += ` | fix ${n}: ${String(fixed?.value ?? "").slice(0, 120)}`;
     }
 
-    // Fresh-context diff review by every configured reviewer, against Owner Intent verbatim. The change passes only if all of them say PASS.
-    const reviewMark = yield* markStageStart("mark-review-start");
-    const reviewPrompt =
-      `Goal: ${payload.goal}\n` +
-      ownerIntentBlock +
-      `\nDiff stat in worktree ${workDir}:\n${verify.diffStat}\n\n` +
-      `Inspect the git diff in ${workDir} against the goal, Owner Intent above, and design-principles.md. ` +
-      `Do not edit files. Begin your reply with VERDICT: PASS or VERDICT: FAIL.`;
-
-    const reviews = yield* runAll<{ name: string; text: string }>(
-      payload,
-      seats.reviewers.map((r) =>
+    // Only a run that completes writes the record merge-gate needs. Before it is written the vouched file and the owner comments are checked once more.
+    let recordFile = "";
+    if (finalOutcome === "completed") {
+      if (vouchFile) {
+        const fin = yield* vouchRecheck("vouch-recheck-final");
+        if (!fin.ok) return yield* endWith("vouch-failed", fin.detail, workDir, wt.branch);
+      }
+      if (hasCommentTargets) {
+        const cs = yield* commentGate("comment-sync-final");
+        if (cs.code === 1) return yield* endWith("comments-unread", `Unread owner comments arrived during the run: read and ack them, then rerun.\n${cs.detail}`, workDir, wt.branch);
+        if (cs.code !== 0) return yield* endWith("comment-sync-failed", `comment-sync could not check the comments: ${cs.detail}`, workDir, wt.branch);
+      }
+      const written = yield* step(
+        "write-change-record",
+        { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String }) },
         Effect.gen(function* () {
-          const res = yield* agent(`diff-review-${r.name}`, {
-            project: payload.project,
-            model: modelOf(r),
-            title: `Diff review (${r.name}): ${payload.name}`,
-            brief: `Seat: Reviewer — ${r.label}\nBar: ${payload.project} = ${payload.bar}\n\n${reviewPrompt}`,
-            timeout: "15 minutes",
-          });
-          return { name: r.name, text: String(res?.value ?? "").trim() };
+          const file = changeRecordPath(payload.name);
+          const record = {
+            schema: 1,
+            name: payload.name,
+            outcome: "completed",
+            head,
+            baseSha,
+            branch: wt.branch,
+            worktreePath: workDir,
+            reviews: reviews.map((r) => ({ name: r.name, verdict: r.verdict, text: r.text.slice(0, 8000) })),
+            checkin,
+            fixRounds,
+            intentFile: vouchFile,
+            intentSha,
+            intentOverride,
+            planeItem: planeItem || null,
+            utc: new Date().toISOString(),
+          };
+          try {
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+            fs.writeFileSync(tmp, JSON.stringify(record, null, 1) + "\n", "utf8");
+            fs.renameSync(tmp, file);
+            appendStageLog(payload.name, "change-record", "written", undefined, { path: file, head });
+            return { ok: true, path: file, detail: "written" };
+          } catch (err) {
+            appendStageLog(payload.name, "change-record", "failed");
+            return { ok: false, path: "", detail: String(err).slice(0, 200) };
+          }
         }),
-      ),
-    );
-    const allPassed = reviews.every((r) => /^VERDICT:\s*PASS\b/im.test(r.text));
-    const finalOutcome = allPassed ? "completed" : "review-failed";
+      );
+      if (!written.ok) return yield* endWith("record-failed", `The change record could not be written: ${written.detail}`, workDir, wt.branch);
+      recordFile = written.path;
+    }
 
     yield* step(
       "record-completion",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        appendStageLog(payload.name, "diff-review", finalOutcome, Date.now() - reviewMark.startedAtMs);
         appendStageLog(payload.name, "end", finalOutcome);
         return { ok: true };
       }),
@@ -684,7 +1215,8 @@ workflow(
     const summary =
       `Worktree: ${workDir} (${wt.branch}) | ` +
       `Impl: ${implSummary.slice(0, 180)} | ` +
-      reviews.map((r) => `${r.name}: ${r.text.slice(0, 180)}`).join(" | ");
+      reviews.map((r) => `${r.name}: ${r.text.slice(0, 180)}`).join(" | ") +
+      (recordFile ? ` | Change record: ${recordFile}` : "");
     return yield* finish(payload, { name: payload.name, outcome: finalOutcome, worktreePath: workDir, branch: wt.branch, summary });
   }),
 );

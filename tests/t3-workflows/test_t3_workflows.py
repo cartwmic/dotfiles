@@ -140,6 +140,103 @@ const planeBin = fakeBin('plane-item', `echo "$1|$2|$3|$4" >> '${planeCallsFile}
 process.env.CHANGE_PLANE_ITEM_BIN = planeBin;
 process.env.MERGE_GATE_PLANE_ITEM_BIN = planeBin;
 
+// A stand-in `gh` for every scenario (it comes first on PATH, so no run reaches GitHub). One node script, driven by a JSON state file the scenario edits with setGh:
+// `pr view --json a,b` answers those fields of state.pr; `api repos/../commits/<sha>/statuses` lists state.statuses; a POST to statuses/<sha> or issues/N/comments records the post
+// (state.posts) and answers {"id": n}; failPost, failComment and failView make those calls exit 1. Every call's arguments are appended to gh-calls.jsonl.
+const ghDir = path.join(tmpRoot, 'gh-bin');
+fs.mkdirSync(ghDir);
+const ghStatePath = path.join(tmpRoot, 'gh-state.json');
+const ghCallsPath = path.join(tmpRoot, 'gh-calls.jsonl');
+const HEAD = 'a'.repeat(40);
+const defaultGh = () => ({
+  pr: { title: 'Test PR', state: 'OPEN', mergeable: 'MERGEABLE', headRefOid: HEAD, statusCheckRollup: [], files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }, { path: 'README.md', additions: 2, deletions: 0 }] },
+  statuses: [], posts: [], nextId: 100, failPost: false, failComment: false, failView: false,
+});
+const ghState = () => JSON.parse(fs.readFileSync(ghStatePath, 'utf8'));
+// ids keep counting across a reset, as GitHub's do
+const resetGh = () => { const next = fs.existsSync(ghStatePath) ? ghState().nextId : 100; fs.writeFileSync(ghStatePath, JSON.stringify({ ...defaultGh(), nextId: next })); fs.writeFileSync(ghCallsPath, ''); };
+const setGh = (patch) => { const st = ghState(); for (const [k, v] of Object.entries(patch)) st[k] = (k === 'pr' && v && typeof v === 'object') ? { ...st.pr, ...v } : v; fs.writeFileSync(ghStatePath, JSON.stringify(st)); };
+const ghPosts = (kind) => ghState().posts.filter((x) => x.kind === kind);
+fs.writeFileSync(path.join(ghDir, 'gh'), `#!${process.execPath}
+const fs = require('fs');
+const a = process.argv.slice(2);
+fs.appendFileSync(process.env.GH_FAKE_CALLS, JSON.stringify(a) + '\\n');
+const st = JSON.parse(fs.readFileSync(process.env.GH_FAKE_STATE, 'utf8'));
+const save = () => fs.writeFileSync(process.env.GH_FAKE_STATE, JSON.stringify(st));
+if (a[0] === 'pr' && a[1] === 'view') {
+  if (st.failView) process.exit(1);
+  const out = {};
+  for (const k of a[a.indexOf('--json') + 1].split(',')) if (k in st.pr) out[k] = st.pr[k];
+  console.log(JSON.stringify(out)); process.exit(0);
+}
+if (a[0] === 'api') {
+  const post = a.includes('-X') && a[a.indexOf('-X') + 1] === 'POST';
+  const route = a.find((x) => x.startsWith('repos/')) || '';
+  if (!post && /\\/commits\\/[0-9a-f]+\\/statuses/.test(route)) { console.log(JSON.stringify(st.statuses)); process.exit(0); }
+  const fields = {};
+  a.forEach((x, i) => { if ((x === '-f' || x === '-F') && a[i + 1]) { const [k, ...v] = a[i + 1].split('='); fields[k] = v.join('='); } });
+  if (post && /\\/statuses\\/[0-9a-f]+$/.test(route)) {
+    if (st.failPost) process.exit(1);
+    const id = st.nextId++;
+    const rec = { kind: 'status', id, sha: route.split('/').pop(), state: fields.state, context: fields.context, description: fields.description, target_url: fields.target_url };
+    st.posts.push(rec); st.statuses.unshift({ id, context: rec.context, state: rec.state, creator: { login: 'gate' } });
+    if (st.moveAfterPost && rec.state === 'success') st.pr.headRefOid = 'd'.repeat(40);
+    save();
+    console.log(JSON.stringify({ id })); process.exit(0);
+  }
+  if (post && /\\/issues\\/\\d+\\/comments$/.test(route)) {
+    if (st.failComment) process.exit(1);
+    const id = st.nextId++;
+    st.posts.push({ kind: 'comment', id, route, body: fs.readFileSync(fields.body.slice(1), 'utf8') }); save();
+    console.log(JSON.stringify({ id })); process.exit(0);
+  }
+}
+process.exit(1);
+`, { mode: 0o755 });
+process.env.PATH = `${ghDir}:${process.env.PATH}`;
+process.env.GH_FAKE_STATE = ghStatePath;
+process.env.GH_FAKE_CALLS = ghCallsPath;
+resetGh();
+// merge-gate polls checks itself: tight intervals, no settle wait, a short ceiling
+process.env.MERGE_GATE_POLL_MS = '5';
+process.env.MERGE_GATE_SETTLE_MS = '0';
+process.env.MERGE_GATE_WAIT_MS = '300';
+
+// `comment-sync` and `vouch` stand-ins for change and merge-gate. Each records its arguments (one call per line); the mode file says how it answers.
+// comment-sync: clean (exit 0), unread (lists one comment, exit 1), bad (exit 2), unreadable (exit 3), ackfail (check passes, ack exits 1); ack otherwise exits 0.
+// vouch verify: ok (`<file>: passed at level sign-off`), lowered (exit 0 but `let out at a lowered level`), answer (passed at a lighter level), fail (exit 1).
+const csMode = path.join(tmpRoot, 'cs-mode');
+const csCallsFile = path.join(tmpRoot, 'cs-calls.log');
+fs.writeFileSync(csMode, 'clean');
+const setCs = (mode) => fs.writeFileSync(csMode, mode);
+const csCalls = () => (fs.existsSync(csCallsFile) ? fs.readFileSync(csCallsFile, 'utf8').split('\n').filter(Boolean) : []);
+const csBin = fakeBin('comment-sync', [
+  `echo "$*" >> '${csCallsFile}'`, `mode=$(cat '${csMode}')`,
+  `if [ "$1" = ack ]; then [ "$mode" = ackfail ] && exit 1; exit 0; fi`,
+  `case "$mode" in unread) echo "comment-sync: 1 unread comment(s) on pr:o/r#7"; echo "  issue:5  owner  now  please read"; exit 1;; bad) exit 2;; unreadable) exit 3;; esac`, `exit 0`,
+].join('\n'));
+const vouchMode = path.join(tmpRoot, 'vouch-mode');
+const vouchCallsFile = path.join(tmpRoot, 'vouch-calls.log');
+fs.writeFileSync(vouchMode, 'ok');
+const setVouch = (mode) => fs.writeFileSync(vouchMode, mode);
+const vouchCalls = () => (fs.existsSync(vouchCallsFile) ? fs.readFileSync(vouchCallsFile, 'utf8').trim().split('\n') : []);
+const vouchBinFake = fakeBin('vouch', [
+  `echo "$*" >> '${vouchCallsFile}'`, `mode=$(cat '${vouchMode}')`, `[ "$1" = verify ] || exit 2`,
+  `case "$mode" in ok) echo "$2: passed at level sign-off"; exit 0;; lowered) echo "$2: let out at a lowered level read-only (from sign-off) by x: y"; exit 0;; answer) echo "$2: passed at level answer"; exit 0;; esac`,
+  `echo "vouch: not passed" >&2; exit 1`,
+].join('\n'));
+for (const v of ['CHANGE_COMMENT_SYNC_BIN', 'MERGE_GATE_COMMENT_SYNC_BIN']) process.env[v] = csBin;
+for (const v of ['CHANGE_VOUCH_BIN', 'MERGE_GATE_VOUCH_BIN']) process.env[v] = vouchBinFake;
+const sha256 = (t) => require('node:crypto').createHash('sha256').update(t).digest('hex');
+// A change record as `change` writes it, for merge-gate scenarios: valid by default, changed by `over`.
+function writeRecord(over = {}) {
+  const f = path.join(tmpRoot, `record-${Math.random().toString(36).slice(2)}.json`);
+  const rec = { schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), reviews: [{ name: 'opus', verdict: 'pass', text: 'VERDICT: PASS fine' }, { name: 'neon', verdict: 'pass', text: 'VERDICT: PASS ok' }],
+    checkin: { state: 'passed', head: HEAD, reason: '' }, fixRounds: 0, intentFile: '', intentSha: '', ...over };
+  fs.writeFileSync(f, JSON.stringify(rec));
+  return f;
+}
+
 const Option = {
   some: (value) => ({ _tag: 'Some', value }),
   none: () => ({ _tag: 'None' }),
@@ -190,7 +287,9 @@ const asks = [];
 let seenSteps = new Set();
 let seenAgents = new Set();
 // Scripted by each scenario: what an agent replies, whether one fails, how an ask is answered, which saved threads are gone.
-const script = { reply: () => 'VERDICT: PASS', fails: () => null, answer: () => 'approve', deadThreads: new Set() };
+// a reviewer's PASS; a dropped-asks check-in's PASS must also carry its ask rows (a PASS with no rows is not a pass)
+const passReply = (name) => (String(name).startsWith('checkin-') ? 'VERDICT: PASS\nASK 1 | explicit | done | src/a.ts:1' : 'VERDICT: PASS');
+const script = { reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set() };
 let threadSeq = 0;
 
 const AGENT_OPTIONS = ['brief', 'returns', 'model', 'project', 'environment', 'thread', 'issue', 'timeout', 'quiet', 'title', 'workspace', 'runtimeMode', 'interactionMode'];
@@ -268,7 +367,7 @@ const T3 = {
     },
     { try: (name, opts) => { checkAgent(name, opts); return mkYieldable(() => runAgent(name, opts)); } },
   ),
-  ask: (_name, _opts) => mkYieldable(() => { asks.push({ name: _name, opts: _opts }); return Option.some({ choice: script.answer(_name) }); }),
+  ask: (_name, _opts) => mkYieldable(() => { asks.push({ name: _name, opts: _opts }); const a = script.answer(_name); return Option.some(a && typeof a === 'object' ? a : { choice: a, reason: script.reason(_name) }); }),
   daily: (t, o) => (o === undefined ? { kind: 'daily', t } : { kind: 'daily', t, o }),
   every: (i) => ({ kind: 'every', i }),
   pullRequests: {
@@ -417,7 +516,7 @@ same(intentCaptured('delivered'), 'VERDICT: PASS', 'agent-check intent was given
 same(intentCaptured('asks'), 'test goal', 'agent-check intent was given the goal as the asks');
 if (intentCalls().length !== 1 || !/--turn-key change:f1-test\b/.test(intentCalls()[0]) || /--model/.test(intentCalls()[0])) fail(`unexpected agent-check intent call: ${JSON.stringify(intentCalls())}`);
 if (!logRows().find((r) => r.workflow === 'change' && r.run === 'f1-test' && r.stage === 'check-intent' && r.outcome === 'passed' && typeof r.duration_ms === 'number')) fail('change did not log the check-intent outcome');
-same(changeRun.calls.map((c) => c.name), ['explore-and-intent', 'intent-check-opus', 'intent-check-neon', 'implement', 'diff-review-opus', 'diff-review-neon'], 'change agent order');
+same(changeRun.calls.map((c) => c.name), ['explore-and-intent', 'intent-check-opus', 'intent-check-neon', 'implement', 'checkin-c1-opus', 'checkin-c1-neon', 'diff-review-opus', 'diff-review-neon'], 'change agent order: the dropped-asks check-in sits between implement and the diff review');
 for (const c of changeRun.calls) {
   if (!String(c.opts.brief || '').includes(sentinelIntent)) fail(`change stage ${c.name} did not receive ownerIntent verbatim`);
 }
@@ -436,7 +535,7 @@ if (!implCall.opts.workspace || implCall.opts.workspace.type !== 'existing_workt
 for (const mark of ['mark-explore-start', 'mark-intent-check-start', 'mark-approval-start', 'mark-implement-start', 'mark-review-start']) {
   if (!stepNames.includes(mark)) fail(`missing journaled start-timestamp step: ${mark}`);
 }
-for (const st of ['explore-and-intent', 'intent-check', 'intent-approval', 'prepare-worktree', 'implement', 'verify', 'diff-review']) {
+for (const st of ['explore-and-intent', 'intent-check', 'intent-approval', 'prepare-worktree', 'implement', 'checkin', 'verify', 'diff-review']) {
   if (!logRows().find((r) => r.workflow === 'change' && r.run === 'f1-test' && r.stage === st && typeof r.duration_ms === 'number')) fail(`change workflow did not log duration_ms for stage ${st}`);
 }
 
@@ -447,27 +546,32 @@ if (existing.result.outcome !== 'worktree-failed') fail(`expected worktree-faile
 if (stepNames.filter((n) => n === 'check-intent').length !== 1 || intentCalls().length !== callsBefore) fail('a change with no ownerIntent ran agent-check intent');
 if (existing.calls.find((c) => c.name === 'implement')) fail('change workflow invoked implement after prepare-worktree failed (fail-open onto main)!');
 
-// 6. merge-gate never merges on a timeout or failing checks
-T3.pullRequests.wait = () => mkYieldable(() => Option.none());
-if (run('merge-gate', { project: '/tmp', prUrl: 'https://github.com/o/r/pull/1', bar: 'personal' }).result.merged !== false) fail('merge-gate merged on pullRequests.wait Option.none() timeout!');
-T3.pullRequests.wait = () => mkYieldable(() => Option.some({ state: 'open', checks: 'failing' }));
-if (run('merge-gate', { project: '/tmp', prUrl: 'https://github.com/o/r/pull/1', bar: 'personal' }).result.merged !== false) fail('merge-gate merged when pullRequests.wait reported checks=failing!');
+// 6. merge-gate never merges on a timeout or failing checks (it polls the PR's checks itself: pending past the ceiling is a timeout, a failing check blocks)
+const GATE_URL = 'https://github.com/o/r/pull/1';
+setGh({ pr: { statusCheckRollup: [{ status: 'IN_PROGRESS', name: 'ci' }] } });
+if ((await runAsync('merge-gate', { project: '/tmp', prUrl: GATE_URL, bar: 'personal', changeRecord: writeRecord() })).result.merged !== false) fail('merge-gate merged while a check was still pending past the ceiling!');
+setGh({ pr: { statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'FAILURE', name: 'ci' }] } });
+if ((await runAsync('merge-gate', { project: '/tmp', prUrl: GATE_URL, bar: 'personal', changeRecord: writeRecord() })).result.merged !== false) fail('merge-gate merged when a check was failing!');
+resetGh();
 if (mergeGateMod.checksAreClean([{ state: 'FAILURE' }]).ok !== false) fail('checksAreClean failed open on StatusContext FAILURE!');
 if (mergeGateMod.checksAreClean([{ state: 'PENDING' }]).ok !== false) fail('checksAreClean failed open on StatusContext PENDING!');
 if (mergeGateMod.checksAreClean([{ status: 'COMPLETED', conclusion: '' }]).ok !== false) fail('checksAreClean failed open on empty CheckRun conclusion!');
 if (mergeGateMod.checksAreClean([{ state: 'SUCCESS' }, { status: 'COMPLETED', conclusion: 'SUCCESS' }]).ok !== true) fail('checksAreClean rejected clean checks!');
+if (mergeGateMod.checksAreClean([{ state: 'SUCCESS' }, { context: 'merge-gate/passed', state: 'FAILURE' }, { name: 'merge-gate/passed', status: 'COMPLETED', conclusion: 'FAILURE' }]).ok !== true) fail('checksAreClean counted the gate\'s own status!');
+if (mergeGateMod.checksPending([{ context: 'merge-gate/passed', state: 'PENDING' }]) !== false || mergeGateMod.checksPending([{ context: 'ci', state: 'PENDING' }]) !== true) fail('checksPending must ignore only the gate\'s own status');
 
 console.log(JSON.stringify({ ok: true, workflows: registered.map((w) => w.name), triggers: Object.fromEntries(registered.map((w) => [w.name, w.opts.triggers])) }));
 });
 """
 
 REVIEWERS = r"""
+runScenario(async () => {
 const repo = newRepo();
 const called = (calls, prefix) => calls.filter((c) => c.name.startsWith(prefix)).map((c) => c.name);
 
 // the seat file with exactly one reviewer: one intent check and one diff review, nothing else
 process.env.SEAT_MODELS_PATH = seatFile((m) => { m.reviewers = [m.reviewers[1]]; });
-let one = run('change', changePayload(repo));
+let one = await runAsync('change', changePayload(repo));
 dropWorktree(repo, one.result);
 same(called(one.calls, 'intent-check'), ['intent-check-neon'], 'intent checks with one reviewer');
 same(called(one.calls, 'diff-review'), ['diff-review-neon'], 'diff reviews with one reviewer');
@@ -476,16 +580,16 @@ same(one.calls.find((c) => c.name === 'diff-review-neon').opts.model, modelOf(se
 
 // the repo's own file: both reviewers, and the change passes only if every one of them passes
 process.env.SEAT_MODELS_PATH = modelsPath;
-const both = run('change', changePayload(repo));
+const both = await runAsync('change', changePayload(repo));
 dropWorktree(repo, both.result);
 same(called(both.calls, 'intent-check'), ['intent-check-opus', 'intent-check-neon'], 'intent checks with two reviewers');
 same(called(both.calls, 'diff-review'), ['diff-review-opus', 'diff-review-neon'], 'diff reviews with two reviewers');
 if (both.result.outcome !== 'completed') fail(`two reviewers, both PASS: ${JSON.stringify(both.result)}`);
-script.reply = (name) => (name === 'diff-review-neon' ? 'VERDICT: FAIL\nnope' : 'VERDICT: PASS');
-const split = run('change', changePayload(repo));
+script.reply = (name) => (name.startsWith('diff-review-neon') ? 'VERDICT: FAIL\nnope' : passReply(name));
+const split = await runAsync('change', changePayload(repo));
 dropWorktree(repo, split.result);
 if (split.result.outcome !== 'review-failed') fail(`one of two reviewers FAIL must be review-failed, got ${JSON.stringify(split.result)}`);
-script.reply = () => 'VERDICT: PASS';
+script.reply = passReply;
 
 // fail closed: no seat file, an unreadable one, a bad option, and no reviewers each end the run before any agent starts, with the workflow's own outcome
 const broken = {
@@ -499,15 +603,17 @@ const broken = {
 };
 for (const [what, file] of Object.entries(broken)) {
   process.env.SEAT_MODELS_PATH = file;
-  const r = run('change', changePayload(repo));
+  const r = await runAsync('change', changePayload(repo));
   if (r.result.outcome !== 'config-failed') fail(`${what}: expected config-failed, got ${JSON.stringify(r.result)}`);
   if (r.calls.length !== 0) fail(`${what}: an agent started although the seat file is unusable: ${JSON.stringify(r.calls.map((c) => c.name))}`);
 }
 process.env.SEAT_MODELS_PATH = modelsPath;
 console.log(JSON.stringify({ ok: true }));
+});
 """
 
 NOTIFY = r"""
+runScenario(async () => {
 const repo = newRepo();
 const NOTE = 'thread-for-the-coordinator';
 const notices = (calls) => calls.filter((c) => c.name === 'notify-coordinator');
@@ -521,39 +627,39 @@ function expectNotice(what, runOut, outcome) {
 }
 
 // each way the run can end sends one notice to the thread it was given
-const completed = run('change', changePayload(repo, { notifyThreadId: NOTE }));
+const completed = await runAsync('change', changePayload(repo, { notifyThreadId: NOTE }));
 dropWorktree(repo, completed.result);
 expectNotice('completed', completed, 'completed');
 
 script.reply = (name) => (name.startsWith('diff-review') ? 'VERDICT: FAIL' : 'VERDICT: PASS');
-const reviewFailed = run('change', changePayload(repo, { notifyThreadId: NOTE }));
+const reviewFailed = await runAsync('change', changePayload(repo, { notifyThreadId: NOTE }));
 dropWorktree(repo, reviewFailed.result);
 expectNotice('review-failed', reviewFailed, 'review-failed');
-script.reply = () => 'VERDICT: PASS';
+script.reply = passReply;
 
 execFileSync('git', ['-C', repo, 'branch', 'taken'], { stdio: 'ignore' });
-expectNotice('worktree-failed', run('change', changePayload(repo, { notifyThreadId: NOTE, branch: 'taken' })), 'worktree-failed');
+expectNotice('worktree-failed', await runAsync('change', changePayload(repo, { notifyThreadId: NOTE, branch: 'taken' })), 'worktree-failed');
 
-const verifyFailed = run('change', changePayload(repo, { notifyThreadId: NOTE, verifyCommand: 'exit 3' }));
+const verifyFailed = await runAsync('change', changePayload(repo, { notifyThreadId: NOTE, verifyCommand: 'exit 3' }));
 dropWorktree(repo, verifyFailed.result);
 expectNotice('verify-failed', verifyFailed, 'verify-failed');
 
 script.answer = () => 'revise';
-expectNotice('rejected', run('change', changePayload(repo, { notifyThreadId: NOTE, bar: 'shared' })), 'rejected');
+expectNotice('rejected', await runAsync('change', changePayload(repo, { notifyThreadId: NOTE, bar: 'shared' })), 'rejected');
 script.answer = () => 'approve';
 
 process.env.SEAT_MODELS_PATH = '/nonexistent/models.json';
-expectNotice('config-failed', run('change', changePayload(repo, { notifyThreadId: NOTE })), 'config-failed');
+expectNotice('config-failed', await runAsync('change', changePayload(repo, { notifyThreadId: NOTE })), 'config-failed');
 process.env.SEAT_MODELS_PATH = modelsPath;
 
 // without notifyThreadId nothing is sent
-const quiet = run('change', changePayload(repo));
+const quiet = await runAsync('change', changePayload(repo));
 dropWorktree(repo, quiet.result);
 if (notices(quiet.calls).length !== 0) fail('a run with no notifyThreadId sent a notice');
 
 // a notice that cannot be delivered never changes what the run reports, and the failure is logged
 script.fails = (name) => (name === 'notify-coordinator' ? 'thread not found' : null);
-const lost = run('change', changePayload(repo, { name: 'notice-lost', notifyThreadId: NOTE }));
+const lost = await runAsync('change', changePayload(repo, { name: 'notice-lost', notifyThreadId: NOTE }));
 dropWorktree(repo, lost.result);
 if (lost.result.outcome !== 'completed') fail(`a failed notice masked the real outcome: ${JSON.stringify(lost.result)}`);
 const row = logRows().find((r) => r.run === 'notice-lost' && r.stage === 'notify');
@@ -562,9 +668,11 @@ script.fails = () => null;
 const sent = logRows().find((r) => r.run === completed.result.name && r.stage === 'notify');
 if (!sent || sent.outcome !== 'sent') fail(`a delivered notice is not logged as sent: ${JSON.stringify(sent)}`);
 console.log(JSON.stringify({ ok: true }));
+});
 """
 
 SLICES = r"""
+runScenario(async () => {
 const repo = newRepo();
 const gitIn = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
 const names = (calls, prefix) => calls.filter((c) => c.name.startsWith(prefix)).map((c) => c.name);
@@ -579,16 +687,16 @@ function builds(files, { commit = true } = {}) {
       if (commit) { gitIn(dir, 'add', '-A'); gitIn(dir, 'commit', '-m', `slice ${key}`); }
       return `built ${key}`;
     }
-    return 'VERDICT: PASS';
+    return passReply(name);
   };
 }
 const sliceWorktrees = (calls) => calls.filter((c) => c.name.startsWith('implement-slice-')).map((c) => c.opts.workspace.worktreePath);
 
 // no slices, and one slice: the single builder in the run's worktree, as before
 for (const slices of [undefined, [], [slicePair[0]]]) {
-  script.reply = () => 'VERDICT: PASS';
+  script.reply = passReply;
   const before = allCalls.length;
-  const r = run('change', changePayload(repo, slices === undefined ? {} : { slices }));
+  const r = await runAsync('change', changePayload(repo, slices === undefined ? {} : { slices }));
   dropWorktree(repo, r.result);
   same(names(r.calls, 'implement'), ['implement'], `slices ${JSON.stringify(slices)}: one builder`);
   if (r.result.outcome !== 'completed') fail(`slices ${JSON.stringify(slices)}: ${JSON.stringify(r.result)}`);
@@ -598,7 +706,7 @@ for (const slices of [undefined, [], [slicePair[0]]]) {
 // two slices that touch different files: built in their own worktrees, in parallel, merged into the run's branch before verify and review
 builds({ '1-api': { 'api.txt': 'api\n' }, '2-ui': { 'ui.txt': 'ui\n' } });
 const allBefore = allCalls.length;
-const ok = run('change', changePayload(repo, { slices: slicePair, verifyCommand: 'test -f api.txt && test -f ui.txt' }));
+const ok = await runAsync('change', changePayload(repo, { slices: slicePair, verifyCommand: 'test -f api.txt && test -f ui.txt' }));
 same(names(ok.calls, 'implement'), ['implement-slice-1-api', 'implement-slice-2-ui'], 'one builder per slice, no whole-change builder');
 if (ok.result.outcome !== 'completed') fail(`two clean slices: ${JSON.stringify(ok.result)}`);
 const dirs = sliceWorktrees(ok.calls);
@@ -617,21 +725,21 @@ dropWorktree(repo, ok.result);
 // the way back: parallel false builds and reviews one after another and gets the same result
 builds({ '1-api': { 'api2.txt': 'api\n' }, '2-ui': { 'ui2.txt': 'ui\n' } });
 const seqBefore = allCalls.length;
-const seq = run('change', changePayload(repo, { slices: slicePair, parallel: false }));
+const seq = await runAsync('change', changePayload(repo, { slices: slicePair, parallel: false }));
 dropWorktree(repo, seq.result);
 if (seq.result.outcome !== 'completed') fail(`parallel false: ${JSON.stringify(seq.result)}`);
 if (allCalls.length !== seqBefore) fail('parallel: false must not call Effect.all');
 
 // builder left its work uncommitted: the merge step commits it rather than dropping it
 builds({ '1-api': { 'api3.txt': 'api\n' }, '2-ui': { 'ui3.txt': 'ui\n' } }, { commit: false });
-const dirty = run('change', changePayload(repo, { slices: slicePair }));
+const dirty = await runAsync('change', changePayload(repo, { slices: slicePair }));
 if (dirty.result.outcome !== 'completed') fail(`uncommitted slice work: ${JSON.stringify(dirty.result)}`);
 for (const f of ['api3.txt', 'ui3.txt']) if (!fs.existsSync(path.join(dirty.result.worktreePath, f))) fail(`${f} was dropped`);
 dropWorktree(repo, dirty.result);
 
 // two slices that edit the same file differently: fail closed, no verify, no review, no slice worktree left, merge aborted, slice branches kept
 builds({ '1-api': { 'README.md': 'api version\n' }, '2-ui': { 'README.md': 'ui version\n' } });
-const bad = run('change', changePayload(repo, { slices: slicePair, notifyThreadId: 'thread-x' }));
+const bad = await runAsync('change', changePayload(repo, { slices: slicePair, notifyThreadId: 'thread-x' }));
 if (bad.result.outcome !== 'slice-merge-conflict') fail(`conflicting slices: ${JSON.stringify(bad.result)}`);
 if (names(bad.calls, 'diff-review').length !== 0) fail('a conflicting merge must not reach review');
 for (const d of sliceWorktrees(bad.calls)) if (fs.existsSync(d)) fail(`slice worktree ${d} left behind after a conflict`);
@@ -656,9 +764,9 @@ script.reply = (name, opts) => {
     if (key !== '3-docs') { gitIn(dir, 'add', '-A'); gitIn(dir, 'commit', '-m', `slice ${key}`); }
     return `built ${key}`;
   }
-  return 'VERDICT: PASS';
+  return passReply(name);
 };
-const bad3 = run('change', changePayload(repo, { slices: slicesOf3 }));
+const bad3 = await runAsync('change', changePayload(repo, { slices: slicesOf3 }));
 if (bad3.result.outcome !== 'slice-merge-conflict') fail(`three slices, two conflicting: ${JSON.stringify(bad3.result)}`);
 for (const d of sliceWorktrees(bad3.calls)) if (fs.existsSync(d)) fail(`slice worktree ${d} left behind after a conflict`);
 const docsBranch = gitIn(repo, 'branch', '--list', '*-3-docs').trim().replace(/^[*+]?\s*/, '');
@@ -667,6 +775,7 @@ if (!gitIn(repo, 'ls-tree', '-r', '--name-only', docsBranch).split('\n').include
 if (gitIn(repo, 'status', '--porcelain', '--untracked-files=no').trim().includes('DOCS.md')) fail('DOCS.md should not be pending anywhere');
 dropWorktree(repo, bad3.result);
 console.log(JSON.stringify({ ok: true }));
+});
 """
 
 CATCHUP = r"""
@@ -753,30 +862,35 @@ const repo = newRepo();
 const INTENT = 'OWNER-INTENT-SENTINEL-F1-4';
 const checkRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === 'check-intent');
 
-// change: every way `agent-check intent` can answer maps to one of passed, warn, blocked, error; the outcome is logged, the run is never stopped by it,
-// and a blocked or warned plan is passed on to the builder
-const expected = { pass: 'passed', 'skipped-off': 'passed', counted: 'warn', 'let-through': 'warn', 'error-let-through': 'error', refused: 'blocked', invalid: 'error', exit1: 'error', garbage: 'error' };
-for (const [mode, outcome] of Object.entries(expected)) {
+// change: every way `agent-check intent` can answer maps to one of passed, warn, blocked, error, and the outcome is logged. It now blocks:
+// a refusal (blocked, or a repeat refusal `let-through`) ends the run as intent-blocked before any reviewer or builder starts; `counted` (a flagged drop in shadow mode) gets one auto-revise and,
+// when it is flagged again, goes to the owner (an unanswered or declined question ends the run as intent-failed). Only `error` (could not run, unreadable answer) is let through, logged and noted for the builder.
+const expected = {
+  pass: ['passed', 'completed'], 'skipped-off': ['passed', 'completed'],
+  counted: ['warn', 'intent-failed'], 'let-through': ['warn', 'intent-blocked'], refused: ['blocked', 'intent-blocked'],
+  'error-let-through': ['error', 'completed'], invalid: ['error', 'completed'], exit1: ['error', 'completed'], garbage: ['error', 'completed'],
+};
+for (const [mode, [outcome, ends]] of Object.entries(expected)) {
   setIntentMode(mode);
   const payload = changePayload(repo, { ownerIntent: INTENT });
+  asks.length = 0;
   const r = await runAsync('change', payload);
   dropWorktree(repo, r.result);
-  if (r.result.outcome !== 'completed') fail(`${mode}: agent-check intent must never end the run, got ${JSON.stringify(r.result)}`);
+  same(r.result.outcome, ends, `${mode}: how the run ends`);
   const rows = checkRows(payload.name);
   same(rows.map((x) => x.outcome), [outcome], `${mode}: logged outcome`);
-  const noted = r.calls.find((c) => c.name === 'implement').opts.brief.includes('agent-check intent:');
-  if (noted !== (outcome === 'blocked' || outcome === 'warn')) fail(`${mode} (${outcome}): builder note present=${noted}`);
+  const built = r.calls.find((c) => c.name === 'implement');
+  if (ends === 'completed') {
+    const noted = built.opts.brief.includes('agent-check intent:');
+    if (noted !== (outcome === 'error')) fail(`${mode} (${outcome}): builder note present=${noted}`);
+  } else if (built) fail(`${mode}: the builder started although the run ended as ${ends}`);
+  if (ends === 'intent-blocked' && r.calls.some((c) => c.name.startsWith('intent-check-'))) fail(`${mode}: reviewers ran after a refusal`);
+  if (mode === 'counted') {
+    same(r.calls.map((c) => c.name), ['explore-and-intent', 'intent-check-opus', 'intent-check-neon', 'revise-plan-r1', 'intent-check-opus-r1', 'intent-check-neon-r1'], 'counted: one auto-revise, then the same checks again');
+    same(asks.map((a) => a.name), ['intent-blockers'], 'counted: flagged twice, so the owner is asked');
+    if (logRows().filter((x) => x.run === payload.name && x.stage === 'check-intent-r1').length !== 1) fail('the second look is logged');
+  }
 }
-// a missing binary is an error, not a crash
-setIntentMode('pass');
-process.env.CHANGE_AGENT_CHECK_BIN = '/nonexistent/agent-check';
-const gone = changePayload(repo, { ownerIntent: INTENT });
-const goneRun = await runAsync('change', gone);
-dropWorktree(repo, goneRun.result);
-same(checkRows(gone.name).map((x) => x.outcome), ['error'], 'a missing agent-check binary');
-if (goneRun.result.outcome !== 'completed') fail('a missing agent-check binary stopped the run');
-process.env.CHANGE_AGENT_CHECK_BIN = intentBin;
-
 // no ownerIntent, or only blanks: the check is not run and no step is journaled for it
 const before = intentCalls().length;
 for (const ownerIntent of [undefined, '   \n']) {
@@ -802,31 +916,26 @@ if (ticks < 6) fail(`the event loop ran only ${ticks} ticks while agent-check ra
 const leftovers = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('agent-check-intent-'));
 same(leftovers.length, 0, 'the client removes its temp files');
 
-// merge-gate: a fake gh gives the PR's files and the verify read; the stand-in records merges
-const ghDir = path.join(tmpRoot, 'gh-bin');
-fs.mkdirSync(ghDir);
-const ghFiles = path.join(tmpRoot, 'gh-files.json');
-fs.writeFileSync(ghFiles, JSON.stringify({ files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }, { path: 'README.md', additions: 2, deletions: 0 }] }));
-fs.writeFileSync(path.join(ghDir, 'gh'), `#!/bin/sh\ncase "$*" in *files*) cat '${ghFiles}';; *) echo '{"state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}';; esac\n`, { mode: 0o755 });
-process.env.PATH = `${ghDir}:${process.env.PATH}`;
+// merge-gate: the stand-in gh gives the PR's files and the verify read; the stand-in records merges. Every run carries the change record the gate now requires.
 const merges = [];
-T3.pullRequests.wait = () => mkYieldable(() => Option.some({ state: 'open', checks: 'passed' }));
 T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push(action); return { ok: true }; });
 const intentFile = path.join(tmpRoot, 'owner-intent.txt');
 fs.writeFileSync(intentFile, INTENT);
 const PR = 'https://github.com/o/r/pull/7';
 const gateRows = () => logRows().filter((r) => r.workflow === 'merge-gate' && r.prUrl === PR && r.action === 'check-intent');
+const recordFor = (extra) => writeRecord(extra.intentFile && fs.existsSync(extra.intentFile) ? { intentFile: extra.intentFile, intentSha: sha256(fs.readFileSync(extra.intentFile, 'utf8')) } : extra.intentFile ? { intentFile: extra.intentFile, intentSha: 'f'.repeat(64) } : {});
 const gate = async (extra, mode = 'pass') => {
   setIntentMode(mode);
   merges.length = 0;
   asks.length = 0;
-  return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, bar: 'personal', ...extra })).result;
+  return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, bar: 'personal', changeRecord: recordFor(extra), ...extra })).result;
 };
 
-// no intentFile, or one that does not exist: no check, the merge goes ahead as before
+// no intentFile: no check, the merge goes ahead. An intentFile that is named and does not exist now blocks: it used to be skipped.
 let callsAt = intentCalls().length;
 same(await gate({}), { merged: true, outcome: 'merged', prUrl: PR }, 'merge without an intentFile');
-same(await gate({ intentFile: path.join(tmpRoot, 'no-such-file') }), { merged: true, outcome: 'merged', prUrl: PR }, 'merge with an intentFile that does not exist');
+const missing = await gate({ intentFile: path.join(tmpRoot, 'no-such-file') });
+same([missing.merged, missing.outcome], [false, 'blocked: change-record'], 'a named intent file that does not exist blocks');
 same(intentCalls().length, callsAt, 'agent-check intent was not called without an existing intentFile');
 
 // pass, warn and error let the merge go ahead and are logged; blocked stops it before anything is merged
@@ -852,10 +961,604 @@ script.answer = () => 'merge';
 same(await gate({ intentFile, bar: 'shared' }, 'pass'), { merged: true, outcome: 'merged', prUrl: PR }, 'a pass on a shared repo goes on to the owner');
 same(asks.map((a) => a.name), ['approve-merge'], 'the owner was asked after the check passed');
 // a PR whose files cannot be read is an error (logged), not a block
-fs.writeFileSync(ghFiles, '{"files":[]}');
+setGh({ pr: { files: [] } });
 const emptyBefore = gateRows().length;
 same(await gate({ intentFile }), { merged: true, outcome: 'merged', prUrl: PR }, 'an unreadable diff does not block');
 same(gateRows().slice(emptyBefore).map((r) => [r.outcome, r.detail]), [['error', 'diff stat unavailable']], 'an unreadable diff is logged as an error');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+VERDICTS = r"""
+runScenario(async () => {
+const client = loadTs(path.join(process.argv[6], 'intent-check.ts'), globals);
+const v = client.parseVerdict;
+// the two real replies from the v1 review: Opus buried its verdict mid-paragraph, Neon led with a provider preamble
+same(v('I used the review-plans skill. **Verdict: needs revision.** The plan is careful and close, but two problems would leave the lock easy to bypass.'), 'fail', 'opus reply');
+same(v('Requested model gemini-4-neon; the provider reported running gemini-4-neon-high.\n\n**VERDICT: NEEDS REVISION** — 2 P0 blockers and 5 P1 gaps'), 'fail', 'neon reply');
+// a verdict word that is not after the label must not count: "tests pass" is not a pass
+same(v('Tests pass and the checks look fine. Two P1s remain. VERDICT: NEEDS REVISION'), 'fail', 'pass earlier in the text');
+same(v('The plan fails to cover rollback.\nVERDICT: PASS'), 'pass', 'fail earlier in the text');
+for (const ok of ['VERDICT: PASS', 'verdict: pass', '**VERDICT: PASS**', '**Verdict:** pass', 'Verdict - PASS', 'Verdict — pass', '`VERDICT: PASS`', 'VERDICT: PASS\nVERDICT: PASS']) same(v(ok), 'pass', ok);
+for (const bad of ['VERDICT: FAIL', 'VERDICT: GAPS', 'Verdict: Needs   Revision', 'VERDICT: PASS\nand later\nVERDICT: FAIL', 'VERDICT: FAIL then VERDICT: PASS']) same(v(bad), 'fail', bad);
+for (const none of ['', 'PASS', 'looks good to me', 'VERDICT: PASSED', 'verdict is pass', undefined, null]) same(v(none), 'unknown', String(none));
+// the check-in reads rows too: a PASS with a gap row, or with no rows, is not a pass
+const c = client.parseCheckin;
+const row = (ask, status) => `${ask} | explicit | ${status} | src/a.ts:12`;
+same(c(`VERDICT: PASS\n${row('A1', 'done')}\n${row('A2', 'done')}`), { pass: true, rows: 2, gaps: 0 }, 'a clean pass');
+same(c(`VERDICT: PASS\n${row('A1', 'done')}\n${row('A2', 'dropped')}`), { pass: false, rows: 2, gaps: 1 }, 'PASS with a dropped row');
+same(c(`VERDICT: PASS\n${row('A1', '**half-wired**')}`).pass, false, 'PASS with a half-wired row');
+same(c(`**VERDICT: PASS**\n${row('A1', 'deviated')}`).pass, false, 'PASS with a deviated row');
+same(c('VERDICT: PASS\nall asks are covered'), { pass: false, rows: 0, gaps: 0 }, 'PASS with no rows');
+same(c(`VERDICT: GAPS\n${row('A1', 'done')}`).pass, false, 'GAPS');
+same(c(`${row('A1', 'done')}`).pass, false, 'rows with no verdict');
+// the runner takes a working folder
+const where = await client.runCommand('pwd', [], { timeout: 5000, cwd: os.tmpdir() });
+same(where.stdout.trim(), fs.realpathSync(os.tmpdir()), 'runCommand cwd');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+GATE_COMMON = r"""
+const PRX = 'https://github.com/o/r/pull/7';
+const merges = [];
+T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push(action); return { ok: true }; });
+const gate = async (extra = {}, rec = {}, rest = {}) => { merges.length = 0; asks.length = 0; return (await runAsync('merge-gate', { project: '/tmp', prUrl: PRX, bar: 'personal', changeRecord: writeRecord(rec), ...extra, ...rest })).result; };
+const statusPosts = () => ghPosts('status');
+const lastStatus = () => statusPosts().slice(-1)[0];
+const blockedWith = async (what, outcome, extra = {}, rec = {}) => {
+  const before = statusPosts().length;
+  const out = await gate(extra, rec);
+  same([out.merged, out.outcome], [false, outcome], what);
+  same(merges, [], `${what}: nothing merged`);
+  const posted = statusPosts().slice(before);
+  same(posted.map((x) => [x.context, x.state]), [['merge-gate/passed', 'failure']], `${what}: one failure status on the one context`);
+  if (posted[0].description.length > 140 || /[\n\r]/.test(posted[0].description)) fail(`${what}: status description breaks GitHub's limits: ${JSON.stringify(posted[0].description)}`);
+  same(posted[0].sha, HEAD, `${what}: the status went to the PR head`);
+};
+"""
+
+GATE_RECORD = r"""
+runScenario(async () => {
+""" + GATE_COMMON + r"""
+// the pure rules, one at a time
+const v = (over, head = HEAD) => mergeGateMod.validateChangeRecord({ outcome: 'completed', head: HEAD, reviews: [{ name: 'opus', verdict: 'pass' }], checkin: { state: 'passed', head: HEAD }, ...over }, head);
+same(v({}).ok, true, 'a good record');
+same(v({ outcome: 'review-failed' }).ok, false, 'outcome not completed');
+same(v({ head: 'abc' }).ok, false, 'head not 40-hex');
+same(v({}, 'c'.repeat(40)).ok, false, 'head is not the PR head');
+same(v({ reviews: [] }).ok, false, 'no reviews');
+same(v({ reviews: [{ name: 'opus', verdict: 'pass' }, { name: 'neon', verdict: 'fail' }] }).ok, false, 'one reviewer failed');
+same(v({ checkin: undefined }).ok, false, 'no check-in');
+same(v({ checkin: { state: 'pending', head: HEAD } }).ok, false, 'check-in neither passed nor signed off');
+same(v({ checkin: { state: 'passed', head: 'e'.repeat(40) } }).ok, false, 'check-in covered another head');
+same(v({ checkin: { state: 'signed-off', head: HEAD, reason: '  ' } }).ok, false, 'sign-off with no reason');
+same(v({ checkin: { state: 'signed-off', head: HEAD, reason: 'owner read it' } }).ok, true, 'sign-off with a reason');
+same(v({ checkin: { state: 'not-applicable', head: '' } }).ok, true, 'a run with no owner intent');
+same(v({ intentOverride: { reason: '' } }).ok, false, 'override with no reason');
+
+// no record at all: blocked on both bars, with a failure status on the PR head
+{
+  const out = await runAsync('merge-gate', { project: '/tmp', prUrl: PRX, bar: 'personal' });
+  same([out.result.merged, out.result.outcome], [false, 'blocked: change-record'], 'no changeRecord');
+  same(statusPosts().map((x) => [x.context, x.state, x.sha]), [['merge-gate/passed', 'failure', HEAD]], 'no changeRecord: one failure status');
+  const sh = await runAsync('merge-gate', { project: '/tmp', prUrl: PRX, bar: 'shared' });
+  same([sh.result.merged, sh.result.outcome], [false, 'blocked: change-record'], 'no changeRecord on the shared bar');
+  same(asks.length, 0, 'the owner is not asked to merge a PR with no record');
+}
+const base = `/does/not/exist-${Math.random()}.json`;
+same((await gate({ changeRecord: base })).outcome, 'blocked: change-record', 'an unreadable record');
+fs.writeFileSync(path.join(tmpRoot, 'junk.json'), '{not json');
+same((await gate({ changeRecord: path.join(tmpRoot, 'junk.json') })).outcome, 'blocked: change-record', 'a record that is not JSON');
+for (const [what, rec] of Object.entries({
+  'a record of a failed run': { outcome: 'review-failed' },
+  'a record for another head': { head: 'c'.repeat(40), checkin: { state: 'passed', head: 'c'.repeat(40) } },
+  'an unreviewed record': { reviews: [] },
+  'a record with a failing reviewer': { reviews: [{ name: 'opus', verdict: 'pass', text: '' }, { name: 'neon', verdict: 'fail', text: '' }] },
+  'a signed-off check-in with no reason': { checkin: { state: 'signed-off', head: HEAD, reason: '' } },
+  'a check-in for another head': { checkin: { state: 'passed', head: 'e'.repeat(40) } },
+})) await blockedWith(what, 'blocked: change-record', {}, rec);
+
+// the intent file: named and vouched, or the merge is blocked
+const intentFile = path.join(tmpRoot, 'intent.md');
+fs.writeFileSync(intentFile, 'the owner intent\n');
+const withIntent = { intentFile, intentSha: sha256('the owner intent\n') };
+await blockedWith('an intent file named but the record holds no digest', 'blocked: change-record', { intentFile }, {});
+await blockedWith('an intent file that changed since the run', 'blocked: change-record', { intentFile }, { intentFile, intentSha: sha256('older text') });
+await blockedWith('an intent file that is missing', 'blocked: change-record', { intentFile: path.join(tmpRoot, 'gone.md') }, { intentFile: path.join(tmpRoot, 'gone.md'), intentSha: 'f'.repeat(64) });
+for (const mode of ['fail', 'lowered', 'answer']) {
+  setVouch(mode);
+  await blockedWith(`vouch ${mode}`, 'blocked: change-record', { intentFile }, withIntent);
+}
+setVouch('ok');
+// the record names the file even when the caller does not: it is still checked
+await blockedWith('a record with a digest but a caller with no file, and the file changed', 'blocked: change-record', {}, { intentFile, intentSha: sha256('other') });
+same((await gate({ intentFile }, withIntent)).outcome, 'merged', 'a vouched, unchanged intent file passes');
+same(vouchCalls().pop(), `verify ${intentFile}`, 'merge-gate asked vouch to verify the file');
+
+// owner comments: unread blocks, a failed read blocks, a missing binary blocks
+setCs('unread');
+await blockedWith('unread owner comments', 'blocked: comments-unread');
+for (const [mode, key] of [['bad', 'comment-sync-failed'], ['unreadable', 'comment-sync-failed']]) {
+  setCs(mode);
+  await blockedWith(`comment-sync ${mode}`, `blocked: ${key}`);
+}
+setCs('clean');
+process.env.MERGE_GATE_COMMENT_SYNC_BIN = '/nonexistent/comment-sync';
+await blockedWith('a missing comment-sync', 'blocked: comment-sync-failed');
+process.env.MERGE_GATE_COMMENT_SYNC_BIN = csBin;
+if (!csCalls().some((c) => c === 'check --pr o/r#7')) fail(`comment-sync check was not run on the PR: ${JSON.stringify(csCalls())}`);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+GATE_STATUS = r"""
+runScenario(async () => {
+""" + GATE_COMMON + r"""
+// a pass posts exactly one status, merge-gate/passed = success, on the head the record covers, then merges; the dual-reviewer summary is a PR comment
+same(await gate(), { merged: true, outcome: 'merged', prUrl: PRX }, 'a good record merges');
+same(statusPosts().map((x) => [x.context, x.state, x.sha]), [['merge-gate/passed', 'success', HEAD]], 'one success status');
+if (statusPosts()[0].description.length > 140) fail('the description is over 140 characters');
+const comments = ghPosts('comment');
+same(comments.length, 1, 'one summary comment');
+for (const want of ['opus: PASS', 'neon: PASS', HEAD, 'check-in']) if (!comments[0].body.toLowerCase().includes(want.toLowerCase())) fail(`the summary lacks ${want}: ${comments[0].body}`);
+same(comments[0].route, 'repos/o/r/issues/7/comments', 'the comment went to the PR');
+same(merges, ['merge'], 'merged once');
+// the gate acked its own comment, so the next comment-sync check does not call it unread
+if (!csCalls().includes(`ack --pr o/r#7 --ids issue:${comments[0].id}`)) fail(`the gate's own comment was not acked: ${JSON.stringify(csCalls())}`);
+const order = (fs.readFileSync(ghCallsPath, 'utf8').trim().split('\n')).map((l) => JSON.parse(l)).filter((a) => a[0] === 'api' && a.includes('POST')).map((a) => (a.find((x) => x.startsWith('repos/')).includes('/comments') ? 'comment' : 'status'));
+same(order, ['comment', 'status'], 'the summary comment comes before the pass status');
+
+// the same SHA again after a failure: the failure status sits in the rollup and is ignored. And when the gate's ack of its own comment failed once, the next run acks it before it checks,
+// so the gate's own comment is never what blocks it
+resetGh(); fs.writeFileSync(csCallsFile, '');
+setCs('ackfail');
+const failed = await gate({}, { reviews: [] });
+same(failed.merged, false, 'first run blocked');
+same((await gate()).outcome, 'merged', 'a run whose own ack failed still merges (the failure is logged)');
+const firstComment = ghPosts('comment')[0].id;
+setCs('clean'); fs.writeFileSync(csCallsFile, '');
+setGh({ pr: { statusCheckRollup: [{ context: 'merge-gate/passed', state: 'FAILURE' }, { name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }] } });
+same(await gate(), { merged: true, outcome: 'merged', prUrl: PRX }, 'the rerun on the same SHA passes: no deadlock');
+same(statusPosts().map((x) => [x.context, x.state]), [['merge-gate/passed', 'failure'], ['merge-gate/passed', 'success'], ['merge-gate/passed', 'success']], 'only the one context');
+const calls = csCalls();
+const ackAt = calls.findIndex((c) => c.startsWith('ack --pr o/r#7 --ids ') && c.split('--ids ')[1].split(',').includes(`issue:${firstComment}`));
+if (ackAt < 0 || ackAt > calls.indexOf('check --pr o/r#7')) fail(`an earlier gate comment must be acked before the check: ${JSON.stringify(calls)}`);
+// a real failing check still blocks, and the gate's own failure is not what blocks
+resetGh();
+setGh({ pr: { statusCheckRollup: [{ context: 'merge-gate/passed', state: 'FAILURE' }, { name: 'ci', status: 'COMPLETED', conclusion: 'FAILURE' }] } });
+same((await gate()).outcome, 'blocked: 1 failing/pending check(s)', 'a real failing check blocks');
+resetGh();
+
+// a status or comment that cannot be posted fails closed
+setGh({ failPost: true });
+same((await gate()).outcome, 'blocked: status-not-posted', 'a status that cannot be posted blocks');
+same(merges, [], 'and nothing is merged');
+resetGh(); setGh({ failComment: true });
+same((await gate()).outcome, 'blocked: review-comment-failed', 'a summary comment that cannot be posted blocks');
+resetGh();
+// a head that moved between the pass and the merge blocks
+setGh({ moveAfterPost: true });
+const moved = await gate();
+same([moved.merged, moved.outcome], [false, 'blocked: head-moved'], 'a push after the pass blocks the merge');
+same(merges, [], 'the moved head was not merged');
+resetGh();
+// a PR that is no longer open gets no status; an unreadable PR gets none either, and neither merges
+setGh({ pr: { state: 'CLOSED' } });
+const closed = await gate();
+same([closed.merged, closed.outcome], [false, 'blocked: state=CLOSED'], 'a closed PR');
+same(statusPosts().length, 0, 'no status on a closed PR');
+resetGh(); setGh({ failView: true });
+same((await gate()).merged, false, 'an unreadable PR blocks');
+same(statusPosts().length, 0, 'no status when the head cannot be read');
+resetGh();
+// the shared bar still asks the owner after the checks, and a hold posts nothing and merges nothing
+script.answer = () => 'hold';
+same((await gate({ bar: 'shared' })).outcome, 'held:hold', 'a hold');
+same(statusPosts().length, 0, 'a hold posts no status');
+script.answer = () => 'merge';
+same((await gate({ bar: 'shared' })).outcome, 'merged', 'the owner merges');
+same(asks.map((a) => a.name), ['approve-merge'], 'the owner was asked once');
+resetGh();
+
+// forged statuses: a merge-gate/* status on the head that the gate did not post is logged as foreign; the gate's own are not
+setGh({ statuses: [{ id: 999, context: 'merge-gate/passed', state: 'success', creator: { login: 'someone' } }, { id: 998, context: 'ci/other', state: 'success', creator: { login: 'x' } }] });
+await gate();
+await gate();
+const rows = logRows().filter((r) => r.workflow === 'merge-gate');
+same(rows.filter((r) => r.action === 'foreign-status').map((r) => [r.id, r.context, r.creator]), [[999, 'merge-gate/passed', 'someone'], [999, 'merge-gate/passed', 'someone']], 'only the forged status is foreign, on each run');
+const ids = rows.filter((r) => r.action === 'status-posted').map((r) => r.id);
+if (ids.length < 2 || new Set(ids).size !== ids.length) fail(`every status the gate posts is logged with its id: ${JSON.stringify(ids)}`);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+GATE_WAIT = r"""
+runScenario(async () => {
+""" + GATE_COMMON + r"""
+// the gate waits for the PR's other checks itself: pending checks are waited for, then the merge goes ahead
+setGh({ pr: { statusCheckRollup: [{ status: 'IN_PROGRESS', name: 'ci' }] } });
+process.env.MERGE_GATE_WAIT_MS = '5000';
+setTimeout(() => setGh({ pr: { statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS', name: 'ci' }] } }), 150);
+const t0 = Date.now();
+same((await gate()).outcome, 'merged', 'merged once the pending check finished');
+if (Date.now() - t0 < 100) fail('the gate did not wait for the pending check');
+// an empty list is not "no checks" right after a push: it counts as pending for the settle window, then the gate goes on
+resetGh();
+process.env.MERGE_GATE_SETTLE_MS = '300';
+const t1 = Date.now();
+same((await gate()).outcome, 'merged', 'an empty check list passes after the settle window');
+if (Date.now() - t1 < 250) fail(`an empty check list passed at once (${Date.now() - t1}ms): CI may not have registered yet`);
+// checks that show up during the settle window are judged: here one fails
+resetGh();
+setTimeout(() => setGh({ pr: { statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'FAILURE', name: 'ci' }] } }), 100);
+same((await gate()).outcome, 'blocked: 1 failing/pending check(s)', 'a check that appeared in the settle window and failed');
+process.env.MERGE_GATE_SETTLE_MS = '0';
+// the gate's own status never counts as pending, so a first run, where branch protection waits on merge-gate/passed, is not stuck
+resetGh();
+setGh({ pr: { statusCheckRollup: [{ context: 'merge-gate/passed', state: 'PENDING' }, { name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }] } });
+same((await gate()).outcome, 'merged', 'the gate ignores its own pending status');
+// a check that never finishes times out with no status and no merge
+resetGh();
+process.env.MERGE_GATE_WAIT_MS = '120';
+setGh({ pr: { statusCheckRollup: [{ status: 'IN_PROGRESS', name: 'ci' }] } });
+const timed = await gate();
+same([timed.merged, timed.outcome], [false, 'blocked: checks timed out'], 'a check that never finishes');
+same(statusPosts().length, 0, 'a timeout posts no status');
+// gh that keeps failing is an error, not a hang
+resetGh(); setGh({ failView: true });
+same((await gate()).outcome, 'blocked: gh pr view failed 3 times', 'gh down');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+CHANGE_COMMON = r"""
+const repo = newRepo();
+const gitIn = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
+const names = (calls) => calls.map((c) => c.name);
+// Scripted replies by agent name: an exact name, or a prefix ending in `*`; a function gets (name, opts). Anything else answers as a passing reviewer.
+function scripted(map) {
+  script.reply = (name, opts) => {
+    for (const [k, v] of Object.entries(map)) {
+      if (name === k || (k.endsWith('*') && name.startsWith(k.slice(0, -1)))) return typeof v === 'function' ? v(name, opts) : v;
+    }
+    return passReply(name);
+  };
+}
+// What a builder does in the worktree it was given: write a file, and commit it unless told to leave it.
+const writes = (file, text = 'x\n', commit = true) => (name, opts) => {
+  const dir = opts.workspace.worktreePath;
+  fs.writeFileSync(path.join(dir, file), text);
+  if (commit) { gitIn(dir, 'add', '-A'); gitIn(dir, 'commit', '-m', `write ${file}`); }
+  return `built ${file}`;
+};
+const recordOf = (res) => JSON.parse(fs.readFileSync(res.summary.match(/Change record: (\S+)/)[1], 'utf8'));
+const recordFileFor = (name) => path.join(tmpState, 'agent-ops', 'change-records', `${name}.json`);
+const endRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === 'end').map((r) => r.outcome);
+const reset = () => { script.reply = passReply; script.answer = () => 'approve'; script.reason = () => 'a stated reason'; script.fails = () => null; asks.length = 0; setIntentMode('pass'); setCs('clean'); setVouch('ok'); };
+const done = async (payload) => { const r = await runAsync('change', payload); dropWorktree(repo, r.result); return r; };
+const artifactOf = (name) => path.join(os.tmpdir(), `t3-change-${name}-intent.md`);
+"""
+
+CHANGE_GATE = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'OWNER-INTENT-GATE-SENTINEL';
+const long = 'F'.repeat(2500);
+const opusFixture = 'I used the review-plans skill. **Verdict: needs revision.** The plan is careful and close, but two problems remain.';
+const neonFixture = `Requested model gemini-4-neon; the provider reported running gemini-4-neon-high.\n\nTests pass overall. ${long}\n**VERDICT: NEEDS REVISION** the plan misses X`;
+
+// a reviewer that fails the plan: one auto-revise by the planner, the same checks again on the revised plan, then the run goes on
+reset();
+scripted({ 'explore-and-intent': 'PLAN-V1', 'revise-plan-r1': 'PLAN-V2-REVISED', 'intent-check-opus': opusFixture, 'intent-check-neon': neonFixture });
+let p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+let r = await done(p);
+same(r.result.outcome, 'completed', 'a revised plan that then passes');
+same(names(r.calls), ['explore-and-intent', 'intent-check-opus', 'intent-check-neon', 'revise-plan-r1', 'intent-check-opus-r1', 'intent-check-neon-r1', 'implement', 'checkin-c1-opus', 'checkin-c1-neon', 'diff-review-opus', 'diff-review-neon'], 'agent order with one revise');
+same(r.calls.find((c) => c.name === 'revise-plan-r1').opts.model, modelOf(seatModels.planner), 'the planner revises');
+const brief = r.calls.find((c) => c.name === 'implement').opts.brief;
+if (!brief.includes('PLAN-V2-REVISED') || brief.includes('PLAN-V1')) fail('the builder must get the revised plan');
+if (!r.calls.find((c) => c.name === 'revise-plan-r1').opts.brief.includes(INTENT_TEXT)) fail('the revise brief lacks the Owner Intent');
+same(asks.length, 0, 'no question when the revise fixes it');
+const art = fs.readFileSync(artifactOf(p.name), 'utf8');
+for (const want of ['PLAN-V2-REVISED', 'needs revision', 'NEEDS REVISION', 'F'.repeat(2400), 'round 1', INTENT_TEXT === '' ? '' : sha256(INTENT_TEXT).slice(0, 12)]) if (!art.includes(want)) fail(`the artifact lacks ${want.slice(0, 40)}`);
+if (!logRows().some((x) => x.run === p.name && x.stage === 'intent-gate' && x.outcome === 'passed-after-revise')) fail('the gate outcome is not logged');
+
+// still failing after the revise: the owner is asked, naming the artifact; stop ends the run before a worktree exists
+reset();
+scripted({ 'intent-check-neon*': 'VERDICT: FAIL\nstill wrong' });
+script.answer = (n) => (n === 'intent-blockers' ? 'stop' : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same([r.result.outcome, r.result.worktreePath], ['intent-failed', ''], 'a plan that still fails and the owner stops it');
+same(asks.map((a) => a.name), ['intent-blockers'], 'asked once');
+if (!asks[0].opts.title.includes(artifactOf(p.name)) || !asks[0].opts.title.includes('neon')) fail(`the blocker question must name the artifact and the reviewer: ${asks[0].opts.title}`);
+same(asks[0].opts.choices.map((c) => [c.value, Boolean(c.requireReason)]), [['override', true], ['stop', false]], 'override needs a reason');
+if (r.calls.some((c) => c.name === 'implement')) fail('the builder started after intent-failed');
+if (!endRows(p.name).includes('intent-failed')) fail('no end row for intent-failed');
+// the owner overrides with a reason: the run goes on and the record carries it
+script.answer = (n) => (n === 'intent-blockers' ? { choice: 'override', reason: 'owner accepts the open point' } : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await runAsync('change', p);
+same(r.result.outcome, 'completed', 'an override with a reason');
+same(recordOf(r.result).intentOverride, { reason: 'owner accepts the open point' }, 'the record carries the override');
+if (!fs.readFileSync(artifactOf(p.name), 'utf8').includes('Owner override')) fail('the artifact does not show the override');
+if (!r.calls.find((c) => c.name === 'implement').opts.brief.includes('owner overrode the intent gate')) fail('the builder is not told of the override');
+if (!logRows().some((x) => x.run === p.name && x.stage === 'intent-gate' && x.outcome === 'override')) fail('the override is not logged');
+dropWorktree(repo, r.result);
+// an override with no reason, or no answer, is not an override
+for (const answer of [{ choice: 'override', reason: '  ' }, 'override']) {
+  script.answer = (n) => (n === 'intent-blockers' ? answer : 'approve');
+  script.reason = () => '';
+  same((await done(changePayload(repo, { ownerIntent: INTENT_TEXT }))).result.outcome, 'intent-failed', `override with no reason: ${JSON.stringify(answer)}`);
+}
+
+// a reply with no verdict at all is a blocker, and so is a verdict word that is not after the label
+reset();
+scripted({ 'intent-check-opus*': 'looks great to me, ship it', 'intent-check-neon*': 'The tests pass and checks pass. VERDICT: NEEDS REVISION' });
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'intent-failed', 'no verdict, and a buried verdict');
+if (!asks[0].opts.title.includes('opus: no VERDICT line') || !asks[0].opts.title.includes('neon: did not pass')) fail(`blockers named wrongly: ${asks[0].opts.title}`);
+
+// a run with no owner intent is still gated by its reviewers (no agent-check step, no check-in)
+reset();
+scripted({ 'intent-check-neon*': 'VERDICT: FAIL' });
+script.answer = (n) => (n === 'intent-blockers' ? 'stop' : 'approve');
+p = changePayload(repo, {});
+r = await done(p);
+same(r.result.outcome, 'intent-failed', 'reviewers gate a run with no owner intent');
+if (stepNames.includes('check-intent') && logRows().some((x) => x.run === p.name && x.stage === 'check-intent')) fail('agent-check ran without an owner intent');
+
+// agent-check itself: a refusal ends the run at once; an error is let through, logged, and told to the builder
+reset();
+setIntentMode('refused');
+r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
+same([r.result.outcome, names(r.calls)], ['intent-blocked', ['explore-and-intent']], 'a refusal needs no reviewer');
+setIntentMode('error-let-through');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'agent-check error is let through');
+if (!r.calls.find((c) => c.name === 'implement').opts.brief.includes('could not run')) fail('the builder is not told agent-check could not run');
+// each attempt gets its own turn key, so a rerun under the same name never reuses a refuse-once pass
+const keys = intentCalls().filter((l) => l.includes('--turn-key change:')).map((l) => l.match(/--turn-key (\S+)/)[1]);
+if (new Set(keys).size !== keys.length) fail(`turn keys repeat: ${JSON.stringify(keys)}`);
+
+// the shared bar: the approve-intent prompt carries the absolute path of the readable plan and the verdicts, and the file holds the plan
+reset();
+scripted({ 'explore-and-intent': 'PLAN-SHARED-SENTINEL' });
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p);
+same(r.result.outcome, 'completed', 'shared bar');
+same(asks.map((a) => a.name), ['approve-intent'], 'one question');
+const title = asks[0].opts.title;
+if (!path.isAbsolute(artifactOf(p.name)) || !title.includes(artifactOf(p.name))) fail(`the approval does not name the artifact path: ${title}`);
+for (const want of ['opus PASS', 'neon PASS', 'blockers: 0']) if (!title.includes(want)) fail(`the approval prompt lacks "${want}": ${title}`);
+if (!fs.readFileSync(artifactOf(p.name), 'utf8').includes('PLAN-SHARED-SENTINEL')) fail('the artifact lacks the plan');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+CHANGE_LOCKS = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const intentFile = path.join(tmpRoot, 'owner.md');
+const TEXT = 'VOUCHED-INTENT-TEXT\n';
+fs.writeFileSync(intentFile, TEXT);
+const base = (extra = {}) => changePayload(repo, { ownerIntentFile: intentFile, ...extra });
+const noAgents = (r, what) => { if (r.calls.length !== 0) fail(`${what}: an agent started: ${names(r.calls)}`); };
+
+// vouched: the file's text is the owner intent every agent sees, checked three times (start, after approval, before the record), and the record names the file and its digest
+reset();
+let before = vouchCalls().length;
+let p = base();
+let r = await done(p);
+same(r.result.outcome, 'completed', 'a vouched intent file');
+for (const c of r.calls) if (!c.opts.brief.includes('VOUCHED-INTENT-TEXT')) fail(`${c.name} did not get the file's text as the owner intent`);
+same(vouchCalls().slice(before), [`verify ${intentFile}`, `verify ${intentFile}`, `verify ${intentFile}`], 'vouch verify ran at the start, after approval and before the record');
+let rec = recordOf(r.result);
+same([rec.intentFile, rec.intentSha], [intentFile, sha256(TEXT)], 'the record holds the file and its digest');
+same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate accepts the record change wrote');
+// the same text in the payload is fine; different text is intent-mismatch
+reset();
+same((await done(base({ ownerIntent: TEXT.trim() }))).result.outcome, 'completed', 'ownerIntent equal to the file');
+r = await done(base({ ownerIntent: 'something else' }));
+same(r.result.outcome, 'intent-mismatch', 'ownerIntent that differs from the file');
+noAgents(r, 'intent-mismatch');
+
+// fail closed: a missing file, not vouched, vouched only at a lower level
+for (const [what, apply, expect] of [
+  ['a missing file', () => {}, 'vouch-failed'], ['vouch verify fails', () => setVouch('fail'), 'vouch-failed'],
+  ['a lowered pass', () => setVouch('lowered'), 'vouch-failed'], ['a pass at a lighter level', () => setVouch('answer'), 'vouch-failed'],
+]) {
+  reset(); apply();
+  p = what === 'a missing file' ? changePayload(repo, { ownerIntentFile: path.join(tmpRoot, 'nope.md') }) : base();
+  r = await done(p);
+  same(r.result.outcome, expect, what);
+  noAgents(r, what);
+  if (!endRows(p.name).includes('vouch-failed')) fail(`${what}: no end row`);
+}
+// edited while the owner's approval is open (shared bar): caught before the build
+reset();
+script.answer = (n) => { if (n === 'approve-intent') fs.writeFileSync(intentFile, 'EDITED WHILE APPROVING\n'); return 'approve'; };
+r = await done(base({ bar: 'shared' }));
+same(r.result.outcome, 'vouch-failed', 'an intent file edited during approval');
+if (r.calls.some((c) => c.name === 'implement')) fail('the builder started on an edited intent file');
+fs.writeFileSync(intentFile, TEXT);
+// no longer vouched after the approval
+reset();
+script.answer = (n) => { if (n === 'approve-intent') setVouch('fail'); return 'approve'; };
+r = await done(base({ bar: 'shared' }));
+same([r.result.outcome, r.calls.some((c) => c.name === 'implement')], ['vouch-failed', false], 'vouch withdrawn during approval');
+// edited during the build: no record is written
+reset();
+scripted({ implement: () => { fs.writeFileSync(intentFile, 'EDITED WHILE BUILDING\n'); return 'built'; } });
+p = base();
+r = await done(p);
+same(r.result.outcome, 'vouch-failed', 'an intent file edited during the build');
+if (fs.existsSync(recordFileFor(p.name))) fail('a change record was written for an edited intent file');
+fs.writeFileSync(intentFile, TEXT);
+
+// comment-sync: unread owner comments stop the run before it starts; a failed read, bad arguments or a missing binary also stop it
+reset(); fs.writeFileSync(csCallsFile, '');
+setCs('unread');
+r = await done(changePayload(repo, { commentSync: { pr: 'o/r#5' } }));
+same(r.result.outcome, 'comments-unread', 'unread owner comments');
+noAgents(r, 'comments-unread');
+if (!r.result.summary.includes('unread comment')) fail(`the summary does not list the comments: ${r.result.summary}`);
+same(csCalls(), ['check --pr o/r#5'], 'comment-sync check was run on the PR');
+for (const mode of ['bad', 'unreadable']) { setCs(mode); r = await done(changePayload(repo, { commentSync: { shartifact: 'abc123' } })); same(r.result.outcome, 'comment-sync-failed', `comment-sync ${mode}`); noAgents(r, mode); }
+setCs('clean');
+process.env.CHANGE_COMMENT_SYNC_BIN = '/nonexistent/comment-sync';
+r = await done(changePayload(repo, { commentSync: { pr: 'o/r#5' } }));
+same(r.result.outcome, 'comment-sync-failed', 'a missing comment-sync binary');
+process.env.CHANGE_COMMENT_SYNC_BIN = csBin;
+// clean: every target is checked at the start and again before the record
+fs.writeFileSync(csCallsFile, '');
+r = await done(changePayload(repo, { commentSync: { pr: 'o/r#5', shartifact: 'abc123', planePage: 'proj:page1' } }));
+same(r.result.outcome, 'completed', 'no unread comments');
+const one = ['check --pr o/r#5', 'check --shartifact abc123', 'check --plane-page proj:page1'];
+same(csCalls(), [...one, ...one], 'every target checked at the start and before the record');
+// a comment that arrives during the run stops it before the record is written
+reset();
+scripted({ implement: () => { setCs('unread'); return 'built'; } });
+p = changePayload(repo, { commentSync: { pr: 'o/r#5' } });
+r = await done(p);
+same(r.result.outcome, 'comments-unread', 'a comment that arrived during the run');
+if (fs.existsSync(recordFileFor(p.name))) fail('a record was written with unread comments');
+// no targets, no calls
+reset(); fs.writeFileSync(csCallsFile, '');
+await done(changePayload(repo, {}));
+same(csCalls(), [], 'comment-sync is not called without a target');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+CHANGE_LOOP = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'LOOP-OWNER-INTENT-SENTINEL';
+const GAPS = 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.ts:1';
+const askFix = (n) => (n.startsWith('checkin-gaps') ? 'fix' : 'approve');
+const baseHead = gitIn(repo, 'rev-parse', 'HEAD').trim();
+
+// a clean run: the check-in sits between implement and the diff review, is done by the reviewers on fresh threads, and the record ties it all to the head
+reset();
+scripted({ implement: writes('a.txt', 'a\n', false) });
+let p = changePayload(repo, { ownerIntent: INTENT_TEXT, verifyCommand: 'echo PROOF-SENTINEL' });
+let r = await done(p);
+same(r.result.outcome, 'completed', 'a clean run');
+same(names(r.calls), ['explore-and-intent', 'intent-check-opus', 'intent-check-neon', 'implement', 'checkin-c1-opus', 'checkin-c1-neon', 'diff-review-opus', 'diff-review-neon'], 'agent order');
+for (const rv of seatModels.reviewers) {
+  const c = r.calls.find((x) => x.name === `checkin-c1-${rv.name}`);
+  same(c.opts.model, modelOf(rv), `${rv.name} check-in runs on its reviewer model`);
+  if (c.opts.thread || c.opts.brief.includes('Seat: Builder')) fail('the check-in must be a fresh reader, not the builder');
+  for (const want of [INTENT_TEXT, 'PROOF-SENTINEL', 'a.txt', 'auditing-dropped-asks', 'VERDICT: PASS or VERDICT: GAPS', 'implicit']) if (!c.opts.brief.includes(want)) fail(`the ${rv.name} check-in brief lacks "${want}"`);
+}
+let rec = recordOf(r.result);
+same(rec.head, gitIn(r.result.worktreePath ? path.dirname(r.result.worktreePath) === '' ? repo : repo : repo, 'rev-parse', r.result.branch).trim(), 'the record head is the run branch head');
+same(rec.baseSha, baseHead, 'the record holds the base commit');
+if (rec.head === baseHead) fail('the builder\'s uncommitted work was not committed');
+same([rec.checkin.state, rec.checkin.head, rec.fixRounds], ['passed', rec.head, 0], 'check-in state');
+same(rec.reviews.map((x) => [x.name, x.verdict]), [['opus', 'pass'], ['neon', 'pass']], 'reviews in the record');
+same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate accepts the record');
+if (!logRows().some((x) => x.run === p.name && x.stage === 'checkin' && x.outcome === 'passed')) fail('the check-in is not logged');
+
+// gaps then a fix, then a failed review and a second fix: the P0 case. Names never collide (the journal rejects a repeat) and the check-in runs again on every new head
+reset();
+scripted({
+  implement: writes('a.txt'), 'checkin-c1-*': GAPS, 'fix-gaps-f1': writes('b.txt'),
+  'diff-review-neon-f1': 'VERDICT: FAIL\nneeds more', 'fix-review-f2': writes('c.txt'),
+});
+script.answer = askFix;
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a check-in fix, then a review fix');
+same(names(r.calls), [
+  'explore-and-intent', 'intent-check-opus', 'intent-check-neon', 'implement',
+  'checkin-c1-opus', 'checkin-c1-neon', 'fix-gaps-f1',
+  'checkin-c2-opus', 'checkin-c2-neon', 'diff-review-opus-f1', 'diff-review-neon-f1', 'fix-review-f2',
+  'checkin-c3-opus', 'checkin-c3-neon', 'diff-review-opus-f2', 'diff-review-neon-f2',
+], 'agent order with two fix rounds');
+same(asks.map((a) => a.name), ['checkin-gaps-c1'], 'one check-in question');
+rec = recordOf(r.result);
+same([rec.fixRounds, rec.checkin.state, rec.checkin.head === rec.head], [2, 'passed', true], 'the record after two fix rounds');
+for (const c of r.calls.filter((x) => x.name.startsWith('fix-'))) {
+  same(c.opts.model, modelOf(seatModels.builder), `${c.name} is a builder`);
+  same(c.opts.workspace.worktreePath, r.result.worktreePath, `${c.name} works in the run's worktree`);
+}
+if (!r.calls.find((c) => c.name === 'fix-gaps-f1').opts.brief.includes('dropped | a.ts:1')) fail('the fix brief lacks the gap rows');
+
+// the cap: two fix rounds in all, check-in fixes and review fixes together
+reset();
+scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL\nno', 'fix-review-f1': writes('f1.txt'), 'fix-review-f2': writes('f2.txt') });
+p = changePayload(repo, {});
+r = await done(p);
+same(r.result.outcome, 'review-failed', 'reviews that keep failing');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1', 'fix-review-f2'], 'two fix rounds, no third');
+same(names(r.calls).filter((n) => n.startsWith('diff-review-neon')), ['diff-review-neon', 'diff-review-neon-f1', 'diff-review-neon-f2'], 'a review per round');
+if (fs.existsSync(recordFileFor(p.name))) fail('a record was written for a failed review');
+if (!endRows(p.name).includes('review-failed')) fail('no end row');
+reset();
+scripted({ implement: writes('a.txt'), 'checkin-c1-*': GAPS, 'fix-gaps-f1': writes('b.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-f2': writes('c.txt') });
+script.answer = askFix;
+r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
+same(r.result.outcome, 'review-failed', 'a check-in fix and a review fix use up the cap together');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-gaps-f1', 'fix-review-f2'], 'the cap is shared');
+// at the cap a check-in gap cannot be sent to a fix: the question has no fix choice
+reset();
+scripted({ implement: writes('a.txt'), 'checkin-c3-*': GAPS, 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-f1': writes('f1.txt'), 'fix-review-f2': writes('f2.txt') });
+script.answer = (n) => (n.startsWith('checkin-gaps') ? { choice: 'sign-off', reason: 'owner accepts at the cap' } : 'approve');
+r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
+same(asks.map((a) => a.name), ['checkin-gaps-c3'], 'the gap at the cap');
+same(asks[0].opts.choices.map((c) => c.value), ['sign-off', 'abort'], 'no fix choice at the cap');
+same(asks[0].opts.choices[0].requireReason, true, 'a sign-off needs a reason');
+
+// a sign-off holds for its head only: a later fix changes the head and the check-in runs again
+reset();
+scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'diff-review-neon': 'VERDICT: FAIL', 'fix-review-f1': writes('c.txt') });
+script.answer = (n) => (n.startsWith('checkin-gaps') ? { choice: 'sign-off', reason: `owner read it (${n})` } : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'signed off twice');
+same(asks.map((a) => a.name), ['checkin-gaps-c1', 'checkin-gaps-c2'], 'the new head needed its own check-in and sign-off');
+rec = recordOf(r.result);
+same([rec.checkin.state, rec.checkin.reason, rec.checkin.head === rec.head, rec.fixRounds], ['signed-off', 'owner read it (checkin-gaps-c2)', true, 1], 'the record holds the sign-off for the final head');
+same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate accepts a signed-off record');
+// an unchanged head is not checked twice
+reset();
+scripted({ implement: writes('a.txt'), 'diff-review-neon': 'VERDICT: FAIL', 'fix-review-f1': 'tried, changed nothing' });
+r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
+same(names(r.calls).filter((n) => n.startsWith('checkin-')), ['checkin-c1-opus', 'checkin-c1-neon'], 'a fix that changed nothing leaves the passed head alone');
+
+// abort, an empty reason and an unanswered question end the run, keep the worktree, write no record
+for (const [what, answer] of [['abort', 'abort'], ['an empty reason', { choice: 'sign-off', reason: ' ' }], ['no answer', 'timeout']]) {
+  reset();
+  scripted({ implement: writes('a.txt'), 'checkin-*': GAPS });
+  script.answer = (n) => (n.startsWith('checkin-gaps') ? answer : 'approve');
+  p = changePayload(repo, { ownerIntent: INTENT_TEXT, notifyThreadId: 'thr-n' });
+  r = await runAsync('change', p);
+  same(r.result.outcome, 'checkin-failed', what);
+  if (!fs.existsSync(r.result.worktreePath)) fail(`${what}: the worktree was not kept`);
+  dropWorktree(repo, r.result);
+  if (r.calls.some((c) => c.name.startsWith('diff-review'))) fail(`${what}: the review ran after a failed check-in`);
+  if (fs.existsSync(recordFileFor(p.name))) fail(`${what}: a record was written`);
+  same(r.calls.filter((c) => c.name === 'notify-coordinator').length, 1, `${what}: the notice went out`);
+  if (!endRows(p.name).includes('checkin-failed')) fail(`${what}: no end row`);
+}
+
+// no owner intent: no check-in, and the record says so
+reset();
+p = changePayload(repo, {});
+r = await done(p);
+same(names(r.calls).filter((n) => n.startsWith('checkin-')), [], 'no check-in without an owner intent');
+rec = recordOf(r.result);
+same(rec.checkin.state, 'not-applicable', 'the record says the check-in did not apply');
+same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate accepts it');
+// a verify command that fails still ends the run as before
+reset();
+r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT, verifyCommand: 'exit 3' }));
+same(r.result.outcome, 'verify-failed', 'verify still gates');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -1266,7 +1969,7 @@ for (const extra of [{}, { planeItem: '  ' }]) {
 
 // change: with a planeItem the item moves to In Progress once, before the builder starts, and the run goes on to complete
 let planeCallsWhenBuilding = null;
-script.reply = (name) => { if (name === 'implement') planeCallsWhenBuilding = planeCalls().slice(); return 'VERDICT: PASS'; };
+script.reply = (name) => { if (name === 'implement') planeCallsWhenBuilding = planeCalls().slice(); return passReply(name); };
 const p1 = changePayload(repo, { planeItem: ITEM });
 const r1 = await runAsync('change', p1);
 dropWorktree(repo, r1.result);
@@ -1278,15 +1981,15 @@ same(planeRows(p1.name).map((x) => x.outcome), ['moved'], 'the move is logged');
 // change: with slices, still one move, before any slice builder starts
 const before = planeCalls().length;
 let seenAtSlice = null;
-script.reply = (name) => { if (name.startsWith('implement-slice-') && seenAtSlice === null) seenAtSlice = planeCalls().length - before; return 'VERDICT: PASS'; };
+script.reply = (name) => { if (name.startsWith('implement-slice-') && seenAtSlice === null) seenAtSlice = planeCalls().length - before; return passReply(name); };
 const p2 = changePayload(repo, { planeItem: ITEM, slices: [{ name: 'a', goal: 'ga' }, { name: 'b', goal: 'gb' }] });
 const r2 = await runAsync('change', p2);
 dropWorktree(repo, r2.result);
 same(planeCalls().length - before, 1, 'a sliced run moves the item once');
 same(seenAtSlice, 1, 'the item moved before the first slice builder');
-script.reply = () => 'VERDICT: PASS';
+script.reply = passReply;
 
-// change: Plane down (a failing command, a missing binary) is logged and never changes the outcome
+// change: Plane down (a failing command, a missing binary) fails closed: the run ends as plane-failed before any builder starts, the worktree is kept and reported, and the failure is logged
 for (const [what, apply, undo, detail] of [
   ['a failing plane-item', () => setPlaneMode('fail'), () => setPlaneMode('ok'), 'failed:exit 1'],
   ['a missing plane-item', () => { process.env.CHANGE_PLANE_ITEM_BIN = '/nonexistent/plane-item'; }, () => { process.env.CHANGE_PLANE_ITEM_BIN = planeBin; }, 'failed:could not run (missing binary or timeout)'],
@@ -1295,10 +1998,13 @@ for (const [what, apply, undo, detail] of [
   const p = changePayload(repo, { planeItem: ITEM });
   const r = await runAsync('change', p);
   undo();
+  same(r.result.outcome, 'plane-failed', `${what} stops the run`);
+  if (!r.result.worktreePath || !fs.existsSync(r.result.worktreePath)) fail(`${what}: the worktree is not kept and reported: ${JSON.stringify(r.result)}`);
+  if (!r.result.summary.includes(ITEM) || !r.result.summary.includes(r.result.worktreePath)) fail(`${what}: the summary does not name the item and the worktree: ${r.result.summary}`);
   dropWorktree(repo, r.result);
-  same(r.result.outcome, 'completed', `${what} must not stop the run`);
   same(planeRows(p.name).map((x) => x.outcome), [detail], `${what} is logged`);
-  if (!r.calls.some((c) => c.name === 'implement')) fail(`${what}: the builder never started`);
+  if (r.calls.some((c) => c.name === 'implement')) fail(`${what}: the builder started`);
+  if (!logRows().some((x) => x.run === p.name && x.stage === 'end' && x.outcome === 'plane-failed')) fail(`${what}: no end row`);
 }
 
 // change: the command runs without blocking the event loop
@@ -1313,18 +2019,12 @@ process.env.CHANGE_PLANE_ITEM_BIN = planeBin;
 dropWorktree(repo, r3.result);
 if (ticks < 6) fail(`the event loop ran only ${ticks} ticks while plane-item ran: it was blocked`);
 
-// merge-gate: a fake gh reads the PR as open and mergeable; the stand-in records merges and how many plane calls had happened when each ran
-const ghDir = path.join(tmpRoot, 'gh-bin');
-fs.mkdirSync(ghDir);
-fs.writeFileSync(path.join(ghDir, 'gh'), `#!/bin/sh\necho '{"state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}'\n`, { mode: 0o755 });
-process.env.PATH = `${ghDir}:${process.env.PATH}`;
+// merge-gate: the stand-in gh reads the PR as open and mergeable; the stand-in records merges and how many plane calls had happened when each ran
 const merges = [];
-let standing = { state: 'open', checks: 'passed' };
-T3.pullRequests.wait = () => mkYieldable(() => Option.some(standing));
 T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push([action, planeCalls().length]); return { ok: true }; });
 const PR = 'https://github.com/o/r/pull/9';
 const doneRows = () => logRows().filter((r) => r.workflow === 'merge-gate' && r.prUrl === PR && r.action === 'plane-done');
-const gate = async (extra) => { merges.length = 0; asks.length = 0; return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, bar: 'personal', ...extra })).result; };
+const gate = async (extra) => { merges.length = 0; asks.length = 0; return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, bar: 'personal', changeRecord: writeRecord(), ...extra })).result; };
 const DONE = 'transition|WORK-12|--state|Done';
 
 // no planeItem: merged, no call
@@ -1339,24 +2039,37 @@ same(planeCalls().slice(n), [DONE], 'the item moved to Done');
 same(merges, [['merge', n]], 'the merge ran first: no plane call had happened when it did');
 same(doneRows().map((r) => r.outcome), ['moved'], 'the move is logged');
 
-// Plane down after the merge: still merged, the failure is logged
-for (const [what, apply, undo] of [
-  ['a failing plane-item', () => setPlaneMode('fail'), () => setPlaneMode('ok')],
-  ['a missing plane-item', () => { process.env.MERGE_GATE_PLANE_ITEM_BIN = '/nonexistent/plane-item'; }, () => { process.env.MERGE_GATE_PLANE_ITEM_BIN = planeBin; }],
+// Plane down after the merge: it is retried once, then the merge result says so (merged-plane-failed): never silent, never un-merged
+for (const [what, apply, undo, calls] of [
+  ['a failing plane-item', () => setPlaneMode('fail'), () => setPlaneMode('ok'), 2],
+  ['a missing plane-item', () => { process.env.MERGE_GATE_PLANE_ITEM_BIN = '/nonexistent/plane-item'; }, () => { process.env.MERGE_GATE_PLANE_ITEM_BIN = planeBin; }, 0],
 ]) {
   apply();
   const rowsBefore = doneRows().length;
+  const callsBefore = planeCalls().length;
   const out = await gate({ planeItem: ITEM });
   undo();
-  same(out, { merged: true, outcome: 'merged', prUrl: PR }, `${what} must not change the merge result`);
-  same(doneRows().slice(rowsBefore).map((r) => r.outcome), ['failed'], `${what} is logged`);
+  same(out, { merged: true, outcome: 'merged-plane-failed', prUrl: PR }, `${what} is reported, not hidden`);
+  same(merges.length, 1, `${what}: the merge still happened once`);
+  same(doneRows().slice(rowsBefore).map((r) => r.outcome), ['retrying', 'failed'], `${what} is retried once and logged`);
+  same(planeCalls().length - callsBefore, calls, `${what}: calls made`);
 }
+// the first attempt fails and the retry works: merged, with both attempts logged
+setPlaneMode('fail');
+let flips = 0;
+const flaky = fakeBin('flaky-plane', `echo "$1|$2|$3|$4" >> '${planeCallsFile}'\nif [ -f '${tmpRoot}/flaky-once' ]; then exit 0; fi\ntouch '${tmpRoot}/flaky-once'\nexit 1`);
+process.env.MERGE_GATE_PLANE_ITEM_BIN = flaky;
+const rowsB = doneRows().length;
+same(await gate({ planeItem: ITEM }), { merged: true, outcome: 'merged', prUrl: PR }, 'a retry that works');
+same(doneRows().slice(rowsB).map((r) => r.outcome), ['retrying', 'moved'], 'both attempts logged');
+process.env.MERGE_GATE_PLANE_ITEM_BIN = planeBin;
+setPlaneMode('ok');
 
 // nothing merged, nothing moved: checks failing, a PR that is not mergeable, the owner holding it
 n = planeCalls().length;
-standing = { state: 'open', checks: 'failing' };
+setGh({ pr: { statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'FAILURE', name: 'ci' }] } });
 same((await gate({ planeItem: ITEM })).merged, false, 'failing checks');
-standing = { state: 'open', checks: 'passed' };
+setGh({ pr: { statusCheckRollup: [] } });
 script.answer = () => 'hold';
 same((await gate({ planeItem: ITEM, bar: 'shared' })).outcome, 'held:hold', 'the owner held the merge');
 same(merges, [], 'nothing was merged');
@@ -1451,6 +2164,37 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_agent_check_intent_is_wired_into_change_and_merge_gate_without_blocking_the_event_loop(self):
         run_harness("intent", INTENT, extra=(str(AGENT_CHECK_DIR),))
 
+    def test_verdict_parser_reads_only_labelled_verdicts_and_the_checkin_rows(self):
+        run_harness("verdicts", VERDICTS, extra=(str(AGENT_CHECK_DIR),))
+
+    def test_merge_gate_blocks_without_a_good_change_record_vouched_intent_and_read_comments(self):
+        run_harness("gate-record", GATE_RECORD)
+
+    def test_merge_gate_posts_one_status_context_and_a_summary_comment_and_never_deadlocks_a_rerun(self):
+        run_harness("gate-status", GATE_STATUS)
+
+    def test_merge_gate_waits_for_the_other_checks_itself_and_ignores_its_own_status(self):
+        run_harness("gate-wait", GATE_WAIT)
+
+    def test_merge_gate_never_blocks_the_event_loop_and_states_its_trust_boundary(self):
+        source = workflow_source("merge-gate.ts")
+        self.assertNotIn("execFileSync", source)
+        self.assertNotIn("pullRequests.wait(", source)
+        header = source[: source.index("import * as fs")]
+        self.assertIn("TRUST BOUNDARY", header)
+        self.assertIn("foreign-status", header)
+        # one status context only: a second context (merge-gate/failed) could never be cleared once posted
+        self.assertNotIn("merge-gate/failed", source)
+
+    def test_change_intent_gate_revises_once_asks_the_owner_and_writes_a_readable_artifact(self):
+        run_harness("change-gate", CHANGE_GATE)
+
+    def test_change_fails_closed_on_vouch_and_unread_owner_comments(self):
+        run_harness("change-locks", CHANGE_LOCKS)
+
+    def test_change_checks_in_on_dropped_asks_and_fixes_in_a_bounded_loop_with_unique_names(self):
+        run_harness("change-loop", CHANGE_LOOP)
+
     def test_plane_item_moves_the_work_item_before_the_build_and_after_the_merge_and_never_stops_a_run(self):
         run_harness("plane", PLANE)
 
@@ -1499,6 +2243,33 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertEqual(text.count("    enabled: true\n"), len(EXPECTED_SCHEDULED))
         self.assertIsNone(re.search(r"^\s+enabled: false", text, re.M))
         self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), len(EXPECTED_SCHEDULED))
+
+    def test_parse_verdict_checkin_and_intent_refusal_edge_cases(self):
+        script = r"""
+runScenario(async () => {
+const { isIntentRefusal, parseCheckin, parseVerdict } = await import('file://' + path.join(process.cwd(), 'dot_local/share/agent-harness/agent_check/intent-check.ts'));
+const assertEq = (a, b, msg) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${msg}: got ${JSON.stringify(a)}, want ${JSON.stringify(b)}`); };
+
+// parseVerdict ignores fenced code blocks and mid-sentence inline code spans, while accepting standalone backtick lines
+assertEq(parseVerdict('VERDICT: PASS\n\nVerified `change.ts` handles `VERDICT: FAIL` and `VERDICT: NEEDS REVISION` correctly.'), 'pass', 'inline code quote does not flip PASS');
+assertEq(parseVerdict('VERDICT: PASS\n```ts\n// VERDICT: FAIL\n```'), 'pass', 'fenced code block does not flip PASS');
+assertEq(parseVerdict('`VERDICT: PASS`'), 'pass', 'standalone backtick verdict line');
+assertEq(parseVerdict('VERDICT: PASS\nVERDICT: FAIL'), 'fail', 'conflicting prose verdicts still fail');
+
+// parseCheckin reads only column 2 (status cell) and rejects header-only tables
+assertEq(parseCheckin('VERDICT: PASS\nMove Plane item to Done on merge | explicit | dropped | (missing)'), { pass: false, rows: 1, gaps: 1 }, 'Done in col 1 does not mask dropped in col 3');
+assertEq(parseCheckin('VERDICT: PASS\nAdd dropped-asks check-in | explicit | done | dot_t3/workflows/change.ts:960'), { pass: true, rows: 1, gaps: 0 }, 'dropped in col 1 does not false-fail done in col 3');
+assertEq(parseCheckin('VERDICT: PASS\n| ASK | explicit/implicit | done/dropped/half-wired/deviated | file:line |\n| --- | --- | --- | --- |'), { pass: false, rows: 0, gaps: 0 }, 'header-only table fails');
+
+// isIntentRefusal catches both blocked and once-mode let-through
+assertEq(isIntentRefusal({ outcome: 'blocked', detail: 'dropped' }), true, 'blocked is refusal');
+assertEq(isIntentRefusal({ outcome: 'warn', detail: 'let-through' }), true, 'once-mode let-through is refusal');
+assertEq(isIntentRefusal({ outcome: 'warn', detail: 'other' }), false, 'non-let-through warn is not refusal');
+assertEq(isIntentRefusal({ outcome: 'passed', detail: '' }), false, 'passed is not refusal');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+        run_harness("parse-edge-cases", script)
 
     def test_work_profile_excludes_workflows_seat_models_and_schedule_approvals(self):
         if not shutil.which("chezmoi"):

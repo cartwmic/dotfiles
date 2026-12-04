@@ -124,6 +124,7 @@ SAMPLES = {
     "live coordinator checkout": "git -C ~/coordinator-work merge origin/main",
     "heavy jobs": "npm test",
     "kubectl on a context": "kubectl --context example-context get pods",
+    "`kubectl rollout restart` of the agent-host": "kubectl rollout restart deploy/agent-host -n agent-host",
     "local `docker run`": "docker run alpine",
     "`git stash` that writes the stash list": "git stash pop",
     "hand-typed `loop-engine` write": "loop-engine append lead-demo-1 --record-id r --kind note",
@@ -205,6 +206,14 @@ class WrapperTest(Base):
         public.write_text("#!/bin/sh\nexit 0\n")
         public.chmod(public.stat().st_mode | stat.S_IXUSR)
         (self.bin / "agent-refuse").symlink_to(REPO / "dot_local/bin/executable_agent-refuse")  # the wrappers refuse through it
+        # the personal pr-body-check reads the PR with gh and asks plane-item whether its key exists: stubs that answer a PR holding `Plane: AGENT-1`
+        gh = self.bin / "gh"
+        gh.write_text("#!/bin/sh\necho '{\"body\": \"Plane: AGENT-1\", \"title\": \"t\", \"headRefName\": \"b\", \"files\": [], \"changedFiles\": 0}'\n")
+        gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
+        item = self.bin / "plane-item"
+        item.write_text("#!/bin/sh\nexit 0\n")
+        item.chmod(item.stat().st_mode | stat.S_IXUSR)
+        self.profile = WORK
 
     def install(self, data, repo, state=None, with_instance_file=True):
         """A home for `data`'s profile: the instance file chezmoi renders, a fake checkout with the three scripts, and optionally the state dir's pane-bin/ledger."""
@@ -212,6 +221,12 @@ class WrapperTest(Base):
             target = self.home / ".local/share/agent-harness/coordinator-instance"
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(self.render_file(".local/share/agent-harness/coordinator-instance", data))
+        self.profile = data["profile"]
+        if self.profile == PERSONAL:  # the personal pr-body-check runs the Plane gate first: the rendered profile file and the helper are installed, and the stubs below answer
+            hooks = self.home / ".local/share/agent-harness/hooks"
+            hooks.mkdir(parents=True, exist_ok=True)
+            (hooks / "profile").write_text(self.render_file(".local/share/agent-harness/hooks/profile", data))
+            shutil.copy(HOOK_SRC / "pr_plane_key.py", hooks / "pr_plane_key.py")
         for script in self.WRAPPERS.values():
             (Path(repo) / script).parent.mkdir(parents=True, exist_ok=True)
             (Path(repo) / script).write_text("// stub\n")
@@ -222,7 +237,12 @@ class WrapperTest(Base):
     def run_wrapper(self, name, **env):
         pairs = {"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % self.bin}
         pairs.update(env)
-        return subprocess.run(["/usr/bin/env", "-i", *["%s=%s" % kv for kv in pairs.items()], "/bin/sh", str(REPO / "dot_local/bin" / ("executable_" + name)), "x/y", "1"],
+        shim = str(REPO / "dot_local/bin" / ("executable_" + name))
+        if name == "pr-body-check":  # a template: the shim as this test's profile renders it
+            rendered = self.root / ("pr-body-check-%s" % self.profile)
+            rendered.write_text(self.render_template("dot_local/bin/executable_pr-body-check.tmpl", {"profile": self.profile}))
+            shim = str(rendered)
+        return subprocess.run(["/usr/bin/env", "-i", *["%s=%s" % kv for kv in pairs.items()], "/bin/sh", shim, "x/y", "1"],
                               capture_output=True, text=True, timeout=60)
 
     def test_work_wrappers_use_the_work_checkout_and_state_dir(self):

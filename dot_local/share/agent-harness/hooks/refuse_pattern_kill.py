@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refuse `pkill` and `killall` in an agent's shell command, then run the thirteen checks of bash_rules.py (sleep-poll, heredoc, kube context, merge, PR body, issue body, local docker, heavy jobs in the agent host pod, git stash, git in the live coordinator checkout, credential config, a hand-typed Loop Engine write on a lead's or the coordinator's run, an apply of an untested dotfiles commit).
+"""Refuse `pkill` and `killall` in an agent's shell command, then run the fourteen checks of bash_rules.py (sleep-poll, heredoc, kube context, kubectl rollout restart of agent-host, merge, PR body, issue body, local docker, heavy jobs in the agent host pod, git stash, git in the live coordinator checkout, credential config, a hand-typed Loop Engine write on a lead's or the coordinator's run, an apply of an untested dotfiles commit).
 
 A pattern kill can hit another agent's jobs (three incidents in two days). This is the one classifier; the harness adapters call it:
   Claude Code  PreToolUse hook on Bash (and Monitor):  python3 refuse_pattern_kill.py        (reads the hook JSON on stdin)
