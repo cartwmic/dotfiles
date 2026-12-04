@@ -86,7 +86,9 @@ class ProfileMatrixTest(unittest.TestCase):
 
     def test_the_same_qmd_files_land_on_both_desktop_profiles(self):
         # Work is not a subset or a variant: the pin, the scripts and the skill are identical, only index.yml.tmpl renders differently.
-        pick = lambda m: sorted(p for p in m if "qmd" in p)
+        # The Linux-only systemd timer, its loader and its check script (personal Linux, docs/qmd.md "Linux timer") are the one intended difference.
+        linux_only = ("qmd-refresh.service", "qmd-refresh.timer", "qmd_refresh_systemd", "qmd_refresh_check")
+        pick = lambda m: sorted(p for p in m if "qmd" in p and not any(x in p for x in linux_only))
         self.assertEqual(pick(self.managed("personal")), pick(self.managed("axon-work-computer")))
 
     def test_the_neighbouring_personal_only_ignores_still_hold_on_work(self):

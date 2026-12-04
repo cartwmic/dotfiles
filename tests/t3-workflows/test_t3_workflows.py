@@ -2239,10 +2239,12 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_approvals_list_exactly_the_stewards_and_the_watchdog_all_enabled(self):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
-        self.assertEqual(sorted(names), sorted(EXPECTED_SCHEDULED))
-        self.assertEqual(text.count("    enabled: true\n"), len(EXPECTED_SCHEDULED))
+        self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, "qmd-refresh")))
+        self.assertEqual(text.count("    enabled: true\n"), len(EXPECTED_SCHEDULED) + 1)
         self.assertIsNone(re.search(r"^\s+enabled: false", text, re.M))
         self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), len(EXPECTED_SCHEDULED))
+        self.assertEqual(len(re.findall(r'^    approved_by: michael\n    approved_at: "\d{4}-\d\d-\d\d"$', text, re.M)), len(EXPECTED_SCHEDULED) + 1)
+        self.assertRegex(text, r"  qmd-refresh:\n    kind: systemd-timer\n")
 
     def test_parse_verdict_checkin_and_intent_refusal_edge_cases(self):
         script = r"""
