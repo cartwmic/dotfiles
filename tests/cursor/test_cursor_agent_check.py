@@ -4,7 +4,7 @@
 `afterAgentResponse` saves the reply, `stop` reads it and runs `agent-check stop`. The tests run the real relay as `python3 -I`, as the hook entry does, with a
 stub `agent-check` (AGENT_CHECK_BIN) that records its argv and stdin. The payload fields are the ones read from the installed cursor-agent bundle.
 
-    python3 -m unittest discover -s tests/cursor -p 'test_cursor_agent_check.py' -v
+    python3 tests/cursor/test_cursor_agent_check.py -v
 """
 from __future__ import annotations
 

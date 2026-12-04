@@ -789,6 +789,37 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(again.returncode, 0)
         self.assertEqual(self._action_logs()[-1]["outcome"], "let-through")
 
+    def test_engine_run_mode_reset_clears_the_saved_mode_and_logs_one_row_per_rule(self):
+        """The `engine` use case itself (the CLI test above goes through it too): it drops the saved and the legacy key and records the default."""
+        import sys
+
+        sys.path.insert(0, str(PKG.parent))
+        try:
+            from agent_check.adapters.storage import JsonlLogAdapter
+            from agent_check.usecases import engine
+        finally:
+            sys.path.pop(0)
+        state_dir = self.root / "engine-state"
+        adapter, CheckMode = self._state_adapter(state_dir)
+        adapter.set_mode("unlinked-report", CheckMode.OFF)
+        (state_dir / "modes.json").write_text(json.dumps({"vouch": "off", "unlinked-report": "off", "keep": "x"}))
+        log = JsonlLogAdapter(action_log=self.root / "engine-actions.jsonl", guard_log=self.root / "engine-guard.jsonl")
+        ids = iter("abcdefghij")
+        names = engine.run_mode_reset(
+            target="claim-check", state=adapter, log=log, now_utc=lambda: "2026-01-01T00:00:00+00:00", new_id=lambda: next(ids), session="s1"
+        )
+        self.assertEqual(names, ["claim-check"])
+        self.assertEqual(json.loads((state_dir / "modes.json").read_text()), {"unlinked-report": "off", "keep": "x"})
+        rows = [json.loads(line) for line in (self.root / "engine-actions.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["action"], r["rule"], r["outcome"], r["mode"], r["session"]) for r in rows], [("mode", "claim-check", "mode-reset", "always", "s1")])
+        everything = engine.run_mode_reset(
+            target="all", state=adapter, log=log, now_utc=lambda: "2026-01-01T00:00:01+00:00", new_id=lambda: next(ids), session=None
+        )
+        self.assertEqual(sorted(everything), sorted(self._all_rules()))
+        self.assertEqual(json.loads((state_dir / "modes.json").read_text()), {"keep": "x"})
+        with self.assertRaises(ValueError):
+            engine.run_mode_reset(target="nope", state=adapter, log=log, now_utc=lambda: "", new_id=lambda: "z", session=None)
+
     def test_modes_json_writes_are_atomic(self):
         from unittest import mock
 

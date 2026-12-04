@@ -5,7 +5,7 @@
 server list (`servers.json.tmpl`) and the fleet files, and the real `apply_harness_config.sh` writes Codex's config.toml, Cursor's mcp.json and
 Antigravity's mcp_config.json in a scratch HOME with a fake `op`.
 
-    python3 -m unittest discover -s tests/plane-page -p 'test_harness_plane.py' -v
+    python3 tests/plane-page/test_harness_plane.py -v
 """
 from __future__ import annotations
 

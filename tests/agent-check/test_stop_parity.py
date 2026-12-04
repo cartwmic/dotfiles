@@ -8,7 +8,7 @@ graduated defaults (once) are what is under test. Cursor's reply is saved by its
 
 Isolation: the work and termux profiles get none of it (templates render without agent-check text, and the files are ignored).
 
-    python3 -m unittest discover -s tests/agent-check -p 'test_stop_parity.py' -v
+    python3 tests/agent-check/test_stop_parity.py -v
 """
 from __future__ import annotations
 
