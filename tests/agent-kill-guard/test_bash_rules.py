@@ -220,7 +220,8 @@ class Rollout(unittest.TestCase):
                      "kubectl rollout restart deploy,sts/agent-host", "kubectl -n agent-host rollout restart deploy/agent-host",
                      "kubectl rollout restart --namespace=agent-host deploy/agent-host", "kubectl rollout restart -nagent-host deploy/agent-host",
                      "kubectl rollout restart deploy/agent-host --context %s" % HOMELAB, "kubectl --context %s rollout restart deploy/agent-host" % HOMELAB,
-                     "kubectl --kubeconfig /kc/homelab rollout restart deploy/agent-host", "kubectl rollout restart deploy/agent-host --field-manager x"]:
+                     "kubectl --kubeconfig /kc/homelab rollout restart deploy/agent-host", "kubectl rollout restart deploy/agent-host --field-manager x",
+                     "scripts/agent-host/kubectl.sh rollout restart deploy/agent-host -n agent-host"]:
             with self.subTest(text=text):
                 self.refused(text)
 
@@ -247,7 +248,8 @@ class Rollout(unittest.TestCase):
                      "kubectl rollout status deploy/agent-host -n agent-host", "kubectl rollout history deploy/agent-host", "kubectl rollout undo deploy/agent-host",
                      "kubectl get deploy/agent-host -n agent-host", "kubectl scale deploy/agent-host --replicas=0 -n agent-host",
                      "python3 -I scripts/longhorn/move-rwo-workload.py deployment/agent-host -n agent-host", "echo kubectl rollout restart deploy/agent-host",
-                     "kubectl rollout restart deploy/agent-hosted", "kubectl rollout restart deploy/my-agent-host"]:
+                     "kubectl rollout restart deploy/agent-hosted", "kubectl rollout restart deploy/my-agent-host",
+                     "scripts/agent-host/kubectl.sh rollout restart deploy/cliproxyapi -n cliproxyapi"]:
             with self.subTest(text=text):
                 self.assertIsNone(check(text, env=self.HOMELAB_ENV))
 

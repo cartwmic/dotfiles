@@ -14,7 +14,7 @@ What a unit is (one parser, `units()`, for every file): a block of text between 
   - each data row of a table, one unit each (the header and the separator row are not rules).
 The `**Model:**` line and the Role paragraph of a seat are paragraphs, so they are units like any other.
 
-Where the label lives (D3):
+Where the label lives:
   - an inline tag at the end of the unit, `[tier: actual=4 should=3 id=S-LEAD-02 audit=L23 enf=path:line]` (audit and enf optional), in the seat files and in
     profile-personal.md, which are personal only and so change no work render;
   - the sidecar `seats/rule-tiers.json`, with the unit's whitespace-normalised full-text sha256, for AGENTS.md (it renders verbatim on the work profile, so an inline
