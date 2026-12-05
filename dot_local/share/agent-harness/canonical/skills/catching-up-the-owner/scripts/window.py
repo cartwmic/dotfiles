@@ -3,7 +3,7 @@
 
 Usage: window.py RECORD.jsonl --before ISO --out OUT_DIR [--agent-prefix REGEX ...]
 `--before` is the time of the owner's request for a catch-up (his message is not inside the window). A time with no zone is UTC.
-The record is cut by the auditing-dropped-asks skill's `cut_window.py`, run as a command over the 6 hours before `--before`, then the 48 hours, then the
+The record is cut by the auditing-obligations skill's `cut_window.py`, run as a command over the 6 hours before `--before`, then the 48 hours, then the
 whole record before it, stopping at the first cut that holds a message of the owner's. The cutter's STATEMENTS.jsonl lists them; a line that begins
 `Builder`, or `From` and a seat name (builder, lead, planner, reviewer, coordinator; `the` may come between) is added to the cutter's own markers (`Delegated task`, `Coordinator`, `mcp:`, task notices) as an agent's report; so is a line that
 begins like any `--agent-prefix REGEX` (repeatable), for a start that turns out to be an agent's unmarked report.
@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 from logged import logged  # noqa: E402
 
-CUTTER = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), "auditing-dropped-asks", "scripts", "cut_window.py")
+CUTTER = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), "auditing-obligations", "scripts", "cut_window.py")
 AGENT_PREFIXES = (r"Builder\b", r"From (?:the )?(?:builder|lead|planner|reviewer|coordinator)\b")
 WIDTHS = ("6", "48")
 
@@ -75,7 +75,7 @@ def cli(argv, stats):
         return 2
     if not os.path.isfile(CUTTER):
         stats["reason"] = "no cutter"
-        print(f"window.py: the auditing-dropped-asks skill's cutter is not at {CUTTER}", file=sys.stderr)
+        print(f"window.py: the auditing-obligations skill's cutter is not at {CUTTER}", file=sys.stderr)
         return 2
     os.makedirs(a.out, exist_ok=True)
     scratch = os.path.join(a.out, "cut-scratch")

@@ -37,7 +37,7 @@ class SkillFolderTest(unittest.TestCase):
         self.assertEqual(shipped - linked, set())
 
     def test_every_cli_script_prints_help_with_its_exit_codes_and_refuses_no_arguments_with_exit_2_and_a_log_line_in_its_own_log(self):
-        self.assertEqual(CLI, sorted(["apply_repairs.py", "ledger_window.py", "live_state.py", "page_check.py", "publish.py", "window.py"]))
+        self.assertEqual(CLI, sorted(["apply_repairs.py", "ledger_dump.py", "ledger_window.py", "live_state.py", "page_check.py", "publish.py", "window.py"]))
         for name in CLI:
             with self.subTest(name):
                 h = support.run(name, "--help")

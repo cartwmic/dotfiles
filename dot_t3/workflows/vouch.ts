@@ -104,7 +104,7 @@ function vouchBin(): string {
 function defaultVerdictScript(): string {
   return path.join(
     os.homedir(),
-    ".local/share/agent-harness/canonical/skills/auditing-dropped-asks/scripts/check_verdict.py",
+    ".local/share/agent-harness/canonical/skills/auditing-obligations/scripts/check_verdict.py",
   );
 }
 

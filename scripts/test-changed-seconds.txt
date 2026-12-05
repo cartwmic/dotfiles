@@ -17,7 +17,7 @@ tests/homelab-chat 67
 tests/designing-the-smallest-version 66
 tests/distilling-requirements 63
 tests/session-keepalive 58
-tests/auditing-dropped-asks 54
+tests/auditing-obligations 54
 termux/tests 54
 tests/status-page 54
 tests/t3-hub 52

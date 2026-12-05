@@ -1,0 +1,24 @@
+{
+ "author": {
+  "id": "MDQ6VXNlcjQ1NjczOTg3",
+  "is_bot": false,
+  "login": "cartwmic",
+  "name": "Michael Cartwright"
+ },
+ "body": "Please run the export before the report job.",
+ "comments": [
+  {
+   "author": {
+    "login": "sam"
+   },
+   "body": "I will check the job order on Friday.",
+   "createdAt": "2030-01-02T09:00:00Z",
+   "id": "IC_1"
+  }
+ ],
+ "createdAt": "2026-12-04T22:53:32Z",
+ "number": 7,
+ "state": "OPEN",
+ "title": "Export order",
+ "url": "https://github.com/acme/tools/issues/7"
+}
