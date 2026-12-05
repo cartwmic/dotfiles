@@ -29,6 +29,7 @@ import shlex
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 MODEL = "claude-sonnet-5-5"
 JUDGE_SECONDS = 600
@@ -43,6 +44,17 @@ CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)", re.
 
 class Fail(Exception):
     """The scan could not run: exit 2."""
+
+
+def is_personal():
+    """The personal profile has no ledger, so the fix hint names only the `Not material, not logged:` route. The profile is AGENT_HARNESS_PROFILE, else the file chezmoi renders; any other value is the work behaviour."""
+    profile = os.environ.get("AGENT_HARNESS_PROFILE", "")
+    if not profile:
+        try:
+            profile = "".join((Path.home() / ".local/share/agent-harness/hooks/profile").read_text(encoding="utf-8").split())
+        except OSError:
+            profile = ""
+    return profile == "personal"
 
 
 def decisions_line(record):
@@ -258,8 +270,11 @@ def main(argv):
         print("    quote: %s" % c["quote"].strip())
         if isinstance(c.get("why_material"), str):
             print("    why material: %s" % c["why_material"].strip())
-    print("  fix: for each choice, log it with `ledger decide ... --pr` and end the record with `Decisions: #<id> ...`; or, if it is not material, add the line")
-    print("    `- Not material, not logged: <the choice and why>` under a `Decisions in words` heading in the record. The reviewer judges both.")
+    if is_personal():
+        print("  fix: for each choice, add the line `- Not material, not logged: <the choice and why>` under a `Decisions in words` heading in the record. The reviewer judges it.")
+    else:
+        print("  fix: for each choice, log it with `ledger decide ... --pr` and end the record with `Decisions: #<id> ...`; or, if it is not material, add the line")
+        print("    `- Not material, not logged: <the choice and why>` under a `Decisions in words` heading in the record. The reviewer judges both.")
     log_run(pr, "flagged", "", len(flagged), asked, started, declared)
     return 1
 

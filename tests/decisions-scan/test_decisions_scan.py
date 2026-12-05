@@ -45,8 +45,8 @@ class DecisionsScan(unittest.TestCase):
         (self.dir / "answer").write_text(choices if isinstance(choices, str) else json.dumps({"choices": choices}), encoding="utf-8")
         (self.dir / "code").write_text(str(code), encoding="utf-8")
 
-    def run_scan(self, *extra, brief=BRIEF):
-        env = dict(os.environ, DECISIONS_SCAN_JUDGE=str(self.dir / "judge"), JUDGE_DIR=str(self.dir), DECISIONS_SCAN_BRIEF=str(brief), XDG_STATE_HOME=str(self.dir / "state"))
+    def run_scan(self, *extra, brief=BRIEF, profile="axon-work-computer"):
+        env = dict(os.environ, AGENT_HARNESS_PROFILE=profile, DECISIONS_SCAN_JUDGE=str(self.dir / "judge"), JUDGE_DIR=str(self.dir), DECISIONS_SCAN_BRIEF=str(brief), XDG_STATE_HOME=str(self.dir / "state"))
         argv = ["python3", str(SCRIPT), "--record", str(self.dir / "record"), "--diff", str(self.dir / "diff"), "--body", str(self.dir / "body"), "--issue", str(self.dir / "issue"), *extra]
         return subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
 
@@ -66,6 +66,17 @@ class DecisionsScan(unittest.TestCase):
         self.assertIn("Not material, not logged:", r.stdout)  # the way to clear it is in the output
         (row,) = self.log_rows()
         self.assertEqual((row["outcome"], row["flagged"], row["asked"]), ("flagged", 1, 1))
+
+    def test_the_fix_hint_names_the_ledger_on_work_and_not_on_personal(self):
+        self.record()
+        self.answer([self.GOOD])
+        work = self.run_scan()
+        self.assertEqual(work.returncode, 1, work.stderr)
+        self.assertIn("ledger decide", work.stdout)
+        personal = self.run_scan(profile="personal")
+        self.assertEqual(personal.returncode, 1, personal.stderr)
+        self.assertNotIn("ledger", personal.stdout)
+        self.assertIn("Not material, not logged:", personal.stdout)
 
     def test_the_quote_may_come_from_the_description_or_the_issue_and_white_space_does_not_matter(self):
         self.record()
