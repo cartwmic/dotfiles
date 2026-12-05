@@ -104,7 +104,7 @@ if [ "$body_file" = - ]; then cat > "$copy"; else cat < "$body_file" > "$copy"; 
 [ -s "$copy" ] || fail 2 "the body is empty"
 
 command -v gh >/dev/null 2>&1 || fail 2 "gh is not on PATH"
-command -v pr-body-check >/dev/null 2>&1 || fail 2 "pr-body-check is not on PATH (it ships with the coordinator checkout, on both desktop profiles)"
+command -v pr-body-check >/dev/null 2>&1 || fail 2 "pr-body-check is not on PATH (it ships with the dotfiles, on both desktop profiles: apply them)"
 export GH_CALLER=pr-open
 
 if [ -z "$repo" ]; then
@@ -165,7 +165,14 @@ state_guard() {
 # Where the description source of a PR is kept (`pr-record src-path`), and writing it. A PR with no number yet has none to write.
 src_path() { command -v pr-record >/dev/null 2>&1 && pr-record src-path "$repo#$1" 2>/dev/null; }
 write_src() { # write_src NUMBER: keep the source of the PR just created or edited beside its agent record
-  src=$(src_path "$1") && [ -n "$src" ] && mkdir -p "$(dirname "$src")" && cat "$copy" > "$src" ||
+  # No `pr-record`, or `pr-record src-path` answers nothing (personal, where the legacy coordinator checkout is not required): there is no agent record to keep it beside, so say so and go on.
+  # Only a failed write to a path it did name is a failure: the PR exists and the merge check needs that file.
+  src=$(src_path "$1") || src=
+  if [ -z "$src" ]; then
+    printf '[pr-open] %s#%s: no description source was kept (pr-record is absent or names no source path here); the PR is open and the description is posted\n' "$repo" "$1" >&2
+    return 0
+  fi
+  { mkdir -p "$(dirname "$src")" && cat "$copy" > "$src"; } ||
     fail 2 "$repo#$1 was opened, but its description source could not be written (pr-record src-path says: '${src:-nothing}'): save the body file you gave pr-open as the file \`pr-record src-path $repo#$1\` prints, or the merge check refuses the PR"
 }
 

@@ -2,7 +2,7 @@
 """pr_plane_key.py: the personal-profile half of `pr-body-check` (rendered into the shim by chezmoi on `personal` only; the work profile never gets this file).
 
 usage: pr_plane_key.py gate     [pr-body-check arguments]   the Plane key gate: every PR body names a real Plane work item
-       pr_plane_key.py degraded [pr-body-check arguments]   the rules that still run when the coordinator checkout is absent
+       pr_plane_key.py degraded [pr-body-check arguments]   the body rules that run on personal, where the coordinator's pr-body-check.ts is not run
 
 `gate` reads the body the arguments name: the file of `--body-file F`, else the pull request of `REPO PR` (or `--pr N [--repo R]`), read with `gh pr view`. The body must hold a line
 `Plane: PROJ-N` (a project identifier, a dash, a sequence number). Each key is checked with `plane-item exists KEY`, the one place that talks to Plane. A body with no such line, a malformed
@@ -12,7 +12,7 @@ helper, 2 for arguments the gate cannot read): the gate never passes on an error
 `Plane: none` (or no Plane line at all) is accepted for one thing only: a script-made pin or release PR, found by its title, its head branch and every changed file together, from the
 pull request itself (so only where a PR exists: the `REPO PR` forms). The four kinds are written below (PIN_KINDS); a normal PR with `Plane: none` is refused. Every use is logged as `exempt`.
 
-`degraded` is what `pr-body-check` runs when the coordinator checkout is absent on `personal` and COORDINATOR_REPO names none: the checks that need only text or GitHub. It refuses a
+`degraded` is what `pr-body-check` runs on `personal` after the gate (the coordinator's pr-body-check.ts and the legacy coordinator checkout are not used there): the checks that need only text or GitHub. It refuses a
 body that still holds a raw claim token (the expansion needs the coordinator's claims store), copies the body to `--claims-out` for `pr-open`, and, in the merge form, requires the head's
 own check runs to be complete and green (`gh pr view --json statusCheckRollup`: none, pending or red is a refusal, as nothing else then looks at the PR's head). It prints and logs the
 rules it did not run (LOST). Public-text, the stack map and the review-thread checks are already native in the shim and run either way.
@@ -54,7 +54,7 @@ PIN_KINDS = (
      "files": lambda p: p in ("CHANGELOG.md", "Cargo.lock", "Cargo.toml")},
 )
 
-# What `pr-body-check` does with the coordinator that the degraded run cannot: named so the owner reads the loss, not guesses it.
+# What the coordinator's pr-body-check.ts does that the personal run does not: named so the owner reads the loss, not guesses it.
 LOST = (
     "principles table in the PR record (needs pr-record)", "bookkeeping and history in the body", "task ids in title, body and diff", "Decisions and Promises lines against the ledger",
     "proven-head, description-checked and narrative-fresh rules (need the record or the claims store)", "record jobs and the per-change suite", "intent-review rule",
@@ -210,7 +210,7 @@ def degraded(args):
         except (OSError, UnicodeDecodeError) as exc:
             raise Refuse("body-unreadable", "cannot read the body file %s (%s)" % (args["body_file"], type(exc).__name__))
         if re.search(r"\{\{\s*claim:", text):
-            raise Refuse("raw-claim", "the body still holds a claim token: its expansion needs the coordinator checkout, which is absent here. Write the evidence in plain text, or restore ~/git/coordinator")
+            raise Refuse("raw-claim", "the body still holds a claim token: its expansion needs the coordinator's claims store, which the personal profile does not use. Write the evidence in plain text")
         if args["claims_out"]:
             try:
                 Path(args["claims_out"]).write_text(text, encoding="utf-8")
@@ -278,7 +278,7 @@ def main(argv=None):
             log(mode, args, started, outcome, None, extra)
             return 0
         degraded(args)
-        print("pr-body-check: coordinator checkout absent, %d rules not run: %s" % (len(LOST), "; ".join(LOST)), file=sys.stderr)
+        print("pr-body-check: personal profile runs the native rules only, %d coordinator rules not run: %s" % (len(LOST), "; ".join(LOST)), file=sys.stderr)
         log(mode, args, started, "degraded", None, {"lost": len(LOST)})
         return 0
     except Refuse as exc:

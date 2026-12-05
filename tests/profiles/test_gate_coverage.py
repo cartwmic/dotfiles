@@ -208,7 +208,9 @@ class WrapperTest(Base):
         (self.bin / "agent-refuse").symlink_to(REPO / "dot_local/bin/executable_agent-refuse")  # the wrappers refuse through it
         # the personal pr-body-check reads the PR with gh and asks plane-item whether its key exists: stubs that answer a PR holding `Plane: AGENT-1`
         gh = self.bin / "gh"
-        gh.write_text("#!/bin/sh\necho '{\"body\": \"Plane: AGENT-1\", \"title\": \"t\", \"headRefName\": \"b\", \"files\": [], \"changedFiles\": 0}'\n")
+        # statusCheckRollup: the native run the personal pr-body-check makes in the merge form needs the PR head's own check runs to exist and be green
+        gh.write_text("#!/bin/sh\necho '{\"body\": \"Plane: AGENT-1\", \"title\": \"t\", \"headRefName\": \"b\", \"headRefOid\": \"abc\", \"files\": [], \"changedFiles\": 0, "
+                      "\"statusCheckRollup\": [{\"name\": \"tests\", \"status\": \"COMPLETED\", \"conclusion\": \"SUCCESS\"}]}'\n")
         gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
         item = self.bin / "plane-item"
         item.write_text("#!/bin/sh\nexit 0\n")
@@ -278,12 +280,26 @@ class WrapperTest(Base):
         self.assertIn("state=/mine", self.run_wrapper("pr-body-check", COORDINATOR_STATE_DIR="/mine").stdout)
 
     def test_personal_wrappers_still_use_git_coordinator_and_leave_the_state_dir_alone(self):
+        """pr-record, intent-review-check and claims still run the checkout's script on personal; pr-body-check no longer does (the next test)."""
         repo = self.home / "git/coordinator"
         self.install(personal_data(), repo, self.home / ".local/share/coordinator-work")
         for name, script in self.WRAPPERS.items():
+            if name == "pr-body-check":
+                continue
             with self.subTest(wrapper=name):
                 r = self.run_wrapper(name)
                 self.assertEqual(r.stdout.split(), ["script=%s/%s" % (repo, script), "state=unset"])
+
+    def test_the_personal_pr_body_check_never_runs_the_coordinator_script_even_when_the_checkout_holds_one(self):
+        repo = self.home / "git/coordinator"
+        self.install(personal_data(), repo, self.home / ".local/share/coordinator-work")
+        r = self.run_wrapper("pr-body-check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "", "node was started: " + r.stdout)
+        self.assertIn("native rules only", r.stderr)
+        self.assertEqual(self.threads_log.read_text().split(), ["--threads", "x/y", "1"], "the thread check still runs")
+        r = self.run_wrapper("pr-body-check", COORDINATOR_REPO=str(repo))
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
 
     def test_without_the_instance_file_the_default_is_git_coordinator(self):
         repo = self.home / "git/coordinator"

@@ -62,7 +62,7 @@ Pass order is fixed: fetch, resolve the missing, update, create last, so no item
 
 ## Cost
 
-- One paged `/issues/` read per Plane project (100 a page), zero per-item reads, zero `/links/` reads. `/links/` is written once, at create.
+- One paged `/issues/` read per Plane project (100 a page), zero per-item reads, zero `/links/` reads. A standalone `check` adds one GET by external id per missing item (at most 50), to tell an archived mirror from a missing one. `/links/` is written once, at create.
 - GitHub: GraphQL pages are pinned (repos 50, issues 100, labels 50) so a query stays under the 500,000-node cap. The query text is inlined with cursors, so argv is exactly `gh api graphql -f query=...` and the gh wrapper counts it as a read. Wrapper exit 75 (budget spent) is an incomplete fetch.
 - Plane: paced to 40 requests a minute (burst 10) of the 60 it allows. A 429 waits for `Retry-After`, else for `X-RateLimit-Reset`; a second 429 ends the pass as `rate-limited`.
 - One run stops at 600 s of sync work (`PLANE_SYNC_BUDGET_S`) and 780 s in all (`PLANE_SYNC_RUN_DEADLINE_S`); systemd ends it at 840 s. A source that starts with no budget left is `skipped-budget`.
@@ -77,7 +77,7 @@ Grant #30 item 1 only. The program can read GitHub (`gh api`, REST GET paths and
 
 | Class | Meaning | Fails check |
 |---|---|---|
-| `missing_open` | open upstream, no mirror | yes |
+| `missing_open` | open upstream, no mirror (and none archived: a standalone check looks the key up) | yes |
 | `stale` | a mirror whose hash moved, or a transfer not yet re-keyed | yes |
 | `plane_done_upstream_open` | the owner closed it in Plane | no |
 | `plane_hidden` | the owner archived or deleted it; Plane hides it | no |
@@ -127,7 +127,7 @@ A failed run exits 1, so the unit goes to `failed` state (`systemctl --user --fa
    3. Store the access token in 1Password: item `developer/TickTick`, concealed field `access_token`. Optional field `inbox_project_id` if the Inbox is not reachable at `/project/inbox/data`.
    4. Run `plane-sync ticktick --probe` and read what it prints. The API facts in `plane_sync_ticktick.py` come from secondary sources; the probe is the authority.
    5. The token's lifetime and a refresh grant are not documented in what was read. A `401` bypasses the 12-hour op cache once and retries once; a second `401` is `ticktick-auth`, and you re-issue the token.
-   Until the field exists the source is `skipped-unconfigured` (exit 0, named in the log) when the 1Password helper answers exit 1 on the first read (which covers an unset field, and also `op` missing or timing out with no cache — see Known gaps below) or `PLANE_SYNC_TICKTICK_TOKEN` is set to empty. Any other exit code (such as 69 for a missing service-account token, or a missing helper) and any failure of the re-read after a `401` is `failed`, exit 1, never a skip. To stop the timer touching TickTick at all, leave it out of `planeSync.sources`.
+   Until the field exists the source is `skipped-unconfigured` (exit 0, named in the log) when the 1Password helper answers exit 66 on the first read (the item or field does not exist) or `PLANE_SYNC_TICKTICK_TOKEN` is set to empty. Any other exit code (75 outage or timeout, 77 credential refused, 69 missing service-account token, 1 an empty answer, or a missing or hung helper) and any failure of the re-read after a `401` is `failed`, exit 1, never a skip: a first read during a 1Password outage fails closed. To stop the timer touching TickTick at all, leave it out of `planeSync.sources`.
 3. Approve the schedule: the `ledger approve-schedule` command above.
 
 ## What to change course on
@@ -140,10 +140,9 @@ A failed run exits 1, so the unit goes to `failed` state (`systemctl --user --fa
 
 ## Known gaps
 
-- A standalone `plane-sync check` cannot tell an item the owner archived (hidden by the Plane list) from one that is missing; it reports it as `missing_open`. Inside `all` the sync's own `409` on the create tells them apart and the check is told.
+- A standalone `plane-sync check` tells an archived mirror from a missing one with a read-only lookup by external id. Probed 2026-12-04 against the live Plane CE (a throwaway item in the AGENT project, archived through the web app, deleted afterwards): the list (`issues/`) omits the archived item, `GET issues/<id>/` answers `404`, but `GET issues/?external_source=<s>&external_id=<id>` answers the single item with `archived_at` set (`200`), and `404` for a key that does not exist. For every `create` act (open upstream, no mirror in the list) the check makes that one GET (`Plane.find_by_external`, through `Plane.request`, so pacing, the budget and the read-only pin hold) and reports an archived hit as `plane_hidden`, not `missing_open`. At most 50 lookups a check (`MAX_ARCHIVE_LOOKUPS`); the rest stay `missing_open`, and so does a key whose lookup failed. Inside `all` the sync's own `409` on the create tells them apart and the check is told, so it makes no lookups. Not probed: a mirror Plane deleted but whose key it still blocks; the lookup may answer `404`, which reads as `missing_open`. Still no archived list: `archived-issues/` and the Plane MCP's `workitem list_archived` answer `404`, `?archived=true`, `?archived_at__isnull=false` and `?is_archived=true` are ignored, and a `pql` filter is refused on this edition. The check never writes. Re-probe after a Plane upgrade.
 - When Plane hides an archived mirror, the create for its key is refused by Plane each run (a rejected `POST`, no change). It costs one request.
 - A Done item whose issue is transferred between two in-scope repos while still open upstream appears as a new key and gets a new open mirror (one lookup per Done item per run would cost too much).
-- The TickTick endpoints, the status codes and the timestamp fields are from secondary sources and fixture-tested only. Nothing here has run against the live TickTick API.
-- A TickTick field that is not set yet and a first-ever read made during a 1Password outage (nothing cached on this host) both come back from the helper as exit 1, so both read as `skipped-unconfigured`. Telling them apart needs a distinct exit code from `op_read_cached.sh`, a shared helper this slice leaves alone. A stale cached token is served on an outage, so this only hits a host that has never read the token.
+- `plane-sync ticktick --probe` ran against the live TickTick Open API on 2026-12-04 (22:03Z): `project` and `project/{id}/data` answered, the Inbox was reachable, 2 projects and 9 undone tasks were read, statuses `[0]`, timestamp fields `createdTime` and `modifiedTime`. That matches the fixtures, so none were changed. The probe sees only undone tasks, so a completed task (status 2), a cancelled one (-1) and `completedTime` are still fixture-tested only.
 - An item already labelled `upstream-vanished` costs no TickTick lookups on later runs; `check` still reports it as `vanished_open`. It is unlabelled only when the task is back in the open listing, so a vanished task that is later found completed is not closed by the sync.
 - Plane CE's public API has no Pages, so knowledge pages go through `plane-page`, which signs in with the web session.
