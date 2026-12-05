@@ -1,0 +1,181 @@
+"""The personal profile reads no coordinator checkout, merge script, ledger or state folder, outside a short allowlist.
+
+Two checks:
+- Tripwire: a scratch HOME holds ~/git/coordinator and ~/.local/share/coordinator* with stand-ins that write a marker file when they are run (the merge script, the claims
+  command, the record script, the ledger, `node` itself). The real hook script (rendered for personal), `pr-record` and `review-intent` run as the personal profile; no marker
+  may appear, and no refusal text may send the agent to a coordinator path. The homelab merge keeps naming its own script.
+- Allowlist: every source file that names a coordinator path is in ALLOWLIST with the reason it still does. A new file that names one fails here until it is decoupled or listed.
+
+    python3 -m unittest discover -s tests/profiles -p test_personal_decoupled.py
+"""
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_coverage  # noqa: E402,F401  (puts tests/support on the path)
+import hooks_render  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+PERSONAL = "personal"
+COORDINATOR_PATHS = re.compile(r"git/coordinator|share/coordinator|\.local/state/coordinator|coordinator-state")
+
+# Source files that still name a coordinator path, each with why (other work owns them, or the work profile needs them).
+ALLOWLIST = {
+    # the work profile's own text, gated on the profile at run time or by the template
+    "dot_local/share/agent-harness/hooks/bash_rules.py.tmpl": "work-profile rules and refusal text; the personal profile skips them at run time (tests/agent-kill-guard)",
+    "dot_local/bin/executable_ci-main-status": "work profile ledger and journal; the personal journal and owner log under ~/.local/state/coordinator-ci stay",
+    "dot_local/bin/executable_review-intent": "work profile ledger; the personal path reads the intent file instead",
+    "dot_local/bin/executable_kgate.tmpl": "work-profile brake folder; the personal render has none",
+    "dot_local/bin/executable_pr-body-check.tmpl": "work render runs the checkout's script; the personal render never does",
+    "dot_local/bin/executable_pr-record": "work path runs the checkout's script; the personal path and src-path never do",
+    "dot_local/bin/executable_main-batch-run": "work keeps its measures under the coordinator folder; personal uses the state folder",
+    "dot_local/bin/executable_workstream-rank": "work keeps its rank file under the coordinator folder; personal uses the state folder",
+    "dot_local/bin/executable_dotfiles-apply": "same measures-path rule as main-batch-run",
+    "dot_local/bin/executable_heavy-gate": "a comment only",
+    "dot_local/user_scripts/executable_t3_pin_check.py": "an explicit --coordinator-state or COORDINATOR_STATE_DIR only; no default folder",
+    # other work owns these (the coordinator instance, claims and alerts, the T3/Claude/Cursor hook installers, the door)
+    "dot_local/bin/executable_claims": "the claims command is the coordinator's (the issue rule is work-only now)",
+    "dot_local/bin/executable_intent-review-check": "runs the coordinator checkout's script; other work owns it",
+    "dot_local/bin/executable_coordinatord-keeper": "keeps the coordinator daemon up; seat infrastructure",
+    "dot_local/bin/symlink_coordinator.tmpl": "the `coordinator` command itself",
+    "dot_local/bin/executable_homelab-chat-live-check": "reads leads/homelab-chat.json; the homelab chat seat is coordinator infrastructure",
+    "dot_local/share/agent-harness/coordinator-instance.tmpl": "the coordinator-instance file names the checkout; other work owns it",
+    "dot_local/share/agent-harness/hooks/door.json.tmpl": "the door renderer is the coordinator's hook.ts; other work owns it",
+    "dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py": "the homelab chat seat's allowlist names the coordinator state folders",
+    "dot_local/share/agent-harness/bin/executable_log-probe": "reads the coordinator's logs",
+    "dot_local/share/agent-harness/public-text-classes.json": "a private-detail pattern list, not a read",
+    "dot_local/share/agent-harness/reviewer-brief.md": "text for reviewers",
+    "dot_local/share/agent-harness/README.md": "documentation",
+    "dot_local/share/agent-harness/canonical/skills/status-page/SKILL.md": "documentation",
+    "dot_local/share/agent-alert/core/executable_agent-alert": "still writes coordinator/inbox.jsonl; do not re-route callers until it moves",
+    "dot_local/share/agent-alert/README.md": "documentation",
+    "dot_local/share/agent-alert/SPEC.md": "documentation",
+    "dot_local/share/agent-alert/tests/test_packaging.py": "agent-alert still writes the coordinator inbox",
+    "dot_local/share/instances/launchd/local.coordinatord.work.plist.tmpl": "work daemon",
+    "dot_local/share/token-efficiency/README.md": "documentation",
+    "dot_local/share/token-efficiency/session_cost.py": "reads the coordinator ledger for costs; other work owns it",
+    "dot_local/user_scripts/executable_instances_reconcile.sh": "coordinator instance reconcile",
+    "dot_local/user_scripts/executable_instances_reconcile_systemd.sh": "coordinator instance reconcile",
+    "dot_local/user_scripts/executable_pi_lead.sh": "the lead seat's state folder",
+    "dot_claude/modify_settings.json.tmpl": "installs the coordinator's T3 hook; other work owns it",
+    "dot_cursor/modify_hooks.json.tmpl": "installs the coordinator's T3 hook; other work owns it",
+    "dot_t3/private_userdata/modify_settings.json.tmpl": "T3 seat settings name the coordinator's pane-bin",
+    "dot_t3/workflows/stewards.ts": "steward prompts name the token-efficiency workspace",
+    "dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl": "a coordinator extension",
+    "dot_pi/private_agent/extensions/coordinator-helper-gate/index.test.ts": "a coordinator extension",
+    "dot_pi/private_agent/extensions/coordinator-helper-gate/README.md": "a coordinator extension",
+    "dot_pi/private_agent/extensions/lead-turn-end/config.json.tmpl": "a coordinator extension",
+    "dot_pi/private_agent/extensions/lead-turn-end/README.md": "a coordinator extension",
+}
+SCAN_DIRS = ("dot_local", "dot_claude", "dot_cursor", "dot_codex", "dot_t3", "dot_config", "dot_pi")
+
+
+class Allowlist(unittest.TestCase):
+    def test_every_source_file_that_names_a_coordinator_path_is_listed_with_a_reason(self):
+        found = set()
+        for top in SCAN_DIRS:
+            for path in (REPO / top).rglob("*"):
+                if path.is_file() and not path.is_symlink() and "__pycache__" not in path.parts:
+                    try:
+                        if COORDINATOR_PATHS.search(path.read_text(encoding="utf-8")):
+                            found.add(str(path.relative_to(REPO)))
+                    except (UnicodeDecodeError, OSError):
+                        continue
+        self.assertEqual(sorted(found - set(ALLOWLIST)), [], "decouple these from the coordinator, or list them in ALLOWLIST with the reason")
+
+    def test_the_allowlist_holds_no_stale_row(self):
+        gone = [name for name in ALLOWLIST if not (REPO / name).exists()]
+        self.assertEqual(gone, [])
+
+
+class Tripwire(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="personal-decoupled-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.home = self.dir / "home"
+        self.marker = self.dir / "coordinator-ran"
+        trap = '#!/bin/sh\necho "$0 $*" >> "%s"\nexit 1\n' % self.marker
+        for rel in ("git/coordinator/scripts/merge-pr.sh", "git/coordinator/scripts/pr-record.ts", "git/coordinator/src/claims/cli.ts",
+                    ".local/share/coordinator/pane-bin/ledger", ".local/share/coordinator-work/pane-bin/ledger"):
+            path = self.home / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(trap)
+            path.chmod(0o755)
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+        for name in ("node", "ledger"):
+            (self.bin / name).write_text(trap)
+            (self.bin / name).chmod(0o755)
+        (self.bin / "agent-refuse").symlink_to(REPO / "dot_local/bin/executable_agent-refuse")
+        self.hooks = self.dir / "hooks"
+        shutil.copytree(hooks_render.hooks_dir(PERSONAL), self.hooks)
+        (self.hooks / "profile").write_text("personal\n")
+
+    def env(self, **extra):
+        env = {"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % self.bin, "AGENT_HARNESS_GUARD_LOG": str(self.dir / "guard.jsonl"),
+               "XDG_STATE_HOME": str(self.dir / "state"), "AGENT_HARNESS_PROFILE": PERSONAL}
+        env.update(extra)
+        return env
+
+    def hook(self, command):
+        payload = {"tool_name": "Bash", "cwd": str(self.home), "tool_input": {"command": command}}
+        return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload),
+                              capture_output=True, text=True, env=self.env(), timeout=30)
+
+    def run_script(self, argv):
+        return subprocess.run(argv, capture_output=True, text=True, env=self.env(), timeout=60)
+
+    def tripped(self):
+        return self.marker.read_text() if self.marker.exists() else ""
+
+    def test_the_hook_sends_a_merge_to_the_generic_gate_and_never_to_a_coordinator_path(self):
+        for command in ("gh pr merge 12 -R acme/app", "gh pr merge 12 -R cartwmic/coordinator"):
+            with self.subTest(command=command):
+                r = self.hook(command)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("ci-main-status --merge-gate", r.stderr)
+                for gone in ("git/coordinator", "share/coordinator", "ledger", "--owner-approved"):
+                    self.assertNotIn(gone, r.stderr)
+        self.assertEqual(self.tripped(), "")
+
+    def test_the_homelab_merge_still_names_its_own_script(self):
+        r = self.hook("gh pr merge 12 -R cartwmic/cartwmic-homelab-v2")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("~/git/cartwmic-homelab-v2/scripts/merge-pr.sh", r.stderr)
+
+    def test_the_hook_does_not_guard_a_coordinator_checkout_or_arm_the_issue_rule(self):
+        for command in ("git -C %s/git/coordinator merge origin/main" % self.home, "gh issue create --title t --body x"):
+            with self.subTest(command=command):
+                r = self.hook(command)
+                self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.tripped(), "")
+
+    def test_pr_record_answers_path_without_running_the_checkout_script_or_node(self):
+        shim = str(REPO / "dot_local/bin/executable_pr-record")
+        for verb in ("path", "src-path"):
+            r = self.run_script(["/bin/sh", shim, verb, "cartwmic/dotfiles#1"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(r.stdout.startswith(str(self.home / ".local/share/agent-traces/emitted/review/dotfiles#1/")), r.stdout)
+        self.assertEqual(self.run_script(["/bin/sh", shim, "import", "cartwmic/dotfiles#1"]).returncode, 2)
+        self.assertEqual(self.tripped(), "")
+
+    def test_review_intent_quotes_the_intent_file_and_never_runs_the_ledger(self):
+        intent = self.dir / "intent.md"
+        intent.write_text("Decouple personal from the coordinator.\n")
+        script = str(REPO / "dot_local/bin/executable_review-intent")
+        r = self.run_script([sys.executable, script, "--intent-file", str(intent)])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("asks=none decisions=none", r.stdout)
+        self.assertIn("> Decouple personal from the coordinator.", r.stdout)
+        self.assertEqual(self.run_script([sys.executable, script, "--ask", "5"]).returncode, 2)
+        self.assertEqual(self.tripped(), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
