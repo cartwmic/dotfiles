@@ -69,7 +69,12 @@ class ProfileCopyCases(HookCase):
         # The cd folder joins no literal into the word, so the word still names no profile.
         for command in ("cd ~/.local/share/browse-only-enforce && ls */*",
                         "cd /tmp && cp */* /tmp/x",
-                        "cd /tmp && case x in */*) echo y;; esac"):
+                        "cd /tmp && case x in */*) echo y;; esac",
+                        "cd /private/tmp/work && ls */*",
+                        "cd /var/folders && ls */*",
+                        "cd /usr/local && ls */*",
+                        "cd ~/repo/src && ls */*",
+                        "cd $HOME/repo && ls */*"):
             with self.subTest(command=command):
                 self.assert_allowed(self.run_command(command), command)
 
@@ -104,7 +109,10 @@ class ProfileCopyCases(HookCase):
                         "cd /home/other && cp -r */*/* /tmp/x",
                         "cd /Users && cp -r */*/*/* /tmp/x",
                         "cd /home && cp -r */*/*/* /tmp/x",
-                        "cd ~/.. && cp -r */*/*/* /tmp/x",
+                        "cd /Users/other/.. && cp -r */*/*/* /tmp/x",
+                        "cd /tmp/../Users/other && cp -r */*/* /tmp/x",
+                        "cd /Volumes/External/work && cp -r */* /tmp/x",
+                        "cd /USERS/other && cp -r */* /tmp/x",
                         "cd /System/Volumes/Data" + home + " && cp -r */* /tmp/x",
                         "cd /System/Volumes/Data && cp -r */*/*/*/* /tmp/x",
                         "cd /var/root && cp -r */* /tmp/x",

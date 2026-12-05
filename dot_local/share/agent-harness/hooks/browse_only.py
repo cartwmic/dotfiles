@@ -420,49 +420,24 @@ def _reaches_profile_from_cwd(joined, cwd, home):
     return any(offset < folder_comps for offset, _ in _profile_windows(joined, home)[1])
 
 
-_HOMES_ROOTS = ("/users", "/home")
-_ABOVE_HOMES = ("/system", "/system/volumes", "/system/volumes/data", "/var/root", "/root")
-_VOLUME_ROOT = re.compile(r"/volumes(/[^/]+)?")
-_VOLUME_PREFIX = re.compile(r"/volumes/[^/]+(/.*)?")
+_SAFE_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders",
+               "/private/var/folders", "/usr", "/opt")
 
 
-def _spellings(low):
-    """The folder as the Mac's alias prefixes can write it: the Data volume, a volume name
-    (the boot disk is a link to /), and /private (the real path of /var and /tmp)."""
-    found = {low}
-    for _ in range(3):
-        for f in list(found):
-            for prefix in ("/system/volumes/data", "/private"):
-                if f == prefix or f.startswith(prefix + "/"):
-                    found.add(f[len(prefix):] or "/")
-            m = _VOLUME_PREFIX.fullmatch(f)
-            if m:
-                found.add(m.group(1) or "/")
-    return found
-
-
-def _is_home_level(cwd, home):
-    """The cd folder is a user's home (any spelling) or a folder that holds homes, other than
-    $HOME written as itself. A profile dir starts right after a home, so a bare glob joined to such a
-    folder reaches profiles by its wildcards alone; the folder's own components cannot show it."""
+def _cd_folder_is_safe(cwd, home):
+    """A bare glob joined to the cd folder may be allowed only when the folder is known to hold no
+    home: $HOME itself or a folder below it, written exactly as home is, or a fixed system temp,
+    /usr or /opt folder. Any other folder, whatever its spelling (another user's home, the folders
+    holding homes, the Data volume, a volume name, /private, a case change), is refused as before.
+    A relative folder has an unknown start, so it is judged like the bare word with no cd."""
     if not cwd:
-        return False
-    p = _normalize(_expand(cwd, home))
-    if not p.startswith("/") or p == home:
-        return False
-    low = p.lower()
-    if _VOLUME_ROOT.fullmatch(low):  # a volume root holds a whole filesystem, homes included
         return True
-    mine = home.lower()
-    holder = mine.rsplit("/", 1)[0]
-    for f in _spellings(low):
-        if f in _HOMES_ROOTS or f in _ABOVE_HOMES or f.rsplit("/", 1)[0] in _HOMES_ROOTS:
-            return True
-        # This machine's own home layout: $HOME under another spelling, the folder that holds it,
-        # and the other homes beside it.
-        if f == mine or (bool(holder) and (f == holder or f.rsplit("/", 1)[0] == holder)):
-            return True
-    return False
+    p = _normalize(_expand(cwd, home))
+    if not p.startswith("/"):
+        return not p.startswith("..")
+    if p == home or p.startswith(home + "/"):
+        return True
+    return any(p == r or p.startswith(r + "/") for r in _SAFE_ROOTS)
 
 
 def _live_hit(path, home, cwd):
@@ -1134,9 +1109,9 @@ def _check_rules(exe, args, words, codes, modules, read_text, home, cwd=None):
         # A bare glob (`*/*`) joined to a cd folder names a profile only when a profile dir matches
         # through the folder's own components (any spelling of a folder in or above a profile); a
         # match made of the glob's wildcards alone (`~/.local/x` + `*/*` against Library/Cookies) is not.
-        # A user's home (other than `$HOME` itself) and the folders holding homes keep the refusal.
+        # Only a folder known to hold no home (below $HOME, or a system temp, /usr or /opt folder) is let through.
         if joined != v and _bare_glob(v):
-            if _reaches_profile_from_cwd(joined, cwd, home) or _is_home_level(cwd, home):
+            if _reaches_profile_from_cwd(joined, cwd, home) or not _cd_folder_is_safe(cwd, home):
                 return _refuse("profile-copy", v)
             continue
         if _under_profile(joined, home):
