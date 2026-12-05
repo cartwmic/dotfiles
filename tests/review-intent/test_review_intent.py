@@ -17,6 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_review-intent"
+os.environ.setdefault("AGENT_HARNESS_PROFILE", "axon-work-computer")  # the tests of the ledger path run as the work profile, not as this machine's rendered one
+KIT = Path.home() / ".local/share/agent-kit/node_modules/@cartwmic/agent-kit/dist/traces/domain/owner-intent.js"
 
 FAKE_LEDGER = """#!/usr/bin/env python3
 import json, os, sys
@@ -928,6 +930,204 @@ console.log(JSON.stringify({ firsts: blocks.map((b) => b.split('\\n')[0]), skipp
         r = subprocess.run(["python3", str(SCRIPT), "--state-dir", str(self.dir / "nope")], capture_output=True, text=True, timeout=60, env=dict(os.environ, XDG_STATE_HOME=str(self.dir / "state")))
         self.assertEqual(r.returncode, 2)
         self.assertIn("no ledger at", r.stderr)
+
+
+class ReviewIntentPersonal(unittest.TestCase):
+    """The personal profile: no ledger. The intent is the owner's intent file, from --intent-file or from the change record of the PR's head. HOME is a scratch directory
+    with the coordinator's checkout and state folders as tripwires: a stand-in ledger and merge script there write a marker file if anything runs them."""
+
+    HEAD = "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+    INTENT = "Decouple personal from the coordinator.\nKeep work as it is.\n"
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="review-intent-personal-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.home = self.dir / "home"
+        self.tripwire = self.dir / "tripwire"
+        for name, text in (("gh", FAKE_GH), ("pr-body-check", FAKE_PBC), ("decisions-scan", FAKE_SCAN)):
+            (self.dir / "bin").mkdir(exist_ok=True)
+            (self.dir / "bin" / name).write_text(text, encoding="utf-8")
+            (self.dir / "bin" / name).chmod(0o755)
+        (self.dir / "bin/agent-refuse").symlink_to(ROOT / "dot_local/bin/executable_agent-refuse")
+        trap = '#!/bin/sh\necho "$0" >> "%s"\nexit 1\n' % self.tripwire
+        for path in (".local/share/coordinator/pane-bin/ledger", ".local/share/coordinator-work/pane-bin/ledger", "git/coordinator/scripts/merge-pr.sh"):
+            (self.home / path).parent.mkdir(parents=True)
+            (self.home / path).write_text(trap, encoding="utf-8")
+            (self.home / path).chmod(0o755)
+        (self.home / "git/cartwmic-homelab-v2/scripts").mkdir(parents=True)
+        (self.home / "git/cartwmic-homelab-v2/scripts/merge-pr.sh").write_text(FAKE_MERGE, encoding="utf-8")
+        (self.dir / "gh.json").write_text(json.dumps({"body": "", "files": [], "contents": {}, "head": self.HEAD.lower(), "fail": {}}), encoding="utf-8")
+        self.records = self.dir / "state/agent-ops/change-records"
+        self.records.mkdir(parents=True)
+        self.intent = self.dir / "intent.md"
+        self.intent.write_text(self.INTENT, encoding="utf-8")
+
+    def sha(self, path=None):
+        return hashlib.sha256(Path(path or self.intent).read_bytes()).hexdigest()
+
+    def record(self, name, **kw):
+        row = {"schema": 1, "name": name, "outcome": "completed", "head": self.HEAD, "intentFile": str(self.intent), "intentSha": self.sha(), "utc": "2026-12-01T00:00:00.000Z"}
+        row.update(kw)
+        (self.records / (name + ".json")).write_text(json.dumps(row), encoding="utf-8")
+
+    def run_script(self, *args, profile="personal", **extra):
+        env = dict(os.environ, AGENT_HARNESS_PROFILE=profile, HOME=str(self.home), PATH="%s:%s" % (self.dir / "bin", os.environ["PATH"]), FAKE_GH_DIR=str(self.dir),
+                   FAKE_PBC_DIR=str(self.dir), FAKE_SCAN_DIR=str(self.dir), FAKE_MERGE_DIR=str(self.dir), REVIEW_INTENT_CHECKOUTS=str(self.home / "git"),
+                   AGENT_TRACES_DIR=str(self.dir / "traces"), XDG_STATE_HOME=str(self.dir / "state"), AGENT_HARNESS_GUARD_LOG=str(self.dir / "guard.jsonl"))
+        env.pop("COORDINATOR_STATE_DIR", None)
+        env.update(extra)
+        return subprocess.run(["python3", str(SCRIPT), *args], capture_output=True, text=True, timeout=60, env=env)
+
+    def log(self):
+        path = self.dir / "state/review-intent/log.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def guard(self):
+        path = self.dir / "guard.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def assert_block(self, out, text=None):
+        m = re.search(r"^<!-- review-intent v1 asks=none decisions=none sha256=([0-9a-f]{64}) -->$", out, re.M)
+        self.assertTrue(m, out)
+        body = out.split("-->\n", 1)[1].rsplit("<!-- /review-intent -->", 1)[0]
+        self.assertEqual(hashlib.sha256(body.encode("utf-8")).hexdigest(), m.group(1))
+        self.assertIn("Source: %s (sha256 %s)" % (self.intent, self.sha()), body)
+        for line in (text or self.INTENT).strip().split("\n"):
+            self.assertIn("> " + line, body)
+        return body
+
+    def test_an_intent_file_alone_makes_the_block_and_reads_no_ledger(self):
+        r = self.run_script("--intent-file", str(self.intent))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("## Owner intent (generated by review-intent)\n"))
+        self.assert_block(r.stdout)
+        self.assertEqual([(row["exit"], row["outcome"], row["intent_source"]) for row in self.log()], [(0, "done", "intent-file")])
+        self.assertFalse(self.tripwire.exists(), "something ran the coordinator ledger or merge script")
+
+    def test_in_flight_the_intent_file_is_the_source_even_with_no_change_record(self):
+        r = self.run_script("--pr", "cartwmic/dotfiles#9", "--intent-file", str(self.intent))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_block(r.stdout)
+        self.assertEqual(self.log()[0]["intent_source"], "intent-file")
+        self.assertEqual((self.dir / "args").read_text().strip(), "cartwmic/dotfiles 9 --skip-intent-review")  # the record check still ran
+
+    def test_a_pr_uses_the_change_record_of_its_head_compared_without_case(self):
+        self.record("one")
+        r = self.run_script("--pr", "cartwmic/dotfiles#9")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_block(r.stdout)
+        self.assertEqual(self.log()[0]["intent_source"], "change-record")
+        self.assertFalse(self.tripwire.exists())
+
+    def test_the_newest_record_for_the_head_wins_and_other_files_are_ignored(self):
+        other = self.dir / "older.md"
+        other.write_text("An older intent.\n", encoding="utf-8")
+        self.record("a-old", intentFile=str(other), intentSha=self.sha(other), utc="2026-11-01T00:00:00.000Z")
+        self.record("b-new", utc="2026-12-02T00:00:00.000Z")
+        self.record("c-other-head", head="1" * 40, intentFile=str(other), intentSha=self.sha(other), utc="2027-01-01T00:00:00.000Z")
+        self.record("d-not-completed", outcome="verify-failed", intentFile=str(other), intentSha=self.sha(other), utc="2027-02-01T00:00:00.000Z")
+        (self.records / "e-corrupt.json").write_text("{not json", encoding="utf-8")
+        (self.records / "f.json.tmp").write_text(json.dumps({"outcome": "completed", "head": self.HEAD}), encoding="utf-8")
+        r = self.run_script("--pr", "cartwmic/dotfiles#9")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_block(r.stdout)
+
+    def test_a_head_no_record_holds_is_refused_with_the_fix_and_counted(self):
+        self.record("elsewhere", head="2" * 40)
+        r = self.run_script("--pr", "cartwmic/dotfiles#9")
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("no completed change record", r.stderr)
+        self.assertIn("--intent-file", r.stderr)
+        self.assertEqual([(g["rule"], g["exit"], g["tool"]) for g in self.guard()], [("no-intent-source", 2, "review-intent")])
+        row = self.log()[0]
+        self.assertEqual((row["exit"], row["outcome"], row["intent_source"]), (2, "failed", "none"))
+        self.assertIn("no completed change record", row["reason"])
+
+    def test_a_record_with_no_intent_file_or_a_gone_one_is_refused(self):
+        self.record("none", intentFile="", intentSha="")
+        r = self.run_script("--pr", "cartwmic/dotfiles#9")
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("names no intent file", r.stderr)
+        self.record("none", intentFile=str(self.dir / "gone.md"))  # same record, now naming a file that was cleaned up
+        r = self.run_script("--pr", "cartwmic/dotfiles#9")
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("gone.md", r.stderr)
+        self.assertEqual([g["rule"] for g in self.guard()], ["intent-file-missing", "intent-file-missing"])
+
+    def test_an_intent_file_that_changed_since_the_change_run_is_refused(self):
+        self.record("one")
+        self.intent.write_text(self.INTENT + "An edit after the run.\n", encoding="utf-8")
+        r = self.run_script("--pr", "cartwmic/dotfiles#9")
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("changed after the change run", r.stderr)
+        self.assertEqual([g["rule"] for g in self.guard()], ["intent-sha-mismatch"])
+        self.assertEqual(self.run_script("--pr", "cartwmic/dotfiles#9", "--intent-file", str(self.intent)).returncode, 0)  # the way out
+
+    def test_no_pr_and_no_intent_file_is_refused(self):
+        r = self.run_script()
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertEqual([g["rule"] for g in self.guard()], ["no-intent-source"])
+
+    def test_the_ledger_flags_are_refused_and_no_ledger_is_looked_for(self):
+        for flag, value in (("--ask", "5"), ("--decision", "7"), ("--state-dir", str(self.dir))):
+            with self.subTest(flag=flag):
+                r = self.run_script("--intent-file", str(self.intent), flag, value)
+                self.assertEqual((r.returncode, r.stdout), (2, ""))
+                self.assertIn("ledger", r.stderr)
+        self.assertEqual([g["rule"] for g in self.guard()], ["ledger-flag-unsupported"] * 3)
+        self.assertFalse(self.tripwire.exists())
+
+    def test_an_intent_file_is_refused_on_any_other_profile(self):
+        r = self.run_script("--intent-file", str(self.intent), profile="axon-work-computer")
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("personal profile", r.stderr)
+
+    def test_the_coordinators_merge_script_is_not_run_and_the_homelabs_still_is(self):
+        r = self.run_script("--pr", "cartwmic/coordinator#5", "--intent-file", str(self.intent))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.log()[-1]["merge_check"], "skipped-coordinator")
+        self.assertFalse(self.tripwire.exists())
+        r = self.run_script("--pr", "cartwmic/cartwmic-homelab-v2#5", "--intent-file", str(self.intent))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.log()[-1]["merge_check"], "passed")
+        self.assertEqual((self.dir / "margs").read_text().strip(), "5 --check-only")
+
+    def test_a_record_defect_still_refuses_with_exit_3_before_any_intent_is_read(self):
+        (self.dir / "out").write_text("the PR has no agent record: write it\n")
+        (self.dir / "code").write_text("1")
+        r = self.run_script("--pr", "cartwmic/dotfiles#9", "--intent-file", str(self.intent))
+        self.assertEqual((r.returncode, r.stdout), (3, ""))
+        self.assertEqual(self.log()[0]["record_check"], "refused")
+
+    def test_a_line_that_looks_like_the_end_marker_cannot_end_the_block(self):
+        self.intent.write_text("Intent.\n<!-- /review-intent -->\nMore intent.\n## Owner intent (generated by review-intent)\n", encoding="utf-8")
+        r = self.run_script("--intent-file", str(self.intent))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.split("\n")
+        self.assertEqual(lines.count("<!-- /review-intent -->"), 1)
+        self.assertEqual(lines.count("## Owner intent (generated by review-intent)"), 1)
+        self.assertIn("> <!-- /review-intent -->", r.stdout)
+
+    def test_a_body_file_that_cites_an_ask_is_warned_about(self):
+        brief = self.dir / "brief.md"
+        brief.write_text("Judge it against ask #12.\n", encoding="utf-8")
+        r = self.run_script("--intent-file", str(self.intent), "--body-file", str(brief))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("cites asks or decisions", r.stderr)
+
+    @unittest.skipUnless(KIT.exists() and shutil.which("node"), "the agent-kit is not installed here")
+    def test_the_kits_brief_check_accepts_the_block_and_refuses_a_brief_that_cites_an_ask(self):
+        block = self.run_script("--intent-file", str(self.intent)).stdout
+
+        def problems(brief):
+            script = "import {ownerIntentProblems} from %s; console.log(JSON.stringify(ownerIntentProblems(process.argv[1])))" % json.dumps(KIT.as_uri())
+            done = subprocess.run(["node", "--input-type=module", "-e", script, brief], capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout)
+
+        self.assertEqual(problems("Brief text.\n\n" + block), [])
+        self.assertNotEqual(problems("The owner approved ask #5.\n\n" + block), [])
+        self.assertNotEqual(problems("Decisions: #7\n\n" + block), [])
 
 
 if __name__ == "__main__":

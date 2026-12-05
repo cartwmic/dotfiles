@@ -12,6 +12,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+os.environ.setdefault("AGENT_HARNESS_PROFILE", "axon-work-computer")  # these tests assert the work behaviour of the script, whatever profile this machine rendered
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "dot_local/bin/executable_ci-main-status"

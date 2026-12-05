@@ -283,6 +283,7 @@ const STEWARDS: StewardSpec[] = [
     task:
       "Weekly intent replay (Mondays): pick up to 10 PRs merged in the last 7 days that cite asks or touch leads, briefs or permissions. " +
       "For each, generate the Owner intent block with `review-intent` and run one fresh Opus reviewer on its merged head against that block. " +
+      "On the personal profile `review-intent` has no ledger: it reads the intent file named by the PR's change record, and exits 2 with the reason when the PR has no record for its merged head or the file is gone; skip such a PR and name it on the page as unreviewable. " +
       "Publish one page of the departures on shartifacts, each with its PR link, and put the page link in your reply. " +
       `${PUBLISH_PAGE_RULE} Reply NONE, and publish no page, if no PR departs from its intent.`,
   },
