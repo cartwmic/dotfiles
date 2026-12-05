@@ -56,6 +56,22 @@ class ProfileGate(unittest.TestCase):
                 if profile != "termux":  # termux ignores the whole harness tree; elsewhere a kept skill shows the listing is not empty for a trivial reason
                     self.assertTrue([f for f in files if f.startswith(SKILLS + "/reviewing-prs/")])
 
+    def test_systematic_debugging_names_the_change_command_where_the_kit_is_and_lean_change_where_it_is_not(self):
+        """The skill's one profile-gated line (a template): it names the command that exists on the machine, and no retired skill."""
+        dest = ".local/share/agent-harness/canonical/skills/systematic-debugging/SKILL.md"
+        for profile, extra, command in (("personal", "", "`change` command"), ("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()), "`lean-change` command")):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "chezmoi.yaml").write_text("data:\n  profile: %s\n%s" % (profile, extra))
+                home = root / "home"
+                home.mkdir()
+                run = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(root / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(home),
+                                      "cat", str(home / dest)], capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=300)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("the %s's old-versus-new check enforces failing-first" % command, run.stdout)
+                self.assertNotIn("using-change", run.stdout)
+                self.assertNotIn("using-lean-change-provider", run.stdout)
+
     def test_the_work_profile_has_no_kit_so_it_keeps_the_shared_rust_pin_and_gets_no_mise_file(self):
         """The work profile has no kit: the new tool is installed on the personal profile only, so work keeps the Rust `lean-change` and the shared pin."""
         files = managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()))

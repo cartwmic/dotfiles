@@ -83,7 +83,7 @@ PIN_FIX_RED = re.compile(r"^  pin-fix-red: ([0-9a-f]{40})$", re.M)  # the line c
 
 # The design principles (~/.local/share/agent-harness/design-principles.md), one row each: name, result, evidence.
 PRINCIPLES = [
-    ("Composable components", "n/a", "No component is added; the import moves four pins (and copies any skill bundle the release ships that dotfiles has not skipped)."),
+    ("Composable components", "n/a", "No component is added; the import moves four pins and imports no skill bundle."),
     ("Kernel and adapters", "n/a", "No component is added or changed."),
     ("Clean architecture inside each component", "n/a", "No code layer is added or changed."),
     ("YAGNI and KISS", "pass", "The apply writes only the PR's own targets; the drift check stops on anything else."),
@@ -136,7 +136,7 @@ def pr_body(tag, report, head, day):
     return "\n".join([
         "## What changes",
         "",
-        "Moves the four Loop Engine pins (%s) to %s (release %s). Made by `loop_engine_bump.py %s`. Every Loop Engine release updates the dotfiles pins. Dotfiles no longer ships Loop Engine's skills, so the import brings in no skill bundle unless the release adds one that is not skipped." % (", ".join(TOOLS), tag[1:], tag, tag),
+        "Moves the four Loop Engine pins (%s) to %s (release %s). Made by `loop_engine_bump.py %s`. Every Loop Engine release updates the dotfiles pins. Dotfiles ships no Loop Engine skill, so the import brings in no skill bundle; a release that adds a new one stops the import until the owner decides." % (", ".join(TOOLS), tag[1:], tag, tag),
         "",
         "```",
         "\n".join(lines),
@@ -152,7 +152,7 @@ def pr_body(tag, report, head, day):
         "",
         "## Proven",
         "",
-        "Before the PR, %s, head %s, the import tool compared every file it imported (if any) with the release's tree hashes and moved the pins. It reported %s." % (day, head, " and ".join("`%s`" % line for line in checked) or "nothing it could quote"),
+        "Before the PR, %s, head %s, the import tool read the release's tree, checked every file it imported against its tree hash and moved the pins. It reported %s." % (day, head, " and ".join("`%s`" % line for line in checked) or "nothing it could quote"),
         "",
         "Not yet run, after the merge: the scoped apply of the PR's own files on the personal computer, `mise install`, and `import_release_skills.py verify-deployed` on any changed bundle, with a read-back that the active version of each tool is %s." % tag[1:],
         "",

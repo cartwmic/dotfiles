@@ -55,6 +55,17 @@ fail("fake gh: unexpected " + " ".join(args))
 '''
 
 
+# The real script imports no bundle (IMPORTED_BUNDLES is empty), so these tests run a copy with the made-up bundles of GOOD_TREE (and the names the
+# attribute test tries) switched on: the import's own machinery (diffs, orphans, symlink and path checks) stays tested. PinsOnlyTests runs the real one.
+IMPORTED = ("using-foo-provider", "using-other", "using-root-thing", "dot_extra", "private_x", "x.tmpl", ".hidden")
+
+
+def importer_text():
+    text = SCRIPT.read_text()
+    assert text.count("IMPORTED_BUNDLES = ()") == 1, "the script no longer declares an empty IMPORTED_BUNDLES"
+    return text.replace("IMPORTED_BUNDLES = ()", "IMPORTED_BUNDLES = %r" % (IMPORTED,))
+
+
 def blob_sha(data):
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
@@ -109,6 +120,8 @@ class Fixture(unittest.TestCase):
         gh = self.bin / "gh"
         gh.write_text(FAKE_GH)
         gh.chmod(0o755)
+        self.script = self.dir / "import_release_skills_with_test_bundles.py"
+        self.script.write_text(importer_text())
         self.state_path = self.dir / "state.json"
         self.state = {"releases": {}, "refs": {}, "tag_objects": {}, "trees": {}, "tarballs": {}}
         self.release("v1.0.0", dict(GOOD_TREE))
@@ -132,7 +145,7 @@ class Fixture(unittest.TestCase):
     def run_tool(self, *argv, **env):
         merged = {**os.environ, "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE_GH_STATE": str(self.state_path),
                   "HOME": str(self.home), "XDG_STATE_HOME": str(self.dir / "state"), "AGENT_HARNESS_CANONICAL_ROOT": str(self.dir / "deployed"), **env}
-        return subprocess.run([sys.executable, str(SCRIPT), *argv], capture_output=True, text=True, env=merged, timeout=60)
+        return subprocess.run([sys.executable, str(self.script), *argv], capture_output=True, text=True, env=merged, timeout=60)
 
     def do_import(self, *flags, tag="v1.0.0"):
         return self.run_tool("import", tag, "--source", str(self.source), *flags)
@@ -537,6 +550,7 @@ class PinsOnlyTests(Fixture):
 
     def setUp(self):
         super().setUp()
+        self.script = SCRIPT  # the real one: it imports nothing
         self.release("v1.0.0", dict(self.SKIPPED_ONLY))
         self.config = self.source / "dot_config/mise/config.toml"
         self.config.write_text('gh = "latest"\n' + self.PINS)
@@ -553,14 +567,34 @@ class PinsOnlyTests(Fixture):
         self.assertEqual(list(before), ["my-own-skill/SKILL.md"])
         self.assertEqual(self.config.read_text(), 'gh = "latest"\n' + self.PINS.replace('version = "0.9.0"', 'version = "1.0.0"'))
 
-    def test_check_passes_on_that_tree_and_resolves_the_four_pins(self):
+    def release_repo(self, files):
         repo = self.dir / "release-repo"
-        repo.mkdir()
-        for path, data in self.SKIPPED_ONLY.items():
+        repo.mkdir(exist_ok=True)
+        for path, data in files.items():
             (repo / path).parent.mkdir(parents=True, exist_ok=True)
             (repo / path).write_bytes(data)
         for argv in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "release")):
             subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *argv], check=True, capture_output=True)
+        return repo
+
+    def test_a_new_bundle_in_the_tag_stops_the_import_and_the_check_naming_it_and_writes_nothing(self):
+        """A skill the owner has not decided on would reach both profiles (the work Mac too): the import stops, whatever the bump would do with it."""
+        files = {**self.SKIPPED_ONLY, "skills/using-bookends-check/SKILL.md": b"new skill\n"}
+        self.release("v1.0.0", files)
+        before, config = self.tree_state(), self.config.read_text()
+        result = self.do_import("--pins", "--apply")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("using-bookends-check", result.stderr)
+        self.assertIn("SKIPPED_BUNDLES", result.stderr)
+        self.assertEqual((self.tree_state(), self.config.read_text()), (before, config))
+        plan = self.dir / "plan.json"
+        plan.write_text(json.dumps(CheckTests.PLAN))
+        checked = self.run_tool("check", "--repo-dir", str(self.release_repo(files)), "--source", str(self.source), "--plan", str(plan))
+        self.assertEqual(checked.returncode, 1)
+        self.assertIn("using-bookends-check", checked.stderr)
+
+    def test_check_passes_on_that_tree_and_resolves_the_four_pins(self):
+        repo = self.release_repo(self.SKIPPED_ONLY)
         plan = self.dir / "plan.json"
         plan.write_text(json.dumps(CheckTests.PLAN))
         before = self.tree_state()

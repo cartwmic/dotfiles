@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Move the Loop Engine tool pins to an immutable release tag, and import any skill bundle it ships that is not skipped.
+"""Move the Loop Engine tool pins to an immutable release tag. Dotfiles imports no Loop Engine skill bundle, and stops on one it was not told to skip.
 
     import_release_skills.py import TAG [--source DIR] [--repo OWNER/REPO] [--expect-commit SHA]
                                         [--pins] [--apply] [--prune]
@@ -15,11 +15,12 @@ four Loop Engine tool pins (loop-engine, lean-change, policy-document, bookends-
 dot_config/mise/config.toml to the tag's version (mise keeps older installed versions, so frozen
 runs keep theirs; this tool never uninstalls anything). The software-change pin was removed from
 that file: releases no longer ship it, and installed copies are untouched.
-Dotfiles now imports no Loop Engine skill bundle: the four the tag ships (`using-loop-engine`, `coordinating-loop-engine`,
+Dotfiles imports no Loop Engine skill bundle: the four the tag ships (`using-loop-engine`, `coordinating-loop-engine`,
 `using-lean-change-provider`, `using-policy-document-provider`) and the research crate's two (`using-research-provider`,
-`using-generate-prd`) are all in SKIPPED_BUNDLES, so a bump moves the four pins and nothing else, and a tag with no
-importable bundle is a success (0 bundles, 0 files). A bundle the tag newly ships and SKIPPED_BUNDLES does not name is
-still imported; add its name there to refuse it. Loop Engine's own docs (docs/agent-usage.md, docs/PRD.md) are not imported.
+`using-generate-prd`) are all in SKIPPED_BUNDLES, so a bump moves the four pins and nothing else, and a tag whose every
+bundle is skipped is a success (0 bundles, 0 files). A bundle the tag ships that neither SKIPPED_BUNDLES nor IMPORTED_BUNDLES
+(empty) names is a new skill that would reach both profiles unasked: `import` and `check` stop and name it, and the owner
+decides (add it to SKIPPED_BUNDLES to leave it out). Loop Engine's own docs (docs/agent-usage.md, docs/PRD.md) are not imported.
 
 `check` is the same import as a dry run on a commit that is not tagged yet: the tree comes from a local git checkout
 (--repo-dir, --rev; default the current directory and HEAD) instead of a published release. It needs git, not gh; nothing is fetched
@@ -66,6 +67,9 @@ SKIPPED_BUNDLES = (
     "using-research-provider", "using-generate-prd",
     "using-loop-engine", "coordinating-loop-engine", "using-lean-change-provider", "using-policy-document-provider",
 )
+# Bundles dotfiles imports: none. A bundle in a tag that neither list names stops the import, because it would land on both profiles (the work Mac
+# included) without anyone having approved it. Naming one here turns the import on for it.
+IMPORTED_BUNDLES = ()
 PIN_LINE = re.compile(r'^((?:loop-engine|lean-change|policy-document|bookends-check) = \{ version = ")([^"]+)(")', re.M)
 PIN_REGEX = re.compile(r'^(loop-engine|lean-change|policy-document|bookends-check) = \{ version = "[^"]+", matching_regex = "([^"]+)"', re.M)
 PIN_COUNT = 4
@@ -128,6 +132,9 @@ def plan_bundles(tree):
         base, name = match.groups()
         if name in SKIPPED_BUNDLES:
             continue
+        if name not in IMPORTED_BUNDLES:
+            raise Failure("the tag ships a skill bundle, %s, that dotfiles neither imports nor skips: a new skill would reach both profiles unasked. "
+                          "Ask the owner; to leave it out, add it to SKIPPED_BUNDLES in this script in cartwmic/dotfiles before the release" % name)
         if name in bundles:
             raise Failure("two skills named %s in the tag" % name)
         crate = base.split("/")[1] if base else ""

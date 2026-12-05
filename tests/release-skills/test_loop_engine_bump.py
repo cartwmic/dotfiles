@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_import_release_skills import FAKE_GH, GOOD_TREE, RESEARCH_BUNDLES, RETIRED_BUNDLES, UNIMPORTED_DOCS, Fixture
+from test_import_release_skills import FAKE_GH, GOOD_TREE, RESEARCH_BUNDLES, RETIRED_BUNDLES, UNIMPORTED_DOCS, Fixture, importer_text
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(os.environ.get("LOOP_ENGINE_BUMP_SCRIPT") or ROOT / "dot_local/user_scripts/executable_loop_engine_bump.py")   # a red control: another copy of the script (the one before this change); the tests must fail
@@ -246,7 +246,7 @@ class BumpTests(Fixture):
         self.assertEqual(result.returncode, 0, "%s: %s%s" % (cmd, result.stdout, result.stderr))
         return result.stdout
 
-    def world(self, profile="personal", extra=None, container=False, unrelated_pending=False):
+    def world(self, profile="personal", extra=None, container=False, unrelated_pending=False, real_importer=False):
         """Origin with the seed plus one later unrelated commit; HOME applied from the seed commit. `container` makes it the agent host pod. That later
         commit is already on this machine (dotfiles-apply stops at anything pending that the PR did not make), unless `unrelated_pending`."""
         self.sh("git", "init", "-q", "--bare", "-b", "main", self.origin)
@@ -256,8 +256,9 @@ class BumpTests(Fixture):
             (self.checkout / path).write_text(text)
         tools = self.checkout / "dot_local/user_scripts"
         tools.mkdir(parents=True, exist_ok=True)
-        for name in ("executable_import_release_skills.py", "executable_apply_harness_config.sh"):
-            shutil.copy(ROOT / "dot_local/user_scripts" / name, tools / name)
+        shutil.copy(ROOT / "dot_local/user_scripts/executable_apply_harness_config.sh", tools / "executable_apply_harness_config.sh")
+        # The made-up bundles of GOOD_TREE are imported by a copy of the importer that switches them on; the real one imports none (real_importer).
+        (tools / "executable_import_release_skills.py").write_text((ROOT / "dot_local/user_scripts/executable_import_release_skills.py").read_text() if real_importer else importer_text())
         self.sh("git", "-C", self.checkout, "add", "-A")
         self.sh("git", "-C", self.checkout, "commit", "-q", "-m", "seed")
         self.sh("git", "-C", self.checkout, "push", "-q", "origin", "main")
@@ -398,7 +399,7 @@ class BumpTests(Fixture):
     def test_a_tag_that_ships_only_skipped_bundles_bumps_the_four_pins_and_nothing_else(self):
         """Since 2026-12-05 every bundle a Loop Engine tag ships is skipped, so the import reports 0 bundles: the bump must still reach the merge, drift and verify."""
         self.release("v1.0.0", {**RETIRED_BUNDLES, **RESEARCH_BUNDLES, **UNIMPORTED_DOCS})
-        self.world()
+        self.world(real_importer=True)
         result = self.bump()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         pr = self.load()["prs"][0]

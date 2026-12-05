@@ -470,9 +470,10 @@ Dotfiles imports no Loop Engine skill any more: the four skill bundles the tag s
 research crate's two skills were left out earlier, so a release bump moves the four tool pins and nothing else. All six
 are named in `SKIPPED_BUNDLES` in the script. `import_release_skills.py` (source:
 [`dot_local/user_scripts/executable_import_release_skills.py`](../../user_scripts/executable_import_release_skills.py),
-tests: `tests/release-skills`) still imports into `canonical/skills/` any bundle the tag ships that `SKIPPED_BUNDLES` does not name
-(add a new bundle's name there to refuse it), and checks the result. A tag with no importable bundle is a success: it reports
-`0 bundles, 0 files`. It needs an authenticated `gh` and writes nothing without `--apply`.
+tests: `tests/release-skills`) moves the pins and checks the tag. A tag whose every bundle is skipped is a success: it reports
+`0 bundles, 0 files`. A bundle the tag ships that the script neither skips nor imports (`IMPORTED_BUNDLES` is empty) stops `import`
+and `check`, naming it: a new skill would reach both profiles, the work Mac included, so the owner decides first (add its name to
+`SKIPPED_BUNDLES` to leave it out). It needs an authenticated `gh` and writes nothing without `--apply`.
 
 **After a release, one command does the whole bump** (playbook rule 7c57de5a), on the personal profile only:
 `~/.local/user_scripts/loop_engine_bump.py vX.Y.Z` (source:
