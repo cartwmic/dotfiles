@@ -1230,11 +1230,11 @@ WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gatew
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 # The skills each seat keeps (restated; the template holds the same lists and the reasons for them).
 KEEP = {
-    "coordinator": {"auditing-obligations", "catching-up-the-owner", "coordinating-loop-engine", "correcting-repeated-mistakes", "deriving-readable-docs", "no-ai-slop", "omarchy", "running-a-design-trial", "using-change", "using-lean-change-provider", "using-loop-engine", "using-shartifacts"},
-    "lead": {"auditing-obligations", "catching-up-the-owner", "coordinating-loop-engine", "correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "no-ai-slop", "omarchy", "research-method", "running-a-design-trial", "statechart", "using-change", "using-lean-change-provider", "using-loop-engine", "using-shartifacts"},
-    "builder": {"correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "no-ai-slop", "omarchy", "research-method", "statechart", "systematic-debugging", "using-change", "using-lean-change-provider", "using-loop-engine", "using-policy-document-provider"},
+    "coordinator": {"auditing-obligations", "correcting-repeated-mistakes", "deriving-readable-docs", "no-ai-slop", "omarchy", "running-a-design-trial", "using-shartifacts"},
+    "lead": {"auditing-obligations", "correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "no-ai-slop", "omarchy", "research-method", "running-a-design-trial", "statechart", "using-shartifacts"},
+    "builder": {"correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "no-ai-slop", "omarchy", "research-method", "statechart", "systematic-debugging"},
     "planner": {"correcting-repeated-mistakes", "designing-the-smallest-version", "no-ai-slop", "research-method"},
-    "reviewer": {"correcting-repeated-mistakes", "designing-the-smallest-version", "review-plans", "reviewing-prs", "using-change", "using-lean-change-provider", "using-loop-engine"},
+    "reviewer": {"correcting-repeated-mistakes", "designing-the-smallest-version", "review-plans", "reviewing-prs"},
     "computer": {"correcting-repeated-mistakes", "using-computer", "using-browse"},
     "scout": {"correcting-repeated-mistakes"},
 }
@@ -1253,7 +1253,7 @@ COORDINATOR_KEEPS = ["Agent", "Read", "Skill", "mcp__t3-code__request_secret", "
 # Claude Code's bundled skills that every seat file turns off (restated from .chezmoitemplates/fleet_seat). workflow-authoring stays on only for the homelab chat seat, and is off for the seats that deny the Workflow tool.
 BUNDLED_OFF = {"artifact-design", "artifact-diagramming", "claude-api", "code-review", "dataviz", "fewer-permission-prompts", "init", "keybindings-help", "loop",
                "plugin-authoring", "run", "security-review", "simplify", "update-config"}
-INSTALLED = sorted({s for k in KEEP.values() for s in k} | {"desloppify", "omarchy-app", "writing-skills"})
+INSTALLED = sorted({s for k in KEEP.values() for s in k} | {"omarchy-app", "writing-skills"})
 # The skills this source tree ships (the seat files list them even before apply_harness_config.sh has linked them into ~/.claude/skills).
 # The skills the seat files name from the source because this apply links them later: the archive externals (.chezmoiexternal.toml) review-map and statechart; model-fit only where the coordinator checkout has it (these tests have none).
 FROM_SOURCE = {"review-map", "statechart"}
@@ -1285,11 +1285,6 @@ def skill_requires():
             needs = sorted(set(LOADS.findall(p.read_text())) - {p.parent.name})
             if needs:
                 out[p.parent.name] = needs
-    # The Loop Engine skills choose between a kit text and a Rust text (.chezmoitemplates/skill-texts): either may name a skill to load.
-    for p in sorted((REPO / ".chezmoitemplates/skill-texts").glob("*/SKILL.*.md")):
-        needs = sorted(set(LOADS.findall(p.read_text())) - {p.parent.name} | set(out.get(p.parent.name, [])))
-        if needs:
-            out[p.parent.name] = needs
     return out
 
 

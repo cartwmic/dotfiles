@@ -84,7 +84,7 @@ Also list **removable machinery**: code, config, layers or checks that could be 
 <commands run and what they showed; verdicts that rest on reading alone; what could not run and why; tools recommended but not installed>
 
 ## Out of scope
-<seen but not a principles matter (naming, formatting, local duplication: desloppify); drift between this skill and the principles file>
+<seen but not a principles matter (naming, formatting, local duplication); drift between this skill and the principles file>
 ```
 
 An audit with no findings still has every section, with `## Findings` empty.

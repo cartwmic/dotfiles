@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bump the Loop Engine pins and skills to a release in one command: PR, merge, scoped apply on this machine.
+"""Bump the four Loop Engine tool pins to a release in one command: PR, merge, scoped apply on this machine.
 
     loop_engine_bump.py vX.Y.Z [--source DIR]
 
@@ -36,7 +36,7 @@ anything. The steps, and the step a stop names:
 
 A PR that also carries agent-kit's two pin files (a combined bump, opened when two releases landed close together) is fine: the
 drift check and the apply here ignore those two files, and agent_kit_bump.py X.Y.Z --pr N applies them. Any other file outside
-the pins and skills still stops it at drift.
+the pins and skills tree still stops it at drift.
 
 Every later chezmoi command runs with a copy of the config that has no hooks, so no configured hook runs.
 A rerun picks up where it stopped. If the version is already pinned on origin/main and the import changes nothing, it
@@ -83,22 +83,22 @@ PIN_FIX_RED = re.compile(r"^  pin-fix-red: ([0-9a-f]{40})$", re.M)  # the line c
 
 # The design principles (~/.local/share/agent-harness/design-principles.md), one row each: name, result, evidence.
 PRINCIPLES = [
-    ("Composable components", "n/a", "No component is added; the import copies skill bundles and moves four pins."),
+    ("Composable components", "n/a", "No component is added; the import moves four pins (and copies any skill bundle the release ships that dotfiles has not skipped)."),
     ("Kernel and adapters", "n/a", "No component is added or changed."),
     ("Clean architecture inside each component", "n/a", "No code layer is added or changed."),
     ("YAGNI and KISS", "pass", "The apply writes only the PR's own targets; the drift check stops on anything else."),
     ("Written contracts and invariants", "n/a", "No contract changes."),
     ("Conformance suites", "n/a", "No adapter changes."),
     ("No cross-component imports", "n/a", "No import is added."),
-    ("Judgment in agents, mechanism in code", "pass", "The import, the pins and the apply are mechanical; the skill text is the release's own."),
+    ("Judgment in agents, mechanism in code", "pass", "The import, the pins and the apply are mechanical."),
     ("Fix the cause; no arbitrary caps or unrequested defense in depth", "n/a", "No cap, threshold or extra guard is added."),
     ("Good enough for personal software", "pass", "Personal profile only for the apply; the work Mac takes the merged pins with its own chezmoi update."),
-    ("Prior art before building", "n/a", "No new capability; the bundles come from the Loop Engine release."),
-    ("Verified from the outside", "pass", "Before the merge the script compared every skill file with the release tag (the PR description's Proven section); after it, it runs verify-deployed on the changed bundles and reads the active mise versions back."),
+    ("Prior art before building", "n/a", "No new capability; the pins come from the Loop Engine release."),
+    ("Verified from the outside", "pass", "Before the merge the script compared every file it imported with the release tag (the PR description's Proven section); after it, it runs verify-deployed on any changed bundle and reads the active mise versions back."),
     ("Resolve intent tensions and preserve design freedom", "n/a", "No promised outcome changes; the owner's standing grant lets the script merge a Loop Engine release bump once its checks pass."),
     ("Logs that replay the user's experience and show how it is used", "pass", "One JSON line per step with its outcome, UTC time and seconds, tied by one run id, in ~/.local/state/loop-engine-bump/log.jsonl."),
     ("Fast proof", "n/a", "The import runs no journey; the proof is the PR's CI run."),
-    ("Built to last", "pass", "The script replaces the pins and shipped skills in place; nothing old is left behind."),
+    ("Built to last", "pass", "The script replaces the pins in place; nothing old is left behind."),
 ]
 
 
@@ -136,7 +136,7 @@ def pr_body(tag, report, head, day):
     return "\n".join([
         "## What changes",
         "",
-        "Imports the %s skill bundles and moves the four Loop Engine pins (%s) to %s. Made by `loop_engine_bump.py %s`. Every Loop Engine release updates the dotfiles pins and skills." % (tag, ", ".join(TOOLS), tag[1:], tag),
+        "Moves the four Loop Engine pins (%s) to %s (release %s). Made by `loop_engine_bump.py %s`. Every Loop Engine release updates the dotfiles pins. Dotfiles no longer ships Loop Engine's skills, so the import brings in no skill bundle unless the release adds one that is not skipped." % (", ".join(TOOLS), tag[1:], tag, tag),
         "",
         "```",
         "\n".join(lines),
@@ -144,7 +144,7 @@ def pr_body(tag, report, head, day):
         "",
         "## Why",
         "",
-        "Each Loop Engine release moves these pins and the skills that ship with it, so the installed tools and skills are the released ones.",
+        "Each Loop Engine release moves these pins, so the installed tools are the released ones.",
         "",
         "## How it was checked",
         "",
@@ -152,13 +152,13 @@ def pr_body(tag, report, head, day):
         "",
         "## Proven",
         "",
-        "Before the PR, %s, head %s, the import tool compared every imported file with the release's tree hashes and moved the pins. It reported %s." % (day, head, " and ".join("`%s`" % line for line in checked) or "nothing it could quote"),
+        "Before the PR, %s, head %s, the import tool compared every file it imported (if any) with the release's tree hashes and moved the pins. It reported %s." % (day, head, " and ".join("`%s`" % line for line in checked) or "nothing it could quote"),
         "",
-        "Not yet run, after the merge: the scoped apply of the PR's own files on the personal computer, `mise install`, and `import_release_skills.py verify-deployed` on the changed bundles with a read-back that the active version of each tool is %s." % tag[1:],
+        "Not yet run, after the merge: the scoped apply of the PR's own files on the personal computer, `mise install`, and `import_release_skills.py verify-deployed` on any changed bundle, with a read-back that the active version of each tool is %s." % tag[1:],
         "",
         "## Risk and rollback",
         "",
-        "Low. Both profiles get the pins and skills; the script applies them on the personal profile only, and the work Mac gets them with its own chezmoi update. "
+        "Low. Both profiles get the pins; the script applies them on the personal profile only, and the work Mac gets them with its own chezmoi update. "
         "Revert the merge to go back.",
         "",
     ])
@@ -291,7 +291,7 @@ def publish(source, tag, branch, log):
             log.record("import", "ok", "%s changes nothing on origin/main" % tag)
             return None
         log.record("import", "ok", "%d path(s) changed" % len(changed))
-        title = "feat(loop-engine): import %s skills; bump pins to %s" % (tag, version)
+        title = "feat(loop-engine): bump pins to %s" % version
         git(wt.path, "switch", "-q", "-C", branch, step="publish")
         wt.branch = branch
         git(wt.path, "add", "-A", step="publish")

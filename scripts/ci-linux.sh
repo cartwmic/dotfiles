@@ -232,9 +232,7 @@ python3 scripts/ci-par.py \
   tests/deriving-readable-docs \
   tests/designing-the-smallest-version \
   tests/auditing-obligations \
-  tests/catching-up-the-owner \
   tests/running-a-design-trial \
-  tests/status-page \
   tests/distilling-requirements \
   tests/reviewing-prs \
   tests/triaging-automated-review \
