@@ -7,4 +7,9 @@ agentHost.removeCoordinatorHook (the coordinator runs elsewhere) turns the check
 {{-   $state = printf "%s/.local/share/coordinator-work" .chezmoi.homeDir -}}
 {{- end -}}
 {{- $enabled := not (includeTemplate "agent_host_config" . | fromJson).removeCoordinatorHook -}}
-{{ dict "enabled" $enabled "coordinatorRepo" $repo "stateDir" $state "jobsHook" (printf "%s/.local/share/agent-harness/hooks/stop_running_jobs.py" .chezmoi.homeDir) | toPrettyJson }}
+{{- $config := dict "enabled" $enabled "coordinatorRepo" $repo "stateDir" $state "jobsHook" (printf "%s/.local/share/agent-harness/hooks/stop_running_jobs.py" .chezmoi.homeDir) -}}
+{{- /* `escalation: native-t3` (personal only): the refusal's `ledger open` line becomes the native T3 way to ask (P-24). The work profile keeps `ledger open`. */ -}}
+{{- if eq .profile "personal" -}}
+{{-   $_ := set $config "escalation" "native-t3" -}}
+{{- end -}}
+{{ $config | toPrettyJson }}

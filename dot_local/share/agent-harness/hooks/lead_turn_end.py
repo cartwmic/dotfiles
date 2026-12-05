@@ -17,6 +17,8 @@ A skipped session exits 0 and writes nothing. COORDINATOR_SEAT=lead always goes 
 ledger never hides a lead. Claude Code's own helpers (the Agent tool's subagents) do not fire the Stop hook; their end is a SubagentStop, which nothing here registers.
 
 Arguments: --repo COORDINATOR_CHECKOUT --state COORDINATOR_STATE_DIR (the settings.json group renders both per profile). The session's COORDINATOR_STATE_DIR wins when set.
+Optional: --escalation native-t3 (rendered on `personal` only). The coordinator's refusal tells a lead to record its decision with `ledger open`, which is the work path; on personal a lead hands a decision up with `t3_thread_send`
+(P-24, `profile-personal.md`). With this flag the script rewrites each line of the refusal that names `ledger open` into that instruction before it goes out. No flag, no rewrite (`axon-work-computer`).
 Output: exit 2 and the refusal on stderr to keep the session going, else exit 0. It fails open. With no T3CODE_THREAD_ID, or no repo or state argument, the end is allowed and
 nothing is written (this is not a lead session, or it is not set up). Once a thread and both arguments are there, an end that is allowed because the check could not run (a missing
 checkout or state directory, a command that fails, times out or is missing, output it cannot read) writes one JSON line to <state>/t3-hook/turn-end-adapter.jsonl, as does an end
@@ -26,6 +28,7 @@ Test hooks: LEAD_TURN_END_NODE names the node binary; LEAD_TURN_END_PS names the
 """
 import json
 import os
+import re
 import subprocess
 import sqlite3
 import sys
@@ -81,6 +84,21 @@ def started_by_a_shell(env):
     if words is None:
         return False
     return any(w in ("-p", "--print") for w in words) and not any(w == "--input-format" or w.startswith("--input-format=") for w in words)
+
+
+# What a personal lead is told in place of the coordinator's "record the decision with `ledger open`" line (P-24).
+NATIVE_ASK = "Ask: hand the decision up with `t3_thread_send` to the pinned Coordinator thread, one question in plain words with your recommendation (a lead never asks Michael itself), then stop."
+
+
+def native_t3(message):
+    """The refusal with each line that names `ledger open` replaced by the native T3 way to ask (its list number kept)."""
+    lines = []
+    for line in message.splitlines():
+        if "ledger open" in line:
+            number = re.match(r"\s*\d+\.\s+", line)
+            line = (number.group(0) if number else "") + NATIVE_ASK
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def option(argv, name):
@@ -176,6 +194,8 @@ def refusal(argv, hook_input, env):
         return None
     if capped:
         log_line(state, thread, "after-refusal", capped, started)
+    if message is not None and option(argv, "--escalation") == "native-t3":
+        message = native_t3(message)
     return message
 
 

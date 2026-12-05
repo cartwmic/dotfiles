@@ -108,7 +108,10 @@ T3_MARKER='src/t3-hook/hook.ts'
 {{- $leadRepo := includeTemplate "instance_repo" (dict "root" . "name" "coordinator") }}
 {{- $leadState := joinPath .chezmoi.homeDir ".local/share/coordinator" }}
 {{- if eq .profile "axon-work-computer" }}{{ $leadState = joinPath .chezmoi.homeDir ".local/share/coordinator-work" }}{{ end }}
-{{- $leadCommand := printf `g="$HOME/.local/share/agent-harness/hooks/lead_turn_end.py"; [ -r "$g" ] || exit 0; python3 "$g" --repo %s --state %s; [ $? -eq 2 ] && exit 2; exit 0` (includeTemplate "shquote" $leadRepo) (includeTemplate "shquote" $leadState) }}
+{{- /* Personal leads hand decisions up with t3_thread_send (P-24), so the refusal's `ledger open` line is rewritten there; the work profile keeps it. */ -}}
+{{- $leadEscalation := "" }}
+{{- if eq .profile "personal" }}{{ $leadEscalation = " --escalation native-t3" }}{{ end }}
+{{- $leadCommand := printf `g="$HOME/.local/share/agent-harness/hooks/lead_turn_end.py"; [ -r "$g" ] || exit 0; python3 "$g" --repo %s --state %s%s; [ $? -eq 2 ] && exit 2; exit 0` (includeTemplate "shquote" $leadRepo) (includeTemplate "shquote" $leadState) $leadEscalation }}
 {{- if (includeTemplate "agent_host_config" . | fromJson).removeCoordinatorHook }}
 LEAD_STOP_WANT=false
 {{- else }}
