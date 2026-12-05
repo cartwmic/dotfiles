@@ -282,8 +282,6 @@ python3 scripts/ci-par.py \
   tests/agent-scratch \
   tests/dotfiles-update \
   tests/pr-open \
-  tests/stack-map-merge-check \
-  tests/stack-map \
   tests/untested-hunks-check \
   dot_local/share/agent-alert/tests:test_core.py \
   tests/container-mode \

@@ -45,13 +45,6 @@ echo "fake ci-main-status said: unresolved"
 exit "${FAKE_THREADS_EXIT:-0}"
 '''
 
-FAKE_STACK_MAP_CHECK = r'''#!/bin/sh
-# Stands in for stack-map-merge-check: records its arguments in the order log, and exits as FAKE_STACK_MAP_EXIT says (default 0).
-echo "stack-map-merge-check $*" >> "$FAKE_ORDER_LOG"
-echo "fake stack-map-merge-check said: refused"
-exit "${FAKE_STACK_MAP_EXIT:-0}"
-'''
-
 FAKE_PUBLIC_TEXT_CHECK = r'''#!/bin/sh
 # Stands in for public-text-check: records its arguments in $FAKE_PTC_LOG (none by default), exits as FAKE_PTC_EXIT says, and refuses a title or a body file that holds PRIVATEME.
 log=${FAKE_PTC_LOG:-/dev/null}
@@ -86,8 +79,6 @@ class ShimGhEnvironment(unittest.TestCase):
             (self.bin / name).chmod(0o755)
         (self.bin / "ci-main-status").write_text(FAKE_CI_MAIN_STATUS, encoding="utf-8")
         (self.bin / "ci-main-status").chmod(0o755)
-        (self.bin / "stack-map-merge-check").write_text(FAKE_STACK_MAP_CHECK, encoding="utf-8")
-        (self.bin / "stack-map-merge-check").chmod(0o755)
         self.threads_log = self.dir / "threads.log"
         self.order_log = self.dir / "order.log"
         self.home = self.dir / "home"
@@ -109,10 +100,10 @@ class ShimGhEnvironment(unittest.TestCase):
 class ShimThreadCheck(ShimGhEnvironment):
     """After the body check passes on `pr-body-check REPO PR`, the shim runs `ci-main-status --threads REPO PR` (playbook 580f3e02 step 3)."""
 
-    def shim(self, *args, node_exit=0, threads_exit=0, stack_map_exit=0, env_extra=None):
+    def shim(self, *args, node_exit=0, threads_exit=0, env_extra=None):
         env = {"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "FAKE_GH_ENV_LOG": str(self.env_log),
                "FAKE_THREADS_LOG": str(self.threads_log), "FAKE_THREADS_EXIT": str(threads_exit),
-               "FAKE_ORDER_LOG": str(self.order_log), "FAKE_STACK_MAP_EXIT": str(stack_map_exit), **(env_extra or {})}
+               "FAKE_ORDER_LOG": str(self.order_log), **(env_extra or {})}
         (self.bin / "node").write_text("#!/bin/sh\necho body-check >> \"$FAKE_ORDER_LOG\"\nexit %d\n" % node_exit, encoding="utf-8")
         return subprocess.run(["sh", str(SHIM), *args], env=env, capture_output=True, text=True, timeout=60)
 
@@ -177,35 +168,12 @@ class ShimThreadCheck(ShimGhEnvironment):
     def order(self):
         return self.order_log.read_text(encoding="utf-8").splitlines() if self.order_log.exists() else []
 
-    def test_a_dotfiles_merge_chain_check_builds_the_stack_map_page_before_the_body_check(self):
+    def test_a_dotfiles_merge_chain_check_runs_only_the_body_check_then_the_thread_check(self):
         for repo in ("cartwmic/dotfiles", "dotfiles"):
             self.order_log.unlink(missing_ok=True)
             result = self.shim(repo, "12")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(self.order(), ["stack-map-merge-check %s 12" % repo, "body-check"], repo)
-
-    def test_a_refused_page_build_stops_the_chain_before_the_body_check_and_keeps_its_exit_code(self):
-        for code in (1, 2):
-            self.order_log.unlink(missing_ok=True)
-            result = self.shim("cartwmic/dotfiles", "12", stack_map_exit=code)
-            self.assertEqual(result.returncode, code)
-            self.assertIn("fake stack-map-merge-check said: refused", result.stdout)
-            self.assertEqual(self.order(), ["stack-map-merge-check cartwmic/dotfiles 12"])
-        self.assertEqual(self.threads_calls(), [])
-
-    def test_a_missing_page_check_fails_a_dotfiles_merge_check_and_never_skips(self):
-        (self.bin / "stack-map-merge-check").unlink()
-        result = self.shim("cartwmic/dotfiles", "12")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.order(), [])
-
-    def test_another_repo_and_the_forms_without_a_merge_pair_skip_the_page_build(self):
-        self.assertEqual(self.shim("acme/app", "12").returncode, 0)
-        self.assertEqual(self.shim("cartwmic/coordinator", "12").returncode, 0)
-        self.assertEqual(self.shim("cartwmic/dotfiles", "12", "--skip-intent-review").returncode, 0)
-        self.assertEqual(self.shim("cartwmic/dotfiles", "12", "--body-file", "/tmp/pr-12-body.x").returncode, 0)
-        self.assertEqual(self.shim("--pr", "12", "--repo", "cartwmic/dotfiles").returncode, 0)
-        self.assertEqual([line for line in self.order() if line.startswith("stack-map-merge-check")], [])
+            self.assertEqual(self.order(), ["body-check"], repo)
 
 
 class ShimOlderCoordinatorCheckout(ShimGhEnvironment):
