@@ -2,7 +2,7 @@
 """UserPromptSubmit hook (personal profile only): puts unread owner comments and page edits in front of the agent at the start of each turn.
 
 It runs `comment-sync check-all --cwd <the hook's cwd>` (dot_local/bin/executable_comment-sync) and hands what that prints to Claude Code as `additionalContext`.
-The targets are the ones the folder's git toplevel has registered (`comment-sync check|ack|record|watch` register one) and the pull request of the checked-out branch,
+The targets are the ones the folder's git toplevel has registered (`comment-sync check|ack|watch` register one) and the pull request of the checked-out branch,
 which check-all finds itself, so a PR the owner commented on is seen on the next turn even when nobody has run `check` on it yet.
 
 It never injects nothing on a failure: a missing comment-sync, an exit that is not 0, 1 or 3, a crash or a run past the budget becomes one line

@@ -11,17 +11,23 @@ FILE may be `-` (standard input) for --draft and the plain form. Publishing prin
 `<!-- vouched-file: /abs/path -->`, then the file's own bytes, and nothing is published when `vouch verify` does not print `<path>: passed at level sign-off`.
 The default kind is `markdown` (`html` for a .html file). A `file` artifact is refused for a sign-off document (a /media/ URL carries no marker).
 Exit 0 published (or draft/vouched for --check), 1 unvouched (--check), 2 refused or bad arguments (nothing published), 3 the publish or the check could not be completed.
-Environment (the tests use these): SHARTIFACT_API_URL, SHARTIFACT_VOUCH_BIN, SHARTIFACT_PUBLISH_TIMEOUT (seconds, default 30).
+Log: every run is one JSON line in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/shartifact-publish.jsonl (SHARTIFACT_PUBLISH_LOG moves it): ts, script, command (publish|check|usage),
+mode (sign-off|draft|plain), outcome (published, refused, failed, draft, vouched, unvouched), exit, id (when there is one), kind, sign_off_class, reason (refusals and failures), duration_ms.
+Never the title or the content. `jq -s 'map(select(.outcome=="refused" or .outcome=="failed"))' shartifact-publish.jsonl` lists what did not publish.
+Environment (the tests use these): SHARTIFACT_API_URL, SHARTIFACT_VOUCH_BIN, SHARTIFACT_PUBLISH_TIMEOUT (seconds, default 30), SHARTIFACT_PUBLISH_LOG.
 """
 import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-for candidate in (os.environ.get("SHARTIFACT_LIB"), os.path.join(os.path.expanduser("~"), ".local/share/agent-harness/hooks"), os.path.join(HERE, "..", "share", "agent-harness", "hooks")):
+for candidate in (os.environ.get("SHARTIFACT_LIB"), os.path.join(HERE, "..", "share", "agent-harness", "hooks"), os.path.join(os.path.expanduser("~"), ".local/share/agent-harness/hooks")):
     if candidate and os.path.isfile(os.path.join(candidate, "shartifact_vouch.py")):
         sys.path.insert(0, candidate)
         break
@@ -99,16 +105,19 @@ def publish(args):
     return post(title, kind_for(args.file, args.kind), content)
 
 
-def check(artifact_id):
-    state, reason = sv.artifact_state(artifact_id)
-    if state == "unvouched":
-        print("unvouched: %s" % reason)
-        return 1
-    print(state)
-    return 0
+def log_record(fields):
+    path = Path(os.environ.get("SHARTIFACT_PUBLISH_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/shartifact-publish.jsonl")
+    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "shartifact-publish", **fields}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as handle:
+            handle.write(json.dumps(record) + "\n")
+    except OSError:
+        pass
 
 
 def main(argv=None):
+    started = time.monotonic()
     parser = argparse.ArgumentParser(prog="shartifact-publish", description=__doc__.split("\n\n")[0])
     parser.add_argument("--title")
     parser.add_argument("--kind")
@@ -116,25 +125,42 @@ def main(argv=None):
     parser.add_argument("--draft", action="store_true")
     parser.add_argument("--check", metavar="ID")
     parser.add_argument("file", nargs="?")
+    entry = {"command": "usage", "mode": "plain", "outcome": "refused", "exit": 2, "id": None, "kind": None, "sign_off_class": None, "reason": None}
+
+    def finish(code, **fields):
+        entry.update(fields, exit=code, duration_ms=round((time.monotonic() - started) * 1000))
+        log_record(entry)
+        return code
+
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
-        return 2 if exc.code else 0
+        return finish(2 if exc.code else 0, outcome="refused" if exc.code else "help", reason="bad arguments" if exc.code else None)
+    entry.update(command="check" if args.check else "publish", mode="sign-off" if args.sign_off else "draft" if args.draft else "plain", kind=args.kind,
+                 sign_off_class=sv.is_sign_off_class(args.title) if args.title else None, id=args.check)
     try:
         if args.check:
-            return check(args.check)
+            state, reason = sv.artifact_state(args.check)
+            if state == "unvouched":
+                print("unvouched: %s" % reason)
+                return finish(1, outcome="unvouched", reason=reason)
+            print(state)
+            return finish(0, outcome=state)
         if not args.title:
             raise Refused("--title is required")
         artifact_id = publish(args)
     except Refused as exc:
         print("shartifact-publish: %s" % exc, file=sys.stderr)
-        return 2
+        return finish(2, outcome="refused", reason=str(exc)[:300])
     except sv.Unreadable as exc:
         print("shartifact-publish: %s" % exc, file=sys.stderr)
-        return 3
+        return finish(3, outcome="failed", reason=str(exc)[:300])
+    except Exception as exc:  # a bug must still leave its record
+        finish(1, outcome="failed", reason="crash (%s)" % type(exc).__name__)
+        raise
     print(artifact_id)
     print(sv.view_url(artifact_id))
-    return 0
+    return finish(0, outcome="published", id=artifact_id)
 
 
 if __name__ == "__main__":

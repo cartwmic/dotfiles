@@ -66,7 +66,7 @@ class Settings(unittest.TestCase):
     def test_personal_registers_the_vouch_gate_on_the_publish_tools_plane_pages_and_bash_write_edit_once(self):
         first = self.apply("personal", {"hooks": {"PreToolUse": [USER_PRE]}})
         groups = [g for g in first["hooks"]["PreToolUse"] if "shartifact_vouch_gate.py" in json.dumps(g)]
-        self.assertEqual([g["matcher"] for g in groups], ["mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page", "Bash|Write|Edit"])
+        self.assertEqual([g["matcher"] for g in groups], ["mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page", "Bash|Write|Edit|NotebookEdit"])
         self.assertEqual(self.apply("personal", first), first)
         work = self.apply("axon-work-computer", first)
         self.assertNotIn("shartifact_vouch", json.dumps(work))

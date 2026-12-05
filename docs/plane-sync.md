@@ -88,7 +88,7 @@ An incomplete fetch is exit 3 (`partial-fetch`), never a clean 0. In `all`, the 
 
 ## Run log
 
-One JSON line per run goes to `~/.local/state/agent-ops/plane-sync.jsonl` (`PLANE_SYNC_LOG` moves it). Fields: `ts`, `run_id`, `command`, `scheduled`, `dry_run`, `probe`, `outcome`, `duration_ms`, `deadline_s`, `counts{}`, `drift{}`, `consecutive_failures`, `error_class`, `origin_main_sha`, `fetch_failed`, and for `all` a `parts{name: {outcome, error_class, consecutive_failures, counts}}`. Counts, ids and error classes only: never a title, a body, a token or an email.
+One JSON line per run goes to `~/.local/state/agent-ops/plane-sync.jsonl` (`PLANE_SYNC_LOG` moves it). Fields: `ts`, `run_id`, `command`, `scheduled`, `dry_run`, `probe`, `outcome`, `duration_ms`, `deadline_s`, `counts{}`, `drift{}`, `consecutive_failures`, `error_class`, and for `all` a `parts{name: {outcome, error_class, consecutive_failures, counts}}`. Counts, ids and error classes only: never a title, a body, a token or an email.
 
 Outcomes: `ok`, `budget-stop` (progress made, exit 0, no streak change), `partial-fetch`, `failed`, `skipped-disabled`, `skipped-locked`, `skipped-unconfigured`, `skipped-budget`, `refused`, `pending-sync` (check). A budget stop with no progress is `failed` (`no-progress`, or `rate-limited`), never `budget-stop`. Failure streaks are per part, counted from the log tail, reset by an `ok`.
 

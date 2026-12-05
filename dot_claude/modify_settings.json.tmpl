@@ -305,7 +305,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   def strip_comment_sync: cs_strip("PreToolUse") | cs_strip("UserPromptSubmit");  # first in the pipeline: an event that holds only ours must not keep its place while the hook entries below are re-added after it
   def ensure_comment_sync:
     if $cswant then
-        .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash", hooks: [{type: "command", command: $csgatecmd}]}, {matcher: "mcp__shartifacts__update_artifact", hooks: [{type: "command", command: $csmcpcmd}]}, {matcher: "mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page", hooks: [{type: "command", command: $svmcpcmd}]}, {matcher: "Bash|Write|Edit", hooks: [{type: "command", command: $svbashcmd}]}])
+        .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash", hooks: [{type: "command", command: $csgatecmd}]}, {matcher: "mcp__shartifacts__update_artifact", hooks: [{type: "command", command: $csmcpcmd}]}, {matcher: "mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page", hooks: [{type: "command", command: $svmcpcmd}]}, {matcher: "Bash|Write|Edit|NotebookEdit", hooks: [{type: "command", command: $svbashcmd}]}])
         | .hooks.UserPromptSubmit = ((.hooks.UserPromptSubmit // []) + [{hooks: [{type: "command", command: $csinjectcmd}]}])
       else . end;
   def ensure_hub:

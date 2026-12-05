@@ -17,7 +17,7 @@ Run `check`, read and answer, then `ack`.
 On a shartifacts page the comments written by the agent itself (author `agent`) are not unread; the owner's (author `you`) are.
 Plane Pages are retired (agents publish artifacts only on shartifacts): a `plane-page:*` entry left in the watches or state files is skipped and dropped, with one log line.
 `watch` registers a target for the working folder's git toplevel (else the folder), in ${XDG_STATE_HOME:-~/.local/state}/agent-ops/comment-sync-watches.json (COMMENT_SYNC_WATCHES_PATH
-replaces it; ids only, never text). `check`, `ack` and `record` register their target too. A target not registered again for 14 days is dropped.
+replaces it; ids only, never text). `check` and `ack` register their target too. A target not registered again for 14 days is dropped.
 `check-all` checks, for the working folder's toplevel, up to 5 registered targets plus the pull request of the checked-out branch (found with `gh pr view`; a branch with no pull request
 is not asked again for 5 minutes), fetching in parallel within one time budget (--timeout, default 8 seconds). It prints what `check` prints for each target, and for each target it
 could not read or that ran out of time a line `comment-sync could not check <target>: <reason>`. It never stays silent on a failure. No registered target and no branch pull request: no output, no network call.

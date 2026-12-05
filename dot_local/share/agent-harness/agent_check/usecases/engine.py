@@ -272,6 +272,7 @@ def _evaluate_rule(
             )
             return CheckOutcome(0, spec.name, spec.playbook_id, "verify-error-let-through", "")
         refusal_label, flagged_detail = art.label, art.detail
+        dur = now_ms() - t0  # the verifier's time counts for the counted, let-through and refused rows too
 
     if mode == CheckMode.COUNT:
         log.record_action(

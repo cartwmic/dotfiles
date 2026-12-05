@@ -44,6 +44,7 @@ class Base(unittest.TestCase):
         self.vouch = write_fake_vouch(self.dir)
         self.vouched, self.lowered = self.dir / "vouched.txt", self.dir / "lowered.txt"
         self.guard = self.dir / "guard.jsonl"
+        self.publish_log = self.dir / "publish.jsonl"
         self.server.artifacts.clear()
         self.server.posts.clear()
         self.server.fail_get = self.server.fail_post = False
@@ -57,7 +58,7 @@ class Base(unittest.TestCase):
 
     def env(self, **extra):
         env = {"PATH": os.environ["PATH"], "HOME": str(self.home), "SHARTIFACT_API_URL": self.server.url, "SHARTIFACT_VOUCH_BIN": str(self.vouch),
-               "FAKE_VOUCHED": str(self.vouched), "FAKE_LOWERED": str(self.lowered), "AGENT_HARNESS_GUARD_LOG": str(self.guard), "SHARTIFACT_VOUCH_TIMEOUT": "10"}
+               "FAKE_VOUCHED": str(self.vouched), "FAKE_LOWERED": str(self.lowered), "AGENT_HARNESS_GUARD_LOG": str(self.guard), "SHARTIFACT_PUBLISH_LOG": str(self.dir / "publish.jsonl"), "SHARTIFACT_VOUCH_TIMEOUT": "10"}
         env.update(extra)
         return env
 
@@ -262,12 +263,30 @@ class RawCurl(Base):
             self.assertEqual(r.returncode, 2, command)
             self.assertIn("shartifact-publish", r.stderr)
 
+    def test_a_multiline_curl_and_attached_short_flags_are_refused(self):
+        """Review finding B1: the documented multiline snippet, and `-d'..'`, `-d@file`, `-Ffile=@..`, `-Tfile` and clusters, each wrote past the gate."""
+        for command in ("U=https://x\njq -n --rawfile c page.html '{title:\"My page\",content:$c}' |\n  curl --fail-with-body --silent --show-error -H 'Content-Type: application/json' \\\n    --data-binary @- --url \"$U/api/artifacts\" | jq -r .id",
+                        "curl -sS -d'{\"title\":\"Closeout\"}' https://x/api/artifacts",
+                        "curl -sS -d@body.json https://x/api/artifacts",
+                        "curl -sS -Ffile=@page.md https://x/api/artifacts",
+                        "curl -sS -Tpage.md https://x/api/artifacts/abc123",
+                        "curl -sSd '{}' https://x/api/artifacts",
+                        "curl -sSXPOST https://x/api/artifacts",
+                        "curl --dat '{}' https://x/api/artifacts",
+                        "curl --upload page.md https://x/api/artifacts/abc123"):
+            r = self.bash(command)
+            self.assertEqual(r.returncode, 2, command)
+            self.assertIn("shartifact-publish", r.stderr)
+
     def test_reads_comments_storage_and_media_are_not_touched(self):
         for command in ("curl -s https://shartifacts.internal.cartwmic.com/api/artifacts/abc123",
                         "curl -s https://x/api/artifacts",
                         "curl -X POST https://x/api/artifacts/abc123/comments -d '{\"body\":\"hi\"}'",
                         "curl -X PUT https://x/api/artifacts/abc123/storage/key -d '{}'",
                         "curl --data-binary @clip.mp4 https://x/api/media",
+                        "curl -sS -d'{\"body\":\"hi\"}' https://x/api/artifacts/abc123/comments",
+                        "curl -sS -Tclip.bin https://x/api/artifacts/abc123/storage/k",
+                        "curl -sSo out.json https://x/api/artifacts/abc123",
                         "echo https://x/api/artifacts",
                         "ls"):
             self.assertEqual(self.bash(command).returncode, 0, command)
@@ -340,6 +359,30 @@ class Publisher(Base):
         self.server.fail_post = True
         self.assertEqual(self.run_publish("--title", "Phase 4 Closeout", "--sign-off", str(self.doc)).returncode, 3)
         self.assertEqual(self.run_publish("--title", "T", "--draft", str(self.doc), SHARTIFACT_API_URL="http://127.0.0.1:9/api/artifacts").returncode, 3)
+
+    def publish_rows(self):
+        return [json.loads(line) for line in self.publish_log.read_text().splitlines()] if self.publish_log.exists() else []
+
+    def test_every_run_leaves_one_json_line_and_never_the_title_or_content(self):
+        """Review finding B2 (principle 14): publish, refusal, failure and --check each write a record that outlives the terminal."""
+        ok = self.run_publish("--title", "Phase 4 Closeout", "--sign-off", str(self.doc))
+        art_id = ok.stdout.split()[0]
+        self.run_publish("--title", "Audit report", str(self.doc))
+        self.server.fail_post = True
+        self.run_publish("--title", "T", "--draft", str(self.doc))
+        self.server.fail_post = False
+        self.run_publish("--check", art_id)
+        self.run_publish("--bogus-flag")
+        rows = self.publish_rows()
+        self.assertEqual([(r["command"], r["mode"], r["outcome"], r["exit"]) for r in rows],
+                         [("publish", "sign-off", "published", 0), ("publish", "plain", "refused", 2), ("publish", "draft", "failed", 3), ("check", "plain", "vouched", 0), ("usage", "plain", "refused", 2)])
+        self.assertEqual(rows[0]["id"], art_id)
+        self.assertTrue(rows[1]["sign_off_class"])
+        self.assertIn("sign-off", rows[1]["reason"])
+        self.assertTrue(all(r["script"] == "shartifact-publish" and "duration_ms" in r for r in rows))
+        text = self.publish_log.read_text()
+        self.assertNotIn("Phase 4 Closeout", text)
+        self.assertNotIn(PLAN_TEXT.strip()[:20], text)
 
     def test_check_says_draft_vouched_or_unvouched(self):
         draft = self.server.add("[DRAFT] Plan", "x")

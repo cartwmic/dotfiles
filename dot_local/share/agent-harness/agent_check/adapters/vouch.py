@@ -16,9 +16,9 @@ _HOOKS = os.path.join(os.path.expanduser("~"), ".local/share/agent-harness/hooks
 
 
 def _shared() -> Any:
-    """The shared vouch rule. Looked up in the deployed hooks directory, then next to this package (the source tree), so tests and the real install load the same file."""
+    """The shared vouch rule. Looked up next to this package first (the source tree, or the deployed copy of it), then in the deployed hooks directory, so a worktree never loads an older copy from $HOME, so tests and the real install load the same file."""
     here = os.path.dirname(os.path.abspath(__file__))
-    for candidate in (os.environ.get("AGENT_CHECK_VOUCH_LIB"), _HOOKS, os.path.join(here, "..", "..", "hooks")):
+    for candidate in (os.environ.get("AGENT_CHECK_VOUCH_LIB"), os.path.join(here, "..", "..", "hooks"), _HOOKS):
         if candidate and os.path.isfile(os.path.join(candidate, "shartifact_vouch.py")):
             if candidate not in sys.path:
                 sys.path.insert(0, candidate)

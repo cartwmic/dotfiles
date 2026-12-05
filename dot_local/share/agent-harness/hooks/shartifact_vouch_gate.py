@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PreToolUse hook (personal profile only): Lock 3 on shartifacts publishing, and "Plane Pages are retired".
 
-Registered in dot_claude/modify_settings.json.tmpl on `mcp__shartifacts__create_artifact`, `mcp__shartifacts__update_artifact`, `mcp__plane__page`, `Bash` and `Write|Edit`.
+Registered in dot_claude/modify_settings.json.tmpl on `mcp__shartifacts__create_artifact`, `mcp__shartifacts__update_artifact`, `mcp__plane__page`, `Bash` and `Write|Edit|NotebookEdit`.
 The rule itself (what a sign-off title is, the marker, the hash binding, `vouch verify`) is hooks/shartifact_vouch.py, shared with the publisher and the Stop rule.
 
   create_artifact   a sign-off-class, non-draft title needs the marker line plus a vouched file's exact bytes (see `shartifact-publish --sign-off`). `kind: file` is denied: a /media/ URL
@@ -35,10 +35,12 @@ UPDATE = "mcp__shartifacts__update_artifact"
 PLANE_PAGE = "mcp__plane__page"
 PLANE_READS = ("list", "retrieve", "list_workitem_pages")
 PLANE_REASON = "agents publish artifacts only on shartifacts; Plane is Work Items & Boards only (the Plane Pages tool is read-only for agents)"
-LOOKS_GUARDED = re.compile(r"\bcurl\b.*/api/artifacts")
+LOOKS_GUARDED = re.compile(r"\bcurl\b.*/api/artifacts", re.DOTALL)
 ARTIFACT_PATH = re.compile(r"/api/artifacts(?:/([^/?#\s]+))?/?(?:[?#].*)?$")
 WRITE_METHODS = {"POST", "PUT", "PATCH"}
-BODY_FLAGS = {"-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "--json", "-F", "--form", "--form-string", "-T", "--upload-file"}
+LONG_BODY_FLAGS = ("--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "--json", "--form", "--form-string", "--upload-file")
+BODY_SHORT = "dFT"  # curl short options whose value is a request body or an uploaded file
+VALUE_SHORT = "AbcCDeEHKmoPQrtuUwxyYz"  # the other short options that take a value (their value is not a URL)
 REVISION_FIELDS = ("title", "content", "edits", "kind", "files", "description", "icon", "tags", "capabilities")
 
 
@@ -88,6 +90,8 @@ def check_shartifact(tool, tool_input):
         matched = "update_artifact"
         if not tool_input.get("id") or not any(tool_input.get(f) is not None for f in REVISION_FIELDS):
             return matched, "no revision is added (archive, ids or share alone)"
+        if sv.kill_switch_on():  # checked before the fetch: a shartifacts outage must not hold the switch hostage
+            return matched, "kill-switch"
         title, kind, content = effective(tool_input)
         if not sv.requires_vouch(title):
             return matched, "draft or not a sign-off title"
@@ -103,6 +107,25 @@ def check_shartifact(tool, tool_input):
     return matched, "vouched"
 
 
+def long_body_flag(word):
+    """True for `--data-binary`, `--data-binary=@f` and curl's unambiguous abbreviations (`--dat`, `--upload`)."""
+    name = word.partition("=")[0]
+    return len(name) >= 4 and name.startswith("--") and any(flag.startswith(name) for flag in LONG_BODY_FLAGS)
+
+
+def short_cluster(word, nxt):
+    """Reads a curl short-option cluster (`-sSd'{}'`, `-XPOST`, `-Ffile=@x`, `-Tfile`). Returns (method or None, body flag seen)."""
+    for i, char in enumerate(word[1:], 1):
+        rest = word[i + 1:]
+        if char == "X":
+            return (rest or nxt or "").upper() or None, False
+        if char in BODY_SHORT:
+            return None, True
+        if char in VALUE_SHORT:
+            return None, False
+    return None, False
+
+
 def curl_writes(command, cwd):
     """True when a `curl` in the command writes to /api/artifacts or /api/artifacts/<id>."""
     import bash_rules
@@ -111,16 +134,19 @@ def curl_writes(command, cwd):
             continue
         words, method, body, hit = cmd.words[1:], None, False, False
         for i, word in enumerate(words):
-            if word in ("-X", "--request") and i + 1 < len(words):
-                method = words[i + 1].upper()
+            nxt = words[i + 1] if i + 1 < len(words) else None
+            if word in ("-X", "--request") and nxt:
+                method = nxt.upper()
             elif word.startswith("--request="):
                 method = word.partition("=")[2].upper()
-            elif word.startswith("-X") and len(word) > 2:
-                method = word[2:].upper()
-            elif word in BODY_FLAGS or word.split("=")[0] in BODY_FLAGS:
+            elif word.startswith("--") and long_body_flag(word):
                 body = True
+            elif word.startswith("-") and not word.startswith("--") and len(word) > 1:
+                found_method, found_body = short_cluster(word, nxt)
+                method = found_method or method
+                body = body or found_body
             else:
-                url = word.partition("=")[2] if word.startswith("--url=") else (words[i + 1] if word == "--url" and i + 1 < len(words) else word)
+                url = word.partition("=")[2] if word.startswith("--url=") else (nxt if word == "--url" and nxt else word)
                 found = ARTIFACT_PATH.search(re.sub(r"^[a-z]+://[^/]+", "", url)) if "/api/artifacts" in url else None
                 hit = hit or bool(found)
         if hit and (method in WRITE_METHODS or (method is None and body)):

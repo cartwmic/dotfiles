@@ -155,7 +155,9 @@ def gate(harness, raw):
 def inject(harness, raw):
     try:
         data = json.loads(raw) if raw.strip() else {}
-        cwd = data.get("cwd") if isinstance(data, dict) and isinstance(data.get("cwd"), str) else os.getcwd()
+        roots = data.get("workspace_roots") if isinstance(data, dict) else None  # Cursor starts its hooks outside the workspace
+        root = roots[0] if isinstance(roots, list) and roots and isinstance(roots[0], str) and roots[0] else None
+        cwd = data.get("cwd") if isinstance(data, dict) and isinstance(data.get("cwd"), str) and data.get("cwd") else (root or os.getcwd())
     except ValueError:
         cwd = os.getcwd()
     script = os.path.join(HERE, "comment_sync_inject.py")
