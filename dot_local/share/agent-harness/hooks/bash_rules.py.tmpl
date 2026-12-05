@@ -1,4 +1,4 @@
-"""{{ if ne .profile "personal" }}Fourteen{{ else }}Thirteen{{ end }} refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
+"""Fourteen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
 
   sleep-poll  (both profiles)  a `while` or `until` loop whose body runs `sleep`: use `run-and-wake -- <cmd>`. Not refused: anything under
               `run-and-wake`, `for` loops, `while read` loops (they walk items), a lone sleep. Skipped for Claude's Monitor tool.
@@ -111,7 +111,9 @@
               as `action: "override"` with the why. The rule judges the id and ignores the catalog (`--database`).
 {{- end }}
 
-  apply       (both profiles)  a command that puts a dotfiles commit on this machine that no main run has tested: `chezmoi apply`, `chezmoi update`, `chezmoi init --apply`,
+{{ if eq .profile "personal" }}  shartifact-switch (personal only)  a command that creates or changes `~/.config/agent-harness/disable-shartifact-vouch`, the operator's kill switch for the shartifacts vouch gate
+              (a redirect to it, or any command naming it other than a read or `rm`). The Write and Edit tools are guarded by hooks/shartifact_vouch_gate.py.
+{{ end }}  apply       (both profiles)  a command that puts a dotfiles commit on this machine that no main run has tested: `chezmoi apply`, `chezmoi update`, `chezmoi init --apply`,
               `dotfiles-update`, a `run_*` script of the chezmoi source checkout run by hand (`sh <source>/run_once_...sh`), and git `pull`, `merge`, `checkout`, `reset` in that checkout (`git -C`, `cd`, `--git-dir`,
               `--work-tree`, `chezmoi git -- <one of them>`). The refusal on `personal` names `dotfiles-apply [--contains SHA] [PATH...]`, which moves the checkout to a tested commit and applies; on the work profile,
               where it is not installed, it says an agent applies there only with the owner's confirmation. Not refused: `dotfiles-apply` itself and `--dry-run`. There is no exemption for a scratch destination: a hook cannot read chezmoi's flags and paths tightly by hand (review found a spelling each round),
@@ -1907,6 +1909,32 @@ def _apply_command(cmd, home):
     return None, None
 
 
+{{ if eq .profile "personal" -}}
+# --- shartifact-switch: personal only (begin) ---
+SWITCH_FILE = "disable-shartifact-vouch"
+SWITCH_READERS = {"ls", "stat", "cat", "test", "[", "[[", "rm", "grep", "head", "tail", "wc", "file", "readlink", "realpath"}  # reads, and the `rm` that turns the vouch rule back on
+SWITCH_REDIRECT = re.compile(r">\s*[^\s;|&]*" + SWITCH_FILE)
+SWITCH_REFUSED = (
+    "`~/.config/agent-harness/disable-shartifact-vouch` is the operator's kill switch for the shartifacts vouch gate: an agent does not create or change it. "
+    "If the gate blocks a document you cannot vouch, publish it as a draft (`shartifact-publish --draft`, or a `[DRAFT]` title) and tell the lead."
+)
+
+
+def shartifact_switch_rule(walk, ctx):
+    """Personal profile only: the Bash side of the kill-switch guard (the Write and Edit side is hooks/shartifact_vouch_gate.py). A command that names the switch file
+    is refused unless it only reads it or removes it. It cannot see a name built at run time, so the switch is the operator's by convention and this closes the plain spellings."""
+    if SWITCH_FILE not in walk.text:
+        return None
+    if SWITCH_REDIRECT.search(walk.text):
+        return SWITCH_REFUSED
+    for cmd in walk.cmds:
+        if any(SWITCH_FILE in word for word in cmd.words) and _base(cmd.words[0]) not in SWITCH_READERS:
+            return SWITCH_REFUSED
+    return None
+# --- shartifact-switch: personal only (end) ---
+
+
+{{ end -}}
 def apply_rule(walk, ctx):
     if ctx.profile not in GATE_PROFILES:
         return None
@@ -1929,7 +1957,7 @@ def apply_rule(walk, ctx):
     return None
 
 
-RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, merge_rule, pr_body_rule, issue_body_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, credential_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ end }}apply_rule, door_rule)
+RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, merge_rule, pr_body_rule, issue_body_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, credential_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
 
 
 def refusal(text, ctx):

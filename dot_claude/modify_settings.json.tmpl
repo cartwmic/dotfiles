@@ -56,7 +56,7 @@
 # A hook that cannot run (python3 missing) exits non-2, so it never blocks; the hook itself fails open on an internal error.
 # comment-sync hooks (personal profile only): two PreToolUse groups, one on Bash and one on mcp__shartifacts__update_artifact, each running hooks/comment_sync_gate.py (refuses a write to a pull request or a page while its
 # comments are unread) and a UserPromptSubmit group running hooks/comment_sync_inject.py (puts unread owner comments in front of the agent at the start of a turn). Found by their script names in
-# the command: each apply drops them from both events and appends the current ones; the work profile removes them. With its script missing the Bash gate still refuses a command that names a guarded write (gh pr merge/comment/review/edit, plane-page update, pr-open --edit, merge-pr.sh) and
+# the command: each apply drops them from both events and appends the current ones; the work profile removes them. With its script missing the Bash gate still refuses a command that names a guarded write (gh pr merge/comment/review/edit, pr-open --edit, merge-pr.sh) and
 # lets every other command through with a note on stderr (a blanket refusal would also refuse dotfiles-apply, the fix); the shartifacts group has no such need and refuses always. The injector is silent then. Neither blocks on a crash of python3 itself. docs/profiles.md, comment-sync row.
 # Hub (personal profile on macOS and Linux, and only while hub.enabled in .chezmoidata.toml is true): points every Claude Code session at the
 # homelab CLIProxyAPI hub. hub.enabled is one switch for Claude, Codex and the T3 codex instance. Sets env.ANTHROPIC_BASE_URL (no /v1)
@@ -132,11 +132,16 @@ COMMENT_SYNC_WANT=true
 {{- else }}
 COMMENT_SYNC_WANT=false
 {{- end }}
-COMMENT_SYNC_GATE_COMMAND='g="$HOME/.local/share/agent-harness/hooks/comment_sync_gate.py"; if [ ! -r "$g" ]; then p=$(cat); if printf %s "$p" | grep -Eq "gh +pr +(merge|comment|review|edit)|plane-page +update|pr-open.*--edit|merge-pr[.]sh"; then echo "comment-sync gate: $g is missing, so this write to a pull request or page is refused: apply the dotfiles" >&2; exit 2; fi; echo "comment-sync gate: $g is missing, so writes to pull requests and pages are not checked for unread comments" >&2; exit 0; fi; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+COMMENT_SYNC_GATE_COMMAND='g="$HOME/.local/share/agent-harness/hooks/comment_sync_gate.py"; if [ ! -r "$g" ]; then p=$(cat); if printf %s "$p" | grep -Eq "gh +pr +(merge|comment|review|edit)|pr-open.*--edit|merge-pr[.]sh"; then echo "comment-sync gate: $g is missing, so this write to a pull request or page is refused: apply the dotfiles" >&2; exit 2; fi; echo "comment-sync gate: $g is missing, so writes to pull requests and pages are not checked for unread comments" >&2; exit 0; fi; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
 COMMENT_SYNC_MCP_COMMAND='g="$HOME/.local/share/agent-harness/hooks/comment_sync_gate.py"; [ -r "$g" ] || { echo "comment-sync gate: $g is missing, so a shartifacts update is refused: apply the dotfiles" >&2; exit 2; }; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
 COMMENT_SYNC_GATE_MARKER='hooks/comment_sync_gate.py'
 COMMENT_SYNC_INJECT_COMMAND='g="$HOME/.local/share/agent-harness/hooks/comment_sync_inject.py"; [ -r "$g" ] || exit 0; python3 "$g"; exit 0'
 COMMENT_SYNC_INJECT_MARKER='hooks/comment_sync_inject.py'
+# Lock 3 (personal profile only, with the comment-sync groups): hooks/shartifact_vouch_gate.py refuses an unvouched sign-off publish on shartifacts, a raw curl write to /api/artifacts, any Plane Pages write and the kill-switch write.
+# The MCP group refuses when the script is missing (the publish gate must not open); the Bash/Write/Edit group passes with a note on stderr (a blanket refusal would also refuse dotfiles-apply, the fix).
+SHARTIFACT_VOUCH_MCP_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; [ -r "$g" ] || { echo "shartifact-vouch gate: $g is missing, so this shartifacts or Plane page write is refused: apply the dotfiles" >&2; exit 2; }; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+SHARTIFACT_VOUCH_BASH_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; if [ ! -r "$g" ]; then echo "shartifact-vouch gate: $g is missing, so raw shartifacts writes are not checked" >&2; exit 0; fi; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+SHARTIFACT_VOUCH_MARKER='hooks/shartifact_vouch_gate.py'
 
 {{- $container := includeTemplate "container" . | fromJson }}
 {{ if or $container.enabled (eq (includeTemplate "hub" .) "on") -}}
@@ -183,7 +188,8 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   --argjson leadwant "$LEAD_STOP_WANT" --arg leadcmd "$LEAD_STOP_COMMAND" --arg leadmarker "$LEAD_STOP_MARKER" \
   --argjson acwant "$AGENT_CHECK_STOP_WANT" --arg accmd "$AGENT_CHECK_STOP_COMMAND" --arg acmarker "$AGENT_CHECK_STOP_MARKER" \
   --argjson cswant "$COMMENT_SYNC_WANT" --arg csgatecmd "$COMMENT_SYNC_GATE_COMMAND" --arg csmcpcmd "$COMMENT_SYNC_MCP_COMMAND" --arg csgatemarker "$COMMENT_SYNC_GATE_MARKER" \
-  --arg csinjectcmd "$COMMENT_SYNC_INJECT_COMMAND" --arg csinjectmarker "$COMMENT_SYNC_INJECT_MARKER" '
+  --arg csinjectcmd "$COMMENT_SYNC_INJECT_COMMAND" --arg csinjectmarker "$COMMENT_SYNC_INJECT_MARKER" \
+  --arg svmcpcmd "$SHARTIFACT_VOUCH_MCP_COMMAND" --arg svbashcmd "$SHARTIFACT_VOUCH_BASH_COMMAND" --arg svmarker "$SHARTIFACT_VOUCH_MARKER" '
   def ours: (.command? // "") | contains($marker);
   def count_ours: [.hooks.SessionStart[]?.hooks[]? | select(ours)] | length;
   def strip_ours:
@@ -286,7 +292,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
     | (if $leadwant then .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $leadcmd}]}]) else . end)
     | (if $acwant then .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $accmd}]}]) else . end);
   # comment-sync hooks: strip every handler of ours from PreToolUse and UserPromptSubmit (other handlers and groups stay), then append the current groups when wanted.
-  def cs_ours: (.command? // "") | (contains($csgatemarker) or contains($csinjectmarker));
+  def cs_ours: (.command? // "") | (contains($csgatemarker) or contains($csinjectmarker) or contains($svmarker));
   def cs_group_has: type == "object" and (.hooks // [] | any(cs_ours));
   def cs_strip($event):
     if (.hooks[$event] | type) == "array" and (.hooks[$event] | any(cs_group_has)) then
@@ -299,7 +305,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   def strip_comment_sync: cs_strip("PreToolUse") | cs_strip("UserPromptSubmit");  # first in the pipeline: an event that holds only ours must not keep its place while the hook entries below are re-added after it
   def ensure_comment_sync:
     if $cswant then
-        .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash", hooks: [{type: "command", command: $csgatecmd}]}, {matcher: "mcp__shartifacts__update_artifact", hooks: [{type: "command", command: $csmcpcmd}]}])
+        .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash", hooks: [{type: "command", command: $csgatecmd}]}, {matcher: "mcp__shartifacts__update_artifact", hooks: [{type: "command", command: $csmcpcmd}]}, {matcher: "mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page", hooks: [{type: "command", command: $svmcpcmd}]}, {matcher: "Bash|Write|Edit|NotebookEdit", hooks: [{type: "command", command: $svbashcmd}]}])
         | .hooks.UserPromptSubmit = ((.hooks.UserPromptSubmit // []) + [{hooks: [{type: "command", command: $csinjectcmd}]}])
       else . end;
   def ensure_hub:

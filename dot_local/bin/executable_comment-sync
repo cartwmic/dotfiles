@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """comment-sync: the write-time gate that stops an agent overwriting or launching on top of comments it has not read.
 
-usage: comment-sync check --pr OWNER/REPO#N | --shartifact ID | --plane-page PROJECT:PAGE_ID
-       comment-sync ack   --pr OWNER/REPO#N | --shartifact ID | --plane-page PROJECT:PAGE_ID [--ids ID,ID,...]
-       comment-sync record --plane-page PROJECT:PAGE_ID [--page-json FILE|-]
-       comment-sync watch  --pr OWNER/REPO#N | --shartifact ID | --plane-page PROJECT:PAGE_ID
+usage: comment-sync check --pr OWNER/REPO#N | --shartifact ID
+       comment-sync ack   --pr OWNER/REPO#N | --shartifact ID [--ids ID,ID,...]
+       comment-sync watch  --pr OWNER/REPO#N | --shartifact ID
        comment-sync check-all [--cwd DIR] [--timeout SECONDS]
 
 `check` reads the comments on a pull request (its conversation comments and its inline review comments, through `gh api`) or on a shartifacts page
@@ -16,13 +15,9 @@ the last `check` is therefore never acked: the next `check` still lists it. With
 Run `check`, read and answer, then `ack`.
 
 On a shartifacts page the comments written by the agent itself (author `agent`) are not unread; the owner's (author `you`) are.
-A Plane page (--plane-page) has no comments (Plane CE 1.5.1 has none) and the agent signs in as the owner, so "unread" means "the page was edited since the agent last wrote it".
-Its one pseudo-comment is `page:<updated_at>:<sha256 of the body, first 16 hex>`, read through `plane-page get --json` (no second copy of the sign-in). `record` marks the page
-as seen as it stands in a write response (`plane-page create` and `update` call it on success with the response on stdin; Plane normalises the HTML on write, so hashing what the
-agent sent would block its own next write). If `record` fails, the next `check` lists the page as unread: the gate fails closed. A page never recorded is unread. The key is the page id
-(a UUID), so the project may be given as its id, identifier or name and the state is the same. PROJECT here is one word: letters, digits, `.`, `_`, `-`.
+Plane Pages are retired (agents publish artifacts only on shartifacts): a `plane-page:*` entry left in the watches or state files is skipped and dropped, with one log line.
 `watch` registers a target for the working folder's git toplevel (else the folder), in ${XDG_STATE_HOME:-~/.local/state}/agent-ops/comment-sync-watches.json (COMMENT_SYNC_WATCHES_PATH
-replaces it; ids only, never text). `check`, `ack` and `record` register their target too. A target not registered again for 14 days is dropped.
+replaces it; ids only, never text). `check` and `ack` register their target too. A target not registered again for 14 days is dropped.
 `check-all` checks, for the working folder's toplevel, up to 5 registered targets plus the pull request of the checked-out branch (found with `gh pr view`; a branch with no pull request
 is not asked again for 5 minutes), fetching in parallel within one time budget (--timeout, default 8 seconds). It prints what `check` prints for each target, and for each target it
 could not read or that ran out of time a line `comment-sync could not check <target>: <reason>`. It never stays silent on a failure. No registered target and no branch pull request: no output, no network call.
@@ -33,20 +28,17 @@ A failed read never passes the gate: if the comments cannot be fetched or unders
 State: ${XDG_STATE_HOME:-~/.local/state}/agent-ops/comment-sync-state.json (COMMENT_SYNC_STATE_PATH replaces the path), written to a temporary file and
 renamed over the old one, so a crash never leaves half a file. It holds comment ids per target (`<target>`: seen; `pending:<target>`: what the last `check` saw) and nothing else: never a comment's text.
 Environment (the tests use these): COMMENT_SYNC_GH_BIN (the gh binary), COMMENT_SYNC_SHARTIFACTS_URL (the page's comments URL; the page id is
-added as <url>/<id>/comments, default https://shartifacts.internal.cartwmic.com/api/artifacts), COMMENT_SYNC_PLANE_PAGE_BIN (the plane-page command; default the one beside this
-script, else the one on PATH), COMMENT_SYNC_WATCHES_PATH, COMMENT_SYNC_LOG (another log file).
+added as <url>/<id>/comments, default https://shartifacts.internal.cartwmic.com/api/artifacts), COMMENT_SYNC_WATCHES_PATH, COMMENT_SYNC_LOG (another log file).
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/comment-sync.jsonl: time, command, target, outcome (`clean`, `unread`,
-`acked`, `recorded`, `watched`, `failed`), the counts of comments seen (or acked) and unread, duration in milliseconds and, on a failure, the reason. Never a comment's text, author or an
-excerpt (those go to stdout only) and never a token. A failure to write the log never changes the outcome.
-Exit 0 clean (check) or recorded (ack, record, watch), 1 unread comments, 2 bad arguments or nothing to ack, 3 the comments could not be read.
+`acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the ids of the unread comments (`unread_ids`, `<target>:<id>`, on `check` and `check-all`) or the acked ones (`acked_ids`, on `ack`), duration in milliseconds and, on a failure, the reason.
+Never a comment's text, author or an excerpt (those go to stdout only) and never a token. The ids are what lets docs/gate-coverage.md's missed-comment query tell a comment that reached the agent from one that did not. A failure to write the log never changes the outcome.
+Exit 0 clean (check) or recorded (ack, watch), 1 unread comments, 2 bad arguments or nothing to ack, 3 the comments could not be read.
 """
 import argparse
 import concurrent.futures
-import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -65,13 +57,14 @@ UNSAFE_SEGMENTS = (".", "..")  # a dot segment would climb out of repos/OWNER/RE
 EXCERPT = 100
 TIMEOUT_SECONDS = 30
 AGENT_AUTHOR = "agent"  # a shartifacts comment the agent itself wrote
-PLANE_PAGE_REF = re.compile(r"([A-Za-z0-9_.-]{1,64}):([A-Za-z0-9_-]{1,64})")
-PLANE_PAGE_KEEP = 50  # fingerprints kept per page: the newest ones (they start with updated_at, so they sort by time)
+LIVE_KINDS = ("pr", "shartifact")  # the target kinds that exist; a retired one (plane-page) found in a state file is dropped
+RETIRED_PREFIXES = ("plane-page:", PENDING_PREFIX + "plane-page:")
 WATCH_DAYS = 14
 WATCH_MAX = 5  # targets one check-all looks at
 DISCOVER_RECHECK = 300  # seconds before a branch with no pull request is asked about again
 DEFAULT_BUDGET = 8
 CALL_TIMEOUT = 120  # seconds one fetch may take; check-all lowers it to its budget
+LOG_IDS = {}  # comment ids of this run for its log row: unread_ids (`<target>:<id>`) on check and check-all, acked_ids on ack. Ids only, never text.
 DEFAULT_BRANCHES = ("main", "master", "")
 PR_URL = re.compile(r"https?://[^/]+/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)")
 
@@ -232,40 +225,6 @@ def shartifact_comments(page_id):
     return found
 
 
-def plane_page_bin():
-    named = os.environ.get("COMMENT_SYNC_PLANE_PAGE_BIN")
-    if named:
-        return named
-    beside = Path(os.path.realpath(__file__)).with_name("plane-page")
-    return str(beside) if beside.exists() else (shutil.which("plane-page") or "plane-page")
-
-
-def page_fingerprint(page):
-    """`page:<updated_at>:<16 hex of the body's sha256>` from a Plane page's JSON; Unreadable when it lacks either field."""
-    if not isinstance(page, dict) or not isinstance(page.get("updated_at"), str) or not page["updated_at"]:
-        raise Unreadable("the Plane page answer has no updated_at")
-    body = page.get("description_html")
-    if body is not None and not isinstance(body, str):
-        raise Unreadable("the Plane page body is not text")
-    return "page:%s:%s" % (page["updated_at"], hashlib.sha256((body or "").encode("utf-8")).hexdigest()[:16])
-
-
-def plane_page_comments(ref):
-    """The page as one pseudo-comment, so check and ack need no second path. The page's own JSON comes from plane-page (it holds the sign-in)."""
-    project, page_id = PLANE_PAGE_REF.fullmatch(ref).groups()
-    try:
-        code, stdout = run_child([plane_page_bin(), "get", "--project", project, page_id, "--json"])
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise Unreadable("plane-page could not be run: %s" % type(exc).__name__)
-    if code != 0:
-        raise Unreadable("plane-page get %s failed (exit %d)" % (page_id, code))
-    try:
-        page = json.loads(stdout)
-    except ValueError:
-        raise Unreadable("plane-page get %s did not answer JSON" % page_id)
-    return [{"id": page_fingerprint(page), "author": "owner", "at": str(page["updated_at"]), "body": "the page was edited since you last wrote it"}]
-
-
 def excerpt(body):
     flat = " ".join(body.split())
     return flat if len(flat) <= EXCERPT else flat[: EXCERPT - 1] + "…"
@@ -279,36 +238,27 @@ def id_list(state, key):
 
 
 def target(args):
-    """(kind, ref, state key) of the target the arguments name. A page's key is its id alone: the project may be spelled three ways and the state is one."""
+    """(kind, ref, state key) of the target the arguments name."""
     if getattr(args, "pr", None):
         return "pr", args.pr, "pr:%s" % args.pr
-    if getattr(args, "plane_page", None):
-        return "plane-page", args.plane_page, "plane-page:%s" % PLANE_PAGE_REF.fullmatch(args.plane_page).group(2)
     return "shartifact", args.shartifact, "shartifact:%s" % args.shartifact
 
 
 def target_key(args):
     if args.command == "check-all":
         return "check-all:%s" % args.cwd
-    try:
-        return target(args)[2]
-    except AttributeError:  # a malformed --plane-page: the usage error is being logged
-        return "plane-page:invalid"
+    return target(args)[2]
 
 
 def key_of(kind, ref):
     if kind == "pr":
         return "pr:%s" % ref
-    if kind == "plane-page":
-        return "plane-page:%s" % PLANE_PAGE_REF.fullmatch(ref).group(2)
     return "shartifact:%s" % ref
 
 
 def fetch(kind, ref):
     if kind == "pr":
         return pr_comments(ref)
-    if kind == "plane-page":
-        return plane_page_comments(ref)
     return [c for c in shartifact_comments(ref) if c["author"] != AGENT_AUTHOR]
 
 
@@ -329,11 +279,6 @@ def show_unread(key, unread):
     print("comment-sync: %d unread comment(s) on %s; read them, then `comment-sync ack`:" % (len(unread), key))
     for c in unread:
         print("  %s  %s  %s  %s" % (c["id"], c["author"], c["at"], excerpt(c["body"])))
-
-
-def keep_newest(key, ids):
-    ids = sorted(ids)
-    return ids[-PLANE_PAGE_KEEP:] if key.startswith("plane-page:") else ids
 
 
 def watches_path():
@@ -373,6 +318,29 @@ def prune(watches, now):
             del watches[root]
 
 
+def drop_stale_watches(watches):
+    """Drops targets of a retired kind (a `plane-page` entry from before Plane Pages were retired) from every folder; returns how many."""
+    dropped = 0
+    for entry in watches.values():
+        targets = entry.get("targets") or {}
+        for key in [k for k, v in targets.items() if not isinstance(v, dict) or v.get("kind") not in LIVE_KINDS]:
+            del targets[key]
+            dropped += 1
+    return dropped
+
+
+def drop_stale_state(state):
+    """Drops state keys of a retired kind; returns how many."""
+    stale = [k for k in state if k.startswith(RETIRED_PREFIXES)]
+    for key in stale:
+        del state[key]
+    return len(stale)
+
+
+def log_stale(count):
+    log_record({"command": "check-all", "target": "stale", "outcome": "dropped-stale", "seen": count, "unread": 0, "duration_ms": 0, "error": "dropped %d retired plane-page entries" % count})
+
+
 def save_watches(path, watches):
     write_state(path, watches)
 
@@ -402,25 +370,6 @@ def run(args):
         if failed:
             raise Unreadable(failed)
         return 0, "watched", 0, 0
-    if args.command == "record":
-        # What the agent just wrote, as Plane answered the write: that fingerprint is the agent's own and not unread.
-        raw = sys.stdin.read() if args.page_json == "-" else (Path(args.page_json).read_text(encoding="utf-8") if args.page_json else None)
-        if raw is None:
-            fingerprint = plane_page_comments(ref)[0]["id"]
-        else:
-            try:
-                fingerprint = page_fingerprint(json.loads(raw))
-            except ValueError:
-                raise Unreadable("--page-json is not JSON")
-        state[key] = keep_newest(key, seen | {fingerprint})
-        left = id_list(state, PENDING_PREFIX + key) - {fingerprint}
-        if left:
-            state[PENDING_PREFIX + key] = sorted(left)
-        else:
-            state.pop(PENDING_PREFIX + key, None)
-        write_state(path, state)
-        register(kind, ref)
-        return 0, "recorded", 1, 0
     if args.command == "ack":
         # Never fetches: what the last check saw (or what --ids names) is what gets acked, so a comment posted since is still unread.
         if args.ids is not None:
@@ -431,7 +380,8 @@ def run(args):
             acked = id_list(state, PENDING_PREFIX + key)
             if not acked:
                 raise Usage("nothing to ack on %s: run `comment-sync check` first (or pass --ids)" % key)
-        state[key] = keep_newest(key, seen | acked)
+        LOG_IDS["acked_ids"] = sorted("%s:%s" % (key, i) for i in acked)
+        state[key] = sorted(seen | acked)
         left = id_list(state, PENDING_PREFIX + key) - acked
         if left:
             state[PENDING_PREFIX + key] = sorted(left)
@@ -448,6 +398,7 @@ def run(args):
     if not unread:
         return 0, "clean", len(comments), 0
     show_unread(key, unread)
+    LOG_IDS["unread_ids"] = sorted("%s:%s" % (key, c["id"]) for c in unread)
     return 1, "unread", len(comments), len(unread)
 
 
@@ -481,6 +432,7 @@ def check_all(directory, budget):
     root, path, now = root_of(directory), watches_path(), time.time()
     watches = read_watches(path)
     prune(watches, now)
+    stale = drop_stale_watches(watches)
     entry = watches.get(root, {})
     targets = sorted((entry.get("targets") or {}).values(), key=lambda t: -t.get("at", 0))
     recent = entry.get("discover") or {}
@@ -497,12 +449,14 @@ def check_all(directory, budget):
         watches.setdefault(root, entry).setdefault("discover", {})[branch] = now
     targets = targets[:WATCH_MAX]
     state, results, notes = read_state(state_path()), {}, []
+    stale += drop_stale_state(state)
+    changed_stale = stale > 0
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(targets)))
     futures = {pool.submit(fetch, t["kind"], t["ref"]): t for t in targets}
     remaining = max(0.1, budget - (time.monotonic() - start))
     done, late = concurrent.futures.wait(list(futures), timeout=remaining)
     pool.shutdown(wait=False, cancel_futures=True)
-    changed, seen_total, unread_total, bad = False, 0, 0, 0
+    changed, seen_total, unread_total, bad = changed_stale, 0, 0, 0
     for future in done:
         t = futures[future]
         key = key_of(t["kind"], t["ref"])
@@ -522,6 +476,7 @@ def check_all(directory, budget):
         unread_total += len(unread)
         if unread:
             show_unread(key, unread)
+            LOG_IDS.setdefault("unread_ids", []).extend("%s:%s" % (key, c["id"]) for c in unread)
     for future in late:
         t = futures[future]
         notes.append("comment-sync could not check %s: no answer within %s seconds" % (key_of(t["kind"], t["ref"]), budget))
@@ -530,7 +485,9 @@ def check_all(directory, budget):
         print(line)
     if changed:
         write_state(state_path(), state)
-    if root in watches:
+    if stale:
+        log_stale(stale)
+    if stale or root in watches:
         try:
             save_watches(path, watches)
         except Unreadable:
@@ -539,10 +496,13 @@ def check_all(directory, budget):
 
 
 def log(args, started, outcome, seen, unread, error):
+    log_record({"command": args.command, "target": target_key(args), "outcome": outcome, "seen": seen, "unread": unread,
+                "duration_ms": round((time.monotonic() - started) * 1000), "error": error, **LOG_IDS})
+
+
+def log_record(fields):
     path = Path(os.environ.get("COMMENT_SYNC_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/comment-sync.jsonl")
-    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "comment-sync", "command": args.command,
-              "target": target_key(args), "outcome": outcome, "seen": seen, "unread": unread,
-              "duration_ms": round((time.monotonic() - started) * 1000), "error": error}
+    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "comment-sync", **fields}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a") as handle:
@@ -555,7 +515,6 @@ def add_target(p):
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument("--pr", metavar="OWNER/REPO#N")
     group.add_argument("--shartifact", metavar="ID")
-    group.add_argument("--plane-page", metavar="PROJECT:PAGE_ID", dest="plane_page")
 
 
 def parser():
@@ -564,9 +523,6 @@ def parser():
     for name in ("check", "ack", "watch"):
         add_target(sub.add_parser(name))
     sub.choices["ack"].add_argument("--ids", metavar="ID,ID", help="ack exactly these comment ids instead of the ones the last check saw")
-    record = sub.add_parser("record")
-    record.add_argument("--plane-page", metavar="PROJECT:PAGE_ID", dest="plane_page", required=True)
-    record.add_argument("--page-json", metavar="FILE|-", help="the page as the write answered (default: read the page now)")
     every = sub.add_parser("check-all")
     every.add_argument("--cwd", default=None, help="the working folder (default: the current one)")
     every.add_argument("--timeout", type=float, default=DEFAULT_BUDGET, help="seconds for the whole run (default %d)" % DEFAULT_BUDGET)
@@ -594,11 +550,6 @@ def main(argv=None):
                 raise Usage("--pr owner and repo must not be . or .. (%r)" % args.pr)
         if getattr(args, "shartifact", None) and not SHARTIFACT_ID.fullmatch(args.shartifact):
             raise Usage("--shartifact must be a page id (letters, digits, - or _), not %r" % args.shartifact)
-        if getattr(args, "plane_page", None):
-            if not PLANE_PAGE_REF.fullmatch(args.plane_page):
-                raise Usage("--plane-page must look like PROJECT:PAGE_ID (one word for the project: letters, digits, . _ -), not %r" % args.plane_page)
-            if args.plane_page.split(":")[0] in UNSAFE_SEGMENTS:
-                raise Usage("--plane-page project must not be . or ..")
         code, outcome, seen, unread = run(args)
         log(args, started, outcome, seen, unread, None)
         return code

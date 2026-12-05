@@ -257,11 +257,13 @@ process.env.MERGE_GATE_WAIT_MS = '300';
 // vouch verify: ok (`<file>: passed at level sign-off`), lowered (exit 0 but `let out at a lowered level`), answer (passed at a lighter level), fail (exit 1).
 const csMode = path.join(tmpRoot, 'cs-mode');
 const csCallsFile = path.join(tmpRoot, 'cs-calls.log');
+const csWatchDirsFile = path.join(tmpRoot, 'cs-watch-dirs.log');
+const csWatchDirs = () => (fs.existsSync(csWatchDirsFile) ? fs.readFileSync(csWatchDirsFile, 'utf8').split('\n').filter(Boolean) : []);
 fs.writeFileSync(csMode, 'clean');
 const setCs = (mode) => fs.writeFileSync(csMode, mode);
 const csCalls = () => (fs.existsSync(csCallsFile) ? fs.readFileSync(csCallsFile, 'utf8').split('\n').filter(Boolean) : []);
 const csBin = fakeBin('comment-sync', [
-  `echo "$*" >> '${csCallsFile}'`, `mode=$(cat '${csMode}')`,
+  `echo "$*" >> '${csCallsFile}'`, `[ "$1" = watch ] && pwd -P >> '${csWatchDirsFile}'`, `mode=$(cat '${csMode}')`,
   `if [ "$1" = ack ]; then [ "$mode" = ackfail ] && exit 1; exit 0; fi`,
   `case "$mode" in unread) echo "comment-sync: 1 unread comment(s) on pr:o/r#7"; echo "  issue:5  owner  now  please read"; exit 1;; bad) exit 2;; unreadable) exit 3;; esac`, `exit 0`,
 ].join('\n'));
@@ -287,9 +289,9 @@ function writeRecord(over = {}) {
   return f;
 }
 
-// `plane-page create` as change calls it for the intent review. The default stand-in exits 1, so no scenario reaches the real binary or Plane and the review stays a local file;
-// the Plane Page scenarios point CHANGE_PLANE_PAGE_BIN at their own stand-ins.
-process.env.CHANGE_PLANE_PAGE_BIN = fakeBin('plane-page-off', 'exit 1');
+// `shartifact-publish` as change calls it for the intent review (--draft) and the closeout (--sign-off). The default stand-in exits 1, so no scenario reaches the real binary or shartifacts and the review stays a local file;
+// the shartifacts scenarios point CHANGE_SHARTIFACT_BIN at their own stand-ins.
+process.env.CHANGE_SHARTIFACT_BIN = fakeBin('shartifact-publish-off', 'exit 1');
 
 const Option = {
   some: (value) => ({ _tag: 'Some', value }),
@@ -1159,6 +1161,18 @@ setCs('clean');
 process.env.MERGE_GATE_COMMENT_SYNC_BIN = '/nonexistent/comment-sync';
 await blockedWith('a missing comment-sync', 'blocked: comment-sync-failed');
 process.env.MERGE_GATE_COMMENT_SYNC_BIN = csBin;
+// a closeout `change` published on shartifacts: an unread owner comment on it blocks the merge even when the PR has none; unreadable blocks; clean merges
+const closeoutBin = (answer) => fakeBin(`cs-closeout-${answer}`, `echo "$*" >> '${csCallsFile}'\ncase "$*" in "check --shartifact closeout77") ${answer};; esac\nexit 0`);
+process.env.MERGE_GATE_COMMENT_SYNC_BIN = closeoutBin('echo "comment-sync: 1 unread comment(s) on shartifact:closeout77"; exit 1');
+await blockedWith('an unread owner comment on the closeout shartifact', 'blocked: comments-unread', {}, { closeoutShartifactId: 'closeout77' });
+process.env.MERGE_GATE_COMMENT_SYNC_BIN = closeoutBin('exit 3');
+await blockedWith('an unreadable closeout shartifact', 'blocked: comment-sync-failed', {}, { closeoutShartifactId: 'closeout77' });
+process.env.MERGE_GATE_COMMENT_SYNC_BIN = closeoutBin('exit 1');
+same((await gate({}, {})).outcome, 'merged', 'a record with no closeout id does not check one');
+process.env.MERGE_GATE_COMMENT_SYNC_BIN = csBin;
+fs.writeFileSync(csCallsFile, '');
+same((await gate({}, { closeoutShartifactId: 'closeout77' })).outcome, 'merged', 'a clean closeout shartifact merges');
+if (!csCalls().includes('check --shartifact closeout77')) fail(`the closeout was not checked: ${JSON.stringify(csCalls())}`);
 if (!csCalls().some((c) => c === 'check --pr o/r#7')) fail(`comment-sync check was not run on the PR: ${JSON.stringify(csCalls())}`);
 console.log(JSON.stringify({ ok: true }));
 });
@@ -1488,9 +1502,9 @@ same(r.result.outcome, 'comment-sync-failed', 'a missing comment-sync binary');
 process.env.CHANGE_COMMENT_SYNC_BIN = csBin;
 // clean: every target is checked at the start and again before the record
 fs.writeFileSync(csCallsFile, '');
-r = await done(changePayload(repo, { commentSync: { pr: 'o/r#5', shartifact: 'abc123', planePage: 'proj:page1' } }));
+r = await done(changePayload(repo, { commentSync: { pr: 'o/r#5', shartifact: 'abc123' } }));
 same(r.result.outcome, 'completed', 'no unread comments');
-const one = ['check --pr o/r#5', 'check --shartifact abc123', 'check --plane-page proj:page1'];
+const one = ['check --pr o/r#5', 'check --shartifact abc123'];
 same(csCalls(), [...one, ...one], 'every target checked at the start and before the record');
 // a comment that arrives during the run stops it before the record is written
 reset();
@@ -1503,6 +1517,15 @@ if (fs.existsSync(recordFileFor(p.name))) fail('a record was written with unread
 reset(); fs.writeFileSync(csCallsFile, '');
 await done(changePayload(repo, {}));
 same(csCalls(), [], 'comment-sync is not called without a target');
+// a payload that still names a Plane Page fails closed: nothing runs, no agent starts
+reset(); fs.writeFileSync(csCallsFile, '');
+p = changePayload(repo, { commentSync: { pr: 'o/r#5', planePage: 'proj:page1' } });
+r = await done(p);
+same(r.result.outcome, 'bad-payload', 'a retired planePage target');
+noAgents(r, 'bad-payload');
+same(csCalls(), [], 'comment-sync is not called for a payload that is refused');
+if (!r.result.summary.includes('retired')) fail(`the summary says why: ${r.result.summary}`);
+if (!endRows(p.name).includes('bad-payload')) fail('the refusal is not logged');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -2541,67 +2564,154 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
-PLANE_PAGE = r"""
+SHARTIFACTS = r"""
 runScenario(async () => {
 """ + CHANGE_COMMON + r"""
-const callsFile = path.join(tmpRoot, 'plane-page-calls.log');
-const calls = () => (fs.existsSync(callsFile) ? fs.readFileSync(callsFile, 'utf8').trim().split('\n') : []);
-const URL_OK = 'https://plane.example.com/personal/projects/p1/pages/abc-123';
-const pageBin = (name, body) => fakeBin(name, `echo "$*" >> '${callsFile}'\n${body}`);
+const callsFile = path.join(tmpRoot, 'shartifact-calls.log');
+const calls = () => (fs.existsSync(callsFile) ? fs.readFileSync(callsFile, 'utf8').trim().split('\n').filter(Boolean) : []);
+const URL_OK = 'https://shartifacts.example.com/view/abc123';
+const pubBin = (name, body) => fakeBin(name, `echo "$*" >> '${callsFile}'\n${body}`);
+const okBin = () => pubBin('sp-ok', `echo abc123\necho "${URL_OK}"`);
 const artRow = (name) => logRows().find((x) => x.run === name && x.stage === 'intent-artifact');
-const INTENT_TEXT = 'PLANE-PAGE-INTENT-SENTINEL';
-const sharedRun = async (extra = {}) => { reset(); fs.rmSync(callsFile, { force: true }); const p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared', ...extra }); const r = await done(p); return { p, r }; };
+const rowOf = (name, stage) => logRows().find((x) => x.run === name && x.stage === stage);
+const INTENT_TEXT = 'SHARTIFACTS-INTENT-SENTINEL';
+const sharedRun = async (extra = {}) => { reset(); fs.rmSync(callsFile, { force: true }); fs.writeFileSync(csCallsFile, ''); fs.writeFileSync(csWatchDirsFile, ''); const p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared', ...extra }); const r = await done(p); return { p, r }; };
 
-// success: the page URL is in both prompts (as text and as a link), the args are exact, the local file is still written, the log row carries the url and a duration
-process.env.CHANGE_PLANE_PAGE_BIN = pageBin('pp-ok', `echo "created Intent review"\necho "${URL_OK}"`);
+// success: the review is published as a DRAFT, watched, linked in both prompts, checked in comment-sync-final, and its id is in the log row and the change record
+process.env.CHANGE_SHARTIFACT_BIN = okBin();
 let { p, r } = await sharedRun();
 same(r.result.outcome, 'completed', 'a run with a published intent review');
-same(calls(), [`create --project AGENT --name Intent review: ${p.name} --file ${artifactOf(p.name)}`], 'plane-page arguments');
+same(calls(), [`--title Intent review: ${p.name} --draft ${artifactOf(p.name)}`], 'shartifact-publish arguments: a draft, never --sign-off');
+same(csCalls(), ['watch --shartifact abc123', 'check --shartifact abc123'], 'the review is watched and checked before the record (no start check: it did not exist yet)');
+same(csWatchDirs(), [fs.realpathSync(repo)], 'the watch is registered from the repo, not from the daemon\'s own folder (comment-sync keys it by the working folder)');
 if (!fs.readFileSync(artifactOf(p.name), 'utf8').includes('# Intent review')) fail('the local artifact is still written');
 let row = artRow(p.name);
-if (row.url !== URL_OK || row.publish !== 'published' || row.path !== artifactOf(p.name) || typeof row.duration_ms !== 'number') fail(`the log row: ${JSON.stringify(row)}`);
+if (row.url !== URL_OK || row.publish !== 'published' || row.shartifact !== 'abc123' || row.watch !== 'watching' || row.path !== artifactOf(p.name) || typeof row.duration_ms !== 'number') fail(`the log row: ${JSON.stringify(row)}`);
 same(asks.map((a) => a.name), ['approve-intent'], 'the approval question');
-if (!asks[0].opts.title.includes(URL_OK) || !asks[0].opts.title.includes(artifactOf(p.name))) fail(`the approval names the page and the local copy: ${asks[0].opts.title}`);
-same(asks[0].opts.links, [{ label: 'Intent review', url: URL_OK }], 'the approval links the page');
-// the blocker question carries it too
+if (!asks[0].opts.title.includes(URL_OK) || !asks[0].opts.title.includes(artifactOf(p.name))) fail(`the approval names the artifact and the local copy: ${asks[0].opts.title}`);
+same(asks[0].opts.links, [{ label: 'Intent review', url: URL_OK }], 'the approval links the artifact');
+same([recordOf(r.result).intentShartifactId, recordOf(r.result).closeoutShartifactId], ['abc123', ''], 'the change record holds the intent id and no closeout id');
+// an unread comment on the published review stops the run before the record
+reset(); fs.writeFileSync(csCallsFile, '');
+scripted({ implement: () => { setCs('unread'); return 'built'; } });
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'comments-unread', 'an owner comment on the published review');
+if (fs.existsSync(recordFileFor(p.name))) fail('a record was written with an unread comment on the review');
+// a caller commentSync.shartifact and the published id are both checked, the caller's first and never overwritten
+({ p, r } = await sharedRun({ commentSync: { shartifact: 'caller9' } }));
+same(r.result.outcome, 'completed', 'caller target plus published review');
+same(csCalls(), ['check --shartifact caller9', 'watch --shartifact abc123', 'check --shartifact caller9', 'check --shartifact abc123'], 'both ids are checked');
+// the blocker question carries the link too
 reset(); fs.rmSync(callsFile, { force: true });
 scripted({ 'intent-check-neon*': 'VERDICT: FAIL\nstill wrong' });
 script.answer = (n) => (n === 'intent-blockers' ? 'stop' : 'approve');
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
 same(r.result.outcome, 'intent-failed', 'a blocked plan');
-if (!asks[0].opts.title.includes(URL_OK)) fail(`the blocker question names the page: ${asks[0].opts.title}`);
-same(asks[0].opts.links, [{ label: 'Intent review', url: URL_OK }], 'the blocker question links the page');
+if (!asks[0].opts.title.includes(URL_OK)) fail(`the blocker question names the artifact: ${asks[0].opts.title}`);
+same(asks[0].opts.links, [{ label: 'Intent review', url: URL_OK }], 'the blocker question links the artifact');
 
-// every failure falls back to the local file path, never fails the run, and says why in the log (outcome stays `written`)
+// every failure falls back to the local file path, never fails the run, and is logged `publish: failed:<reason>` (the owner's failed-publish measure counts these)
 const fallbacks = {
-  'a missing binary': ['/nonexistent/plane-page', 'no-binary'],
-  'a non-zero exit': [pageBin('pp-exit3', 'echo boom >&2\nexit 3'), 'exit-3'],
-  'an empty answer': [pageBin('pp-empty', 'exit 0'), 'no-url'],
-  'a malformed http line': [pageBin('pp-bad', 'echo "created x"\necho "http://"'), 'bad-url'],
-  'a line that is not a URL': [pageBin('pp-text', 'echo "created x"\necho "page saved, see the app"'), 'bad-url'],
-  'a URL that is not http or https': [pageBin('pp-file', 'echo "file:///etc/passwd"'), 'bad-url'],
+  'a missing binary': ['/nonexistent/shartifact-publish', 'no-binary'],
+  'a non-zero exit': [pubBin('sp-exit3', 'echo boom >&2\nexit 3'), 'exit-3'],
+  'an empty answer': [pubBin('sp-empty', 'exit 0'), 'no-id'],
+  'an id with a bad character': [pubBin('sp-badid', 'echo "bad id!"\necho "https://x/view/1"'), 'no-id'],
+  'a line that is not a URL': [pubBin('sp-text', 'echo abc123\necho "saved, see the app"'), 'bad-url'],
+  'a URL that is not http or https': [pubBin('sp-file', 'echo abc123\necho "file:///etc/passwd"'), 'bad-url'],
 };
 for (const [what, [bin, status]] of Object.entries(fallbacks)) {
-  process.env.CHANGE_PLANE_PAGE_BIN = bin;
+  process.env.CHANGE_SHARTIFACT_BIN = bin;
   ({ p, r } = await sharedRun());
   same(r.result.outcome, 'completed', `${what} never fails the run`);
   row = artRow(p.name);
-  if (row.outcome !== 'written' || row.publish !== status || 'url' in row || row.path !== artifactOf(p.name)) fail(`${what}: log row ${JSON.stringify(row)}`);
+  if (row.outcome !== 'written' || row.publish !== `failed:${status}` || 'url' in row || 'shartifact' in row || row.path !== artifactOf(p.name)) fail(`${what}: log row ${JSON.stringify(row)}`);
   if (!asks[0].opts.title.includes(artifactOf(p.name)) || asks[0].opts.title.includes('http') || 'links' in asks[0].opts) fail(`${what}: the approval falls back to the local path: ${JSON.stringify(asks[0].opts)}`);
+  same(csCalls(), [], `${what}: nothing to watch or check`);
 }
 
-// a binary that hangs is killed at CHANGE_PLANE_PAGE_TIMEOUT_MS
-process.env.CHANGE_PLANE_PAGE_BIN = pageBin('pp-hang', 'exec sleep 20');
-process.env.CHANGE_PLANE_PAGE_TIMEOUT_MS = '300';
+// a binary that hangs is killed at CHANGE_SHARTIFACT_TIMEOUT_MS
+process.env.CHANGE_SHARTIFACT_BIN = pubBin('sp-hang', 'exec sleep 20');
+process.env.CHANGE_SHARTIFACT_TIMEOUT_MS = '300';
 const t0 = Date.now();
 ({ p, r } = await sharedRun());
 const took = Date.now() - t0;
-delete process.env.CHANGE_PLANE_PAGE_TIMEOUT_MS;
-same(r.result.outcome, 'completed', 'a hung plane-page never fails the run');
+delete process.env.CHANGE_SHARTIFACT_TIMEOUT_MS;
+same(r.result.outcome, 'completed', 'a hung shartifact-publish never fails the run');
 if (took > 10000) fail(`the publish was not cut at the timeout: ${took} ms`);
 row = artRow(p.name);
-if (row.publish !== 'timeout-or-start-failed' || 'url' in row || row.duration_ms < 250) fail(`timeout: log row ${JSON.stringify(row)}`);
+if (row.publish !== 'failed:timeout-or-start-failed' || 'url' in row || row.duration_ms < 250) fail(`timeout: log row ${JSON.stringify(row)}`);
+
+// --- Lock 3: closeoutFile ---
+const closeout = path.join(tmpRoot, 'closeout.md');
+fs.writeFileSync(closeout, '# Closeout\nall done\n');
+const closeRun = async (extra = {}, payloadExtra = {}) => { reset(); fs.rmSync(callsFile, { force: true }); fs.writeFileSync(csCallsFile, ''); fs.writeFileSync(csWatchDirsFile, ''); fs.writeFileSync(vouchCallsFile, ''); const p = changePayload(repo, { ownerIntent: INTENT_TEXT, closeoutFile: closeout, ...payloadExtra }); const r = await done(p); return { p, r }; };
+const pubSignOff = () => pubBin('sp-so', `case "$*" in *--sign-off*) echo closeout77\necho "https://shartifacts.example.com/view/closeout77";; *) echo review88\necho "https://shartifacts.example.com/view/review88";; esac`);
+// a vouched closeout publishes with --sign-off, is watched, checked in comment-sync-final with the intent review, and recorded
+process.env.CHANGE_SHARTIFACT_BIN = pubSignOff();
+({ p, r } = await closeRun());
+same(r.result.outcome, 'completed', 'a vouched closeout');
+same(calls(), [`--title Intent review: ${p.name} --draft ${artifactOf(p.name)}`, `--title Closeout: ${p.name} --sign-off ${closeout}`], 'the review is a draft and the closeout a sign-off');
+same(csCalls(), ['watch --shartifact review88', 'watch --shartifact closeout77', 'watch --shartifact closeout77', 'check --shartifact review88', 'check --shartifact closeout77'], 'both published ids are watched (the closeout from the repo and from the run\'s worktree) and checked in comment-sync-final');
+if (!csWatchDirs().every((d) => d.length > 0 && d !== fs.realpathSync(process.cwd())) || csWatchDirs()[0] !== fs.realpathSync(repo)) fail(`watches are registered from the repo/worktree, never the daemon folder: ${csWatchDirs()}`);
+if (!vouchCalls().includes(`verify ${closeout}`)) fail(`the closeout is verified by vouch: ${vouchCalls()}`);
+let rec = recordOf(r.result);
+same([rec.closeoutFile, rec.closeoutShartifactId, rec.intentShartifactId], [closeout, 'closeout77', 'review88'], 'the change record');
+row = rowOf(p.name, 'closeout-publish');
+if (row.outcome !== 'published' || row.shartifact !== 'closeout77') fail(`closeout-publish row: ${JSON.stringify(row)}`);
+// the order: the vouch recheck of the intent comes first, then the closeout publish, then the final comment gate
+const stages = logRows().filter((x) => x.run === p.name).map((x) => x.stage);
+if (!(stages.indexOf('closeout-publish') > stages.indexOf('intent-artifact') && stages.indexOf('closeout-publish') < stages.indexOf('change-record'))) fail(`stage order: ${stages}`);
+// a closeout that does not pass vouch at sign-off ends the run `vouch-failed`, publishes nothing, writes no record
+for (const mode of ['fail', 'lowered', 'answer']) {
+  const onlyCloseout = mode;
+  process.env.CHANGE_VOUCH_BIN = fakeBin(`vouch-${mode}`, `echo "$*" >> '${vouchCallsFile}'\ncase "$2" in ${closeout}) case "${onlyCloseout}" in fail) echo "vouch: not passed" >&2; exit 1;; lowered) echo "$2: let out at a lowered level read-only (from sign-off) by x: y"; exit 0;; answer) echo "$2: passed at level answer"; exit 0;; esac;; *) echo "$2: passed at level sign-off"; exit 0;; esac`);
+  ({ p, r } = await closeRun());
+  same(r.result.outcome, 'vouch-failed', `a closeout whose vouch is ${mode}`);
+  if (calls().some((c) => c.includes('--sign-off'))) fail(`${mode}: an unvouched closeout reached the publisher`);
+  if (fs.existsSync(recordFileFor(p.name))) fail(`${mode}: a record was written`);
+  same(rowOf(p.name, 'closeout-publish').outcome, 'vouch-failed', `${mode}: logged`);
+}
+process.env.CHANGE_VOUCH_BIN = vouchBinFake;
+// a failed closeout publish ends the run, with no draft fallback and no record
+process.env.CHANGE_SHARTIFACT_BIN = pubBin('sp-so-fail', `case "$*" in *--sign-off*) echo refused >&2; exit 2;; *) echo review88\necho "https://shartifacts.example.com/view/review88";; esac`);
+({ p, r } = await closeRun());
+same(r.result.outcome, 'shartifact-publish-failed', 'a closeout publish that fails');
+if (calls().some((c) => c.includes('--draft') && c.includes('Closeout'))) fail('a failed sign-off publish fell back to a draft');
+if (fs.existsSync(recordFileFor(p.name))) fail('a record was written after a failed closeout publish');
+same(rowOf(p.name, 'closeout-publish').outcome, 'failed:exit-2', 'logged with the reason');
+// a missing publisher binary is the same failure
+process.env.CHANGE_SHARTIFACT_BIN = '/nonexistent/shartifact-publish';
+({ p, r } = await closeRun());
+same(r.result.outcome, 'shartifact-publish-failed', 'a closeout with no publisher binary');
+// an unread owner comment on the closeout stops the run before the record
+process.env.CHANGE_SHARTIFACT_BIN = pubSignOff();
+reset();
+fs.rmSync(callsFile, { force: true }); fs.writeFileSync(csCallsFile, '');
+process.env.CHANGE_COMMENT_SYNC_BIN = fakeBin('cs-closeout-unread', `echo "$*" >> '${csCallsFile}'\ncase "$*" in "check --shartifact closeout77") echo "comment-sync: 1 unread"; exit 1;; esac\nexit 0`);
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, closeoutFile: closeout });
+r = await done(p);
+process.env.CHANGE_COMMENT_SYNC_BIN = csBin;
+same(r.result.outcome, 'comments-unread', 'an owner comment on the closeout');
+if (fs.existsSync(recordFileFor(p.name))) fail('a record was written with an unread comment on the closeout');
+// `~/` is expanded before vouch sees the path
+reset(); fs.writeFileSync(vouchCallsFile, '');
+const homeRel = path.join(os.homedir(), `.t3-closeout-test-${process.pid}.md`);
+fs.writeFileSync(homeRel, '# Closeout\n');
+try {
+  p = changePayload(repo, { ownerIntent: INTENT_TEXT, closeoutFile: `~/${path.basename(homeRel)}` });
+  r = await done(p);
+  same(r.result.outcome, 'completed', 'a ~/ closeout path');
+  if (!vouchCalls().includes(`verify ${homeRel}`)) fail(`vouch saw an unexpanded path: ${vouchCalls()}`);
+} finally { fs.rmSync(homeRel, { force: true }); }
+// a relative closeout path is resolved against the repo, not the daemon's folder
+reset(); fs.writeFileSync(vouchCallsFile, '');
+fs.writeFileSync(path.join(repo, 'rel-closeout.md'), '# Closeout\n');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, closeoutFile: 'rel-closeout.md' });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a relative closeout path');
+if (!vouchCalls().includes(`verify ${path.join(repo, 'rel-closeout.md')}`)) fail(`vouch saw a path not resolved against the repo: ${vouchCalls()}`);
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -2854,8 +2964,8 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_a_steward_flag_nobody_answers_times_out_logs_it_and_finishes_the_run(self):
         run_harness("steward-flag", STEWARD_FLAG)
 
-    def test_change_publishes_the_intent_review_to_a_plane_page_and_falls_back_to_the_local_file(self):
-        run_harness("plane-page", PLANE_PAGE)
+    def test_change_publishes_the_intent_review_and_the_vouched_closeout_on_shartifacts(self):
+        run_harness("shartifacts", SHARTIFACTS)
 
     def test_workflow_prompts_carry_no_skill_trigger(self):
         # Claude Code's skillOverrides block `$skill` and `/skill` triggers, so a prompt that names one stalls or is refused: prompts spell the method out instead.

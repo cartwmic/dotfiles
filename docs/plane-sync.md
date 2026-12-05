@@ -1,6 +1,6 @@
 # plane-sync
 
-`plane-sync` mirrors three things into the personal Plane (`plane.internal.cartwmic.com`, workspace `personal`) so one board shows everything: GitHub issues and Projects drafts, TickTick tasks, and the dotfiles knowledge docs. It is a plain program. No model runs, no agent is started, nothing is asked. It reads upstream and writes only to Plane.
+`plane-sync` mirrors two things into the personal Plane (`plane.internal.cartwmic.com`, workspace `personal`) so one board shows everything: GitHub issues and Projects drafts, and TickTick tasks. (Plane is Work Items & Boards only: the former knowledge-docs mirror into Plane Pages was retired on 2026-12-04, and agents publish artifacts only on shartifacts.) It is a plain program. No model runs, no agent is started, nothing is asked. It reads upstream and writes only to Plane.
 
 Source: `dot_local/bin/executable_plane-sync` (thin entry) and `dot_local/share/plane-sync/` (Python 3, standard library only). Personal profile only; the 15-minute timer is personal Linux only ([profiles](./profiles.md)). Tests: `tests/plane-sync/`.
 
@@ -9,14 +9,13 @@ Source: `dot_local/bin/executable_plane-sync` (thin entry) and `dot_local/share/
 ```sh
 plane-sync github    [--probe] [--dry-run] [--project GH]
 plane-sync ticktick  [--probe] [--dry-run] [--project TT]
-plane-sync knowledge [--dry-run] [--source DIR]
 plane-sync check     [--json] [--sources github,ticktick]     # never writes
-plane-sync all       [--scheduled] [--dry-run] [--sources github,ticktick,knowledge]
+plane-sync all       [--scheduled] [--dry-run] [--sources github,ticktick]
 ```
 
 - `--probe` is a read-only report of what the upstream really answers. It writes nothing anywhere.
 - `--dry-run` plans and prints; it makes no write to Plane.
-- `all` runs each source in order, then `check` once. `--scheduled` is what the timer passes: it reads the approval row (below) and the knowledge cadence.
+- `all` runs each source in order, then `check` once. `--scheduled` is what the timer passes: it reads the approval row (below).
 - Exit codes: `0` ok (a budget stop that made progress too), `1` failed or drift, `2` usage or refused, `3` check cannot prove.
 
 ## Where things land
@@ -25,7 +24,6 @@ plane-sync all       [--scheduled] [--dry-run] [--sources github,ticktick,knowle
 |---|---|---|
 | `GH` | GitHub issues of the owner's repos (not archived, not forks) and Projects v2 draft items | `plane-sync github` |
 | `TT` | TickTick tasks, Inbox included | `plane-sync ticktick` |
-| `AGENT` | the agent tasks, plus the `kb:` Pages | `plane-sync knowledge` (Pages only) |
 
 It never creates a project. A missing project is a logged `project-missing` failure with zero writes: create `GH` and `TT` in Plane first (an owner step, below).
 
@@ -69,7 +67,7 @@ Pass order is fixed: fetch, resolve the missing, update, create last, so no item
 
 ## Read only upstream
 
-Grant #30 item 1 only. The program can read GitHub (`gh api`, REST GET paths and GraphQL `query` documents), TickTick (HTTP GET), and git (`fetch`, `ls-tree`, `rev-parse`, `show` on `origin/main`). It writes to Plane (POST and PATCH) and to Plane Pages through `plane-page list|create|update`. `tests/plane-sync/test_read_only.py` pins this twice: a static parse of every source file (the only four places that start a process, the only two that make an HTTP request, the exact `gh` argument shapes, no `mutation` or write verb outside the guard's own text) and a runtime run against fakes that records every call. A new call site fails that test. That is a design change for the owner, not a test to loosen.
+Grant #30 item 1 only. The program can read GitHub (`gh api`, REST GET paths and GraphQL `query` documents), TickTick (HTTP GET). It writes to Plane (POST and PATCH). `tests/plane-sync/test_read_only.py` pins this twice: a static parse of every source file (the only two places that start a process, the only two that make an HTTP request, the exact `gh` argument shapes, no `mutation` or write verb outside the guard's own text) and a runtime run against fakes that records every call. A new call site fails that test. That is a design change for the owner, not a test to loosen.
 
 ## Check
 
@@ -90,26 +88,22 @@ An incomplete fetch is exit 3 (`partial-fetch`), never a clean 0. In `all`, the 
 
 ## Run log
 
-One JSON line per run goes to `~/.local/state/agent-ops/plane-sync.jsonl` (`PLANE_SYNC_LOG` moves it). Fields: `ts`, `run_id`, `command`, `scheduled`, `dry_run`, `probe`, `outcome`, `duration_ms`, `deadline_s`, `counts{}`, `drift{}`, `consecutive_failures`, `error_class`, `origin_main_sha`, `fetch_failed`, and for `all` a `parts{name: {outcome, error_class, consecutive_failures, counts}}`. Counts, ids and error classes only: never a title, a body, a token or an email.
+One JSON line per run goes to `~/.local/state/agent-ops/plane-sync.jsonl` (`PLANE_SYNC_LOG` moves it). Fields: `ts`, `run_id`, `command`, `scheduled`, `dry_run`, `probe`, `outcome`, `duration_ms`, `deadline_s`, `counts{}`, `drift{}`, `consecutive_failures`, `error_class`, and for `all` a `parts{name: {outcome, error_class, consecutive_failures, counts}}`. Counts, ids and error classes only: never a title, a body, a token or an email.
 
-Outcomes: `ok`, `budget-stop` (progress made, exit 0, no streak change), `partial-fetch`, `failed`, `skipped-disabled`, `skipped-locked`, `skipped-unconfigured`, `skipped-cadence`, `skipped-budget`, `refused`, `pending-sync` (check). A budget stop with no progress is `failed` (`no-progress`, or `rate-limited`), never `budget-stop`. Failure streaks are per part, counted from the log tail, reset by an `ok`.
+Outcomes: `ok`, `budget-stop` (progress made, exit 0, no streak change), `partial-fetch`, `failed`, `skipped-disabled`, `skipped-locked`, `skipped-unconfigured`, `skipped-budget`, `refused`, `pending-sync` (check). A budget stop with no progress is `failed` (`no-progress`, or `rate-limited`), never `budget-stop`. Failure streaks are per part, counted from the log tail, reset by an `ok`.
 
 Prove the log is written the way the monitors expect with `log-probe --expect` (see `tests/log-probe`); `tests/plane-sync/test_log_probe.py` does it for `check`, `github --dry-run`, a refused call and `all --scheduled`.
 
-## Knowledge pages
-
-`plane-sync knowledge` reads `origin/main` of `~/.local/share/chezmoi` (never the working tree or the checked-out branch), and mirrors `docs/*.md`, `docs/plans/**/*.md`, `AGENTS.md`, `README.md`, the design principles, the seat playbooks and one generated `kb: qmd collections` page into the `AGENT` project as Pages titled `kb: <path> [<hash8>]`. An unchanged run is one `plane-page list` call. A removed doc gets the title prefix `[gone] ` and is never deleted. A failed `git fetch` is a warning and the run continues from the last fetched commit; the third failed fetch in a row is `failed` with `origin-stale`. Scheduled, it runs at most every 6 hours (`PLANE_SYNC_KNOWLEDGE_EVERY_HOURS`).
-
 ## The schedule and its approval
 
-The timer (`plane-sync.timer`, every 15 minutes, `Persistent=true`) starts `plane-sync.service`, which runs `plane-sync all --scheduled --sources <planeSync.sources>`. `TimeoutStartSec=840`; `PATH` puts the gh wrapper and the op shim first. Chezmoi data: `planeSync.enabled` (default true on personal Linux only; true anywhere else fails the render) and `planeSync.sources` (default `github,ticktick,knowledge`; the list is written into the unit and into the header of `run_onchange_after_94_plane_sync_systemd.sh.tmpl`, so a change reruns the loader). Both are in [profiles](./profiles.md).
+The timer (`plane-sync.timer`, every 15 minutes, `Persistent=true`) starts `plane-sync.service`, which runs `plane-sync all --scheduled --sources <planeSync.sources>`. `TimeoutStartSec=840`; `PATH` puts the gh wrapper and the op shim first. Chezmoi data: `planeSync.enabled` (default true on personal Linux only; true anywhere else fails the render) and `planeSync.sources` (default `github,ticktick`; a retired `knowledge` in an old local value is tolerated and dropped; the list is written into the unit and into the header of `run_onchange_after_94_plane_sync_systemd.sh.tmpl`, so a change reruns the loader). Both are in [profiles](./profiles.md).
 
 `--scheduled` reads `~/.config/agent-harness/schedule-approvals.yaml`, entry `plane-sync` (`enabled`, `hosts`; same reading as `isScheduleEnabledInText` in `dot_t3/workflows/stewards.ts`). Disabled or another host is a logged `skipped-disabled` and exit 0. A missing or unreadable file, or one with no entry, fails closed with `approvals-unreadable`. To pause the sync without touching the timer: set `enabled: false` on that entry. To remove it entirely: `planeSync.enabled: false` and apply.
 
 The row is in the source (`dot_config/private_agent-harness/schedule-approvals.yaml`) with `approved_at` set to the day it was written. The approval itself is the ledger's. Record it with the exact command below (the native string comes from `coordinator schedules check` once the unit is installed):
 
 ```sh
-ledger approve-schedule omarchy/plane-sync --native "<string printed by: coordinator schedules check>" --ask <ledger ask id> --why "plane-sync: deterministic 15-minute GitHub, TickTick and docs mirror into Plane; no model call; read-only upstream"
+ledger approve-schedule omarchy/plane-sync --native "<string printed by: coordinator schedules check>" --ask <ledger ask id> --why "plane-sync: deterministic 15-minute GitHub and TickTick mirror into Plane; no model call; read-only upstream"
 ```
 
 Set `approved_at` in the yaml to the day that ask was answered. Until the ask is answered, do not apply this change on omarchy.
@@ -145,4 +139,3 @@ A failed run exits 1, so the unit goes to `failed` state (`systemctl --user --fa
 - A Done item whose issue is transferred between two in-scope repos while still open upstream appears as a new key and gets a new open mirror (one lookup per Done item per run would cost too much).
 - `plane-sync ticktick --probe` ran against the live TickTick Open API on 2026-12-04 (22:03Z): `project` and `project/{id}/data` answered, the Inbox was reachable, 2 projects and 9 undone tasks were read, statuses `[0]`, timestamp fields `createdTime` and `modifiedTime`. That matches the fixtures, so none were changed. The probe sees only undone tasks, so a completed task (status 2), a cancelled one (-1) and `completedTime` are still fixture-tested only.
 - An item already labelled `upstream-vanished` costs no TickTick lookups on later runs; `check` still reports it as `vanished_open`. It is unlabelled only when the task is back in the open listing, so a vanished task that is later found completed is not closed by the sync.
-- Plane CE's public API has no Pages, so knowledge pages go through `plane-page`, which signs in with the web session.

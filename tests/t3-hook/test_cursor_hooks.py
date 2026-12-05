@@ -32,6 +32,10 @@ BROWSE_GUARD = {"command": '/usr/bin/python3 -I "$HOME/.cursor/hooks/browse_only
 RELAY_AFTER = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" after-response', "timeout": 10}
 RELAY_STOP = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" stop', "timeout": 30}
 
+# The personal profile also gets the comment-sync and shartifacts-vouch adapter (tests/cursor/test_comment_sync_adapter_hooks.py covers it): a preToolUse entry and a beforeSubmitPrompt entry.
+COMMENT_SYNC_PRE = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/comment_sync_adapter.py" --harness cursor', "matcher": "^(Shell|Write|Edit|MCP:(create_artifact|update_artifact|page)|CallDynamicTool)$", "timeout": 90}
+COMMENT_SYNC_INJECT = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/comment_sync_adapter.py" --harness cursor --event inject', "timeout": 45}
+
 PRINTED = {
     "schema": 1,
     "rulesPages": 3,
@@ -112,7 +116,7 @@ class CursorHooksModifyTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertEqual(
             json.loads(r.stdout),
-            {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": "echo user"}], "preToolUse": [GUARD, BROWSE_GUARD], "afterAgentResponse": [RELAY_AFTER], "stop": [RELAY_STOP]}},
+            {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": "echo user"}, COMMENT_SYNC_INJECT], "preToolUse": [GUARD, BROWSE_GUARD, COMMENT_SYNC_PRE], "afterAgentResponse": [RELAY_AFTER], "stop": [RELAY_STOP]}},
         )
 
     def test_one_shell_guard_entry_beside_the_t3_entries_and_a_foreign_one_on_every_checkout(self):

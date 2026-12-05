@@ -1,0 +1,99 @@
+"""Shared fixtures for the shartifacts Lock 3 tests: a fake shartifacts server (real HTTP on 127.0.0.1) and a fake `vouch` command.
+
+The fake vouch passes a file at sign-off only when the sha256 of its bytes is in the file named by FAKE_VOUCHED (one hash per line), and prints the "let out at a lowered level"
+line (exit 0) for a hash in FAKE_LOWERED, as the real `vouch lower FILE read-only` does. Everything else exits 1, as the real one does.
+"""
+import hashlib
+import json
+import os
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+HOOKS_SOURCE = ROOT / "dot_local/share/agent-harness/hooks"
+PUBLISH = ROOT / "dot_local/bin/executable_shartifact-publish"
+
+FAKE_VOUCH = """#!/usr/bin/env python3
+import hashlib, os, sys
+args = sys.argv[1:]
+if len(args) != 2 or args[0] != "verify":
+    sys.exit(2)
+path = args[1]
+try:
+    digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
+except OSError:
+    print("%s: unreadable" % path)
+    sys.exit(1)
+def listed(name):
+    p = os.environ.get(name)
+    return bool(p) and os.path.exists(p) and digest in open(p).read().split()
+if listed("FAKE_VOUCHED"):
+    print("%s: passed at level sign-off" % path)
+    sys.exit(0)
+if listed("FAKE_LOWERED"):
+    print("%s: let out at a lowered level (read-only)" % path)
+    sys.exit(0)
+print("%s: not vouched" % path)
+sys.exit(1)
+"""
+
+
+class FakeShartifacts:
+    """POST /api/artifacts stores an artifact; GET /api/artifacts/<id> answers it like the real service ({id, revisions:[{version,title,kind,content}]})."""
+
+    def __init__(self):
+        self.artifacts, self.posts, self.fail_get, self.fail_post = {}, [], False, False
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, code, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.posts.append(body)
+                if outer.fail_post:
+                    return self.reply(500, {"error": "boom"})
+                art_id = "art%04d" % (len(outer.artifacts) + 1)
+                outer.artifacts[art_id] = {"id": art_id, "revisions": [{"version": 1, **{k: body[k] for k in ("title", "kind", "content")}}]}
+                self.reply(200, outer.artifacts[art_id])
+
+            def do_GET(self):
+                art_id = self.path.rstrip("/").split("/")[-1]
+                if outer.fail_get or art_id not in outer.artifacts:
+                    return self.reply(404, {"error": "not found"})
+                self.reply(200, outer.artifacts[art_id])
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d/api/artifacts" % self.server.server_port
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def add(self, title, content, kind="markdown"):
+        art_id = "art%04d" % (len(self.artifacts) + 1)
+        self.artifacts[art_id] = {"id": art_id, "revisions": [{"version": 1, "title": title, "kind": kind, "content": content}]}
+        return art_id
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def write_fake_vouch(directory):
+    path = Path(directory) / "vouch"
+    path.write_text(FAKE_VOUCH)
+    path.chmod(0o755)
+    return path

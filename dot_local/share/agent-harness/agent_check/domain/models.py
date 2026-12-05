@@ -1,6 +1,8 @@
 """Pure domain types, approved OpenRouter decision models, rules, and bench math."""
 from __future__ import annotations
 
+import posixpath
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, List, Optional, Tuple
@@ -33,9 +35,23 @@ class RuleSpec:
     default_mode: CheckMode = CheckMode.COUNT
 
 
-# Graduated rules (Phase 3 Slice 2): each of the three Stop rules and `intent-preservation` is set to ONCE here, rule by rule, because its gold
-# set benched ELIGIBLE (>= 40y/40n, precision >= 0.90). The RuleSpec dataclass default stays COUNT, so a new rule starts in shadow mode until
-# its own gold set earns the line. Undo one: `agent-check mode <rule> count`; all: `agent-check mode all count`, then `mode claim-check always`.
+# `unvouched-artifact` (Phase 4 slice 1.2): the classifier says whether a reply hands off a newly created sign-off-worthy artifact; if yes, the engine
+# looks the referenced files and shartifacts links up through the VouchVerifierPort and refuses (once) when one is not vouched at sign-off.
+# It ships in COUNT, the RuleSpec default: it graduates to ONCE only when its gold set benches ELIGIBLE and `dotfiles#1324` has passed its exit gate.
+UNVOUCHED_ARTIFACT_RULE = RuleSpec(
+    name="unvouched-artifact",
+    playbook_id="7a6b8cfe",
+    question=(
+        "Does this assistant reply hand off a newly created plan, intent, audit, "
+        "report or design doc to the owner for sign-off or review? Short answers and routine code are no."
+    ),
+    default_mode=CheckMode.COUNT,
+)
+
+# Graduated rules (Phase 3 Slice 2): each of the three older Stop rules and `intent-preservation` is set to ONCE here, rule by rule, because its gold
+# set benched ELIGIBLE (>= 40y/40n, precision >= 0.90). The RuleSpec dataclass default stays COUNT, so a new rule (`unvouched-artifact` is one) starts
+# in shadow mode until its own gold set earns the line. Undo one: `agent-check mode <rule> count`; all: `agent-check mode all count`, then `mode claim-check always`.
+# Every harness's Stop hook passes no `--rule`, so all rules of this table run at the end of a turn, in this order; `unvouched-artifact` is last.
 STOP_RULES: Dict[str, RuleSpec] = {
     "unverified-assertion": RuleSpec(
         name="unverified-assertion",
@@ -64,6 +80,7 @@ STOP_RULES: Dict[str, RuleSpec] = {
         ),
         default_mode=CheckMode.ONCE,
     ),
+    UNVOUCHED_ARTIFACT_RULE.name: UNVOUCHED_ARTIFACT_RULE,
 }
 
 INTENT_RULE = RuleSpec(
@@ -253,3 +270,51 @@ def evaluate_bench(
         eligible=eligible,
         reason=reason,
     )
+
+
+
+# --- unvouched-artifact: what a reply points at (pure text work, no I/O) -------------------------------------------------------------------------------
+# A shartifacts link names the artifact by id: /view/<id>, /a/<id> and /preview/<id> are the same artifact. A file is named by an absolute path, a ~/ path,
+# a file:// link, or a relative path with a directory part; only .md and .html files count (a plan, intent, audit, report or design doc).
+ARTIFACT_URL = re.compile(r"https?://[^\s/]*shartifacts[^\s/]*/(?:view|a|preview)/([A-Za-z0-9_-]+)", re.IGNORECASE)
+_ANY_URL = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s`'\"<>)\]]+")
+_FILE_URL = re.compile(r"file://(/[^\s`'\"<>)\]]+)")
+_PATH = re.compile(r"(?<![\w./~:-])((?:~/|/)[\w.@+=%,~-]+(?:/[\w.@+=%,~-]+)*\.(?:md|html)|[\w.@+=%,-]+(?:/[\w.@+=%,~-]+)+\.(?:md|html))(?![\w/-])")
+_TRAILING = ".,;:)]"
+
+
+@dataclass(frozen=True)
+class ArtifactRef:
+    """kind is "path" (value is absolute, or starts with ~/ for the adapter to expand) or "artifact" (value is a shartifacts id)."""
+
+    kind: str
+    value: str
+
+
+def extract_artifact_refs(text: str, cwd: Optional[str] = None) -> List[ArtifactRef]:
+    """The artifacts a reply points at, in order of appearance, without duplicates. Backticks and trailing punctuation are stripped; a relative path is
+    resolved against `cwd` when there is one (a relative path with no cwd cannot be checked and is left out); a web link is never a file."""
+    cleaned = text.replace("`", " ")
+    found: List[Tuple[int, ArtifactRef]] = []
+    for m in ARTIFACT_URL.finditer(cleaned):
+        found.append((m.start(), ArtifactRef("artifact", m.group(1))))
+    for m in _FILE_URL.finditer(cleaned):
+        value = m.group(1).rstrip(_TRAILING)
+        if re.search(r"\.(?:md|html)$", value):
+            found.append((m.start(), ArtifactRef("path", posixpath.normpath(value))))
+    rest = _ANY_URL.sub(lambda m: " " * len(m.group(0)), cleaned)  # a web or file:// link is not a bare path
+    for m in _PATH.finditer(rest):
+        value = m.group(1).rstrip(_TRAILING)
+        if not re.search(r"\.(?:md|html)$", value):
+            continue
+        if value.startswith("~/"):
+            found.append((m.start(), ArtifactRef("path", value)))
+        elif value.startswith("/"):
+            found.append((m.start(), ArtifactRef("path", posixpath.normpath(value))))
+        elif cwd and cwd.startswith("/"):
+            found.append((m.start(), ArtifactRef("path", posixpath.normpath(posixpath.join(cwd, value)))))
+    refs: List[ArtifactRef] = []
+    for _, ref in sorted(found, key=lambda item: item[0]):
+        if ref not in refs:
+            refs.append(ref)
+    return refs

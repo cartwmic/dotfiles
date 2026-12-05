@@ -178,14 +178,13 @@ class BudgetRunTest(Base):
 
     def test_sources_after_a_budget_stop_are_skipped_budget_not_failed(self):
         self.many(60)
-        self.e.extra["PLANE_SYNC_SOURCE_DIR"] = str(self.e.dir / "nope")
-        code, out = self._run(("--sources", "github,knowledge"), 0.5, "20", {})
+        code, out = self._run(("--sources", "github,ticktick"), 0.5, "20", {})
         line = self.e.last()
         self.assertEqual(code, 0)
         self.assertEqual(line["parts"]["github"]["outcome"], "budget-stop")
-        self.assertEqual(line["parts"]["knowledge"]["outcome"], "skipped-budget")
+        self.assertEqual(line["parts"]["ticktick"]["outcome"], "skipped-budget")
         self.assertEqual(line["outcome"], "budget-stop")
-        self.assertEqual(runlog.streak("knowledge", self.e.lines()[::-1]), 0)
+        self.assertEqual(runlog.streak("ticktick", self.e.lines()[::-1]), 0)
 
 
 class RateLimitTest(Base):
@@ -258,11 +257,6 @@ class AllRunTest(Base):
         self.e.gh.save()
         code, _, _ = self.e.run("all", "--sources", "github")
         self.assertEqual((code, self.e.last()["outcome"]), (1, "partial-fetch"))
-        self.e.extra["PLANE_SYNC_SOURCE_DIR"] = str(self.e.dir / "nope")
-        code, _, _ = self.e.run("all", "--sources", "github,knowledge")
-        line = self.e.last()
-        self.assertEqual((code, line["outcome"]), (1, "failed"))
-        self.assertEqual((line["parts"]["github"]["outcome"], line["parts"]["knowledge"]["outcome"]), ("partial-fetch", "failed"))
 
     def test_a_part_streak_counts_its_own_failures_and_an_ok_resets_it(self):
         self.many(1)
@@ -438,14 +432,6 @@ class ScheduledGateTest(Base):
         self.e.approvals.unlink()
         self.many(1)
         self.assertEqual(self.e.run("all", "--sources", "github")[0], 0)
-
-    def test_scheduled_knowledge_runs_at_most_every_six_hours_in_the_log(self):
-        self.many(1)
-        self.e.extra["PLANE_SYNC_SOURCE_DIR"] = str(self.e.dir / "nope")
-        runs = [self.e.run("all", "--scheduled", "--sources", "github,knowledge")[0] for _ in range(3)]
-        outcomes = [l["parts"]["knowledge"]["outcome"] for l in self.e.lines()]
-        self.assertEqual(outcomes, ["failed", "skipped-cadence", "skipped-cadence"])
-        self.assertEqual(runs, [1, 0, 0])
 
 
 if __name__ == "__main__":
