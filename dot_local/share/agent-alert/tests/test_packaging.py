@@ -6,8 +6,8 @@ Run (from the repository root):
         -s dot_local/share/agent-alert/tests -p 'test_packaging.py'
 
 * Layering: core/ contains none of the words Herdr, Pi, Claude, tmux, zellij, and
-  its tests and the worked source example pass on a copy of the deployed tree
-  whose adapters/ directory was deleted (that one is in test_packaging_noadapters.py).
+  its tests (test_core.py runs against a deployed tree with adapters/ deleted) and the
+  worked source example (test_packaging_noadapters.py) pass without adapters/.
 * Containment: nothing in the deployable files reaches a path outside this
   directory, apart from the documented per-user locations of the inbox, the
   config and the operator log.

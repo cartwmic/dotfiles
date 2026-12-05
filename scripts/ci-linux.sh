@@ -116,11 +116,12 @@ wait "$warm_pid"
 
 status=0
 # ci-par starts the suites in list order: the slow ones go first, so a long one near the end cannot lengthen the job.
+# The agent-alert files below are slowest first, as timed in a pod: test_core, then test_doorbell, then the short ones.
 python3 scripts/ci-par.py \
   --per-test tests/heavy-gate \
   dot_local/share/agent-alert/tests:test_core.py \
-  dot_local/share/agent-alert/tests:test_docs.py \
   dot_local/share/agent-alert/tests:test_doorbell.py \
+  dot_local/share/agent-alert/tests:test_docs.py \
   dot_local/share/agent-alert/tests:test_packaging.py \
   dot_local/share/agent-alert/tests:test_packaging_noadapters.py \
   tests/qmd \
