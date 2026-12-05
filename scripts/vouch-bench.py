@@ -408,9 +408,9 @@ def cmd_run(args):
             shown = subprocess.run([t3, "workflow", "show", "--json", run_id], capture_output=True, text=True)
             try:
                 shown_obj = json.loads(shown.stdout)
-                status = run_status(shown_obj)
             except ValueError:
-                shown_obj, status = None, None
+                shown_obj = None
+            status = run_status(shown_obj)
             if has_end_row(doc["run"]) or status in TERMINAL:
                 results[doc["run"]] = status or "ended"
             elif status in FINISHED_NO_END:
