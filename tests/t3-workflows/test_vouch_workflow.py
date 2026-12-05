@@ -137,7 +137,7 @@ const records = fs.existsSync(recPath) ? fs.readFileSync(recPath, 'utf8').trim()
 const verify = require('node:child_process').spawnSync(sc.vouchBin, ['verify', file], { encoding: 'utf8' });
 const ctxDir = path.join(dir, 'vouch-out', 'context');
 const context = fs.existsSync(ctxDir) ? Object.fromEntries(fs.readdirSync(ctxDir).map((n) => [n, fs.readFileSync(path.join(ctxDir, n), 'utf8').split(root).join('<ROOT>')])) : {};
-console.log(JSON.stringify({ diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, finalVerify: verify.status, finalSha: sha(file) }));
+console.log(JSON.stringify({ payloadSchema: wf.opts.payload, diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, finalVerify: verify.status, finalSha: sha(file) }));
 """
 
 
@@ -159,6 +159,17 @@ def run_scenario(sc):
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
+def fast_reader_seat(effort):
+    """builder_small as a fast reader is briefed and run: the `effort` option and the label's effort word replaced, nothing else."""
+    seat = SEATS["builder_small"]
+    current = next(o["value"] for o in seat["options"] if o["id"] == "effort")
+    return {
+        **seat,
+        "label": re.sub(r"\b%s\b" % re.escape(current), effort, seat["label"], count=1),
+        "options": [{**o, "value": effort} if o["id"] == "effort" else o for o in seat["options"]],
+    }
+
+
 def checks_for_final_bytes(out):
     return [x for x in out["records"] if x["t"] == "check" and x["fp"] == out["finalSha"]]
 
@@ -171,9 +182,10 @@ class VouchWorkflow(unittest.TestCase):
         self.assertEqual(out["finalVerify"], 0)  # the real command, run again from outside, agrees
         self.assertEqual([c["name"] for c in out["agentCalls"]], ["read-r1-recall", "read-r1-precision", "read-r1-facts"])
         self.assertEqual(out["allCalls"], [{"n": 3, "concurrency": "unbounded"}])
-        reader_seat = SEATS["builder_small"]
-        self.assertEqual({json.dumps(c["model"], sort_keys=True) for c in out["agentCalls"]}, {json.dumps({k: reader_seat[k] for k in ("instanceId", "model", "options")}, sort_keys=True)})  # readers run on builder_small so verdict writes are permitted
+        reader_seat = fast_reader_seat("high")  # fast is the default: readers run on builder_small (so verdict writes are permitted) at the fast effort
+        self.assertEqual({json.dumps(c["model"], sort_keys=True) for c in out["agentCalls"]}, {json.dumps({k: reader_seat[k] for k in ("instanceId", "model", "options")}, sort_keys=True)})
         self.assertTrue(all(c["brief"].startswith(f"Seat: Builder (small) — {reader_seat['label']}\n") for c in out["agentCalls"]))
+        self.assertIn("Haiku 5.5 high (via Claude Code)", reader_seat["label"])
         names = [x["by"] for x in checks_for_final_bytes(out)]
         self.assertEqual(sorted(names), sorted(f"vouch-reader-s1-r1-{c}" for c in ("recall", "precision", "facts")))
         self.assertNotIn("writer-w", names)
@@ -185,7 +197,7 @@ class VouchWorkflow(unittest.TestCase):
         end = next(r for r in out["rows"] if r["stage"] == "end")
         self.assertEqual((end["outcome"], end["passed"], end["rounds"]), ("passed", True, 1))
 
-    def test_the_repairer_runs_on_the_builder_seat_model(self):
+    def test_the_repairer_runs_on_the_builder_seat_model(self):  # (the repairer keeps the seat's own model and label whatever `fast` and `readerEffort` say)
         out = run_scenario(scenario("s2m", verdicts={"1:recall": "FAIL"}))
         repair = next(c for c in out["agentCalls"] if c["name"] == "repair-r1")
         builder = SEATS["builder"]
@@ -534,6 +546,84 @@ class VouchFast(unittest.TestCase):
         self.assertNotEqual(out["finalVerify"], 0)
         out = run_scenario(scenario("f12c", verdicts={"1:recall": "FAIL", "2:recall": "MISSING", "2:precision": "MISSING", "2:facts": "MISSING"}))
         self.assertEqual((out["result"]["outcome"], out["result"]["passed"]), ("no-verdicts", False))
+
+    def test_the_repair_brief_ends_with_the_surgical_rule_only_when_fast_is_on(self):
+        out = run_scenario(scenario("f20", {**EXTRA}, verdicts={"1:recall": "FAIL"}, writeReports=True))
+        brief = brief_of(out, "repair-r1")
+        self.assertIn("Surgical repair (this run is fast): change only the words each repair names.", brief)
+        self.assertIn("Add no new claim, number, name, PR, time or live-state fact", brief)
+        self.assertLess(brief.index("Do not write verdict files or run vouch"), brief.index("Surgical repair"))
+        self.assertLess(brief.index("Surgical repair"), brief.index("Context and evidence to open yourself"))
+        out = run_scenario(scenario("f20b", {**EXTRA, "fast": False}, verdicts={"1:recall": "FAIL"}))
+        self.assertNotIn("Surgical repair", brief_of(out, "repair-r1"))
+
+    def test_the_fast_readers_run_at_a_lower_effort_that_the_payload_can_change_and_the_label_and_the_log_say_so(self):
+        out = run_scenario(scenario("f21", {"readerEffort": "medium"}, verdicts={"1:recall": "FAIL"}, repair_lines={1: 1}))
+        medium = fast_reader_seat("medium")
+        self.assertIn("Haiku 5.5 medium (via Claude Code)", medium["label"])
+        readers = [c for c in out["agentCalls"] if c["name"].startswith("read-")]
+        self.assertTrue(readers)
+        for c in readers:
+            self.assertEqual(c["model"], {k: medium[k] for k in ("instanceId", "model", "options")}, c["name"])
+            self.assertTrue(c["brief"].startswith(f"Seat: Builder (small) — {medium['label']}\n"), c["name"])  # the prefix is_reader_session keys on, and the model that runs
+        builder = SEATS["builder"]  # the repairer is untouched
+        repair = next(c for c in out["agentCalls"] if c["name"] == "repair-r1")
+        self.assertEqual(repair["model"], {k: builder[k] for k in ("instanceId", "model", "options")})
+        self.assertTrue(repair["brief"].startswith(f"Seat: Builder — {builder['label']}\n"))
+        # the default is the constant, and the log says what ran on every row: start, round, end
+        out = run_scenario(scenario("f21b"))
+        for c in (c for c in out["agentCalls"] if c["name"].startswith("read-")):
+            self.assertEqual([o["value"] for o in c["model"]["options"] if o["id"] == "effort"], ["high"])
+        for stage in ("start", "round", "end"):
+            self.assertTrue(all(r["reader_effort"] == "high" for r in out["rows"] if r["stage"] == stage), stage)
+        out = run_scenario(scenario("f21c", {"readerEffort": "low"}, verdicts={"1:recall": "FAIL"}, repair_lines={1: 1}))
+        for stage in ("start", "round", "end"):
+            self.assertTrue(all(r["reader_effort"] == "low" for r in out["rows"] if r["stage"] == stage), stage)
+
+    def test_fast_false_ignores_reader_effort_and_logs_the_seats_own_effort(self):
+        out = run_scenario(scenario("f22", {"fast": False, "readerEffort": "low"}))
+        own = SEATS["builder_small"]
+        for c in (c for c in out["agentCalls"] if c["name"].startswith("read-")):
+            self.assertEqual(c["model"], {k: own[k] for k in ("instanceId", "model", "options")})
+            self.assertTrue(c["brief"].startswith(f"Seat: Builder (small) — {own['label']}\n"))
+        seat_effort = next(o["value"] for o in own["options"] if o["id"] == "effort")
+        for stage in ("start", "round", "end"):
+            self.assertTrue(all(r["reader_effort"] == seat_effort for r in out["rows"] if r["stage"] == stage), stage)
+
+    def test_a_reader_effort_outside_the_four_seat_efforts_is_not_in_the_payload_schema(self):
+        out = run_scenario(scenario("f23"))
+        allowed = out["payloadSchema"]["readerEffort"]
+        self.assertEqual(allowed, ["low", "medium", "high", "xhigh"])
+        self.assertNotIn("max", allowed)
+
+    def test_the_early_exit_rows_log_the_reader_effort_too(self):
+        out = run_scenario(scenario("f24", {"writer": "", "readerEffort": "medium"}))
+        rows = [r for r in out["rows"] if r["stage"] in ("start", "end")]
+        self.assertEqual([r["stage"] for r in rows], ["start", "end"])
+        self.assertTrue(all(r["reader_effort"] == "medium" for r in rows))
+        own = next(o["value"] for o in SEATS["builder_small"]["options"] if o["id"] == "effort")
+        out = run_scenario(scenario("f24b", {"writer": "", "fast": False}))  # the seat was read: its own effort is what would have run
+        self.assertTrue(all(r["reader_effort"] == own for r in out["rows"] if r["stage"] in ("start", "end")))
+        out = run_scenario(scenario("f24c", {"fast": False}, seat_models="/nonexistent/models.json"))  # no seat file: nothing to name
+        self.assertTrue(all(r["reader_effort"] is None for r in out["rows"] if r["stage"] in ("start", "end")))
+
+    def test_the_label_rewrite_fails_closed_on_a_label_without_its_effort_word_or_a_seat_without_the_option(self):
+        cases = {
+            "label has no effort word": lambda seat: {**seat, "label": "Haiku 5.5 (via Claude Code)"},
+            "effort word is only part of another word": lambda seat: {**seat, "label": "Haiku 5.5 xhigh (via Claude Code)", "options": [{"id": "effort", "value": "high"}]},
+            "seat has no effort option": lambda seat: {**seat, "options": []},
+        }
+        for what, change in cases.items():
+            with tempfile.TemporaryDirectory() as td:
+                bad = Path(td) / "models.json"
+                bad.write_text(json.dumps({**SEATS, "builder_small": change(SEATS["builder_small"])}), encoding="utf-8")
+                out = run_scenario(scenario("f25", seat_models=str(bad)))
+                self.assertEqual((out["result"]["outcome"], out["result"]["passed"], out["agentCalls"], out["records"]), ("refused-no-seat-models", False, [], []), what)
+                end = next(r for r in out["rows"] if r["stage"] == "end")
+                self.assertEqual(end["outcome"], "refused-no-seat-models", what)
+                out = run_scenario(scenario("f25b", {"fast": False}, seat_models=str(bad))) if what != "seat has no effort option" else None
+                if out:  # fast: false never rewrites the label, so it is not refused for it
+                    self.assertTrue(out["result"]["passed"], what)
 
     def test_the_log_rows_carry_fast_and_the_end_row_carries_the_fingerprint_that_joins_vouch_jsonl(self):
         out = run_scenario(scenario("f13", verdicts={"1:recall": "FAIL"}, repair_lines={1: 2}))

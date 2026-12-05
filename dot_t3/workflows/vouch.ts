@@ -10,7 +10,9 @@
 //      * round 2 reads a diff too (against round 1's copy, so later rounds stay cumulative), and a diff round audits the diff, the failed checks' repair list and the totals the diff touches, not the whole file again;
 //      * a check whose reader wrote no verdict in a round is read whole in the next one, never on a diff against a base nobody read for it;
 //      * a diff that is big (over 60 changed lines, or over half of a base of 20+ lines) or cannot be made falls back to a full read;
-//      * the repairer's brief names only the failed or lacking checks' reports;
+//      * the repairer's brief names only the failed or lacking checks' reports, and ends with SURGICAL_REPAIR: change only the words a repair names, add no new claim or live-state fact
+//        (a repair that adds new, wrong claims is what sent round 2 to round 3);
+//      * the readers run at `FAST_READER_EFFORT` (payload `readerEffort` changes it for one run; the shadow run, `fast: false`, keeps the seat's own effort, so it stays the independent trust check). The effort that ran is logged as `reader_effort`;
 //      * one `build-context-r1` step copies the context paths once, and each round gets a line-numbered copy, so no reader re-derives them.
 //    DEVIATION from references/checks.md ("Round 2 ... the three read the whole repaired report again"): that file is unchanged and the profile without this workflow still follows it; `fast: false` restores it.
 //    Never weakened by `fast`: `vouch run` is called for every check against the final bytes, and the pass is `vouch verify` exit 0 with the words of a pass at the level asked.
@@ -24,7 +26,7 @@ import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
-import type { SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import type { SeatModel, SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 
 const { workflow, step, agent } = T3;
 
@@ -72,6 +74,34 @@ const SNAPSHOT_POLICY =
 const CONTEXT_FILE_CAP = 40_000;
 const CONTEXT_TOTAL_CAP = 200_000;
 const FULL_FALLBACK_LINES = 60;
+// Fast readers run `builder_small` at this effort. One line back: set it to "xhigh" (the seat's own effort), or pass `fast: false`.
+const FAST_READER_EFFORT = "high";
+// Added to the repairer's brief when fast is on: the smoke run's repair added new, wrong live-state claims that the next round then failed.
+const SURGICAL_REPAIR =
+  "Surgical repair (this run is fast): change only the words each repair names. Add no new claim, number, name, PR, time or live-state fact that a report does not give you, " +
+  "and do not re-read live state to improve the file. A file's `Live state read at:` line stays as it is, and an event after that time is drift: leave it out. " +
+  "When a repair says a claim does not stand and gives no replacement words, delete or soften that claim; do not write a new one. " +
+  "Do not rewrite, reorder or tidy anything a repair does not name: keep the diff as small as the repairs allow. If two repairs conflict, apply the earlier one and say so in your reply.";
+
+// The seat's own effort, from its `effort` option; null when it has none (logged as null; `fast: false` still runs, only a lowered fast reader needs it).
+function seatEffort(seat: SeatModel): string | null {
+  const o = seat.options.find((x) => x.id === "effort");
+  return o && typeof o.value === "string" ? o.value : null;
+}
+
+// `builder_small` with its effort replaced, in the model option and in the label's effort word (whole word only), so the brief names the model that runs.
+// Fails closed: a seat with no effort option, or a label that does not hold its own effort word, is refused rather than briefed with a wrong label.
+function fastReaderSeat(seat: SeatModel, effort: string): SeatModel {
+  const current = seatEffort(seat);
+  if (!current) throw new Error("builder_small has no string `effort` option to lower");
+  const word = new RegExp(`\\b${current.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+  if (!word.test(seat.label)) throw new Error(`builder_small label "${seat.label}" does not hold its effort word "${current}"`);
+  return {
+    ...seat,
+    label: seat.label.replace(word, effort),
+    options: seat.options.map((o) => (o.id === "effort" ? { ...o, value: effort } : o)),
+  };
+}
 
 // Why a context path is not copied: a key, a secret file or .git must not be opened; a name that only looks secret may be real evidence.
 function refusedContext(p: string): string {
@@ -173,6 +203,7 @@ workflow(
       oneReaderMaxLines: Schema.optionalKey(Schema.Number),
       parallel: Schema.optionalKey(Schema.Boolean),
       fast: Schema.optionalKey(Schema.Boolean),
+      readerEffort: Schema.optionalKey(Schema.Literals(["low", "medium", "high", "xhigh"])),
       verdictScript: Schema.optionalKey(Schema.String),
     }),
     returns: Schema.Struct({
@@ -200,10 +231,13 @@ workflow(
     oneReaderMaxLines?: number;
     parallel?: boolean;
     fast?: boolean;
+    readerEffort?: "low" | "medium" | "high" | "xhigh";
     verdictScript?: string;
   }) {
     const level = payload.level || "sign-off";
     const fast = payload.fast !== false; // `fast: false` is the way back to the schedule and the prompts that checks.md describes
+    const effort = payload.readerEffort ?? FAST_READER_EFFORT; // used only when fast is on; `fast: false` ignores `readerEffort`
+    let loggedEffort: string | null = fast ? effort : null; // what actually runs; set from the seat once it is read when fast is off
     const slug = slugify(payload.name);
     const maxRounds = Math.min(8, Math.max(1, Math.floor(payload.maxRounds ?? 4)));
     const oneReaderMaxLines = Math.max(0, Math.min(10, payload.oneReaderMaxLines ?? 10)); // "a handful of lines" (checks.md), about 10: a caller may tighten it, never loosen it
@@ -224,13 +258,16 @@ workflow(
       Effect.gen(function* () {
         const t0 = Date.now();
         const fail = (outcome: string, detail: string) => {
-          appendLog(payload.name, "start", outcome, Date.now() - t0, { level, file: base, fast });
-          appendLog(payload.name, "end", outcome, Date.now() - runStart.startedAtMs, { rounds: 0, verify_exit: -1, passed: false, level, file: base, fast });
+          appendLog(payload.name, "start", outcome, Date.now() - t0, { level, file: base, fast, reader_effort: loggedEffort });
+          appendLog(payload.name, "end", outcome, Date.now() - runStart.startedAtMs, { rounds: 0, verify_exit: -1, passed: false, level, file: base, fast, reader_effort: loggedEffort });
           return { ok: false, outcome, detail, seatsJson: "" };
         };
         let seatsJson = "";
         try {
-          seatsJson = JSON.stringify(loadSeatModels());
+          const loaded = loadSeatModels();
+          if (fast) fastReaderSeat(loaded.builder_small, effort); // fails closed here, before anything is recorded
+          else loggedEffort = seatEffort(loaded.builder_small);
+          seatsJson = JSON.stringify(loaded);
         } catch (err) {
           return fail("refused-no-seat-models", String((err as Error).message ?? err).slice(0, 240));
         }
@@ -249,7 +286,7 @@ workflow(
         if (!added.out.includes(` at level ${level} (`)) {
           return fail("refused-level-mismatch", `these bytes are already recorded at another level than ${level}: ${added.out.trim().slice(0, 200)}`);
         }
-        appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds, fast });
+        appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds, fast, reader_effort: loggedEffort });
         return { ok: true, outcome: "recorded", detail: added.out.trim().slice(0, 200), seatsJson };
       }),
     );
@@ -257,6 +294,8 @@ workflow(
       return { name: payload.name, file, outcome: start.outcome, passed: false, rounds: 0, verifyExit: -1, summary: start.detail };
     }
     const seats = JSON.parse(start.seatsJson) as SeatModels;
+    const readerSeat = fast ? fastReaderSeat(seats.builder_small, effort) : seats.builder_small;
+    const readerEffort = seatEffort(readerSeat); // what the readers run at; logged on every row
 
     // 1b. (fast) Copy the named context once, so no reader re-opens and re-derives it. Journaled, so a replay does not copy again.
     let manifestPath = "";
@@ -420,10 +459,10 @@ workflow(
             : "";
           yield* agent(`read-r${rd}-${r.tag}`, {
             project: payload.project,
-            model: modelOf(seats.builder_small),
+            model: modelOf(readerSeat),
             title: `Vouch r${rd} ${r.tag}: ${payload.name}`,
             brief:
-              `Seat: Builder (small) — ${seats.builder_small.label}\nBar: ${payload.project} = ${payload.bar}\n\n` +
+              `Seat: Builder (small) — ${readerSeat.label}\nBar: ${payload.project} = ${payload.bar}\n\n` +
               `You are a fresh vouch reader. You wrote none of the file and have seen none of its work.\n` +
               `Your reader name is: ${r.name}\n` +
               `File to check: ${file}\n` +
@@ -534,6 +573,7 @@ workflow(
             round: rd,
             path: prep.path,
             fast,
+            reader_effort: readerEffort,
             drift_noted: driftNoted,
             readers: readers.length,
             parallel: wantParallel,
@@ -599,6 +639,7 @@ workflow(
           repairInput +
           `Apply the repairs of every check that failed or is lacking, to ${file} in place, and nothing else. Name which finding each change fixes in your reply. ` +
           `Do not write verdict files or run vouch: the workflow records the new bytes and fresh readers check them.` +
+          (fast ? `\n\n${SURGICAL_REPAIR}` : "") +
           contextBlock,
         timeout: "20 minutes",
       });
@@ -633,7 +674,7 @@ workflow(
       Effect.gen(function* () {
         // `fp` is the file's sha256 as it stands now, cut to 12 hex digits as vouch.jsonl cuts it: the key that joins this row to the `verify` row of the same bytes.
         const fp = fs.existsSync(file) ? sha256(file).slice(0, 12) : undefined;
-        appendLog(payload.name, "end", outcome, Date.now() - runStart.startedAtMs, { rounds, verify_exit: finalVerify, passed, level, file: base, fast, ...(fp ? { fp } : {}) });
+        appendLog(payload.name, "end", outcome, Date.now() - runStart.startedAtMs, { rounds, verify_exit: finalVerify, passed, level, file: base, fast, reader_effort: readerEffort, ...(fp ? { fp } : {}) });
         return { ok: true };
       }),
     );
