@@ -453,7 +453,8 @@ def paused_rows(batch, workflow_rows, pattern):
     ended = {r.get("run") for r in workflow_rows if r.get("workflow") == "vouch" and r.get("stage") == "end"}
     latest = {}
     for r in read_jsonl(paused_log()):
-        if r.get("batch") == batch and re.fullmatch(pattern, r.get("run", "")):
+        # `run BATCH-shadow --shadow` records its pauses under "BATCH-shadow", while `report BATCH --shadow` asks for "BATCH": accept both
+        if r.get("batch") in (batch, batch + "-shadow") and re.fullmatch(pattern, r.get("run", "")):
             latest[r["run"]] = r
     return [{"run": run, "stage": "end", "outcome": "paused", "passed": False, "rounds": 99, "duration_ms": r.get("elapsed_ms", 0)} for run, r in latest.items() if run not in ended]
 

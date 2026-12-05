@@ -321,6 +321,28 @@ class Paused(unittest.TestCase):
         summary = json.loads(out)
         self.assertEqual((summary["shadow_runs"], summary["shadow_not_passed_rate"]), (1, 1.0))
 
+    def test_a_shadow_run_that_pauses_in_run_is_counted_by_report_shadow(self):
+        """`run h2-shadow --shadow` records the pause under the batch name "h2-shadow"; `report h2 --shadow` must still find it."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            (root / "h2-shadow").mkdir(parents=True)
+            docs = [{"run": "vouch-bench-h2-s01", "file": "/s/01/doc.md", "project": "/p", "n": 1, "base": "doc.md"}]
+            (root / "h2-shadow" / "manifest.json").write_text(json.dumps(docs), encoding="utf-8")
+            wlog, vlog, plog, record = Path(td) / "w.jsonl", Path(td) / "v.jsonl", Path(td) / "paused.jsonl", Path(td) / "calls.txt"
+            write_jsonl(wlog, [end_row("vouch-bench-h2-01", 500, 100, fp="%012d" % 1, file="d1.md")])
+            write_jsonl(vlog, [verify_row(500, fp="%012d" % 1, name="d1.md")])
+            stub = stub_t3(td, "echo '%s'" % PAUSED_BY_TIMEOUT, record)
+            os.environ.update({"T3_BIN": str(stub), "WORKFLOWS_LOG": str(wlog), "VOUCH_LOG": str(vlog), "VOUCH_BENCH_PAUSED": str(plog)})
+            try:
+                code, _ = call(["run", "h2-shadow", "--shadow", "--root", str(root), "--poll", "0.01", "--timeout", "30"])
+                _, out = call(["report", "h2", "--shadow"])
+            finally:
+                for k in ("T3_BIN", "WORKFLOWS_LOG", "VOUCH_LOG", "VOUCH_BENCH_PAUSED"):
+                    del os.environ[k]
+        summary = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertEqual((summary["shadow_runs"], summary["shadow_not_passed_rate"]), (1, 1.0))
+
     """A run T3 reports `paused` (an agent hit its 20-minute limit) is finished and not passed: it frees its slot and `report` counts it."""
 
     def test_paused_is_a_finished_state_not_a_terminal_one_and_never_a_timeout(self):
