@@ -682,6 +682,16 @@ class Notify(Case):
         self.assertIn("behind the host", event["payload"]["text"])
         self.assertRegex(event["external_key"], r"^t3-pin-drift:[0-9a-f]{12}:\d{4}-\d\d-\d\d$")
 
+    def test_with_no_state_folder_named_nothing_is_posted_and_no_default_folder_is_read(self):
+        home = self.dir / "fakehome"
+        (home / ".local/share/coordinator").mkdir(parents=True)
+        env = dict(self.env, HOME=str(home))
+        env.pop("COORDINATOR_STATE_DIR", None)
+        args = ["python3", str(SCRIPT), "--dotfiles-source", str(self.dotfiles), "--steward-repo", str(self.steward), "--notify"]
+        r = subprocess.run(args, capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("no coordinator inbox is named", r.stdout)
+
     def test_no_inbox_is_said_and_still_exits_1(self):
         r = self.run_check("--notify")
         self.assertEqual(r.returncode, 1)
