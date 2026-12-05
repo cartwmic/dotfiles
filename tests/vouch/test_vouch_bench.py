@@ -302,6 +302,21 @@ class ReaderEffort(unittest.TestCase):
 
 
 class Paused(unittest.TestCase):
+    def test_a_paused_shadow_run_is_counted_in_the_shadow_report_as_not_passed(self):
+        with tempfile.TemporaryDirectory() as td:
+            wlog, vlog, plog = Path(td) / "w.jsonl", Path(td) / "v.jsonl", Path(td) / "paused.jsonl"
+            write_jsonl(wlog, [end_row("vouch-bench-h1-01", 500, 100, fp="%012d" % 1, file="d1.md")])
+            write_jsonl(vlog, [verify_row(500, fp="%012d" % 1, name="d1.md")])
+            write_jsonl(plog, [{"utc": iso(5), "batch": "h1", "run": "vouch-bench-h1-s01", "elapsed_ms": 1_200_000}])
+            os.environ.update({"WORKFLOWS_LOG": str(wlog), "VOUCH_LOG": str(vlog), "VOUCH_BENCH_PAUSED": str(plog)})
+            try:
+                _, out = call(["report", "h1", "--shadow"])
+            finally:
+                for k in ("WORKFLOWS_LOG", "VOUCH_LOG", "VOUCH_BENCH_PAUSED"):
+                    del os.environ[k]
+        summary = json.loads(out)
+        self.assertEqual((summary["shadow_runs"], summary["shadow_not_passed_rate"]), (1, 1.0))
+
     """A run T3 reports `paused` (an agent hit its 20-minute limit) is finished and not passed: it frees its slot and `report` counts it."""
 
     def test_paused_is_a_finished_state_not_a_terminal_one_and_never_a_timeout(self):
@@ -375,6 +390,34 @@ class Paused(unittest.TestCase):
                     del os.environ[k]
         summary = json.loads(out)
         self.assertEqual((code, summary["runs"], summary["passed_within_2_rounds"], summary["gate"]), (1, 10, 8, "fail"))
+
+
+class Waiting(unittest.TestCase):
+    def one_doc_root(self, td, batch):
+        root = Path(td) / "root"
+        (root / batch).mkdir(parents=True)
+        (root / batch / "manifest.json").write_text(json.dumps([{"run": "vouch-bench-%s-01" % batch, "file": "/s/01/doc.md", "project": "/p"}]), encoding="utf-8")
+        return root
+
+    def run_with(self, td, batch, show, extra):
+        wlog, plog = Path(td) / "w.jsonl", Path(td) / "paused.jsonl"
+        write_jsonl(wlog, [])
+        stub = stub_t3(td, show)
+        os.environ.update({"T3_BIN": str(stub), "WORKFLOWS_LOG": str(wlog), "VOUCH_BENCH_PAUSED": str(plog)})
+        try:
+            return call(["run", batch, "--root", str(self.one_doc_root(td, batch)), "--poll", "0.01", *extra])
+        finally:
+            for k in ("T3_BIN", "WORKFLOWS_LOG", "VOUCH_BENCH_PAUSED"):
+                del os.environ[k]
+
+    def test_a_run_still_going_stays_active_until_it_finishes_and_a_run_that_never_does_is_a_timeout(self):
+        with tempfile.TemporaryDirectory() as td:
+            flag = Path(td) / "seen"
+            code, out = self.run_with(td, "w1", 'if [ -e %s ]; then echo \'{"status":"completed"}\'; else touch %s; echo \'{"status":"running"}\'; fi' % (flag, flag), ["--timeout", "30"])
+            self.assertEqual((code, json.loads(out)), (0, {"vouch-bench-w1-01": "completed"}))
+        with tempfile.TemporaryDirectory() as td:
+            code, out = self.run_with(td, "w2", 'echo \'{"status":"running"}\'', ["--timeout", "0.3"])
+            self.assertEqual((code, json.loads(out)), (1, {"vouch-bench-w2-01": "timeout"}))  # a timeout is not a result: the batch is not valid
 
 
 class Edges(unittest.TestCase):
