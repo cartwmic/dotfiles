@@ -153,7 +153,8 @@ class Policy(WrapperBase):
         ("release", "release/v0.76.3", "release: v0.76.3"),
         ("release", "release/v0.71.1", "release: prepare v0.71.1"),
         ("agent-kit pin bump", "agent-kit-v0.82.0", "chore(agent-kit): pin @cartwmic/agent-kit 0.82.0"),
-        ("loop-engine pin bump", "loop-engine-v0.71.2", "feat(loop-engine): import v0.71.2 skills; bump pins to 0.71.2"),
+        ("loop-engine pin bump", "loop-engine-v0.71.2", "feat(loop-engine): bump pins to 0.71.2"),
+        ("loop-engine pin bump", "loop-engine-v0.71.2", "feat(loop-engine): import v0.71.2 skills; bump pins to 0.71.2"),  # the title before 2026-12-05
         ("t3 pin bump", "t3-pin/0.0.31", "t3 pin: 0.0.31"),
         ("revert", "revert-12-fix-the-thing", 'Revert "fix(area): the thing (#12)"'),
     )

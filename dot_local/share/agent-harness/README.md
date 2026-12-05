@@ -463,13 +463,13 @@ The tier registry the owner set up on 2026-10-20 was retired on 2026-11-03 and r
 
 ## Import Loop Engine Skills From A Release Tag
 
-The four Loop Engine skill bundles (`using-loop-engine`, `coordinating-loop-engine`, `using-lean-change-provider`,
-`using-policy-document-provider`) come from a release tag of `cartwmic/loop-engine`. The tag also ships the research
-crate (the `research` program and the skills `using-research-provider` and `using-generate-prd`); dotfiles installs and
-imports none of it (`SKIPPED_BUNDLES` in the script). `import_release_skills.py` (source:
+Dotfiles imports no Loop Engine skill any more: the four skill bundles the tag ships were retired on 2026-12-05, and the
+research crate's two skills were left out earlier, so a release bump moves the four tool pins and nothing else. All six
+are named in `SKIPPED_BUNDLES` in the script. `import_release_skills.py` (source:
 [`dot_local/user_scripts/executable_import_release_skills.py`](../../user_scripts/executable_import_release_skills.py),
-tests: `tests/release-skills`) imports them into `canonical/skills/` and checks the result. It needs an
-authenticated `gh` and writes nothing without `--apply`.
+tests: `tests/release-skills`) still imports into `canonical/skills/` any bundle the tag ships that `SKIPPED_BUNDLES` does not name
+(add a new bundle's name there to refuse it), and checks the result. A tag with no importable bundle is a success: it reports
+`0 bundles, 0 files`. It needs an authenticated `gh` and writes nothing without `--apply`.
 
 **After a release, one command does the whole bump** (playbook rule 7c57de5a), on the personal profile only:
 `~/.local/user_scripts/loop_engine_bump.py vX.Y.Z` (source:
@@ -505,10 +505,8 @@ python3 "$TOOL" import vX.Y.Z --source "$REPO" --pins --apply --prune  # after y
   file to match its git blob hash in the commit's tree. This repo's releases are not GitHub-immutable, so the commit
   is the thing to record.
 - **The layout** is the one earlier imports used: `skills/<name>/**` or `crates/<crate>/skills/<name>/**` become the
-  bundle; a crate's `README.md`, `docs/` and `data/` become `using-<crate>/references/`; `using-loop-engine` also takes
-  two named `docs/` files (`ROOT_REFERENCES` in the script). Importing the current tag changes nothing, except that
-  `coordinating-loop-engine/SKILL.md` shows as changed: dotfiles cut the two lines there that name `using-generate-prd` and the
-  research skill, which the tag still has. Loop Engine's removal of the research crate ends that difference.
+  bundle; a crate's `README.md`, `docs/` and `data/` become `using-<crate>/references/`. Importing the current tag
+  changes nothing: every bundle it ships is skipped, and Loop Engine's own docs (`docs/agent-usage.md`, `docs/PRD.md`) are not imported.
 - **Orphans** are files in a bundle that the tag no longer has. Other skills in `canonical/skills/` are never touched.
   Files chezmoi would read as attributes (`dot_`, `.tmpl`, a leading dot, and so on) or drop (empty files) stop the import.
 - **`--pins`** moves the four `loop-engine`, `lean-change`, `policy-document` and `bookends-check` pins in

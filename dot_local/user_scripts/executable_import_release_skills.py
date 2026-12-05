@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Import Loop Engine skill bundles from an immutable release tag into the canonical skills tree.
+"""Move the Loop Engine tool pins to an immutable release tag, and import any skill bundle it ships that is not skipped.
 
     import_release_skills.py import TAG [--source DIR] [--repo OWNER/REPO] [--expect-commit SHA]
                                         [--pins] [--apply] [--prune]
@@ -15,16 +15,18 @@ four Loop Engine tool pins (loop-engine, lean-change, policy-document, bookends-
 dot_config/mise/config.toml to the tag's version (mise keeps older installed versions, so frozen
 runs keep theirs; this tool never uninstalls anything). The software-change pin was removed from
 that file: releases no longer ship it, and installed copies are untouched.
-The tag still ships the research crate (the `research` program and its skills `using-research-provider` and
-`using-generate-prd`, left out by SKIPPED_BUNDLES) and a copy of docs/PRD.md (left out of ROOT_REFERENCES);
-dotfiles installs and imports none of them.
+Dotfiles now imports no Loop Engine skill bundle: the four the tag ships (`using-loop-engine`, `coordinating-loop-engine`,
+`using-lean-change-provider`, `using-policy-document-provider`) and the research crate's two (`using-research-provider`,
+`using-generate-prd`) are all in SKIPPED_BUNDLES, so a bump moves the four pins and nothing else, and a tag with no
+importable bundle is a success (0 bundles, 0 files). A bundle the tag newly ships and SKIPPED_BUNDLES does not name is
+still imported; add its name there to refuse it. Loop Engine's own docs (docs/agent-usage.md, docs/PRD.md) are not imported.
 
 `check` is the same import as a dry run on a commit that is not tagged yet: the tree comes from a local git checkout
 (--repo-dir, --rev; default the current directory and HEAD) instead of a published release. It needs git, not gh; nothing is fetched
 and no skill or config file is written; each run appends one JSON line (UTC time, commit, outcome, first stop, seconds) to
 $XDG_STATE_HOME/import-release-skills/log.jsonl (default ~/.local/state).
 Loop Engine's release path runs it before the tag is cut, so a release the bump could not take never gets its tag. It stops on
-what the bump would stop on, as far as the tree shows it (it does not read the GitHub archive): a file ROOT_REFERENCES expects that the commit no longer has, an unsafe or empty file, a file the
+what the bump would stop on, as far as the tree shows it (it does not read the GitHub archive): an unsafe or empty file, a file the
 canonical bundles hold that the commit no longer ships (an orphan), and, with --plan (the release's cargo-dist plan, JSON),
 a Loop Engine pin whose matching_regex matches none of the planned archives. Each stop names the file or pin and the change.
 
@@ -35,7 +37,6 @@ harness skill directory links to the deployed bundle. It is read-only.
 Layout of a bundle (the layout the owner's imports have always used):
   skills/<name>/** or crates/<crate>/skills/<name>/**   -> <name>/**
   crates/<crate>/README.md, docs/**, data/**            -> using-<crate>/references/README.md, docs/**, data/**
-  ROOT_REFERENCES: named docs/ files of a repo-root skill -> <name>/references/<file>
 
 Python 3 standard library; needs an authenticated `gh` for `import`.
 """
@@ -59,14 +60,12 @@ CANONICAL_SKILLS = Path("dot_local/share/agent-harness/canonical/skills")
 MISE_CONFIG = Path("dot_config/mise/config.toml")
 SKILL_FILE = re.compile(r"^((?:crates/[^/]+/)?)skills/([^/]+)/SKILL\.md$")
 CRATE_REFERENCE_DIRS = ("docs", "data")
-# docs/ files of a repo-root skill that ship in its references/ directory.
-ROOT_REFERENCES = {
-    "using-loop-engine": (
-        "agent-usage.md",
-    ),
-}
-# Bundles the tag ships that dotfiles does not import: the research workflow and the skill that drives it for requirements documents.
-SKIPPED_BUNDLES = ("using-research-provider", "using-generate-prd")
+# Bundles the tag ships that dotfiles does not import: the research workflow and the skill that drives it for requirements documents,
+# and the four Loop Engine skills retired on 2026-12-05 (their tools and pins stay; only the skills went).
+SKIPPED_BUNDLES = (
+    "using-research-provider", "using-generate-prd",
+    "using-loop-engine", "coordinating-loop-engine", "using-lean-change-provider", "using-policy-document-provider",
+)
 PIN_LINE = re.compile(r'^((?:loop-engine|lean-change|policy-document|bookends-check) = \{ version = ")([^"]+)(")', re.M)
 PIN_REGEX = re.compile(r'^(loop-engine|lean-change|policy-document|bookends-check) = \{ version = "[^"]+", matching_regex = "([^"]+)"', re.M)
 PIN_COUNT = 4
@@ -141,14 +140,7 @@ def plan_bundles(tree):
                 wanted["references/README.md"] = source
             elif references and any(source.startswith("%s%s/" % (base, d)) for d in CRATE_REFERENCE_DIRS):
                 wanted["references/" + source[len(base):]] = source
-        for filename in ROOT_REFERENCES.get(name, ()) if not base else ():
-            if "docs/" + filename not in files:
-                raise Failure("%s expects docs/%s in the tag, which no longer has it: drop it from ROOT_REFERENCES in this script "
-                              "(and delete it from the %s bundle) in cartwmic/dotfiles before the release, or restore the file" % (name, filename, name))
-            wanted["references/" + filename] = "docs/" + filename
         bundles[name] = {destination: (source, files[source]["sha"], files[source]["mode"]) for destination, source in wanted.items()}
-    if not bundles:
-        raise Failure("the tag has no skill bundles")
     return bundles
 
 

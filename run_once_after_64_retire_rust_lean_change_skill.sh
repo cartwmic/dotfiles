@@ -1,30 +1,20 @@
 #!/bin/sh
-# Remove the Rust `lean-change` from a machine where the agent kit is enabled (personal): the kit's `change` command and the `using-change` skill replace it.
-# It takes away what an earlier apply left: the `lean-change` kit wrapper, the old skill folder with the links to it in each agent's skills folder, and mise's
-# `lean-change` shim. A .chezmoiremove entry cannot do the skill (chezmoi refuses a path that is both ignored and a source directory), and the shim is not a managed file.
-# It touches nothing but those, and does nothing, quietly, where there is none (a new machine). .chezmoiignore leaves it out where the kit is not enabled (the work
-# profile keeps the Rust `lean-change`). One JSON line per run that removed something goes to $XDG_STATE_HOME/agent-harness/retire-rust-lean-change.jsonl.
-# chezmoi records a run_once script only when it succeeds, so a failed removal fails the apply and the next apply runs this again.
+# Remove the Rust `lean-change` from a machine where the agent kit is enabled (personal): the kit's `change` command replaces it.
+# It takes away what an earlier apply left that chezmoi does not manage: the `lean-change` kit wrapper and mise's `lean-change` shim. The old skill
+# folder and the links to it are not handled here: .chezmoiremove removes the folder on apply, and apply_harness_config.sh
+# (run by script 21 on every apply) prunes the dangling links in each agent's skills folder.
+# It touches nothing but those two files, and does nothing, quietly, where there is none (a new machine, or a second run). .chezmoiignore leaves it out
+# where the kit is not enabled (the work profile keeps the Rust `lean-change`). One JSON line per run that removed something goes to
+# $XDG_STATE_HOME/agent-harness/retire-rust-lean-change.jsonl.
+# chezmoi records a run_once script only when it succeeds, so a failed removal fails the apply and the next apply runs this again. This file changed
+# when the skill retired (2026-12-05), so chezmoi runs it once more on every machine that has the kit; that run is harmless when both files are gone.
 set -eu
 log() { printf '[retire_rust_lean_change] %s: %s\n' "$1" "$2"; }
 
-skill="$HOME/.local/share/agent-harness/canonical/skills/using-lean-change-provider"
 wrapper="$HOME/.local/share/agent-kit/bin/lean-change"
 shim="${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}/shims/lean-change"
 removed=
 
-for root in "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.pi/agent/skills" "$HOME/.agents/skills"; do
-  link="$root/using-lean-change-provider"
-  # only a link into the canonical skill folder: a real directory or another link is not ours
-  if [ -L "$link" ] && [ "$(readlink "$link")" = "$skill" ]; then
-    rm -f "$link"
-    removed="$removed $link"
-  fi
-done
-if [ -d "$skill" ] && [ ! -L "$skill" ]; then
-  rm -rf "$skill"
-  removed="$removed $skill"
-fi
 for file in "$wrapper" "$shim"; do
   if [ -e "$file" ] || [ -L "$file" ]; then
     rm -f "$file"
