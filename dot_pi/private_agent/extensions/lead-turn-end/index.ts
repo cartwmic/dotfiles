@@ -10,6 +10,20 @@ export interface TurnEndConfig {
 	coordinatorRepo?: string;
 	stateDir?: string;
 	jobsHook?: string;
+	/** "native-t3" (rendered on personal only): the refusal's `ledger open` line is rewritten to the native T3 way to ask (P-24). Absent on axon-work-computer, where `ledger open` is right. */
+	escalation?: string;
+}
+
+/** What a personal lead is told in place of the coordinator's "record the decision with `ledger open`" line (P-24). */
+export const NATIVE_ASK =
+	"Ask: hand the decision up with `t3_thread_send` to the pinned Coordinator thread, one question in plain words with your recommendation (a lead never asks Michael itself), then stop.";
+
+/** The refusal with each line that names `ledger open` replaced by the native T3 way to ask (its list number kept). */
+export function nativeT3(message: string): string {
+	return message
+		.split("\n")
+		.map((line) => (line.includes("ledger open") ? `${/^\s*\d+\.\s+/.exec(line)?.[0] ?? ""}${NATIVE_ASK}` : line))
+		.join("\n");
 }
 
 /** Runs a command and gives its exit status and stdout; never rejects (a spawn error or a timeout is a null status). */
@@ -108,7 +122,8 @@ export async function checkTurnEnd(options: { config: TurnEndConfig | undefined;
 		return failed(`no readable answer (exit ${done.status})`);
 	}
 	if (typeof parsed.answer !== "string") return failed(`no readable answer (exit ${done.status})`);
-	const refusal = parsed.answer === "refuse" && typeof parsed.message === "string" && parsed.message !== "" ? parsed.message : undefined;
+	const said = parsed.answer === "refuse" && typeof parsed.message === "string" && parsed.message !== "" ? parsed.message : undefined;
+	const refusal = said !== undefined && config.escalation === "native-t3" ? nativeT3(said) : said;
 	return { kind: "answered", thread, stateDir, ...(refusal !== undefined ? { refusal } : {}) };
 }
 

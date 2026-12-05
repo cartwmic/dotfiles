@@ -2,7 +2,7 @@
 
 A lead's turn may end only when something will wake it (a child, a job, a PR watch or a thread wait), an ask that names it is open, or a state note was accepted for the current run.
 This extension asks the coordinator on each clean end of a Pi session's turn. When the answer is a refusal, the refusal text goes back to the lead as a follow-up message and the
-next turn starts. The message names the ways out: do the work, start a waker, `ledger open`, or `coordinator t3 state-note PATH`. Claude Code runs the same check as a Stop hook
+next turn starts. The message names the ways out: do the work, start a waker, `ledger open`, or `coordinator t3 state-note PATH`. The text is the coordinator command's, not this extension's (`src/t3-hook/turn-end.ts` in the coordinator repo): `ledger open` is the right way out on `axon-work-computer` and is relayed as is. On personal, `config.json` carries `escalation: "native-t3"` and the extension rewrites that one line to a `t3_thread_send` to the pinned Coordinator thread (P-24, `profile-personal.md`) before the lead sees it; the Claude Stop hook does the same through `--escalation native-t3`. The coordinator's ask gate (`ask-gate.ts`) still says `ledger open` to a lead that calls `AskUserQuestion`; that text is in the coordinator repo (issue #1386). Claude Code runs the same check as a Stop hook
 (`lead_turn_end.py`) and Cursor from the coordinator's stop hook; Pi comes first.
 
 The rule, and every read behind it, is `coordinator t3 turn-end` in the configured coordinator checkout (`src/t3-hook/turn-end.ts`). This extension holds no rule, no list of wakers and no T3 reader.

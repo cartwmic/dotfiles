@@ -14,6 +14,10 @@ A schedule is agent work if a run starts or messages a model. On personal hosts,
 
 Agents publish artifacts only on shartifacts; Plane is Work Items & Boards only. [tier: actual=4 should=4 id=P-23]
 
+## Escalation (native T3)
+
+A lead hands a decision up by sending it, with its recommendation, to the pinned Coordinator thread with `t3_thread_send`, one question in plain words. The coordinator asks me in a reply in its own thread. It does not use a question tool, because that tool holds its pane. A worker still goes to its lead. [tier: actual=4 should=4 id=P-24]
+
 ## Agent seats and models
 
 Each agent seat has a model and a per-seat playbook in `~/.local/share/agent-harness/seats/<seat>.md`. [tier: actual=4 should=4 id=P-04]

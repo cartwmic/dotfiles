@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
-import { checkTurnEnd, register, type Run, type TurnEndConfig, lastStopReason, loadConfig } from "./index.ts";
+import { NATIVE_ASK, checkTurnEnd, nativeT3, register, type Run, type TurnEndConfig, lastStopReason, loadConfig } from "./index.ts";
 
 const scratch = (t: TestContext): string => {
 	const dir = mkdtempSync(join(tmpdir(), "lte-"));
@@ -61,6 +61,18 @@ test("a refusal is returned, with the jobs count and the thread passed to the co
 	assert.ok(!args.includes("--continued"));
 	const jobs = r.calls.find((c) => c.command === "python3");
 	assert.equal(jobs?.env.STOP_JOBS_THREAD, "thread:one");
+});
+
+const REAL_REFUSAL = ["Do not end this turn yet.", "Do one of these now:", "1. Do the work.", "3. Ask: record the decision with `ledger open` (a lead never asks Michael itself), then stop.", "4. Close the piece."].join("\n");
+
+test("with escalation native-t3 (personal) the ledger open line is rewritten; without it (work) the refusal is relayed as is", async (t) => {
+	const turnEnd = `${JSON.stringify({ answer: "refuse", message: REAL_REFUSAL })}\n`;
+	const personal = rig(t, { turnEnd });
+	const said = await turnEndRefusal({ config: { ...personal.config, escalation: "native-t3" }, env: ENV, continued: false, run: personal.run });
+	assert.ok(said !== undefined && !said.includes("ledger open") && said.includes(`3. ${NATIVE_ASK}`) && said.includes("1. Do the work.") && said.includes("4. Close the piece."));
+	const work = rig(t, { turnEnd });
+	assert.equal(await turnEndRefusal({ config: work.config, env: ENV, continued: false, run: work.run }), REAL_REFUSAL);
+	assert.equal(nativeT3("no ledger here"), "no ledger here");
 });
 
 test("after a refusal the next ask carries --continued", async (t) => {

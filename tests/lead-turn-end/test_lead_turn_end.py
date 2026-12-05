@@ -34,6 +34,7 @@ if (process.env.STUB_MODE === "garbage") { console.log("not json"); process.exit
 if (process.env.STUB_MODE === "crash") process.exit(1);
 if (process.env.STUB_MODE === "unknown") { console.error("unknown command: t3 turn-end"); process.exit(2); }
 if (process.env.STUB_MODE === "hang") await new Promise((resolve) => setTimeout(resolve, 20000));
+if (process.env.STUB_MODE === "real-refusal") { console.log(JSON.stringify({ answer: "refuse", message: ["Do not end this turn yet.", "Do one of these now:", "1. Do the work.", "3. Ask: record the decision with `ledger open` (a lead never asks Michael itself), then stop.", "4. Close the piece."].join("\\n") })); process.exit(0); }
 if (process.env.STUB_MODE === "always-refuse") { console.log(JSON.stringify({ answer: "refuse", message: "Do the work again." })); process.exit(0); }
 console.log(JSON.stringify(args.includes("--continued") ? { answer: "let-through", reason: "x", reported: true } : { answer: "refuse", message: "Do the work, start a waker, ledger open, or state-note." }));
 """
@@ -76,6 +77,26 @@ class HookTest(unittest.TestCase):
         self.assertEqual(args[args.index("--thread") + 1], "thread:lead")
         self.assertEqual(args[args.index("--jobs") + 1], "0")
         self.assertNotIn("--continued", args)
+
+    def run_real_refusal(self, *flags):
+        env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "COORDINATOR_STATE_DIR", "COORDINATOR_SEAT")}
+        env.update({"LEAD_TURN_END_PS": "/nonexistent/ps", "STUB_RECORD": str(self.record), "STUB_MODE": "real-refusal", "T3CODE_THREAD_ID": "thread:lead"})
+        return subprocess.run([sys.executable, str(self.hooks / "lead_turn_end.py"), "--repo", str(self.repo), "--state", str(self.state), *flags],
+                              input="{}", capture_output=True, text=True, env=env, timeout=60)
+
+    def test_on_personal_the_ledger_open_line_of_the_refusal_names_t3_thread_send_instead(self):
+        done = self.run_real_refusal("--escalation", "native-t3")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertNotIn("ledger open", done.stderr)
+        self.assertIn("3. Ask: hand the decision up with `t3_thread_send` to the pinned Coordinator thread", done.stderr)
+        self.assertIn("1. Do the work.", done.stderr)
+        self.assertIn("4. Close the piece.", done.stderr)
+
+    def test_without_the_flag_the_refusal_is_relayed_unchanged_which_is_the_work_path(self):
+        done = self.run_real_refusal()
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("record the decision with `ledger open`", done.stderr)
+        self.assertNotIn("t3_thread_send", done.stderr)
 
     def test_a_stop_that_follows_the_refusal_is_asked_with_continued_and_let_through(self):
         done = self.run_hook(json.dumps({"stop_hook_active": True}))
@@ -175,7 +196,7 @@ class RenderTest(unittest.TestCase):
 
     def test_the_pi_config_points_each_profile_at_its_own_coordinator(self):
         jobs = f"{HOME}/.local/share/agent-harness/hooks/stop_running_jobs.py"
-        self.assertEqual(self.render_config("personal"), {"enabled": True, "coordinatorRepo": f"{HOME}/git/coordinator", "stateDir": f"{HOME}/.local/share/coordinator", "jobsHook": jobs})
+        self.assertEqual(self.render_config("personal"), {"enabled": True, "coordinatorRepo": f"{HOME}/git/coordinator", "stateDir": f"{HOME}/.local/share/coordinator", "jobsHook": jobs, "escalation": "native-t3"})
         self.assertEqual(self.render_config("axon-work-computer"), {"enabled": True, "coordinatorRepo": f"{HOME}/coordinator-work", "stateDir": f"{HOME}/.local/share/coordinator-work", "jobsHook": jobs})
         self.assertEqual(self.render_config("personal", {"instances": {"coordinator": {"repo": "/srv/coordinator"}}})["coordinatorRepo"], "/srv/coordinator")
         self.assertFalse(self.render_config("personal", {"agentHost": {"removeCoordinatorHook": True}})["enabled"])

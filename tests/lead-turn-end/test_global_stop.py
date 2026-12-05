@@ -99,6 +99,8 @@ class RenderTest(unittest.TestCase):
                 self.assertEqual(len(commands), 1, commands)
                 self.assertIn(f"--repo '{self.root / 'coordinator-checkout'}'", commands[0])
                 self.assertIn(f"--state '{self.root}/.local/share/{state}'", commands[0])
+                # Personal leads hand decisions up with t3_thread_send (P-24), so only personal rewrites the refusal's `ledger open` line.
+                self.assertEqual("--escalation native-t3" in commands[0], profile == "personal")
                 self.assertEqual(first["hooks"]["Stop"][0], USER_STOP)           # the user's own Stop group stays, and stays first
                 self.assertEqual(first["theme"], "dark")
                 self.assertIn("PreToolUse", first["hooks"])                        # the coordinator hook's own entries are still installed
