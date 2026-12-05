@@ -437,13 +437,13 @@ def _is_home_level(cwd, home):
     low = p.lower()
     if low in _HOMES_ROOTS or low in _ABOVE_HOMES or low.rsplit("/", 1)[0] in _HOMES_ROOTS:
         return True
-    # This machine's own home layout: the folders above $HOME, and its siblings (other homes), also
-    # through the Data volume spelling.
+    # This machine's own home layout, also through the Data volume spelling: $HOME under another
+    # spelling, the folder that holds it, and the other homes beside it.
     data = "/system/volumes/data"
-    bare = low[len(data):] or "/" if low.startswith(data) else low
+    bare = (low[len(data):] or "/") if low.startswith(data) else low
     mine = home.lower()
-    siblings = mine.rsplit("/", 1)[0]
-    return (bare != "/" and mine.startswith(bare + "/")) or (bool(siblings) and bare.rsplit("/", 1)[0] == siblings)
+    holder = mine.rsplit("/", 1)[0]
+    return bare == mine or (bool(holder) and (bare == holder or bare.rsplit("/", 1)[0] == holder))
 
 
 def _live_hit(path, home, cwd):
