@@ -107,7 +107,13 @@ class ProfileCopyCases(HookCase):
                         "cd ~/.. && cp -r */*/*/* /tmp/x",
                         "cd /System/Volumes/Data" + home + " && cp -r */* /tmp/x",
                         "cd /System/Volumes/Data && cp -r */*/*/*/* /tmp/x",
-                        "cd /var/root && cp -r */* /tmp/x"):
+                        "cd /var/root && cp -r */* /tmp/x",
+                        "cd /private/var/root && cp -r */* /tmp/x",
+                        "cd /System/Volumes/Data/private/var/root && cp -r */* /tmp/x",
+                        "cd '/Volumes/Macintosh HD/Users/other' && cp -r */*/* /tmp/x",
+                        "cd '/Volumes/Macintosh HD/Users' && cp -r */*/*/* /tmp/x",
+                        "cd '/Volumes/Macintosh HD'" + home + " && cp -r */*/* /tmp/x",
+                        "cd '/Volumes/Macintosh HD' && cp -r */*/*/*/* /tmp/x"):
             with self.subTest(command=command):
                 self.assert_refused(self.run_command(command), command)
 

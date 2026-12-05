@@ -420,9 +420,25 @@ def _reaches_profile_from_cwd(joined, cwd, home):
     return any(offset < folder_comps for offset, _ in _profile_windows(joined, home)[1])
 
 
-_HOMES_ROOTS = ("/users", "/home", "/system/volumes/data/users", "/system/volumes/data/home")
-_ABOVE_HOMES = ("/system", "/system/volumes", "/system/volumes/data", "/var/root", "/root",
-                "/system/volumes/data/var/root")
+_HOMES_ROOTS = ("/users", "/home")
+_ABOVE_HOMES = ("/system", "/system/volumes", "/system/volumes/data", "/var/root", "/root")
+_VOLUME_ROOT = re.compile(r"/volumes(/[^/]+)?")
+_VOLUME_PREFIX = re.compile(r"/volumes/[^/]+(/.*)?")
+
+
+def _spellings(low):
+    """The folder as the Mac's alias prefixes can write it: the Data volume, a volume name
+    (the boot disk is a link to /), and /private (the real path of /var and /tmp)."""
+    found = {low}
+    for _ in range(3):
+        for f in list(found):
+            for prefix in ("/system/volumes/data", "/private"):
+                if f == prefix or f.startswith(prefix + "/"):
+                    found.add(f[len(prefix):] or "/")
+            m = _VOLUME_PREFIX.fullmatch(f)
+            if m:
+                found.add(m.group(1) or "/")
+    return found
 
 
 def _is_home_level(cwd, home):
@@ -435,15 +451,18 @@ def _is_home_level(cwd, home):
     if not p.startswith("/") or p == home:
         return False
     low = p.lower()
-    if low in _HOMES_ROOTS or low in _ABOVE_HOMES or low.rsplit("/", 1)[0] in _HOMES_ROOTS:
+    if _VOLUME_ROOT.fullmatch(low):  # a volume root holds a whole filesystem, homes included
         return True
-    # This machine's own home layout, also through the Data volume spelling: $HOME under another
-    # spelling, the folder that holds it, and the other homes beside it.
-    data = "/system/volumes/data"
-    bare = (low[len(data):] or "/") if low.startswith(data) else low
     mine = home.lower()
     holder = mine.rsplit("/", 1)[0]
-    return bare == mine or (bool(holder) and (bare == holder or bare.rsplit("/", 1)[0] == holder))
+    for f in _spellings(low):
+        if f in _HOMES_ROOTS or f in _ABOVE_HOMES or f.rsplit("/", 1)[0] in _HOMES_ROOTS:
+            return True
+        # This machine's own home layout: $HOME under another spelling, the folder that holds it,
+        # and the other homes beside it.
+        if f == mine or (bool(holder) and (f == holder or f.rsplit("/", 1)[0] == holder)):
+            return True
+    return False
 
 
 def _live_hit(path, home, cwd):
