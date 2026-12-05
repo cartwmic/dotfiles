@@ -287,7 +287,7 @@ def code_hunks(merge_base, head):
         if is_test_file(path) or not lines:
             continue
         after[path] = "".join(line + "\n" for line in lines)
-        if differs(shape("", path), shape(after[path], path)):
+        if shape(after[path], path) != shape("", path):
             out.append((path, ([], lines, 1, len(lines))))
             new.add(path)
     for path, removed, added, start, count in hunks(patch):

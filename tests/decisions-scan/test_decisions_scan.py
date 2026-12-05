@@ -78,6 +78,25 @@ class DecisionsScan(unittest.TestCase):
         self.assertNotIn("ledger", personal.stdout)
         self.assertIn("Not material, not logged:", personal.stdout)
 
+    def test_the_profile_file_chezmoi_renders_decides_when_the_environment_names_none(self):
+        """With no AGENT_HARNESS_PROFILE the hint follows ~/.local/share/agent-harness/hooks/profile, and no file is the work behaviour."""
+        self.record()
+        self.answer([self.GOOD])
+        home = self.dir / "home"
+        (home / ".local/share/agent-harness/hooks").mkdir(parents=True)
+        for text, ledger in (("personal\n", False), ("axon-work-computer\n", True), (None, True)):
+            profile_file = home / ".local/share/agent-harness/hooks/profile"
+            profile_file.unlink(missing_ok=True)
+            if text:
+                profile_file.write_text(text)
+            env = {k: v for k, v in os.environ.items() if k != "AGENT_HARNESS_PROFILE"}
+            env.update(HOME=str(home), DECISIONS_SCAN_JUDGE=str(self.dir / "judge"), JUDGE_DIR=str(self.dir), DECISIONS_SCAN_BRIEF=str(BRIEF), XDG_STATE_HOME=str(self.dir / "state"))
+            argv = ["python3", str(SCRIPT), "--record", str(self.dir / "record"), "--diff", str(self.dir / "diff"), "--body", str(self.dir / "body"), "--issue", str(self.dir / "issue")]
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
+            with self.subTest(profile_file=text):
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertEqual("ledger decide" in r.stdout, ledger, r.stdout)
+
     def test_the_quote_may_come_from_the_description_or_the_issue_and_white_space_does_not_matter(self):
         self.record()
         self.answer([dict(self.GOOD, quote="The job   skips npm test\non main")])

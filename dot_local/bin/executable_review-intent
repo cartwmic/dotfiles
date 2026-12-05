@@ -539,7 +539,7 @@ CHECK_SECONDS = 180
 LEDGER_SKIPPED = re.compile(r"^\s*decisions not checked against the ledger\b.*$", re.M)
 MERGE_CHECK_SECONDS = 600  # a coordinator check-only run builds the merge result for Bookends and reads the head's runs: minutes, not seconds
 SCAN_SECONDS = 900  # one fresh model session reads the diff: minutes
-RUN = {"record_check": "not-run", "merge_check": "not-run", "decisions_scan": "not-run", "intent_source": "none", "reason": ""}  # what each check did in this run, and a reason that beats the first stderr line; read by the log line in main()
+RUN = {"record_check": "not-run", "merge_check": "not-run", "decisions_scan": "not-run", "reason": ""}  # what each check did in this run, and a reason that beats the first stderr line; read by the log line in main()
 
 
 def record_precheck(spec):
