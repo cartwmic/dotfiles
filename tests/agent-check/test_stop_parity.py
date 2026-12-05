@@ -198,7 +198,8 @@ class FourHarnessParity(unittest.TestCase):
         first = self.sh(self.claude_entry["command"], stdin)
         second = self.sh(self.claude_entry["command"], stdin)
         self.assertEqual((first.returncode, second.returncode), (2, 0))
-        self.assertEqual(self.rows()[-1]["outcome"], "let-through")
+        # the last row of the rule under test: `unvouched-artifact` runs after it, in its shipped count mode, and logs its own row
+        self.assertEqual([r for r in self.rows() if r["rule"] == "unverified-assertion"][-1]["outcome"], "let-through")
 
     def test_a_model_server_error_or_a_missing_key_fails_open_on_every_harness(self):
         _StubHandler.behavior = "http500"

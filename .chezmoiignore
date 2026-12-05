@@ -24,6 +24,7 @@
 .pi/agent/extensions/axon-playbook/*.test.*
 .pi/agent/extensions/agent-check/*.test.*
 .pi/agent/extensions/browse-only/*.test.*
+.pi/agent/extensions/comment-sync/*.test.*
 # Source-only instructions for work in the standing-reminder extension tree.
 .pi/agent/extensions/standing-reminder/AGENTS.md
 .local/share/passage-review/__pycache__
@@ -137,11 +138,10 @@ bin/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
-# Plane (the personal project tracker at plane.internal.cartwmic.com): the MCP launcher, the Pages helper and the item-state helper read 1Password items for it and are personal only (WORK-1: nothing for Plane reaches axon-work-computer or Termux; servers.json.tmpl renders the `plane` entry on personal only).
+# Plane (the personal project tracker at plane.internal.cartwmic.com): the MCP launcher and the item-state helper read 1Password items for it and are personal only (WORK-1: nothing for Plane reaches axon-work-computer or Termux; servers.json.tmpl renders the `plane` entry on personal only).
 .local/bin/plane-mcp
-.local/bin/plane-page
 .local/bin/plane-item
-# plane-sync (GitHub, TickTick and knowledge docs into Plane; docs/plane-sync.md): the command and its modules read 1Password items for Plane and TickTick and are personal only.
+# plane-sync (GitHub and TickTick into Plane; docs/plane-sync.md): the command and its modules read 1Password items for Plane and TickTick and are personal only.
 .local/bin/plane-sync
 .local/share/plane-sync
 .local/share/plane-sync/**
@@ -155,6 +155,14 @@ bin/**
 .local/bin/comment-sync
 .local/share/agent-harness/hooks/comment_sync_gate.py
 .local/share/agent-harness/hooks/comment_sync_inject.py
+# shartifacts Lock 3 and the Plane Pages ban: the publisher, its shared vouch rule and the PreToolUse gate name the personal shartifacts host, so they are personal only.
+.local/bin/shartifact-publish
+.local/share/agent-harness/hooks/shartifact_vouch.py
+.local/share/agent-harness/hooks/shartifact_vouch_gate.py
+# One adapter that runs both gates (and the comment-sync inject) for Codex, Cursor, Antigravity, Vibe and Pi (docs/gate-coverage.md).
+.local/share/agent-harness/hooks/comment_sync_adapter.py
+# Vibe's hooks file holds the adapter's two hooks, so it is personal only (dot_vibe/modify_hooks.toml.tmpl).
+.vibe/hooks.toml
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -191,6 +199,8 @@ bin/**
 .local/bin/vouch
 .pi/agent/extensions/agent-check
 .pi/agent/extensions/agent-check/**
+.pi/agent/extensions/comment-sync
+.pi/agent/extensions/comment-sync/**
 .local/user_scripts/codex_trust_stop_hook.py
 .t3/workflows
 .t3/workflows/**

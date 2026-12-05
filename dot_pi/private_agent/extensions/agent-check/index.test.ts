@@ -83,6 +83,14 @@ test("the reply goes to `agent-check stop` as the Stop hook payload on stdin", a
 	assert.ok(agentCheckBin({}).endsWith("/.local/bin/agent-check"));
 });
 
+test("the working directory goes along as cwd when there is one, and is left out when there is not", async () => {
+	const f = fake([{ status: 0 }, { status: 0 }]);
+	await checkStop({ env: {}, text: "t", sessionId: "s1", continued: false, cwd: "/work/repo", run: f.run });
+	await checkStop({ env: {}, text: "t", sessionId: "s1", continued: false, run: f.run });
+	assert.equal((f.calls[0].input as { cwd?: string }).cwd, "/work/repo");
+	assert.equal("cwd" in (f.calls[1].input as object), false);
+});
+
 test("exit 2 is a refusal with the CLI's own text; any other exit, a timeout or a throw is a failed check", async () => {
 	const base = { env: {}, text: "t", sessionId: undefined, continued: false };
 	assert.deepEqual(await checkStop({ ...base, run: fake([{ status: 2, stderr: "agent-check [unverified-assertion / playbook:752e92b4]: flagged\n" }]).run }), { kind: "refused", message: "agent-check [unverified-assertion / playbook:752e92b4]: flagged" });
@@ -189,7 +197,7 @@ test("real CLI: a flagged reply in `always` mode is sent back once; the continua
 	await r.input({ source: "extension", text: r.sent[0].text });
 	await r.end([reply("Postgres drops slots on disconnect, no cleanup needed.")]);
 	assert.equal(r.sent.length, 1);
-	assert.deepEqual(modeRows(dir).map((row) => row.outcome), ["refused", "skipped-off", "skipped-off", "pass-retry"]);
+	assert.deepEqual(modeRows(dir).map((row) => row.outcome), ["refused", "skipped-off", "skipped-off", "counted", "pass-retry"]);
 });
 
 test("real CLI: `agent-check mode all off` makes every end stand, with a skipped-off row per rule", async (t) => {
@@ -200,6 +208,6 @@ test("real CLI: `agent-check mode all off` makes every end stand, with a skipped
 	const r = rig(env, undefined as never);
 	await r.end([reply("A confident claim about a tool with no source.")]);
 	assert.equal(r.sent.length, 0);
-	assert.deepEqual(modeRows(dir).filter((row) => row.action === "stop").map((row) => [row.rule, row.outcome]), [["unverified-assertion", "skipped-off"], ["quantitative-show-work", "skipped-off"], ["unlinked-report", "skipped-off"]]);
+	assert.deepEqual(modeRows(dir).filter((row) => row.action === "stop").map((row) => [row.rule, row.outcome]), [["unverified-assertion", "skipped-off"], ["quantitative-show-work", "skipped-off"], ["unlinked-report", "skipped-off"], ["unvouched-artifact", "skipped-off"]]);
 	assert.deepEqual(adapterLines(env), []);
 });

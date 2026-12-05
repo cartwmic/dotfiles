@@ -131,6 +131,16 @@
    "audit_id": null
   },
   {
+   "id": "T-BAR-26",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "table-row",
+   "text_sha256": "462368eeeb3d08fb4b1ecb6144d203c05c99416de27a79c60b77c17281ea3a7e",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
    "id": "A-01",
    "file": "canonical/instructions/AGENTS.md",
    "kind": "paragraph",

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from enum import Enum
 from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
 from agent_check.domain.models import (
@@ -14,7 +15,10 @@ from agent_check.domain.models import (
     RuleSpec,
     STOP_RULES,
     CLAIM_CHECK_RULE,
+    UNVOUCHED_ARTIFACT_RULE,
+    ArtifactRef,
     evaluate_bench,
+    extract_artifact_refs,
     validate_model,
 )
 
@@ -30,6 +34,31 @@ def scrub_secrets(text: str) -> str:
 class ClassifierPort(Protocol):
     def classify(self, model: str, question: str, text: str) -> DecisionVerdict:
         ...
+
+
+class VerifyResult(str, Enum):
+    """What a verifier says about one referenced artifact. `unreadable` is the verifier's own failure (no `vouch`, a timeout, a failed fetch), never a verdict on the artifact."""
+
+    PASSED = "passed"
+    DRAFT = "draft"
+    UNVOUCHED = "unvouched"
+    UNREADABLE = "unreadable"
+
+
+class VouchVerifierPort(Protocol):
+    """Used only by `unvouched-artifact`. `budget_s` is the time this one check may take; the adapter must not run longer."""
+
+    def verify_path(self, path: str, budget_s: float) -> VerifyResult:
+        ...
+
+    def verify_artifact(self, artifact_id: str, budget_s: float) -> VerifyResult:
+        ...
+
+
+# One verifier call gets at most this long, and never more than what is left of the run's wall-clock deadline.
+VERIFY_BUDGET_S = 5.0
+# With this little time left nothing is tried: the check fails open at once (as the classifier's retry wrapper does).
+VERIFY_MIN_LEFT_S = 0.05
 
 
 class StatePort(Protocol):
@@ -96,6 +125,53 @@ class CheckOutcome:
     message: str
 
 
+@dataclass(frozen=True)
+class _ArtifactVerdict:
+    """What the post-classifier step of `unvouched-artifact` decided. kind: vouched (every reference passed or is a draft), error (the verifier failed: fail open), flag (refuse)."""
+
+    kind: str
+    label: str = ""  # the outcome of a refusal: refused or no-path-refused
+    detail: str = ""
+
+
+def _check_artifact_refs(
+    *,
+    text: str,
+    cwd: Optional[str],
+    verifier: Optional[VouchVerifierPort],
+    remaining_s: Optional[Callable[[], float]],
+) -> _ArtifactVerdict:
+    """The classifier said this reply hands off a sign-off document. Look up the files and shartifacts it names. No reference at all is a refusal of its own: a
+    hand-off with nothing to verify cannot be let through. A verifier error fails open and is `error`, never the outage signal of the classifier."""
+    refs: List[ArtifactRef] = extract_artifact_refs(text, cwd)
+    if not refs:
+        return _ArtifactVerdict("flag", "no-path-refused", "")
+    if verifier is None:
+        return _ArtifactVerdict("error", detail="no vouch verifier is wired")
+    unvouched: List[str] = []
+    failure = ""
+    for ref in refs:
+        left = remaining_s() if remaining_s else VERIFY_BUDGET_S
+        if left <= VERIFY_MIN_LEFT_S:
+            failure = "deadline exhausted before every reference was checked"
+            break
+        budget = min(VERIFY_BUDGET_S, left)
+        try:
+            result = verifier.verify_path(ref.value, budget) if ref.kind == "path" else verifier.verify_artifact(ref.value, budget)
+        except Exception as exc:  # a verifier bug must not stop a turn from ending
+            failure = f"verifier raised {type(exc).__name__}"
+            break
+        if result == VerifyResult.UNVOUCHED:
+            unvouched.append(ref.value)
+        elif result == VerifyResult.UNREADABLE:
+            failure = f"could not check {ref.value}"
+    if unvouched:
+        return _ArtifactVerdict("flag", "refused", ", ".join(unvouched[:5]))
+    if failure:
+        return _ArtifactVerdict("error", detail=failure)
+    return _ArtifactVerdict("vouched")
+
+
 def _evaluate_rule(
     *,
     spec: RuleSpec,
@@ -110,6 +186,9 @@ def _evaluate_rule(
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
     action_name: str,
+    verifier: Optional[VouchVerifierPort] = None,
+    cwd: Optional[str] = None,
+    remaining_s: Optional[Callable[[], float]] = None,
 ) -> CheckOutcome:
     mode = state.get_mode(spec.name, spec.default_mode)
     action_id = new_id()
@@ -175,6 +254,26 @@ def _evaluate_rule(
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
 
+    refusal_label = "refused"
+    flagged_detail = ""
+    if spec.name == UNVOUCHED_ARTIFACT_RULE.name:
+        # A second, deterministic stage: the classifier only says "this is a hand-off"; the files and links it names are looked up through the verifier port.
+        art = _check_artifact_refs(text=text, cwd=cwd, verifier=verifier, remaining_s=remaining_s)
+        if art.kind == "vouched":
+            log.record_action(
+                action_id=action_id, utc=utc, action=action_name, rule=spec.name, playbook_id=spec.playbook_id, model=verdict.model, mode=mode.value,
+                outcome="pass-vouched", confidence=verdict.confidence, duration_ms=now_ms() - t0, session=session, **usage_kw,
+            )
+            return CheckOutcome(0, spec.name, spec.playbook_id, "pass-vouched", "")
+        if art.kind == "error":
+            log.record_action(
+                action_id=action_id, utc=utc, action=action_name, rule=spec.name, playbook_id=spec.playbook_id, model=verdict.model, mode=mode.value,
+                outcome="verify-error-let-through", confidence=verdict.confidence, duration_ms=now_ms() - t0, session=session, error=scrub_secrets(art.detail)[:240], **usage_kw,
+            )
+            return CheckOutcome(0, spec.name, spec.playbook_id, "verify-error-let-through", "")
+        refusal_label, flagged_detail = art.label, art.detail
+        dur = now_ms() - t0  # the verifier's time counts for the counted, let-through and refused rows too
+
     if mode == CheckMode.COUNT:
         log.record_action(
             action_id=action_id,
@@ -218,6 +317,17 @@ def _evaluate_rule(
         f"flagged (confidence={verdict.confidence:.2f}, model={verdict.model}); "
         f"disable with `agent-check mode {spec.name} off`"
     )
+    if spec.name == UNVOUCHED_ARTIFACT_RULE.name:
+        what = (
+            "this reply hands off a document for sign-off but names no file path or shartifacts link to check: give the path of the vouched file"
+            if refusal_label == "no-path-refused"
+            else f"this reply hands off a document that is not vouched at sign-off: {flagged_detail}"
+        )
+        reason = (
+            f"agent-check [{spec.name} / playbook:{spec.playbook_id}]: {what}. Run `vouch verify FILE` at level `sign-off` first "
+            f"(`vouch add FILE --level sign-off` and its three checks), or say plainly that it is a draft. "
+            f"(confidence={verdict.confidence:.2f}, model={verdict.model}); disable with `agent-check mode {spec.name} off`"
+        )
     log.record_action(
         action_id=action_id,
         utc=utc,
@@ -226,7 +336,7 @@ def _evaluate_rule(
         playbook_id=spec.playbook_id,
         model=verdict.model,
         mode=mode.value,
-        outcome="refused",
+        outcome=refusal_label,
         confidence=verdict.confidence,
         duration_ms=dur,
         session=session,
@@ -239,7 +349,7 @@ def _evaluate_rule(
         exit_code=2,
         session=session,
     )
-    return CheckOutcome(2, spec.name, spec.playbook_id, "refused", reason)
+    return CheckOutcome(2, spec.name, spec.playbook_id, refusal_label, reason)
 
 
 def run_stop_check(
@@ -255,6 +365,9 @@ def run_stop_check(
     now_utc: Callable[[], str],
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
+    verifier: Optional[VouchVerifierPort] = None,
+    cwd: Optional[str] = None,
+    remaining_s: Optional[Callable[[], float]] = None,
 ) -> List[CheckOutcome]:
     validate_model(model)
     target_names = list(rules) if rules else list(STOP_RULES.keys())
@@ -275,8 +388,12 @@ def run_stop_check(
             now_ms=now_ms,
             new_id=new_id,
             action_name="stop",
+            verifier=verifier,
+            cwd=cwd,
+            remaining_s=remaining_s,
         )
         outcomes.append(outcome)
+        # Only the classifier's own error is the outage signal. `verify-error-let-through` is the verifier's failure: the other Stop rules still run.
         if outcome.outcome == "error-let-through":
             # Short-circuit remaining stop rules during an OpenRouter outage so turn-end stalls at most once.
             break

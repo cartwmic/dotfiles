@@ -63,6 +63,15 @@ if [ "$merge_form" = 1 ]; then
   command -v public-text-check >/dev/null 2>&1 || exec agent-refuse pr-body-check helper-missing 127 "public-text-check is not on PATH (it ships with the dotfiles): apply them"
   public-text-check --repo "$pt_repo" --pr "$2" --caller pr-body-check || exit $?
 fi
+{{- if eq .profile "personal" }}
+# Personal profile only (the work render below holds none of this, and keeps the comments above for its own checkout): the coordinator's pr-body-check.ts is never run here. The legacy coordinator
+# checkout, COORDINATOR_REPO and the coordinator-instance file are not read, and node is not started, so this shim does not depend on that checkout. What runs is pr_plane_key.py degraded (the name is
+# kept for the log's mode field): raw claim tokens are refused, --claims-out for pr-open gets the body, the merge form needs the head's own check runs complete and green, and it prints the rules it
+# did not run (LOST, in the helper). Then, in the merge form, the thread check. The Plane key gate, the stack map and public-text above ran before it (docs/gate-coverage.md).
+python3 "$pbc_helper" degraded "$@" || exit $?
+[ "$merge_form" = 1 ] || exit 0
+exec ci-main-status --threads "$1" "$2"
+{{- else }}
 # The coordinator checkout: COORDINATOR_REPO, else line 1 of ~/.local/share/agent-harness/coordinator-instance (chezmoi renders it per profile: personal
 # ~/git/coordinator, work the work coordinator's checkout), else ~/git/coordinator. On the work profile line 2 is the work coordinator's state dir; it is used
 # only when COORDINATOR_STATE_DIR is unset and that dir holds pane-bin/ledger, so the ledger read is the work instance's, never the personal default.
@@ -78,15 +87,6 @@ fi
 [ -n "$repo" ] || repo="$HOME/git/coordinator"
 script="$repo/scripts/pr-body-check.ts"
 if [ ! -f "$script" ]; then
-{{- if eq .profile "personal" }}
-  # Personal profile only: no coordinator checkout, and COORDINATOR_REPO does not name one (an explicit path that is missing is a misconfiguration and still refuses below). The rules that need only
-  # text or GitHub still run (pr_plane_key.py degraded): raw claim tokens, --claims-out for pr-open, the head's own check runs in the merge form, then the thread check. It says which rules it did not run.
-  if [ -z "${COORDINATOR_REPO:-}" ] && [ ! -d "$repo" ]; then
-    python3 "$pbc_helper" degraded "$@" || exit $?
-    [ "$merge_form" = 1 ] || exit 0
-    exec ci-main-status --threads "$1" "$2"
-  fi
-{{- end }}
   exec agent-refuse pr-body-check script-missing 2 "$script is missing: pull ~/git/coordinator (the check ships there; on the work profile, the coordinator checkout named in ~/.local/share/agent-harness/coordinator-instance) and run again"
 fi
 # `--repo R` with `--body-file` and no `--pr` (what pr-open passes, so the check knows whether the repository is public) is read by a current coordinator checkout. An older one
@@ -110,3 +110,4 @@ fi
 node --experimental-strip-types --disable-warning=ExperimentalWarning "$script" "$@" || exit $?
 [ "$merge_form" = 1 ] || exit 0
 exec ci-main-status --threads "$1" "$2"
+{{- end }}

@@ -2,9 +2,8 @@
 
   plane-sync github    [--probe] [--dry-run] [--project GH]
   plane-sync ticktick  [--probe] [--dry-run] [--project TT]
-  plane-sync knowledge [--dry-run] [--source DIR] [--project AGENT]
   plane-sync check     [--json] [--sources github,ticktick]       never writes
-  plane-sync all       [--scheduled] [--dry-run] [--sources github,ticktick,knowledge]
+  plane-sync all       [--scheduled] [--dry-run] [--sources github,ticktick]
 
 Exit codes: 0 ok (a budget stop with progress too), 1 failed or drift, 2 usage or refused, 3 cannot prove (check only).
 Outcomes and streaks: see plane_sync_runlog. One deadline covers a whole `all` run: sources stop at SYNC_BUDGET_S (a later source that starts with no budget left is
@@ -12,9 +11,9 @@ Outcomes and streaks: see plane_sync_runlog. One deadline covers a whole `all` r
 `all` outcome precedence: failed > partial-fetch > budget-stop > ok; it exits 1 for failed and partial-fetch, 0 otherwise.
 A budget stop with work left and zero writes is `failed` (no-progress, or rate-limited when Plane throttled).
 Run log line fields: ts, run_id, command, scheduled, dry_run, probe, outcome, duration_ms, deadline_s, counts{}, drift{}, consecutive_failures, error_class,
-origin_main_sha, fetch_failed, and for `all` parts{name: {outcome, error_class, consecutive_failures, counts, ...}}. Counts, ids and error classes only: no title, body, token or email.
+and for `all` parts{name: {outcome, error_class, consecutive_failures, counts, ...}}. Counts, ids and error classes only: no title, body, token or email.
 Environment (the tests use these): PLANE_SYNC_LOG, PLANE_SYNC_LOCK, PLANE_SYNC_APPROVALS, STEWARD_HOSTNAME, PLANE_SYNC_BUDGET_S, PLANE_SYNC_RUN_DEADLINE_S,
-PLANE_SYNC_KNOWLEDGE_EVERY_HOURS, PLANE_SYNC_SOURCE_DIR, plus the ones in plane_sync_plane, plane_sync_github, plane_sync_ticktick and plane_sync_knowledge.
+plus the ones in plane_sync_plane, plane_sync_github and plane_sync_ticktick.
 """
 import argparse
 import json
@@ -26,7 +25,6 @@ import uuid
 from datetime import datetime, timezone
 
 import plane_sync_gate as gate
-import plane_sync_knowledge as knowledge
 import plane_sync_runlog as runlog
 from plane_sync_engine import COUNTERS, DRIFT_CLASSES, Classes, Incomplete, blank_counts, build_plan, classify, execute
 from plane_sync_github import GitHub, GhError, probe as github_probe
@@ -34,11 +32,10 @@ from plane_sync_model import hash16
 from plane_sync_plane import Budget, BudgetStop, Clock, Failure, Plane, Project
 from plane_sync_ticktick import NotConfigured, TickTick, probe as ticktick_probe
 
-ALL_SOURCES = ("github", "ticktick", "knowledge")
+ALL_SOURCES = ("github", "ticktick")
 CHECK_SOURCES = ("github", "ticktick")
 SYNC_BUDGET_S = 600
 RUN_DEADLINE_S = 780
-KNOWLEDGE_EVERY_HOURS = 6
 FAIL_OUTCOMES = ("failed", "partial-fetch")
 CLOCK = Clock()   # the tests put a fake clock here
 
@@ -57,22 +54,18 @@ class Parser(argparse.ArgumentParser):
 
 
 def parser():
-    top = Parser(prog="plane-sync", description="Deterministic, read-only-upstream mirror of GitHub issues, TickTick tasks and knowledge docs into the personal Plane. No model call.")
+    top = Parser(prog="plane-sync", description="Deterministic, read-only-upstream mirror of GitHub issues, TickTick tasks into the personal Plane. No model call.")
     sub = top.add_subparsers(dest="command", required=True, parser_class=Parser)
     for name, project in (("github", "GH"), ("ticktick", "TT")):
         p = sub.add_parser(name)
         p.add_argument("--probe", action="store_true", help="read-only capability report; writes nothing")
         p.add_argument("--dry-run", action="store_true", help="plan and print, write nothing to Plane")
         p.add_argument("--project", default=project)
-    p = sub.add_parser("knowledge")
-    p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--source", default=None, help="a clone whose origin/main holds the docs")
-    p.add_argument("--project", default=knowledge.PROJECT)
     p = sub.add_parser("check")
     p.add_argument("--json", action="store_true")
     p.add_argument("--sources", default=",".join(CHECK_SOURCES))
     p = sub.add_parser("all")
-    p.add_argument("--scheduled", action="store_true", help="the timer: honour the approval row (enabled, hosts) and the knowledge cadence")
+    p.add_argument("--scheduled", action="store_true", help="the timer: honour the approval row (enabled, hosts)")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--sources", default=",".join(ALL_SOURCES))
     return top
@@ -177,32 +170,11 @@ def sync_source(run, name, ident, adapter):
     return part
 
 
-def run_knowledge(run, args):
-    part = Part(counts={"created": 0, "updated": 0, "unchanged": 0, "gone": 0, "warnings": 0})
-    source = getattr(args, "source", None) or os.environ.get("PLANE_SYNC_SOURCE_DIR") or knowledge.DEFAULT_SOURCE
-    try:
-        sha, fetch_failed = knowledge.sync(source, run.dry_run, run.budget, part.counts, getattr(args, "project", None) or knowledge.PROJECT)
-        part.extra["origin_main_sha"] = sha
-        part.extra["fetch_failed"] = fetch_failed
-        total = runlog.fetch_failure_streak() + 1 if fetch_failed else 0
-        part.extra["fetch_failures"] = total
-        if total >= knowledge.ORIGIN_STALE_AFTER:
-            part.outcome, part.error_class = "failed", "origin-stale"
-    except BudgetStop as exc:
-        writes = part.counts["created"] + part.counts["updated"] + part.counts["gone"]
-        part.outcome, part.error_class = stop_outcome(exc, 0 if run.dry_run else writes)
-    except Failure as exc:
-        part.outcome, part.error_class = "failed", exc.error_class
-    return part
-
-
 def make_adapter(name):
     return GitHub() if name == "github" else TickTick()
 
 
 def run_source(run, name, args):
-    if name == "knowledge":
-        return run_knowledge(run, args)
     ident = getattr(args, "project", None) or ("GH" if name == "github" else "TT")
     return sync_source(run, name, ident, make_adapter(name))
 
@@ -233,6 +205,24 @@ class CheckResult:
         return "partial-fetch" if self.cannot_prove else "ok"
 
 
+MAX_ARCHIVE_LOOKUPS = 50   # one GET each, inside the 40 requests a minute pace: a first import with hundreds missing is not walked item by item
+
+
+def archived_mirrors(plane, project, acts):
+    """The keys of the `create` acts (open upstream, no mirror in the list) whose mirror Plane has, archived: the list hides an archived item, a lookup by external id
+    does not. A standalone check has no sync pass to say so (the sync's own 409 does that inside `all`). Read only. A failed lookup leaves the key a missing_open, which is
+    the safe reading; at most MAX_ARCHIVE_LOOKUPS are made, so a larger gap stays missing_open for the rest."""
+    found = set()
+    for act in [a for a in acts if a.kind == "create"][:MAX_ARCHIVE_LOOKUPS]:
+        try:
+            item = plane.find_by_external(project.id, act.key[0], act.key[1])
+        except Failure:
+            continue
+        if item and item.get("archived_at"):
+            found.add(act.key)
+    return found
+
+
 def run_check(sources, plane, started_at=None, seen=None, hidden=None, budget_stopped=(), excluded=None):
     result = CheckResult()
     started_at = started_at or runlog.utc_now()   # taken before any fetch, so an item created while this check reads is not mistaken for drift
@@ -250,6 +240,7 @@ def run_check(sources, plane, started_at=None, seen=None, hidden=None, budget_st
             scope = adapter.fetch()
             items = plane.issues(project.id)
             acts, hidden_listed = build_plan(adapter, scope, items, project, counts)
+            archived = archived_mirrors(plane, project, acts) if name not in seen else set()
         except NotConfigured:
             result.skipped.append("%s:not-configured" % name)
             continue
@@ -271,7 +262,7 @@ def run_check(sources, plane, started_at=None, seen=None, hidden=None, budget_st
         result.covered.append(name)
         result.skipped.extend(scope.skipped)
         classify(acts, hidden_listed, result.classes, seen.get(name), started_at,
-                 hidden.get(name, ()), name in budget_stopped)
+                 set(hidden.get(name, ())) | archived, name in budget_stopped)
     if result.classes.counts["pending_sync"] and not result.cannot_prove:
         result.cannot_prove = "sync-budget"
     if result.cannot_prove and not result.error_class:
@@ -357,7 +348,7 @@ def command_source(args, started, run_id):
         part = run_source(run, args.command, args)
         entry = part.entry(args.command)
         record.update({"counts": part.counts, "consecutive_failures": entry["consecutive_failures"]})
-        for key in ("origin_main_sha", "fetch_failed", "fetch_failures", "skipped"):
+        for key in ("skipped",):
             if key in part.extra:
                 record[key] = part.extra[key]
         finish(record, started, part.outcome, part.error_class)
@@ -383,16 +374,6 @@ def command_check(args, started, run_id):
            consecutive_failures=0 if result.outcome == "ok" else prior + (1 if result.outcome in FAIL_OUTCOMES else 0), covered=result.covered, skipped=result.skipped)
     print_check(result, args.json)
     return result.exit_code
-
-
-def knowledge_due(scheduled):
-    if not scheduled:
-        return True
-    last = runlog.last_attempt("knowledge")
-    if last is None:
-        return True
-    age = runlog.seconds_since(last.get("ts"))
-    return age is None or age >= env_number("PLANE_SYNC_KNOWLEDGE_EVERY_HOURS", KNOWLEDGE_EVERY_HOURS) * 3600
 
 
 def command_all(args, started, run_id):
@@ -423,9 +404,7 @@ def command_all(args, started, run_id):
         for name in ALL_SOURCES:
             if name not in sources:
                 continue
-            if name == "knowledge" and not knowledge_due(args.scheduled):
-                parts[name] = Part("skipped-cadence")
-            elif attempted and (budget_stopped or run.budget.exhausted()):
+            if attempted and (budget_stopped or run.budget.exhausted()):
                 parts[name] = Part("skipped-budget")   # the first source always runs, so a budget spent before it began is a no-progress failure, not a skip
             else:
                 parts[name] = run_source(run, name, args)
@@ -464,8 +443,6 @@ def command_all(args, started, run_id):
                 counts[k] = counts.get(k, 0) + v
         record.update({"counts": counts, "drift": dict(result.classes.counts) if result is not None else {}, "parts": entries,
                        "consecutive_failures": max((e["consecutive_failures"] for e in entries.values()), default=0)})
-        if "knowledge" in parts and "origin_main_sha" in parts["knowledge"].extra:
-            record["origin_main_sha"] = parts["knowledge"].extra["origin_main_sha"]
         finish(record, started, outcome, error_class)
         for name, entry in entries.items():
             print(one_line(name, entry))
@@ -490,7 +467,7 @@ def main(argv=None):
         return 2
     signal.signal(signal.SIGTERM, on_sigterm)
     try:
-        if args.command in ("github", "ticktick", "knowledge"):
+        if args.command in ("github", "ticktick"):
             return command_source(args, started, run_id)
         if args.command == "check":
             return command_check(args, started, run_id)

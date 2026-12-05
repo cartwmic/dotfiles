@@ -3,13 +3,15 @@
 TickTick has no password login for the owner (Google sign-in only), so the Open API with an OAuth access token is the only way in. The token lives in 1Password item
 developer/TickTick, concealed field `access_token` (owner-run steps: docs/plane-sync.md). It is read through op_read_cached.sh (12 h cache). On a 401 the cache is bypassed
 once (`--refresh`) and the call retried once; a second 401 is `ticktick-auth` (the owner re-issues the token; the docs give no refresh grant and no lifetime).
-Only an explicitly empty token (PLANE_SYNC_TICKTICK_TOKEN="" in the environment) or the first-ever 1Password read answering exit 1 (nothing cached on this host and
-`op` found no value: the field is not set yet) is `skipped-unconfigured`. Every other secret failure (the helper missing or timing out, exit 69, any other exit code) and
-any failure of the re-read after a 401 is a real failure: `failed`, exit 1, never a skip. The helper cannot tell an unset field from a first read made during a
-1Password outage; that gap is named in docs/plane-sync.md.
+Only an explicitly empty token (PLANE_SYNC_TICKTICK_TOKEN="" in the environment) or the first-ever 1Password read answering exit 66 (nothing cached on this host and
+`op` says the item or field does not exist: the field is not set yet) is `skipped-unconfigured`. Every other secret failure (75 outage or timeout, 77 credential refused,
+69 no service-account token, 2, 1, the helper missing or hanging) and any failure of the re-read after a 401 is a real failure: `failed`, exit 1, never a skip. So a first
+read made during a 1Password outage fails closed instead of reading as "not configured" (op_read_cached.sh's exit codes: its header).
 
-The API facts below come from secondary sources (the official page was not reachable when this was written); `plane-sync ticktick --probe` is the authority and prints what
-really answers. Endpoints: GET /open/v1/project (lists), GET /open/v1/project/{id}/data (the project and its undone tasks), GET /open/v1/project/{p}/task/{t} (one task;
+The API facts below came from secondary sources (the official page was not reachable when this was written); `plane-sync ticktick --probe` is the authority and prints what
+really answers. It ran against the live Open API on 2026-12-04 (22:03Z): GET /open/v1/project and GET /open/v1/project/{id}/data answered, the Inbox was reachable, 2 projects and
+9 undone tasks were read, every status was 0 and the timestamp fields were createdTime and modifiedTime. That matches the fixtures; the probe reads only undone tasks, so status 2,
+-1 and completedTime are still fixture-only (a completed task is looked up per project only when one leaves the open listing). Endpoints: GET /open/v1/project (lists), GET /open/v1/project/{id}/data (the project and its undone tasks), GET /open/v1/project/{p}/task/{t} (one task;
 404 when it is gone). Task fields used: id, projectId, title, content or desc, dueDate, status (0 open, 2 completed; -1 is read as an explicit cancellation if it ever
 appears), tags, createdTime and modifiedTime (when present).
 
@@ -76,9 +78,10 @@ def read_token(refresh=False):
     try:
         return op_read(TOKEN_REF, refresh=refresh)
     except Failure as exc:
-        # Exit 1 on the first read: nothing cached and `op` found no value, so the field is not set yet. Anything else (69 no service-account token, 2 refused, 137 timeout,
-        # no status when the helper is missing or hangs) is a real failure, and so is any failure of a refresh read: a token was already held, the owner did set it up.
-        if exc.status == 1 and not refresh:
+        # Exit 66 on the first read: nothing cached and `op` says the item or field does not exist, so it is not set up yet. Anything else (75 outage or timeout, 77 credential
+        # refused, 69 no service-account token, 2 usage, 1 empty answer, 137 timeout, no status when the helper is missing or hangs) is a real failure, and so is any failure of a
+        # refresh read: a token was already held, the owner did set it up.
+        if exc.status == 66 and not refresh:
             raise NotConfigured("ticktick-not-configured")
         raise
 

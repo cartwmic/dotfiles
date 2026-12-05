@@ -280,7 +280,7 @@ class PodSpec(unittest.TestCase):
         self.assertEqual(K.EPHEMERAL_LIMIT_DEFAULT, "12Gi")
         pod, _ = self.pod()
         self.assertEqual(pod["spec"]["containers"][0]["resources"]["limits"]["ephemeral-storage"], "12Gi")
-        pod, _ = self.pod(ephemeral="25Gi")   # a profile that raises only the request (storycraft): a limit below it would be refused by the API
+        pod, _ = self.pod(ephemeral="25Gi")   # a profile that raises only the request (a Python environment build): a limit below it would be refused by the API
         self.assertEqual(pod["spec"]["containers"][0]["resources"]["limits"]["ephemeral-storage"], "25Gi")
         pod, _ = self.pod(ephemeral="12Gi")
         self.assertEqual(pod["spec"]["containers"][0]["resources"]["limits"]["ephemeral-storage"], "12Gi")

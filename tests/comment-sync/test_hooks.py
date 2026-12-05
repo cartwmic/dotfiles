@@ -1,7 +1,7 @@
 """The two personal-only comment-sync hooks: the write-time gate (hooks/comment_sync_gate.py) and the turn-start injector (hooks/comment_sync_inject.py).
 
 Each test starts the real hook as a child process and feeds it the JSON Claude Code sends on stdin. The gate and the injector call the real comment-sync script,
-which reads stand-in `gh` and `plane-page` commands (see test_plane_and_watch.py): no network. The hooks folder is the personal render (tests/support/hooks_render.py),
+which reads a stand-in `gh` command (see test_watch.py): no network. The hooks folder is the personal render (tests/support/hooks_render.py),
 so bash_rules.py is beside the gate as it is on a machine.
 
 Run directly: python3 tests/comment-sync/test_hooks.py
@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import hooks_render  # noqa: E402
-from test_plane_and_watch import Base, PAGE, PAGE_REF, PR, SCRIPT, SECRET, page  # noqa: E402
+from test_watch import Base, GONE, PAGE, PR, SCRIPT, SECRET  # noqa: E402
 
 HOOKS = hooks_render.hooks_dir("personal")
 GATE = HOOKS / "comment_sync_gate.py"
@@ -116,24 +116,12 @@ class Gate(HookBase):
         rel = self.gate("./scripts/merge-pr.sh 7", cwd=str(scripts.parent))
         self.assertEqual(rel.returncode, 2, rel.stderr)
         self.assertIn("octo/repo#7", rel.stderr)
-        self.assertEqual(self.gate("plane-page create --project WORK --name update --file new.md").returncode, 0)
 
-    def test_a_plane_page_update_is_blocked_until_the_page_is_recorded_then_edits_block_again(self):
-        update = "plane-page update --project WORK %s --file new.md" % PAGE
-        self.assertEqual(self.gate(update).returncode, 2, "a page the agent never recorded is unread")
-        self.run_script("record", "--plane-page", PAGE_REF, "--page-json", "-", stdin=json.dumps(page()))
-        self.assertEqual(self.gate(update).returncode, 0)
-        self.set_page(page(updated="2026-12-03T12:00:00Z", body="<p>owner edit</p>"))
-        r = self.gate(update)
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("plane-page:" + PAGE, r.stderr)
-        self.assertIn("comment-sync ack --plane-page %s" % PAGE_REF, r.stderr)
-
-    def test_a_plane_page_update_with_no_project_or_page_is_denied_and_reads_pass(self):
-        self.assertEqual(self.gate("plane-page update %s --file a.md" % PAGE).returncode, 2)
-        self.assertEqual(self.gate("plane-page update --project WORK --file a.md").returncode, 2)
-        for read in ("plane-page get --project WORK %s" % PAGE, "plane-page list --project WORK", "plane-page create --project WORK --name n --file f.md"):
-            self.assertEqual(self.gate(read).returncode, 0, read)
+    def test_a_plane_page_command_is_no_longer_guarded(self):
+        """Plane Pages are retired: the gate has no plane-page branch, so the word alone neither denies nor needs a target."""
+        for command in ("plane-page update --project WORK %s --file new.md" % PAGE, "plane-page update --file a.md", "plane-page get --project WORK %s" % PAGE):
+            self.assertEqual(self.gate(command).returncode, 0, command)
+        self.assertEqual(self.guard_rows(), [])
 
     def test_a_shartifacts_update_is_checked_by_page_and_archiving_many_is_not(self):
         stub = self.dir / "stub-sync"
@@ -147,7 +135,10 @@ class Gate(HookBase):
         self.assertEqual(self.gate(tool="mcp__shartifacts__get_artifact", tool_input={"id": "abc_1"}, COMMENT_SYNC_BIN=str(stub)).returncode, 0)
 
     def test_a_target_that_cannot_be_read_is_denied_with_the_reason(self):
-        r = self.gate("plane-page update --project WORK %s --file a.md" % PAGE, FAKE_PAGE_FAIL="1")
+        failing = self.dir / "failing-sync"
+        failing.write_text("#!/bin/sh\necho unreachable >&2\nexit 3\n")
+        failing.chmod(0o755)
+        r = self.gate(tool="mcp__shartifacts__update_artifact", tool_input={"id": PAGE, "content": "x"}, COMMENT_SYNC_BIN=str(failing))
         self.assertEqual(r.returncode, 2)
         self.assertIn("could not check", r.stderr)
         self.assertIn("exit 3", r.stderr)
@@ -196,6 +187,7 @@ class Inject(HookBase):
         self.assertIn(SECRET[:30], out["additionalContext"])
         self.assertIn("comment-sync ack", out["additionalContext"])
         self.assertEqual(self.log_rows()[-1]["outcome"], "injected")
+        self.assertEqual(self.log_rows()[-1]["delivered_via"], "claude", "the Claude hook logs no harness name, so the default names it")
         self.assertNotIn(SECRET, self.log.read_text())
 
     def test_a_pull_request_the_agent_never_checked_is_still_found_from_the_branch(self):
@@ -203,17 +195,15 @@ class Inject(HookBase):
         out = self.context(self.inject(cwd=repo, FAKE_GH_PR_URL="https://github.com/octo/repo/pull/7"))
         self.assertIn(SECRET[:30], out["additionalContext"])
 
-    def test_a_clean_target_prints_nothing_and_a_page_edit_is_injected(self):
+    def test_a_clean_target_prints_nothing(self):
         self.set_gh()
         self.run_script("watch", "--pr", PR)
         self.assertEqual(self.inject().stdout, "")
-        self.run_script("watch", "--plane-page", PAGE_REF)
-        self.assertIn("plane-page:" + PAGE, self.context(self.inject())["additionalContext"])
 
     def test_a_failure_is_said_never_silent(self):
-        self.run_script("watch", "--plane-page", PAGE_REF)
-        out = self.context(self.inject(FAKE_PAGE_FAIL="1"))
-        self.assertIn("could not check plane-page:" + PAGE, out["additionalContext"])
+        self.run_script("watch", "--shartifact", PAGE)
+        out = self.context(self.inject(COMMENT_SYNC_SHARTIFACTS_URL=GONE))
+        self.assertIn("could not check shartifact:" + PAGE, out["additionalContext"])
         self.assertEqual(self.log_rows()[-1]["outcome"], "failed")
 
     def test_a_missing_or_broken_comment_sync_is_said(self):

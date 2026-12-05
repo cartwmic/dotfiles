@@ -10,6 +10,10 @@ Prefer safe parallel work at every level. Run independent slices at the same tim
 
 A schedule is agent work if a run starts or messages a model. On personal hosts, standing agent schedules run as native T3 workflows (`~/.t3/workflows/`), and I approve each one first unless it is a one-off less than 24 hours out. A system job (no model) stays on the machine's own scheduler, is defined in the homelab or dotfiles repo, and gets an approval row. Every approved recurring schedule has an approval row in `~/.config/agent-harness/schedule-approvals.yaml`. [tier: actual=4 should=4 id=P-03]
 
+## Artifacts
+
+Agents publish artifacts only on shartifacts; Plane is Work Items & Boards only. [tier: actual=4 should=4 id=P-23]
+
 ## Agent seats and models
 
 Each agent seat has a model and a per-seat playbook in `~/.local/share/agent-harness/seats/<seat>.md`. [tier: actual=4 should=4 id=P-04]
@@ -43,4 +47,5 @@ First match wins. (`cartwmic/coordinator` and `cartwmic/agent-kit` are frozen fo
 |---|---|
 | `github.com/cartwmic/loop-engine`, `gitea.internal.cartwmic.com/cartwmic/loop-engine` | shared |
 | `github.com/cartwmic/dotfiles`, `gitea.internal.cartwmic.com/cartwmic/dotfiles` | shared |
+| `github.com/cartwmic/pi-response-visibility`, `gitea.internal.cartwmic.com/cartwmic/pi-response-visibility` | shared |
 | `github.com/cartwmic/*`, `gitea.internal.cartwmic.com/cartwmic/*` | personal |

@@ -2,7 +2,7 @@
 """UserPromptSubmit hook (personal profile only): puts unread owner comments and page edits in front of the agent at the start of each turn.
 
 It runs `comment-sync check-all --cwd <the hook's cwd>` (dot_local/bin/executable_comment-sync) and hands what that prints to Claude Code as `additionalContext`.
-The targets are the ones the folder's git toplevel has registered (`comment-sync check|ack|record|watch` register one) and the pull request of the checked-out branch,
+The targets are the ones the folder's git toplevel has registered (`comment-sync check|ack|watch` register one) and the pull request of the checked-out branch,
 which check-all finds itself, so a PR the owner commented on is seen on the next turn even when nobody has run `check` on it yet.
 
 It never injects nothing on a failure: a missing comment-sync, an exit that is not 0, 1 or 3, a crash or a run past the budget becomes one line
@@ -21,13 +21,12 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-HEADER = ("comment-sync: the owner has written since you last read. Read this before you act; answer it, then run `comment-sync ack` with the same target"
-          " (a page edit is acked the same way: `comment-sync ack --plane-page PROJECT:PAGE_ID`).")
+HEADER = ("comment-sync: the owner has written since you last read. Read this before you act; answer it, then run `comment-sync ack` with the same target.")
 
 
 def log(outcome, started, error=None):
     path = Path(os.environ.get("COMMENT_SYNC_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/comment-sync.jsonl")
-    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "comment_sync_inject", "command": "inject", "outcome": outcome,
+    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "comment_sync_inject", "command": "inject", "outcome": outcome, "delivered_via": os.environ.get("COMMENT_SYNC_VIA") or "claude",
               "duration_ms": round((time.monotonic() - started) * 1000), "error": error}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

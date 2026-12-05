@@ -36,7 +36,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-RULES = ("unverified-assertion", "quantitative-show-work", "unlinked-report", "intent-preservation")
+RULES = ("unverified-assertion", "quantitative-show-work", "unlinked-report", "unvouched-artifact", "intent-preservation")
 REFUSAL_RE = re.compile(r"^agent-check \[(?:%s) / playbook:" % "|".join(re.escape(r) for r in RULES), re.MULTILINE)
 DEFAULT_DEADLINE_S = 20.0
 KILL_SLACK_S = 3.0
@@ -147,11 +147,22 @@ def wait_for(path, seconds):
         time.sleep(POLL_S)
 
 
-def run_check(conversation, generation, text, active):
+def first_root(data):
+    """The first workspace root of a Cursor payload (a relative path in the reply is resolved against it), or None."""
+    roots = data.get("workspace_roots")
+    if isinstance(roots, list) and roots and isinstance(roots[0], str) and roots[0]:
+        return roots[0]
+    return None
+
+
+def run_check(conversation, generation, text, active, cwd=None):
     """Run `agent-check stop` and return the hook answer. Anything but a recognised refusal is {} (and a miss when it was an error)."""
     deadline = env_float("CURSOR_AGENT_CHECK_DEADLINE_S", DEFAULT_DEADLINE_S)
-    stdin = json.dumps({"hook_event_name": "Stop", "session_id": str(conversation), "turn_id": str(generation),
-                        "last_assistant_message": text, "stop_hook_active": active})
+    payload = {"hook_event_name": "Stop", "session_id": str(conversation), "turn_id": str(generation),
+               "last_assistant_message": text, "stop_hook_active": active}
+    if cwd:
+        payload["cwd"] = cwd
+    stdin = json.dumps(payload)
     try:
         done = subprocess.run([agent_check_bin(), "stop", "--deadline", f"{deadline:g}"], input=stdin, capture_output=True, text=True,
                               timeout=deadline + KILL_SLACK_S)
@@ -182,7 +193,7 @@ def stop(data):
     loop = data.get("loop_count")
     if isinstance(loop, int) and not isinstance(loop, bool) and loop > 0:
         remove(path)
-        return run_check(conversation, generation, "", True)
+        return run_check(conversation, generation, "", True, first_root(data))
     if not wait_for(path, env_float("CURSOR_AGENT_CHECK_WAIT_S", DEFAULT_WAIT_S)):
         others = [p for p in reply_dir().glob(f"{safe(conversation)}--*.txt")] if reply_dir().is_dir() else []
         if others:
@@ -194,7 +205,7 @@ def stop(data):
         text = path.read_text(encoding="utf-8", errors="replace")
     finally:
         remove(path)
-    return run_check(conversation, generation, text, False)
+    return run_check(conversation, generation, text, False, first_root(data))
 
 
 def main(argv):

@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from support import LIB, Env, FakePlane, gh_issue, rest_issue  # noqa: E402
 
 sys.path.insert(0, str(LIB))
-MODULES = ["plane_sync_cli", "plane_sync_engine", "plane_sync_gate", "plane_sync_github", "plane_sync_knowledge", "plane_sync_model", "plane_sync_plane",
+MODULES = ["plane_sync_cli", "plane_sync_engine", "plane_sync_gate", "plane_sync_github", "plane_sync_model", "plane_sync_plane",
            "plane_sync_runlog", "plane_sync_ticktick", "plane-sync"]
 for _name in MODULES[:-1]:
     importlib.import_module(_name)
@@ -538,7 +538,23 @@ class HiddenItemTest(Base):
         self.assertEqual(self.e.last()["drift"]["plane_hidden"], 1)
         self.assertEqual(self.e.last()["drift"]["missing_open"], 0)
 
-    def test_a_standalone_check_cannot_tell_a_hidden_key_from_a_missing_one_and_says_so(self):
+    def test_a_standalone_check_tells_an_archived_mirror_from_a_missing_one_by_a_read_only_lookup(self):
+        self.e.close()
+        self.e = Env(plane=FakePlane(hidden_mode=True))
+        self.addCleanup(self.e.close)
+        self.world(("o/r", [gh_issue(1, "One", repo="o/r"), gh_issue(2, "Two", repo="o/r")]))
+        self.sync()
+        self.plane.by_key("GH", "o/r#1")["archived_at"] = "2026-12-01T00:00:00Z"   # the owner archived it: the list hides it
+        self.plane.projects["GH"].issues.remove(self.plane.by_key("GH", "o/r#2"))   # a mirror that is really gone
+        writes = len(self.plane.writes())
+        mark = len(self.plane.requests)
+        code, report = self.check()
+        self.assertEqual((code, report["drift"]["plane_hidden"], report["drift"]["missing_open"], report["keys"]["missing_open"]), (1, 1, 1, ["o/r#2"]))
+        lookups = [r for r in self.plane.requests[mark:] if "external_id=" in r[1]]
+        self.assertEqual([r[0] for r in lookups], ["GET", "GET"], "one GET lookup per missing key")
+        self.assertEqual(len(self.plane.writes()), writes, "the check never writes")
+
+    def test_a_standalone_check_with_only_an_archived_mirror_is_clean(self):
         self.e.close()
         self.e = Env(plane=FakePlane(hidden_mode=True))
         self.addCleanup(self.e.close)
@@ -546,7 +562,16 @@ class HiddenItemTest(Base):
         self.sync()
         self.plane.by_key("GH", "o/r#1")["archived_at"] = "2026-12-01T00:00:00Z"
         code, report = self.check()
-        self.assertEqual((code, report["drift"]["missing_open"]), (1, 1), "documented: only the sync's 409 can tell")
+        self.assertEqual((code, report["drift"]["plane_hidden"], report["drift"]["missing_open"]), (0, 1, 0))
+
+    def test_a_standalone_check_makes_at_most_fifty_archive_lookups(self):
+        self.world(("o/r", [gh_issue(n, "T%d" % n, repo="o/r") for n in range(1, 53)]))
+        self.sync()
+        self.plane.projects["GH"].issues.clear()
+        mark = len(self.plane.requests)
+        code, report = self.check()
+        self.assertEqual((code, report["drift"]["missing_open"]), (1, 52), "all stay missing: none is archived")
+        self.assertEqual(len([r for r in self.plane.requests[mark:] if "external_id=" in r[1]]), 50, "the cap keeps a first import from being walked item by item")
 
     def test_a_list_that_includes_archived_items_leaves_the_archived_mirror_alone_and_reports_it(self):
         self.world(("o/r", [gh_issue(1, "One", repo="o/r")]))

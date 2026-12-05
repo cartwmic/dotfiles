@@ -206,6 +206,7 @@ Gates live in the repo-root `.chezmoiignore`:
 | [anthropic-stall-retry](./anthropic-stall-retry/README.md) | `axon-work-computer` only |
 | [axon-playbook](./axon-playbook/README.md) | `axon-work-computer` only |
 | [auto session name](#auto-session-name) (package in settings) | `personal` only |
+| comment-sync (`index.ts` runs the shared `comment_sync_adapter.py`: unread-comment and shartifacts vouch gates, and the unread-comment context at turn start; no README) | `personal` only |
 | [standing-reminder](./standing-reminder/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
 | [learnings-monitor](./learnings-monitor/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
 | [system-one](./system-one/README.md) (docs; package in settings) | `personal` and `axon-work-computer`; Termux skips `.pi` |
@@ -251,7 +252,7 @@ cd ./pi-patch-guard && node --test
 ```
 
 Other in-tree suites today: `anthropic-stall-retry/index.test.ts`, `auto-compact/index.test.ts`, `axon-playbook/index.test.ts`,
-`browse-only/index.test.ts` (the Pi adapter of the shared browse-only hook; needs `dot_local/share/agent-harness/hooks/browse_only_hook.py` from the same tree),
+`comment-sync/index.test.ts` (`node --test`; a stub adapter, plus the real one from this tree), `browse-only/index.test.ts` (the Pi adapter of the shared browse-only hook; needs `dot_local/share/agent-harness/hooks/browse_only_hook.py` from the same tree),
 `goal/helpers.test.ts`, `hindsight/index.test.ts`, `inspect-prompt/index.test.ts`,
 `openrouter-gate/index.test.ts`, `coordinator-helper-gate/index.test.ts` (run with `node --experimental-strip-types --disable-warning=ExperimentalWarning --test`),
 `web-search/config.test.ts`, `web-search/codex.test.ts`, and

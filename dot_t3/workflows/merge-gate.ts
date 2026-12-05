@@ -1,6 +1,6 @@
 // Native T3 workflow: PR merge gate (M3, hardened in Phase 3 slice 1a).
 // A PR merges only if it came through `change` (payload `changeRecord`, the record that run wrote) and passes here: the record's head is the PR's head, every reviewer passed, the dropped-asks check-in passed or was signed off
-// for that head, the owner's intent file (when there is one) is still the vouched file, no owner comment is unread (`comment-sync check`), and `agent-check intent` did not refuse.
+// for that head, the owner's intent file (when there is one) is still the vouched file, no owner comment is unread (`comment-sync check` on the PR, and on the closeout shartifact the record names as `closeoutShartifactId`), and `agent-check intent` did not refuse.
 // The gate posts one GitHub commit status, context `merge-gate/passed`, `success` or `failure`, so branch protection can require it, and one dual-reviewer summary comment on the PR.
 // There is no second context: GitHub keeps the latest state per context, so a pass after a failure on the same commit overwrites it. `checksAreClean` ignores every `merge-gate/*` context,
 // and the gate waits for the PR's other checks itself (an async poll, not T3's `pullRequests.wait`), so its own failure never blocks its own rerun.
@@ -393,7 +393,15 @@ workflow(
             if (acked.code !== 0) appendWorkflowLog({ action: "comment-ack-failed", prUrl: payload.prUrl, exit: acked.code });
           }
           const res = await runCommand(commentSyncBin(), ["check", "--pr", target], { timeout: 120_000 });
-          return { code: res.code === null ? 3 : res.code, detail: res.stdout.trim().slice(0, 400) };
+          const prCode = res.code === null ? 3 : res.code;
+          // The closeout `change` published on shartifacts is checked too: an unread owner comment on it blocks the merge like one on the PR (unreadable blocks as well).
+          const closeoutId = String(record.closeoutShartifactId ?? "").trim();
+          if (!closeoutId) return { code: prCode, detail: res.stdout.trim().slice(0, 400) };
+          const art = await runCommand(commentSyncBin(), ["check", "--shartifact", closeoutId], { timeout: 120_000 });
+          const artCode = art.code === null ? 3 : art.code;
+          const code = Math.max(prCode, artCode); // 0 clean, 1 unread, 2 or 3 could not check
+          const detail = [res.stdout.trim(), art.stdout.trim()].filter(Boolean).join("\n").slice(0, 400);
+          return { code, detail };
         });
       }),
     );

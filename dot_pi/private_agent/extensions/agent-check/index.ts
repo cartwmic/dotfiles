@@ -74,12 +74,13 @@ export function agentCheckBin(env: NodeJS.ProcessEnv): string {
  * `stop_hook_active`). The CLI owns everything else: the rules, the modes and the kill switch (`agent-check mode all off` makes it exit 0 at once), the refuse-once memory,
  * its own log and its fail-open. Exit 0 lets the reply stand, exit 2 refuses it (the reason is on stderr), and anything else, or no answer, is a check that could not run.
  */
-export async function checkStop(options: { env: NodeJS.ProcessEnv; text: string; sessionId: string | undefined; continued: boolean; run?: Run }): Promise<StopResult> {
+export async function checkStop(options: { env: NodeJS.ProcessEnv; text: string; sessionId: string | undefined; continued: boolean; cwd?: string; run?: Run }): Promise<StopResult> {
 	const input = JSON.stringify({
 		hook_event_name: "Stop",
 		session_id: options.sessionId ?? "",
 		last_assistant_message: options.text,
 		stop_hook_active: options.continued,
+		...(options.cwd ? { cwd: options.cwd } : {}),
 	});
 	let done: { status: number | null; stderr: string };
 	try {
@@ -108,6 +109,7 @@ export function logLine(env: NodeJS.ProcessEnv, session: string | undefined, cau
 }
 
 interface Ctx {
+	cwd?: string;
 	hasUI?: boolean;
 	sessionManager?: { getSessionId?: () => string };
 	ui?: { notify?: (message: string, level?: "info" | "warning" | "error") => void };
@@ -134,7 +136,7 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps:
 		try {
 			const startedAt = Date.now();
 			const session = ctx?.sessionManager?.getSessionId?.();
-			const result = await checkStop({ env: deps.env, text, sessionId: session, continued: refusedText !== undefined, run: deps.run });
+			const result = await checkStop({ env: deps.env, text, sessionId: session, continued: refusedText !== undefined, cwd: typeof ctx?.cwd === "string" ? ctx.cwd : undefined, run: deps.run });
 			if (result.kind === "pass") return;
 			if (result.kind === "failed") {
 				logLine(deps.env, session, "check-failed", result.reason, startedAt);

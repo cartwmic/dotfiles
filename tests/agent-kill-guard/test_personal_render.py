@@ -43,12 +43,24 @@ class PersonalRender(unittest.TestCase):
             path.write_text(self.personal)
             py_compile.compile(str(path), cfile=str(Path(tmp) / "x.pyc"), doraise=True)
         rules = re.search(r"^RULES = \((.*)\)$", self.personal, re.M).group(1)
-        self.assertEqual(rules, re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", ""))
+        self.assertEqual(rules.replace("shartifact_switch_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", ""))
 
     def test_every_line_of_the_personal_render_is_in_the_work_render(self):
         """The personal render only leaves lines out (the dead rule, its header entry, its flag row, its name in RULES and the count in the first line)."""
         work = set(self.work.splitlines())
-        self.assertEqual([l for l in self.personal.splitlines() if l not in work and not l.startswith(("RULES = (", '"""Thirteen refusals'))], [])
+        self.assertEqual([l for l in self.strip_switch(self.personal).splitlines() if l not in work and not l.startswith(("RULES = (", '"""Fourteen refusals', '"""Thirteen refusals'))], [])
+
+    @staticmethod
+    def strip_switch(text):
+        """The one thing the personal render adds: the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES."""
+        text = re.sub(r"# --- shartifact-switch: personal only \(begin\) ---.*?# --- shartifact-switch: personal only \(end\) ---\n", "", text, flags=re.S)
+        text = re.sub(r"  shartifact-switch \(personal only\).*\n.*\n", "", text)
+        return text.replace("shartifact_switch_rule, ", "")
+
+    def test_the_personal_render_adds_only_the_shartifact_switch_rule(self):
+        self.assertIn("def shartifact_switch_rule", self.personal)
+        self.assertNotIn("shartifact_switch_rule", self.work)
+        self.assertNotIn("disable-shartifact-vouch", self.work, "the work render names nothing of the personal kill switch")
 
 
     # Test files of the rules that are on every profile. Run on the personal render they fail when any of those rules, or a constant they read, is gone from it.

@@ -33,6 +33,7 @@ class RenderTest(unittest.TestCase):
             jobs = dict(service=pool.submit(chezmoi, "personal", "execute-template", stdin=text(SERVICE)),
                         gh_only=pool.submit(chezmoi, "personal", "execute-template", data=sources_data("github"), stdin=text(SERVICE)),
                         listed=pool.submit(chezmoi, "personal", "execute-template", data=sources_data(["knowledge", "github"]), stdin=text(SERVICE)),
+                        only_retired=pool.submit(chezmoi, "personal", "execute-template", data=sources_data("knowledge"), stdin=text(SERVICE)),
                         spaced=pool.submit(chezmoi, "personal", "execute-template", data=sources_data(" ticktick , github "), stdin=text(SERVICE)),
                         bad=pool.submit(chezmoi, "personal", "execute-template", data=sources_data("github,jira"), stdin=text(SERVICE)),
                         blank=pool.submit(chezmoi, "personal", "execute-template", data=sources_data(""), stdin=text(SERVICE)),
@@ -48,7 +49,7 @@ class RenderTest(unittest.TestCase):
         return next(l for l in r.stdout.splitlines() if l.startswith("ExecStart="))
 
     def test_the_default_runs_every_shipped_source_scheduled_and_the_unit_is_a_bounded_oneshot(self):
-        self.assertEqual(self.exec_line("service"), "ExecStart=%h/.local/bin/plane-sync all --scheduled --sources github,ticktick,knowledge")
+        self.assertEqual(self.exec_line("service"), "ExecStart=%h/.local/bin/plane-sync all --scheduled --sources github,ticktick")
         out = self.got["service"].stdout
         for line in ("Type=oneshot", "TimeoutStartSec=840", "Nice=10", "Environment=GIT_TERMINAL_PROMPT=0"):
             self.assertIn(line, out)
@@ -58,9 +59,10 @@ class RenderTest(unittest.TestCase):
 
     def test_a_narrowed_list_is_validated_ordered_and_rendered(self):
         self.assertTrue(self.exec_line("gh_only").endswith("--sources github"))
-        self.assertTrue(self.exec_line("listed").endswith("--sources github,knowledge"), "kept in the command's own order")
+        self.assertTrue(self.exec_line("listed").endswith("--sources github"), "the retired knowledge source is tolerated and dropped")
+        self.assertTrue(self.exec_line("only_retired").endswith("--sources github,ticktick"), "a value of only the retired source means the default")
         self.assertTrue(self.exec_line("spaced").endswith("--sources ticktick,github") or self.exec_line("spaced").endswith("--sources github,ticktick"))
-        self.assertTrue(self.exec_line("blank").endswith("--sources github,ticktick,knowledge"), "empty means the default")
+        self.assertTrue(self.exec_line("blank").endswith("--sources github,ticktick"), "empty means the default")
         r = self.got["bad"]
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('planeSync.sources has "jira"', r.stderr)
@@ -75,7 +77,7 @@ class RenderTest(unittest.TestCase):
         self.assertNotIn("restart plane-sync.timer", off)
 
     def test_the_loader_header_carries_the_sources_so_a_change_reruns_it(self):
-        self.assertIn("# planeSync.sources: github,ticktick,knowledge", self.got["default_loader"].stdout)
+        self.assertIn("# planeSync.sources: github,ticktick\n", self.got["default_loader"].stdout)
         self.assertIn("# planeSync.sources: github\n", self.got["narrowed"].stdout)
         self.assertNotEqual(self.got["default_loader"].stdout, self.got["narrowed"].stdout)
 

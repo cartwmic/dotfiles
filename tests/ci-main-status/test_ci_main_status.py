@@ -183,7 +183,7 @@ GH_FAKE = textwrap.dedent('''\
                 fail("HTTP 404: no annotations fixture for " + path)
             print(json.dumps(notes))
         elif path == "repos/" + repo:   # fixture["squash"][repo]: None leaves squash_merge_commit_message out, "fail:MSG" fails the call
-            squash = (fixture.get("squash") or {}).get(repo, "PR_BODY" if repo.endswith("/storycraft") else "COMMIT_MESSAGES")
+            squash = (fixture.get("squash") or {}).get(repo, "PR_BODY" if repo.endswith("/loop-engine") else "COMMIT_MESSAGES")
             if squash and squash.startswith("fail:"):
                 fail(squash[5:])
             print(json.dumps({"default_branch": "main", **({"squash_merge_commit_message": squash} if squash else {})}))
@@ -485,7 +485,7 @@ def template_repo():
 
 
 REPOS_GITHUB = {"dotfiles": "cartwmic/dotfiles", "loop-engine": "cartwmic/loop-engine", "agent-kit": "cartwmic/agent-kit",
-                "alert-steward": "cartwmic/alert-steward", "storycraft": "StoryCraftTW/storycraft", "retro": "cartwmic/retro"}
+                "alert-steward": "cartwmic/alert-steward", "retro": "cartwmic/retro"}
 
 
 def names(*shas, body=None, in_body=False, issue=50):
@@ -553,7 +553,7 @@ class Fixture(unittest.TestCase):
 
     def write_fixture(self):
         repos = {r: str(self.src) for r in ("cartwmic/dotfiles", "cartwmic/loop-engine", "cartwmic/agent-kit", "cartwmic/coordinator",
-                                            "cartwmic/alert-steward", "StoryCraftTW/storycraft", "cartwmic/retro")}
+                                            "cartwmic/alert-steward", "cartwmic/retro")}
         repos.update(getattr(self, "extra_repos", {}))
         Path(self.env["FAKE_GH_FIXTURE"]).write_text(json.dumps(
             {"repos": repos, "runs": self.runs, "fail": self.failing, "attempts": self.attempts,
@@ -845,7 +845,6 @@ class TipFlag(Fixture):
                 for r, w in (("dotfiles", "ci.yml"), ("loop-engine", "ci.yml"), ("agent-kit", "unit.yml"),
                              ("alert-steward", "image.yml"))}
         runs["cartwmic/dotfiles|ci.yml"] = [run(2, self.c3, status="queued", age=5), run(1, self.c2, "success", age=1)]
-        runs["StoryCraftTW/storycraft|ci.yml"] = [run(1, self.c3, "success")]
         runs["cartwmic/retro|unit.yml"] = [run(1, self.c3, "success")]
         self.runs = runs
         self.journal.write_text(json.dumps({"tip": self.c3, "verdict": "pass"}) + "\n")
@@ -981,16 +980,6 @@ class MergeGateFlag(Fixture):
         self.assertEqual(rc, 1, out)
         self.assertIn("alert-steward: RED", out)
 
-    def test_storycraft_reads_its_ci_workflow_on_main(self):
-        self.runs = {"StoryCraftTW/storycraft|ci.yml": []}
-        rc, out = self.status("--merge-gate", "storycraft")
-        self.assertEqual(rc, 0, out)
-        self.assertIn("storycraft: UNTESTED", out)
-        self.runs = {"StoryCraftTW/storycraft|ci.yml": [run(1, self.c3, "failure")]}
-        rc, out = self.status("--merge-gate", "storycraft")
-        self.assertEqual(rc, 1, out)
-        self.assertIn("storycraft: RED", out)
-
     def test_retro_reads_its_unit_workflow_on_main(self):
         self.runs = {"cartwmic/retro|unit.yml": []}
         rc, out = self.status("--merge-gate", "retro")
@@ -1037,7 +1026,7 @@ class MergeGateFlag(Fixture):
         # --merge-gate, plain status, --tip and --pr give the same answer for the full name as for the short name,
         # for every table repo that has a GitHub workflow, in any letter case.
         wf = {"dotfiles": "ci.yml", "loop-engine": "ci.yml", "agent-kit": "unit.yml", "alert-steward": "image.yml",
-              "storycraft": "ci.yml", "retro": "unit.yml"}
+              "retro": "unit.yml"}
         for short, workflow in wf.items():
             github = REPOS_GITHUB[short]
             for verdict in ("success", "failure"):
@@ -1563,23 +1552,23 @@ class RedMainFix(Fixture):
         self.assertEqual(len([c for c in calls if c.startswith("pr view 7")]), 1, calls)   # the PR is read once, for its commits and description
         self.assertFalse([c for c in calls if c.startswith("run view 3")], calls)   # the PR's own run is never read: no tie, no need
 
-    def storycraft_world(self):
-        """storycraft squashes from the PR body: the line counts there, not in a commit."""
+    def loop_engine_world(self):
+        """loop-engine squashes from the PR body: the line counts there, not in a commit."""
         rows = [run(2, self.c3, "failure", age=5), run(1, self.c2, "success", age=1),
                 run(3, self.head, "success", event="pull_request", age=7, branch="fix")]
-        self.runs = {"StoryCraftTW/storycraft|ci.yml": rows}
+        self.runs = {"cartwmic/loop-engine|ci.yml": rows}
         self.jobs = {"2": red_unit_jobs(), "3": full_suite_jobs()}
         self.prs = {"7": {"headRefOid": self.head, "headRefName": "fix"}}
 
-    def test_storycraft_reads_the_line_in_the_pr_description_not_in_a_commit(self):
-        self.storycraft_world()
+    def test_loop_engine_reads_the_line_in_the_pr_description_not_in_a_commit(self):
+        self.loop_engine_world()
         self.prs["7"].update(names(self.c3, in_body=True))
-        rc, out, err = self.gate("--pr", "7", repo="storycraft")
+        rc, out, err = self.gate("--pr", "7", repo="loop-engine")
         self.assertEqual(rc, 0, out + err)
         self.prs["7"].update(names(self.c3))   # the line in a commit only: the squash would not carry it
-        rc, out, err = self.gate("--pr", "7", repo="storycraft")
+        rc, out, err = self.gate("--pr", "7", repo="loop-engine")
         self.assertEqual(rc, 1, out)
-        self.assertIn(f"put `Handles: {self.c3}` in the PR description (storycraft squashes from the PR body)", err)
+        self.assertIn(f"put `Handles: {self.c3}` in the PR description (loop-engine squashes from the PR body)", err)
 
     SQUASH_CASES = [   # (repo, workflow, live setting, where the PR carries the line, exit, text that must show, squash_source in the log)
         ("agent-kit", "unit.yml", "PR_BODY", "body", 0, "", "PR_BODY"),
@@ -2112,7 +2101,6 @@ class AllAndHomelab(Fixture):
         self.assertIn("homelab: n/a", out)
         self.assertIn("amazon-itemizer: n/a", out)
         self.assertIn("alert-steward: UNTESTED", out)
-        self.assertIn("storycraft: UNTESTED", out)
         self.assertIn("retro: UNTESTED", out)
 
     def test_all_untested_without_red_exits_2(self):
@@ -2144,7 +2132,7 @@ class AllAndHomelab(Fixture):
         self.env["PATH"] = str(empty)
         rc, out = self.status("--all")
         self.assertEqual(rc, 1, out)
-        for name in ("dotfiles", "loop-engine", "agent-kit", "coordinator", "alert-steward", "storycraft", "retro"):
+        for name in ("dotfiles", "loop-engine", "agent-kit", "coordinator", "alert-steward", "retro"):
             self.assertIn(f"{name}: ERROR  cannot read state: gh could not start", out)
         self.assertIn("homelab: n/a", out)
         self.assertIn("amazon-itemizer: n/a", out)

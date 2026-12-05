@@ -17,14 +17,19 @@
 set -eu
 {{- if eq .profile "personal" }}
 
-# Personal profile only: a Stop group that runs `agent-check stop` (the frozen text of .chezmoitemplates/codex_agent_check_stop_command, the same command
+# Personal profile only: (1) a Stop group that runs `agent-check stop` (the frozen text of .chezmoitemplates/codex_agent_check_stop_command, the same command
 # Claude Code's Stop hook runs; Codex gives a Stop hook `last_assistant_message` and `stop_hook_active` on stdin and takes exit 2 as "keep going"). It is added by a
 # second stage that runs this script's own guard stage first and then adds the group to what that produced, the same way: found by command EQUALITY, APPENDED when
 # missing, the input byte for byte when present, and the file untouched (with a warning) when it is not a JSON object or there is no jq. On the work profile the rendered
 # script has no second stage at all: it is the guard installer alone. codex_trust_stop_hook.py (personal only; it imports the shared codex_trust_hooks.py unchanged) trusts this hook too (run_after_90_codex_hook_trust.sh.tmpl).
+# (2) The comment-sync adapter's two groups, a PreToolUse one and a UserPromptSubmit one (frozen texts .chezmoitemplates/codex_comment_sync_command and codex_comment_sync_inject_command),
+# added by the same stage the same way; the same script trusts them (`--event`).
 
 if [ -z "${CODEX_HOOKS_GUARD_ONLY:-}" ]; then
   STOP_CMD={{ includeTemplate "shquote" (includeTemplate "codex_agent_check_stop_command" .) }}
+  CS_GATE_CMD={{ includeTemplate "shquote" (includeTemplate "codex_comment_sync_command" .) }}
+  CS_INJECT_CMD={{ includeTemplate "shquote" (includeTemplate "codex_comment_sync_inject_command" .) }}
+  CS_PREV_TEXT={{ includeTemplate "shquote" (includeTemplate "codex_comment_sync_command_previous") }}
   stage1=$(mktemp) || exit 1
   trap 'rm -f "$stage1"' EXIT
   CODEX_HOOKS_GUARD_ONLY=1 sh "$0" >"$stage1" || exit $?
@@ -33,9 +38,8 @@ if [ -z "${CODEX_HOOKS_GUARD_ONLY:-}" ]; then
   nl=$(printf '\n.')
   nl=${nl%.}
   case $out in *"$nl") end_nl=1 ;; *) end_nl= ;; esac
-  stop_group='{hooks: [{type: "command", command: $cmd, timeout: 60}]}'
   if ! command -v jq >/dev/null 2>&1; then
-    echo "[modify_hooks.json] WARN: jq not found; the agent-check Stop hook was not added to ~/.codex/hooks.json" >&2
+    echo "[modify_hooks.json] WARN: jq not found; the agent-check Stop hook and the comment-sync hooks were not added to ~/.codex/hooks.json" >&2
     printf '%s' "$out"
     exit 0
   fi
@@ -43,12 +47,28 @@ if [ -z "${CODEX_HOOKS_GUARD_ONLY:-}" ]; then
     printf '%s' "$out"
     exit 0
   fi
-  if printf '%s' "$out" | jq -e --arg cmd "$STOP_CMD" '[(.hooks.Stop // [])[]? | (.hooks // [])[]? | select(.command == $cmd)] | length > 0' >/dev/null 2>&1; then
+  PREVS=$(printf '%s' "$CS_PREV_TEXT" | jq -Rs '[rtrimstr("\n") | split("\n")[] | select(length > 0)]')
+  # The comment-sync adapter (hooks/comment_sync_adapter.py --harness codex; docs/gate-coverage.md): one PreToolUse group on Bash and the shartifacts and Plane page tools
+  # (an MCP tool is matched as mcp__<server>__<tool>: inferred, not observed) and one UserPromptSubmit group. Each of the three groups is found by command EQUALITY.
+  # All three present and no previous adapter text left in the file: the input byte for byte.
+  if printf '%s' "$out" | jq -e --arg stop "$STOP_CMD" --arg gate "$CS_GATE_CMD" --arg inject "$CS_INJECT_CMD" --argjson prevs "$PREVS" '
+       def hascmd($c): [(. // [])[]? | (.hooks // [])[]? | select(.command == $c)] | length > 0;
+       (.hooks.Stop | hascmd($stop)) and (.hooks.PreToolUse | hascmd($gate)) and (.hooks.UserPromptSubmit | hascmd($inject))
+       and ([(.hooks.PreToolUse // [])[]?, (.hooks.UserPromptSubmit // [])[]? | (.hooks // [])[]? | .command as $c | select(($prevs | index($c)) != null)] | length == 0)' >/dev/null 2>&1; then
     printf '%s' "$out"
     exit 0
   fi
-  res=$(printf '%s' "$out" | jq --arg cmd "$STOP_CMD" ".hooks.Stop = ((.hooks.Stop // []) + [$stop_group])" 2>/dev/null) \
-    || { echo "[modify_hooks.json] WARN: ~/.codex/hooks.json has an unexpected shape; the agent-check Stop hook was not added" >&2; printf '%s' "$out"; exit 0; }
+  # Strip-then-append: a group that holds a PREVIOUS adapter command (.chezmoitemplates/codex_comment_sync_command_previous, one per line) is dropped, then each group of ours that is
+  # missing is appended, so the owner's groups keep their positions and their trust (codex_trust_stop_hook.py re-trusts the new ones).
+  res=$(printf '%s' "$out" | jq --arg stop "$STOP_CMD" --arg gate "$CS_GATE_CMD" --arg inject "$CS_INJECT_CMD" --argjson prevs "$PREVS" '
+       def hascmd($c): [(. // [])[]? | (.hooks // [])[]? | select(.command == $c)] | length > 0;
+       def strip: map(select(((.hooks // []) | any(.command as $c | ($prevs | index($c)) != null)) | not));
+       (if (.hooks.PreToolUse | type) == "array" then .hooks.PreToolUse |= strip else . end)
+       | (if (.hooks.UserPromptSubmit | type) == "array" then .hooks.UserPromptSubmit |= strip else . end)
+       | (if (.hooks.Stop | hascmd($stop)) then . else .hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $stop, timeout: 60}]}]) end)
+       | (if (.hooks.PreToolUse | hascmd($gate)) then . else .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "^(Bash|mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page)$", hooks: [{type: "command", command: $gate, timeout: 90}]}]) end)
+       | (if (.hooks.UserPromptSubmit | hascmd($inject)) then . else .hooks.UserPromptSubmit = ((.hooks.UserPromptSubmit // []) + [{hooks: [{type: "command", command: $inject, timeout: 45}]}]) end)' 2>/dev/null) \
+    || { echo "[modify_hooks.json] WARN: ~/.codex/hooks.json has an unexpected shape; the agent-check Stop hook and the comment-sync hooks were not added" >&2; printf '%s' "$out"; exit 0; }
   printf '%s' "$res"
   [ -z "$end_nl" ] || printf '\n'
   exit 0

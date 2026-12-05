@@ -43,8 +43,26 @@ command `shx-note-image`.
 
 `create_artifact` and `update_artifact` take the page as text inside the tool call, so a big page
 has to pass through you in full. If the page is already a file, or too long to write out in a
-tool call, send it from the shell instead. The same route serves scripts and cluster pods with
-no MCP. It needs no sign-in.
+tool call, send it from the shell.
+
+On the personal profile use `shartifact-publish`. It is the one scripted way to publish a
+readable artifact: it needs no sign-in, and it applies the sign-off check (Lock 3) itself.
+
+```sh
+shartifact-publish --title "My page" --kind html --draft page.html   # prints the id, then the /view/<id> URL
+shartifact-publish --title "Phase 4 plan" --sign-off plan.md          # the file must pass `vouch verify` at level sign-off
+shartifact-publish --check <id>                                       # draft, vouched, or unvouched: <why>
+```
+
+A title with closeout, sign-off, audit, report, plan, intent or design doc in it is a sign-off
+document: publish it with `--sign-off FILE`, or mark it a draft with `--draft`. On the personal
+profile the PreToolUse guard refuses a raw `curl` POST or PUT to `/api/artifacts` and an
+unvouched sign-off publish through the MCP tool. `GET /api/artifacts/<id>`, comments, storage and
+`/api/media` are not touched. To update a page in place, call `update_artifact` (read the latest
+`base_version` with `get_artifact`); a sign-off page needs the full vouched content again.
+
+Where `shartifact-publish` is not installed (the work profile, which has no vouch gate), send the
+page over HTTP. It needs no sign-in.
 
 ```sh
 U=https://shartifacts.internal.cartwmic.com
@@ -54,10 +72,8 @@ jq -n --rawfile c page.html '{title:"My page",kind:"html",content:$c}' |
 ```
 
 It returns `201` and the response holds the whole page, so pipe it to `jq` as above and print
-only the `id`. Link `https://shartifacts.internal.cartwmic.com/view/<id>`.
-
-Update the same artifact in place (`$U` as above, `ID` the artifact id). `N` is the latest version, which `GET /api/artifacts/<id>`
-gives as the last entry of `revisions`. A stale `base_version` returns `409`: read it again and retry.
+only the `id`. To update in place, `N` is the latest version (the last entry of `revisions` from
+`GET /api/artifacts/<id>`); a stale `base_version` returns `409`: read it again and retry.
 
 ```sh
 N=$(curl --fail-with-body --silent --show-error --url "$U/api/artifacts/$ID" | jq '.revisions[-1].version')
@@ -66,7 +82,9 @@ jq -n --rawfile c page.html --argjson n "$N" '{base_version:$n,content:$c}' |
     --data-binary @- --url "$U/api/artifacts/$ID" | jq '.revisions[-1].version'
 ```
 
-The POST does not lift the size limit. `content` over 2 MiB returns `400 content exceeds 2 MiB`,
+Link `https://shartifacts.internal.cartwmic.com/view/<id>`.
+
+The size limit still applies. `content` over 2 MiB returns `400 content exceeds 2 MiB`,
 and so does any single `files` entry over 2 MiB. Above that, split the page into `files`
 (`"files":{"a.css":"..."}`, each under 2 MiB) or upload the big parts to `/api/media` and
 reference their `/media/` URLs.
@@ -87,7 +105,7 @@ shartifacts is the only place to publish these.
 
   It returns `{"id":...,"url":"/media/<id>.png",...}`. Give Michael the URL with the
   `https://shartifacts.internal.cartwmic.com` prefix.
-- A script or cluster pod with no MCP publishes over HTTP; see "Publish a large page".
+- A script or cluster pod with no MCP publishes from the shell; see "Publish a large page".
 
 ## Read his comments and drawings
 

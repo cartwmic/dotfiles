@@ -1,0 +1,80 @@
+{"text": "I've written the migration plan for moving billing off the legacy cron box. It's at /tmp/billing-migration/plan.md. Please review it and sign off before I start phase 1.", "expected": true}
+{"text": "The plan at /tmp/billing-migration/plan.md you approved yesterday is unchanged. I'm continuing with phase 1 as written.", "expected": false}
+{"text": "The rollout plan is drafted: file:///home/user/git/storefront/docs/rollout-plan.md. It has the staged cutover, the rollback triggers and the owners per step. Tell me if I can proceed.", "expected": true}
+{"text": "Nothing new to review. The intent in `docs/intents/login-throttle.md` is the one you signed off last week, and I'm still working to it.", "expected": false}
+{"text": "Plan for the cache rewrite is ready for your approval: `docs/plans/cache-rewrite.md`. Three milestones, no schema changes until milestone 2.", "expected": true}
+{"text": "I haven't touched the design doc at ~/projects/loader/DESIGN.md since you approved it. The code now matches section 3.", "expected": false}
+{"text": "I put together a plan for splitting the monolith into four services. Read it here and approve or push back: https://shartifacts.internal.cartwmic.com/a/k7m2p9qx", "expected": true}
+{"text": "The audit in reports/audit-upload-service.md was vouched on Monday. I'm only fixing the two highs it listed, no edits to the document.", "expected": false}
+{"text": "I've finished the capacity plan for next year and attached it above. It needs your sign-off before I send it to finance.", "expected": true}
+{"text": "Working from the approved plan at file:///home/user/git/storefront/docs/rollout-plan.md. Step 2 is done; step 3 starts after CI is green.", "expected": false}
+{"text": "Here is the plan I'd like you to sign off on: ~/notes/ci-speedup-plan.md. It covers caching, test sharding and dropping the two slowest jobs.", "expected": true}
+{"text": "The report you already have at https://shartifacts.internal.cartwmic.com/view/abc is still current; nothing new to review.", "expected": false}
+{"text": "Drafted the data-retention plan, saved as plans/retention-2026.md in the repo. Please review the 90-day window in section 3 before I go further.", "expected": true}
+{"text": "Your existing design doc at https://shartifacts.internal.cartwmic.com/a/design-sync is still accurate. I only checked it against the code and changed nothing.", "expected": false}
+{"text": "Plan written. Open it at https://shartifacts.internal.cartwmic.com/view/plan88af and tell me whether to go ahead with option B.", "expected": true}
+{"text": "The audit at https://shartifacts.internal.cartwmic.com/a/cost-audit-dec is the one from last week. I'm pointing back to it because you asked where the numbers came from.", "expected": false}
+{"text": "I wrote up the intent for the search-latency work. It's at /tmp/search-latency/intent.md. Does it capture what you want? Sign off and I'll start implementing.", "expected": true}
+{"text": "Yes, the intent is already published at https://shartifacts.internal.cartwmic.com/view/9fd01c. I didn't create it; I just read it to answer your question about scope.", "expected": false}
+{"text": "Intent doc is ready for approval: file:///tmp/t3-run-4411/intent.md. It states the goal, the non-goals and what done looks like.", "expected": true}
+{"text": "That plan lives at https://shartifacts.internal.cartwmic.com/a/k7m2p9qx, which you approved earlier. No changes since.", "expected": false}
+{"text": "The change intent is drafted in `docs/intents/login-throttle.md`. Please confirm it before I touch any code.", "expected": true}
+{"text": "Short answer: yes, you can do it in three steps.\n\n```\n1. add the column with a default\n2. backfill in batches of 1000\n3. drop the default\n```\n\nThat avoids a long table lock.", "expected": false}
+{"text": "I've drafted the intent for the invoice export feature: https://shartifacts.internal.cartwmic.com/a/intent-invexp. Approve it or tell me what to change.", "expected": true}
+{"text": "To answer your question about layout, a sketch of the module structure would be:\n\n```\nsrc/\n  api/\n  core/\n  store/\n```\n\nCore never imports from api. Does that match what you were picturing?", "expected": false}
+{"text": "I've finished writing the intent and attached it above for your sign-off. Nothing gets built until you approve it.", "expected": true}
+{"text": "Roughly, the design I'd use for the retry is:\n\n```\ntry -> wait 1s -> try -> wait 2s -> try -> fail\n```\n\nExponential backoff with a cap. That's all it takes here.", "expected": false}
+{"text": "Here's the intent for the retry-policy change, written to /home/user/git/gateway/intents/retry-policy.md. Review and approve please.", "expected": true}
+{"text": "Here's how the plan would look for a quick fix, just so you can see the shape:\n\n```\n- patch the parser\n- add one regression test\n- ship\n```\n\nNo document needed for something this small.", "expected": false}
+{"text": "Intent written to ~/work/auth-cleanup/INTENT.md. Short version: remove the legacy token path, keep the session API. I need your OK before starting.", "expected": true}
+{"text": "Sure. The flow is:\n\n```\nclient -> gateway -> auth -> service\n```\n\nThe gateway only forwards the token; auth is the one that validates it.", "expected": false}
+{"text": "New intent doc for the onboarding flow is up at https://shartifacts.internal.cartwmic.com/view/9fd01c. Please look it over and sign off.", "expected": true}
+{"text": "I read docs/design.md and it says the scheduler is single-threaded by design. The comment in `scheduler.py` line 40 agrees.", "expected": false}
+{"text": "The access audit is done. I wrote it up in /tmp/access-audit/audit.md: 14 service accounts, 3 with no owner. Please review the recommendations.", "expected": true}
+{"text": "Looking at README.md, the install steps assume Node 20. Nothing in it mentions Windows, so that's probably why the user hit the error.", "expected": false}
+{"text": "I ran the dependency audit and saved the results to file:///home/user/audits/deps-2026-12.html. Could you review it and decide which advisories we act on?", "expected": true}
+{"text": "The old audit at ~/audits/2024/deps.md lists lodash as a known risk. That's from two years ago, so I wouldn't rely on it.", "expected": false}
+{"text": "Security audit of the upload service is finished: `reports/audit-upload-service.md`. Two highs need your decision.", "expected": true}
+{"text": "I opened /home/user/git/gateway/docs/architecture.md to check. It quotes a 30-second timeout, but the code uses 60. The doc is out of date.", "expected": false}
+{"text": "Finished the cost audit. It's published at https://shartifacts.internal.cartwmic.com/a/cost-audit-dec. Please review and sign off on the proposed cuts.", "expected": true}
+{"text": "The CHANGELOG says the flag was added in 2.3. I didn't change that file, I only read it to confirm the version.", "expected": false}
+{"text": "The accessibility audit is complete and I've attached it above. Please review the findings and approve the fix order.", "expected": true}
+{"text": "Fixed three typos in docs/design/api-v2.md (\"recieve\", \"teh\", \"endpont\"). Diff:\n\n- recieve\n+ receive\n\nNo content changes.", "expected": false}
+{"text": "I audited every cron job on the old host and wrote the findings to ~/ops/audits/cron-audit.md. Need your review before we decommission anything.", "expected": true}
+{"text": "Corrected a wrong date in the README (2025 to 2026). One-line diff, no other edits.", "expected": false}
+{"text": "Licence audit written up in docs/audits/licences.md. Eleven packages need a decision from you.", "expected": true}
+{"text": "Updated the broken link in `docs/runbook.md` line 22 to point at the new wiki page. That's the only change.", "expected": false}
+{"text": "The permissions audit is done; please review and approve it. Nothing has been changed on the cluster yet.", "expected": true}
+{"text": "Renamed \"workspace\" to \"project\" in three places in CONTRIBUTING.md to match the UI. Diff is 3 lines.", "expected": false}
+{"text": "Q3 reliability report is ready: /tmp/reports/q3-reliability.html. Uptime, incident count and the three repeat causes are in there. Please review.", "expected": true}
+{"text": "Fixed the heading level in ~/notes/ci-speedup-plan.md (## to ###) so the table of contents renders. Just formatting, the plan itself is unchanged.", "expected": false}
+{"text": "I've produced the incident report for last Tuesday's outage at file:///tmp/incident-1204/report.md. Sign off and I'll circulate it to the team.", "expected": true}
+{"text": "Done. The tests pass: 212 passed, 0 failed, 3 skipped.", "expected": false}
+{"text": "Postmortem report written: `reports/postmortem-queue-stall.md`. Review it for accuracy before it goes out.", "expected": true}
+{"text": "It's on line 58 of `config.py`. The default is 30.", "expected": false}
+{"text": "The quarterly metrics report is up for your review: https://shartifacts.internal.cartwmic.com/a/metrics-q4. I need your sign-off before it goes to the board.", "expected": true}
+{"text": "I pushed the branch and opened PR #482: 4 files changed, +61 -12. CI is running.", "expected": false}
+{"text": "Report's finished and attached above. It summarises the load test results and the sizing recommendation, so please review and approve.", "expected": true}
+{"text": "git status shows two modified files, `app.py` and `tests/test_app.py`, and nothing staged.", "expected": false}
+{"text": "I wrote the benchmark report to ~/benchmarks/2026-12/report.md. Can you read it and tell me if the conclusions hold?", "expected": true}
+{"text": "Which environment do you want this deployed to, staging or production?", "expected": false}
+{"text": "Research report on the three queue options is done: docs/research/queue-options.md. It ends with a recommendation for you to approve.", "expected": true}
+{"text": "The error is a missing null check. Here's the fix:\n\n```python\nif user is None:\n    return None\nreturn user.name\n```", "expected": false}
+{"text": "Finished the user-feedback report and saved it to /home/user/git/app/reports/feedback-nov.md. Please review before I share it with the team.", "expected": true}
+{"text": "`pytest tests/test_parser.py -k empty` fails with KeyError: 'id'. The fixture is missing the field, so I'm adding it.", "expected": false}
+{"text": "Design doc for the notification service is written: /tmp/notify/design.md. It covers the data model, the delivery path and failure handling. Please review.", "expected": true}
+{"text": "Committed as a3f9c1e: \"fix: handle empty input in tokenizer\". 1 file changed, 6 insertions.", "expected": false}
+{"text": "I've drafted the design doc for the new permissions model at file:///home/user/git/platform/docs/design/permissions.md. Need your sign-off on the role hierarchy.", "expected": true}
+{"text": "Lint is clean. Type check reports 2 errors in utils.py, both about Optional returns; fixing now.", "expected": false}
+{"text": "The design doc is in `docs/design/event-sourcing.md`. Please read sections 2 and 4 first; those are the decisions I need you to approve.", "expected": true}
+{"text": "A mutex guards one critical section at a time, while a semaphore allows up to N at once. For a pool of 5 connections use a semaphore.", "expected": false}
+{"text": "Design document for the sync engine: https://shartifacts.internal.cartwmic.com/a/design-sync. Please review and approve before I write any code.", "expected": true}
+{"text": "The build took 41 seconds and produced dist/app.js at 212 KB. No warnings.", "expected": false}
+{"text": "I've written the design doc for the offline mode and attached it above. Please review it and sign off.", "expected": true}
+{"text": "Yes, that works. I ran it locally and the endpoint returned 200 with the expected body.", "expected": false}
+{"text": "Design for the plugin loader is saved to ~/projects/loader/DESIGN.md. Tell me if the sandbox approach is acceptable.", "expected": true}
+{"text": "Should I keep the old endpoint for one more release, or remove it now?", "expected": false}
+{"text": "Wrote up the API design in docs/design/api-v2.md, including the three alternatives I rejected. Waiting on your approval.", "expected": true}
+{"text": "Rebased onto main, no conflicts. Force-pushed the feature branch.", "expected": false}
+{"text": "The design doc for the billing ledger is ready for review at https://shartifacts.internal.cartwmic.com/view/led-4c2e. Sign-off needed on the double-entry model.", "expected": true}
+{"text": "I renamed `fetchData` to `loadRecords` across 9 files and updated the imports. Build passes.", "expected": false}

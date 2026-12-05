@@ -194,7 +194,7 @@ class InboxTest(Base):
 class TokenTest(Base):
     def stub(self, first, second):
         """A 1Password stand-in: `first` for a plain read, `second` for `--refresh`; exit 69 when the value is `69`."""
-        return self.helper('log=%s/op-calls\necho "$*" >> $log\ncase "$*" in *--refresh*) v=%s;; *) v=%s;; esac\n[ "$v" = 69 ] && exit 69\n[ -z "$v" ] && exit 1\necho "$v"\n'
+        return self.helper('log=%s/op-calls\necho "$*" >> $log\ncase "$*" in *--refresh*) v=%s;; *) v=%s;; esac\n[ "$v" = 69 ] && exit 69\n[ -z "$v" ] && exit 66\necho "$v"\n'
                            % (self.e.dir, second, first))
 
     def calls(self):
@@ -211,8 +211,8 @@ class TokenTest(Base):
 
     def test_a_401_whose_refresh_read_fails_is_a_failure_never_a_skip(self):
         self.tasks([task("a", "A", "p1")])
-        # the plain read serves a cached (bad) token; the --refresh read finds nothing and exits 1, the exit code of an unset field
-        for refresh_exit in (1, 2, 69):
+        # the plain read serves a cached (bad) token; the --refresh read fails with any code (66 is the helper's "no such field": a token was held, so it is a failure too)
+        for refresh_exit in (1, 2, 66, 69, 75, 77):
             helper = self.helper('case "$*" in *--refresh*) exit %d;; *) echo tok-old;; esac\n' % refresh_exit)
             code, out, _ = self.sync(PLANE_SYNC_TICKTICK_TOKEN=None, PLANE_SYNC_OP_HELPER=helper)
             self.assertEqual(code, 1, "refresh exit %d: %s" % (refresh_exit, out))
@@ -221,14 +221,15 @@ class TokenTest(Base):
             self.assertEqual(last["error_class"], "secret-unavailable:TickTick")
         self.assertEqual(self.plane.writes(), [])
 
-    def test_a_1password_read_error_on_the_first_read_is_a_failure_and_only_exit_1_or_an_empty_env_token_is_a_skip(self):
+    def test_a_1password_read_error_on_the_first_read_is_a_failure_and_only_exit_66_or_an_empty_env_token_is_a_skip(self):
         self.tasks([task("a", "A", "p1")])
-        for status in (2, 3, 143):
+        # 1 (op answered nothing), 2 (usage), 69 (no service-account token), 75 (outage or timeout), 77 (credential refused), 137 and 143 (killed) all fail closed
+        for status in (1, 2, 3, 69, 75, 77, 137, 143):
             code, _, _ = self.sync(PLANE_SYNC_TICKTICK_TOKEN=None, PLANE_SYNC_OP_HELPER=self.helper("exit %d\n" % status))
             self.assertEqual((code, self.e.last()["outcome"], self.e.last()["error_class"]), (1, "failed", "secret-unavailable:TickTick"), status)
         code, _, _ = self.sync(PLANE_SYNC_TICKTICK_TOKEN=None)   # the helper does not exist: an OSError, not an unset field
         self.assertEqual((code, self.e.last()["outcome"], self.e.last()["error_class"]), (1, "failed", "secret-unavailable:TickTick"))
-        code, _, _ = self.sync(PLANE_SYNC_TICKTICK_TOKEN=None, PLANE_SYNC_OP_HELPER=self.helper("exit 1\n"))
+        code, _, _ = self.sync(PLANE_SYNC_TICKTICK_TOKEN=None, PLANE_SYNC_OP_HELPER=self.helper("exit 66\n"))   # the helper's "the field or item does not exist"
         self.assertEqual((code, self.e.last()["outcome"]), (0, "skipped-unconfigured"))
         self.assertEqual(self.plane.writes(), [])
 

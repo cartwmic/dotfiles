@@ -129,4 +129,4 @@ schedules:
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-03"
-    notes: "Deterministic GitHub, TickTick and knowledge-docs mirror into Plane (plane-sync.timer; no model call, read-only upstream; docs/plane-sync.md)."
+    notes: "Deterministic GitHub and TickTick mirror into Plane (plane-sync.timer; no model call, read-only upstream; docs/plane-sync.md)."
