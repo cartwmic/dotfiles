@@ -450,6 +450,32 @@ class PrOpen(unittest.TestCase):
                 self.assertEqual(self.posted.read_text(), "What changed.\n\n## Proven\n\n- EXPANDED\n")
                 self.assertFalse((self.dir / "srcs").exists())
 
+    def test_on_the_personal_profile_the_real_pr_record_keeps_the_source_and_a_later_edit_takes_the_claims_form(self):
+        """pr-record now answers `path` and `src-path` on personal with no coordinator checkout, so create keeps body.src.md and the edit that follows
+        takes the claims form (the source exists). The real pr-record runs here, not the stand-in."""
+        real = ROOT / "dot_local/bin/executable_pr-record"
+        (self.bin / "pr-record").write_text('#!/bin/sh\nexec sh %s "$@"\n' % real)
+        (self.bin / "pr-record").chmod(0o755)
+        (self.bin / "agent-refuse").symlink_to(ROOT / "dot_local/bin/executable_agent-refuse")
+        hooks = self.dir / ".local/share/agent-harness/hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "profile").write_text("personal\n")
+        traces = self.dir / "traces"
+        env = {"AGENT_TRACES_DIR": str(traces) + "/", "AGENT_HARNESS_GUARD_LOG": str(self.dir / "guard.jsonl")}
+        self.body.write_text(self.SOURCE)
+        created = self.run_open("--title", "T", "--body-file", str(self.body), extra_env=env)
+        self.assertEqual(created.returncode, 0, created.stderr)
+        source = traces / "emitted/review/scratch#42/body.src.md"
+        self.assertEqual(source.read_text(), self.SOURCE)
+        self.assertNotIn("no description source was kept", created.stderr)
+        self.log.unlink()
+        edited = self.run_open("--edit", "42", "--body-file", str(self.body),
+                               extra_env=dict(env, FAKE_PR_INFO="open false cafef00dcafef00dcafef00dcafef00dcafef00d"))
+        self.assertEqual(edited.returncode, 0, edited.stderr)
+        check = [c for c in self.calls() if c.startswith("pr-body-check")][0]
+        self.assertIn("[--claims-out]", check)
+        self.assertIn("[--head] [cafef00dcafef00dcafef00dcafef00dcafef00d]", check)
+
     def test_edit_of_a_pr_that_has_a_source_uses_the_claims_form_at_the_prs_head(self):
         self.src_file(7).parent.mkdir(parents=True)
         self.src_file(7).write_text("the earlier source\n")
