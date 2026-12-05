@@ -4,6 +4,11 @@
 # nothing and every other hook, and any text before the first `[[hooks]]`, is kept as written. Vibe's hook API (hooks.toml, pre_tool and pre_agent, the `decision` / `additional_context` answers) is documented in the
 # installed package, vibe/plugins/builtins/vibe/skills/vibe/SKILL.md ("Hooks"). The commands run ~/.local/share/agent-harness/hooks/comment_sync_adapter.py (docs/gate-coverage.md).
 set -eu
+# No python3 (the first apply of a fresh pod has none on its PATH): the file is passed through as it is, with a warning, and the next apply installs the hooks.
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "[modify_hooks.toml] WARN: python3 not found; the comment-sync hooks were not added to ~/.vibe/hooks.toml (the next apply adds them)" >&2
+  exec cat
+fi
 exec python3 -I -c '
 import re
 import sys

@@ -6,8 +6,11 @@ that a second run changes nothing, that a stale entry of ours is replaced, that 
 
     python3 tests/comment-sync/test_vibe_hooks.py -v
 """
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -35,6 +38,17 @@ def hooks(text):
 
 
 class VibeHooks(unittest.TestCase):
+    def test_with_no_python3_the_file_is_passed_through_with_a_warning(self):
+        """A fresh pod's first apply has no python3 on its PATH: the modify script must not fail the apply (exit 127 did, in tests/container-mode)."""
+        bare = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, bare, True)
+        for tool in ("sh", "cat"):
+            (bare / tool).symlink_to(shutil.which(tool))
+        done = subprocess.run([shutil.which("sh"), str(SCRIPT)], input=FOREIGN, capture_output=True, text=True, timeout=30, env={"PATH": str(bare)})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, FOREIGN)
+        self.assertIn("python3 not found", done.stderr)
+
     def test_a_missing_file_gets_the_two_hooks_with_the_adapter_commands(self):
         got = hooks(run(""))
         self.assertEqual([h["name"] for h in got], NAMES)
