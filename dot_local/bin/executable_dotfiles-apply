@@ -61,7 +61,7 @@ INSTALL_STEP = ".install-password-manager.sh"
 SHA = re.compile(r"[0-9a-fA-F]{7,40}")
 CURATED_LINE = re.compile(r"CURATED\s.*; commit (?P<commit>[0-9a-f]{40})$")
 REFUSED_PR = re.compile(r"\bPR #(\d+)\b")
-MEASURES = os.environ.get("MAIN_BATCH_MEASURES") or os.path.expanduser("~/.local/share/coordinator/workstreams/setup-design-sweep/fast-tests/m30/measures.jsonl")   # the file main-batch-run writes
+OLD_MEASURES = "~/.local/share/coordinator/workstreams/setup-design-sweep/fast-tests/m30/measures.jsonl"   # the file main-batch-run wrote before the personal profile left the coordinator
 GATE_LINE = re.compile(r"GREEN\s+(?P<run>.+?) passed on \S+, which contains \S+; commit (?P<commit>[0-9a-f]{40})")
 CALLER_VARIABLES = (("t3", "T3CODE_THREAD_ID"), ("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_CODE_SESSION_ID"))
 
@@ -307,6 +307,29 @@ def apply(args, record, home, source):
     return 0
 
 
+def is_personal():
+    """The personal profile: AGENT_HARNESS_PROFILE, else the file ~/.local/share/agent-harness/hooks/profile (chezmoi renders it). A missing file or another value is not personal. main-batch-run reads it the same way."""
+    given = os.environ.get("AGENT_HARNESS_PROFILE", "").strip()
+    if not given:
+        try:
+            with open(os.path.expanduser("~/.local/share/agent-harness/hooks/profile"), encoding="utf-8") as handle:
+                given = handle.read().strip()
+        except (OSError, ValueError):
+            given = ""
+    return given == "personal"
+
+
+def measures_path():
+    """The file main-batch-run writes, by its rule: MAIN_BATCH_MEASURES (not empty), else the personal profile's file under the state folder, else the old coordinator workstream file. Read at the
+    time of the write (a module constant could not see the test's environment)."""
+    given = os.environ.get("MAIN_BATCH_MEASURES")
+    if given:
+        return os.path.expanduser(given)
+    if is_personal():
+        return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "main-batch-run", "measures.jsonl")
+    return os.path.expanduser(OLD_MEASURES)
+
+
 def write_measure(record):
     """The curated route leaves a row in the measures file main-batch-run writes: an apply that relied on kgate receipts (`curated` true: the pull requests and
     the receipts), or a refusal that named a pull request with none (`curated` false, `refused_pr`). Nothing is written when the route was not taken. A failure is said, not fatal."""
@@ -316,9 +339,10 @@ def write_measure(record):
     row = {"ts": record["ts"], "what": "curated apply", "repo": "cartwmic/dotfiles", "head": record.get("commit"), "asked": record.get("asked"),
            "result": record["outcome"], "curated": used is not None and record["outcome"] == "applied", "prs": [p["pr"] for p in used or []], "receipts": used or [],
            "refused_pr": refused, "caller": record.get("caller")}
+    path = measures_path()
     try:
-        os.makedirs(os.path.dirname(MEASURES), exist_ok=True)
-        with open(MEASURES, "a") as handle:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as handle:
             handle.write(json.dumps(row, sort_keys=True) + "\n")
     except OSError as error:
         print("dotfiles-apply: could not write the measures row: %s" % error)

@@ -756,7 +756,7 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
   this wait is not the length of the suite. A merge onto a main that moved has another tree and gets the full run.
   **While automatic CI is off** (`ci.yml` runs by hand only), nothing runs on main by itself, and nothing starts a run after a merge: no merger, no merge tool and no pin bump does
   (the owner: "disable these runs to not waste compute"). A whole-suite run of main is on demand only: `main-batch-run dotfiles [--prs N,N]` starts `ci.yml` on main by hand, waits, and appends a line for every outcome
-  (a refused start, no run, a timeout, a red and a green included) to the measures file, `.../setup-design-sweep/fast-tests/m30/measures.jsonl`. No gate requires it.
+  (a refused start, no run, a timeout, a red and a green included) to the measures file (`MAIN_BATCH_MEASURES`, else on the personal profile `~/.local/state/main-batch-run/measures.jsonl`, else the old coordinator file `.../setup-design-sweep/fast-tests/m30/measures.jsonl`; `dotfiles-apply` writes its curated-apply rows to the same file). No gate requires it.
   `dotfiles-apply` deploys the newest main commit that has a green run, a manual run included (`ci-main-status --tip dotfiles --contains` reads `push` and `workflow_dispatch` runs).
   When no green run contains the merge it says `untested`, then tries the curated route below, and refuses naming the pull request that has no receipt.
   The change-course number is read from the measures file: a main red found later, by a run started on demand, that a merged pull request's curated set missed, more than twice in the

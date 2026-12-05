@@ -73,6 +73,40 @@ class MainBatchRun(unittest.TestCase):
     def results(self):
         return [r for r in self.rows() if r["what"] == "batched main run"]
 
+    OLD_MEASURES = ".local/share/coordinator/workstreams/setup-design-sweep/fast-tests/m30/measures.jsonl"
+    NEW_MEASURES = ".local/state/main-batch-run/measures.jsonl"
+
+    def go_without_a_named_file(self, profile_file=None, **extra):
+        """A run with MAIN_BATCH_MEASURES unset, in a scratch HOME, and no AGENT_HARNESS_PROFILE: the profile is the file there, or none."""
+        home = Path(self.tmp.name) / "home"
+        if profile_file is not None:
+            (home / ".local/share/agent-harness/hooks").mkdir(parents=True, exist_ok=True)
+            (home / ".local/share/agent-harness/hooks/profile").write_text(profile_file)
+        env = {k: v for k, v in os.environ.items() if k not in ("MAIN_BATCH_MEASURES", "AGENT_HARNESS_PROFILE", "XDG_STATE_HOME")}
+        env.update(HOME=str(home), PATH="%s:%s" % (Path(self.tmp.name) / "bin", os.environ["PATH"]), FAKE_GH_STATE=str(self.state), FAKE_GH_CALLS=str(self.calls), **extra)
+        done = subprocess.run([sys.executable, str(SCRIPT), "dotfiles", "--find-tries", "2", "--find-wait", "0"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return home
+
+    def test_the_personal_profile_writes_under_the_state_folder_not_the_coordinators_workstream(self):
+        home = self.go_without_a_named_file("personal\n")
+        self.assertEqual([json.loads(l)["result"] for l in (home / self.NEW_MEASURES).read_text().splitlines()], ["started", "success"])
+        self.assertFalse((home / self.OLD_MEASURES).exists())
+
+    def test_with_no_profile_file_or_the_work_profile_the_old_file_is_the_default(self):
+        for profile_file in (None, "axon-work-computer\n"):
+            with self.subTest(profile_file=profile_file):
+                shutil.rmtree(Path(self.tmp.name) / "home", ignore_errors=True)
+                self.set()  # the stand-in gh keeps the run it started in its state file
+                home = self.go_without_a_named_file(profile_file)
+                self.assertTrue((home / self.OLD_MEASURES).exists())
+                self.assertFalse((home / self.NEW_MEASURES).exists())
+
+    def test_an_empty_measures_name_falls_back_to_the_default_and_the_xdg_state_folder_is_honoured(self):
+        home = self.go_without_a_named_file("personal\n", MAIN_BATCH_MEASURES="", XDG_STATE_HOME=str(Path(self.tmp.name) / "xdg"))
+        self.assertTrue((Path(self.tmp.name) / "xdg/main-batch-run/measures.jsonl").exists())
+        self.assertFalse((home / self.NEW_MEASURES).exists())
+
     def test_a_green_batched_run_starts_on_main_and_leaves_a_started_line_and_one_result_line(self):
         r = self.go("dotfiles", "--prs", "1249,1252")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

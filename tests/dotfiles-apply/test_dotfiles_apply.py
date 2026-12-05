@@ -205,6 +205,41 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual((row["curated"], row["result"], row["head"], row["prs"]), (True, "applied", head, [11, 12]))
         self.assertEqual(row["receipts"][0]["receipts"], [{"cmd": "npm test", "job": "kgate-1"}])   # what it relied on
 
+    OLD_MEASURES = ".local/share/coordinator/workstreams/setup-design-sweep/fast-tests/m30/measures.jsonl"
+    NEW_MEASURES = ".local/state/main-batch-run/measures.jsonl"
+
+    def refused_curated_apply(self, **env):
+        """A curated refusal, which leaves one measures row, with MAIN_BATCH_MEASURES left out of the environment (the setUp names one)."""
+        change, head = self.merged_past_green()
+        self.curated.write_text(self.CURATED_NO)
+        self.env.pop("MAIN_BATCH_MEASURES")
+        self.env.pop("AGENT_HARNESS_PROFILE", None)
+        self.assertEqual(self.apply("--contains", change, "--whole-commit", **env).returncode, 1)
+
+    def test_with_no_measures_file_named_the_personal_profile_writes_under_the_state_folder(self):
+        hooks = self.home / ".local/share/agent-harness/hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "profile").write_text("personal\n")
+        self.refused_curated_apply()
+        self.assertTrue((self.home / self.NEW_MEASURES).exists())
+        self.assertFalse((self.home / self.OLD_MEASURES).exists(), "the coordinator's workstream file was written")
+        self.assertEqual(json.loads((self.home / self.NEW_MEASURES).read_text().splitlines()[-1])["refused_pr"], 12)
+
+    def test_an_empty_measures_name_falls_back_and_a_named_file_wins(self):
+        hooks = self.home / ".local/share/agent-harness/hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "profile").write_text("personal\n")
+        self.refused_curated_apply(MAIN_BATCH_MEASURES="")
+        self.assertTrue((self.home / self.NEW_MEASURES).exists())
+        (self.home / self.NEW_MEASURES).unlink()
+        self.apply("--contains", self.base, "--whole-commit", MAIN_BATCH_MEASURES=str(self.measures))  # a green run already contains it: no curated row
+        self.assertFalse((self.home / self.NEW_MEASURES).exists())
+
+    def test_with_no_profile_file_the_old_coordinator_file_is_the_default(self):
+        self.refused_curated_apply()
+        self.assertTrue((self.home / self.OLD_MEASURES).exists())
+        self.assertFalse((self.home / self.NEW_MEASURES).exists())
+
     def test_a_pull_request_with_no_green_receipt_refuses_names_it_and_keeps_today_s_message(self):
         change, head = self.merged_past_green()
         self.curated.write_text(self.CURATED_NO)
