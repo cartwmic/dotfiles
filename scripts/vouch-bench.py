@@ -8,7 +8,8 @@
     vouch-bench.py report BATCH [--shadow] [--root DIR]        the gate: pass rate within 2 rounds and median runtime, joined to vouch.jsonl
 
 Corpus: a JSON list of {"name", "source", "project", "instructions", "contextPaths"}; `source` must be the writer's first-submission bytes
-(a run's `outDir/r1/<file>`), never a version that already passed. A fresh directory per document means an earlier `.vouch` record cannot
+(a run's `outDir/r1/<file>`), never a version that already passed. `project` must be a T3 project ID, not a name or a path ("chezmoi" and "dotfiles" both
+failed with "Project ... was not found" and paused the run at its first reader; the dotfiles project's ID is in `t3 project list`). A fresh directory per document means an earlier `.vouch` record cannot
 decide a result. `run` starts `t3 workflow start vouch` with level sign-off, maxRounds 2 and fast true, so "passes within 2 rounds" is the
 runtime's own stop condition. `shadow-stage` (after a batch) copies the FINAL bytes of each fast-passed document into batch BATCH-shadow, and `run BATCH-shadow --shadow`
 runs them with fast false and maxRounds 1 (named vouch-bench-BATCH-sNN): three full readers on the exact bytes that passed. `shadow_not_passed_rate` is the share of fast passes that the shadow run does not pass. It is an UPPER BOUND on escapes, not the escape rate: the shadow readers use the original

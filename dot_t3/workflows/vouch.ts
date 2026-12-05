@@ -11,7 +11,14 @@
 //      * a check whose reader wrote no verdict in a round is read whole in the next one, never on a diff against a base nobody read for it;
 //      * a diff that is big (over 60 changed lines, or over half of a base of 20+ lines) or cannot be made falls back to a full read;
 //      * the repairer's brief names only the failed or lacking checks' reports;
-//      * one `build-context-r1` step copies the context paths once, and each round gets a line-numbered copy, so no reader re-derives them.
+//      * one `build-context-r1` step copies the context paths once, and each round gets a line-numbered copy, so no reader re-derives them;
+//      * (dotfiles#1324 gate, step 1.2) OPT IN, `split: true` (default off: one live run showed no gain, see below): a full read of a file of 80 lines or more splits `precision` and `facts`
+//        into two readers each, by line range, run in parallel with `recall`. Measured once, on the 25 KB smoke document (2026-12-05): facts 7.4 and 9.5 min, recall 7.6, precision 11.2 and 20+
+//        (that reader hit the 20 minute agent limit and paused the run), against 13.8 min for the slowest unsplit reader before. The slow reader is the one that opens live evidence, and it stays slow
+//        when halved. Each part reader checks the claims on its own lines and may open the rest of the file; code merges the two verdicts into the one
+//        verdict file `vouch run` reads, and the check passes only when BOTH parts PASS and wrote a verdict on these bytes. A part with no verdict leaves the check lacking, never passed;
+//      * the repairer's brief is surgical: change only the words a repair names, add no new claim or live-state fact, leave the `Live state read at:` line alone
+//        (the smoke run's repair added new, wrong live-state claims that the next round then failed).
 //    DEVIATION from references/checks.md ("Round 2 ... the three read the whole repaired report again"): that file is unchanged and the profile without this workflow still follows it; `fast: false` restores it.
 //    Never weakened by `fast`: `vouch run` is called for every check against the final bytes, and the pass is `vouch verify` exit 0 with the words of a pass at the level asked.
 //  - every shell step (`vouch add|run|verify`, the diff, the copies) runs in code. An agent never records a verdict and never says "pass":
@@ -72,6 +79,13 @@ const SNAPSHOT_POLICY =
 const CONTEXT_FILE_CAP = 40_000;
 const CONTEXT_TOTAL_CAP = 200_000;
 const FULL_FALLBACK_LINES = 60;
+const SPLIT_MIN_LINES = 80; // a full read of a file this long splits the checks below into SPLIT_PARTS readers by line range
+const SPLIT_CHECKS = ["precision", "facts"]; // recall judges the whole file against the request, so it is never split
+const SURGICAL_REPAIR =
+  "Surgical repair (this run is fast): change only the words each repair names. Add no new claim, number, name, PR, time or live-state fact that a report does not give you, " +
+  "and do not re-read live state to improve the file. A file's `Live state read at:` line stays as it is, and an event after that time is drift: leave it out. " +
+  "When a repair says a claim does not stand and gives no replacement words, delete or soften that claim; do not write a new one. " +
+  "Do not rewrite, reorder or tidy anything a repair does not name: keep the diff as small as the repairs allow. If two repairs conflict, apply the earlier one and say so in your reply.";
 
 // Why a context path is not copied: a key, a secret file or .git must not be opened; a name that only looks secret may be real evidence.
 function refusedContext(p: string): string {
@@ -144,6 +158,65 @@ function readerName(slug: string, round: number, tag: string): string {
   return `vouch-reader-${slug}-r${round}-${tag}`;
 }
 
+const PART_IDS = ["a", "b"];
+
+// The verdict file of a check, or of one part of a split check (`VERDICT-facts-a-<file>.md`). The merged file keeps the unsplit name, so `vouch run` reads one path either way.
+function verdictPath(roundDir: string, base: string, check: string, part?: string): string {
+  return path.join(roundDir, part ? `VERDICT-${check}-${part}-${base}.md` : `VERDICT-${check}-${base}.md`);
+}
+
+// The reports a check's readers wrote this round: one, or one per part.
+function reportPaths(roundDir: string, check: string, round: number): string[] {
+  return [`${check}-r${round}.md`, ...PART_IDS.map((p) => `${check}-${p}-r${round}.md`)].map((n) => path.join(roundDir, "checks", n)).filter((f) => fs.existsSync(f));
+}
+
+// Splits the lines 1..n into PART_IDS.length contiguous ranges.
+function lineRanges(n: number): { part: string; from: number; to: number }[] {
+  const size = Math.ceil(n / PART_IDS.length);
+  return PART_IDS.map((part, i) => ({ part, from: i * size + 1, to: Math.min(n, (i + 1) * size) })).filter((r) => r.from <= r.to);
+}
+
+function verdictHead(text: string): Record<string, string> {
+  const head: Record<string, string> = {};
+  for (const line of text.split("\n").slice(0, 12)) {
+    const m = /^(check|file-sha256|reader|verdict):\s*(\S.*?)\s*$/.exec(line);
+    if (m && !(m[1] in head)) head[m[1]] = m[2];
+  }
+  return head;
+}
+
+// Merges the part verdicts of one split check into the one verdict file `vouch run` reads. It PASSes only when every part exists, names the check, a reader other than the
+// writer, these exact bytes, and PASS. Any other part leaves a FAIL in the merged file, and a missing part writes no file at all (the check is then lacking, never passed).
+// Returns "" when no merged file was written, else the merged verdict.
+function mergeParts(roundDir: string, base: string, check: string, parts: string[], fileSha: string, writer: string): string {
+  const texts: string[] = [];
+  for (const part of parts) {
+    const f = verdictPath(roundDir, base, check, part);
+    if (!fs.existsSync(f)) return "";
+    texts.push(fs.readFileSync(f, "utf8"));
+  }
+  const heads = texts.map(verdictHead);
+  const problems: string[] = [];
+  heads.forEach((h, i) => {
+    const who = `part ${parts[i]}`;
+    if (h.check !== check) problems.push(`${who} is for check ${JSON.stringify(h.check)}`);
+    else if (h["file-sha256"] !== fileSha) problems.push(`${who} read other bytes`);
+    else if (!h.reader || h.reader.trim().toLowerCase() === writer.trim().toLowerCase()) problems.push(`${who} names no reader or the file's writer`);
+    else if (h.verdict !== "PASS") problems.push(`${who} says ${h.verdict ?? "nothing"}`);
+  });
+  const verdict = problems.length === 0 ? "PASS" : "FAIL";
+  const wrong = heads.find((h) => h["file-sha256"] !== fileSha);
+  const readers = heads.map((h) => h.reader || "unnamed").join(" + ");
+  const body = texts.map((t, i) => `--- part ${parts[i]} ---\n${t.split("\n").slice(4).join("\n").trim()}`).join("\n\n");
+  fs.writeFileSync(
+    verdictPath(roundDir, base, check),
+    `check: ${check}\nfile-sha256: ${wrong ? wrong["file-sha256"] ?? "missing" : fileSha}\nreader: ${readers}\nverdict: ${verdict}\n\n` +
+      `Merged by the workflow from ${parts.length} part readers (${problems.length ? problems.join("; ") : "every part PASS"}).\n\n${body}\n`,
+    "utf8",
+  );
+  return verdict;
+}
+
 function markStageStart(stepName: string) {
   return step(
     stepName,
@@ -173,6 +246,7 @@ workflow(
       oneReaderMaxLines: Schema.optionalKey(Schema.Number),
       parallel: Schema.optionalKey(Schema.Boolean),
       fast: Schema.optionalKey(Schema.Boolean),
+      split: Schema.optionalKey(Schema.Boolean),
       verdictScript: Schema.optionalKey(Schema.String),
     }),
     returns: Schema.Struct({
@@ -200,6 +274,7 @@ workflow(
     oneReaderMaxLines?: number;
     parallel?: boolean;
     fast?: boolean;
+    split?: boolean;
     verdictScript?: string;
   }) {
     const level = payload.level || "sign-off";
@@ -345,8 +420,12 @@ workflow(
           fs.mkdirSync(path.join(roundDir, "checks"), { recursive: true });
           // Clear any stale verdict or report files from a prior run in a reused outDir so readers must produce fresh files.
           for (const c of checksForLevel) {
-            fs.rmSync(path.join(roundDir, `VERDICT-${c}-${base}.md`), { force: true });
+            fs.rmSync(verdictPath(roundDir, base, c), { force: true });
             fs.rmSync(path.join(roundDir, "checks", `${c}-r${rd}.md`), { force: true });
+            for (const part of PART_IDS) {
+              fs.rmSync(verdictPath(roundDir, base, c, part), { force: true });
+              fs.rmSync(path.join(roundDir, "checks", `${c}-${part}-r${rd}.md`), { force: true });
+            }
           }
           fs.copyFileSync(file, path.join(roundDir, base));
           const sha = sha256(file);
@@ -379,34 +458,49 @@ workflow(
           }
           // A check that wrote no verdict last round was never read for: it must not take a diff on trust of a base nobody read for it, so it reads the whole file (a reader of its own).
           const fullChecks = fast && readPath !== "full" ? checksForLevel.filter((c) => prevLacking.includes(c)) : [];
-          const readers =
+          type Reader = { tag: string; name: string; checks: string[]; full: boolean; part?: string; from?: number; to?: number; total?: number };
+          // (fast, `split` not false) a full read of a long file: precision and facts are each read by one reader per line range, in parallel, so no reader holds all the claims
+          const totalLines = fast && payload.split === true ? fs.readFileSync(file, "utf8").replace(/\n$/, "").split("\n").length : 0;
+          const readers: Reader[] =
             readPath === "diff-one" && checksForLevel.length > 1 && fullChecks.length === 0
               ? [{ tag: "all", name: readerName(slug, rd, "all"), checks: checksForLevel, full: false }]
-              : checksForLevel.map((c) => ({ tag: c, name: readerName(slug, rd, c), checks: [c], full: readPath === "full" || fullChecks.includes(c) }));
+              : checksForLevel.flatMap((c): Reader[] => {
+                  const full = readPath === "full" || fullChecks.includes(c);
+                  if (full && totalLines >= SPLIT_MIN_LINES && SPLIT_CHECKS.includes(c)) {
+                    return lineRanges(totalLines).map((r) => ({ tag: `${c}-${r.part}`, name: readerName(slug, rd, `${c}-${r.part}`), checks: [c], full, part: r.part, from: r.from, to: r.to, total: totalLines }));
+                  }
+                  return [{ tag: c, name: readerName(slug, rd, c), checks: [c], full }];
+                });
           return { sha, path: readPath, roundDir, diffPath, changed, numberedPath, readersJson: JSON.stringify(readers) };
         }),
       );
-      const readers = JSON.parse(prep.readersJson) as { tag: string; name: string; checks: string[]; full: boolean }[];
+      type ReaderPlan = { tag: string; name: string; checks: string[]; full: boolean; part?: string; from?: number; to?: number; total?: number };
+      const readers = JSON.parse(prep.readersJson) as ReaderPlan[];
       // State lives outside the steps, set from what they returned, so a replay that skips a step body still has it.
       if (prep.path === "full") fullBase = path.join(prep.roundDir, base);
       lastSha = prep.sha;
 
       // 3. The readers: fresh Haiku builder-seat agents (`builder_small`), in parallel when `parallel` is not false.
-      const readEffect = (r: { tag: string; name: string; checks: string[]; full: boolean }) =>
+      const readEffect = (r: ReaderPlan) =>
         Effect.gen(function* () {
           const t0 = yield* markStageStart(`mark-r${rd}-${r.tag}-start`);
           const isDiff = prep.path !== "full" && !r.full; // a reader whose check lacked a verdict last round reads the whole file even in a diff round
+          const partScope = r.part
+            ? ` You hold lines ${r.from} to ${r.to} of ${r.total} (the numbered copy gives the line numbers); another reader holds the rest. Judge only the statements, claims and particulars on your lines, ` +
+              `but read the whole file for context and open any line that a claim of yours cites or depends on. A total, count or numbered list is yours when the line that states it is in your range. ` +
+              `Your verdict covers your lines only; the workflow merges it with the other reader's, and the check passes only when both pass.`
+            : "";
           const scope =
             !isDiff
-              ? `Read the whole file.`
+              ? `Read the whole file.${partScope}`
               : `Read only the change: ${prep.diffPath} is the diff (${prep.changed} changed lines) between the last version every reader read whole (${fullBase}) and the file now, ` +
                 `plus the rows and files that change touches. The rest of the file was read whole by earlier readers.`;
           const meaning = (c: string) => (fast && isDiff ? DIFF_CHECK_MEANING[c] : CHECK_MEANING[c]);
           const perCheck = r.checks
             .map(
               (c) =>
-                `- ${c}: ${meaning(c)}\n  Report: ${path.join(prep.roundDir, "checks", `${c}-r${rd}.md`)} (what you did, then "Repairs": a numbered list, most serious first, each with the exact words to change and the evidence)\n` +
-                `  Verdict file for ${c}: ${path.join(prep.roundDir, `VERDICT-${c}-${base}.md`)}`,
+                `- ${c}: ${meaning(c)}\n  Report: ${path.join(prep.roundDir, "checks", r.part ? `${c}-${r.part}-r${rd}.md` : `${c}-r${rd}.md`)} (what you did, then "Repairs": a numbered list, most serious first, each with the exact words to change and the evidence)\n` +
+                `  Verdict file for ${c}: ${verdictPath(prep.roundDir, base, c, r.part)}`,
             )
             .join("\n");
           const prevBlock =
@@ -477,11 +571,22 @@ workflow(
           }),
         },
         Effect.gen(function* () {
-          let verdicts = 0;
+          // One run of `vouch run` per check: a split check's part verdicts are merged first (in code), then recorded once under the check's own reader name.
+          const runs: { c: string; by: string }[] = [];
           for (const r of readers) {
-            for (const c of r.checks) {
-              if (fs.existsSync(path.join(prep.roundDir, `VERDICT-${c}-${base}.md`))) verdicts += 1;
+            if (r.part) {
+              const c = r.checks[0];
+              if (!runs.some((x) => x.c === c)) {
+                mergeParts(prep.roundDir, base, c, readers.filter((x) => x.part && x.checks[0] === c).map((x) => x.part as string), prep.sha, payload.writer);
+                runs.push({ c, by: readerName(slug, rd, c) });
+              }
+            } else {
+              for (const c of r.checks) runs.push({ c, by: r.name });
             }
+          }
+          let verdicts = 0;
+          for (const { c } of runs) {
+            if (fs.existsSync(verdictPath(prep.roundDir, base, c))) verdicts += 1;
           }
           if (verdicts === 0) {
             return { verdicts: 0, verifyExit: -1, atLevel: false, detail: "no reader wrote a verdict file", failedJson: "[]", lackingJson: JSON.stringify(checksForLevel) };
@@ -490,20 +595,18 @@ workflow(
           // A check with no verdict file is not run: it is lacking, and nothing can pass for it.
           const failedRun: string[] = [];
           const lackingRun: string[] = [];
-          for (const r of readers) {
-            for (const c of r.checks) {
-              const verdictFile = path.join(prep.roundDir, `VERDICT-${c}-${base}.md`);
-              if (!fs.existsSync(verdictFile)) {
-                lackingRun.push(c);
-                continue;
-              }
-              const ran = sh(vouchBin(), [
-                "run", c, file, "--by", r.name, "--",
-                "python3", "-I", verdictScript, c, "{file}", verdictFile, "--writer", payload.writer.trim(),
-              ]);
-              const said = new RegExp(`: ${c} (passed|failed) \\(command exited (\\d+)`).exec(ran.out);
-              if (ran.code !== 0 || !said || said[1] !== "passed") failedRun.push(c);
+          for (const { c, by } of runs) {
+            const verdictFile = verdictPath(prep.roundDir, base, c);
+            if (!fs.existsSync(verdictFile)) {
+              lackingRun.push(c);
+              continue;
             }
+            const ran = sh(vouchBin(), [
+              "run", c, file, "--by", by, "--",
+              "python3", "-I", verdictScript, c, "{file}", verdictFile, "--writer", payload.writer.trim(),
+            ]);
+            const said = new RegExp(`: ${c} (passed|failed) \\(command exited (\\d+)`).exec(ran.out);
+            if (ran.code !== 0 || !said || said[1] !== "passed") failedRun.push(c);
           }
           const v = sh(vouchBin(), ["verify", file]);
           const seen = parseVerify(v.out); // the same records the pass is decided on
@@ -522,11 +625,12 @@ workflow(
           const wall = Date.now() - roundMark.startedAtMs;
           let driftNoted = 0; // headings "Drift (not repairs)" in this round's reports: drift is never silently dropped
           for (const c of checksForLevel) {
-            try {
-              const text = fs.readFileSync(path.join(prep.roundDir, "checks", `${c}-r${rd}.md`), "utf8");
-              driftNoted += (text.match(/^#+\s*Drift \(not repairs\)/gim) || []).length;
-            } catch {
-              // no report: nothing to count
+            for (const report of reportPaths(prep.roundDir, c, rd)) {
+              try {
+                driftNoted += (fs.readFileSync(report, "utf8").match(/^#+\s*Drift \(not repairs\)/gim) || []).length;
+              } catch {
+                // no report: nothing to count
+              }
             }
           }
           const summed = readerMs.reduce((a, b) => a + b, 0);
@@ -536,6 +640,7 @@ workflow(
             fast,
             drift_noted: driftNoted,
             readers: readers.length,
+            split_parts: readers.filter((r) => r.part).length,
             parallel: wantParallel,
             summed_reader_ms: summed,
             speedup: wall > 0 && summed > 0 ? Math.round((summed / wall) * 100) / 100 : null,
@@ -573,17 +678,17 @@ workflow(
       const repairMark = yield* markStageStart(`mark-r${rd}-repair-start`);
       const failedChecks = JSON.parse(rec.failedJson) as string[];
       const lackingChecks = JSON.parse(rec.lackingJson) as string[];
-      const reportOf = (c: string) => path.join(prep.roundDir, "checks", `${c}-r${rd}.md`);
+      const reportsOf = (c: string) => reportPaths(prep.roundDir, c, rd);
       const listed = (fast ? [...failedChecks, ...lackingChecks] : []).map((c) =>
         failedChecks.includes(c)
-          ? fs.existsSync(reportOf(c))
-            ? `- ${c} failed: apply the "Repairs" list of ${reportOf(c)}`
-            : `- ${c} failed and its reader left no report: read ${path.join(prep.roundDir, `VERDICT-${c}-${base}.md`)} and fix what it says`
-          : fs.existsSync(reportOf(c))
-            ? `- ${c} has no verdict: apply the "Repairs" list of ${reportOf(c)}`
+          ? reportsOf(c).length
+            ? `- ${c} failed: apply the "Repairs" list of ${reportsOf(c).join(" and ")}`
+            : `- ${c} failed and its reader left no report: read ${verdictPath(prep.roundDir, base, c)} and fix what it says`
+          : reportsOf(c).length
+            ? `- ${c} has no verdict: apply the "Repairs" list of ${reportsOf(c).join(" and ")}`
             : `- ${c} has no verdict and no report: nothing to apply for it`,
       );
-      prevReports = fast ? [...failedChecks, ...lackingChecks].map(reportOf).filter((f) => fs.existsSync(f)) : [];
+      prevReports = fast ? [...failedChecks, ...lackingChecks].flatMap(reportsOf) : [];
       prevLacking = fast ? lackingChecks : [];
       const repairInput = fast && listed.length
         ? `File: ${file}\nOnly these checks need a repair (each report ends with a numbered "Repairs" list, most serious first); the other checks passed and need nothing:\n${listed.join("\n")}\nWhere it stands: ${rec.detail}\n\n`
@@ -599,6 +704,7 @@ workflow(
           repairInput +
           `Apply the repairs of every check that failed or is lacking, to ${file} in place, and nothing else. Name which finding each change fixes in your reply. ` +
           `Do not write verdict files or run vouch: the workflow records the new bytes and fresh readers check them.` +
+          (fast ? `\n\n${SURGICAL_REPAIR}` : "") +
           contextBlock,
         timeout: "20 minutes",
       });

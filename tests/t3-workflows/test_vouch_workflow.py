@@ -71,11 +71,12 @@ function behave(name, opts) {
     const file = /File to check: (\S+)/.exec(brief)[1];
     for (const m of brief.matchAll(/Verdict file for (\w+): (\S+)/g)) {
       const check = m[1]; const out = m[2];
-      const what = (sc.verdicts[`${round}:${check}`] || sc.verdicts[`*:${check}`] || sc.verdicts['*'] || 'PASS');
+      const part = /-(a|b)$/.exec(reader); const partKey = part ? `${check}-${part[1]}` : check; // a split check's part reader: `2:facts-b` is for that part alone
+      const what = (sc.verdicts[`${round}:${partKey}`] || sc.verdicts[`${round}:${check}`] || sc.verdicts[`*:${check}`] || sc.verdicts['*'] || 'PASS');
       if (what === 'MISSING') continue;
       const hash = what === 'WRONG-SHA' ? '0'.repeat(64) : sha(file);
       const who = what === 'WRITER-NAME' ? sc.payload.writer : reader;
-      if (sc.writeReports || sc.driftReport) { const rm = new RegExp(`Report: (\\S+${check}-r${round}\\.md)`).exec(brief); if (rm) fs.writeFileSync(rm[1], `Repairs\n1. fix it\n${sc.driftReport ? '\n## Drift (not repairs)\n- moved later\n' : ''}`); }
+      if (sc.writeReports || sc.driftReport) { const rm = new RegExp(`Report: (\\S+${check}(?:-[ab])?-r${round}\\.md)`).exec(brief); if (rm) fs.writeFileSync(rm[1], `Repairs\n1. fix it\n${sc.driftReport ? '\n## Drift (not repairs)\n- moved later\n' : ''}`); }
       fs.writeFileSync(out, `check: ${check}\nfile-sha256: ${hash}\nreader: ${who}\nverdict: ${what === 'FAIL' ? 'FAIL' : 'PASS'}\n\nreason\n`);
     }
   } else if (name.startsWith('repair-')) {
@@ -590,6 +591,79 @@ class VouchFast(unittest.TestCase):
     def test_the_departure_from_checks_md_is_written_down_and_checks_md_itself_is_untouched(self):
         self.assertIn("DEVIATION from references/checks.md", WF.read_text(encoding="utf-8"))
         self.assertIn("the three read the whole repaired report again", CHECKS_MD.read_text(encoding="utf-8"))
+
+
+class VouchSplit(unittest.TestCase):
+    """dotfiles#1324 gate, step 1.2: a full read of a long file splits precision and facts by line range; the repair brief is surgical. `split` is opt-in (`split: true`; one live smoke showed no gain, so it is off), and `fast: false` is the way back."""
+
+    def test_a_full_read_of_a_long_file_splits_precision_and_facts_in_two_and_the_merged_verdicts_pass_by_vouch_verify(self):
+        out = run_scenario(scenario("sp1", {"split": True}, fileLines=100))
+        self.assertEqual(agent_names(out, "read-r1"), ["read-r1-recall", "read-r1-precision-a", "read-r1-precision-b", "read-r1-facts-a", "read-r1-facts-b"])
+        self.assertEqual(out["allCalls"], [{"n": 5, "concurrency": "unbounded"}])  # all five at once
+        res = out["result"]
+        self.assertEqual((res["outcome"], res["passed"], res["rounds"], res["verifyExit"]), ("passed", True, 1, 0))
+        # one record per check against the final bytes, never one per part
+        self.assertEqual(sorted((x["check"], x["passed"]) for x in checks_for_final_bytes(out)), [("facts", True), ("precision", True), ("recall", True)])
+        row = next(r for r in out["rows"] if r["stage"] == "round")
+        self.assertEqual((row["readers"], row["split_parts"]), (5, 4))
+        # each part names its own range, the ranges cover the file once, and recall is never split
+        a, b = brief_of(out, "read-r1-facts-a"), brief_of(out, "read-r1-facts-b")
+        self.assertIn("You hold lines 1 to 50 of 100", a)
+        self.assertIn("You hold lines 51 to 100 of 100", b)
+        self.assertNotIn("You hold lines", brief_of(out, "read-r1-recall"))
+        self.assertIn("Verdict file for facts: ", a)
+        self.assertNotEqual(re.search(r"Verdict file for facts: (\S+)", a).group(1), re.search(r"Verdict file for facts: (\S+)", b).group(1))
+
+    def test_one_failing_part_fails_the_check_and_the_repairer_gets_both_reports(self):
+        out = run_scenario(scenario("sp2", {"split": True}, verdicts={"1:facts-b": "FAIL"}, repair_lines={1: 2}, writeReports=True, fileLines=100))
+        r1 = next(r for r in out["rows"] if r["stage"] == "round" and r["round"] == 1)
+        self.assertFalse(r1["at_level"])
+        repair = brief_of(out, "repair-r1")
+        self.assertIn("- facts failed: apply the \"Repairs\" list of", repair)
+        self.assertNotIn("recall", repair.split("Only these checks")[1].split("Where it stands")[0])
+        self.assertNotIn("precision", repair.split("Only these checks")[1].split("Where it stands")[0])
+        # the round 2 diff is read by one reader and all three checks are recorded against the final bytes
+        self.assertEqual(agent_names(out, "read-r2"), ["read-r2-all"])
+        self.assertEqual(out["result"]["passed"], True)
+
+    def test_a_missing_part_leaves_the_check_lacking_even_when_the_other_part_fails_or_passes(self):
+        for name, verdicts in (("sp3a", {"1:facts-b": "MISSING"}), ("sp3b", {"1:facts-a": "FAIL", "1:facts-b": "MISSING"})):
+            out = run_scenario(scenario(name, {"maxRounds": 1, "split": True}, verdicts=verdicts, fileLines=100))
+            res = out["result"]
+            self.assertFalse(res["passed"], name)
+            self.assertEqual(out["finalVerify"], 1, name)
+            self.assertNotIn(("facts", True), [(x["check"], x["passed"]) for x in checks_for_final_bytes(out)], name)
+
+    def test_a_part_that_read_other_bytes_or_has_the_writers_name_never_passes(self):
+        for name, what in (("sp4a", "WRONG-SHA"), ("sp4b", "WRITER-NAME")):
+            out = run_scenario(scenario(name, {"maxRounds": 1, "split": True}, verdicts={"1:precision-a": what}, fileLines=100))
+            self.assertFalse(out["result"]["passed"], name)
+            self.assertEqual(out["finalVerify"], 1, name)
+
+    def test_a_check_that_lacked_a_part_is_split_again_in_the_next_round(self):
+        out = run_scenario(scenario("sp5", {"split": True}, verdicts={"1:facts-a": "MISSING", "1:recall": "FAIL"}, repair_lines={1: 2}, fileLines=100))
+        names = agent_names(out, "read-r2")
+        self.assertIn("read-r2-facts-a", names)
+        self.assertIn("read-r2-facts-b", names)
+        self.assertNotIn("read-r2-precision-a", names)  # precision was read whole and passed: it takes the diff
+
+    def test_a_short_file_and_no_split_option_and_fast_false_are_never_split(self):
+        out = run_scenario(scenario("sp6", {"split": True}, fileLines=79))
+        self.assertEqual(agent_names(out, "read-r1"), ["read-r1-recall", "read-r1-precision", "read-r1-facts"])
+        for name, payload in (("sp6b", {}), ("sp6c", {"split": True, "fast": False}), ("sp6e", {"split": False})):
+            out = run_scenario(scenario(name, payload, fileLines=100))
+            self.assertEqual(agent_names(out, "read-r1"), ["read-r1-recall", "read-r1-precision", "read-r1-facts"], name)
+        out = run_scenario(scenario("sp6d", {"split": True}, fileLines=100))
+        self.assertEqual(len(agent_names(out, "read-r1")), 5)
+
+    def test_the_repair_brief_is_surgical_in_fast_and_unchanged_without_fast(self):
+        out = run_scenario(scenario("sp7", verdicts={"1:recall": "FAIL"}, repair_lines={1: 2}))
+        brief = brief_of(out, "repair-r1")
+        self.assertIn("Surgical repair", brief)
+        self.assertIn("Add no new claim, number, name, PR, time or live-state fact", brief)
+        self.assertIn("A file's `Live state read at:` line stays as it is", brief)
+        out = run_scenario(scenario("sp7b", {"fast": False}, verdicts={"1:recall": "FAIL"}, repair_lines={1: 2}))
+        self.assertNotIn("Surgical repair", brief_of(out, "repair-r1"))
 
 
 if __name__ == "__main__":
