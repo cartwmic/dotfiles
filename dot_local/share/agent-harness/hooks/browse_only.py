@@ -389,35 +389,35 @@ def _bare_glob(path):
     return not any(c.replace("*", "").replace("?", "") for c in path.split("/") if c)
 
 
-def _under_profile(path, home):
+def _profile_windows(path, home):
+    """(components, [(offset, length), ...]): where a profile dir matches the path's components."""
     p = _relative(_normalize(_expand(path, home)), home).lower()
     comps = [c for c in p.split("/") if c]
     # A path with no literal character at all (`*/*`, as in a shell `case */*)` pattern) names
     # no profile; any literal in it (`Li*/Co*`, `*/*/Default/Cookies`) keeps the check.
     if _bare_glob(p):
-        return False
+        return comps, []
+    found = []
     for d in PROFILE_DIRS:
         dcomps = d.lower().split("/")
-        if len(comps) < len(dcomps):
-            continue
         # The profile dir may sit at the start (paths under home) or after a prefix
         # (an absolute path to another user's profile).
         for offset in range(len(comps) - len(dcomps) + 1):
             if all(_comp_glob_matches(pc, dcomps[k])
                    for k, pc in enumerate(comps[offset:offset + len(dcomps)])):
-                return True
-    return False
+                found.append((offset, len(dcomps)))
+    return comps, found
 
 
-def _on_profile_path(path, home):
-    """The folder is inside a profile dir or above one, so a bare glob joined to it can reach profile contents."""
-    if _under_profile(path, home):
-        return True
-    rel = _below_home(path, home)
-    if rel is None:
-        return False
-    comps = [c for c in rel.lower().split("/") if c]
-    return any(d.lower().split("/")[:len(comps)] == comps for d in PROFILE_DIRS)
+def _under_profile(path, home):
+    return bool(_profile_windows(path, home)[1])
+
+
+def _reaches_profile_from_cwd(joined, cwd, home):
+    """A bare glob joined to the cd folder matches a profile dir through the folder's own
+    components (the folder is inside a profile or above one), not only through the glob."""
+    folder_comps = len(_profile_windows(cwd, home)[0])
+    return any(offset < folder_comps for offset, _ in _profile_windows(joined, home)[1])
 
 
 def _live_hit(path, home, cwd):
@@ -1086,9 +1086,12 @@ def _check_rules(exe, args, words, codes, modules, read_text, home, cwd=None):
         if _under_profile(v, home):
             return _refuse("profile-copy", v)
         joined = _in_cwd(v, cwd)
-        # A bare glob (`*/*`) joined to a cd folder that is neither inside a profile nor above one
-        # still names no profile; otherwise the word can reach profile contents, so the joined check stays.
-        if joined != v and _bare_glob(v) and not _on_profile_path(cwd, home):
+        # A bare glob (`*/*`) joined to a cd folder names a profile only when a profile dir matches
+        # through the folder's own components (any spelling of a folder in or above a profile); a
+        # match made of the glob's wildcards alone (`~/.local/x` + `*/*` against Library/Cookies) is not.
+        if joined != v and _bare_glob(v):
+            if _reaches_profile_from_cwd(joined, cwd, home):
+                return _refuse("profile-copy", v)
             continue
         if _under_profile(joined, home):
             return _refuse("profile-copy", v)

@@ -76,16 +76,23 @@ class ProfileCopyCases(HookCase):
     def test_a_bare_wildcard_after_a_cd_into_a_profile_is_refused(self):
         # From inside a profile the bare word names profile contents.
         for command in ("cd ~/Library/Cookies && ls */*",
-                        "cd ~/Library/Application\ Support/Google/Chrome && ls */*",
-                        "cd ~/Library/Application\ Support/Google/Chrome && cat */Cookies"):
+                        "cd ~/Library/Application\\ Support/Google/Chrome && ls */*",
+                        "cd ~/Library/Application\\ Support/Google/Chrome && cat */Cookies"):
             with self.subTest(command=command):
                 self.assert_refused(self.run_command(command), command)
 
     def test_a_bare_wildcard_after_a_cd_above_a_profile_is_refused(self):
-        # From a folder that holds a profile dir, `*/*` reaches the profile's contents.
+        # From a folder that holds a profile dir, `*/*` reaches the profile's contents, in
+        # whatever spelling the folder is written (case, the Data volume, another user's home).
+        home = str(self.home)
+        chrome_parent = "/Library/Application\\ Support/Google"
         for command in ("cd ~/Library && ls *",
                         "cd ~/Library && ls */*",
-                        "cd ~/Library/Application\ Support/Google && cp -r */* /tmp/x"):
+                        "cd ~" + chrome_parent + " && cp -r */* /tmp/x",
+                        "cd " + home.upper() + chrome_parent + " && cp -r */* /tmp/x",
+                        "cd /System/Volumes/Data" + home + chrome_parent + " && cp -r */* /tmp/x",
+                        "cd /Users/other" + chrome_parent + " && cp -r */* /tmp/x",
+                        "cd /users/other/Library && ls *"):
             with self.subTest(command=command):
                 self.assert_refused(self.run_command(command), command)
 
