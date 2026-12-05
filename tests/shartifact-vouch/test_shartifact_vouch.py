@@ -82,7 +82,10 @@ class CreateGate(Base):
         self.assertIn("shartifact-publish", r.stderr)
 
     def test_a_title_with_report_anywhere_is_sign_off_class(self):
-        for title in ("Report: onboarding", "Q4 audit findings", "Migration plan v2", "Design doc: locks", "the intent", "Signoff", "Sign-off for 1.2", "A vouched thing"):
+        for title in (
+            "Report: onboarding", "Q4 audit findings", "Migration plan v2", "Design doc: locks", "the intent", "Signoff", "Sign-off for 1.2", "A vouched thing",
+            "Phase 4 Audits", "Weekly Reports", "Q1 Plans", "Owner Intents", "Phase 4 Closeouts", "Sign-offs", "Design Document: locks", "Design Documents",
+        ):
             self.assertEqual(self.gate(CREATE, {"title": title, "kind": "markdown", "content": "x"}).returncode, 2, title)
 
     def test_the_marker_plus_a_vouched_file_passes(self):
@@ -414,7 +417,8 @@ class Rule(unittest.TestCase):
         self.assertTrue(sv.requires_vouch("Weekly REPORT"))
         self.assertTrue(sv.requires_vouch("Phase 4 closeout"))
         self.assertFalse(sv.requires_vouch("[DRAFT] closeout"))
-        self.assertFalse(sv.requires_vouch("Reports")), self.assertFalse(sv.requires_vouch("planet"))
+        self.assertTrue(sv.requires_vouch("Reports")), self.assertFalse(sv.requires_vouch("planet"))
+        self.assertTrue(sv.requires_vouch("Phase 4 Audits")), self.assertTrue(sv.requires_vouch("Design Document"))
         self.assertFalse(sv.requires_vouch("Dashboard"))
 
     def test_marker_split_keeps_the_body_byte_for_byte(self):

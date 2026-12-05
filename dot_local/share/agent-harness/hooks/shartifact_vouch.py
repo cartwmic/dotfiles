@@ -26,7 +26,7 @@ import urllib.request
 import json
 
 DEFAULT_API = "https://shartifacts.internal.cartwmic.com/api/artifacts"
-SIGN_OFF_CLASS = re.compile(r"\b(closeout|sign-?off|audit|report|plan|intent|design doc|vouched)\b", re.IGNORECASE)
+SIGN_OFF_CLASS = re.compile(r"\b(closeouts?|sign-?offs?|audits?|reports?|plans?|intents?|design docs?|design documents?|vouched)\b", re.IGNORECASE)
 DRAFT = re.compile(r"\[draft\]|^\s*draft\s*:", re.IGNORECASE)
 MARKER = re.compile(r"^<!-- vouched-file: (\S.*?) -->$")
 PASS_WORDS = "%s: passed at level sign-off"
