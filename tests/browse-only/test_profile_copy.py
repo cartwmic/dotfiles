@@ -96,6 +96,21 @@ class ProfileCopyCases(HookCase):
             with self.subTest(command=command):
                 self.assert_refused(self.run_command(command), command)
 
+    def test_a_bare_wildcard_after_a_cd_to_a_home_or_above_homes_is_refused(self):
+        # A profile dir starts right after a home, so these folders reach profiles by wildcards alone.
+        home = str(self.home)
+        for command in ("cd /users/other && cp -r */* /tmp/x",
+                        "cd /Users/other && cp -r */* /tmp/x",
+                        "cd /home/other && cp -r */*/* /tmp/x",
+                        "cd /Users && cp -r */*/*/* /tmp/x",
+                        "cd /home && cp -r */*/*/* /tmp/x",
+                        "cd ~/.. && cp -r */*/*/* /tmp/x",
+                        "cd /System/Volumes/Data" + home + " && cp -r */* /tmp/x",
+                        "cd /System/Volumes/Data && cp -r */*/*/*/* /tmp/x",
+                        "cd /var/root && cp -r */* /tmp/x"):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
+
     def test_a_word_with_a_literal_after_a_cd_still_names_a_profile(self):
         for command in ("cd ~/Library && cp -r Cookies /tmp/x",
                         "cd ~ && cp -r Li*/Co* /tmp/x",

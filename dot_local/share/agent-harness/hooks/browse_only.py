@@ -420,6 +420,32 @@ def _reaches_profile_from_cwd(joined, cwd, home):
     return any(offset < folder_comps for offset, _ in _profile_windows(joined, home)[1])
 
 
+_HOMES_ROOTS = ("/users", "/home", "/system/volumes/data/users", "/system/volumes/data/home")
+_ABOVE_HOMES = ("/system", "/system/volumes", "/system/volumes/data", "/var/root", "/root",
+                "/system/volumes/data/var/root")
+
+
+def _is_home_level(cwd, home):
+    """The cd folder is a user's home (any spelling) or a folder that holds homes, other than
+    $HOME written as itself. A profile dir starts right after a home, so a bare glob joined to such a
+    folder reaches profiles by its wildcards alone; the folder's own components cannot show it."""
+    if not cwd:
+        return False
+    p = _normalize(_expand(cwd, home))
+    if not p.startswith("/") or p == home:
+        return False
+    low = p.lower()
+    if low in _HOMES_ROOTS or low in _ABOVE_HOMES or low.rsplit("/", 1)[0] in _HOMES_ROOTS:
+        return True
+    # This machine's own home layout: the folders above $HOME, and its siblings (other homes), also
+    # through the Data volume spelling.
+    data = "/system/volumes/data"
+    bare = low[len(data):] or "/" if low.startswith(data) else low
+    mine = home.lower()
+    siblings = mine.rsplit("/", 1)[0]
+    return (bare != "/" and mine.startswith(bare + "/")) or (bool(siblings) and bare.rsplit("/", 1)[0] == siblings)
+
+
 def _live_hit(path, home, cwd):
     """The path is a live file or inside the live directory: writing to it changes the guard."""
     return any(_is_live(p, home) for p in (path, _in_cwd(path, cwd)))
@@ -1089,8 +1115,9 @@ def _check_rules(exe, args, words, codes, modules, read_text, home, cwd=None):
         # A bare glob (`*/*`) joined to a cd folder names a profile only when a profile dir matches
         # through the folder's own components (any spelling of a folder in or above a profile); a
         # match made of the glob's wildcards alone (`~/.local/x` + `*/*` against Library/Cookies) is not.
+        # A user's home (other than `$HOME` itself) and the folders holding homes keep the refusal.
         if joined != v and _bare_glob(v):
-            if _reaches_profile_from_cwd(joined, cwd, home):
+            if _reaches_profile_from_cwd(joined, cwd, home) or _is_home_level(cwd, home):
                 return _refuse("profile-copy", v)
             continue
         if _under_profile(joined, home):
