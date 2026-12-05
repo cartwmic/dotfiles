@@ -400,7 +400,8 @@ const STEWARDS: StewardSpec[] = [
     timeout: "20 minutes",
     project: SCRATCH_PROJECT,
     task:
-      "Weekly token audit rerun (Mondays): rerun the audit-1116 scripts in ~/.local/share/coordinator-workspace/token-efficiency/audit-1116/ for the 7 days ending now, and post a one-page before/after on shartifacts; put the page link in your reply. " +
+      "Weekly token audit rerun (Mondays): rerun the audit-1116 scripts in ~/.local/share/steward-checks/audit-1116/ for the 7 days ending now, and post a one-page before/after on shartifacts; put the page link in your reply. " +
+      "Follow the run order in that folder's README.md, run each script as `python3 <path>`, and set `AUDIT_OUT` to a scratch folder so nothing is written next to the scripts. \"After\" is the 7 days ending now; \"before\" is the 7 days before that, run with the same scripts and a second `AUDIT_OUT`. " +
       `If the scripts are not on this machine, say so in one line and use \`session-cost\` for the same two windows. ${PUBLISH_PAGE_RULE}`,
   },
   {

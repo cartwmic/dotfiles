@@ -2327,6 +2327,8 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
       if (!/Edit no repo or file, open no PR/.test(brief)) fail(`${st} must still forbid repo edits and PRs: ${brief}`);
     } else if (!/read-only/i.test(brief) && !/change nothing/i.test(brief)) fail(`${st} brief must say it is read-only: ${brief}`);
     if (st === 'steward-retro-token-audit' && !/audit-1116/.test(brief)) fail(`${st} must rerun the audit-1116 scripts: ${brief}`);
+    if (st === 'steward-retro-token-audit' && (!/~\/\.local\/share\/steward-checks\/audit-1116\//.test(brief) || /coordinator-workspace/.test(brief))) fail(`${st} must run the audit scripts from steward-checks, not the coordinator workspace: ${brief}`);
+    if (st === 'steward-retro-token-audit' && !/before/.test(brief)) fail(`${st} must say what "before" is: ${brief}`);
     if (st === 'steward-retro-intent-replay' && !(/review-intent/.test(brief) && /fresh Opus reviewer/.test(brief) && /merged head/.test(brief))) fail(`${st} must run review-intent and a fresh Opus reviewer on the merged head: ${brief}`);
     if (/run (the )?`?(coordinator|ledger)\b/i.test(brief) && !/run no `coordinator` or `ledger` command/.test(brief)) fail(`${st} brief tells the scout to run a retired command: ${brief}`);
   } finally {

@@ -97,7 +97,7 @@ class ContainerHome(Scratch):
         self.assertEqual({p for p in self.managed if "session-cost.service" in p or "session-cost.timer" in p or p == "86_session_cost_systemd.sh"}, set())
 
     def test_the_steward_checks_are_in_the_pod(self):   # the pod runs the stewards, and they run these checks from ~/.local/share/steward-checks
-        self.assertLessEqual({".local/share/steward-checks/burn-check.ts", ".local/share/steward-checks/package.json"}, self.managed)
+        self.assertLessEqual({".local/share/steward-checks/burn-check.ts", ".local/share/steward-checks/package.json", ".local/share/steward-checks/audit-1116/README.md", ".local/share/steward-checks/audit-1116/A-spend-map/spend_map.py"}, self.managed)
 
     def test_agent_refuse_is_in_the_pod_beside_the_four_shims_that_refuse_through_it(self):   # a shim without it prints exit 127 and no message
         self.assertLessEqual({".local/bin/agent-refuse", ".local/bin/pr-body-check", ".local/bin/pr-record", ".local/bin/claims", ".local/bin/intent-review-check"}, self.managed)
