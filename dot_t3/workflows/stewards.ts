@@ -156,7 +156,7 @@ const DAILY: SchedulePeriod = { dailyMs: DAY_MS };
 const everyMs = (ms: number): SchedulePeriod => ({ everyMs: ms, dailyMs: 0 });
 const SCHEDULE_PERIODS = new Map<string, SchedulePeriod>();
 
-// Where a model-free check runs from. The coordinator checkout still holds the legacy keeper's check scripts (burn-check-main.ts, lead-upgrade-main.ts); the steward runs them directly, as the keeper did.
+// Where a model-free check runs from. The coordinator checkout still holds the legacy keeper's check script (burn-check-main.ts); the steward runs it directly, as the keeper did.
 function coordinatorDir(): string {
   return process.env.STEWARD_COORDINATOR_DIR || path.join(os.homedir(), "git", "coordinator");
 }
@@ -168,8 +168,8 @@ function nodeBin(): string {
 
 // What runs before a steward wakes a model. A check that says "no" costs no model call; a check that cannot run is a failure (`precheck-failed`), never a silent skip.
 type Precheck =
-  // The coordinator's check script: reads a check input on stdin, prints {wake, text, result, error?}. `keepEarlier` keeps what each woken run delivered, so a sign is delivered once.
-  | { kind: "coordinator-check"; script: string; args: string[]; schedule: string; keepEarlier: boolean; optional: boolean; timeoutMs: number }
+  // The coordinator's check script: reads a check input on stdin, prints {wake, text, result, error?}.
+  | { kind: "coordinator-check"; script: string; args: string[]; schedule: string; optional: boolean; timeoutMs: number }
   // ~/.local/bin/mistakes-report: publishes the weekly page and prints its URL. It never wakes a model (as the legacy mistakes-weekly check never woke the lead).
   | { kind: "mistakes-report"; timeoutMs: number };
 
@@ -344,7 +344,7 @@ const STEWARDS: StewardSpec[] = [
     period: DAILY,
     project: SCRATCH_PROJECT,
     // The legacy `burn-daily` run (burn-check-main.ts --always) woke the lead with the reading every morning. The reading is added to the brief when it can be had; without it the steward still runs from session-cost.
-    precheck: { kind: "coordinator-check", script: "burn-check-main.ts", args: ["--always"], schedule: "burn-daily", keepEarlier: false, optional: true, timeoutMs: 300_000 },
+    precheck: { kind: "coordinator-check", script: "burn-check-main.ts", args: ["--always"], schedule: "burn-daily", optional: true, timeoutMs: 300_000 },
     task:
       "Audit Claude and model token use and the weekly limit burn rate. Run `session-cost` (list-price $/day per seat, last 7 days against the 7 before; `session-cost --refresh` first if the last hour matters) and read ~/.local/state/token-efficiency/log.jsonl. " +
       "Report ONLY a seat or model whose spend jumped against the prior window, a cache-read or cache-write ratio that fell, or a weekly-limit burn rate that would use the limit up before the week ends, with the numbers and the seat. " +
@@ -357,21 +357,10 @@ const STEWARDS: StewardSpec[] = [
     trigger: every("30 minutes"),
     period: everyMs(30 * 60_000),
     project: SCRATCH_PROJECT,
-    precheck: { kind: "coordinator-check", script: "burn-check-main.ts", args: [], schedule: "burn-rate", keepEarlier: false, optional: false, timeoutMs: 300_000 },
+    precheck: { kind: "coordinator-check", script: "burn-check-main.ts", args: [], schedule: "burn-rate", optional: false, timeoutMs: 300_000 },
     task:
       "The weekly-limit burn-rate check found a new gap: at the current pace an account's weekly limit runs out before it resets (the check output below has the numbers). " +
       `Say which account, when it runs out against when it resets, and what spend to cut or defer to close the gap (name the seats or workstreams that burn the most). ${SCOUT_RULE} Reply HEALTHY only if the numbers below show no real gap.`,
-  },
-  {
-    name: "steward-token-lead-upgrade",
-    threadKey: "steward-token-lead-upgrade",
-    trigger: every("1 hour"),
-    period: everyMs(3_600_000),
-    project: SCRATCH_PROJECT,
-    precheck: { kind: "coordinator-check", script: "lead-upgrade-main.ts", args: [], schedule: "lead-upgrade", keepEarlier: true, optional: false, timeoutMs: 300_000 },
-    task:
-      "The lead-upgrade check flagged leads that look like they should move to a stronger model (repeated review rounds, returned asks, or a lead found off its seat's model); the check output below names them with the signs. " +
-      `For each, say whether an upgrade is warranted and why, in one line. ${SCOUT_RULE} Never change a thread's model. Reply HEALTHY if none of the flags holds up.`,
   },
   {
     name: "steward-retro",
@@ -456,7 +445,6 @@ interface PrecheckResult {
   status: "wake" | "quiet" | "failed" | "unavailable";
   text: string;
   detail: string;
-  resultJson: string;
 }
 
 // Runs a command without ever rejecting: a non-zero exit, a hang and a missing program all come back as a code.
@@ -473,48 +461,9 @@ function runCommandResult(bin: string, args: string[], opts: { timeout: number; 
 
 const lastLineOf = (text: string): string => text.split("\n").map((l) => l.trim()).filter(Boolean).pop() ?? "";
 
-function checksDir(): string {
-  return path.join(path.dirname(LOG_PATH), "steward-checks");
-}
-const EARLIER_KEPT = 50;
-
-// The earlier runs a check reads (its `earlier` input): one JSON line per woken run, newest last.
-function readEarlier(name: string): unknown[] {
-  try {
-    const lines = fs.readFileSync(path.join(checksDir(), `${name}.jsonl`), "utf8").split("\n").filter((l) => l.trim());
-    return lines.slice(-EARLIER_KEPT).flatMap((l) => {
-      try {
-        return [JSON.parse(l)];
-      } catch {
-        return [];
-      }
-    });
-  } catch {
-    return [];
-  }
-}
-
-// Records one run the model was woken for, in the shape the check's `earlier` input has (a stored result with `sent: true`), once the model's turn has finished.
-function recordEarlier(name: string, occurrence: string, text: string, resultJson: string): void {
-  let result: unknown = null;
-  try {
-    result = JSON.parse(resultJson);
-  } catch {
-    // keep null
-  }
-  const dir = checksDir();
-  fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, `${name}.jsonl`);
-  const kept = readEarlier(name).slice(-(EARLIER_KEPT - 1));
-  const row = { id: Date.now(), occurrence, attempt: 1, reason: "scheduled", outcome: "done", start: occurrence, result: { v: 1, wake: true, sent: true, text, result, error: null } };
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, [...kept, row].map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
-  fs.renameSync(tmp, file);
-}
-
 async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
   const pre = spec.precheck!;
-  const fail = (detail: string): PrecheckResult => ({ status: pre.kind === "coordinator-check" && pre.optional ? "unavailable" : "failed", text: "", detail: detail.slice(0, 240), resultJson: "" });
+  const fail = (detail: string): PrecheckResult => ({ status: pre.kind === "coordinator-check" && pre.optional ? "unavailable" : "failed", text: "", detail: detail.slice(0, 240) });
   if (pre.kind === "mistakes-report") {
     const bin = process.env.STEWARD_MISTAKES_REPORT_BIN || path.join(os.homedir(), ".local/bin/mistakes-report");
     if (!fs.existsSync(bin)) return fail(`mistakes-report is not installed (${bin})`);
@@ -524,7 +473,7 @@ async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
     if (r.code !== 0) return fail(lastLineOf(r.stderr) || `mistakes-report exited ${r.code}`);
     const url = lastLineOf(r.stdout);
     if (!/^https?:\/\/\S+$/.test(url)) return fail("mistakes-report printed no page URL (its last line was not one)");
-    return { status: "quiet", text: "", detail: url, resultJson: JSON.stringify({ url }) };
+    return { status: "quiet", text: "", detail: url };
   }
   const script = path.join(coordinatorDir(), "src/coordinatord/leads", pre.script);
   if (!fs.existsSync(script)) return fail(`${script} not found`);
@@ -535,7 +484,7 @@ async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
     schedule: pre.schedule,
     run: { id: now.getTime(), occurrence: now.toISOString(), attempt: 1, reason: "scheduled" },
     options: {},
-    earlier: pre.keepEarlier ? readEarlier(spec.name) : [],
+    earlier: [],
   });
   const r = await runCommandResult(nodeBin(), ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", script, ...pre.args], { timeout: pre.timeoutMs, input, cwd: coordinatorDir() });
   if (r.code !== 0) return fail(`${pre.script} exited ${r.code}: ${lastLineOf(r.stderr)}`);
@@ -548,7 +497,7 @@ async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
   if (typeof out.error === "string" && out.error) return fail(`${pre.script}: ${out.error}`);
   if (typeof out.wake !== "boolean") return fail(`${pre.script} printed no wake flag`);
   const text = typeof out.text === "string" ? out.text.slice(0, 8000) : "";
-  return { status: out.wake ? "wake" : "quiet", text, detail: out.wake ? "" : "no wake", resultJson: JSON.stringify(out.result ?? null) };
+  return { status: out.wake ? "wake" : "quiet", text, detail: out.wake ? "" : "no wake" };
 }
 
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -627,11 +576,10 @@ for (const spec of STEWARDS) {
 
       // The model-free check, when the steward has one. Quiet: logged, no model. Failed: logged as `precheck-failed` (the watchdog alerts on it), no model. Wake: its text goes into the brief.
       let checkText = "";
-      let checkResult = "";
       if (spec.precheck) {
         const pre = yield* step(
           "run-precheck",
-          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, resultJson: Schema.String }) },
+          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String }) },
           Effect.gen(function* () {
             const r = yield* Effect.promise(() => runPrecheck(spec));
             if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail);
@@ -643,7 +591,6 @@ for (const spec of STEWARDS) {
         if (pre.status === "failed") return yield* end({ outcome: "precheck-failed", summary: pre.detail });
         if (pre.status === "quiet") return { outcome: "precheck-quiet", summary: pre.detail };
         checkText = pre.status === "wake" ? pre.text : "";
-        checkResult = pre.resultJson;
       }
 
       // The scout seat's model comes from seats/models.json, and the steward's saved thread from steward-threads.json, both read in one journaled step.
@@ -718,22 +665,6 @@ for (const spec of STEWARDS) {
           return { saved: saveStewardThread(spec.threadKey, threadId) };
         }),
       );
-
-      // A check that keeps what it delivered (lead-upgrade) is told the model heard it, only now that the turn ended.
-      if (spec.precheck?.kind === "coordinator-check" && spec.precheck.keepEarlier && checkText) {
-        yield* step(
-          "record-check-delivery",
-          { returns: Schema.Struct({ ok: Schema.Boolean }) },
-          Effect.gen(function* () {
-            try {
-              recordEarlier(spec.name, new Date().toISOString(), checkText, checkResult);
-            } catch (err) {
-              appendWorkflowLog(spec.name, "record-failed", String((err as Error).message ?? err));
-            }
-            return { ok: true };
-          }),
-        );
-      }
 
       const reply = String(res?.value ?? "").trim();
       const needsAttention = reply.length > 0 && !isHealthyReply(reply);

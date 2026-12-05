@@ -58,14 +58,6 @@ schedules:
     approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
     approved_at: "2026-12-04"
     notes: "Weekly-limit burn-rate check every 30 minutes (model-free precheck; wakes a scout only on a new gap), read-only."
-  steward-token-lead-upgrade:
-    kind: t3-workflow
-    schedule: "every 1 hour"
-    enabled: true
-    hosts: [agent-host]
-    approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
-    approved_at: "2026-12-04"
-    notes: "Hourly lead-upgrade check (model-free precheck; wakes a scout only on a new sign), read-only."
   steward-retro-mistakes-report:
     kind: t3-workflow
     schedule: "daily 07:30"

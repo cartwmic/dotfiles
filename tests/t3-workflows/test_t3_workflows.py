@@ -49,7 +49,6 @@ EXPECTED_STEWARDS = {
     "steward-x-list-audit": {"kind": "daily", "t": "12:00"},
     "steward-token-efficiency": {"kind": "daily", "t": "08:00"},
     "steward-token-burn-rate": {"kind": "every", "i": "30 minutes"},
-    "steward-token-lead-upgrade": {"kind": "every", "i": "1 hour"},
     "steward-retro": {"kind": "daily", "t": "17:30"},
     "steward-retro-mistakes-report": {"kind": "daily", "t": "07:30"},
     "steward-retro-token-audit": {"kind": "daily", "t": "07:00"},
@@ -127,7 +126,7 @@ fs.mkdirSync(leadsDir, { recursive: true });
 const checkLog = path.join(tmpRoot, 'check-calls.log');
 const checkIn = (script) => path.join(tmpRoot, `${script}.stdin`);
 const checkMode = (script) => path.join(tmpRoot, `${script}.mode`);
-for (const script of ['burn-check-main.ts', 'lead-upgrade-main.ts']) {
+for (const script of ['burn-check-main.ts']) {
   fs.writeFileSync(path.join(leadsDir, script), `const fs = require('node:fs');
 let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
@@ -143,7 +142,6 @@ const setCheck = (script, out) => fs.writeFileSync(checkMode(script), typeof out
 const checkCalls = () => (fs.existsSync(checkLog) ? fs.readFileSync(checkLog, 'utf8').trim().split('\n').filter(Boolean) : []);
 const checkInput = (script) => JSON.parse(fs.readFileSync(checkIn(script), 'utf8'));
 setCheck('burn-check-main.ts', { wake: true, text: 'BURN-TEXT-SENTINEL', result: { key: 'burn-gap:2026-12-09T00:00:00.000Z' } });
-setCheck('lead-upgrade-main.ts', { wake: false, text: '', result: {} });
 process.env.STEWARD_COORDINATOR_DIR = coordDir;
 process.env.STEWARD_NODE_BIN = process.execPath;
 const mistakesMode = path.join(tmpRoot, 'mistakes.mode');
@@ -2315,7 +2313,6 @@ same((await runAsync('steward-board-grooming', {})).result.outcome, 'flagged', '
 script.reply = () => 'HEALTHY';
 
 // the steward briefs: every steward that wakes a model says it is read-only and never tells the scout to run the retired coordinator or ledger commands
-setCheck('lead-upgrade-main.ts', { wake: true, text: 'LEAD-TEXT', result: {} });
 const WEEKDAY = { 'steward-x-list-audit': 0, 'steward-retro-token-audit': 1, 'steward-retro-intent-replay': 1 };
 const origDay = Date.prototype.getDay;
 for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-retro-mistakes-report')) {
@@ -2337,7 +2334,6 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     Date.prototype.getDay = origDay;
   }
 }
-setCheck('lead-upgrade-main.ts', { wake: false, text: '', result: {} });
 // the Monday retro: deterministically exercise both Monday (getDay=1) and non-Monday (getDay=2)
 const origGetDay = Date.prototype.getDay;
 try {
@@ -2412,7 +2408,6 @@ const saved = () => (fs.existsSync(threadsFile) ? JSON.parse(fs.readFileSync(thr
 const rowsOf = (name) => logRows().filter((r) => r.workflow === name && r.stage !== 'ask-owner'); // the wrapper's notice rows (stage ask-owner) are asserted on their own
 const outcomesOf = (name) => rowsOf(name).map((r) => r.outcome);
 const BURN = 'burn-check-main.ts';
-const LEAD = 'lead-upgrade-main.ts';
 const day = (d) => { Date.prototype.getDay = () => d; };
 const realGetDay = Date.prototype.getDay;
 const clearLog = () => fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true });
@@ -2479,34 +2474,6 @@ if (r.calls[0].opts.brief.includes('Check output')) fail('no check output expect
 const effRows = outcomesOf('steward-token-efficiency');
 if (!effRows.includes('precheck-unavailable')) fail(`unavailable reading not logged: ${JSON.stringify(effRows)}`);
 if (effRows.some((o) => o.endsWith('-failed'))) fail('an unavailable optional reading must not look like a failed run to the watchdog');
-
-// 3. steward-token-lead-upgrade: remembers what it told the model (the check's `earlier` input), but only once the turn ended
-setCheck(LEAD, { wake: true, text: 'LEAD-FLAGS', result: { flagged: ['lead-7'] } });
-r = await runAsync('steward-token-lead-upgrade', {});
-same(r.calls.length, 1, 'lead-upgrade wake');
-same(checkInput(LEAD).earlier, [], 'first lead-upgrade run has no earlier runs');
-same(checkInput(LEAD).schedule, 'lead-upgrade', 'lead-upgrade schedule name');
-const keptFile = path.join(tmpState, 'agent-ops', 'steward-checks', 'steward-token-lead-upgrade.jsonl');
-const kept = fs.readFileSync(keptFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-same(kept.length, 1, 'one delivered run recorded');
-same([kept[0].result.sent, kept[0].result.wake, kept[0].result.text, kept[0].result.result, kept[0].outcome], [true, true, 'LEAD-FLAGS', { flagged: ['lead-7'] }, 'done'], 'recorded run has the stored-result shape the check reads');
-await runAsync('steward-token-lead-upgrade', {});
-const earlier2 = checkInput(LEAD).earlier;
-same([earlier2.length, earlier2[0].result.sent, earlier2[0].result.result], [1, true, { flagged: ['lead-7'] }], 'second run sees the first delivery');
-// a quiet check records nothing; a turn that failed records nothing (the model never heard it)
-setCheck(LEAD, { wake: false, text: '', result: {} });
-await runAsync('steward-token-lead-upgrade', {});
-same(fs.readFileSync(keptFile, 'utf8').trim().split('\n').length, 2, 'a quiet run is not recorded');
-setCheck(LEAD, { wake: true, text: 'LEAD-FLAGS-2', result: {} });
-script.fails = (n) => (n === 'run-steward' ? 'turn timed out' : null);
-r = await runAsync('steward-token-lead-upgrade', {});
-script.fails = () => null;
-same(r.result.outcome, 'failed', 'a failed turn');
-same(fs.readFileSync(keptFile, 'utf8').trim().split('\n').length, 2, 'a failed turn is not recorded as delivered');
-// the file stays bounded
-for (let i = 0; i < 60; i++) await runAsync('steward-token-lead-upgrade', {});
-same(fs.readFileSync(keptFile, 'utf8').trim().split('\n').length, 50, 'earlier runs kept are bounded to 50');
-same(fs.readdirSync(path.dirname(keptFile)).filter((f) => f.endsWith('.tmp')), [], 'no temp files left');
 
 // 4. steward-retro-mistakes-report: Mondays only; it runs the report and logs the page URL; it never wakes a model
 clearLog();
@@ -2582,9 +2549,8 @@ await runAsync('steward-x-list-audit', {}); // Sunday-gated: skipped today unles
 await runAsync('steward-board-grooming', {});
 await runAsync('steward-token-burn-rate', {});
 await runAsync('steward-token-efficiency', {});
-await runAsync('steward-token-lead-upgrade', {});
 const keys = Object.keys(saved()).sort();
-same(keys, ['steward-board-grooming', 'steward-retro', 'steward-retro-lead', 'steward-token-burn-rate', 'steward-token-efficiency', 'steward-token-lead-upgrade', 'steward-x-list'].sort(), 'one thread per family/seat, one per standalone steward');
+same(keys, ['steward-board-grooming', 'steward-retro', 'steward-retro-lead', 'steward-token-burn-rate', 'steward-token-efficiency', 'steward-x-list'].sort(), 'one thread per family/seat, one per standalone steward');
 const ids = Object.values(saved());
 same(new Set(ids).size, ids.length, 'no two families share a thread');
 
@@ -3100,7 +3066,7 @@ fs.writeFileSync(t3EnvListFile, '[]');
 // 11. Missed wakes: an approved workflow on this host with no row for longer than its period plus slack. The watchdog's own rows (and the missed one's absence) are the evidence.
 const alertedFile = path.join(opsDir, 'watchdog-alerted.json');
 const seenLongAgo = (names, msAgo) => fs.writeFileSync(alertedFile, JSON.stringify({ plane: {}, planeStale: '', wake: {}, link: {}, seen: Object.fromEntries(names.map((n) => [n, iso(msAgo)])) }));
-const everyWake = ['steward-x-list', 'steward-x-list-audit', 'steward-token-efficiency', 'steward-token-burn-rate', 'steward-token-lead-upgrade', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-token-audit', 'steward-retro-intent-replay', 'steward-board-grooming', 'steward-board-gaps', 'link-renew-daily', WD];
+const everyWake = ['steward-x-list', 'steward-x-list-audit', 'steward-token-efficiency', 'steward-token-burn-rate', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-token-audit', 'steward-retro-intent-replay', 'steward-board-grooming', 'steward-board-gaps', 'link-renew-daily', WD];
 const onTime = (msAgo = 1000) => everyWake.map((workflow) => ({ utc: iso(msAgo), workflow, action: 'scheduled-run', outcome: 'precheck-quiet' }));
 process.env.STEWARD_HOSTNAME = 'agent-host';
 // every approved schedule logged recently: quiet
