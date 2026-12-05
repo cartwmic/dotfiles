@@ -123,7 +123,7 @@ BAR_ROWS = {
     "axon-work-computer": (
         "| `git.example.test/*`, `github.com/axon-*` | shared |",
         "| `github.com/cartwmic/dotfiles` | shared |",
-        "| `github.com/cartwmic/coordinator` | shared |",
+        "| `github.com/cartwmic/coordinator` | personal |",
     ),
 }
 CURSOR = ROOT / "dot_cursor" / "rules" / "agent-harness.mdc.tmpl"

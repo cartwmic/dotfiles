@@ -30,6 +30,6 @@ First match wins.
 |---|---|
 | `{{ .workGitHost }}/*`, `github.com/axon-*` | shared |
 | `github.com/cartwmic/dotfiles` | shared |
-| `github.com/cartwmic/coordinator` | shared |
+| `github.com/cartwmic/coordinator` | personal |
 
 On this machine, never add a row for an employer repo to dotfiles (that would put its name in a public repo): after Michael answers, the answer holds for the session.
