@@ -216,6 +216,8 @@ class Stage(unittest.TestCase):
         self.assertEqual(bench.extract_run_id({"data": {"runId": "r-9"}}), "r-9")
         self.assertIsNone(bench.extract_run_id({"x": 1}))
         self.assertEqual(bench.run_status({"run": {"status": "Completed"}}), "completed")
+        self.assertNotIn("readerEffort", fast)  # no effort asked for: the workflow's own default applies
+        self.assertEqual(bench.start_payload(doc, True, 2, "medium")["readerEffort"], "medium")
 
 
 class Run(unittest.TestCase):
@@ -243,6 +245,136 @@ class Run(unittest.TestCase):
         self.assertIn('"fast": true', starts[0])
         self.assertEqual(sorted(json.loads(out)), ["vouch-bench-r1-01", "vouch-bench-r1-02"])
         self.assertTrue(any(c.startswith("workflow show --json run-") for c in calls))
+
+
+def stub_t3(td, status_for, record=None):
+    """A `t3` stub: `workflow start` prints a run id, `workflow show` prints the status chosen by `status_for` (a shell snippet using $3 = the run id)."""
+    stub = Path(td) / "t3"
+    log = 'echo "$@" >> %s\n' % record if record else ""
+    stub.write_text('#!/bin/sh\n%sif [ "$2" = start ]; then echo \'{"runId":"run-\'"$5"\'"}\'; elif [ "$2" = show ]; then %s; fi\n' % (log, status_for), encoding="utf-8")
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+    return stub
+
+
+class ReaderEffort(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.td = self._td.name
+        self.addCleanup(self._td.cleanup)
+        self.root = Path(self.td) / "root"
+        (self.root / "e1").mkdir(parents=True)
+        docs = [{"run": "vouch-bench-e1-01", "file": "/s/01/doc.md", "project": "/p", "n": 1, "base": "doc.md"}]
+        (self.root / "e1" / "manifest.json").write_text(json.dumps(docs), encoding="utf-8")
+        self.record = Path(self.td) / "calls.txt"
+        self.wlog = Path(self.td) / "w.jsonl"
+        write_jsonl(self.wlog, [end_row("vouch-bench-e1-01", 1000, 10)])
+
+    def run_bench(self, extra):
+        stub = stub_t3(self.td, "echo '{\"status\":\"completed\"}'", self.record)
+        os.environ["T3_BIN"], os.environ["WORKFLOWS_LOG"] = str(stub), str(self.wlog)
+        try:
+            return call(["run", "e1", "--root", str(self.root), "--poll", "0.01", "--timeout", "30", *extra])
+        finally:
+            del os.environ["T3_BIN"], os.environ["WORKFLOWS_LOG"]
+
+    def test_reader_effort_flows_into_the_start_payload_and_the_bench_log_row(self):
+        before = len(bench_rows())
+        code, _ = self.run_bench(["--reader-effort", "medium"])
+        start = next(c for c in self.record.read_text(encoding="utf-8").splitlines() if c.startswith("workflow start vouch"))
+        self.assertEqual(code, 0)
+        self.assertIn('"readerEffort": "medium"', start)
+        row = bench_rows()[before:][-1]
+        self.assertEqual((row["cmd"], row["reader_effort"]), ("run", "medium"))
+
+    def test_without_reader_effort_the_payload_leaves_it_to_the_workflow_and_the_log_says_so(self):
+        before = len(bench_rows())
+        self.run_bench([])
+        start = next(c for c in self.record.read_text(encoding="utf-8").splitlines() if c.startswith("workflow start vouch"))
+        self.assertNotIn("readerEffort", start)
+        self.assertIsNone(bench_rows()[before:][-1]["reader_effort"])
+
+    def test_a_bad_effort_is_refused_and_so_is_an_effort_with_shadow(self):
+        for argv in (["run", "e1", "--root", str(self.root), "--reader-effort", "max"], ["run", "e1", "--root", str(self.root), "--shadow", "--reader-effort", "high"]):
+            with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(io.StringIO()):
+                call(argv)
+            self.assertEqual(raised.exception.code, 2, argv)
+        self.assertFalse(self.record.exists())  # nothing was started
+
+
+class Paused(unittest.TestCase):
+    """A run T3 reports `paused` (an agent hit its 20-minute limit) is finished and not passed: it frees its slot and `report` counts it."""
+
+    def test_paused_is_a_finished_state_not_a_terminal_one_and_never_a_timeout(self):
+        self.assertIn("paused", bench.FINISHED_NO_END)
+        self.assertNotIn("paused", bench.TERMINAL)
+
+    def test_a_paused_run_frees_its_slot_is_cancelled_and_counts_as_not_passed_with_its_elapsed_time(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            (root / "p1").mkdir(parents=True)
+            docs = [{"run": "vouch-bench-p1-0%d" % n, "file": "/s/0%d/doc.md" % n, "project": "/p", "n": n, "base": "doc.md"} for n in (1, 2, 3, 4)]
+            (root / "p1" / "manifest.json").write_text(json.dumps(docs), encoding="utf-8")
+            wlog, vlog, plog, record = Path(td) / "w.jsonl", Path(td) / "v.jsonl", Path(td) / "paused.jsonl", Path(td) / "calls.txt"
+            write_jsonl(wlog, [])
+            write_jsonl(vlog, [])
+            # runs 01-03 are paused; the fourth can only start once a slot is free, and it completes
+            stub = stub_t3(td, 'case "$4" in run-vouch-bench-p1-04) echo \'{"status":"completed"}\';; *) echo \'{"status":"paused"}\';; esac', record)
+            os.environ.update({"T3_BIN": str(stub), "WORKFLOWS_LOG": str(wlog), "VOUCH_LOG": str(vlog), "VOUCH_BENCH_PAUSED": str(plog)})
+            try:
+                code, out = call(["run", "p1", "--root", str(root), "--poll", "0.01", "--timeout", "30"])
+                results = json.loads(out)
+                calls = record.read_text(encoding="utf-8").splitlines()
+                rep_code, rep_out = call(["report", "p1", "--root", str(root)])
+            finally:
+                for k in ("T3_BIN", "WORKFLOWS_LOG", "VOUCH_LOG", "VOUCH_BENCH_PAUSED"):
+                    del os.environ[k]
+            paused_rows = [json.loads(line) for line in plog.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(code, 0)  # paused is a finished run, a valid result: not a timeout
+        self.assertEqual(results, {"vouch-bench-p1-01": "paused", "vouch-bench-p1-02": "paused", "vouch-bench-p1-03": "paused", "vouch-bench-p1-04": "completed"})
+        self.assertEqual(sorted(r["run"] for r in paused_rows), ["vouch-bench-p1-01", "vouch-bench-p1-02", "vouch-bench-p1-03"])
+        self.assertTrue(all(r["batch"] == "p1" and r["elapsed_ms"] >= 0 for r in paused_rows))
+        self.assertEqual(sum(1 for c in calls if c.startswith("workflow cancel run-")), 3)  # the paused runs are cancelled, not left open in T3
+
+    def test_report_counts_a_paused_run_as_a_failure_with_its_elapsed_time_in_the_median(self):
+        with tempfile.TemporaryDirectory() as td:
+            wlog, vlog, plog = Path(td) / "w.jsonl", Path(td) / "v.jsonl", Path(td) / "paused.jsonl"
+            ends, verifies = [], []
+            for n in range(1, 10):  # nine fast passes of 5 minutes
+                ends.append(end_row("vouch-bench-g1-%02d" % n, 400 + n * 20, 300, fp="%012d" % n, file="d%d.md" % n))
+                verifies.append(verify_row(400 + n * 20, fp="%012d" % n, name="d%d.md" % n))
+            write_jsonl(wlog, ends)
+            write_jsonl(vlog, verifies)
+            write_jsonl(plog, [{"utc": iso(5), "batch": "g1", "run": "vouch-bench-g1-10", "elapsed_ms": 1_200_000}, {"utc": iso(5), "batch": "other", "run": "vouch-bench-other-01", "elapsed_ms": 1}])
+            os.environ.update({"WORKFLOWS_LOG": str(wlog), "VOUCH_LOG": str(vlog), "VOUCH_BENCH_PAUSED": str(plog)})
+            try:
+                code, out = call(["report", "g1"])
+                write_jsonl(wlog, ends + [end_row("vouch-bench-g1-10", 700, 100, fp="%012d" % 10, file="d10.md")])  # it ended after all: the end row wins
+                write_jsonl(vlog, verifies + [verify_row(700, fp="%012d" % 10, name="d10.md")])
+                _, out_ended = call(["report", "g1"])
+            finally:
+                for k in ("WORKFLOWS_LOG", "VOUCH_LOG", "VOUCH_BENCH_PAUSED"):
+                    del os.environ[k]
+        summary = json.loads(out)
+        self.assertEqual((summary["runs"], summary["passed_within_2_rounds"], summary["pass_rate"], summary["median_ms"]), (10, 9, 0.9, 300000))
+        self.assertEqual((code, summary["gate"]), (0, "pass"))
+        self.assertEqual(json.loads(out_ended)["runs"], 10)  # not counted twice
+        self.assertEqual(json.loads(out_ended)["passed_within_2_rounds"], 10)
+
+    def test_a_paused_run_pulls_the_pass_rate_below_the_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            wlog, vlog, plog = Path(td) / "w.jsonl", Path(td) / "v.jsonl", Path(td) / "paused.jsonl"
+            ends = [end_row("vouch-bench-g2-%02d" % n, 400 + n * 20, 300, fp="%012d" % n, file="d%d.md" % n) for n in range(1, 9)]
+            write_jsonl(wlog, ends)
+            write_jsonl(vlog, [verify_row(400 + n * 20, fp="%012d" % n, name="d%d.md" % n) for n in range(1, 9)])
+            write_jsonl(plog, [{"utc": iso(5), "batch": "g2", "run": "vouch-bench-g2-%02d" % n, "elapsed_ms": 1_200_000} for n in (9, 10)])
+            os.environ.update({"WORKFLOWS_LOG": str(wlog), "VOUCH_LOG": str(vlog), "VOUCH_BENCH_PAUSED": str(plog)})
+            try:
+                code, out = call(["report", "g2"])
+            finally:
+                for k in ("WORKFLOWS_LOG", "VOUCH_LOG", "VOUCH_BENCH_PAUSED"):
+                    del os.environ[k]
+        summary = json.loads(out)
+        self.assertEqual((code, summary["runs"], summary["passed_within_2_rounds"], summary["gate"]), (1, 10, 8, "fail"))
 
 
 class Edges(unittest.TestCase):

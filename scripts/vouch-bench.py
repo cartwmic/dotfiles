@@ -3,14 +3,19 @@
 
     vouch-bench.py profile PROJECTS_DIR [--outs DIR ...]   where reader time goes (read-only; starts no run)
     vouch-bench.py stage CORPUS.json --root DIR [--batch B]  copy each document into its own fresh directory
-    vouch-bench.py run BATCH --root DIR [--shadow]           start one `vouch` workflow per staged document, 3 at a time, and wait
+    vouch-bench.py run BATCH --root DIR [--shadow] [--reader-effort E]   start one `vouch` workflow per staged document, 3 at a time, and wait
     vouch-bench.py shadow-stage BATCH --root DIR             stage the final bytes of each fast-passed document as batch BATCH-shadow
     vouch-bench.py report BATCH [--shadow] [--root DIR]        the gate: pass rate within 2 rounds and median runtime, joined to vouch.jsonl
 
 Corpus: a JSON list of {"name", "source", "project", "instructions", "contextPaths"}; `source` must be the writer's first-submission bytes
-(a run's `outDir/r1/<file>`), never a version that already passed. A fresh directory per document means an earlier `.vouch` record cannot
+(a run's `outDir/r1/<file>`), never a version that already passed. `project` must be a T3 project ID, not a name or a path ("chezmoi" and "dotfiles" both
+failed with "Project ... was not found" and paused the run at its first reader). `t3 project` has no `list`; read the ID from `t3 thread list --json --project <id or a path inside the project>`
+(each thread carries `projectId`) or from the `Bar:` line of a brief. The dotfiles project's ID is 730d83a2-1058-4a12-a481-611a938243bc: `t3 thread list --json --project 730d83a2-1058-4a12-a481-611a938243bc`
+printed threads each holding `"projectId": "730d83a2-1058-4a12-a481-611a938243bc"`. A fresh directory per document means an earlier `.vouch` record cannot
 decide a result. `run` starts `t3 workflow start vouch` with level sign-off, maxRounds 2 and fast true, so "passes within 2 rounds" is the
-runtime's own stop condition. `shadow-stage` (after a batch) copies the FINAL bytes of each fast-passed document into batch BATCH-shadow, and `run BATCH-shadow --shadow`
+runtime's own stop condition. `--reader-effort low|medium|high|xhigh` sets the effort of the fast readers for the batch (the workflow's `readerEffort`; refused with `--shadow`,
+whose runs keep the seat's own effort) and is logged as `reader_effort`. A run that T3 reports `paused` (an agent hit its 20-minute limit) has finished and will not resume: `run` frees its slot, cancels it,
+and records it in vouch-bench-paused.jsonl (next to the logs; VOUCH_BENCH_PAUSED moves it), and `report` counts it as NOT passed with its elapsed time. `shadow-stage` (after a batch) copies the FINAL bytes of each fast-passed document into batch BATCH-shadow, and `run BATCH-shadow --shadow`
 runs them with fast false and maxRounds 1 (named vouch-bench-BATCH-sNN): three full readers on the exact bytes that passed. `shadow_not_passed_rate` is the share of fast passes that the shadow run does not pass. It is an UPPER BOUND on escapes, not the escape rate: the shadow readers use the original
 prompts (no drift rule) and read hours after the document's snapshot, so a drift finding fails them too. `report --shadow` lists each shadow run's reports so a real escape (a wrong count,
 verdict or fact) can be told from drift by reading them.
@@ -38,6 +43,8 @@ GATE_MEDIAN_MS = 15 * 60 * 1000
 GATE_MIN_RUNS = 10
 WINDOW_SLACK_S = 2.0
 TERMINAL = {"completed", "succeeded", "success", "failed", "cancelled", "canceled", "stopped", "error", "errored"}
+FINISHED_NO_END = {"paused"}  # an agent hit its 20-minute limit: the run writes no end row and does not resume. It is finished, and it did not pass.
+READER_EFFORTS = ("low", "medium", "high", "xhigh")
 
 
 def state_dir():
@@ -50,6 +57,10 @@ def workflows_log():
 
 def vouch_log():
     return os.environ.get("VOUCH_LOG") or os.path.join(state_dir(), "vouch.jsonl")
+
+
+def paused_log():
+    return os.environ.get("VOUCH_BENCH_PAUSED") or os.path.join(state_dir(), "vouch-bench-paused.jsonl")
 
 
 def bench_log():
@@ -306,12 +317,15 @@ def cmd_shadow_stage(args):
     return 0
 
 
-def start_payload(doc, fast, max_rounds):
-    return {
+def start_payload(doc, fast, max_rounds, reader_effort=None):
+    payload = {
         "name": doc["run"], "file": doc["file"], "writer": "bench-writer", "project": doc["project"], "bar": "shared", "level": "sign-off",
         "maxRounds": max_rounds, "outDir": os.path.join(os.path.dirname(doc["file"]), "vouch-out"),
         "contextPaths": doc.get("contextPaths", ""), "instructions": doc.get("instructions", ""), "fast": fast,
     }
+    if reader_effort:
+        payload["readerEffort"] = reader_effort
+    return payload
 
 
 def extract_run_id(obj):
@@ -342,12 +356,24 @@ def has_end_row(run_name):
     return any(r.get("workflow") == "vouch" and r.get("run") == run_name and r.get("stage") == "end" for r in read_jsonl(workflows_log()))
 
 
+def record_paused(batch, run, elapsed_ms):
+    """A paused run has no end row; this row is how `report` counts it. Never fatal."""
+    row = {"utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z", "batch": batch, "run": run, "elapsed_ms": int(elapsed_ms)}
+    try:
+        os.makedirs(os.path.dirname(paused_log()), exist_ok=True)
+        with open(paused_log(), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row) + "\n")
+    except OSError:
+        pass
+
+
 def cmd_run(args):
     t3 = os.environ.get("T3_BIN", "t3")
     manifest_path = os.path.join(batch_dir(args.root, args.batch), "manifest.json")
     with open(manifest_path, encoding="utf-8") as fh:
         docs = json.load(fh)
     fast, max_rounds = (False, 1) if args.shadow else (True, 2)
+    reader_effort = None if args.shadow else args.reader_effort
     active = []  # (doc, runId, started)
     queue = list(docs)
     deadline = time.time() + args.timeout
@@ -355,7 +381,7 @@ def cmd_run(args):
     while (queue or active) and time.time() < deadline:
         while queue and len(active) < 3:
             doc = queue.pop(0)
-            started = subprocess.run([t3, "workflow", "start", "vouch", "--key", doc["run"], "--json", "--input", json.dumps(start_payload(doc, fast, max_rounds))],
+            started = subprocess.run([t3, "workflow", "start", "vouch", "--key", doc["run"], "--json", "--input", json.dumps(start_payload(doc, fast, max_rounds, reader_effort))],
                                      capture_output=True, text=True)
             try:
                 run_id = extract_run_id(json.loads(started.stdout))
@@ -364,9 +390,9 @@ def cmd_run(args):
             if started.returncode != 0 or not run_id:
                 results[doc["run"]] = "start-failed: %s" % (started.stderr or started.stdout)[:200]
                 continue
-            active.append((doc, run_id))
+            active.append((doc, run_id, time.time()))
         still = []
-        for doc, run_id in active:
+        for doc, run_id, began in active:
             shown = subprocess.run([t3, "workflow", "show", "--json", run_id], capture_output=True, text=True)
             try:
                 status = run_status(json.loads(shown.stdout))
@@ -374,14 +400,18 @@ def cmd_run(args):
                 status = None
             if has_end_row(doc["run"]) or status in TERMINAL:
                 results[doc["run"]] = status or "ended"
+            elif status in FINISHED_NO_END:
+                results[doc["run"]] = status  # finished, not passed: free the slot, count it in `report`, and do not leave the paused run open in T3
+                record_paused(args.batch, doc["run"], (time.time() - began) * 1000)
+                subprocess.run([t3, "workflow", "cancel", run_id], capture_output=True, text=True)
             else:
-                still.append((doc, run_id))
+                still.append((doc, run_id, began))
         active = still
         if queue or active:
             time.sleep(args.poll)
-    for doc, _ in active:
+    for doc, _, _ in active:
         results[doc["run"]] = "timeout"
-    LOG_EXTRA.update({"runs": len(results), "not_finished": sum(1 for v in results.values() if v.startswith(("start-failed", "timeout")))})
+    LOG_EXTRA.update({"reader_effort": reader_effort, "paused": sum(1 for v in results.values() if v in FINISHED_NO_END), "runs": len(results), "not_finished": sum(1 for v in results.values() if v.startswith(("start-failed", "timeout")))})
     print(json.dumps(results, indent=1))
     return 0 if all(not v.startswith(("start-failed", "timeout")) for v in results.values()) else 1
 
@@ -397,6 +427,16 @@ def run_rows(workflow_rows, pattern):
             end = parse_utc(r["utc"])
             found.append({**r, "window": (end - r.get("duration_ms", 0) / 1000.0 - WINDOW_SLACK_S, end + WINDOW_SLACK_S)})
     return found
+
+
+def paused_rows(batch, workflow_rows, pattern):
+    """A run `run` saw paused and that wrote no end row, as a row that did not pass: its elapsed time counts toward the median. The last record of a run wins."""
+    ended = {r.get("run") for r in workflow_rows if r.get("workflow") == "vouch" and r.get("stage") == "end"}
+    latest = {}
+    for r in read_jsonl(paused_log()):
+        if r.get("batch") == batch and re.fullmatch(pattern, r.get("run", "")):
+            latest[r["run"]] = r
+    return [{"run": run, "stage": "end", "outcome": "paused", "passed": False, "rounds": 99, "duration_ms": r.get("elapsed_ms", 0)} for run, r in latest.items() if run not in ended]
 
 
 def joined_pass(end_row, verify_rows):
@@ -426,10 +466,10 @@ def gate(rows, verify_rows):
 def cmd_report(args):
     workflow_rows = read_jsonl(workflows_log())
     verify_rows = read_jsonl(vouch_log())
-    main = run_rows(workflow_rows, r"vouch-bench-%s-\d+" % re.escape(args.batch))
+    main = run_rows(workflow_rows, r"vouch-bench-%s-\d+" % re.escape(args.batch)) + paused_rows(args.batch, workflow_rows, r"vouch-bench-%s-\d+" % re.escape(args.batch))
     summary = gate(main, verify_rows)
     if args.shadow:
-        shadow = run_rows(workflow_rows, r"vouch-bench-%s-s\d+" % re.escape(args.batch))
+        shadow = run_rows(workflow_rows, r"vouch-bench-%s-s\d+" % re.escape(args.batch)) + paused_rows(args.batch, workflow_rows, r"vouch-bench-%s-s\d+" % re.escape(args.batch))
         fast_passed = [r for r in main if joined_pass(r, verify_rows) and r.get("rounds", 99) <= 2]
         shadow_passed = {"vouch-bench-%s-%s" % (args.batch, r["run"].rsplit("-s", 1)[1]) for r in shadow if joined_pass(r, verify_rows)}
         not_passed = [r for r in fast_passed if r["run"] not in shadow_passed]
@@ -459,6 +499,7 @@ def main(argv):
     p.add_argument("batch")
     p.add_argument("--root", required=True)
     p.add_argument("--shadow", action="store_true")
+    p.add_argument("--reader-effort", choices=READER_EFFORTS, help="effort of the fast readers for this batch (the workflow's readerEffort); not with --shadow")
     p.add_argument("--poll", type=float, default=30.0)
     p.add_argument("--timeout", type=float, default=4 * 3600)
     p = sub.add_parser("shadow-stage")
@@ -472,6 +513,8 @@ def main(argv):
     LOG_EXTRA.clear()
     try:
         args = parser.parse_args(argv)
+        if args.cmd == "run" and args.shadow and args.reader_effort:
+            parser.error("--reader-effort cannot be used with --shadow: shadow runs keep the seat's own effort")
     except SystemExit as exc:  # a usage error or --help: argparse exits; the attempt is still on record
         code = exc.code if isinstance(exc.code, int) else 2
         append_bench_log(next((a for a in argv if not a.startswith("-")), ""), None, "ok" if code == 0 else "usage", code, started)
