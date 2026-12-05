@@ -14,8 +14,9 @@ failed with "Project ... was not found" and paused the run at its first reader).
 printed threads each holding `"projectId": "730d83a2-1058-4a12-a481-611a938243bc"`. A fresh directory per document means an earlier `.vouch` record cannot
 decide a result. `run` starts `t3 workflow start vouch` with level sign-off, maxRounds 2 and fast true, so "passes within 2 rounds" is the
 runtime's own stop condition. `--reader-effort low|medium|high|xhigh` sets the effort of the fast readers for the batch (the workflow's `readerEffort`; refused with `--shadow`,
-whose runs keep the seat's own effort) and is logged as `reader_effort`. A run that T3 reports `paused` (an agent hit its 20-minute limit) has finished and will not resume: `run` frees its slot, cancels it,
-and records it in vouch-bench-paused.jsonl (next to the logs; VOUCH_BENCH_PAUSED moves it), and `report` counts it as NOT passed with its elapsed time. `shadow-stage` (after a batch) copies the FINAL bytes of each fast-passed document into batch BATCH-shadow, and `run BATCH-shadow --shadow`
+whose runs keep the seat's own effort) and is logged as `reader_effort`. A run that T3 reports `paused` because an agent hit its 20-minute limit (a failed step saying "it was not done after 20m") has finished and will not resume: `run` frees its slot, cancels it,
+records it in vouch-bench-paused.jsonl (next to the logs; VOUCH_BENCH_PAUSED moves it), and `report` counts it as NOT passed with its elapsed time. A run paused for any other reason (a wrong project ID: "Project X was not found.")
+is a setup fault, not a slow run: `run` frees the slot, leaves the run open to inspect, reports it as `paused-setup: <why>`, exits 1, and `report` does not count it. `shadow-stage` (after a batch) copies the FINAL bytes of each fast-passed document into batch BATCH-shadow, and `run BATCH-shadow --shadow`
 runs them with fast false and maxRounds 1 (named vouch-bench-BATCH-sNN): three full readers on the exact bytes that passed. `shadow_not_passed_rate` is the share of fast passes that the shadow run does not pass. It is an UPPER BOUND on escapes, not the escape rate: the shadow readers use the original
 prompts (no drift rule) and read hours after the document's snapshot, so a drift finding fails them too. `report --shadow` lists each shadow run's reports so a real escape (a wrong count,
 verdict or fact) can be told from drift by reading them.
@@ -352,6 +353,17 @@ def run_status(obj):
     return None
 
 
+def failed_step_details(shown):
+    """The `detail` of every failed step in `t3 workflow show --json` output (a step says why it failed there, e.g. "Project dotfiles was not found.")."""
+    steps = shown.get("steps") if isinstance(shown, dict) else None
+    return [str(s.get("detail")) for s in steps or [] if isinstance(s, dict) and s.get("status") == "failed" and s.get("detail")]
+
+
+def is_agent_timeout(details):
+    """T3's words when an agent hit its `timeout`: "the agent's turn was stopped: it was not done after 20m". Anything else that pauses a run is a setup fault, not a slow run."""
+    return bool(details) and all(re.search(r"not done after \d+\s*m", d) for d in details)
+
+
 def has_end_row(run_name):
     return any(r.get("workflow") == "vouch" and r.get("run") == run_name and r.get("stage") == "end" for r in read_jsonl(workflows_log()))
 
@@ -395,15 +407,22 @@ def cmd_run(args):
         for doc, run_id, began in active:
             shown = subprocess.run([t3, "workflow", "show", "--json", run_id], capture_output=True, text=True)
             try:
-                status = run_status(json.loads(shown.stdout))
+                shown_obj = json.loads(shown.stdout)
+                status = run_status(shown_obj)
             except ValueError:
-                status = None
+                shown_obj, status = None, None
             if has_end_row(doc["run"]) or status in TERMINAL:
                 results[doc["run"]] = status or "ended"
             elif status in FINISHED_NO_END:
-                results[doc["run"]] = status  # finished, not passed: free the slot, count it in `report`, and do not leave the paused run open in T3
-                record_paused(args.batch, doc["run"], (time.time() - began) * 1000)
-                subprocess.run([t3, "workflow", "cancel", run_id], capture_output=True, text=True)
+                details = failed_step_details(shown_obj)
+                if is_agent_timeout(details):
+                    # a slow run: finished, not passed. Free the slot, count it in `report`, and do not leave the paused run open in T3
+                    results[doc["run"]] = status
+                    record_paused(args.batch, doc["run"], (time.time() - began) * 1000)
+                    subprocess.run([t3, "workflow", "cancel", run_id], capture_output=True, text=True)
+                else:
+                    # a setup fault (a wrong project id, a missing seat file): not a result and not a failure of the workflow. Free the slot, leave the run open to inspect, exit 1
+                    results[doc["run"]] = "paused-setup: %s" % ("; ".join(details) or "no failed step named")[:200]
             else:
                 still.append((doc, run_id, began))
         active = still
@@ -411,9 +430,9 @@ def cmd_run(args):
             time.sleep(args.poll)
     for doc, _, _ in active:
         results[doc["run"]] = "timeout"
-    LOG_EXTRA.update({"reader_effort": reader_effort, "paused": sum(1 for v in results.values() if v in FINISHED_NO_END), "runs": len(results), "not_finished": sum(1 for v in results.values() if v.startswith(("start-failed", "timeout")))})
+    LOG_EXTRA.update({"reader_effort": reader_effort, "paused": sum(1 for v in results.values() if v in FINISHED_NO_END), "runs": len(results), "not_finished": sum(1 for v in results.values() if v.startswith(("start-failed", "timeout", "paused-setup")))})
     print(json.dumps(results, indent=1))
-    return 0 if all(not v.startswith(("start-failed", "timeout")) for v in results.values()) else 1
+    return 0 if all(not v.startswith(("start-failed", "timeout", "paused-setup")) for v in results.values()) else 1
 
 
 # ---- report -------------------------------------------------------------------------------------------------------------------------

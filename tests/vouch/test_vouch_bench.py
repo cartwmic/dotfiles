@@ -247,6 +247,10 @@ class Run(unittest.TestCase):
         self.assertTrue(any(c.startswith("workflow show --json run-") for c in calls))
 
 
+PAUSED_BY_TIMEOUT = json.dumps({"run": {"status": "paused"}, "steps": [{"name": "read-r1-facts", "status": "failed", "detail": "the agent's turn was stopped: it was not done after 20m"}]}).replace("'", "")
+PAUSED_BY_SETUP = json.dumps({"run": {"status": "paused"}, "steps": [{"name": "read-r1-recall", "status": "failed", "detail": "Project dotfiles was not found."}]})
+
+
 def stub_t3(td, status_for, record=None):
     """A `t3` stub: `workflow start` prints a run id, `workflow show` prints the status chosen by `status_for` (a shell snippet using $3 = the run id)."""
     stub = Path(td) / "t3"
@@ -333,7 +337,7 @@ class Paused(unittest.TestCase):
             write_jsonl(wlog, [])
             write_jsonl(vlog, [])
             # runs 01-03 are paused; the fourth can only start once a slot is free, and it completes
-            stub = stub_t3(td, 'case "$4" in run-vouch-bench-p1-04) echo \'{"status":"completed"}\';; *) echo \'{"status":"paused"}\';; esac', record)
+            stub = stub_t3(td, 'case "$4" in run-vouch-bench-p1-04) echo \'{"status":"completed"}\';; *) echo \'%s\';; esac' % PAUSED_BY_TIMEOUT, record)
             os.environ.update({"T3_BIN": str(stub), "WORKFLOWS_LOG": str(wlog), "VOUCH_LOG": str(vlog), "VOUCH_BENCH_PAUSED": str(plog)})
             try:
                 code, out = call(["run", "p1", "--root", str(root), "--poll", "0.01", "--timeout", "30"])
@@ -409,6 +413,20 @@ class Waiting(unittest.TestCase):
         finally:
             for k in ("T3_BIN", "WORKFLOWS_LOG", "VOUCH_BENCH_PAUSED"):
                 del os.environ[k]
+
+    def test_a_run_paused_by_a_setup_fault_is_not_a_failed_run_and_not_a_result(self):
+        with tempfile.TemporaryDirectory() as td:
+            code, out = self.run_with(td, "w3", "echo '%s'" % PAUSED_BY_SETUP, ["--timeout", "30"])
+            results = json.loads(out)
+            self.assertEqual(code, 1)  # the batch is not a result: fix the setup and run it again
+            self.assertEqual(list(results), ["vouch-bench-w3-01"])
+            self.assertTrue(results["vouch-bench-w3-01"].startswith("paused-setup: Project dotfiles was not found."), results)
+            self.assertFalse((Path(td) / "paused.jsonl").exists())  # report never counts it
+        self.assertEqual(bench.failed_step_details({"steps": [{"status": "completed", "detail": "x"}, {"status": "failed", "detail": "y"}]}), ["y"])
+        self.assertTrue(bench.is_agent_timeout(["the agent's turn was stopped: it was not done after 20m"]))
+        self.assertFalse(bench.is_agent_timeout(["Project dotfiles was not found."]))
+        self.assertFalse(bench.is_agent_timeout(["the agent's turn was stopped: it was not done after 20m", "Project x was not found."]))
+        self.assertFalse(bench.is_agent_timeout([]))  # a pause that names no reason is not assumed to be a slow run
 
     def test_a_run_still_going_stays_active_until_it_finishes_and_a_run_that_never_does_is_a_timeout(self):
         with tempfile.TemporaryDirectory() as td:
