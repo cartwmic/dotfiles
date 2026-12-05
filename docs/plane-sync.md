@@ -100,13 +100,7 @@ The timer (`plane-sync.timer`, every 15 minutes, `Persistent=true`) starts `plan
 
 `--scheduled` reads `~/.config/agent-harness/schedule-approvals.yaml`, entry `plane-sync` (`enabled`, `hosts`; same reading as `isScheduleEnabledInText` in `dot_t3/workflows/stewards.ts`). Disabled or another host is a logged `skipped-disabled` and exit 0. A missing or unreadable file, or one with no entry, fails closed with `approvals-unreadable`. To pause the sync without touching the timer: set `enabled: false` on that entry. To remove it entirely: `planeSync.enabled: false` and apply.
 
-The row is in the source (`dot_config/private_agent-harness/schedule-approvals.yaml`) with `approved_at` set to the day it was written. The approval itself is the ledger's. Record it with the exact command below (the native string comes from `coordinator schedules check` once the unit is installed):
-
-```sh
-ledger approve-schedule omarchy/plane-sync --native "<string printed by: coordinator schedules check>" --ask <ledger ask id> --why "plane-sync: deterministic 15-minute GitHub and TickTick mirror into Plane; no model call; read-only upstream"
-```
-
-Set `approved_at` in the yaml to the day that ask was answered. Until the ask is answered, do not apply this change on omarchy.
+The row is in the source (`dot_config/private_agent-harness/schedule-approvals.yaml`) with `approved_at` set to the day it was written. The approval itself is the owner's go-ahead (rule P-03 in `canonical/instructions/profile-personal.md`: every approved recurring schedule has a row in `~/.config/agent-harness/schedule-approvals.yaml`). Set `approved_at` in the yaml to the day Michael said yes. Until he has, do not apply this change on omarchy.
 
 ## Failures: how you find out
 
@@ -122,7 +116,7 @@ A failed run exits 1, so the unit goes to `failed` state (`systemctl --user --fa
    4. Run `plane-sync ticktick --probe` and read what it prints. The API facts in `plane_sync_ticktick.py` come from secondary sources; the probe is the authority.
    5. The token's lifetime and a refresh grant are not documented in what was read. A `401` bypasses the 12-hour op cache once and retries once; a second `401` is `ticktick-auth`, and you re-issue the token.
    Until the field exists the source is `skipped-unconfigured` (exit 0, named in the log) when the 1Password helper answers exit 66 on the first read (the item or field does not exist) or `PLANE_SYNC_TICKTICK_TOKEN` is set to empty. Any other exit code (75 outage or timeout, 77 credential refused, 69 missing service-account token, 1 an empty answer, or a missing or hung helper) and any failure of the re-read after a `401` is `failed`, exit 1, never a skip: a first read during a 1Password outage fails closed. To stop the timer touching TickTick at all, leave it out of `planeSync.sources`.
-3. Approve the schedule: the `ledger approve-schedule` command above.
+3. Approve the schedule: say yes to the `plane-sync` row in `schedule-approvals.yaml` (see "The row is in the source" above).
 
 ## What to change course on
 

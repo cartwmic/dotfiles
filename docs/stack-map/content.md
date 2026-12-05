@@ -162,7 +162,7 @@ The other repos ship differently. agent-kit publishes on a push to main once its
 | Bump Loop Engine | `loop_engine_bump.py vX.Y.Z` | [[dotfiles:dot_local/user_scripts/executable_loop_engine_bump.py|loop_engine_bump.py vX.Y.Z]] |
 | Add a playbook rule | `playbook add` (never hand-edit `playbook.md`) | [[coordinator:playbook.md|`playbook add` records a new rule.]] |
 | Add a Pi provider | Add a key under `providers` in `dot_pi/private_agent/private_models.json.tmpl` | The work provider is added the same way [[dotfiles:dot_pi/private_agent/private_models.json.tmpl|"work-glm":]] |
-| Change a schedule | Agent work: `coordinator jobs`, which needs an approval row; system jobs: a dotfiles run script plus a row | [[coordinator:src/coordinatord/cli.ts|the kit's jobs on the lead keeper's store, with the schedule gate]]; `coordinator schedules check` fails a schedule with no row [[coordinator:src/coordinatord/cli.ts|coordinator schedules]] |
+| Change a schedule | Agent work: a native T3 workflow in `dot_t3/workflows/`, plus an approval row that Michael has approved; system jobs: a dotfiles run script plus a row | [[dotfiles:dot_t3/workflows/stewards.ts|export function isScheduleEnabledInText]]; the approval rows [[dotfiles:dot_config/private_agent-harness/schedule-approvals.yaml|Approved recurring schedules for personal hosts]] |
 | Change what the dashboard shows | `src/coordinatord/status-page*.ts` for the page; `src/dashboard-hub/` for the hub | [[coordinator:src/coordinatord/status-page.ts|The status page's logic]] |
 
 ## Glossary

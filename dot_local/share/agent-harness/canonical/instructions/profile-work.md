@@ -34,3 +34,7 @@ First match wins.
 | `github.com/cartwmic/pi-response-visibility` | shared |
 
 On this machine, never add a row for an employer repo to dotfiles (that would put its name in a public repo): after Michael answers, the answer holds for the session.
+
+## Work escalation
+
+Here a lead hands a decision up through the ledger: a lead records the decision with `ledger open` and stops, so the coordinator asks me. `ledger open --question` needs `--because` (one of the fixed reasons; the command lists them) and refuses an id with no words beside it, so say what each ask or decision is in plain words. When the bar is not known, a lead records it with `ledger open`; the coordinator asks me and puts the answer in the brief.

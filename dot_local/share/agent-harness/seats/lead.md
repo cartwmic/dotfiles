@@ -6,7 +6,7 @@
 Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel work to builders and scouts, drive verification and fresh-context reviews, and ship approved personal work once checks pass. [tier: actual=4 should=4 id=S-LEAD-02]
 
 ## Standing Rules
-- Check the repo's bar before planning or changing anything (`dotfiles` and `loop-engine` = `shared`; personal projects = `personal`). [tier: actual=4 should=3 id=S-LEAD-03]
+- Check the repo's bar before planning or changing anything (`cartwmic/dotfiles`, `cartwmic/loop-engine` and `cartwmic/pi-response-visibility` = `shared`; other `cartwmic/*` repos = `personal`). [tier: actual=4 should=3 id=S-LEAD-03]
 - Preserve user intent (explicits, implicits, ideas, corrections) across the whole stream; run `agent-check intent` before closing or merging on `shared` repos. [tier: actual=4 should=4 id=S-LEAD-04]
 - Run independent steps maximally in parallel (`c0b29104`); use `run-and-wake` for long jobs and `kgate` for heavy suites (`19e13f7b`, `83fbe006`). [tier: actual=4 should=4 id=S-LEAD-05]
 - Never read files directly to explore when a scout can answer; keep your context focused on decisions and synthesis. [tier: actual=4 should=4 id=S-LEAD-06]

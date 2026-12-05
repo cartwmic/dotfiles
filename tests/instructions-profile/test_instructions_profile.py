@@ -1,7 +1,8 @@
 """Render the three harness instruction templates for each profile with the real chezmoi.
 
 The subagents, ownership and escalation paragraphs are in every render, ownership directly before escalation. profile-work.md is included only for axon-work-computer and
-profile-personal.md only for personal; termux gets neither. Skipped when chezmoi is not installed.
+profile-personal.md only for personal; termux gets neither. The ledger sentences are work-only (profile-work.md); personal and termux never name the ledger,
+and personal carries the native T3 escalation paragraph (P-24). Skipped when chezmoi is not installed.
 
     python3 -m unittest discover -s tests/instructions-profile -v
 """
@@ -70,12 +71,26 @@ ESCALATION = (
     "work: report it. Escalate up the chain, not around it: a worker goes to its lead, a lead to the coordinator, the "
     "coordinator to me. Each level settles what it can before passing anything up. If running something could answer "
     "the question, run it instead. When you do ask: one question at a time, with your recommendation. The "
-    "coordinator, and any session I open myself, ask me directly with your harness's question tool. A lead, planner, "
-    "builder or reviewer session does not ask me directly: a worker goes to its lead, and a lead records the decision "
-    "with `ledger open` and stops, so the coordinator asks me. `ledger open --question` needs `--because` (one of the fixed "
-    "reasons; the command lists them) and refuses an id with no words beside it, so say what each ask or decision is in plain words. "
-    "No is an acceptable answer."
+    "coordinator, and any session I open myself, ask me directly, with your harness's question tool where the seat has one. "
+    "A lead, planner, builder or reviewer session does not ask me directly: a worker goes to its lead, and a lead hands "
+    "the decision up to the coordinator, who asks me. No is an acceptable answer."
 )
+# Work only (profile-work.md, "Work escalation"): the ledger mechanism. Every fragment is word for word the sentence that used to sit in the common text.
+WORK_ESCALATION = (
+    "a lead records the decision with `ledger open` and stops, so the coordinator asks me.",
+    "`ledger open --question` needs `--because` (one of the fixed reasons; the command lists them) and refuses an id with no words beside it, "
+    "so say what each ask or decision is in plain words.",
+    "a lead records it with `ledger open`",
+)
+WORK_ESCALATION_HEADING = "## Work escalation"
+# Personal only (profile-personal.md, P-24): the native T3 path.
+PERSONAL_ESCALATION_HEADING = "## Escalation (native T3)"
+PERSONAL_ESCALATION = (
+    "A lead hands a decision up by sending it, with its recommendation, to the pinned Coordinator thread with `t3_thread_send`, "
+    "one question in plain words. The coordinator asks me in a reply in its own thread. It does not use a question tool, "
+    "because that tool holds its pane. A worker still goes to its lead."
+)
+BAR_HAND_UP = "a worker goes to its lead, a lead hands it up, the coordinator asks me and puts the answer in the brief."
 DOGFOOD = (
     'Dogfood, not trials. No trials, pilots or phased enrolment ("one lead first", "seven days on one repo"): they do not give signal fast '
     "enough. The quickest path forward is always dogfooding: when a change is built, switch it on for real use. We still log and record "
@@ -127,6 +142,8 @@ BAR_ROWS = {
     ),
 }
 CURSOR = ROOT / "dot_cursor" / "rules" / "agent-harness.mdc.tmpl"
+WORKER = ROOT / "dot_claude" / "fleet" / "worker" / "CLAUDE.md.tmpl"   # builder, planner, reviewer and scout load this instead of ~/.claude/CLAUDE.md
+GEMINI = ROOT / "dot_gemini" / "GEMINI.md.tmpl"
 ENFORCEMENT_HEADING = "## Enforcement: the inverted pyramid (stopgap)"
 
 
@@ -153,6 +170,12 @@ class InstructionProfileTests(unittest.TestCase):
         self.assertIn(WORK, (INSTR / "profile-work.md").read_text())
         self.assertIn(PERSONAL, (INSTR / "profile-personal.md").read_text())
         self.assertIn(ESCALATION, (INSTR / "AGENTS.md").read_text())
+        self.assertIn(BAR_HAND_UP, (INSTR / "AGENTS.md").read_text())
+        self.assertNotIn("ledger", (INSTR / "AGENTS.md").read_text())
+        self.assertNotIn("ledger", (INSTR / "profile-personal.md").read_text())
+        self.assertIn(WORK_ESCALATION_HEADING, (INSTR / "profile-work.md").read_text())
+        self.assertIn(PERSONAL_ESCALATION, (INSTR / "profile-personal.md").read_text())
+        self.assertIn(OWNERSHIP + "\n\n" + ESCALATION, (INSTR / "AGENTS.md").read_text())
         self.assertIn(OWNERSHIP, (INSTR / "AGENTS.md").read_text())
         self.assertIn(SUBAGENTS, (INSTR / "AGENTS.md").read_text())
         self.assertIn(DOGFOOD, (INSTR / "AGENTS.md").read_text())
@@ -183,6 +206,43 @@ class InstructionProfileTests(unittest.TestCase):
                     self.assertEqual(profile == "axon-work-computer", "## Work computer" in text)
                     self.assertEqual(profile == "personal", "## Personal computer" in text)
 
+
+    def test_the_ledger_is_work_only(self):
+        # profile-work.md carries the ledger mechanism; personal and termux never name it. The bar bullet is split the same way.
+        for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items():
+            for profile in ("personal", "axon-work-computer", "termux"):
+                with self.subTest(harness=name, profile=profile):
+                    text = render(template, profile)
+                    self.assertEqual(text.count(BAR_HAND_UP), 1)
+                    self.assertEqual(text.count(WORK_ESCALATION_HEADING), int(profile == "axon-work-computer"))
+                    for fragment in WORK_ESCALATION:
+                        self.assertEqual(text.count(fragment), int(profile == "axon-work-computer"))
+                    if profile == "axon-work-computer":
+                        self.assertGreater(text.index(WORK_ESCALATION_HEADING), text.index(ESCALATION))
+                    else:
+                        self.assertNotIn("ledger", text)
+
+    def test_personal_escalation_is_native_t3_and_never_lead_asks(self):
+        # Personal: P-24 once. The common text still says a lead does not ask me directly; nothing may say a lead asks me, or records with the ledger.
+        for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items():
+            for profile in ("personal", "axon-work-computer", "termux"):
+                with self.subTest(harness=name, profile=profile):
+                    text = render(template, profile)
+                    self.assertEqual(text.count(PERSONAL_ESCALATION), int(profile == "personal"))
+                    self.assertEqual(text.count(PERSONAL_ESCALATION_HEADING), int(profile == "personal"))
+                    self.assertEqual(text.count("[tier: actual=4 should=4 id=P-24]"), int(profile == "personal"))
+                    self.assertEqual(text.count("does not ask me directly"), 1)
+                    self.assertNotIn("lead asks", text)
+                    if profile != "axon-work-computer":
+                        self.assertNotIn("a lead records the decision", text)
+
+    def test_gemini_render_is_personal_only_and_native_t3(self):
+        # dot_gemini/GEMINI.md.tmpl has no profile branches (it is ignored on every other profile in .chezmoiignore), so only personal is rendered.
+        text = render(GEMINI, "personal")
+        self.assertEqual(text.count(ESCALATION), 1)
+        self.assertEqual(text.count(BAR_HAND_UP), 1)
+        self.assertEqual(text.count(PERSONAL_ESCALATION), 1)
+        self.assertNotIn("ledger", text)
 
     def test_the_dogfood_rule_is_in_every_render_once(self):
         # Presence and count only: this pins the text, it does not (and cannot) check that a plan obeys it.
