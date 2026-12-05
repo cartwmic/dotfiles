@@ -65,6 +65,73 @@ class ProfileCopyCases(HookCase):
             with self.subTest(command=command):
                 self.assert_allowed(self.run_command(command), command)
 
+    def test_a_bare_wildcard_after_a_cd_outside_a_profile_is_allowed(self):
+        # The cd folder joins no literal into the word, so the word still names no profile.
+        for command in ("cd ~/.local/share/browse-only-enforce && ls */*",
+                        "cd /tmp && cp */* /tmp/x",
+                        "cd /tmp && case x in */*) echo y;; esac",
+                        "cd /private/tmp/work && ls */*",
+                        "cd /var/folders && ls */*",
+                        "cd /usr/local && ls */*",
+                        "cd ~/repo/src && ls */*",
+                        "cd $HOME/repo && ls */*"):
+            with self.subTest(command=command):
+                self.assert_allowed(self.run_command(command), command)
+
+    def test_a_bare_wildcard_after_a_cd_into_a_profile_is_refused(self):
+        # From inside a profile the bare word names profile contents.
+        for command in ("cd ~/Library/Cookies && ls */*",
+                        "cd ~/Library/Application\\ Support/Google/Chrome && ls */*",
+                        "cd ~/Library/Application\\ Support/Google/Chrome && cat */Cookies"):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
+
+    def test_a_bare_wildcard_after_a_cd_above_a_profile_is_refused(self):
+        # From a folder that holds a profile dir, `*/*` reaches the profile's contents, in
+        # whatever spelling the folder is written (case, the Data volume, another user's home).
+        home = str(self.home)
+        chrome_parent = "/Library/Application\\ Support/Google"
+        for command in ("cd ~/Library && ls *",
+                        "cd ~/Library && ls */*",
+                        "cd ~" + chrome_parent + " && cp -r */* /tmp/x",
+                        "cd " + home.upper() + chrome_parent + " && cp -r */* /tmp/x",
+                        "cd /System/Volumes/Data" + home + chrome_parent + " && cp -r */* /tmp/x",
+                        "cd /Users/other" + chrome_parent + " && cp -r */* /tmp/x",
+                        "cd /users/other/Library && ls *"):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
+
+    def test_a_bare_wildcard_after_a_cd_to_a_home_or_above_homes_is_refused(self):
+        # A profile dir starts right after a home, so these folders reach profiles by wildcards alone.
+        home = str(self.home)
+        for command in ("cd /users/other && cp -r */* /tmp/x",
+                        "cd /Users/other && cp -r */* /tmp/x",
+                        "cd /home/other && cp -r */*/* /tmp/x",
+                        "cd /Users && cp -r */*/*/* /tmp/x",
+                        "cd /home && cp -r */*/*/* /tmp/x",
+                        "cd /Users/other/.. && cp -r */*/*/* /tmp/x",
+                        "cd /tmp/../Users/other && cp -r */*/* /tmp/x",
+                        "cd /Volumes/External/work && cp -r */* /tmp/x",
+                        "cd /USERS/other && cp -r */* /tmp/x",
+                        "cd /System/Volumes/Data" + home + " && cp -r */* /tmp/x",
+                        "cd /System/Volumes/Data && cp -r */*/*/*/* /tmp/x",
+                        "cd /var/root && cp -r */* /tmp/x",
+                        "cd /private/var/root && cp -r */* /tmp/x",
+                        "cd /System/Volumes/Data/private/var/root && cp -r */* /tmp/x",
+                        "cd '/Volumes/Macintosh HD/Users/other' && cp -r */*/* /tmp/x",
+                        "cd '/Volumes/Macintosh HD/Users' && cp -r */*/*/* /tmp/x",
+                        "cd '/Volumes/Macintosh HD'" + home + " && cp -r */*/* /tmp/x",
+                        "cd '/Volumes/Macintosh HD' && cp -r */*/*/*/* /tmp/x"):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
+
+    def test_a_word_with_a_literal_after_a_cd_still_names_a_profile(self):
+        for command in ("cd ~/Library && cp -r Cookies /tmp/x",
+                        "cd ~ && cp -r Li*/Co* /tmp/x",
+                        "cd ~/Library && cat Cookies/*"):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
+
     def test_short_wildcards_with_a_literal_still_name_a_profile(self):
         for command in ("cp -r ~/Li*/Co* /tmp/x",
                         "cat ~/Li*/Co*/Cookies.binarycookies",

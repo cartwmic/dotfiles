@@ -384,24 +384,60 @@ def _is_protected_dir(path, home):
     return rel is not None and rel.lower() in _PROTECTED_DIRS
 
 
-def _under_profile(path, home):
+def _bare_glob(path):
+    """No component of the path carries a literal character (each is only * and ?)."""
+    return not any(c.replace("*", "").replace("?", "") for c in path.split("/") if c)
+
+
+def _profile_windows(path, home):
+    """(components, [(offset, length), ...]): where a profile dir matches the path's components."""
     p = _relative(_normalize(_expand(path, home)), home).lower()
     comps = [c for c in p.split("/") if c]
     # A path with no literal character at all (`*/*`, as in a shell `case */*)` pattern) names
     # no profile; any literal in it (`Li*/Co*`, `*/*/Default/Cookies`) keeps the check.
-    if not any(c.replace("*", "").replace("?", "") for c in comps):
-        return False
+    if _bare_glob(p):
+        return comps, []
+    found = []
     for d in PROFILE_DIRS:
         dcomps = d.lower().split("/")
-        if len(comps) < len(dcomps):
-            continue
         # The profile dir may sit at the start (paths under home) or after a prefix
         # (an absolute path to another user's profile).
         for offset in range(len(comps) - len(dcomps) + 1):
             if all(_comp_glob_matches(pc, dcomps[k])
                    for k, pc in enumerate(comps[offset:offset + len(dcomps)])):
-                return True
-    return False
+                found.append((offset, len(dcomps)))
+    return comps, found
+
+
+def _under_profile(path, home):
+    return bool(_profile_windows(path, home)[1])
+
+
+def _reaches_profile_from_cwd(joined, cwd, home):
+    """A bare glob joined to the cd folder matches a profile dir through the folder's own
+    components (the folder is inside a profile or above one), not only through the glob."""
+    folder_comps = len(_profile_windows(cwd, home)[0])
+    return any(offset < folder_comps for offset, _ in _profile_windows(joined, home)[1])
+
+
+_SAFE_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders",
+               "/private/var/folders", "/usr", "/opt")
+
+
+def _cd_folder_is_safe(cwd, home):
+    """A bare glob joined to the cd folder may be allowed only when the folder is known to hold no
+    home: $HOME itself or a folder below it, written exactly as home is, or a fixed system temp,
+    /usr or /opt folder. Any other folder, whatever its spelling (another user's home, the folders
+    holding homes, the Data volume, a volume name, /private, a case change), is refused as before.
+    A relative folder has an unknown start, so it is judged like the bare word with no cd."""
+    if not cwd:
+        return True
+    p = _normalize(_expand(cwd, home))
+    if not p.startswith("/"):
+        return not p.startswith("..")
+    if p == home or p.startswith(home + "/"):
+        return True
+    return any(p == r or p.startswith(r + "/") for r in _SAFE_ROOTS)
 
 
 def _live_hit(path, home, cwd):
@@ -1067,7 +1103,18 @@ def _check_rules(exe, args, words, codes, modules, read_text, home, cwd=None):
     # profile-copy first: a browser launch that points at a profile dir is a profile refusal.
     for w in words:
         v = w.split("=", 1)[1] if w.startswith("--user-data-dir=") else w
-        if _under_profile(v, home) or _under_profile(_in_cwd(v, cwd), home):
+        if _under_profile(v, home):
+            return _refuse("profile-copy", v)
+        joined = _in_cwd(v, cwd)
+        # A bare glob (`*/*`) joined to a cd folder names a profile only when a profile dir matches
+        # through the folder's own components (any spelling of a folder in or above a profile); a
+        # match made of the glob's wildcards alone (`~/.local/x` + `*/*` against Library/Cookies) is not.
+        # Only a folder known to hold no home (below $HOME, or a system temp, /usr or /opt folder) is let through.
+        if joined != v and _bare_glob(v):
+            if _reaches_profile_from_cwd(joined, cwd, home) or not _cd_folder_is_safe(cwd, home):
+                return _refuse("profile-copy", v)
+            continue
+        if _under_profile(joined, home):
             return _refuse("profile-copy", v)
     r = _check_launch_exe(exe, args, codes, modules, read_text, home)
     if r:
