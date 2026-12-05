@@ -428,6 +428,12 @@ class Waiting(unittest.TestCase):
         self.assertFalse(bench.is_agent_timeout(["the agent's turn was stopped: it was not done after 20m", "Project x was not found."]))
         self.assertFalse(bench.is_agent_timeout([]))  # a pause that names no reason is not assumed to be a slow run
 
+    def test_a_show_that_prints_no_json_is_skipped_until_it_does(self):
+        with tempfile.TemporaryDirectory() as td:
+            flag = Path(td) / "seen"
+            code, out = self.run_with(td, "w4", 'if [ -e %s ]; then echo \'{"status":"completed"}\'; else touch %s; echo "not json"; fi' % (flag, flag), ["--timeout", "30"])
+        self.assertEqual((code, json.loads(out)), (0, {"vouch-bench-w4-01": "completed"}))
+
     def test_a_run_still_going_stays_active_until_it_finishes_and_a_run_that_never_does_is_a_timeout(self):
         with tempfile.TemporaryDirectory() as td:
             flag = Path(td) / "seen"
