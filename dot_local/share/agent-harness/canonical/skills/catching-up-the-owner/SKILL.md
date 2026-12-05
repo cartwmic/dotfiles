@@ -15,8 +15,9 @@ The owner asked: "have a subagent audit the information I should see as well as 
 
 1. Start an agent with [references/agent-brief.md](references/agent-brief.md), filled in. It is the whole procedure.
 2. The agent runs the scripts in this order:
-   - [scripts/window.py](scripts/window.py): his last own message before the request, by the `auditing-dropped-asks` skill's cutter; and his messages in the window.
-   - [scripts/ledger_window.py](scripts/ledger_window.py): the ledger rows of the workstream changed in the window, from a copy the audit skill's `ledger_join.py dump` saved.
+   - [scripts/window.py](scripts/window.py): his last own message before the request, by the `auditing-obligations` skill's cutter; and his messages in the window.
+   - [scripts/ledger_dump.py](scripts/ledger_dump.py): a copy of the ledger, with the time it was read.
+   - [scripts/ledger_window.py](scripts/ledger_window.py): the ledger rows of the workstream changed in the window, from that copy.
    - [scripts/live_state.py](scripts/live_state.py): the live state of every pull request the cut chunks name, each read once, within a cap on GitHub calls.
    - [scripts/page_check.py](scripts/page_check.py): the page's limits and sections, and that each of his messages has an outcome on it ([references/page.md](references/page.md)).
    - [scripts/apply_repairs.py](scripts/apply_repairs.py): a reader's repairs, exact old and new words.
@@ -29,4 +30,4 @@ It asks the owner nothing. It changes nothing but its own run folder and the one
 
 ## Measure and way back
 
-Each script run leaves one line in `~/.local/state/catching-up-the-owner/log.jsonl` (action, outcome, seconds, counts). The minutes from `window` to `publish` in one run are the run's time; the number of `publish` lines with outcome `failed` is how often a link was not made. Change course when the median run takes over 20 minutes or two runs in a row publish with a failed reader. This stack needs the Claude Code Agent tool and the `auditing-dropped-asks` skill beside it; the work profile has neither the ledger nor the page service.
+Each script run leaves one line in `~/.local/state/catching-up-the-owner/log.jsonl` (action, outcome, seconds, counts). The minutes from `window` to `publish` in one run are the run's time; the number of `publish` lines with outcome `failed` is how often a link was not made. Change course when the median run takes over 20 minutes or two runs in a row publish with a failed reader. This stack needs the Claude Code Agent tool and the `auditing-obligations` skill beside it; the work profile has neither the ledger nor the page service.

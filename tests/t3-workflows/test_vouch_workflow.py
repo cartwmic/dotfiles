@@ -21,11 +21,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 WF = REPO / "dot_t3/workflows/vouch.ts"
 VOUCH = REPO / "dot_local/bin/executable_vouch"
-VERDICT = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-dropped-asks/scripts/check_verdict.py"
+VERDICT = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts/check_verdict.py"
 MODELS = REPO / "dot_local/share/agent-harness/seats/models.json"
 TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
 SEATS = json.loads(MODELS.read_text(encoding="utf-8"))
-CHECKS_MD = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-dropped-asks/references/checks.md"
+CHECKS_MD = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/references/checks.md"
 GOLDEN = json.loads((Path(__file__).resolve().parent / "vouch_main_briefs.json").read_text(encoding="utf-8"))  # the briefs main wrote before `fast` existed
 
 HARNESS = r"""

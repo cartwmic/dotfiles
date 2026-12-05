@@ -2,7 +2,7 @@
 """List the ledger rows of one workstream that changed inside a time window. Read-only. No judgment.
 
 Usage: ledger_window.py --ledger-dir DIR --workstream NAME --from ISO --to ISO --out FILE.tsv
-DIR is the folder `auditing-dropped-asks/scripts/ledger_join.py dump DIR` saved (`asks.json`, `decisions.json`, `owed.json`, `READ-AT.txt`): the ledger's own
+DIR is the folder `ledger_dump.py DIR` saved (`asks.json`, `decisions.json`, `owed.json`, `READ-AT.txt`): the ledger's own
 list commands print every row, so the rows are read from that saved copy. The window includes `--from` and excludes `--to`; a time with no zone is UTC.
 One line per event, oldest first, in FILE.tsv: time, kind, event, id, state, summary (one line, cut at 200 characters; state is `voided` for a decision taken back, else the row's own state). Events:
   asks      opened (`at`), answered (`answered_at`), revised (`revised_at`, when it is not the opening time), closed (`closed_at`)
@@ -62,7 +62,7 @@ def cli(argv, stats):
         read_at = open(os.path.join(a.ledger_dir, "READ-AT.txt"), encoding="utf-8").read().strip()
     except (OSError, ValueError) as e:
         stats["reason"] = "unreadable input"
-        print(f"ledger_window.py: {e}. Run ledger_join.py dump first; times are ISO 8601.", file=sys.stderr)
+        print(f"ledger_window.py: {e}. Run ledger_dump.py first; times are ISO 8601.", file=sys.stderr)
         return 2
     rows, counts, unassigned = [], {}, 0
     for kind, items in ledger.items():

@@ -56,7 +56,7 @@ class ChainTest(unittest.TestCase):
         self.assertEqual([l.split("\t")[:4] for l in (out / "LIVE.tsv").read_text().splitlines()[1:]], [["acme/tools", "1", "MERGED", "aaa111"]])
 
         fake_ledger = support.fake_executable(work / "fake-ledger", 'case "$2" in\n' + "".join(f"  {k}) echo '{json.dumps(v)}' ;;\n" for k, v in ledger.LEDGER.items()) + "  grants) echo '[]' ;;\n  *) exit 1 ;;\nesac\n")
-        r = support.run("ledger_join.py", "dump", out / "ledger", "--ledger", fake_ledger, scripts=support.AUDIT_SCRIPTS)
+        r = support.run("ledger_dump.py", out / "ledger", "--ledger", fake_ledger)
         self.assertEqual(r.returncode, 0, r.stderr)
         r = support.run("ledger_window.py", "--ledger-dir", out / "ledger", "--workstream", ledger.WS, "--from", start, "--to", "2030-01-01T11:00:00Z", "--out", out / "LEDGER-ROWS.tsv")
         self.assertEqual(r.returncode, 0, r.stderr)

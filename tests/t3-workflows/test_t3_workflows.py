@@ -1550,7 +1550,7 @@ for (const rv of seatModels.reviewers) {
   same(c.opts.model, modelOf(rv), `${rv.name} check-in runs on its reviewer model`);
   if (c.opts.thread || c.opts.brief.includes('Seat: Builder')) fail('the check-in must be a fresh reader, not the builder');
   for (const want of [INTENT_TEXT, 'PROOF-SENTINEL', 'a.txt', 'Audit like this', 'every explicit ask', 'every implicit ask', 'VERDICT: PASS or VERDICT: GAPS']) if (!c.opts.brief.includes(want)) fail(`the ${rv.name} check-in brief lacks "${want}"`);
-  if (/[$\/]auditing-dropped-asks/.test(c.opts.brief) || /(^|\s)[$]\w/.test(c.opts.brief)) fail(`the ${rv.name} check-in brief carries a skill trigger`);
+  if (/[$\/]auditing-obligations/.test(c.opts.brief) || /(^|\s)[$]\w/.test(c.opts.brief)) fail(`the ${rv.name} check-in brief carries a skill trigger`);
 }
 let rec = recordOf(r.result);
 same(rec.head, gitIn(r.result.worktreePath ? path.dirname(r.result.worktreePath) === '' ? repo : repo : repo, 'rev-parse', r.result.branch).trim(), 'the record head is the run branch head');
@@ -2970,13 +2970,13 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_workflow_prompts_carry_no_skill_trigger(self):
         # Claude Code's skillOverrides block `$skill` and `/skill` triggers, so a prompt that names one stalls or is refused: prompts spell the method out instead.
         skills = sorted(p.name for p in SKILLS_DIR.iterdir() if p.is_dir())
-        self.assertIn("auditing-dropped-asks", skills)
+        self.assertIn("auditing-obligations", skills)
         commands = ("help", "clear", "compact", "model", "review", "init", "loop", "run", "simplify", "code-review", "security-review", "config", "memory", "agents")
         trigger = re.compile(r"(?<![\w./:${-])[$/](?:%s)(?![\w-])" % "|".join(re.escape(n) for n in (*skills, *commands)))
         # the scan can fail: it flags a trigger, and not the path of a skill's script
-        self.assertTrue(trigger.search("Use the $auditing-dropped-asks method."))
+        self.assertTrue(trigger.search("Use the $auditing-obligations method."))
         self.assertTrue(trigger.search("run /simplify now"))
-        self.assertIsNone(trigger.search(".local/share/agent-harness/canonical/skills/auditing-dropped-asks/scripts/check_verdict.py"))
+        self.assertIsNone(trigger.search(".local/share/agent-harness/canonical/skills/auditing-obligations/scripts/check_verdict.py"))
         files = sorted(WF_DIR.glob("*.ts"))
         self.assertEqual(sorted(f.name for f in files), sorted(EXPECTED_FILES))
         for f in files:

@@ -2,7 +2,7 @@
 """Read the live state of every pull request a set of cut chunk files names, once each, within a cap on GitHub calls. Read-only.
 
 Usage: live_state.py CHUNKS_DIR --out FILE.tsv [--max-calls 25] [--default-owner OWNER] [--gh COMMAND]
-Looks in every `*.md` file of CHUNKS_DIR (the folder `auditing-dropped-asks/scripts/cut_window.py` wrote) for a pull request named as
+Looks in every `*.md` file of CHUNKS_DIR (the folder `auditing-obligations/scripts/cut_window.py` wrote) for a pull request named as
 `https://github.com/OWNER/REPO/pull/N` or, only when `--default-owner OWNER` is given, as `OWNER/REPO#N` or `REPO#N`. Each distinct pull request is read once with
 `gh pr view URL --json state,headRefOid,mergedAt` (`--gh` names another command, for a test). At most `--max-calls` reads are made, first-found first, in the order of the chunk files' names; the
 rest are listed as `not read`. A read that fails is listed as `unreadable` with the reason.

@@ -23,7 +23,7 @@ atexit.register(shutil.rmtree, SCRATCH, True)
 SKILLS = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills"
 SKILL = SKILLS / "catching-up-the-owner"
 SCRIPTS = SKILL / "scripts"
-AUDIT_SCRIPTS = SKILLS / "auditing-dropped-asks" / "scripts"
+AUDIT_SCRIPTS = SKILLS / "auditing-obligations" / "scripts"
 LOG = Path(STATE) / "catching-up-the-owner" / "log.jsonl"
 
 

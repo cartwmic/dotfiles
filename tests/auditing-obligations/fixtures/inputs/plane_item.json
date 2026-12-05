@@ -1,0 +1,25 @@
+{
+ "id": "7a1",
+ "sequence_id": 42,
+ "name": "Rotate the TLS certificate",
+ "project": "p1",
+ "project_detail": {
+  "identifier": "HOME"
+ },
+ "state_detail": {
+  "name": "In Progress"
+ },
+ "created_at": "2030-01-01T08:00:00Z",
+ "created_by": "u1",
+ "description_html": "<p>Rotate the certificate before it expires.</p><p>Tell Kelsey when done.</p>",
+ "description_stripped": "",
+ "comments": [
+  {
+   "comment_html": "<p>Starting on this today &amp; tomorrow.</p>",
+   "created_at": "2030-01-01T09:00:00Z",
+   "actor_detail": {
+    "display_name": "Alex"
+   }
+  }
+ ]
+}

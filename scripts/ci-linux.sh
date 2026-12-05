@@ -231,7 +231,7 @@ python3 scripts/ci-par.py \
   tests/hill-climb \
   tests/deriving-readable-docs \
   tests/designing-the-smallest-version \
-  tests/auditing-dropped-asks \
+  tests/auditing-obligations \
   tests/catching-up-the-owner \
   tests/running-a-design-trial \
   tests/status-page \

@@ -1,6 +1,6 @@
 # Gather: the helper prompt
 
-One helper per chunk file of `OUT/chunks/` (cut by the auditing-dropped-asks skill's `cut_window.py`), and one for each source that is not a chunk (the lead's record of its own steps in the window, a pages list, a measures file). Agent tool, `subagent_type: reader` for files, `general-purpose` when a command is needed, `model: haiku`. At most 6 at once; this machine is busy. Save each returned text to `OUT/gather/<name>.md` before you start the next helper.
+One helper per chunk file of `OUT/chunks/` (cut by the auditing-obligations skill's `cut_window.py`), and one for each source that is not a chunk (the lead's record of its own steps in the window, a pages list, a measures file). Agent tool, `subagent_type: reader` for files, `general-purpose` when a command is needed, `model: haiku`. At most 6 at once; this machine is busy. Save each returned text to `OUT/gather/<name>.md` before you start the next helper.
 
 Every prompt starts with the line `Seat: scout, Haiku 5.5 xhigh.`, then the shell rules, then: "Read-only. Call no tool that shows anything to the owner or asks him anything. Write no file. Report what you found with the file and line. Judge nothing. Quote exactly." Then:
 

@@ -6,7 +6,7 @@ The change is what differs from BASE's merge-base with HEAD (BASE defaults to or
   - a test file of the suite names a changed file: its name as a whole word, with or without chezmoi's source prefixes, ".tmpl" and ".py" (the rule
     scripts/check-untested-hunks.py uses to pick tests for a script; an import of a helper names it too). A generic name (index, SKILL, README) is matched
     by its last two path parts, so `axon-playbook/index.ts` does not select every suite that says "index.ts", or
-  - the file sits under a folder named like a suite (`.../skills/auditing-dropped-asks/references/x.md` selects tests/auditing-dropped-asks), always, even when another suite also names the file.
+  - the file sits under a folder named like a suite (`.../skills/auditing-obligations/references/x.md` selects tests/auditing-obligations), always, even when another suite also names the file.
 --list prints this rule (RULE below).
 Every test command in scripts/ci-linux.sh is read: the ci-par call, the kgate and pi-mcp-lazy calls, and the node and bun test files (a node suite is the folder of its test files).
 

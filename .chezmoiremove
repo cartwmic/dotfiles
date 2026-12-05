@@ -35,6 +35,11 @@
 .local/share/agent-harness/canonical/skills/using-generate-prd
 .local/share/agent-harness/canonical/skills/using-loop-engine/references/PRD.md
 
+# Retired 2026-12-05: the auditing-dropped-asks skill, replaced by auditing-obligations (generic: any intent, ask, decision or promise, checked against live state;
+# no coordinator ledger). Source deletion alone leaves the deployed folder; apply_harness_config.sh then prunes the dangling skill links in every harness.
+# Its check_verdict.py moved into auditing-obligations and its ledger dump into catching-up-the-owner (ledger_dump.py). Prune once every machine has applied.
+.local/share/agent-harness/canonical/skills/auditing-dropped-asks
+
 # Retired 2026-11-13: viz, the homelab page host, and its tools; agents publish charts, diagrams and pictures on shartifacts.
 # Source deletion alone leaves the deployed CLI, its code, its machine file and the skill. apply_harness_config.sh then prunes
 # the agent-skill symlinks that pointed at the removed skill. Prune once every machine has applied.

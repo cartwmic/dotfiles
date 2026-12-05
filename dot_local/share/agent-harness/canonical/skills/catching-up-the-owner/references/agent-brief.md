@@ -1,6 +1,6 @@
 # The brief for the agent that runs the catch-up
 
-Copy this into the agent's task, fill the angle brackets, and start it (Agent tool, `subagent_type: general-purpose`, `model: opus`, first line `Seat: reviewer, Opus 5.5 medium.`). `<skill>` is the folder of this skill; `<audit>` is the folder of the `auditing-dropped-asks` skill beside it. No step waits on the lead: the agent publishes its own page and replies with the link.
+Copy this into the agent's task, fill the angle brackets, and start it (Agent tool, `subagent_type: general-purpose`, `model: opus`, first line `Seat: reviewer, Opus 5.5 medium.`). `<skill>` is the folder of this skill; `<audit>` is the folder of the `auditing-obligations` skill beside it. No step waits on the lead: the agent publishes its own page and replies with the link.
 
 ---
 
@@ -13,7 +13,7 @@ Inputs: the session record `<RECORD>`; the time of his request `<REQUEST ISO>`; 
 1. Write down `date -u`: that is the as-at time. Start the clock.
 2. Window: `python3 -I <skill>/scripts/window.py <RECORD> --before <REQUEST ISO> --out <OUT>`. It prints his last own message's time and how many of his messages are in the window; it writes `WINDOW-START.json` and `OWNER-MESSAGES.jsonl`. Read the first line of `OWNER-MESSAGES.jsonl`: if it is an agent's report and not his, run the script again with `--agent-prefix '<its first words>'`.
 3. Cut: `python3 -I <audit>/scripts/cut_window.py <RECORD> <OUT>/chunks --from <start> --to <as-at>`.
-4. Mechanical reads, together: `python3 -I <audit>/scripts/ledger_join.py dump <OUT>/ledger --ledger <ledger>`, then `python3 -I <skill>/scripts/ledger_window.py --ledger-dir <OUT>/ledger --workstream "<workstream name>" --from <start> --to <as-at> --out <OUT>/LEDGER-ROWS.tsv`; `python3 -I <skill>/scripts/live_state.py <OUT>/chunks --out <OUT>/LIVE.tsv --default-owner <owner of the repositories>`; the lead's own steps in the window from its record, by their times; and the other live facts the page needs (main's test state, the installed versions, load and disk), each with the time you read it.
+4. Mechanical reads, together: `python3 -I <skill>/scripts/ledger_dump.py <OUT>/ledger --ledger <ledger>`, then `python3 -I <skill>/scripts/ledger_window.py --ledger-dir <OUT>/ledger --workstream "<workstream name>" --from <start> --to <as-at> --out <OUT>/LEDGER-ROWS.tsv`; `python3 -I <skill>/scripts/live_state.py <OUT>/chunks --out <OUT>/LIVE.tsv --default-owner <owner of the repositories>`; the lead's own steps in the window from its record, by their times; and the other live facts the page needs (main's test state, the installed versions, load and disk), each with the time you read it.
 5. Gather with Haiku helpers: one per chunk and one per other source, with the prompt in [gather.md](gather.md). Save what each returns to `<OUT>/gather/`.
 6. Open the evidence yourself for every item that will go on the page, and read live state again for anything that says open, merged, installed, running or waiting.
 7. Write `<OUT>/FULL.md` (every item by kind, with its time and source, and for each Landed item what was seen against what was only reported) and `<OUT>/CATCH-UP.md` under the rules in [page.md](page.md). Keep the source sentence beside each page line in `FULL.md` while you shorten.
