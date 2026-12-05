@@ -384,12 +384,17 @@ def _is_protected_dir(path, home):
     return rel is not None and rel.lower() in _PROTECTED_DIRS
 
 
+def _bare_glob(path):
+    """No component of the path carries a literal character (each is only * and ?)."""
+    return not any(c.replace("*", "").replace("?", "") for c in path.split("/") if c)
+
+
 def _under_profile(path, home):
     p = _relative(_normalize(_expand(path, home)), home).lower()
     comps = [c for c in p.split("/") if c]
     # A path with no literal character at all (`*/*`, as in a shell `case */*)` pattern) names
     # no profile; any literal in it (`Li*/Co*`, `*/*/Default/Cookies`) keeps the check.
-    if not any(c.replace("*", "").replace("?", "") for c in comps):
+    if _bare_glob(p):
         return False
     for d in PROFILE_DIRS:
         dcomps = d.lower().split("/")
@@ -402,6 +407,17 @@ def _under_profile(path, home):
                    for k, pc in enumerate(comps[offset:offset + len(dcomps)])):
                 return True
     return False
+
+
+def _on_profile_path(path, home):
+    """The folder is inside a profile dir or above one, so a bare glob joined to it can reach profile contents."""
+    if _under_profile(path, home):
+        return True
+    rel = _below_home(path, home)
+    if rel is None:
+        return False
+    comps = [c for c in rel.lower().split("/") if c]
+    return any(d.lower().split("/")[:len(comps)] == comps for d in PROFILE_DIRS)
 
 
 def _live_hit(path, home, cwd):
@@ -1067,7 +1083,14 @@ def _check_rules(exe, args, words, codes, modules, read_text, home, cwd=None):
     # profile-copy first: a browser launch that points at a profile dir is a profile refusal.
     for w in words:
         v = w.split("=", 1)[1] if w.startswith("--user-data-dir=") else w
-        if _under_profile(v, home) or _under_profile(_in_cwd(v, cwd), home):
+        if _under_profile(v, home):
+            return _refuse("profile-copy", v)
+        joined = _in_cwd(v, cwd)
+        # A bare glob (`*/*`) joined to a cd folder that is neither inside a profile nor above one
+        # still names no profile; otherwise the word can reach profile contents, so the joined check stays.
+        if joined != v and _bare_glob(v) and not _on_profile_path(cwd, home):
+            continue
+        if _under_profile(joined, home):
             return _refuse("profile-copy", v)
     r = _check_launch_exe(exe, args, codes, modules, read_text, home)
     if r:

@@ -65,6 +65,37 @@ class ProfileCopyCases(HookCase):
             with self.subTest(command=command):
                 self.assert_allowed(self.run_command(command), command)
 
+    def test_a_bare_wildcard_after_a_cd_outside_a_profile_is_allowed(self):
+        # The cd folder joins no literal into the word, so the word still names no profile.
+        for command in ("cd ~/.local/share/browse-only-enforce && ls */*",
+                        "cd /tmp && cp */* /tmp/x",
+                        "cd /tmp && case x in */*) echo y;; esac"):
+            with self.subTest(command=command):
+                self.assert_allowed(self.run_command(command), command)
+
+    def test_a_bare_wildcard_after_a_cd_into_a_profile_is_refused(self):
+        # From inside a profile the bare word names profile contents.
+        for command in ("cd ~/Library/Cookies && ls */*",
+                        "cd ~/Library/Application\ Support/Google/Chrome && ls */*",
+                        "cd ~/Library/Application\ Support/Google/Chrome && cat */Cookies"):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
+
+    def test_a_bare_wildcard_after_a_cd_above_a_profile_is_refused(self):
+        # From a folder that holds a profile dir, `*/*` reaches the profile's contents.
+        for command in ("cd ~/Library && ls *",
+                        "cd ~/Library && ls */*",
+                        "cd ~/Library/Application\ Support/Google && cp -r */* /tmp/x"):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
+
+    def test_a_word_with_a_literal_after_a_cd_still_names_a_profile(self):
+        for command in ("cd ~/Library && cp -r Cookies /tmp/x",
+                        "cd ~ && cp -r Li*/Co* /tmp/x",
+                        "cd ~/Library && cat Cookies/*"):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
+
     def test_short_wildcards_with_a_literal_still_name_a_profile(self):
         for command in ("cp -r ~/Li*/Co* /tmp/x",
                         "cat ~/Li*/Co*/Cookies.binarycookies",
