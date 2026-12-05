@@ -74,6 +74,9 @@ class UnitTest(unittest.TestCase):
         self.assertTrue(conds[0].endswith("qmd_refresh_check.py enabled"))
         self.assertLess(lines.index(conds[0]), lines.index(starts[0]))
         self.assertTrue(any(l.startswith("Environment=PATH=") and "mise/shims" in l for l in lines))
+        # The embed must not starve etcd on a homelab node: at most 2 cores, idle-only scheduling.
+        self.assertIn("CPUQuota=200%", lines)
+        self.assertIn("CPUSchedulingPolicy=idle", lines)
 
     def test_timer_shape(self):
         lines = [l for l in self.timer().splitlines() if l and not l.startswith("#")]

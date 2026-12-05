@@ -17,6 +17,11 @@ TimeoutStartSec=infinity
 Environment=PATH={{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=QMD_REFRESH_LOG_DIR=%h/.local/state/qmd-refresh
 # No Nice= here: qmd-refresh already runs its job under nice -n 10, and a second one would add to it.
+# CPU cap: nice 10 still lets `qmd embed` fill every idle core. On omarchy on 2026-12-05 it held about 6.4 of 8 cores for 7.5 h,
+# and etcd there failed 43 proposals near 08:20Z, with one etcd voter already down (homelab-v2#840).
+# So: at most 2 cores, and only CPU time nothing else wants. It makes the embed slower; it does not stop it.
+CPUQuota=200%
+CPUSchedulingPolicy=idle
 # The approval row (qmd-refresh in ~/.config/agent-harness/schedule-approvals.yaml) is the off switch: exit 1 here skips the run quietly.
 ExecCondition=/usr/bin/env python3 -I %h/.local/user_scripts/qmd_refresh_check.py enabled
 # Status 75 (another refresh holds the lock, or heavy-gate gave up waiting) is a skip, not a failure; the next tick tries again.
