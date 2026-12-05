@@ -36,6 +36,9 @@
 .local/share/vouch/**/__pycache__
 .local/share/vouch/**/__pycache__/**
 .local/share/vouch/**/*.pyc
+.local/share/steward-checks/**/__pycache__
+.local/share/steward-checks/**/__pycache__/**
+.local/share/steward-checks/**/*.pyc
 # Repo-only docs at source root. Patterns match DESTINATION names.
 # ./ anchors these patterns to $HOME/AGENTS.md and $HOME/README.md without
 # confusing them with nested files such as .codex/AGENTS.md. Leading slash
@@ -198,6 +201,9 @@ bin/**
 .local/user_scripts/codex_trust_stop_hook.py
 .t3/workflows
 .t3/workflows/**
+# The steward checks (the burn-rate check the stewards run before they wake a model, and the weekly token-audit scripts): personal only (docs/profiles.md).
+.local/share/steward-checks
+.local/share/steward-checks/**
 .config/agent-harness/schedule-approvals.yaml
 {{- end }}
 

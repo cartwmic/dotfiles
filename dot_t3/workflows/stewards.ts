@@ -156,9 +156,14 @@ const DAILY: SchedulePeriod = { dailyMs: DAY_MS };
 const everyMs = (ms: number): SchedulePeriod => ({ everyMs: ms, dailyMs: 0 });
 const SCHEDULE_PERIODS = new Map<string, SchedulePeriod>();
 
-// Where a model-free check runs from. The coordinator checkout still holds the legacy keeper's check script (burn-check-main.ts); the steward runs it directly, as the keeper did.
-function coordinatorDir(): string {
-  return process.env.STEWARD_COORDINATOR_DIR || path.join(os.homedir(), "git", "coordinator");
+// Where a model-free check runs from: the steward-checks folder dotfiles deploys (personal profile). STEWARD_CHECKS_DIR replaces it (the tests).
+function stewardChecksDir(): string {
+  return process.env.STEWARD_CHECKS_DIR || path.join(os.homedir(), ".local/share/steward-checks");
+}
+// The PATH a check or a report runs with: ~/.local/bin, the mise command wrappers and the op shim ahead of the daemon's own PATH (a T3 daemon starts with little of it).
+function checkPath(): string {
+  const home = os.homedir();
+  return [path.join(home, ".local/bin"), path.join(home, ".local/share/mise/command-wrappers/bin"), path.join(home, ".local/share/op-shim"), process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"].join(":");
 }
 function nodeBin(): string {
   if (process.env.STEWARD_NODE_BIN) return process.env.STEWARD_NODE_BIN;
@@ -168,8 +173,8 @@ function nodeBin(): string {
 
 // What runs before a steward wakes a model. A check that says "no" costs no model call; a check that cannot run is a failure (`precheck-failed`), never a silent skip.
 type Precheck =
-  // The coordinator's check script: reads a check input on stdin, prints {wake, text, result, error?}.
-  | { kind: "coordinator-check"; script: string; args: string[]; schedule: string; optional: boolean; timeoutMs: number }
+  // A check script in the steward-checks folder: reads a check input on stdin, prints {wake, text, result, error?}. Its check input carries a `run.id`, which the steward's log rows repeat as `run_id`.
+  | { kind: "steward-check"; script: string; args: string[]; schedule: string; optional: boolean; timeoutMs: number }
   // ~/.local/bin/mistakes-report: publishes the weekly page and prints its URL. It never wakes a model (as the legacy mistakes-weekly check never woke the lead).
   | { kind: "mistakes-report"; timeoutMs: number };
 
@@ -343,8 +348,8 @@ const STEWARDS: StewardSpec[] = [
     trigger: daily("08:00"),
     period: DAILY,
     project: SCRATCH_PROJECT,
-    // The legacy `burn-daily` run (burn-check-main.ts --always) woke the lead with the reading every morning. The reading is added to the brief when it can be had; without it the steward still runs from session-cost.
-    precheck: { kind: "coordinator-check", script: "burn-check-main.ts", args: ["--always"], schedule: "burn-daily", optional: true, timeoutMs: 300_000 },
+    // The `burn-daily` run (burn-check.ts --always) wakes the steward with the reading every morning. The reading is added to the brief when it can be had; without it the steward still runs from session-cost.
+    precheck: { kind: "steward-check", script: "burn-check.ts", args: ["--always"], schedule: "burn-daily", optional: true, timeoutMs: 300_000 },
     task:
       "Audit Claude and model token use and the weekly limit burn rate. Run `session-cost` (list-price $/day per seat, last 7 days against the 7 before; `session-cost --refresh` first if the last hour matters) and read ~/.local/state/token-efficiency/log.jsonl. " +
       "Report ONLY a seat or model whose spend jumped against the prior window, a cache-read or cache-write ratio that fell, or a weekly-limit burn rate that would use the limit up before the week ends, with the numbers and the seat. " +
@@ -357,7 +362,7 @@ const STEWARDS: StewardSpec[] = [
     trigger: every("30 minutes"),
     period: everyMs(30 * 60_000),
     project: SCRATCH_PROJECT,
-    precheck: { kind: "coordinator-check", script: "burn-check-main.ts", args: [], schedule: "burn-rate", optional: false, timeoutMs: 300_000 },
+    precheck: { kind: "steward-check", script: "burn-check.ts", args: [], schedule: "burn-rate", optional: false, timeoutMs: 300_000 },
     task:
       "The weekly-limit burn-rate check found a new gap: at the current pace an account's weekly limit runs out before it resets (the check output below has the numbers). " +
       `Say which account, when it runs out against when it resets, and what spend to cut or defer to close the gap (name the seats or workstreams that burn the most). ${SCOUT_RULE} Reply HEALTHY only if the numbers below show no real gap.`,
@@ -445,6 +450,8 @@ interface PrecheckResult {
   status: "wake" | "quiet" | "failed" | "unavailable";
   text: string;
   detail: string;
+  // The id the check was given as its `run.id` (0 when the precheck has no check input); the steward's log rows for this run repeat it as `run_id`.
+  runId: number;
 }
 
 // Runs a command without ever rejecting: a non-zero exit, a hang and a missing program all come back as a code.
@@ -463,30 +470,30 @@ const lastLineOf = (text: string): string => text.split("\n").map((l) => l.trim(
 
 async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
   const pre = spec.precheck!;
-  const fail = (detail: string): PrecheckResult => ({ status: pre.kind === "coordinator-check" && pre.optional ? "unavailable" : "failed", text: "", detail: detail.slice(0, 240) });
+  const now = new Date();
+  const runId = pre.kind === "steward-check" ? now.getTime() : 0;
+  const fail = (detail: string): PrecheckResult => ({ status: pre.kind === "steward-check" && pre.optional ? "unavailable" : "failed", text: "", detail: detail.slice(0, 240), runId });
   if (pre.kind === "mistakes-report") {
     const bin = process.env.STEWARD_MISTAKES_REPORT_BIN || path.join(os.homedir(), ".local/bin/mistakes-report");
     if (!fs.existsSync(bin)) return fail(`mistakes-report is not installed (${bin})`);
-    const home = os.homedir();
-    const PATH = [path.join(home, ".local/bin"), path.join(home, ".local/share/mise/command-wrappers/bin"), process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"].join(":");
-    const r = await runCommandResult(bin, [], { timeout: pre.timeoutMs, env: { ...process.env, PATH } });
+    const r = await runCommandResult(bin, [], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
     if (r.code !== 0) return fail(lastLineOf(r.stderr) || `mistakes-report exited ${r.code}`);
     const url = lastLineOf(r.stdout);
     if (!/^https?:\/\/\S+$/.test(url)) return fail("mistakes-report printed no page URL (its last line was not one)");
-    return { status: "quiet", text: "", detail: url };
+    return { status: "quiet", text: "", detail: url, runId };
   }
-  const script = path.join(coordinatorDir(), "src/coordinatord/leads", pre.script);
+  const dir = stewardChecksDir();
+  const script = path.join(dir, pre.script);
   if (!fs.existsSync(script)) return fail(`${script} not found`);
-  const now = new Date();
   const input = JSON.stringify({
     v: 1,
     lead: { id: 0, name: spec.name, type: "steward" },
     schedule: pre.schedule,
-    run: { id: now.getTime(), occurrence: now.toISOString(), attempt: 1, reason: "scheduled" },
+    run: { id: runId, occurrence: now.toISOString(), attempt: 1, reason: "scheduled" },
     options: {},
     earlier: [],
   });
-  const r = await runCommandResult(nodeBin(), ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", script, ...pre.args], { timeout: pre.timeoutMs, input, cwd: coordinatorDir() });
+  const r = await runCommandResult(nodeBin(), ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", script, ...pre.args], { timeout: pre.timeoutMs, input, cwd: dir, env: { ...process.env, PATH: checkPath() } });
   if (r.code !== 0) return fail(`${pre.script} exited ${r.code}: ${lastLineOf(r.stderr)}`);
   let out: { wake?: unknown; text?: unknown; result?: unknown; error?: unknown };
   try {
@@ -497,7 +504,7 @@ async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
   if (typeof out.error === "string" && out.error) return fail(`${pre.script}: ${out.error}`);
   if (typeof out.wake !== "boolean") return fail(`${pre.script} printed no wake flag`);
   const text = typeof out.text === "string" ? out.text.slice(0, 8000) : "";
-  return { status: out.wake ? "wake" : "quiet", text, detail: out.wake ? "" : "no wake" };
+  return { status: out.wake ? "wake" : "quiet", text, detail: out.wake ? "" : "no wake", runId };
 }
 
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -576,21 +583,25 @@ for (const spec of STEWARDS) {
 
       // The model-free check, when the steward has one. Quiet: logged, no model. Failed: logged as `precheck-failed` (the watchdog alerts on it), no model. Wake: its text goes into the brief.
       let checkText = "";
+      // The rows of the rest of this run repeat the check's run id (`run_id`), so a row in steward-checks.jsonl matches the row of the run that called the check.
+      let runExtra: Record<string, unknown> = {};
       if (spec.precheck) {
         const pre = yield* step(
           "run-precheck",
-          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String }) },
+          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number }) },
           Effect.gen(function* () {
             const r = yield* Effect.promise(() => runPrecheck(spec));
-            if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail);
-            else if (r.status === "unavailable") appendWorkflowLog(spec.name, "precheck-unavailable", r.detail);
-            else if (r.status === "quiet") appendWorkflowLog(spec.name, "precheck-quiet", r.detail);
+            const withRun = r.runId ? { run_id: r.runId } : {};
+            if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail, withRun);
+            else if (r.status === "unavailable") appendWorkflowLog(spec.name, "precheck-unavailable", r.detail, withRun);
+            else if (r.status === "quiet") appendWorkflowLog(spec.name, "precheck-quiet", r.detail, withRun);
             return r;
           }),
         );
         if (pre.status === "failed") return yield* end({ outcome: "precheck-failed", summary: pre.detail });
         if (pre.status === "quiet") return { outcome: "precheck-quiet", summary: pre.detail };
         checkText = pre.status === "wake" ? pre.text : "";
+        if (pre.runId) runExtra = { run_id: pre.runId };
       }
 
       // The scout seat's model comes from seats/models.json, and the steward's saved thread from steward-threads.json, both read in one journaled step.
@@ -607,7 +618,7 @@ for (const spec of STEWARDS) {
             return { ok: true, detail: "", scoutJson: JSON.stringify(modelOf(seatEntry)), label: seatEntry.label, threadId, monday: new Date().getDay() === 1 };
           } catch (err) {
             const detail = String((err as Error).message ?? err).slice(0, 240);
-            appendWorkflowLog(spec.name, "config-failed", detail);
+            appendWorkflowLog(spec.name, "config-failed", detail, runExtra);
             return { ok: false, detail, scoutJson: "", label: "", threadId: "", monday: false };
           }
         }),
@@ -636,7 +647,7 @@ for (const spec of STEWARDS) {
             "log-turn-failed",
             { returns: Schema.Struct({ ok: Schema.Boolean }) },
             Effect.gen(function* () {
-              appendWorkflowLog(spec.name, "turn-failed", reason);
+              appendWorkflowLog(spec.name, "turn-failed", reason, runExtra);
               return { ok: true };
             }),
           );
@@ -646,7 +657,7 @@ for (const spec of STEWARDS) {
             "log-thread-lost",
             { returns: Schema.Struct({ ok: Schema.Boolean }) },
             Effect.gen(function* () {
-              appendWorkflowLog(spec.name, "thread-reuse-failed", reused.reason);
+              appendWorkflowLog(spec.name, "thread-reuse-failed", reused.reason, runExtra);
               return { ok: true };
             }),
           );
@@ -673,7 +684,7 @@ for (const spec of STEWARDS) {
           "log-result",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendWorkflowLog(spec.name, "healthy", reply);
+            appendWorkflowLog(spec.name, "healthy", reply, runExtra);
             return { ok: true };
           }),
         );
@@ -685,7 +696,7 @@ for (const spec of STEWARDS) {
         "log-flagged",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendWorkflowLog(spec.name, "flagged", reply, startsWithAllClear(reply) ? { healthyPrefix: true } : {});
+          appendWorkflowLog(spec.name, "flagged", reply, { ...runExtra, ...(startsWithAllClear(reply) ? { healthyPrefix: true } : {}) });
           return { ok: true };
         }),
       );
@@ -706,7 +717,7 @@ for (const spec of STEWARDS) {
           "log-flag-timeout",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendWorkflowLog(spec.name, "flag-timeout", "no answer to steward-flag within 4 hours");
+            appendWorkflowLog(spec.name, "flag-timeout", "no answer to steward-flag within 4 hours", runExtra);
             return { ok: true };
           }),
         );
@@ -717,7 +728,7 @@ for (const spec of STEWARDS) {
         "log-flag-answer",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendWorkflowLog(spec.name, `flag-answered:${choice}`, String(flagOpt.value.reason ?? flagOpt.value.note ?? ""));
+          appendWorkflowLog(spec.name, `flag-answered:${choice}`, String(flagOpt.value.reason ?? flagOpt.value.note ?? ""), runExtra);
           return { ok: true };
         }),
       );

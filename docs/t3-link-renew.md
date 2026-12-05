@@ -23,9 +23,12 @@ renewed, how to park coordinatord, and what to watch.
 Stewards that share a family share one T3 thread (`steward-retro` family; `steward-board-grooming` family; `steward-x-list` family), so two turns never
 run on one thread at once. Every other steward has its own.
 
-A steward that has a model-free check runs it first (`precheck`): the legacy `burn-check-main.ts` from `~/git/coordinator`
-(run by node, read-only) and `mistakes-report`. A "no" costs no model call. A check that cannot run logs `precheck-failed`, which the watchdog counts as a
+A steward that has a model-free check runs it first (`precheck`): `burn-check.ts` from `~/.local/share/steward-checks/` (dotfiles deploys it; node runs it, read-only)
+and `mistakes-report`. A "no" costs no model call. A check that cannot run logs `precheck-failed`, which the watchdog counts as a
 failure. The one optional check (`burn-daily` on `steward-token-efficiency`) logs `precheck-unavailable` and the steward still runs without it.
+The burn check reads the limits hub with the host-local file `~/.config/agent-harness/token-burn.json` (mode 0600, never in a repo: `limits_hub_url`, `limits_hub_key` as an `op://` reference, optional `burn_accounts`),
+keeps its history under `~/.local/state/steward-checks/burn-rate/`, and adds one row per call to `~/.local/state/agent-ops/steward-checks.jsonl` (outcome, hub status, config source, never a key). The row's `run_id` is the
+`run_id` on the steward's own rows in `workflows.jsonl`, so the two can be matched. Where the file is missing the check falls back, once, to the old coordinator config and copies it into place (marked `FALLBACK-REMOVE`).
 
 Every steward task is read-only and tells the scout to run no `coordinator` or `ledger` command (those stop working once coordinatord is parked).
 
