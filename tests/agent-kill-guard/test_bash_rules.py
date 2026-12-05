@@ -35,9 +35,30 @@ KUBE = {"/kc/homelab": "current-context: %s\n" % HOMELAB, "/kc/other": "apiVersi
         "/kc/none": "apiVersion: v1\ncontexts: []\n"}
 
 
-def ctx(profile="personal", tool="Bash", env=None, cwd="/work", files=None, origins=None, container=False, coordinator_repo=None, visibility=None):
+DEFAULT_PROFILE = ["personal"]  # what ctx() uses when a test names no profile; `on_work` swaps it for a class whose rules run only with a coordinator (the work profile)
+
+
+def on_work(cls):
+    """Run every test of cls with the work profile as the default: the coordinator's merge script, live checkout and claims command exist only there (the personal profile has none)."""
+    for name in [n for n in dir(cls) if n.startswith("test")]:
+        def wrap(test):
+            def run(self, *args, **kw):
+                before, DEFAULT_PROFILE[0] = DEFAULT_PROFILE[0], "axon-work-computer"
+                try:
+                    return test(self, *args, **kw)
+                finally:
+                    DEFAULT_PROFILE[0] = before
+            run.__name__ = test.__name__
+            run.__doc__ = test.__doc__
+            return run
+        setattr(cls, name, wrap(getattr(cls, name)))
+    return cls
+
+
+def ctx(profile=DEFAULT_PROFILE, tool="Bash", env=None, cwd="/work", files=None, origins=None, container=False, coordinator_repo=None, visibility=None):
     files = KUBE if files is None else files
     origins = origins or {}
+    profile = DEFAULT_PROFILE[0] if profile is DEFAULT_PROFILE else profile  # an explicit None is still "no profile"
     return bash_rules.Context(tool=tool, profile=profile, env={"HOME": SCRATCH_HOME, **(env or {})}, cwd=cwd, read_file=files.get,
                               origin_of=lambda directory: origins.get(directory), container=container, coordinator_repo=coordinator_repo, visibility=visibility)
 
@@ -284,6 +305,7 @@ class Rollout(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
 
 
+@on_work
 class Merge(unittest.TestCase):
     def test_a_bare_merge_names_the_gated_ways(self):
         for text in ["gh pr merge 12 --squash", "sh -c 'gh pr merge 12'", "eval 'gh pr merge 12'", "sudo gh pr merge 12",
@@ -484,11 +506,19 @@ class Merge(unittest.TestCase):
             subprocess.run(["git", "-C", tmp, "init", "-q"], check=True)
             subprocess.run(["git", "-C", tmp, "remote", "add", "origin", "https://github.com/cartwmic/coordinator.git"], check=True)
             self.assertIn("merge-pr.sh", bash_rules.check("cd %s && ci-main-status --merge-gate coordinator && pr-body-check coordinator 1 && gh pr merge 1" % tmp,
-                                                        bash_rules.Context(profile="personal", env={}, cwd="/")))
+                                                        bash_rules.Context(profile="axon-work-computer", env={}, cwd="/")))
             self.assertIsNone(bash_rules.origin_of(os.path.join(tmp, "missing")))
             self.assertIsNone(bash_rules.origin_of(None))
         with tempfile.TemporaryDirectory() as tmp:  # not a git checkout
             self.assertIsNone(bash_rules.origin_of(tmp))
+
+    def test_a_coordinator_merge_takes_the_generic_gate_on_personal_and_the_merge_script_on_work(self):
+        gated = "ci-main-status --merge-gate coordinator && pr-body-check coordinator 440 && gh pr merge 440 -R cartwmic/coordinator --merge"
+        self.assertIsNone(check(gated, profile="personal"))
+        self.assertIn("merge-pr.sh", check(gated, profile="axon-work-computer") or "")
+        bare = check("gh pr merge 440 -R cartwmic/coordinator", profile="personal") or ""  # no gates: still refused, with the generic text
+        self.assertIn("ci-main-status --merge-gate", bare)
+        self.assertNotIn("merge-pr.sh", bare)
 
     def test_the_gated_paths_are_not_gh_commands_the_hook_sees(self):
         for text in ["~/git/coordinator/scripts/merge-pr.sh 440",
@@ -654,6 +684,7 @@ class PrBodyNamesPrOpen(unittest.TestCase):
                 self.assertIsNone(check(text))
 
 
+@on_work
 class IssueBody(unittest.TestCase):
     """`gh issue create` is refused and names `issue-open`, where the profile's coordinator checkout holds the claims command (src/claims/cli.ts)."""
     REFUSED = ["gh issue create --title t --body x", "gh issue create -t t -F body.md", "gh issue new --title t", "gh -R cartwmic/x issue create --title t", "gh issue -R cartwmic/x create",
@@ -692,10 +723,10 @@ class IssueBody(unittest.TestCase):
             self.assertNotIn(text, message)
         self.assertIn("`claims ran --expect-exit N -- <cmd>`", message)
 
-    def test_both_desktop_profiles_run_it_and_termux_and_no_profile_do_not(self):
-        for profile in ("personal", "axon-work-computer"):
-            self.assertIsNotNone(self.issue_check("gh issue create --title t", profile=profile))
-        for profile in ("termux", None):
+    def test_the_work_profile_runs_it_and_personal_termux_and_no_profile_do_not(self):
+        """The personal profile reads no coordinator checkout, so it never arms the rule (the claims command is the coordinator's)."""
+        self.assertIsNotNone(self.issue_check("gh issue create --title t", profile="axon-work-computer"))
+        for profile in ("personal", "termux", None):
             self.assertIsNone(self.issue_check("gh issue create --title t", profile=profile))
 
     def test_it_waits_until_the_claims_command_is_in_the_checkout(self):
@@ -800,6 +831,7 @@ class PublicComment(unittest.TestCase):
             self.assertIsNone(self.comment("gh pr comment 5 --body hi", profile=profile)[0])
 
 
+@on_work
 class IssueBodyRealHook(unittest.TestCase):
     """The real hook script, as the Bash tool's JSON payload reaches it, with the coordinator checkout named by AGENT_HARNESS_COORDINATOR_REPO."""
 
@@ -808,7 +840,7 @@ class IssueBodyRealHook(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp()
         cls.hooks = Path(cls.tmp) / "hooks"
         shutil.copytree(HOOKS, cls.hooks)
-        (cls.hooks / "profile").write_text("personal\n")
+        (cls.hooks / "profile").write_text("axon-work-computer\n")
         cls.repo = Path(cls.tmp) / "coordinator"
         (cls.repo / "src/claims").mkdir(parents=True)
         (cls.repo / "src/claims/cli.ts").write_text("// stub\n")
@@ -1418,6 +1450,7 @@ class HeavyOutsideThePod(unittest.TestCase):
                     self.assertIsNone(self.outside(text, platform="linux", profile=profile))
 
 
+@on_work
 class LiveGit(unittest.TestCase):
     """Git that changes the live coordinator checkout (the daemon runs from it) is refused on every profile; reads, fetch, the deploy's
     `merge --ff-only <sha>`, the `reset --keep <sha>` rollback and worktrees are not. HOME comes from the Context, not the test machine."""
@@ -1613,8 +1646,9 @@ class LiveGit(unittest.TestCase):
         self.assertIsNone(self.live("cd ~/git/coordinator && cd ~/tmp-home/x && x=$(git commit -m x)"))
         self.assertIsNone(self.live("x=$(git commit -m x) && cd ~/git/coordinator", cwd="/home/user/tmp-home/x"))
 
-    def test_every_profile_and_no_profile_run_it(self):
-        for profile in ("personal", "axon-work-computer", None):
+    def test_the_work_profile_and_no_profile_run_it_and_personal_does_not(self):
+        self.assertIsNone(self.live("cd ~/git/coordinator && git merge origin/main", profile="personal"))
+        for profile in ("axon-work-computer", None):
             with self.subTest(profile=profile):
                 self.assertTrue(self.live("cd ~/git/coordinator && git merge origin/main", profile=profile))
                 self.assertIsNone(self.live("cd ~/git/coordinator && git merge --ff-only " + self.SHA, profile=profile))
@@ -2252,13 +2286,19 @@ class Hook(unittest.TestCase):
         for name, spelling in [("live-git-merge-cd.json", "git merge"), ("live-git-merge-C.json", "git merge"),
                                ("live-git-checkout-pr438.json", "git checkout"), ("live-gh-pr-checkout-438-cd.json", "gh pr checkout"),
                                ("live-gh-pr-checkout-438-cwd.json", "gh pr checkout")]:
-            for profile in ("personal", "axon-work-computer", None):
+            for profile in ("axon-work-computer", None):
                 with self.subTest(fixture=name, profile=profile):
                     run = self.run_fixture(name, profile=profile)
                     self.assertEqual(run.returncode, 2)
                     self.assertIn("`%s` in the live coordinator checkout" % spelling, run.stderr)
                     self.assertIn("refused in agent sessions", run.stderr)
                     self.assertIn("git worktree add ~/tmp-home/<name> origin/main", run.stderr)
+
+    def test_the_personal_profile_does_not_refuse_the_live_checkout_commands(self):
+        """The personal profile has no coordinator daemon checkout: the same fixtures pass."""
+        for name in ("live-git-merge-cd.json", "live-git-merge-C.json", "live-git-checkout-pr438.json", "live-gh-pr-checkout-438-cd.json", "live-gh-pr-checkout-438-cwd.json"):
+            with self.subTest(fixture=name):
+                self.assertEqual(self.run_fixture(name, profile="personal").returncode, 0)
 
     def test_the_deploy_and_the_main_run_start_pass_through_the_real_script(self):
         for name in ("live-git-ffonly-deploy.json", "live-git-main-run-start.json", "live-git-merge-abort.json"):
@@ -2314,6 +2354,7 @@ class Hook(unittest.TestCase):
         self.assertEqual((record["action"], record["rule"], record["matched"]), ("refuse", "stash", "git stash"))
 
 
+@on_work
 class LiveGitWorkCheckout(unittest.TestCase):
     """The work coordinator runs from its own checkout (~/coordinator-work, or the path in local data), which the `coordinator-instance` file names:
     git that changes it is refused as in ~/git/coordinator, and the same file's other path stays protected."""
@@ -2363,11 +2404,20 @@ class LiveGitWorkCheckout(unittest.TestCase):
         self.assertIn(script, coordinator)
         self.assertNotIn("~/git/coordinator", coordinator)
 
-    def test_personal_refusals_still_name_git_coordinator(self):
-        msg = check("git -C /Users/test/git/coordinator merge origin/main", env=self.HOME, cwd="/Users/test/tmp-home/x", profile="personal") or ""
+    def test_the_default_checkout_refusals_name_git_coordinator_on_the_work_profile_with_no_own_checkout(self):
+        msg = check("git -C /Users/test/git/coordinator merge origin/main", env=self.HOME, cwd="/Users/test/tmp-home/x", profile="axon-work-computer") or ""
         self.assertIn("(~/git/coordinator)", msg)
-        merge = check("gh pr merge 12 -R acme/app", env=self.HOME, cwd="/Users/test/tmp-home/x", profile="personal") or ""
+        merge = check("gh pr merge 12 -R acme/app", env=self.HOME, cwd="/Users/test/tmp-home/x", profile="axon-work-computer") or ""
         self.assertIn("~/git/coordinator/scripts/merge-pr.sh", merge)
+
+    def test_the_personal_profile_names_no_coordinator_checkout_or_script(self):
+        self.assertIsNone(check("git -C /Users/test/git/coordinator merge origin/main", env=self.HOME, cwd="/Users/test/tmp-home/x", profile="personal"))
+        merge = check("gh pr merge 12 -R acme/app", env=self.HOME, cwd="/Users/test/tmp-home/x", profile="personal") or ""
+        self.assertIn("ci-main-status --merge-gate", merge)
+        for gone in ("git/coordinator", "merge-pr.sh", "ledger", "--owner-approved", "For cartwmic/coordinator"):
+            self.assertNotIn(gone, merge)
+        work = check("gh pr merge 12 -R acme/app", env=self.HOME, cwd="/Users/test/tmp-home/x", profile="axon-work-computer") or ""
+        self.assertEqual(work, bash_rules.MERGE_BARE)  # the work text is the constant, unchanged
 
     def test_reads_worktrees_and_other_checkouts_pass(self):
         for text in ["git -C /Users/test/coordinator-work log -3", "git -C /Users/test/coordinator-work fetch",
@@ -2380,6 +2430,7 @@ class LiveGitWorkCheckout(unittest.TestCase):
         self.assertIsNone(self.work("git -C /Users/test/coordinator-work commit -m x", repo=None))
 
 
+@on_work
 class CheckMustGuard(unittest.TestCase):
     """A check counts only when the command it guards runs on the check's success. `! check && cmd` runs cmd when the check refused, and `true || check && cmd` runs
     it with the check skipped, so neither is a check; the plain `a && b && c` chain still is."""

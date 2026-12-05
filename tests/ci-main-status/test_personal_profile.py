@@ -3,7 +3,7 @@
 Each test runs the script as the personal profile (AGENT_HARNESS_PROFILE) in a scratch HOME that holds the coordinator's ledger as a tripwire: a stand-in that
 writes a marker file when it is run. The same call as the work profile (the other value) is the contrast.
 
-    python3 -m unittest discover -s tests/ci-main-status -p test_personal_profile.py
+    python3 tests/ci-main-status/test_personal_profile.py
 """
 import json
 import os
