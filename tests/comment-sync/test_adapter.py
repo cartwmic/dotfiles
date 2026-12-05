@@ -285,6 +285,14 @@ class MissQuery(AdapterBase):
         found = misses(self.log)
         self.assertEqual([m["unread_ids"] for m in found], [["pr:%s:issue:%s" % (PR, COMMENT["id"])]])
 
+    def test_a_single_target_check_logs_the_unread_ids_too(self):
+        """`check --pr` (not only `check-all`) names the unread ids in its row, so a miss on it can be found."""
+        done = subprocess.run([str(self.bin), "check", "--pr", PR], env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        row = next(r for r in self.log_rows() if r.get("command") == "check" and r.get("outcome") == "unread")
+        self.assertEqual(row["unread_ids"], ["pr:%s:issue:%s" % (PR, COMMENT["id"])])
+        self.assertNotIn(COMMENT["body"], json.dumps(row))
+
     def test_an_ack_row_names_the_acked_ids(self):
         subprocess.run([str(self.bin), "check", "--pr", PR], env=self.env(), capture_output=True, text=True, timeout=60)
         subprocess.run([str(self.bin), "ack", "--pr", PR], env=self.env(), capture_output=True, text=True, timeout=60)

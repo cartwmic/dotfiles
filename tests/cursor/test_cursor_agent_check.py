@@ -33,6 +33,9 @@ mode = os.environ.get("STUB_MODE", "pass")
 if mode == "refuse":
     sys.stderr.write("agent-check [unverified-assertion / playbook:752e92b4]: flagged (confidence=0.96, model=m); disable with `agent-check mode unverified-assertion off`\\n")
     sys.exit(2)
+if mode == "refuse-unvouched":
+    sys.stderr.write("agent-check [unvouched-artifact / playbook:7a6b8cfe]: this reply hands off a document that is not vouched at sign-off\\n")
+    sys.exit(2)
 if mode == "usage":  # an old binary that rejects --deadline: argparse usage, exit 2, no rule line
     sys.stderr.write("usage: agent-check stop [-h]\\nagent-check stop: error: unrecognized arguments: --deadline 20\\n")
     sys.exit(2)
@@ -122,6 +125,20 @@ class RelayTests(unittest.TestCase):
         self.after(conv="c2")
         self.relay("stop", self.stop_payload(conv="c2"))
         self.assertNotIn("cwd", self.calls()[-1]["stdin"], "no workspace root, no cwd")
+
+    def test_the_workspace_root_is_forwarded_on_the_retry_turn_too(self):
+        out, _ = self.relay("stop", dict(self.stop_payload(loop_count=1), workspace_roots=["/work/repo"]))
+        self.assertEqual(out, {})
+        (call,) = self.calls()
+        self.assertEqual((call["stdin"]["cwd"], call["stdin"]["stop_hook_active"]), ("/work/repo", True))
+
+    def test_an_unvouched_artifact_refusal_is_relayed_as_a_followup_message(self):
+        """The relay keys on the rule names it knows: a refusal from a rule it does not list would be a bad-exit miss and the owner would never see it."""
+        self.after()
+        out, _ = self.relay("stop", self.stop_payload(), STUB_MODE="refuse-unvouched")
+        self.assertEqual(list(out), ["followup_message"])
+        self.assertIn("agent-check [unvouched-artifact / playbook:7a6b8cfe]", out["followup_message"])
+        self.assertEqual(self.adapter_rows(), [])
 
     def test_a_pass_is_an_empty_answer(self):
         self.after()
