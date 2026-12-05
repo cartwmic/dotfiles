@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from typing import Any
 
 from agent_check.usecases.engine import VerifyResult
@@ -46,6 +47,7 @@ class VouchCliVerifier:
         return VerifyResult.PASSED if passed else VerifyResult.UNVOUCHED
 
     def verify_artifact(self, artifact_id: str, budget_s: float) -> VerifyResult:
+        started = time.monotonic()
         try:
             art = self.sv.fetch_artifact(artifact_id, budget_s)
             if self.sv.is_draft(art["title"]):
@@ -55,7 +57,10 @@ class VouchCliVerifier:
             found = self.sv.split_marker(art["content"]) if isinstance(art["content"], str) else None
             if not found:
                 return VerifyResult.UNVOUCHED
-            ok, _reason = self.sv.check_content(art["content"], budget_s)
+            left = budget_s - (time.monotonic() - started)  # the fetch and the check share one budget, not one each
+            if left <= 0.05:
+                return VerifyResult.UNREADABLE
+            ok, _reason = self.sv.check_content(art["content"], left, raise_unreadable=True)  # a missing `vouch` or a timeout is the verifier's failure (unreadable), not an unvouched page
             return VerifyResult.PASSED if ok else VerifyResult.UNVOUCHED
         except self.sv.Unreadable:
             return VerifyResult.UNREADABLE

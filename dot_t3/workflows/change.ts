@@ -74,9 +74,10 @@ async function publishShartifact(args: string[]): Promise<Published> {
   }
 }
 /** `comment-sync watch --shartifact ID`: the artifact is "commentable inline on shartifacts" and the owner's comments reach the agent. Best effort: the final comment gate still checks the id. */
-async function watchShartifact(id: string): Promise<string> {
+/** `cwd` is the repo or worktree the run works in: `comment-sync` keys the watch by the git toplevel of its working folder, and the turn-start inject looks it up by the agent's folder. Under the T3 daemon the process folder is neither. */
+async function watchShartifact(id: string, cwd: string): Promise<string> {
   try {
-    const res = await runCommand(commentSyncBin(), ["watch", "--shartifact", id], { timeout: 60_000 });
+    const res = await runCommand(commentSyncBin(), ["watch", "--shartifact", id], { timeout: 60_000, cwd });
     return res.code === 0 ? "watching" : `watch-exit-${res.code === null ? "timeout" : res.code}`;
   } catch {
     return "watch-error";
@@ -357,7 +358,7 @@ workflow(
     const vouchFile = payload.ownerIntentFile?.trim() ?? "";
     // `~/` is expanded before every vouch call: `vouch verify` echoes its argument verbatim and the pass words are compared against the same string.
     const closeoutRaw = payload.closeoutFile?.trim() ?? "";
-    const closeoutFile = closeoutRaw.startsWith("~/") ? path.join(os.homedir(), closeoutRaw.slice(2)) : closeoutRaw ? path.resolve(closeoutRaw) : "";
+    const closeoutFile = closeoutRaw.startsWith("~/") ? path.join(os.homedir(), closeoutRaw.slice(2)) : closeoutRaw ? path.resolve(repoPath, closeoutRaw) : "";
     let ownerIntentText = payload.ownerIntent?.trim() ?? "";
     let intentSha = "";
     if (vouchFile) {
@@ -612,7 +613,7 @@ workflow(
         const t0 = Date.now();
         // Machine-written for each run and never vouched, so it is a draft: the publisher adds `[DRAFT]` to the title and checks nothing. A failure keeps the local file.
         const page = yield* Effect.promise(() => publishShartifact(["--title", `Intent review: ${payload.name}`, "--draft", file]));
-        const watch = page.id ? yield* Effect.promise(() => watchShartifact(page.id)) : "";
+        const watch = page.id ? yield* Effect.promise(() => watchShartifact(page.id, repoPath)) : "";
         appendStageLog(payload.name, "intent-artifact", "written", Date.now() - t0, {
           path: file,
           publish: page.status === "published" ? "published" : `failed:${page.status}`,
@@ -1278,7 +1279,10 @@ workflow(
               if (!(await verifyVouchSignOff(closeoutFile))) return no("vouch-failed", `closeout file ${closeoutFile} does not pass vouch verify at level sign-off`, "vouch-failed");
               const page = await publishShartifact(["--title", `Closeout: ${payload.name}`, "--sign-off", closeoutFile]);
               if (!page.id) return no("shartifact-publish-failed", `the closeout could not be published on shartifacts (${page.status}); nothing was recorded`, `failed:${page.status}`);
-              const watch = await watchShartifact(page.id);
+              // Watched under the repo and, when the run works in a separate worktree, under that too: each has its own git toplevel, and the agent's inject looks up its own.
+              const watchRepo = await watchShartifact(page.id, repoPath);
+              const watchTree = workDir && path.resolve(workDir) !== path.resolve(repoPath) ? await watchShartifact(page.id, workDir) : watchRepo;
+              const watch = watchRepo === "watching" ? watchTree : watchRepo;
               appendStageLog(payload.name, "closeout-publish", "published", Date.now() - t0, { path: closeoutFile, shartifact: page.id, watch, url: page.url });
               return { ok: true, outcome: "published", detail: page.url, id: page.id };
             });

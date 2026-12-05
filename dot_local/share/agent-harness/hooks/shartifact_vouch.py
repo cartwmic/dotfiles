@@ -117,21 +117,24 @@ def vouch_verify(path, budget=None):
     return done.returncode == 0 and done.stdout.strip() == PASS_WORDS % path
 
 
-def check_file(path, budget=None):
-    """(ok, reason) for a file that is to be published as a sign-off document: it exists and `vouch verify` passes at sign-off."""
+def check_file(path, budget=None, raise_unreadable=False):
+    """(ok, reason) for a file that is to be published as a sign-off document: it exists and `vouch verify` passes at sign-off.
+    The publish gate fails closed on a verifier failure (ok False). The Stop rule's verifier passes `raise_unreadable` so a missing `vouch` or a timeout stays Unreadable and fails open."""
     path = expand(path)
     if not os.path.isfile(path):
         return False, "%s is not a readable file" % path
     try:
         passed = vouch_verify(path, budget)
     except Unreadable as exc:
+        if raise_unreadable:
+            raise
         return False, str(exc)
     if not passed:
         return False, "`vouch verify %s` did not print `passed at level sign-off`: run `vouch add %s --level sign-off` and the three checks first" % (path, path)
     return True, "vouched"
 
 
-def check_content(content, budget=None):
+def check_content(content, budget=None, raise_unreadable=False):
     """(ok, reason): the content is the marker line plus exactly the bytes of a file that passes `vouch verify` at sign-off."""
     if not isinstance(content, str):
         return False, "the content is missing (an edit cannot be hash-checked: publish the full content)"
@@ -149,7 +152,7 @@ def check_content(content, budget=None):
         return False, "%s cannot be read, so the content cannot be tied to a vouched file" % path
     if sha(body.encode("utf-8")) != sha(file_bytes):
         return False, "the content is not the bytes of %s (it changed after it was vouched, or is another text)" % path
-    return check_file(path, budget)
+    return check_file(path, budget, raise_unreadable)
 
 
 def fetch_artifact(artifact_id, budget=None):

@@ -230,6 +230,8 @@ class KillSwitch(Base):
             self.assertEqual(r.returncode, 2, tool)
             self.assertIn("kill switch", r.stderr)
         self.assertEqual(self.gate("Write", {"file_path": str(self.home / "notes.md"), "content": "x"}).returncode, 0)
+        r = self.gate("NotebookEdit", {"notebook_path": str(self.home / ".config/agent-harness/disable-shartifact-vouch"), "new_source": ""})
+        self.assertEqual(r.returncode, 2, "NotebookEdit names its file notebook_path")
 
 
 class PlanePageBan(Base):

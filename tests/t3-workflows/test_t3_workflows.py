@@ -257,11 +257,13 @@ process.env.MERGE_GATE_WAIT_MS = '300';
 // vouch verify: ok (`<file>: passed at level sign-off`), lowered (exit 0 but `let out at a lowered level`), answer (passed at a lighter level), fail (exit 1).
 const csMode = path.join(tmpRoot, 'cs-mode');
 const csCallsFile = path.join(tmpRoot, 'cs-calls.log');
+const csWatchDirsFile = path.join(tmpRoot, 'cs-watch-dirs.log');
+const csWatchDirs = () => (fs.existsSync(csWatchDirsFile) ? fs.readFileSync(csWatchDirsFile, 'utf8').split('\n').filter(Boolean) : []);
 fs.writeFileSync(csMode, 'clean');
 const setCs = (mode) => fs.writeFileSync(csMode, mode);
 const csCalls = () => (fs.existsSync(csCallsFile) ? fs.readFileSync(csCallsFile, 'utf8').split('\n').filter(Boolean) : []);
 const csBin = fakeBin('comment-sync', [
-  `echo "$*" >> '${csCallsFile}'`, `mode=$(cat '${csMode}')`,
+  `echo "$*" >> '${csCallsFile}'`, `[ "$1" = watch ] && pwd -P >> '${csWatchDirsFile}'`, `mode=$(cat '${csMode}')`,
   `if [ "$1" = ack ]; then [ "$mode" = ackfail ] && exit 1; exit 0; fi`,
   `case "$mode" in unread) echo "comment-sync: 1 unread comment(s) on pr:o/r#7"; echo "  issue:5  owner  now  please read"; exit 1;; bad) exit 2;; unreadable) exit 3;; esac`, `exit 0`,
 ].join('\n'));
@@ -2573,7 +2575,7 @@ const okBin = () => pubBin('sp-ok', `echo abc123\necho "${URL_OK}"`);
 const artRow = (name) => logRows().find((x) => x.run === name && x.stage === 'intent-artifact');
 const rowOf = (name, stage) => logRows().find((x) => x.run === name && x.stage === stage);
 const INTENT_TEXT = 'SHARTIFACTS-INTENT-SENTINEL';
-const sharedRun = async (extra = {}) => { reset(); fs.rmSync(callsFile, { force: true }); fs.writeFileSync(csCallsFile, ''); const p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared', ...extra }); const r = await done(p); return { p, r }; };
+const sharedRun = async (extra = {}) => { reset(); fs.rmSync(callsFile, { force: true }); fs.writeFileSync(csCallsFile, ''); fs.writeFileSync(csWatchDirsFile, ''); const p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared', ...extra }); const r = await done(p); return { p, r }; };
 
 // success: the review is published as a DRAFT, watched, linked in both prompts, checked in comment-sync-final, and its id is in the log row and the change record
 process.env.CHANGE_SHARTIFACT_BIN = okBin();
@@ -2581,6 +2583,7 @@ let { p, r } = await sharedRun();
 same(r.result.outcome, 'completed', 'a run with a published intent review');
 same(calls(), [`--title Intent review: ${p.name} --draft ${artifactOf(p.name)}`], 'shartifact-publish arguments: a draft, never --sign-off');
 same(csCalls(), ['watch --shartifact abc123', 'check --shartifact abc123'], 'the review is watched and checked before the record (no start check: it did not exist yet)');
+same(csWatchDirs(), [fs.realpathSync(repo)], 'the watch is registered from the repo, not from the daemon\'s own folder (comment-sync keys it by the working folder)');
 if (!fs.readFileSync(artifactOf(p.name), 'utf8').includes('# Intent review')) fail('the local artifact is still written');
 let row = artRow(p.name);
 if (row.url !== URL_OK || row.publish !== 'published' || row.shartifact !== 'abc123' || row.watch !== 'watching' || row.path !== artifactOf(p.name) || typeof row.duration_ms !== 'number') fail(`the log row: ${JSON.stringify(row)}`);
@@ -2643,14 +2646,15 @@ if (row.publish !== 'failed:timeout-or-start-failed' || 'url' in row || row.dura
 // --- Lock 3: closeoutFile ---
 const closeout = path.join(tmpRoot, 'closeout.md');
 fs.writeFileSync(closeout, '# Closeout\nall done\n');
-const closeRun = async (extra = {}, payloadExtra = {}) => { reset(); fs.rmSync(callsFile, { force: true }); fs.writeFileSync(csCallsFile, ''); fs.writeFileSync(vouchCallsFile, ''); const p = changePayload(repo, { ownerIntent: INTENT_TEXT, closeoutFile: closeout, ...payloadExtra }); const r = await done(p); return { p, r }; };
+const closeRun = async (extra = {}, payloadExtra = {}) => { reset(); fs.rmSync(callsFile, { force: true }); fs.writeFileSync(csCallsFile, ''); fs.writeFileSync(csWatchDirsFile, ''); fs.writeFileSync(vouchCallsFile, ''); const p = changePayload(repo, { ownerIntent: INTENT_TEXT, closeoutFile: closeout, ...payloadExtra }); const r = await done(p); return { p, r }; };
 const pubSignOff = () => pubBin('sp-so', `case "$*" in *--sign-off*) echo closeout77\necho "https://shartifacts.example.com/view/closeout77";; *) echo review88\necho "https://shartifacts.example.com/view/review88";; esac`);
 // a vouched closeout publishes with --sign-off, is watched, checked in comment-sync-final with the intent review, and recorded
 process.env.CHANGE_SHARTIFACT_BIN = pubSignOff();
 ({ p, r } = await closeRun());
 same(r.result.outcome, 'completed', 'a vouched closeout');
 same(calls(), [`--title Intent review: ${p.name} --draft ${artifactOf(p.name)}`, `--title Closeout: ${p.name} --sign-off ${closeout}`], 'the review is a draft and the closeout a sign-off');
-same(csCalls(), ['watch --shartifact review88', 'watch --shartifact closeout77', 'check --shartifact review88', 'check --shartifact closeout77'], 'both published ids are watched and checked in comment-sync-final');
+same(csCalls(), ['watch --shartifact review88', 'watch --shartifact closeout77', 'watch --shartifact closeout77', 'check --shartifact review88', 'check --shartifact closeout77'], 'both published ids are watched (the closeout from the repo and from the run\'s worktree) and checked in comment-sync-final');
+if (!csWatchDirs().every((d) => d.length > 0 && d !== fs.realpathSync(process.cwd())) || csWatchDirs()[0] !== fs.realpathSync(repo)) fail(`watches are registered from the repo/worktree, never the daemon folder: ${csWatchDirs()}`);
 if (!vouchCalls().includes(`verify ${closeout}`)) fail(`the closeout is verified by vouch: ${vouchCalls()}`);
 let rec = recordOf(r.result);
 same([rec.closeoutFile, rec.closeoutShartifactId, rec.intentShartifactId], [closeout, 'closeout77', 'review88'], 'the change record');
@@ -2701,6 +2705,13 @@ try {
   same(r.result.outcome, 'completed', 'a ~/ closeout path');
   if (!vouchCalls().includes(`verify ${homeRel}`)) fail(`vouch saw an unexpanded path: ${vouchCalls()}`);
 } finally { fs.rmSync(homeRel, { force: true }); }
+// a relative closeout path is resolved against the repo, not the daemon's folder
+reset(); fs.writeFileSync(vouchCallsFile, '');
+fs.writeFileSync(path.join(repo, 'rel-closeout.md'), '# Closeout\n');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, closeoutFile: 'rel-closeout.md' });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a relative closeout path');
+if (!vouchCalls().includes(`verify ${path.join(repo, 'rel-closeout.md')}`)) fail(`vouch saw a path not resolved against the repo: ${vouchCalls()}`);
 console.log(JSON.stringify({ ok: true }));
 });
 """

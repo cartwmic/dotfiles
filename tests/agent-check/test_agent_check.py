@@ -1224,6 +1224,14 @@ class UnvouchedArtifactTests(unittest.TestCase):
         r = self.stop(self.PLAN + str(plan), env=env)
         self.assertEqual((r.returncode, self.last()), (0, "verify-error-let-through"), r.stderr)
 
+    def test_cli_a_vouched_shartifact_link_with_a_missing_vouch_binary_fails_open_not_refused(self):
+        plan = self.doc("plan.md", "# Plan\nbody\n")
+        self.vouch_file(plan)
+        good = self.shartifacts.add("Migration plan", "<!-- vouched-file: %s -->\n# Plan\nbody\n" % plan)
+        env = {**self.env, "AGENT_CHECK_VOUCH_BIN": str(self.root / "nope")}
+        r = self.stop(self.PLAN + "https://shartifacts.internal.cartwmic.com/view/%s" % good, env=env)
+        self.assertEqual((r.returncode, self.last()), (0, "verify-error-let-through"), r.stderr)
+
     def test_cli_a_slow_classifier_and_slow_vouch_never_outlive_the_deadline(self):
         slow = self.root / "slowvouch"
         slow.write_text("#!/bin/sh\nsleep 30\n")

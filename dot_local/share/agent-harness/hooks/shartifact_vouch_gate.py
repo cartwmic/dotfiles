@@ -168,7 +168,7 @@ def decide(data):
             return "plane-page-deny", "page " + action, None, "a read"
         return "plane-page-deny", "page %s" % (action if isinstance(action, str) else "unknown"), "plane-page-deny: %s." % PLANE_REASON, PLANE_REASON
     if tool in ("Write", "Edit", "NotebookEdit"):
-        if kill_switch_path(tool_input.get("file_path")):
+        if kill_switch_path(tool_input.get("notebook_path") if tool == "NotebookEdit" else tool_input.get("file_path")):
             why = "the vouch kill switch is the operator's: an agent does not create it"
             return "shartifact-vouch", "kill-switch write", "shartifact-vouch gate: %s." % why, why
         return None
