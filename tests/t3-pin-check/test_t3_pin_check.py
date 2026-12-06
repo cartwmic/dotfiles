@@ -11,6 +11,7 @@ import shutil
 import socketserver
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 from urllib.parse import parse_qs, urlparse
@@ -19,6 +20,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import gitcopy  # noqa: E402
+import inproc  # noqa: E402
 SCRIPT = ROOT / "dot_local/user_scripts/executable_t3_pin_check.py"
 HERE = Path(__file__).resolve().parent
 OLD = "0.1.10-nightly.20261116.4800"
@@ -200,8 +204,12 @@ class Case(unittest.TestCase):
             _REPOS[key] = base
         base = _REPOS[key]
         for name in ("dotfiles", "steward"):
-            shutil.copytree(base / (name + ".git"), self.dir / (name + ".git"), symlinks=True)
-            shutil.copytree(base / name, self.dir / name, symlinks=True)
+            if os.environ.get("CI_OLD_SUITE") == "1":
+                shutil.copytree(base / (name + ".git"), self.dir / (name + ".git"), symlinks=True)
+                shutil.copytree(base / name, self.dir / name, symlinks=True)
+            else:
+                gitcopy.copytree(base / (name + ".git"), self.dir / (name + ".git"))
+                gitcopy.copytree(base / name, self.dir / name)
             config = self.dir / name / ".git/config"
             config.write_text(config.read_text().replace(str(base / (name + ".git")), str(self.dir / (name + ".git"))))
         return self.dir / "dotfiles", self.dir / "steward"
@@ -224,9 +232,11 @@ class Case(unittest.TestCase):
         return clone
 
     def run_check(self, *flags, state=None):
-        args = ["python3", str(SCRIPT), "--dotfiles-source", str(self.dotfiles), "--steward-repo", str(self.steward),
-                "--coordinator-state", str(state or self.dir / "no-coordinator"), *flags]
-        return subprocess.run(args, capture_output=True, text=True, env=self.env, timeout=120)
+        cli_args = ("--dotfiles-source", str(self.dotfiles), "--steward-repo", str(self.steward),
+                    "--coordinator-state", str(state or self.dir / "no-coordinator"), *flags)
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            return subprocess.run(["python3", str(SCRIPT), *cli_args], capture_output=True, text=True, env=self.env, timeout=120)
+        return inproc.run(SCRIPT, *cli_args, env=self.env, timeout=120, isolated=False)
 
     def gh_create_body(self):
         return (self.dir / "gh-body.md").read_text()
@@ -687,8 +697,11 @@ class Notify(Case):
         (home / ".local/share/coordinator").mkdir(parents=True)
         env = dict(self.env, HOME=str(home))
         env.pop("COORDINATOR_STATE_DIR", None)
-        args = ["python3", str(SCRIPT), "--dotfiles-source", str(self.dotfiles), "--steward-repo", str(self.steward), "--notify"]
-        r = subprocess.run(args, capture_output=True, text=True, env=env, timeout=120)
+        cli_args = ("--dotfiles-source", str(self.dotfiles), "--steward-repo", str(self.steward), "--notify")
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            r = subprocess.run(["python3", str(SCRIPT), *cli_args], capture_output=True, text=True, env=env, timeout=120)
+        else:
+            r = inproc.run(SCRIPT, *cli_args, env=env, timeout=120, isolated=False)
         self.assertEqual(r.returncode, 1, r.stderr)
         said = "not posted: no coordinator inbox is named (set COORDINATOR_STATE_DIR or --coordinator-state)"
         self.assertIn(said, r.stdout)

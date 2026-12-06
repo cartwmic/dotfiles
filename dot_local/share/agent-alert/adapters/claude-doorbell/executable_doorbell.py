@@ -21,6 +21,8 @@ every event; a ring that fails is logged and not retried.
 
 Every failure is appended to the operator log and the exit status is still 0.
 
+AGENT_ALERT_DOORBELL_NOW (seconds since the epoch) holds the doorbell's clock still at that value: the window then ends only when the state says so.
+
 The session id is read on every ring from ~/.config/agent-alert/claude-doorbell.json
 ({"session_id": "..."}, or the path in AGENT_ALERT_DOORBELL_CONFIG), or from
 AGENT_ALERT_DOORBELL_SESSION. It is never stored in the repository.
@@ -55,6 +57,18 @@ FLUSHER_SLACK_SECONDS = 10
 # A combined ring names this many events, then says how many more there were.
 MAX_LISTED = 4
 FIELD_LIMIT = 32
+
+
+def current_time():
+    """The time of day, in seconds since the epoch. AGENT_ALERT_DOORBELL_NOW holds it still at that value: the one place a test (or a person trying the
+    throttle by hand) decides when a window ends, however long the calls in between take. Anything that is not a number is ignored."""
+    frozen = os.environ.get("AGENT_ALERT_DOORBELL_NOW")
+    if frozen:
+        try:
+            return float(frozen)
+        except ValueError:
+            pass
+    return time.time()
 
 
 def log_problem(message):
@@ -235,7 +249,7 @@ def claim(event):
     """
     try:
         with locked_state() as state:
-            now = time.time()
+            now = current_time()
             if 0 <= now - state["last"] < THROTTLE_SECONDS:
                 hold(state, event)
                 if not flusher_alive(state, now):
@@ -266,7 +280,7 @@ def flush_held():
             wait = 0.0
             remaining = deadline - time.monotonic()
             with locked_state() as state:
-                now = time.time()
+                now = current_time()
                 flusher = state["flusher"]
                 if flusher and flusher["pid"] != me and flusher_alive(state, now):
                     return  # another flusher is registered: leave the work to it

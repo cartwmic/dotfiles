@@ -1,6 +1,6 @@
 #!/bin/sh
 # Linux checks for this repo, the same command the CI `tests` job runs: the node tests, then every
-# Linux Python suite through scripts/ci-par.py (the --per-test suites one test per process, the --split ones in forked parts, 4 or 16 of them, the rest one
+# Linux Python suite through scripts/ci-par.py (the --per-test suites one test per process, the --split ones in forked parts, 2, 4 or 16 of them, the rest one
 # discover process per suite), and tests/kgate and tests/pi-mcp-lazy in that same pool (the timing-bound kgate tests of tests/kgate/timing-bound.txt, which only run
 # with CI_OLD_SUITE=1, each in a process of their own after it).
 #
@@ -213,7 +213,7 @@ node_started=$(date +%s)
 node_tests >"$node_log" 2>&1 &
 node_pid=$!
 
-# kgate's tests share one script rendered through chezmoi (KGATE_SCRIPT): render it once, here, and share it, so each of the ten kgate shards
+# kgate's tests share one script rendered through chezmoi (KGATE_SCRIPT): render it once, here, and share it, so each of the kgate shards
 # below does not render its own. It is a few tenths of a second of Python and chezmoi, beside the node tests starting.
 if [ -z "${KGATE_SCRIPT:-}" ]; then
   kgate_render=$(mktemp "${TMPDIR:-/tmp}/ci-linux-kgate-script.XXXXXX")
@@ -251,7 +251,7 @@ lint_pid=$!
 # ci-par starts the suites in list order: the slow ones go first, so a long one near the end cannot lengthen the job.
 # tests/pi-mcp-lazy and tests/kgate are in this pool and go first: their tests mostly wait (about 1 to 3 busy CPUs between them), so they overlap the CPU-bound
 # suites and the run does not end with a tail of a few of them alone. pi-mcp-lazy's lifecycle tests move the stand-in's idle clock themselves and
-# wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every tenth test id to each, the
+# wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every third test id to each, the
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
 python3 scripts/ci-par.py \
   --split 16 tests/pi-mcp-lazy \

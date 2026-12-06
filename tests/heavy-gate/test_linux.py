@@ -342,7 +342,8 @@ class LinuxWatchdog(LinuxBase, macos_watchdog.WatchdogBase):
         self.assertTrue(self.wait_for((self.root / "ready.big").exists, 20), "the big job has its memory")
         self.daemon()
         self.set_memory(4)
-        big.wait(timeout=30)
+        self.step(2)  # two low readings in a row
+        big.wait(timeout=macos_watchdog.HANG_GUARD)
         self.assertEqual(big.returncode, 137, self.err("big"))
         self.assertIn("[heavy-gate] ERROR: the memory watchdog (heavy-gate-watchdog) stopped this job; exit 137 is not a failure of the job itself: free memory 4% (floor 10%)", self.err("big"))
         self.assertIsNone(small.poll(), "the smaller job is still alive")
@@ -351,17 +352,19 @@ class LinuxWatchdog(LinuxBase, macos_watchdog.WatchdogBase):
 
     @pruned
     def test_healthy_memory_stops_nothing(self):
-        job = self.gate("a", "sleep 3\nexit 5")
+        job = self.held_job("a", 5)
         self.daemon()
-        job.wait(timeout=30)
+        self.step(3)  # three polls with memory fine
+        self.release_job(job)
         self.assertEqual(job.returncode, 5, self.err("a"))
         self.assertNotIn("stopped pid", self.daemon_log())
 
     def test_a_meminfo_it_cannot_read_counts_as_not_low(self):
-        job = self.gate("a", "sleep 3\nexit 5")
+        job = self.held_job("a", 5)
         (self.proc / "meminfo").unlink()
         self.daemon()
-        job.wait(timeout=30)
+        self.step(3)  # three polls with no reading
+        self.release_job(job)
         self.assertEqual(job.returncode, 5, self.err("a"))
         self.assertNotIn("stopped pid", self.daemon_log())
 

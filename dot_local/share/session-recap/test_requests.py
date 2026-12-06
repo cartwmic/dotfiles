@@ -12,6 +12,8 @@ CLI = Path(__file__).with_name('session_recap.py')
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tests/support'))
 import inproc  # noqa: E402  (repeats of a subcommand call it in this process: tests/support/inproc.py)
 _STARTED = set()
+# A wait for a process that must end is a hang guard, not a measure: a loaded host can take far longer than any figure a test could pick.
+HANG_GUARD = 120
 
 
 class RequestCLI(unittest.TestCase):
@@ -73,7 +75,7 @@ class RequestCLI(unittest.TestCase):
     def report(self, what):
         return '%s; stdout: %r; stderr: %r' % (what, self.stdout_path.read_text(), self.stderr_path.read_text())
 
-    def finish(self, process, wait=8):
+    def finish(self, process, wait=HANG_GUARD):
         process.wait(timeout=wait)
         self.assertEqual(process.returncode, 0, self.report('exit %s' % process.returncode))
         lines = self.stdout_path.read_text().splitlines()
@@ -234,7 +236,7 @@ class RequestCLI(unittest.TestCase):
                 path = self.root / 'invalid-request.json'
                 path.write_text(json.dumps(request)); path.chmod(0o600)
                 result = subprocess.run([sys.executable, str(CLI), 'run', '--request-file', str(path), '--json-lines'],
-                                        env=self.env, capture_output=True, text=True, timeout=5)
+                                        env=self.env, capture_output=True, text=True, timeout=HANG_GUARD)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, '')
                 self.assertFalse(path.exists())
@@ -293,7 +295,7 @@ class RequestCLI(unittest.TestCase):
         process, _ = self.start(pipe=True)
         process.stdout.close()
         gate.touch()
-        process.wait(timeout=5)
+        process.wait(timeout=HANG_GUARD)
         self.assertEqual(process.returncode, 0, self.stderr_path.read_text())
         records = self.cli('list', '--json')['records']
         self.assertEqual(records[0]['summary'], 'after departure')

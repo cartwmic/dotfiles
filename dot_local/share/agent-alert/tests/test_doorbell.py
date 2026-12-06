@@ -92,8 +92,20 @@ class DoorbellTestCase(unittest.TestCase):
             AGENT_ALERT_DOORBELL_CONFIG=str(self.doorbell_config),
             FAKE_CLAUDE_RECORD=str(self.record),
         )
+        if self.frozen_now is not None:
+            environment["AGENT_ALERT_DOORBELL_NOW"] = repr(self.frozen_now)
         environment.update(extra)
         return environment
+
+    frozen_now = None
+
+    def freeze_clock(self):
+        """Hold the doorbell's clock still from here on (the product's AGENT_ALERT_DOORBELL_NOW, in every doorbell and flusher this test starts): a window that
+        was opened is open until the state says it is over, however long the calls between take on a loaded machine."""
+        self.frozen_now = time.time()
+
+    def now(self):
+        return self.frozen_now if self.frozen_now is not None else time.time()
 
     def run_doorbell(self, line=EVENT_LINE, timeout=30, **env_options):
         """Run the real doorbell directly, with the event line on standard input."""
@@ -162,7 +174,7 @@ class DoorbellTestCase(unittest.TestCase):
         return stored if isinstance(stored, dict) else {}
 
     def state_for(self, seconds_ago, held=None, more=0, latest=None, flusher=None):
-        return json.dumps({"last": time.time() - seconds_ago, "held": held or [], "more": more, "latest": latest, "flusher": flusher})
+        return json.dumps({"last": self.now() - seconds_ago, "held": held or [], "more": more, "latest": latest, "flusher": flusher})
 
     def write_state(self, seconds_ago, held=None, more=0, latest=None, flusher=None):
         """Write the doorbell state as if the last ring were `seconds_ago` old."""
@@ -227,7 +239,7 @@ class DoorbellTestCase(unittest.TestCase):
         with open(self.throttle_file(), "r+", encoding="utf-8") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
             state = json.loads(handle.read())
-            state["last"] = time.time() - 100
+            state["last"] = self.now() - 100
             handle.seek(0)
             handle.truncate()
             handle.write(json.dumps(state))
@@ -520,7 +532,7 @@ class HeldRingTests(DoorbellTestCase):
         # rang and ended. A condition, not a clock (a 3 s bar failed at 4.29 s in a loaded pod). Every test that holds an event opens its window
         # fresh (age 0 or the first ring), so the window cannot end inside a slow call, and ends it by hand with end_window_now().
         last = self.last_ring()
-        held = last is not None and 0 <= time.time() - last < 30
+        held = last is not None and 0 <= self.now() - last < 30
         result = self.run_doorbell(line=line)
         self.assertEqual(result.returncode, 0, result.stderr)
         if held:
@@ -645,6 +657,7 @@ class HeldRingTests(DoorbellTestCase):
         self.assertEqual(len(self.rings()), 2, "the held events were rung more than once")
 
     def test_many_held_events_are_coalesced_into_one_short_ring(self):
+        self.freeze_clock()   # ten calls can outlast the 30 s window in a loaded pod: the window then ended and a second flusher started
         self.run_held(EVENT_LINE)
         pids = set()
         for seq in range(10, 20):
@@ -659,9 +672,8 @@ class HeldRingTests(DoorbellTestCase):
             "w1:p13 finished #13, +6 more (latest #19)",
         )
         self.assertLess(len(rings[1].encode("utf-8")), 200)
-        time.sleep(1)
+        self.assertTrue(self.wait_until(lambda: flusher.poll() is not None))   # it ends when nothing is held: a ring it had not sent would come before
         self.assertEqual(len(self.rings()), 2)
-        self.assertTrue(self.wait_until(lambda: flusher.poll() is not None))
 
     def test_held_state_names_only_worker_kind_and_seq_never_message_text(self):
         self.run_held(EVENT_LINE)

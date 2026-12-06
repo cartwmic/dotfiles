@@ -21,12 +21,40 @@ Prints one JSON list on stdout, in the order of the suites:
 {"suite", "rc", "out", "secs", "cpu"}, where out is what `python3 -m unittest discover ... -v` would have printed, and cpu is the
 child's user+system CPU seconds with its own children's. The parent's own start and imports are paid once for all the suites.
 """
+import argparse  # noqa: F401
+import contextlib  # noqa: F401
+import csv  # noqa: F401
+import dataclasses  # noqa: F401
+import datetime  # noqa: F401
+import functools  # noqa: F401
+import glob  # noqa: F401
+import hashlib  # noqa: F401
+import http.server  # noqa: F401
+import importlib.machinery  # noqa: F401
+import importlib.util  # noqa: F401
+import inspect  # noqa: F401
+import io  # noqa: F401
 import json
 import os
+import pathlib  # noqa: F401
+import re  # noqa: F401
 import select
+import shutil  # noqa: F401
+import signal  # noqa: F401
+import socket  # noqa: F401
+import sqlite3  # noqa: F401
+import stat  # noqa: F401
+import subprocess  # noqa: F401
 import sys
+import tarfile  # noqa: F401
+import tempfile  # noqa: F401  (importing caches nothing; leaks() below checks tempfile.tempdir is still None)
+import textwrap  # noqa: F401
+import threading  # noqa: F401
 import time
+import tomllib  # noqa: F401
 import unittest   # with unittest.main and the loader and runner: what `-m unittest` imports before it runs, paid here once
+import unittest.mock  # noqa: F401
+import urllib.request  # noqa: F401
 
 START_ENV = dict(os.environ)
 START_CWD = os.getcwd()

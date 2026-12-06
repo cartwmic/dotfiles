@@ -263,12 +263,19 @@ def load_script(name, path):
 
 def render(template, profile, home, extra_data="", env=None):
     """One template through real chezmoi with a throwaway config (the user's own config and its hooks are never read) and HOME set to `home`."""
+    text = (REPO / template).read_text()
+    if os.environ.get("CI_OLD_SUITE") == "1":
+        source = REPO
+    else:
+        sys.path.insert(0, str(REPO / "tests/support"))
+        import source_slice
+        source = source_slice.source_for(text)
     with tempfile.TemporaryDirectory(prefix="personal-render-") as tmp:
         config = Path(tmp) / "chezmoi.yaml"
         config.write_text("data:\n  profile: %s\n%s" % (profile, "".join("  " + line + "\n" for line in extra_data.splitlines())))
-        r = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(config), "--config-format", "yaml", "--destination", str(home),
+        r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(config), "--config-format", "yaml", "--destination", str(home),
                             "--persistent-state", str(Path(tmp) / "state.boltdb"), "--no-tty", "execute-template"],
-                           input=(REPO / template).read_text(), capture_output=True, text=True, timeout=180, env=dict(os.environ, HOME=str(home), **(env or {})))
+                           input=text, capture_output=True, text=True, timeout=180, env=dict(os.environ, HOME=str(home), **(env or {})))
     assert r.returncode == 0, r.stderr
     return r.stdout
 
