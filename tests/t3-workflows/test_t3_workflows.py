@@ -674,11 +674,11 @@ if (stepNames.filter((n) => n === 'check-intent').length !== 1 || intentCalls().
 if (existing.calls.find((c) => c.name === 'implement')) fail('change workflow invoked implement after prepare-worktree failed (fail-open onto main)!');
 
 // 6. merge-gate never merges on a timeout or failing checks (it polls the PR's checks itself: pending past the ceiling is a timeout, a failing check blocks)
-const GATE_URL = 'https://github.com/o/r/pull/1';
+const GATE_URL = 'https://github.com/cartwmic/scratch/pull/1'; // a personal repo: merge-gate takes the bar from the PR's repo and seats/bars.json
 setGh({ pr: { statusCheckRollup: [{ status: 'IN_PROGRESS', name: 'ci' }] } });
-if ((await runAsync('merge-gate', { project: '/tmp', prUrl: GATE_URL, bar: 'personal', changeRecord: writeRecord() })).result.merged !== false) fail('merge-gate merged while a check was still pending past the ceiling!');
+if ((await runAsync('merge-gate', { project: '/tmp', prUrl: GATE_URL, changeRecord: writeRecord() })).result.merged !== false) fail('merge-gate merged while a check was still pending past the ceiling!');
 setGh({ pr: { statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'FAILURE', name: 'ci' }] } });
-if ((await runAsync('merge-gate', { project: '/tmp', prUrl: GATE_URL, bar: 'personal', changeRecord: writeRecord() })).result.merged !== false) fail('merge-gate merged when a check was failing!');
+if ((await runAsync('merge-gate', { project: '/tmp', prUrl: GATE_URL, changeRecord: writeRecord() })).result.merged !== false) fail('merge-gate merged when a check was failing!');
 resetGh();
 if (mergeGateMod.checksAreClean([{ state: 'FAILURE' }]).ok !== false) fail('checksAreClean failed open on StatusContext FAILURE!');
 if (mergeGateMod.checksAreClean([{ state: 'PENDING' }]).ok !== false) fail('checksAreClean failed open on StatusContext PENDING!');
@@ -1063,14 +1063,16 @@ const merges = [];
 T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push(action); return { ok: true }; });
 const intentFile = path.join(tmpRoot, 'owner-intent.txt');
 fs.writeFileSync(intentFile, INTENT);
-const PR = 'https://github.com/o/r/pull/7';
+const PR = 'https://github.com/cartwmic/scratch/pull/7';
+const SPR = 'https://github.com/cartwmic/dotfiles/pull/7'; // a shared repo
 const gateRows = () => logRows().filter((r) => r.workflow === 'merge-gate' && r.prUrl === PR && r.action === 'check-intent');
 const recordFor = (extra) => writeRecord(extra.intentFile && fs.existsSync(extra.intentFile) ? { intentFile: extra.intentFile, intentSha: sha256(fs.readFileSync(extra.intentFile, 'utf8')) } : extra.intentFile ? { intentFile: extra.intentFile, intentSha: 'f'.repeat(64) } : {});
 const gate = async (extra, mode = 'pass') => {
   setIntentMode(mode);
   merges.length = 0;
   asks.length = 0;
-  return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, bar: 'personal', changeRecord: recordFor(extra), ...extra })).result;
+  const { bar, ...rest } = extra; // a scenario's way to say which repo: the bar comes from the PR's repo, never from the payload
+  return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? SPR : PR, changeRecord: recordFor(rest), ...rest })).result;
 };
 
 // no intentFile: no check, the merge goes ahead. An intentFile that is named and does not exist now blocks: it used to be skipped.
@@ -1097,10 +1099,10 @@ same(await gate({ intentFile }, 'refused'), { merged: false, outcome: 'intent-bl
 same(merges, [], 'a refused PR was never merged');
 same(gateRows().slice(blockedBefore).map((r) => r.outcome), ['blocked'], 'the refusal is logged');
 // on a shared repo the check comes before the question to the owner, so a blocked PR is never offered for approval
-same(await gate({ intentFile, bar: 'shared' }, 'refused'), { merged: false, outcome: 'intent-blocked', prUrl: PR }, 'a refusal on a shared repo');
+same(await gate({ intentFile, bar: 'shared' }, 'refused'), { merged: false, outcome: 'intent-blocked', prUrl: SPR }, 'a refusal on a shared repo');
 same(asks.length, 0, 'the owner was not asked to approve a PR that agent-check refused');
 script.answer = () => 'merge';
-same(await gate({ intentFile, bar: 'shared' }, 'pass'), { merged: true, outcome: 'merged', prUrl: PR }, 'a pass on a shared repo goes on to the owner');
+same(await gate({ intentFile, bar: 'shared' }, 'pass'), { merged: true, outcome: 'merged', prUrl: SPR }, 'a pass on a shared repo goes on to the owner');
 same(asks.map((a) => a.name), ['approve-merge'], 'the owner was asked after the check passed');
 // a PR whose files cannot be read is an error (logged), not a block
 setGh({ pr: { files: [] } });
@@ -1142,10 +1144,11 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 GATE_COMMON = r"""
-const PRX = 'https://github.com/o/r/pull/7';
+const PRX = 'https://github.com/cartwmic/scratch/pull/7';
+const PRXS = 'https://github.com/cartwmic/dotfiles/pull/7';
 const merges = [];
 T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push(action); return { ok: true }; });
-const gate = async (extra = {}, rec = {}, rest = {}) => { merges.length = 0; asks.length = 0; return (await runAsync('merge-gate', { project: '/tmp', prUrl: PRX, bar: 'personal', changeRecord: writeRecord(rec), ...extra, ...rest })).result; };
+const gate = async (extra = {}, rec = {}, rest = {}) => { merges.length = 0; asks.length = 0; const { bar, ...ex } = extra; return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? PRXS : PRX, changeRecord: writeRecord(rec), ...ex, ...rest })).result; };
 const statusPosts = () => ghPosts('status');
 const lastStatus = () => statusPosts().slice(-1)[0];
 const blockedWith = async (what, outcome, extra = {}, rec = {}) => {
@@ -1181,10 +1184,10 @@ same(v({ intentOverride: { reason: '' } }).ok, false, 'override with no reason')
 
 // no record at all: blocked on both bars, with a failure status on the PR head
 {
-  const out = await runAsync('merge-gate', { project: '/tmp', prUrl: PRX, bar: 'personal' });
+  const out = await runAsync('merge-gate', { project: '/tmp', prUrl: PRX });
   same([out.result.merged, out.result.outcome], [false, 'blocked: change-record'], 'no changeRecord');
   same(statusPosts().map((x) => [x.context, x.state, x.sha]), [['merge-gate/passed', 'failure', HEAD]], 'no changeRecord: one failure status');
-  const sh = await runAsync('merge-gate', { project: '/tmp', prUrl: PRX, bar: 'shared' });
+  const sh = await runAsync('merge-gate', { project: '/tmp', prUrl: PRXS });
   same([sh.result.merged, sh.result.outcome], [false, 'blocked: change-record'], 'no changeRecord on the shared bar');
   same(asks.length, 0, 'the owner is not asked to merge a PR with no record');
 }
@@ -1241,7 +1244,79 @@ process.env.MERGE_GATE_COMMENT_SYNC_BIN = csBin;
 fs.writeFileSync(csCallsFile, '');
 same((await gate({}, { closeoutShartifactId: 'closeout77' })).outcome, 'merged', 'a clean closeout shartifact merges');
 if (!csCalls().includes('check --shartifact closeout77')) fail(`the closeout was not checked: ${JSON.stringify(csCalls())}`);
-if (!csCalls().some((c) => c === 'check --pr o/r#7')) fail(`comment-sync check was not run on the PR: ${JSON.stringify(csCalls())}`);
+if (!csCalls().some((c) => c === 'check --pr cartwmic/scratch#7')) fail(`comment-sync check was not run on the PR: ${JSON.stringify(csCalls())}`);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+GATE_BAR = r"""
+runScenario(async () => {
+""" + GATE_COMMON + r"""
+const endNotices = (url, outcome) => sends().filter((x) => x.stdin.startsWith(`[merge-gate · ${url}] ended: ${outcome}`));
+const rowsOf = (url, outcome) => logRows().filter((r) => r.workflow === 'merge-gate' && r.prUrl === url && r.action === 'resolve-bar' && r.outcome === outcome);
+const posts = () => ghState().posts.length;
+
+// a personal repo: the bar is read from the PR's repo and logged, the gate merges, and the Coordinator thread is told how the run ended
+same(await gate(), { merged: true, outcome: 'merged', prUrl: PRX }, 'a personal PR merges');
+if (!rowsOf(PRX, 'bar-resolved').some((r) => r.repo === 'cartwmic/scratch' && r.bar === 'personal')) fail('the resolved bar is not logged');
+same(endNotices(PRX, 'merged').length, 1, 'one run-end notice');
+same(endNotices(PRX, 'merged')[0].args, ['thread', 'send', 'coord-thread', '-'], 'it goes to the Coordinator thread, message on stdin');
+same(asks.length, 0, 'a personal PR asks nobody');
+
+// a shared repo with a payload that says personal: the payload is ignored, the owner is asked, and the difference is logged
+script.answer = () => 'hold';
+same((await gate({}, {}, { bar: 'personal', prUrl: PRXS })).outcome, 'held:hold', 'the payload cannot lower the bar');
+same(asks.map((a) => a.name), ['approve-merge'], 'a shared PR asks the owner');
+if (!rowsOf(PRXS, 'bar-payload-differs').length) fail('a payload bar that differs from the data is not logged');
+same(endNotices(PRXS, 'held:hold').length, 1, 'a hold is told to the Coordinator thread');
+// the notice comes before the card: the ask-notified row precedes the ask-answered row, and the thread was sent the question
+const askRows = logRows().filter((r) => r.workflow === 'merge-gate' && r.run === PRXS && r.stage === 'ask-owner').map((r) => r.outcome);
+same(askRows.filter((o) => o === 'ask-notified' || o === 'ask-answered'), ['ask-notified', 'ask-answered'], 'notice, then answer');
+if (!sends().some((x) => x.stdin.includes('ask "approve-merge"') && x.stdin.includes(PRXS))) fail('the ask was not told to the Coordinator thread with the PR link');
+script.answer = () => 'approve';
+
+// a payload that says shared on a personal repo cannot raise the bar either
+asks.length = 0;
+same((await gate({}, {}, { bar: 'shared' })).outcome, 'merged', 'a personal repo is not made shared by the payload');
+same(asks.length, 0, 'no owner question');
+
+// an unknown repo, a url that is not a github pull request, a bad bars file: nothing is posted to GitHub, nothing merges, and the end is told
+const stop = async (what, outcome, url, prep = () => {}, undo = () => {}, extra = {}) => {
+  resetGh(); merges.length = 0; asks.length = 0;
+  prep();
+  const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: url, changeRecord: writeRecord(), ...extra })).result;
+  undo();
+  same(out, { merged: false, outcome, prUrl: url }, what);
+  same(posts(), 0, `${what}: nothing was written to GitHub (no status, no comment)`);
+  same(merges, [], `${what}: nothing merged`);
+  same(endNotices(url, outcome).length >= 1, true, `${what}: the end was told to the Coordinator thread`);
+};
+await stop('an unknown repo', 'bar-unknown', 'https://github.com/someone-else/thing/pull/3');
+await stop('not a pull request url', 'bar-unknown', 'https://example.com/o/r/pull/3');
+const goodBars = process.env.BARS_PATH;
+await stop('a missing bars file', 'config-failed', PRX, () => { process.env.BARS_PATH = '/nonexistent/bars.json'; }, () => { process.env.BARS_PATH = goodBars; });
+// a local project path must be the PR's repo
+const local = newRepo();
+same((await gate({}, {}, { projectPath: local })).outcome, 'merged', 'a project path that is the PR repo');
+setBar(local, 'shared'); // origin is now cartwmic/dotfiles, not the PR's cartwmic/scratch
+await stop('a project path of another repo', 'bar-unknown', PRX, () => {}, () => {}, { projectPath: local });
+
+// no Coordinator thread id: the run ends `notify-thread-failed` before anything is posted to GitHub or asked, and the watchdog counts that outcome as a failure
+const savedEnv = process.env.AGENT_COORDINATOR_THREAD_ID;
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+resetGh(); script.answer = () => 'merge'; merges.length = 0; asks.length = 0;
+const before = sends().length;
+const noThread = (await runAsync('merge-gate', { project: '/tmp', prUrl: PRXS, changeRecord: writeRecord() })).result;
+process.env.AGENT_COORDINATOR_THREAD_ID = savedEnv;
+same(noThread, { merged: false, outcome: 'notify-thread-failed', prUrl: PRXS }, 'no thread id ends the run');
+same([posts(), merges.length, asks.length, sends().length - before], [0, 0, 0, 0], 'nothing posted, merged, asked or sent');
+if (!logRows().some((r) => r.workflow === 'merge-gate' && r.prUrl === PRXS && r.outcome === 'notify-thread-failed')) fail('notify-thread-failed is not logged');
+
+// a notice that cannot be delivered never changes the outcome, and the failure is logged
+resetGh(); setSendMode('fail');
+same((await gate()).outcome, 'merged', 'a failed notice leaves the outcome alone');
+setSendMode('ok');
+if (!logRows().some((r) => r.workflow === 'merge-gate' && r.stage === 'ask-owner' && r.outcome === 'notify-failed' && r.runOutcome === 'merged')) fail('a failed run-end notice is not logged as notify-failed');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -1256,10 +1331,10 @@ if (statusPosts()[0].description.length > 140) fail('the description is over 140
 const comments = ghPosts('comment');
 same(comments.length, 1, 'one summary comment');
 for (const want of ['opus: PASS', 'neon: PASS', HEAD, 'check-in']) if (!comments[0].body.toLowerCase().includes(want.toLowerCase())) fail(`the summary lacks ${want}: ${comments[0].body}`);
-same(comments[0].route, 'repos/o/r/issues/7/comments', 'the comment went to the PR');
+same(comments[0].route, 'repos/cartwmic/scratch/issues/7/comments', 'the comment went to the PR');
 same(merges, ['merge'], 'merged once');
 // the gate acked its own comment, so the next comment-sync check does not call it unread
-if (!csCalls().includes(`ack --pr o/r#7 --ids issue:${comments[0].id}`)) fail(`the gate's own comment was not acked: ${JSON.stringify(csCalls())}`);
+if (!csCalls().includes(`ack --pr cartwmic/scratch#7 --ids issue:${comments[0].id}`)) fail(`the gate's own comment was not acked: ${JSON.stringify(csCalls())}`);
 const order = (fs.readFileSync(ghCallsPath, 'utf8').trim().split('\n')).map((l) => JSON.parse(l)).filter((a) => a[0] === 'api' && a.includes('POST')).map((a) => (a.find((x) => x.startsWith('repos/')).includes('/comments') ? 'comment' : 'status'));
 same(order, ['comment', 'status'], 'the summary comment comes before the pass status');
 
@@ -1276,8 +1351,8 @@ setGh({ pr: { statusCheckRollup: [{ context: 'merge-gate/passed', state: 'FAILUR
 same(await gate(), { merged: true, outcome: 'merged', prUrl: PRX }, 'the rerun on the same SHA passes: no deadlock');
 same(statusPosts().map((x) => [x.context, x.state]), [['merge-gate/passed', 'failure'], ['merge-gate/passed', 'success'], ['merge-gate/passed', 'success']], 'only the one context');
 const calls = csCalls();
-const ackAt = calls.findIndex((c) => c.startsWith('ack --pr o/r#7 --ids ') && c.split('--ids ')[1].split(',').includes(`issue:${firstComment}`));
-if (ackAt < 0 || ackAt > calls.indexOf('check --pr o/r#7')) fail(`an earlier gate comment must be acked before the check: ${JSON.stringify(calls)}`);
+const ackAt = calls.findIndex((c) => c.startsWith('ack --pr cartwmic/scratch#7 --ids ') && c.split('--ids ')[1].split(',').includes(`issue:${firstComment}`));
+if (ackAt < 0 || ackAt > calls.indexOf('check --pr cartwmic/scratch#7')) fail(`an earlier gate comment must be acked before the check: ${JSON.stringify(calls)}`);
 // a real failing check still blocks, and the gate's own failure is not what blocks
 resetGh();
 setGh({ pr: { statusCheckRollup: [{ context: 'merge-gate/passed', state: 'FAILURE' }, { name: 'ci', status: 'COMPLETED', conclusion: 'FAILURE' }] } });
@@ -2998,9 +3073,10 @@ if (ticks < 6) fail(`the event loop ran only ${ticks} ticks while plane-item ran
 // merge-gate: the stand-in gh reads the PR as open and mergeable; the stand-in records merges and how many plane calls had happened when each ran
 const merges = [];
 T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push([action, planeCalls().length]); return { ok: true }; });
-const PR = 'https://github.com/o/r/pull/9';
+const PR = 'https://github.com/cartwmic/scratch/pull/9';
+const SPR = 'https://github.com/cartwmic/dotfiles/pull/9';
 const doneRows = () => logRows().filter((r) => r.workflow === 'merge-gate' && r.prUrl === PR && r.action === 'plane-done');
-const gate = async (extra) => { merges.length = 0; asks.length = 0; return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, bar: 'personal', changeRecord: writeRecord(), ...extra })).result; };
+const gate = async (extra) => { merges.length = 0; asks.length = 0; const { bar, ...ex } = extra || {}; return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? SPR : PR, changeRecord: writeRecord(), ...ex })).result; };
 const DONE = 'transition|WORK-12|--state|Done';
 
 // no planeItem: merged, no call
@@ -3145,6 +3221,9 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_merge_gate_blocks_without_a_good_change_record_vouched_intent_and_read_comments(self):
         run_harness("gate-record", GATE_RECORD)
+
+    def test_merge_gate_takes_its_bar_from_the_prs_repo_and_tells_the_coordinator_thread_first(self):
+        run_harness("gate-bar", GATE_BAR)
 
     def test_merge_gate_posts_one_status_context_and_a_summary_comment_and_never_deadlocks_a_rerun(self):
         run_harness("gate-status", GATE_STATUS)
