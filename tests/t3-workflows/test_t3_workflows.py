@@ -595,6 +595,8 @@ function runAgent(name, opts) {
   }
   agentCalls[agentCalls.length - 1].worktreePath = worktreePath;
   let value = script.reply(name, opts, { worktreePath });
+  // A scenario may make T3 lose a worktree it just made (script.loseWorktree(name) true): the branch stays, the folder and its `git worktree list` entry go.
+  if (ws && ws.type === 'worktree' && script.loseWorktree && script.loseWorktree(name)) execFileSync('git', ['-C', script.repo, 'worktree', 'remove', '--force', worktreePath], { stdio: 'pipe' });
   if (opts.returns !== undefined) {
     try {
       value = decodeReply(opts.returns, textToStruct(opts.returns, value), 'reply');
@@ -1305,6 +1307,20 @@ if (!docsBranch) fail('the third slice branch should be kept');
 if (!gitIn(repo, 'ls-tree', '-r', '--name-only', docsBranch).split('\n').includes('DOCS.md')) fail('slice 3 DOCS.md was lost: it must be committed on its kept branch');
 if (gitIn(repo, 'status', '--porcelain', '--untracked-files=no').trim().includes('DOCS.md')) fail('DOCS.md should not be pending anywhere');
 dropWorktree(repo, bad3.result);
+
+// T3 loses a worktree: no entry in `git worktree list` for the branch. The run ends worktree-failed (one builder) or slice-worktree-failed (slices); nothing is verified or reviewed
+script.loseWorktree = (name) => name === 'implement';
+let lost = await runAsync('change', changePayload(repo, {}));
+same(lost.result.outcome, 'worktree-failed', 'a run worktree T3 does not list');
+if (lost.calls.some((c) => /^(checkin|diff-review|verify)/.test(c.name))) fail('a run with no worktree was reviewed');
+if (!logRows().some((x) => x.run === lost.result.name && x.stage === 'worktree-resolve' && x.outcome === 'missing')) fail('a missing worktree is not logged worktree-resolve:missing');
+script.loseWorktree = (name) => name === 'implement-slice-2-ui';
+builds({ '1-api': { 'api9.txt': 'api\n' }, '2-ui': { 'ui9.txt': 'ui\n' } });
+lost = await runAsync('change', changePayload(repo, { slices: slicePair }));
+same(lost.result.outcome, 'slice-worktree-failed', 'a slice worktree T3 does not list');
+if (lost.calls.some((c) => /^(checkin|diff-review|verify)/.test(c.name))) fail('a run with a lost slice worktree was reviewed');
+if (!logRows().some((x) => x.run === lost.result.name && x.stage === 'end' && x.outcome === 'slice-worktree-failed')) fail('no slice-worktree-failed end row');
+script.loseWorktree = null;
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -1966,6 +1982,7 @@ let p = base();
 let r = await done(p);
 same(r.result.outcome, 'completed', 'a vouched intent file');
 for (const c of r.calls) if (!c.opts.brief.includes('VOUCHED-INTENT-TEXT')) fail(`${c.name} did not get the file's text as the owner intent`);
+for (const c of r.calls.filter((x) => /^(intent-check-|checkin-|diff-review-)/.test(x.name))) if (!c.opts.brief.includes(`Owner Intent (immutable, vouched at sign-off, sha256 ${sha256(TEXT)})`)) fail(`${c.name} does not carry the vouched label and digest`);
 same(vouchCalls().slice(before), [`verify ${intentFile}`, `verify ${intentFile}`, `verify ${intentFile}`], 'vouch verify ran at the start, after approval and before the record');
 let rec = recordOf(r.result);
 same([rec.intentFile, rec.intentSha], [intentFile, sha256(TEXT)], 'the record holds the file and its digest');
@@ -2083,6 +2100,14 @@ same([rec.checkin.state, rec.checkin.head, rec.fixRounds], ['passed', rec.head, 
 same(rec.reviews.map((x) => [x.name, x.verdict]), [['opus', 'pass'], ['neon', 'pass']], 'reviews in the record');
 same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate accepts the record');
 if (!logRows().some((x) => x.run === p.name && x.stage === 'checkin' && x.outcome === 'passed')) fail('the check-in is not logged');
+
+// a check-in that says PASS with no rows has checked nothing: it is a gap, the builder is sent to fix, and the next check-in (with rows) passes
+reset();
+scripted({ implement: writes('a.txt'), 'checkin-c1-opus': 'VERDICT: PASS', 'fix-gaps-f1': writes('z.txt') });
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a rowless check-in pass is repaired, then passes');
+if (!names(r.calls).includes('fix-gaps-f1')) fail('a check-in PASS with no rows was taken as a pass');
 
 // gaps then a fix, then a failed review and a second fix: the P0 case. Names never collide (the journal rejects a repeat) and the check-in runs again on every new head.
 // The first round of a loop fixes without asking anyone and without the churn judge.
