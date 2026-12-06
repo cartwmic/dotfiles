@@ -58,7 +58,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)  # python3 -I leaves the script's folder off the path
-sys.dont_write_bytecode = True  # the skill folder is deployed; leave no __pycache__ in it
+sys.dont_write_bytecode = not sys.pycache_prefix  # the skill folder is deployed; leave no __pycache__ in it
 from logged import logged  # noqa: E402  (writes one run-log record on every exit, through runlog.py)
 
 ID_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_.-]*$')

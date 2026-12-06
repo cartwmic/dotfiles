@@ -18,6 +18,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 PLIST = REPO / "Library/LaunchAgents/local.session-keepalive.plist.tmpl"
 LOADER = REPO / "run_onchange_after_79_session_keepalive_launchd.sh.tmpl"
@@ -40,12 +42,14 @@ def render(path, profile=WORK, block=BLOCK, os_="darwin", check=True):
     data = {"profile": profile, "chezmoi": {"os": os_, "homeDir": "/Users/test", "sourceDir": str(REPO)}}
     if block is not None:
         data["sessionKeepalive"] = block
+    text = path.read_text()
+    source = source_slice.source_for(text) if source_slice.closure(text) is not None else REPO   # .chezmoiignore walks the source: the whole tree
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text("data:\n  profile: personal\n")
-        r = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml",
+        r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml",
                             "execute-template", "--override-data", json.dumps(data)],
-                           input=path.read_text(), capture_output=True, text=True, timeout=120,
+                           input=text, capture_output=True, text=True, timeout=120,
                            env={**os.environ, "HOME": str(tmp)})
         if check and r.returncode:
             raise AssertionError("chezmoi execute-template failed: %s" % r.stderr)

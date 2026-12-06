@@ -15,6 +15,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 SETTINGS = REPO / "dot_t3/private_userdata/modify_settings.json.tmpl"
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
@@ -44,7 +45,8 @@ class Home:
             (self.home / ".claude/skills" / name / "SKILL.md").write_text("---\nname: %s\n---\n" % name)
 
     def chezmoi(self, *args, stdin=None):
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(self.cfg), "--config-format", "yaml", "--destination", str(self.home), *args],
+        source = source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()
+        r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(self.cfg), "--config-format", "yaml", "--destination", str(self.home), *args],
                            input=stdin, capture_output=True, text=True, timeout=120, env=source_tree.chezmoi_env(self.home))
         if r.returncode:
             raise AssertionError("chezmoi %s failed: %s" % (" ".join(args), r.stderr))

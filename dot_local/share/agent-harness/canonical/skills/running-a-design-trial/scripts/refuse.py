@@ -2,7 +2,7 @@
 import argparse
 import sys
 
-sys.dont_write_bytecode = True
+sys.dont_write_bytecode = not sys.pycache_prefix
 
 
 class ReasonParser(argparse.ArgumentParser):

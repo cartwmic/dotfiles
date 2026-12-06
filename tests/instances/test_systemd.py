@@ -15,11 +15,14 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 HERE = Path(__file__).resolve().parent
 UNIT_TEMPLATE = ROOT / "dot_local" / "share" / "instances" / "systemd" / "coordinatord.service.tmpl"
 DROP_IN = ROOT / "dot_config" / "systemd" / "user" / "coordinatord.service.d" / "10-path.conf.tmpl"
@@ -36,7 +39,7 @@ def render(template, data, home="/home/test", chezmoi_os="linux"):
         config = Path(tmp) / "chezmoi.yaml"
         config.write_text("{}\n")
         result = subprocess.run(
-            ["chezmoi", "--source", str(ROOT), "--config", str(config), "execute-template", "--override-data", json.dumps(data)],
+            ["chezmoi", "--source", str(source_slice.source_for(template.read_text(encoding="utf-8"))), "--config", str(config), "execute-template", "--override-data", json.dumps(data)],
             input=template.read_text(encoding="utf-8"), capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=home),
         )
     assert result.returncode == 0, result.stderr

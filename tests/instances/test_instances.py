@@ -25,6 +25,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 HERE = Path(__file__).resolve().parent
 UNIT_DIR = ROOT / "dot_local" / "share" / "instances" / "launchd"
 COORD_UNIT = UNIT_DIR / "local.coordinatord.plist.tmpl"
@@ -52,7 +54,7 @@ def render(template, data, home="/Users/test"):
         config.write_text("{}\n")  # no hooks from the developer's own config
         env = dict(os.environ, HOME=home)
         result = subprocess.run(
-            ["chezmoi", "--source", str(ROOT), "--config", str(config), "execute-template", "--override-data", json.dumps(data)],
+            ["chezmoi", "--source", str(source_slice.source_for(template.read_text(encoding="utf-8"))), "--config", str(config), "execute-template", "--override-data", json.dumps(data)],
             input=template.read_text(encoding="utf-8"), capture_output=True, text=True, timeout=120, env=env,
         )
     assert result.returncode == 0, result.stderr
@@ -700,6 +702,7 @@ class ApplyTests(unittest.TestCase):
         (self.source / "dot_local" / "user_scripts").mkdir(parents=True)
         shutil.copytree(UNIT_DIR, self.source / "dot_local" / "share" / "instances" / "launchd")
         shutil.copytree(ROOT / ".chezmoitemplates", self.source / ".chezmoitemplates")
+        shutil.copytree(ROOT / ".texts", self.source / ".texts")
         shutil.copy(SCRIPT, self.source / "dot_local" / "user_scripts" / "executable_instances_reconcile.sh")
         shutil.copy(WRAPPER, self.source / WRAPPER.name)
         shutil.copy(IGNORE, self.source / ".chezmoiignore")
@@ -805,6 +808,7 @@ class IgnoreTests(unittest.TestCase):
             (source / "dot_local" / "user_scripts").mkdir(parents=True)
             shutil.copy(SCRIPT, source / "dot_local" / "user_scripts" / "executable_instances_reconcile.sh")
             shutil.copytree(ROOT / ".chezmoitemplates", source / ".chezmoitemplates")
+            shutil.copytree(ROOT / ".texts", source / ".texts")
             shutil.copy(WRAPPER, source / WRAPPER.name)
             config = Path(tmp) / "chezmoi.yaml"
             config.write_text(json.dumps({"sourceDir": str(source), "destDir": str(Path(tmp) / "h"), "data": data}))

@@ -20,7 +20,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves the script's folder off the path
-sys.dont_write_bytecode = True  # the skill folder is deployed; leave no __pycache__ in it
+sys.dont_write_bytecode = not sys.pycache_prefix  # the skill folder is deployed; leave no __pycache__ in it
 from assemble import clean, clean_path  # noqa: E402
 from claims import LIST_MARK, TAG, claim_ids, line_items, split_lines, split_sentences, tags_before_stop, words_of  # noqa: E402
 from slice import SliceError, changed_since, part1_lines, read_ids, read_verdicts  # noqa: E402

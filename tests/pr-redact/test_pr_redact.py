@@ -18,6 +18,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_pr-redact"
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process (tests/support/inproc.py)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 FAKE_GH = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -80,7 +86,7 @@ class PrRedact(unittest.TestCase):
         full = {"PATH": "%s:%s" % (self.dir / "bin", os.environ["PATH"]), "HOME": str(self.dir), "XDG_STATE_HOME": str(self.state),
                 "FAKE_LOG": str(self.dir / "calls.log"), "FAKE_PR": str(self.pr), "FAKE_POSTED": str(self.dir / "posted.md")}
         full.update(env or {})
-        return subprocess.run([sys.executable, str(SCRIPT), *args], env=full, capture_output=True, text=True, timeout=60)
+        return inproc.run(SCRIPT, *args, env=full, timeout=60, isolated=False)
 
     def calls(self):
         log = self.dir / "calls.log"

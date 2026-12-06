@@ -16,6 +16,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agy_apply import GEMINI_TMPL, HARNESS, Apply, access, canonical_skills, exclusions  # noqa: E402
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 INSTRUCTIONS = HARNESS / "canonical/instructions"
 # Which canonical instruction file the personal agent gets (the Cursor rule and the Codex block use the same set). A new file in canonical/instructions

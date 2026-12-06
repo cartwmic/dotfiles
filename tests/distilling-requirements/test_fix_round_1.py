@@ -11,6 +11,7 @@ import runlog_support  # first: keeps the run out of the real log
 import test_requirements_v2 as T
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 import inproc  # noqa: E402  (a script's later runs call it in this process: tests/support/inproc.py)
 
 SKILL = T.SKILLS / "distilling-requirements"

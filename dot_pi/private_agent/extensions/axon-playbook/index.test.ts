@@ -52,9 +52,19 @@ test("script fails, times out, or prints nothing: nothing is injected, and it is
 });
 
 test("runPlaybookContext kills a script that outlives the timeout", async () => {
-	const started = Date.now();
-	assert.equal(await runPlaybookContext(script("hang", "sleep 5"), "/", 300), "");
-	assert.ok(Date.now() - started < 3000);
+	// The script cannot finish by itself within the test (600 s), so a result at all means the timeout killed it; the only clock here is the
+	// guard that fails a run that never comes back (the timeout did not fire or did not kill), not a measure of how long the kill took.
+	const hangGuardMs = 60_000;
+	let guard: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const result = await Promise.race([
+			runPlaybookContext(script("hang", "exec sleep 600"), "/", 300),
+			new Promise<never>((_, reject) => { guard = setTimeout(() => reject(new Error(`the script was not killed: no result ${hangGuardMs} ms after a 300 ms timeout`)), hangGuardMs); }),
+		]);
+		assert.equal(result, "");
+	} finally {
+		clearTimeout(guard);
+	}
 });
 
 test("a session that already holds the message (resume, fork) is not injected again", async () => {

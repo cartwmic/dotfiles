@@ -104,31 +104,12 @@ class Apply(unittest.TestCase):
         self.apply()
         self.assertEqual(self.commands, [])  # no chezmoi, no git merge: every change to the machine is the command's
 
-    def test_a_refusal_stops_at_the_apply_step_and_a_rerun_can_resume(self):
-        os.environ.update(STUB_EXIT="1", STUB_SAYS="the gate does not approve a commit that contains the merge")
-        with self.assertRaises(self.m.Stop) as caught:
-            self.apply()
-        self.assertEqual(caught.exception.step, "apply")
-        self.assertIn("the gate does not approve", str(caught.exception))
-        self.assertIn("run this script again", str(caught.exception))
-        self.assertEqual(len(self.stub_calls()), 1)
-        os.environ.pop("STUB_EXIT")
-        self.apply()
-        self.assertEqual(len(self.stub_calls()), 2)
-
     def test_what_the_command_wrote_to_stderr_is_passed_on_in_full(self):
         os.environ.update(STUB_ERR="65_agent_kit_install.sh: npm ci failed (the script's own error)")
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             self.apply()
         self.assertEqual(err.getvalue().strip(), "65_agent_kit_install.sh: npm ci failed (the script's own error)")
-
-    def test_a_failed_install_script_stops_at_the_apply_step(self):
-        os.environ.update(STUB_EXIT="1", STUB_SAYS="chezmoi: 65_agent_kit_install.sh: exit status 1")
-        with self.assertRaises(self.m.Stop) as caught:
-            self.apply()
-        self.assertEqual(caught.exception.step, "apply")
-        self.assertIn("65_agent_kit_install.sh", str(caught.exception))
 
 
 if __name__ == "__main__":

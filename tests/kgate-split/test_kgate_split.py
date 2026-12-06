@@ -21,6 +21,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_kgate-split"
@@ -489,6 +493,23 @@ class Durations(Base):
         self.assertGreater(fitted["slow.sh"], 0.5)
         self.assertIn("plan against actual", done.stdout)
         self.assertIn("pod 1/1", done.stdout)
+
+
+class StartupImports(unittest.TestCase):
+    def test_a_start_does_not_import_what_only_some_paths_use(self):
+        # statistics and tomllib are for the host side, urllib.request for a pod worker: importing them costs every start about 20 to 30 ms of CPU.
+        probe = """import contextlib, io, runpy, sys
+script, names = sys.argv[1], sys.argv[2:]
+sys.argv = [script, "-h"]
+try:
+    with contextlib.redirect_stdout(io.StringIO()):
+        runpy.run_path(script, run_name="__main__")
+except SystemExit:
+    pass
+print(" ".join(n for n in names if n in sys.modules))
+"""
+        r = subprocess.run([sys.executable, "-c", probe, str(SCRIPT), "statistics", "tomllib", "urllib.request"], capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, ""), r.stderr)
 
 
 if __name__ == "__main__":

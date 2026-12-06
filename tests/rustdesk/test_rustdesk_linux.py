@@ -14,6 +14,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 CHEZMOI = shutil.which("chezmoi")
 CFG = Path(tempfile.gettempdir()) / "rustdesk-test-chezmoi.yaml"
 CFG.write_text("{}\n")
@@ -66,7 +68,7 @@ if [ "$1" = --password ] && [ -f "$T/service-started" ] && [ "$(cat "$T/polls" 2
 
 
 def script(path, data):
-    return subprocess.run([CHEZMOI, "--source", str(ROOT), "--config", str(CFG), "--config-format", "yaml", "execute-template", "--override-data", json.dumps(data)],
+    return subprocess.run([CHEZMOI, "--source", str(source_slice.source_for(path.read_text())), "--config", str(CFG), "--config-format", "yaml", "execute-template", "--override-data", json.dumps(data)],
                           input=path.read_text(), text=True, capture_output=True, timeout=60, check=True).stdout
 
 
@@ -135,7 +137,7 @@ class Stage60Hash(unittest.TestCase):
                 (bin_ / "rustdesk").write_text("#!/bin/sh\n")
                 (bin_ / "rustdesk").chmod(0o755)
             data = {**DATA, "chezmoi": {"os": os_name, "sourceDir": str(ROOT)}}
-            return subprocess.run([CHEZMOI, "--source", str(ROOT), "--config", str(CFG), "--config-format", "yaml", "execute-template", "--override-data", json.dumps(data)],
+            return subprocess.run([CHEZMOI, "--source", str(source_slice.source_for(STAGE60.read_text())), "--config", str(CFG), "--config-format", "yaml", "execute-template", "--override-data", json.dumps(data)],
                                   input=STAGE60.read_text(), text=True, capture_output=True, timeout=60, check=True,
                                   env={**os.environ, "PATH": str(bin_)}).stdout
 

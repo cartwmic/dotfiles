@@ -17,8 +17,8 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-SHIM = REPO / ".chezmoitemplates/op-shim-connect"  # the personal profile's shim
-SA_SHIM = REPO / ".chezmoitemplates/op-shim-service-account"  # every other profile's shim: no Connect routing
+SHIM = REPO / ".texts/op-shim-connect"  # the personal profile's shim
+SA_SHIM = REPO / ".texts/op-shim-service-account"  # every other profile's shim: no Connect routing
 SHIM_TEMPLATE = REPO / "dot_pi/private_agent/bin/executable_op.tmpl"  # picks one of the two by profile
 FAKE_SA = "ops_fake-service-token-for-the-connect-tests"  # a stand-in service-account token; never a real one
 FAKE_CONNECT = "fake-connect-token-for-the-connect-tests"  # a stand-in Connect token; never a real one

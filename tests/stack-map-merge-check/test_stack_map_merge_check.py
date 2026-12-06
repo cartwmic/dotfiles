@@ -18,7 +18,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/stack-map"))
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process as `python script` (tests/support/inproc.py)
 import test_stack_map as sm  # noqa: E402  (its World builds the four repositories; only the fixture is used here, no test class)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 CHECK = ROOT / "dot_local/bin/executable_stack-map-merge-check"
 GENERATOR = "dot_local/user_scripts/executable_stack_map.py"
@@ -77,7 +83,7 @@ class MergeCheckTest(unittest.TestCase):
     def check(self, number=1, repo="cartwmic/dotfiles"):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "STACK_MAP", "XDG_"))}
         env.update(HOME=str(self.home), PATH="%s:%s" % (self.bin, os.environ["PATH"]), FAKE_GH_SHA_FILE=str(self.sha_file), FAKE_GH_LOG=str(self.gh_log))
-        return subprocess.run([sys.executable, str(CHECK), repo, str(number)], capture_output=True, text=True, env=env, timeout=300)
+        return inproc.run(CHECK, repo, number, env=env, timeout=300, isolated=False)
 
     def assertRefused(self, done, *words):
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)

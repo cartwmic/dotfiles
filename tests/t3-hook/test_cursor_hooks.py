@@ -8,11 +8,14 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import source_slice  # noqa: E402  (a render reads a slice of the source: only the templates its text reaches)
 HOOKS_TMPL = ROOT / "dot_cursor/modify_hooks.json.tmpl"
 WORK, PERSONAL = "axon-work-computer", "personal"
 STATE = {PERSONAL: "$HOME/.local/share/coordinator", WORK: "$HOME/.local/share/coordinator-work"}
@@ -67,7 +70,7 @@ def render(data):
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": dict(data, hub={"enabled": False})}))
         r = subprocess.run(
-            ["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
+            ["chezmoi", "--source", str(source_slice.source_for(HOOKS_TMPL.read_text())), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
             input=HOOKS_TMPL.read_text(),
             capture_output=True,
             text=True,

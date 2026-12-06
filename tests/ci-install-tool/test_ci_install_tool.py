@@ -111,6 +111,25 @@ class CiInstallToolTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(subprocess.run([str(self.bin / "faketool")], capture_output=True, text=True).stdout, "faketool 1.0\n")
 
+    def test_a_plus_member_unpacks_the_whole_folder_and_links_the_program(self):
+        """PowerShell is a folder: pwsh needs the libraries beside it, so the pin says +pwsh and every file is kept."""
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as t:
+            for name, data in (("faketool", b"#!/bin/sh\ncat \"$(dirname \"$(readlink -f \"$0\")\")/lib.txt\"\n"), ("lib.txt", b"library 1.0\n")):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                info.mode = 0o644
+                t.addfile(info, io.BytesIO(data))
+        body = buf.getvalue()
+        pins = self.tmp / "pins.txt"
+        pins.write_text(f"faketool v1.0 {host_platform()} example/faketool {FILE} {hashlib.sha256(body).hexdigest()} +faketool\n")
+        server = Server(body, failures=0)
+        self.addCleanup(server.close)
+        r = self.run_script(server.url, pins)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.bin / "faketool").is_symlink())
+        self.assertEqual(subprocess.run([str(self.bin / "faketool")], capture_output=True, text=True).stdout, "library 1.0\n")
+
     def test_one_error_answer_is_retried_and_the_install_passes(self):
         server = Server(self.body, failures=1)
         self.addCleanup(server.close)

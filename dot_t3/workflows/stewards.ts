@@ -788,12 +788,19 @@ function isWorkflowFailureOutcome(outcome: string): boolean {
 
 // Runs a command without blocking the event loop. T3 runs these workflows on its own server's single Node event loop, and `t3 workflow list`
 // calls back into that same server over HTTP: a blocking execFileSync would deadlock it. Rejects on non-zero exit and on timeout.
-function runCommand(bin: string, args: string[], opts: { timeout: number; input?: string }): Promise<string> {
+// The timeout is a plain setTimeout that kills the child, so a test that owns setTimeout decides when it fires.
+export function runCommand(bin: string, args: string[], opts: { timeout: number; input?: string }): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
-      if (err) reject(err);
+    let timedOut = false;
+    const child = execFile(bin, args, { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+      clearTimeout(timer);
+      if (err) reject(timedOut ? new Error(`${path.basename(bin)} timed out after ${opts.timeout} ms`) : err); // a timeout settles when the killed child has really gone
       else resolve(String(stdout));
     });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, opts.timeout);
     child.stdin?.on("error", () => {}); // a command that exits before reading its input is reported by its exit code
     child.stdin?.end(opts.input ?? "");
   });

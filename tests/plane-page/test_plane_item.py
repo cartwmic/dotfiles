@@ -19,6 +19,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_plane-item"
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process (tests/support/inproc.py)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 LOG_PROBE = ROOT / "dot_local/share/agent-harness/bin/executable_log-probe"
 KEY = "plane_api_NOT_A_REAL_KEY"
 PROJECT = "11111111-2222-3333-4444-555555555555"
@@ -94,7 +100,7 @@ class PlaneItemTests(unittest.TestCase):
         return env
 
     def run_script(self, *args, **env):
-        return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, timeout=60, env=self.env(**env))
+        return inproc.run(SCRIPT, *args, timeout=60, env=self.env(**env))
 
     def rows(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
@@ -163,10 +169,10 @@ class PlaneItemTests(unittest.TestCase):
         helper.write_text('#!/bin/sh\n[ "$1" = "op://developer/Plane API token/credential" ] || exit 9\nprintf "%s\\n" "' + KEY + '"\n')
         helper.chmod(0o755)
         env = {k: v for k, v in self.env().items() if k != "PLANE_API_KEY"}
-        ok = subprocess.run([sys.executable, "-I", str(SCRIPT), "transition", "WORK-1", "--state", "Done"], capture_output=True, text=True, timeout=60, env=dict(env, PLANE_ITEM_OP_HELPER=str(helper)))
+        ok = inproc.run(SCRIPT, "transition", "WORK-1", "--state", "Done", timeout=60, env=dict(env, PLANE_ITEM_OP_HELPER=str(helper)))
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
         helper.write_text("#!/bin/sh\nexit 1\n")
-        bad = subprocess.run([sys.executable, "-I", str(SCRIPT), "transition", "WORK-2", "--state", "Done"], capture_output=True, text=True, timeout=60, env=dict(env, PLANE_ITEM_OP_HELPER=str(helper)))
+        bad = inproc.run(SCRIPT, "transition", "WORK-2", "--state", "Done", timeout=60, env=dict(env, PLANE_ITEM_OP_HELPER=str(helper)))
         self.assertEqual(bad.returncode, 1)
         self.assertIn("1Password", bad.stderr)
 

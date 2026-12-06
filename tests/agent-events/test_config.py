@@ -5,6 +5,7 @@ Rendered from the real source with a throwaway config (no hooks) and a scratch H
 .chezmoiignore. The load script also runs against a fake launchctl and uname. Nothing here calls the real launchctl or touches a
 live file. Run: python3 -m unittest discover -s tests/agent-events
 """
+import functools
 import os
 import platform
 import plistlib
@@ -18,8 +19,13 @@ import urllib.parse
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+sys.path.insert(0, str(REPO / "tests/support"))
+import source_slice  # noqa: E402  (a render reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 PLIST = REPO / "Library/LaunchAgents/local.agent-events.plist.tmpl"
 LOADER = REPO / "run_onchange_after_70_agent_events_launchd.sh.tmpl"
 IGNORE = REPO / ".chezmoiignore"
@@ -32,24 +38,6 @@ SCRIPT = "70_agent_events_launchd.sh"
 DEFAULT_ENDPOINT = re.search(r'\$endpoint := "([^"]+)"', CONFIG.read_text()).group(1)  # the template's own default: a real internal host, read here so it is not repeated in this public test
 assert re.fullmatch(r"http://[^/]+/v1/metrics", DEFAULT_ENDPOINT), "the template's default endpoint changed shape"
 WORK = "axon-work-computer"
-
-
-_RENDER_SOURCE = None
-
-
-def render_source():
-    """A source dir for execute-template: links to the templates, the data and every top-level directory, none of the repo's
-    top-level files (scripts, externals, ignore lists). chezmoi reads the whole source state on every call; this one reads
-    less (126 -> 90 ms a render on a dev machine, ~290 renders here) and renders the same bytes. Made once per process."""
-    global _RENDER_SOURCE
-    if _RENDER_SOURCE is None:
-        tmp = tempfile.TemporaryDirectory(prefix="agent-events-src.")
-        root = Path(tmp.name)
-        for p in REPO.iterdir():
-            if p.name in (".chezmoitemplates", ".chezmoidata.toml") or (p.is_dir() and not p.name.startswith(".")):
-                (root / p.name).symlink_to(p)
-        _RENDER_SOURCE = (tmp, root)
-    return _RENDER_SOURCE[1]
 
 
 class Chezmoi:
@@ -66,8 +54,9 @@ class Chezmoi:
     def set(self, profile="personal", data=""):
         self.cfg.write_text("data:\n  profile: %s\n%s" % (profile, "".join("  %s\n" % l for l in data.splitlines())))
 
-    def run(self, *args, stdin=None, check=True, source=None):
-        r = subprocess.run(["chezmoi", "--source", str(source or source_tree.source()), "--config", str(self.cfg), "--config-format", "yaml",
+    def run(self, *args, stdin=None, check=True):
+        source = source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()
+        r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(self.cfg), "--config-format", "yaml",
                             "--destination", str(self.home), "--no-tty", *args],
                            input=stdin, capture_output=True, text=True, env=self.env, timeout=120)
         if check and r.returncode:
@@ -75,7 +64,7 @@ class Chezmoi:
         return r
 
     def render(self, path, check=True):
-        return self.run("execute-template", stdin=path.read_text(), check=check, source=render_source())
+        return self.run("execute-template", stdin=path.read_text(), check=check)
 
     def managed(self):
         return set(self.run("managed", "--include", "files,scripts").stdout.split())
@@ -85,9 +74,16 @@ class Chezmoi:
 
 
 def render(path, profile="personal", data="", check=True):
+    return _render(path.read_text(), profile, data, check)
+
+
+@functools.cache
+def _render(text, profile, data, check):
+    """(result, home) from one chezmoi call per template text, profile and data in a process. The templates read the data and the source only, so a
+    repeat gets the first call's result and the home that call printed into it (callers use the home only to read the result)."""
     c = Chezmoi(profile, data)
     try:
-        return c.render(path, check=check), str(c.home)
+        return c.run("execute-template", stdin=text, check=check), str(c.home)
     finally:
         c.close()
 

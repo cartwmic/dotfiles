@@ -12,11 +12,18 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 PLIST = REPO / "Library/LaunchAgents/local.coordinator-pull-main.plist.tmpl"
 PLIST_BODY = REPO / ".chezmoitemplates/coordinator_pull_main_plist"
 LOADER = REPO / "run_onchange_after_92_coordinator_pull_main_launchd.sh.tmpl"
@@ -30,12 +37,14 @@ SYS = "/usr/bin:/bin:/usr/sbin:/sbin"
 def render(path, profile=WORK, os_="darwin", extra=None):
     data = {"profile": profile, "chezmoi": {"os": os_, "homeDir": "/Users/test", "sourceDir": str(REPO)}}
     data.update(extra or {})
+    text = path.read_text()
+    source = source_slice.source_for(text) if source_slice.closure(text) is not None else REPO   # .chezmoiignore walks the source: the whole tree
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text("data:\n  profile: personal\n")
-        r = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml",
+        r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml",
                             "execute-template", "--override-data", json.dumps(data)],
-                           input=path.read_text(), capture_output=True, text=True, timeout=120,
+                           input=text, capture_output=True, text=True, timeout=120,
                            env={**os.environ, "HOME": str(tmp)})
     if r.returncode:
         raise AssertionError("chezmoi execute-template failed: %s" % r.stderr)

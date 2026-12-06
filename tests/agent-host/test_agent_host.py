@@ -16,6 +16,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 UNITS = {".config/systemd/user/%s.%s" % (n, k) for n in ("session-cost", "agent-events") for k in ("service", "timer")}
 LOADERS = {"77": "run_onchange_after_77_agent_events_systemd.sh.tmpl", "86": "run_onchange_after_86_session_cost_systemd.sh.tmpl"}
@@ -29,7 +31,7 @@ def chezmoi(profile, verb, *args, data=None, stdin=None):
         home.mkdir()
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": dict(data or {}, profile=profile)}))
-        return subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
+        return subprocess.run(["chezmoi", "--source", str(source_slice.source_for(stdin) if verb == "execute-template" else source_tree.source()), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
                                verb, *args], input=stdin, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
 
 

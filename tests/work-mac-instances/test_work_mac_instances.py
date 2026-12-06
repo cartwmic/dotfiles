@@ -73,6 +73,7 @@ def prototype():
     (seed / "dot_local/share/instances").mkdir(parents=True)
     shutil.copytree(DOTFILES / "dot_local/share/instances/launchd", seed / "dot_local/share/instances/launchd")
     shutil.copytree(DOTFILES / ".chezmoitemplates", seed / ".chezmoitemplates")
+    shutil.copytree(DOTFILES / ".texts", seed / ".texts")
     (seed / "dot_local/user_scripts").mkdir(parents=True)
     shutil.copy(DOTFILES / "dot_local/user_scripts/executable_instances_reconcile.sh", seed / "dot_local/user_scripts/")
     shutil.copy(DOTFILES / "run_after_75_instances_reconcile.sh.tmpl", seed)

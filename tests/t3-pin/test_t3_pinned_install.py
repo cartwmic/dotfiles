@@ -11,12 +11,15 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 SCRIPT = ROOT / "dot_local/user_scripts/executable_install_t3.sh"
 TEMPLATE = ROOT / "run_onchange_after_05_container_tools.sh.tmpl"
 LOG_TEMPLATE = ROOT / "run_onchange_after_06_t3_pin_log.sh.tmpl"
@@ -332,7 +335,7 @@ class PinInTheTools(unittest.TestCase):
                 data["t3Pin"] = t3pin
             if t3_pin_next:
                 data["t3PinNext"] = t3_pin_next
-            return subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "execute-template", "--override-data", json.dumps(data)],
+            return subprocess.run(["chezmoi", "--source", str(source_slice.source_for(template.read_text())), "--config", str(cfg), "execute-template", "--override-data", json.dumps(data)],
                                   input=template.read_text(), text=True, capture_output=True, timeout=60, check=True).stdout
 
     def pin(self):

@@ -210,13 +210,29 @@ def git(source, *args, step, check=True):
     return run(["git", "-C", source, *args], step, check=check)
 
 
-def git_bytes(source, spec):
-    """File content at REV:PATH, or None if the path is not in that commit."""
-    result = subprocess.run(["git", "-C", str(source), "show", spec], capture_output=True)
-    return result.stdout if result.returncode == 0 else None
+def git_bytes_many(source, specs):
+    """File content at each REV:PATH, or None where the path is not a file in that commit: one `git cat-file --batch` for all of them, in order."""
+    specs = list(specs)
+    result = subprocess.run(["git", "-C", str(source), "cat-file", "--batch"], input="".join(s + "\n" for s in specs).encode(), capture_output=True)
+    if result.returncode != 0:
+        return [None] * len(specs)
+    out, at, found = result.stdout, 0, []
+    for _ in specs:
+        end = out.index(b"\n", at)
+        header = out[at:end]
+        if header.endswith((b" missing", b" ambiguous")):
+            found.append(None)
+            at = end + 1
+            continue
+        _oid, kind, size = header.rsplit(b" ", 2)
+        stop = end + 1 + int(size)
+        found.append(out[end + 1:stop] if kind == b"blob" else None)
+        at = stop + 1  # the batch ends each object with a newline
+    return found
 
 
 HOOKLESS_CONFIG = []  # the hook-free config file, once bump() has written it
+MISE_DESTINATIONS = {}  # (worktree, config.toml destination) -> the mise pin file chezmoi manages there, as mise_destination found it
 
 
 def chezmoi(source, *args, step, check=True):
@@ -426,11 +442,14 @@ def merge(source, pr, pinned, log):
 def mise_destination(wt, config_dest):
     """The mise pin file this machine manages: config_dest (~/.config/mise/config.toml), or on the agent host pod its conf.d/container.toml.
     chezmoi answers (`managed`): .chezmoiignore leaves exactly one of the two out. Stops when it is not exactly one."""
+    if (str(wt), config_dest) in MISE_DESTINATIONS:  # pr_targets and check_drift ask for the same worktree and file
+        return MISE_DESTINATIONS[(str(wt), config_dest)]
     candidates = [config_dest, config_dest.parent / MISE_CONTAINER]
     listed = {Path(line) for line in chezmoi(wt, "managed", "--include=files", "--path-style=absolute", *candidates, step="drift").stdout.split("\n") if line}
     managed = [c for c in candidates if c in listed]
     if len(managed) != 1:
         raise Stop("drift", "chezmoi manages %s of %s; expected exactly one" % (", ".join(str(c) for c in managed) or "neither", " and ".join(str(c) for c in candidates)))
+    MISE_DESTINATIONS[(str(wt), config_dest)] = managed[0]
     return managed[0]
 
 
@@ -459,8 +478,9 @@ def pr_targets(wt, sha):
     destinations = [d for d in chezmoi(wt, "target-path", *[wt / n for n in names], step="drift").stdout.split("\n") if d]
     if len(destinations) != len(names):
         raise Stop("drift", "chezmoi target-path gave %d paths for %d files" % (len(destinations), len(names)))
-    targets = {Path(d): (n, git_bytes(wt, "%s^:%s" % (sha, n)), git_bytes(wt, "%s:%s" % (sha, n)))
-               for n, d in zip(names, destinations)}
+    before = git_bytes_many(wt, ["%s^:%s" % (sha, n) for n in names])
+    after = git_bytes_many(wt, ["%s:%s" % (sha, n) for n in names])
+    targets = {Path(d): (n, b, a) for n, d, b, a in zip(names, destinations, before, after)}
     for config_dest, (name, _, _) in list(targets.items()):
         if name == MISE_CONFIG:
             mise_dest = mise_destination(wt, config_dest)
@@ -478,11 +498,14 @@ def check_drift(wt, dest, targets, log):
     # A new bundle's directories are pending too; they are the PR's when a PR file is below them.
     outside = sorted(str(p) for p in pending if p not in targets and not any(p in t.parents for t in targets))
     drifted, moved = [], []
-    for destination, (name, before, after) in sorted(targets.items()):
+    ordered = sorted(targets.items())
+    on_main = git_bytes_many(wt, ["origin/main:%s" % name for _, (name, _, _) in ordered])  # the source file, not `after` (the pod's is rendered)
+    at_head = git_bytes_many(wt, ["HEAD:%s" % name for _, (name, _, _) in ordered])
+    for (destination, (name, before, after)), main_bytes, head_bytes in zip(ordered, on_main, at_head):
         live = destination.read_bytes() if destination.is_file() else None
         if live != before and live != after:
             drifted.append(str(destination))
-        if git_bytes(wt, "origin/main:%s" % name) != git_bytes(wt, "HEAD:%s" % name):  # the source file, not `after` (the pod's is rendered)
+        if main_bytes != head_bytes:
             moved.append(name)
     shown = outside + drifted if (outside or drifted or moved) else [str(p) for p in pending]
     if shown:
@@ -616,6 +639,7 @@ def bump(args, log):
             return bump_personal(args, Path(config["destDir"]), log)
         finally:
             HOOKLESS_CONFIG.clear()
+            MISE_DESTINATIONS.clear()
 
 
 def bump_personal(args, dest, log):

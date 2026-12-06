@@ -18,6 +18,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import inproc  # noqa: E402  (the CLI in this process after one real start)
+
 REPO = Path(__file__).resolve().parents[2]
 VOUCH = REPO / "dot_local/bin/executable_vouch"
 PKG = REPO / "dot_local/share/vouch/vouch"
@@ -35,7 +39,7 @@ class Base(unittest.TestCase):
         self.work.mkdir()
 
     def vouch(self, *args, cwd=None):
-        return subprocess.run([sys.executable, str(VOUCH), *args], capture_output=True, text=True, env=self.env, cwd=cwd or self.work, timeout=60)
+        return inproc.run(VOUCH, *args, env=self.env, cwd=cwd or self.work, timeout=60, isolated=False)
 
     def write(self, name, text="a report\n"):
         path = self.work / name
@@ -411,6 +415,34 @@ import(kit + '/conformance/index.js').then(async (m) => {
         results = json.loads(r.stdout.strip().splitlines()[-1])
         self.assertEqual(len(results), 4)
         self.assertEqual({x["status"] for x in results}, {"pass"})
+
+
+class Bytecode(unittest.TestCase):
+    """The deployed vouch folder never gets a __pycache__ beside its source. With a separate bytecode folder (PYTHONPYCACHEPREFIX) the
+    bytecode goes there, so a later start reads it instead of compiling every module again."""
+
+    def run_copy(self, prefix):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            shutil.copytree(REPO / "dot_local/share/vouch", root / "share/vouch", ignore=shutil.ignore_patterns("__pycache__"))
+            (root / "bin").mkdir()
+            shutil.copy(VOUCH, root / "bin/vouch")
+            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE")}
+            if prefix:
+                env["PYTHONPYCACHEPREFIX"] = str(root / "pyc")
+            r = subprocess.run([sys.executable, str(root / "bin/vouch"), "--help"], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            beside = sorted(str(p.relative_to(root)) for p in (root / "share").rglob("__pycache__"))
+            cached = sorted(p.name for p in (root / "pyc").rglob("*.pyc")) if prefix else []
+            return beside, cached
+
+    def test_no_bytecode_beside_the_source_without_a_bytecode_folder(self):
+        self.assertEqual(self.run_copy(prefix=False), ([], []))
+
+    def test_with_a_bytecode_folder_the_modules_are_cached_there_and_not_beside_the_source(self):
+        beside, cached = self.run_copy(prefix=True)
+        self.assertEqual(beside, [])
+        self.assertIn("vouch_cli", " ".join(cached))
 
 
 if __name__ == "__main__":

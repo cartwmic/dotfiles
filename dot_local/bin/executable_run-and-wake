@@ -85,7 +85,6 @@ import signal
 import subprocess
 import sys
 import time
-import traceback
 from datetime import datetime, timezone
 
 NAME = "run-and-wake"
@@ -230,12 +229,16 @@ def thread_in_a_turn(thread):
 
 
 def t3_send_when_up(thread, text, deadline):
-    """Send; while no T3 server answers, try again every interval until the deadline. (error or None, attempts)."""
+    """Send; while no T3 server answers, try again every interval until the deadline. (error or None, attempts). The window starts when the first try has found T3
+    down: how long that try took (the CLI starting, a loaded host) is not T3's downtime, so a window of at least one interval always gets a second try."""
     interval = T3_RETRY[0]
     attempts = 0
     while True:
         attempts += 1
+        tried = time.monotonic()
         error = t3_send(thread, text)
+        if attempts == 1:
+            deadline += time.monotonic() - tried
         if not t3_unreachable(error) or time.monotonic() + interval > deadline:
             return error, attempts
         time.sleep(interval)  # a stop signal now ends the watcher (its handlers are back to default): a shutdown is not held up
@@ -372,21 +375,28 @@ def wake_thread_merged(job, thread, text, window, held):
     key = hashlib.sha1(thread.encode()).hexdigest()[:16]
     os.makedirs(SPOOL, exist_ok=True)
     spool, lock = os.path.join(SPOOL, key + ".jsonl"), os.path.join(SPOOL, key + ".lock")
-    with open(lock, "a") as guard:
-        fcntl.flock(guard, fcntl.LOCK_EX)
-        with open(spool, "a", encoding="utf-8") as queue:
-            queue.write(json.dumps({"job": job, "text": text, "held": held}, ensure_ascii=False) + "\n")
     flush_now = False
     handled = [signum for signum in FORWARDED if signal.getsignal(signum) is not signal.SIG_IGN]
-    for signum in handled:
-        signal.signal(signum, raise_flush)
     try:
-        time.sleep(window)
-    except FlushNow:
-        flush_now = True
+        with open(lock, "a") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            # From here until the handlers are in, a stop signal waits (it is delivered when they are): a queued line is always one a stop signal sends at once.
+            # A signal before this point still ends the watcher, as it ends one that waits for the lock. Without the block, a signal between the queueing and
+            # the handlers killed the watcher and left its line in the spool for a later burst.
+            signal.pthread_sigmask(signal.SIG_BLOCK, handled)
+            with open(spool, "a", encoding="utf-8") as queue:
+                queue.write(json.dumps({"job": job, "text": text, "held": held}, ensure_ascii=False) + "\n")
+        for signum in handled:
+            signal.signal(signum, raise_flush)
+        try:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, handled)  # a signal that came meanwhile is raised here, inside the try
+            time.sleep(window)
+        except FlushNow:
+            flush_now = True
     finally:
         for signum in handled:
             signal.signal(signum, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, handled)
     with open(lock, "a") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
         try:
@@ -941,6 +951,7 @@ def main(argv):
         try:
             watch(job, argv, output, thread, report, scope, slice_)
         except BaseException:
+            import traceback  # here, not at the top: only a crashed watcher needs it, and importing it costs every start about 30 ms of CPU
             traceback.print_exc()  # into the job's output file
         finally:
             os._exit(0)

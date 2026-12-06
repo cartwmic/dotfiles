@@ -15,6 +15,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 HOOK = ROOT / "dot_local/share/agent-harness/hooks/stop_running_jobs.py"
 MINE = "thread:me"
 OTHER = "thread:someone-else"
@@ -266,7 +268,7 @@ class SeatFileTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "chezmoi.yaml"
             cfg.write_text(json.dumps({"data": {"profile": profile}}))
-            r = subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
+            r = subprocess.run(["chezmoi", "--source", str(source_slice.source_for((ROOT / ("dot_claude/fleet/seat-%s.json.tmpl" % seat)).read_text())), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
                                input=(ROOT / ("dot_claude/fleet/seat-%s.json.tmpl" % seat)).read_text(), capture_output=True, text=True, timeout=120,
                                env=dict(os.environ, HOME=tmp))
         assert r.returncode == 0, r.stderr

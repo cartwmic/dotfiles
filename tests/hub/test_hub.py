@@ -25,6 +25,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 FIXTURE = (Path(__file__).parent / "settings.live-shape.json").read_text()  # a copy of the real ~/.t3/userdata/settings.json
 CLAUDE, CODEX, T3 = ("dot_claude/modify_settings.json.tmpl", "dot_codex/modify_private_config.toml.tmpl",
@@ -100,11 +102,14 @@ def source():
     dest = SCRATCH / "src"
     if not dest.exists():
         shutil.copytree(ROOT / ".chezmoitemplates", dest / ".chezmoitemplates")
+        shutil.copytree(ROOT / ".texts", dest / ".texts")
         shutil.copy(ROOT / ".chezmoidata.toml", dest / ".chezmoidata.toml")
     return dest
 
 
 def chezmoi(src, data, *args, stdin=None, home=None, cwd=None):
+    if args[0] == "execute-template" and stdin is not None and src in (ROOT, source()):
+        src = source_slice.source_for(stdin)  # only the templates this text reaches
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": data}))

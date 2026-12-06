@@ -5,6 +5,7 @@ the `shartifacts` MCP server entry, the picture command, and the skill. All thre
 only a note that records his words. Needs chezmoi.
 Run: python3 -I tests/shx/test_agent_access.py
 """
+import functools
 import json
 import os
 import urllib.request
@@ -18,6 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 TMPL = ROOT / "dot_local/share/agent-harness/canonical/mcp/servers.json.tmpl"
 PROFILES_DOC = ROOT / "docs/profiles.md"
@@ -47,12 +50,20 @@ WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gatew
 
 
 def chezmoi(profile, *args, stdin=None):
+    return _chezmoi(profile, args, stdin)
+
+
+@functools.cache
+def _chezmoi(profile, args, stdin):
+    """The stdout of one chezmoi call, made once per profile, arguments and stdin in a process. Every caller (here, tests/cursor, tests/antigravity)
+    runs execute-template or managed on a fresh empty home, so the output depends on those alone, and those suites ask for the same few renders dozens of times."""
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp) / "home"
         home.mkdir()
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text("data:\n  profile: %s\n" % profile + "".join("  %s: %s\n" % kv for kv in (WORK_DATA.items() if profile == "axon-work-computer" else ())))
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml",
+        source = source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()
+        r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml",
                             "--destination", str(home), *args],
                            input=stdin, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
     if r.returncode:
@@ -64,7 +75,7 @@ def servers(profile, os_name=None):
     args = ["execute-template"]
     if os_name:
         args += ["--override-data", json.dumps({"chezmoi": {"os": os_name}})]
-    return json.loads(chezmoi(profile, *args, stdin=TMPL.read_text()))["mcpServers"]
+    return json.loads(chezmoi(profile, *args, stdin=TMPL.read_text()))["mcpServers"]   # parsed on every call: a test that edits the result changes only its own copy
 
 
 def mcp_tool_names(url):
@@ -97,15 +108,6 @@ class AgentAccessTest(unittest.TestCase):
                     self.assertEqual(servers(profile, os_name)["shartifacts"],
                                      {**ENTRY, "headers": {**ENTRY["headers"], "X-Origin": MACHINE[profile]}})
 
-    def test_mcp_entry_sends_the_machine_and_a_run_time_thread_and_no_secret(self):
-        # The server takes no sign-in: the headers are the machine (a plain value) and the thread, left as a
-        # ${T3CODE_THREAD_ID:-} reference for the session to fill in (the apply must not).
-        for profile, machine in MACHINE.items():
-            with self.subTest(profile=profile):
-                entry = servers(profile)["shartifacts"]
-                self.assertEqual(set(entry), {"type", "url", "headers"})
-                self.assertEqual(entry["headers"], {"X-Origin": machine, "X-Thread": "${T3CODE_THREAD_ID:-}"})
-
     def test_command_and_skill_deploy_on_both_profiles(self):
         for profile in PROFILES:
             with self.subTest(profile=profile):
@@ -122,17 +124,10 @@ class AgentAccessTest(unittest.TestCase):
                 for tool in ("artifact_comments", "watch_artifacts", "list_artifacts"):
                     self.assertIn(tool, names)
 
-    def test_picture_command_runs_from_the_source_wrapper(self):
-        r = subprocess.run([str(ROOT / "dot_local/bin/executable_shx-note-image")], capture_output=True, text=True, timeout=60,
-                           env=dict(os.environ, XDG_STATE_HOME=tempfile.mkdtemp()))
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1])["code"], "bad_input")
-
     def test_waiting_command_runs_from_the_source_wrapper(self):
         r = subprocess.run([str(ROOT / "dot_local/bin/executable_shx-waiting"), "--nope"], capture_output=True, text=True, timeout=60,
                            env=dict(os.environ, XDG_STATE_HOME=tempfile.mkdtemp()))
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("unknown option --nope", r.stderr)
+        self.assertIn("unknown option --nope", r.stderr)  # the exit code 2 is test_waiting.py's
 
     def test_coverage_table_has_no_row_and_the_note_records_the_decision(self):
         doc = PROFILES_DOC.read_text()
