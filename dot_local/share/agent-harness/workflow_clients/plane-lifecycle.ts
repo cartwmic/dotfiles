@@ -119,13 +119,19 @@ export function startRun(client: PlaneClient, opts: { key: string; runId: string
     if (holders.length > 0) {
       const how = opts.reclaim ? "forced" : holders.every((h) => opts.runEnded(h)) ? "automatic" : "";
       if (!how) {
-        return result("held", `${opts.key} is held by run ${holders.join(", ")}; if it is dead, rerun with planeReclaim: true`, { holders });
+        return result("held", `${opts.key} is held by run ${holders.join(", ")}; if it is dead (a cancelled run is), rerun with planeReclaim: true: that puts the item back to Todo and takes it`, { holders });
       }
       for (const h of holders) {
         const posted = await client.comment(opts.key, `${markerLine(h, "ended", `by=reclaim how=${how}`)}\nRun ${h} was reclaimed (${how}) by run ${opts.runId}.`);
         if (!posted) return result("unreachable", `Plane would not take the reclaim of run ${h} on ${opts.key}`, { holders });
       }
       reclaimed = true;
+      // A forced reclaim takes an item from a run that may have been cancelled (a cancel delivers no rollback of its own), so the item goes back to Todo with the reason before our claim:
+      // the previous holder abandoned it, and the move below to In Progress is ours. Warn-and-continue: a failed move leaves the item In Progress, which the claim accepts.
+      if (how === "forced" && read.item.group !== "unstarted") {
+        const back = await client.transition(opts.key, "Todo", "unstarted");
+        if (back.ok) await client.comment(opts.key, `Run ${opts.runId} put this back to Todo: previous run ${holders.join(", ")} abandoned it.`).catch(() => false);
+      }
     }
 
     const claimed = await client.comment(opts.key, `${markerLine(opts.runId, "started")}\nRun ${opts.runId} started.`);

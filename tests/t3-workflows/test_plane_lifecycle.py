@@ -110,6 +110,18 @@ const two = [{ id: 'c000', created_at: '2026-12-06T09:00:00Z', text: OLD }, { id
   same([r.outcome, r.reclaimed, r.owns], ['ok', true, true], 'forced reclaim');
   if (!texts(st).some((t) => t.includes('how=forced'))) fail('forced reclaim is not said');
 }
+{ // forced reclaim of an In Progress item (a cancelled run leaves it there): back to Todo with the reason, then our own move to In Progress
+  const { st, client } = mem(null, { state: 'In Progress', group: 'started', comments: two.map((c) => ({ ...c })), clock: 1 });
+  const r = await start(client, { reclaim: true });
+  same([r.outcome, r.owns], ['ok', true], 'forced reclaim of an in-progress item');
+  same(st.calls.filter((c) => c[0] === 'transition').map((c) => c[2]), ['Todo', 'In Progress'], 'Todo first, then In Progress');
+  if (!texts(st).some((t) => t.includes('put this back to Todo: previous run old-bbbbbbbb') && t.includes('abandoned'))) fail('the abandoned reason is not posted');
+}
+{ // the Todo move failing does not stop the claim
+  const { st, client } = mem(null, { state: 'In Progress', group: 'started', comments: two.map((c) => ({ ...c })), clock: 1, failTransition: true });
+  const r = await start(client, { reclaim: true });
+  same([r.outcome, r.owns], ['ok', true], 'a failed Todo move on forced reclaim still claims');
+}
 { // Plane would not take the reclaim marker: the run does not start
   const { st, client } = mem(null, { comments: two.map((c) => ({ ...c })), clock: 1, failComment: true });
   const r = await start(client, { reclaim: true });
