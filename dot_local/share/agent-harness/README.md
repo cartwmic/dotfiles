@@ -309,6 +309,34 @@ Shartifacts is the only place an agent publishes a readable artifact; Plane is W
 
 Procedure: when the gate refuses, read what it lists, answer it, run the `comment-sync ack` it names, then run the command again. See `docs/gate-coverage.md` ("The comment-sync hooks") for scope, what is not covered, the measures and the way back. Tests: `tests/comment-sync/`.
 
+## Workflow bars, notices and repair loops (personal profile)
+
+The T3 workflows in `dot_t3/workflows/` (`change`, `merge-gate`, `vouch`, `stewards`) share three things, all personal profile only (`seats/**` and `.t3/workflows` are ignored on the work profile). AGENT-30 built them.
+
+- **The bar comes from data, not the caller.** `seats/bars.json` is the one bar table; `seats/load-bars.ts` resolves a repo's bar from its git remote (first match wins; scheme, `user@`, `:port`, SCP form, `.git` and host case are normalised the same way in TypeScript and in `tests/instructions-profile/test_bar_lookup.py`). `change` reads the `origin` remote of `projectPath` (else `project`); `merge-gate` reads the PR's repo from `prUrl` (and, when `projectPath` is given, requires its remote to be that repo). A repo with no row ends the run `bar-unknown` before any agent starts or any status is posted; a missing or malformed `bars.json` ends it `config-failed`. A `bar` in the payload is ignored (a difference is logged `bar-payload-differs`). `vouch` still takes `bar` from the caller: it gates nothing on it. The markdown table in `canonical/instructions/profile-personal.md` is rendered from the data: edit `bars.json`, run `python3 scripts/render-bar-table.py`; `--check` (CI, through `tests/t3-workflows/test_bars.py`) fails on drift.
+- **Every ask, pause and run end reaches the Coordinator thread first.** `workflow_clients/ask-owner.ts` is the one place a workflow calls T3's `ask` (`askOwner`) and the one writer of `workflows.jsonl` (`appendWorkflowRow`: `utc`, `workflow`, `run`, `stage`, `outcome`, ...). `askOwner` sends a notice (`t3 thread send <id> -`, message on stdin) with the title, links and choices, then opens the card, then logs the answer; `notifyRunEnd` tells how a run ended. A notice that cannot be sent is logged (`notify-failed`, `notify-skipped`) and marks the card `NOT NOTIFIED`; it never changes a run's outcome. `tests/t3-workflows/ask_ban.py` (run by `test_ask_owner.py`) fails CI on any other path to T3 `ask`. The thread id is the payload's `notifyThreadId`, else env `AGENT_COORDINATOR_THREAD_ID`, else the file `~/.local/state/agent-ops/coordinator-thread-id` (**seed that file on every personal host before the first `change` or `merge-gate` run**: with no id those two end `notify-thread-failed` before doing anything, and the watchdog counts that as a failure; `stewards` and `vouch` still run and say `NOT NOTIFIED`). `stewards` notify only on an ask or a failed end; routine ends send nothing. Not built: a catch-all notice for a bare agent failure that pauses a run (`guardRun`): a paused run is still found by the watchdog's paused/failed scan.
+- **Repair rounds are judged, not capped.** In `change`, the plan, check-in gap and diff-review repair loops used to stop at fixed round counts. Now the first round fixes at once and each later round asks `agent-check churn` (identical findings or an empty diff = churn with no model call; else three yes/no questions on the System One decision model say repeat, oscillate, fewer). `progress` goes on; `churn` or `uncertain` stops the loop and `askOwner`s (continue, sign off with a reason for gaps, or abort). A two-hour budget per kind (`CHANGE_REPAIR_BUDGET_MS`) asks the same way, so a judge that never says churn cannot loop for ever.
+- **The watchdog does not ask about `[info]` stops.** When the triage says `info` and there is no paused or failed run that is not an expected wait, no lost notice and no missing thread, it logs `info-logged` and opens no card. A run blocked on an ask shows as `waiting` in `t3 workflow list --json` (not counted); a `paused` run whose detail names an ask the wrapper notified and nobody answered is the same expected wait.
+
+Measures (all in `~/.local/state/agent-ops/workflows.jsonl`; `agent-check.jsonl` holds each churn call's cost and latency):
+
+```sh
+# asks per run, and how long the owner took
+jq -r 'select(.stage=="ask-owner" and .outcome=="ask-notified") | [.workflow,.run,.ask] | @tsv' ~/.local/state/agent-ops/workflows.jsonl | sort | uniq -c
+jq -r 'select(.stage=="ask-owner" and .outcome=="ask-answered") | [.workflow,.ask,.choice,.waitMs] | @tsv' ~/.local/state/agent-ops/workflows.jsonl
+# repair rounds per run and kind, with the judge's verdict; the stops and what the owner chose
+jq -r 'select(.stage=="repair-round") | [.run,.kind,.round,.outcome,.source] | @tsv' ~/.local/state/agent-ops/workflows.jsonl
+jq -r 'select(.stage=="repair-stop") | [.run,.kind,.round,.outcome,.choice] | @tsv' ~/.local/state/agent-ops/workflows.jsonl
+# notices that failed, and the share that were not delivered
+jq -s '[.[]|select(.stage=="ask-owner" and .outcome=="ask-notified")] | {asks: length, notDelivered: ([.[]|select(.notified==false)]|length)}' ~/.local/state/agent-ops/workflows.jsonl
+# info stops that carried a crash or a lost notice (the guard is too loose if this is more than 2 a day)
+jq -r 'select(.outcome=="info-logged" and (.crashedRuns>0 or .notifyFailures>0)) | .utc' ~/.local/state/agent-ops/workflows.jsonl
+```
+
+Change course if: the owner answers `continue` on more than 30% of the first 10 churn stops (the judge is too eager: retune its questions); a kind's loop runs more than 6 rounds with every verdict `progress`, or any budget stop fires (too lenient); more than 20% of `ask-notified` rows say `notified:false` (swap the transport in the one wrapper); any `notify-thread-failed` or `bar-unknown` on a known repo (the data or the seed is wrong); more than 2 `info-logged` rows a day carry a crash or lost notice (the guard is too loose).
+
+Ways back: `agent-check mode churn-judge off` makes the judge answer `uncertain` (`skipped-off`), so every repair round after the first stops and asks: safe, but noisy; `agent-check mode churn-judge default` turns it back on. Each slice is its own revert: the watchdog, vouch, stewards and merge-gate wiring (`git revert` that commit brings back the bare asks and the watchdog's cards), then `change.ts`, then the data and the wrapper (`bars.json` is additive: reverting restores the old table by re-running `render-bar-table.py` from history).
+
 ## Builder Stop hook
 
 A builder started a run-and-wake or kgate job, ended its session and handed off while the job still ran, so nobody read the result (Retro proposal 12, playbook rule 19e13f7b; alert-steward builders A and B1). The builder seat now refuses to stop while such a job is running.
