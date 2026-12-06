@@ -381,14 +381,14 @@ def command_all(args, started, run_id):
     sources = parse_sources(args.sources, ALL_SOURCES)
     if args.scheduled:
         try:
-            approved = gate.check()
+            approved, reason = gate.check_reason()
         except gate.Unreadable:
             finish(record, started, "failed", "approvals-unreadable", counts={}, parts={})
             print("plane-sync: the approvals file is missing, unreadable or has no plane-sync entry", file=sys.stderr)
             return 1
         if not approved:
-            finish(record, started, "skipped-disabled", None, counts={}, parts={})
-            print("plane-sync: not approved to run on this host (schedule-approvals.yaml); skipped")
+            finish(record, started, "skipped-disabled", None, counts={}, parts={}, skip_reason=reason)
+            print("plane-sync: not approved to run on this host (schedule-approvals.yaml: %s); skipped" % reason)
             return 0
     run = Run(args.dry_run, CLOCK)
     t0 = run.clock.monotonic()

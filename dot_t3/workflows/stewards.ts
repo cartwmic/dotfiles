@@ -1,10 +1,12 @@
 // Native T3 workflows: 4 standing stewards (x-list, token-efficiency, retro, board-grooming), each on its own durable T3 thread, + 1 crash-aware hourly watchdog (M4, F1.2, F1.3).
 // The scout model comes from seats/models.json. Every workflow checks ~/.config/agent-harness/schedule-approvals.yaml inside a journaled step (one-line kill switch).
 // An entry may add `hosts: [name, ...]`: it then runs only on a machine whose hostname (STEWARD_HOSTNAME overrides it) is listed; without `hosts:` it runs on any personal host.
+// An entry runs only when it also names who approved it and when (`approved_by`, `approved_at: YYYY-MM-DD`); the watchdog alerts on an enabled entry that does not.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -61,24 +63,58 @@ function scheduleHosts(entry: string[]): string[] | null {
   return listed.filter(Boolean);
 }
 
-// Whether schedule `name` is approved to run on host `hostname`: `enabled: true`, and, when the entry has `hosts:`, the hostname is on that list (case ignored).
-// An entry without `hosts:` runs on any personal host. With `hosts:` and no hostname given, nothing matches. The whole entry is read before deciding, so key order does not matter.
-export function isScheduleEnabledInText(raw: string, name: string, hostname?: string): boolean {
+// One YAML scalar from the text after `key:`: a quoted value is its inside (so `""` is empty and `"a # b"` keeps its `#`); an unquoted one stops at a ` #` comment, and `null` or `~` is empty.
+function scalarOf(rest: string): string {
+  const quoted = /^(["'])(.*?)\1\s*(?:#.*)?$/.exec(rest.trim());
+  if (quoted) return quoted[2].trim();
+  const bare = rest.replace(/(^|\s)#.*$/, "").trim();
+  return bare === "null" || bare === "~" ? "" : bare;
+}
+
+function entryScalar(entry: string[], key: string): string {
+  for (const l of entry) {
+    const m = new RegExp(`^\\s+${key}:(.*)$`).exec(l);
+    if (m) return scalarOf(m[1]);
+  }
+  return "";
+}
+
+// Why a schedule is or is not approved. Checked in this order: `not-found` (no entry), `disabled` (no `enabled: true`), `host-mismatch` (a `hosts:` list without this host),
+// then `approval-incomplete` (enabled and on this host, but `approved_by` is empty or missing, or `approved_at` is not a YYYY-MM-DD date). Only `ok` runs.
+export type ApprovalReason = "ok" | "not-found" | "disabled" | "host-mismatch" | "approval-incomplete";
+export interface ScheduleApproval {
+  ok: boolean;
+  reason: ApprovalReason;
+}
+const APPROVED_AT = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+
+// Whether schedule `name` is approved to run on host `hostname`: `enabled: true`, and, when the entry has `hosts:`, the hostname is on that list (case ignored), and the entry names who
+// approved it and when. An entry without `hosts:` runs on any personal host. With `hosts:` and no hostname given, nothing matches. The whole entry is read before deciding, so key order does not matter.
+export function scheduleApproval(raw: string, name: string, hostname?: string): ScheduleApproval {
   const entry: string[] = [];
   let inTarget = false;
+  let found = false;
   for (const line of raw.split(/\r?\n/)) {
     const header = line.match(/^  ([A-Za-z0-9_-]+):\s*$/);
     if (header) {
       if (inTarget) break;
       inTarget = header[1] === name;
+      found = found || inTarget;
       continue;
     }
     if (inTarget && /^\S/.test(line)) break;
     if (inTarget) entry.push(line);
   }
-  if (!entry.some((l) => /^\s+enabled:\s*true\s*$/.test(l))) return false;
+  if (!found) return { ok: false, reason: "not-found" };
+  if (!entry.some((l) => /^\s+enabled:\s*true\s*(?:#.*)?$/.test(l))) return { ok: false, reason: "disabled" };
   const hosts = scheduleHosts(entry);
-  return hosts === null || (hostname !== undefined && hosts.includes(hostname.trim().toLowerCase()));
+  if (!(hosts === null || (hostname !== undefined && hosts.includes(hostname.trim().toLowerCase())))) return { ok: false, reason: "host-mismatch" };
+  if (entryScalar(entry, "approved_by") === "" || !APPROVED_AT.test(entryScalar(entry, "approved_at"))) return { ok: false, reason: "approval-incomplete" };
+  return { ok: true, reason: "ok" };
+}
+
+export function isScheduleEnabledInText(raw: string, name: string, hostname?: string): boolean {
+  return scheduleApproval(raw, name, hostname).ok;
 }
 
 // This machine's name; STEWARD_HOSTNAME replaces it (the tests).
@@ -86,12 +122,21 @@ function stewardHostname(): string {
   return process.env.STEWARD_HOSTNAME || os.hostname();
 }
 
-function isScheduleEnabled(name: string): boolean {
+function scheduleApprovalNow(name: string): ScheduleApproval {
   try {
-    return isScheduleEnabledInText(fs.readFileSync(APPROVALS_PATH, "utf8"), name, stewardHostname());
+    return scheduleApproval(fs.readFileSync(APPROVALS_PATH, "utf8"), name, stewardHostname());
   } catch {
-    return false;
+    return { ok: false, reason: "not-found" }; // no readable approvals file: nothing is approved here
   }
+}
+
+function isScheduleEnabled(name: string): boolean {
+  return scheduleApprovalNow(name).ok;
+}
+
+// The `skipped-disabled` row's detail: an entry that is on but has no approver or date says so, so it is not read as a switch-off.
+function approvalSkipDetail(reason: ApprovalReason): string {
+  return reason === "approval-incomplete" ? "approval incomplete: missing approved_by/approved_at" : `not enabled for host ${stewardHostname()}`;
 }
 
 // The one writer of workflows.jsonl. `extra` adds fields to the row and may name a different `action` (the watchdog logs its scans as "watchdog-scan").
@@ -159,26 +204,108 @@ function stewardThreadsPath(): string {
   );
 }
 
-function readStewardThreads(): Record<string, string> {
+// A steward-threads.json that cannot be used is set aside, never dropped and never written over. The copy is named by the first 12 hex digits of the sha256 of its bytes, so the same bytes always
+// give the same file: a replayed step or a second call finds it there and does not make another. Bad shapes: not JSON, a root that is not an object (array, number, string, null), and an object with
+// some non-string values (the string-valued keys are kept and written back clean, so the next read finds nothing to set aside). `ok` is false when the damaged bytes could not be set aside or the clean
+// copy could not be written: the caller must not write over the file then.
+interface ThreadsRead {
+  map: Record<string, string>;
+  ok: boolean;
+}
+
+function readStewardThreadsChecked(): ThreadsRead {
   const file = stewardThreadsPath();
-  if (!fs.existsSync(file)) return {};
+  if (!fs.existsSync(file)) return { map: {}, ok: true };
+  let bytes: Buffer;
   try {
-    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
-    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    bytes = fs.readFileSync(file);
   } catch (err) {
-    appendWorkflowLog("stewards", "threads-file-corrupt", String((err as Error).message ?? err));
-    return {};
+    appendWorkflowLog("stewards", "threads-file-corrupt", `read failed: ${String((err as Error).message ?? err)}`);
+    return { map: {}, ok: false };
+  }
+  let parsed: unknown;
+  let parseError = "";
+  try {
+    parsed = JSON.parse(bytes.toString("utf8"));
+  } catch (err) {
+    parseError = String((err as Error).message ?? err);
+  }
+  const isObject = parseError === "" && parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+  const entries = isObject ? Object.entries(parsed as Record<string, unknown>) : [];
+  const map: Record<string, string> = {};
+  for (const [k, v] of entries) if (typeof v === "string") map[k] = v;
+  if (isObject && Object.keys(map).length === entries.length) return { map, ok: true };
+
+  const why = parseError !== "" ? parseError : !isObject ? "the root is not an object" : "some values are not strings";
+  const aside = `${file}.corrupt-${createHash("sha256").update(bytes).digest("hex").slice(0, 12)}`;
+  let step = "set the file aside";
+  try {
+    if (!isObject) {
+      if (fs.existsSync(aside)) fs.rmSync(file, { force: true });
+      else fs.renameSync(file, aside);
+      appendWorkflowLog("stewards", "threads-file-corrupt", `${why}; set aside as ${path.basename(aside)}`);
+      return { map: {}, ok: true };
+    }
+    step = "copy the file aside";
+    if (!fs.existsSync(aside)) fs.copyFileSync(file, aside);
+    step = "write the clean file";
+    writeThreadsFile(file, map);
+    appendWorkflowLog("stewards", "threads-file-corrupt", `${why}; kept ${Object.keys(map).length} thread ids, original in ${path.basename(aside)}`);
+    return { map, ok: true };
+  } catch (err) {
+    appendWorkflowLog("stewards", "threads-file-corrupt", `${why}; could not ${step}: ${String((err as Error).message ?? err)}`);
+    return { map, ok: false };
   }
 }
 
-// Re-read, change one key, write to a temp file in the same folder, then rename it over the real one: a reader never sees half a file, and a save of one key keeps every other key.
-function saveStewardThread(name: string, threadId: string): void {
-  const file = stewardThreadsPath();
-  const next = { ...readStewardThreads(), [name]: threadId };
+function readStewardThreads(): Record<string, string> {
+  return readStewardThreadsChecked().map;
+}
+
+// Temp file in the same folder, then rename over the real one: a reader never sees half a file.
+function writeThreadsFile(file: string, map: Record<string, string>): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", "utf8");
+  fs.writeFileSync(tmp, JSON.stringify(map, null, 2) + "\n", "utf8");
   fs.renameSync(tmp, file);
+}
+
+// Re-read, change one key, write: a save of one key keeps every other key. Returns false (and logs why) when it could not save: damaged bytes that could not be set aside are never written over,
+// and a folder that cannot be written (EACCES, EROFS) ends the save, not the run.
+function saveStewardThread(name: string, threadId: string): boolean {
+  const file = stewardThreadsPath();
+  const read = readStewardThreadsChecked();
+  if (!read.ok) return false; // already logged; the damaged bytes stay where they are
+  try {
+    writeThreadsFile(file, { ...read.map, [name]: threadId });
+    return true;
+  } catch (err) {
+    appendWorkflowLog("stewards", "threads-file-corrupt", `could not write the thread file: ${String((err as Error).message ?? err)}`);
+    return false;
+  }
+}
+
+// Whether a steward's reply is the bare all-clear the prompt asks for. Trim it; strip one matching wrapper around the whole reply (`**`, `*`, `__`, `_` or a backtick) and trim again; strip at most one
+// trailing `.` or `!` (before or after the wrapper); then it must be exactly HEALTHY or NONE, in any case. An empty reply is healthy. Anything else is a report, and extra words after the token
+// ("HEALTHY but X", "HEALTHY - nothing to report") count as one: the prompt says to reply with the bare token, so words after it mean there is something to read.
+function unwrapReply(reply: string): string {
+  const stripEnd = (t: string) => t.replace(/[.!]$/, "").trim();
+  let t = stripEnd(reply.trim());
+  for (const w of ["**", "__", "*", "_", "`"]) {
+    if (t.length > 2 * w.length && t.startsWith(w) && t.endsWith(w)) {
+      t = stripEnd(t.slice(w.length, t.length - w.length).trim());
+      break;
+    }
+  }
+  return t;
+}
+export function isHealthyReply(reply: string): boolean {
+  const t = unwrapReply(reply);
+  return t === "" || /^(HEALTHY|NONE)$/i.test(t);
+}
+// A flagged reply that begins with the all-clear word (`HEALTHY but ...`): the false-flag measure, logged on the `flagged` row.
+export function startsWithAllClear(reply: string): boolean {
+  return /^(HEALTHY|NONE)\b/i.test(unwrapReply(reply));
 }
 
 const REPLY_RULE = "Reply HEALTHY if there is nothing to report, otherwise report only what needs Michael, with exact names and sources.";
@@ -466,9 +593,9 @@ for (const spec of STEWARDS) {
         "check-approval",
         { returns: Schema.Struct({ enabled: Schema.Boolean }) },
         Effect.gen(function* () {
-          const enabled = isScheduleEnabled(spec.name);
-          if (!enabled) appendWorkflowLog(spec.name, "skipped-disabled", `not enabled for host ${stewardHostname()}`);
-          return { enabled };
+          const approval = scheduleApprovalNow(spec.name);
+          if (!approval.ok) appendWorkflowLog(spec.name, "skipped-disabled", approvalSkipDetail(approval.reason));
+          return { enabled: approval.ok };
         }),
       );
       if (!gate.enabled) {
@@ -588,8 +715,7 @@ for (const spec of STEWARDS) {
         { returns: Schema.Struct({ saved: Schema.Boolean }) },
         Effect.gen(function* () {
           if (!threadId || threadId === loaded.threadId) return { saved: false };
-          saveStewardThread(spec.threadKey, threadId);
-          return { saved: true };
+          return { saved: saveStewardThread(spec.threadKey, threadId) };
         }),
       );
 
@@ -610,7 +736,7 @@ for (const spec of STEWARDS) {
       }
 
       const reply = String(res?.value ?? "").trim();
-      const needsAttention = reply.length > 0 && !/^(HEALTHY|NONE)\b/i.test(reply);
+      const needsAttention = reply.length > 0 && !isHealthyReply(reply);
       if (!needsAttention) {
         yield* step(
           "log-result",
@@ -628,7 +754,7 @@ for (const spec of STEWARDS) {
         "log-flagged",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendWorkflowLog(spec.name, "flagged", reply);
+          appendWorkflowLog(spec.name, "flagged", reply, startsWithAllClear(reply) ? { healthyPrefix: true } : {});
           return { ok: true };
         }),
       );
@@ -693,9 +819,9 @@ workflow(
       "check-approval",
       { returns: Schema.Struct({ enabled: Schema.Boolean }) },
       Effect.gen(function* () {
-        const enabled = isScheduleEnabled(name);
-        if (!enabled) appendWorkflowLog(name, "skipped-disabled", `not enabled for host ${stewardHostname()}`);
-        return { enabled };
+        const approval = scheduleApprovalNow(name);
+        if (!approval.ok) appendWorkflowLog(name, "skipped-disabled", approvalSkipDetail(approval.reason));
+        return { enabled: approval.ok };
       }),
     );
     if (!gate.enabled) return { outcome: "skipped-disabled", summary: "Disabled in schedule-approvals.yaml" };
@@ -778,6 +904,8 @@ interface Candidates {
   linksExpiring: number;
   // A scheduled workflow approved on this host whose last row in workflows.jsonl is older than its period plus slack.
   missedWakes: number;
+  // A schedule this host would run (`enabled: true`, on the host list) whose approval has no `approved_by` or no `approved_at` date: it is refused, and says so here, not as a silent off switch.
+  incompleteApprovals: number;
   details: string[];
 }
 
@@ -805,7 +933,7 @@ function watchdogPaths() {
 
 // The number that decides between "healthy" and an alert. It is the only place that decides it.
 function candidateCountOf(c: Candidates): number {
-  return (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.workflowFailures + c.crashedRuns + c.traceErrors + c.planeSyncFailures + c.planeSyncStale + c.linksExpiring + c.missedWakes;
+  return (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.workflowFailures + c.crashedRuns + c.traceErrors + c.planeSyncFailures + c.planeSyncStale + c.linksExpiring + c.missedWakes + c.incompleteApprovals;
 }
 
 function readLines(file: string): string[] {
@@ -967,7 +1095,8 @@ function isTraceCrash(row: unknown): boolean {
 }
 
 // What the watchdog already alerted on, so one fault raises one alert and not one an hour. Keys: `plane` (source -> the `ts` of the row that showed the streak), `planeStale` (the newest `ts` of a stale log),
-// `wake` (workflow -> its last row's utc, or "never"), `link` (environment id -> the expiresAt alerted), `seen` (workflow -> when the watchdog first saw it approved with no row, the start of its grace).
+// `wake` (workflow -> its last row's utc, or "never"), `link` (environment id -> the expiresAt alerted), `seen` (workflow -> when the watchdog first saw it approved with no row, the start of its grace),
+// `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at).
 // A fault that clears removes its key, so the next one alerts again. The scan row is still logged every hour.
 interface Alerted {
   plane: Record<string, string>;
@@ -975,10 +1104,11 @@ interface Alerted {
   wake: Record<string, string>;
   link: Record<string, string>;
   seen: Record<string, string>;
+  approval: Record<string, string>;
 }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { plane: {}, planeStale: "", wake: {}, link: {}, seen: {} };
+  const empty: Alerted = { plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {} };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -987,7 +1117,7 @@ function readAlerted(file: string): Alerted {
       if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, x] of Object.entries(v)) if (typeof x === "string") out[k] = x;
       return out;
     };
-    return { plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen) };
+    return { plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval) };
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -1105,7 +1235,18 @@ function scanMissedWakes(now: number, alerted: Alerted, found: Candidates): void
     return; // no approvals file: nothing is approved here
   }
   const host = stewardHostname();
-  const names = [...raw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]).filter((n) => SCHEDULE_PERIODS.has(n) && isScheduleEnabledInText(raw, n, host));
+  const entries = [...raw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);
+  const names = entries.filter((n) => SCHEDULE_PERIODS.has(n) && isScheduleEnabledInText(raw, n, host));
+  // An entry that is enabled on this host but lacks approved_by/approved_at is refused by every reader (workflow, plane-sync, qmd-refresh), so it would drop out of `names` without a word:
+  // it is alerted here, once, and the alert clears when the entry is completed (or switched off).
+  const incomplete = entries.filter((n) => scheduleApproval(raw, n, host).reason === "approval-incomplete");
+  for (const name of Object.keys(alerted.approval)) if (!incomplete.includes(name)) delete alerted.approval[name];
+  for (const name of incomplete) {
+    if (alerted.approval[name] !== undefined) continue;
+    alerted.approval[name] = "incomplete";
+    found.incompleteApprovals += 1;
+    found.details.push(`approval incomplete: ${name} is enabled on ${host} but has no approved_by or approved_at (YYYY-MM-DD) in schedule-approvals.yaml, so it will not run`);
+  }
   const last: Record<string, number> = {};
   if (fs.existsSync(LOG_PATH)) {
     for (const line of readLines(LOG_PATH)) {
@@ -1142,7 +1283,7 @@ function scanMissedWakes(now: number, alerted: Alerted, found: Candidates): void
 async function scanCandidates(now: number): Promise<Candidates> {
   const p = watchdogPaths();
   const cutoff = now - WATCHDOG_WINDOW_MS;
-  const found: Candidates = { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, details: [] };
+  const found: Candidates = { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, details: [] };
   const alerted = readAlerted(p.alertedPath);
   const alertedBefore = JSON.stringify(alerted);
   const crash = (what: string, err: unknown) => {
@@ -1254,6 +1395,7 @@ function summarizeCandidates(c: Candidates): string {
     c.planeSyncStale ? `${c.planeSyncStale} stale plane-sync logs` : "",
     c.linksExpiring ? `${c.linksExpiring} T3 links within 5 days of expiry` : "",
     c.missedWakes ? `${c.missedWakes} missed scheduled wakes` : "",
+    c.incompleteApprovals ? `${c.incompleteApprovals} schedule approvals missing approved_by or approved_at` : "",
   ].filter(Boolean);
   return `${parts.join(", ")} in the last hour`;
 }
@@ -1301,14 +1443,16 @@ workflow(
           planeSyncStale: Schema.Number,
           linksExpiring: Schema.Number,
           missedWakes: Schema.Number,
+          incompleteApprovals: Schema.Number,
           candidateCount: Schema.Number,
           details: Schema.String,
         }),
       },
       Effect.gen(function* () {
-        if (!isScheduleEnabled("watchdog-hourly")) {
-          appendWorkflowLog("watchdog-hourly", "skipped-disabled", `not enabled for host ${stewardHostname()}`);
-          return { enabled: false, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, candidateCount: 0, details: "" };
+        const watchdogApproval = scheduleApprovalNow("watchdog-hourly");
+        if (!watchdogApproval.ok) {
+          appendWorkflowLog("watchdog-hourly", "skipped-disabled", approvalSkipDetail(watchdogApproval.reason));
+          return { enabled: false, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: 0, details: "" };
         }
         const found = yield* Effect.promise(() => scanCandidates(Date.now()));
         const candidateCount = candidateCountOf(found);
@@ -1324,6 +1468,7 @@ workflow(
           planeSyncStale: found.planeSyncStale,
           linksExpiring: found.linksExpiring,
           missedWakes: found.missedWakes,
+          incompleteApprovals: found.incompleteApprovals,
           candidateCount,
         });
         return {
@@ -1337,6 +1482,7 @@ workflow(
           planeSyncStale: found.planeSyncStale,
           linksExpiring: found.linksExpiring,
           missedWakes: found.missedWakes,
+          incompleteApprovals: found.incompleteApprovals,
           candidateCount,
           details: found.details.join("\n"),
         };
@@ -1369,6 +1515,7 @@ workflow(
       planeSyncStale: check.planeSyncStale,
       linksExpiring: check.linksExpiring,
       missedWakes: check.missedWakes,
+      incompleteApprovals: check.incompleteApprovals,
       details: check.details ? check.details.split("\n") : [],
     };
     const triage = yield* step(

@@ -46,8 +46,29 @@ def entry_hosts(entry):
     return [h for h in listed if h]
 
 
-def is_enabled(text, host=None, name=KEY):
-    """True when the entry is enabled for the host. Raises Unreadable when the text has no such entry."""
+def scalar(rest):
+    """One YAML scalar: quoted is its inside; unquoted stops at a ` #` comment; `null` and `~` are empty."""
+    rest = rest.strip()
+    quoted = re.match(r"^([\"'])(.*?)\1\s*(?:#.*)?$", rest)
+    if quoted:
+        return quoted.group(2).strip()
+    bare = re.sub(r"(^|\s)#.*$", "", rest).strip()
+    return "" if bare in ("null", "~") else bare
+
+
+def entry_scalar(entry, key):
+    for line in entry:
+        m = re.match(r"^\s+%s:(.*)$" % key, line)
+        if m:
+            return scalar(m.group(1))
+    return ""
+
+
+APPROVED_AT = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
+
+
+def approval(text, host=None, name=KEY):
+    """(ok, reason) for the entry: ok | disabled | host-mismatch | approval-incomplete. Raises Unreadable when the text has no such entry."""
     entry, found, inside = [], False, False
     for line in text.splitlines():
         header = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
@@ -63,16 +84,30 @@ def is_enabled(text, host=None, name=KEY):
             entry.append(line)
     if not found:
         raise Unreadable("no %s entry" % name)
-    if not any(re.match(r"^\s+enabled:\s*true\s*$", line) for line in entry):
-        return False
+    if not any(re.match(r"^\s+enabled:\s*true\s*(?:#.*)?$", line) for line in entry):
+        return False, "disabled"
     hosts = entry_hosts(entry)
-    return hosts is None or (host or hostname()).lower() in hosts
+    if not (hosts is None or (host or hostname()).lower() in hosts):
+        return False, "host-mismatch"
+    if entry_scalar(entry, "approved_by") == "" or not APPROVED_AT.match(entry_scalar(entry, "approved_at")):
+        return False, "approval-incomplete"
+    return True, "ok"
 
 
-def check(path=None, host=None):
-    """True when approved to run here. Raises Unreadable when the file cannot be read or has no entry."""
+def is_enabled(text, host=None, name=KEY):
+    """True when the entry is enabled for the host and fully approved. Raises Unreadable when the text has no such entry."""
+    return approval(text, host, name)[0]
+
+
+def check_reason(path=None, host=None):
+    """(ok, reason) as approval() says. Raises Unreadable when the file cannot be read or has no entry."""
     try:
         text = Path(path or approvals_path()).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise Unreadable(type(exc).__name__)
-    return is_enabled(text, host)
+    return approval(text, host)
+
+
+def check(path=None, host=None):
+    """True when approved to run here. Raises Unreadable when the file cannot be read or has no entry."""
+    return check_reason(path, host)[0]

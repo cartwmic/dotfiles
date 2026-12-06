@@ -1,0 +1,677 @@
+{
+ "about": "One table of schedule-approval cases. Each reader of schedule-approvals.yaml (stewards.ts scheduleApproval, plane_sync_gate.approval, qmd_refresh_check.approval_outcome) runs every row and must give the same answer. `yaml` is the file, one line per item; `reason` is one of ok, not-found, disabled, host-mismatch, approval-incomplete. Every row has a `hosts:` inline list because qmd_refresh_check requires one; rows for the readers' own differences (no hosts: key, case, block lists) stay in each reader's own tests.",
+ "cases": [
+  {
+   "id": "complete-quoted-date",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "complete-unquoted-date",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: 2026-12-02"
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "complete-single-quoted",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: 'michael'",
+    "    approved_at: '2026-12-02'"
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "complete-by-with-parens-and-comma",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: \"michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)\"",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "complete-by-quoted-with-hash",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: \"michael (item #4)\"",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "complete-by-bare-hash-no-space",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael#4",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "complete-key-order-shuffled",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    approved_at: \"2026-12-02\"",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    enabled: true"
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "complete-kind-schedule-notes-around",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    kind: t3-workflow",
+    "    schedule: \"daily 06:00\"",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\"",
+    "    notes: \"x\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "complete-inline-comments",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true  # on",
+    "    hosts: [agent-host]  # where",
+    "    approved_by: michael  # who",
+    "    approved_at: \"2026-12-02\"  # when"
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "complete-comment-lines-inside",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    # a comment",
+    "    enabled: true",
+    "      # an indented comment",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "complete-quoted-with-trailing-comment",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: \"michael\"  # who",
+    "    approved_at: \"2026-12-02\"  # when"
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "complete-two-hosts-listed",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [omarchy, agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "complete-after-an-incomplete-neighbour",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  other:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "complete-before-an-incomplete-neighbour",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\"",
+    "  after:",
+    "    enabled: true",
+    "    hosts: [agent-host]"
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "incomplete-neighbour-complete-does-not-rescue",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "  after:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "by-missing",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "by-empty-key",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by:",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "by-empty-double-quotes",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: \"\"",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "by-empty-single-quotes",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: ''",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "by-blank-quoted",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: \"   \"",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "by-blank-unquoted",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by:    ",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "by-null",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: null",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "by-tilde",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: ~",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "by-only-a-comment",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: # nobody yet",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "at-missing",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael"
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "at-empty-key",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at:"
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "at-empty-quotes",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "at-null",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: null"
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "at-words",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: soon"
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "at-slashes",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"12/02/2026\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "at-day-one-digit",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-2\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "at-month-13",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-13-01\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "at-with-time",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02T10:00:00Z\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "both-missing",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]"
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "disabled-wins-over-incomplete",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: false",
+    "    hosts: [agent-host]"
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "disabled"
+  },
+  {
+   "id": "disabled-complete",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: false",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "disabled"
+  },
+  {
+   "id": "enabled-key-missing",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "disabled"
+  },
+  {
+   "id": "enabled-not-true",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: yes",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "disabled"
+  },
+  {
+   "id": "host-mismatch-complete",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [omarchy]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "host-mismatch"
+  },
+  {
+   "id": "host-mismatch-wins-over-incomplete",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [omarchy]"
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "host-mismatch"
+  },
+  {
+   "id": "not-found-other-entry-only",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "absent",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "not-found"
+  },
+  {
+   "id": "not-found-empty-schedules",
+   "yaml": [
+    "version: 1",
+    "schedules:"
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "not-found"
+  }
+ ]
+}

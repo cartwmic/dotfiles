@@ -386,7 +386,7 @@ class ScheduledGateTest(Base):
         return self.e.run("all", "--scheduled", "--sources", "github", **env)
 
     def test_enabled_on_this_host_runs(self):
-        code, _, _ = self.run_scheduled("schedules:\n  plane-sync:\n    kind: systemd-user-timer\n    enabled: true\n    hosts: [testhost]\n")
+        code, _, _ = self.run_scheduled("schedules:\n  plane-sync:\n    kind: systemd-user-timer\n    enabled: true\n    hosts: [testhost]\n    approved_by: michael\n    approved_at: \"2026-12-02\"\n")
         self.assertEqual((code, self.e.last()["outcome"], self.e.last()["scheduled"]), (0, "ok", True))
         self.assertEqual(len(self.e.plane.issues("GH")), 1)
 
@@ -402,6 +402,18 @@ class ScheduledGateTest(Base):
                 self.assertEqual(len(self.e.gh.calls()), before)
         self.assertEqual(self.e.plane.requests, [])
 
+    def test_an_enabled_entry_without_approver_or_date_is_skipped_disabled_and_says_why(self):
+        base = "schedules:\n  plane-sync:\n    enabled: true\n    hosts: [testhost]\n"
+        for text in (base, base + "    approved_by: michael\n", base + '    approved_at: "2026-12-02"\n',
+                     base + '    approved_by: ""\n    approved_at: "2026-12-02"\n', base + "    approved_by: michael\n    approved_at: soon\n"):
+            with self.subTest(text=text):
+                before = len(self.e.gh.calls())
+                code, out, _ = self.run_scheduled(text)
+                last = self.e.last()
+                self.assertEqual((code, last["outcome"], last["skip_reason"]), (0, "skipped-disabled", "approval-incomplete"))
+                self.assertIn("approval-incomplete", out)
+                self.assertEqual(len(self.e.gh.calls()), before)
+
     def test_missing_malformed_or_entryless_files_fail_closed_with_an_error_line(self):
         for text in (None, "", "not: [yaml", "schedules:\n  other:\n    enabled: true\n"):
             with self.subTest(text=text):
@@ -410,9 +422,9 @@ class ScheduledGateTest(Base):
         self.assertEqual(self.e.plane.requests, [])
 
     def test_host_list_forms_and_case_are_read_like_the_steward_reader(self):
-        for text in ("schedules:\n  plane-sync:\n    enabled: true\n    hosts:\n      - other\n      - TestHost\n",
-                     "schedules:\n  plane-sync:\n    enabled: true\n    hosts: [\"TESTHOST\", other]\n",
-                     "schedules:\n  plane-sync:\n    enabled: true\n"):
+        for text in ("schedules:\n  plane-sync:\n    enabled: true\n    hosts:\n      - other\n      - TestHost\n    approved_by: michael\n    approved_at: \"2026-12-02\"\n",
+                     "schedules:\n  plane-sync:\n    enabled: true\n    hosts: [\"TESTHOST\", other]\n    approved_by: michael\n    approved_at: \"2026-12-02\"\n",
+                     "schedules:\n  plane-sync:\n    enabled: true\n    approved_by: michael\n    approved_at: \"2026-12-02\"\n"):
             with self.subTest(text=text):
                 self.assertTrue(gate.is_enabled(text, "testhost"))
         self.assertFalse(gate.is_enabled("schedules:\n  plane-sync:\n    enabled: true\n    hosts: [a]\n", "testhost"))

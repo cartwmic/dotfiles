@@ -2,6 +2,7 @@
 
 Run as a real process against scratch approval files and a fake qmd.
 """
+import importlib.util
 import json
 import os
 import socket
@@ -44,7 +45,7 @@ class EnabledTest(Base):
     def approvals(self, enabled="true", hosts="[omarchy]"):
         p = self.root / "approvals.yaml"
         p.write_text("version: 1\nschedules:\n  other:\n    enabled: false\n    hosts: [elsewhere]\n"
-                     "  qmd-refresh:\n    kind: systemd-timer\n    enabled: %s\n    hosts: %s\n" % (enabled, hosts))
+                     "  qmd-refresh:\n    kind: systemd-timer\n    enabled: %s\n    hosts: %s\n    approved_by: michael\n    approved_at: \"2026-12-03\"\n" % (enabled, hosts))
         return str(p)
 
     def check(self, path, host="omarchy"):
@@ -106,6 +107,41 @@ class EnabledTest(Base):
     def test_the_shipped_row_allows_omarchy_and_only_it(self):
         self.assertEqual(self.check(str(SHIPPED), host="omarchy").returncode, 0)
         self.assertEqual(self.check(str(SHIPPED), host="somewhere-else").returncode, 1)
+
+
+def load_check():
+    spec = importlib.util.spec_from_file_location("qmd_refresh_check", CHECK)
+    mod = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(mod)
+    return mod
+
+
+CASES = json.loads((REPO / "tests/support/schedule_approval_cases.json").read_text())["cases"]
+# this reader's outcome words for the reasons every reader shares (tests/support/schedule_approval_cases.json)
+OUTCOME = {"ok": "enabled", "not-found": "row-missing", "disabled": "disabled", "host-mismatch": "host-not-listed", "approval-incomplete": "approval-incomplete"}
+
+
+class SharedApprovalCasesTest(Base):
+    def test_every_row_of_the_shared_table_gets_the_same_answer_as_the_steward_reader(self):
+        mod = load_check()
+        self.assertGreaterEqual(len(CASES), 30)
+        for c in CASES:
+            with self.subTest(case=c["id"]):
+                self.assertEqual(mod.approval_outcome("\n".join(c["yaml"]) + "\n", c["name"], c["host"]), OUTCOME[c["reason"]])
+
+    def test_an_enabled_listed_row_without_an_approver_or_date_skips_and_says_why(self):
+        for extra in ("", "    approved_by: michael\n", '    approved_at: "2026-12-03"\n', "    approved_by: ~\n    approved_at: 2026-12-03\n", "    approved_by: michael\n    approved_at: yesterday\n"):
+            with self.subTest(extra=extra):
+                p = self.root / "a.yaml"
+                p.write_text("schedules:\n  qmd-refresh:\n    enabled: true\n    hosts: [omarchy]\n" + extra)
+                if self.logs.exists():
+                    for f in self.logs.iterdir():
+                        f.unlink()
+                r = self.run_check("enabled", SCHEDULE_APPROVALS_FILE=str(p), STEWARD_HOSTNAME="omarchy")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("approval-incomplete", r.stdout)
+                self.assertEqual([x["outcome"] for x in self.lines("qmd-refresh-check.jsonl")], ["approval-incomplete"])
 
 
 class CollectionsTest(Base):

@@ -349,7 +349,7 @@ class Env:
         self.gh = FakeGh(self.dir) if gh else None
         self.log = self.dir / "state/plane-sync.jsonl"
         self.approvals = self.dir / "approvals.yaml"
-        self.approvals.write_text(approvals if approvals is not None else "version: 1\nschedules:\n  plane-sync:\n    kind: systemd-user-timer\n    enabled: true\n    hosts: [testhost]\n")
+        self.approvals.write_text(approvals if approvals is not None else "version: 1\nschedules:\n  plane-sync:\n    kind: systemd-user-timer\n    enabled: true\n    hosts: [testhost]\n    approved_by: michael\n    approved_at: '2026-12-02'\n")
         self.extra = dict(extra_env or {})
 
     def env(self, **more):
