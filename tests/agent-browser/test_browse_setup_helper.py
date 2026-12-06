@@ -2,8 +2,10 @@
 Fakes: `agent-chrome` and `browse` (scripts first on PATH) and a Chrome debug port (an HTTP server in this process that serves /json/list and records
 the PUT /json/new calls that open pages). A thread plays the person: it waits for the pairing code file, reads it, and "types" it (the fake `browse pair` ends
 connected), or installs the extension when the Web Store page is opened.
-Every test bounds each wait the helper can reach (--wait-seconds, a short settle, a fake `browse pair` that gives up after 5 s), so a regression fails in
-seconds with the helper's output, and a helper that still hangs is killed with everything it started (own process group), never left behind."""
+Every test bounds each wait the helper can reach (--wait-seconds, a short settle), so a regression fails in seconds with the helper's output, and a helper that
+still hangs is killed with everything it started (own process group), never left behind. No test-side clock decides how long the helper may take: the person
+thread and the fake `browse pair` wait for the helper's own events (its code file, the end of its run), and the one bound on a whole run (HELPER_TIMEOUT) is
+there for a hang, far past what a loaded host needs."""
 import http.server
 import json
 import os
@@ -18,6 +20,10 @@ import time
 import unittest
 from pathlib import Path
 from urllib.parse import unquote
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_agent-browse-setup"
@@ -25,8 +31,7 @@ EXT = "mfnicocicmmlkpjnaffgihfjhdgjkdjg"
 STORE = "https://chromewebstore.google.com/detail/" + EXT
 SETTINGS = "chrome-extension://%s/settings.html" % EXT
 CODE = "PAIRCODE-7741-QXZ"   # what the fake `browse pair` prints; no output of the helper may contain it
-HELPER_TIMEOUT = 30   # a run that is still going after this is a bug: it is killed with its children and the test fails
-PAIR_CAP = 5          # the fake `browse pair` gives up after this many seconds whatever --wait-seconds says
+HELPER_TIMEOUT = 300  # a run that is still going after this is hung (every wait it has is bounded by --wait-seconds or a few seconds): it is killed with its children and the test fails
 
 FAKE_AGENT_CHROME = "#!/bin/sh\necho agent-chrome >> \"$FAKE_DIR/calls.log\"\n[ -z \"$FAKE_CHROME_FAIL\" ] || { echo 'chrome is broken' >&2; exit 1; }\nexit 0\n"
 FAKE_BROWSE = """#!@PY@
@@ -46,23 +51,26 @@ else:
     open(os.path.join(d, "relay-up"), "w").close()   # `browse pair` serves a relay too
     open(os.path.join(d, "pair-out-mode"), "w").write(oct(stat.S_IMODE(os.fstat(1).st_mode)))
     print("Pairing code: %s" % os.environ["FAKE_CODE"]); print("Waiting for the browser that redeems it..."); sys.stdout.flush()
-    deadline = time.time() + min(int(sys.argv[3]), @CAP@)
+    deadline = time.time() + int(sys.argv[3])
     while time.time() < deadline:
         if flag("redeemed"):
             open(os.path.join(d, "connected"), "w").close(); sys.exit(0)
         time.sleep(0.1)
     sys.exit(1)
-""".replace("@PY@", sys.executable).replace("@CAP@", str(PAIR_CAP))
+""".replace("@PY@", sys.executable)
 
 
 class FakeChrome:
     def __init__(self, extension_installed, on_open=None):
         self.opened = []
+        self.on_list = None   # called on each /json/list the helper asks for: an event a test can tie something to, in place of a clock
         self.workers = [{"type": "service_worker", "url": "chrome-extension://%s/service_worker.js" % EXT}] if extension_installed else []
         chrome = self
 
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                if chrome.on_list:
+                    chrome.on_list(chrome)
                 self.send_response(200); self.end_headers()
                 self.wfile.write(json.dumps(chrome.workers + [{"type": "page", "url": "about:blank"}]).encode())
 
@@ -102,8 +110,10 @@ class SetupHelperTest(unittest.TestCase):
         self.code_file = self.state / "pairing-code"
         self.chromes = []
         self.seen = {}   # what the person-thread observed
+        self.helper_ended = threading.Event()   # set when run_helper is over: the person thread has nothing left to wait for
 
     def tearDown(self):
+        self.helper_ended.set()
         for c in self.chromes:
             c.close()
         self.tmp.cleanup()
@@ -128,10 +138,10 @@ class SetupHelperTest(unittest.TestCase):
         return p.read_text().splitlines() if p.exists() else []
 
     def person_redeems(self):
-        """Waits for the code file, reads it like an agent would (cat), and 'types' it."""
+        """Waits for the code file, reads it like an agent would (cat), and 'types' it. It waits as long as the helper runs: how long the helper takes to get to
+        the code is the helper's business (and a loaded host's), not a clock of the test's."""
         def run():
-            end = time.time() + 20
-            while time.time() < end:
+            while not self.helper_ended.is_set():
                 if self.code_file.exists():
                     self.seen["mode"] = stat.S_IMODE(self.code_file.stat().st_mode)
                     self.seen["code"] = self.code_file.read_text()
@@ -142,6 +152,22 @@ class SetupHelperTest(unittest.TestCase):
         t = threading.Thread(target=run, daemon=True)
         t.start()
         return t
+
+    def when_the_helper_has_looked(self, times, action):
+        """After the Store page is opened, runs `action` on the helper's `times`-th look at the extension (its /json/list): the helper has found nothing `times` - 1 times and is
+        waiting, whatever the host's load. Returns the on_open hook for FakeChrome."""
+        def on_open(c, url):
+            if url != STORE:
+                return
+            looks = []
+
+            def on_list(c):
+                looks.append(1)
+                if len(looks) == times:
+                    c.on_list = None
+                    action(c)
+            c.on_list = on_list
+        return on_open
 
     def run_helper(self, chrome, *args, **extra):
         env = {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "HOME": str(self.home), "AGENT_CHROME_PORT": str(chrome.port),
@@ -155,6 +181,7 @@ class SetupHelperTest(unittest.TestCase):
             out, err = proc.communicate()
             self.fail("the helper was still running after %ss (killed with its children)\nstdout:\n%s\nstderr:\n%s" % (HELPER_TIMEOUT, out, err))
         finally:
+            self.helper_ended.set()
             self.kill_group(proc)   # a fake `browse pair` the helper left behind
         return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
@@ -205,7 +232,7 @@ class SetupHelperTest(unittest.TestCase):
         chrome = self.chrome(extension_installed=True)
         person = self.person_redeems()
         r = self.run_helper(chrome)
-        person.join(timeout=5)
+        person.join(timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(chrome.opened, [SETTINGS])   # the Store page is not opened when the extension is there
         self.assertIn("browse pair --wait-seconds 180", self.calls())
@@ -223,13 +250,11 @@ class SetupHelperTest(unittest.TestCase):
         self.assertIn("Extension: connected", r.stdout)   # `browse status` was run before the last line
 
     def test_extension_missing_opens_the_store_waits_for_the_click_then_carries_on(self):
-        def install_when_store_opens(chrome, url):
-            if url == STORE:
-                threading.Timer(1.0, lambda: chrome.workers.append({"type": "service_worker", "url": "chrome-extension://%s/sw.js" % EXT})).start()
-        chrome = self.chrome(extension_installed=False, on_open=install_when_store_opens)
+        install_when_the_helper_waits = self.when_the_helper_has_looked(2, lambda c: c.workers.append({"type": "service_worker", "url": "chrome-extension://%s/sw.js" % EXT}))
+        chrome = self.chrome(extension_installed=False, on_open=install_when_the_helper_waits)
         person = self.person_redeems()
         r = self.run_helper(chrome, "--wait-seconds", "8")
-        person.join(timeout=5)
+        person.join(timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(chrome.opened, [STORE, SETTINGS])
         self.assertIn('click "Add to Chrome"', r.stdout)
@@ -249,7 +274,7 @@ class SetupHelperTest(unittest.TestCase):
         self.install_extension_folder()
         person = self.person_redeems()
         r = self.run_helper(chrome, "--wait-seconds", "5")
-        person.join(timeout=5)
+        person.join(timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(chrome.opened, [SETTINGS])   # no Store page
         self.assertIn("browse pair --wait-seconds 5", self.calls())
@@ -271,10 +296,10 @@ class SetupHelperTest(unittest.TestCase):
         self.assertEqual(chrome.opened, [STORE])
 
     def test_an_extension_folder_that_appears_while_the_helper_waits_after_the_store_page_carries_it_on(self):
-        chrome = self.chrome(extension_installed=False, on_open=lambda c, url: url == STORE and threading.Timer(1.0, self.install_extension_folder).start())
+        chrome = self.chrome(extension_installed=False, on_open=self.when_the_helper_has_looked(2, lambda c: self.install_extension_folder()))
         person = self.person_redeems()
         r = self.run_helper(chrome, "--wait-seconds", "8")
-        person.join(timeout=5)
+        person.join(timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(chrome.opened, [STORE, SETTINGS])
         self.assert_code_not_leaked(r)

@@ -17,7 +17,12 @@ import unittest
 from pathlib import Path
 
 from test_qmd import REPO
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (test_qmd has put tests/support on the path)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 PLIST = REPO / "Library/LaunchAgents/local.qmd-refresh.plist.tmpl"
 LOADER = REPO / "run_onchange_after_71_qmd_refresh_launchd.sh.tmpl"
@@ -45,7 +50,8 @@ class Chezmoi:
         self.cfg.write_text("data:\n  profile: %s\n%s" % (profile, "".join("  %s\n" % l for l in data.splitlines())))
 
     def run(self, *args, stdin=None, check=True):
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(self.cfg), "--config-format", "yaml",
+        source = source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()
+        r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(self.cfg), "--config-format", "yaml",
                             "--destination", str(self.home), "--no-tty", *args],
                            input=stdin, capture_output=True, text=True, env=self.env, timeout=120)
         if check and r.returncode:
@@ -319,7 +325,7 @@ if [ -n "${FAKE_TERM_WAIT:-}" ]; then
   trap 'echo term >> "$FAKE/signals"; exit 143' TERM
   sleep 30 & wait
 fi
-[ -z "${FAKE_LEAVE_CHILD:-}" ] || sleep 30 &
+[ -z "${FAKE_LEAVE_CHILD:-}" ] || { sleep 600 & echo $! > "$FAKE/leftover.pid"; }   # never ends by itself
 cat "$FAKE/out" 2>/dev/null
 cat "$FAKE/err" >&2 2>/dev/null
 exit "${FAKE_RC:-0}"
@@ -362,6 +368,11 @@ class RunnerTest(unittest.TestCase):
         p = self.popen(*(args or ("--wait", "3600")), **env)
         self.out, self.err = p.communicate(timeout=60)
         return p.returncode
+
+    def stop_leftover(self):
+        pid = self.fake / "leftover.pid"
+        if pid.exists():
+            subprocess.run(["kill", pid.read_text().strip()], capture_output=True)
 
     @property
     def day(self):
@@ -483,7 +494,7 @@ class RunnerTest(unittest.TestCase):
         self.env["QMD_REFRESH_LOG_DATE"] = "2026-06-15"
         (self.fake / "out").write_text("".join("line %06d of real output\n" % i for i in range(60000)))
         cap = 4000
-        for i in range(12):
+        for i in range(3):   # the first run fills the day file to its cap; the next two meet a full one
             self.assertEqual(self.run_(QMD_REFRESH_LOG_MAX_BYTES=str(cap)), 0)
             self.assertLessEqual(len(self.day.encode()), cap, i)
         log = self.day
@@ -495,7 +506,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.run_(QMD_REFRESH_LOG_MAX_BYTES=str(cap)), 0)
         self.assertEqual(self.day, log, "a full file gets nothing more")
         (self.fake / "err").write_text("qmd-refresh: another refresh is running (lock /s/lock)\n")
-        for i in range(40):
+        for i in range(6):   # a skipped-run line fits while room is left, and stops fitting at the cap
             self.run_(FAKE_RC="75", QMD_REFRESH_LOG_MAX_BYTES=str(cap))
         self.assertLessEqual(len(self.day.encode()), cap)
         self.assertEqual(list(self.logs.glob(".run.*")), [])
@@ -526,9 +537,10 @@ class RunnerTest(unittest.TestCase):
     def test_a_process_left_holding_the_output_does_not_hang_the_run(self):
         # The fake leaves "sleep 30" behind with the output pipe open; the run still ends, within the 5 s grace.
         (self.fake / "out").write_text("before\n")
-        t = time.time()
+        self.addCleanup(self.stop_leftover)
+        # The child sleeps ten minutes and holds the output pipe, so the run ends only because it does not wait for it (run_ fails a run
+        # that does at its 60 s hang guard); there is no bar on the wall time of a run that ends.
         self.assertEqual(self.run_(FAKE_LEAVE_CHILD="1"), 0)
-        self.assertLess(time.time() - t, 15)
         self.assertIn("before", self.day)
         self.assertIn("end rc=0", self.day)
 

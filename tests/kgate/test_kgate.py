@@ -5,7 +5,9 @@ The client also runs as a real process against a scripted cluster: a fake `ssh` 
 commands the client sends and runs the "pod" on this machine, and a fake `op` returns scripted secrets. Everything is
 checked from outside: exit codes, output, the job record, files that came back, and what the fake cluster was sent.
 """
+import contextlib
 import fcntl
+import functools
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -26,7 +28,15 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import inproc
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 TEMPLATE = ROOT / "dot_local/bin/executable_kgate.tmpl"
 DIGEST = "ghcr.io/cartwmic/kgate@sha256:" + "ab" * 32
 G14 = "cartwmic-g14-wsl"
@@ -51,14 +61,19 @@ echo v24.0.0
 
 
 def render_script(profile):
+    return _render_script(profile, TEMPLATE.read_text())
+
+
+@functools.cache
+def _render_script(profile, template):
     """kgate as chezmoi deploys it for a profile: the template through real chezmoi, with a throwaway config (the user's own
-    config and its hooks are never read). Only the 1Password help lines depend on the profile."""
+    config and its hooks are never read). Only the 1Password help lines depend on the profile. One call per profile and template text in a process."""
     with tempfile.TemporaryDirectory(prefix="kgate-render-") as tmp:
         config = Path(tmp) / "chezmoi.yaml"
         config.write_text("data:\n  profile: %s\n" % profile)
-        r = subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(config), "--config-format", "yaml", "--destination",
+        r = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(template)), "--config", str(config), "--config-format", "yaml", "--destination",
                             str(Path(tmp) / "home"), "--persistent-state", str(Path(tmp) / "state.boltdb"), "--no-tty", "execute-template"],
-                           input=TEMPLATE.read_text(), capture_output=True, text=True, timeout=120)
+                           input=template, capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr
     return r.stdout
 
@@ -70,6 +85,7 @@ if _SCRIPT_DIR:
     SCRIPT.chmod(0o755)
 else:
     SCRIPT = Path(os.environ["KGATE_SCRIPT"])
+SCRIPT_IS_SHARED = _SCRIPT_DIR is None   # KGATE_SCRIPT names a script some other process rendered and will remove: no module here removes it, or needs a copy of it
 
 
 def load():
@@ -77,7 +93,9 @@ def load():
     loader = importlib.machinery.SourceFileLoader("kgate_under_test", str(SCRIPT))
     spec = importlib.util.spec_from_loader("kgate_under_test", loader)
     mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
+    code = loader.get_code("kgate_under_test")   # what exec_module compiles, kept: inproc runs the same code for each client it makes, so the script is compiled once per process
+    inproc.share_code(SCRIPT, code)
+    exec(code, mod.__dict__)
     return mod
 
 
@@ -90,6 +108,8 @@ os.environ["COORDINATOR_STATE_DIR"] = _COORDINATOR_STATE  # no test reads the re
 
 
 def tearDownModule():
+    for kept in _COMMITTED.values():
+        shutil.rmtree(kept, True)
     shutil.rmtree(_CACHE_HOME, True)
     shutil.rmtree(_COORDINATOR_STATE, True)
     if _SCRIPT_DIR:
@@ -108,6 +128,7 @@ def gitout(cwd, *args):
 
 
 class TreeHash(unittest.TestCase):
+    @pruned
     def test_equals_what_git_write_tree_gives(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
@@ -157,11 +178,13 @@ helm = { version = "4.2.3", cmd = "helm version --short" }
 NODE_AUTH_TOKEN = "op://developer/item/password"
 ''' % DIGEST
 
+    @pruned
     def test_parses(self):
         p = K.parse_profile(self.GOOD)
         self.assertEqual(p["tools"], {"node": ("24.22.2", None), "helm": ("4.2.3", "helm version --short")})
         self.assertEqual(p["secrets"], {"NODE_AUTH_TOKEN": "op://developer/item/password"})
 
+    @pruned
     def test_user_defaults_to_non_root_and_must_be_uid_gid(self):
         self.assertEqual(K.parse_profile("")["user"], "1000:1000")
         self.assertEqual(K.parse_profile('user = "0:0"')["user"], "0:0")
@@ -169,6 +192,7 @@ NODE_AUTH_TOKEN = "op://developer/item/password"
             with self.assertRaises(K.Unavailable, msg=bad):
                 K.parse_profile(bad)
 
+    @pruned
     def test_the_split_table_is_kgate_splits_and_does_not_change_the_profile(self):
         with_split = K.parse_profile(self.GOOD + '\n[split]\nlist = "ls"\nrun = "sh {items}"\npods = 4\n')
         self.assertEqual(with_split, K.parse_profile(self.GOOD))
@@ -176,6 +200,7 @@ NODE_AUTH_TOKEN = "op://developer/item/password"
             K.parse_profile('nope = 1\n[split]\nlist = "ls"')
         self.assertIn("unknown keys: nope", str(e.exception))
 
+    @pruned
     def test_rejects_bad_shapes(self):
         for bad in ['nope = 1', '[tools]\nnode = 24', '[tools]\nnode = {cmd = "x"}', '[secrets]\nX = "plain"',
                     '[secrets]\n"1X" = "op://a/b/c"', 'services = "docker"', 'image = ']:
@@ -188,6 +213,7 @@ NODE_AUTH_TOKEN = "op://developer/item/password"
             with self.assertRaises(K.Unavailable, msg=str(args)):
                 K.check_settings(*args)
 
+    @pruned
     def test_memory_limit_parses_and_defaults_to_none(self):
         self.assertIsNone(K.parse_profile(self.GOOD)["memory_limit"])
         self.assertEqual(K.parse_profile('memory = "1Gi"\nmemory_limit = "2Gi"')["memory_limit"], "2Gi")
@@ -207,6 +233,7 @@ NODE_AUTH_TOKEN = "op://developer/item/password"
             with self.assertRaises(K.Unavailable, msg=bad):
                 K.parse_profile(bad)
 
+    @pruned
     def test_priority_class_is_kgate_or_kgate_first_on_the_homelab_only(self):
         # opt-in (coordinator decision #2874): unset keeps the pod in `kgate`; `kgate-first` puts it ahead of waiting `kgate` pods (homelab `k8s/kgate/priorityclass-first.yaml`).
         self.assertIsNone(K.parse_profile("")["priority_class"])
@@ -252,6 +279,7 @@ class PodSpec(unittest.TestCase):
                                 ephemeral_limit=args["ephemeral_limit"], **extra)["items"]
         return items[-1], items[:-1]
 
+    @pruned
     def test_limits_and_jobs_follow_the_request(self):
         pod, _ = self.pod()
         c = pod["spec"]["containers"][0]
@@ -262,11 +290,13 @@ class PodSpec(unittest.TestCase):
         self.assertEqual(c["image"], DIGEST)
         self.assertEqual(c["command"], ["tini", "--", "sleep", "infinity"], "PID 1 is an init, so orphans are reaped")
 
+    @pruned
     def test_request_and_limit_render_separately(self):
         pod, _ = self.pod(memory="256Mi", memory_limit="512Mi")
         c = pod["spec"]["containers"][0]
         self.assertEqual(c["resources"], {"requests": {"cpu": "3", "memory": "256Mi", "ephemeral-storage": "4Gi"}, "limits": {"memory": "512Mi", "ephemeral-storage": "12Gi", "cpu": "3"}})
 
+    @pruned
     def test_the_pod_asks_for_ephemeral_storage_and_a_profile_can_change_it(self):
         # dotfiles#484: a pod with no request is the first one the kubelet evicts when the node is short on disk, and the scheduler cannot keep it off a full node.
         self.assertEqual(K.EPHEMERAL_DEFAULT, "4Gi")
@@ -275,6 +305,7 @@ class PodSpec(unittest.TestCase):
         pod, _ = self.pod(ephemeral="8Gi")
         self.assertEqual(pod["spec"]["containers"][0]["resources"]["requests"]["ephemeral-storage"], "8Gi")
 
+    @pruned
     def test_the_pod_has_a_default_ephemeral_storage_limit_that_never_falls_below_the_request(self):
         # 2026-11-16 13:37Z (agent-4): a gate with no limit fills the node's disk and the kubelet evicts its neighbours. With a limit it is the one evicted, reported as `evicted:`.
         self.assertEqual(K.EPHEMERAL_LIMIT_DEFAULT, "12Gi")
@@ -293,6 +324,7 @@ class PodSpec(unittest.TestCase):
         pod, _ = self.pod(ephemeral="1Gi", ephemeral_limit="2Gi")
         self.assertEqual(pod["spec"]["containers"][0]["resources"]["limits"], {"memory": "6Gi", "ephemeral-storage": "2Gi", "cpu": "3"})
 
+    @pruned
     def test_the_pod_runs_in_the_kgate_priority_class_and_only_on_the_homelab(self):
         # A PriorityClass orders scheduling, preemption and eviction: below every app and system pod (homelab `k8s/kgate/priorityclass.yaml`, -100, preemptionPolicy Never).
         # It gives the pod no CPU share at run time. The kubectl cluster's own policy decides its pods' class.
@@ -300,6 +332,7 @@ class PodSpec(unittest.TestCase):
         self.assertEqual(pod["spec"].get("priorityClassName"), "kgate")
         self.assertEqual(K.PRIORITY_CLASS, "kgate")
 
+    @pruned
     def test_the_pod_runs_in_kgate_first_only_when_asked(self):
         pod, _ = self.pod(priority_class="kgate-first")
         self.assertEqual(pod["spec"]["priorityClassName"], "kgate-first")
@@ -316,6 +349,7 @@ class PodSpec(unittest.TestCase):
         res = pod["spec"]["containers"][0]["resources"]
         self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("3", "5"))
 
+    @pruned
     def test_default_render_is_byte_identical_to_the_one_before_memory_limit(self):
         # the pins moved once, when every pod gained the compile caches and the worker counts (tuning_env), and again when the compile caches moved from /tmp to /var/tmp (the only change: NODE_COMPILE_CACHE and PYTHONPYCACHEPREFIX); a profile without scratch_tmpfs or tmp_tmpfs still renders no memory volume
         # sha256 of json.dumps(manifests); re-pinned 2026-12-03 for the default CPU limit (limits.cpu = the request) and the removal of the agent-host pod anti-affinity (the only two changes), 2026-12-01 for the G14 becoming pin-only (the weight-100 G14 term goes; an unpinned pod gains the G14 in its required NotIn; the only change), 2026-11-08 for the G14 preference (the only change from the agent-4 overflow render, #263), 2026-11-16 for the 4 h pod bound (the only change: activeDeadlineSeconds 28800 to 14400, dotfiles#479), and 2026-11-16 for the ephemeral-storage request (the only change: requests gain "ephemeral-storage": "4Gi", dotfiles#484), and 2026-11-16 for the default ephemeral-storage limit (the only changes: the request 3Gi to 4Gi, and limits gain "ephemeral-storage": "12Gi"), and 2026-11-16 for the PriorityClass (the only change: the pod spec gains "priorityClassName": "kgate"), and 2026-11-16 for agent-3 (the only change: the NotIn hostname list gains "ubuntu-server-k8s-agent-3", decision #3311), and 2026-11-22 for the agent host pod anti-affinity (the only change: the affinity gains "podAntiAffinity" against app=agent-host in namespace agent-host)
@@ -328,6 +362,7 @@ class PodSpec(unittest.TestCase):
         for manifests, want in cases:
             self.assertEqual(hashlib.sha256(json.dumps(manifests).encode()).hexdigest(), want)
 
+    @pruned
     def test_keeps_off_excluded_nodes(self):
         pod, _ = self.pod()
         exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
@@ -335,6 +370,7 @@ class PodSpec(unittest.TestCase):
         self.assertEqual(notin["values"], ["ubuntu-server-k8s-master-1", "mac-mini-worker", "ubuntu-server-k8s-agent-3", "cartwmic-g14-wsl"])
         self.assertIn({"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]}, exprs)
 
+    @pruned
     def test_the_gpu_node_is_overflow_only_and_nothing_prefers_the_g14(self):
         pod, _ = self.pod()
         pref = pod["spec"]["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
@@ -342,6 +378,7 @@ class PodSpec(unittest.TestCase):
             {"weight": 100, "preference": {"matchExpressions": [
                 {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": ["ubuntu-server-k8s-agent-4"]}]}}])
 
+    @pruned
     def test_an_unpinned_pod_must_not_land_on_the_g14(self):
         # required, so a free G14 never attracts a job the caller did not aim there (it holds scored timings)
         pod, _ = self.pod()
@@ -349,17 +386,20 @@ class PodSpec(unittest.TestCase):
         self.assertIn(G14, next(e for e in exprs if e["operator"] == "NotIn")["values"])
         self.assertNotIn("nodeName", pod["spec"])
 
+    @pruned
     def test_a_pod_pinned_to_the_g14_by_its_full_name_lands_there_and_only_there(self):
         pod, _ = self.pod(node=G14)
         exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
         self.assertEqual(exprs, [{"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]},
                                  {"key": "kubernetes.io/hostname", "operator": "In", "values": [G14]}])
 
+    @pruned
     def test_a_pod_pinned_to_another_node_does_not_open_the_g14(self):
         pod, _ = self.pod(node="ubuntu-server-k8s-agent-1")
         exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
         self.assertNotIn(G14, json.dumps(exprs))
 
+    @pruned
     def test_prefer_nodes_in_a_profile_is_still_read_so_old_profiles_parse(self):
         base = 'image = "%s"\n' % DIGEST
         self.assertTrue(K.parse_profile(base)["prefer_nodes"])
@@ -367,6 +407,7 @@ class PodSpec(unittest.TestCase):
         with self.assertRaises(K.Unavailable):
             K.parse_profile(base + 'prefer_nodes = "no"\n')
 
+    @pruned
     def test_the_overflow_preference_does_not_widen_the_required_match(self):
         pod, _ = self.pod()
         exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
@@ -381,6 +422,7 @@ class PodSpec(unittest.TestCase):
             self.assertNotIn("podAntiAffinity", pod["spec"]["affinity"])
             self.assertNotIn("agent-host", json.dumps(pod))
 
+    @pruned
     def test_an_unpinned_pod_waiting_for_room_does_not_block_a_pod_pinned_to_a_pin_only_node(self):
         # blocks() answers "does the wait of `ahead` mean `mine` cannot be placed either"; an unpinned pod can never use the G14, so it does not
         shape = lambda node: K.pod_shape(self.pod(node=node)[0])
@@ -398,12 +440,14 @@ class PodSpec(unittest.TestCase):
         self.assertFalse(set(K.PINNED_ONLY_NODES) & set(K.OVERFLOW_NODES))
         self.assertFalse(set(K.PINNED_ONLY_NODES) & set(K.NEVER_NODES))
 
+    @pruned
     def test_pinned_node(self):
         pod, _ = self.pod(node="ubuntu-server-k8s-agent-1")
         exprs = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
         self.assertEqual(exprs, [{"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]},
                                  {"key": "kubernetes.io/hostname", "operator": "In", "values": ["ubuntu-server-k8s-agent-1"]}])
 
+    @pruned
     def test_secrets_are_secrets_not_env_values(self):
         pod, secrets = self.pod(secret_env={"TOK": b"s3cret"}, pull=("ghcr.io", "u", b"pw"))
         self.assertNotIn("s3cret", json.dumps(pod))
@@ -494,6 +538,7 @@ class NodeCache(unittest.TestCase):
     def size(self, *paths):
         return sum(K.entry_use(str(p))[0] for p in paths)
 
+    @pruned
     def test_entries_are_whole_trees_below_the_user_folders(self):
         for rel in ("npm", "cargo-registry", "u1000/npm", "u1000/cargo", "u1000/home/go", "u1000/home/n26", "u1000/home/.cache/go-build", "u1000/home/.cache/ms-playwright"):
             self.entry(rel + "/x", 1)
@@ -501,11 +546,13 @@ class NodeCache(unittest.TestCase):
         self.assertEqual(sorted(os.path.relpath(p, self.root) for p in K.cache_entries(str(self.root))),
                          ["cargo-registry", "npm", "u1000/cargo", "u1000/home/.cache/go-build", "u1000/home/.cache/ms-playwright", "u1000/home/go", "u1000/home/n26", "u1000/npm"])
 
+    @pruned
     def test_each_repo_folder_of_the_npm_install_cache_is_its_own_entry(self):
         for rel in ("u1000/nm/alert-steward", "u1000/nm/budget-steward"):
             self.entry(rel, 1)
         self.assertEqual(sorted(os.path.relpath(p, self.root) for p in K.cache_entries(str(self.root))), ["u1000/nm/alert-steward", "u1000/nm/budget-steward"])
 
+    @pruned
     def test_over_the_cap_the_least_recently_used_entries_go_first_until_it_fits(self):
         old, mid, new = self.entry("u1000/home/old", 3000), self.entry("u1000/npm", 2000), self.entry("u1000/home/.cache/new", 10)
         lock = self.lock()
@@ -516,6 +563,7 @@ class NodeCache(unittest.TestCase):
         gone, _, _ = K.trim_cache(str(self.root), self.size(new), lock)
         self.assertEqual((gone, mid.exists(), new.exists()), (1, False, True), "the newest entry is the last to go")
 
+    @pruned
     def test_a_recently_used_file_keeps_its_whole_entry_young(self):
         a, b = self.entry("u1000/home/a", 3000), self.entry("u1000/home/b", 2000)
         t = self.epoch
@@ -537,6 +585,7 @@ class NodeCache(unittest.TestCase):
         fcntl.flock(other, fcntl.LOCK_UN)
         self.assertEqual(K.trim_cache(str(self.root), 1, self.lock())[0], 2)
 
+    @pruned
     def test_a_cut_short_trim_leaves_no_half_entry_and_the_next_one_empties_the_trash(self):
         left = self.root / K.CACHE_TRASH / "0"
         left.mkdir(parents=True)
@@ -546,6 +595,7 @@ class NodeCache(unittest.TestCase):
         self.assertFalse((self.root / K.CACHE_TRASH).exists())
         self.assertTrue(a.exists())
 
+    @pruned
     def test_a_job_holds_the_shared_lock_after_it_trims_an_idle_node(self):
         a, b = self.entry("u1000/home/a", 3000), self.entry("u1000/home/b", 10)
         said = []
@@ -557,6 +607,7 @@ class NodeCache(unittest.TestCase):
         self.assertEqual(K.trim_cache(str(self.root), 1, self.lock())[2], "another job is running on this node", "the job's lock is held")
         self.assertTrue(b.exists())
 
+    @pruned
     def test_a_job_that_ends_trims_nothing_so_the_end_line_is_the_last_thing_it_prints(self):
         # dotfiles#493: a trim after the end line ran in the 10 s the client gives the stream to close, was cut off, and the client then blamed CMD for it
         tree = self.tmp / "wt"
@@ -577,6 +628,7 @@ class NodeCache(unittest.TestCase):
     def test_no_cache_folder_is_no_trim(self):
         self.assertIsNone(K.hold_cache(str(self.tmp / "none"), 1, lambda _: None))
 
+    @pruned
     def test_the_pod_trims_before_cmd_runs_and_cmd_still_runs(self):
         # the pod side as a process of its own, on this machine, with the cache pointed at a scratch folder
         tree = self.tmp / "wt"
@@ -625,6 +677,7 @@ class Pieces(unittest.TestCase):
             Path(d, "cpu.stat").write_text("user_usec 1\n")
             self.assertIsNone(K.read_cpu_usec(d))
 
+    @pruned
     def test_the_pod_side_reports_cpu_and_the_commands_own_run_time(self):
         tree = Path(tempfile.mkdtemp(prefix="kgate-pm-"))
         self.addCleanup(shutil.rmtree, tree, True)
@@ -656,8 +709,8 @@ class Pieces(unittest.TestCase):
 FAKE_DELETE = r'''
 def fake_delete(fake, pods):
     """The delete of a pod, shared by both fakes. FAKE_DELETE_FAIL: "N" fails the first N pod deletes with an etcd timeout, "always" fails every one.
-    FAKE_DELETE_HANG: "N" makes the first N pod deletes hang. FAKE_DELETE_SLOW: "S" makes the first pod delete take S seconds, and writes <fake>/delete-started
-    when it begins (the test signals the client while it is in flight). A pod delete that succeeds is written to <fake>/deleted-pods."""
+    FAKE_DELETE_HANG: "N" makes the first N pod deletes hang. FAKE_DELETE_SLOW: "S" makes the first pod delete take S seconds of the virtual clock ("hang": until a signal cuts it
+    off), and writes <fake>/delete-started when it begins (the test signals the client while it is in flight). A pod delete that succeeds is written to <fake>/deleted-pods."""
     for x in pods:   # the Secrets the quota fake of the homelab keeps (<fake>/secrets/NAME)
         if x.startswith("secret/") and os.path.exists(os.path.join(fake, "secrets", x[7:])):
             os.unlink(os.path.join(fake, "secrets", x[7:]))
@@ -669,12 +722,14 @@ def fake_delete(fake, pods):
     n = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
     open(counter, "w").write(str(n))
     if os.environ.get("FAKE_DELETE_SLOW") and n == 1:
-        import time
         open(os.path.join(fake, "delete-started"), "w").write("x")
-        time.sleep(float(os.environ["FAKE_DELETE_SLOW"]))
-    if os.environ.get("FAKE_DELETE_HANG") and n <= int(os.environ["FAKE_DELETE_HANG"]):   # the first N pod deletes never answer
-        import time
-        time.sleep(60)
+        if os.environ["FAKE_DELETE_SLOW"] == "hang":   # in flight until the signal that cuts it off
+            import signal
+            signal.pause()
+        time.advance(float(os.environ["FAKE_DELETE_SLOW"]))   # the call took S seconds of the test's virtual clock
+    if os.environ.get("FAKE_DELETE_HANG") and n <= int(os.environ["FAKE_DELETE_HANG"]):   # the first N pod deletes never answer: until the caller's timeout cuts them off
+        import signal
+        signal.pause()
     if fails and (fails == "always" or n <= int(fails)):
         sys.stderr.write("Error from server: etcdserver: request timed out\n")
         return 1
@@ -691,7 +746,14 @@ FAKE_NODE_NAMES = " ".join(("cartwmic-g14-wsl", "mac-mini-worker", "omarchy", "u
                             "ubuntu-server-k8s-agent-4", "ubuntu-server-k8s-master-1"))
 
 FAKE_SSH = r'''#!/usr/bin/env python3
-import hashlib, json, os, re, shlex, subprocess, sys, time
+import json, os, sys, time
+
+class _Lazy:   # a module that is imported the first time it is used: most calls need none of these, and each import is start-up CPU in a process the client starts per call
+    def __init__(self, name):
+        self.name = name
+    def __getattr__(self, attr):
+        return getattr(__import__(self.name), attr)
+hashlib, re, shlex, signal, subprocess = _Lazy('hashlib'), _Lazy('re'), _Lazy('shlex'), _Lazy('signal'), _Lazy('subprocess')
 ''' + FAKE_DELETE + "FAKE_NODE_NAMES = %r\n" % FAKE_NODE_NAMES + r'''
 fake = os.environ["FAKE"]
 # What ssh was asked, apart from the kubectl calls: every argv, and a stand-in for the multiplexed master (ControlMaster=auto makes the ControlPath socket if it
@@ -753,7 +815,11 @@ if a[:2] == ["create", "-f"]:
             used = 0
         held = os.path.join(fake, "quota-held")   # FAKE_QUOTA_HOLD: the pods made here count toward the quota until they are deleted, as on a real cluster
         if os.environ.get("FAKE_QUOTA_HOLD") and os.path.isdir(held):
-            used += sum(int(open(os.path.join(held, n)).read()) for n in os.listdir(held))
+            for n in os.listdir(held):
+                try:
+                    used += int(open(os.path.join(held, n)).read())
+                except FileNotFoundError:   # that pod was deleted between the listing and the read: it no longer counts, as on a real cluster
+                    pass
         os.makedirs(os.path.join(fake, "secrets"), exist_ok=True)
         failed = False
         for item in manifest["items"]:
@@ -845,7 +911,7 @@ if a[:2] == ["get", "pod"]:
             reads = os.path.join(fake, "ended-reads")
             n = int(open(reads).read()) + 1 if os.path.exists(reads) else 1
             open(reads, "w").write(str(n))
-            time.sleep(float(os.environ.get("FAKE_READ_S", "0")))
+            time.advance(float(os.environ.get("FAKE_READ_S", "0")))   # the read took that long on the test's clock (the client's settle window is counted on it)
             if os.environ["FAKE_DOCKER"] in ("dies", "stopped") and n > int(os.environ.get("FAKE_DOCKER_LAG", "0")):
                 side = died if os.environ["FAKE_DOCKER"] == "dies" else stopped
         if st.get("phase") == "Running":
@@ -861,13 +927,13 @@ if a[0] == "exec" and "-i" in a:
     # A real pod has a real /tmp; on a Mac /tmp is a symlink tar will not extract through, so the job's own two files go under FAKE.
     jobroot = os.path.join(fake, "jobroot")
     os.makedirs(jobroot, exist_ok=True)
-    tar2 = subprocess.run(["tar", "-xf", "-", "--no-same-owner", "-C", jobroot, "tmp/%s" % job], input=data)
+    tar2 = subprocess.run(["tar", "-xf", "-", "--no-same-owner", "--warning=no-timestamp", "-C", jobroot, "tmp/%s" % job], input=data)
     # The pod unpacks onto its own empty disk. Here the shipped worktree has the path of the test's real repo, which other clients are reading at the same moment (git, the
     # hash): tar would delete and recreate each file under them, and a client that looked in between failed with "not a git repository" (dotfiles#732). The files
     # are the very ones that are there, so the worktree is left out of the unpack; whatever else the tar holds is unpacked as before.
     root = json.load(open("%s/tmp/%s/job.json" % (jobroot, job))).get("root") if tar2.returncode == 0 else None
     skip = ["--exclude", root.strip("/")] if root else []
-    tar = subprocess.run(["tar", "-xf", "-", "--no-same-owner", "-C", "/", "--exclude", "tmp/kgate-*", *skip], input=data)
+    tar = subprocess.run(["tar", "-xf", "-", "--no-same-owner", "--warning=no-timestamp", "-C", "/", "--exclude", "tmp/kgate-*", *skip], input=data)
     if tar.returncode or tar2.returncode:
         sys.exit(1)
     if os.environ.get("FAKE_TAMPER"):
@@ -884,11 +950,11 @@ if a[0] == "exec" and "-i" in a:
         json.dump(spec, open(jobfile, "w"))
     env = dict(os.environ, KGATE_OUT=os.path.join(fake, "out"), KGATE_NODE="fake-node", KGATE_CACHE_ROOT=cache_root)
     os.makedirs(env["KGATE_OUT"], exist_ok=True)
-    proc = subprocess.Popen([sys.executable, "%s/tmp/%s/kgate.py" % (jobroot, job), "--pod", "%s/tmp/%s/job.json" % (jobroot, job)], env=env, stdout=subprocess.PIPE)
+    proc = subprocess.Popen([sys.executable, "%s/tmp/%s/kgate.py" % (jobroot, job), "--pod", "%s/tmp/%s/job.json" % (jobroot, job)], env=env, stdout=subprocess.PIPE, start_new_session=bool(os.environ.get("FAKE_DIE")))
     for line in iter(proc.stdout.readline, b""):
         sys.stdout.buffer.write(line); sys.stdout.buffer.flush()
         if os.environ.get("FAKE_DIE") and b"]: running" in line:
-            proc.kill(); open(os.path.join(fake, "died"), "w").write("x"); sys.stderr.write("error: lost connection to pod\n"); sys.exit(255)
+            os.killpg(proc.pid, signal.SIGKILL); open(os.path.join(fake, "died"), "w").write("x"); sys.stderr.write("error: lost connection to pod\n"); sys.exit(255)
     code = proc.wait()
     open(os.path.join(fake, "cmd-ended"), "w").write("x")   # CMD is over: a dind sidecar the fake kills, dies from here on (FAKE_DOCKER)
     sys.exit(code)
@@ -908,7 +974,7 @@ case "${OP_SERVICE_ACCOUNT_TOKEN-}" in
 "$FAKE_TOKEN") echo ok >> "$FAKE/op-token-checks" ;;
 *) echo wrong >> "$FAKE/op-token-checks" ;;
 esac
-[ -n "$FAKE_OP_HANG" ] && sleep 120
+[ -n "$FAKE_OP_HANG" ] && exec sleep infinity
 [ -n "$FAKE_OP_SLEEP" ] && sleep "$FAKE_OP_SLEEP"
 [ -n "$FAKE_OP_FAIL" ] && { echo "[ERROR] item not found" >&2; exit 1; }
 printf 'value-of-%s' "$(basename "$2")"
@@ -928,7 +994,7 @@ def term(*_):
 signal.signal(signal.SIGTERM, term)
 print("ready", flush=True)
 while True:
-    time.sleep(0.1)
+    signal.pause()   # until a signal: the handler above ends it, or (mode "ignore") it goes on
 '''
 
 
@@ -942,13 +1008,38 @@ def read_jsonl(path):
     return [json.loads(line) for line in data[:data.rfind(b"\n") + 1].splitlines()]
 
 
+_IN_PROCESS_HOOK = ("if isinstance(K.subprocess, type(sys)):   # a client in a process of its own; one run on a test's thread has its fakes in process already\n"
+                    "    import importlib.util as _ilu\n"
+                    "    _ip_spec = _ilu.spec_from_file_location('kgate_test_inproc', %r)\n"
+                    "    _ip = _ilu.module_from_spec(_ip_spec); _ip_spec.loader.exec_module(_ip)\n"
+                    "    _ip.fakes_in_process(K, sys.argv[1], %r)\n")
+
+
+def _with_fakes_in_process(text):
+    """The stub with the client's `ssh` and `kubectl` answered in its own process (inproc.fakes_in_process), when the file on PATH is the fake's own text; added
+    before the stub's last `sys.exit(`, after K is loaded and its constants are set. A stub of another shape is left as it is."""
+    at = text.rfind("sys.exit(")
+    if "loader.exec_module(K)\n" not in text or at < 0:
+        return text
+    digests = {"ssh": hashlib.sha256(FAKE_SSH.encode()).hexdigest(), "kubectl": hashlib.sha256(FAKE_KUBECTL.encode()).hexdigest()}
+    line_start = text.rfind("\n", 0, at) + 1
+    return text[:line_start] + _IN_PROCESS_HOOK % (str(Path(__file__).resolve().parent / "inproc.py"), digests) + text[line_start:]
+
+
+PLAIN_LAUNCH = ("import importlib.machinery, importlib.util, sys\n"
+                "loader = importlib.machinery.SourceFileLoader('kg', sys.argv[1])\n"
+                "K = importlib.util.module_from_spec(importlib.util.spec_from_loader('kg', loader))\n"
+                "loader.exec_module(K)\n"
+                "sys.exit(K.main(sys.argv[2:]))\n")
+
+
 def stub_launcher(tmp, name, text):
     """The command that runs the client through a stub script. A test calls launcher() again for each client it starts, and a client that has just started is still reading
     the stub: writing the file in place truncates it first, and a client that reads it then runs an empty script, exits 0 and prints nothing. The new text goes to
     another name and is renamed over the stub, so a reader has all of the old text or all of the new."""
     stub = tmp / name
     new = tmp / (name + ".new")
-    new.write_text(text)
+    new.write_text(_with_fakes_in_process(text))
     os.replace(new, stub)
     return [sys.executable, str(stub), str(SCRIPT)]
 
@@ -977,6 +1068,34 @@ class ReadJsonl(unittest.TestCase):
         self.assertEqual(read_jsonl(path), [{"probe": "u@host"}, {"manifest": {"data": "x" * 500}}])
 
 
+_COMMITTED = {}   # the .git of a repo that holds these files, committed once: a test that starts with the same files gets a copy of it, not three git processes
+
+
+def commit_once(repo):
+    """`git init`, `add -A` and `commit -m init` for the files in `repo`, done once for each set of file contents in this run and copied after that."""
+    key = tuple((f.name, f.read_bytes()) for f in sorted(repo.iterdir()))
+    if key not in _COMMITTED:
+        git(repo, "init", "-q")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "init")
+        _COMMITTED[key] = tempfile.mkdtemp(prefix="kt-git-")
+        shutil.copytree(repo / ".git", _COMMITTED[key] + "/.git", symlinks=True)
+    else:
+        shutil.copytree(_COMMITTED[key] + "/.git", repo / ".git", symlinks=True)
+
+
+def in_process_fakes(test):
+    """The fake `ssh` and `kubectl` of a test, as programs this process can run: each one only while the file on the test's PATH is that fake's text."""
+    if not hasattr(test, "in_process"):
+        test.in_process = []
+        test.addCleanup(inproc.settle, test.in_process)   # runs before the folder goes: added after setUp's rmtree
+        for name, text in (("ssh", FAKE_SSH), ("kubectl", FAKE_KUBECTL)):
+            path = test.bin / name
+            if path.exists() and path.read_text() == text:
+                test.in_process.append(inproc.FakeSsh(text, test.clock, SCRIPT, name))
+    return test.in_process
+
+
 class Black(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="kt-")).resolve()
@@ -988,6 +1107,8 @@ class Black(unittest.TestCase):
         self.cache = self.tmp / "cache"  # the secret cache is per test: a cache hit would hide the op calls these tests count
         for d in (self.bin, self.fake, self.home):
             d.mkdir()
+        self.clock = inproc.Clock()
+        self.second_client = False
         patch = mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.cache)})
         patch.start()
         self.addCleanup(patch.stop)
@@ -996,12 +1117,10 @@ class Black(unittest.TestCase):
             (self.bin / name).chmod(0o755)
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
-        git(self.repo, "init", "-q")
         (self.repo / "tracked.txt").write_text("tracked\n")
         (self.repo / ".gitignore").write_text("ignored.txt\nnode_modules/\n")
         self.profile(tools='node = "1.2.3"\n' if False else "")
-        git(self.repo, "add", "-A")
-        git(self.repo, "commit", "-q", "-m", "init")
+        commit_once(self.repo)
         (self.repo / "untracked.txt").write_text("new\n")
         (self.repo / "tracked.txt").write_text("tracked and changed\n")
         (self.repo / "ignored.txt").write_text("stays here\n")
@@ -1014,18 +1133,31 @@ class Black(unittest.TestCase):
         return {"HOME": str(self.home), "OP_SERVICE_ACCOUNT_TOKEN": FAKE_TOKEN, "FAKE_TOKEN": FAKE_TOKEN}
 
     def kgate(self, *args, host="fake", env=None):
-        e = {**os.environ, "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state),
+        base = inproc.base_environ()
+        e = {**base, "PATH": "%s:%s" % (self.bin, base["PATH"]), "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state),
              "KGATE_SSH": host, "KGATE_SSH_KEY": "/dev/null", "RUN_AND_WAKE_JOB": "20261104T000000Z-abcdef", **self.op_env(), **(env or {})}
-        # the module reads KGATE_SSH at import, so run the script as a process
+        if getattr(self, "INPROC", True) and not getattr(self, "second_client", False):
+            # The client and the fake ssh run in this process, on an injected clock (tests/kgate/inproc.py). The module reads KGATE_SSH at import: each call loads it anew.
+            command = self.launcher()
+            stub = Path(command[1]).read_text() if len(command) == 3 else None
+            return inproc.run_client(SCRIPT, stub, args, self.repo, e, in_process_fakes(self), self.clock)
         return subprocess.run([*self.launcher(), *args], cwd=self.repo, env=e, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, timeout=120)
 
+    # A test with another actor that moves in real time (a second client, a thread) must not run its client on the injected clock: its class sets INPROC = False, and a
+    # test that starts a second client with kgate_popen runs its later kgate() calls as processes too.
+    INPROC = True
+    second_client = False
+
     def launcher(self):
-        return [sys.executable, str(SCRIPT)]
+        # A stub that changes nothing, so a client started as its own process has its fakes answered in that process too (_with_fakes_in_process)
+        return stub_launcher(self.tmp, "kgate_launch.py", PLAIN_LAUNCH)
 
     def kgate_popen(self, *args, host="fake", env=None):
         """The client as a process of its own, in a process group of its own (so a test can signal the group the way a stop does, and no test run is in it)."""
-        e = {**os.environ, "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state),
+        self.second_client = True
+        base = inproc.base_environ()
+        e = {**base, "PATH": "%s:%s" % (self.bin, base["PATH"]), "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state),
              "KGATE_SSH": host, "KGATE_SSH_KEY": "/dev/null", "RUN_AND_WAKE_JOB": "20261104T000000Z-abcdef", **self.op_env(), **(env or {})}
         return subprocess.Popen([*self.launcher(), *args], cwd=self.repo, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
 
@@ -1042,6 +1174,7 @@ class Black(unittest.TestCase):
 
     # --- the journeys
 
+    @pruned
     def test_passes_with_cmds_exit_code_and_returns_out(self):
         done = self.kgate("--", "sh", "-c", 'echo ran-in-pod; cat tracked.txt untracked.txt; echo result > "$KGATE_OUT/result.txt"')
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -1064,6 +1197,7 @@ class Black(unittest.TestCase):
         self.assertEqual((self.state / "kgate" / (rec["id"] + ".out") / "result.txt").read_text(), "result\n")
         self.assertIn("ran-in-pod", (self.state / "kgate" / rec["output"]).read_text())
 
+    @pruned
     def test_tree_hash_in_the_pod_equals_the_one_computed_here(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -1103,12 +1237,14 @@ class Black(unittest.TestCase):
         self.assertFalse((self.tmp / "nodecache").exists())
         self.assertEqual((self.tmp / "npm.log").read_text(), "npm ci\n")
 
+    @pruned
     def test_a_job_that_never_ran_has_no_install_in_its_record(self):
         done = self.kgate("--profile", str(self.tmp / "missing.toml"), "--", "true")
         self.assertEqual(done.returncode, 69)
         rec = self.records()[-1]
         self.assertEqual((rec["install"], rec["install_s"]), (None, None))
 
+    @pruned
     def test_cmd_failure_is_cmds_exit_code_not_69(self):
         done = self.kgate("--", "sh", "-c", "echo boom; exit 3")
         self.assertEqual(done.returncode, 3, done.stdout)
@@ -1121,6 +1257,7 @@ class Black(unittest.TestCase):
         out = self.state / "kgate" / (self.records()[-1]["id"] + ".out")
         self.assertEqual((out / "trace.txt").read_text(), "trace\n")
 
+    @pruned
     def test_tree_hash_mismatch_is_69_and_cmd_does_not_run(self):
         marker = self.tmp / "cmd-ran"
         done = self.kgate("--", "sh", "-c", "touch %s" % marker, env={"FAKE_TAMPER": str(self.repo / "tracked.txt")})
@@ -1147,6 +1284,7 @@ class Black(unittest.TestCase):
         self.profile(tools='sh = { version = "1.2.3", cmd = "echo sh version 1.2.3" }')
         self.assertEqual(self.kgate("--", "true").returncode, 0)
 
+    @pruned
     def test_unreachable_cluster_is_69_and_nothing_runs_here(self):
         marker = self.tmp / "cmd-ran"
         done = self.kgate("--", "sh", "-c", "touch %s" % marker, host="cartwmic@unreachable")
@@ -1163,6 +1301,7 @@ class Black(unittest.TestCase):
         self.assertEqual(K.parse_hosts(""), [])
         self.assertEqual(K.parse_hosts(None), [])
 
+    @pruned
     def test_first_reachable_host_is_used_and_named(self):
         done = self.kgate("--", "true", host="u@one-down,u@two,u@three")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -1170,6 +1309,7 @@ class Black(unittest.TestCase):
         self.assertEqual([c["probe"] for c in self.calls() if "probe" in c], ["u@one-down", "u@two"])
         self.assertTrue(any("kubectl" in c for c in self.calls()))
 
+    @pruned
     def test_host_file_list_is_used_when_kgate_ssh_is_unset(self):
         (self.home / ".config" / "kgate").mkdir(parents=True)
         (self.home / ".config" / "kgate" / "host").write_text("u@one-down\nu@two\n")
@@ -1177,18 +1317,21 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("kgate: control plane u@two", done.stdout)
 
+    @pruned
     def test_no_host_in_the_list_answers_is_69(self):
         done = self.kgate("--", "true", host="u@a-down,u@b-down")
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertIn("no control plane answered", done.stdout)
         self.assertFalse(any("kubectl" in c for c in self.calls()))
 
+    @pruned
     def test_one_host_is_not_probed_and_prints_no_host_line(self):
         done = self.kgate("--", "true", host="u@only")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertNotIn("control plane", done.stdout)
         self.assertFalse(any("probe" in c for c in self.calls()))
 
+    @pruned
     def test_no_host_is_69_names_the_key_and_makes_no_ssh_call(self):
         marker = self.tmp / "cmd-ran"
         home = self.tmp / "no-host-home"
@@ -1208,6 +1351,7 @@ class Black(unittest.TestCase):
         self.assertTrue(any(c.get("kubectl", [""])[0] == "delete" and any(x.startswith("pod/") for x in c["kubectl"]) for c in self.calls()))
         self.assertTrue(self.records()[-1]["cleanup"])
 
+    @pruned
     def test_pod_that_never_gets_a_node_is_69_after_wait(self):
         done = self.kgate("--wait", "3", "--", "true", env={"FAKE_POD": "pending"})
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -1216,6 +1360,7 @@ class Black(unittest.TestCase):
     def pod_deletes(self):
         return [c for c in self.calls() if c.get("kubectl", [""])[0] == "delete" and any(x.startswith("pod/") for x in c["kubectl"])]
 
+    @pruned
     def test_unschedulable_past_the_scheduling_deadline_is_75_and_the_pod_is_deleted(self):
         done = self.kgate("--sched-wait", "2", "--node", "cartwmic-g14-wsl", "--", "true", env={"FAKE_POD": "pending"})
         self.assertEqual(done.returncode, 75, done.stdout)
@@ -1228,15 +1373,18 @@ class Black(unittest.TestCase):
         self.assertFalse(rec["ran"])
         self.assertTrue(rec["cleanup"])
 
+    @pruned
     def test_no_pin_means_no_pin_in_the_75_line(self):
         done = self.kgate("--sched-wait", "1", "--", "true", env={"FAKE_POD": "pending"})
         self.assertEqual(done.returncode, 75, done.stdout)
         self.assertNotIn("pinned", done.stdout)
 
+    @pruned
     def test_the_scheduling_deadline_defaults_to_30_minutes(self):   # a 75 loses the job's place in the queue, so the default waits longer than a resubmit would
         self.assertEqual(K.parse_args(["--", "true"]).sched_wait, 1800)
         self.assertEqual(K.SCHED_WAIT_S, 1800)
 
+    @pruned
     def test_scheduling_deadline_from_env_and_the_flag_wins(self):
         done = self.kgate("--", "true", env={"FAKE_POD": "pending", "KGATE_SCHED_WAIT": "1"})
         self.assertEqual(done.returncode, 75, done.stdout)
@@ -1245,6 +1393,7 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 75, done.stdout)
         self.assertIn("pod not scheduled within 2s", done.stdout)
 
+    @pruned
     def test_a_scheduled_pod_that_is_pulling_is_not_unschedulable(self):
         # scheduled, image pulling: the scheduling deadline does not apply; only --wait ends it (69)
         done = self.kgate("--sched-wait", "1", "--wait", "4", "--", "true", env={"FAKE_POD": "pulling"})
@@ -1273,11 +1422,13 @@ class Black(unittest.TestCase):
         self.assertEqual(self.records(), [], "nothing was submitted, so the log has no record")
         self.assertEqual(self.calls(), [], "no ssh or kubectl call was made")
 
+    @pruned
     def test_a_script_outside_the_worktree_is_refused_before_anything_is_submitted(self):
         # the 2026-11-13 loop-engine builder: kgate -- sh /tmp/.../scratchpad/unit.sh
         script = self.outside("unit.sh")
         self.refused(self.kgate("--", "sh", str(script)), script)
 
+    @pruned
     def test_the_profile_may_live_outside_but_the_script_may_not(self):
         # the 2026-11-13 kgate-only builder: --profile /tmp/probe.toml ... -- sh /tmp/probe.sh. kgate reads the profile here, so only the script is refused.
         profile = self.outside("probe.toml", (self.repo / "kgate.toml").read_text())
@@ -1286,20 +1437,24 @@ class Black(unittest.TestCase):
         done = self.kgate("--profile", str(profile), "--", "echo", "ran")
         self.assertEqual(done.returncode, 0, done.stdout)
 
+    @pruned
     def test_a_relative_path_that_leaves_the_worktree_is_refused(self):
         self.outside("up.sh")
         done = self.kgate("--", "sh", "../outside/up.sh")
         self.refused(done, self.tmp / "outside" / "up.sh")
 
+    @pruned
     def test_a_directory_outside_the_worktree_is_refused(self):
         self.outside("x.sh")
         self.refused(self.kgate("--", "ls", str(self.tmp / "outside")), self.tmp / "outside")
 
+    @pruned
     def test_a_file_in_the_worktree_runs(self):
         done = self.kgate("--", "cat", str(self.repo / "tracked.txt"), "./untracked.txt")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("tracked and changed", done.stdout)
 
+    @pruned
     def test_the_fake_pod_side_is_never_given_the_real_node_cache(self):
         # A kgate pod has /cache and does not let this suite write it (dotfiles#1169): the pod side the fake runs must be pointed at a folder of the test's own.
         done = self.kgate("--", "sh", "-c", "echo ran")
@@ -1310,24 +1465,29 @@ class Black(unittest.TestCase):
         self.assertNotEqual(cache["root"], "/cache")
         self.assertTrue(cache["root"].startswith(str(self.fake)), cache)
 
+    @pruned
     def test_an_inline_script_runs(self):
         done = self.kgate("--", "sh", "-c", "echo inline-ran")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("inline-ran", done.stdout)
 
+    @pruned
     def test_a_system_path_runs(self):
         done = self.kgate("--", "/bin/sh", "-c", "echo system-ran")
         self.assertEqual(done.returncode, 0, done.stdout)
 
+    @pruned
     def test_a_pod_only_path_that_does_not_exist_here_runs(self):
         done = self.kgate("--", "echo", "/out/result.txt", "/cache/dir", str(self.tmp / "made-in-the-pod.txt"))
         self.assertEqual(done.returncode, 0, done.stdout)
 
+    @pruned
     def test_a_location_itself_runs(self):
         # /tmp and the home folder exist in every pod; only something inside them is the user's own file
         done = self.kgate("--", "echo", "/tmp", "/var/tmp", str(self.home))
         self.assertEqual(done.returncode, 0, done.stdout)
 
+    @pruned
     def test_outside_a_git_worktree_the_run_fails_the_old_way_not_as_a_refusal(self):
         script = self.outside("unit.sh")
         done = subprocess.run([sys.executable, str(SCRIPT), "--", "sh", str(script)], cwd=self.tmp / "outside", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -1336,6 +1496,7 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertNotIn("refused", done.stdout)
 
+    @pruned
     def test_version_commands_run_in_the_jobs_directory(self):
         # rustup picks the toolchain by directory, so a preflight that ran elsewhere would check the wrong tool
         sub = self.repo / "sub-9.8.7"
@@ -1348,12 +1509,14 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("sub-9.8.7", done.stdout)
 
+    @pruned
     def test_the_repo_is_named_for_the_origin_not_the_folder(self):
         git(self.repo, "remote", "add", "origin", "git@github.com:cartwmic/coordinator.git")
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(self.records()[-1]["repo"], "coordinator")  # the folder is "repo"
 
+    @pruned
     def test_a_linked_worktree_of_a_clone_is_named_for_the_origin_too(self):
         git(self.repo, "remote", "add", "origin", "https://github.com/cartwmic/coordinator")
         git(self.repo, "add", "-A")
@@ -1366,6 +1529,7 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(self.records()[-1]["repo"], "coordinator")
 
+    @pruned
     def test_a_linked_worktree_ships_and_hashes(self):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "second")
@@ -1382,8 +1546,9 @@ class Black(unittest.TestCase):
         self.assertEqual(rec["repo"], "repo")  # named for the main repo, not the worktree folder
         self.assertIn("hash ok " + rec["tree"], done.stdout)
 
+    @pruned
     def test_a_lost_connection_after_start_is_69_unknown_and_not_rerun(self):
-        done = self.kgate("--", "sh", "-c", "echo started; sleep 1", env={"FAKE_DIE": "1"})
+        done = self.kgate("--", "sh", "-c", "echo started; sleep infinity", env={"FAKE_DIE": "1"})
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertIn("lost the pod before CMD finished", done.stdout)
         rec = self.records()[-1]
@@ -1395,7 +1560,7 @@ class Black(unittest.TestCase):
 
     def test_a_pod_the_node_evicted_while_running_is_69_and_says_evicted(self):
         # dotfiles#484: the job read as a lost pod, with no word of why. The kubelet's message is on the Failed pod, read before the pod is deleted.
-        done = self.kgate("--", "sh", "-c", "echo started; sleep 1", env={"FAKE_DIE": "1", "FAKE_EVICT": self.EVICTION})
+        done = self.kgate("--", "sh", "-c", "echo started; sleep infinity", env={"FAKE_DIE": "1", "FAKE_EVICT": self.EVICTION})
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertIn("kgate: evicted: " + self.EVICTION + "; exit 69", done.stdout)
         self.assertNotIn("lost the pod before CMD finished", done.stdout)
@@ -1408,27 +1573,31 @@ class Black(unittest.TestCase):
         first_delete = min(n for n, k in enumerate(kube) if k[0] == "delete" and any(x.startswith("pod/") for x in k))
         self.assertLess(last_read, first_delete, "the status is read before the pod is deleted")
 
+    @pruned
     def test_an_evicted_pod_that_is_already_gone_is_read_from_the_kubelets_event(self):
         # the live run of 2026-11-16: the pod was NotFound by the time kgate looked, but the kubelet's Evicted event was still there
         why = "Pod ephemeral local storage usage exceeds the total limit of containers 512Mi."
-        done = self.kgate("--", "sh", "-c", "echo started; sleep 1", env={"FAKE_DIE": "1", "FAKE_EVICT_EVENT": why})
+        done = self.kgate("--", "sh", "-c", "echo started; sleep infinity", env={"FAKE_DIE": "1", "FAKE_EVICT_EVENT": why})
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertIn("kgate: evicted: " + why + "; exit 69", done.stdout)
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["reason"]), (69, "evicted: " + why))
 
+    @pruned
     def test_an_evicted_pod_already_deleted_is_read_from_the_event_too(self):
         why = "Pod ephemeral local storage usage exceeds the total limit of containers 512Mi."
-        done = self.kgate("--", "sh", "-c", "echo started; sleep 1", env={"FAKE_DIE": "1", "FAKE_EVICT_EVENT": why, "FAKE_EVICT_GONE": "1"})
+        done = self.kgate("--", "sh", "-c", "echo started; sleep infinity", env={"FAKE_DIE": "1", "FAKE_EVICT_EVENT": why, "FAKE_EVICT_GONE": "1"})
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertIn("kgate: evicted: " + why + "; exit 69", done.stdout)
 
+    @pruned
     def test_a_pod_that_is_gone_with_no_evicted_event_is_still_a_lost_pod(self):
-        done = self.kgate("--", "sh", "-c", "echo started; sleep 1", env={"FAKE_DIE": "1", "FAKE_EVICT_EVENT": "-"})
+        done = self.kgate("--", "sh", "-c", "echo started; sleep infinity", env={"FAKE_DIE": "1", "FAKE_EVICT_EVENT": "-"})
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertIn("lost the pod before CMD finished", done.stdout)
         self.assertNotIn("evicted:", done.stdout)
 
+    @pruned
     def test_a_pod_the_node_evicted_before_it_ran_is_69_and_says_evicted(self):
         done = self.kgate("--", "true", env={"FAKE_POD": "evicted", "FAKE_EVICT": self.EVICTION})
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -1436,6 +1605,7 @@ class Black(unittest.TestCase):
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["reason"], rec["ran"]), (69, "evicted: " + self.EVICTION, False))
 
+    @pruned
     def test_the_pod_carries_the_ephemeral_storage_request_and_a_profile_limit(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -1457,6 +1627,7 @@ class Black(unittest.TestCase):
     def pod_spec_sent(self):
         return next(c["manifest"] for c in self.calls() if "manifest" in c)["items"][-1]["spec"]
 
+    @pruned
     def test_the_pod_is_in_kgate_by_default_and_in_kgate_first_when_the_profile_says_so(self):
         self.assertEqual(self.kgate("--", "true").returncode, 0)
         self.assertEqual(self.pod_spec_sent()["priorityClassName"], "kgate")
@@ -1466,6 +1637,7 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(self.pod_spec_sent()["priorityClassName"], "kgate-first")
 
+    @pruned
     def test_a_priority_class_other_than_the_three_is_refused_before_any_pod(self):
         self.profile(extra='priority_class = "homelab-critical"')
         done = self.kgate("--", "true")
@@ -1473,12 +1645,14 @@ class Black(unittest.TestCase):
         self.assertIn("profile priority_class must be kgate or kgate-first or kgate-main", self.records()[-1]["reason"])
         self.assertFalse(any("manifest" in c for c in self.calls()))
 
+    @pruned
     def test_the_pod_is_in_kgate_main_when_the_profile_or_the_environment_says_so(self):
         self.profile(extra='priority_class = "kgate-main"')
         self.assertEqual(self.kgate("--", "true").returncode, 0)
         self.assertEqual(self.pod_spec_sent()["priorityClassName"], "kgate-main")
         self.assertEqual(self.records()[-1]["priority_class"], "kgate-main")
 
+    @pruned
     def test_KGATE_PRIORITY_CLASS_wins_over_the_profile_key_and_the_default(self):
         done = self.kgate("--", "true", env={"KGATE_PRIORITY_CLASS": "kgate-main"})   # no profile key: the default is overridden
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -1495,6 +1669,7 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(self.pod_spec_sent()["priorityClassName"], "kgate-first")
 
+    @pruned
     def test_an_unknown_KGATE_PRIORITY_CLASS_is_refused_before_any_pod_even_with_a_good_profile_key(self):
         self.profile(extra='priority_class = "kgate-first"')
         done = self.kgate("--", "true", env={"KGATE_PRIORITY_CLASS": "homelab-critical"})
@@ -1502,6 +1677,7 @@ class Black(unittest.TestCase):
         self.assertIn("KGATE_PRIORITY_CLASS must be kgate or kgate-first or kgate-main, got 'homelab-critical'", self.records()[-1]["reason"])
         self.assertFalse(any("manifest" in c for c in self.calls()))
 
+    @pruned
     def test_a_profile_that_sets_no_shm_still_gets_a_default_dev_shm_counted_in_the_pods_memory(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -1571,6 +1747,7 @@ class Black(unittest.TestCase):
         res = spec["containers"][0]["resources"]
         self.assertEqual(res["limits"]["cpu"], res["requests"]["cpu"])
 
+    @pruned
     def test_a_profile_shm_replaces_the_default_in_the_pod_the_client_sends(self):
         self.profile(extra='shm = "512Mi"')
         done = self.kgate("--", "true")
@@ -1592,6 +1769,7 @@ class Black(unittest.TestCase):
         res = self.pod_spec_sent()["containers"][0]["resources"]
         self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("4", "6"))
 
+    @pruned
     def test_the_pod_line_and_the_record_name_the_priority_class_and_the_cpu_limit_when_set(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -1607,6 +1785,7 @@ class Black(unittest.TestCase):
         rec = self.records()[-1]
         self.assertEqual((rec["priority_class"], rec["cpu_limit"]), ("kgate-first", 5))
 
+    @pruned
     def test_a_homelab_cpu_limit_below_the_request_is_refused_before_any_pod(self):
         self.profile(extra="cpu_limit = 1")   # checked against the raised request (2 -> 4), the one the pod would ask for
         done = self.kgate("--", "true")
@@ -1614,15 +1793,17 @@ class Black(unittest.TestCase):
         self.assertIn("cpu_limit (1) must be at least cpu (4)", self.records()[-1]["reason"])
         self.assertFalse(any("manifest" in c for c in self.calls()))
 
+    @pruned
     def test_a_command_that_prints_marker_lines_cannot_fake_the_outcome(self):
         done = self.kgate("--", "sh", "-c", "echo 'kgate: hash MISMATCH expected=a found=b'; echo 'kgate: end 1 exit 9'")
         self.assertEqual(done.returncode, 0, done.stdout)
 
+    @pruned
     def test_sigterm_cleans_up_and_exits_143(self):
         import signal as sig
         e = {**os.environ, "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state),
              "KGATE_SSH": "fake", "KGATE_SSH_KEY": "/dev/null", **self.op_env()}
-        proc = subprocess.Popen([sys.executable, str(SCRIPT), "--", "sh", "-c", "echo up; sleep 6"], cwd=self.repo, env=e,
+        proc = subprocess.Popen([sys.executable, str(SCRIPT), "--", "sh", "-c", "echo up; sleep infinity"], cwd=self.repo, env=e,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         for line in proc.stdout:
             if "]: running" in line:
@@ -1634,6 +1815,7 @@ class Black(unittest.TestCase):
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["cleanup"]), (143, True))
 
+    @pruned
     def test_secret_unreadable_is_69_before_anything_is_created(self):
         self.profile(secrets='TOK = "op://developer/item/password"')
         done = self.kgate("--", "true", env={"FAKE_OP_FAIL": "1"})
@@ -1671,6 +1853,7 @@ class Black(unittest.TestCase):
         self.assertIn("read op://developer/item/password", ops)
         self.assertIn("read op://developer/kgate-github-packages-read/password", ops)
 
+    @pruned
     def test_services_the_pod_cannot_provide_stay_on_the_mac_by_failing(self):
         self.profile(extra='services = ["mssql"]')   # the homelab offers docker (tests/kgate/test_docker.py) and no other service
         done = self.kgate("--", "true")
@@ -1688,16 +1871,19 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 69)
         self.assertIn("overflow", done.stdout)
 
+    @pruned
     def test_never_node_is_refused(self):
         done = self.kgate("--node", "mac-mini-worker", "--", "true")
         self.assertEqual(done.returncode, 69)
         self.assertIn("excluded", done.stdout)
 
+    @pruned
     def test_the_runner_node_agent_3_is_refused(self):
         done = self.kgate("--node", "ubuntu-server-k8s-agent-3", "--", "true")
         self.assertEqual(done.returncode, 69)
         self.assertIn("excluded", done.stdout)
 
+    @pruned
     def test_a_pin_that_names_no_node_is_refused_with_the_nodes_it_could_name_and_no_pod_is_made(self):
         done = self.kgate("--node", "agent-2", "--", "true")
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -1706,6 +1892,7 @@ class Black(unittest.TestCase):
         self.assertEqual(listed, ["cartwmic-g14-wsl", "omarchy", "ubuntu-server-k8s-agent-1", "ubuntu-server-k8s-agent-2"])   # not the excluded or the overflow nodes
         self.assertFalse(any("manifest" in c or "created" in c for c in self.calls()))
 
+    @pruned
     def test_a_pin_that_names_a_node_of_the_cluster_still_makes_its_pod(self):
         done = self.kgate("--node", "ubuntu-server-k8s-agent-2", "--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -1713,10 +1900,12 @@ class Black(unittest.TestCase):
         terms = pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
         self.assertIn({"key": "kubernetes.io/hostname", "operator": "In", "values": ["ubuntu-server-k8s-agent-2"]}, terms)
 
+    @pruned
     def test_a_pin_is_read_against_the_cluster_so_a_node_added_later_is_a_valid_pin(self):
         done = self.kgate("--node", "agent-9", "--", "true", env={"FAKE_NODES": "agent-9 ubuntu-server-k8s-agent-1"})
         self.assertEqual(done.returncode, 0, done.stdout)
 
+    @pruned
     def test_a_pin_is_refused_when_the_list_of_nodes_cannot_be_read_and_no_pod_is_made(self):
         for env in ({"FAKE_NODES_FAIL": "1"}, {"FAKE_NODES": " "}):
             done = self.kgate("--node", "ubuntu-server-k8s-agent-2", "--", "true", env=env)
@@ -1724,17 +1913,20 @@ class Black(unittest.TestCase):
             self.assertIn("cannot check --node ubuntu-server-k8s-agent-2", done.stdout)
             self.assertFalse(any("manifest" in c for c in self.calls()))
 
+    @pruned
     def test_a_job_with_no_pin_does_not_read_the_nodes(self):
         done = self.kgate("--", "true", env={"FAKE_NODES_FAIL": "1"})
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertNotIn(["get", "nodes", "-o", "name"], [c.get("kubectl") for c in self.calls()])
 
+    @pruned
     def test_no_profile_and_no_image_is_69(self):
         (self.repo / "kgate.toml").unlink()
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 69)
         self.assertIn("pinned by digest", done.stdout)
 
+    @pruned
     def test_outside_a_git_worktree_is_69_not_a_mac_run(self):
         marker = self.tmp / "cmd-ran"
         e = {**os.environ, "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state), "KGATE_SSH": "fake", **self.op_env()}
@@ -1754,6 +1946,7 @@ class Black(unittest.TestCase):
         for text in texts:
             self.assertNotIn(FAKE_TOKEN, text)
 
+    @pruned
     def test_token_from_the_environment_reaches_every_op_read(self):
         self.profile(secrets='TOK = "op://developer/item/password"')
         done = self.kgate("--", "true")
@@ -1762,6 +1955,7 @@ class Black(unittest.TestCase):
         rec = self.records()[-1]
         self.assert_no_token(done.stdout, (self.state / "kgate" / rec["output"]).read_text(), json.dumps(self.records()))
 
+    @pruned
     def test_token_from_the_file_reaches_op_when_the_environment_has_none(self):
         (self.home / ".config/agent-harness").mkdir(parents=True)
         (self.home / ".config/agent-harness/op-service-token").write_text(FAKE_TOKEN + "\n")
@@ -1772,6 +1966,7 @@ class Black(unittest.TestCase):
         rec = self.records()[-1]
         self.assert_no_token(done.stdout, (self.state / "kgate" / rec["output"]).read_text(), json.dumps(self.records()))
 
+    @pruned
     def test_no_token_is_69_with_the_exact_message_and_op_never_runs(self):
         self.profile(secrets='TOK = "op://developer/item/password"')
         marker = self.tmp / "cmd-ran"
@@ -1784,12 +1979,14 @@ class Black(unittest.TestCase):
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["ran"], rec["reason"]), (69, False, NO_TOKEN))
 
+    @pruned
     def test_no_token_also_refuses_a_job_that_only_needs_the_pull_credential(self):
         done = self.kgate("--", "true", env={"OP_SERVICE_ACCOUNT_TOKEN": ""})  # no profile secrets: the ghcr pull credential still needs op
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertIn(NO_TOKEN, done.stdout)
         self.assertFalse((self.fake / "op-calls").exists())
 
+    @pruned
     def test_a_job_with_no_op_read_needs_no_token(self):
         # no profile secrets and an image on a registry that needs no pull credential: kgate never calls op, so no token is needed
         done = self.kgate("--image", "docker.io/library/alpine@sha256:" + "ef" * 32, "--", "true", env={"OP_SERVICE_ACCOUNT_TOKEN": ""})
@@ -1805,6 +2002,7 @@ class Black(unittest.TestCase):
     def cache_files(self):
         return sorted(p for p in (self.cache / "kgate").iterdir() if p.name != ".lock") if (self.cache / "kgate").exists() else []
 
+    @pruned
     def test_a_second_job_the_same_day_makes_no_op_call_and_gets_the_same_secret(self):
         self.profile(secrets='TOK = "op://developer/item/password"')
         first = self.kgate("--", "true")
@@ -1818,6 +2016,7 @@ class Black(unittest.TestCase):
         self.assertEqual(len(self.cache_files()), 2)
         self.assertEqual(secrets[0]["manifest"]["items"][0]["data"], [c for c in self.calls() if "manifest" in c][-1]["manifest"]["items"][0]["data"])
 
+    @pruned
     def test_an_entry_over_a_day_old_is_read_again_and_replaced(self):
         self.profile(secrets='TOK = "op://developer/item/password"')
         self.assertEqual(self.kgate("--", "true").returncode, 0)
@@ -1827,10 +2026,11 @@ class Black(unittest.TestCase):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(len(self.op_reads()), 4, "both references were read again")
-        self.assertTrue(all(time.time() - f.stat().st_mtime < 60 for f in self.cache_files()), "the entries were rewritten")
+        self.assertTrue(all(f.stat().st_mtime > old + 60 for f in self.cache_files()), "the entries were rewritten")   # `old` is the age they were given; a rewrite is newer than it by more than the TTL
         self.assertEqual(self.kgate("--", "true").returncode, 0)
         self.assertEqual(len(self.op_reads()), 4, "and the new entries are used")
 
+    @pruned
     def test_an_entry_just_under_a_day_old_is_used(self):
         self.profile(secrets='TOK = "op://developer/item/password"')
         self.assertEqual(self.kgate("--", "true").returncode, 0)
@@ -1840,6 +2040,7 @@ class Black(unittest.TestCase):
         self.assertEqual(self.kgate("--", "true").returncode, 0)
         self.assertEqual(len(self.op_reads()), 2)
 
+    @pruned
     def test_a_failed_read_writes_no_cache_file_and_the_next_job_tries_again(self):
         self.profile(secrets='TOK = "op://developer/item/password"')
         done = self.kgate("--", "true", env={"FAKE_OP_FAIL": "1"})
@@ -1849,6 +2050,7 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(len(self.op_reads()), 3, "the failed read, then the secret and the pull credential")
 
+    @pruned
     def test_cache_dir_is_0700_and_entries_are_0600(self):
         self.profile(secrets='TOK = "op://developer/item/password"')
         self.assertEqual(self.kgate("--", "true").returncode, 0)
@@ -1858,6 +2060,7 @@ class Black(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600, f.name)
         self.assertEqual([p.name for p in (self.cache / "kgate").iterdir() if p.name.startswith(".tmp-")], [], "no temp file is left behind")
 
+    @pruned
     def test_a_warm_cache_needs_no_token_and_a_cold_one_still_refuses(self):
         self.profile(secrets='TOK = "op://developer/item/password"')
         self.assertEqual(self.kgate("--", "true", env={"OP_SERVICE_ACCOUNT_TOKEN": ""}).returncode, 69)
@@ -1866,6 +2069,7 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(len(self.op_reads()), 2, "no op run for the third job")
 
+    @pruned
     def test_a_cache_that_cannot_be_written_still_returns_the_secret_and_says_so(self):
         env = {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), "HOME": str(self.home),
                "OP_SERVICE_ACCOUNT_TOKEN": FAKE_TOKEN, "FAKE_TOKEN": FAKE_TOKEN}
@@ -1875,6 +2079,7 @@ class Black(unittest.TestCase):
         self.assertIn("kgate: secret cache not written (disk full)", err.getvalue())
         self.assertEqual(self.cache_files(), [])
 
+    @pruned
     def test_the_cache_dir_falls_back_to_dot_cache_under_home(self):
         done = self.kgate("--", "true", env={"XDG_CACHE_HOME": ""})
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -1893,6 +2098,7 @@ class Black(unittest.TestCase):
         self.assertEqual(got, [b"value-of-password"] * 4)
         self.assertEqual(self.op_reads(), ["read op://developer/item/password"])
 
+    @pruned
     def test_an_unusable_cache_dir_does_not_fail_the_job(self):
         self.cache.write_text("a file where the cache dir should go\n")
         done = self.kgate("--", "true")
@@ -1910,6 +2116,7 @@ class Black(unittest.TestCase):
         exprs = manifest["items"][-1]["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
         return [v for e in exprs if e["operator"] == "NotIn" for v in e["values"]], [v for e in exprs if e["operator"] == "In" and e["key"] == "kubernetes.io/hostname" for v in e["values"]]
 
+    @pruned
     def test_an_unpinned_job_is_sent_with_the_g14_excluded(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -1918,24 +2125,28 @@ class Black(unittest.TestCase):
         self.assertEqual(pinned, [])
         self.assertEqual(self.preferred_hosts(), [("NotIn", ["ubuntu-server-k8s-agent-4"])])
 
+    @pruned
     def test_a_job_with_no_profile_file_also_keeps_off_the_g14(self):
         (self.repo / "kgate.toml").unlink()
         done = self.kgate("--image", "docker.io/library/alpine@sha256:" + "ef" * 32, "--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("cartwmic-g14-wsl", self.required_not_in()[0])
 
+    @pruned
     def test_a_profile_with_prefer_nodes_false_still_keeps_off_the_g14(self):
         self.profile(extra="prefer_nodes = false")
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("cartwmic-g14-wsl", self.required_not_in()[0])
 
+    @pruned
     def test_a_job_pinned_to_the_g14_is_sent_pinned_there(self):
         done = self.kgate("--node", "cartwmic-g14-wsl", "--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         excluded, pinned = self.required_not_in()
         self.assertEqual((excluded, pinned), ([], ["cartwmic-g14-wsl"]))
 
+    @pruned
     def test_the_pod_is_sent_the_limits(self):
         self.assertEqual(self.kgate("--cpu", "3", "--mem", "2Gi", "--", "true").returncode, 0)
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
@@ -1951,6 +2162,7 @@ class Black(unittest.TestCase):
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
         return manifest["items"][-1]["spec"]["containers"][0]["resources"]
 
+    @pruned
     def test_request_and_limit_reach_the_pod_and_the_record(self):
         self.profile(memory="256Mi", extra='memory_limit = "512Mi"')
         done = self.kgate("--", "true")
@@ -1960,6 +2172,7 @@ class Black(unittest.TestCase):
         self.assertEqual((rec["mem"], rec["mem_limit"]), ("256Mi", "512Mi"), "the record keeps the profile's figures; the pod adds the /dev/shm and the TMPDIR folder")
         self.assertIn("%s memory request, %s limit" % (self.on_top("256Mi", "512Mi"), self.on_top("512Mi", "512Mi")), done.stdout)
 
+    @pruned
     def test_without_memory_limit_the_limit_is_the_request(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -1968,6 +2181,7 @@ class Black(unittest.TestCase):
         self.assertEqual((rec["mem"], rec["mem_limit"]), ("1Gi", "1Gi"))
         self.assertIn("%s memory request, priority class kgate\n" % self.on_top("1Gi", "1Gi"), done.stdout)
 
+    @pruned
     def test_limit_below_request_is_refused_before_anything_is_created(self):
         marker = self.tmp / "cmd-ran"
         self.profile(memory="1Gi", extra='memory_limit = "512Mi"')
@@ -1985,11 +2199,13 @@ class Black(unittest.TestCase):
         self.assertIn("memory_limit must look like 4Gi or 512Mi", done.stdout)
         self.assertFalse(any("manifest" in c for c in self.calls()))
 
+    @pruned
     def test_mem_sets_the_request_and_the_profile_limit_stays(self):
         self.profile(memory="1Gi", extra='memory_limit = "2Gi"')
         self.assertEqual(self.kgate("--mem", "512Mi", "--", "true").returncode, 0)
         self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.on_top("512Mi", "2Gi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
 
+    @pruned
     def test_mem_above_the_profile_limit_is_refused(self):
         self.profile(memory="1Gi", extra='memory_limit = "2Gi"')
         done = self.kgate("--mem", "4Gi", "--", "true")
@@ -1997,6 +2213,7 @@ class Black(unittest.TestCase):
         self.assertIn("memory_limit must be at least memory", done.stdout)
         self.assertFalse(any("manifest" in c for c in self.calls()))
 
+    @pruned
     def test_mem_limit_flag_sets_the_limit(self):
         self.assertEqual(self.kgate("--mem-limit", "3Gi", "--", "true").returncode, 0)
         self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.on_top("1Gi", "3Gi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("3Gi", "3Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
@@ -2008,6 +2225,7 @@ class Black(unittest.TestCase):
         env = {e["name"]: e.get("value") for e in next(c["manifest"] for c in self.calls() if "manifest" in c)["items"][-1]["spec"]["containers"][0]["env"]}
         return res["requests"]["cpu"], (env["CARGO_BUILD_JOBS"], env["RAYON_NUM_THREADS"], env["MAKEFLAGS"])
 
+    @pruned
     def test_a_request_below_a_slot_is_raised_to_four_and_the_build_parallelism_follows(self):
         for asked in (1, 2, 3):
             (self.fake / "calls.jsonl").unlink(missing_ok=True)
@@ -2019,12 +2237,14 @@ class Black(unittest.TestCase):
             self.assertIn("kgate: cpu request raised from %d to 4: a homelab pod takes whole 4-cpu slots\n" % asked, done.stdout)
             self.assertIn(" 4 cpu, ", done.stdout)   # the pod line says what the pod asks for
 
+    @pruned
     def test_a_request_of_exactly_a_slot_is_unchanged_and_says_nothing(self):
         done = self.kgate("--cpu", "4", "--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(self.sent_cpu(), ("4", ("4", "4", "-j4")))
         self.assertNotIn("raised", done.stdout)
 
+    @pruned
     def test_a_request_above_a_slot_is_rounded_up_to_whole_slots(self):
         for asked, got in ((5, 8), (6, 8), (8, 8), (12, 12)):
             (self.fake / "calls.jsonl").unlink(missing_ok=True)
@@ -2034,11 +2254,13 @@ class Black(unittest.TestCase):
             self.assertEqual(self.records()[-1]["cpu"], got)
             self.assertEqual("raised" in done.stdout, got != asked, "asked %d" % asked)
 
+    @pruned
     def test_a_profile_cpu_is_raised_the_same_way_as_the_flag(self):
         self.profile(extra="")   # cpu = 2 in the test profile
         self.assertEqual(self.kgate("--", "true").returncode, 0)
         self.assertEqual(self.sent_cpu()[0], "4")
 
+    @pruned
     def test_a_cpu_limit_at_or_above_the_raised_request_is_kept(self):
         self.profile(extra="cpu_limit = 4")
         done = self.kgate("--", "true")
@@ -2052,6 +2274,7 @@ class Black(unittest.TestCase):
             self.assertEqual(K.slot_cpu(job, services), want, (job, services))
             self.assertEqual((want + services) % K.SLOT_CPU, 0, (job, services))
 
+    @pruned
     def test_mem_limit_flag_below_the_request_is_refused(self):
         done = self.kgate("--mem-limit", "512Mi", "--", "true")
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -2068,7 +2291,7 @@ class Black(unittest.TestCase):
         start, command = K.proc_identity(pid)
         self.active().mkdir(parents=True, exist_ok=True)
         entry = {"id": job_id, "job": run_id, "pid": pid, "start": "other" if tamper_start else start, "proc_cmd": command,
-                 "cwd": str(self.repo), "argv": ["kgate", "--", "sleep"], "cmd": "sleep 300", "node": node}
+                 "cwd": str(self.repo), "argv": ["kgate", "--", "sleep"], "cmd": "sleep infinity", "node": node}
         if cluster:
             entry["cluster"] = cluster
         if pidns is not False:
@@ -2103,6 +2326,7 @@ class Black(unittest.TestCase):
     def deletes(self):
         return [c["kubectl"] for c in self.calls() if c.get("kubectl", [""])[0] == "delete"]
 
+    @pruned
     def test_cancel_by_kgate_id_signals_that_one_pid_and_no_other(self):
         a = self.fake_client("kgate-1700000001-111", "20261107T000000Z-aaaaaa")
         b = self.fake_client("kgate-1700000002-222", "20261107T000000Z-bbbbbb")
@@ -2116,6 +2340,7 @@ class Black(unittest.TestCase):
         self.assertIn("kgate-1700000001-111 ended: exit 143 (cancelled by kgate cancel)", done.stdout)
         self.assertEqual(self.calls(), [])                                 # a live client cleans up itself; cancel touched no cluster
 
+    @pruned
     def test_cancel_by_run_and_wake_id(self):
         a = self.fake_client("kgate-1700000001-111", "20261107T000000Z-aaaaaa")
         b = self.fake_client("kgate-1700000002-222", "20261107T000000Z-bbbbbb")
@@ -2124,6 +2349,7 @@ class Black(unittest.TestCase):
         self.assertEqual(b.wait(timeout=10), 143)
         self.assertIsNone(a.poll())
 
+    @pruned
     def test_cancel_does_not_signal_the_process_group(self):
         a = self.fake_client("kgate-1700000001-111", "20261107T000000Z-aaaaaa")
         bystander = subprocess.Popen(["sleep", "300"], preexec_fn=lambda: os.setpgid(0, a.pid))  # same group as a
@@ -2134,6 +2360,7 @@ class Black(unittest.TestCase):
         self.assertEqual(a.wait(timeout=10), 143)
         self.assertIsNone(bystander.poll())
 
+    @pruned
     def test_cancel_matches_the_whole_id_only(self):
         a = self.fake_client("kgate-1700000001-111", "20261107T000000Z-aaaaaa")
         for prefix in ("kgate-1700000001", "kgate-17", "kgate", "20261107T000000Z", "20261107T000000Z-aaaaa", "*", ""):
@@ -2142,6 +2369,7 @@ class Black(unittest.TestCase):
         self.assertIsNone(a.poll())
         self.assertEqual(self.records(), [])
 
+    @pruned
     def test_two_matches_refuse_and_signal_nothing(self):
         a = self.fake_client("kgate-1700000001-111", "20261107T000000Z-same00")
         b = self.fake_client("kgate-1700000002-222", "20261107T000000Z-same00")
@@ -2151,6 +2379,7 @@ class Black(unittest.TestCase):
         self.assertEqual((a.poll(), b.poll()), (None, None))
         self.assertEqual(self.records(), [])
 
+    @pruned
     def test_no_match_refuses(self):
         a = self.fake_client("kgate-1700000001-111", "20261107T000000Z-aaaaaa")
         done = self.kgate("cancel", "kgate-1700000009-999")
@@ -2158,6 +2387,7 @@ class Black(unittest.TestCase):
         self.assertIn("nothing was signalled", done.stdout)
         self.assertIsNone(a.poll())
 
+    @pruned
     def test_a_dead_pid_is_not_signalled_and_goes_the_orphan_way(self):
         self.dead_entry("kgate-1700000003-333", "20261107T000000Z-cccccc")
         done = self.kgate("cancel", "20261107T000000Z-cccccc")
@@ -2170,6 +2400,7 @@ class Black(unittest.TestCase):
         self.assertEqual(rec["reason"], "cancelled by kgate cancel (client already gone)")
         self.assertFalse((self.active() / "kgate-1700000003-333.json").exists())
 
+    @pruned
     def test_a_recycled_pid_is_not_signalled(self):
         stranger = subprocess.Popen(["sleep", "300"])                 # alive, but not the process the entry was written for
         self.addCleanup(lambda: (stranger.kill(), stranger.wait()))
@@ -2180,6 +2411,7 @@ class Black(unittest.TestCase):
         self.assertEqual(len(self.deletes()), 1)
         self.assertEqual(self.records()[-1]["reason"], "cancelled by kgate cancel (client already gone)")
 
+    @pruned
     def test_orphan_stops_when_the_pod_is_not_a_kgate_pod(self):
         self.dead_entry("kgate-1700000003-333", "20261107T000000Z-cccccc")
         done = self.kgate("cancel", "kgate-1700000003-333", env={"FAKE_LABEL": "something-else"})
@@ -2187,6 +2419,7 @@ class Black(unittest.TestCase):
         self.assertEqual(self.deletes(), [])
         self.assertTrue((self.active() / "kgate-1700000003-333.json").exists())    # still there to retry
 
+    @pruned
     def test_orphan_with_an_unreachable_cluster_keeps_the_entry(self):
         self.dead_entry("kgate-1700000003-333", "20261107T000000Z-cccccc")
         done = self.kgate("cancel", "kgate-1700000003-333", host="cartwmic@unreachable")
@@ -2195,6 +2428,7 @@ class Black(unittest.TestCase):
         self.assertTrue((self.active() / "kgate-1700000003-333.json").exists())
         self.assertEqual(self.records(), [])
 
+    @pruned
     def test_an_entry_whose_job_already_ended_only_loses_its_entry(self):
         self.dead_entry("kgate-1700000003-333", "20261107T000000Z-cccccc")
         (self.state / "kgate" / "log.jsonl").write_text(json.dumps({"id": "kgate-1700000003-333", "job": None, "exit": 0, "reason": None}) + "\n")
@@ -2209,6 +2443,7 @@ class Black(unittest.TestCase):
     def reaped(self, job_id):
         return [r for r in self.records() if r["id"] == job_id]
 
+    @pruned
     def test_a_starting_job_ends_the_job_whose_client_is_gone_before_it_creates_its_own_pod(self):
         live = self.fake_client("kgate-1700000001-111", "20261107T000000Z-aaaaaa")
         self.dead_entry("kgate-1700000003-333", "20261107T000000Z-cccccc", node="agent-2")
@@ -2243,6 +2478,7 @@ class Black(unittest.TestCase):
         self.assertIn("ended: exit 143 (ended by kgate: its client", done.stdout)
         self.assertEqual(self.deletes(), before)
 
+    @pruned
     def test_an_entry_that_already_has_an_end_line_only_loses_its_entry(self):
         self.dead_entry("kgate-1700000003-333", "20261107T000000Z-cccccc")
         (self.state / "kgate" / "log.jsonl").write_text(json.dumps({"id": "kgate-1700000003-333", "job": None, "exit": 0, "reason": None}) + "\n")
@@ -2251,6 +2487,7 @@ class Black(unittest.TestCase):
         self.assertEqual(len(self.reaped("kgate-1700000003-333")), 1)                       # no second end line
         self.assertNotIn("pod/kgate-1700000003-333", [x for d in self.deletes() for x in d])
 
+    @pruned
     def test_a_delete_that_is_not_confirmed_leaves_the_entry_and_does_not_fail_the_new_job(self):
         self.dead_entry("kgate-1700000003-333", "20261107T000000Z-cccccc")
         done = self.kgate("--", "true", env={"FAKE_DELETE_FAIL": "1"})        # the first pod delete (the reap's) times out; the job's own cleanup is the second
@@ -2263,6 +2500,7 @@ class Black(unittest.TestCase):
         self.assertEqual(len(self.reaped("kgate-1700000003-333")), 1)
         self.assertFalse((self.active() / "kgate-1700000003-333.json").exists())
 
+    @pruned
     def test_a_delete_that_hangs_is_cut_off_and_does_not_fail_the_new_job(self):
         self.dead_entry("kgate-1700000003-333", "20261107T000000Z-cccccc")
         command = stub_launcher(self.tmp, "short_launch.py", "import importlib.machinery, importlib.util, sys\n"
@@ -2277,6 +2515,7 @@ class Black(unittest.TestCase):
         self.assertIn("could not end kgate-1700000003-333", done.stdout)
         self.assertTrue((self.active() / "kgate-1700000003-333.json").exists())
 
+    @pruned
     def test_a_pod_that_is_not_kgates_is_not_deleted_and_the_new_job_runs(self):
         self.dead_entry("kgate-1700000003-333", "20261107T000000Z-cccccc")
         done = self.kgate("--", "true", env={"FAKE_LABEL": "something-else"})
@@ -2285,6 +2524,7 @@ class Black(unittest.TestCase):
         self.assertEqual(self.reaped("kgate-1700000003-333"), [])
         self.assertTrue((self.active() / "kgate-1700000003-333.json").exists())
 
+    @pruned
     def test_entries_it_cannot_judge_are_left_alone(self):
         self.dead_entry("kgate-1700000001-111", "20261107T000000Z-aaaaaa", cluster="example")       # another cluster
         self.dead_entry("kgate-1700000002-222", "20261107T000000Z-bbbbbb", pidns="pid:[4026539999]")  # another pid namespace: a live client looks gone there
@@ -2295,6 +2535,7 @@ class Black(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.active().glob("*.json")), ["kgate-1700000001-111.json", "kgate-1700000002-222.json", "kgate-1700000003-333.json"])
         self.assertEqual([d for d in self.deletes() if d[1].startswith("pod/") and d[1] != "pod/" + self.records()[-1]["id"]], [])
 
+    @pruned
     def test_clients_starting_while_another_holds_the_job_do_not_end_it_and_leave_no_lock_file(self):
         self.dead_entry("kgate-1700000003-333", "20261107T000000Z-cccccc")
         import fcntl
@@ -2311,6 +2552,7 @@ class Black(unittest.TestCase):
         self.assertEqual(len(self.reaped("kgate-1700000003-333")), 1)
         self.assertEqual(list(self.active().iterdir()), [])
 
+    @pruned
     def test_the_pod_carries_a_hard_bound_that_fits_the_longest_job_on_record(self):
         self.assertEqual(self.kgate("--", "true").returncode, 0)
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
@@ -2318,6 +2560,7 @@ class Black(unittest.TestCase):
         self.assertGreater(bound, 3 * 3600, "the longest legitimate job on record (a 30-run journey repeat) ran 3 h 3 min")
         self.assertLessEqual(bound, 4 * 3600, "past this a job nobody is waiting for must not still hold CPU (it was 8 h)")
 
+    @pruned
     def test_a_client_that_does_not_end_in_time_is_69_and_is_not_forced(self):
         stubborn = self.fake_client("kgate-1700000005-555", "20261107T000000Z-eeeeee", mode="ignore")
         done = self.kgate("cancel", "--wait", "1", "kgate-1700000005-555")
@@ -2334,7 +2577,7 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         lines = done.stdout.splitlines()
         self.assertEqual(len(lines), 2)
-        self.assertRegex(lines[0], r"^kgate-1700000001-111 job=20261107T000000Z-aaaaaa pid=%d node=fake-node age=\S+ cwd=%s cmd=sleep 300$" % (a.pid, re.escape(str(self.repo))))
+        self.assertRegex(lines[0], r"^kgate-1700000001-111 job=20261107T000000Z-aaaaaa pid=%d node=fake-node age=\S+ cwd=%s cmd=sleep infinity$" % (a.pid, re.escape(str(self.repo))))
         self.assertRegex(lines[1], r"^kgate-1700000003-333 job=20261107T000000Z-cccccc pid=\d+ \(client gone\) node=agent-2 ")
         self.assertEqual(sorted(p.name for p in self.active().iterdir()), before)
         self.assertEqual((self.calls(), self.records(), a.poll()), ([], [], None))
@@ -2349,6 +2592,7 @@ class Black(unittest.TestCase):
             self.assertIn("kgate cancel", done.stdout)
         self.assertIsNone(a.poll())
 
+    @pruned
     def test_usage_and_help_name_cancel_and_the_job_command_line_still_works(self):
         self.assertIn("kgate cancel", self.kgate("--help").stdout)
         done = self.kgate("--wait", "5")
@@ -2356,8 +2600,9 @@ class Black(unittest.TestCase):
         self.assertIn("kgate cancel --list", done.stdout)
         self.assertEqual(self.kgate("--", "true").returncode, 0)
 
+    @pruned
     def test_the_active_entry_exists_while_the_job_runs_and_is_gone_after(self):
-        proc = self.start_job("echo up; sleep 6")
+        proc = self.start_job("echo up; sleep infinity")
         entries = list(self.active().glob("*.json"))
         self.assertEqual(len(entries), 1)
         e = json.loads(entries[0].read_text())
@@ -2368,6 +2613,7 @@ class Black(unittest.TestCase):
         self.assertEqual(proc.wait(timeout=30), 143)
         self.assertEqual(list(self.active().iterdir()), [])
 
+    @pruned
     def test_the_active_entry_is_gone_after_a_normal_finish_and_after_failures(self):
         self.assertEqual(self.kgate("--", "true").returncode, 0)
         self.assertEqual(self.kgate("--", "sh", "-c", "exit 3").returncode, 3)
@@ -2380,13 +2626,14 @@ class Black(unittest.TestCase):
         self.assertEqual(list(self.active().iterdir()), [])
 
     def start_job(self, shell_cmd):
+        self.second_client = True   # a client in a process of its own: the cancel waits for it in real time
         e = {**os.environ, "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state),
              "KGATE_SSH": "fake", "KGATE_SSH_KEY": "/dev/null", "RUN_AND_WAKE_JOB": "20261104T000000Z-abcdef", "T3CODE_THREAD_ID": "thread:test-1", **self.op_env()}
         proc = subprocess.Popen([sys.executable, str(SCRIPT), "--", "sh", "-c", shell_cmd], cwd=self.repo, env=e,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)  # own group: see fake_client
         def reap():
-            if proc.poll() is None:
-                proc.kill()
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)   # the client, the fake ssh and the pod side under it: CMD is `sleep infinity`, which would outlive the test
             proc.wait()
             proc.stdout.close()
         self.addCleanup(reap)
@@ -2395,9 +2642,10 @@ class Black(unittest.TestCase):
                 return proc
         self.fail("the job never reached running")
 
+    @pruned
     def test_cancel_stops_a_real_client_through_the_whole_path(self):
-        job = self.start_job("echo up; sleep 30")
-        other = self.start_job("echo up; sleep 30")
+        job = self.start_job("echo up; sleep infinity")
+        other = self.start_job("echo up; sleep infinity")
         mine = [json.loads(p.read_text()) for p in self.active().glob("*.json") if json.loads(p.read_text())["pid"] == job.pid][0]
         done = self.kgate("cancel", mine["id"])
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -2423,7 +2671,14 @@ KCFG = {"name": "example", "path": "/nowhere/example.toml", "kubeconfig": "/nowh
         "pod_labels": {"example.org/owner": "team-a", "example.org/tier": "build"}, "pod_annotations": {"example.org/evict-ok": "true"}, "cache_claim_default": None}
 
 FAKE_KUBECTL = r'''#!/usr/bin/env python3
-import json, os, re, shlex, shutil, subprocess, sys, time
+import json, os, shutil, sys, time
+
+class _Lazy:   # a module that is imported the first time it is used: most calls need none of these, and each import is start-up CPU in a process the client starts per call
+    def __init__(self, name):
+        self.name = name
+    def __getattr__(self, attr):
+        return getattr(__import__(self.name), attr)
+re, shlex, subprocess = _Lazy('re'), _Lazy('shlex'), _Lazy('subprocess')
 ''' + FAKE_DELETE + r'''
 fake = os.environ["FAKE"]
 argv = sys.argv[1:]
@@ -2571,14 +2826,14 @@ if a[0] == "exec" and "-i" in a:
         if n <= int(count):
             for line in ("start 1 node=fake-kcl-node cpus=1", "hash ok x", "preflight ok 0 tools", "running sh"):
                 print("kgate[%s]: %s" % (job, line), flush=True)
-            time.sleep(float(os.environ.get("FAKE_LOST_DELAY", "0")))
+            time.advance(float(os.environ.get("FAKE_LOST_DELAY", "0")))   # the pod ran that long, on the test's virtual clock
             open(lostfile, "a").write("%s %s\n" % (pod, kind))
             sys.exit(0)
     open(os.path.join(fake, "shipped.tar"), "wb").write(data)
     jobroot = os.path.join(fake, "jobroot")
     os.makedirs(jobroot, exist_ok=True)   # /cache is the pod's emptyDir; here the job's own files go under FAKE
-    tar = subprocess.run(["tar", "-xf", "-", "--no-same-owner", "-C", "/", "--exclude", "cache/kgate-*"], input=data)
-    tar2 = subprocess.run(["tar", "-xf", "-", "--no-same-owner", "-C", jobroot, "cache/%s" % job], input=data)
+    tar = subprocess.run(["tar", "-xf", "-", "--no-same-owner", "--warning=no-timestamp", "-C", "/", "--exclude", "cache/kgate-*"], input=data)
+    tar2 = subprocess.run(["tar", "-xf", "-", "--no-same-owner", "--warning=no-timestamp", "-C", jobroot, "cache/%s" % job], input=data)
     if tar.returncode or tar2.returncode:
         sys.exit(1)
     if os.environ.get("FAKE_TAMPER"):
@@ -2613,7 +2868,39 @@ sys.stderr.write("fake kubectl: unexpected " + repr(a) + "\n"); sys.exit(2)
 '''
 
 
+class RealStart(unittest.TestCase):
+    """The client started as a real process, once for each command. Every other journey calls the client's main in this test process (tests/kgate/inproc.py); these
+    prove that the file itself runs as a script: its start-up, the exit code a process gives and the output a person sees. `report`, `prune` and `--pod` are started
+    as processes by their own tests (test_report, test_prune, the PodSh tests)."""
+    INPROC = False
+    for _name in ("kgate", "launcher", "records", "calls", "op_env", "profile", "setUp"):
+        locals()[_name] = getattr(Black, _name)
+
+    @pruned
+    def test_a_job_runs_in_a_process_and_exits_with_cmds_code(self):
+        done = self.kgate("--", "sh", "-c", "echo ran-in-pod; exit 3")
+        self.assertEqual(done.returncode, 3, done.stdout)
+        self.assertIn("ran-in-pod", done.stdout)
+        self.assertEqual(self.records()[-1]["exit"], 3)
+
+    def test_cancel_runs_in_a_process(self):
+        done = self.kgate("cancel", "--list")
+        self.assertEqual((done.returncode, "no kgate jobs running" in done.stdout), (0, True), done.stdout)
+        self.assertEqual(self.kgate("cancel").returncode, 64)
+
+    def test_cluster_setup_runs_in_a_process(self):
+        done = self.kgate("cluster-setup", "example")
+        self.assertEqual(done.returncode, 64, done.stdout)
+        self.assertIn("--from-context", done.stdout)
+
+    def test_help_runs_in_a_process(self):
+        done = self.kgate("--help")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("kgate cancel", done.stdout)
+
+
 class KubectlProfile(unittest.TestCase):
+    @pruned
     def test_cluster_defaults_to_homelab_and_user_follows_it(self):
         self.assertEqual(K.parse_profile("")["cluster"], "homelab")
         self.assertEqual(K.parse_profile("")["user"], "1000:1000")
@@ -2627,6 +2914,7 @@ class KubectlProfile(unittest.TestCase):
     def mssql_profile(self, extra=""):
         return 'cluster = "example"\nservices = ["mssql"]\n%s\n[mssql]\nimage = "%s"\n' % (extra, self.MSSQL_IMG)
 
+    @pruned
     def test_mssql_is_a_service_with_its_own_sizes_and_a_digest_pinned_image(self):
         m = K.parse_profile(self.mssql_profile())["mssql"]
         self.assertEqual((m["image"], m["cpu"], m["cpu_limit"], m["memory"], m["memory_limit"], m["ready_s"]), (self.MSSQL_IMG, 2, 2, "4Gi", "4Gi", 300))
@@ -2640,6 +2928,7 @@ class KubectlProfile(unittest.TestCase):
             with self.subTest(what), self.assertRaises(K.Unavailable):
                 K.parse_profile(text)
 
+    @pruned
     def test_image_volumes_are_digest_pinned_absolute_unique_and_for_a_kubectl_cluster_only(self):
         ok = K.parse_profile('cluster = "example"\n[[image_volumes]]\nimage = "%s"\npath = "/opt/flyway"' % self.VOL_IMG)
         self.assertEqual(ok["image_volumes"], [{"image": self.VOL_IMG, "path": "/opt/flyway"}])
@@ -2654,6 +2943,7 @@ class KubectlProfile(unittest.TestCase):
             with self.subTest(what), self.assertRaises(K.Unavailable):
                 K.parse_profile(text)
 
+    @pruned
     def test_local_hostnames_are_plain_names_never_addresses(self):
         self.assertEqual(K.parse_profile('cluster = "example"\nlocal_hostnames = ["db", "sql.internal"]')["local_hostnames"], ["db", "sql.internal"])
         for bad in ('["10.0.0.5"]', '["127.0.0.1"]', '["db:1433"]', '["a b"]', '"db"'):
@@ -2669,6 +2959,7 @@ class KubectlProfile(unittest.TestCase):
             with self.assertRaises(K.Unavailable, msg=bad):
                 K.parse_profile(bad)
 
+    @pruned
     def test_the_real_retry_loop_backs_off_5_10_20_40_60_60_and_never_past_the_deadline(self):
         """Drives Job.start_pod with a fake clock and a cluster that refuses six creates: the sleeps are the loop's own."""
         import argparse
@@ -2727,6 +3018,7 @@ class KubectlProfile(unittest.TestCase):
         self.assertTrue(K.quota_impossible(base % ("requests.cpu=1500m", "requests.cpu=0", "requests.cpu=1")))
         self.assertFalse(K.quota_impossible("exceeded quota: unparsable"))
 
+    @pruned
     def test_cache_pvc_is_for_a_kubectl_cluster_only_and_must_be_a_claim_name(self):
         self.assertIsNone(K.parse_profile('cluster = "example"')["cache_pvc"])
         self.assertEqual(K.parse_profile('cluster = "example"\ncache_pvc = "example-cache"')["cache_pvc"], "example-cache")
@@ -2841,6 +3133,7 @@ class KubectlPodSpec(unittest.TestCase):
             with self.assertRaises(K.Unavailable, msg=bad):
                 K.tree_roots_for(KCFG, bad)
 
+    @pruned
     def test_homelab_render_is_unchanged_by_the_kubectl_adapter(self):
         want = "705d8bdf04c17b75d444cc85dc6c6043bde9f6f2e301ca67be18f2aaa81a7ae0"  # the same pin as test_default_render_is_byte_identical
         self.assertEqual(hashlib.sha256(json.dumps(K.pod_manifests("kgate-1-2", DIGEST, 3, "6Gi", None, {}, None)).encode()).hexdigest(), want)
@@ -2859,6 +3152,7 @@ class PodTuning(unittest.TestCase):
     def env(self, pod):
         return {e["name"]: e.get("value") for e in pod["spec"]["containers"][0]["env"]}
 
+    @pruned
     def test_every_pod_gets_the_compile_caches_and_the_counts_from_its_cpu(self):
         for pod, cpus in ((self.homelab(), "4"), (self.kubectl(), "5")):
             env = self.env(pod)
@@ -2868,11 +3162,13 @@ class PodTuning(unittest.TestCase):
             self.assertNotIn("TMPDIR", env, "no scratch_tmpfs, no change")
             self.assertNotIn("scratch", json.dumps(pod))
 
+    @pruned
     def test_workers_per_cpu_multiplies_the_worker_counts_and_not_kgate_cpus(self):
         for pod, cpus, workers in ((self.homelab(per_cpu=2), "4", "8"), (self.kubectl(per_cpu=3), "5", "15")):
             env = self.env(pod)
             self.assertEqual((env["KGATE_CPUS"], env["VITEST_MAX_WORKERS"], env["CI_PAR_JOBS"]), (cpus, workers, workers))
 
+    @pruned
     def test_a_name_the_profile_already_sets_is_left_to_the_profile(self):
         pod = self.homelab(secret_env={"NODE_COMPILE_CACHE": b"/mine", "CI_PAR_JOBS": b"9"})
         names = [e["name"] for e in pod["spec"]["containers"][0]["env"]]
@@ -2885,6 +3181,7 @@ class PodTuning(unittest.TestCase):
         out = subprocess.run(["sh", "-c", 'VITEST_MAX_WORKERS=1 printenv NODE_COMPILE_CACHE VITEST_MAX_WORKERS TMPDIR'], env=env, capture_output=True, text=True).stdout.split()
         self.assertEqual(out, ["/var/tmp/kgate-node-cache", "1", "/kgate-scratch"])
 
+    @pruned
     def test_scratch_tmpfs_is_a_sized_memory_emptydir_mounted_where_tmpdir_points(self):
         for pod in (self.homelab(scratch="256Mi"), self.kubectl(scratch="256Mi")):
             self.assertIn({"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": "256Mi"}}, pod["spec"]["volumes"])
@@ -2892,6 +3189,7 @@ class PodTuning(unittest.TestCase):
             self.assertIn({"name": "scratch", "mountPath": "/kgate-scratch"}, c["volumeMounts"])
             self.assertEqual(self.env(pod)["TMPDIR"], "/kgate-scratch")
 
+    @pruned
     def test_tmp_tmpfs_is_a_sized_memory_emptydir_mounted_at_tmp_and_the_caches_stay_on_disk(self):
         for pod in (self.homelab(tmp="2Gi"), self.kubectl(tmp="2Gi")):
             self.assertIn({"name": "tmp", "emptyDir": {"medium": "Memory", "sizeLimit": "2Gi"}}, pod["spec"]["volumes"])
@@ -2903,12 +3201,14 @@ class PodTuning(unittest.TestCase):
                 self.assertFalse(path.startswith("/tmp/"), "a cache under the memory mount would take the pod's memory: " + path)
             self.assertEqual([m["mountPath"] for m in c["volumeMounts"]].count("/tmp"), 1)
 
+    @pruned
     def test_both_memory_folders_can_be_set_and_each_gets_its_own_mount(self):
         for pod in (self.homelab(scratch="256Mi", tmp="2Gi"), self.kubectl(scratch="256Mi", tmp="2Gi")):
             mounts = {m["name"]: m["mountPath"] for m in pod["spec"]["containers"][0]["volumeMounts"]}
             self.assertEqual((mounts["scratch"], mounts["tmp"]), ("/kgate-scratch", "/tmp"))
             self.assertEqual(self.env(pod)["TMPDIR"], "/kgate-scratch")
 
+    @pruned
     def test_shm_is_a_sized_memory_emptydir_at_dev_shm_and_its_size_is_added_to_the_memory_request_and_the_limit(self):
         # the container default for /dev/shm is 64 MiB; tests that keep their scratch there (the coordinator unit gate) fill it and fail with ENOSPC
         for pod, request, limit in ((self.homelab(shm="256Mi"), "6400Mi", "6400Mi"), (self.kubectl(shm="256Mi"), "6400Mi", "10496Mi")):
@@ -2927,17 +3227,20 @@ class PodTuning(unittest.TestCase):
         pod = self.homelab(scratch="256Mi", shm="256Mi")
         self.assertEqual(pod["spec"]["containers"][0]["resources"]["requests"]["memory"], "6400Mi", "an explicit scratch (no extra) stays inside the limit")
 
+    @pruned
     def test_a_pod_built_without_shm_has_no_dev_shm_mount_and_keeps_its_memory(self):
         for pod, request, limit in ((self.homelab(), "6Gi", "6Gi"), (self.kubectl(), "6Gi", "10Gi")):
             self.assertNotIn("/dev/shm", [m["mountPath"] for m in pod["spec"]["containers"][0]["volumeMounts"]])
             res = pod["spec"]["containers"][0]["resources"]
             self.assertEqual((res["requests"]["memory"], res["limits"]["memory"]), (request, limit))
 
+    @pruned
     def test_shm_comes_with_the_other_memory_folders_each_on_its_own_mount(self):
         for pod in (self.homelab(scratch="256Mi", tmp="2Gi", shm="256Mi"), self.kubectl(scratch="256Mi", tmp="2Gi", shm="256Mi")):
             mounts = {m["name"]: m["mountPath"] for m in pod["spec"]["containers"][0]["volumeMounts"]}
             self.assertEqual((mounts["scratch"], mounts["tmp"], mounts["shm"]), ("/kgate-scratch", "/tmp", "/dev/shm"))
 
+    @pruned
     def test_the_shm_profile_key_parses_and_a_bad_one_is_refused(self):
         self.assertEqual(K.parse_profile('image = "x"\nshm = "512Mi"\n')["shm"], "512Mi")
         self.assertIsNone(K.parse_profile('image = "x"\n')["shm"], "unset in the profile; the client applies DEFAULT_SHM")
@@ -2949,11 +3252,13 @@ class PodTuning(unittest.TestCase):
         for limit, want in (("256Mi", "256Mi"), ("1Gi", "256Mi"), ("1536Mi", "384Mi"), ("3Gi", "768Mi"), ("4Gi", "1Gi"), ("64Gi", "1Gi")):
             self.assertEqual(K.default_scratch(limit), want, limit)
 
+    @pruned
     def test_plus_mem_adds_in_whole_mi(self):
         self.assertEqual(K.plus_mem("4Gi", "256Mi"), "4352Mi")
         self.assertEqual(K.plus_mem("512Mi", "1Gi"), "1536Mi")
         self.assertEqual(K.plus_mem("4Gi", None), "4Gi")
 
+    @pruned
     def test_the_profile_keys_parse_and_default(self):
         prof = K.parse_profile('image = "x"\nscratch_tmpfs = "256Mi"\ntmp_tmpfs = "2Gi"\nworkers_per_cpu = 2\n')
         self.assertEqual((prof["scratch_tmpfs"], prof["tmp_tmpfs"], prof["workers_per_cpu"]), ("256Mi", "2Gi", 2))
@@ -3067,6 +3372,7 @@ class PodSh(unittest.TestCase):
         m.close()
         return m.seen
 
+    @pruned
     def test_the_hash_git_computes_in_the_pod_equals_the_python_tree_hash(self):
         done, _ = self.run_sh()
         want = K.tree_hash(str(self.tree), self.files)
@@ -3105,6 +3411,7 @@ class PodSh(unittest.TestCase):
         self.assertEqual(done.returncode, 70, done.stdout)
         self.assertIn("MISMATCH", done.stdout)
 
+    @pruned
     def test_tool_versions_match_as_whole_versions_like_the_python_check(self):
         for text, want, ok in (("go version go1.25.12 linux/amd64", "1.25.12", True), ("v24.22.2", "24.22.2", True), ("rustc 11.98.0", "1.98.0", False),
                                ("rustc 1.98.01", "1.98.0", False), ("rustc 1.98.0.1", "1.98.0", False), ("x 1.98.0", "1.98.0", True),
@@ -3114,6 +3421,7 @@ class PodSh(unittest.TestCase):
                 done, _ = self.run_sh(tools={"t": (want, "echo %s" % __import__("shlex").quote(text))})
                 self.assertEqual(done.returncode, 0 if ok else 71, done.stdout)
 
+    @pruned
     def test_a_wrong_tool_version_is_71_with_tool_expected_and_found_and_cmd_does_not_run(self):
         done, _ = self.run_sh(argv=("sh", "-c", "echo SHOULD-NOT-RUN"), tools={"go": ("1.25.12", "echo go version go1.24.1 linux/amd64")})
         self.assertEqual(done.returncode, 71, done.stdout)
@@ -3121,11 +3429,13 @@ class PodSh(unittest.TestCase):
         self.assertEqual(pre, 'FAILED tool=go expected=1.25.12 found="go version go1.24.1 linux/amd64" (echo go version go1.24.1 linux/amd64 exit 0)')
         self.assertNotIn("SHOULD-NOT-RUN", done.stdout)
 
+    @pruned
     def test_a_tool_that_fails_or_prints_nothing_is_71(self):
         done, _ = self.run_sh(tools={"x": ("1.0.0", "exit 4")})
         self.assertEqual(done.returncode, 71)
         self.assertIn('found="no output" (exit 4 exit 4)', done.stdout)
 
+    @pruned
     def test_tool_checks_run_in_the_jobs_directory_and_pass(self):
         (self.tree / "VERSION").write_text("tool 9.9.9\n")
         git(self.tree, "add", "-A")
@@ -3134,6 +3444,7 @@ class PodSh(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(self.markers(done.stdout)["preflight"], "ok 2 tools")
 
+    @pruned
     def test_cmd_runs_in_the_same_directory_with_its_arguments_and_its_exit_code_is_the_scripts(self):
         for code in (0, 3, 255):
             done, _ = self.run_sh(argv=("sh", "-c", 'pwd; echo "[$1]"; cat a.b; exit %d' % code, "x", "two words"))
@@ -3145,6 +3456,7 @@ class PodSh(unittest.TestCase):
             self.assertTrue(seen["end"].endswith(" exit %d" % code), seen)
             self.assertTrue(seen["running"])
 
+    @pruned
     def test_a_command_that_cannot_start_is_127_and_a_killed_one_is_128_plus_the_signal(self):
         done, _ = self.run_sh(argv=("no-such-command-here",))
         self.assertEqual(done.returncode, 127, done.stdout)
@@ -3152,6 +3464,7 @@ class PodSh(unittest.TestCase):
         self.assertEqual(done.returncode, 137, done.stdout)
         self.assertTrue(self.markers(done.stdout)["end"].endswith(" exit 137"))
 
+    @pruned
     def test_markers_are_the_ones_the_mac_side_reads_even_after_output_without_a_newline(self):
         done, _ = self.run_sh(argv=("printf", "no newline"))
         seen = self.markers(done.stdout)
@@ -3164,25 +3477,30 @@ class PodSh(unittest.TestCase):
         done, _ = self.run_sh()
         self.assertEqual(self.markers(done.stdout)["peak"], "123456 cgroup")
 
+    @pruned
     def test_no_memory_peak_is_reported_as_unknown_not_invented(self):
         done, _ = self.run_sh()
         self.assertEqual(self.markers(done.stdout)["peak"], "unknown")
 
+    @pruned
     def test_cpu_comes_from_cpu_stat_usage_usec(self):
         (self.cg / "cpu.stat").write_text("usage_usec 7654321\nuser_usec 7000000\nsystem_usec 654321\nnr_periods 0\n")
         done, _ = self.run_sh()
         self.assertEqual(self.markers(done.stdout)["cpu"], "7654321")
 
+    @pruned
     def test_no_cpu_stat_is_reported_as_unknown_not_invented(self):
         done, _ = self.run_sh()
         self.assertEqual(self.markers(done.stdout)["cpu"], "unknown")
 
+    @pruned
     def test_the_commands_own_wall_time_is_the_two_clock_readings_around_it(self):
         done, _ = self.run_sh(argv=("sleep", "1"))
         t0, t1 = (float(x) for x in self.markers(done.stdout)["clock"].split())
         self.assertGreaterEqual(t1 - t0, 1.0)
         self.assertLess(t1 - t0, 1.5, "setup before CMD (unpack, tree hash, preflight) is not in it")
 
+    @pruned
     def test_the_pod_side_builds_a_one_commit_repo_whose_tree_is_the_macs_hash(self):
         done, _ = self.run_sh(argv=("sh", "-c", "git rev-parse HEAD; git log --format=%an,%ae,%cn,%s | wc -l; git status --porcelain | wc -l; echo KGATE_HEAD=$KGATE_HEAD"))
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -3198,6 +3516,7 @@ class PodSh(unittest.TestCase):
         self.assertIn("KGATE_HEAD=1234567890abcdef1234567890abcdef12345678", out)
         self.assertIn("1", [l.strip() for l in out])      # one commit; the status count line is 0
 
+    @pruned
     def test_the_synthetic_commit_is_the_same_every_time_and_leaves_no_git_identity_in_cmds_env(self):
         self.run_sh()
         first = self.podgit_run("rev-parse", "HEAD").stdout
@@ -3210,6 +3529,7 @@ class PodSh(unittest.TestCase):
         self.assertEqual(done.returncode, 70)
         self.assertNotEqual(self.podgit_run("rev-parse", "--verify", "-q", "HEAD").returncode, 0)
 
+    @pruned
     def test_the_jobs_own_directory_is_removed_at_the_end_pass_or_fail(self):
         for what, kw, code in (("pass", {}, 0), ("cmd fails", {"argv": ("sh", "-c", "exit 3")}, 3), ("hash mismatch", {"tree": "0" * 40}, 70),
                                ("tool mismatch", {"tools": {"x": ("1.0.0", "echo 2.0.0")}}, 71)):
@@ -3218,6 +3538,7 @@ class PodSh(unittest.TestCase):
                 self.assertEqual(done.returncode, code, done.stdout)
                 self.assertFalse(self.job.exists(), "the job's files are gone")
 
+    @pruned
     def test_a_dead_clients_old_job_directory_is_swept_and_a_recent_or_other_one_is_not(self):
         old, recent, other = self.tmp / "kgate-1-1", self.tmp / "kgate-2-2", self.tmp / "go-build"
         for d in (old, recent, other):
@@ -3232,6 +3553,7 @@ class PodSh(unittest.TestCase):
         self.assertTrue(recent.exists())
         self.assertTrue(other.exists(), "only kgate-* directories are swept")
 
+    @pruned
     def test_home_inside_the_job_directory_is_gone_for_the_next_job(self):
         home = self.job / "home"
         done, _ = self.run_sh(argv=("sh", "-c", 'mkdir -p "$HOME/.config/go" && echo x > "$HOME/.gitconfig" && echo y > "$HOME/.config/go/env"'), env={"HOME": str(home)})
@@ -3241,6 +3563,7 @@ class PodSh(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("clean-home", done.stdout)
 
+    @pruned
     def test_a_commit_that_fails_after_the_hashes_matched_is_its_own_marker_and_69_not_a_mismatch(self):
         done, _ = self.run_sh(argv=("sh", "-c", "echo SHOULD-NOT-RUN"), lock_main=True)
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -3250,6 +3573,7 @@ class PodSh(unittest.TestCase):
         self.assertNotIn("SHOULD-NOT-RUN", done.stdout)
         self.assertNotIn("running", seen)
 
+    @pruned
     def test_no_head_on_the_mac_gives_an_empty_kgate_head(self):
         done, _ = self.run_sh(argv=("sh", "-c", 'echo "[$KGATE_HEAD]"'), head=None)
         self.assertIn("[]", done.stdout)
@@ -3290,6 +3614,7 @@ class PodSh(unittest.TestCase):
         self.assertTrue((cache / "go-build").is_dir(), "the cache directory itself is never removed")
         self.assertEqual(self.markers(done.stdout)["hash"], "ok " + K.tree_hash(str(self.tree), self.files))
 
+    @pruned
     def test_a_pnpm_store_is_trimmed_file_by_file_not_wiped_whole(self):
         "A real pnpm store holds only version directories (v3, v10, v11) over content: a trim of whole children would wipe it in one step."
         cache = self.tmp / "cache"
@@ -3307,6 +3632,7 @@ class PodSh(unittest.TestCase):
             self.assertTrue(kept.is_dir(), "no version or content directory is removed")
         self.assertEqual(sorted(p.name for p in cache.iterdir()), ["pnpm-store"], "nothing is written onto the claim")
 
+    @pruned
     def test_the_pnpm_index_and_links_survive_the_trim_and_files_go_oldest_first(self):
         "pnpm 11 keeps its SQLite index at v11/index.db and whole packages in v11/links/: the trim touches only the version directories' files/ and index/ trees."
         cache = self.tmp / "cache"
@@ -3333,6 +3659,7 @@ class PodSh(unittest.TestCase):
         self.assertTrue(project_files.exists(), "a projects/ path with a /files/ part is never listed")
         self.assertTrue((store / "files" / "ab").is_dir(), "the content directory survives")
 
+    @pruned
     def test_go_build_buckets_are_trimmed_by_file_age_not_bucket_mtime(self):
         "go-build is 256 bucket directories (00..ff) whose mtimes do not move when Go rewrites the files inside: the file ages decide."
         cache = self.tmp / "cache"
@@ -3350,6 +3677,7 @@ class PodSh(unittest.TestCase):
         for b in ("00", "ab", "ff"):
             self.assertTrue((cache / "go-build" / b).is_dir(), "no bucket directory is removed")
 
+    @pruned
     def test_an_under_cap_cache_is_left_alone(self):
         cache = self.tmp / "cache"
         keep = self.cache_entry(cache / "go-build", "keep", 3000, kib=64)
@@ -3358,6 +3686,7 @@ class PodSh(unittest.TestCase):
         self.assertTrue(keep.exists())
         self.assertNotIn("trimming", done.stdout)
 
+    @pruned
     def test_a_cap_of_zero_disables_the_trim(self):
         cache = self.tmp / "cache"
         keep = self.cache_entry(cache / "go-build", "keep", 3000, kib=64)
@@ -3414,6 +3743,7 @@ class PodSh(unittest.TestCase):
         self.assertTrue(keep.exists())
         self.assertRegex(done.stdout, r"still over cap: [0-9]+KiB not trimmable")
 
+    @pruned
     def test_a_failed_trim_never_fails_the_job(self):
         "rm cannot delete from a directory this user cannot write: the trim removes nothing, says so, and the job passes."
         cache = self.tmp / "cache"
@@ -3429,6 +3759,7 @@ class PodSh(unittest.TestCase):
         self.assertRegex(done.stdout, r"removed nothing in [0-9]+s, still at [0-9]+KiB \(cap 1024KiB\)")
         self.assertEqual(self.markers(done.stdout)["hash"], "ok " + K.tree_hash(str(self.tree), self.files))
 
+    @pruned
     def test_no_cache_cap_line_and_no_trim_without_one(self):
         cache = self.tmp / "cache"
         keep = self.cache_entry(cache / "go-build", "keep", 3000, kib=64)
@@ -3494,6 +3825,7 @@ class Submodules(unittest.TestCase):
         self.assertEqual(skipped, ["other", "vendor/lib"])
         self.assertEqual(sorted(files), ["a.txt", "link", "pkg/b.txt", "run.sh"])
 
+    @pruned
     def test_an_initialised_submodule_is_skipped_with_its_files(self):
         add_initialised_submodule(self.repo, "vendor/lib", self.tmp)
         git(self.repo, "add", "-A")
@@ -3503,6 +3835,7 @@ class Submodules(unittest.TestCase):
         self.assertFalse([f for f in files if f.startswith("vendor/lib")], files)
         self.assertIn(".gitmodules", files)   # a plain tracked file: it ships
 
+    @pruned
     def test_a_directory_that_is_not_a_submodule_is_still_refused(self):
         nested = self.repo / "nested"
         nested.mkdir()
@@ -3515,6 +3848,7 @@ class Submodules(unittest.TestCase):
         self.assertIn("nested", str(caught.exception))
         self.assertIn("not a submodule", str(caught.exception))
 
+    @pruned
     def test_the_hash_is_the_same_with_the_submodule_uninitialised_initialised_or_absent(self):
         files, skipped = self.listing()
         plain = K.tree_hash(str(self.repo), files)
@@ -3541,6 +3875,7 @@ class Submodules(unittest.TestCase):
         (self.repo / "a.txt").write_text("changed\n")
         self.assertNotEqual(K.tree_hash(str(self.repo), files), before)
 
+    @pruned
     def test_the_tar_has_no_submodule_path(self):
         add_initialised_submodule(self.repo, "vendor/lib", self.tmp)
         git(self.repo, "add", "-A")
@@ -3551,6 +3886,7 @@ class Submodules(unittest.TestCase):
         self.assertIn((wt + "/a.txt").lstrip("/"), names)
         self.assertEqual([n for n in names if "vendor/lib" in n], [])
 
+    @pruned
     def test_the_history_archive_extracts_to_a_clean_tree_with_the_same_hash(self):
         """The homelab ships .git, so the gitlinks stay in HEAD and the index: each skipped submodule gets an empty directory, and git in the pod sees nothing missing."""
         add_initialised_submodule(self.repo, "vendor/my lib", self.tmp)
@@ -3600,6 +3936,7 @@ class Archive(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(data)) as tar:
             return tar.getnames(), wt, common
 
+    @pruned
     def test_the_default_still_ships_dot_git_and_the_shared_git_folder(self):
         main, linked = self.repo_and_linked()
         names, wt, common = self.names(main, True)
@@ -3608,6 +3945,7 @@ class Archive(unittest.TestCase):
         self.assertIn((wt + "/.git").lstrip("/"), names)
         self.assertIn((common + "/HEAD").lstrip("/"), names)
 
+    @pruned
     def test_without_history_there_is_no_git_entry_at_all_but_the_files_and_extras(self):
         main, linked = self.repo_and_linked()
         for wt in (main, linked):
@@ -3638,6 +3976,7 @@ class Archive(unittest.TestCase):
         self.assertIn((common + "/HEAD").lstrip("/"), names)
         self.assertNotIn(ghost.lstrip("/"), names)
 
+    @pruned
     def test_a_git_file_deleted_between_stat_and_open_is_left_out(self):
         main, linked = self.repo_and_linked()
         wt, common, files = K.worktree(str(main))
@@ -3674,6 +4013,7 @@ class Archive(unittest.TestCase):
             self.assertEqual(tar.extractfile(victim.lstrip("/")).read(), b"x\n")
             self.assertIn((common + "/config").lstrip("/"), tar.getnames())
 
+    @pruned
     def test_a_git_file_over_the_read_limit_is_streamed_whole(self):
         main, linked = self.repo_and_linked()
         wt, common, files = K.worktree(str(main))
@@ -3685,6 +4025,7 @@ class Archive(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(data)) as tar:
             self.assertEqual(tar.extractfile(victim.lstrip("/")).read(), want)
 
+    @pruned
     def test_a_worktree_file_that_shrinks_while_it_is_read_still_fails_the_job(self):
         main, linked = self.repo_and_linked()
         wt, common, files = K.worktree(str(main))
@@ -3702,6 +4043,7 @@ class Archive(unittest.TestCase):
             with self.assertRaises(OSError):
                 K.archive(wt, common, files, {}, history=True)
 
+    @pruned
     def test_a_git_folder_deleted_while_it_is_read_is_left_out_with_what_it_held(self):
         # 2026-11-16 01:51Z: a job died on `.git/worktrees/proof-main-old`, a linked worktree's folder removed between the stat and the listing
         main, linked = self.repo_and_linked()
@@ -3755,6 +4097,7 @@ class Archive(unittest.TestCase):
         self.addCleanup(shutil.rmtree, out, True)
         return out
 
+    @pruned
     def test_the_shared_git_folder_leaves_out_rr_cache_reflogs_and_other_worktrees(self):
         main, own, other = self.lean_repo()
         names, out, w, common = self.extracted(own)
@@ -3774,6 +4117,7 @@ class Archive(unittest.TestCase):
                 self.assertIn("%s/%s" % (c, kept), names, kept)
         self.assertTrue([n for n in names if n.startswith(c + "/objects/")], "objects ship")
 
+    @pruned
     def test_the_main_checkout_ships_no_linked_worktree_metadata(self):
         main, own, other = self.lean_repo()
         names, out, w, common = self.extracted(main)
@@ -3790,6 +4134,7 @@ class Archive(unittest.TestCase):
         done = subprocess.run(["git", *args], cwd=out / wt.lstrip("/"), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         return done.returncode, done.stdout
 
+    @pruned
     def test_git_in_the_pod_works_without_the_left_out_folders(self):
         main, own, other = self.lean_repo()
         for wt in (own, main):
@@ -3803,6 +4148,7 @@ class Archive(unittest.TestCase):
             rc, merged = self.pod_git(out, w, common, gitdir, "merge-tree", "--write-tree", "HEAD", "side")
             self.assertEqual(rc, 0, merged)
 
+    @pruned
     def test_a_worktree_file_that_vanishes_still_fails_the_job(self):
         main, linked = self.repo_and_linked()
         wt, common, files = K.worktree(str(main))
@@ -3856,6 +4202,7 @@ class QuotaWaitHold(unittest.TestCase):
         with mock.patch("time.time", return_value=at):
             return qw.refused(self.refusal % name)
 
+    @pruned
     def test_the_time_between_two_hold_refusals_is_added_to_the_deadline(self):
         qw = self.wait()
         self.refuse(qw, K.HOLD_QUOTA, 1000)
@@ -3863,6 +4210,7 @@ class QuotaWaitHold(unittest.TestCase):
         self.assertEqual(qw.job.hold_s, 30)
         self.assertIn("not counted against --wait", why)
 
+    @pruned
     def test_another_quota_adds_nothing_and_ends_a_hold_stretch(self):
         qw = self.wait()
         self.refuse(qw, "scratch-cpu", 1000)
@@ -3886,6 +4234,7 @@ class QuotaWaitHoldRecord(unittest.TestCase):
         job.rec, job.o.wait, job.hold_s = {}, 60, 0.0
         return job
 
+    @pruned
     def test_hold_time_is_its_own_field_apart_from_quota_wait(self):
         job = self.job()
         qw = K.QuotaWait(job)
@@ -3895,11 +4244,13 @@ class QuotaWaitHoldRecord(unittest.TestCase):
         self.assertEqual(job.rec["hold_wait_s"], 30)
         self.assertIn("quota_wait_s", job.rec)
 
+    @pruned
     def test_no_hold_leaves_no_hold_field(self):
         job = self.job()
         self.refuse(K.QuotaWait(job), "scratch-cpu", 1000)
         self.assertNotIn("hold_wait_s", job.rec)
 
+    @pruned
     def test_the_create_that_goes_through_counts_the_stretch_since_the_last_hold_refusal(self):
         job = self.job()
         qw = K.QuotaWait(job)
@@ -3910,6 +4261,7 @@ class QuotaWaitHoldRecord(unittest.TestCase):
         self.assertEqual(job.hold_s, 50)
         self.assertEqual(job.rec["hold_wait_s"], 50)
 
+    @pruned
     def test_a_look_at_a_neighbour_being_placed_neither_ends_nor_adds_to_a_hold(self):
         job = self.job()
         qw = K.QuotaWait(job)
@@ -3978,6 +4330,7 @@ class KubectlBlack(unittest.TestCase):
     def kubectl_args(self):
         return [c["argv"][6:] for c in self.kcalls() if "argv" in c and c["argv"][2:3] != ["config"]]
 
+    @pruned
     def test_passes_with_cmds_exit_code_and_returns_out(self):
         done = self.run_kgate("--", "sh", "-c", 'echo ran-in-pod; cat tracked.txt untracked.txt; echo result > "$KGATE_OUT/result.txt"')
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -3996,6 +4349,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertFalse((self.fake / "jobroot" / "cache" / rec["id"]).exists(), "the job's own directory is gone from /cache")
         self.assertEqual(sorted(files), [b".gitignore", b"kgate.toml", b"tracked.txt", b"untracked.txt"])  # not ignored.txt
 
+    @pruned
     def test_a_submodule_is_skipped_with_one_line_and_the_pod_hash_matches(self):
         add_initialised_submodule(self.repo, "vendor/lib", self.tmp)
         add_uninitialised_submodule(self.repo, "other")
@@ -4013,6 +4367,7 @@ class KubectlBlack(unittest.TestCase):
             files = tar.extractfile("cache/%s/files.nul" % rec["id"]).read().split(b"\0")[:-1]
         self.assertEqual([f for f in files if f.startswith(b"vendor") or f == b"other"], [])
 
+    @pruned
     def test_a_nested_repo_that_is_not_a_submodule_is_exit_69(self):
         nested = self.repo / "nested"
         nested.mkdir()
@@ -4025,6 +4380,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertIn("nested", done.stdout)
         self.assertEqual(self.kubectl_args(), [], "nothing reached the cluster")
 
+    @pruned
     def test_a_submodule_path_with_a_space_is_skipped_and_the_pod_hash_matches(self):
         add_initialised_submodule(self.repo, "vendor/my lib", self.tmp)
         git(self.repo, "add", "-A")
@@ -4041,6 +4397,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual([f for f in files if f.startswith(b"vendor")], [])
         self.assertIn(b".gitmodules", files)
 
+    @pruned
     def test_a_linked_worktree_whose_common_dir_is_outside_the_allow_list_is_accepted(self):
         """The common dir is not shipped on a kubectl cluster, so only the worktree's own top directory needs an emptyDir and a place on the allow-list."""
         linked = Path(tempfile.mkdtemp(prefix="kl-", dir=os.path.expanduser("~"))).resolve() / "wt"
@@ -4080,6 +4437,7 @@ class KubectlBlack(unittest.TestCase):
         execs = [a for a in self.kubectl_args() if a[0] == "exec" and "-i" in a]
         self.assertEqual(execs[0][3:5], ["-c", "job"], "a pod with two containers: CMD goes to the job container")
 
+    @pruned
     def test_each_job_gets_its_own_password(self):
         self.mssql_profile()
         pws = []
@@ -4089,6 +4447,7 @@ class KubectlBlack(unittest.TestCase):
             pws.append(manifest["items"][0]["spec"]["initContainers"][0]["env"][1]["value"])
         self.assertNotEqual(pws[0], pws[1])
 
+    @pruned
     def test_a_sidecar_that_never_becomes_ready_is_69_with_its_masked_log_tail_and_cmd_not_run(self):
         self.mssql_profile()
         done = self.run_kgate("--", "sh", "-c", "echo should-not-run", env={"FAKE_POD": "mssql-crash"})
@@ -4113,6 +4472,7 @@ class KubectlBlack(unittest.TestCase):
             self.assertNotIn(pw, text, name)
         self.assertNotIn(pw, done.stdout + (done.stderr or ""))
 
+    @pruned
     def test_a_pod_create_refusal_that_echoes_the_password_is_masked_in_the_record_and_output(self):
         self.mssql_profile()
         done = self.run_kgate("--", "true", env={"FAKE_CREATE_ECHO_PW": "1"})
@@ -4142,6 +4502,7 @@ class KubectlBlack(unittest.TestCase):
                 self.assertNotIn(pw.encode(), out)
                 self.assertEqual(out, b"before *** after, *** again " + pw[:5].encode())
 
+    @pruned
     def test_the_sidecar_image_and_the_volume_images_must_come_from_the_cluster_registries(self):
         self.mssql_profile(sql_image="mcr.example/db/sql@sha256:" + "ee" * 32)
         done = self.run_kgate("--", "true")
@@ -4156,6 +4517,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(done.returncode, 69)
         self.assertIn("image_volumes image", done.stdout)
 
+    @pruned
     def test_a_registries_entry_may_be_a_host_or_a_host_and_path_prefix(self):
         self.write_cluster(registries='["registry.example/team/db"]')
         sql = lambda repo: "registry.example/%s@sha256:%s" % (repo, "ee" * 32)
@@ -4189,6 +4551,7 @@ class KubectlBlack(unittest.TestCase):
                     self.assertFalse(K.registry_admits([entry], ref))
         self.assertTrue(K.registry_admits(["registry.example"], "registry.example/db" + d))   # host entry, ref under it
 
+    @pruned
     def test_an_image_volume_may_not_cover_the_cache_out_a_tree_root_or_a_system_directory(self):
         for path in ("/cache", "/out", "/cache/x", "/Users", "/Users/me/tool", "/", "/usr", "/usr/local/bin", "/etc/x", "/bin", "/sbin", "/lib", "/lib64/x", "/proc", "/sys/x", "/dev/shm", "/./usr", "/.", "/a/../usr", "/usr/", "/a//b", "/opt/./x"):
             with self.subTest(path):
@@ -4199,6 +4562,7 @@ class KubectlBlack(unittest.TestCase):
                 self.assertEqual(done.returncode, 69, done.stdout)
                 self.assertIn("image_volumes path", done.stdout)
 
+    @pruned
     def test_a_quota_refusal_is_waited_out_then_the_job_runs(self):
         done = self.run_kgate("--wait", "60", "--", "sh", "-c", "echo ran-after-quota", env={"FAKE_QUOTA": "3"})
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -4212,6 +4576,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertGreater(rec["quota_wait_s"], 0.3)
         self.assertEqual(int((self.fake / "creates").read_text()), 4)
 
+    @pruned
     def test_a_quota_that_never_frees_is_69_at_the_deadline_with_the_message(self):
         done = self.run_kgate("--wait", "2", "--", "true", env={"FAKE_QUOTA": "always"})
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -4225,9 +4590,9 @@ class KubectlBlack(unittest.TestCase):
         self.assertTrue(rec["cleanup"])
 
     def lift_after(self, seconds):
-        timer = threading.Timer(seconds, lambda: (self.fake / "lifted").write_text("x"))
-        timer.start()
-        self.addCleanup(timer.cancel)
+        lift = lambda: (self.fake / "lifted").write_text("x")
+        self.assertTrue(getattr(self, "INPROC", True), "the hold lifts when the injected clock gets there: a client in a process of its own does not use it")
+        self.clock.at(seconds, lift)   # the client's clock is the injected one: the hold lifts when that clock gets there
 
     def test_a_cluster_hold_longer_than_wait_is_waited_out_not_counted_against_it(self):
         self.lift_after(5)   # the hold lasts longer than --wait 3
@@ -4237,6 +4602,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertIn("exceeded quota: kgate-hold", done.stdout)
         self.assertIn("a cluster hold: not counted against --wait", done.stdout)
 
+    @pruned
     def test_a_held_job_still_has_its_wait_for_a_pod_that_takes_several_polls(self):
         self.lift_after(7)   # the hold lasts longer than --wait 6; the pod then needs three reads (about 4 s) to run, as a real pod does (ContainerCreating, image pull)
         done = self.run_kgate("--wait", "6", "--", "sh", "-c", "echo ran-after-the-hold", env={"FAKE_QUOTA": "always", "FAKE_QUOTA_NAME": "kgate-hold", "FAKE_POD": "queued", "FAKE_READY_AFTER": "2"})
@@ -4246,18 +4612,21 @@ class KubectlBlack(unittest.TestCase):
         self.assertGreaterEqual(rec["hold_wait_s"], 6)   # the whole held stretch, to the create that went through
         self.assertGreaterEqual(rec["quota_wait_s"], rec["hold_wait_s"])
 
+    @pruned
     def test_a_held_job_whose_pod_never_starts_says_the_real_limit(self):
         self.lift_after(5)
         done = self.run_kgate("--wait", "3", "--", "true", env={"FAKE_QUOTA": "always", "FAKE_QUOTA_NAME": "kgate-hold", "FAKE_POD": "pending"})
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertRegex(self.records()[-1]["reason"], r"^pod did not start within \d+s \(--wait 3s plus \d+s held by the cluster\): ")
 
+    @pruned
     def test_a_full_quota_that_is_not_a_hold_still_ends_at_wait(self):
         self.lift_after(5)
         done = self.run_kgate("--wait", "3", "--", "true", env={"FAKE_QUOTA": "always", "FAKE_QUOTA_NAME": "kgate-holdish"})
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertRegex(self.records()[-1]["reason"], r"^quota not available within 3s: exceeded quota: kgate-holdish, ")
 
+    @pruned
     def test_a_request_above_the_namespace_limit_is_69_at_once_not_a_wait(self):
         done = self.run_kgate("--wait", "600", "--", "true", env={"FAKE_QUOTA": "impossible"})
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -4282,6 +4651,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(len(shown), len("kgate: waiting for quota: ") + 300, "only what is printed is cut")
         self.assertEqual(int((self.fake / "creates").read_text()), 3)
 
+    @pruned
     def test_a_forbidden_webhook_denial_that_says_exceeded_quota_is_not_a_wait(self):
         for text in ('Error from server (Forbidden): admission webhook "quota.example.com" denied the request: exceeded quota: jobs, requested: requests.cpu=1, used: requests.cpu=0, limited: requests.cpu=8',
                      'Error from server (Forbidden): pods "x" is forbidden: policy says exceeded quota: please ask ops'):
@@ -4293,15 +4663,18 @@ class KubectlBlack(unittest.TestCase):
                 self.assertLess(self.records()[-1]["duration_s"], 30)
                 (self.fake / "creates").unlink()
 
+    @pruned
     def test_exceeded_quota_text_outside_a_forbidden_create_error_is_not_a_wait(self):
         done = self.run_kgate("--wait", "600", "--", "true", env={"FAKE_CREATE_ERROR": "error: the webhook said exceeded quota: please stop"})
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertTrue(self.records()[-1]["reason"].startswith("could not create the pod: "))
         self.assertEqual(int((self.fake / "creates").read_text()), 1)
 
+    @pruned
     def test_kgate_cancel_while_the_job_waits_for_quota(self):
         env = {**os.environ, "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state), "KGATE_SSH": "",
                "KGATE_SSH_KEY": "/dev/null", **self.op_env(), "FAKE_QUOTA": "always"}
+        self.second_client = True   # a client in a process of its own: the cancel below waits for it in real time
         proc = subprocess.Popen([*self.launcher(), "--wait", "300", "--", "true"], cwd=self.repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait(), proc.stdout.close()))
         for line in proc.stdout:
@@ -4318,6 +4691,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertIn(["delete", "pod/" + job_id, "--ignore-not-found", "--grace-period=0", "--wait=true"], self.kubectl_args())
         self.assertEqual(list((self.state / "kgate" / "active").glob("*.json")), [])
 
+    @pruned
     def test_kgate_cancel_ends_a_client_whose_first_stop_python_dropped(self):
         """Python drops an exception raised inside a __del__, and every finished kubectl call frees a Popen whose __del__ runs. A stop that lands there is lost, and a client
         whose handler had gone deaf at that first signal ran on until its --wait was out: `kgate cancel` waited its whole --wait and gave up, the way it did in CI. Here the
@@ -4337,6 +4711,7 @@ class KubectlBlack(unittest.TestCase):
                            "K.KubectlCluster.run = run_then_lose_a_stop\n")
         env = {**os.environ, "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state), "KGATE_SSH": "",
                "KGATE_SSH_KEY": "/dev/null", **self.op_env(), "FAKE_QUOTA": "always"}
+        self.second_client = True   # a client in a process of its own: the cancel below waits for it in real time
         proc = subprocess.Popen([*self.launcher(), "--wait", "300", "--", "true"], cwd=self.repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait(), proc.stdout.close()))
         seen = ""
@@ -4353,6 +4728,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual((rec["exit"], rec["reason"], rec["cancelled"], rec["cleanup"]), (143, "cancelled by kgate cancel", True, True))
         self.assertEqual(list((self.state / "kgate" / "active").glob("*.json")), [])
 
+    @pruned
     def test_any_other_create_error_is_an_immediate_69(self):
         done = self.run_kgate("--wait", "600", "--", "true", env={"FAKE_CREATE_ERROR": "1"})
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -4362,10 +4738,12 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(int((self.fake / "creates").read_text()), 1)
         self.assertLess(rec["duration_s"], 30)
 
+    @pruned
     def test_without_a_refusal_the_record_has_no_wait(self):
         self.run_kgate("--", "true")
         self.assertEqual(self.records()[-1]["quota_wait_s"], 0)
 
+    @pruned
     def test_a_kubectl_cluster_asks_for_exactly_the_cpu_it_is_given(self):   # the 4-cpu slot is the homelab's; this adapter is unchanged
         for asked in (1, 3, 6):
             shutil.rmtree(self.fake / "podgit", True)   # the fake pod keeps its repo between runs
@@ -4377,6 +4755,7 @@ class KubectlBlack(unittest.TestCase):
         shutil.rmtree(self.fake / "podgit", True)
         self.assertNotIn("raised", self.run_kgate("--cpu", "1", "--", "true").stdout)
 
+    @pruned
     def test_cpu_limit_sizes_the_burst_and_the_build_jobs_not_the_request(self):
         self.profile(extra="cpu_limit = 5")
         self.assertEqual(self.run_kgate("--", "true").returncode, 0)
@@ -4386,6 +4765,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual((env["GOMAXPROCS"], env["MAKEFLAGS"], env["CARGO_BUILD_JOBS"], env["RAYON_NUM_THREADS"]), ("5", "-j5", "5", "5"))
         self.assertEqual((self.records()[-1]["cpu"], self.records()[-1]["cpu_limit"]), (2, 5))
 
+    @pruned
     def test_a_kubectl_pod_line_names_a_set_cpu_limit_and_never_a_priority_class(self):   # the cluster's own policy decides the class there
         self.profile(extra="cpu_limit = 5")
         done = self.run_kgate("--", "true")
@@ -4393,6 +4773,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertIn("%s limit, 5 cpu limit\n" % K.plus_mem("2Gi", K.DEFAULT_SHM), done.stdout)
         self.assertIsNone(self.records()[-1]["priority_class"])
 
+    @pruned
     def test_KGATE_PRIORITY_CLASS_is_refused_on_a_kubectl_cluster_like_the_profile_key(self):
         done = self.run_kgate("--", "true", env={"KGATE_PRIORITY_CLASS": "kgate-main"})
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -4406,10 +4787,12 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(pod["containers"][0]["resources"]["requests"]["memory"], K.plus_mem("1Gi", K.DEFAULT_SHM))
         self.assertIsNone(self.records()[-1]["scratch_tmpfs"])
 
+    @pruned
     def test_the_record_carries_the_effective_cpu_limit_even_when_it_defaults(self):
         self.run_kgate("--", "true")
         self.assertEqual((self.records()[-1]["cpu"], self.records()[-1]["cpu_limit"]), (2, 2))
 
+    @pruned
     def test_a_cpu_limit_below_the_request_is_refused(self):
         self.profile(extra="cpu_limit = 1")
         done = self.run_kgate("--", "true")
@@ -4417,6 +4800,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertIn("cpu_limit (1) must be at least cpu (2)", self.records()[-1]["reason"])
         self.assertFalse(any("manifest" in c for c in self.kcalls()))
 
+    @pruned
     def test_the_archive_has_no_git_entries_and_the_pod_builds_the_repo(self):
         done = self.run_kgate("--", "sh", "-c", "git rev-parse HEAD; echo KGATE_HEAD=$KGATE_HEAD")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -4432,6 +4816,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(podhead, rec["tree"])
         self.assertTrue((self.repo / ".git").is_dir(), "the Mac-side repo was only set aside by the fake pod")
 
+    @pruned
     def test_home_is_per_job_and_a_file_one_job_writes_there_is_gone_in_the_next(self):
         self.profile(extra='cache_pvc = "example-cache"')
         first = self.run_kgate("--", "sh", "-c", 'echo secret > "$HOME/.npmrc"; echo "HOME=$HOME"')
@@ -4445,6 +4830,7 @@ class KubectlBlack(unittest.TestCase):
         env = {e["name"]: e["value"] for e in next(m for m in self.kcalls() if "manifest" in m)["manifest"]["items"][0]["spec"]["containers"][0]["env"] if "value" in e}
         self.assertTrue(all(env[k].startswith("/cache/") and not env[k].startswith("/cache/kgate-") for k in ("GOCACHE", "GOMODCACHE", "npm_config_cache", "npm_config_store_dir")), "only the caches are on the disk")
 
+    @pruned
     def test_a_kubectl_profile_that_sets_no_shm_still_gets_a_default_dev_shm_counted_in_the_pods_memory(self):
         done = self.run_kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -4454,6 +4840,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertIn({"name": "shm", "mountPath": "/dev/shm"}, c["volumeMounts"])
         self.assertEqual((c["resources"]["requests"]["memory"], c["resources"]["limits"]["memory"]), (K.plus_mem("1Gi", K.DEFAULT_SHM), K.plus_mem("2Gi", K.DEFAULT_SHM)))
 
+    @pruned
     def test_a_profile_with_cache_pvc_sends_the_claim_and_fsgroup(self):
         self.profile(extra='cache_pvc = "example-cache"')
         done = self.run_kgate("--", "true")
@@ -4462,6 +4849,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertIn({"name": "cache", "persistentVolumeClaim": {"claimName": "example-cache"}}, pod["spec"]["volumes"])
         self.assertEqual((pod["spec"]["securityContext"]["fsGroup"], pod["spec"]["securityContext"]["fsGroupChangePolicy"]), (65532, "OnRootMismatch"))
 
+    @pruned
     def test_cache_pvc_on_a_homelab_profile_is_refused_before_anything_is_created(self):
         (self.repo / "kgate.toml").write_text('image = "%s"\ncache_pvc = "example-cache"\n' % DIGEST)
         done = self.kgate("--", "true", host="fake")
@@ -4469,6 +4857,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertIn("cache_pvc is for a profile with cluster", self.records()[-1]["reason"])
         self.assertFalse(any(c["kubectl"][0] == "create" for c in self.calls()))
 
+    @pruned
     def test_a_job_queued_on_capacity_keeps_waiting_with_the_cache_and_does_not_fall_back(self):
         self.profile(extra='cache_pvc = "example-cache"')
         done = self.run_kgate("--wait", "60", "--", "sh", "-c", "echo ran-after-the-wait", env={"FAKE_POD": "queued"})
@@ -4496,6 +4885,7 @@ class KubectlBlack(unittest.TestCase):
         deletes = [a for a in self.kubectl_args() if a[0] == "delete" and a[1] == "pod/" + rec["id"]]
         self.assertGreaterEqual(len(deletes), 2, "deleted before the cold pod, and again at the end")
 
+    @pruned
     def test_a_brief_hold_shorter_than_the_grace_keeps_the_cache(self):
         self.profile(extra='cache_pvc = "example-cache"')
         done = self.run_kgate("--wait", "60", "--", "sh", "-c", "echo ran-warm", env={"FAKE_POD": "rwop-gone"})
@@ -4504,6 +4894,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(self.records()[-1]["cache"], "pvc")
         self.assertEqual(int((self.fake / "creates").read_text()), 1)
 
+    @pruned
     def test_the_record_says_cache_none_without_cache_pvc_and_pvc_with_it(self):
         self.run_kgate("--", "true")
         self.assertEqual(self.records()[-1]["cache"], "none")
@@ -4511,6 +4902,7 @@ class KubectlBlack(unittest.TestCase):
         self.run_kgate("--", "true")
         self.assertEqual(self.records()[-1]["cache"], "pvc")
 
+    @pruned
     def test_a_missing_claim_is_69_at_once_with_a_clear_reason_and_the_pod_is_deleted(self):
         self.profile(extra='cache_pvc = "example-cache"')
         done = self.run_kgate("--wait", "600", "--", "true", env={"FAKE_POD": "noclaim"})
@@ -4520,6 +4912,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertTrue(rec["cleanup"])
         self.assertLess(rec["duration_s"], 30)
 
+    @pruned
     def test_it_only_ever_talks_to_the_cluster_through_the_one_kubeconfig_and_never_to_homelab(self):
         self.run_kgate("--", "true")
         self.assertTrue(self.kcalls())
@@ -4529,6 +4922,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(self.op_token_checks(), [], "no 1Password read")
         self.assertFalse(any("secret" in " ".join(a) for a in self.kubectl_args()), "the Role has no Secrets")
 
+    @pruned
     def test_the_pod_sent_is_the_cluster_pod_and_nothing_else(self):
         self.run_kgate("--", "true")
         manifest = next(c["manifest"] for c in self.kcalls() if "manifest" in c)
@@ -4543,22 +4937,26 @@ class KubectlBlack(unittest.TestCase):
         self.assertIn({"name": "tree0", "mountPath": top}, c["volumeMounts"])
         self.assertEqual(pod["spec"]["securityContext"]["runAsUser"], 65532)
 
+    @pruned
     def test_cmd_failure_is_cmds_exit_code_not_69(self):
         done = self.run_kgate("--", "sh", "-c", "echo boom; exit 3")
         self.assertEqual(done.returncode, 3, done.stdout)
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["reason"], rec["ran"], rec["cleanup"]), (3, None, True, True))
 
+    @pruned
     def test_out_comes_back_even_when_cmd_fails(self):
         done = self.run_kgate("--", "sh", "-c", 'echo trace > "$KGATE_OUT/trace.txt"; exit 1')
         self.assertEqual(done.returncode, 1)
         self.assertEqual((self.state / "kgate" / (self.records()[-1]["id"] + ".out") / "trace.txt").read_text(), "trace\n")
 
+    @pruned
     def test_the_pod_is_deleted_and_only_the_pod(self):
         self.run_kgate("--", "true")
         rec = self.records()[-1]
         self.assertIn(["delete", "pod/" + rec["id"], "--ignore-not-found", "--grace-period=0", "--wait=true"], self.kubectl_args())
 
+    @pruned
     def test_tree_hash_mismatch_is_69_and_cmd_does_not_run(self):
         done = self.run_kgate("--", "sh", "-c", "echo SHOULD-NOT-RUN", env={"FAKE_TAMPER": str(self.repo / "tracked.txt")})
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -4574,6 +4972,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertNotIn("SHOULD-NOT-RUN", done.stdout)
         self.assertIn('tool version differs: tool=go expected=9.9.9 found="go version go1.25.12"', self.records()[-1]["reason"])
 
+    @pruned
     def test_right_tool_version_passes(self):
         self.profile(tools='go = { version = "1.25.12", cmd = "echo go version go1.25.12" }')
         self.assertEqual(self.run_kgate("--", "true").returncode, 0)
@@ -4615,23 +5014,28 @@ class KubectlBlack(unittest.TestCase):
         self.assertFalse(any("manifest" in c for c in self.kcalls()), "nothing was created")
         return done
 
+    @pruned
     def test_a_profile_with_secrets_is_refused(self):
         self.profile(secrets='TOK = "op://developer/item/password"')
         self.refused("cannot have [secrets]")
         self.assertEqual(self.op_token_checks(), [])
 
+    @pruned
     def test_an_image_from_another_registry_is_refused(self):
         self.profile(image="ghcr.io/cartwmic/kgate@sha256:" + "ab" * 32)
         self.refused("must come from registry.example")
 
+    @pruned
     def test_an_image_that_is_not_pinned_by_digest_is_refused(self):
         self.profile(image="registry.example/ci/runner:20261019")
         self.refused("pinned by digest")
 
+    @pruned
     def test_a_root_user_is_refused(self):
         self.profile(extra='user = "0:0"')
         self.refused("non-root")
 
+    @pruned
     def test_a_refused_profile_is_recorded_under_its_cluster_and_never_reaches_for_the_homelab(self):
         for what, setup, args in (("secrets", lambda: self.profile(secrets='TOK = "op://developer/item/password"'), ()),
                                   ("image", lambda: self.profile(image="ghcr.io/cartwmic/kgate@sha256:" + "ab" * 32), ()),
@@ -4646,15 +5050,18 @@ class KubectlBlack(unittest.TestCase):
                 self.assertEqual(self.calls(), [], "no ssh to the homelab")
                 self.assertFalse(any("manifest" in c for c in self.kcalls()))
 
+    @pruned
     def test_node_pinning_is_refused(self):
         self.refused("does not take --node", "--node", "somewhere")
 
+    @pruned
     def test_a_missing_kubeconfig_is_69_and_names_the_one_time_setup(self):
         (self.home / ".kube" / "example").unlink()
         done = self.refused("kgate cluster-setup example --from-context example-ctx")
         self.assertIn("for cluster example is missing", done.stdout)
         self.assertEqual(self.kcalls(), [], "no kubectl ran")
 
+    @pruned
     def test_unreachable_or_signed_out_is_69_with_the_login_hint_and_kubectls_message(self):
         for mode, msg in (("error", "error: You must be logged in to the server (Unauthorized)"), ("no", "no")):
             with self.subTest(mode):
@@ -4663,6 +5070,7 @@ class KubectlBlack(unittest.TestCase):
                 self.assertIn(msg, self.records()[-1]["reason"])
                 self.assertIn("kubectl: " + msg, done.stdout)
 
+    @pruned
     def test_nothing_runs_here_when_the_cluster_is_unreachable(self):
         done = self.run_kgate("--", "sh", "-c", "echo RAN-HERE > ran-here.txt", env={"FAKE_CANI": "error"})
         self.assertEqual(done.returncode, 69)
@@ -4678,6 +5086,7 @@ class KubectlBlack(unittest.TestCase):
                 (d / name).symlink_to(found)
         return str(d)
 
+    @pruned
     def test_an_image_without_git_or_tar_is_69_with_a_clear_reason_not_a_mismatch(self):
         for tool in ("git", "tar"):
             with self.subTest(tool):
@@ -4690,6 +5099,7 @@ class KubectlBlack(unittest.TestCase):
                 self.assertFalse(rec["ran"])
                 self.assertTrue(rec["cleanup"])
 
+    @pruned
     def test_an_image_without_a_shell_is_69_naming_sh(self):
         done = self.run_kgate("--", "true", env={"FAKE_NO_SH": "1"})
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -4701,6 +5111,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertLess(script.index("command -v"), script.index("tar -xf -"))
         self.assertIn("exit 69", script)
 
+    @pruned
     def test_a_pod_that_never_gets_a_node_is_69_after_wait(self):
         done = self.run_kgate("--wait", "1", "--", "true", env={"FAKE_POD": "pending"})
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -4709,6 +5120,7 @@ class KubectlBlack(unittest.TestCase):
 
     # --- records, cancel, setup
 
+    @pruned
     def test_the_record_says_which_cluster_ran_it(self):
         self.run_kgate("--", "true")
         self.assertEqual(self.records()[-1]["cluster"], "example")
@@ -4716,6 +5128,7 @@ class KubectlBlack(unittest.TestCase):
         self.kgate("--", "true")
         self.assertEqual(self.records()[-1]["cluster"], "homelab")
 
+    @pruned
     def test_cancel_of_a_dead_kubectl_cluster_client_deletes_only_its_pod(self):
         job_id = "kgate-1700000009-999"
         corpse = subprocess.Popen(["sleep", "300"])
@@ -4733,6 +5146,7 @@ class KubectlBlack(unittest.TestCase):
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["cluster"], rec["cleanup"], rec["cancelled"]), (143, "example", True, True))
 
+    @pruned
     def test_a_starting_job_ends_the_job_on_its_cluster_whose_client_is_gone(self):
         self.dead_entry("kgate-1700000009-999", "rw-1", cluster="example")
         self.dead_entry("kgate-1700000008-888", "rw-2")                       # a homelab job: not this cluster's to end
@@ -4750,6 +5164,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertTrue((self.active() / "kgate-1700000008-888.json").exists())
         self.assertFalse((self.active() / "kgate-1700000009-999.json").exists())
 
+    @pruned
     def test_the_registry_entry_names_the_cluster_before_the_pod_exists(self):
         self.run_kgate("--", "true")
         entries = next(c["registry"] for c in self.kcalls() if "manifest" in c)
@@ -4768,6 +5183,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(self.calls(), [], "no homelab connection")
         self.assertFalse(any("manifest" in c for c in self.kcalls()))
 
+    @pruned
     def test_a_missing_key_is_69_naming_the_file_and_the_key(self):
         for key in ("kind", "kubeconfig", "context", "namespace", "registries", "tree_roots", "user", "deadline_s"):
             with self.subTest(key):
@@ -4777,6 +5193,7 @@ class KubectlBlack(unittest.TestCase):
                 self.assertIn("cluster file %s is missing the key %r" % (path, key), self.records()[-1]["reason"])
                 self.assertFalse(any("manifest" in c for c in self.kcalls()))
 
+    @pruned
     def test_an_invalid_cluster_file_is_69_with_the_key_and_the_value(self):
         for extra, bad_key in (('registries = []', "registries"), ('deadline_s = 5', "deadline_s"), ('user = "0:0"', "user"), ('kind = "ssh"', "kind"), ('tree_roots = ["/Users"]', "tree_roots")):
             with self.subTest(bad_key):
@@ -4788,6 +5205,7 @@ class KubectlBlack(unittest.TestCase):
                 self.assertIn(bad_key, self.records()[-1]["reason"])
                 self.assertIn("example.toml", self.records()[-1]["reason"])
 
+    @pruned
     def test_an_unknown_key_in_the_cluster_file_is_refused(self):
         self.write_cluster()
         text = (self.home / ".config" / "kgate" / "clusters" / "example.toml").read_text()
@@ -4796,6 +5214,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertIn("unknown keys: flavour", self.records()[-1]["reason"])
 
+    @pruned
     def test_the_pod_labels_annotations_deadline_and_user_come_from_the_cluster_file(self):
         self.write_cluster(extra="")
         text = (self.home / ".config" / "kgate" / "clusters" / "example.toml").read_text()
@@ -4810,12 +5229,14 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(pod["spec"]["activeDeadlineSeconds"], 1800)
         self.assertEqual((pod["spec"]["securityContext"]["runAsUser"], pod["spec"]["securityContext"]["runAsGroup"]), (1234, 5678))
 
+    @pruned
     def test_a_profile_user_overrides_the_cluster_users_default_but_not_root(self):
         self.profile(extra='user = "4321:8765"')
         self.assertEqual(self.run_kgate("--", "true").returncode, 0)
         pod = next(c["manifest"] for c in self.kcalls() if "manifest" in c)["items"][0]
         self.assertEqual(pod["spec"]["securityContext"]["runAsUser"], 4321)
 
+    @pruned
     def test_the_cluster_files_default_cache_claim_is_used_unless_the_profile_names_one(self):
         self.write_cluster(extra="")
         path = self.home / ".config" / "kgate" / "clusters" / "example.toml"
@@ -4835,6 +5256,7 @@ class KubectlBlack(unittest.TestCase):
         path.write_text(line + path.read_text())
         return path
 
+    @pruned
     def test_the_cache_cap_reaches_the_pod_side_in_job_sh(self):
         self.set_cache_cap('cache_cap = "4Gi"\n')
         self.assertEqual(self.run_kgate("--", "true").returncode, 0)
@@ -4847,6 +5269,7 @@ class KubectlBlack(unittest.TestCase):
             job_sh = next(tar.extractfile(m).read().decode() for m in tar.getmembers() if m.name.endswith("/job.sh"))
         self.assertIn("CACHE_CAP_KIB=8388608", job_sh, "the 8Gi default is applied when the cluster file sets no cache_cap")
 
+    @pruned
     def test_a_cache_cap_of_zero_reaches_the_pod_side_as_zero(self):
         self.set_cache_cap("cache_cap = 0\n")
         self.assertEqual(self.run_kgate("--", "true").returncode, 0)
@@ -4861,6 +5284,7 @@ class KubectlBlack(unittest.TestCase):
             self.assertEqual(done.returncode, 69, done.stdout)
             self.assertIn("cache_cap", self.records()[-1]["reason"])
 
+    @pruned
     def test_a_cache_cap_above_the_maximum_is_refused_and_one_pib_is_accepted(self):
         for line in ('cache_cap = "16Ei"\n', 'cache_cap = "2Pi"\n', "cache_cap = %d\n" % ((1 << 50) + 1)):
             self.set_cache_cap(line)
@@ -4873,6 +5297,7 @@ class KubectlBlack(unittest.TestCase):
             job_sh = next(tar.extractfile(m).read().decode() for m in tar.getmembers() if m.name.endswith("/job.sh"))
         self.assertIn("CACHE_CAP_KIB=1099511627776", job_sh)
 
+    @pruned
     def test_a_cache_cap_under_one_kib_is_refused_and_one_kib_is_accepted(self):
         "A cap under 1KiB would reach the pod side as cap // 1024 == 0 KiB and silently disable the trim."
         for line in ('cache_cap = "100m"\n', 'cache_cap = "0.5"\n', 'cache_cap = "1"\n', 'cache_cap = "1023"\n', "cache_cap = 500\n"):
@@ -4887,6 +5312,7 @@ class KubectlBlack(unittest.TestCase):
             job_sh = next(tar.extractfile(m).read().decode() for m in tar.getmembers() if m.name.endswith("/job.sh"))
         self.assertIn("CACHE_CAP_KIB=1", job_sh)
 
+    @pruned
     def test_two_clusters_can_coexist_each_with_its_own_file_and_record(self):
         self.write_cluster(name="second")
         (self.repo / "kgate.toml").write_text(((self.repo / "kgate.toml").read_text()).replace('cluster = "example"', 'cluster = "second"'))
@@ -4904,6 +5330,7 @@ class KubectlBlack(unittest.TestCase):
         (self.home / ".kube" / "config").write_text("x")
         return {}
 
+    @pruned
     def test_cluster_setup_writes_the_one_context_a_kubelogin_context_gets_azurecli_and_mode_600(self):
         self.setup_env()
         (self.home / ".kube" / "example").unlink()
@@ -4928,6 +5355,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(cfg["users"][0]["user"], {"token": "fake"})
         self.assertEqual(stat.S_IMODE((self.home / "out-kubeconfig").stat().st_mode), 0o600)
 
+    @pruned
     def test_cluster_setup_writes_a_skeleton_that_kgate_refuses_until_it_is_filled_in(self):
         self.setup_env()
         file = self.home / ".config" / "kgate" / "clusters" / "fresh.toml"
@@ -4953,6 +5381,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(file.read_text(), before)
         self.assertIn("already exists", done.stdout)
 
+    @pruned
     def test_cluster_setup_without_the_context_is_69_and_writes_nothing(self):
         self.setup_env()
         (self.home / ".kube" / "example").unlink()
@@ -4961,6 +5390,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertFalse((self.home / "out-kubeconfig").exists())
 
+    @pruned
     def test_cluster_setup_writes_the_kubeconfig_the_cluster_file_names_and_the_job_then_passes_the_reachability_check(self):
         self.setup_env()
         (self.home / ".kube" / "example").unlink()
@@ -4975,6 +5405,7 @@ class KubectlBlack(unittest.TestCase):
         done = self.run_kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
 
+    @pruned
     def test_a_kubeconfig_out_that_differs_from_the_cluster_file_is_refused(self):
         self.setup_env()
         (self.home / ".kube" / "example").unlink()
@@ -4985,6 +5416,7 @@ class KubectlBlack(unittest.TestCase):
         done = self.run_kgate("cluster-setup", "example", "--from-context", "example-ctx", "--kubeconfig-out", "~/.kube/example")   # the same path is fine
         self.assertEqual(done.returncode, 0, done.stdout)
 
+    @pruned
     def test_cluster_setup_does_not_replace_a_kubeconfig_kgate_did_not_write(self):
         self.setup_env()
         target = self.home / ".kube" / "example"
@@ -4995,6 +5427,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertIn("was not written by kgate", done.stdout)
         self.assertEqual(target.read_text(), before)
 
+    @pruned
     def test_cluster_setup_replaces_its_own_marked_one_context_file_and_not_a_marked_file_for_another_cluster(self):
         self.setup_env()
         target = self.home / ".kube" / "example"
@@ -5009,6 +5442,7 @@ class KubectlBlack(unittest.TestCase):
         done = self.run_kgate("cluster-setup", "second", "--from-context", "example-ctx")   # same kubeconfig, marked for "example"
         self.assertEqual(done.returncode, 64, done.stdout)
 
+    @pruned
     def test_cluster_setup_never_writes_the_users_own_kubeconfig(self):
         self.setup_env()
         own = self.home / ".kube" / "config"
@@ -5025,6 +5459,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(done.returncode, 64, done.stdout)
         self.assertEqual(own.read_text(), before)
 
+    @pruned
     def test_the_skeleton_is_mode_600_and_escapes_quotes_in_the_values(self):
         self.setup_env()
         (self.home / ".config" / "kgate" / "clusters" / "example.toml").unlink()
@@ -5046,6 +5481,7 @@ class KubectlBlack(unittest.TestCase):
                 self.assertIn("pod_labels may not set kgate's own labels: %s" % label, self.records()[-1]["reason"])
                 self.assertFalse(any("manifest" in c for c in self.kcalls()))
 
+    @pruned
     def test_a_different_context_or_namespace_than_the_cluster_files_is_refused_and_the_working_kubeconfig_is_left_alone(self):
         self.setup_env()
         target = self.home / ".kube" / "example"
@@ -5070,6 +5506,7 @@ class KubectlBlack(unittest.TestCase):
             self.assertEqual(done.returncode, 64, done.stdout)
             self.assertIn("has no `%s` key" % key, done.stdout)
 
+    @pruned
     def test_pod_labels_of_the_wrong_type_is_the_file_and_key_error_not_a_crash(self):
         path = self.write_cluster()
         text = path.read_text().replace("[pod_labels]", "[pod_labels_gone]")
@@ -5124,12 +5561,15 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual((self.state / "kgate" / (rec["id"] + ".out") / "result.txt").read_text(), "result\n")
         self.assertEqual(rec["out_files"], 1)
 
+    @pruned
     def test_a_pod_the_autoscaler_evicted_is_rerun_once_and_the_job_passes(self):
         self.check_rerun("event", "Evicted pod: Underutilized")
 
+    @pruned
     def test_a_pod_the_taint_manager_evicted_is_rerun(self):
         self.check_rerun("taint", "TaintManagerEviction: Marking for deletion Pod jobs/x")
 
+    @pruned
     def test_a_pod_left_behind_as_failed_evicted_is_rerun(self):
         self.check_rerun("status", "Evicted: The node was low on resource: memory.")
 
@@ -5176,6 +5616,7 @@ class KubectlBlack(unittest.TestCase):
                 if kind != "cancel":   # a pod that is Running is trusted over the events: they are not even read
                     self.assertNotIn(["get", "events", "--field-selector", "involvedObject.kind=Pod,involvedObject.name=" + rec["id"], "-o", "json"], self.kubectl_args())
 
+    @pruned
     def test_a_job_that_is_not_evicted_has_one_attempt_and_asks_nothing_about_evictions(self):
         done = self.run_kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -5184,6 +5625,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertNotIn("evicted", rec)
         self.assertFalse([a for a in self.kubectl_args() if a[:2] == ["get", "events"]])
 
+    @pruned
     def test_only_an_explicit_list_of_reasons_is_an_eviction(self):
         for reason in ("DisruptionBlocked", "FailedScheduling", "Nominated", "DisruptionTerminating", "Killing"):   # the node autoscaler says a disruption did NOT happen, or no pod went
             with self.subTest(reason):
@@ -5196,6 +5638,7 @@ class KubectlBlack(unittest.TestCase):
                 self.assertEqual([s for s in self.steps() if s[0] == "create"][-1:], [("create", rec["id"])])
         self.assertEqual(K.EVICTION_REASONS, {"Evicted", "TaintManagerEviction", "Preempted", "Disrupted"})
 
+    @pruned
     def test_each_allowed_reason_is_rerun(self):
         for reason in sorted(K.EVICTION_REASONS):
             with self.subTest(reason):
@@ -5206,6 +5649,7 @@ class KubectlBlack(unittest.TestCase):
                 self.assertEqual(rec["attempts"], 2)
                 self.assertEqual(rec["evicted"], [{"attempt": 1, "pod": rec["id"], "reason": reason + (": Marking for deletion Pod jobs/x" if reason == "TaintManagerEviction" else ": a message")}])
 
+    @pruned
     def test_a_failed_events_read_means_no_rerun(self):
         done = self.lose("1:event", env={"FAKE_EVENTS_FAIL": "1"})
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -5215,6 +5659,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertNotIn("evicted", rec)
         self.assertEqual([s for s in self.steps() if s[0] == "create"], [("create", rec["id"])])
 
+    @pruned
     def test_the_rerun_pod_waits_for_quota_like_any_pod(self):
         done = self.lose("1:event", "--wait", "60", env={"FAKE_QUOTA_ON_CREATE": "2"})
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -5223,6 +5668,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(rec["attempts"], 2)
         self.assertEqual(int((self.fake / "creates").read_text()), 3, "the first pod, the refused create of the second, its retry")
 
+    @pruned
     def test_the_rerun_pod_falls_back_to_no_cache_and_the_record_names_that_pod_cache(self):
         self.profile(extra='cache_pvc = "example-cache"')
         done = self.lose("1:event", "--wait", "60", env={"FAKE_POD": "rwop-r2"})
@@ -5247,6 +5693,7 @@ class KubectlBlack(unittest.TestCase):
         vols = lambda pod: [v for v in pod["spec"]["volumes"] if v["name"] == "cache"]
         self.assertEqual([vols(p) for p in self.pods_created()][-1], [{"name": "cache", "persistentVolumeClaim": {"claimName": "example-cache"}}])
 
+    @pruned
     def test_the_wait_deadline_covers_the_retry_and_is_not_reset(self):
         done = self.lose("1:event", "--wait", "1", env={"FAKE_LOST_DELAY": "2"})
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -5256,6 +5703,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual((rec["attempts"], rec["cleanup"]), (1, True))
         self.assertEqual([s for s in self.steps() if s[0] == "create"], [("create", rec["id"])])
 
+    @pruned
     def test_the_pod_deadline_of_the_rerun_is_what_is_left_of_the_jobs(self):
         self.write_cluster(deadline=120)
         done = self.lose("1:event", env={"FAKE_LOST_DELAY": "1"})
@@ -5264,6 +5712,7 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(first["spec"]["activeDeadlineSeconds"], 120)
         self.assertTrue(100 <= second["spec"]["activeDeadlineSeconds"] <= 119, second["spec"]["activeDeadlineSeconds"])
 
+    @pruned
     def test_no_pod_deadline_left_means_no_rerun(self):
         import argparse
         with tempfile.TemporaryDirectory() as state, mock.patch.dict(os.environ, {"XDG_STATE_HOME": state}):
@@ -5293,6 +5742,7 @@ class KubectlBlack(unittest.TestCase):
         execs = [a for a in self.kubectl_args() if a[0] == "exec" and "-i" in a]
         self.assertEqual([a[1:5] for a in execs], [["-i", self.records()[-1]["id"], "-c", "job"], ["-i", self.records()[-1]["id"] + "-r2", "-c", "job"]])
 
+    @pruned
     def test_the_sql_password_is_masked_in_the_double_eviction_reason_too(self):
         self.mssql_profile()
         done = self.lose("2:event", cmd=("true",))
@@ -5300,6 +5750,7 @@ class KubectlBlack(unittest.TestCase):
         pw = self.pods_created()[0]["spec"]["initContainers"][0]["env"][1]["value"]
         self.assert_password_nowhere(pw, done)
 
+    @pruned
     def test_cancel_of_a_dead_client_deletes_the_pod_it_was_on_not_the_first_one(self):
         corpse = subprocess.Popen(["sleep", "300"])
         job_id = "kgate-1700000003-333"
@@ -5307,7 +5758,7 @@ class KubectlBlack(unittest.TestCase):
         active = self.state / "kgate" / "active"
         active.mkdir(parents=True, exist_ok=True)
         (active / (job_id + ".json")).write_text(json.dumps({"id": job_id, "job": None, "pid": corpse.pid, "start": start, "proc_cmd": command, "cwd": str(self.repo),
-                                                              "argv": ["kgate", "--", "sleep"], "cmd": "sleep 300", "node": "n", "cluster": "example", "pod": job_id + "-r2"}))
+                                                              "argv": ["kgate", "--", "sleep"], "cmd": "sleep infinity", "node": "n", "cluster": "example", "pod": job_id + "-r2"}))
         corpse.kill()
         corpse.wait()
         done = self.run_kgate("cancel", job_id)
@@ -5394,6 +5845,11 @@ class GiveUpHomelab(GiveUpDeletesThePod, unittest.TestCase):
 
     def unreachable_env(self):
         return {"FAKE_DELETE_FAIL": "always", "KGATE_SSH": "fake-unreachable"}
+    test_a_delete_that_hangs_is_cut_off_and_tried_again = pruned(GiveUpDeletesThePod.test_a_delete_that_hangs_is_cut_off_and_tried_again)
+    test_a_delete_that_never_succeeds_stops_trying_and_says_so = pruned(GiveUpDeletesThePod.test_a_delete_that_never_succeeds_stops_trying_and_says_so)
+    test_cmd_fails_and_the_first_deletes_time_out = pruned(GiveUpDeletesThePod.test_cmd_fails_and_the_first_deletes_time_out)
+    test_nothing_was_created_so_one_attempt_and_no_wait = pruned(GiveUpDeletesThePod.test_nothing_was_created_so_one_attempt_and_no_wait)
+    test_the_pod_is_lost_while_waiting_and_the_first_delete_times_out = pruned(GiveUpDeletesThePod.test_the_pod_is_lost_while_waiting_and_the_first_delete_times_out)
 
 
 class GiveUpKubectl(GiveUpDeletesThePod, unittest.TestCase):
@@ -5407,15 +5863,61 @@ class GiveUpKubectl(GiveUpDeletesThePod, unittest.TestCase):
 
     def unreachable_env(self):
         return {"FAKE_DELETE_FAIL": "always", "FAKE_CANI": "no"}
+    test_a_delete_that_hangs_is_cut_off_and_tried_again = pruned(GiveUpDeletesThePod.test_a_delete_that_hangs_is_cut_off_and_tried_again)
+    test_a_delete_that_never_succeeds_stops_trying_and_says_so = pruned(GiveUpDeletesThePod.test_a_delete_that_never_succeeds_stops_trying_and_says_so)
+    test_cmd_fails_and_the_first_deletes_time_out = pruned(GiveUpDeletesThePod.test_cmd_fails_and_the_first_deletes_time_out)
+    test_nothing_was_created_so_one_attempt_and_no_wait = pruned(GiveUpDeletesThePod.test_nothing_was_created_so_one_attempt_and_no_wait)
+    test_the_pod_is_lost_while_waiting_and_the_first_delete_times_out = pruned(GiveUpDeletesThePod.test_the_pod_is_lost_while_waiting_and_the_first_delete_times_out)
 
 
 # ---------------------------------------------------------------- a job waits in a local queue while the cluster is full (dotfiles: kgate queue)
 
-class BrakeHomelab(unittest.TestCase):
+class OnThreads:
+    """A test with more than one client runs each one on a thread of this process, on a clock they share (inproc.Sched), unless it is named in REAL: it needs a
+    process (a job that sleeps in real time, a signal or SIGKILL sent to the client, a race between processes, the stub that patches fcntl.flock). Those are the
+    cross-process proof for the class. The class has `stub_text()` (the launcher stub, as text) and `REAL`."""
+    REAL = set()
+    base_setUp = Black.setUp
+
+    def stub_text(self):
+        command = self.launcher()
+        return Path(command[1]).read_text() if len(command) == 3 else None
+
+    def setUp(self):
+        self.base_setUp()
+        self.clock = inproc.Sched()
+        self.addCleanup(self.clock.stop)   # a client still waiting when the test ends
+
+    def thread_mode(self):
+        return self._testMethodName not in self.REAL
+
+    def thread_client(self, *args, host="fake", env=None):
+        base = inproc.base_environ()
+        e = {**base, "PATH": "%s:%s" % (self.bin, base["PATH"]), "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state),
+             "KGATE_SSH": host, "KGATE_SSH_KEY": "/dev/null", "RUN_AND_WAKE_JOB": "20261104T000000Z-abcdef", **self.op_env(), **(env or {})}
+        return inproc.ThreadClient(SCRIPT, self.stub_text(), args, self.repo, e, in_process_fakes(self), self.clock)
+
+    def start(self, *args, env=None, host="fake"):
+        if self.thread_mode():
+            return self.thread_client(*args, env=env, host=host)
+        proc = self.kgate_popen(*args, env=env, host=host)
+        self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))
+        return proc
+
+    def kgate(self, *args, host="fake", env=None):
+        if not self.thread_mode():
+            return Black.kgate(self, *args, host=host, env=env)
+        proc = self.thread_client(*args, host=host, env=env)
+        out, _ = proc.communicate()
+        return subprocess.CompletedProcess(list(args), proc.returncode, out, None)
+
+
+class BrakeHomelab(OnThreads, unittest.TestCase):
     """The coordinator's pause: while `$COORDINATOR_STATE_DIR/brake/` holds any file, no pod is made. The job names every reason, looks again on a short poll, and goes on when the
     folder is empty or missing. It does not know what a reason is: the tests use made-up names."""
-    for _name in ("kgate", "kgate_popen", "launcher", "records", "calls", "op_env", "profile", "setUp"):
+    for _name in ("kgate_popen", "launcher", "records", "calls", "op_env", "profile"):
         locals()[_name] = getattr(Black, _name)
+    REAL = {"test_a_stop_while_paused_ends_the_job_with_no_pod"}   # a signal
 
     def brake(self, **reasons):
         folder = self.tmp / "coordinator" / "brake"
@@ -5439,16 +5941,12 @@ class BrakeHomelab(unittest.TestCase):
         self.assertIn(text, seen)
         return seen
 
-    def start(self, *args, env=None, host="fake"):
-        proc = self.kgate_popen(*args, env=env, host=host)
-        self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))
-        return proc
-
+    @pruned
     def test_a_job_waits_while_the_folder_holds_a_file_then_runs_when_it_is_empty(self):
         folder = self.brake(lag="2026-11-22T10:00:00.000Z Michael's oldest unanswered message has waited 90 s (limit 60 s)")
         proc = self.start("--", "sh", "-c", "echo ran-after-the-pause", env=self.env())
         seen = self.read_until(proc, "paused: ")
-        time.sleep(1)
+        self.clock.advance(1)
         self.assertIsNone(proc.poll())
         self.assertEqual(self.creates(), 0, "no pod while the pause is on")
         self.assertEqual(self.calls(), [], "not even a look at the cluster")
@@ -5465,13 +5963,14 @@ class BrakeHomelab(unittest.TestCase):
         self.assertEqual((rec["exit"], rec["ran"]), (0, True))
         self.assertGreater(rec["brake_wait_s"], 0.5)
 
+    @pruned
     def test_a_pause_longer_than_wait_does_not_use_up_the_jobs_wait(self):
         # --wait 3, the pause holds for 5 s, and the pod still needs a second look to be running: without the pause time added to --wait the job
         # would make its pod and then fail "pod did not start within 3s" the moment the pause lifts.
         folder = self.brake(lag="2026-11-22T10:00:00.000Z the inbox is late")
         proc = self.start("--wait", "3", "--", "sh", "-c", "echo ran-after-a-long-pause", env={**self.env(), "FAKE_POD": "slow"})
         seen = self.read_until(proc, "paused: ")
-        time.sleep(5)
+        self.clock.advance(5)
         self.assertIsNone(proc.poll())
         (folder / "lag").unlink()
         out, _ = proc.communicate(timeout=60)
@@ -5483,6 +5982,7 @@ class BrakeHomelab(unittest.TestCase):
         self.assertEqual((rec["exit"], rec["ran"]), (0, True))
         self.assertGreater(rec["brake_wait_s"], 4.5)
 
+    @pruned
     def test_every_reason_is_named_on_one_line_and_the_job_waits_for_the_last_to_go(self):
         folder = self.brake(lag="2026-11-22T10:00:00Z the inbox is late", cpu="2026-11-22T10:00:01Z the host is at 95 percent cpu")
         proc = self.start("--", "true", env=self.env())
@@ -5490,7 +5990,7 @@ class BrakeHomelab(unittest.TestCase):
         line = next(l for l in seen.splitlines() if "paused: " in l)
         self.assertIn("cpu: the host is at 95 percent cpu; lag: the inbox is late", line)
         (folder / "lag").unlink()
-        time.sleep(1)
+        self.clock.advance(1)
         self.assertIsNone(proc.poll(), "one reason left: still paused")
         self.assertEqual(self.creates(), 0)
         (folder / "cpu").unlink()
@@ -5498,6 +5998,7 @@ class BrakeHomelab(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, seen + out)
         self.assertEqual(self.creates(), 1)
 
+    @pruned
     def test_a_reason_no_one_has_heard_of_holds_the_job_and_a_new_reason_is_named_again(self):
         folder = self.brake(**{"something-new": "2026-11-22T10:00:00Z a trigger kgate has never seen"})
         proc = self.start("--", "true", env=self.env())
@@ -5509,6 +6010,7 @@ class BrakeHomelab(unittest.TestCase):
         out, _ = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 0, seen + out)
 
+    @pruned
     def test_an_empty_or_missing_folder_does_not_hold_the_job(self):
         self.assertEqual(self.kgate("--", "true", env=self.env()).returncode, 0)   # no folder
         self.brake()
@@ -5556,6 +6058,7 @@ class BrakeHomelab(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"HOME": str(self.home), "COORDINATOR_STATE_DIR": str(self.tmp / "set")}):
                     self.assertEqual(module.brake_dir(), str(self.tmp / "set" / "brake"), "an explicit folder wins on both profiles")
 
+    @pruned
     def test_a_stop_while_paused_ends_the_job_with_no_pod(self):
         self.brake(lag="2026-11-22T10:00:00Z held")
         proc = self.start("--", "true", env=self.env())
@@ -5566,28 +6069,26 @@ class BrakeHomelab(unittest.TestCase):
         self.assertEqual(self.creates(), 0)
 
 
-class BrakeRerun(unittest.TestCase):
+class BrakeRerun(OnThreads, unittest.TestCase):
     """The rerun of an evicted pod (`<id>-r2`) makes a pod, so it waits for the coordinator's pause like the first one."""
-    for _name in ("kgate", "records", "calls", "op_env", "launcher", "setUp", "write_cluster", "profile", "run_kgate", "kcalls", "pods_created"):
+    for _name in ("records", "calls", "op_env", "launcher", "write_cluster", "profile", "run_kgate", "kcalls", "pods_created"):
         locals()[_name] = getattr(KubectlBlack, _name)
+    base_setUp = KubectlBlack.setUp
     kgate_popen = Black.kgate_popen
     read_until = BrakeHomelab.read_until
-    start = BrakeHomelab.start
 
+    @pruned
     def test_an_evicted_pod_is_not_rerun_while_the_pause_is_on_and_is_rerun_when_it_lifts(self):
         folder = self.tmp / "coordinator" / "brake"
         env = {**self.cmd_env, "FAKE_LOST": "1:event", "FAKE_LOST_DELAY": "4", "COORDINATOR_STATE_DIR": str(self.tmp / "coordinator"), "KGATE_BRAKE_POLL_S": "0.2"}
         proc = self.start("--", "sh", "-c", "echo ran-attempt", host="", env=env)
-        for _ in range(100):   # the first pod is made before the pause starts
-            if self.pods_created():
-                break
-            time.sleep(0.1)
+        self.clock.wait_for(self.pods_created, "the first pod")   # it is made before the pause starts
         self.assertEqual(len(self.pods_created()), 1)
         folder.mkdir(parents=True)
         (folder / "lag").write_text("2026-11-22T10:00:00Z the inbox is late\n")
         seen = self.read_until(proc, "paused: ")   # the pod is evicted 4 s in; the rerun then stops at the pause
         self.assertIn("lag: the inbox is late", seen)
-        time.sleep(1)
+        self.clock.advance(1)
         self.assertIsNone(proc.poll())
         self.assertEqual(len(self.pods_created()), 1, "no second pod while the pause is on")
         (folder / "lag").unlink()
@@ -5598,6 +6099,7 @@ class BrakeRerun(unittest.TestCase):
         self.assertEqual((rec["attempts"], rec["exit"]), (2, 0))
         self.assertGreater(rec["brake_wait_s"], 0.5)
 
+    @pruned
     def test_a_pause_before_the_first_pod_and_another_before_the_rerun_add_up_and_neither_uses_up_wait(self):
         # --wait 6: the first pause (2 s) and the eviction (4 s into the pod) already take the job to 6 s, and the second pause (2 s) to 8 s. The rerun is still
         # allowed because the 4 s of pause are added to --wait, and brake_wait_s is the sum of the two waits, not the last one.
@@ -5607,17 +6109,14 @@ class BrakeRerun(unittest.TestCase):
         env = {**self.cmd_env, "FAKE_LOST": "1:event", "FAKE_LOST_DELAY": "4", "COORDINATOR_STATE_DIR": str(self.tmp / "coordinator"), "KGATE_BRAKE_POLL_S": "0.2"}
         proc = self.start("--wait", "6", "--", "sh", "-c", "echo ran-attempt", host="", env=env)
         seen = self.read_until(proc, "paused: ")
-        time.sleep(2)
+        self.clock.advance(2)
         (folder / "lag").unlink()
         seen += self.read_until(proc, "the pause lifted after")
-        for _ in range(100):
-            if self.pods_created():
-                break
-            time.sleep(0.1)
+        self.clock.wait_for(self.pods_created, "the first pod")
         self.assertEqual(len(self.pods_created()), 1)
         (folder / "lag").write_text("2026-11-22T10:00:10Z the inbox is late again\n")
         seen += self.read_until(proc, "paused: ")   # the pod is evicted 4 s in; the rerun then stops at the second pause
-        time.sleep(2)
+        self.clock.advance(2)
         (folder / "lag").unlink()
         out, _ = proc.communicate(timeout=60)
         seen += out
@@ -5636,14 +6135,20 @@ QUEUE_LAUNCH = ("import importlib.machinery, importlib.util, sys\n"
                 "sys.exit(K.main(sys.argv[2:]))\n")
 
 
-class QueueHomelab(unittest.TestCase):
+class QueueHomelab(OnThreads, unittest.TestCase):
     """The job profile asks 2 cpu, 1Gi and the default 4Gi of disk. A pod that waits for room and asks no more than that, and is at least as urgent, means the
     cluster has no room for this job either, so the job queues instead of creating a pod that would sit Unschedulable until --sched-wait gives 75."""
-    for _name in ("kgate", "kgate_popen", "records", "calls", "op_env", "profile", "setUp"):
+    for _name in ("kgate_popen", "records", "calls", "op_env", "profile"):
         locals()[_name] = getattr(Black, _name)
+    REAL = {"test_two_clients_started_together_create_one_pod_while_the_cluster_is_full",   # a race between processes
+            "test_a_job_that_is_stopped_while_queued_ends_143_creates_no_pod_and_leaves_no_ticket",   # a signal
+            "test_the_entry_and_ticket_of_a_client_killed_in_a_pid_namespace_that_is_gone_are_ended_by_the_next_job"}   # SIGKILL
+
+    def stub_text(self):
+        return QUEUE_LAUNCH % getattr(self, "quiet", 0)
 
     def launcher(self):
-        return stub_launcher(self.tmp, "queue_launch.py", QUEUE_LAUNCH % getattr(self, "quiet", 0))
+        return stub_launcher(self.tmp, "queue_launch.py", self.stub_text())
 
     def waiting(self, name="other", cpu="2", memory="1Gi", disk="4Gi", cls="kgate", pin=None, message="0/7 nodes are available: 7 Insufficient cpu."):
         required = [{"key": "kubernetes.io/hostname", "operator": "In", "values": [pin]}] if pin else [{"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]}]
@@ -5669,16 +6174,12 @@ class QueueHomelab(unittest.TestCase):
         self.assertIn(text, seen)
         return seen
 
-    def start(self, *args, env=None):
-        proc = self.kgate_popen(*args, env=env)
-        self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))
-        return proc
-
+    @pruned
     def test_a_job_submitted_to_a_full_cluster_waits_then_runs_and_does_not_exit_75(self):
         env = self.full(self.waiting())
         proc = self.start("--", "sh", "-c", "echo ran-after-the-queue", env=env)
         seen = self.read_until(proc, "queued: ")
-        time.sleep(1)
+        self.clock.advance(1)
         self.assertEqual(self.creates(), 0, "no pod while the cluster is full")
         self.assertIsNone(proc.poll())
         (self.tmp / "pods.json").unlink()   # room appears
@@ -5693,12 +6194,14 @@ class QueueHomelab(unittest.TestCase):
         self.assertEqual((rec["exit"], rec["ran"]), (0, True))
         self.assertGreater(rec["queue_wait_s"], 0.5)
 
+    @pruned
     def test_a_job_with_no_waiting_pod_creates_its_pod_at_once_and_is_not_queued(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertNotIn("queued", done.stdout)
         self.assertNotIn("queue_wait_s", self.records()[-1])
 
+    @pruned
     def test_the_queue_counts_against_wait_and_ends_as_69_unschedulable_with_no_pod(self):
         done = self.kgate("--wait", "2", "--", "true", env=self.full(self.waiting()))
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -5706,17 +6209,20 @@ class QueueHomelab(unittest.TestCase):
         self.assertTrue(rec["reason"].startswith("pod did not start within 2s: Unschedulable (queued, the cluster is full"), rec["reason"])
         self.assertEqual((self.creates(), rec["ran"]), (0, False))
 
+    @pruned
     def test_a_waiting_pod_that_asks_more_does_not_hold_the_job_back(self):
         for pod in (self.waiting(cpu="6"), self.waiting(memory="3Gi"), self.waiting(disk="20Gi")):
             done = self.kgate("--", "true", env=self.full(pod))
             self.assertEqual(done.returncode, 0, done.stdout)
             self.assertNotIn("queued", done.stdout)
 
+    @pruned
     def test_a_waiting_pod_that_is_not_out_of_room_does_not_hold_the_job_back(self):
         done = self.kgate("--", "true", env=self.full(self.waiting(message="0/7 nodes are available: 7 node(s) didn't match Pod's node affinity/selector.")))
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertNotIn("queued", done.stdout)
 
+    @pruned
     def test_a_pod_pinned_to_one_node_holds_back_only_a_job_pinned_to_that_node(self):
         pinned = self.full(self.waiting(pin="cartwmic-g14-wsl"))
         free = self.kgate("--", "true", env=pinned)
@@ -5730,12 +6236,14 @@ class QueueHomelab(unittest.TestCase):
         unpinned_waits = self.kgate("--wait", "1", "--node", "ubuntu-server-k8s-agent-1", "--", "true", env=self.full(self.waiting()))   # nothing fits anywhere, so nothing fits there
         self.assertIn("queued: ", unpinned_waits.stdout)
 
+    @pruned
     def test_an_unpinned_waiting_pod_does_not_hold_back_a_job_pinned_to_the_g14(self):
         # an unpinned pod cannot use the G14 (PINNED_ONLY_NODES), so its wait says nothing about the G14 job
         done = self.kgate("--wait", "1", "--node", "cartwmic-g14-wsl", "--", "true", env=self.full(self.waiting()))
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertNotIn("queued", done.stdout)
 
+    @pruned
     def test_the_main_run_is_not_held_back_by_a_waiting_pr_gate_but_a_pr_gate_is_held_by_the_main_run(self):
         main = self.kgate("--", "true", env={**self.full(self.waiting(cls="kgate")), "KGATE_PRIORITY_CLASS": "kgate-main"})
         self.assertEqual(main.returncode, 0, main.stdout)
@@ -5746,6 +6254,7 @@ class QueueHomelab(unittest.TestCase):
         self.assertIn("queued: ", gate.stdout)
         self.assertEqual(self.creates(), 2)
 
+    @pruned
     def test_two_clients_started_together_create_one_pod_while_the_cluster_is_full(self):
         env = {"FAKE_PODS": str(self.tmp / "pods.json"), "FAKE_CREATE_PENDING": "1", "FAKE_POD": "pending"}   # the first pod made fills the cluster
         first = self.start("--wait", "6", "--", "true", env=env)
@@ -5757,6 +6266,7 @@ class QueueHomelab(unittest.TestCase):
         self.assertEqual(len(queued), 1, out1 + out2)
         self.assertEqual(sorted((first.returncode, second.returncode)), [69, 69])
 
+    @pruned
     def test_a_job_that_is_stopped_while_queued_ends_143_creates_no_pod_and_leaves_no_ticket(self):
         proc = self.start("--", "true", env=self.full(self.waiting()))
         self.read_until(proc, "queued: ")
@@ -5766,6 +6276,7 @@ class QueueHomelab(unittest.TestCase):
         self.assertEqual(self.creates(), 0)
         self.assertEqual(list((self.state / "kgate" / "queue").glob("kgate-*.json")), [])
 
+    @pruned
     def test_a_job_that_cannot_read_the_waiting_pods_creates_its_pod(self):
         done = self.kgate("--", "true", env={"FAKE_PODS_FAIL": "1"})
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -5780,6 +6291,7 @@ class QueueHomelab(unittest.TestCase):
                                                          "shape": {"cpu": 2.0, "mem": float(1 << 30), "disk": float(4 << 30), "pin": None, "priority": priority}}))
         return queue / (name + ".json")
 
+    @pruned
     def test_an_older_live_ticket_that_asks_no_more_holds_the_job_back_until_it_goes(self):
         holder = subprocess.Popen(["sleep", "60"])
         self.addCleanup(lambda: (holder.kill(), holder.wait()))
@@ -5792,6 +6304,7 @@ class QueueHomelab(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, out)
         self.assertEqual(self.creates(), 1)
 
+    @pruned
     def test_a_lower_priority_ticket_does_not_hold_back_the_main_run_and_a_dead_one_holds_nobody(self):
         holder = subprocess.Popen(["sleep", "60"])
         self.addCleanup(lambda: (holder.kill(), holder.wait()))
@@ -5810,24 +6323,26 @@ class QueueHomelab(unittest.TestCase):
         self.assertFalse(ghost.exists(), "a dead client's ticket is removed")
 
 
+    @pruned
     def test_a_ticket_past_its_clients_wait_is_cleared_even_when_the_client_looks_alive(self):
         # another pid namespace (the pid cannot be checked) or a stopped client: its ticket must not hold later jobs until their --wait ends
         queue = self.state / "kgate" / "queue"
         holder = subprocess.Popen(["sleep", "60"])
         self.addCleanup(lambda: (holder.kill(), holder.wait()))
         foreign = self.ticket("kgate-1-1", 4194000)
-        foreign.write_text(json.dumps({**json.loads(foreign.read_text()), "pidns": "pid:[4026539999]", "deadline": time.time() - 1000}))
+        foreign.write_text(json.dumps({**json.loads(foreign.read_text()), "pidns": "pid:[4026539999]", "deadline": self.clock.time() - 1000}))
         stopped = self.ticket("kgate-2-2", holder.pid)
-        stopped.write_text(json.dumps({**json.loads(stopped.read_text()), "deadline": time.time() - 1000}))
+        stopped.write_text(json.dumps({**json.loads(stopped.read_text()), "deadline": self.clock.time() - 1000}))
         done = self.kgate("--", "true", env={"KGATE_PRIORITY_CLASS": "kgate-first"})
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertNotIn("queued", done.stdout)
         self.assertEqual((self.creates(), foreign.exists(), stopped.exists()), (1, False, False))
         self.assertEqual(list(queue.glob("kgate-*.json")), [])
 
+    @pruned
     def test_a_foreign_ticket_still_inside_its_wait_holds_the_job_back_and_never_longer_than_that_wait(self):
         foreign = self.ticket("kgate-1-1", 4194000)
-        foreign.write_text(json.dumps({**json.loads(foreign.read_text()), "pidns": "pid:[4026539999]", "deadline": time.time() + 1.5 - K.QUEUE_STALE_S}))
+        foreign.write_text(json.dumps({**json.loads(foreign.read_text()), "pidns": "pid:[4026539999]", "deadline": self.clock.time() + 1.5 - K.QUEUE_STALE_S}))
         done = self.kgate("--wait", "30", "--", "true")   # the grace is added to the deadline: the ticket is stale in 1.5 s
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual((self.creates(), foreign.exists()), (1, False))
@@ -5860,6 +6375,7 @@ class QueueHomelab(unittest.TestCase):
         self.assertEqual(list((self.state / "kgate" / "queue").glob("kgate-*.json")), [])
         self.assertEqual(list((self.state / "kgate" / "active").glob("kgate-*.json")), [])
 
+    @pruned
     def test_the_entry_and_ticket_of_a_client_still_running_in_another_pid_namespace_are_left_alone(self):
         proc, alive = self.queued_client_seen_from_another_namespace()
         done = self.kgate("--wait", "2", "--", "true")
@@ -5876,8 +6392,9 @@ class QueueHomelab(unittest.TestCase):
         self.read_until(proc, "queued: ")
         (path,) = (self.state / "kgate" / "queue").glob("kgate-*.json")
         deadline = json.loads(path.read_text())["deadline"]
-        self.assertTrue(time.time() + 80 < deadline < time.time() + 101, deadline)
+        self.assertTrue(self.clock.time() + 80 < deadline < self.clock.time() + 101, deadline)
 
+    @pruned
     def test_jobs_started_together_on_a_cluster_with_room_do_not_report_a_queue(self):
         # a job that only waits for a neighbour's placement is not reported (the real quiet time), and polls the local queue every 0.1 s here, 0.3 s in the client, not every 3 s
         self.quiet = K.QUEUE_QUIET_S
@@ -5890,6 +6407,7 @@ class QueueHomelab(unittest.TestCase):
         self.assertEqual(self.creates(), 3)
         self.assertTrue(all("queue_wait_s" not in r for r in self.records()), self.records())
 
+    @pruned
     def test_a_wait_on_a_neighbour_that_lasts_is_reported_after_the_quiet_time(self):
         holder = subprocess.Popen(["sleep", "60"])
         self.addCleanup(lambda: (holder.kill(), holder.wait()))
@@ -5917,16 +6435,30 @@ RACE_HOOK = ("import fcntl, os, shutil\n"
              "sys.exit(")
 
 
-class QuotaHomelab(unittest.TestCase):
+class QuotaHomelab(OnThreads, unittest.TestCase):
     """The homelab's namespace can carry a ResourceQuota. A create it refuses is waited out in the local queue, with the flock let go while the job sleeps, so a job
     that fits is not held up by one that does not. The fake cluster's quota is requests.cpu 12 (FAKE_QUOTA_CPU); <fake>/quota-full says how much other jobs use."""
-    for _name in ("kgate", "kgate_popen", "records", "calls", "op_env", "profile", "setUp"):
+    for _name in ("kgate_popen", "records", "calls", "op_env", "profile"):
         locals()[_name] = getattr(Black, _name)
-    for _name in ("read_until", "start"):
+    for _name in ("read_until",):
         locals()[_name] = getattr(QueueHomelab, _name)
 
+    REAL = {"test_a_large_job_is_not_starved_by_a_stream_of_small_jobs_that_fit",
+            "test_a_job_ordered_ahead_is_placed_while_another_sleeps_for_quota",
+            "test_a_job_ahead_refused_by_the_quota_after_the_first_look_is_still_waited_behind",
+            "test_a_dead_clients_quota_ticket_does_not_block_the_queue",
+            "test_a_job_stopped_while_it_waits_for_quota_ends_143_and_leaves_nothing"}
+
+    def stub_text(self):
+        text = (QUOTA_LAUNCH % 0).replace("@DELAYS@", "%s, %s" % getattr(self, "delays", (0.2, 0.4)))
+        polls = getattr(self, "polls", None)   # (the look at the cluster, the look at the local queue): a test that waits a long stretch of the virtual clock sets longer ones, as each look costs CPU
+        if polls:
+            assert "K.QUEUE_POLL_S, K.QUEUE_LOCAL_POLL_S = 0.2, 0.1\n" in text
+            text = text.replace("K.QUEUE_POLL_S, K.QUEUE_LOCAL_POLL_S = 0.2, 0.1\n", "K.QUEUE_POLL_S, K.QUEUE_LOCAL_POLL_S = %s, %s\n" % polls)
+        return text
+
     def launcher(self):
-        return stub_launcher(self.tmp, "quota_launch.py", (QUOTA_LAUNCH % 0).replace("@DELAYS@", "%s, %s" % getattr(self, "delays", (0.2, 0.4))).replace("sys.exit(", RACE_HOOK))
+        return stub_launcher(self.tmp, "quota_launch.py", self.stub_text().replace("sys.exit(", RACE_HOOK))
 
     def full(self, used, limit=12):
         (self.fake / "quota-full").write_text(str(used))
@@ -5949,12 +6481,13 @@ class QuotaHomelab(unittest.TestCase):
         """Wait for the fake cluster to have refused `refusals` creates and for the Secrets of the last to be gone. Between a refused create and the delete that follows it the
         Secrets are there, so a look at a fixed time can land inside that gap; what the job guarantees is that they are gone before its next try (the fake refuses a Secret that
         is still there). A client that leaves them is refused AlreadyExists, but the fake also refuses the pod for quota, so it keeps retrying and the 30 s limit here is what fails it; one that never retries never gets here."""
-        t_end = time.time() + 30
+        t_end = self.clock.time() + 30
         while self.refused_creates() < refusals or self.secrets():
             self.assertIsNone(proc.poll(), "the job ended while the quota still refused it")
-            self.assertLess(time.time(), t_end, "after %d refused creates the Secrets were still there: %s" % (self.refused_creates(), self.secrets()))
-            time.sleep(0.02)
+            self.assertLess(self.clock.time(), t_end, "after %d refused creates the Secrets were still there: %s" % (self.refused_creates(), self.secrets()))
+            self.clock.advance(0.02)
 
+    @pruned
     def test_a_job_the_quota_refuses_waits_in_the_queue_then_runs(self):
         env = self.full(used=12)
         proc = self.start("--cpu", "4", "--", "sh", "-c", "echo ran-after-the-quota", env=env)
@@ -5990,6 +6523,7 @@ class QuotaHomelab(unittest.TestCase):
                     asked[item["metadata"]["name"]] = int(item["spec"]["containers"][0]["resources"]["requests"]["cpu"])
         return [asked[c["created"]] for c in self.calls() if "created" in c]
 
+    @pruned
     def test_a_job_ordered_ahead_is_placed_while_another_sleeps_for_quota(self):
         self.delays = (60, 60)   # the first job sleeps a minute between its tries: holding the flock that long would stop the job ahead of it from being placed
         env = self.full(used=4)   # 8 of the 12 are free: the first job asks 12
@@ -6005,6 +6539,7 @@ class QuotaHomelab(unittest.TestCase):
         first.communicate(timeout=30)
         self.assertIn("queued: waiting for quota", said)
 
+    @pruned
     def test_a_job_the_quota_refused_keeps_its_place_and_runs_before_later_jobs_that_fit(self):
         # 4 of the 12 CPU are in use elsewhere. The large job (12) is refused; three small jobs (4) arrive after it and would each fit. They wait behind it.
         env = {**self.full(used=4), "FAKE_QUOTA_HOLD": "1"}
@@ -6022,24 +6557,46 @@ class QuotaHomelab(unittest.TestCase):
         self.assertEqual(sorted(self.created_cpus()), [4, 4, 4, 12])
 
     def test_a_large_job_is_not_starved_by_a_stream_of_small_jobs_that_fit(self):
-        # quota 12 CPU. One small job (4) is running. The large job (12) is refused, and small jobs keep arriving every 0.5 s, each running 1.5 s, so the quota is never
-        # empty for the large job to take it. Without a place in line it waits out its whole --wait (69) while the small ones run.
+        # quota 12 CPU. One small job (4) is running. The large job (12) is refused, and small jobs keep arriving, each of which would fit, so the quota is never
+        # empty for the large job to take it. Without a place in line the large job waits out its whole --wait while the small ones run.
+        # The small jobs run until the test lets them go (a line on a fifo), so the order does not depend on how fast a client starts: the first goes once the large
+        # job is queued and the others are all waiting; the rest go once the large job has run.
+        gates = []
+        for name in ("first", "rest"):
+            gate = self.tmp / ("gate-" + name)
+            os.mkfifo(gate)
+            fd = os.open(gate, os.O_RDWR)   # held open here, so a line written before the job reads it is kept
+            self.addCleanup(lambda fd=fd: (os.write(fd, b"\n" * 20), os.close(fd)))   # a failed test lets every small job go
+            gates.append((gate, fd))
+        (first_gate, first_fd), (rest_gate, rest_fd) = gates
         env = {**self.full(used=0), "FAKE_QUOTA_HOLD": "1"}
-        job = ("--wait", "60", "--cpu", "4", "--", "sh", "-c", "sleep 1.5; echo small-ran")
-        stream = [self.start(*job, env=env)]
+
+        def small(gate):
+            return self.start("--wait", "300", "--cpu", "4", "--", "sh", "-c", "read hold < %s; echo small-ran" % gate, env=env)   # --wait only ends a job that hangs
+
+        stream = [small(first_gate)]
         self.read_until(stream[0], "pod running")
-        large = self.start("--wait", "5", "--cpu", "12", "--", "sh", "-c", "echo large-ran", env=env)
+        large = self.start("--wait", "300", "--cpu", "12", "--", "sh", "-c", "echo large-ran", env=env)   # --wait only ends a job that hangs: a starved large job is seen below, when a small job is placed ahead of it
         self.read_until(large, "queued: waiting for quota")
         for _ in range(12):
-            time.sleep(0.5)
-            stream.append(self.start(*job, env=env))
+            stream.append(small(rest_gate))
+        for p in stream[1:]:   # each later small job says it is queued, or (if it was placed ahead of the large job) that its pod is running: one line or the other always comes
+            said = ""
+            for line in p.stdout:
+                said += line
+                if "queued: behind" in line or "pod running" in line:
+                    break
+            self.assertIn("queued: behind", said, "a small job that fit was placed ahead of the large one")
+        os.write(first_fd, b"\n")
         large_out, _ = large.communicate(timeout=60)
+        os.write(rest_fd, b"\n" * 12)
         outs = [p.communicate(timeout=90)[0] for p in stream]
         self.assertEqual(large.returncode, 0, "the large job timed out while %d small jobs ran:\n%s" % (sum("small-ran" in o for o in outs), large_out))
         self.assertIn("large-ran", large_out)
         self.assertEqual([p.returncode for p in stream], [0] * 13, "".join(outs))
         self.assertEqual(self.created_cpus()[:2], [4, 12], "after the small job that was already running, the large job's pod is the next one the cluster accepted")
 
+    @pruned
     def test_a_small_job_does_not_wait_behind_a_job_the_quota_has_not_refused(self):
         # no refusal, no mark: a large job ahead that has not been refused yet is not a reason to wait (the older rule: only a job that asks no more holds one back)
         holder = subprocess.Popen(["sleep", "60"])
@@ -6053,6 +6610,7 @@ class QuotaHomelab(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertNotIn("queued", done.stdout)
 
+    @pruned
     def test_a_job_ahead_refused_by_the_quota_after_the_first_look_is_still_waited_behind(self):
         # The job looks at the queue (nothing ahead), then asks for the flock. In between, a job ordered before it is refused by the quota and marks its ticket. The look
         # under the flock must see that ticket: the cluster shows no waiting pod (cluster_full is None), so without the second look the job would create its pod ahead of it.
@@ -6064,7 +6622,7 @@ class QuotaHomelab(unittest.TestCase):
                                     "shape": {"cpu": 12.0, "mem": float(1 << 30), "disk": float(4 << 30), "pin": None, "priority": -100}}))   # asks more than this job: only its mark holds this job back
         proc = self.start("--wait", "60", "--cpu", "4", "--", "sh", "-c", "echo ran-after-it", env={**self.full(used=4), "FAKE_RACE_TICKET": str(race)})
         seen = self.read_until(proc, "queued: behind kgate-1-1, which the quota refused and was first")
-        time.sleep(1)
+        # The line above is what the look under the flock says when it sees the mark: a client without that look makes its pod and never says it. No pod, and still running.
         self.assertEqual((self.created(), proc.poll()), (0, None), "no pod is made ahead of the job the quota refused")
         (self.state / "kgate" / "queue" / "kgate-1-1.json").unlink()   # the job ahead gives up its place
         out, _ = proc.communicate(timeout=60)
@@ -6072,6 +6630,7 @@ class QuotaHomelab(unittest.TestCase):
         self.assertIn("ran-after-it", out)
         self.assertEqual(self.created(), 1)
 
+    @pruned
     def test_a_dead_clients_quota_ticket_does_not_block_the_queue(self):
         env = self.full(used=4)
         large, ticket, _ = self.refused_job(env)
@@ -6083,6 +6642,7 @@ class QuotaHomelab(unittest.TestCase):
         self.assertIn("small-ran", done.stdout)
         self.assertFalse(ticket.exists(), "the dead client's ticket is cleared")
 
+    @pruned
     def test_a_job_that_gives_up_leaves_its_place(self):
         env = self.full(used=4)
         done = self.kgate("--wait", "2", "--cpu", "12", "--", "true", env=env)
@@ -6102,25 +6662,30 @@ class QuotaHomelab(unittest.TestCase):
     def hold(self):
         return {**self.full(used=12), "FAKE_QUOTA_NAME": "kgate-hold"}
 
+    @pruned
     def test_a_cluster_hold_longer_than_wait_is_waited_out_not_counted_against_it(self):
         proc = self.start("--wait", "3", "--cpu", "4", "--", "sh", "-c", "echo ran-after-the-hold", env=self.hold())
         seen = self.read_until(proc, "a cluster hold: not counted against --wait")
-        time.sleep(5)   # past --wait 3
+        (path,) = (self.state / "kgate" / "queue").glob("kgate-*.json")
+        before = json.loads(path.read_text())["deadline"]   # --wait 3 from the start, plus what the hold has taken so far
+        self.clock.advance(5)   # past --wait 3
+        self.clock.wait_for(lambda: proc.poll() is not None or json.loads(path.read_text())["deadline"] > before, "the ticket's deadline to move with the hold")
         self.assertIsNone(proc.poll(), "the hold does not end the job at --wait")
         (path,) = (self.state / "kgate" / "queue").glob("kgate-*.json")
         ticket = json.loads(path.read_text())
-        self.assertGreater(ticket["deadline"], time.time() - 1, "the ticket's deadline moves with the hold; a later client would otherwise forget it as stale")
+        self.assertGreater(ticket["deadline"], before, "the ticket's deadline moves with the hold; a later client would otherwise forget it as stale")
         self.room()
         out, _ = proc.communicate(timeout=60)
         seen += out
         self.assertEqual(proc.returncode, 0, seen)
         self.assertIn("ran-after-the-hold", seen)
 
+    @pruned
     def test_a_held_job_still_has_its_wait_for_a_pod_that_takes_several_polls(self):
         env = {**self.hold(), "FAKE_POD": "slow", "FAKE_READY_AFTER": "2"}   # the pod needs three reads, as a real pod does (ContainerCreating, image pull)
         proc = self.start("--wait", "3", "--cpu", "4", "--", "sh", "-c", "echo ran-after-the-hold", env=env)
         seen = self.read_until(proc, "a cluster hold: not counted against --wait")
-        time.sleep(5)   # past --wait 3
+        self.clock.advance(5)   # past --wait 3
         self.room()
         out, _ = proc.communicate(timeout=60)
         seen += out
@@ -6129,12 +6694,14 @@ class QuotaHomelab(unittest.TestCase):
         self.assertGreaterEqual(self.records()[-1]["hold_wait_s"], 5)
 
     def test_a_job_behind_a_held_job_does_not_run_out_its_wait_either(self):
+        self.clock.stuck_s = None   # the clock moves only when every client and this test are waiting: a slow look at the queue on a busy host cannot spend the second job's --wait
+        self.polls, self.delays = (0.2, 1), (0.2, 4)   # 30 s of the virtual clock go by below: at the shortened looks (0.1 s, 0.4 s) that is 375 looks and 1.4 s of CPU, at these 40 and 0.4 s
         env = self.hold()
-        first = self.start("--wait", "3", "--cpu", "4", "--", "sh", "-c", "echo first-ran", env=env)
+        first = self.start("--wait", "20", "--cpu", "4", "--", "sh", "-c", "echo first-ran", env=env)
         seen_first = self.read_until(first, "a cluster hold: not counted against --wait")
-        second = self.start("--wait", "3", "--cpu", "1", "--", "sh", "-c", "echo second-ran", env=env)
+        second = self.start("--wait", "20", "--cpu", "1", "--", "sh", "-c", "echo second-ran", env=env)
         seen_second = self.read_until(second, "queued: behind ")
-        time.sleep(5)   # past --wait 3, for both
+        self.clock.advance(30)   # past --wait 20, for both: the clock is virtual, and a --wait this long is more than any real stall of a busy host
         self.assertIsNone(first.poll())
         self.assertIsNone(second.poll(), "the job ordered after a held job keeps waiting")
         self.room()
@@ -6144,8 +6711,9 @@ class QuotaHomelab(unittest.TestCase):
         self.assertIn("first-ran", seen_first + out1)
         self.assertIn("second-ran", seen_second + out2)
         for rec in self.records():
-            self.assertGreaterEqual(rec["hold_wait_s"], 5, rec)   # the held job, and the one queued behind it
+            self.assertGreaterEqual(rec["hold_wait_s"], 30, rec)   # the held job, and the one queued behind it
 
+    @pruned
     def test_a_request_above_the_quotas_own_limit_fails_at_once(self):
         done = self.kgate("--wait", "600", "--cpu", "16", "--", "true", env={"FAKE_QUOTA_CPU": "12"})
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -6154,6 +6722,7 @@ class QuotaHomelab(unittest.TestCase):
         self.assertNotIn("queued", done.stdout)
         self.assertEqual((self.created(), rec["ran"], rec["cleanup"], self.secrets()), (0, False, True, []))
 
+    @pruned
     def test_a_quota_that_never_frees_ends_at_the_deadline_with_the_message(self):
         done = self.kgate("--wait", "3", "--cpu", "4", "--", "true", env=self.full(used=12))
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -6162,6 +6731,7 @@ class QuotaHomelab(unittest.TestCase):
         self.assertIn("quota_wait_s", rec)
         self.assertEqual((self.created(), rec["ran"], rec["cleanup"], self.secrets()), (0, False, True, []))
 
+    @pruned
     def test_the_quota_wait_is_never_longer_than_the_queue_wait_it_is_counted_in(self):
         # The pod's Secrets are deleted after the refusal. That delete takes 2 s here; the quota's clock starts at the refusal, so the queue's must too: quota_wait_s is
         # counted inside queue_wait_s (docs/kgate.md, "Record").
@@ -6171,6 +6741,7 @@ class QuotaHomelab(unittest.TestCase):
         self.assertGreater(rec["quota_wait_s"], 2, rec)   # the delete's 2 s are part of the wait for quota
         self.assertLessEqual(rec["quota_wait_s"], rec["queue_wait_s"], rec)
 
+    @pruned
     def test_any_other_refusal_stays_fatal_even_when_it_says_exceeded_quota(self):
         for text in ("Error from server (Forbidden): pods is forbidden: violates PodSecurity",
                      "error: the webhook said exceeded quota: please stop"):
@@ -6179,6 +6750,7 @@ class QuotaHomelab(unittest.TestCase):
             self.assertEqual(self.records()[-1]["reason"], "could not create the pod: " + text)
             self.assertNotIn("queued", done.stdout)
 
+    @pruned
     def test_a_job_stopped_while_it_waits_for_quota_ends_143_and_leaves_nothing(self):
         proc = self.start("--cpu", "4", "--", "true", env=self.full(used=12))
         self.read_until(proc, "queued: waiting for quota")
@@ -6195,7 +6767,7 @@ class PodLostReason(unittest.TestCase):
         locals()[_name] = getattr(Black, _name)
 
     def test_a_pod_lost_by_the_oom_killer_says_so(self):
-        done = self.kgate("--", "sh", "-c", "echo started; sleep 1", env={"FAKE_DIE": "1", "FAKE_OOM_KILLS": "1"})
+        done = self.kgate("--", "sh", "-c", "echo started; sleep infinity", env={"FAKE_DIE": "1", "FAKE_OOM_KILLS": "1"})
         self.assertEqual(done.returncode, 69, done.stdout)
         rec = self.records()[-1]
         self.assertTrue(rec["reason"].startswith("lost the pod before CMD finished (kubectl exit 255); the result is unknown and the job is not rerun; pod end reason: "), rec["reason"])
@@ -6204,13 +6776,15 @@ class PodLostReason(unittest.TestCase):
         self.assertEqual(rec["lost_pod"], rec["reason"].split("pod end reason: ")[1])
         self.assertIn("pod end reason: ", done.stdout)
 
+    @pruned
     def test_a_pod_that_is_gone_says_so_and_names_the_events(self):
-        done = self.kgate("--", "sh", "-c", "echo started; sleep 1", env={"FAKE_DIE": "1", "FAKE_EVICT_EVENT": "-", "FAKE_EVICT_GONE": "1"})
+        done = self.kgate("--", "sh", "-c", "echo started; sleep infinity", env={"FAKE_DIE": "1", "FAKE_EVICT_EVENT": "-", "FAKE_EVICT_GONE": "1"})
         self.assertEqual(done.returncode, 69, done.stdout)
         reason = self.records()[-1]["reason"]
         self.assertIn("pod end reason: the pod is gone (Error from server (NotFound)", reason)
         self.assertIn("event Killing: Stopping container job", reason)
 
+    @pruned
     def test_a_failed_read_of_the_pod_while_waiting_is_retried_and_the_job_runs(self):
         # the API server times out on the first two reads of the pod (the first is the queue's own look after the create), then recovers
         done = self.kgate("--", "true", env={"FAKE_GET_FAIL_FIRST": "2"})
@@ -6220,8 +6794,9 @@ class PodLostReason(unittest.TestCase):
         reads = [c for c in self.calls() if c.get("kubectl", [])[:2] == ["get", "pod"] and "json" in c["kubectl"]]
         self.assertGreaterEqual(len(reads), 3)
 
+    @pruned
     def test_a_lost_pod_with_nothing_wrong_to_read_still_keeps_todays_text_first(self):
-        done = self.kgate("--", "sh", "-c", "echo started; sleep 1", env={"FAKE_DIE": "1"})
+        done = self.kgate("--", "sh", "-c", "echo started; sleep infinity", env={"FAKE_DIE": "1"})
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertTrue(self.records()[-1]["reason"].startswith("lost the pod before CMD finished (kubectl exit 255); the result is unknown and the job is not rerun"))
         self.assertNotIn("oom", self.records()[-1]["reason"].lower())
@@ -6244,15 +6819,26 @@ class LeftBehindProcess:
     def launcher(self):
         return stub_launcher(self.tmp, "orphan_stream_launch.py", ORPHAN_STREAM_LAUNCH)
 
+    # The process CMD leaves behind never ends by itself (`sleep infinity`; the delete of the pod ends it), so a client that waits for the stream to close waits
+    # for ever: no bound on how long a cut takes is asserted, and a client that never cuts is stopped by the hang guard below, which fails the test.
+    CUT = "CMD left a process holding the exec stream; not waiting for it"
+    HANG_GUARD = 120   # real seconds: the cut is END_GRACE_S after the end line, so only a client that does not cut gets here
+
     def run_orphan(self, command):
-        started = time.time()
-        done = self.job("--", "sh", "-c", command)
-        return done, time.time() - started
+        def hung(*_):
+            raise AssertionError("the job is still waiting for the process CMD left behind")
+        before = signal.signal(signal.SIGALRM, hung)
+        signal.alarm(self.HANG_GUARD)   # safety-deadline: the client does not cut the stream
+        try:
+            return self.job("--", "sh", "-c", command)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, before)
 
     def test_a_background_process_holding_stdout_does_not_hold_the_job(self):
-        done, took = self.run_orphan("( sleep 40 ) & echo hi; exit 3")
+        done = self.run_orphan("( sleep infinity ) & echo hi; exit 3")
         self.assertEqual(done.returncode, 3, done.stdout)
-        self.assertLess(took, 25, "the job waited for the process CMD left behind: " + done.stdout)
+        self.assertIn(self.CUT, done.stdout)
         self.assertIn("hi", done.stdout)
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["reason"], rec["ran"]), (3, None, True))
@@ -6260,22 +6846,23 @@ class LeftBehindProcess:
         self.assertTrue(rec["cleanup"])
 
     def test_the_end_and_peak_lines_still_print(self):
-        done, _ = self.run_orphan("( sleep 40 ) & exit 0")
+        done = self.run_orphan("( sleep infinity ) & exit 0")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertRegex(done.stdout, r"kgate\[[^\]]+\]: peak ")
         self.assertRegex(done.stdout, r"kgate\[[^\]]+\]: end \d+ exit 0")
 
     def test_a_leftover_process_that_keeps_writing_after_the_end_line_is_still_cut_off(self):
         # a stream that never goes quiet must not re-arm the grace: the cut is at END_GRACE_S after the end line, not after the last output
-        done, took = self.run_orphan("( while :; do echo noise; sleep 0.1; done ) & echo hi; exit 3")
+        # the noise is paced by a read that times out on a fifo nothing writes to (a pace for the writer, not a wait of the test)
+        noise = "exec 3<> \"$KGATE_OUT/pace\"; while :; do echo noise; read -t 0.1 -u 3 _; done"
+        done = self.run_orphan("mkfifo \"$KGATE_OUT/pace\"; ( exec bash -c '%s' ) & echo hi; exit 3" % noise.replace("'", "'\\''"))
         self.assertEqual(done.returncode, 3, done.stdout)
-        self.assertLess(took, 25, "the job waited for the process CMD left behind: " + done.stdout[-400:])
         self.assertRegex(done.stdout, r"kgate\[[^\]]+\]: end \d+ exit 3")
-        self.assertIn("CMD left a process holding the exec stream; not waiting for it", done.stdout)
+        self.assertIn(self.CUT, done.stdout)
         self.assertIn(self.records()[-1]["id"], (self.fake / "deleted-pods").read_text().split(), "the pod was deleted")
 
     def test_a_command_that_leaves_nothing_behind_does_not_wait(self):
-        done, took = self.run_orphan("exit 4")
+        done = self.run_orphan("exit 4")
         self.assertEqual(done.returncode, 4, done.stdout)
         self.assertNotIn("not waiting", done.stdout)
 
@@ -6286,6 +6873,10 @@ class LeftBehindHomelab(LeftBehindProcess, unittest.TestCase):
 
     def job(self, *args, env=None):
         return self.kgate(*args, env=env)
+    test_a_background_process_holding_stdout_does_not_hold_the_job = pruned(LeftBehindProcess.test_a_background_process_holding_stdout_does_not_hold_the_job)
+    test_a_command_that_leaves_nothing_behind_does_not_wait = pruned(LeftBehindProcess.test_a_command_that_leaves_nothing_behind_does_not_wait)
+    test_a_leftover_process_that_keeps_writing_after_the_end_line_is_still_cut_off = pruned(LeftBehindProcess.test_a_leftover_process_that_keeps_writing_after_the_end_line_is_still_cut_off)
+    test_the_end_and_peak_lines_still_print = pruned(LeftBehindProcess.test_the_end_and_peak_lines_still_print)
 
 
 class LeftBehindKubectl(LeftBehindProcess, unittest.TestCase):
@@ -6296,6 +6887,10 @@ class LeftBehindKubectl(LeftBehindProcess, unittest.TestCase):
 
     def job(self, *args, env=None):
         return self.run_kgate(*args, env=env)
+    test_a_background_process_holding_stdout_does_not_hold_the_job = pruned(LeftBehindProcess.test_a_background_process_holding_stdout_does_not_hold_the_job)
+    test_a_command_that_leaves_nothing_behind_does_not_wait = pruned(LeftBehindProcess.test_a_command_that_leaves_nothing_behind_does_not_wait)
+    test_a_leftover_process_that_keeps_writing_after_the_end_line_is_still_cut_off = pruned(LeftBehindProcess.test_a_leftover_process_that_keeps_writing_after_the_end_line_is_still_cut_off)
+    test_the_end_and_peak_lines_still_print = pruned(LeftBehindProcess.test_the_end_and_peak_lines_still_print)
 
 
 # ---------------------------------------------------------------- an interrupted client deletes its pod, or leaves the entry that finds it (dotfiles#481)
@@ -6329,8 +6924,9 @@ class InterruptDeletesThePod:
 
     def wait_for(self, path, secs=20):
         t_end = time.time() + secs
-        while not path.exists():
-            self.assertLess(time.time(), t_end, "never appeared: %s" % path)
+        while not path.exists():   # safety-deadline: the file never appeared
+            if time.time() > t_end:
+                self.fail("never appeared: %s" % path)
             time.sleep(0.05)
 
     def test_one_stop_while_the_pod_is_pending_deletes_it(self):
@@ -6344,7 +6940,7 @@ class InterruptDeletesThePod:
         self.assertFalse((self.active() / (rec["id"] + ".json")).exists())
 
     def stop_twice(self, first, second):
-        proc, seen = self.pending_client(env={"FAKE_DELETE_SLOW": "30"})
+        proc, seen = self.pending_client(env={"FAKE_DELETE_SLOW": "hang"})
         proc.send_signal(first)
         self.wait_for(self.fake / "delete-started")          # the cleanup's delete is in flight
         os.killpg(proc.pid, second)                          # the stop that signals the whole group: this client and the delete it runs
@@ -6405,7 +7001,7 @@ class InterruptDeletesThePod:
         start, command = K.proc_identity(corpse.pid)
         job_id = "kgate-1700000003-333"
         entry = {"id": job_id, "job": None, "pid": corpse.pid, "start": start, "proc_cmd": command, "cwd": str(self.repo), "argv": ["kgate", "--", "sleep"],
-                 "cmd": "sleep 300", "node": "n", "cluster": self.cluster_name}
+                 "cmd": "sleep infinity", "node": "n", "cluster": self.cluster_name}
         (stale / (job_id + ".json")).write_text(json.dumps(entry))
         corpse.kill()
         corpse.wait()
@@ -6427,6 +7023,11 @@ class InterruptHomelab(InterruptDeletesThePod, unittest.TestCase):
 
     def job_popen(self, *args, env=None):
         return self.kgate_popen(*args, env=env)
+    test_a_delete_that_is_not_confirmed_keeps_the_entry_and_the_next_client_deletes_the_pod = pruned(InterruptDeletesThePod.test_a_delete_that_is_not_confirmed_keeps_the_entry_and_the_next_client_deletes_the_pod)
+    test_a_second_sigint_during_the_delete_does_not_stop_the_cleanup = pruned(InterruptDeletesThePod.test_a_second_sigint_during_the_delete_does_not_stop_the_cleanup)
+    test_a_second_sigterm_during_the_delete_does_not_stop_the_cleanup = pruned(InterruptDeletesThePod.test_a_second_sigterm_during_the_delete_does_not_stop_the_cleanup)
+    test_kgate_cancel_deletes_the_pod_of_a_client_that_could_not = pruned(InterruptDeletesThePod.test_kgate_cancel_deletes_the_pod_of_a_client_that_could_not)
+    test_one_stop_while_the_pod_is_pending_deletes_it = pruned(InterruptDeletesThePod.test_one_stop_while_the_pod_is_pending_deletes_it)
 
 
 class InterruptKubectl(InterruptDeletesThePod, unittest.TestCase):
@@ -6441,6 +7042,9 @@ class InterruptKubectl(InterruptDeletesThePod, unittest.TestCase):
 
     def job_popen(self, *args, env=None):
         return self.kgate_popen(*args, host="", env={**self.cmd_env, **(env or {})})
+    test_a_delete_that_is_not_confirmed_keeps_the_entry_and_the_next_client_deletes_the_pod = pruned(InterruptDeletesThePod.test_a_delete_that_is_not_confirmed_keeps_the_entry_and_the_next_client_deletes_the_pod)
+    test_a_second_sigterm_during_the_delete_does_not_stop_the_cleanup = pruned(InterruptDeletesThePod.test_a_second_sigterm_during_the_delete_does_not_stop_the_cleanup)
+    test_kgate_cancel_deletes_the_pod_of_a_client_that_could_not = pruned(InterruptDeletesThePod.test_kgate_cancel_deletes_the_pod_of_a_client_that_could_not)
 
 
 class SshMux:
@@ -6540,6 +7144,12 @@ class SshMuxHomelab(SshMux, unittest.TestCase):
 
     def job_popen(self, *args, env=None):
         return self.kgate_popen(*args, env=env)
+    test_a_job_that_fails_closes_it = pruned(SshMux.test_a_job_that_fails_closes_it)
+    test_a_job_that_passes_shares_one_connection_and_closes_it = pruned(SshMux.test_a_job_that_passes_shares_one_connection_and_closes_it)
+    test_a_stop_closes_it = pruned(SshMux.test_a_stop_closes_it)
+    test_a_waiting_job_polls_over_the_one_connection = pruned(SshMux.test_a_waiting_job_polls_over_the_one_connection)
+    test_kgate_cancel_closes_the_connection_it_used = pruned(SshMux.test_kgate_cancel_closes_the_connection_it_used)
+    test_with_two_hosts_the_one_that_answers_gets_the_connection = pruned(SshMux.test_with_two_hosts_the_one_that_answers_gets_the_connection)
 
 
 if __name__ == "__main__":

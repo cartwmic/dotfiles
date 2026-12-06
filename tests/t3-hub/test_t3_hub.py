@@ -20,6 +20,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 import golden_effects  # noqa: E402  (records each run of the work-mode settings script when GOLDEN_EFFECTS_DIR is set)
 golden_effects.install()
@@ -142,7 +144,8 @@ class Env:
         self.write_config(self.profile, enabled)
 
     def chezmoi(self, *args, stdin=None):
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(self.cfg), "--config-format", "yaml",
+        source = source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()
+        r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(self.cfg), "--config-format", "yaml",
                             "--destination", str(self.home), *args],
                            input=stdin, capture_output=True, text=True, env=source_tree.chezmoi_env(self.home), timeout=120)
         if r.returncode:
@@ -156,6 +159,9 @@ class Env:
         self._tmp.cleanup()
 
 
+_SCRIPT_RUNS = {}  # (script text, stdin, the environment it ran in) -> stdout of a run_script that succeeded
+
+
 def run_script(script, stdin, want=None, window=None, idle=None, envvars=None):
     """Run a rendered modify script. want replaces the one-line WANT definition; window (one value for both instances) the AUTO_COMPACT_WINDOWS one; idle the IDLE_COMPACTION one; envvars the ENV_VARS one."""
     if want is not None:
@@ -167,11 +173,17 @@ def run_script(script, stdin, want=None, window=None, idle=None, envvars=None):
         script = "".join("IDLE_COMPACTION='%s'\n" % idle if l.startswith("IDLE_COMPACTION=") else l for l in script.splitlines(keepends=True))
     if envvars is not None:
         script = "".join("ENV_VARS='%s'\n" % envvars if l.startswith("ENV_VARS=") else l for l in script.splitlines(keepends=True))
+    # The output is a function of the script text, the input and the environment (a scratch HOME): a run another test already made is not made again.
+    key = (script, stdin, tuple(sorted(os.environ.items())))
+    # Not while golden_effects records (GOLDEN_EFFECTS_DIR): the locked golden holds one record per run of each test, so every run must happen then.
+    if not golden_effects.DIR and key in _SCRIPT_RUNS:
+        return _SCRIPT_RUNS[key]
     # A scratch HOME and state dir: a modify script that logs (the work mode) must never write to the real user's log.
     with tempfile.TemporaryDirectory() as tmp:
         r = subprocess.run(["sh", "-c", script], input=stdin, capture_output=True, text=True, timeout=30,
                            env=dict(os.environ, HOME=tmp, XDG_STATE_HOME=os.path.join(tmp, "state")))
     assert r.returncode == 0, r.stderr
+    _SCRIPT_RUNS[key] = r.stdout
     return r.stdout
 
 
@@ -445,15 +457,20 @@ class LinuxSettingsTest(unittest.TestCase):
     The chezmoi OS is overridden to linux, so this runs the same on the Mac's CI job.
     """
 
+    _rendered = {}
+
     def render(self, chezmoi_os="linux", enabled=True, hub_enabled=False):
-        env = Env(codex_active=hub_enabled, enabled=enabled, hub_enabled=hub_enabled)
-        try:
-            data = json.dumps({"chezmoi": {"os": chezmoi_os}})
-            home = str(env.home)
-            script = env.chezmoi("execute-template", "--override-data", data, stdin=(REPO / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text())
-        finally:
-            env.close()
-        return script, home
+        key = (chezmoi_os, enabled, hub_enabled)
+        if key not in self._rendered:
+            env = Env(codex_active=hub_enabled, enabled=enabled, hub_enabled=hub_enabled)
+            try:
+                data = json.dumps({"chezmoi": {"os": chezmoi_os}})
+                home = str(env.home)
+                script = env.chezmoi("execute-template", "--override-data", data, stdin=(REPO / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text())
+            finally:
+                env.close()
+            self._rendered[key] = (script, home)
+        return self._rendered[key]
 
     def test_worktrees_go_to_the_home_directory_and_no_hub_instance_appears(self):
         script, home = self.render()
@@ -467,6 +484,7 @@ class LinuxSettingsTest(unittest.TestCase):
         self.assertNotIn("displayName", out["providerInstances"]["coordinator"])
         self.assertNotIn("usageLimitSources", out)
 
+    @pruned
     def test_the_workflows_switch_is_turned_on_and_a_switched_off_one_is_turned_back_on(self):
         """Personal desktops turn T3's Workflows switch (Settings -> Labs) on, so the approved schedules in ~/.t3/workflows can run."""
         script, _ = self.render()
@@ -481,6 +499,7 @@ class LinuxSettingsTest(unittest.TestCase):
         data.update(edit)
         return json.dumps(dict(reversed(list(data.items()))), indent=4, ensure_ascii=False)
 
+    @pruned
     def test_same_data_in_another_key_order_comes_back_byte_for_byte(self):
         """T3 rewrites the file in its own key order; when the merge changes nothing as data the input is printed as it is (no chezmoi drift)."""
         script, _ = self.render()
@@ -489,6 +508,7 @@ class LinuxSettingsTest(unittest.TestCase):
         self.assertEqual(run_script(script, text), text)
         self.assertEqual(run_script(script, text + "\n"), text + "\n")
 
+    @pruned
     def test_pi_lead_is_written_with_the_wrapper_path(self):
         """pi-lead is a pi-driver instance whose binaryPath is the wrapper under the (rendered) home directory; pi stays as it was."""
         script, home = self.render()
@@ -591,6 +611,7 @@ class WorkModeTest(unittest.TestCase):
         assert "WANT=" not in self.script and "worktreesDirectory = $worktrees" not in self.script, "the render is not the standalone work script"
         return run_script(self.script, stdin)
 
+    @pruned
     def test_sets_exactly_the_three_keys_on_a_realistic_file(self):
         before = json.loads(FIXTURE)
         out = json.loads(self.apply(FIXTURE))
@@ -610,12 +631,14 @@ class WorkModeTest(unittest.TestCase):
             data["workflowsEnabled"] = value
             self.assertIs(json.loads(self.apply(json.dumps(data)))["workflowsEnabled"], value)
 
+    @pruned
     def test_a_present_claude_agent_keeps_its_other_config_fields(self):
         data = json.loads(FIXTURE)
         data["providerInstances"]["claudeAgent"]["config"] = {"launchArgs": "--x", "binaryPath": "/b/claude"}
         inst = json.loads(self.apply(json.dumps(data, indent=2)))["providerInstances"]
         self.assertEqual(inst["claudeAgent"]["config"], {"launchArgs": "--x", "binaryPath": "/b/claude", "autoCompactWindow": WINDOWS["claudeAgent"]})
 
+    @pruned
     def test_an_absent_coordinator_is_not_created(self):
         data = json.loads(FIXTURE)
         del data["providerInstances"]["coordinator"]
@@ -624,6 +647,7 @@ class WorkModeTest(unittest.TestCase):
         self.assertEqual(out["providerInstances"]["claudeAgent"]["config"]["autoCompactWindow"], WINDOWS["claudeAgent"])
         self.assertEqual(json.loads(self.apply('{"a": 1}')), {"a": 1, "idleCompaction": IDLE})
 
+    @pruned
     def test_idle_compaction_on_return_becomes_before_cache_expires(self):
         self.assertEqual(json.loads(FIXTURE)["idleCompaction"], "onReturn")
         self.assertEqual(json.loads(self.apply(FIXTURE))["idleCompaction"], IDLE)
@@ -650,6 +674,7 @@ class WorkModeTest(unittest.TestCase):
         self.assertEqual(json.dumps(out).count("CLAUDE_CODE_FIZZY_GROVE"), json.dumps(data).count("CLAUDE_CODE_FIZZY_GROVE"), "a FIZZY entry was added or removed")
         self.assertNotIn("seat-", json.dumps({k: v for k, v in out["providerInstances"].items() if k not in data["providerInstances"]}))
 
+    @pruned
     def test_a_hub_leftover_file_keeps_every_leftover_and_gets_the_three_keys(self):
         """The hub-on state: the codex instance stays EXACTLY as the input had it (no restore - the work mode never managed .t3
         before, so the leftovers are not ours to delete), the displayNames, usageLimitSources and secretProviders entries stay,
@@ -677,6 +702,7 @@ class WorkModeTest(unittest.TestCase):
         self.assertEqual(out["idleCompaction"], IDLE)
         self.assertEqual(out["worktreesDirectory"], data["worktreesDirectory"], "worktreesDirectory is touched")
 
+    @pruned
     def test_a_file_without_hub_leftovers_still_changes_only_the_three_keys(self):
         """Nothing to restore: the codex instance T3 wrote itself (setupMode managed) is left alone, and the diff is the three keys."""
         before = json.loads(FIXTURE)
@@ -708,6 +734,7 @@ class WorkModeTest(unittest.TestCase):
                         "projectSettingsFolded", "codex", "setupMode", "defaultModelSelection", "instanceId"):
                 self.assertNotIn(key, line, line)
 
+    @pruned
     def test_a_second_run_is_idempotent_over_a_hub_leftover_file(self):
         data = json.loads(FIXTURE)
         data["providerInstances"]["codex"] = {"driver": "codex", "enabled": True, "displayName": "Codex",
@@ -715,6 +742,7 @@ class WorkModeTest(unittest.TestCase):
         once = self.apply(json.dumps(data, indent=2))
         self.assertEqual(self.apply(once), once)
 
+    @pruned
     def test_an_input_already_holding_the_values_prints_unchanged(self):
         once = self.apply(FIXTURE)
         self.assertEqual(self.apply(once), once)
@@ -1033,10 +1061,7 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
     def test_the_work_literals_equal_the_personal_ones(self):
         """The work branch duplicates the personal body's two literals (the personal body must stay byte for byte what main has,
         so the work branch cannot read the values from there); this test keeps the copies equal."""
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp) / "home"
-            home.mkdir()
-            personal = self.render_personal(REPO, "darwin", home)
+        personal = self.render_personal(REPO, "darwin")
         for name in ("AUTO_COMPACT_WINDOWS=", "IDLE_COMPACTION="):
             w = [line for line in self.script.splitlines() if line.startswith(name)]
             p = [line for line in personal.splitlines() if line.startswith(name)]
@@ -1123,33 +1148,50 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
                 self.assertNotIn(name, lines[0])
 
 
-    def render_personal(self, source, os_name, home):
-        """Render the template from `source` for the personal profile with the hub off, pretending to be os_name."""
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = Path(tmp) / "c.yaml"
-            cfg.write_text("""data:
+    _renders = {}  # (source, os) -> the personal render; the two merge-base tests share them (see render_personal)
+    _base_dir = None
+    _home = None
+
+    @classmethod
+    def render_personal(cls, source, os_name):
+        """Render the template from `source` for the personal profile with the hub off, pretending to be os_name, in an empty home.
+        A render depends only on the source, the OS and that empty home (the same for every call, so a head and a base render are comparable),
+        so each (source, OS) pair is rendered once however many tests ask for it."""
+        key = (str(source), os_name)
+        if key not in cls._renders:
+            if cls._home is None:
+                cls._home = Path(tempfile.mkdtemp()) / "home"
+                cls._home.mkdir()
+                cls.addClassCleanup(shutil.rmtree, cls._home.parent, ignore_errors=True)
+            home = cls._home
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = Path(tmp) / "c.yaml"
+                cfg.write_text("""data:
   profile: personal
   hub:
     enabled: false
 """)
-            r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml",
-                                "--destination", str(home), "execute-template", "--override-data",
-                                json.dumps({"chezmoi": {"os": os_name}})],
-                               input=(Path(source) / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text(),
-                               capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home)))
-            assert r.returncode == 0, r.stderr
-            return r.stdout
+                r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml",
+                                    "--destination", str(home), "execute-template", "--override-data",
+                                    json.dumps({"chezmoi": {"os": os_name}})],
+                                   input=(Path(source) / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text(),
+                                   capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home)))
+                assert r.returncode == 0, r.stderr
+            cls._renders[key] = r.stdout
+        return cls._renders[key]
 
     def merge_base_source(self):
-        """A scratch copy of origin/main's source tree, for rendering the merge-base template. Skips when origin/main is absent."""
+        """A scratch copy of origin/main's source tree, for rendering the merge-base template; one copy for both tests. Skips when origin/main is absent."""
         r = subprocess.run(["git", "rev-parse", "--verify", "origin/main"], cwd=REPO, capture_output=True)
         if r.returncode:
             self.skipTest("origin/main is not available")
-        base = Path(tempfile.mkdtemp()) / "base"
-        base.mkdir()
-        subprocess.run("git -C " + str(REPO) + " archive origin/main | tar -x -C " + str(base), shell=True, check=True)
-        self.addCleanup(shutil.rmtree, base.parent, ignore_errors=True)
-        return base
+        if WorkModeTest._base_dir is None:
+            base = Path(tempfile.mkdtemp()) / "base"
+            base.mkdir()
+            self.addClassCleanup(shutil.rmtree, base.parent, ignore_errors=True)
+            subprocess.run("git -C " + str(REPO) + " archive origin/main | tar -x -C " + str(base), shell=True, check=True)
+            WorkModeTest._base_dir = base
+        return WorkModeTest._base_dir
 
     @staticmethod
     def without_workflows_switch(script):
@@ -1183,11 +1225,8 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         usageLimitSources prints the same stdout and return code as the merge base."""
         base = self.merge_base_source()
         for os_name in ("darwin", "linux"):
-            with tempfile.TemporaryDirectory() as tmp:
-                home = Path(tmp) / "home"
-                home.mkdir()
-                head = self.render_personal(REPO, os_name, home)
-                base_script = self.render_personal(base, os_name, home)
+            head = self.render_personal(REPO, os_name)
+            base_script = self.render_personal(base, os_name)
             self.assertIn("WANT=", head, os_name)  # sanity: this is the unrestricted personal script
             self.assertNotIn("Work mode (axon-work-computer)", head, os_name)
             marker = "\nset -eu\n"
@@ -1201,14 +1240,11 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         both run to completion with nothing on stderr, and over a string providerInstances both fail with the same jq error."""
         base = self.merge_base_source()
         for os_name in ("darwin", "linux"):
-            with tempfile.TemporaryDirectory() as tmp:
-                home = Path(tmp) / "home"
-                home.mkdir()
-                for bad in ('{"usageLimitSources": "x"}', '{"providerInstances": "x"}'):
-                    outs = [self.run_personal_over_malformed(self.render_personal(source, os_name, home), bad) for source in (REPO, base)]
-                    self.assertEqual(self.outcome(outs[0]), self.outcome(outs[1]), os_name)
-                r = self.run_personal_over_malformed(self.render_personal(REPO, os_name, home), '{"providerInstances": "x"}')
-                self.assertIn("jq: error", r.stderr, os_name)
+            for bad in ('{"usageLimitSources": "x"}', '{"providerInstances": "x"}'):
+                outs = [self.run_personal_over_malformed(self.render_personal(source, os_name), bad) for source in (REPO, base)]
+                self.assertEqual(self.outcome(outs[0]), self.outcome(outs[1]), os_name)
+            r = self.run_personal_over_malformed(self.render_personal(REPO, os_name), '{"providerInstances": "x"}')
+            self.assertIn("jq: error", r.stderr, os_name)
 
     def test_the_ignore_list_for_work_vs_personal(self):
         """Work manages .t3 (the settings file) but not the hub's Claude settings file; personal macOS manages both (the hub's
@@ -1272,6 +1308,21 @@ def fleet_env(profile):
     return env
 
 
+_FLEET_OUT = {}  # (profile, args) -> chezmoi's stdout in a fleet_env(profile) home
+
+
+def fleet_chezmoi(profile, *args):
+    """`chezmoi ARGS` in a fleet_env(profile) home, run once however many tests ask for the same call (the source, the config and the home are the same each time).
+    An argument that starts with "~/" names a file in that home."""
+    if (profile, args) not in _FLEET_OUT:
+        env = fleet_env(profile)
+        try:
+            _FLEET_OUT[(profile, args)] = env.chezmoi(*[str(env.home / a[2:]) if a.startswith("~/") else a for a in args])
+        finally:
+            env.close()
+    return _FLEET_OUT[(profile, args)]
+
+
 # A canonical skill that tells the agent to "Load the `X` skill" needs X on every seat that keeps it. The map is read from the
 # SKILL.md files, so a new such line is checked without anyone adding it here. EXEMPT is {(skill, dependency): reason} for an optional one.
 EXEMPT = {}
@@ -1306,6 +1357,7 @@ class SeatInstanceTest(unittest.TestCase):
     def script(self, chezmoi_os, enabled=True):
         return LinuxSettingsTest().render(chezmoi_os, enabled)
 
+    @pruned
     def test_switch_off_text_is_exactly_the_seated_settings(self):
         """The byte-for-byte text of the Mac's file once the hub switch is off (what ApplyPathTest checks, but that one runs on macOS only): the seats stay, and their config keys come out alphabetical."""
         script, home = self.script("darwin", enabled=False)
@@ -1388,6 +1440,7 @@ class SeatFilesRefreshTest(unittest.TestCase):
         # the config file is YAML but chezmoi infers the format from the name, which here is chezmoi.yaml
         return subprocess.run(["sh", str(REPO / "dot_local/user_scripts/executable_refresh_seat_files.sh")], capture_output=True, text=True, env=run_env, timeout=120)
 
+    @pruned
     def test_the_skill_is_in_every_seat_file_and_a_second_apply_has_nothing_to_do(self):
         for profile in ("personal", "axon-work-computer"):
             env = Env(profile=profile, codex_active=False)
@@ -1464,12 +1517,25 @@ class SeatFilesRefreshTest(unittest.TestCase):
             git("clone", "-q", "--bare", str(upstream), str(bare))
             env.cfg.write_text(env.cfg.read_text() + "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()) + "  axonPlaybook:\n    repo: file://%s\n" % bare)
             src = tmp / "src"
-            for rel in (".chezmoidata.toml", ".chezmoiignore", ".chezmoitemplates", "dot_claude/fleet", "dot_local/share/agent-harness",
+            # Only what the seat files, run script 21 and the link script it runs read: the seat-file template and its helpers, the two scripts, and a few
+            # canonical skills (their SKILL.md only: the template reads each skill's name and the link script each SKILL.md, so a skill's other files, and the
+            # skills past these, only cost copying, rendering and link passes in every apply). A skill no seat keeps, skills some seats keep, and one a
+            # template renders are all here.
+            for rel in (".chezmoidata.toml", ".chezmoiignore", ".chezmoitemplates",
                         "dot_local/user_scripts/executable_apply_harness_config.sh", "dot_local/user_scripts/executable_refresh_seat_files.sh",
                         "run_after_21_link_skills_and_refresh_seat_files.sh"):
                 dest = src / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 (shutil.copytree if (REPO / rel).is_dir() else shutil.copy2)(REPO / rel, dest)
+            (src / "dot_claude/fleet").mkdir(parents=True)  # the seat files only: the mcp files and the worker folder beside them read more of the source
+            for tmpl in (REPO / "dot_claude/fleet").glob("seat-*.json.tmpl"):
+                shutil.copy2(tmpl, src / "dot_claude/fleet" / tmpl.name)
+            canonical = "dot_local/share/agent-harness/canonical/skills"
+            for skill in ("correcting-repeated-mistakes", "hill-climb", "no-ai-slop", "reviewing-prs", "writing-skills"):
+                for f in ("SKILL.md", "SKILL.md.tmpl"):
+                    if (REPO / canonical / skill / f).is_file():
+                        (src / canonical / skill).mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(REPO / canonical / skill / f, src / canonical / skill / f)
             externals = (REPO / ".chezmoiexternal.toml").read_text()
             (src / ".chezmoiexternal.toml").write_text(externals[externals.index("# Private Axon"):])  # the git-repo external; the archive one needs the network
             seats = [env.home / ".claude/fleet" / p.name.removesuffix(".tmpl") for p in sorted((src / "dot_claude/fleet").glob("seat-*.json.tmpl"))]
@@ -1481,10 +1547,10 @@ class SeatFilesRefreshTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 return r.stdout + r.stderr
 
-            def apply(*extra):  # chezmoi stats a parent that is missing in an empty home: make the parents first
-                for d in {os.path.dirname(p) for p in chez("managed", "--path-style=absolute").split()}:
-                    os.makedirs(d, exist_ok=True)
-                return chez("apply", "--no-tty", "--include", "files,externals,scripts", *extra)
+            # chezmoi stats a parent that is missing in an empty home: make the parents once (the managed set does not change between the applies)
+            for d in {os.path.dirname(p) for p in chez("managed", "--path-style=absolute").split()}:
+                os.makedirs(d, exist_ok=True)
+            apply = lambda *extra: chez("apply", "--no-tty", "--include", "files,externals,scripts", *extra)
 
             def skill_everywhere(name):
                 self.assertTrue((env.home / ".claude/skills" / name).is_symlink(), name)
@@ -1515,6 +1581,7 @@ class FleetFilesTest(unittest.TestCase):
     def render(self, env, source):
         return json.loads(env.render("dot_claude/fleet/%s.tmpl" % source))
 
+    @pruned
     def test_every_seat_file_denies_artifact_trims_skills_and_keeps_only_its_list(self):
         for profile in ("personal", "axon-work-computer"):
             env = fleet_env(profile)
@@ -1543,6 +1610,7 @@ class FleetFilesTest(unittest.TestCase):
             finally:
                 env.close()
 
+    @pruned
     def test_every_seat_file_names_its_seat_in_env_and_only_there(self):
         # The coordinator repo's rules hook reads COORDINATOR_SEAT (Claude Code puts a settings `env` into the session's process environment) instead of asking T3 which seat the thread is.
         for profile in ("personal", "axon-work-computer"):
@@ -1554,6 +1622,7 @@ class FleetFilesTest(unittest.TestCase):
             finally:
                 env.close()
 
+    @pruned
     def test_no_seat_keeps_a_skill_named_like_a_bundled_one_that_every_seat_turns_off(self):
         # skillOverrides is by name: a kept personal skill called "loop" or "run" would be switched off with the bundled one
         for seat, keep in KEEP.items():
@@ -1622,11 +1691,7 @@ class FleetFilesTest(unittest.TestCase):
         want = {".claude/agents/reader.md", ".claude/fleet/mcp.json", *(".claude/fleet/seat-%s.json" % s for s in KEEP),
                 ".claude/fleet/worker/CLAUDE.md", ".claude/fleet/worker/.claude/skills/hindsight-memory/SKILL.md"}
         for profile in ("personal", "axon-work-computer"):
-            env = fleet_env(profile)
-            try:
-                self.assertTrue(want <= set(env.chezmoi("managed", "--include=files").split()), profile)
-            finally:
-                env.close()
+            self.assertTrue(want <= set(fleet_chezmoi(profile, "managed", "--include=files").split()), profile)
 
     def test_reader_is_a_haiku_read_only_helper(self):
         text = (REPO / "dot_claude/agents/reader.md").read_text()
@@ -1652,33 +1717,25 @@ class WorkerInstructionsTest(unittest.TestCase):
 
     GUIDE = REPO / "dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md"
 
-    def worker_file(self, env):
-        return env.chezmoi("cat", str(env.home / ".claude/fleet/worker/CLAUDE.md"))
+    def worker_file(self, profile):
+        return fleet_chezmoi(profile, "cat", "~/.claude/fleet/worker/CLAUDE.md")
 
-    def full_file(self, env):
-        return env.chezmoi("cat", str(env.home / ".claude/CLAUDE.md"))
+    def full_file(self, profile):
+        return fleet_chezmoi(profile, "cat", "~/.claude/CLAUDE.md")
 
     def test_the_worker_file_is_the_full_file_minus_exactly_the_guide(self):
         guide = self.GUIDE.read_text()
         for profile in ("personal", "axon-work-computer"):
-            env = fleet_env(profile)
-            try:
-                full, worker = self.full_file(env), self.worker_file(env)
-                self.assertEqual(full.count(guide), 1, profile)
-                self.assertEqual(full.replace(guide, "", 1), worker, profile)
-                self.assertNotIn("Memory: `hindsight` MCP server", worker)
-                self.assertIn("## Working style", worker)  # the rest of the instructions is still there
-            finally:
-                env.close()
+            full, worker = self.full_file(profile), self.worker_file(profile)
+            self.assertEqual(full.count(guide), 1, profile)
+            self.assertEqual(full.replace(guide, "", 1), worker, profile)
+            self.assertNotIn("Memory: `hindsight` MCP server", worker)
+            self.assertIn("## Working style", worker)  # the rest of the instructions is still there
 
     def test_the_default_file_still_carries_the_guide_and_matches_the_other_harnesses(self):
         guide = self.GUIDE.read_text()
-        env = fleet_env("personal")
-        try:
-            self.assertIn(guide, self.full_file(env))
-            self.assertIn(guide, env.chezmoi("cat", str(env.home / ".codex/AGENTS.md")))
-        finally:
-            env.close()
+        self.assertIn(guide, self.full_file("personal"))
+        self.assertIn(guide, fleet_chezmoi("personal", "cat", "~/.codex/AGENTS.md"))
 
     def test_the_skill_holds_the_guide_as_written(self):
         guide = self.GUIDE.read_text()
@@ -1703,12 +1760,8 @@ class WorkerInstructionsTest(unittest.TestCase):
 
     def test_the_worker_files_deploy_on_both_profiles(self):
         for profile in ("personal", "axon-work-computer"):
-            env = fleet_env(profile)
-            try:
-                managed = set(env.chezmoi("managed", "--include=files").split())
-                self.assertTrue({".claude/fleet/worker/CLAUDE.md", ".claude/fleet/worker/.claude/skills/hindsight-memory/SKILL.md"} <= managed, profile)
-            finally:
-                env.close()
+            managed = set(fleet_chezmoi(profile, "managed", "--include=files").split())
+            self.assertTrue({".claude/fleet/worker/CLAUDE.md", ".claude/fleet/worker/.claude/skills/hindsight-memory/SKILL.md"} <= managed, profile)
 
 
 # --- the homelab chat seat: instance, settings file, MCP file, and the hook command's fail-closed shape (the hook's own rules are tests/homelab-chat) ---
@@ -1769,6 +1822,7 @@ class HomelabChatSeatTest(unittest.TestCase):
                            env=dict(os.environ, PATH=path if path is not None else os.environ["PATH"], HOMELAB_CHAT_HOOK_LOG=str(Path(home or tempfile.gettempdir()) / "hook.jsonl")))
         return r.returncode, r.stderr
 
+    @pruned
     def test_the_hook_command_denies_when_the_script_python_or_the_input_is_wrong(self):
         """In Claude Code only exit 2 blocks a tool call. The command from the rendered seat file must exit 2 whenever it cannot say yes."""
         env = fleet_env("personal")

@@ -18,16 +18,13 @@ import json
 import os
 import sqlite3
 import sys
-import tempfile
 import time
-import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import collect  # noqa: E402
-import workstreams  # noqa: E402
 from analyze import COMPLETE_FROM, fmt, load_files, load_requests, parse_ts  # noqa: E402
 
 SNAPSHOT_DIR = os.path.expanduser('~/.local/share/token-efficiency-snapshots')
@@ -184,6 +181,7 @@ def render(rep, db_mtime=None):
 
 def write_snapshot(rep, directory):
     """One file per PST day, written whole and moved into place. A rerun the same day replaces that day's file; no other file is touched."""
+    import tempfile  # only a snapshot run needs it (about 10 ms of import CPU)
     os.makedirs(directory, exist_ok=True)
     path = os.path.join(directory, rep['pst_day'] + '.json')
     fd, tmp = tempfile.mkstemp(dir=directory, prefix='.snapshot-', suffix='.tmp')
@@ -209,6 +207,8 @@ def log_action(state_dir, record):
 
 
 def workstreams_main(argv):
+    import uuid  # with workstreams (about 20 ms of import CPU), only this subcommand needs them
+    import workstreams
     ap = argparse.ArgumentParser(prog='session-cost workstreams', description='List-price spend per coordinator workstream.')
     ap.add_argument('--since', required=True, help='start: a date (UTC midnight) or an ISO UTC time')
     ap.add_argument('--until', default=None, help='end (default: now)')

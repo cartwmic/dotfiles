@@ -1,7 +1,7 @@
 # Timing waits per file (scripts/lint-timing-waits --baseline): a file may not rise, and lowers its entry when it falls.
 # Regenerate with: python3 scripts/lint-timing-waits --baseline scripts/lint-timing-waits.baseline --write-baseline
-3 dot_local/share/agent-alert/tests/test_core.py
-9 dot_local/share/agent-alert/tests/test_doorbell.py
+2 dot_local/share/agent-alert/tests/test_core.py
+8 dot_local/share/agent-alert/tests/test_doorbell.py
 1 dot_local/share/passage-review/test_passage_review.py
 10 dot_local/share/session-recap/test_requests.py
 2 dot_pi/private_agent/extensions/hindsight/index.test.ts
@@ -9,9 +9,9 @@
 1 dot_pi/private_agent/extensions/learnings-monitor/memory.test.mjs
 2 dot_pi/private_agent/extensions/learnings-monitor/runtime.test.mjs
 6 dot_pi/private_agent/extensions/learnings-monitor/worker.test.mjs
-5 tests/agent-browser/test_browse_setup_helper.py
+2 tests/agent-browser/test_browse_setup_helper.py
 3 tests/agent-browser/test_download.py
-3 tests/agent-browser/test_focus_handback.py
+4 tests/agent-browser/test_focus_handback.py
 3 tests/agent-browser/test_front_sampler.py
 1 tests/agent-browser/test_launch_forms.py
 3 tests/agent-browser/test_launcher.py
@@ -20,9 +20,11 @@
 1 tests/agent-browser/test_no_focus_steal.py
 4 tests/agent-check/test_agent_check.py
 5 tests/agent-desktop/live_run.py
-5 tests/agent-desktop/test_macos_relay.py
-4 tests/agent-desktop/test_windows_bridge.py
-1 tests/agent-desktop/windows_testlib.py
+1 tests/agent-desktop/test_macos_input.py
+1 tests/agent-desktop/test_macos_relay.py
+1 tests/agent-desktop/test_pwsh_host.py
+3 tests/agent-desktop/test_windows_bridge.py
+3 tests/agent-desktop/windows_testlib.py
 6 tests/agent-kill-guard/test_bash_rules.py
 4 tests/agent-kill-guard/test_classifier.py
 2 tests/agent-kill-guard/test_kill_mine.py
@@ -41,19 +43,19 @@
 1 tests/dotfiles-update/test_dotfiles_update.py
 3 tests/heavy-gate/heavy-gate-v69.sh
 1 tests/heavy-gate/mutate.py
-21 tests/heavy-gate/test_heavy_gate.py
+20 tests/heavy-gate/test_heavy_gate.py
 2 tests/heavy-gate/test_linux.py
-31 tests/heavy-gate/test_watchdog.py
+28 tests/heavy-gate/test_watchdog.py
 2 tests/hill-climb/test_hill_climb.py
 1 tests/homelab-chat/test_allowlist.py
 1 tests/homelab-chat/test_live_check.py
 1 tests/hub/test_hub.py
 3 tests/instances/test_instances.py
 9 tests/kgate-split/test_kgate_split.py
-46 tests/kgate/test_kgate.py
+6 tests/kgate/inproc.py
 4 tests/le-verify-clean/test_le_verify_clean.py
 1 tests/lead-turn-end/test_lead_turn_end.py
-2 tests/leak-guard/test_gh_budget.py
+1 tests/leak-guard/test_gh_budget.py
 1 tests/leak-guard/test_gh_layers.py
 3 tests/leak-guard/test_gh_log.py
 1 tests/leak-guard/test_gh_wrapper.py
@@ -73,7 +75,8 @@
 8 tests/pi-mcp-lazy/fake_server.py
 2 tests/pi-mcp-lazy/harness.py
 6 tests/pi-mcp-lazy/proof.py
-16 tests/pi-mcp-lazy/test_lifecycle.py
+4 tests/pi-mcp-lazy/test_descendants.py
+5 tests/pi-mcp-lazy/test_lifecycle.py
 1 tests/pi-op-shim/test_op_shim_connect_fallback.py
 12 tests/pi-op-shim/test_op_shim_reentry.py
 1 tests/pi-patches/anthropic_watchdog.py
@@ -81,9 +84,9 @@
 1 tests/pi-patches/support/btw-ticket-probe-bundle.mjs
 1 tests/pi-patches/support/btw-ticket-probe.mjs
 3 tests/plane-sync/test_plane_sync_runs.py
-2 tests/qmd/test_export.py
-7 tests/qmd/test_refresh.py
-5 tests/qmd/test_schedule.py
+3 tests/qmd/test_export.py
+6 tests/qmd/test_refresh.py
+4 tests/qmd/test_schedule.py
 2 tests/recap-proof/proof.py
 2 tests/run-and-wake/proof_lost_watcher.sh
 3 tests/run-and-wake/proof_t3_outage.sh

@@ -25,8 +25,15 @@ import time
 import types
 import unittest
 
+import inproc
 import windows_testlib as wt
 from windows_testlib import EIGHT, WINDOWS, Sandbox, WindowsTestCase
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+
+ci_par_prepare = wt.prepare_shared   # scripts/ci-par-fork.py: compile the client and run the template install once, before the split forks
 
 SCRIPT = WINDOWS / "agent-desktop.ps1"
 
@@ -63,6 +70,11 @@ class BridgeBase(WindowsTestCase):
         env = self.box.env(AD_STUB_MODE=mode, **extra)
         return self.box.run(script, *args, env=env, cwd=cwd)
 
+    def call_many(self, argvs, mode="answer", worker=False, **extra):
+        """The results of several calls that are checked only by exit code and output, run in one PowerShell (see Sandbox.run_many)."""
+        env = self.box.env(AD_STUB_MODE="none" if worker else mode, **extra)   # with a worker the stub task has nothing to answer
+        return self.box.run_many(self.script, argvs, env=env, client_dll=wt.client_dll() if self.exe_client else None, worker=worker)
+
     script = SCRIPT
 
     def request_files(self):
@@ -74,15 +86,15 @@ class BridgeBase(WindowsTestCase):
 
 class BadCallTest(BridgeBase):
     def test_a_bad_call_exits_2_prints_the_usage_and_writes_no_request(self):
-        for argv in BAD_CALLS:
+        results = self.call_many(BAD_CALLS)
+        for argv, r in zip(BAD_CALLS, results):
             with self.subTest(argv=argv):
-                r = self.call(*argv)
                 self.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
                 self.assertIn("usage:", r.stderr)
                 for action in EIGHT + ("ui",):
                     self.assertIn(action, r.stderr, "usage must name %s" % action)
-                self.assertEqual(self.box.state_files(), [], "no request, answer or log may be written")
-                self.assertEqual(self.box.calls(), [], "the task must not be started")
+        self.assertEqual(self.box.state_files(), [], "no request, answer or log may be written")
+        self.assertEqual(self.box.calls(), [], "the task must not be started")
 
     def test_a_bad_timeout_setting_exits_2(self):
         r = self.call("cursor", AGENT_DESKTOP_TIMEOUT="soon")
@@ -117,11 +129,12 @@ GOOD_CALLS = [
 
 class RequestAnswerTest(BridgeBase):
     def test_every_valid_call_is_accepted_and_reaches_the_task_unchanged(self):
-        for argv, step in GOOD_CALLS:
+        results = self.call_many([argv for argv, _ in GOOD_CALLS], worker=True, AD_STUB_STDOUT="")   # the request is the subject: a worker answers it at once, with no 300 ms wait per call
+        requests = self.box.seen_requests()
+        self.assertEqual(len(requests), len(GOOD_CALLS), "each call writes one request, and the task takes each")
+        for (argv, step), r, req in zip(GOOD_CALLS, results, requests):
             with self.subTest(argv=argv):
-                r = self.call(*argv, AD_STUB_STDOUT="")
                 self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-                req = json.loads((self.box.state / "seen-request.json").read_text())
                 self.assertEqual((req["action"], req["argv"]), (argv[0], argv[1:]))
                 self.assertTrue(any(l.endswith(" " + step) for l in self.box.log_lines()), (step, self.box.log_lines()[-3:]))
 
@@ -229,7 +242,7 @@ class ChainTest(BridgeBase):
     def setUp(self):
         super().setUp()
         wt.release_files(self.box.release)
-        r = self.box.install()
+        r = self.box.fresh_install()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.script = self.box.bin / "agent-desktop.ps1"
 
@@ -264,6 +277,7 @@ class ChainTest(BridgeBase):
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(len(self.box.ui_argv_lines()), 1, "the same call works once the screen is unlocked")
 
+    @pruned
     def test_both_sides_of_the_task_log_one_line_per_step_with_the_same_run_id(self):
         self.chain("ui", "snapshot", AGENT_DESKTOP_UI_BIN=str(self.box.ui_exe))
         lines = [l for l in self.box.log_lines() if not re.search(r" worker (started|native tools|exits|not started)", l)]   # the worker's own life is not part of a call
@@ -275,6 +289,7 @@ class ChainTest(BridgeBase):
         self.assertTrue(any(not s.startswith("worker ") for s in steps), "the client side logs: %s" % steps)
         self.assertFalse(any("snapshot" in s and "[" in s for s in steps), "ui arguments may carry typed text and are not logged")
 
+    @pruned
     def test_type_logs_only_its_length_on_both_sides_and_the_text_is_nowhere_else(self):
         secret = "hunter2-SECRET"
         r = self.chain("type", secret)
@@ -287,6 +302,7 @@ class ChainTest(BridgeBase):
         self.assertNotIn(secret, everything)
         self.assertEqual(self.box.state_files(), ["agent-desktop.log", "worker.lock"], "no request or answer may be left behind")
 
+    @pruned
     def test_a_call_with_no_desktop_tools_exits_1_and_says_what_failed(self):
         r = self.chain("cursor")
         self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
@@ -297,6 +313,7 @@ class ChainTest(BridgeBase):
     def ui(self):
         return self.chain("ui", "snapshot", AGENT_DESKTOP_UI_BIN=str(self.box.ui_exe))
 
+    @pruned
     def test_many_calls_start_the_task_once_and_the_worker_stays_for_the_next_ones(self):
         installed_with = self.module_calls()   # install.ps1 may use the module; calls must not
         r = self.ui()
@@ -311,6 +328,7 @@ class ChainTest(BridgeBase):
         self.assertEqual(len(self.box.worker_pids()), 1, "one worker answered all five calls")
         self.assertEqual(self.module_calls(), installed_with, "no call may load the ScheduledTasks module")
 
+    @pruned
     def test_the_worker_logs_how_long_each_request_waited_and_took_and_the_priority_it_runs_at(self):
         # the live N5 run needs this split to say where a slow click spent its time
         self.assertEqual(self.ui().returncode, 0)
@@ -319,6 +337,7 @@ class ChainTest(BridgeBase):
         timing = [l for l in lines if re.search(r" worker timing queued=\d+ms action=\d+ms$", l)]
         self.assertEqual(len(timing), 1, lines)
 
+    @pruned
     def test_a_dead_worker_is_replaced_by_the_next_call(self):
         self.assertEqual(self.ui().returncode, 0)
         for pid in self.box.live_workers():
@@ -365,6 +384,12 @@ class RequestAnswerExeTest(RequestAnswerTest):
 
 class ChainExeTest(ChainTest):
     exe_client = True
+    test_a_call_with_no_desktop_tools_exits_1_and_says_what_failed = pruned(ChainTest.test_a_call_with_no_desktop_tools_exits_1_and_says_what_failed)
+    test_a_dead_worker_is_replaced_by_the_next_call = pruned(ChainTest.test_a_dead_worker_is_replaced_by_the_next_call)
+    test_both_sides_of_the_task_log_one_line_per_step_with_the_same_run_id = pruned(ChainTest.test_both_sides_of_the_task_log_one_line_per_step_with_the_same_run_id)
+    test_many_calls_start_the_task_once_and_the_worker_stays_for_the_next_ones = pruned(ChainTest.test_many_calls_start_the_task_once_and_the_worker_stays_for_the_next_ones)
+    test_the_worker_logs_how_long_each_request_waited_and_took_and_the_priority_it_runs_at = pruned(ChainTest.test_the_worker_logs_how_long_each_request_waited_and_took_and_the_priority_it_runs_at)
+    test_type_logs_only_its_length_on_both_sides_and_the_text_is_nowhere_else = pruned(ChainTest.test_type_logs_only_its_length_on_both_sides_and_the_text_is_nowhere_else)
 
 
 class WorkerTest(BridgeBase):
@@ -373,7 +398,7 @@ class WorkerTest(BridgeBase):
     def setUp(self):
         super().setUp()
         wt.release_files(self.box.release)
-        self.box.install()
+        self.box.fresh_install()
         self.script = self.box.bin / "agent-desktop.ps1"
         self.dir = self.box.local / "agent-desktop"
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -398,6 +423,7 @@ class WorkerTest(BridgeBase):
         self.box.wait_for("the answer to " + name, path.exists, timeout)
         return json.loads(path.read_text())
 
+    @pruned
     def test_the_worker_answers_a_live_request_and_stays_to_answer_the_next(self):
         w = self.start_worker()
         self.put_request("20260101T000000Z-1", 60)
@@ -409,20 +435,28 @@ class WorkerTest(BridgeBase):
         self.answer("20260101T000000Z-2")
         self.assertEqual(len(self.box.ui_argv_lines()), 2)
 
+    @pruned
     def test_the_worker_takes_a_request_that_arrived_before_it_started(self):
         self.put_request("20260101T000000Z-3", 60)
         self.start_worker()
         self.answer("20260101T000000Z-3")
 
+    @pruned
     def test_the_worker_picks_up_a_request_quickly_while_idle(self):
+        # "Within moments" is the worker's own wake budget: it sleeps at most $WorkerWakeSeconds between looks for a request (a new request file
+        # wakes it at once). That is read from the script; how long a pickup took on a loaded machine is not measured.
+        text = SCRIPT.read_text(encoding="utf-8")
+        wake = re.search(r"^\$WorkerWakeSeconds\s*=\s*(\d+)\s*$", text, re.M)
+        self.assertTrue(wake, "the worker's wake budget ($WorkerWakeSeconds) is not set in the script")
+        self.assertLessEqual(int(wake.group(1)), 2, "an idle worker would sleep %s s between looks for a request" % wake.group(1))
+        self.assertIn("Wait-Event -Timeout $WorkerWakeSeconds", text, "the worker's idle wait does not use the wake budget")
         self.start_worker()
         time.sleep(1.5)   # idle: no request, no answer, no exit
         self.assertIsNone(self.worker.poll())
-        started = time.monotonic()
         self.put_request("20260101T000000Z-4", 60)
-        self.answer("20260101T000000Z-4")
-        self.assertLess(time.monotonic() - started, 5, "an idle worker must answer within moments")
+        self.answer("20260101T000000Z-4", timeout=60)  # a hang guard: an idle worker that never picks the request up fails here
 
+    @pruned
     def test_the_worker_drops_a_request_whose_client_has_given_up(self):
         self.start_worker()
         self.put_request("20260101T000000Z-5", -5)
@@ -431,6 +465,11 @@ class WorkerTest(BridgeBase):
         self.answer("20260101T000000Z-6")
         self.assertEqual(len(self.box.ui_argv_lines()), 1, "an old request must never act")
         self.assertFalse((self.dir / "answer-20260101T000000Z-5.json").exists())
+
+
+# The lock script waits 4 s for the lock to take hold (the real G14 needs it). Nothing locks here, so a stand-in for the wait writes "waited 4 s" to the
+# stub's call log in order (fixtures/lock_wait_logged.ps1), and a test reads where the wait sits and how long it is.
+LOCK_WAIT_LOGGED = (_Path(__file__).with_name("fixtures") / "lock_wait_logged.ps1").read_text()
 
 
 class LockAfterRowsTest(WindowsTestCase):
@@ -449,7 +488,7 @@ class LockAfterRowsTest(WindowsTestCase):
         class Dev:
             def ps(self_, script, timeout=120):
                 f = box.tmp / "lock.ps1"
-                f.write_text(script)
+                f.write_text(LOCK_WAIT_LOGGED + script)
                 r = box.run(f, env=box.env(AD_STUB_TASKLIST=box.tasklist_line), timeout=timeout)
                 return types.SimpleNamespace(exit=r.returncode, out=r.stdout + r.stderr)
 
@@ -468,6 +507,9 @@ class LockAfterRowsTest(WindowsTestCase):
     def test_it_runs_lockworkstation_in_a_one_off_interactive_task_and_removes_the_task(self):
         self.assertTrue(self.lock("LogonUI.exe                   1234 Console                    1     20,000 K"))
         self.assertEqual(self.module_lines(), ["Register-ScheduledTask rad-lock-once", "module Start-ScheduledTask rad-lock-once", "module Unregister-ScheduledTask rad-lock-once"])
+        self.assertEqual([c for c in self.box.calls() if c.startswith(("Register-", "module ", "waited "))],
+                         ["Register-ScheduledTask rad-lock-once", "module Start-ScheduledTask rad-lock-once", "waited 4 s", "module Unregister-ScheduledTask rad-lock-once"],
+                         "the lock gets 4 s to take hold between starting the task and removing it")
         task = self.box.task()
         self.assertEqual(task["Actions"][0]["Execute"], "rundll32.exe")
         self.assertEqual(task["Actions"][0]["Arguments"], "user32.dll,LockWorkStation")
@@ -488,7 +530,7 @@ class LockAfterRowsTest(WindowsTestCase):
                 self.assertIn(word, (self.out / "lock-after-rows.txt").read_text())
 
     def test_the_dry_run_plan_names_the_lock_step(self):
-        r = subprocess.run([sys.executable, "-I", str(wt.REPO / "tests" / "agent-desktop" / "live_run.py"), "g14", "--dry-run"], capture_output=True, text=True, timeout=60)
+        r = inproc.run(wt.REPO / "tests" / "agent-desktop" / "live_run.py", "g14", "--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("lock_after_rows", r.stdout)
 

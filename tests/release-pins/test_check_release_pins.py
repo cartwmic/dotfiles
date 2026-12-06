@@ -15,6 +15,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import inproc  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/check-release-pins.py"
 TOOLS = ("loop-engine", "lean-change", "policy-document", "bookends-check")
@@ -120,8 +124,7 @@ class Fixture(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_REF", "XDG_STATE_HOME")}   # CI sets GITHUB_REF for the suite itself
         env.update(PATH="%s:%s" % (self.dir / "bin", os.environ["PATH"]), FAKE_GH_STATE=str(self.dir / "state.json"),
                    XDG_STATE_HOME=str(self.dir / "xdg"), **extra_env)
-        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=env,
-                              cwd=cwd, timeout=60)
+        return inproc.run(SCRIPT, *args, env=env, cwd=cwd)  # a real start the first time, in process after (tests/support/inproc.py)
 
     def log_records(self):
         """The JSON lines the check appended to its log under XDG_STATE_HOME."""
@@ -145,6 +148,7 @@ class MainModeTests(Fixture):
     def open_issues(self):
         return [i for i in self.after().get("issues", []) if i["open"]]
 
+    @pruned
     def test_all_pins_equal_latest_passes_and_opens_no_issue(self):
         result = self.run_check()
         self.assertEqual((result.returncode, result.stderr), (0, ""), result.stdout)
@@ -152,6 +156,7 @@ class MainModeTests(Fixture):
         self.assertIn("agent-kit pin 0.49.0 at latest 0.49.0", result.stdout)
         self.assertEqual(self.after().get("issues", []), [])
 
+    @pruned
     def test_a_lagging_loop_engine_pin_opens_one_labelled_issue_and_passes(self):
         result = self.run_check({"policy-document": "0.48.1"})
         self.assertEqual((result.returncode, result.stderr), (0, ""), result.stdout)
@@ -162,6 +167,7 @@ class MainModeTests(Fixture):
         self.assertIn("loop_engine_bump.py v0.49.0", issue["body"])
         self.assertIn("pin-lag", self.after()["labels"])
 
+    @pruned
     def test_a_lagging_agent_kit_pin_opens_an_issue_naming_the_bump(self):
         result = self.run_check(kit="0.10.0", ak_tags=["0.49.0", "0.9.0", "0.48.1"])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -169,6 +175,7 @@ class MainModeTests(Fixture):
         self.assertEqual(issue["title"], "Pin lag: agent-kit 0.10.0 -> 0.49.0")
         self.assertIn("agent_kit_bump.py v0.49.0", issue["body"])
 
+    @pruned
     def test_every_lagging_pin_is_in_the_one_issue(self):
         result = self.run_check(all_tools_to("0.48.1"), kit="0.48.1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -176,6 +183,7 @@ class MainModeTests(Fixture):
         for name in (*TOOLS, "agent-kit"):
             self.assertIn("%s 0.48.1 -> 0.49.0" % name, issue["title"])
 
+    @pruned
     def test_the_issue_text_is_public_text(self):
         self.run_check({"loop-engine": "0.48.1"})
         (issue,) = self.open_issues()
@@ -211,12 +219,14 @@ class MainModeTests(Fixture):
         self.assertEqual(self.open_issues(), [])
         self.assertIn("closed pin-lag issue #1", result.stdout)
 
+    @pruned
     def test_a_lag_after_a_closed_issue_opens_a_new_one(self):
         self.run_check({"loop-engine": "0.48.1"})
         self.run_check()
         self.run_check({"loop-engine": "0.48.1"})
         self.assertEqual([i["number"] for i in self.open_issues()], [2])
 
+    @pruned
     def test_loop_engine_unreadable_warns_and_passes_without_touching_issues(self):
         result = self.run_check({"loop-engine": "0.48.1"}, le_error="HTTP 401: Bad credentials")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -235,6 +245,7 @@ class MainModeTests(Fixture):
         self.assertIn("packages: read", result.stdout)
         self.assertNotIn("OK", result.stdout)
 
+    @pruned
     def test_a_gh_that_fails_without_a_message_is_named_by_its_exit_code(self):
         result = self.run_check(le_silent_exit=3)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -256,6 +267,7 @@ class MainModeTests(Fixture):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("cannot read the open pin-lag issues", result.stdout)
 
+    @pruned
     def test_a_run_on_main_acts_and_a_run_on_another_branch_changes_nothing(self):
         result = self.run_check({"loop-engine": "0.48.1"}, extra_env={"GITHUB_REF": "refs/heads/main"})
         self.assertEqual(len(self.open_issues()), 1, result.stdout)
@@ -345,6 +357,7 @@ class PullRequestModeTests(Fixture):
         result = self.check(self.start, head, le_tag="v0.60.0", ak_tags=["0.60.0"])
         self.assertEqual(result.returncode, 0, result.stdout)
 
+    @pruned
     def test_a_pr_behind_a_bump_on_main_is_not_blamed_for_the_old_pins(self):
         # the PR branched before main bumped the pins; its head still has the old values. Against main's tip they look
         # changed, against the merge base they are not.
@@ -362,6 +375,7 @@ class PullRequestModeTests(Fixture):
         self.assertIn("sets the loop-engine pin to 0.50.0, the latest release", result.stdout)
         self.assertIn("sets the agent-kit pin to 0.50.0, the latest release", result.stdout)
 
+    @pruned
     def test_a_loop_engine_pin_set_to_an_older_version_fails(self):
         head = self.branch({MISE_PATH: mise({"lean-change": "0.40.0"})})
         result = self.check(self.start, head, le_tag="v0.49.0")
@@ -370,17 +384,20 @@ class PullRequestModeTests(Fixture):
             "lean-change pin set to 0.40.0 by this PR, but the latest release is 0.49.0; "
             "bump it with loop_engine_bump.py v0.49.0"])
 
+    @pruned
     def test_an_agent_kit_pin_set_to_an_older_version_fails(self):
         head = self.branch({KIT_PATH: kit_package("0.30.0")})
         result = self.check(self.start, head, ak_tags=["0.48.1", "0.49.0"])
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("agent-kit pin set to 0.30.0 by this PR, but the latest release is 0.49.0", result.stdout)
 
+    @pruned
     def test_a_pin_set_to_a_version_newer_than_the_latest_release_fails(self):
         head = self.branch({KIT_PATH: kit_package("0.99.0")})
         result = self.check(self.start, head, ak_tags=["0.49.0"])
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
 
+    @pruned
     def test_one_bad_pin_fails_the_run_though_another_is_right(self):
         head = self.branch({MISE_PATH: mise({"loop-engine": "0.49.0", "lean-change": "0.30.0"}),
                             KIT_PATH: kit_package("0.49.0")})
@@ -389,6 +406,7 @@ class PullRequestModeTests(Fixture):
         self.assertIn("lean-change pin set to 0.30.0", result.stdout)
         self.assertIn("sets the agent-kit pin to 0.49.0, the latest release", result.stdout)
 
+    @pruned
     def test_only_the_changed_pins_are_looked_up(self):
         head = self.branch({KIT_PATH: kit_package("0.49.0")})
         result = self.check(self.start, head, ak_tags=["0.49.0"], le_error="HTTP 500")
@@ -410,6 +428,7 @@ class PullRequestModeTests(Fixture):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("agent-kit pin removed by this PR", result.stdout)
 
+    @pruned
     def test_a_pr_that_removes_a_pin_fails_naming_it(self):
         head = self.branch({MISE_PATH: "\n".join(l for l in mise({}).splitlines() if not l.startswith("lean-change")) + "\n"})
         result = self.check(self.start, head)

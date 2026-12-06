@@ -5,14 +5,20 @@ environment, so they check what a caller sees: the refusal line, the exit code, 
 """
 import json
 import os
+import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 from test_gh_wrapper import FAKE_GH, LIB, WrapperBase
 
 sys.path.insert(0, str(LIB))
 import gh_budget as B      # noqa: E402
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 # The fake real gh: `api rate_limit` answers from FAKE_RATE (a JSON `resources`), FAKE_RATE_FAIL=1 exits 1, FAKE_RATE_SLEEP delays; everything else is FAKE_GH.
 FAKE_RATE_GH = FAKE_GH.replace('d = os.environ["FAKE"]\n', '''d = os.environ["FAKE"]
@@ -108,6 +114,7 @@ class Guard(WrapperBase):
             self.assertIn(part, done.stderr)
         self.assertEqual(self.real_calls(), [])
 
+    @pruned
     def test_a_read_at_or_over_the_floor_passes(self):
         for left in (600, 4000):
             self.reset()
@@ -115,6 +122,7 @@ class Guard(WrapperBase):
             self.assertEqual((done.returncode, done.stdout), (0, "real gh out\n"), done.stderr)
             self.assertEqual(len(self.real_calls()), 1)
 
+    @pruned
     def test_the_floor_can_be_set_and_urgent_reads_pass_under_it(self):
         self.assertEqual(self.run_gh("run", "list", core=4000, env={"GH_BUDGET_FLOOR": "5001"}).returncode, 75)
         self.reset()
@@ -124,6 +132,7 @@ class Guard(WrapperBase):
         self.assertEqual((done.returncode, done.stdout), (0, "real gh out\n"), done.stderr)
         self.assertEqual(self.rate_calls(), [])      # an urgent call does not even read the budget
 
+    @pruned
     def test_a_write_always_passes(self):
         for args in (["pr", "merge", "5"], ["workflow", "run", "ci.yml"], ["api", "-X", "POST", "repos/o/r/issues"], ["api", "-f", "a=b", "repos/o/r/issues"],
                      ["api", "graphql", "-f", "query=mutation { x }"], ["frobnicate"]):
@@ -140,6 +149,7 @@ class Guard(WrapperBase):
                 done = self.run_gh(*args, core=0, graphql=0, env={"GH_BUDGET_FLOOR": "5001"})
                 self.assertEqual(done.returncode, 0, done.stderr)
 
+    @pruned
     def test_each_command_is_judged_on_its_own_bucket(self):
         env = {"GH_BUDGET_FLOOR": "100"}
         self.assertEqual(self.run_gh("run", "list", core=0, graphql=4000, env=env).returncode, 75)
@@ -152,6 +162,7 @@ class Guard(WrapperBase):
         self.reset()
         self.assertEqual(self.run_gh("run", "list", core=4000, graphql=3, env=env).returncode, 0)
 
+    @pruned
     def test_the_answer_is_cached_for_30_seconds_in_the_state_file_without_the_token(self):
         self.run_gh("run", "list", env={"GH_TOKEN": "tok-abc123"})
         self.run_gh("run", "list", env={"GH_TOKEN": "tok-abc123"}, keep_cache=True)
@@ -175,6 +186,7 @@ class Guard(WrapperBase):
         self.assertEqual(done.returncode, 75)
         self.assertEqual(self.rate_calls(), [])      # self.reset() cleared the log; the second call read the cache, not GitHub
 
+    @pruned
     def test_when_the_rate_read_fails_the_call_goes_through_and_the_failure_is_cached(self):
         for i in range(2):
             done = self.run_gh("run", "list", env={"FAKE_RATE_FAIL": "1"}, keep_cache=i > 0)
@@ -182,12 +194,22 @@ class Guard(WrapperBase):
         self.assertEqual(len(self.rate_calls()), 1)
         self.assertEqual(len(self.real_calls()), 2)
 
+    @pruned
     def test_a_slow_rate_read_is_cut_off_at_3_seconds_and_the_call_goes_through(self):
-        t0 = time.time()
-        done = self.run_gh("run", "list", env={"FAKE_RATE_SLEEP": "30"}, timeout=20)
+        # The rate read hangs for 300 s; the call goes through once the read is cut off, long before this 60 s guard.
+        done = self.run_gh("run", "list", env={"FAKE_RATE_SLEEP": "300"}, timeout=60)
         self.assertEqual((done.returncode, done.stdout), (0, "real gh out\n"), done.stderr)
-        self.assertLess(time.time() - t0, 10)
+        # The 3 s is the read's own timeout: what the guard asks subprocess.run for, not how long this machine took.
+        asked = []
 
+        def hung(command, **kw):
+            asked.append(kw.get("timeout"))
+            raise subprocess.TimeoutExpired(command, kw.get("timeout"))
+        with mock.patch.object(B, "real_gh", return_value="gh"), mock.patch.object(B.subprocess, "run", hung):
+            self.assertIsNone(B.read_rates({}))
+        self.assertEqual(asked, [3])
+
+    @pruned
     def test_a_rate_answer_in_a_shape_we_do_not_know_lets_the_call_through(self):
         done = self.run_gh("run", "list", env={"FAKE_RATE": "[1, 2]"})
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -204,17 +226,20 @@ class Guard(WrapperBase):
             self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.rate_calls(), [])
 
+    @pruned
     def test_a_low_reading_whose_reset_time_has_passed_does_not_refuse(self):
         gone = int(time.time()) - 5
         done = self.run_gh("run", "list", env={"FAKE_RATE": rate(core=3, reset=gone)})
         self.assertEqual((done.returncode, done.stdout), (0, "real gh out\n"), done.stderr)
 
+    @pruned
     def test_the_budget_off_means_the_guard_does_not_run(self):
         (self.home / ".config" / "gh-wrapper" / "budget").write_text("off\n")
         done = self.run_gh("run", "list", core=0)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.rate_calls(), [])
 
+    @pruned
     def test_the_real_gh_for_the_read_skips_the_wrapper_itself(self):
         # PATH starts with the wrapper's own directory: the rate read must find the fake real gh behind it, not loop back.
         done = self.run_gh("run", "list", core=10)

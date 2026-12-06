@@ -82,6 +82,76 @@ resolve_secret() {
   op read "$secret_ref" --no-newline 2>/dev/null
 }
 
+# The Python behind render_harness_mcp_json, one program with two phases so a render starts as few interpreters as it can.
+# argv: MCP_FILE SECRETS_FILE OUT_FILE PHASE INLINE (SECRETS_FILE is "" when the harness has no secrets file; INLINE is 1 or 0).
+#   first:  write the canonical servers to OUT_FILE; with a secrets file, print its (placeholder, op reference) pairs for the shell
+#           to resolve; without one there is nothing to resolve first, so the inline pass follows in the same process.
+#   inline: the inline pass alone, after the shell exported the resolved secrets (it reads OUT_FILE back, as it always did).
+RENDER_MCP_PY='import json
+import os
+import pathlib
+import re
+import sys
+
+mcp_file, secrets_arg, out_file, phase, inline = sys.argv[1:6]
+
+def inline_pass():
+    # Substitute ${VAR} references anywhere in the resolved JSON with values that op resolution just exported. Harnesses
+    # therefore do not depend on env vars being set at session start. If a managed substitution remains unresolved, omit
+    # only the affected server.
+    out = pathlib.Path(out_file)
+    data = json.loads(out.read_text())
+    managed = set()
+    if secrets_arg:
+        secrets = json.loads(pathlib.Path(secrets_arg).read_text())
+        managed = set(secrets.get("substitutions", {}))
+    env_re = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
+
+    def substitute(obj):
+        if isinstance(obj, str):
+            def replace(m):
+                val = os.environ.get(m.group(1))
+                return val if val is not None else m.group(0)
+            return env_re.sub(replace, obj)
+        if isinstance(obj, dict):
+            return {k: substitute(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [substitute(v) for v in obj]
+        return obj
+
+    def has_unresolved_managed_placeholder(obj):
+        if isinstance(obj, str):
+            return any(match.group(1) in managed for match in env_re.finditer(obj))
+        if isinstance(obj, dict):
+            return any(has_unresolved_managed_placeholder(v) for v in obj.values())
+        if isinstance(obj, list):
+            return any(has_unresolved_managed_placeholder(v) for v in obj)
+        return False
+
+    resolved = substitute(data)
+    servers = resolved.get("mcpServers", {})
+    for name in list(servers):
+        if has_unresolved_managed_placeholder(servers[name]):
+            print(f"[apply_harness_config] Skipping {name}: required substitution unavailable")
+            del servers[name]
+
+    write_private(out, json.dumps(resolved, indent=2) + "\n")
+
+if phase == "inline":
+    inline_pass()
+else:
+    canonical = json.loads(pathlib.Path(mcp_file).read_text())
+    write_private(pathlib.Path(out_file), json.dumps(canonical, indent=2) + "\n")
+    if secrets_arg:
+        data = json.loads(pathlib.Path(secrets_arg).read_text())
+        for placeholder, mapping in data.get("substitutions", {}).items():
+            op_ref = mapping.get("op") if isinstance(mapping, dict) else None
+            if op_ref:
+                print(f"{placeholder}\t{op_ref}")
+    elif inline == "1":
+        inline_pass()
+'
+
 render_harness_mcp_json() {
   harness="$1"
   out_file="$2"
@@ -94,34 +164,15 @@ render_harness_mcp_json() {
     secrets_file=""
   fi
 
-  python_private "$MCP_FILE" "$secrets_file" "$out_file" <<'PY'
-import json
-import pathlib
-import sys
-
-mcp_file = pathlib.Path(sys.argv[1])
-out_file = pathlib.Path(sys.argv[3])
-
-canonical = json.loads(mcp_file.read_text())
-write_private(out_file, json.dumps(canonical, indent=2) + "\n")
-PY
+  inline_secrets=0
+  if [ "${AGENT_HARNESS_INLINE_SECRETS:-1}" = "1" ]; then
+    inline_secrets=1
+  fi
 
   if [ -n "$secrets_file" ]; then
-    # Extract (placeholder, op_ref) pairs into a variable so the while loop
-    # below runs in the *current* shell (a `py | while` pipeline runs the
-    # loop in a subshell, which would discard `export` calls before our
-    # substitution pass below could see them).
-    secrets_pairs=$(python3 - "$secrets_file" <<'PY'
-import json
-import pathlib
-import sys
-
-data = json.loads(pathlib.Path(sys.argv[1]).read_text())
-for placeholder, mapping in data.get("substitutions", {}).items():
-    if isinstance(mapping, dict) and mapping.get("op"):
-        print(f"{placeholder}\t{mapping['op']}")
-PY
-)
+    # The (placeholder, op_ref) pairs come back in a variable so the while loop below runs in the *current* shell (a
+    # `py | while` pipeline runs the loop in a subshell, which would discard `export` calls before the inline pass could see them).
+    secrets_pairs=$(printf '%s\n' "$RENDER_MCP_PY" | python_private "$MCP_FILE" "$secrets_file" "$out_file" first "$inline_secrets")
     while IFS='	' read -r placeholder secret_ref; do
       [ -z "$placeholder" ] && continue
       if value=$(resolve_secret "$secret_ref"); then
@@ -132,59 +183,11 @@ PY
     done <<HEREDOC_END
 $secrets_pairs
 HEREDOC_END
-  fi
-
-  # Inline pass: substitute ${VAR} references anywhere in the resolved JSON
-  # with values that op resolution just exported. Harnesses therefore do not
-  # depend on env vars being set at session start. If a managed substitution
-  # remains unresolved, omit only the affected server.
-  if [ "${AGENT_HARNESS_INLINE_SECRETS:-1}" = "1" ]; then
-    python_private "$out_file" "$secrets_file" <<'PY'
-import json
-import os
-import pathlib
-import re
-import sys
-
-out = pathlib.Path(sys.argv[1])
-data = json.loads(out.read_text())
-secrets_arg = sys.argv[2]
-managed = set()
-if secrets_arg:
-    secrets = json.loads(pathlib.Path(secrets_arg).read_text())
-    managed = set(secrets.get("substitutions", {}))
-env_re = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
-
-def substitute(obj):
-    if isinstance(obj, str):
-        def replace(m):
-            val = os.environ.get(m.group(1))
-            return val if val is not None else m.group(0)
-        return env_re.sub(replace, obj)
-    if isinstance(obj, dict):
-        return {k: substitute(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [substitute(v) for v in obj]
-    return obj
-
-def has_unresolved_managed_placeholder(obj):
-    if isinstance(obj, str):
-        return any(match.group(1) in managed for match in env_re.finditer(obj))
-    if isinstance(obj, dict):
-        return any(has_unresolved_managed_placeholder(v) for v in obj.values())
-    if isinstance(obj, list):
-        return any(has_unresolved_managed_placeholder(v) for v in obj)
-    return False
-
-resolved = substitute(data)
-servers = resolved.get("mcpServers", {})
-for name in list(servers):
-    if has_unresolved_managed_placeholder(servers[name]):
-        print(f"[apply_harness_config] Skipping {name}: required substitution unavailable")
-        del servers[name]
-
-write_private(out, json.dumps(resolved, indent=2) + "\n")
-PY
+    if [ "$inline_secrets" = "1" ]; then
+      printf '%s\n' "$RENDER_MCP_PY" | python_private "$MCP_FILE" "$secrets_file" "$out_file" inline "$inline_secrets"
+    fi
+  else
+    printf '%s\n' "$RENDER_MCP_PY" | python_private "$MCP_FILE" "" "$out_file" first "$inline_secrets"
   fi
 }
 
@@ -205,7 +208,7 @@ _link_skills_from() {
       continue
     fi
 
-    skill_name=$(basename "$skill_dir")
+    skill_name=${skill_dir##*/}  # find prints no trailing slash: the same name basename gives, without a process per skill
     dest_path="$dest_root/$skill_name"
 
     if [ -L "$dest_path" ]; then

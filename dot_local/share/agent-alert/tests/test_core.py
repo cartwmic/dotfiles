@@ -147,7 +147,7 @@ class EmitConcurrencyTests(CoreTestCase):
 
         def worker(index):
             barrier.wait()
-            results[index] = self.scratch.emit(worker="burst-%d" % index, kind=kind)
+            results[index] = self.scratch.emit(worker="burst-%d" % index, kind=kind, real=True)   # real processes: the lock between them is the point
 
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(count)]
         for thread in threads:
@@ -352,7 +352,7 @@ class SinkTests(CoreTestCase):
         self.child_pid_file = self.scratch.root / "sleeper-child.pid"
         self.sleeping_sink = self.write_script(
             "sink-sleep.sh",
-            'echo $$ > "%s"\nsleep 30 &\necho $! > "%s"\nwait\n' % (self.pid_file, self.child_pid_file),
+            'echo $$ > "%s"\nsleep 600 &\necho $! > "%s"\nwait\n' % (self.pid_file, self.child_pid_file),   # never ends by itself: only the core's kill can
         )
         self.missing_sink = self.scratch.root / "no-such-sink"
 
@@ -420,7 +420,8 @@ class SinkTests(CoreTestCase):
         result, elapsed = self.run_timed()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertGreaterEqual(elapsed, 0.9)
-        self.assertLess(elapsed, 4.0)
+        # No upper bound on elapsed: the sink and its child sleep ten minutes, so emit can return only because the core cut them off at its
+        # bound (the log line says so, and both processes are gone). A wall-clock bar on the whole call failed in loaded pods.
         self.assert_event_kept()
         self.assertIn("timed out after 1 seconds", self.scratch.log_text())
         self.wait_gone(int(self.pid_file.read_text()))

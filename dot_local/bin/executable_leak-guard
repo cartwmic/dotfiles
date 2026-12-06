@@ -510,9 +510,12 @@ MAX_CONTEXT_NAMES = 100     # repo-known names named in the prompt, at most
 MAX_CONTEXT_BYTES = 4000    # and at most this many characters of them
 
 
+_NAME_LIKE = re.compile(r"[A-Z0-9._-]").search      # NAME_TOKEN holds ASCII only, so this is "an upper-case letter, a digit or one of . _ -"
+
+
 def name_like(token):
     """A token that looks like a name (a code name, a host, a path), not an ordinary lowercase word."""
-    return any(c.isupper() or c.isdigit() for c in token) or any(c in "._-" for c in token)
+    return _NAME_LIKE(token) is not None
 
 
 def repo_context(lines, trees):

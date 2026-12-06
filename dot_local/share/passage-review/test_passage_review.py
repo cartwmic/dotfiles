@@ -17,7 +17,12 @@ import unittest
 from pathlib import Path
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests" / "support"))
+import inproc  # noqa: E402  (repeats of a command call its script in this process: tests/support/inproc.py)
+
 CLI = Path(__file__).resolve().parents[3] / "dot_local" / "bin" / "executable_passage-review"
+IMPLEMENTATION = Path(__file__).resolve().with_name("passage_review.py")   # what the CLI's sh wrapper runs with `exec python3`
+_WRAPPER_STARTED = []
 NVIM_MODULE = Path(__file__).resolve().with_name("passage_review.lua")
 MD_RENDER = Path.home() / ".local" / "share" / "nvim" / "lazy" / "md-render.nvim"
 REVIEW_ID_RE = re.compile(r"rv-[0-9a-f]{12}")
@@ -48,6 +53,11 @@ class PassageReviewCliTests(unittest.TestCase):
         self.temp.cleanup()
 
     def cli(self, *args: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        """The first call in this process starts the real command (its sh wrapper and the python behind it); every later call runs the same
+        implementation in this process, as `python3 passage_review.py` would (no -I, as the wrapper has none)."""
+        if _WRAPPER_STARTED:
+            return inproc.run_script(IMPLEMENTATION, *args, input=input_text, env=self.env, isolated=False)
+        _WRAPPER_STARTED.append(True)
         return subprocess.run(
             [str(CLI), *args],
             input=input_text,

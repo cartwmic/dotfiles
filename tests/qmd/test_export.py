@@ -14,6 +14,10 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import inproc  # noqa: E402
+
 SCRIPT = Path(os.environ.get("QMD_EXPORT_SCRIPT") or Path(__file__).resolve().parents[2] / "dot_local/bin/executable_qmd-export")
 DAY = 86400
 
@@ -88,11 +92,18 @@ class Fx:
     def cx(self, rows, rel="2026/10/20/rollout-2026-10-20T10-00-00-cx1.jsonl", age_days=0):
         return self.put(self.codex / rel, jl(*rows), age_days)
 
-    def run(self, *args, check=0):
-        p = subprocess.run([sys.executable, str(SCRIPT), "--out", str(self.out), "--sessions-root", str(self.sessions),
-                            "--claude-root", str(self.claude), "--codex-root", str(self.codex),
-                            "--recaps-root", str(self.recaps), *args], capture_output=True, text=True, timeout=120,
-                           env=dict(os.environ, QMD_EXPORT_T3_DB=str(self.t3db)))
+    def run(self, *args, check=0, real=False):
+        """The exporter on this tree. In this process (tests/support/inproc.py) unless `real`: a test of two starts at once starts a process."""
+        argv = ["--out", str(self.out), "--sessions-root", str(self.sessions), "--claude-root", str(self.claude), "--codex-root", str(self.codex),
+                "--recaps-root", str(self.recaps), *args]
+        env = dict(os.environ, QMD_EXPORT_T3_DB=str(self.t3db))
+        if real:
+            p = subprocess.run([sys.executable, str(SCRIPT), *argv], capture_output=True, text=True, timeout=120, env=env)
+        else:
+            # A started process takes ~25 ms to come up. Called at once, a file it writes can get a (coarse) kernel mtime a few ms before the
+            # fixture's exact time.time() mtime and read as stale. Wait out that gap.
+            time.sleep(0.01)
+            p = inproc.run_script(SCRIPT, *argv, env=env)
         self.p = p
         if check is not None:
             assert p.returncode == check, (p.returncode, p.stdout, p.stderr)
@@ -470,7 +481,7 @@ class PruneTest(Base):
         with open(f.out / ".qmd-export.lock", "a") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
             f.sess("s2", name="s2.jsonl")
-            p = f.run(check=3)
+            p = f.run(check=3, real=True)
             self.assertIn("another qmd-export", p.stderr)
             self.assertEqual(f.files(), before)
             f.run("--dry-run")                         # a dry run only reads, so it does not need the lock

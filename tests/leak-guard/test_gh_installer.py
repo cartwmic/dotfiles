@@ -3,6 +3,7 @@
 Renders the real template with `chezmoi execute-template` against a throwaway config, then runs the rendered script with a throwaway HOME. The data is
 invented ("fooco-dev/guarded" is a pretend guarded repository, "fooco" a pretend employer term).
 """
+import functools
 import json
 import os
 import shutil
@@ -15,6 +16,11 @@ from pathlib import Path
 
 from test_gh_wrapper import CLEAN, FAKE_GH, GUARD, GUARDED, LIB, PLANTED, script_copy
 from test_leak_guard import FAKE_CLAUDE
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the files the template reaches)
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "run_onchange_after_47_install-gh-wrapper.sh.tmpl"
@@ -23,11 +29,20 @@ DATA = '  leakGuard:\n    terms: ["fooco"]\n    context: "Fooco is the pretend e
 
 
 def render(tmp, data, profile="axon-work-computer", home=None):
-    cfg = tmp / "chezmoi.yaml"
-    cfg.write_text("data:\n  profile: %s\n%s" % (profile, data))
-    return subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home or tmp / "home"),
-                           "execute-template"], input=TEMPLATE.read_text(), capture_output=True, text=True,
-                          env=dict(os.environ, HOME=str(home or tmp / "home")), timeout=60)
+    """The installer script for a profile and leakGuard/ghBudget data. The text depends on those and the template alone (it names no path under
+    the home folder), so each pair is rendered once per process; `tmp` and `home` stay in the signature for the callers."""
+    return _render(data, profile, TEMPLATE.read_text())
+
+
+@functools.cache
+def _render(data, profile, template):
+    with tempfile.TemporaryDirectory(prefix="gi-render-") as scratch:
+        cfg = Path(scratch) / "chezmoi.yaml"
+        cfg.write_text("data:\n  profile: %s\n%s" % (profile, data))
+        (Path(scratch) / "home").mkdir()
+        return subprocess.run(["chezmoi", "--source", str(source_slice.source_for(template)), "--config", str(cfg), "--config-format", "yaml", "--destination", str(Path(scratch) / "home"),
+                               "execute-template"], input=template, capture_output=True, text=True,
+                              env=dict(os.environ, HOME=str(Path(scratch) / "home")), timeout=60)
 
 
 def run_script(tmp, script, home):
@@ -230,6 +245,7 @@ class GhJourney(unittest.TestCase):
         path = self.fake / "gh-calls.jsonl"
         return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
 
+    @pruned
     def test_a_pr_create_with_a_term_in_the_body_file_is_blocked_and_a_clean_one_runs_the_real_gh(self):
         bad = self.tmp / "bad.md"
         bad.write_text(PLANTED + "\n")
@@ -243,6 +259,7 @@ class GhJourney(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual([c["argv"] for c in self.calls()], [["pr", "create", "--draft", "--title", "t", "--body-file", str(ok)]])
 
+    @pruned
     def test_a_pr_comment_with_a_term_is_blocked_and_a_clean_comment_passes(self):
         done = self.gh("pr", "comment", "5", "--body", PLANTED)
         self.assertEqual(done.returncode, 1, done.stderr)
@@ -251,6 +268,7 @@ class GhJourney(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(len(self.calls()), 1)
 
+    @pruned
     def test_the_installed_wrapper_leaves_other_repositories_alone(self):
         subprocess.run(["git", "-C", str(self.cwd), "remote", "set-url", "origin", "git@github.com:someone/other.git"], check=True)
         done = self.gh("pr", "comment", "5", "--body", PLANTED)

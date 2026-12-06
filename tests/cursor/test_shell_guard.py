@@ -20,6 +20,10 @@ sys.path.insert(0, str(ROOT / "tests/shx"))
 sys.path.insert(0, str(ROOT / "tests/support"))
 import hooks_render  # noqa: E402
 import test_agent_access as access  # the chezmoi helper, with the local data keys the work profile needs
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 os.environ.setdefault("AGENT_HARNESS_GUARD_LOG", os.devnull)  # the hook logs each refusal; a test run leaves no record in the real state dir
 

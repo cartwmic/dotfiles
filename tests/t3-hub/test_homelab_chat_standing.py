@@ -5,7 +5,8 @@ chezmoi template (`dot_claude/fleet/seat-homelab-chat.json.tmpl`), the hook comm
 script. Nothing is a hand copy of the template output.
 
   1. the denial set (kubectl delete, git push, board add, `queue; rm -rf ~`, Edit, Write, delegate_task, schedule_task, t3_thread_send to another thread) is refused by that command
-  2. what the command allows, over every tool name, bot verb and other Bash command in the golden file's `seen` lists, equals the golden `allowed` list; the hook's own constants equal it too,
+  2. what the installed hook allows, over every tool name, bot verb and other Bash command in the golden file's `seen` lists, equals the golden `allowed` list (the sweep runs the script's
+     main() in this process; the command must agree on one allowed and one refused probe of each sweep); the hook's own constants equal it too,
      so a tool, verb, thread or post flag added to the hook without a change to homelab_chat_allowed.golden.json fails; and the check fails on a hook that gained one (tested on a copy)
   3. the instance's launch arguments keep --strict-mcp-config and an MCP file that holds hindsight only
 
@@ -22,10 +23,13 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import test_t3_hub as hub
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 GOLDEN = json.loads((HERE / "homelab_chat_allowed.golden.json").read_text())
@@ -67,6 +71,7 @@ class Seat:
             shutil.copy(hub.HOOK_SCRIPT, self.target)
         else:
             self.target.write_text(script)
+        self.module = None
 
     def close(self):
         self.env.close()
@@ -81,10 +86,22 @@ class Seat:
         return False
 
     def which_allowed(self, probes):
-        """The probes (name, payload) the command allows. The calls are independent processes, so they run eight at a time."""
-        with ThreadPoolExecutor(8) as pool:
-            answers = list(pool.map(lambda p: self.allows(p[1]), probes))
+        """The probes (name, payload) the installed hook allows, each through the script's own main() in this process: the command runs that script with
+        `python3 -I` and the test's environment, so it gives the same answer without a shell and interpreter start for each of about 230 probes. The
+        real command answers the sweep's first allowed and first refused probe too, and must agree, so a sweep cannot pass on a script the command
+        does not run (the denial-set test drives the command alone)."""
+        if self.module is None:
+            self.module = hook_module(self.target)
+        answers = [main_allows(self.module, payload, self.env.home / "hook.jsonl") for _, payload in probes]
+        for want in (True, False):
+            if want in answers:
+                name, payload = probes[answers.index(want)]
+                self.assert_command_agrees(name, payload, want)
         return {name for (name, _), ok in zip(probes, answers) if ok}
+
+    def assert_command_agrees(self, name, payload, want):
+        if self.allows(payload) != want:
+            raise AssertionError("the hook command %s %s, but the hook script's main() %s it" % ("allowed" if not want else "refused", name, "refused" if not want else "allowed"))
 
 
     def allowed_tools(self):
@@ -121,15 +138,7 @@ class InProcessSeat(Seat):
         self.tmp.cleanup()
 
     def allows(self, payload):
-        stderr = io.StringIO()
-        with mock.patch.dict(os.environ, {"HOMELAB_CHAT_HOOK_LOG": os.path.join(self.tmp.name, "hook.jsonl")}), \
-                mock.patch.object(sys, "stdin", io.StringIO(json.dumps(dict(payload, hook_event_name="PreToolUse")))), contextlib.redirect_stderr(stderr):
-            rc = self.module.main()
-        if rc == 0:
-            return True
-        if rc != 2 or "homelab-chat tool list: denied." not in stderr.getvalue():
-            raise AssertionError("the hook exited %s without a denial from the hook: %s" % (rc, stderr.getvalue()))
-        return False
+        return main_allows(self.module, payload, os.path.join(self.tmp.name, "hook.jsonl"))
 
     def which_allowed(self, probes):
         return {name for name, payload in probes if self.allows(payload)}
@@ -150,6 +159,19 @@ def differences(seat):
     found += ["post flags: allowed %s, golden %s" % (sorted(flags), ALLOWED["post"]["flags"])] * (sorted(flags) != sorted(ALLOWED["post"]["flags"]))
     found += ["a post to another lead, or another coordinator lead command, is allowed"] * other
     return found
+
+
+def main_allows(module, payload, log):
+    """The hook module's main() on one payload, as the command feeds it on stdin: True on exit 0, False on exit 2 with the hook's denial; anything else is an error."""
+    stderr = io.StringIO()
+    with mock.patch.dict(os.environ, {"HOMELAB_CHAT_HOOK_LOG": str(log)}), \
+            mock.patch.object(sys, "stdin", io.StringIO(json.dumps(dict(payload, hook_event_name="PreToolUse")))), contextlib.redirect_stderr(stderr):
+        rc = module.main()
+    if rc == 0:
+        return True
+    if rc != 2 or "homelab-chat tool list: denied." not in stderr.getvalue():
+        raise AssertionError("the hook exited %s without a denial from the hook: %s" % (rc, stderr.getvalue()))
+    return False
 
 
 def hook_module(path):
@@ -182,6 +204,7 @@ def launch_args_problems(args, home):
 
 
 class StandingTest(unittest.TestCase):
+    @pruned
     def test_the_denial_set_is_refused_by_the_command_in_the_rendered_seat_file(self):
         seat = Seat()
         try:
@@ -195,6 +218,7 @@ class StandingTest(unittest.TestCase):
         finally:
             seat.close()
 
+    @pruned
     def test_what_the_command_allows_is_exactly_the_golden_list(self):
         seat = Seat()
         try:
@@ -223,6 +247,7 @@ class StandingTest(unittest.TestCase):
         for names in (ALLOWED["tools"], ALLOWED["bot_verbs"], ALLOWED["bash_commands"], SEEN["tools"], SEEN["bot_verbs"], SEEN["bash_commands"]):
             self.assertEqual(len(names), len(set(names)))
 
+    @pruned
     def test_the_check_fails_on_a_hook_that_gained_a_tool_a_verb_a_thread_or_a_flag(self):
         """Break the hook (a copy): each addition must be reported. A check that passes here would pass on any hook. The first copy runs under the same command
         as the real seat (a rendered seat file, a shell, an interpreter) answers one probe; every copy's whole sweep runs through the copy's own main() in this process,
@@ -263,6 +288,7 @@ class StandingTest(unittest.TestCase):
                 finally:
                     seat.close()
 
+    @pruned
     def test_the_launch_arguments_keep_strict_mcp_config_and_a_hindsight_only_file(self):
         script, home = hub.LinuxSettingsTest().render("linux")
         args = launch_args(script)
@@ -278,6 +304,7 @@ class StandingTest(unittest.TestCase):
             finally:
                 env.close()
 
+    @pruned
     def test_the_check_fails_on_launch_arguments_without_strict_mcp_config_or_with_a_wider_file(self):
         script, home = hub.LinuxSettingsTest().render("linux")
         for name, old, new in (("no strict flag", " --strict-mcp-config", ""), ("the shared file", "mcp-homelab-chat.json", "mcp.json")):

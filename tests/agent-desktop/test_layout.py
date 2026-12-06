@@ -6,6 +6,8 @@ a scratch source that holds the real ignore file and a planted `windows/` file, 
 that exist even before the folder does. The Mac side of the `66` script (it is managed on darwin) is `test_layout_macos.py`.
 Run: python3 tests/agent-desktop/test_layout.py
 """
+import functools
+import itertools
 import json
 import os
 import shutil
@@ -56,11 +58,25 @@ def ignored(system, profile):
     return {line.strip() for line in r.stdout.splitlines() if line.strip() and not line.startswith("#")}
 
 
+@functools.cache
+def _managed_on_real_source(system, profile):
+    return frozenset(managed(source_tree.source(), system, profile))
+
+
+class RealSourceManaged:
+    """What chezmoi manages on the real source for each (system, profile), read like a dict. A pair is worked out when a test first asks for it, once
+    per process: ci-linux.sh deals this suite's tests to 4 processes, and a test that needs two of the six pairs no longer pays for all six."""
+
+    def __getitem__(self, key):
+        return set(_managed_on_real_source(*key))
+
+    def items(self):
+        return [(key, self[key]) for key in itertools.product(SYSTEMS, PROFILES)]
+
+
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is not installed")
 class LayoutTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.managed = {(s, p): managed(source_tree.source(), s, p) for s in SYSTEMS for p in PROFILES}
+    managed = RealSourceManaged()
 
     def test_personal_linux_gets_the_omarchy_script(self):
         self.assertIn(LINUX_SCRIPT, self.managed[("linux", "personal")])
@@ -103,6 +119,7 @@ class LayoutTest(unittest.TestCase):
             shutil.copy(REPO / ".chezmoiignore", src)
             shutil.copy(REPO / ".chezmoidata.toml", src)
             shutil.copytree(REPO / ".chezmoitemplates", src / ".chezmoitemplates")
+            shutil.copytree(REPO / ".texts", src / ".texts")
             for system in SYSTEMS:
                 for profile in PROFILES:
                     got = managed(src, system, profile)

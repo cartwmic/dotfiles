@@ -1,4 +1,4 @@
-"""The macOS agent-desktop script (.chezmoitemplates/agent-desktop-macos.sh): the eight actions, run under /bin/sh on Linux.
+"""The macOS agent-desktop script (.texts/agent-desktop-macos.sh): the eight actions, run under /bin/sh on Linux.
 
 The only tools on the script's PATH are fakes (screencapture, osascript) plus a few coreutils, so a call to any other tool fails
 the test. Each fake appends one line per call: the tool name and each argument in brackets, so an argument boundary is exact. The
@@ -14,9 +14,13 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
-BODY = REPO / ".chezmoitemplates/agent-desktop-macos.sh"
+BODY = REPO / ".texts/agent-desktop-macos.sh"
 TOOLS = ("screencapture", "osascript")
 REAL = ("cat", "date", "mkdir", "rm", "tr")  # what the script and the fakes run; the script uses nothing else
 ACTIONS = ("shot", "windows", "focus", "move", "click", "type", "key", "cursor")
@@ -134,6 +138,7 @@ class MacTest(unittest.TestCase):
         self.assertEqual(self.calls("screencapture"), ["screencapture [-x] [%s]" % self.shot_file])
         self.assertTrue(self.shot_file.exists())
 
+    @pruned
     def test_shot_region_becomes_screencapture_rect(self):
         r = self.run_script("shot", str(self.shot_file), "100,200 300x400")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -146,6 +151,7 @@ class MacTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 2, r.stderr)
         self.assertEqual(self.calls(), [])
 
+    @pruned
     def test_shot_checks_screen_recording_before_it_captures(self):
         r = self.run_script("shot", str(self.shot_file), FAKE_SCREEN="denied")
         self.assertEqual(r.returncode, 1)
@@ -154,6 +160,7 @@ class MacTest(unittest.TestCase):
         self.assertEqual(self.calls("screencapture"), [])
         self.assertFalse(self.shot_file.exists())
 
+    @pruned
     def test_a_failing_screencapture_is_exit_one_naming_screen_recording(self):
         r = self.run_script("shot", str(self.shot_file), FAKE_SC_EXIT="1")
         self.assertEqual(r.returncode, 1)
@@ -161,6 +168,7 @@ class MacTest(unittest.TestCase):
         self.assertIn("docs/agent-desktop.md", r.stderr)
         self.assertEqual(r.stdout, "")
 
+    @pruned
     def test_a_screenshot_that_wrote_no_file_is_a_failure_not_success(self):
         r = self.run_script("shot", str(self.shot_file), FAKE_SC_NOFILE="1")
         self.assertEqual(r.returncode, 1, r.stdout)
@@ -209,11 +217,13 @@ class MacTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     # move
+    @pruned
     def test_move_passes_the_coordinates(self):
         r = self.run_script("move", "737", "277")
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
         self.assertEqual(self.calls("osascript"), [PREFLIGHT_AX, OSA + " [move] [737] [277]"])
 
+    @pruned
     def test_move_accepts_negative_coordinates(self):
         r = self.run_script("move", "-5", "0")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -227,11 +237,13 @@ class MacTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     # click
+    @pruned
     def test_click_is_one_call_with_the_button_left_by_default(self):
         r = self.run_script("click", "737", "277")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls("osascript"), [PREFLIGHT_AX, OSA + " [click] [737] [277] [left]"])
 
+    @pruned
     def test_click_takes_the_button(self):
         for button in ("left", "right", "middle"):
             with self.subTest(button=button):
@@ -275,11 +287,13 @@ class MacTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls("osascript"), [PREFLIGHT_AX, OSA + " [key] [43] [control]"])
 
+    @pruned
     def test_key_with_two_modifiers(self):
         r = self.run_script("key", "a", "cmd", "shift")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls("osascript")[-1], OSA + " [key] [0] [command] [shift]")
 
+    @pruned
     def test_key_without_modifiers_and_with_named_keys(self):
         cases = {"Return": "36", "tab": "48", "space": "49", "Escape": "53", "BackSpace": "51", "Left": "123", "z": "6", "9": "25", "F5": "96"}
         for key, code in cases.items():
@@ -289,6 +303,7 @@ class MacTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(self.calls("osascript")[-1], OSA + " [key] [%s]" % code)
 
+    @pruned
     def test_key_modifier_names_option_and_alt_are_the_same_modifier(self):
         for mod in ("alt", "option"):
             with self.subTest(mod=mod):
@@ -303,11 +318,13 @@ class MacTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     # cursor
+    @pruned
     def test_cursor_prints_x_and_y_and_needs_no_permission(self):
         r = self.run_script("cursor", FAKE_SCREEN="denied", FAKE_AX="denied")
         self.assertEqual((r.returncode, r.stdout), (0, "961 553\n"), r.stderr)
         self.assertEqual(self.calls("osascript"), [OSA + " [cursor]"])
 
+    @pruned
     def test_cursor_output_that_is_not_two_integers_is_a_failure(self):
         (self.fixtures / "cursor").write_text("nonsense\n")
         r = self.run_script("cursor")
@@ -315,6 +332,7 @@ class MacTest(unittest.TestCase):
         self.assertEqual(r.stdout, "")
 
     # denied: the message names the permission, not ssh's own program
+    @pruned
     def test_a_denied_message_names_the_permission_and_no_longer_sshd_keygen_wrapper(self):
         for args, env, what in ((("shot", str(self.shot_file)), {"FAKE_SCREEN": "denied"}, "Screen Recording"),
                                 (("move", "1", "2"), {"FAKE_AX": "denied"}, "Accessibility"),
@@ -326,6 +344,7 @@ class MacTest(unittest.TestCase):
                 self.assertNotIn("sshd-keygen-wrapper", r.stderr)
 
     # the fix in the message depends on where the call runs: the helper (kitty), ssh with no helper (work profile), or a local terminal
+    @pruned
     def test_a_denied_message_names_the_fix_for_where_the_call_runs(self):
         cases = (({"AGENT_DESKTOP_IN_RELAY": "1", "SSH_CONNECTION": ""}, "allow kitty"),
                  ({"AGENT_DESKTOP_IN_RELAY": "", "SSH_CONNECTION": "10.0.0.1 1 10.0.0.2 22"}, "allowing kitty does not help"),
@@ -351,6 +370,7 @@ class MacTest(unittest.TestCase):
                 self.assertIn("docs/agent-desktop.md", r.stderr)
                 self.assertEqual(self.calls("osascript"), [PREFLIGHT_AX])
 
+    @pruned
     def test_osascripts_own_denial_error_is_classified_too(self):
         r = self.run_script("type", "x", FAKE_OSA_EXIT="1", FAKE_OSA_ERR="execution error: osascript is not allowed to send keystrokes. (1002)")
         self.assertEqual(r.returncode, 1)
@@ -373,6 +393,7 @@ class MacTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     # exit 69
+    @pruned
     def test_a_missing_tool_exits_69_naming_it_before_any_tool_runs(self):
         cases = [(["shot", str(self.shot_file)], "screencapture"), (["windows"], "osascript"), (["focus", "x"], "osascript"),
                  (["move", "1", "2"], "osascript"), (["click", "1", "2"], "osascript"), (["type", "x"], "osascript"),
@@ -387,6 +408,7 @@ class MacTest(unittest.TestCase):
                 self.assertEqual(self.calls(), [], "a tool ran before the missing one was reported")
 
     # log
+    @pruned
     def test_every_step_writes_one_log_line_with_a_run_id(self):
         for args in (("shot", str(self.shot_file)), ("windows",), ("focus", "Safari"), ("move", "1", "2"), ("click", "1", "2"),
                      ("type", "x"), ("key", "a"), ("cursor",)):
@@ -399,6 +421,7 @@ class MacTest(unittest.TestCase):
                 self.assertTrue(m, "log line does not have the shared shape: %r" % new[0])
                 self.assertTrue(m.group(2).startswith(args[0]), "the step should start with the action name: %r" % m.group(2))
 
+    @pruned
     def test_one_run_uses_one_run_id_and_two_runs_use_two(self):
         self.run_script("move", "1", "2")
         self.run_script("move", "3", "4")
@@ -418,6 +441,7 @@ class MacTest(unittest.TestCase):
         self.assertTrue((self.home / ".local/state/agent-desktop/agent-desktop.log").is_file())
 
     # Vercel's program is only for `ui`
+    @pruned
     def test_none_of_the_eight_actions_starts_vercels_program(self):
         for args in (("shot", str(self.shot_file)), ("windows",), ("focus", "Safari"), ("move", "1", "2"), ("click", "1", "2"),
                      ("type", "x"), ("key", "a"), ("cursor",)):

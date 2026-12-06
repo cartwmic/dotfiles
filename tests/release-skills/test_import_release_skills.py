@@ -18,6 +18,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import inproc  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local" / "user_scripts" / "executable_import_release_skills.py"
 SKILLS = Path("dot_local/share/agent-harness/canonical/skills")
@@ -107,9 +111,7 @@ GOOD_TREE = {
 
 class Fixture(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.dir = Path(self.temp.name)
+        self.dir = self.make_dir()
         self.source = self.dir / "source"
         (self.source / SKILLS).mkdir(parents=True)
         (self.source / "dot_config/mise").mkdir(parents=True)
@@ -125,6 +127,12 @@ class Fixture(unittest.TestCase):
         self.state_path = self.dir / "state.json"
         self.state = {"releases": {}, "refs": {}, "tag_objects": {}, "trees": {}, "tarballs": {}}
         self.release("v1.0.0", dict(GOOD_TREE))
+
+    def make_dir(self):
+        """The test's own empty folder, removed after it."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        return Path(temp.name)
 
     def release(self, tag, files, commit=COMMIT, modes=None, **release):
         """Serve a release: a tree listing with real blob hashes and an archive of the same files."""
@@ -145,7 +153,7 @@ class Fixture(unittest.TestCase):
     def run_tool(self, *argv, **env):
         merged = {**os.environ, "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE_GH_STATE": str(self.state_path),
                   "HOME": str(self.home), "XDG_STATE_HOME": str(self.dir / "state"), "AGENT_HARNESS_CANONICAL_ROOT": str(self.dir / "deployed"), **env}
-        return subprocess.run([sys.executable, str(self.script), *argv], capture_output=True, text=True, env=merged, timeout=60)
+        return inproc.run(self.script, *argv, env=merged)  # a real start the first time, in process after (tests/support/inproc.py)
 
     def do_import(self, *flags, tag="v1.0.0"):
         return self.run_tool("import", tag, "--source", str(self.source), *flags)
@@ -156,6 +164,7 @@ class Fixture(unittest.TestCase):
 
 
 class ImportTests(Fixture):
+    @pruned
     def test_dry_run_reports_and_writes_nothing(self):
         result = self.do_import()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -164,6 +173,7 @@ class ImportTests(Fixture):
         self.assertIn("dry run", result.stdout)
         self.assertEqual(self.tree_state(), {})
 
+    @pruned
     def test_apply_writes_exactly_the_manifest_bytes(self):
         result = self.do_import("--apply")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -181,6 +191,7 @@ class ImportTests(Fixture):
         self.assertIn("+0 added  ~0 changed  -0 orphan", again.stdout)
         self.assertEqual([l for l in again.stdout.splitlines() if l.startswith("    ")], [])  # no per-file change lines
 
+    @pruned
     def test_update_changes_only_what_differs(self):
         self.do_import("--apply")
         files = dict(GOOD_TREE)
@@ -312,6 +323,7 @@ class ImportTests(Fixture):
             self.assertIn("symlink", result.stderr)
         self.assertEqual({p.relative_to(outside).as_posix(): p.read_bytes() for p in outside.rglob("*") if p.is_file()}, before)
 
+    @pruned
     def test_a_symlinked_bundle_root_is_refused(self):
         self.do_import("--apply")
         outside = self.dir / "outside-root"
@@ -351,6 +363,7 @@ class ImportTests(Fixture):
                 self.assertNotIn(name, output)
         self.assertEqual({n for n in skipped if (self.source / SKILLS / n).exists()}, set())
 
+    @pruned
     def test_pins_move_with_the_import_and_only_the_four_tool_lines(self):
         config = self.source / "dot_config/mise/config.toml"
         original = (
@@ -370,6 +383,7 @@ class ImportTests(Fixture):
         self.assertEqual(config.read_text(), moved.replace('research = { version = "1.0.0"', 'research = { version = "0.9.0"'))
         self.assertIn('other = { version = "0.9.0" }', config.read_text())
 
+    @pruned
     def test_pins_move_the_bookends_check_pin(self):
         config = self.source / "dot_config/mise/config.toml"
         line = 'bookends-check = { version = "%s", matching_regex = "^bookends-check-", rename_exe = "bookends-check" }\n'
@@ -391,10 +405,12 @@ class ImportTests(Fixture):
         self.assertEqual(result.returncode, 1)
         self.assertIn("found 3", result.stderr)
 
+    @pruned
     def test_the_pins_flag_says_how_many_tools_it_moves(self):
         result = self.run_tool("import", "--help")
         self.assertIn("also move the four mise tool pins", " ".join(result.stdout.split()))
 
+    @pruned
     def test_pins_refuse_a_config_that_does_not_have_the_four_lines(self):
         (self.source / "dot_config/mise/config.toml").write_text('gh = "latest"\n')
         result = self.do_import("--pins", "--apply")
@@ -440,6 +456,7 @@ class CheckTests(Fixture):
     def check(self, *flags, **env):
         return self.run_tool("check", "--repo-dir", str(self.repo), "--source", str(self.source), *flags, **env)
 
+    @pruned
     def test_a_release_the_bump_can_take_passes_and_nothing_is_written(self):
         before = self.tree_state()
         result = self.check("--plan", str(self.plan))
@@ -447,6 +464,7 @@ class CheckTests(Fixture):
         self.assertIn("4 pins resolve", result.stdout)
         self.assertEqual(self.tree_state(), before)
 
+    @pruned
     def test_it_needs_neither_a_published_release_nor_gh(self):
         self.state_path.write_text(json.dumps({"releases": {}, "refs": {}, "tag_objects": {}, "trees": {}, "tarballs": {}}))
         self.assertEqual(self.check().returncode, 0)
@@ -475,6 +493,7 @@ class CheckTests(Fixture):
         self.assertEqual(result.returncode, 1)
         self.assertIn("skills/using-root-thing/SKILL.md is empty", result.stderr)
 
+    @pruned
     def test_an_unsafe_file_stops_it(self):
         self.write_repo(GOOD_TREE)
         (self.repo / "skills/using-root-thing/link").symlink_to("SKILL.md")
@@ -519,6 +538,7 @@ class CheckTests(Fixture):
         blocked.write_text("a file, not a directory\n")
         self.assertEqual(self.check(XDG_STATE_HOME=str(blocked)).returncode, 0)
 
+    @pruned
     def test_a_subfolder_of_the_checkout_reads_the_whole_tree(self):
         result = self.run_tool("check", "--repo-dir", str(self.repo / "docs"), "--source", str(self.source))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -629,6 +649,7 @@ class VerifyDeployedTests(Fixture):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("3 bundle(s) checked, 0 problem(s)", result.stdout)
 
+    @pruned
     def test_changed_missing_and_orphan_deployed_files_fail(self):
         (self.deployed / "using-foo-provider/SKILL.md").write_text("drift\n")
         (self.deployed / "using-foo-provider/references/README.md").unlink()

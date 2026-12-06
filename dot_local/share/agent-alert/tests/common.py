@@ -26,12 +26,14 @@ REPO_ROOT = TOOL_SOURCE_DIR.parents[2]
 DESTINATION_RELATIVE = ".local/share/agent-alert"
 
 sys.path.insert(0, str(REPO_ROOT / "tests" / "support"))
+import inproc  # noqa: E402  (repeats of a command call its script in this process: tests/support/inproc.py)
 import source_tree  # noqa: E402
 
 CHEZMOI = source_tree.ScratchChezmoi("personal")
 DESTINATION = CHEZMOI.home / DESTINATION_RELATIVE
 
 _deployed_cache = {}
+_real_started = []
 
 
 def deployed_copy(delete_adapters=True):
@@ -94,8 +96,15 @@ class Scratch:
         environment.update(extra)
         return environment
 
-    def run(self, *args, stdin=None, timeout=60, env=None, wrapper=None):
-        """Run the real CLI. wrapper is a shell prefix such as 'ulimit -f 1;'."""
+    def run(self, *args, stdin=None, timeout=60, env=None, wrapper=None, real=False):
+        """Run the CLI. The first call in a test process starts the real file (its shebang, its exit code, its streams); every later call runs the
+        same script in this process, with the same arguments, input, environment and exit code (tests/support/inproc.py), and costs no new interpreter.
+        wrapper is a shell prefix such as 'ulimit -f 1;'; a call with a wrapper, or with real=True (threads, signals, anything about the process itself),
+        always starts the real file."""
+        if wrapper is None and not real and _real_started:
+            with inproc._deadline(timeout, [str(self.cli), *map(str, args)]):   # subprocess.TimeoutExpired after `timeout`, as the real run gives
+                return inproc.run_script(self.cli, *args, input=stdin, env=env if env is not None else self.env(), isolated=False)
+        _real_started.append(True)
         command = [str(self.cli)] + [str(a) for a in args]
         if wrapper:
             command = ["sh", "-c", wrapper + ' exec "$@"', "sh"] + command

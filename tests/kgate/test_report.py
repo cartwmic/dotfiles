@@ -15,13 +15,21 @@ import unittest
 from pathlib import Path
 
 import test_kgate as T  # the module under test: test_kgate's copy of the rendered kgate script
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 K = T.K
-# test_kgate deletes its rendered script when its own module ends, which can come before this module runs, so render a copy here.
-_SCRIPT_DIR = tempfile.mkdtemp(prefix="kgate-report-script-")
-SCRIPT = Path(_SCRIPT_DIR) / "kgate"
-SCRIPT.write_text(T.render_script("personal"))
-SCRIPT.chmod(0o755)
+# test_kgate deletes its rendered script when its own module ends, which can come before this module runs, so render a copy here. A script that KGATE_SCRIPT names
+# (the CI script renders it once for every process) is never deleted by a module: use it as it is, with no chezmoi run of its own.
+if T.SCRIPT_IS_SHARED:
+    SCRIPT = T.SCRIPT
+else:
+    _SCRIPT_DIR = tempfile.mkdtemp(prefix="kgate-report-script-")
+    SCRIPT = Path(_SCRIPT_DIR) / "kgate"
+    SCRIPT.write_text(T.render_script("personal"))
+    SCRIPT.chmod(0o755)
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "report-log.jsonl"
 NOW = datetime.datetime(2026, 11, 19, 12, 0, tzinfo=datetime.timezone.utc)
 GIB = 2**30
@@ -43,6 +51,7 @@ def row_for(rows, repo, cmd, node):
 
 
 class ReportRows(unittest.TestCase):
+    @pruned
     def test_gate_row_numbers(self):
         rows = K.report_rows(fixture_records(), NOW, 7)
         r = row_for(rows, "gate-repo", "scripts/gate.sh", "g14")
@@ -60,6 +69,7 @@ class ReportRows(unittest.TestCase):
         self.assertEqual(r["peak_pct_of_limit_max"], 100.0)
         self.assertTrue(r["slow"])
 
+    @pruned
     def test_other_node_row_has_no_cpu_data(self):
         rows = K.report_rows(fixture_records(), NOW, 7)
         r = row_for(rows, "gate-repo", "scripts/gate.sh", "other")
@@ -75,6 +85,7 @@ class ReportRows(unittest.TestCase):
         self.assertEqual(r["peak_pct_of_limit_max"], 75.0)  # 3 GiB of 4 GiB is the worst job
         self.assertTrue(r["slow"])
 
+    @pruned
     def test_job_that_never_got_a_node_is_its_own_row(self):
         rows = K.report_rows(fixture_records(), NOW, 7)
         r = row_for(rows, "gate-repo", "scripts/gate.sh", "unplaced")
@@ -87,6 +98,7 @@ class ReportRows(unittest.TestCase):
         self.assertEqual([(r["node"], r["slow"]) for r in rows],
                          [("other", True), ("g14", True), ("unplaced", False)])
 
+    @pruned
     def test_slow_rows_outrank_a_quick_row_with_more_total_wall(self):
         records = fixture_records() + [quick("npm test", "other-repo", "cartwmic-g14-wsl", 200.0) for _ in range(15)]  # 3000 s total
         rows = K.report_rows(records, NOW, 7)
@@ -94,15 +106,18 @@ class ReportRows(unittest.TestCase):
         self.assertGreater(names.index(("other-repo", "npm test", "g14")), names.index(("gate-repo", "scripts/gate.sh", "g14")))
         self.assertFalse(row_for(rows, "other-repo", "npm test", "g14")["slow"])
 
+    @pruned
     def test_window_leaves_out_older_jobs(self):
         self.assertFalse(any(r["cmd"] == "old thing" for r in K.report_rows(fixture_records(), NOW, 7)))
         self.assertTrue(any(r["cmd"] == "old thing" for r in K.report_rows(fixture_records(), NOW, 36500)))
 
+    @pruned
     def test_repo_filter(self):
         rows = K.report_rows(fixture_records(), NOW, 7, repo="gate-repo")
         self.assertTrue(rows and all(r["repo"] == "gate-repo" for r in rows))
         self.assertEqual(K.report_rows(fixture_records(), NOW, 7, repo="no-such-repo"), [])
 
+    @pruned
     def test_unreadable_records_are_skipped_not_counted(self):
         junk = ["not a dict", 7, {"cmd": "no start time", "repo": "gate-repo", "node": None, "exit": 0}]
         rows = K.report_rows(fixture_records() + junk, NOW, 7)
@@ -138,6 +153,7 @@ class ReportCommand(unittest.TestCase):
         env = dict(os.environ, XDG_STATE_HOME=str(Path(tmp) / "state"), XDG_CACHE_HOME=tmp)
         return subprocess.run([sys.executable, str(SCRIPT), "report", *args], capture_output=True, text=True, env=env, timeout=120)
 
+    @pruned
     def test_json_has_the_fixture_numbers(self):
         r = self.run_report(FIXTURE.read_text(), ["--days", "36500", "--json"])
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -160,24 +176,28 @@ class ReportCommand(unittest.TestCase):
         self.assertIn("not run: exit 69 or 75, or killed (137, 143).", r.stdout)
         self.assertIn("peak max GiB and limit GiB are each the row's highest value", r.stdout)
 
+    @pruned
     def test_no_log_is_an_empty_report(self):
         r = self.run_report(None)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("0 jobs", r.stdout)
         self.assertIn("no jobs in this window", r.stdout)
 
+    @pruned
     def test_unreadable_line_is_counted_and_skipped(self):
         r = self.run_report(FIXTURE.read_text() + "this is not json\n", ["--days", "36500", "--json"])
         self.assertEqual(r.returncode, 0, r.stderr)
         d = json.loads(r.stdout)
         self.assertEqual((d["jobs"], d["unreadable_lines"]), (8, 1))
 
+    @pruned
     def test_a_line_of_nul_bytes_is_counted_as_unreadable(self):
         r = self.run_report(FIXTURE.read_text() + "\0" * 2992 + "\n", ["--days", "36500", "--json"])
         self.assertEqual(r.returncode, 0, r.stderr)
         d = json.loads(r.stdout)
         self.assertEqual((d["jobs"], d["unreadable_lines"]), (8, 1))
 
+    @pruned
     def test_a_record_behind_nul_bytes_is_not_read_by_report_and_is_counted_as_unreadable(self):
         line = "\0" * 1278 + json.dumps({"id": "kgate-1-1", "start": "2026-11-22T10:41:40Z", "end": "2026-11-22T11:30:44Z", "duration_s": 5, "cmd": "x", "exit": 0})
         r = self.run_report(FIXTURE.read_text() + line + "\n", ["--days", "36500", "--json"])
@@ -203,7 +223,8 @@ class ReportCommand(unittest.TestCase):
 
 
 def tearDownModule():
-    shutil.rmtree(_SCRIPT_DIR, True)
+    if not T.SCRIPT_IS_SHARED:
+        shutil.rmtree(_SCRIPT_DIR, True)
 
 
 if __name__ == "__main__":

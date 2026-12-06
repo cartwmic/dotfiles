@@ -22,14 +22,21 @@ import unittest
 from pathlib import Path
 
 import windows_testlib as wt
-from windows_testlib import ASSET, RELEASE, VERSION, WINDOWS, Sandbox, WindowsTestCase, pwsh
+from windows_testlib import ASSET, RELEASE, VERSION, WINDOWS, PwshHost, Sandbox, WindowsTestCase, pwsh
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+
+ci_par_prepare = wt.prepare_shared   # scripts/ci-par-fork.py: compile the client and run the template install once, before the split forks
 
 PS1 = ("install.ps1", "agent-desktop.ps1")
 FILES = PS1 + ("agent-desktop.cmd", "agent-desktop-client.cs")
 
 # Walks a script's syntax tree and prints one JSON list of findings: PowerShell-7-only syntax and members.
 SCANNER = r'''
-param([string]$Path)
+param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Paths)
+foreach ($Path in $Paths) {
 $errors = $null; $tokens = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
 $found = New-Object System.Collections.ArrayList
@@ -71,6 +78,7 @@ foreach ($n in $all) {
     if ($type -eq 'StringConstantExpressionAst' -and $n.Value -in 'utf8NoBOM') { [void]$found.Add("encoding utf8NoBOM line " + $n.Extent.StartLineNumber) }
 }
 ConvertTo-Json -InputObject @($found) -Compress
+}
 '''
 
 # One planted use of every form the scanner must flag. Each is valid PowerShell 7.
@@ -100,11 +108,19 @@ class Scanner:
         self.script = Path(tmp) / "scan.ps1"
         self.script.write_text(SCANNER)
 
-    def scan(self, path):
-        r = subprocess.run([pwsh(), "-NoProfile", "-File", str(self.script), str(path)], capture_output=True, text=True, timeout=120)
+    def scan_all(self, paths):
+        """Scan every file in ONE PowerShell: the findings for each path, in order (one JSON line per path)."""
+        paths = [str(p) for p in paths]
+        r = PwshHost.get().run([pwsh(), "-NoProfile", "-File", str(self.script), *paths], os.environ, os.getcwd(), 300)
         if r.returncode:
-            raise AssertionError("scanner failed on %s: %s" % (path, r.stderr))
-        return json.loads(r.stdout or "[]")
+            raise AssertionError("scanner failed on %s: %s" % (paths, r.stderr))
+        lines = r.stdout.splitlines()
+        if len(lines) != len(paths):
+            raise AssertionError("scanner printed %d results for %d files: %s" % (len(lines), len(paths), r.stdout))
+        return [json.loads(line) for line in lines]
+
+    def scan(self, path):
+        return self.scan_all([path])[0]
 
 
 class FilesTest(WindowsTestCase):
@@ -122,21 +138,25 @@ class FilesTest(WindowsTestCase):
             self.assertTrue((WINDOWS / name).is_file(), "windows/%s must exist" % name)
 
     def test_the_scanner_flags_every_planted_powershell_7_form(self):
-        for label, code in PLANTED.items():
-            f = Path(self.tmpdir) / "planted.ps1"
+        files = []
+        for n, code in enumerate(PLANTED.values()):
+            f = Path(self.tmpdir) / ("planted%d.ps1" % n)
             f.write_text(code + "\n")
-            self.assertTrue(self.scanner.scan(f), "the scanner missed: %s" % label)
+            files.append(f)
+        for label, found in zip(PLANTED, self.scanner.scan_all(files)):
+            self.assertTrue(found, "the scanner missed: %s" % label)
 
     def test_the_scanner_passes_plain_5_1_code(self):
         f = Path(self.tmpdir) / "plain.ps1"
         f.write_text("$p = Join-Path 'a' 'b'\nif ($p -and (Test-Path $p)) { 'x' } else { 'y' }\n$s = [IO.Path]::Combine('a', 'b')\n")
         self.assertEqual(self.scanner.scan(f), [])
 
+    @pruned
     def test_the_scripts_parse_and_use_no_powershell_7_form(self):
         for name in PS1:
-            path = WINDOWS / name
-            self.assertTrue(path.is_file(), "windows/%s must exist" % name)
-            self.assertEqual(self.scanner.scan(path), [], name)
+            self.assertTrue((WINDOWS / name).is_file(), "windows/%s must exist" % name)
+        for name, found in zip(PS1, self.scanner.scan_all([WINDOWS / name for name in PS1])):
+            self.assertEqual(found, [], name)
 
     def test_the_files_are_ascii_so_5_1_reads_them_as_written(self):
         for name in FILES:
@@ -216,10 +236,11 @@ class InstallTest(WindowsTestCase):
         wt.release_files(self.box.release)
 
     def fresh(self):
-        r = self.box.install()
+        r = self.box.fresh_install()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r
 
+    @pruned
     def test_a_fresh_install_puts_both_scripts_and_the_pinned_tool_in_place(self):
         r = self.fresh()
         box = self.box
@@ -231,6 +252,7 @@ class InstallTest(WindowsTestCase):
         self.assertIn("curl %s/checksums.txt" % RELEASE, box.calls())
         self.assertIn(VERSION, r.stdout)
 
+    @pruned
     def test_a_wrong_checksum_stops_the_install_and_leaves_no_tool(self):
         wt.release_files(self.box.release, checksum_ok=False)
         r = self.box.install()
@@ -239,6 +261,7 @@ class InstallTest(WindowsTestCase):
         found = list(self.box.vercel.rglob("*")) if self.box.vercel.exists() else []
         self.assertEqual([p.name for p in found if p.is_file()], [], "nothing may be left in the tool folder")
 
+    @pruned
     def test_a_missing_download_tool_exits_69_and_says_so(self):
         env = self.box.env(PATH=os.pathsep.join([str(self.box.tmp / "empty"), "/usr/bin", "/bin"]))
         # /usr/bin has curl and tar but not curl.exe or tar.exe, which is what makes this a Windows-only lookup
@@ -261,6 +284,7 @@ class InstallTest(WindowsTestCase):
             self.assertEqual((p.read_bytes(), p.stat().st_mtime_ns), before[p], p.name)
         self.assertIn("Nothing changed", r.stdout)
 
+    @pruned
     def test_a_changed_script_is_replaced_without_a_download(self):
         self.fresh()
         box = self.box
@@ -274,6 +298,7 @@ class InstallTest(WindowsTestCase):
         self.assertIn("# a later version", (box.bin / "agent-desktop.ps1").read_text())
         self.assertEqual([c for c in box.calls()[first_calls:] if c.startswith(("curl", "tar"))], [])
 
+    @pruned
     def test_the_task_runs_the_installed_script_as_the_worker_for_the_logged_on_user_only(self):
         self.fresh()
         task = self.box.task()
@@ -292,6 +317,7 @@ class InstallTest(WindowsTestCase):
         self.assertEqual(str(task["Settings"]["MultipleInstances"]), "IgnoreNew", "one worker at a time")
         self.assertEqual(str(task["Settings"]["ExecutionTimeLimit"]), "PT0S", "a worker that lives for the session has no time limit")
 
+    @pruned
     def test_a_fresh_install_starts_the_worker_so_the_first_call_is_fast(self):
         self.fresh()
         calls = [c for c in self.box.calls() if c.startswith("schtasks")]
@@ -308,6 +334,7 @@ class InstallTest(WindowsTestCase):
         box.install(source=source)
         self.assertEqual([c for c in box.calls() if c.startswith("schtasks")][before:], ["schtasks /End agent-desktop", "schtasks /Run agent-desktop"])
 
+    @pruned
     def test_a_task_of_the_old_shape_is_registered_again(self):
         # the first live run ran the task per call: parallel instances, a ten minute limit, no trigger. Same command line.
         self.fresh()
@@ -329,6 +356,7 @@ class InstallTest(WindowsTestCase):
     def csc_calls(self):
         return [c for c in self.box.calls() if c.startswith("csc ")]
 
+    @pruned
     def test_a_fresh_install_builds_the_client_exe_from_the_source_with_the_windows_compiler(self):
         self.fresh()
         exe = self.box.bin / "agent-desktop.exe"
@@ -339,6 +367,7 @@ class InstallTest(WindowsTestCase):
         self.assertIn("/target:exe", calls[0])
         self.assertEqual([p.name for p in self.box.bin.iterdir() if p.name.endswith(".new")], [], "no half-built file may stay")
 
+    @pruned
     def test_the_client_is_built_again_only_when_its_source_changed(self):
         self.fresh()
         box = self.box
@@ -354,6 +383,7 @@ class InstallTest(WindowsTestCase):
         self.assertIn("// a later version", (box.bin / "agent-desktop.exe").read_text())
         self.assertIn("agent-desktop.exe built", r.stdout)
 
+    @pruned
     def test_a_compiler_error_fails_the_install_with_its_message_and_leaves_no_exe(self):
         r = self.box.install(AD_STUB_CSC_FAIL="1")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -362,6 +392,7 @@ class InstallTest(WindowsTestCase):
         self.assertFalse((self.box.bin / "agent-desktop.exe").exists())
         self.assertFalse((self.box.bin / "agent-desktop.exe.new").exists())
 
+    @pruned
     def test_a_missing_compiler_exits_69_and_says_where_it_looked(self):
         missing = self.box.tmp / "no-such-csc.exe"
         r = self.box.install(AGENT_DESKTOP_CSC=str(missing))
@@ -371,7 +402,8 @@ class InstallTest(WindowsTestCase):
     def test_the_user_path_gets_the_bin_folder_once_and_keeps_existing_entries_and_their_kind(self):
         (self.box.state / "user-path.txt").write_text("%USERPROFILE%\\tools;C:\\Other")
         (self.box.state / "user-path.kind").write_text("REG_EXPAND_SZ")
-        self.fresh()
+        r = self.box.install()   # not the shared fresh install: this test starts from a PATH it set up
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.box.user_path(), "%USERPROFILE%\\tools;C:\\Other;" + str(self.box.bin))
         self.assertEqual((self.box.state / "user-path.kind").read_text(), "REG_EXPAND_SZ")
         adds = lambda: [c for c in self.box.calls() if c.startswith("reg add")]
@@ -379,6 +411,7 @@ class InstallTest(WindowsTestCase):
         self.box.install()
         self.assertEqual(len(adds()), 1, "a PATH that already has the folder is left alone")
 
+    @pruned
     def test_a_user_with_no_path_value_yet_still_installs(self):
         # the stub reg.exe exits 1 with a message on stderr when there is no value, as the real one does
         r = self.fresh()

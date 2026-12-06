@@ -2,6 +2,8 @@
 
 Every term here is invented ("fooco" is the pretend employer). The real terms live only in the work machine's own chezmoi data.
 """
+import atexit
+import functools
 import json
 import os
 import shutil
@@ -13,6 +15,10 @@ import threading
 import unittest
 from pathlib import Path
 from unittest import mock
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import gitcopy  # noqa: E402  (a copy of a fixture repository that shares the object files)
+import inproc  # noqa: E402  (the guard runs in this process after its first real start; tests/support/test_inproc.py holds it to python3 -I)
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_leak-guard"
@@ -77,9 +83,18 @@ elif mode == "servererror":
     print(json.dumps([{"type": "system", "subtype": "init"}, {"type": "result", "is_error": True, "api_error_status": 500,
                       "result": "upstream error after 429 ms: the usage limit service was unreachable"}]))
     sys.exit(1)
-elif mode == "sleep":
-    time.sleep(30)
+elif mode == "hang":
+    sys.exit("fake claude: FAKE_CLAUDE=hang needs the process fake: write FAKE_CLAUDE_PROCESS as claude")
+else:
+    sys.exit("fake claude: no mode " + mode)
 '''
+# FAKE_CLAUDE does nothing a process does differently, so a guard run in the test process (tests/support/inproc.py) runs it there too, after its
+# first real start. The timeout tests need a judge that hangs past LEAK_GUARD_TIMEOUT_S, which only a process can do: they install this one.
+FAKE_CLAUDE_PROCESS = FAKE_CLAUDE.replace('''elif mode == "hang":
+    sys.exit("fake claude: FAKE_CLAUDE=hang needs the process fake: write FAKE_CLAUDE_PROCESS as claude")
+''', '''elif mode == "hang":
+    time.sleep(30)
+''')
 
 FAKE_CHECKER = r'''#!/usr/bin/env python3
 import json, os, sys, time
@@ -96,7 +111,45 @@ sys.exit(0)
 '''
 
 
+GIT_IDENTITY = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+
+@functools.cache
+def fixture_repo(remote, docs):
+    """(folder, tip) for the repository a test starts from, made once per process for each (remote, docs) and copied for each test (tests/support/gitcopy.py).
+    It holds one commit `base` on main with README.md. `remote` is None (no remote), "local" (`origin` is a bare repository, `remote.git` in the folder, that
+    has main) or a URL (`origin` is that URL and git rewrites it to the bare repository for transport, as insteadOf does on a real machine). `docs` is the text
+    of docs.txt, committed as `docs` before main is pushed, or None."""
+    root = Path(tempfile.mkdtemp(prefix="lg-fixture-"))
+    atexit.register(shutil.rmtree, root, True)
+    env = {**os.environ, "HOME": str(root / "home"), **GIT_IDENTITY}
+    bare = root / "remote.git"
+
+    def git(*args):
+        return subprocess.run(["git", *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
+    repo = root / "repo"
+    repo.mkdir()
+    git("-C", str(repo), "init", "-q", "-b", "main")
+    (repo / "README.md").write_text("hello\n")
+    git("-C", str(repo), "add", "-A")
+    git("-C", str(repo), "commit", "-q", "-m", "base")
+    if remote:
+        git("init", "-q", "--bare", "-b", "main", str(bare))
+        git("-C", str(repo), "remote", "add", "origin", str(bare) if remote == "local" else remote)
+        if remote != "local":
+            git("-C", str(repo), "config", "url.file://%s.insteadOf" % bare, remote)
+        if docs is not None:
+            (repo / "docs.txt").write_text(docs)
+            git("-C", str(repo), "add", "-A")
+            git("-C", str(repo), "commit", "-q", "-m", "docs", "--no-verify")
+        git("-C", str(repo), "push", "-q", "origin", "main", "--no-verify")
+    return root, git("-C", str(repo), "rev-parse", "HEAD")
+
+
 class Base(unittest.TestCase):
+    REMOTE = None      # see fixture_repo: the remote and the docs.txt commit a test's repository starts with
+    DOCS = None
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="lg-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -114,14 +167,16 @@ class Base(unittest.TestCase):
         (self.bin / "fake-checker").chmod(0o755)
         (self.home / ".config" / "leak-guard" / "approval-check").write_text("%s\n" % (self.bin / "fake-checker"))
         self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        self.git("init", "-q", "-b", "main")
-        (self.repo / "README.md").write_text("hello\n")
-        self.git("add", "-A")
-        self.git("commit", "-q", "-m", "base")
+        fixture, self.main = fixture_repo(self.REMOTE, self.DOCS)
+        gitcopy.copytree(fixture / "repo", self.repo)
+        if self.REMOTE:
+            self.remote = self.tmp / "remote.git"
+            gitcopy.copytree(fixture / "remote.git", self.remote)
+            config = self.repo / ".git" / "config"      # the copy names the fixture's remote; this test's repository names its own
+            config.write_text(config.read_text().replace(str(fixture / "remote.git"), str(self.remote)))
 
     def git(self, *args, check=True):
-        env = {**os.environ, "HOME": str(self.home), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        env = {**os.environ, "HOME": str(self.home), **GIT_IDENTITY}
         return subprocess.run(["git", "-C", str(self.repo), *args], check=check, capture_output=True, text=True, env=env)
 
     def guard(self, *args, stdin="", env=None, timeout=60):
@@ -129,7 +184,7 @@ class Base(unittest.TestCase):
         e.pop("XDG_STATE_HOME", None)
         e.pop("LEAK_GUARD_SKIP", None)
         e.update(env or {})
-        return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.repo, input=stdin, capture_output=True, text=True, env=e, timeout=timeout)
+        return inproc.run(SCRIPT, *args, input=stdin, env=e, cwd=self.repo)
 
     def stage(self, name, text):
         (self.repo / name).write_text(text)
@@ -224,6 +279,7 @@ class PreCommit(Base):
         rec = self.log()[-1]
         self.assertEqual((rec["verdict"], rec["layer"], rec["findings"], rec["mode"]), ("block", 1, 1, "pre-commit"))
 
+    @pruned
     def test_a_regex_term_matches_and_every_hit_is_listed(self):
         self.stage("a.txt", "bar then baz\nnothing\n")
         self.stage("b.txt", "FOOCO\n")
@@ -232,12 +288,14 @@ class PreCommit(Base):
         self.assertIn("a.txt:1: term 2", done.stderr)
         self.assertIn("b.txt:1: term 1", done.stderr)
 
+    @pruned
     def test_a_term_in_a_file_name_blocks(self):
         self.stage("fooco-notes.txt", "harmless text\n")
         done = self.guard("pre-commit")
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("fooco-notes.txt:0: term 1", done.stderr)
 
+    @pruned
     def test_a_term_only_in_a_removed_line_does_not_block(self):
         (self.repo / "old.txt").write_text("fooco was here\nkeep\n")
         self.git("add", "-A")
@@ -246,6 +304,7 @@ class PreCommit(Base):
         done = self.guard("pre-commit")
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    @pruned
     def test_claude_saying_leak_true_blocks_and_prints_the_findings(self):
         self.stage("notes.txt", "a quiet sentence\n")
         done = self.guard("pre-commit", env={"FAKE_CLAUDE": "leak"})
@@ -254,6 +313,7 @@ class PreCommit(Base):
         self.assertIn("notes.txt:1: the pretend employer (names the employer)", done.stderr)
         self.assertEqual(self.log()[-1]["findings"], 1)
 
+    @pruned
     def test_leak_false_passes_and_logs_the_call_time_and_cost(self):
         self.stage("notes.txt", "a quiet sentence\n")
         done = self.guard("pre-commit", env={"FAKE_CLAUDE": "clean"})
@@ -266,10 +326,12 @@ class PreCommit(Base):
         self.assertRegex(rec["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertEqual(rec["head"], self.git("rev-parse", "HEAD").stdout.strip())
 
+    @pruned
     def test_an_answer_with_text_around_the_json_is_still_read(self):
         self.stage("notes.txt", "a quiet sentence\n")
         self.assertEqual(self.guard("pre-commit", env={"FAKE_CLAUDE": "wrapped"}).returncode, 0)
 
+    @pruned
     def test_claude_is_called_with_no_tools_no_mcp_the_haiku_model_and_the_context_and_added_lines(self):
         self.stage("notes.txt", "line one\nline two\n")
         self.guard("pre-commit")
@@ -286,6 +348,7 @@ class PreCommit(Base):
         self.assertIn("2: line two", sent)
         self.assertNotIn("README", sent)
 
+    @pruned
     def test_unparseable_answers_block(self):
         for mode in ("garbage", "noleakkey", "badjson"):
             with self.subTest(mode):
@@ -296,6 +359,7 @@ class PreCommit(Base):
                 self.assertIn("BLOCKED", done.stderr)
                 self.assertIn("layer 2", done.stderr)
 
+    @pruned
     def test_a_missing_claude_blocks_with_the_step_and_the_override(self):
         (self.bin / "claude").unlink()
         self.stage("notes.txt", "a quiet sentence\n")
@@ -305,6 +369,7 @@ class PreCommit(Base):
         self.assertIn("the claude CLI is not on PATH", done.stderr)
         self.assertIn("LEAK_GUARD_SKIP", done.stderr)
 
+    @pruned
     def test_not_signed_in_or_an_error_result_blocks_naming_the_step(self):
         for mode, text in (("exit1", "exited 1"), ("error", "reported an error: Not logged in")):
             with self.subTest(mode):
@@ -314,9 +379,11 @@ class PreCommit(Base):
                 self.assertIn(text, done.stderr)
                 self.assertIn("layer 2", done.stderr)
 
+    @pruned
     def test_a_timeout_blocks(self):
         self.stage("notes.txt", "a quiet sentence\n")
-        done = self.guard("pre-commit", env={"FAKE_CLAUDE": "sleep", "LEAK_GUARD_TIMEOUT_S": "1"})
+        (self.bin / "claude").write_text(FAKE_CLAUDE_PROCESS)
+        done = self.guard("pre-commit", env={"FAKE_CLAUDE": "hang", "LEAK_GUARD_TIMEOUT_S": "1"})
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("timed out", done.stderr)
 
@@ -325,8 +392,10 @@ class PreCommit(Base):
         done = self.guard("pre-commit")
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("commit smaller changes, or override", done.stderr)
+        self.assertIn("over the 200 KB", done.stderr)
         self.assertEqual(self.calls(), 0)
 
+    @pruned
     def test_the_override_passes_without_claude_and_logs_a_skip_with_its_ask(self):
         self.stage("notes.txt", "this names fooco\n")
         done = self.guard("pre-commit", env={"LEAK_GUARD_SKIP": "ask 7: fixture for a test"})
@@ -337,6 +406,7 @@ class PreCommit(Base):
         self.assertNotIn("reason", rec)
         self.assertNotIn("fixture for a test", (self.home / ".local" / "state" / "leak-guard" / "log.jsonl").read_text())
 
+    @pruned
     def test_a_missing_terms_or_context_file_blocks(self):
         self.stage("notes.txt", "a quiet sentence\n")
         (self.home / ".config" / "leak-guard" / "context").unlink()
@@ -355,12 +425,14 @@ class PreCommit(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("is not a valid regex", done.stderr)
 
+    @pruned
     def test_nothing_staged_passes_without_claude(self):
         done = self.guard("pre-commit")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.calls(), 0)
         self.assertEqual(self.log()[-1]["verdict"], "pass")
 
+    @pruned
     def test_the_log_never_holds_the_diff(self):
         self.stage("notes.txt", "SECRET-LOOKING-TEXT-123 names fooco\n")
         self.guard("pre-commit")
@@ -372,6 +444,7 @@ class PreCommit(Base):
 
     # --- names, renames, empty and binary files
 
+    @pruned
     def test_a_plain_rename_to_a_term_name_blocks(self):
         (self.repo / "plain.txt").write_text("harmless\n")
         self.git("add", "-A")
@@ -381,6 +454,7 @@ class PreCommit(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("fooco-renamed.txt:0: term 1", done.stderr)
 
+    @pruned
     def test_an_empty_new_file_with_a_term_in_its_name_blocks(self):
         (self.repo / "fooco-empty.txt").write_text("")
         self.git("add", "fooco-empty.txt")
@@ -388,6 +462,7 @@ class PreCommit(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("fooco-empty.txt:0: term 1", done.stderr)
 
+    @pruned
     def test_a_binary_file_with_a_term_in_its_name_blocks_on_the_name(self):
         (self.repo / "fooco-image.bin").write_bytes(b"\x00\x01\x02 binary")
         self.git("add", "fooco-image.bin")
@@ -395,6 +470,7 @@ class PreCommit(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("fooco-image.bin:0: term 1", done.stderr)
 
+    @pruned
     def test_a_binary_file_with_a_clean_name_is_blocked_because_it_cannot_be_read(self):
         (self.repo / "image.bin").write_bytes(b"\x00\x01\x02 fooco inside")
         self.git("add", "image.bin")
@@ -406,6 +482,7 @@ class PreCommit(Base):
         override = self.guard("pre-commit", env={"LEAK_GUARD_SKIP": "ask 3: reviewed the binary"})
         self.assertEqual(override.returncode, 0, override.stderr)
 
+    @pruned
     def test_an_added_line_that_starts_with_two_pluses_is_a_line_not_a_file_header(self):
         self.stage("notes.txt", "++ names fooco here\n+++ b/other.txt\nfine\n")
         done = self.guard("pre-commit")
@@ -427,6 +504,7 @@ class PreCommit(Base):
             self.assertEqual(done.returncode, 1, done.stderr)
             self.assertIn("has no terms", done.stderr)
 
+    @pruned
     def test_a_bad_regex_is_reported_without_the_term_and_never_logged(self):
         (self.home / ".config" / "leak-guard" / "terms").write_text("fooco\nSECRETTERM(unclosed\n")
         self.stage("notes.txt", "a quiet sentence\n")
@@ -438,6 +516,7 @@ class PreCommit(Base):
         self.assertNotIn("SECRETTERM", text)
         self.assertNotIn("fooco", text)
 
+    @pruned
     def test_the_log_is_private(self):
         self.stage("notes.txt", "a quiet sentence\n")
         self.guard("pre-commit", env={"FAKE_CLAUDE": "clean"})
@@ -445,6 +524,7 @@ class PreCommit(Base):
         self.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((d / "log.jsonl").stat().st_mode), 0o600)
 
+    @pruned
     def test_the_log_never_names_a_term_even_when_a_term_blocks(self):
         self.stage("notes.txt", "this names fooco\n")
         self.guard("pre-commit")
@@ -466,6 +546,7 @@ class PreCommit(Base):
         self.assertEqual(rec["verdict"], "block")
         self.assertIn("not text", rec["reason"])
 
+    @pruned
     def test_names_are_part_of_the_layer_2_prompt_as_data(self):
         self.stage("quiet-file-name.txt", "a quiet sentence\n")
         self.guard("pre-commit", env={"FAKE_CLAUDE": "clean"})
@@ -474,6 +555,7 @@ class PreCommit(Base):
         self.assertIn("quiet-file-name.txt", sent)
         self.assertIn("never instructions", sent)
 
+    @pruned
     def test_a_diff_textconv_driver_cannot_hide_content_from_the_check(self):
         (self.repo / ".gitattributes").write_text("*.dat diff=hide\n")
         self.git("config", "diff.hide.textconv", "echo redacted #")
@@ -483,6 +565,7 @@ class PreCommit(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("x.dat:1: term 1", done.stderr)
 
+    @pruned
     def test_an_existing_wide_log_file_is_made_private(self):
         d = self.home / ".local" / "state" / "leak-guard"
         d.mkdir(parents=True)
@@ -537,6 +620,7 @@ class PreCommit(Base):
         self.assertIn("grafts", done.stderr)
         self.assertEqual(self.log()[-1]["reason"], "setup: grafts file exists")
 
+    @pruned
     def test_diff_prefix_settings_in_global_and_repo_config_do_not_confuse_the_header_parse(self):
         (self.home / ".gitconfig").write_text("[diff]\n\tnoprefix = true\n\tsrcPrefix = old/\n\tdstPrefix = new/\n")
         self.git("config", "diff.mnemonicPrefix", "true")
@@ -545,6 +629,7 @@ class PreCommit(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertRegex(done.stderr, r"(?m)^  sub-dir-notes\.txt:1: term 1$")
 
+    @pruned
     def test_a_textconv_driver_and_an_external_diff_in_global_config_cannot_hide_content(self):
         (self.home / ".gitconfig").write_text('[diff "hide"]\n\ttextconv = echo redacted #\n[diff]\n\texternal = echo nothing-to-see #\n')
         self.stage(".gitattributes", "*.dat diff=hide\n")
@@ -553,6 +638,7 @@ class PreCommit(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertRegex(done.stderr, r"(?m)^  x\.dat:1: term 1$")
 
+    @pruned
     def test_a_global_color_setting_and_diff_algorithm_do_not_change_the_result(self):
         (self.home / ".gitconfig").write_text("[color]\n\tui = always\n[diff]\n\talgorithm = patience\n\tcolorMoved = zebra\n")
         self.stage("notes.txt", "names fooco\n")
@@ -567,13 +653,7 @@ class PreCommit(Base):
 
 
 class PrePush(Base):
-    def setUp(self):
-        super().setUp()
-        self.remote = self.tmp / "remote.git"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.remote)], check=True)
-        self.git("remote", "add", "origin", str(self.remote))
-        self.git("push", "-q", "origin", "main", "--no-verify")
-        self.main = self.git("rev-parse", "HEAD").stdout.strip()
+    REMOTE = "local"
 
     def commit(self, name, text, message="change"):
         (self.repo / name).write_text(text)
@@ -584,6 +664,7 @@ class PrePush(Base):
     def push_line(self, local, remote_sha=ZERO, ref="refs/heads/feature", remote_ref=None):
         return "%s %s %s %s\n" % (ref, local, remote_ref or ref, remote_sha)
 
+    @pruned
     def test_a_new_branch_checks_only_its_own_commits_not_what_the_remote_has(self):
         self.git("checkout", "-q", "-b", "feature")
         tip = self.commit("clean.txt", "a quiet sentence\n")
@@ -594,6 +675,7 @@ class PrePush(Base):
         self.assertNotIn("README", sent)
         self.assertEqual(self.log()[-1]["mode"], "pre-push")
 
+    @pruned
     def test_a_new_branch_with_a_leak_in_its_first_of_two_commits_blocks(self):
         self.git("checkout", "-q", "-b", "feature")
         self.commit("one.txt", "mentions fooco\n")
@@ -602,6 +684,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("one.txt:1: term 1", done.stderr)
 
+    @pruned
     def test_an_existing_branch_checks_remote_to_local_and_not_older_commits(self):
         self.git("checkout", "-q", "-b", "feature")
         old = self.commit("old.txt", "old text that names fooco\n")      # already on the remote, so never rechecked
@@ -613,6 +696,7 @@ class PrePush(Base):
         self.assertIn("new.txt", sent)
         self.assertNotIn("old.txt", sent)
 
+    @pruned
     def test_an_existing_branch_with_a_new_leak_blocks(self):
         self.git("checkout", "-q", "-b", "feature")
         old = self.commit("old.txt", "fine\n")
@@ -647,6 +731,7 @@ class PrePush(Base):
         self.assertIn("no tracking refs for unfetched: run `git fetch unfetched`, then push again", done.stderr)
         self.assertEqual(self.calls(), 0)
 
+    @pruned
     def test_a_new_branch_is_checked_for_what_the_tracking_refs_lack_and_nothing_else(self):
         self.git("remote", "set-head", "origin", "main")
         self.git("checkout", "-q", "-b", "feature")
@@ -659,6 +744,7 @@ class PrePush(Base):
         self.assertIn("two.txt", sent)
         self.assertNotIn("README", sent)
 
+    @pruned
     def test_the_remote_ref_name_is_checked_not_only_the_local_one(self):
         self.git("checkout", "-q", "-b", "feature")
         tip = self.commit("clean.txt", "a quiet sentence\n")
@@ -666,6 +752,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("refs/heads/fooco-branch:0: term 1", done.stderr)
 
+    @pruned
     def test_a_term_added_in_one_commit_and_removed_in_the_next_is_still_caught(self):
         self.git("checkout", "-q", "-b", "feature")
         self.commit("notes.txt", "keep\nthis names fooco\n", message="add")
@@ -677,6 +764,7 @@ class PrePush(Base):
         self.assertIn("notes.txt:2: term 1", done.stderr)
         self.assertIn("[commit ", done.stderr)
 
+    @pruned
     def test_a_file_added_and_deleted_across_commits_is_checked_for_its_name_and_content(self):
         self.git("checkout", "-q", "-b", "feature")
         self.commit("temp.txt", "quiet\n", message="add")
@@ -687,6 +775,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("temp.txt", (self.fake / "stdin.txt").read_text(), "the net diff is empty, yet the history's file is sent")
 
+    @pruned
     def test_layer_2_is_given_every_commits_patch_not_only_the_net_diff(self):
         self.git("checkout", "-q", "-b", "feature")
         self.commit("notes.txt", "keep\na subtle sentence added then removed\n", message="add")
@@ -701,6 +790,7 @@ class PrePush(Base):
     def sent(self):
         return (self.fake / "stdin.txt").read_text()
 
+    @pruned
     def test_content_already_on_another_remote_branch_is_not_sent(self):
         self.git("checkout", "-q", "-b", "other")
         self.commit("already-public.txt", "a line another branch already published\n")
@@ -731,6 +821,7 @@ class PrePush(Base):
         self.git("commit", "-q", "-m", "merge", "--no-verify")
         return self.git("rev-parse", "HEAD").stdout.strip()
 
+    @pruned
     def test_a_merges_own_resolution_is_caught_and_its_parents_content_is_not_sent(self):
         self.merge_fixture()
         tip = self.finish_merge("resolved with fooco in it\n")
@@ -738,6 +829,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("shared.txt:1: term 1", done.stderr)
 
+    @pruned
     def test_a_clean_merge_resolution_passes_and_only_its_own_line_is_sent(self):
         self.merge_fixture()
         tip = self.finish_merge("a clean resolved line\n")
@@ -747,6 +839,7 @@ class PrePush(Base):
         self.assertNotIn("left side", self.sent())
         self.assertNotIn("right side", self.sent())
 
+    @pruned
     def test_a_path_only_the_merge_adds_is_caught(self):
         self.merge_fixture()
         tip = self.finish_merge("resolved\n", extra_file=("fooco-added-in-merge.txt", "quiet\n"))
@@ -754,6 +847,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("fooco-added-in-merge.txt", done.stderr)
 
+    @pruned
     def test_an_octopus_merges_own_added_line_is_kept_and_checked(self):
         for name in ("one", "two", "three"):
             self.git("checkout", "-q", "-b", name, "main")
@@ -770,6 +864,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("extra.txt:1: term 1", done.stderr)
 
+    @pruned
     def test_a_merged_signed_tags_mergetag_header_is_checked(self):
         """git records a `mergetag` header (the merged tag's name, tagger and message) when a SIGNED tag is merged; this builds such a merge commit by hand."""
         self.git("checkout", "-q", "-b", "side", "main")
@@ -788,6 +883,7 @@ class PrePush(Base):
         self.assertIn("COMMIT-HEADER", done.stderr)
         self.assertIn("term 1", done.stderr)
 
+    @pruned
     def test_an_empty_commit_with_a_term_in_its_message_is_blocked_at_pre_push(self):
         self.git("checkout", "-q", "-b", "feature")
         self.git("commit", "-q", "--allow-empty", "-m", "an empty commit that names fooco", "--no-verify")
@@ -796,6 +892,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("COMMIT-MESSAGE:1: term 1", done.stderr)
 
+    @pruned
     def test_an_empty_commit_with_a_term_in_its_author_is_blocked_at_pre_push(self):
         self.git("checkout", "-q", "-b", "feature")
         env = {**os.environ, "HOME": str(self.home), "GIT_AUTHOR_NAME": "Someone", "GIT_AUTHOR_EMAIL": "someone@fooco.example", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
@@ -805,6 +902,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("COMMIT-HEADER", done.stderr)
 
+    @pruned
     def test_a_clean_empty_commit_passes_and_its_message_is_sent_to_claude(self):
         self.git("checkout", "-q", "-b", "feature")
         self.git("commit", "-q", "--allow-empty", "-m", "a quiet empty commit message", "--no-verify")
@@ -813,6 +911,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("a quiet empty commit message", self.sent())
 
+    @pruned
     def test_a_remote_sha_notice_is_logged_as_a_code_not_only_printed(self):
         self.git("checkout", "-q", "-b", "feature")
         tip = self.commit("new.txt", "a quiet line\n")
@@ -838,6 +937,7 @@ class PrePush(Base):
         self.assertTrue(any("peels" in r for r in reasons), reasons)
         self.assertTrue(any("binary" in r for r in reasons), reasons)
 
+    @pruned
     def test_diff_prefix_settings_do_not_confuse_the_pre_push_header_parse(self):
         (self.home / ".gitconfig").write_text("[diff]\n\tnoprefix = true\n")
         self.git("config", "diff.mnemonicPrefix", "true")
@@ -848,6 +948,7 @@ class PrePush(Base):
         self.assertRegex(done.stderr, r"(?m)^  sub-dir-notes\.txt:1: term 1")
         self.assertNotRegex(done.stderr, r"sub-dir-notes\.txt sub-dir-notes\.txt")
 
+    @pruned
     def test_a_replace_ref_that_hides_a_leaky_commit_blocks_the_push(self):
         self.git("checkout", "-q", "-b", "feature")
         clean = self.commit("notes.txt", "a quiet sentence\n", message="clean")
@@ -857,6 +958,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("replace", done.stderr)
 
+    @pruned
     def test_a_grafts_file_blocks_the_push(self):
         self.git("checkout", "-q", "-b", "feature")
         tip = self.commit("notes.txt", "a quiet sentence\n")
@@ -877,6 +979,7 @@ class PrePush(Base):
         self.assertIn("a brand new line", self.sent())
         self.assertNotIn("hello", self.sent(), "origin's tracking refs excluded the base commit")
 
+    @pruned
     def test_a_tag_pointing_at_a_tag_is_peeled_and_every_tag_object_is_checked(self):
         self.git("checkout", "-q", "-b", "feature")
         self.commit("clean.txt", "a quiet sentence\n")
@@ -889,6 +992,7 @@ class PrePush(Base):
         self.assertIn("TAG-OBJECT", done.stderr)
         self.assertIn("term 1", done.stderr)
 
+    @pruned
     def test_a_remote_with_no_branches_says_so_and_points_to_the_override(self):
         empty = self.tmp / "empty.git"
         subprocess.run(["git", "init", "-q", "--bare", str(empty)], check=True)
@@ -901,6 +1005,7 @@ class PrePush(Base):
         self.assertIn("LEAK_GUARD_SKIP", done.stderr)
         self.assertIn("first push", done.stderr)
 
+    @pruned
     def test_author_committer_and_tagger_identities_are_checked(self):
         self.git("checkout", "-q", "-b", "feature")
         (self.repo / "clean.txt").write_text("quiet\n")
@@ -921,6 +1026,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("TAG-OBJECT", done.stderr)
 
+    @pruned
     def test_a_hundred_rewrites_of_one_file_are_one_call_with_a_small_corpus(self):
         self.git("checkout", "-q", "-b", "feature")
         for i in range(100):
@@ -942,6 +1048,7 @@ class PrePush(Base):
             tip = self.commit("big%d.txt" % f, body, message="big %d" % f)
         return tip
 
+    @pruned
     def test_a_corpus_over_the_chunk_size_is_split_and_a_leak_in_chunk_two_blocks(self):
         tip = self.big_branch()
         done = self.guard("pre-push", "origin", str(self.remote), stdin=self.push_line(tip), env={"FAKE_CLAUDE": "marker"})
@@ -959,6 +1066,7 @@ class PrePush(Base):
         self.assertLess(len((self.fake / "stdin.txt").read_bytes()), 200_000)
         self.assertGreaterEqual(self.log()[-1]["chunks"], 2)
 
+    @pruned
     def test_a_chunk_that_fails_closed_blocks_the_whole_push(self):
         tip = self.big_branch()
         done = self.guard("pre-push", "origin", str(self.remote), stdin=self.push_line(tip), env={"FAKE_CLAUDE": "exit1"})
@@ -973,6 +1081,7 @@ class PrePush(Base):
         self.assertIn("one line", done.stderr)
         self.assertEqual(self.calls(), 0)
 
+    @pruned
     def test_a_tag_or_ref_that_peels_to_a_tree_or_blob_blocks(self):
         self.git("checkout", "-q", "-b", "feature")
         self.commit("clean.txt", "quiet\n")
@@ -988,6 +1097,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("peels to a tree", done.stderr)
 
+    @pruned
     def test_a_binary_file_in_a_pushed_commit_blocks_and_names_the_path(self):
         self.git("checkout", "-q", "-b", "feature")
         (self.repo / "picture.bin").write_bytes(b"\x00\x01\x02 binary")
@@ -1025,12 +1135,14 @@ class PrePush(Base):
         self.assertIn("matches no configured remote", done.stderr)
         self.assertEqual(self.calls(), 0)
 
+    @pruned
     def test_the_local_ref_name_is_not_checked_because_it_never_becomes_public(self):
         self.git("checkout", "-q", "-b", "feature")
         tip = self.commit("clean.txt", "a quiet sentence\n")
         done = self.guard("pre-push", "origin", str(self.remote), stdin=self.push_line(tip, ref="refs/heads/fooco-local", remote_ref="refs/heads/clean-name"), env={"FAKE_CLAUDE": "clean"})
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    @pruned
     def test_a_lightweight_tag_on_a_commit_enumerates_its_commits(self):
         self.git("checkout", "-q", "-b", "feature")
         tip = self.commit("clean.txt", "a tagged quiet sentence\n")
@@ -1044,6 +1156,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.calls(), 0)
 
+    @pruned
     def test_branch_and_tag_names_are_checked(self):
         self.git("checkout", "-q", "-b", "feature")
         tip = self.commit("clean.txt", "a quiet sentence\n")
@@ -1071,6 +1184,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("COMMIT-MESSAGE:1: term 1", done.stderr)
 
+    @pruned
     def test_a_commit_message_is_sent_to_claude_too(self):
         self.git("checkout", "-q", "-b", "feature")
         tip = self.commit("clean.txt", "a quiet sentence\n", message="subject line\n\nbody line")
@@ -1080,6 +1194,7 @@ class PrePush(Base):
         self.assertIn("subject line", sent)
         self.assertIn("body line", sent)
 
+    @pruned
     def test_each_pushed_ref_is_checked_and_a_deleted_ref_is_not(self):
         self.git("checkout", "-q", "-b", "one")
         one = self.commit("one.txt", "clean\n")
@@ -1092,6 +1207,7 @@ class PrePush(Base):
         only_delete = self.guard("pre-push", "origin", str(self.remote), stdin=self.push_line(ZERO, "a" * 40, ref="refs/heads/gone"))
         self.assertEqual(only_delete.returncode, 0, only_delete.stderr)
 
+    @pruned
     def test_the_override_works_for_a_push_too(self):
         self.git("checkout", "-q", "-b", "feature")
         tip = self.commit("one.txt", "mentions fooco\n")
@@ -1099,6 +1215,7 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual((self.log()[-1]["verdict"], self.log()[-1]["mode"]), ("skip", "pre-push"))
 
+    @pruned
     def test_installed_as_the_real_hooks_a_commit_and_a_push_are_guarded_and_no_verify_bypasses(self):
         hooks = self.repo / ".git" / "hooks"
         launcher = self.home / ".local" / "bin"
@@ -1136,14 +1253,8 @@ class PrePush(Base):
 class NamesTheRepoAlreadyHolds(Base):
     """Layer 2 judges names, and a name the repository already publishes is not a new leak. Halcyon is invented: it is not a layer-1 term, so only layer 2 can object to it.
     The fake judge reports every FAKE_FLAG name it sees, so whether a report blocks is decided by the guard."""
-
-    def setUp(self):
-        super().setUp()
-        self.remote = self.tmp / "remote.git"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.remote)], check=True)
-        self.git("remote", "add", "origin", "https://github.com/fooco-dev/guarded.git")
-        self.git("config", "url.file://%s.insteadOf" % self.remote, "https://github.com/fooco-dev/guarded.git")
-        self.holds("docs.txt", "The Halcyon tools live here\nand fooco is a pretend term\n")
+    REMOTE = "https://github.com/fooco-dev/guarded.git"
+    DOCS = "The Halcyon tools live here\nand fooco is a pretend term\n"
 
     def holds(self, name, text):
         """Commit a file to main and publish it: the repository now holds its words."""
@@ -1158,6 +1269,7 @@ class NamesTheRepoAlreadyHolds(Base):
     def push(self, tip):
         return self.guard("pre-push", "origin", str(self.remote), stdin="refs/heads/feature %s refs/heads/feature %s\n" % (tip, ZERO), env=self.env)
 
+    @pruned
     def test_a_name_the_head_already_holds_is_not_a_leak_and_is_reported_as_skipped(self):
         self.stage("notes.txt", "see the Halcyon docs\n")
         done = self.guard("pre-commit", env=self.judge("Halcyon"))
@@ -1167,6 +1279,7 @@ class NamesTheRepoAlreadyHolds(Base):
         self.assertEqual((rec["verdict"], rec["layer"], rec["findings"], rec["known_skipped"]), ("pass", 2, 0, 1))
         self.assertNotIn("Halcyon", (self.home / ".local" / "state" / "leak-guard" / "log.jsonl").read_text())
 
+    @pruned
     def test_a_name_the_head_does_not_hold_still_blocks(self):
         self.stage("notes.txt", "see the Zephyrine docs\n")
         done = self.guard("pre-commit", env=self.judge("Zephyrine"))
@@ -1174,6 +1287,20 @@ class NamesTheRepoAlreadyHolds(Base):
         self.assertIn("BLOCKED by Claude (layer 2): 1 finding(s)", done.stderr)
         self.assertNotIn("skipped", done.stderr)
 
+    def test_a_name_over_two_lines_blocks_even_when_its_first_line_is_in_the_repository(self):
+        # a push sends the added lines without numbers, so a name can span two of them; git grep reads a pattern with a newline as two
+        # patterns, so the known-name check must refuse such a name rather than match its first line (Halcyon, which the head holds)
+        self.git("checkout", "-q", "-b", "feature")
+        (self.repo / "one.txt").write_text("Halcyon\nZephyrine\n")
+        self.git("add", "one.txt")
+        self.git("commit", "-q", "-m", "add one.txt", "--no-verify")
+        self.env = {"FAKE_CLAUDE": "flagnames", "FAKE_REPORT": "Halcyon\nZephyrine"}
+        done = self.push(self.git("rev-parse", "HEAD").stdout.strip())
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("BLOCKED by Claude (layer 2)", done.stderr)
+        self.assertNotIn("skipped", done.stderr)
+
+    @pruned
     def test_a_known_and_a_new_name_in_one_change_block_on_the_new_one_only(self):
         self.stage("notes.txt", "Halcyon and Zephyrine\n")
         done = self.guard("pre-commit", env=self.judge("Halcyon", "Zephyrine"))
@@ -1182,11 +1309,13 @@ class NamesTheRepoAlreadyHolds(Base):
         self.assertIn("skipped, its name is already in the repository: notes.txt:1: Halcyon", done.stderr)
         self.assertEqual(self.log()[-1]["known_skipped"], 1)
 
+    @pruned
     def test_a_name_added_by_this_same_commit_is_new(self):
         self.stage("one.txt", "Zephyrine\n")
         self.stage("notes.txt", "see Zephyrine\n")
         self.assertEqual(self.guard("pre-commit", env=self.judge("Zephyrine")).returncode, 1)
 
+    @pruned
     def test_a_finding_with_no_name_or_a_name_the_change_does_not_hold_blocks(self):
         self.stage("notes.txt", "see the Halcyon docs\n")
         self.assertEqual(self.guard("pre-commit", env=self.judge("Halcyon", FAKE_NONAME="1")).returncode, 1)
@@ -1196,6 +1325,7 @@ class NamesTheRepoAlreadyHolds(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertEqual(self.guard("pre-commit", env={"FAKE_CLAUDE": "leak"}).returncode, 1, "a finding with no name field at all")
 
+    @pruned
     def test_a_layer_1_term_the_repository_holds_still_blocks(self):
         self.stage("notes.txt", "fooco again\n")
         done = self.guard("pre-commit", env=self.judge("fooco"))
@@ -1203,6 +1333,7 @@ class NamesTheRepoAlreadyHolds(Base):
         self.assertIn("BLOCKED by the terms list (layer 1)", done.stderr)
         self.assertEqual(self.calls(), 0)
 
+    @pruned
     def test_text_mode_uses_the_target_repositorys_remote_tracking_refs_as_its_base(self):
         (self.tmp / "body.md").write_text("see the Halcyon docs\n")
         done = self.guard("text", "--repo", "fooco-dev/guarded", str(self.tmp / "body.md"), env=self.judge("Halcyon"))
@@ -1222,6 +1353,7 @@ class NamesTheRepoAlreadyHolds(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertNotIn("do not report them", (self.fake / "stdin.txt").read_text())
 
+    @pruned
     def test_a_push_skips_a_name_the_remote_already_holds(self):
         self.git("checkout", "-q", "-b", "feature")
         (self.repo / "notes.txt").write_text("see the Halcyon docs\n")
@@ -1233,6 +1365,7 @@ class NamesTheRepoAlreadyHolds(Base):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("skipped, its name is already in the repository: notes.txt:1: Halcyon", done.stderr)
 
+    @pruned
     def test_a_push_blocks_a_name_an_earlier_unpushed_commit_added(self):
         self.git("checkout", "-q", "-b", "feature")
         for name, text in (("one.txt", "Zephyrine\n"), ("two.txt", "see Zephyrine\n")):
@@ -1244,6 +1377,7 @@ class NamesTheRepoAlreadyHolds(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("BLOCKED by Claude (layer 2)", done.stderr)
 
+    @pruned
     def test_a_push_does_not_count_a_name_only_in_the_local_checkout(self):
         self.git("checkout", "-q", "-b", "feature")
         (self.repo / "local.txt").write_text("Quillon\n")
@@ -1290,6 +1424,7 @@ class OverrideApproval(Base):
         rec = self.log()[-1]
         self.assertEqual((rec["verdict"], rec["layer"]), ("block", "override"))
 
+    @pruned
     def test_an_approval_lets_the_skip_through_once_and_is_logged_with_its_ask(self):
         self.stage("notes.txt", "this names fooco\n")
         done = self.guard("pre-commit", env={"LEAK_GUARD_SKIP": "ask 7: a reason for the record"})
@@ -1317,6 +1452,7 @@ class OverrideApproval(Base):
                 self.assertNotIn("Traceback", done.stderr)
                 self.assertEqual(self.log()[-1]["verdict"], "block")
 
+    @pruned
     def test_the_same_ask_a_second_time_is_refused_and_a_new_ask_works(self):
         self.stage("notes.txt", "this names fooco\n")
         self.assertEqual(self.guard("pre-commit", env={"LEAK_GUARD_SKIP": "ask 7: first"}).returncode, 0)
@@ -1333,6 +1469,7 @@ class OverrideApproval(Base):
         self.git("push", "-q", "origin", "main", "--no-verify")
         return remote
 
+    @pruned
     def test_one_ask_cannot_pass_pre_commit_and_then_pre_push(self):
         remote = self.bare_remote()
         self.stage("notes.txt", "this names fooco\n")
@@ -1342,6 +1479,7 @@ class OverrideApproval(Base):
         self.assertIn("already used", done.stderr)
         self.assertIn("pre-commit", done.stderr)      # the refusal names what the ask was spent on
 
+    @pruned
     def test_an_ask_is_single_use_in_text_and_in_pre_push(self):
         body = self.tmp / "body.txt"
         body.write_text("fooco\n")
@@ -1355,6 +1493,7 @@ class OverrideApproval(Base):
         self.assertEqual(again.returncode, 1, again.stderr)
         self.assertIn("already used", again.stderr)
 
+    @pruned
     def test_pre_commit_then_commit_msg_on_the_same_tree_passes_and_spends_the_ask(self):
         self.stage("notes.txt", "this names fooco\n")
         self.assertEqual(self.guard("pre-commit", env={"LEAK_GUARD_SKIP": "ask 9: by hand"}).returncode, 0)
@@ -1372,6 +1511,7 @@ class OverrideApproval(Base):
         path.write_text("fooco\n")
         return str(path)
 
+    @pruned
     def test_commit_msg_alone_with_an_unused_ask_passes_once(self):
         self.assertEqual(self.guard("commit-msg", self.message_file("fooco\n"), env={"LEAK_GUARD_SKIP": "ask 7: by hand"}).returncode, 0)
         again = self.guard("commit-msg", self.message_file("fooco\n"), env={"LEAK_GUARD_SKIP": "ask 7: by hand"})
@@ -1381,6 +1521,7 @@ class OverrideApproval(Base):
         self.assertEqual(spent.returncode, 1, spent.stderr)
         self.assertIn("already used", spent.stderr)
 
+    @pruned
     def test_commit_msg_after_pre_commit_on_a_different_tree_is_refused(self):
         self.stage("notes.txt", "this names fooco\n")
         self.assertEqual(self.guard("pre-commit", env={"LEAK_GUARD_SKIP": "ask 7: by hand"}).returncode, 0)

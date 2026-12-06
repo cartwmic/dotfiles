@@ -1,5 +1,5 @@
 #!/bin/sh
-# agent-desktop-relay: the kitty helper for agent-desktop on a Mac. Source: .chezmoitemplates/agent-desktop-relay.sh. Chezmoi never
+# agent-desktop-relay: the kitty helper for agent-desktop on a Mac. Source: .texts/agent-desktop-relay.sh. Chezmoi never
 # deploys this file on its own: the install step run_onchange_after_66_agent_desktop_macos.sh.tmpl copies it to
 # ~/.local/bin/agent-desktop-relay (personal profile only). Contract, permissions and how to reproduce: docs/agent-desktop.md.
 #
