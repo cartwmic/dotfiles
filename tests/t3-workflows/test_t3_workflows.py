@@ -33,12 +33,12 @@ MODELS = SEATS / "models.json"
 TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
 AGENT_CHECK_DIR = REPO / "dot_local/share/agent-harness/agent_check"
 PLANE_CLIENT = REPO / "dot_local/share/agent-harness/workflow_clients/plane-item.ts"
+LIFECYCLE = REPO / "dot_local/share/agent-harness/workflow_clients/plane-lifecycle.ts"
 SKILLS_DIR = REPO / "dot_local/share/agent-harness/canonical/skills"
 
 EXPECTED_FILES = (
     "merge-gate.ts",
     "stewards.ts",
-    "workstream-catchup.ts",
     "change.ts",
     "vouch.ts",
 )
@@ -209,14 +209,59 @@ const setChurnDefault = (w) => fs.writeFileSync(churnDefault, w);
 const churnInputs = () => (fs.existsSync(churnCalls) ? fs.readFileSync(churnCalls, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).map((c) => ({ ...c, input: JSON.parse(c.input) })) : []);
 process.env.MERGE_GATE_AGENT_CHECK_BIN = intentBin;
 
-// `plane-item transition` as change and merge-gate call it. Every scenario gets this stand-in for both variables, so no run can reach the real binary or Plane.
-// It records its arguments, one call per line joined with `|`, and answers as the plane-item mode says: `ok` exits 0, `fail` exits 1.
+// `plane-item` as change and merge-gate call it (`show`, `comment`, `transition`). Every scenario gets this stand-in for both variables, so no run can reach the real binary or Plane.
+// One node script over a JSON state (plane-state.json: the items by key, each with its state, group and comments; `missing` lists keys Plane does not have). An unknown key is a Todo item with no comments.
+// The mode file says how it answers: `ok`, `fail` (only `transition` exits 1), `down` (every call exits 1). `failComment` / `failShow` in the state fail those calls alone.
+// plane-calls.log keeps one line per `transition` (its first four arguments joined with `|`); plane-all.jsonl records every call with the text of a comment.
 const planeMode = path.join(tmpRoot, 'plane-mode');
 const planeCallsFile = path.join(tmpRoot, 'plane-calls.log');
+const planeAllFile = path.join(tmpRoot, 'plane-all.jsonl');
+const planeStatePath = path.join(tmpRoot, 'plane-state.json');
 fs.writeFileSync(planeMode, 'ok');
+fs.writeFileSync(planeStatePath, JSON.stringify({ items: {}, missing: [], clock: 0, failComment: false, failShow: false }));
 const setPlaneMode = (mode) => fs.writeFileSync(planeMode, mode);
-const planeCalls = () => (fs.existsSync(planeCallsFile) ? fs.readFileSync(planeCallsFile, 'utf8').trim().split('\n') : []);
-const planeBin = fakeBin('plane-item', `echo "$1|$2|$3|$4" >> '${planeCallsFile}'\n[ "$(cat '${planeMode}')" = ok ]`);
+const planeState = () => JSON.parse(fs.readFileSync(planeStatePath, 'utf8'));
+const setPlaneState = (patch) => fs.writeFileSync(planeStatePath, JSON.stringify({ ...planeState(), ...patch }));
+const setPlaneItem = (key, item) => { const st = planeState(); st.items[key] = { state: 'Todo', group: 'unstarted', comments: [], ...item }; fs.writeFileSync(planeStatePath, JSON.stringify(st)); };
+const planeItemOf = (key) => planeState().items[key] || { state: 'Todo', group: 'unstarted', comments: [] };
+const planeCalls = () => (fs.existsSync(planeCallsFile) ? fs.readFileSync(planeCallsFile, 'utf8').trim().split('\n').filter(Boolean) : []);
+const planeAll = () => (fs.existsSync(planeAllFile) ? fs.readFileSync(planeAllFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+const planeTexts = (key) => planeItemOf(key).comments.map((c) => c.text);
+const planeBin = path.join(binDir, 'plane-item-fake');
+fs.writeFileSync(planeBin, `#!${process.execPath}
+const fs = require('fs');
+const a = process.argv.slice(2);
+const [cmd, key] = a;
+const mode = fs.readFileSync(${JSON.stringify(planeMode)}, 'utf8').trim();
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(planeStatePath)}, 'utf8'));
+const save = () => fs.writeFileSync(${JSON.stringify(planeStatePath)}, JSON.stringify(st));
+let text = '';
+if (cmd === 'comment') { const i = a.indexOf('--text'); text = a[i + 1] === '-' ? fs.readFileSync(0, 'utf8') : a[i + 1]; }
+fs.appendFileSync(${JSON.stringify(planeAllFile)}, JSON.stringify({ cmd, key, args: a, text }) + '\\n');
+if (cmd === 'transition') fs.appendFileSync(${JSON.stringify(planeCallsFile)}, a.slice(0, 4).join('|') + '\\n');
+if (mode === 'down') process.exit(1);
+if (st.missing.includes(key)) process.exit(cmd === 'show' ? 3 : 1);
+const item = st.items[key] || (st.items[key] = { state: 'Todo', group: 'unstarted', comments: [] });
+const GROUPS = { 'Todo': 'unstarted', 'In Progress': 'started', 'Done': 'completed', 'Cancelled': 'cancelled' };
+if (cmd === 'show') {
+  if (st.failShow) process.exit(1);
+  console.log(JSON.stringify({ key, state: item.state, group: item.group, comments: a.includes('--no-comments') ? [] : item.comments }));
+  process.exit(0);
+}
+if (cmd === 'comment') {
+  if (st.failComment) process.exit(1);
+  st.clock += 1;
+  item.comments.push({ id: 'c' + st.clock, created_at: new Date(Date.UTC(2026, 11, 6, 10, 0, st.clock)).toISOString(), text });
+  save(); process.exit(0);
+}
+if (cmd === 'transition') {
+  if (mode === 'fail') process.exit(1);
+  const state = a[a.indexOf('--state') + 1];
+  item.state = state; item.group = GROUPS[state] || 'unstarted';
+  save(); process.exit(0);
+}
+process.exit(2);
+`, { mode: 0o755 });
 process.env.CHANGE_PLANE_ITEM_BIN = planeBin;
 process.env.MERGE_GATE_PLANE_ITEM_BIN = planeBin;
 
@@ -229,7 +274,7 @@ const ghStatePath = path.join(tmpRoot, 'gh-state.json');
 const ghCallsPath = path.join(tmpRoot, 'gh-calls.jsonl');
 const HEAD = 'a'.repeat(40);
 const defaultGh = () => ({
-  pr: { title: 'Test PR', state: 'OPEN', mergeable: 'MERGEABLE', headRefOid: HEAD, statusCheckRollup: [], files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }, { path: 'README.md', additions: 2, deletions: 0 }] },
+  pr: { title: 'Test PR', body: 'Plane: WORK-12\n', state: 'OPEN', mergeable: 'MERGEABLE', headRefOid: HEAD, statusCheckRollup: [], files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }, { path: 'README.md', additions: 2, deletions: 0 }] },
   statuses: [], posts: [], nextId: 100, failPost: false, failComment: false, failView: false,
 });
 const ghState = () => JSON.parse(fs.readFileSync(ghStatePath, 'utf8'));
@@ -314,7 +359,7 @@ const sha256 = (t) => require('node:crypto').createHash('sha256').update(t).dige
 function writeRecord(over = {}) {
   const f = path.join(tmpRoot, `record-${Math.random().toString(36).slice(2)}.json`);
   const rec = { schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), reviews: [{ name: 'opus', verdict: 'pass', text: 'VERDICT: PASS fine' }, { name: 'neon', verdict: 'pass', text: 'VERDICT: PASS ok' }],
-    checkin: { state: 'passed', head: HEAD, reason: '' }, fixRounds: 0, intentFile: '', intentSha: '', ...over };
+    checkin: { state: 'passed', head: HEAD, reason: '' }, fixRounds: 0, intentFile: '', intentSha: '', planeItem: 'WORK-12', ...over };
   fs.writeFileSync(f, JSON.stringify(rec));
   return f;
 }
@@ -647,7 +692,6 @@ const globals = { T3, Effect, Schema, Option, setTimeout: heldSetTimeout, clearT
 
 const stewardsMod = loadTs(path.join(wfDir, 'stewards.ts'), globals);
 const mergeGateMod = loadTs(path.join(wfDir, 'merge-gate.ts'), globals);
-const catchupMod = loadTs(path.join(wfDir, 'workstream-catchup.ts'), globals);
 loadTs(path.join(wfDir, 'change.ts'), globals);
 loadTs(path.join(wfDir, 'vouch.ts'), globals);
 
@@ -714,10 +758,13 @@ function seatFile(edit) {
   return f;
 }
 // `extra.bar` is the scenario's way to say which bar the repo has: it sets the remote and is NOT sent (the workflows take no bar from a caller).
+// Every payload gets its own Plane item (the stand-in answers any key with an open Todo item), so a run that pauses at a failed agent and never ends cannot hold the next run's item.
+// A scenario that names `planeItem` (even `undefined` or blank) gets exactly that.
+let planeItemSeq = 100;
 const changePayload = (repo, extra = {}) => {
   const { bar, ...rest } = extra;
   setBar(repo, bar || 'personal');
-  return { name: 'n' + Math.random().toString(36).slice(2, 8), project: '/registered/path', projectPath: repo, goal: 'goal', ...rest };
+  return { name: 'n' + Math.random().toString(36).slice(2, 8), project: '/registered/path', projectPath: repo, goal: 'goal', planeItem: `WORK-${++planeItemSeq}`, ...rest };
 };
 """
 
@@ -771,9 +818,6 @@ for (const entryName of shippedNames) {
   }
 }
 
-// 2. escapeHtml escapes quotes
-if (catchupMod.escapeHtml('"a&<b>"') !== '&quot;a&amp;&lt;b&gt;&quot;') fail('escapeHtml failed to escape quotes/entities');
-
 // 3. A steward body runs under the strict mock
 const stewardRes = await runAsync('steward-token-efficiency', {});
 if (stewardRes.result.outcome !== 'healthy' && stewardRes.result.outcome !== 'flagged') fail(`steward-token-efficiency failed under strict mock: ${JSON.stringify(stewardRes.result)}`);
@@ -783,7 +827,7 @@ const tmpRepo = newRepo();
 const sentinelIntent = 'OWNER-INTENT-VERBATIM-SENTINEL-F1-0';
 const customBranch = 'feat/f1-test-branch';
 setBar(tmpRepo, 'shared'); // the bar comes from the repo's origin remote, not the payload
-const changeRun = await runAsync('change', { name: 'f1-test', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: customBranch, ownerIntent: sentinelIntent });
+const changeRun = await runAsync('change', { name: 'f1-test', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: customBranch, ownerIntent: sentinelIntent, planeItem: 'WORK-90' });
 const changeRes = changeRun.result;
 if (changeRes.outcome !== 'completed') fail(`change workflow failed under strict mock: ${JSON.stringify(changeRes)}`);
 if (!changeRes.worktreePath || !changeRes.worktreePath.includes('t3-change-f1-test-')) fail(`change workflow did not create isolated worktree: ${JSON.stringify(changeRes)}`);
@@ -821,7 +865,7 @@ for (const st of ['explore-and-intent', 'intent-check', 'intent-approval', 'prep
 
 // 5. Fail closed: an existing branch must NOT invoke implement or edit main
 const callsBefore = intentCalls().length;
-const existing = await runAsync('change', { name: 'f1-fail-closed', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'must fail closed on existing branch', branch: customBranch });
+const existing = await runAsync('change', { name: 'f1-fail-closed', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'must fail closed on existing branch', branch: customBranch, planeItem: 'WORK-91' });
 if (existing.result.outcome !== 'worktree-failed') fail(`expected worktree-failed on existing branch, got ${JSON.stringify(existing.result)}`);
 if (stepNames.filter((n) => n === 'check-intent').length !== 1 || intentCalls().length !== callsBefore) fail('a change with no ownerIntent ran agent-check intent');
 if (existing.calls.find((c) => c.name === 'implement')) fail('change workflow invoked implement after prepare-worktree failed (fail-open onto main)!');
@@ -1071,84 +1115,6 @@ if (gitIn(repo, 'status', '--porcelain', '--untracked-files=no').trim().includes
 dropWorktree(repo, bad3.result);
 console.log(JSON.stringify({ ok: true }));
 });
-"""
-
-CATCHUP = r"""
-const opsDir = path.join(tmpState, 'agent-ops');
-fs.mkdirSync(opsDir, { recursive: true });
-const statePath = path.join(tmpRoot, 'catchup-state.json');
-process.env.CATCHUP_STATE_PATH = statePath;
-// gh and curl stand-ins: no open PRs; the page service answers with an id, or fails when told to.
-const catchBin = path.join(tmpRoot, 'catch-bin');
-fs.mkdirSync(catchBin);
-const curlFail = path.join(tmpRoot, 'curl-fail');
-fs.writeFileSync(path.join(catchBin, 'gh'), '#!/bin/sh\necho "[]"\n', { mode: 0o755 });
-fs.writeFileSync(path.join(catchBin, 'curl'), `#!/bin/sh\n[ ! -e '${curlFail}' ] || exit 22\necho '{"id":"page-1"}'\n`, { mode: 0o755 });
-process.env.PATH = `${catchBin}:${process.env.PATH}`;
-
-const MIN = 60000;
-const ago = (ms) => new Date(Date.now() - ms).toISOString();
-const checks = path.join(opsDir, 'agent-check.jsonl');
-const addCheck = (utc) => fs.appendFileSync(checks, JSON.stringify({ utc }) + '\n');
-const saved = () => JSON.parse(fs.readFileSync(statePath, 'utf8'));
-const runCatch = (payload = {}) => run('workstream-catchup', payload).result;
-const rowsFor = () => logRows().filter((r) => r.workflow === 'workstream-catchup');
-
-// first run of a workstream: 24 hours back; the file did not exist and now holds that workstream's read time
-addCheck(ago(30 * 3600000)); // too old
-addCheck(ago(3 * 3600000));  // inside the first-run day
-if (fs.existsSync(statePath)) fail('the state file should not exist before the first run');
-const t0 = Date.now();
-const first = runCatch({ workstream: 'alpha' });
-same([first.checkEvents, first.workstream, first.markedRead], [1, 'alpha', true], 'first run reads 24h and marks read');
-if (Math.abs(Date.parse(first.sinceUtc) - (t0 - 24 * 3600000)) > 5000) fail(`first run since should be 24h back, got ${first.sinceUtc}`);
-const mark1 = Date.parse(saved().alpha.lastReadUtc);
-if (mark1 < t0 || mark1 > Date.now()) fail(`alpha lastReadUtc should be the time of the run, got ${saved().alpha.lastReadUtc}`);
-if (fs.readdirSync(tmpRoot).some((f) => f.startsWith('catchup-state.json.') && f.endsWith('.tmp'))) fail('a temp file was left behind: the write must rename it');
-
-// second run: only what came after the saved time; an older row is no longer counted
-addCheck(new Date(mark1 + 5000).toISOString());
-const second = runCatch({ workstream: 'alpha' });
-same(second.checkEvents, 1, 'second run counts only what came after the saved time');
-if (Date.parse(second.sinceUtc) !== mark1) fail(`second run since ${second.sinceUtc} should equal the saved ${new Date(mark1).toISOString()}`);
-if (Date.parse(saved().alpha.lastReadUtc) < mark1) fail('the read time went backwards');
-
-// another workstream has its own time: it still sees the day
-const other = runCatch({ workstream: 'beta' });
-same([other.checkEvents, other.markedRead], [2, true], 'a second workstream starts from its own first-run day');
-if (!saved().alpha || !saved().beta) fail('both workstreams are kept in the file');
-
-// a page that could not be delivered does not move the time
-fs.writeFileSync(curlFail, '');
-const alphaBefore = saved().alpha.lastReadUtc;
-const lost = runCatch({ workstream: 'alpha' });
-same([lost.url, lost.markedRead, saved().alpha.lastReadUtc], ['publish-failed', false, alphaBefore], 'a failed publish leaves the read time alone');
-fs.unlinkSync(curlFail);
-
-// a fixed look-back is a peek: it reads that span and leaves the time alone
-const peek = runCatch({ workstream: 'alpha', windowHours: 48 });
-same([peek.checkEvents, peek.markedRead, saved().alpha.lastReadUtc], [3, false, alphaBefore], 'windowHours looks back without marking read');
-
-// the default workstream, and a corrupt file: treated as empty, kept aside, then rewritten
-fs.writeFileSync(statePath, '{not json');
-const def = runCatch();
-same([def.workstream, def.checkEvents, def.markedRead], ['default', 2, true], 'default workstream after a corrupt state file');
-if (!fs.existsSync(statePath + '.corrupt')) fail('a corrupt state file should be kept as .corrupt');
-same(Object.keys(saved()), ['default'], 'the rewritten file is valid');
-
-// the journal and the log say which workstream and since
-const last = rowsFor().slice(-1)[0];
-if (last.workstream !== 'default' || !last.since) fail(`log row should name workstream and since: ${JSON.stringify(last)}`);
-// a time in the future (clock moved back) is not trusted
-const future = new Date(Date.now() + 86400000).toISOString();
-fs.writeFileSync(statePath, JSON.stringify({ gamma: { lastReadUtc: future } }));
-const g = runCatch({ workstream: 'gamma' });
-if (Date.parse(g.sinceUtc) > Date.now() - 23 * 3600000) fail(`a future saved time must fall back to 24h, got ${g.sinceUtc}`);
-if (Date.parse(saved().gamma.lastReadUtc) > Date.now()) fail(`a future saved time must heal to the run time, not stick: ${saved().gamma.lastReadUtc}`);
-// the real default location is under agent-ops
-delete process.env.CATCHUP_STATE_PATH;
-if (catchupMod.catchupStatePath() !== path.join(tmpState, 'agent-ops', 'catchup-state.json')) fail(`default state path is ${catchupMod.catchupStatePath()}`);
-console.log(JSON.stringify({ ok: true }));
 """
 
 INTENT = r"""
@@ -3348,68 +3314,74 @@ runScenario(async () => {
 const repo = newRepo();
 const ITEM = 'WORK-12';
 const IN_PROGRESS = 'transition|WORK-12|--state|In Progress';
-const planeRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === 'plane-in-progress');
+const planeRows = (name, stage) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === stage);
 
-// change: no planeItem (unset or blank), no call and no step
-for (const extra of [{}, { planeItem: '  ' }]) {
+// change: `planeItem` is required. Unset or blank, the run ends plane-failed at the start: no agent, no worktree, no Plane call, and the guard row says `missing`
+for (const extra of [{ planeItem: undefined }, { planeItem: '  ' }]) {
   const p = changePayload(repo, extra);
   const r = await runAsync('change', p);
-  dropWorktree(repo, r.result);
-  same(planeCalls(), [], 'plane-item was not called without a planeItem');
-  same(planeRows(p.name), [], 'no plane row without a planeItem');
-  if (stepNames.includes('plane-in-progress')) fail('a plane step was journaled without a planeItem');
+  same(r.result.outcome, 'plane-failed', 'a run with no planeItem');
+  same([r.result.worktreePath, r.calls.length, planeCalls(), planeAll()], ['', 0, [], []], 'nothing started: no worktree, no agent, no plane-item call');
+  same(planeRows(p.name, 'plane-guard').map((x) => x.outcome), ['missing'], 'the guard row');
 }
 
-// change: with a planeItem the item moves to In Progress once, before the builder starts, and the run goes on to complete
+// change: with a planeItem the item moves to In Progress once, before the builder starts, and the run goes on to complete; the item stays In Progress for merge-gate
 let planeCallsWhenBuilding = null;
 script.reply = (name) => { if (name === 'implement') planeCallsWhenBuilding = planeCalls().slice(); return passReply(name); };
 const p1 = changePayload(repo, { planeItem: ITEM });
 const r1 = await runAsync('change', p1);
 dropWorktree(repo, r1.result);
 same(r1.result.outcome, 'completed', 'a run with a planeItem');
-same(planeCalls(), [IN_PROGRESS], 'plane-item was called once with the exact arguments');
+same(planeCalls(), [IN_PROGRESS], 'plane-item moved the item once with the exact arguments');
 same(planeCallsWhenBuilding, [IN_PROGRESS], 'the item moved before the builder started');
-same(planeRows(p1.name).map((x) => x.outcome), ['moved'], 'the move is logged');
+same(planeRows(p1.name, 'plane-guard').map((x) => x.outcome), ['ok'], 'the claim is logged');
+same(planeItemOf(ITEM).state, 'In Progress', 'a completed run leaves the item In Progress');
+const texts = planeTexts(ITEM);
+if (!/event=started/.test(texts[0]) || !/event=ended outcome=completed/.test(texts[texts.length - 1])) fail(`the run is not bracketed by its markers: ${JSON.stringify(texts)}`);
+if (!texts.some((t) => t.includes('building on branch'))) fail(`no build-started comment: ${JSON.stringify(texts)}`);
 
 // change: with slices, still one move, before any slice builder starts
-const before = planeCalls().length;
+const ITEM2 = 'WORK-13';
 let seenAtSlice = null;
-script.reply = (name) => { if (name.startsWith('implement-slice-') && seenAtSlice === null) seenAtSlice = planeCalls().length - before; return passReply(name); };
-const p2 = changePayload(repo, { planeItem: ITEM, slices: [{ name: 'a', goal: 'ga' }, { name: 'b', goal: 'gb' }] });
+script.reply = (name) => { if (name.startsWith('implement-slice-') && seenAtSlice === null) seenAtSlice = planeCalls().length; return passReply(name); };
+const p2 = changePayload(repo, { planeItem: ITEM2, slices: [{ name: 'a', goal: 'ga' }, { name: 'b', goal: 'gb' }] });
 const r2 = await runAsync('change', p2);
 dropWorktree(repo, r2.result);
-same(planeCalls().length - before, 1, 'a sliced run moves the item once');
-same(seenAtSlice, 1, 'the item moved before the first slice builder');
+same(planeCalls().length, 2, 'a sliced run moves its item once');
+same(seenAtSlice, 2, 'the item moved before the first slice builder');
 script.reply = passReply;
 
-// change: Plane down (a failing command, a missing binary) fails closed: the run ends as plane-failed before any builder starts, the worktree is kept and reported, and the failure is logged
+// change: Plane that will not move the item, or cannot be read, fails closed at the start: plane-failed before any agent starts, nothing to roll back, the run's marker ended
 for (const [what, apply, undo, detail] of [
-  ['a failing plane-item', () => setPlaneMode('fail'), () => setPlaneMode('ok'), 'failed:exit 1'],
-  ['a missing plane-item', () => { process.env.CHANGE_PLANE_ITEM_BIN = '/nonexistent/plane-item'; }, () => { process.env.CHANGE_PLANE_ITEM_BIN = planeBin; }, 'failed:could not run (missing binary or timeout)'],
+  ['a plane-item that cannot move the item', () => setPlaneMode('fail'), () => setPlaneMode('ok'), 'unreachable'],
+  ['a plane-item that is down', () => setPlaneMode('down'), () => setPlaneMode('ok'), 'unreachable'],
+  ['a missing plane-item', () => { process.env.CHANGE_PLANE_ITEM_BIN = '/nonexistent/plane-item'; }, () => { process.env.CHANGE_PLANE_ITEM_BIN = planeBin; }, 'unreachable'],
 ]) {
+  const item = 'WORK-2' + Math.floor(Math.random() * 1e6);
   apply();
-  const p = changePayload(repo, { planeItem: ITEM });
+  const p = changePayload(repo, { planeItem: item });
   const r = await runAsync('change', p);
   undo();
   same(r.result.outcome, 'plane-failed', `${what} stops the run`);
-  if (!r.result.worktreePath || !fs.existsSync(r.result.worktreePath)) fail(`${what}: the worktree is not kept and reported: ${JSON.stringify(r.result)}`);
-  if (!r.result.summary.includes(ITEM) || !r.result.summary.includes(r.result.worktreePath)) fail(`${what}: the summary does not name the item and the worktree: ${r.result.summary}`);
-  dropWorktree(repo, r.result);
-  same(planeRows(p.name).map((x) => x.outcome), [detail], `${what} is logged`);
-  if (r.calls.some((c) => c.name === 'implement')) fail(`${what}: the builder started`);
+  same([r.result.worktreePath, r.calls.length], ['', 0], `${what}: no worktree, no agent`);
+  if (!r.result.summary.includes(item) || !r.result.summary.includes(detail)) fail(`${what}: the summary does not name the item and the reason: ${r.result.summary}`);
+  same(planeRows(p.name, 'plane-guard').map((x) => x.outcome), [detail], `${what} is logged`);
+  const later = planeItemOf(item);
+  if (later.state !== 'Todo') fail(`${what}: the item was left ${later.state}`);
+  if (later.comments.length && !/event=ended/.test(later.comments[later.comments.length - 1].text)) fail(`${what}: a started marker was left open: ${JSON.stringify(later.comments)}`);
   if (!logRows().some((x) => x.run === p.name && x.stage === 'end' && x.outcome === 'plane-failed')) fail(`${what}: no end row`);
 }
 
-// change: the command runs without blocking the event loop
+// change: the commands run without blocking the event loop (a plane-item that answers nothing after 0.6 s ends the run as plane-failed)
 const slow = fakeBin('slow-plane', 'sleep 0.6');
 process.env.CHANGE_PLANE_ITEM_BIN = slow;
 let ticks = 0;
 const timer = setInterval(() => { ticks += 1; }, 50);
-const p3 = changePayload(repo, { planeItem: ITEM });
+const p3 = changePayload(repo, {});
 const r3 = await runAsync('change', p3);
 clearInterval(timer);
 process.env.CHANGE_PLANE_ITEM_BIN = planeBin;
-dropWorktree(repo, r3.result);
+same(r3.result.outcome, 'plane-failed', 'a plane-item that answers nothing');
 if (ticks < 6) fail(`the event loop ran only ${ticks} ticks while plane-item ran: it was blocked`);
 
 // merge-gate: the stand-in gh reads the PR as open and mergeable; the stand-in records merges and how many plane calls had happened when each ran
@@ -3421,17 +3393,17 @@ const doneRows = () => logRows().filter((r) => r.workflow === 'merge-gate' && r.
 const gate = async (extra) => { merges.length = 0; asks.length = 0; const { bar, ...ex } = extra || {}; return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? SPR : PR, changeRecord: writeRecord(), ...ex })).result; };
 const DONE = 'transition|WORK-12|--state|Done';
 
-// no planeItem: merged, no call
+// no planeItem in the payload: the change record's key finishes the merge
 let n = planeCalls().length;
-same(await gate({}), { merged: true, outcome: 'merged', prUrl: PR }, 'merge without a planeItem');
-same(planeCalls().length, n, 'plane-item was not called without a planeItem');
+same(await gate({}), { merged: true, outcome: 'merged', prUrl: PR }, 'merge with the record\'s planeItem');
+same(planeCalls().slice(n), [DONE], 'the record\'s key moved to Done');
 
 // planeItem: merged, then the item moves to Done, once, with the exact arguments
 n = planeCalls().length;
 same(await gate({ planeItem: ITEM }), { merged: true, outcome: 'merged', prUrl: PR }, 'merge with a planeItem');
 same(planeCalls().slice(n), [DONE], 'the item moved to Done');
 same(merges, [['merge', n]], 'the merge ran first: no plane call had happened when it did');
-same(doneRows().map((r) => r.outcome), ['moved'], 'the move is logged');
+same(doneRows().slice(1).map((r) => r.outcome), ['moved'], 'the move is logged');
 
 // Plane down after the merge: it is retried once, then the merge result says so (merged-plane-failed): never silent, never un-merged
 for (const [what, apply, undo, calls] of [
@@ -3528,7 +3500,7 @@ class T3WorkflowsTests(unittest.TestCase):
         for name in EXPECTED_FILES:
             self.assertTrue((WF_DIR / name).is_file(), f"missing workflow file: {name}")
         data = run_harness("contract", CONTRACT, extra=(json.dumps((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS)), json.dumps(REMOVED_STEWARDS)))
-        for name in (*EXPECTED_SCHEDULED, "merge-gate", "workstream-catchup", "change", "vouch"):
+        for name in (*EXPECTED_SCHEDULED, "merge-gate", "change", "vouch"):
             self.assertIn(name, data["workflows"])
         for name in REMOVED_STEWARDS:
             self.assertNotIn(name, data["workflows"])
@@ -3545,9 +3517,6 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertIn("payload.parallel !== false", source)
         self.assertRegex(source, r"parallel: Schema\.optionalKey\(Schema\.Boolean\)")
         self.assertRegex(source, r"slices: Schema\.optionalKey\(Schema\.Array\(Schema\.Struct\(\{ name: Schema\.String, goal: Schema\.String \}\)\)\)")
-
-    def test_workstream_catchup_reads_since_each_workstreams_last_read_and_marks_it_after_delivery(self):
-        run_harness("catchup", CATCHUP)
 
     def test_agent_check_intent_is_wired_into_change_and_merge_gate_without_blocking_the_event_loop(self):
         run_harness("intent", INTENT, extra=(str(AGENT_CHECK_DIR),))
@@ -3617,13 +3586,14 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_plane_item_client_never_blocks_the_event_loop(self):
         client = PLANE_CLIENT.read_text(encoding="utf-8")
         self.assertNotIn("execFileSync", client)
-        for name, step_name in (("change.ts", "plane-in-progress"), ("merge-gate.ts", "plane-done")):
+        self.assertNotIn("execFileSync", LIFECYCLE.read_text(encoding="utf-8"))
+        # (file, where the step's code starts, where it ends): plane-start is a top-level step of the body (4 spaces), merge-gate's Done move is the `moveToDone` helper (6)
+        for name, start, end in (("change.ts", r'step\(\s*"plane-start"', "\n    );"), ("change.ts", r'step\(\s*"plane-close"', "\n        );"), ("merge-gate.ts", r"const moveToDone", "\n      );")):
             source = workflow_source(name)
-            # The step call itself (`step(\n "name"`), not the first quoted name: a log row may carry the same word.
-            step = source[re.search(r'step\(\s*"%s"' % re.escape(step_name), source).start():]
-            step = step[: step.index("\n      );")]
-            self.assertIn("Effect.promise", step, f"{name}: {step_name} must await the command through Effect.promise")
-            self.assertNotIn("execFileSync", step, f"{name}: {step_name} must not block the event loop")
+            step = source[re.search(start, source).start():]
+            step = step[: step.index(end)]
+            self.assertIn("Effect.promise", step, f"{name}: {start} must await the command through Effect.promise")
+            self.assertNotIn("execFileSync", step, f"{name}: {start} must not block the event loop")
 
     def test_workflow_code_never_blocks_the_event_loop_on_agent_check(self):
         # T3 runs workflows on the server's single Node event loop: the client and the steps that call it use async execFile, never execFileSync.

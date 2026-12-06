@@ -35,6 +35,15 @@ cat "$FAKE_PR_JSON"
 FAKE_PLANE_ITEM = r'''#!/bin/sh
 # plane-item exists KEY: exit 0 for a key listed in $FAKE_PLANE_KEYS (space separated), 1 otherwise (or FAKE_PLANE_EXIT when set). Records the call.
 echo "$*" >> "$FAKE_PLANE_LOG"
+# plane-item show KEY --no-comments (the DEFER check): the group of KEY listed in $FAKE_PLANE_GROUPS ("AGENT-5:started AGENT-6:completed"), exit 3 for any other key, FAKE_SHOW_EXIT when set.
+if [ "$1" = show ]; then
+  [ -n "${FAKE_SHOW_EXIT-}" ] && { echo "plane-item: GET answered 503" >&2; exit "$FAKE_SHOW_EXIT"; }
+  for pair in $FAKE_PLANE_GROUPS; do
+    [ "${pair%%:*}" = "$2" ] && { echo "{\"key\": \"$2\", \"state\": \"s\", \"group\": \"${pair##*:}\", \"comments\": []}"; exit 0; }
+  done
+  echo "plane-item: no item with sequence number" >&2
+  exit 3
+fi
 [ -z "${FAKE_PLANE_SLEEP-}" ] || sleep "$FAKE_PLANE_SLEEP"
 [ -n "${FAKE_PLANE_EXIT-}" ] && { echo "plane-item: GET answered ${FAKE_PLANE_EXIT_TEXT:-500}" >&2; exit "$FAKE_PLANE_EXIT"; }
 case " $FAKE_PLANE_KEYS " in *" $2 "*) echo "$2 exists"; exit 0 ;; esac
@@ -118,6 +127,49 @@ class Gate(unittest.TestCase):
         self.assertEqual([x for x in self.lines("order") if x.startswith("node")], [], "the coordinator check must not run after a refusal")
         if rule:
             self.assertIn(rule, [r.get("rule") for r in self.rows(self.guard_log)], self.guard_log.read_text() if self.guard_log.exists() else "no guard log")
+
+
+sys.path.insert(0, str(ROOT / "dot_local/share/agent-harness/hooks"))
+import pr_plane_key  # noqa: E402  (the Python half of the DEFER grammar; the TypeScript half is checked against the same cases in tests/t3-workflows/test_plane_lifecycle.py)
+
+DEFER_CASES = json.loads((ROOT / "tests/t3-workflows/defer_cases.json").read_text())["cases"]
+
+
+class DeferCheck(Gate):
+    def groups(self, case):
+        return " ".join("%s:%s" % (k, v) for k, v in case["plane"].items() if v not in ("missing", "down"))
+
+    def test_the_grammar_reads_every_shared_case_the_same_way(self):
+        for case in DEFER_CASES:
+            with self.subTest(case=case["name"]):
+                valid, invalid = pr_plane_key.parse_deferrals(case["text"])
+                self.assertEqual(([list(x) for x in valid], [list(x) for x in invalid]), (case["parsed"]["valid"], case["parsed"]["invalid"]))
+
+    def test_the_gate_refuses_with_the_first_reason_of_every_shared_case_and_passes_the_clean_ones(self):
+        for case in DEFER_CASES:
+            with self.subTest(case=case["name"]):
+                env = {"FAKE_PLANE_GROUPS": self.groups(case)}
+                if "down" in case["plane"].values():
+                    env["FAKE_SHOW_EXIT"] = "1"
+                result = self.run_shim("--body-file", self.body_file("Plane: AGENT-12\n\n" + case["text"]), env_extra=env)
+                if case["checked"]["invalid"]:
+                    self.refused(result, 1, case["checked"]["invalid"][0][1])
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_plane_503_is_unverified_and_a_missing_key_is_plane_key_and_a_closed_item_is_closed(self):
+        body = self.body_file("Plane: AGENT-12\nDEFER (AGENT-5): later\n")
+        self.refused(self.run_shim("--body-file", body, env_extra={"FAKE_SHOW_EXIT": "1"}), 1, "defer-unverified")
+        self.refused(self.run_shim("--body-file", body, env_extra={"FAKE_PLANE_GROUPS": "AGENT-9:started"}), 1, "defer-plane-key")
+        self.refused(self.run_shim("--body-file", body, env_extra={"FAKE_PLANE_GROUPS": "AGENT-5:completed"}), 1, "defer-closed")
+        self.assertEqual(self.run_shim("--body-file", body, env_extra={"FAKE_PLANE_GROUPS": "AGENT-5:started"}).returncode, 0)
+        self.assertIn("show AGENT-5 --no-comments", self.lines("plane"))
+
+    def test_the_deferred_keys_are_logged_and_a_body_with_none_is_not_checked_for_them(self):
+        result = self.run_shim("--body-file", self.body_file("Plane: AGENT-12\nDEFER (AGENT-5): a\nDEFER (AGENT-5): b\n"), env_extra={"FAKE_PLANE_GROUPS": "AGENT-5:unstarted"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.rows()[0]["defer_keys"], ["AGENT-5"])
+        self.assertEqual([x for x in self.lines("plane") if x.startswith("show")], ["show AGENT-5 --no-comments"], "one read per key")
 
 
 class PlaneKey(Gate):

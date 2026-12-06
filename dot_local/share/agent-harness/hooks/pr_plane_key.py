@@ -9,6 +9,11 @@ usage: pr_plane_key.py gate     [pr-body-check arguments]   the Plane key gate: 
 key, a key Plane does not have, a Plane error of any kind (4xx, 5xx, timeout, key refused), a missing `plane-item` and an unreadable body are all a refusal (exit 1, or 127 for a missing
 helper, 2 for arguments the gate cannot read): the gate never passes on an error.
 
+Every deferred finding in the body must also name a live Plane work item: a line starting with `DEFER` must read exactly `DEFER (PROJ-N): text` (fenced code and inline code spans are
+ignored, list and quote marks and bold are stripped, `DEFERRED` and a lowercase `defer` are not deferrals), and each key is read with `plane-item show KEY --no-comments`: exit 3 (no such item)
+refuses as `defer-plane-key`, a Done or Cancelled item as `defer-closed`, a malformed line as `defer-malformed`, and Plane that cannot be read (any other exit) as `defer-unverified`: a
+deferral never passes on a key nobody could check. The same grammar runs on review replies in workflow_clients/plane-lifecycle.ts (tests/t3-workflows/defer_cases.json drives both).
+
 `Plane: none` (or no Plane line at all) is accepted for one thing only: a script-made pin or release PR, found by its title, its head branch and every changed file together, from the
 pull request itself (so only where a PR exists: the `REPO PR` forms). The four kinds are written below (PIN_KINDS); a normal PR with `Plane: none` is refused. Every use is logged as `exempt`.
 
@@ -169,6 +174,69 @@ def plane_exists(key):
         raise Refuse("plane-key", "Plane has no work item %s, or could not be read (plane-item exit %d: %s). Put a real `Plane: PROJ-N` line in the PR body; the gate does not pass on an error" % (key, done.returncode, detail))
 
 
+DEFER_LINE = re.compile(r"^DEFER(?:\*\*|__)?[ \t]*\(([A-Za-z][A-Za-z0-9]*-[0-9]+)\)(?:\*\*|__)?:(?:\*\*|__)?[ \t]+(\S.*)$")
+CLOSED_GROUPS = ("completed", "cancelled")
+
+
+def parse_deferrals(text):
+    """(valid [(KEY, text)], invalid [(line, reason)]): the same grammar as parseDeferrals in workflow_clients/plane-lifecycle.ts (tests/t3-workflows/defer_cases.json drives both)."""
+    plain = re.sub(r"^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1[^\n]*$", "", text, flags=re.M)
+    plain = re.sub(r"`[^`\n]*`", "", re.sub(r"^(`{3,}|~{3,})[^\n]*\n[\s\S]*$", "", plain, count=1, flags=re.M))
+    valid, invalid = [], []
+    for raw in plain.split("\n"):
+        line, prev = raw.strip(), None
+        while prev != line:
+            prev = line
+            line = re.sub(r"^(?:[-*+]|\d+\.|>)[ \t]+", "", line).strip()
+        line = re.sub(r"^(?:\*\*|__)+", "", line)
+        if not re.match(r"^DEFER\b", line):
+            continue
+        found = DEFER_LINE.match(line)
+        if found:
+            valid.append((found.group(1).upper(), found.group(2).strip()))
+        else:
+            invalid.append((line[:120], "defer-malformed"))
+    return valid, invalid
+
+
+def plane_show(key):
+    """`ok` (its group), `missing` (plane-item exit 3) or `unreachable` (any other failure) for one work item, read without its comments."""
+    binary = os.environ.get("PR_BODY_CHECK_PLANE_ITEM") or shutil.which("plane-item")
+    if not binary or not (Path(binary).is_file() or shutil.which(binary)):
+        raise Refuse("helper-missing", "plane-item is not on PATH (it ships with the dotfiles on personal): apply them", 127)
+    try:
+        done = subprocess.run([binary, "show", key, "--no-comments"], capture_output=True, text=True, timeout=TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unreachable", ""
+    if done.returncode == 3:
+        return "missing", ""
+    if done.returncode != 0:
+        return "unreachable", ""
+    try:
+        return "ok", str(json.loads(done.stdout).get("group") or "")
+    except (ValueError, AttributeError):
+        return "unreachable", ""
+
+
+def check_deferrals(text):
+    """Refuses the first deferral that is malformed, has no Plane item, is on a closed item or could not be checked. Returns the deferred keys."""
+    valid, invalid = parse_deferrals(text)
+    if invalid:
+        raise Refuse("defer-malformed", "a deferred finding must read exactly `DEFER (PROJ-N): text` (a Plane key, a colon, then the text), not `%s`" % invalid[0][0])
+    seen = {}
+    for key, _ in valid:
+        if key not in seen:
+            seen[key] = plane_show(key)
+        status, group = seen[key]
+        if status == "missing":
+            raise Refuse("defer-plane-key", "`DEFER (%s)`: Plane has no work item %s. A deferred finding needs a live Plane item: create one, or fix the key" % (key, key))
+        if status == "unreachable":
+            raise Refuse("defer-unverified", "`DEFER (%s)`: Plane could not be read, so the key was not checked; the gate does not pass a deferral on a key nobody checked" % key)
+        if group in CLOSED_GROUPS:
+            raise Refuse("defer-closed", "`DEFER (%s)`: %s is already %s. Defer to an open Plane item" % (key, key, group))
+    return sorted(seen)
+
+
 def gate(args):
     """Returns (outcome, extra log fields). Raises Refuse."""
     cache = {}
@@ -197,7 +265,7 @@ def gate(args):
             raise Refuse("key-missing", "the PR body has no `Plane: PROJ-N` line. Add the Plane work item this PR is for (create one in Plane if there is none), as its own line")
     for key in keys:
         plane_exists(key)
-    return "ok", {"keys": keys}
+    return "ok", {"keys": keys, "defer_keys": check_deferrals(body)}
 
 
 def degraded(args):

@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """plane-item: move a work item in the personal Plane (https://plane.internal.cartwmic.com) to another state.
 
-usage: plane-item transition PROJECT-SEQ --state STATE
+usage: plane-item transition PROJECT-SEQ --state STATE [--group GROUP]
        plane-item exists PROJECT-SEQ
+       plane-item show PROJECT-SEQ [--no-comments]
+       plane-item comment PROJECT-SEQ (--text TEXT | --text - | --text-file FILE)
 
 PROJECT-SEQ is the item's short id as Plane shows it (WORK-12: the project's identifier, a dash, the item's sequence number). STATE is the exact
 name of one of that project's states ("In Progress", "Done"; the match ignores case). An item already in that state is left alone and the run still
-succeeds.
+succeeds. `--group` (started, unstarted, completed, cancelled, ...) is the fallback when no state has that exact name: the project's first state in that group
+(`unstarted` falls back to `backlog`), so a project that calls its states something else still moves.
+
+`show` prints one JSON object, `{"key", "state", "group", "comments": [{"id", "created_at", "text"}]}`, comments oldest first and read page by page (`--no-comments` skips them;
+`text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
+paragraphs, `http(s)://` links made clickable); `--text -` reads stdin and `--text-file` a file, so text that starts with `-` or is long never meets argv.
 
 `exists` reads only: exit 0 and `KEY exists` when the project and the item are there; exit 1 when the project, the item or the key is missing or Plane could not be reached (the
 message says which; nothing is retried and nothing passes on an error). The pr-body-check Plane gate calls it.
@@ -20,11 +27,13 @@ Credentials: the 1Password item "Plane API token" (field credential) through ~/.
 Environment (the tests use these): PLANE_BASE_URL, PLANE_WORKSPACE_SLUG (default personal), PLANE_API_KEY (skips 1Password),
 PLANE_ITEM_OP_HELPER (another helper), PLANE_ITEM_LOG (another log file).
 Log: one JSON line per run in $XDG_STATE_HOME/agent-harness/plane-item.jsonl (default ~/.local/state/agent-harness/): time, command, item, state, outcome
-(`moved`, `unchanged`, `exists` or `failed`), duration in milliseconds and the error (for an HTTP refusal only the method, path and status, never what Plane sent
+(`moved`, `unchanged`, `exists`, `shown`, `commented` or `failed`), duration in milliseconds and the error (for an HTTP refusal only the method, path and status, never what Plane sent
 back; that goes to stderr). Never the key or an item's text. A failure to write the log never changes the outcome.
-Exit 0 done (`exists`: the item is there), 1 Plane or the key could not be had or reached, or `exists` found no such item (nothing is retried), 2 bad arguments.
+Exit 0 done (`exists`: the item is there), 1 Plane or the key could not be had or reached, or `exists` found no such item (nothing is retried), 2 bad arguments,
+3 (`show` only) no such project or item. The log never holds comment text, titles or the key: the command, the item, the state asked for and the outcome.
 """
 import argparse
+import html
 import http.client
 import json
 import os
@@ -52,6 +61,10 @@ class Failure(Exception):
     def __init__(self, message, logged=None):
         super().__init__(message)
         self.logged = logged
+
+
+class NotFound(Failure):
+    """The project or the item is not in Plane (a Failure, so every command but `show` still exits 1; `show` exits 3)."""
 
 
 class Usage(Exception):
@@ -121,12 +134,20 @@ class Plane:
         hits = [p for p in found if str(p.get("identifier", "")).lower() == identifier.lower()]
         if len(hits) != 1:
             known = ", ".join(str(p.get("identifier")) for p in found) or "none"
-            raise Failure("%s project has identifier %r; projects here: %s" % ("no" if not hits else "more than one", identifier, known))
+            raise (NotFound if not hits else Failure)("%s project has identifier %r; projects here: %s" % ("no" if not hits else "more than one", identifier, known))
         return hits[0]["id"]
 
-    def state_id(self, project_id, name):
-        found = self.results(self.call("GET", "/api/v1/workspaces/%s/projects/%s/states/" % (quote(self.workspace), quote(project_id))))
+    def states(self, project_id):
+        return self.results(self.call("GET", "/api/v1/workspaces/%s/projects/%s/states/" % (quote(self.workspace), quote(project_id))))
+
+    def state_id(self, project_id, name, group=None):
+        found = self.states(project_id)
         hits = [s for s in found if str(s.get("name", "")).lower() == name.lower()]
+        if not hits and group:  # no state has that name here: the first one in the group (`unstarted` falls back to `backlog`)
+            for wanted in (("unstarted", "backlog") if group == "unstarted" else (group,)):
+                hits = [s for s in found if s.get("group") == wanted][:1]
+                if hits:
+                    break
         if len(hits) != 1:
             known = ", ".join(str(s.get("name")) for s in found) or "none"
             raise Failure("%s state is named %r in this project; states here: %s" % ("no" if not hits else "more than one", name, known))
@@ -148,17 +169,36 @@ class Plane:
             if not cursor or cursor in seen:  # a cursor Plane repeats would loop for ever
                 break
             seen.add(cursor)
-        raise Failure("no item with sequence number %d in this project" % sequence)
+        raise NotFound("no item with sequence number %d in this project" % sequence)
+
+    def comments(self, project_id, item_id):
+        """Every comment of the item, oldest first, read page by page."""
+        found, cursor, seen = [], None, set()
+        while True:
+            query = {"per_page": PAGE_SIZE}
+            if cursor:
+                query["cursor"] = cursor
+            path = "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/?%s" % (quote(self.workspace), quote(project_id), quote(item_id), urllib.parse.urlencode(query))
+            page = self.call("GET", path)
+            found.extend(c for c in self.results(page) if isinstance(c, dict))
+            cursor = page.get("next_cursor") if isinstance(page, dict) and page.get("next_page_results") else None
+            if not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+        return sorted(found, key=lambda c: (str(c.get("created_at") or ""), str(c.get("id") or "")))
+
+    def add_comment(self, project_id, item_id, comment_html):
+        self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"comment_html": comment_html})
 
     def set_state(self, project_id, item_id, state_id):
         self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"state": state_id})
 
 
-def transition(plane, item_ref, state_name):
+def transition(plane, item_ref, state_name, group=None):
     """Moves the item; returns `moved` or `unchanged`."""
     match = ITEM.fullmatch(item_ref)
     project_id = plane.project(match.group(1))
-    state_id = plane.state_id(project_id, state_name)
+    state_id = plane.state_id(project_id, state_name, group)
     item = plane.item(project_id, int(match.group(2)))
     if item.get("state") == state_id:
         return "unchanged"
@@ -171,6 +211,49 @@ def exists(plane, item_ref):
     match = ITEM.fullmatch(item_ref)
     plane.item(plane.project(match.group(1)), int(match.group(2)))
     return "exists"
+
+
+def plain_text(comment_html):
+    """A comment's HTML as plain text: line breaks kept, tags dropped, entities unescaped."""
+    text = re.sub(r"<br\s*/?>|</p>|</div>|</li>", "\n", str(comment_html or ""), flags=re.I)
+    return html.unescape(re.sub(r"<[^>]*>", "", text)).strip()
+
+
+def comment_to_html(text):
+    """Paragraphs (blank-line separated) of HTML-escaped text; a newline is a <br> and an http(s) URL a link."""
+    def link(match):
+        url = match.group(0)
+        return '<a href="%s">%s</a>' % (url, url)
+    paragraphs = [p for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+    return "".join("<p>%s</p>" % re.sub(r"https?://[^\s<>&\"']+", link, html.escape(p, quote=False)).replace("\n", "<br>") for p in paragraphs)
+
+
+def show(plane, item_ref, with_comments=True):
+    """The item's state and group and (oldest first) its comments, as the JSON object `show` prints."""
+    match = ITEM.fullmatch(item_ref)
+    project_id = plane.project(match.group(1))
+    item = plane.item(project_id, int(match.group(2)))
+    state = next((s for s in plane.states(project_id) if s.get("id") == item.get("state")), {})
+    comments = [{"id": str(c.get("id")), "created_at": str(c.get("created_at") or ""), "text": plain_text(c.get("comment_html"))} for c in plane.comments(project_id, item["id"])] if with_comments else []
+    return {"key": item_ref, "state": state.get("name"), "group": state.get("group"), "comments": comments}
+
+
+def comment(plane, item_ref, text):
+    match = ITEM.fullmatch(item_ref)
+    project_id = plane.project(match.group(1))
+    item = plane.item(project_id, int(match.group(2)))
+    plane.add_comment(project_id, item["id"], comment_to_html(text))
+    return "commented"
+
+
+def read_text(args):
+    """The comment text the arguments name."""
+    if args.text_file:
+        try:
+            return Path(args.text_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise Usage("cannot read --text-file %s (%s)" % (args.text_file, type(exc).__name__))
+    return sys.stdin.read() if args.text == "-" else args.text
 
 
 def log(args, started, outcome, error):
@@ -191,8 +274,17 @@ def parser():
     p = sub.add_parser("transition")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--state", required=True, help='the state\'s name, for example "In Progress"')
+    p.add_argument("--group", help="when no state has that name: the project's first state in this group (started, unstarted, completed, cancelled; unstarted falls back to backlog)")
     p = sub.add_parser("exists", help="exit 0 when PROJECT-SEQ is an item in Plane, 1 when it is not or Plane cannot be read")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
+    p = sub.add_parser("show", help="print the item's state, group and comments as JSON; exit 3 when the project or item is not there")
+    p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
+    p.add_argument("--no-comments", action="store_true", help="leave the comments out (one fewer read)")
+    p = sub.add_parser("comment", help="add one comment to the item")
+    p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--text", help="the text, or - to read it from stdin")
+    source.add_argument("--text-file", help="a file holding the text")
     return top
 
 
@@ -208,13 +300,24 @@ def main(argv=None):
         if args.command == "exists":
             outcome = exists(plane, args.item)
             print("%s %s" % (args.item, outcome))
+        elif args.command == "show":
+            outcome = "shown"
+            print(json.dumps(show(plane, args.item, not args.no_comments)))
+        elif args.command == "comment":
+            text = read_text(args)
+            if not text.strip():
+                raise Usage("the comment text is empty")
+            outcome = comment(plane, args.item, text)
+            print("%s %s" % (args.item, outcome))
         else:
-            outcome = transition(plane, args.item, args.state)
+            outcome = transition(plane, args.item, args.state, args.group)
             print("%s %s: %s" % (args.item, outcome, args.state))
         log(args, started, outcome, None)
         return 0
     except Usage as exc:
         error, code = str(exc), 2
+    except NotFound as exc:
+        error, code = str(exc), 3 if args.command == "show" else 1
     except Failure as exc:
         error, code = str(exc), 1
         logged = exc.logged

@@ -1,14 +1,14 @@
 // The T3 workflows' client for `plane-item transition` (dot_local/bin/executable_plane-item). Personal profile only, like the workflows that import it.
 //
-// A workflow that names a `planeItem` moves that Plane work item to a state: In Progress when the build starts, Done after the merge. Plane being down must never
-// stop code work, so this never throws and never rejects: a missing binary, a timeout or a non-zero exit comes back as { ok: false } and the caller logs it and goes on.
+// A workflow that names a `planeItem` moves that Plane work item to a state: In Progress when the build starts, Done after the merge. This never throws and never rejects:
+// a missing binary, a timeout or a non-zero exit comes back as { ok: false } and the caller decides (workflow_clients/plane-lifecycle.ts: fail closed at the start, warn and go on mid-run).
 // The command runs through the caller's async runner (intent-check.ts `runCommand`, which wraps `execFile`), never the synchronous variant: T3 runs a workflow on the
 // server's single Node event loop, and a blocked loop stalls every run.
 import * as os from "node:os";
 import * as path from "node:path";
 
 export interface PlaneItemRunner {
-  (bin: string, args: string[], opts: { timeout: number }): Promise<{ code: number | null; stdout: string; stderr: string }>;
+  (bin: string, args: string[], opts: { timeout: number; input?: string }): Promise<{ code: number | null; stdout: string; stderr: string }>;
 }
 
 export interface PlaneItemResult {
@@ -22,11 +22,11 @@ export function planeItemBin(override: string | undefined): string {
   return override || path.join(os.homedir(), ".local/bin/plane-item");
 }
 
-/** Moves `item` (PROJECT-SEQ) to the state named `state`. */
-export function transitionPlaneItem(run: PlaneItemRunner, opts: { bin: string; item: string; state: string; timeoutMs?: number }): Promise<PlaneItemResult> {
+/** Moves `item` (PROJECT-SEQ) to the state named `state`; `group` is the fallback when no state has that name (the project's first state in that group). */
+export function transitionPlaneItem(run: PlaneItemRunner, opts: { bin: string; item: string; state: string; group?: string; timeoutMs?: number }): Promise<PlaneItemResult> {
   return (async () => {
     try {
-      const res = await run(opts.bin, ["transition", opts.item, "--state", opts.state], { timeout: opts.timeoutMs ?? 60_000 });
+      const res = await run(opts.bin, ["transition", opts.item, "--state", opts.state, ...(opts.group ? ["--group", opts.group] : [])], { timeout: opts.timeoutMs ?? 60_000 });
       if (res.code === null) return { ok: false, detail: "could not run (missing binary or timeout)" };
       if (res.code !== 0) return { ok: false, detail: `exit ${res.code}` };
       return { ok: true, detail: "moved" };
@@ -34,4 +34,37 @@ export function transitionPlaneItem(run: PlaneItemRunner, opts: { bin: string; i
       return { ok: false, detail: String((err as Error)?.message ?? err).slice(0, 120) };
     }
   })();
+}
+
+/** The `PlaneClient` of plane-lifecycle.ts over `plane-item show`, `comment` and `transition`. Nothing here throws: a failure is `unreachable` or `false`. */
+export function makePlaneClient(run: PlaneItemRunner, bin: string, timeoutMs = 60_000) {
+  return {
+    show(key: string, opts?: { comments?: boolean }): Promise<{ status: "ok"; item: { key: string; state: string; group: string; comments: Array<{ id: string; created_at: string; text: string }> } } | { status: "missing" } | { status: "unreachable" }> {
+      return (async () => {
+        try {
+          const res = await run(bin, ["show", key, ...(opts?.comments === false ? ["--no-comments"] : [])], { timeout: timeoutMs });
+          if (res.code === 3) return { status: "missing" as const };
+          if (res.code !== 0) return { status: "unreachable" as const };
+          const j = JSON.parse(res.stdout);
+          if (!j || typeof j.group !== "string" || !Array.isArray(j.comments)) return { status: "unreachable" as const };
+          return { status: "ok" as const, item: { key: String(j.key ?? key), state: String(j.state ?? ""), group: j.group, comments: j.comments } };
+        } catch {
+          return { status: "unreachable" as const };
+        }
+      })();
+    },
+    comment(key: string, text: string): Promise<boolean> {
+      return (async () => {
+        try {
+          const res = await run(bin, ["comment", key, "--text", "-"], { timeout: timeoutMs, input: text });
+          return res.code === 0;
+        } catch {
+          return false;
+        }
+      })();
+    },
+    transition(key: string, state: string, group: string): Promise<PlaneItemResult> {
+      return transitionPlaneItem(run, { bin, item: key, state, group, timeoutMs });
+    },
+  };
 }

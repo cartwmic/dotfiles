@@ -29,7 +29,7 @@ LOG_PROBE = ROOT / "dot_local/share/agent-harness/bin/executable_log-probe"
 KEY = "plane_api_NOT_A_REAL_KEY"
 PROJECT = "11111111-2222-3333-4444-555555555555"
 BASE = "/api/v1/workspaces/personal/projects/"
-STATES = [{"id": "s-todo", "name": "Todo"}, {"id": "s-prog", "name": "In Progress"}, {"id": "s-done", "name": "Done"}]
+STATES = [{"id": "s-todo", "name": "Todo", "group": "unstarted"}, {"id": "s-prog", "name": "In Progress", "group": "started"}, {"id": "s-done", "name": "Done", "group": "completed"}]
 
 
 def items(count, state="s-todo"):
@@ -64,6 +64,17 @@ class FakePlane(BaseHTTPRequestHandler):
             start = int((query.get("cursor") or ["0"])[0])
             more = start + size < len(everyone)
             return self.reply(200, {"results": everyone[start:start + size], "next_cursor": str(start + size), "next_page_results": more})
+        if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/comments/"):
+            item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].split("/")[0]
+            mine = state["comments"].setdefault(item_id, [])
+            if method == "POST":
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                mine.append({"id": "c-%d" % (len(mine) + 1), "comment_html": body["comment_html"], "created_at": "2026-12-06T10:%02d:00Z" % len(mine)})
+                return self.reply(201, mine[-1])
+            query = urllib.parse.parse_qs(parsed.query)
+            start, size = int((query.get("cursor") or ["0"])[0]), state["page_size"]
+            newest_first = list(reversed(mine))  # Plane gives no order: the script sorts
+            return self.reply(200, {"results": newest_first[start:start + size], "next_cursor": str(start + size), "next_page_results": start + size < len(newest_first)})
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and method == "PATCH":
             item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].strip("/")
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
@@ -80,11 +91,14 @@ class FakePlane(BaseHTTPRequestHandler):
     def do_PATCH(self):
         self.handle_any("PATCH")
 
+    def do_POST(self):
+        self.handle_any("POST")
+
 
 class PlaneItemTests(unittest.TestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakePlane)
-        self.server.state = {"requests": [], "patches": [], "items": items(5), "page_size": 2}
+        self.server.state = {"requests": [], "patches": [], "items": items(5), "page_size": 2, "comments": {}}
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(self.server.shutdown)
         self.addCleanup(self.server.server_close)
@@ -210,6 +224,72 @@ class PlaneItemTests(unittest.TestCase):
                 self.state["requests"].clear()
                 self.assertEqual(self.run_script("exists", key).returncode, 2)
                 self.assertEqual(self.state["requests"], [])
+
+    def test_show_prints_state_group_and_every_comment_oldest_first_across_pages(self):
+        for n in range(5):  # five comments over pages of two: the script must follow the cursor and sort them
+            self.state["comments"].setdefault("item-3", []).append({"id": "c-%d" % n, "comment_html": "<p>note %d &amp; more<br>line two</p>" % n, "created_at": "2026-12-06T10:%02d:00Z" % n})
+        r = self.run_script("show", "WORK-3")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        shown = json.loads(r.stdout)
+        self.assertEqual((shown["key"], shown["state"], shown["group"]), ("WORK-3", "Todo", "unstarted"))
+        self.assertEqual([c["id"] for c in shown["comments"]], ["c-%d" % n for n in range(5)])
+        self.assertEqual(shown["comments"][1]["text"], "note 1 & more\nline two", "tags removed, entities unescaped, the break kept")
+        self.assertEqual([m for m, _ in self.state["requests"] if m != "GET"], [], "show writes nothing")
+        row = self.rows()[-1]
+        self.assertEqual((row["command"], row["outcome"]), ("show", "shown"))
+        self.assertNotIn("note 1", self.log.read_text(), "the log never holds comment text")
+
+    def test_show_no_comments_does_not_read_them(self):
+        r = self.run_script("show", "WORK-1", "--no-comments")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["comments"]), (0, []), r.stdout + r.stderr)
+        self.assertFalse([p for _, p in self.state["requests"] if p.endswith("/comments/")])
+
+    def test_show_exits_3_when_the_project_or_item_is_missing_and_1_when_plane_cannot_be_read(self):
+        cases = ((("show", "WORK-99"), {}, 3), (("show", "NOPE-1"), {}, 3), (("show", "WORK-1"), {"PLANE_API_KEY": "wrong-key-value"}, 1),
+                 (("show", "WORK-1"), {"PLANE_BASE_URL": "http://127.0.0.1:1"}, 1), (("exists", "WORK-99"), {}, 1))
+        for args, env, code in cases:
+            with self.subTest(args=args, env=sorted(env)):
+                r = self.run_script(*args, **env)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertEqual(r.stdout.strip(), "", "nothing on stdout when it did not read")
+
+    def test_comment_posts_escaped_html_paragraphs_with_links_from_stdin_a_file_and_an_argument(self):
+        text = "Run a & b <done>\nsecond line https://shartifacts.example/view/abc.\n\nnext paragraph"
+        want = '<p>Run a &amp; b &lt;done&gt;<br>second line <a href="https://shartifacts.example/view/abc.">https://shartifacts.example/view/abc.</a></p><p>next paragraph</p>'
+        file = Path(self.tmp.name) / "text.md"
+        file.write_text(text)
+        for args, stdin in ((("comment", "WORK-2", "--text", "-"), text), (("comment", "WORK-2", "--text-file", str(file)), None)):
+            with self.subTest(args=args):
+                self.state["comments"].clear()
+                r = inproc.run(SCRIPT, *args, timeout=60, env=self.env(), input=stdin) if stdin is not None else self.run_script(*args)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([c["comment_html"] for c in self.state["comments"]["item-2"]], [want])
+        self.state["comments"].clear()
+        self.assertEqual(self.run_script("comment", "WORK-2", "--text=-starts with a dash").returncode, 0)
+        self.assertEqual(self.state["comments"]["item-2"][0]["comment_html"], "<p>-starts with a dash</p>")
+        row = self.rows()[-1]
+        self.assertEqual((row["command"], row["item"], row["outcome"]), ("comment", "WORK-2", "commented"))
+        self.assertNotIn("starts with a dash", self.log.read_text())
+
+    def test_comment_refuses_empty_text_and_a_missing_item_and_writes_nothing(self):
+        self.assertEqual(self.run_script("comment", "WORK-2", "--text", "  ").returncode, 2)
+        self.assertEqual(self.run_script("comment", "WORK-2").returncode, 2)
+        self.assertEqual(self.run_script("comment", "WORK-2", "--text-file", "/nonexistent/file").returncode, 2)
+        self.assertEqual(self.run_script("comment", "WORK-99", "--text", "x").returncode, 1)
+        self.assertEqual(self.state["comments"], {})
+
+    def test_transition_group_is_a_fallback_only_when_no_state_has_the_name(self):
+        for name, group, want in (("Backlog", "unstarted", "s-todo"), ("Started!", "started", "s-prog"), ("Finished", "completed", "s-done"), ("In Progress", "completed", "s-prog")):
+            with self.subTest(name=name, group=group):
+                self.state["patches"].clear()
+                self.state["items"][0]["state"] = "s-other"
+                r = self.run_script("transition", "WORK-1", "--state", name, "--group", group)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.state["patches"], [("item-1", {"state": want})], "an exact name wins over the group")
+        r = self.run_script("transition", "WORK-1", "--state", "Nowhere", "--group", "cancelled")
+        self.assertEqual(r.returncode, 1, "no state of that name and none in the group")
+        r = self.run_script("transition", "WORK-1", "--state", "Nowhere")
+        self.assertEqual(r.returncode, 1, "without --group an unknown name still fails")
 
     def test_the_record_survives_the_terminal_per_log_probe(self):
         env = {k: v for k, v in self.env().items() if k != "PLANE_ITEM_LOG"}

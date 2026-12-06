@@ -1,0 +1,407 @@
+{
+ "cases": [
+  {
+   "name": "plain",
+   "text": "VERDICT: PASS\nDEFER (AGENT-5): move the retry to the next sprint\n",
+   "plane": {
+    "AGENT-5": "started"
+   },
+   "parsed": {
+    "valid": [
+     [
+      "AGENT-5",
+      "move the retry to the next sprint"
+     ]
+    ],
+    "invalid": []
+   },
+   "checked": {
+    "valid": [
+     [
+      "AGENT-5",
+      "move the retry to the next sprint"
+     ]
+    ],
+    "invalid": []
+   }
+  },
+  {
+   "name": "bullets, numbers, quotes and bold",
+   "text": "- **DEFER (AGENT-5):** one\n* DEFER (AGENT-5): two\n1. DEFER (AGENT-5): three\n> DEFER (AGENT-5): four\n  - __DEFER (AGENT-5):__ five\n",
+   "plane": {
+    "AGENT-5": "started"
+   },
+   "parsed": {
+    "valid": [
+     [
+      "AGENT-5",
+      "one"
+     ],
+     [
+      "AGENT-5",
+      "two"
+     ],
+     [
+      "AGENT-5",
+      "three"
+     ],
+     [
+      "AGENT-5",
+      "four"
+     ],
+     [
+      "AGENT-5",
+      "five"
+     ]
+    ],
+    "invalid": []
+   },
+   "checked": {
+    "valid": [
+     [
+      "AGENT-5",
+      "one"
+     ],
+     [
+      "AGENT-5",
+      "two"
+     ],
+     [
+      "AGENT-5",
+      "three"
+     ],
+     [
+      "AGENT-5",
+      "four"
+     ],
+     [
+      "AGENT-5",
+      "five"
+     ]
+    ],
+    "invalid": []
+   }
+  },
+  {
+   "name": "bold on the word only",
+   "text": "**DEFER** (AGENT-5): text after bold\n",
+   "plane": {
+    "AGENT-5": "started"
+   },
+   "parsed": {
+    "valid": [
+     [
+      "AGENT-5",
+      "text after bold"
+     ]
+    ],
+    "invalid": []
+   },
+   "checked": {
+    "valid": [
+     [
+      "AGENT-5",
+      "text after bold"
+     ]
+    ],
+    "invalid": []
+   }
+  },
+  {
+   "name": "a lower-case key is read as upper case",
+   "text": "DEFER (agent-5): lower\n",
+   "plane": {
+    "AGENT-5": "started"
+   },
+   "parsed": {
+    "valid": [
+     [
+      "AGENT-5",
+      "lower"
+     ]
+    ],
+    "invalid": []
+   },
+   "checked": {
+    "valid": [
+     [
+      "AGENT-5",
+      "lower"
+     ]
+    ],
+    "invalid": []
+   }
+  },
+  {
+   "name": "fenced code and inline code are ignored",
+   "text": "Quote: `DEFER (PROJ-N): <text>` is the format.\n```\nDEFER (NOPE-1): in a fence\nDEFER broken\n```\n~~~md\nDEFER also broken\n~~~\nreal one:\nDEFER (AGENT-5): kept\n",
+   "plane": {
+    "AGENT-5": "started"
+   },
+   "parsed": {
+    "valid": [
+     [
+      "AGENT-5",
+      "kept"
+     ]
+    ],
+    "invalid": []
+   },
+   "checked": {
+    "valid": [
+     [
+      "AGENT-5",
+      "kept"
+     ]
+    ],
+    "invalid": []
+   }
+  },
+  {
+   "name": "an unterminated fence swallows the rest",
+   "text": "DEFER (AGENT-5): before\n```\nDEFER broken\nDEFER (NOPE-1): hidden\n",
+   "plane": {
+    "AGENT-5": "started"
+   },
+   "parsed": {
+    "valid": [
+     [
+      "AGENT-5",
+      "before"
+     ]
+    ],
+    "invalid": []
+   },
+   "checked": {
+    "valid": [
+     [
+      "AGENT-5",
+      "before"
+     ]
+    ],
+    "invalid": []
+   }
+  },
+  {
+   "name": "DEFERRED, lower-case defer and other words are prose",
+   "text": "We DEFERRED this. defer (x): no. Deferring is fine.\nDEFERRED (AGENT-5): not a deferral\n",
+   "plane": {
+    "AGENT-5": "started"
+   },
+   "parsed": {
+    "valid": [],
+    "invalid": []
+   },
+   "checked": {
+    "valid": [],
+    "invalid": []
+   }
+  },
+  {
+   "name": "a line that starts with DEFER and is not exact is malformed",
+   "text": "DEFER later\nDEFER (AGENT-5): \nDEFER (AGENT-5):\nDEFER (AGENT): x\nDEFER (AGENT-5) x\nDEFER AGENT-5: x\n",
+   "plane": {
+    "AGENT-5": "started"
+   },
+   "parsed": {
+    "valid": [],
+    "invalid": [
+     [
+      "DEFER later",
+      "defer-malformed"
+     ],
+     [
+      "DEFER (AGENT-5):",
+      "defer-malformed"
+     ],
+     [
+      "DEFER (AGENT-5):",
+      "defer-malformed"
+     ],
+     [
+      "DEFER (AGENT): x",
+      "defer-malformed"
+     ],
+     [
+      "DEFER (AGENT-5) x",
+      "defer-malformed"
+     ],
+     [
+      "DEFER AGENT-5: x",
+      "defer-malformed"
+     ]
+    ]
+   },
+   "checked": {
+    "valid": [],
+    "invalid": [
+     [
+      "DEFER later",
+      "defer-malformed"
+     ],
+     [
+      "DEFER (AGENT-5):",
+      "defer-malformed"
+     ],
+     [
+      "DEFER (AGENT-5):",
+      "defer-malformed"
+     ],
+     [
+      "DEFER (AGENT): x",
+      "defer-malformed"
+     ],
+     [
+      "DEFER (AGENT-5) x",
+      "defer-malformed"
+     ],
+     [
+      "DEFER AGENT-5: x",
+      "defer-malformed"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "a key Plane does not have",
+   "text": "DEFER (NOPE-1): parked\n",
+   "plane": {
+    "NOPE-1": "missing"
+   },
+   "parsed": {
+    "valid": [
+     [
+      "NOPE-1",
+      "parked"
+     ]
+    ],
+    "invalid": []
+   },
+   "checked": {
+    "valid": [],
+    "invalid": [
+     [
+      "DEFER (NOPE-1): parked",
+      "defer-plane-key"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "a Done item and a Cancelled item are closed",
+   "text": "DEFER (AGENT-6): a\nDEFER (AGENT-7): b\nDEFER (AGENT-5): c\n",
+   "plane": {
+    "AGENT-5": "started",
+    "AGENT-6": "completed",
+    "AGENT-7": "cancelled"
+   },
+   "parsed": {
+    "valid": [
+     [
+      "AGENT-6",
+      "a"
+     ],
+     [
+      "AGENT-7",
+      "b"
+     ],
+     [
+      "AGENT-5",
+      "c"
+     ]
+    ],
+    "invalid": []
+   },
+   "checked": {
+    "valid": [
+     [
+      "AGENT-5",
+      "c"
+     ]
+    ],
+    "invalid": [
+     [
+      "DEFER (AGENT-6): a",
+      "defer-closed"
+     ],
+     [
+      "DEFER (AGENT-7): b",
+      "defer-closed"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "an unread Plane is unverified, not a missing key",
+   "text": "DEFER (DOWN-1): parked\n",
+   "plane": {
+    "DOWN-1": "down"
+   },
+   "parsed": {
+    "valid": [
+     [
+      "DOWN-1",
+      "parked"
+     ]
+    ],
+    "invalid": []
+   },
+   "checked": {
+    "valid": [],
+    "invalid": [
+     [
+      "DEFER (DOWN-1): parked",
+      "defer-unverified"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "a malformed line comes before a plane problem",
+   "text": "DEFER (NOPE-1): parked\nDEFER oops\n",
+   "plane": {
+    "NOPE-1": "missing"
+   },
+   "parsed": {
+    "valid": [
+     [
+      "NOPE-1",
+      "parked"
+     ]
+    ],
+    "invalid": [
+     [
+      "DEFER oops",
+      "defer-malformed"
+     ]
+    ]
+   },
+   "checked": {
+    "valid": [],
+    "invalid": [
+     [
+      "DEFER oops",
+      "defer-malformed"
+     ],
+     [
+      "DEFER (NOPE-1): parked",
+      "defer-plane-key"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "no deferral at all",
+   "text": "VERDICT: PASS\nLooks fine.\n",
+   "plane": {},
+   "parsed": {
+    "valid": [],
+    "invalid": []
+   },
+   "checked": {
+    "valid": [],
+    "invalid": []
+   }
+  }
+ ]
+}
