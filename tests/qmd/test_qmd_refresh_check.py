@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 
 from test_qmd import REPO
+sys.path.insert(0, str(REPO / "tests/support"))
+import inproc  # noqa: E402
 
 CHECK = REPO / "dot_local/user_scripts/executable_qmd_refresh_check.py"
 SHIPPED = REPO / "dot_config/private_agent-harness/schedule-approvals.yaml"
@@ -34,7 +36,9 @@ class Base(unittest.TestCase):
         e = dict(os.environ, HOME=str(self.root), QMD_REFRESH_LOG_DIR=str(self.logs), **env)
         if "STEWARD_HOSTNAME" not in env:
             e.pop("STEWARD_HOSTNAME", None)
-        return subprocess.run([sys.executable, "-I", str(CHECK), *args], capture_output=True, text=True, timeout=60, env=e)
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            return subprocess.run([sys.executable, "-I", str(CHECK), *args], capture_output=True, text=True, timeout=60, env=e)
+        return inproc.run(CHECK, *args, env=e, timeout=60)
 
     def lines(self, name):
         f = self.logs / name

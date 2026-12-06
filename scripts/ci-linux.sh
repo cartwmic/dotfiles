@@ -1,6 +1,6 @@
 #!/bin/sh
 # Linux checks for this repo, the same command the CI `tests` job runs: the node tests, then every
-# Linux Python suite through scripts/ci-par.py (the --per-test suites one test per process, the --split ones in forked parts, 2, 4 or 16 of them, the rest one
+# Linux Python suite through scripts/ci-par.py (the --per-test suites one test per process, the --split ones in forked parts, 4 or 16 of them, the rest one
 # discover process per suite), and tests/kgate and tests/pi-mcp-lazy in that same pool (the timing-bound kgate tests of tests/kgate/timing-bound.txt, which only run
 # with CI_OLD_SUITE=1, each in a process of their own after it).
 #
@@ -258,7 +258,7 @@ python3 scripts/ci-par.py \
   --shards 3 tests/kgate --hold-file "$kgate_timing" \
   --per-test tests/heavy-gate \
   --split 4 tests/qmd \
-  --split 2 tests/agent-desktop \
+  tests/agent-desktop \
   tests/release-skills \
   tests/agent-browser \
   tests/run-and-wake \

@@ -12,10 +12,9 @@
 //   - Pi installed -> run the newest payload whose series is <= the installed series, with the same argv/env/stdio, and return its exit code.
 //   - Pi installed, version unparseable or older than every payload -> print what is supported and exit 1; no file is touched.
 //   - Pi not installed -> run the NEWEST payload, which already owns the "not installed; skipped" (or "cannot verify" with --check) behaviour.
-import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { piCodingAgentRoot } from "./pi-root.mjs";
 
 const SERIES = /^(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$/;
@@ -59,7 +58,9 @@ export function dispatchByPiVersion(metaUrl, { name, packageEnv, variants }) {
 	if (!existsSync(file)) { console.error(`[pi-patch:${name}] ERROR: payload ${pick.file} is missing from ${dir}; no files were changed`); process.exit(1); }
 	// Pi not installed: the payload prints its own one-line skip (or cannot-verify) notice, so the dispatcher stays quiet.
 	if (pick.kind === "match") log(`Pi ${pick.version} -> payload ${pick.file}`);
-	const run = spawnSync(process.execPath, [file, ...process.argv.slice(2)], { stdio: "inherit", env: process.env });
-	if (run.error) { console.error(`[pi-patch:${name}] ERROR: could not run ${pick.file}: ${run.error.message}`); process.exit(1); }
-	process.exit(run.status ?? (run.signal ? 1 : 0));
+	process.argv[1] = file;
+	import(pathToFileURL(file).href).catch((err) => {
+		console.error(`[pi-patch:${name}] ERROR: could not run ${pick.file}: ${err?.stack ?? err}`);
+		process.exit(1);
+	});
 }
