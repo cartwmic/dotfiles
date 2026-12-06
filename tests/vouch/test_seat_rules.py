@@ -199,7 +199,7 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         self.assertProblem("no such file")
         self.edit("seats/scout.md", "enf=no/such/file.py:3", "enf=dot_local/bin/executable_pr-body-check.tmpl:99999")
         self.assertProblem("the file has no such line")
-        self.edit("seats/scout.md", "enf=dot_local/bin/executable_pr-body-check.tmpl:99999", "enf=dot_local/bin/executable_pr-body-check.tmpl:110")
+        self.edit("seats/scout.md", "enf=dot_local/bin/executable_pr-body-check.tmpl:99999", "enf=dot_local/bin/executable_pr-body-check.tmpl:104")
         self.assertEqual(self.problems(), [])
 
     def test_a_tier_3_enforcer_file_that_is_removed(self):
