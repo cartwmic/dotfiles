@@ -16,6 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 HOOK = ROOT / "dot_local/share/agent-harness/hooks/stop_running_jobs.py"
 MINE = "thread:me"
@@ -49,7 +50,7 @@ class HookTest(unittest.TestCase):
         env.update(RUN_AND_WAKE_STATE=str(self.rw), KGATE_STATE=str(self.kg))
         if thread:
             env["STOP_JOBS_THREAD"] = thread
-        return subprocess.run([sys.executable, str(HOOK), *args], input="{}", capture_output=True, text=True, env=env, timeout=30)
+        return inproc.run(HOOK, *args, input="{}", env=env, timeout=30)
 
     def start_process(self, seconds=120, **env):
         p = subprocess.Popen(["sleep", str(seconds)], env={**os.environ, **env}, start_new_session=True)

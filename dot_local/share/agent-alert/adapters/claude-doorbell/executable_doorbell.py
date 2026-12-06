@@ -33,8 +33,8 @@ Python 3 standard library only.
 import contextlib
 import datetime
 import fcntl
-import math
 import json
+import math
 import os
 import subprocess
 import sys

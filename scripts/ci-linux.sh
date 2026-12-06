@@ -254,10 +254,10 @@ lint_pid=$!
 # wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every third test id to each, the
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
 python3 scripts/ci-par.py \
-  --split 16 tests/pi-mcp-lazy \
+  --split 4 tests/pi-mcp-lazy \
   --shards 3 tests/kgate --hold-file "$kgate_timing" \
   --per-test tests/heavy-gate \
-  --split 4 tests/qmd \
+  --split 2 tests/qmd \
   tests/agent-desktop \
   tests/release-skills \
   tests/agent-browser \

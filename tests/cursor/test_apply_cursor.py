@@ -14,6 +14,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import old_suite  # noqa: E402
 from cursor_apply import PROFILES, Apply, canonical_servers, dummy  # noqa: E402
 
 FOREIGN = {"command": "npx", "args": ["x"], "env": {"A": "${env:A}"}}
@@ -69,11 +71,31 @@ def assert_generated_modes(test, a):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
 class ApplyCursor(unittest.TestCase):
+    _shared = None
+
+    @classmethod
+    def setUpClass(cls):
+        if old_suite.OLD:
+            return
+        class _Holder:
+            def addCleanup(self, fn, *args):
+                cls.addClassCleanup(fn, *args)
+        cls._shared = {}
+        for profile in PROFILES:
+            a = Apply(_Holder(), profile)
+            r = a.run()
+            cls._shared[profile] = (a, r)
+
+    def _shared_run(self, profile):
+        if self._shared is not None:
+            return self._shared[profile]
+        a = Apply(self, profile)
+        return a, a.run()
+
     def test_every_canonical_server_is_written_in_cursors_form_on_both_profiles(self):
         for profile in PROFILES:
             with self.subTest(profile=profile):
-                a = Apply(self, profile)
-                a.run()
+                a, _ = self._shared_run(profile)
                 got = a.servers()
                 self.assertEqual(set(got), set(canonical_servers(profile)))
                 for name, entry in got.items():
@@ -87,16 +109,13 @@ class ApplyCursor(unittest.TestCase):
                 self.assertEqual(got["rea"]["args"], ["mcp"])
 
     def test_work_has_jira_with_the_claude_sides_reference_and_personal_does_not(self):
-        work = Apply(self, "axon-work-computer")
-        work.run()
+        work, _ = self._shared_run("axon-work-computer")
         self.assertEqual(work.servers()["jira"], {"url": dummy(JIRA_REF)})
-        personal = Apply(self, "personal")
-        personal.run()
+        personal, _ = self._shared_run("personal")
         self.assertNotIn("jira", personal.servers())
 
     def test_the_secret_is_never_printed(self):
-        a = Apply(self, "axon-work-computer")
-        r = a.run()
+        _, r = self._shared_run("axon-work-computer")
         self.assertNotIn("secret.example.test", r.stdout + r.stderr)
 
     def test_foreign_servers_and_other_keys_are_kept_and_ours_are_replaced(self):

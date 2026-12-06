@@ -17,6 +17,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402
 ENV_FILE = ROOT / "dot_config/agent-scratch/workshop.env"
 ZSHENV = ROOT / "dot_zshenv"
 CREATE = ROOT / "run_onchange_after_81_agent_scratch_workshop.sh"
@@ -183,10 +185,8 @@ class MoveScriptTest(unittest.TestCase):
         p.stdout.readline()
 
     def run_move(self, *args):
-        r = subprocess.run([sys.executable, str(MOVE), "--source", str(self.src), "--dest", str(self.dst), "--log", str(self.log),
-                            "--repo", str(self.repo), *(() if "--reserve-gb" in args else ("--reserve-gb", "0")), *args],
-                           capture_output=True, text=True, timeout=120)
-        return r
+        return inproc.run(MOVE, "--source", str(self.src), "--dest", str(self.dst), "--log", str(self.log),
+                          "--repo", str(self.repo), *(() if "--reserve-gb" in args else ("--reserve-gb", "0")), *args, timeout=120)
 
     def test_dry_run_changes_nothing_and_says_what_it_would_do(self):
         self.tree("idle")

@@ -20,7 +20,9 @@ from test_heavy_gate import SCRIPT
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+import old_suite  # noqa: E402
 from old_suite import pruned  # noqa: E402
+import source_slice  # noqa: E402
 
 TOTAL_KB = 16_000_000
 DF_HEADER = "Filesystem     1K-blocks      Used Available Use% Mounted on"
@@ -374,12 +376,14 @@ REPO = Path(__file__).resolve().parents[2]
 
 def ignored(profile, chezmoi_os):
     """The destination patterns .chezmoiignore lists for this profile and OS (a render with the OS overridden)."""
+    text = (REPO / ".chezmoiignore").read_text()
+    src = REPO if old_suite.OLD else source_slice.source_for(text)
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text("{}\n")
-        r = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "execute-template", "--override-data",
+        r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "execute-template", "--override-data",
                             json.dumps({"profile": profile, "chezmoi": {"os": chezmoi_os}})],
-                           input=(REPO / ".chezmoiignore").read_text(), capture_output=True, text=True, timeout=120, env={**os.environ, "HOME": tmp})
+                           input=text, capture_output=True, text=True, timeout=120, env={**os.environ, "HOME": tmp})
     assert r.returncode == 0, r.stderr
     return {line.strip() for line in r.stdout.splitlines() if line.strip() and not line.startswith("#")}
 
@@ -402,11 +406,13 @@ class LinuxInstall(unittest.TestCase):
         self.assertNotIn("Nice", parser["Service"], "no Nice: it has to run exactly when memory is short")
 
     def test_the_loader_is_valid_sh_and_reruns_when_the_unit_or_the_daemon_changes(self):
+        text = self.LOAD.read_text()
+        src = REPO if old_suite.OLD else source_slice.source_for(text)
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "chezmoi.yaml"
             cfg.write_text("{}\n")
-            r = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "execute-template", "--override-data", json.dumps({"profile": "personal"})],
-                               input=self.LOAD.read_text(), capture_output=True, text=True, timeout=60, env={**os.environ, "HOME": tmp})
+            r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "execute-template", "--override-data", json.dumps({"profile": "personal"})],
+                               input=text, capture_output=True, text=True, timeout=60, env={**os.environ, "HOME": tmp})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(subprocess.run(["sh", "-n"], input=r.stdout, text=True, capture_output=True).returncode, 0)
         for source in (self.UNIT, REPO / "dot_local/bin/executable_heavy-gate-watchdog"):

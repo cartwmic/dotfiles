@@ -19,6 +19,7 @@ from agy_apply import GEMINI_TMPL, HARNESS, Apply, access, canonical_skills, exc
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+import old_suite  # noqa: E402
 from old_suite import pruned  # noqa: E402
 
 INSTRUCTIONS = HARNESS / "canonical/instructions"
@@ -33,15 +34,33 @@ def missing_servers(servers):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
 class AntigravityParity(unittest.TestCase):
-    def test_every_canonical_mcp_server_reaches_agy(self):
+    _shared_apply = None
+
+    @classmethod
+    def setUpClass(cls):
+        if old_suite.OLD:
+            return
+        class _Holder:
+            def addCleanup(self, fn, *args):
+                cls.addClassCleanup(fn, *args)
+        a = Apply(_Holder())
+        a.run()
+        cls._shared_apply = a
+
+    def _fresh_or_shared(self):
+        if self._shared_apply is not None:
+            return self._shared_apply
         a = Apply(self)
         a.run()
+        return a
+
+    def test_every_canonical_mcp_server_reaches_agy(self):
+        a = self._fresh_or_shared()
         self.assertEqual(missing_servers(a.servers()), [],
                          "canonical MCP servers missing from ~/.gemini/config/mcp_config.json (add them to the apply, or to antigravity-exclude.txt with a reason)")
 
     def test_every_entry_is_in_agys_shape_with_no_runtime_reference(self):
-        a = Apply(self)
-        a.run()
+        a = self._fresh_or_shared()
         servers = a.servers()
         self.assertTrue(servers)
         for name, entry in servers.items():
@@ -52,19 +71,16 @@ class AntigravityParity(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(a.mcp.stat().st_mode), 0o600)
 
     def test_hindsights_thread_header_is_dropped_but_the_server_stays(self):
-        a = Apply(self)
-        a.run()
+        a = self._fresh_or_shared()
         self.assertIn("hindsight", a.servers())
         self.assertNotIn("X-Thread", a.servers()["hindsight"].get("headers", {}))
 
     def test_secrets_resolve_through_the_claude_adapters_references(self):
-        a = Apply(self)
-        a.run()
+        a = self._fresh_or_shared()
         self.assertIn("read", a.calls.read_text() if a.calls.exists() else "", "no 1Password read happened, so a secret-bearing server could not resolve")
 
     def test_every_canonical_skill_reaches_the_folder_agy_reads(self):
-        a = Apply(self)
-        a.run()
+        a = self._fresh_or_shared()
         seen = {x.name for x in a.skills.iterdir() if (x / "SKILL.md").is_file()}
         self.assertEqual(sorted(set(canonical_skills()) - seen), [], "canonical skills agy cannot see")
 

@@ -24,6 +24,7 @@ from pathlib import Path
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+import gitcopy  # noqa: E402
 from old_suite import pruned  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -86,11 +87,11 @@ sys.exit(code)
 
 def write_repo(tmp, tests, split_extra=""):
     repo = Path(tmp) / "repo"
-    (repo / "tests").mkdir(parents=True)
+    gitcopy.init_empty(repo)
+    (repo / "tests").mkdir(parents=True, exist_ok=True)
     for name, body in tests.items():
         (repo / "tests" / name).write_text(body)
     (repo / "kgate.toml").write_text('image = "x"\n[split]\nlist = "ls tests"\nrun = "sh tests/$(cat {items})"\n' + split_extra)
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
     return repo
 
 

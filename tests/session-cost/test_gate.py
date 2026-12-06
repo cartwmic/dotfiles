@@ -12,6 +12,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import old_suite  # noqa: E402
+import source_slice  # noqa: E402
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 PATHS = {".local/bin/session-cost", ".local/share/token-efficiency", ".local/share/token-efficiency/session_cost.py",
          ".local/share/token-efficiency/collect.py", ".config/systemd/user/session-cost.service",
@@ -25,7 +27,8 @@ def chezmoi(profile, verb, *args, enabled=None, stdin=None):
         cfg = Path(tmp) / "chezmoi.yaml"
         extra = "" if enabled is None else "  sessionCost:\n    enabled: %s\n" % enabled
         cfg.write_text("data:\n  profile: %s\n%s" % (profile, extra))
-        return subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
+        src = source_slice.source_for(stdin) if (verb == "execute-template" and stdin is not None and not old_suite.OLD) else source_tree.source()
+        return subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
                                verb, *args], input=stdin, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
 
 

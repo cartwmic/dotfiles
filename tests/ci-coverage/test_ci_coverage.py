@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402
 SCRIPT = ROOT / "scripts/check-ci-coverage.py"
 
 CI_LINUX = """\
@@ -66,7 +68,7 @@ class CheckCiCoverage(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
 
     def run_script(self, root=None):
-        r = subprocess.run([sys.executable, str(SCRIPT), str(root or self.root)], capture_output=True, text=True)
+        r = inproc.run(SCRIPT, str(root or self.root))
         return r.returncode, r.stdout + r.stderr
 
     def test_every_test_file_of_this_repository_is_run_or_named(self):

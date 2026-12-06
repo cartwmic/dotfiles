@@ -80,6 +80,10 @@ for case in sorted(CASES.glob("*.fixture")):
     add_case(case)
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import gitcopy as _gitcopy  # noqa: E402
+
+
 class Ratchet(unittest.TestCase):
     """--baseline: a file's count may not rise, and when it falls the entry must be lowered, so freed room cannot be used again."""
 
@@ -87,7 +91,7 @@ class Ratchet(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        _gitcopy.init_empty(self.root)
         self.baseline = self.root / "waits.baseline"
         self.put("tests/a/test_a.py", "import time\n" + (SLEEP + "(1)\n") * 3)
         self.put("tests/b/test_b.py", SLEEPING)
@@ -181,7 +185,7 @@ class Repo(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        _gitcopy.init_empty(self.root)
 
     def put(self, rel, text, mode=None):
         path = self.root / rel

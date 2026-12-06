@@ -6,8 +6,31 @@ repository (a template made once, copied for each test) can share the template's
 else (the working tree, `index`, `HEAD`, refs, `config`, hooks) is copied for real: a test writes files in place, and a hard link would write
 through to the template. Where a link cannot be made (another filesystem), the file is copied.
 """
+import atexit
 import os
 import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+_EMPTY_GIT = None
+
+
+def init_empty(dst):
+    """Initialize an empty git repository at `dst` (creating it if needed). Under CI_OLD_SUITE=1 runs `git init -q` directly;
+    otherwise caches one empty seed per process and copies it via `copytree`."""
+    global _EMPTY_GIT
+    dst = Path(dst)
+    if os.environ.get("CI_OLD_SUITE") == "1":
+        dst.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(dst)], check=True)
+        return
+    if _EMPTY_GIT is None or _EMPTY_GIT[0] != os.getpid() or not _EMPTY_GIT[1].exists():
+        seed = Path(tempfile.mkdtemp(prefix="gitcopy-empty-"))
+        atexit.register(shutil.rmtree, seed, True)
+        subprocess.run(["git", "init", "-q", str(seed)], check=True)
+        _EMPTY_GIT = (os.getpid(), seed)
+    copytree(_EMPTY_GIT[1], dst, dirs_exist_ok=True)
 
 
 def _in_git_objects(parts):

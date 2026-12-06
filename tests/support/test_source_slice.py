@@ -114,6 +114,10 @@ RENDERED = [
     # tests/t3-pin
     "run_onchange_after_05_container_tools.sh.tmpl",
     "run_onchange_after_06_t3_pin_log.sh.tmpl",
+    # tests/heavy-gate
+    "Library/LaunchAgents/local.heavy-gate-watchdog.plist.tmpl",
+    "run_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl",
+    "run_onchange_after_73_heavy_gate_watchdog_systemd.sh.tmpl",
 ]
 # The local data keys the work profile requires (placeholders), so the work render gets past require_work_data.
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "test-gateway-ref",
