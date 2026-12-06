@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 import source_tree  # noqa: E402
 import node_worker  # noqa: E402
+import suite_receipt_fixture as SRF  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 WF_DIR = REPO / "dot_t3/workflows"
@@ -1274,6 +1275,9 @@ if (new Set(dirs).size !== 2 || dirs.includes(ok.result.worktreePath)) fail(`eac
 for (const d of dirs) if (!fs.existsSync(d)) fail(`slice worktree ${d} is T3's to clean, not the workflow's: it must still be there`);
 // the run branch exists before any slice starts: a builder call that changes nothing makes it, and each slice branches from it in a worktree T3 makes
 same(names(ok.calls, 'prepare-run-branch'), ['prepare-run-branch'], 'one run-branch call');
+for (const c of ok.calls.filter((x) => x.name.startsWith('implement-slice-'))) {
+  for (const want of ['Slow suites.', `SUITE_RECEIPT_RUN=${ok.result.name} run-and-wake -- suite-receipt run --suite`, 'suite-receipt status', 'run-and-wake --wait <JOB_ID>']) if (!c.opts.brief.includes(want)) fail(`${c.name} brief lacks "${want}"`);
+}
 const prep = ok.calls.find((c) => c.name === 'prepare-run-branch');
 same([prep.opts.workspace.type, prep.opts.workspace.baseRef, prep.opts.workspace.branch, prep.opts.workspace.startFromOrigin], ['worktree', 'HEAD', ok.result.branch, undefined], 'the run branch worktree');
 same(prep.opts.model, modelOf(seatModels.builder_small), 'the run branch is made by the cheap builder');
@@ -2173,6 +2177,18 @@ for (const c of r.calls.filter((x) => x.name.startsWith('fix-'))) {
   same([c.opts.workspace.type, c.opts.workspace.worktreePath], ['existing_worktree', r.result.worktreePath], `${c.name} works in the run's worktree`);
 }
 if (!r.calls.find((c) => c.name === 'fix-gaps-f1').opts.brief.includes('dropped | a.ts:1')) fail('the fix brief lacks the gap rows');
+
+// AGENT-38: every builder brief (implement, slice, fix-gaps, fix-review) carries the slow-suites paragraph, built from the run's own name and pinned base
+const slowSuitesWants = (runName) => ['Slow suites.', 'Finish and commit all edits first', 'Run `date` at the start of your turn', 'scripts/test-changed --list', 'exits 2', 'first column, used verbatim',
+  'Never run a whole-repo script such as scripts/ci-linux.sh', 'suite-receipt status', `SUITE_RECEIPT_RUN=${runName} run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>`,
+  'at most 6 at a time', 'run-and-wake --wait <JOB_ID>', 't3_background_wait', 'A bare `run-and-wake --wait` exits 2', 'About 25 minutes', 'start no new suite',
+  'arrives after your step has ended, reply in one line and change nothing', '...HEAD'];
+for (const n of ['implement', 'fix-gaps-f1', 'fix-review-f2']) {
+  const b = r.calls.find((c) => c.name === n).opts.brief;
+  for (const want of slowSuitesWants(p.name)) if (!b.includes(want)) fail(`the ${n} brief lacks "${want}"`);
+  if (b.includes('origin/main')) fail(`the ${n} brief names origin/main: the base is the run's pinned commit`);
+  if (!new RegExp('git diff --name-only [0-9a-f]{40}\\.\\.\\.HEAD').test(b)) fail(`the ${n} brief does not diff against the pinned base commit`);
+}
 
 // the old cap of two fix rounds is gone: while the judge says progress the review loop goes on; the first non-progress verdict asks the owner, and an abort ends it
 const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
@@ -3971,6 +3987,43 @@ class SeatModelsFile(unittest.TestCase):
             self.assertEqual((m[seat]["model"], m[seat]["options"]), ("claude-sonnet-5-5", [{"id": "effort", "value": "high"}]), seat)
         for seat in ("builder_small", "scout"):
             self.assertEqual((m[seat]["model"], m[seat]["options"]), ("claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]), seat)
+
+
+class SuiteReceiptTests(unittest.TestCase):
+    """AGENT-38: the builder brief tells a builder to run its suites through `suite-receipt` (the brief's text is checked in the change-loop and slices
+    scenarios above). These cases run the real helper in a scratch repo, so what the brief promises, a retry that skips what already passed, is shown to hold.
+    The full contract (lock, signals, key, parsing, log) is tests/suite-receipt."""
+
+    def setUp(self):
+        self.f = SRF.Fixture()
+        self.addCleanup(self.f.close)
+
+    def test_a_pass_is_written_down(self):
+        self.assertEqual(self.f.run().returncode, 0)
+        self.assertEqual(len(self.f.receipts()), 1)
+        self.assertEqual(self.f.log()[-1]["outcome"], "pass")
+
+    def test_the_retry_of_an_identical_tree_skips_the_suite(self):
+        self.f.run(T3CODE_THREAD_ID="builder-turn-1")
+        retry = self.f.run(T3CODE_THREAD_ID="builder-turn-2")
+        self.assertIn("HIT", retry.stdout)
+        self.assertEqual(self.f.calls(), 1)
+
+    def test_any_change_to_the_tree_voids_the_receipt(self):
+        for change in (lambda r: (r / "a.txt").write_text("edited\n"), lambda r: (r / "new.txt").write_text("n\n"), lambda r: (r / "b.txt").unlink()):
+            self.f.run()
+            before = self.f.calls()
+            change(self.f.repo)
+            self.assertNotIn("HIT", self.f.run().stdout)
+            self.assertEqual(self.f.calls(), before + 1)
+            SRF.git(self.f.repo, "checkout", "-q", "--", ".")
+            SRF.git(self.f.repo, "clean", "-fdq")
+
+    def test_a_failure_is_never_cached(self):
+        fail = ("sh", "-c", "exit 1")
+        self.assertEqual(self.f.run(command=fail).returncode, 1)
+        self.assertEqual(self.f.run(command=fail).returncode, 1)
+        self.assertEqual((self.f.calls(), self.f.receipts()), (2, []))
 
 
 class T3WorkflowsTests(unittest.TestCase):

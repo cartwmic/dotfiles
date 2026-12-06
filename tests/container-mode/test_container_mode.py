@@ -145,6 +145,16 @@ class ContainerHome(Scratch):
         self.assertEqual(run.returncode, 2)
         self.assertIn("kgate", run.stderr)
 
+    def test_suite_receipt_is_on_the_pod_and_a_wrapped_kgate_job_passes_the_heavy_job_rule(self):   # AGENT-38: the builder brief tells a pod builder to run `run-and-wake -- suite-receipt run ... -- kgate -- CMD`
+        helper = self.home / ".local/bin/suite-receipt"
+        self.assertTrue(helper.is_file() and os.access(helper, os.X_OK), "suite-receipt is deployed to the pod's home")
+        line = "run-and-wake -- suite-receipt run --suite tests/x -- kgate -- python3 -m unittest discover -s tests/x"
+        payload = json.dumps({"tool_name": "Bash", "cwd": str(self.home), "tool_input": {"command": line}})
+        env = dict(os.environ, HOME=str(self.home), AGENT_HARNESS_GUARD_LOG=os.devnull)
+        env.pop("AGENT_HARNESS_CONTAINER", None)
+        run = subprocess.run([sys.executable, str(self.home / ".local/share/agent-harness/hooks/refuse_pattern_kill.py")], input=payload, capture_output=True, text=True, env=env)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
     def test_hook_entries_are_installed_when_node_is_there(self):
         self.assertEqual([g["matcher"] for g in self.settings["hooks"]["PreToolUse"] if "hook.ts" in json.dumps(g)], ["^AskUserQuestion$"])
 

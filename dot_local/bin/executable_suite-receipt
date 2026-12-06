@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""suite-receipt: run a kgate job once per tree. A pass is remembered, so a retry skips it. Full doc: docs/suite-receipt.md.
+
+    suite-receipt run [--run NAME] --suite NAME -- kgate [kgate flags] -- CMD [ARGS...]
+    suite-receipt status                       read-only: the suites that already passed for the tree in the current folder
+    suite-receipt report [--days N] [--json]   read-only: the retry hit rate from the log (the number that decides whether this stays)
+
+Why: a change.ts builder turn that runs many slow suites one after another hits T3's 30-minute turn cap, and the retry thread starts with no
+memory, so it runs suite 1 again and hits the cap again (AGENT-38). Put this inside `run-and-wake`, so the job outlives the turn:
+
+    run-and-wake -- suite-receipt run --suite tests/x -- kgate -- python3 -m unittest discover -s tests/x
+
+`run` hashes the working tree the way kgate does (kgate's own `worktree` and `tree_hash`, loaded read-only from the kgate script, so the two
+cannot disagree about symlinks, modes, submodules or ignore rules). The key is that tree hash, the folder (relative to the repo root, with
+symlinks resolved), the exact kgate argv, the kgate script's sha256, an out-of-tree --profile file's sha256 and the KGATE_* environment
+(not KGATE_PRIORITY_CLASS, KGATE_SCHED_WAIT, KGATE_SSH, KGATE_SSH_KEY: they decide where and when, not what).
+  - A receipt for the key: print HIT, exit 0, no kgate pod.
+  - Another `run` holds the key's lock (the job a timed-out turn left running): wait for it, then take its receipt (HIT-after-wait) or, if it failed, run.
+  - Otherwise run kgate with this process's environment and exit with its code. A receipt is written only for exit 0, no signal, and a tree that is
+    still the one that was hashed when kgate ended (an edit during the run means the pod may have tested another tree).
+A failure is never remembered. Anything that stops the hash (kgate script not loadable, a nested repo) runs kgate uncached. The cache never blocks a job.
+
+SIGTERM, SIGINT and SIGHUP are forwarded to kgate (SIGHUP as SIGTERM, which kgate cleans up after); the exit is 128+signal and nothing is written. During
+the lock wait they end the wait at once.
+
+Refusals exit 64 and are logged: a `run` that is not `kgate [flags] -- CMD` (so never `kgate cancel`, `report`, `prune` or `cluster-setup`), an empty or
+invalid --suite, a folder that is not in a git repo, a bad SUITE_RECEIPT_LOCK_WAIT.
+
+Environment: SUITE_RECEIPT_RUN (the change run's name, for the log; --run wins), SUITE_RECEIPT_DISABLE=1 (run, write and read nothing: the way back),
+SUITE_RECEIPT_LOCK_WAIT (seconds to wait for another run's lock, default 1800), SUITE_RECEIPT_LOCK_POLL (seconds between tries, default 0.5),
+SUITE_RECEIPT_KGATE_MODULE (the kgate script to load; the tests only, default the real path of `kgate` on PATH).
+
+State, under ${XDG_STATE_HOME:-~/.local/state}/agent-ops/: suite-receipts/<key>.json (pruned after 3 days), suite-receipts/locks/<key>.lock (never removed
+while held), suite-receipts.jsonl (every call, refusals, status and report included: utc, sub, outcome hit|hit-after-wait|pass|fail|interrupted|refused|ok|error, exit,
+suite, tree, rel_cwd, repo, seconds, thread, job, run, and the flags lock_wait_expired, tree_changed, nocache, disabled, with a `reason` where there is one).
+Exit: the kgate job's code, 0 for a hit, 64 refused, 128+signal when stopped.
+"""
+import argparse
+import datetime
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+PRUNE_AFTER_S = 3 * 24 * 3600
+SUITE_NAME = re.compile(r"^[A-Za-z0-9._/-]+$")
+NOT_IN_KEY = {"KGATE_PRIORITY_CLASS", "KGATE_SCHED_WAIT", "KGATE_SSH", "KGATE_SSH_KEY"}
+KGATE_COMMANDS = {"cancel", "report", "prune", "cluster-setup"}
+REFUSED = 64
+
+
+def state_dir():
+    return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-ops")
+
+
+def receipts_dir():
+    return os.path.join(state_dir(), "suite-receipts")
+
+
+def log_path():
+    return os.path.join(state_dir(), "suite-receipts.jsonl")
+
+
+def utc(t=None):
+    return datetime.datetime.fromtimestamp(time.time() if t is None else t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def log(sub, outcome, code, **fields):
+    """One JSON line, one write. A log that cannot be written never changes the exit code."""
+    rec = {"utc": utc(), "sub": sub, "outcome": outcome, "exit": code, "thread": os.environ.get("T3CODE_THREAD_ID") or None,
+           "job": os.environ.get("RUN_AND_WAKE_JOB") or None, **fields}
+    try:
+        os.makedirs(state_dir(), exist_ok=True)
+        fd = os.open(log_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(rec) + "\n").encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    return code
+
+
+def refuse(sub, message, **fields):
+    print("suite-receipt: " + message, file=sys.stderr)
+    return log(sub, "refused", REFUSED, reason=message, **fields)
+
+
+# ---------------------------------------------------------------- the tree, as kgate hashes it
+
+def kgate_module_path():
+    given = os.environ.get("SUITE_RECEIPT_KGATE_MODULE")
+    if given:
+        return given
+    found = shutil.which("kgate")
+    return os.path.realpath(found) if found else None
+
+
+def load_kgate(path):
+    """kgate's script as a module, read-only (it has a __main__ guard, so nothing runs). No bytecode is written next to it."""
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("kgate_for_suite_receipt", path)
+    spec = importlib.util.spec_from_loader("kgate_for_suite_receipt", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class Tree:
+    """What kgate would ship from the current folder. `hash()` is cheap to call again: the module is loaded once."""
+
+    def __init__(self):
+        path = kgate_module_path()
+        if not path:
+            raise RuntimeError("no kgate on PATH")
+        self.path = path
+        self.kgate_sha = sha256_file(path)
+        self.kg = load_kgate(path)
+        self.cwd = os.getcwd()
+        self.wt = None
+        self.repo = None
+        self.rel_cwd = None
+
+    def hash(self):
+        wt, common, files = self.kg.worktree(self.cwd, [])
+        tree = self.kg.tree_hash(wt, files)
+        if self.wt is None:
+            self.wt = wt
+            self.repo = self.kg.repo_name(wt, common)
+            self.rel_cwd = os.path.relpath(os.path.realpath(self.cwd), os.path.realpath(wt))
+        return tree
+
+
+def in_git_repo():
+    done = subprocess.run(["git", "rev-parse", "--show-toplevel"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return done.returncode == 0
+
+
+def make_key(tree, tr, argv, profile):
+    env = sorted((k, v) for k, v in os.environ.items() if k.startswith("KGATE_") and k not in NOT_IN_KEY)
+    material = {"tree": tree, "rel_cwd": tr.rel_cwd, "argv": argv, "kgate": tr.kgate_sha, "profile": profile, "env": env}
+    return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
+
+
+# ---------------------------------------------------------------- receipts and locks
+
+def receipt_file(key):
+    return os.path.join(receipts_dir(), key + ".json")
+
+
+def read_receipt(key, tree):
+    try:
+        with open(receipt_file(key)) as f:
+            rec = json.load(f)
+        return rec if isinstance(rec, dict) and rec.get("tree") == tree and rec.get("key") == key else None
+    except (OSError, ValueError):
+        return None   # absent or corrupt: a miss
+
+
+def write_receipt(key, rec):
+    os.makedirs(receipts_dir(), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=receipts_dir())
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(rec, f)
+        os.replace(tmp, receipt_file(key))
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def prune():
+    """Receipts older than 3 days go. A lock file goes only when it is old and nobody holds it (the lock is taken while it is removed)."""
+    cutoff = time.time() - PRUNE_AFTER_S
+    for folder in (receipts_dir(), os.path.join(receipts_dir(), "locks")):
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if not e.is_file() or e.stat().st_mtime >= cutoff:
+                    continue
+                if e.name.endswith(".lock"):
+                    fd = os.open(e.path, os.O_RDWR)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        os.unlink(e.path)
+                    finally:
+                        os.close(fd)
+                elif e.name.endswith(".json") or e.name.startswith(".tmp-"):
+                    os.unlink(e.path)
+            except OSError:
+                pass   # gone already, or held: leave it
+
+
+class Stopped(Exception):
+    pass
+
+
+class Signals:
+    """The first stop signal is kept. While kgate runs it is forwarded; while waiting for a lock it ends the wait."""
+
+    def __init__(self):
+        self.signum = None
+        self.child = None
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(s, self.handle)
+
+    def handle(self, signum, frame):
+        if self.signum is None:
+            self.signum = signum
+        self.forward()
+
+    def forward(self):
+        if self.signum is not None and self.child is not None and self.child.poll() is None:
+            try:
+                self.child.send_signal(signal.SIGTERM if self.signum == signal.SIGHUP else self.signum)   # kgate cleans up after TERM and INT, not HUP
+            except OSError:
+                pass
+
+
+def take_lock(key, sig, wait_s, poll_s):
+    """(fd or None, waited, expired). fd is held until the process ends. Raises Stopped when a signal ends the wait."""
+    folder = os.path.join(receipts_dir(), "locks")
+    os.makedirs(folder, exist_ok=True)
+    fd = os.open(os.path.join(folder, key + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    deadline = time.monotonic() + wait_s
+    waited = False
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd, waited, False
+        except BlockingIOError:
+            pass
+        if sig.signum is not None:
+            os.close(fd)
+            raise Stopped()
+        if time.monotonic() >= deadline:
+            return None, waited, True
+        if not waited:
+            print("suite-receipt: waiting for the run that holds this suite's lock", flush=True)
+        waited = True
+        time.sleep(poll_s)
+
+
+# ---------------------------------------------------------------- run
+
+def kgate_parser():
+    """kgate's own flags (parse_args in the kgate script; a test compares the two)."""
+    p = argparse.ArgumentParser(prog="kgate", add_help=False, exit_on_error=False)
+    for flag in ("--profile", "--wait", "--cpu", "--mem", "--mem-limit", "--image", "--node", "--sched-wait"):
+        p.add_argument(flag)
+    return p
+
+
+def parse_run(args):
+    """(suite, run, kgate_argv) or (None, message, None)."""
+    p = argparse.ArgumentParser(prog="suite-receipt run", add_help=False, exit_on_error=False)
+    p.add_argument("--suite")
+    p.add_argument("--run")
+    if "--" not in args:
+        return None, "usage: suite-receipt run [--run NAME] --suite NAME -- kgate [flags] -- CMD...", None
+    cut = args.index("--")
+    try:
+        opts = p.parse_args(args[:cut])
+    except (argparse.ArgumentError, SystemExit) as e:
+        return None, "bad option before `--`: %s" % e, None
+    rest = args[cut + 1:]
+    if not opts.suite or not SUITE_NAME.match(opts.suite):
+        return None, "--suite NAME is required: letters, digits and . _ / - only", None
+    if not rest or rest[0] != "kgate":
+        return None, "the command after `--` must be `kgate [flags] -- CMD...`", None
+    if "--" not in rest[1:]:
+        return None, "no `--` after the kgate flags (cancel, report, prune and cluster-setup are not jobs)", None
+    inner = rest[1:].index("--")
+    flags, command = rest[1:1 + inner], rest[2 + inner:]
+    if not command:
+        return None, "no command after kgate's `--`", None
+    if flags and (flags[0] in KGATE_COMMANDS or flags[0] in ("--pod", "-h", "--help") or not flags[0].startswith("-")):
+        return None, "`kgate %s` is not a job" % flags[0], None
+    try:
+        kgate_parser().parse_args(flags)
+    except (argparse.ArgumentError, SystemExit) as e:
+        return None, "kgate flags not understood: %s" % e, None
+    return opts.suite, opts.run, rest
+
+
+def profile_sha(rest):
+    """sha256 of the --profile file, whatever its place (one outside the tree is not covered by the tree hash). `rest` is kgate's argv after `kgate`."""
+    try:
+        given = kgate_parser().parse_args(rest[:rest.index("--")]).profile
+    except (argparse.ArgumentError, SystemExit):
+        return None
+    if not given:
+        return None
+    try:
+        return sha256_file(given)
+    except OSError:
+        return "unreadable"
+
+
+def run_kgate(argv, sig):
+    """Start kgate with this environment and wait. The exit code, or 128+signal when kgate was stopped by one."""
+    try:
+        child = subprocess.Popen(argv)
+    except OSError as e:
+        print("suite-receipt: cannot start kgate: %s" % e, file=sys.stderr)
+        return 127
+    sig.child = child
+    sig.forward()   # a stop that came in before the child was known
+    code = child.wait()
+    return 128 - code if code < 0 else code
+
+
+def cmd_run(args):
+    t0 = time.monotonic()
+    suite, run, argv = parse_run(args)
+    if suite is None:
+        return refuse("run", run)
+    run_name = run or os.environ.get("SUITE_RECEIPT_RUN") or None
+    base = {"suite": suite, "run": run_name}
+    if not in_git_repo():
+        return refuse("run", "not inside a git repo", **base)
+    try:
+        lock_wait = float(os.environ.get("SUITE_RECEIPT_LOCK_WAIT") or 1800)
+        lock_poll = float(os.environ.get("SUITE_RECEIPT_LOCK_POLL") or 0.5)
+        if lock_wait < 0 or lock_poll <= 0:
+            raise ValueError
+    except ValueError:
+        return refuse("run", "SUITE_RECEIPT_LOCK_WAIT and SUITE_RECEIPT_LOCK_POLL must be numbers (seconds)", **base)
+    sig = Signals()
+
+    def finish(code, outcome, **extra):
+        return log("run", outcome, code, seconds=round(time.monotonic() - t0, 3), **base, **extra)
+
+    def ran(code, **extra):
+        stopped = sig.signum is not None
+        if stopped:
+            return finish(128 + sig.signum, "interrupted", **extra)
+        return finish(code, "pass" if code == 0 else "fail", **extra)
+
+    if os.environ.get("SUITE_RECEIPT_DISABLE") == "1":
+        return ran(run_kgate(argv, sig), disabled=True)
+    try:
+        tr = Tree()
+        tree = tr.hash()
+    except Exception as e:   # the cache never blocks a job: no kgate script to load, a nested repo, no git
+        reason = "%s: %s" % (type(e).__name__, str(e).splitlines()[0][:200] if str(e) else "")
+        print("suite-receipt: no cache for this run (%s)" % reason, file=sys.stderr)
+        return ran(run_kgate(argv, sig), nocache=True, reason=reason)
+    base.update(tree=tree, rel_cwd=tr.rel_cwd, repo=tr.repo)
+    key = make_key(tree, tr, argv, profile_sha(argv[1:]))
+    prune()
+
+    def hit(rec, outcome):
+        print("suite-receipt: HIT %s: tree %s passed %s in %ss; kgate not run" % (suite, tree[:12], rec.get("utc"), rec.get("seconds")), flush=True)
+        return finish(0, outcome)
+
+    rec = read_receipt(key, tree)
+    if rec:
+        return hit(rec, "hit")
+    try:
+        fd, waited, expired = take_lock(key, sig, lock_wait, lock_poll)
+    except Stopped:
+        return finish(128 + sig.signum, "interrupted", reason="stopped while waiting for the lock")
+    if expired:
+        print("suite-receipt: the lock wait ran out; running anyway", file=sys.stderr)
+    rec = read_receipt(key, tree)
+    if rec:
+        return hit(rec, "hit-after-wait" if waited else "hit")
+    code = run_kgate(argv, sig)
+    flags = {"lock_wait_expired": expired}
+    if code != 0 or sig.signum is not None:
+        return ran(code, **flags)
+    try:
+        after = tr.hash()
+    except Exception:
+        after = None
+    if after != tree:
+        print("suite-receipt: the tree changed while kgate ran; no receipt", file=sys.stderr)
+        return ran(code, tree_changed=True, **flags)
+    write_receipt(key, {"key": key, "utc": utc(), "suite": suite, "tree": tree, "rel_cwd": tr.rel_cwd, "argv": argv,
+                        "seconds": round(time.monotonic() - t0, 3)})
+    return ran(code, **flags)
+
+
+# ---------------------------------------------------------------- status, report
+
+def cmd_status(args):
+    if args:
+        return refuse("status", "status takes no arguments")
+    if not in_git_repo():
+        return refuse("status", "not inside a git repo")
+    try:
+        tr = Tree()
+        tree = tr.hash()
+    except Exception as e:
+        print("suite-receipt: cannot hash the tree (%s)" % e, file=sys.stderr)
+        return log("status", "error", 0, reason="%s: %s" % (type(e).__name__, str(e)[:200]), passed=0)
+    rows = []
+    try:
+        names = sorted(os.listdir(receipts_dir()))
+    except OSError:
+        names = []
+    for name in names:
+        if not name.endswith(".json") or name.startswith("."):
+            continue
+        rec = read_receipt(name[:-5], tree)
+        if rec and rec.get("rel_cwd") == tr.rel_cwd:
+            rows.append(rec)
+    print("suite-receipt: tree %s in %s" % (tree[:12], tr.rel_cwd))
+    for rec in rows:
+        print("PASSED %s: %s" % (rec.get("suite"), " ".join(rec.get("argv") or [])))
+    if not rows:
+        print("nothing has passed for this tree yet")
+    return log("status", "ok", 0, tree=tree, rel_cwd=tr.rel_cwd, repo=tr.repo, run=os.environ.get("SUITE_RECEIPT_RUN") or None, passed=len(rows))
+
+
+def read_log(days):
+    cutoff = utc(time.time() - days * 86400)
+    rows = []
+    try:
+        with open(log_path()) as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and str(r.get("utc", "")) >= cutoff:
+                    rows.append(r)
+    except OSError:
+        pass
+    return rows
+
+
+def summarize(rows):
+    """Retries: a (run, tree) seen from two or more threads. A later thread 'won' when it got a hit, or looked with `status` and found passes."""
+    runs = {}
+    for r in rows:
+        if r.get("run") and r.get("tree") and r.get("thread") and (r.get("sub") == "status" or r.get("sub") == "run"):
+            runs.setdefault((r["run"], r["tree"]), []).append(r)
+    retries = won = 0
+    for evs in runs.values():
+        first = evs[0]["thread"]
+        if len({e["thread"] for e in evs}) < 2:
+            continue
+        retries += 1
+        later = [e for e in evs if e["thread"] != first]
+        if any(e.get("outcome") in ("hit", "hit-after-wait") or (e.get("sub") == "status" and e.get("passed", 0) > 0) for e in later):
+            won += 1
+    outcomes = {}
+    for r in rows:
+        if r.get("sub") == "run":
+            outcomes[r.get("outcome")] = outcomes.get(r.get("outcome"), 0) + 1
+    return {"calls": len(rows), "runs_by_outcome": outcomes, "retried_trees": retries, "retried_trees_with_a_hit": won,
+            "hit_share": round(won / retries, 3) if retries else None}
+
+
+def cmd_report(args):
+    p = argparse.ArgumentParser(prog="suite-receipt report", add_help=False, exit_on_error=False)
+    p.add_argument("--days", type=float, default=30)
+    p.add_argument("--json", action="store_true")
+    try:
+        opts = p.parse_args(args)
+    except (argparse.ArgumentError, SystemExit) as e:
+        return refuse("report", "bad option: %s" % e)
+    s = summarize(read_log(opts.days))
+    if opts.json:
+        print(json.dumps(s))
+    else:
+        print("suite-receipt report, last %g days: %d calls; runs %s" % (opts.days, s["calls"], s["runs_by_outcome"] or "none"))
+        if s["retried_trees"]:
+            print("retries: %d trees were seen from 2 or more threads in one run; a later thread got a hit on %d (%.0f%%)"
+                  % (s["retried_trees"], s["retried_trees_with_a_hit"], 100 * s["hit_share"]))
+            print("decision rule: under 20%% over 10 change runs means receipts are not the fix (docs/suite-receipt.md)")
+        else:
+            print("retries: none seen yet")
+    return log("report", "ok", 0, retried_trees=s["retried_trees"], hit_share=s["hit_share"])
+
+
+def main(argv):
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return log("help", "ok", 0)
+    if not argv:
+        print(__doc__.strip().split("\n\n")[0], file=sys.stderr)
+        return refuse("none", "usage: suite-receipt run|status|report ...")
+    sub, rest = argv[0], argv[1:]
+    if sub == "run":
+        return cmd_run(rest)
+    if sub == "status":
+        return cmd_status(rest)
+    if sub == "report":
+        return cmd_report(rest)
+    return refuse("unknown", "unknown subcommand %r (run, status or report)" % sub[:40])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
