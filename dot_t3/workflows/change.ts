@@ -340,10 +340,12 @@ workflow(
     // The Plane claim of this run, set by the `plane-start` step (a replay sets it again from the journaled result). Every way out passes `finish`, which closes the claim: a run that does not complete puts
     // the item back to Todo when it moved it, and every claimed run posts its `ended` marker and writes the `plane-run-end` row that lets the next start reclaim it. Warn-and-continue: it never masks the outcome.
     let planeClaim: { key: string; runId: string; owns: boolean } | null = null;
+    let planeClosed = false;
     const closePlane = (result: ChangeResult) =>
       Effect.gen(function* () {
         const claim = planeClaim;
-        if (!claim) return;
+        if (!claim || planeClosed) return;
+        planeClosed = true;
         yield* step(
           "plane-close",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
@@ -596,6 +598,8 @@ workflow(
       return yield* endWith("plane-failed", `Plane work item ${planeItem || "(none given)"} cannot be used (${started.outcome}): ${started.detail}. Nothing was built.`);
     }
     planeClaim = { key: planeItem, runId: started.runId, owns: started.owns };
+    return yield* Effect.ensuring(
+      Effect.gen(function* () {
 
     const exploreMark = yield* markStageStart("mark-explore-start");
     const plan = yield* agent("explore-and-intent", {
@@ -1731,5 +1735,12 @@ workflow(
       reviews.map((r) => `${r.name}: ${r.text.slice(0, 180)}`).join(" | ") +
       (recordFile ? ` | Change record: ${recordFile}` : "");
     return yield* finish({ name: payload.name, outcome: finalOutcome, worktreePath: workDir, branch: wt.branch, summary });
+      }),
+      Effect.gen(function* () {
+        if (planeClaim && !planeClosed) {
+          yield* closePlane({ name: payload.name, outcome: "cancelled", worktreePath: "", branch: "", summary: "run cancelled or aborted before completion" });
+        }
+      }),
+    );
   }),
 );

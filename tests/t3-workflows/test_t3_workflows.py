@@ -430,6 +430,26 @@ const Effect = {
   gen: (genFn) => { const eff = { _kind: 'effect', genFn, args: [], [Symbol.iterator]: function* () { return yield () => runEffectSync(eff); } }; return eff; },
   // Effect.all: the stand-in runs the effects one after another, in order, and records how it was asked (a scenario reads allCalls to see the concurrency a workflow requested).
   all: (effects, opts) => { allCalls.push({ n: effects.length, concurrency: opts && opts.concurrency }); return mkYieldable(() => effects.map((e) => runEffectSync(e))); },
+  // Effect.ensuring: runs finalizer whether self succeeds, throws synchronously, or rejects asynchronously.
+  ensuring: (self, finalizer) => mkYieldable(() => {
+    let out;
+    try {
+      out = runEffectSync(self);
+    } catch (err) {
+      const fin = runEffectSync(finalizer);
+      if (fin && typeof fin.then === 'function') return fin.then(() => { throw err; });
+      throw err;
+    }
+    if (out && typeof out.then === 'function') {
+      return out.then(
+        (v) => Promise.resolve(runEffectSync(finalizer)).then(() => v),
+        (err) => Promise.resolve(runEffectSync(finalizer)).then(() => { throw err; }),
+      );
+    }
+    const fin = runEffectSync(finalizer);
+    if (fin && typeof fin.then === 'function') return fin.then(() => out);
+    return out;
+  }),
 };
 const allCalls = [];
 const Schema = { Struct: (x) => x, String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => x, optionalKey: (x) => x, Array: (x) => [x] };
@@ -3372,7 +3392,7 @@ for (const [what, apply, undo, detail] of [
   if (!logRows().some((x) => x.run === p.name && x.stage === 'end' && x.outcome === 'plane-failed')) fail(`${what}: no end row`);
 }
 
-// change: the commands run without blocking the event loop (a plane-item that answers nothing after 0.6 s ends the run as plane-failed)
+// change: plane-item runs without blocking the event loop
 const slow = fakeBin('slow-plane', 'sleep 0.6');
 process.env.CHANGE_PLANE_ITEM_BIN = slow;
 let ticks = 0;
@@ -3383,6 +3403,24 @@ clearInterval(timer);
 process.env.CHANGE_PLANE_ITEM_BIN = planeBin;
 same(r3.result.outcome, 'plane-failed', 'a plane-item that answers nothing');
 if (ticks < 6) fail(`the event loop ran only ${ticks} ticks while plane-item ran: it was blocked`);
+
+// change: an unexpected abort/cancel after plane-start rolls the item back to Todo and posts the ended marker
+{
+  const pCancel = changePayload(repo, { name: 'pl-cancel', planeItem: 'WORK-94' });
+  script.reply = (name) => { if (name === 'explore-and-intent') throw new Error('cancelled by test'); return passReply(name); };
+  let threw = false;
+  try {
+    await runAsync('change', pCancel);
+  } catch (e) {
+    threw = String(e).includes('cancelled by test');
+  } finally {
+    script.reply = passReply;
+  }
+  if (!threw) fail('cancel test expected explore-and-intent throw to abort the run');
+  same(planeItemOf('WORK-94').state, 'Todo', 'cancelled run rolls Plane item back to Todo');
+  const cancelTexts = planeTexts('WORK-94');
+  if (!cancelTexts.some((t) => /event=ended outcome=cancelled/.test(t))) fail(`cancelled run did not post ended marker: ${JSON.stringify(cancelTexts)}`);
+}
 
 // merge-gate: the stand-in gh reads the PR as open and mergeable; the stand-in records merges and how many plane calls had happened when each ran
 const merges = [];
