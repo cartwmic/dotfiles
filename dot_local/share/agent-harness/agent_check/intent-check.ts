@@ -26,15 +26,15 @@ export interface CommandResult {
   stderr: string;
 }
 
-/** Runs a command without blocking the event loop. Never rejects: a failure to start, a timeout and a non-zero exit all come back as a result. `cwd` runs it in that folder. */
-export function runCommand(bin: string, args: string[], opts: { timeout: number; cwd?: string }): Promise<CommandResult> {
+/** Runs a command without blocking the event loop. Never rejects: a failure to start, a timeout and a non-zero exit all come back as a result. `cwd` runs it in that folder; `input` is written to its stdin (none by default). */
+export function runCommand(bin: string, args: string[], opts: { timeout: number; cwd?: string; input?: string }): Promise<CommandResult> {
   return new Promise((resolve) => {
     const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: 4 * 1024 * 1024, ...(opts.cwd ? { cwd: opts.cwd } : {}) }, (err, stdout, stderr) => {
       const code = err ? (typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : null) : 0;
       resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
     });
     child.stdin?.on("error", () => {});
-    child.stdin?.end();
+    child.stdin?.end(opts.input ?? "");
   });
 }
 

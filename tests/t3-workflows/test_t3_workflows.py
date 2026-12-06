@@ -293,6 +293,30 @@ function writeRecord(over = {}) {
 // the shartifacts scenarios point CHANGE_SHARTIFACT_BIN at their own stand-ins.
 process.env.CHANGE_SHARTIFACT_BIN = fakeBin('shartifact-publish-off', 'exit 1');
 
+// The bar table the workflows read: the repo's real seats/bars.json (BARS_PATH), as SEAT_MODELS_PATH points at the real seat file.
+const repoRoot = path.resolve(path.dirname(process.argv[3]), '../..');
+process.env.BARS_PATH = path.join(repoRoot, 'dot_local/share/agent-harness/seats/bars.json');
+
+// `t3 thread send <id> -` as askOwner and the run-end notices call it. Every scenario gets this recorder (ASK_OWNER_T3_BIN), so no run ever messages a real thread. It appends
+// { args, stdin } to t3-sends.jsonl and answers as t3-send-mode says: `ok` exits 0, `fail` exits 1. The Coordinator thread id comes from AGENT_COORDINATOR_THREAD_ID.
+const t3SendLog = path.join(tmpRoot, 't3-sends.jsonl');
+const t3SendMode = path.join(tmpRoot, 't3-send-mode');
+fs.writeFileSync(t3SendMode, 'ok');
+const setSendMode = (mode) => fs.writeFileSync(t3SendMode, mode);
+const t3Dir = path.join(tmpRoot, 't3-bin');
+fs.mkdirSync(t3Dir);
+fs.writeFileSync(path.join(t3Dir, 't3'), `#!${process.execPath}
+const fs = require('fs');
+let inp = '';
+process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
+  fs.appendFileSync(${JSON.stringify(t3SendLog)}, JSON.stringify({ args: process.argv.slice(2), stdin: inp }) + '\\n');
+  process.exit(fs.readFileSync(${JSON.stringify(t3SendMode)}, 'utf8') === 'ok' ? 0 : 1);
+});
+`, { mode: 0o755 });
+process.env.ASK_OWNER_T3_BIN = path.join(t3Dir, 't3');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+const sends = () => (fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+
 const Option = {
   some: (value) => ({ _tag: 'Some', value }),
   none: () => ({ _tag: 'None' }),
