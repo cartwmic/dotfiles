@@ -58,7 +58,8 @@ def managed(profile):
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi not installed")
 class HelperGateRenderTests(unittest.TestCase):
     def test_personal_points_at_the_personal_coordinator(self):
-        self.assertEqual(render("personal"), {"enabled": True, "coordinatorRepo": f"{HOME}/git/coordinator", "stateDir": f"{HOME}/.local/share/coordinator"})
+        self.assertEqual(render("personal"), {"enabled": False, "coordinatorRepo": f"{HOME}/git/coordinator", "stateDir": f"{HOME}/.local/share/coordinator"})   # off by default on the personal desktop (coordinator_hook_off)
+        self.assertTrue(render("personal", {"instances": {"coordinator": {"repo": f"{HOME}/git/coordinator"}}})["enabled"])   # on when local data names a checkout
 
     def test_work_points_at_the_work_coordinator(self):
         self.assertEqual(render("axon-work-computer"), {"enabled": True, "coordinatorRepo": f"{HOME}/coordinator-work", "stateDir": f"{HOME}/.local/share/coordinator-work"})

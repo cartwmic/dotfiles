@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install or update the coordinator's Cursor T3 hooks and the Shell guard in ~/.cursor/hooks.json (both desktop profiles: personal and axon-work-computer).
+# Install or update the coordinator's Cursor T3 hooks and the Shell guard in ~/.cursor/hooks.json (both desktop profiles: personal and axon-work-computer). The coordinator's hooks are off on the personal desktop by default (.chezmoitemplates/coordinator_hook_off); the Shell guard is not.
 # Reads the hook entries from <repo>/src/t3-hook/hook.ts --print-cursor-hooks-json at apply time, strips any prior t3-hook/t3-coordinator
 # entries, preserves unrelated user/team hooks, and leaves existing entries untouched if the checkout does not support --print-cursor-hooks-json yet.
 # The Shell guard (a preToolUse entry running ~/.cursor/hooks/shell_guard.py, which runs the shared pkill/bash-rules classifier) does not depend on the coordinator:
@@ -22,7 +22,7 @@ set -eu
 {{- end }}
 {{- $t3hook := printf "%s/src/t3-hook/hook.ts" $t3repo }}
 {{- $t3printed := "" }}
-{{- if (includeTemplate "agent_host_config" . | fromJson).removeCoordinatorHook }}
+{{- if eq (includeTemplate "coordinator_hook_off" .) "true" }}
 T3_WANT=false
 {{- else if and $t3repo (stat $t3hook) }}
 {{-   $t3printed = output "sh" "-c" `node --experimental-strip-types --disable-warning=ExperimentalWarning "$1" --print-cursor-hooks-json </dev/null 2>/dev/null || true` "sh" $t3hook }}

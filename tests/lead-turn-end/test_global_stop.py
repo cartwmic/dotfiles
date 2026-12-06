@@ -105,14 +105,17 @@ class RenderTest(unittest.TestCase):
                 self.assertEqual(first["theme"], "dark")
                 self.assertIn("PreToolUse", first["hooks"])                        # the coordinator hook's own entries are still installed
                 self.assertEqual(self.apply(script, first), first)                 # applying again changes nothing
-        script = self.script("personal")
-        self.assertIn(f"--repo '{self.root}/git/coordinator'", group_commands(self.apply(script, {}))[0])   # the profile's default checkout
+        self.assertEqual(group_commands(self.apply(self.script("personal"), {})), [])   # the personal desktop installs none unless local data names a checkout (coordinator_hook_off)
+        if sys.platform.startswith("linux"):   # the agent host pod (container mode) keeps it, on the profile's default checkout
+            pod = self.script("personal", {"container": {"enabled": True}})
+            self.assertIn(f"--repo '{self.root}/git/coordinator'", group_commands(self.apply(pod, {}))[0])
 
     def test_global_stop_group_removed(self):
         # The switch exists on the personal profile only (agent_host_config fails on any other).
-        installed = self.apply(self.script("personal"), {"hooks": {"Stop": [USER_STOP]}})
+        named = {"instances": {"coordinator": {"repo": str(self.checkout())}}}
+        installed = self.apply(self.script("personal", named), {"hooks": {"Stop": [USER_STOP]}})
         self.assertEqual(len(group_commands(installed)), 1)
-        off = self.script("personal", {"agentHost": {"removeCoordinatorHook": True}})
+        off = self.script("personal", {"agentHost": {"removeCoordinatorHook": True}, **named})
         self.assertEqual(group_commands(self.apply(off, {})), [])
         kept = self.apply(off, installed)
         self.assertEqual(group_commands(kept), [])
@@ -128,7 +131,7 @@ class RenderTest(unittest.TestCase):
                         self.assertNotIn("hooks", rendered)
 
     def test_the_group_command_passes_exit_2_through_and_fails_open(self):
-        script = self.script("personal")
+        script = self.script("personal", {"instances": {"coordinator": {"repo": str(self.root / "git/coordinator")}}})   # named on purpose: the personal desktop installs none by default
         command = group_commands(self.apply(script, {}))[0]
         home = self.root / "home"
         env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "COORDINATOR_STATE_DIR", "COORDINATOR_SEAT")}
