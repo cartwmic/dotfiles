@@ -22,6 +22,7 @@ SCRIPT = ROOT / "dot_local/bin/executable_plane-item"
 LOG_PROBE = ROOT / "dot_local/share/agent-harness/bin/executable_log-probe"
 KEY = "plane_api_NOT_A_REAL_KEY"
 PROJECT = "11111111-2222-3333-4444-555555555555"
+GH_PROJECT = "99999999-8888-7777-6666-555555555555"
 BASE = "/api/v1/workspaces/personal/projects/"
 STATES = [{"id": "s-todo", "name": "Todo"}, {"id": "s-prog", "name": "In Progress"}, {"id": "s-done", "name": "Done"}]
 
@@ -49,15 +50,17 @@ class FakePlane(BaseHTTPRequestHandler):
         if self.headers.get("X-API-Key") != KEY:
             return self.reply(403, {"detail": "Given API token is not valid"})
         if parsed.path == BASE:
-            return self.reply(200, {"results": [{"id": PROJECT, "identifier": "WORK", "name": "Work stream"}, {"id": "other", "identifier": "OTH", "name": "Other"}]})
+            return self.reply(200, {"results": [{"id": PROJECT, "identifier": "WORK", "name": "Work stream"}, {"id": "other", "identifier": "OTH", "name": "Other"},
+                                                          {"id": GH_PROJECT, "identifier": "GH", "name": "GitHub"}]})
         if parsed.path == BASE + PROJECT + "/states/":
             return self.reply(200, {"results": STATES})
-        if parsed.path == BASE + PROJECT + "/issues/" and method == "GET":
-            query = urllib.parse.parse_qs(parsed.query)
-            everyone, size = state["items"], state["page_size"]
-            start = int((query.get("cursor") or ["0"])[0])
-            more = start + size < len(everyone)
-            return self.reply(200, {"results": everyone[start:start + size], "next_cursor": str(start + size), "next_page_results": more})
+        for project, key in ((PROJECT, "items"), (GH_PROJECT, "gh_items")):
+            if parsed.path == BASE + project + "/issues/" and method == "GET":
+                query = urllib.parse.parse_qs(parsed.query)
+                everyone, size = state[key], state["page_size"]
+                start = int((query.get("cursor") or ["0"])[0])
+                more = start + size < len(everyone)
+                return self.reply(200, {"results": everyone[start:start + size], "next_cursor": str(start + size), "next_page_results": more})
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and method == "PATCH":
             item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].strip("/")
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
@@ -75,10 +78,12 @@ class FakePlane(BaseHTTPRequestHandler):
         self.handle_any("PATCH")
 
 
-class PlaneItemTests(unittest.TestCase):
+class PlaneBase(unittest.TestCase):
+    """The stand-in Plane, the temporary home and the helpers; the classes below hold the tests."""
+
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakePlane)
-        self.server.state = {"requests": [], "patches": [], "items": items(5), "page_size": 2}
+        self.server.state = {"requests": [], "patches": [], "items": items(5), "gh_items": [], "page_size": 2}
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(self.server.shutdown)
         self.addCleanup(self.server.server_close)
@@ -99,6 +104,8 @@ class PlaneItemTests(unittest.TestCase):
     def rows(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
+
+class PlaneItemTests(PlaneBase):
     def test_transition_moves_the_item_found_on_a_later_page(self):
         r = self.run_script("transition", "WORK-5", "--state", "In Progress")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -212,6 +219,65 @@ class PlaneItemTests(unittest.TestCase):
                               capture_output=True, text=True, timeout=120, env=dict(env, XDG_STATE_HOME=str(Path(self.tmp.name) / "probe-state")))
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("PASS", done.stdout)
+
+
+def mirrored(seq, issue, source="github"):
+    return {"id": "gh-item-%d" % seq, "sequence_id": seq, "name": "secret issue title %d" % seq, "external_source": source, "external_id": issue, "state": "s-todo"}
+
+
+class ForIssue(PlaneBase):
+    """`plane-item for-issue OWNER/REPO#N`: the key (GH-<number>) of the item plane-sync mirrored the GitHub issue into. A read."""
+
+    def setUp(self):
+        super().setUp()
+        self.state["gh_items"] = [mirrored(401, "cartwmic/other#1361"), mirrored(402, "cartwmic/dotfiles#12"), mirrored(403, "cartwmic/dotfiles#1360"),
+                                  mirrored(404, "cartwmic/dotfiles#13610"), mirrored(420, "cartwmic/dotfiles#1361"), mirrored(421, "cartwmic/dotfiles#1362")]
+
+    def test_it_prints_the_key_of_the_item_that_mirrors_the_issue_found_on_a_later_page(self):
+        r = self.run_script("for-issue", "cartwmic/dotfiles#1361")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "GH-420"), r.stdout + r.stderr)
+        self.assertGreater(len([1 for m, path in self.state["requests"] if path.endswith(GH_PROJECT + "/issues/")]), 1, "the item sits on page 3: the listing is paged")
+
+    def test_the_repo_and_the_number_both_have_to_match_and_the_repo_ignores_case(self):
+        self.assertEqual(self.run_script("for-issue", "cartwmic/other#1361").stdout.strip(), "GH-401")
+        self.assertEqual(self.run_script("for-issue", "cartwmic/dotfiles#13610").stdout.strip(), "GH-404")
+        self.assertEqual(self.run_script("for-issue", "Cartwmic/Dotfiles#1361").stdout.strip(), "GH-420", "GitHub names are not case sensitive")
+
+    def test_it_reads_only_and_never_prints_a_title(self):
+        r = self.run_script("for-issue", "cartwmic/dotfiles#1361")
+        self.assertEqual([m for m, _ in self.state["requests"] if m != "GET"], [])
+        self.assertEqual(self.state["patches"], [])
+        self.assertNotIn("secret issue title", r.stdout + r.stderr + self.log.read_text())
+
+    def test_an_issue_no_item_mirrors_fails_and_says_which_issue_and_project(self):
+        r = self.run_script("for-issue", "cartwmic/dotfiles#9")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cartwmic/dotfiles#9", r.stderr)
+        self.assertIn("GH", r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(self.rows()[-1]["outcome"], "failed")
+
+    def test_a_plane_that_says_no_or_cannot_be_reached_is_a_failure(self):
+        for env, expected in (({"PLANE_API_KEY": "wrong-key-value"}, "403"), ({"PLANE_BASE_URL": "http://127.0.0.1:1"}, "could not be reached")):
+            with self.subTest(env=sorted(env)):
+                r = self.run_script("for-issue", "cartwmic/dotfiles#1361", **env)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(expected, r.stderr)
+                self.assertEqual(r.stdout, "")
+
+    def test_a_malformed_issue_is_exit_2_before_anything_is_sent(self):
+        for ref in ("dotfiles#1361", "cartwmic/dotfiles", "cartwmic/dotfiles#x", "cartwmic/dotfiles#", "../x#1", "cartwmic/dotfiles#1361 extra", "#1361"):
+            with self.subTest(ref=ref):
+                self.assertEqual(self.run_script("for-issue", ref).returncode, 2)
+        self.assertEqual(self.state["requests"], [])
+
+    def test_every_run_writes_one_log_line_that_names_the_command_and_the_issue(self):
+        self.run_script("for-issue", "cartwmic/dotfiles#1361")
+        self.run_script("for-issue", "cartwmic/dotfiles#9")
+        found, failed = self.rows()
+        self.assertEqual((found["command"], found["item"], found["outcome"]), ("for-issue", "cartwmic/dotfiles#1361", "found"))
+        self.assertEqual((failed["command"], failed["item"], failed["outcome"]), ("for-issue", "cartwmic/dotfiles#9", "failed"))
+        self.assertTrue(all("duration_ms" in r and r["ts"].endswith("Z") and r["script"] == "plane-item" for r in (found, failed)))
 
 
 if __name__ == "__main__":

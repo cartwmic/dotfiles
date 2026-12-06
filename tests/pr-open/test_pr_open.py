@@ -62,7 +62,9 @@ echo "${FAKE_RECORD_DIR:-/records}/$2.md"
 '''
 
 
-class PrOpen(unittest.TestCase):
+class PrOpenBase(unittest.TestCase):
+    """The scratch repository, the stand-ins and the helpers; the test classes below hold the tests."""
+
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="pr-open-test-"))
         self.addCleanup(shutil.rmtree, self.dir, True)
@@ -110,6 +112,8 @@ class PrOpen(unittest.TestCase):
     def remote_branches(self):
         return self.git(self.origin, "branch", "--list").split()
 
+
+class PrOpen(PrOpenBase):
     def test_create_from_another_repos_checkout_is_refused_before_anything_is_checked_or_pushed(self):
         """homelab#676: pr-open ran from the coordinator checkout with --repo for homelab pushed the branch to the coordinator."""
         result = self.run_open("--title", "T", "--body-file", str(self.body), "--repo", "cartwmic/other")
@@ -642,6 +646,55 @@ class PrOpen(unittest.TestCase):
                                 cwd=self.repo, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(self.run_rows(), [])
+
+
+class BreakGlassFlag(PrOpenBase):
+    """`--break-glass '#<id> <reason>'`: the Plane gate's escape for a change that cannot wait, handed to pr-body-check as `--plane-break-glass` (the personal render of pr-body-check reads it)."""
+
+    GLASS = "#3566 OPNsense down, the fix only sticks once it merges"
+
+    def checks(self):
+        return [c for c in self.calls() if c.startswith("pr-body-check")]
+
+    def test_create_hands_the_flag_and_its_value_to_the_body_check(self):
+        result = self.run_open("--title", "T", "--body-file", str(self.body), "--break-glass", self.GLASS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        checks = self.checks()
+        self.assertEqual(len(checks), 1, checks)
+        self.assertIn("[--plane-break-glass] [%s]" % self.GLASS, checks[0])
+        self.assertIn("[--body-file] [", checks[0])
+
+    def test_the_equals_form_is_read_too(self):
+        result = self.run_open("--title", "T", "--body-file", str(self.body), "--break-glass=" + self.GLASS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[--plane-break-glass] [%s]" % self.GLASS, self.checks()[0])
+
+    def test_edit_hands_the_flag_to_the_body_check_too(self):
+        result = self.run_open("--edit", "7", "--body-file", str(self.body), "--break-glass", self.GLASS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[--plane-break-glass] [%s]" % self.GLASS, self.checks()[0])
+
+    def test_without_the_option_the_body_check_gets_no_such_flag(self):
+        self.run_open("--title", "T", "--body-file", str(self.body))
+        self.run_open("--edit", "7", "--body-file", str(self.body))
+        self.assertTrue(self.checks())
+        for call in self.checks():
+            self.assertNotIn("plane-break-glass", call)
+
+    def test_after_create_it_says_the_same_line_goes_in_the_agent_record(self):
+        result = self.run_open("--title", "T", "--body-file", str(self.body), "--break-glass", self.GLASS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reminder = [line for line in result.stdout.splitlines() if line.startswith("break-glass:")]
+        self.assertEqual(len(reminder), 1, result.stdout)
+        for part in ("agent record", "--skip-intent-review", "cartwmic/scratch 42", "Break-glass: %s" % self.GLASS):
+            self.assertIn(part, reminder[0], "the reminder names the follow-up check it is for and the exact line to write")
+        plain = self.run_open("--title", "T", "--body-file", str(self.body))
+        self.assertNotIn("Break-glass:", plain.stdout, "no reminder when the option was not used")
+
+    def test_an_option_with_no_value_is_a_usage_error_and_nothing_is_checked(self):
+        result = self.run_open("--title", "T", "--body-file", str(self.body), "--break-glass")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == "__main__":

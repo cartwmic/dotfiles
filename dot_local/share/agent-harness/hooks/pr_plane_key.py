@@ -9,8 +9,15 @@ usage: pr_plane_key.py gate     [pr-body-check arguments]   the Plane key gate: 
 key, a key Plane does not have, a Plane error of any kind (4xx, 5xx, timeout, key refused), a missing `plane-item` and an unreadable body are all a refusal (exit 1, or 127 for a missing
 helper, 2 for arguments the gate cannot read): the gate never passes on an error.
 
+Break-glass: a change that cannot wait (an outage fix) has no Plane item to name. The same `Break-glass: #<ledger decision id> <reason>` line that the review check reads (coordinator
+scripts/intent-review-check.ts) is accepted in place of a Plane line, and is logged as `exempt` with kind `break-glass`, the decision number and the reason. Where it is read: the PR's agent
+record (found with `pr-record path REPO#N`) in every form that names a PR; never the description, because the coordinator's bookkeeping rule refuses that line there. At create time there is
+no PR and no record, so `--plane-break-glass '#<id> <reason>'` (the shim removes it before the coordinator check, which parses its options strictly; `pr-open --break-glass` passes it) says it
+instead. The gate checks only that the line is well formed: whether the decision exists is checked on every merge path by the review check. A line with a key (good or bad) next to it is not
+rescued: the key is checked or refused as above.
+
 `Plane: none` (or no Plane line at all) is accepted for one thing only: a script-made pin or release PR, found by its title, its head branch and every changed file together, from the
-pull request itself (so only where a PR exists: the `REPO PR` forms). The four kinds are written below (PIN_KINDS); a normal PR with `Plane: none` is refused. Every use is logged as `exempt`.
+pull request itself (so only where a PR exists: the `REPO PR` forms). The four kinds are written below (PIN_KINDS); a normal PR with `Plane: none` is refused unless it declares break-glass. Every use is logged as `exempt`.
 
 `degraded` is what `pr-body-check` runs on `personal` after the gate (the coordinator's pr-body-check.ts and the legacy coordinator checkout are not used there): the checks that need only text or GitHub. It refuses a
 body that still holds a raw claim token (the expansion needs the coordinator's claims store), copies the body to `--claims-out` for `pr-open`, and, in the merge form, requires the head's
@@ -18,8 +25,8 @@ own check runs to be complete and green (`gh pr view --json statusCheckRollup`: 
 rules it did not run (LOST). Public-text, the stack map and the review-thread checks are already native in the shim and run either way.
 
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/pr-body-check.jsonl (PR_BODY_CHECK_LOG names another file): time, mode, form, repo, PR number, outcome
-(`ok`, `exempt`, `refused`, `degraded`), the reason, a kind for an exemption, the keys checked and the duration. Never a body, a title or a token.
-Environment (the tests use these): PR_BODY_CHECK_GH (the gh binary), PR_BODY_CHECK_PLANE_ITEM (the plane-item binary), PR_BODY_CHECK_REFUSE (the agent-refuse binary), PR_BODY_CHECK_TIMEOUT (seconds, default 90).
+(`ok`, `exempt`, `refused`, `degraded`), the reason, a kind for an exemption (and, for break-glass, the decision number and its reason), the keys checked and the duration. Never a body, a title or a token.
+Environment (the tests use these): PR_BODY_CHECK_GH (the gh binary), PR_BODY_CHECK_PLANE_ITEM (the plane-item binary), PR_BODY_CHECK_PR_RECORD (the pr-record binary), PR_BODY_CHECK_REFUSE (the agent-refuse binary), PR_BODY_CHECK_TIMEOUT (seconds, default 90).
 Exit 0 passed, 1 refused, 2 arguments the gate cannot read, 127 a helper is missing.
 """
 import json
@@ -35,7 +42,9 @@ from pathlib import Path
 TOOL = "pr-body-check"
 KEY_LINE = re.compile(r"^\s*Plane:[ \t]*(.*?)[ \t\r]*$", re.I | re.M)
 KEY = re.compile(r"[A-Za-z][A-Za-z0-9]*-[0-9]+")
-VALUE_FLAGS = {"body-file", "claims-out", "commits-file", "diff-file", "files-file", "head", "pr", "repo", "base", "title", "owner-approved"}
+VALUE_FLAGS = {"body-file", "claims-out", "commits-file", "diff-file", "files-file", "head", "pr", "repo", "base", "title", "owner-approved", "plane-break-glass"}
+# The review check's grammar for the line (coordinator scripts/intent-review-check.ts, BREAK_GLASS): dotfiles cannot import that TypeScript, so this is the one copy here. Keep them equal.
+BREAK_GLASS = re.compile(r"^Break-glass:\s*#(\d+)\s+(\S.*)$", re.M)
 TIMEOUT = int(os.environ.get("PR_BODY_CHECK_TIMEOUT") or 90)  # seconds for one gh or plane-item call; the tests shorten it
 DEFAULT_OWNER = "cartwmic"
 
@@ -92,7 +101,7 @@ def parse(argv):
         repo, pr = positional[0], positional[1]
     merge_form = len(positional) >= 2 and positional[1].isdigit() and not skip_review and "body-file" not in flags
     return {"repo": normal_repo(repo), "pr": pr if pr and pr.isdigit() else None, "body_file": flags.get("body-file"), "claims_out": flags.get("claims-out"),
-            "skip_review": skip_review, "merge_form": merge_form}
+            "skip_review": skip_review, "merge_form": merge_form, "glass": flags.get("plane-break-glass")}
 
 
 def normal_repo(repo):
@@ -156,6 +165,40 @@ def script_kind(args, facts):
     return None
 
 
+def break_glass_of(text):
+    """The break-glass a text declares: (ledger decision id, reason), or None. The same line the review check reads."""
+    m = BREAK_GLASS.search(text)
+    return (int(m.group(1)), m.group(2).strip()) if m else None
+
+
+def record_text(args):
+    """The PR's agent record, found with `pr-record path REPO#N` (the one place that knows where it is); "" when there is none to read, which the caller treats as no declaration."""
+    binary = os.environ.get("PR_BODY_CHECK_PR_RECORD") or shutil.which("pr-record")
+    if not binary or not args["repo"] or not args["pr"]:
+        return ""
+    try:
+        done = subprocess.run([binary, "path", "%s#%s" % (args["repo"], args["pr"])], capture_output=True, text=True, timeout=TIMEOUT)
+        return Path(done.stdout.strip()).read_text(encoding="utf-8") if done.returncode == 0 and done.stdout.strip() else ""
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired):
+        return ""
+
+
+def declared_break_glass(args, pr_bound):
+    """The break-glass this run declares: the create-time flag, else the record of a PR that exists. None when neither holds a well-formed line."""
+    if args["glass"] is not None:
+        return break_glass_of("Break-glass: " + args["glass"])
+    return break_glass_of(record_text(args)) if pr_bound else None
+
+
+def key_hint(args, pr_bound):
+    """What a refusal for a missing Plane key adds: where the key usually is first, break-glass last."""
+    where = ("put the line `Break-glass: #<decision id> <reason>` in the PR's agent record (`pr-record path %s#%s` prints where it goes)" % (args["repo"], args["pr"])
+             if pr_bound and args["repo"] else
+             "open the PR with `pr-open --break-glass '#<decision id> <reason>'`, then put the same `Break-glass:` line in the PR's agent record")
+    return ("The key is usually the PR's own issue, mirrored in Plane project GH: `plane-item for-issue OWNER/REPO#N` prints it (`Plane: GH-N`). "
+            "Only for a change that cannot wait (an outage fix) with no item to name, log the reason as a ledger decision and %s." % where)
+
+
 def plane_exists(key):
     binary = os.environ.get("PR_BODY_CHECK_PLANE_ITEM") or shutil.which("plane-item")
     if not binary or not (Path(binary).is_file() or shutil.which(binary)):
@@ -190,11 +233,14 @@ def gate(args):
         kind = script_kind(args, facts()) if pr_bound else None
         if kind and not keys:
             return "exempt", {"kind": kind}
+        glass = declared_break_glass(args, pr_bound) if not keys else None
+        if glass:
+            return "exempt", {"kind": "break-glass", "decision": glass[0], "reason": glass[1]}
         if nones and not kind:
             raise Refuse("none-refused", "`Plane: none` is accepted only for a script-made pin or release PR (title, branch and files all matching: agent-kit pin, Loop Engine pin, the two release-prep kinds), "
-                         "and only where the PR exists (`pr-body-check REPO PR`). Name the Plane work item this PR is for: `Plane: PROJ-N`")
+                         "and only where the PR exists (`pr-body-check REPO PR`). Name the Plane work item this PR is for: `Plane: PROJ-N`. " + key_hint(args, pr_bound))
         if not keys:
-            raise Refuse("key-missing", "the PR body has no `Plane: PROJ-N` line. Add the Plane work item this PR is for (create one in Plane if there is none), as its own line")
+            raise Refuse("key-missing", "the PR body has no `Plane: PROJ-N` line. Add the Plane work item this PR is for, as its own line. " + key_hint(args, pr_bound))
     for key in keys:
         plane_exists(key)
     return "ok", {"keys": keys}

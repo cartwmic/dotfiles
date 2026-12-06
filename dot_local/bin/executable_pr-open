@@ -1,8 +1,8 @@
 #!/bin/sh
 # pr-open: open a pull request, or replace a PR's description, in the one form the agent-harness Bash hook accepts.
 #
-#   pr-open --title T --body-file F [--base BRANCH] [--repo OWNER/REPO] [--head BRANCH] [--draft]
-#   pr-open --edit N --body-file F [--title T] [--repo OWNER/REPO]
+#   pr-open --title T --body-file F [--base BRANCH] [--repo OWNER/REPO] [--head BRANCH] [--draft] [--break-glass '#ID REASON']
+#   pr-open --edit N --body-file F [--title T] [--repo OWNER/REPO] [--break-glass '#ID REASON']
 #
 # F is a file, or `-` for the body on stdin. Both forms first run `known-limits-check` on the body (limits under "## Known limits", each tracked or accepted as
 # permanent), before anything else and before anything is pushed, created or changed. A permanent item needs its decision id on the PR's agent record: on create
@@ -25,7 +25,7 @@
 # Both desktop profiles, as pr-body-check is (docs/gate-coverage.md).
 set -eu
 
-repo= base= head= title= body_file= edit= draft=0
+repo= base= head= title= body_file= edit= draft=0 break_glass=
 mode= pr= reason= refused=0 copy= rendered= keep_log=1 started=$(date +%s)
 
 fail() { # fail CODE REASON
@@ -62,15 +62,15 @@ finish() { # the EXIT trap: the one place every exit path passes through
 trap finish EXIT
 trap 'reason="interrupted"; exit 130' INT TERM HUP
 
-usage="usage: pr-open --title T --body-file F [--base BRANCH] [--repo OWNER/REPO] [--head BRANCH] [--draft]   |   pr-open --edit N --body-file F [--title T] [--repo OWNER/REPO]"
+usage="usage: pr-open --title T --body-file F [--base BRANCH] [--repo OWNER/REPO] [--head BRANCH] [--draft] [--break-glass '#ID REASON']   |   pr-open --edit N --body-file F [--title T] [--repo OWNER/REPO] [--break-glass '#ID REASON']"
 
 while [ $# -gt 0 ]; do
   case $1 in
-    --repo|--base|--head|--title|--body-file|--edit)
+    --repo|--base|--head|--title|--body-file|--edit|--break-glass)
       [ $# -ge 2 ] || fail 2 "$1 needs a value. $usage"
       case $1 in
         --repo) repo=$2 ;; --base) base=$2 ;; --head) head=$2 ;;
-        --title) title=$2 ;; --body-file) body_file=$2 ;; --edit) edit=$2 ;;
+        --title) title=$2 ;; --body-file) body_file=$2 ;; --edit) edit=$2 ;; --break-glass) break_glass=$2 ;;
       esac
       shift 2 ;;
     --repo=*) repo=${1#*=}; shift ;;
@@ -79,6 +79,7 @@ while [ $# -gt 0 ]; do
     --title=*) title=${1#*=}; shift ;;
     --body-file=*) body_file=${1#*=}; shift ;;
     --edit=*) edit=${1#*=}; shift ;;
+    --break-glass=*) break_glass=${1#*=}; shift ;;
     --draft) draft=1; shift ;;
     -h|--help) printf '%s\n' "$usage"; keep_log=0; exit 0 ;;
     *) fail 2 "unknown argument '$1'. $usage" ;;
@@ -189,11 +190,12 @@ if [ -n "$edit" ]; then
     [ -n "$pr_head" ] || fail 2 "could not read the head commit of $repo#$edit, which the Proven claims are held to"
     set -- pr-body-check --repo "$repo" --body-file "$copy" --claims-out "$rendered" --head "$pr_head"
     [ -z "$title" ] || set -- "$@" --title "$title"
+    [ -z "$break_glass" ] || set -- "$@" --plane-break-glass "$break_glass"
     check "$@"
     post=$rendered
   else
     # the form the hook accepts for an edit: no --pr, so no ledger decisions rule that the raw form never runs. A title being set is passed too, so the check reads it for task ids.
-    if [ -n "$title" ]; then check pr-body-check --repo "$repo" --body-file "$copy" --title "$title"; else check pr-body-check --repo "$repo" --body-file "$copy"; fi
+    if [ -n "$title" ]; then check pr-body-check --repo "$repo" --body-file "$copy" --title "$title" ${break_glass:+--plane-break-glass "$break_glass"}; else check pr-body-check --repo "$repo" --body-file "$copy" ${break_glass:+--plane-break-glass "$break_glass"}; fi
     state_guard
     post=$copy
   fi
@@ -223,9 +225,9 @@ fi
 limits_check "nothing was created" --record-pending   # a PR that is not open has no number, so no record yet
 # The body file is the description source: the check expands its claim tokens into $rendered, and $rendered is what is posted.
 if git rev-parse --verify -q "refs/remotes/origin/$base" >/dev/null; then
-  check pr-body-check --repo "$repo" --body-file "$copy" --claims-out "$rendered" --base "origin/$base" --title "$title"
+  check pr-body-check --repo "$repo" --body-file "$copy" --claims-out "$rendered" --base "origin/$base" --title "$title" ${break_glass:+--plane-break-glass "$break_glass"}
 else
-  check pr-body-check --repo "$repo" --body-file "$copy" --claims-out "$rendered" --base "$base" --title "$title"
+  check pr-body-check --repo "$repo" --body-file "$copy" --claims-out "$rendered" --base "$base" --title "$title" ${break_glass:+--plane-break-glass "$break_glass"}
 fi
 
 # The title, the rendered description and the messages of the branch's commits (a squash merge puts them on the main branch) are read before anything is pushed.
@@ -255,3 +257,5 @@ if command -v pr-record >/dev/null 2>&1; then
   record=$(pr-record path "$repo#$number" 2>/dev/null) && { printf 'agent record (principles table, Decisions: line, job ids go here): %s\n' "$record"
     printf 'before you report, run: pr-body-check %s %s --skip-intent-review (the --body-file form pr-open ran does not read the agent record; this run reads it and also judges the Known limits section against it, so a permanent limit needs its Permanent limits: line first)\n' "$repo" "$number"; } || true
 fi
+# The create-time check took the break-glass declaration from the option; the form that reads the PR (`pr-body-check REPO N`, and the one at merge) reads only the agent record. Say so now.
+[ -z "$break_glass" ] || printf 'break-glass: put this line in the PR agent record before the follow-up pr-body-check %s %s --skip-intent-review (that check and the merge read the record, not --break-glass): Break-glass: %s\n' "$repo" "$number" "$break_glass"

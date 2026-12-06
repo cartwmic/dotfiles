@@ -3,6 +3,7 @@
 
 usage: plane-item transition PROJECT-SEQ --state STATE
        plane-item exists PROJECT-SEQ
+       plane-item for-issue OWNER/REPO#N
 
 PROJECT-SEQ is the item's short id as Plane shows it (WORK-12: the project's identifier, a dash, the item's sequence number). STATE is the exact
 name of one of that project's states ("In Progress", "Done"; the match ignores case). An item already in that state is left alone and the run still
@@ -10,6 +11,10 @@ succeeds.
 
 `exists` reads only: exit 0 and `KEY exists` when the project and the item are there; exit 1 when the project, the item or the key is missing or Plane could not be reached (the
 message says which; nothing is retried and nothing passes on an error). The pr-body-check Plane gate calls it.
+
+`for-issue` reads only: it prints the key (`GH-420`) of the item in Plane project GH that plane-sync mirrored the GitHub issue OWNER/REPO#N into (the item's `external_id` is that issue; the
+repo is compared without regard to case, as GitHub does). Exit 1 and a message when no item mirrors the issue or Plane could not be read. The pr-body-check Plane gate points at it: the key a
+PR body needs is usually the mirror of the PR's own issue.
 
 Why this exists: the change and merge-gate workflows move the item they work on to In Progress when the build starts and to Done after the merge.
 They call this command; nothing else here needs a model.
@@ -42,6 +47,8 @@ DEFAULT_BASE = "https://plane.internal.cartwmic.com"
 DEFAULT_OP_HELPER = "~/.local/user_scripts/op_read_cached.sh"
 OP_KEY_REF = "op://developer/Plane API token/credential"
 ITEM = re.compile(r"([A-Za-z][A-Za-z0-9]*)-([0-9]+)")
+ISSUE = re.compile(r"([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+)#([0-9]+)")  # a GitHub owner has no dots; the repo may
+GITHUB_PROJECT = "GH"  # the Plane project plane-sync mirrors GitHub issues into (docs/plane-sync.md)
 TIMEOUT_SECONDS = 30
 PAGE_SIZE = 100
 
@@ -132,8 +139,8 @@ class Plane:
             raise Failure("%s state is named %r in this project; states here: %s" % ("no" if not hits else "more than one", name, known))
         return hits[0]["id"]
 
-    def item(self, project_id, sequence):
-        """The item whose sequence number is `sequence`, read page by page (Plane pages with a cursor)."""
+    def find(self, project_id, wanted, missing):
+        """The first item `wanted(entry)` accepts, read page by page (Plane pages with a cursor); Failure(`missing`) when none does."""
         cursor, seen = None, set()
         while True:
             query = {"per_page": PAGE_SIZE}
@@ -142,13 +149,17 @@ class Plane:
             path = "/api/v1/workspaces/%s/projects/%s/issues/?%s" % (quote(self.workspace), quote(project_id), urllib.parse.urlencode(query))
             page = self.call("GET", path)
             for entry in self.results(page):
-                if entry.get("sequence_id") == sequence:
+                if wanted(entry):
                     return entry
             cursor = page.get("next_cursor") if isinstance(page, dict) and page.get("next_page_results") else None
             if not cursor or cursor in seen:  # a cursor Plane repeats would loop for ever
                 break
             seen.add(cursor)
-        raise Failure("no item with sequence number %d in this project" % sequence)
+        raise Failure(missing)
+
+    def item(self, project_id, sequence):
+        """The item whose sequence number is `sequence`."""
+        return self.find(project_id, lambda entry: entry.get("sequence_id") == sequence, "no item with sequence number %d in this project" % sequence)
 
     def set_state(self, project_id, item_id, state_id):
         self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"state": state_id})
@@ -173,6 +184,16 @@ def exists(plane, item_ref):
     return "exists"
 
 
+def for_issue(plane, issue_ref):
+    """The key of the item in project GH whose external_id is the issue. Returns `GH-<sequence>`; Failure when no item mirrors it."""
+    repo, number = ISSUE.fullmatch(issue_ref).groups()
+    wanted = "%s#%s" % (repo.lower(), number)
+    project_id = plane.project(GITHUB_PROJECT)
+    entry = plane.find(project_id, lambda e: str(e.get("external_id") or "").lower() == wanted,
+                       "no item in Plane project %s mirrors %s (plane-sync has not mirrored it, or it is not an issue of the owner's repos)" % (GITHUB_PROJECT, issue_ref))
+    return "%s-%s" % (GITHUB_PROJECT, entry["sequence_id"])
+
+
 def log(args, started, outcome, error):
     path = Path(os.environ.get("PLANE_ITEM_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/plane-item.jsonl")
     record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "plane-item", "command": args.command, "item": args.item,
@@ -193,6 +214,8 @@ def parser():
     p.add_argument("--state", required=True, help='the state\'s name, for example "In Progress"')
     p = sub.add_parser("exists", help="exit 0 when PROJECT-SEQ is an item in Plane, 1 when it is not or Plane cannot be read")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
+    p = sub.add_parser("for-issue", help="print the key (GH-420) of the Plane item that mirrors the GitHub issue; exit 1 when none does or Plane cannot be read")
+    p.add_argument("item", help="OWNER/REPO#N, for example cartwmic/dotfiles#1361")
     return top
 
 
@@ -200,12 +223,19 @@ def main(argv=None):
     args = parser().parse_args(argv)
     started, error, logged = time.monotonic(), None, None
     try:
-        if not ITEM.fullmatch(args.item):
+        if args.command == "for-issue":
+            if not ISSUE.fullmatch(args.item):
+                raise Usage("the issue must look like OWNER/REPO#12 (the repository, a hash, the issue number), not %r" % args.item)
+        elif not ITEM.fullmatch(args.item):
             raise Usage("item must look like PROJECT-12 (the project's identifier, a dash, the sequence number), not %r" % args.item)
         if args.command == "transition" and not args.state.strip():
             raise Usage("--state must name a state")
         plane = Plane(os.environ.get("PLANE_BASE_URL", DEFAULT_BASE), os.environ.get("PLANE_WORKSPACE_SLUG", "personal"), api_key())
-        if args.command == "exists":
+        if args.command == "for-issue":
+            key = for_issue(plane, args.item)
+            outcome = "found"
+            print(key)
+        elif args.command == "exists":
             outcome = exists(plane, args.item)
             print("%s %s" % (args.item, outcome))
         else:
