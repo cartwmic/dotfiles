@@ -112,6 +112,44 @@ class PersonalProfile(unittest.TestCase):
                 r = self.run_script(profile=profile)
                 self.assertIn("coordinator", r.stderr.split("(REPO: ", 1)[1])
 
+    def load(self):
+        import importlib.machinery
+        import importlib.util
+        env = {"AGENT_HARNESS_PROFILE": "personal", "HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % (self.dir / "bin"), "FAKE_GH_LOG": str(self.gh_log),
+               "CI_MAIN_STATUS_JOURNAL": str(self.dir / "journal.jsonl"), "CI_MAIN_STATUS_LOCK": str(self.dir / "lock.d"),
+               "CI_MAIN_STATUS_HIDDEN_LOG": str(self.dir / "hidden.jsonl"), "XDG_STATE_HOME": str(self.dir / "state")}
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+
+        def restore():
+            for k, v in saved.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.addCleanup(restore)
+        loader = importlib.machinery.SourceFileLoader("ci_main_status_personal_sites", str(SCRIPT))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        return module
+
+    def test_a_repo_the_profile_lacks_is_a_key_error_in_check_describe_and_green_containing(self):
+        gate = self.load()
+        for call in (lambda: gate.check("coordinator"), lambda: gate.describe("coordinator"), lambda: gate.green_containing("coordinator", "a" * 40)):
+            with self.subTest(call=call):
+                with self.assertRaises(KeyError) as caught:
+                    call()
+                self.assertEqual(caught.exception.args, ("coordinator",))  # the table lookup, not a later read of the journal row
+        self.assertIn("dotfiles", gate.repos())
+
+    def test_contains_does_not_map_the_coordinators_full_name_to_a_table_row_on_personal(self):
+        self.run_script("--tip", "coordinator", "--contains", "a" * 40, CI_MAIN_STATUS_HIDDEN_LOG=str(self.dir / "hidden.jsonl"))
+        row = json.loads((self.dir / "hidden.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((row["verdict"], row["repo"]), ("USAGE", None), row)  # the short name is no table row on personal: no spec, no repo in the log
+        self.run_script("--tip", "cartwmic/coordinator", "--contains", "a" * 40, HOME=str(self.home), CI_MAIN_STATUS_HIDDEN_LOG=str(self.dir / "hidden.jsonl"))
+        row = json.loads((self.dir / "hidden.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((row["verdict"], row["repo"]), ("USAGE", None), row)  # work maps it to the journal row and logs its slug
+        self.run_script("--tip", "cartwmic/coordinator", "--contains", "a" * 40, profile="axon-work-computer", CI_MAIN_STATUS_HIDDEN_LOG=str(self.dir / "hidden.jsonl"))
+        row = json.loads((self.dir / "hidden.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((row["verdict"], row["repo"]), ("USAGE", "cartwmic/coordinator"), row)
+
 
 if __name__ == "__main__":
     unittest.main()
