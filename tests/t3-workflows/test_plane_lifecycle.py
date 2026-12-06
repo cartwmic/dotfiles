@@ -425,10 +425,8 @@ class MergeGateKeys(unittest.TestCase):
     def test_the_key_comes_from_the_payload_the_record_or_the_pr_body_and_any_contradiction_blocks_before_the_merge(self):
         run_harness("gate-keys", r"""
 runScenario(async () => {
-const merges = [];
-T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push(action); return { ok: true }; });
 const PR = 'https://github.com/cartwmic/scratch/pull/9';
-const gate = async (body, payload = {}, rec = {}) => { merges.length = 0; fs.writeFileSync(planeCallsFile, ''); setGh({ pr: { body } }); return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, changeRecord: writeRecord(rec), ...payload })).result; };
+const gate = async (body, payload = {}, rec = {}) => { clearMerges(); fs.writeFileSync(planeCallsFile, ''); setGh({ pr: { body } }); return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, changeRecord: writeRecord(rec), ...payload })).result; };
 const blocked = (out) => (logRows().filter((r) => r.workflow === 'merge-gate' && r.outcome === 'blocked').pop() || {}).detail || '';
 // the cases that merge, and the key each moves to Done
 for (const [what, body, payload, rec, key] of [
@@ -438,7 +436,7 @@ for (const [what, body, payload, rec, key] of [
   ['body key only', 'Plane: work-31\n', {}, { planeItem: null }, 'WORK-31'],
 ]) {
   const out = await gate(body, payload, rec);
-  same([what, out.outcome, merges], [what, 'merged', ['merge']], 'merges');
+  same([what, out.outcome, mergeList()], [what, 'merged', ['merge']], 'merges');
   same(planeCalls(), [`transition|${key}|--state|Done`], `${what}: the item moved to Done`);
 }
 // the cases that block, each before the merge, with the gate status posted as a failure
@@ -454,7 +452,7 @@ for (const [what, body, payload, rec, why] of [
 ]) {
   const posts = ghPosts('status').length;
   const out = await gate(body, payload, rec);
-  same([what, out.merged, merges, planeCalls()], [what, false, [], []], 'nothing merged, nothing moved');
+  same([what, out.merged, mergeList(), planeCalls()], [what, false, [], []], 'nothing merged, nothing moved');
   if (!blocked(out).startsWith(why)) fail(`${what}: expected ${why}, got ${blocked(out)}`);
   const status = ghPosts('status').slice(posts).pop();
   same(status && status.state, 'failure', `${what}: merge-gate/passed is a failure`);
@@ -466,8 +464,6 @@ console.log(JSON.stringify({ ok: true }));
     def test_a_refusal_comments_on_the_item_and_a_merge_comments_the_pr_link_and_a_failed_comment_does_not_change_the_outcome(self):
         run_harness("gate-comments", r"""
 runScenario(async () => {
-const merges = [];
-T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push(action); return { ok: true }; });
 const PR = 'https://github.com/cartwmic/scratch/pull/9';
 const gate = async (rec = {}) => (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, changeRecord: writeRecord(rec) })).result;
 setGh({ pr: { body: 'Plane: WORK-12\n' } });
@@ -486,7 +482,7 @@ setPlaneItem('WORK-12', { state: 'In Progress', group: 'started', comments: [] }
 setGh({ pr: { statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'FAILURE', name: 'ci' }] } });
 const out = await gate();
 same(out.merged, false, 'failing checks block');
-setGh({ pr: { statusCheckRollup: [] } });
+setGh({ pr: { statusCheckRollup: [CLEAN_CI] } });
 // a block before the key is known (payload key only) still names the item when the payload had one
 setGh({ pr: { body: 'Plane: WORK-99\n' } });
 const bad = await gate();

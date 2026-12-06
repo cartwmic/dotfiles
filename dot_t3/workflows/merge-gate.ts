@@ -4,9 +4,11 @@
 // The gate posts one GitHub commit status, context `merge-gate/passed`, `success` or `failure`, so branch protection can require it, and one dual-reviewer summary comment on the PR.
 // There is no second context: GitHub keeps the latest state per context, so a pass after a failure on the same commit overwrites it. `checksAreClean` ignores every `merge-gate/*` context,
 // and the gate waits for the PR's other checks itself (an async poll, not T3's `pullRequests.wait`), so its own failure never blocks its own rerun.
-// TRUST BOUNDARY: a commit status is accepted from any caller that holds the same `gh` token, and `gh_surface.py` allows `gh api -X POST repos/O/R/statuses/<sha>`. So this lock stops the careless bypass, not a deliberate agent.
-// The change record is an unsigned file and can be forged the same way. The measure: the gate logs the id of every status it posts (`status-posted`); any `merge-gate/*` status on the head that is not in that log is
-// logged as `foreign-status` in workflows.jsonl. Closing it needs a `gh_surface.py` row refusing status and check-run writes, and a GitHub App or token only the gate holds (follow-ups).
+// TRUST BOUNDARY: a commit status is accepted from any caller that holds the same `gh` token. An agent's own `gh api` call that writes one is refused by the Bash hook (`status_write_rule` in bash_rules.py, from the STATUS rows of gh_surface.py), on both desktop profiles,
+// so this lock stops the careless and the in-hook bypass, not a deliberate agent that runs `gh` outside the hook. The change record is an unsigned file and can be forged the same way. The measure: the gate logs the id of every status it posts (`status-posted`); any
+// `merge-gate/*` status on the head that is not in that log is logged as `foreign-status` in workflows.jsonl. Closing it fully needs a GitHub App or a token only the gate holds (a follow-up).
+// The merge is one `gh api PUT repos/O/R/pulls/N/merge` pinned to the head the record covers (`sha=`), so a push since the pass is refused by GitHub itself. "Base branch was modified" (another PR landed first) is retried; the answer is classified by GitHub's own message text
+// over stdout and stderr, and an HTTP 200 with `merged: true` is trusted. A failure that leaves the PR merged anyway (a timeout) is found by re-reading the PR.
 // `agent-check intent` (MERGE_GATE_AGENT_CHECK_BIN overrides the binary) compares the PR's changed files with the owner's intent before the owner is asked. Only its refusal stops the merge ("intent-blocked").
 // MERGE_GATE_VOUCH_BIN and MERGE_GATE_COMMENT_SYNC_BIN override `vouch` and `comment-sync`. MERGE_GATE_POLL_MS, MERGE_GATE_SETTLE_MS and MERGE_GATE_WAIT_MS set the poll interval, how long an empty check list counts as pending, and the longest wait.
 // Plane (workflow_clients/plane-lifecycle.ts): the gate needs one Plane key. It comes from the payload `planeItem`, the change record's `planeItem`, or the PR body's `Plane: PROJ-N` line; they must be valid and agree, and a body that says another key or `none` blocks
@@ -51,9 +53,11 @@ export function checksPending(rollup: unknown): boolean {
   return rollup.filter((c) => !isGateCheck(c)).some((c: Record<string, unknown>) => !c || typeof c !== "object" || isPending(c));
 }
 
+/** Fails closed: an unreadable rollup, or one with no check but the gate's own, is not clean. A repo with no CI cannot pass the gate by having nothing to run. */
 export function checksAreClean(rollup: unknown): { ok: boolean; detail: string } {
-  if (!Array.isArray(rollup)) return { ok: true, detail: "no-checks" };
+  if (!Array.isArray(rollup)) return { ok: false, detail: "check list unreadable" };
   const others = rollup.filter((c) => !isGateCheck(c));
+  if (others.length === 0) return { ok: false, detail: "no-checks" };
   const bad = others.filter((c: Record<string, unknown>) => {
     if (!c || typeof c !== "object") return true;
     // GitHub StatusContext uses `state` (SUCCESS | FAILURE | ERROR | PENDING | EXPECTED)
@@ -177,8 +181,8 @@ async function postGateStatus(prUrl: string, state: "success" | "failure", descr
   return { posted: true, detail: "posted", head: now.head };
 }
 
-/** Waits for every check except the gate's own to finish. An empty list counts as pending for the settle window, because CI registers a moment after a push. */
-async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed" | "timeout" | "error"; detail: string }> {
+/** Waits for every check except the gate's own to finish. An empty list counts as pending for the settle window, because CI registers a moment after a push; still empty after it, the state is `no-checks`, which the caller blocks on. An unreadable list is a failed read. */
+async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed" | "timeout" | "error" | "no-checks"; detail: string }> {
   const poll = envMs("MERGE_GATE_POLL_MS", 30_000);
   const settle = envMs("MERGE_GATE_SETTLE_MS", 60_000);
   const max = envMs("MERGE_GATE_WAIT_MS", 30 * 60_000);
@@ -192,13 +196,14 @@ async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed"
     } catch {
       parsed = null;
     }
-    if (!parsed) {
-      if (++failures >= 3) return { state: "error", detail: "gh pr view failed 3 times" };
+    if (!parsed || (parsed.state === "OPEN" && !Array.isArray(parsed.statusCheckRollup))) {
+      if (++failures >= 3) return { state: "error", detail: parsed ? "check list unreadable 3 times" : "gh pr view failed 3 times" };
     } else {
       failures = 0;
       if (parsed.state !== "OPEN") return { state: "closed", detail: `state=${parsed.state}` };
-      const others = Array.isArray(parsed.statusCheckRollup) ? parsed.statusCheckRollup.filter((c: unknown) => !isGateCheck(c)) : [];
+      const others = parsed.statusCheckRollup.filter((c: unknown) => !isGateCheck(c));
       const settling = others.length === 0 && Date.now() - t0 < settle;
+      if (others.length === 0 && !settling) return { state: "no-checks", detail: "no-checks" };
       if (!checksPending(parsed.statusCheckRollup) && !settling) return { state: "ready", detail: `${others.length} check(s)` };
     }
     if (Date.now() - t0 >= max) return { state: "timeout", detail: "checks did not finish" };
@@ -208,6 +213,45 @@ async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed"
 
 function logPlaneDone(payload: { prUrl: string }, bar: string, item: string, res: { ok: boolean; detail: string }, outcome: string, t0: number): void {
   appendWorkflowLog({ action: "plane-done", prUrl: payload.prUrl, bar, outcome, detail: res.ok ? item : `${item}: ${res.detail}`, duration_ms: Date.now() - t0 });
+}
+
+/** What GitHub's merge endpoint said, read from its text (stdout holds the JSON body, stderr the `gh:` line with the HTTP code): a merged PR, a base that moved (retry), a head that moved, or any other refusal. */
+export function classifyMerge(res: { code: number | null; stdout: string; stderr: string }): { kind: "merged" | "base-moved" | "head-moved" | "failed"; detail: string } {
+  const text = `${res.stdout}\n${res.stderr}`;
+  if (res.code === 0) {
+    try {
+      if (JSON.parse(res.stdout)?.merged === true) return { kind: "merged", detail: "merged" };
+    } catch {
+      // not JSON: fall through to the text
+    }
+  }
+  if (/base branch was modified/i.test(text)) return { kind: "base-moved", detail: "base branch was modified" };
+  if (/head branch was modified/i.test(text)) return { kind: "head-moved", detail: "head branch was modified" };
+  const said = text.replace(/\s+/g, " ").trim().slice(0, 200);
+  return { kind: "failed", detail: res.code === 0 ? `merge not confirmed: ${said}` : `merge refused: ${said || `exit ${res.code}`}` };
+}
+
+/** Merges the PR in one call, pinned to `head` so GitHub refuses it if the head moved, and retries "Base branch was modified" (another PR landed first) a few times. A call that fails in a way that may still have merged is checked by reading the PR. */
+async function mergePr(prUrl: string, method: string, head: string): Promise<{ ok: boolean; kind: string; detail: string }> {
+  const pr = parsePr(prUrl);
+  if (!pr) return { ok: false, kind: "failed", detail: "pr url not understood" };
+  const attempts = Math.max(1, Math.floor(envMs("MERGE_GATE_MERGE_ATTEMPTS", 4)));
+  const pause = envMs("MERGE_GATE_MERGE_RETRY_MS", 5_000);
+  let last: { kind: string; detail: string } = { kind: "failed", detail: "no attempt" };
+  for (let i = 1; i <= attempts; i++) {
+    const res = await runCommand("gh", ["api", "-X", "PUT", `repos/${pr.owner}/${pr.repo}/pulls/${pr.number}/merge`, "-f", `merge_method=${method}`, "-f", `sha=${head}`], { timeout: 60_000 });
+    const got = classifyMerge(res);
+    if (got.kind === "merged") return { ok: true, kind: "merged", detail: i > 1 ? `merged on attempt ${i}` : "merged" };
+    last = got;
+    if (res.code === null) {
+      // timed out or could not run: the merge may have happened
+      const now = await readHead(prUrl);
+      if (now.ok && now.state === "MERGED") return { ok: true, kind: "merged", detail: "merged (confirmed by reading the PR)" };
+    }
+    if (got.kind !== "base-moved") break;
+    if (i < attempts) await sleep(pause);
+  }
+  return { ok: false, kind: last.kind, detail: last.detail };
 }
 
 function reviewComment(rec: Record<string, any>, prUrl: string): string {
@@ -350,6 +394,9 @@ workflow(
         return yield* Effect.promise(() => waitForChecks(payload.prUrl));
       }),
     );
+    if (waited.state === "no-checks") {
+      return yield* blockWith("no-checks", "the PR reports no checks other than the gate's own, so there is nothing to wait for");
+    }
     if (waited.state !== "ready") {
       const timedOut = waited.state === "timeout";
       yield* step(
@@ -631,14 +678,20 @@ workflow(
 
     const merged = yield* step(
       "merge-pr",
-      { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+      { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, kind: Schema.String }) },
       Effect.gen(function* () {
         // The head is read again right before the merge: a push since the pass would otherwise merge code nobody reviewed.
         const now = yield* Effect.promise(() => readHead(payload.prUrl));
         if (!now.ok || now.head.toLowerCase() !== String(record.head).toLowerCase()) {
-          return { ok: false, detail: "head moved after the pass" };
+          return { ok: false, detail: "head moved after the pass", kind: "head-moved" };
         }
-        yield* pullRequests.act(prRef, "merge", { mergeMethod: method });
+        // A replayed step finds the PR already merged on this head: that is the answer, not a second merge.
+        if (now.state === "MERGED") {
+          appendWorkflowLog({ action: "merge-gate", prUrl: payload.prUrl, bar, outcome: "merged", detail: "already merged on this head" });
+          return { ok: true, detail: "merged", kind: "merged" };
+        }
+        const done = yield* Effect.promise(() => mergePr(payload.prUrl, method, String(record.head)));
+        if (!done.ok) return { ok: false, detail: done.detail, kind: done.kind };
         appendWorkflowLog({
           action: "merge-gate",
           prUrl: payload.prUrl,
@@ -646,11 +699,11 @@ workflow(
           outcome: "merged",
           detail: prInfo.detail,
         });
-        return { ok: true, detail: "merged" };
+        return { ok: true, detail: "merged", kind: "merged" };
       }),
     );
     if (!merged.ok) {
-      return yield* blockWith("head-moved", merged.detail);
+      return yield* blockWith(merged.kind === "head-moved" ? "head-moved" : "merge-failed", merged.detail);
     }
 
     // After the merge, in steps of their own so a replay never merges twice and never moves the item twice. Moving the item to Done is retried once; a second failure is returned, never silent.

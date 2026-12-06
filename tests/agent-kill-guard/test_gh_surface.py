@@ -186,7 +186,7 @@ ROWS = [
     ("O16", "gh api repos/o/r/statuses/0123abc", "", gs.ALLOW),
     ("O17", "gh api repos/o/r/commits/0123abc/status --jq .state", "", gs.ALLOW),
     ("O18", "gh api -X GET repos/o/r/statuses/0123abc -f per_page=1", "", gs.ALLOW),
-    ("O19", "gh api -X POST repos/o/r/check-runs -f name=x", "", gs.ALLOW),  # not claimed: check-run writes stay open (merge-gate.ts header says so)
+    ("O19", "gh api -X POST repos/o/r/check-runs -f name=x", "", gs.ALLOW),  # not claimed: check-run writes stay open (a follow-up, not part of this rule)
     # what gh may do that the table cannot read
     ("U1", "gh -x pr merge 5", UNLISTED, gs.REFUSE),
     ("U2", "gh pr -t T edit 5", UNLISTED, gs.REFUSE),
