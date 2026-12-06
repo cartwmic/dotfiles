@@ -155,7 +155,6 @@ if (sc.seedStaleVerdicts) {
 }
 const payload = { name: sc.name, file, project: '/p', bar: 'shared', verdictScript: sc.verdictScript, ...sc.payload };
 if (payload.contextPaths) payload.contextPaths = payload.contextPaths.split('{ROOT}').join(root);
-(async () => {
 const result = await run(wf.body(payload));
 const sends = fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
 const rows = fs.readFileSync(path.join(root, 'state', 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
@@ -165,7 +164,6 @@ const verify = require('node:child_process').spawnSync(sc.vouchBin, ['verify', f
 const ctxDir = path.join(dir, 'vouch-out', 'context');
 const context = fs.existsSync(ctxDir) ? Object.fromEntries(fs.readdirSync(ctxDir).map((n) => [n, fs.readFileSync(path.join(ctxDir, n), 'utf8').split(root).join('<ROOT>')])) : {};
 console.log(JSON.stringify({ payloadSchema: wf.opts.payload, diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, sends, finalVerify: verify.status, finalSha: sha(file) }));
-})().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
 """
 
 
