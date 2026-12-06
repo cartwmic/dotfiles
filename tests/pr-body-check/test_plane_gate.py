@@ -483,6 +483,16 @@ class BreakGlassDecisionChecked(BreakGlass):
         self.assertEqual(self.lines("ledger"), ["show decision 4711 --json"])
 
 
+    def test_with_nothing_set_the_state_dir_that_holds_a_ledger_is_used_work_dir_too(self):
+        d = self.home / ".local/share/coordinator-work/pane-bin"
+        d.mkdir(parents=True)
+        shutil.copy(self.bin / "ledger", d / "ledger")
+        (d / "ledger").chmod(0o755)
+        self.ledger_env = {"LEDGER_BIN": ""}
+        self.assertEqual(self.declare_in_record().returncode, 0)
+        self.assertEqual(self.lines("ledger"), ["show decision 4711 --json"])
+
+
 class BreakGlassFlag(BreakGlass):
     """At create time there is no PR and no record: `--plane-break-glass '#<id> <reason>'` (from `pr-open --break-glass`) says it."""
 

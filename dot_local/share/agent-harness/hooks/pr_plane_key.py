@@ -14,7 +14,7 @@ scripts/intent-review-check.ts) is accepted in place of a Plane line, and is log
 record (found with `pr-record path REPO#N`) in every form that names a PR; never the description, because the coordinator's bookkeeping rule refuses that line there. At create time there is
 no PR and no record, so `--plane-break-glass '#<id> <reason>'` (`pr-open --break-glass` passes it) says it
 instead. The gate checks that the line is well formed and that the decision exists: a read-only `ledger show decision N --json` (the ledger CLI is found the way ci-main-status finds it:
-LEDGER_BIN, else $COORDINATOR_STATE_DIR/pane-bin/ledger, else `ledger` on PATH, else the personal default). A decision the ledger does not have, a ledger that cannot run or answers with
+LEDGER_BIN, else $COORDINATOR_STATE_DIR/pane-bin/ledger, else `ledger` on PATH, else the state dir that holds one: coordinator, then coordinator-work). A decision the ledger does not have, a ledger that cannot run or answers with
 anything but that decision, and a timeout are all a refusal: the gate fails closed. The review check does not run on personal merges (the coordinator's merge script runs it for the
 coordinator repo only), so this lookup is the only check of the id there. A line with a key (good or bad) next to it is not rescued: the key is checked or refused as above.
 
@@ -186,12 +186,18 @@ def record_text(args):
 
 
 def ledger_bin():
-    """The ledger CLI, found as ci-main-status finds it: LEDGER_BIN, else COORDINATOR_STATE_DIR's pane-bin/ledger, else `ledger` on PATH, else the personal default."""
+    """The ledger CLI, found as ci-main-status finds it: LEDGER_BIN, else COORDINATOR_STATE_DIR's pane-bin/ledger, else `ledger` on PATH, else the personal or work state dir that holds one."""
     if os.environ.get("LEDGER_BIN"):
         return os.environ["LEDGER_BIN"]
     if os.environ.get("COORDINATOR_STATE_DIR"):
         return str(Path(os.environ["COORDINATOR_STATE_DIR"]) / "pane-bin/ledger")
-    return shutil.which("ledger") or str(Path.home() / ".local/share/coordinator/pane-bin/ledger")
+    if shutil.which("ledger"):
+        return "ledger"
+    for name in ("coordinator", "coordinator-work"):  # the personal state dir, then the work Mac's (review-intent probes the same two)
+        candidate = Path.home() / ".local/share" / name / "pane-bin/ledger"
+        if os.access(candidate, os.X_OK):
+            return str(candidate)
+    return "ledger"  # not found: running it fails, and the gate refuses
 
 
 def decision_exists(number):
