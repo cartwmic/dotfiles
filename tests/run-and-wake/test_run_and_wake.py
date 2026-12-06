@@ -453,6 +453,63 @@ class RunAndWake(unittest.TestCase):
         self.assertReplay(records, "start", "end", "wake")
         self.assertEqual(records[1]["exit"], 0, "the job ran to its end after the launcher's group was killed")
 
+    # --- a job outlives an idle T3 session: T3 (0.1.15 on) kills every process whose environment holds the agent CLI marker, or that is still a child of the CLI ---
+    MARKER = "T3CODE_CLAUDE_CLI"
+
+    def proc_environ(self, pid):
+        return [entry.split("=", 1)[0] for entry in Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0") if entry]
+
+    def proc_stat(self, pid):
+        """(ppid, sid) from /proc/<pid>/stat, read past the command name, which may hold spaces and brackets."""
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[1]), int(fields[3])
+
+    def ancestors(self, pid):
+        chain = []
+        while pid > 1:
+            pid = self.proc_stat(pid)[0]
+            chain.append(pid)
+        return chain
+
+    def started_from_an_agent_session(self, env):
+        """Launch a held job from a caller whose environment holds the agent marker, as in a T3 session; returns (job, the job's pid, the watcher's pid, what the job saw)."""
+        cmd, release = self.held_job()
+        self.addCleanup(release.write_text, "")
+        result = self.launch("--", "sh", "-c", f'printf %s "${{{self.MARKER}-unset}}:$T3CODE_THREAD_ID" > {self.root}/seen; ' + cmd[2], env={**env, self.MARKER: "agent-uuid"})
+        job = self.job_id(result)
+        until(lambda: (self.root / "seen").exists(), "the job writing seen")
+        start = json.loads(next(line for line in self.log.read_text().splitlines() if job in line))
+        return job, start["pid"], start["watcher"], (self.root / "seen").read_text()
+
+    def check_no_marker(self, env):
+        job, job_pid, watcher, seen = self.started_from_an_agent_session(env)
+        self.assertEqual(seen, f"unset:{THREAD}", "the job lacks the marker and keeps every other variable")
+        for who, pid in (("job", job_pid), ("watcher", watcher)):
+            self.assertNotIn(self.MARKER, self.proc_environ(pid), f"the {who} was started with the marker, so T3 would kill it: /proc/{pid}/environ is what T3 reads")
+
+    def check_not_the_callers_child(self, env):
+        job, job_pid, watcher, _ = self.started_from_an_agent_session(env)
+        for who, pid in (("job", job_pid), ("watcher", watcher)):
+            self.assertNotIn(os.getpid(), self.ancestors(pid), f"the {who} is still a descendant of the caller (the agent's CLI), which T3 also kills")
+        self.assertEqual(self.proc_stat(watcher)[1], watcher, "the watcher leads its own session")
+        self.assertNotEqual(self.proc_stat(job_pid)[1], self.proc_stat(os.getpid())[1])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc, as T3 does")
+    def test_the_job_and_watcher_carry_no_agent_marker(self):
+        self.check_no_marker({})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc, as T3 does")
+    def test_the_job_and_watcher_carry_no_agent_marker_inside_a_systemd_scope(self):
+        self.check_no_marker(self.scope_env())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc, as T3 does")
+    def test_the_job_and_watcher_are_not_the_callers_descendants(self):
+        self.check_not_the_callers_child({})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc, as T3 does")
+    def test_the_job_and_watcher_are_not_the_callers_descendants_inside_a_systemd_scope(self):
+        self.check_not_the_callers_child(self.scope_env())
+
     # --- seeded faults ---
     NO_TARGET = {"T3CODE_THREAD_ID": ""}
 

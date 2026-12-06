@@ -16,6 +16,8 @@ Contract (docs/run-and-wake.md):
   Without systemd-run (macOS, the work Mac) or without a user manager, nothing changes: fork and setsid only.
   The scope joins T3's agents slice (app-t3code-agents.slice) when that slice has a memory limit, so a job shares the memory budget
   and CPU weight of the agents instead of escaping them; otherwise it gets T3's own limit formula on the scope itself.
+- The launcher removes T3CODE_CLAUDE_CLI from its environment (only that variable) and, when it was set, re-runs itself once so /proc/<pid>/environ is clean too, and a go-between forks the
+  watcher and exits, so neither the watcher nor the job carries the marker or is a lasting child of the caller. T3 (0.1.15 on) kills both kinds when it releases an idle session (docs/run-and-wake.md).
 - The watcher forwards SIGTERM, SIGHUP and SIGINT to the job and keeps watching, so a stop that signals the whole group
   still ends in an `end` record (with the job's signal) and a wake.
 - When CMD exits (any status), at most one wake is attempted: one `t3 thread send <thread> -` with the result line on stdin, to the T3 Code thread
@@ -92,6 +94,10 @@ STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.
 LOG = os.path.join(STATE, "log.jsonl")
 TOKEN_FILE = os.path.expanduser("~/.config/agent-harness/op-service-token")
 SCOPED = "--scoped"  # internal first argument: the launcher re-ran itself inside its own systemd scope; the job id follows
+CLEAN = "--clean"  # internal first argument: the launcher re-ran itself with the agent marker removed (no scope); the job id follows
+# T3 (0.1.15 on) ends an idle Claude session by killing every process started since the session's CLI whose environment holds this variable,
+# and every process still linked to the CLI by parent. A job and its watcher must carry neither, or they die about two minutes after the turn ends.
+AGENT_MARKER = "T3CODE_CLAUDE_CLI"
 # --expand-environment=no: systemd-run expands $VAR in the command's arguments, and since 258 not in --scope mode, so ask for the same on every version (254+; older ones fail the probe and keep the plain path).
 # OOMPolicy=continue: an OOM kill takes the job, not the watcher that must record it.
 SCOPE_ARGS = ["--user", "--scope", "--quiet", "--collect", "--expand-environment=no", "--property=OOMPolicy=continue"]
@@ -919,13 +925,15 @@ def main(argv):
             return 2
         return wait_for(argv[1])
     scoped = argv[:1] == [SCOPED] and len(argv) > 2
-    if scoped:
+    cleaned = argv[:1] == [CLEAN] and len(argv) > 2
+    if scoped or cleaned:
         job, argv = argv[1], argv[2:]
     if not argv or argv[0].startswith("-"):
         print(__doc__.strip(), file=sys.stderr)
         return 2
     os.makedirs(os.path.join(STATE, "jobs"), exist_ok=True)
-    if not scoped:
+    if not (scoped or cleaned):
+        had_marker = os.environ.pop(AGENT_MARKER, None) is not None  # unsetenv: every exec below, and everything it starts, is without it
         sweep_quietly()  # the jobs a restart or a killed watcher left without an end get one, and their owners their wake
         job = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(3)
         run = scope_runner()
@@ -935,14 +943,26 @@ def main(argv):
                                sys.executable, os.path.abspath(__file__), SCOPED, job, *argv])
             except OSError:
                 pass  # no scope after all: run in the caller's cgroup, as before
+        if had_marker:
+            # /proc/<pid>/environ keeps the environment of the last exec, so a fork alone would leave the marker on the watcher: exec once more, now without it.
+            try:
+                os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), CLEAN, job, *argv])
+            except OSError:
+                pass  # the job still runs without the marker (job_env reads os.environ); only the watcher's own /proc entry keeps it
     scope = f"{NAME}-{job}.scope" if scoped else None
     slice_ = own_slice() if scoped else None
     output = os.path.join(STATE, "jobs", job + ".log")
     thread = caller()
     read, report = os.pipe()
-    if os.fork() == 0:  # the watcher: its own session, so killing the launcher's process group leaves it alone
+    middle = os.fork()
+    if middle == 0:  # a go-between that only starts the watcher and leaves, so the watcher is never a lasting child of the caller's process tree
+        go_between = os.getpid()
+        if os.fork() != 0:
+            os._exit(0)
         os.close(read)
-        os.setsid()
+        while os.getppid() == go_between:  # wait to be handed to init (or the nearest subreaper): until then the watcher is still a descendant of the caller
+            time.sleep(0.001)
+        os.setsid()  # its own session, so killing the launcher's process group leaves it alone
         null = os.open(os.devnull, os.O_RDWR)
         logfd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
         os.dup2(null, 0)
@@ -956,6 +976,7 @@ def main(argv):
         finally:
             os._exit(0)
     os.close(report)
+    os.waitpid(middle, 0)  # the go-between is gone at once; the watcher is not ours any more
     with os.fdopen(read) as pipe:
         started = pipe.read()
     if started.startswith("pid "):
