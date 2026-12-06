@@ -40,6 +40,15 @@ process.env.XDG_STATE_HOME = path.join(root, 'state'); process.env.HOME = path.j
 process.env.VOUCH_LOG = path.join(root, 'state', 'vouch.jsonl'); process.env.VOUCH_BIN = sc.vouchBin;
 process.env.SEAT_MODELS_PATH = sc.seatModels;
 fs.mkdirSync(process.env.HOME, { recursive: true });
+// `t3 thread send <id> -` as the run-end notice calls it: a recorder (ASK_OWNER_T3_BIN), so no run ever messages a real thread. It appends { args, stdin } to t3-sends.jsonl and exits 0 (or 1 when sc.sendFails).
+const t3SendLog = path.join(root, 't3-sends.jsonl');
+fs.mkdirSync(path.join(root, 't3-bin'), { recursive: true });
+fs.writeFileSync(path.join(root, 't3-bin', 't3'), `#!${process.execPath}
+const fs = require('fs'); let inp = '';
+process.stdin.on('data', (d) => { inp += d; }).on('end', () => { fs.appendFileSync(${JSON.stringify(t3SendLog)}, JSON.stringify({ args: process.argv.slice(2), stdin: inp }) + '\\n'); process.exit(${sc.sendFails ? 1 : 0}); });
+`, { mode: 0o755 });
+process.env.ASK_OWNER_T3_BIN = path.join(root, 't3-bin', 't3');
+if (sc.noThread) delete process.env.AGENT_COORDINATOR_THREAD_ID; else process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
 
 const mkYieldable = (thunk) => ({ _kind: 'yieldable', [Symbol.iterator]: function* () { return yield thunk; } });
 const allCalls = []; const agentCalls = []; const stepNames = []; const diffs = {};
@@ -48,15 +57,26 @@ const Effect = {
   // a real Effect can be yielded from another generator (`yield* readEffect(r)`); so can this one
   gen: (genFn) => { const eff = { _kind: 'effect', genFn, args: [], [Symbol.iterator]: function* () { return yield () => run(eff); } }; return eff; },
   all: (effects, opts) => { allCalls.push({ n: effects.length, concurrency: opts && opts.concurrency }); return mkYieldable(() => effects.map((e) => run(e))); },
+  // a promise-returning thunk is a yielded step the driver awaits (the run-end notice runs `t3 thread send` this way)
+  promise: (thunk) => mkYieldable(() => thunk()),
 };
 if (sc.noAll) delete Effect.all;
 const Schema = { Struct: (x) => x, String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => x, optionalKey: (x) => x };
 const Option = { some: (value) => ({ _tag: 'Some', value }), none: () => ({ _tag: 'None' }) };
+// Synchronous until a yielded value is a promise; then it returns a promise that carries on from there, as T3's event loop does for an awaited command.
+function drive(it, first) {
+  let next = first();
+  while (!next.done) {
+    const y = next.value; const value = typeof y === 'function' ? y() : y;
+    if (value && typeof value.then === 'function') return value.then((v) => drive(it, () => it.next(v)));
+    next = it.next(value);
+  }
+  return next.value;
+}
 function run(eff) {
   if (!eff || eff._kind !== 'effect') throw new Error(`Expected Effect object, got ${typeof eff}`);
-  const it = eff.genFn(...eff.args); let next = it.next();
-  while (!next.done) { const y = next.value; next = it.next(typeof y === 'function' ? y() : y); }
-  return next.value;
+  const it = eff.genFn(...eff.args);
+  return drive(it, () => it.next());
 }
 const registered = [];
 const sha = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
@@ -130,14 +150,17 @@ if (sc.seedStaleVerdicts) {
 }
 const payload = { name: sc.name, file, project: '/p', bar: 'shared', verdictScript: sc.verdictScript, ...sc.payload };
 if (payload.contextPaths) payload.contextPaths = payload.contextPaths.split('{ROOT}').join(root);
-const result = run(wf.body(payload));
+(async () => {
+const result = await run(wf.body(payload));
+const sends = fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
 const rows = fs.readFileSync(path.join(root, 'state', 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 const recPath = path.join(dir, '.vouch', 'records.jsonl');
 const records = fs.existsSync(recPath) ? fs.readFileSync(recPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
 const verify = require('node:child_process').spawnSync(sc.vouchBin, ['verify', file], { encoding: 'utf8' });
 const ctxDir = path.join(dir, 'vouch-out', 'context');
 const context = fs.existsSync(ctxDir) ? Object.fromEntries(fs.readdirSync(ctxDir).map((n) => [n, fs.readFileSync(path.join(ctxDir, n), 'utf8').split(root).join('<ROOT>')])) : {};
-console.log(JSON.stringify({ payloadSchema: wf.opts.payload, diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, finalVerify: verify.status, finalSha: sha(file) }));
+console.log(JSON.stringify({ payloadSchema: wf.opts.payload, diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, sends, finalVerify: verify.status, finalSha: sha(file) }));
+})().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
 """
 
 
@@ -329,7 +352,7 @@ class VouchWorkflow(unittest.TestCase):
         for name in out["stepNames"]:
             if "-r" in name:
                 continue
-            self.assertIn(name, ("mark-run-start", "vouch-start"), name)
+            self.assertIn(name, ("mark-run-start", "resolve-thread", "vouch-start", "notify-run-end"), name)
         self.assertIn("record-r1", out["stepNames"])
         self.assertIn("record-r2", out["stepNames"])
         self.assertIn("mark-r2-recall-start", out["stepNames"])
@@ -676,6 +699,32 @@ class VouchFast(unittest.TestCase):
         out = run_scenario(scenario("f15", {"contextPaths": "~/evidence.md"}, ctxFiles={"home/evidence.md": "proof\n"}))
         self.assertEqual(out["context"]["01-evidence.md"], "proof\n")
         self.assertNotIn("NOT FOUND", out["context"]["MANIFEST.md"])
+
+    def test_the_end_of_a_run_is_told_to_the_coordinator_thread_once_and_a_lost_notice_changes_nothing(self):
+        out = run_scenario(scenario("n1"))
+        end = [x for x in out["sends"] if x["stdin"].startswith("[vouch · n1] ended: passed")]
+        self.assertEqual(len(end), 1)
+        self.assertEqual(end[0]["args"], ["thread", "send", "coord-thread", "-"])  # message on stdin, never in argv
+        self.assertEqual(out["result"]["outcome"], "passed")
+        # the rows keep the schema every reader of workflows.jsonl depends on
+        for r in out["rows"]:
+            self.assertTrue(r["utc"] and r["stage"] and r["outcome"], r)
+        self.assertIn("run-end-notified", [r["outcome"] for r in out["rows"] if r["stage"] == "ask-owner"])
+        # a refusal ends the run too, and is told
+        refused = run_scenario(scenario("n2", {"writer": "vouch-reader-x"}))
+        self.assertEqual(refused["result"]["outcome"], "refused-writer-is-reader")
+        self.assertEqual(len([x for x in refused["sends"] if "ended: refused-writer-is-reader" in x["stdin"]]), 1)
+        # a send that fails is logged as notify-failed and the outcome stays as the run earned it
+        lost = run_scenario(scenario("n3", sendFails=True))
+        self.assertEqual((lost["result"]["outcome"], lost["result"]["passed"]), ("passed", True))
+        self.assertIn("notify-failed", [r["outcome"] for r in lost["rows"] if r["stage"] == "ask-owner"])
+        # no thread id: the run still goes on, the notice is logged as skipped and nothing is sent
+        none = run_scenario(scenario("n4", noThread=True))
+        self.assertEqual((none["result"]["outcome"], none["sends"]), ("passed", []))
+        self.assertIn("notify-skipped", [r["outcome"] for r in none["rows"] if r["stage"] == "ask-owner"])
+        # the payload's own thread id wins over the environment
+        own = run_scenario(scenario("n5", {"notifyThreadId": "payload-thread"}))
+        self.assertEqual(own["sends"][0]["args"][2], "payload-thread")
 
     def test_the_departure_from_checks_md_is_written_down_and_checks_md_itself_is_untouched(self):
         self.assertIn("DEVIATION from references/checks.md", WF.read_text(encoding="utf-8"))

@@ -27,14 +27,13 @@ import * as crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { SeatModel, SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { appendWorkflowRow, makeAskOwner } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step, agent } = T3;
-
-const LOG_PATH = path.join(
-  process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"),
-  "agent-ops",
-  "workflows.jsonl",
-);
+// The one way this workflow reaches the Coordinator thread and writes workflows.jsonl (workflow_clients/ask-owner.ts). It asks nobody today; a bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
+const { notifyRunEnd, resolveThread } = makeAskOwner(T3, { Effect, Schema, runCommand }, { workflow: "vouch" });
 
 const LEVEL_CHECKS: Record<string, string[]> = {
   "sign-off": ["recall", "precision", "facts"],
@@ -139,12 +138,11 @@ function defaultVerdictScript(): string {
 }
 
 function appendLog(runName: string, stage: string, outcome: string, durationMs?: number, extra?: Record<string, unknown>): void {
-  fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
-  const row: Record<string, unknown> = { utc: new Date().toISOString(), workflow: "vouch", run: runName, stage, outcome };
+  const row: Record<string, unknown> = { workflow: "vouch", run: runName, stage, outcome };
   if (typeof durationMs === "number") {
     row.duration_ms = Math.max(0, Math.round(durationMs));
   }
-  fs.appendFileSync(LOG_PATH, JSON.stringify({ ...row, ...(extra || {}) }) + "\n", "utf8");
+  appendWorkflowRow({ ...row, ...(extra || {}) });
 }
 
 function slugify(name: string): string {
@@ -195,6 +193,7 @@ workflow(
       project: Schema.String,
       projectPath: Schema.optionalKey(Schema.String),
       bar: Schema.Literals(["personal", "shared"]),
+      notifyThreadId: Schema.optionalKey(Schema.String),
       level: Schema.optionalKey(Schema.Literals(["sign-off", "answer"])),
       maxRounds: Schema.optionalKey(Schema.Number),
       outDir: Schema.optionalKey(Schema.String),
@@ -223,6 +222,7 @@ workflow(
     project: string;
     projectPath?: string;
     bar: "personal" | "shared";
+    notifyThreadId?: string;
     level?: "sign-off" | "answer";
     maxRounds?: number;
     outDir?: string;
@@ -249,6 +249,12 @@ workflow(
     const contextBlock = payload.contextPaths?.trim() ? `\nContext and evidence to open yourself (one path per line):\n${payload.contextPaths.trim()}\n` : "";
     const instructionBlock = payload.instructions?.trim() ? `\nWhat the owner asked for, and what the file must do:\n${payload.instructions.trim()}\n` : "";
     const runStart = yield* markStageStart("mark-run-start");
+
+    // The Coordinator thread is told how the run ended. With no thread id the run still goes on (a sign-off is not held up by a missing notice): the notice is logged `notify-skipped`.
+    const owner: OwnerCtx = { run: payload.name, threadId: "", threadSource: "none" };
+    const thread = yield* resolveThread(payload.notifyThreadId);
+    owner.threadId = thread.threadId;
+    owner.threadSource = thread.source;
 
     // 1. Refuse what cannot be vouched, then record the file's bytes (code, never an agent).
     // The seat models are read here, in the same journaled step; a missing or invalid seats/models.json refuses the run before anything is recorded.
@@ -291,6 +297,7 @@ workflow(
       }),
     );
     if (!start.ok) {
+      yield* notifyRunEnd(owner, { outcome: start.outcome, summary: `${base}: ${start.detail}` });
       return { name: payload.name, file, outcome: start.outcome, passed: false, rounds: 0, verifyExit: -1, summary: start.detail };
     }
     const seats = JSON.parse(start.seatsJson) as SeatModels;
@@ -678,7 +685,7 @@ workflow(
         return { ok: true };
       }),
     );
-    return {
+    const result = {
       name: payload.name,
       file,
       outcome: passed ? "passed" : outcome === "passed" ? "verify-not-zero" : outcome,
@@ -687,5 +694,7 @@ workflow(
       verifyExit: finalVerify,
       summary: passed ? `vouch verify passed at level ${level} in ${rounds} round(s)` : lastNote.slice(0, 300),
     };
+    yield* notifyRunEnd(owner, { outcome: result.outcome, summary: `${base}: ${result.summary}` });
+    return result;
   }),
 );
