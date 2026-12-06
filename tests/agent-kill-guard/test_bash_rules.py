@@ -520,6 +520,18 @@ class Merge(unittest.TestCase):
         self.assertIn("ci-main-status --merge-gate", bare)
         self.assertNotIn("merge-pr.sh", bare)
 
+    def test_the_other_pr_refusals_drop_the_coordinator_text_on_personal_and_keep_it_on_work(self):
+        wrong_check = "ci-main-status --merge-gate acme/app && pr-body-check acme/app 5 && gh pr merge 6 -R acme/app"
+        wrong_gate = "ci-main-status --merge-gate acme/app --pr 5 && pr-body-check acme/app 6 && gh pr merge 6 -R acme/app"
+        for text in (wrong_check, wrong_gate):
+            with self.subTest(text=text):
+                personal = check(text, profile="personal") or ""
+                work = check(text, profile="axon-work-computer") or ""
+                self.assertIn("ci-main-status --merge-gate", personal)
+                for gone in ("merge-pr.sh", "git/coordinator", "ledger", "--owner-approved", "For cartwmic/coordinator"):
+                    self.assertNotIn(gone, personal)
+                self.assertIn("merge-pr.sh", work)
+
     def test_the_gated_paths_are_not_gh_commands_the_hook_sees(self):
         for text in ["~/git/coordinator/scripts/merge-pr.sh 440",
                      "COORDINATOR_STATE_DIR=$HOME/.local/share/coordinator node --experimental-strip-types ~/git/coordinator/src/playbook/cli.ts retire fab9b713 --pr",
