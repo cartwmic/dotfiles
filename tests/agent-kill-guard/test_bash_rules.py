@@ -1466,6 +1466,22 @@ class Heavy(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsNone(check(text, container=True))
 
+    SUITE_RECEIPT = [
+        "run-and-wake -- suite-receipt run --suite tests/x -- kgate -- python3 -m unittest discover -s tests/x",
+        "SUITE_RECEIPT_RUN=my-run run-and-wake -- suite-receipt run --suite tests/x -- kgate -- python3 -m unittest discover -s tests/x",
+        "run-and-wake -- suite-receipt run --run my-run --suite tests/x -- kgate --cpu 4 -- python3 -m unittest discover -s tests/x",
+        "suite-receipt status",
+    ]
+
+    def test_the_suite_receipt_wrapper_around_a_kgate_job_is_allowed_on_personal_linux_and_in_the_pod(self):   # AGENT-38: the line the builder brief gives
+        for text in self.SUITE_RECEIPT:
+            for kw in ({}, {"container": True}):
+                with self.subTest(text=text, **kw):
+                    self.assertIsNone(check(text, **kw))
+
+    def test_the_bare_suite_discovery_is_still_refused_for_a_builder_that_skips_the_wrapper(self):
+        self.assertIn("python3 -m unittest discover", check("python3 -m unittest discover -s tests/x", container=True) or "")
+
     def test_a_refusal_tells_the_agent_which_single_python_tests_it_may_run_here(self):
         hint = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
         self.assertIn(hint, check("python3 -m unittest discover", container=True))   # the pod's refusal

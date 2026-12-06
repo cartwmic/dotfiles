@@ -266,6 +266,7 @@ python3 scripts/ci-par.py \
   tests/session-keepalive \
   tests/comment-sync \
   tests/kgate-split \
+  tests/suite-receipt \
   dot_local/share/agent-alert/tests:test_doorbell.py \
   tests/dotfiles-apply \
   tests/cursor \
