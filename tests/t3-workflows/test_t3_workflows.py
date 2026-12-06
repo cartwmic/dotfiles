@@ -3209,10 +3209,17 @@ same(logRows().filter((r) => r.workflow === 'steward-retro' && r.outcome === 'sk
 fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro', ['approved_by']).replace(/(  steward-retro:\n[\s\S]*?enabled:\s*)true/, '$1false'));
 await runAsync('steward-retro', {});
 if (!/^not enabled for host/.test(logRows().filter((r) => r.workflow === 'steward-retro' && r.outcome === 'skipped-disabled').pop().detail)) fail('a disabled steward keeps the plain "not enabled" skip row');
-// the watchdog's own approval incomplete: it skips and says so
+// the watchdog's own approval incomplete: it runs no scan, says why in its skip row, and alerts once, naming itself (nothing else watches it)
+reset();
+fs.rmSync(alertedFile, { force: true });
 fs.writeFileSync(cfgApprovalsFile, withoutApproval(WD));
-same((await runAsync(WD, {})).result.outcome, 'skipped-disabled', 'a watchdog with an incomplete approval is skipped');
+alertsAgain('a watchdog with an incomplete approval', await runAsync(WD, {}));
 same(logRows().filter((r) => r.workflow === WD && r.outcome === 'skipped-disabled').pop().detail, 'approval incomplete: missing approved_by/approved_at', 'the watchdog skip row says why');
+const ownTriage = JSON.parse(fs.readFileSync(triageInput, 'utf8'));
+same(ownTriage.incompleteApprovals, 1, 'the watchdog alert count reaches triage');
+if (!/approval incomplete: watchdog-hourly is enabled on agent-host but has no approved_by or approved_at/.test(JSON.stringify(ownTriage))) fail(`the watchdog's own alert must name it: ${JSON.stringify(ownTriage)}`);
+same(approvalAlerts(), { 'watchdog-hourly': 'incomplete' }, 'the watchdog alert is remembered');
+same((await runAsync(WD, {})).result.outcome, 'skipped-disabled', 'the same incomplete watchdog entry does not alert twice');
 fs.copyFileSync(approvalsPath, cfgApprovalsFile);
 reset();
 fs.rmSync(alertedFile, { force: true });

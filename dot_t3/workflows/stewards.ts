@@ -1239,14 +1239,7 @@ function scanMissedWakes(now: number, alerted: Alerted, found: Candidates): void
   const names = entries.filter((n) => SCHEDULE_PERIODS.has(n) && isScheduleEnabledInText(raw, n, host));
   // An entry that is enabled on this host but lacks approved_by/approved_at is refused by every reader (workflow, plane-sync, qmd-refresh), so it would drop out of `names` without a word:
   // it is alerted here, once, and the alert clears when the entry is completed (or switched off).
-  const incomplete = entries.filter((n) => scheduleApproval(raw, n, host).reason === "approval-incomplete");
-  for (const name of Object.keys(alerted.approval)) if (!incomplete.includes(name)) delete alerted.approval[name];
-  for (const name of incomplete) {
-    if (alerted.approval[name] !== undefined) continue;
-    alerted.approval[name] = "incomplete";
-    found.incompleteApprovals += 1;
-    found.details.push(`approval incomplete: ${name} is enabled on ${host} but has no approved_by or approved_at (YYYY-MM-DD) in schedule-approvals.yaml, so it will not run`);
-  }
+  scanIncompleteApprovals(raw, host, entries, alerted, found);
   const last: Record<string, number> = {};
   if (fs.existsSync(LOG_PATH)) {
     for (const line of readLines(LOG_PATH)) {
@@ -1277,6 +1270,38 @@ function scanMissedWakes(now: number, alerted: Alerted, found: Candidates): void
     found.missedWakes += 1;
     found.details.push(`missed wake: ${name} has not logged since ${lastAt === undefined ? "the watchdog first saw it (no row yet)" : key} (expected every ${period.everyMs ? Math.round(period.everyMs / 60_000) + " minutes" : "day"})`);
   }
+}
+
+function scanIncompleteApprovals(raw: string, host: string, entries: string[], alerted: Alerted, found: Candidates): void {
+  const incomplete = entries.filter((n) => scheduleApproval(raw, n, host).reason === "approval-incomplete");
+  for (const name of Object.keys(alerted.approval)) if (!incomplete.includes(name)) delete alerted.approval[name];
+  for (const name of incomplete) {
+    if (alerted.approval[name] !== undefined) continue;
+    alerted.approval[name] = "incomplete";
+    found.incompleteApprovals += 1;
+    found.details.push(`approval incomplete: ${name} is enabled on ${host} but has no approved_by or approved_at (YYYY-MM-DD) in schedule-approvals.yaml, so it will not run`);
+  }
+}
+
+// The watchdog's own entry is the one nobody else watches: when it is enabled on this host but incomplete, the watchdog does not run its scans, but it still says so, once (the same alert, the same dedupe).
+// It reads and alerts only: nothing else it would do runs.
+function scanOwnIncompleteApproval(): Candidates {
+  const found: Candidates = { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, details: [] };
+  try {
+    const raw = fs.readFileSync(APPROVALS_PATH, "utf8");
+    const p = watchdogPaths();
+    const alerted = readAlerted(p.alertedPath);
+    const before = JSON.stringify(alerted);
+    const entries = [...raw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);
+    scanIncompleteApprovals(raw, stewardHostname(), entries, alerted, found);
+    if (JSON.stringify(alerted) !== before) {
+      const problem = writeAlerted(p.alertedPath, alerted);
+      if (problem) found.details.push(`could not save ${path.basename(p.alertedPath)} (alerts may repeat): ${problem}`);
+    }
+  } catch {
+    // no readable approvals file: nothing to alert about
+  }
+  return found;
 }
 
 // Scans the sources. Nothing throws: a source that cannot be read is itself a crash of the watchdog's own check, so it counts as one (fail closed).
@@ -1452,6 +1477,11 @@ workflow(
         const watchdogApproval = scheduleApprovalNow("watchdog-hourly");
         if (!watchdogApproval.ok) {
           appendWorkflowLog("watchdog-hourly", "skipped-disabled", approvalSkipDetail(watchdogApproval.reason));
+          // An incomplete approval of the watchdog itself is alerted (once), because no other workflow watches it.
+          const own = watchdogApproval.reason === "approval-incomplete" ? scanOwnIncompleteApproval() : undefined;
+          if (own && candidateCountOf(own) > 0) {
+            return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: own.incompleteApprovals, candidateCount: candidateCountOf(own), details: own.details.join("\n") };
+          }
           return { enabled: false, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: 0, details: "" };
         }
         const found = yield* Effect.promise(() => scanCandidates(Date.now()));
