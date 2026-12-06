@@ -15,11 +15,19 @@ The rule
 
 Environment (the tests use these): SHARTIFACT_VOUCH_BIN (the vouch command, default ~/.local/bin/vouch), SHARTIFACT_API_URL (default https://shartifacts.internal.cartwmic.com/api/artifacts),
 SHARTIFACT_VOUCH_TIMEOUT (seconds for one vouch call or fetch, default 15). Kill switch: the file ~/.config/agent-harness/disable-shartifact-vouch turns the hook's vouch rule off.
+
+The `state` command is this module's public interface for other components (the `unvouched-artifact` Stop rule runs it as a child process, so agent_check never imports this file):
+  python3 shartifact_vouch.py state --path FILE [--budget S]
+  python3 shartifact_vouch.py state --artifact ID [--budget S]
+It prints one word, `passed`, `draft`, `unvouched` or `unreadable`, and exits 0. `unreadable` means the answer could not be established (no `vouch` binary, a timeout, a failed fetch): the caller decides whether to fail open.
 """
+import argparse
 import hashlib
 import os
 import re
 import subprocess
+import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -185,3 +193,50 @@ def artifact_state(artifact_id, budget=None):
         return "unvouched", "a file artifact carries no vouched marker"
     ok, reason = check_content(art["content"], budget)
     return ("vouched", reason) if ok else ("unvouched", reason)
+
+
+def path_state(path, budget=None):
+    """`passed`, `unvouched` or `unreadable` for a file a hand-off names. A missing file is unvouched; a missing `vouch` or a timeout is unreadable."""
+    expanded = expand(path)
+    if not os.path.isfile(expanded):
+        return "unvouched"
+    try:
+        return "passed" if vouch_verify(expanded, budget) else "unvouched"
+    except Unreadable:
+        return "unreadable"
+
+
+def published_state(artifact_id, budget=None):
+    """`passed`, `draft`, `unvouched` or `unreadable` for a published artifact. The fetch and the check share one budget. Unlike `artifact_state`, a missing `vouch` or a timeout is `unreadable`, not `unvouched`."""
+    budget = budget or timeout_s()
+    started = time.monotonic()
+    try:
+        art = fetch_artifact(artifact_id, budget)
+        if is_draft(art["title"]):
+            return "draft"
+        if art["kind"] == "file" or not (isinstance(art["content"], str) and split_marker(art["content"])):
+            return "unvouched"
+        left = budget - (time.monotonic() - started)
+        if left <= 0.05:
+            return "unreadable"
+        ok, _reason = check_content(art["content"], left, raise_unreadable=True)
+        return "passed" if ok else "unvouched"
+    except Unreadable:
+        return "unreadable"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="shartifact_vouch.py", description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    state = sub.add_parser("state", help="print the vouch state of a file or a published artifact")
+    which = state.add_mutually_exclusive_group(required=True)
+    which.add_argument("--path")
+    which.add_argument("--artifact")
+    state.add_argument("--budget", type=float, default=None, help="seconds for the whole check (default SHARTIFACT_VOUCH_TIMEOUT)")
+    args = parser.parse_args(argv)
+    print(path_state(args.path, args.budget) if args.path is not None else published_state(args.artifact, args.budget))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
