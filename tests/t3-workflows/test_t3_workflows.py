@@ -177,6 +177,34 @@ const intentBin = fakeBin('agent-check-intent', [
   `esac`,
 ].join('\n'));
 process.env.CHANGE_AGENT_CHECK_BIN = intentBin;
+
+// `agent-check churn` as change calls it (CHANGE_CHURN_BIN). It records the stdin each call got (churn-calls.jsonl), then answers from the queue (churn-queue, one verdict per line, used up
+// in order) and, when the queue is empty, from churn-default. A verdict word is progress, churn or uncertain; `error` exits 1; `garbage` prints nothing known. The default is churn so a run that
+// keeps failing always ends; a scenario that wants a longer loop queues `progress` lines first.
+const churnDir = path.join(tmpRoot, 'churn-bin');
+fs.mkdirSync(churnDir);
+const churnCalls = path.join(churnDir, 'churn-calls.jsonl');
+const churnQueue = path.join(churnDir, 'churn-queue');
+const churnDefault = path.join(churnDir, 'churn-default');
+fs.writeFileSync(churnDefault, 'churn');
+fs.writeFileSync(churnQueue, '');
+fs.writeFileSync(path.join(churnDir, 'churn'), `#!${process.execPath}
+const fs = require('fs');
+let inp = '';
+process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
+  fs.appendFileSync(${JSON.stringify(churnCalls)}, JSON.stringify({ args: process.argv.slice(2), input: inp }) + '\\n');
+  const q = fs.readFileSync(${JSON.stringify(churnQueue)}, 'utf8').split('\\n').filter(Boolean);
+  const word = q.length ? q.shift() : fs.readFileSync(${JSON.stringify(churnDefault)}, 'utf8').trim();
+  fs.writeFileSync(${JSON.stringify(churnQueue)}, q.map((x) => x + '\\n').join(''));
+  if (word === 'error') process.exit(1);
+  if (word === 'garbage') { console.log('hello'); process.exit(0); }
+  console.log(JSON.stringify({ verdict: word, summary: 'stub ' + word, source: 'stub' }));
+});
+`, { mode: 0o755 });
+process.env.CHANGE_CHURN_BIN = path.join(churnDir, 'churn');
+const queueChurn = (...words) => fs.writeFileSync(churnQueue, words.map((w) => w + '\n').join(''));
+const setChurnDefault = (w) => fs.writeFileSync(churnDefault, w);
+const churnInputs = () => (fs.existsSync(churnCalls) ? fs.readFileSync(churnCalls, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).map((c) => ({ ...c, input: JSON.parse(c.input) })) : []);
 process.env.MERGE_GATE_AGENT_CHECK_BIN = intentBin;
 
 // `plane-item transition` as change and merge-gate call it. Every scenario gets this stand-in for both variables, so no run can reach the real binary or Plane.
@@ -510,7 +538,14 @@ function newRepo() {
   fs.writeFileSync(path.join(repo, 'README.md'), 'hi\n', 'utf8');
   execFileSync('git', ['-C', repo, 'add', 'README.md'], { stdio: 'ignore' });
   execFileSync('git', ['-C', repo, 'commit', '-m', 'init'], { stdio: 'ignore' });
+  setBar(repo, 'personal');
   return repo;
+}
+// The repo's bar comes from its origin remote and seats/bars.json, never from the payload: a scenario sets a repo's bar by changing the remote (the dotfiles repo is shared, any other cartwmic repo is personal).
+const BAR_REMOTES = { personal: 'https://github.com/cartwmic/scratch.git', shared: 'https://github.com/cartwmic/dotfiles.git' };
+function setBar(repo, bar) {
+  const has = (() => { try { execFileSync('git', ['-C', repo, 'remote', 'get-url', 'origin'], { stdio: 'ignore' }); return true; } catch { return false; } })();
+  execFileSync('git', ['-C', repo, 'remote', has ? 'set-url' : 'add', 'origin', BAR_REMOTES[bar]], { stdio: 'ignore' });
 }
 const dropWorktree = (repo, res) => { if (res.worktreePath) execFileSync('git', ['-C', repo, 'worktree', 'remove', '--force', res.worktreePath], { stdio: 'ignore' }); };
 const logRows = () => {
@@ -525,7 +560,12 @@ function seatFile(edit) {
   fs.writeFileSync(f, JSON.stringify(copy));
   return f;
 }
-const changePayload = (repo, extra = {}) => ({ name: 'n' + Math.random().toString(36).slice(2, 8), project: '/registered/path', projectPath: repo, bar: 'personal', goal: 'goal', ...extra });
+// `extra.bar` is the scenario's way to say which bar the repo has: it sets the remote and is NOT sent (the workflows take no bar from a caller).
+const changePayload = (repo, extra = {}) => {
+  const { bar, ...rest } = extra;
+  setBar(repo, bar || 'personal');
+  return { name: 'n' + Math.random().toString(36).slice(2, 8), project: '/registered/path', projectPath: repo, goal: 'goal', ...rest };
+};
 """
 
 CONTRACT = r"""
@@ -589,7 +629,8 @@ if (stewardRes.result.outcome !== 'healthy' && stewardRes.result.outcome !== 'fl
 const tmpRepo = newRepo();
 const sentinelIntent = 'OWNER-INTENT-VERBATIM-SENTINEL-F1-0';
 const customBranch = 'feat/f1-test-branch';
-const changeRun = await runAsync('change', { name: 'f1-test', project: '/registered/mac/path', projectPath: tmpRepo, bar: 'shared', goal: 'test goal', branch: customBranch, ownerIntent: sentinelIntent });
+setBar(tmpRepo, 'shared'); // the bar comes from the repo's origin remote, not the payload
+const changeRun = await runAsync('change', { name: 'f1-test', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: customBranch, ownerIntent: sentinelIntent });
 const changeRes = changeRun.result;
 if (changeRes.outcome !== 'completed') fail(`change workflow failed under strict mock: ${JSON.stringify(changeRes)}`);
 if (!changeRes.worktreePath || !changeRes.worktreePath.includes('t3-change-f1-test-')) fail(`change workflow did not create isolated worktree: ${JSON.stringify(changeRes)}`);
@@ -627,7 +668,7 @@ for (const st of ['explore-and-intent', 'intent-check', 'intent-approval', 'prep
 
 // 5. Fail closed: an existing branch must NOT invoke implement or edit main
 const callsBefore = intentCalls().length;
-const existing = await runAsync('change', { name: 'f1-fail-closed', project: '/registered/mac/path', projectPath: tmpRepo, bar: 'personal', goal: 'must fail closed on existing branch', branch: customBranch });
+const existing = await runAsync('change', { name: 'f1-fail-closed', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'must fail closed on existing branch', branch: customBranch });
 if (existing.result.outcome !== 'worktree-failed') fail(`expected worktree-failed on existing branch, got ${JSON.stringify(existing.result)}`);
 if (stepNames.filter((n) => n === 'check-intent').length !== 1 || intentCalls().length !== callsBefore) fail('a change with no ownerIntent ran agent-check intent');
 if (existing.calls.find((c) => c.name === 'implement')) fail('change workflow invoked implement after prepare-worktree failed (fail-open onto main)!');
@@ -702,27 +743,30 @@ NOTIFY = r"""
 runScenario(async () => {
 const repo = newRepo();
 const NOTE = 'thread-for-the-coordinator';
-const notices = (calls) => calls.filter((c) => c.name === 'notify-coordinator');
-function expectNotice(what, runOut, outcome) {
+// A run-end notice is one `t3 thread send <thread> -` whose stdin starts "[change · <run>] ended: <outcome>."
+const endNotices = (name) => sends().filter((s) => s.stdin.startsWith(`[change · ${name}] ended:`));
+function expectNotice(what, runOut, outcome, thread = NOTE) {
   if (!String(runOut.result.outcome).startsWith(outcome)) fail(`${what}: expected outcome ${outcome}, got ${JSON.stringify(runOut.result)}`);
-  const n = notices(runOut.calls);
-  if (n.length !== 1) fail(`${what}: expected one notice, got ${n.length}`);
-  same(Object.keys(n[0].opts).sort(), ['brief', 'thread', 'timeout'], `${what}: notice options (thread only, no project/model/title/workspace)`);
-  same(n[0].opts.thread, { threadId: NOTE }, `${what}: notice thread`);
-  same(n[0].opts.timeout, '10 minutes', `${what}: the notice waits as long as a stage (2 minutes failed 10 of 11 real notices)`);
-  if (!n[0].opts.brief.includes(runOut.result.outcome)) fail(`${what}: notice does not say the outcome: ${n[0].opts.brief}`);
+  const n = endNotices(runOut.result.name);
+  if (n.length !== 1) fail(`${what}: expected one run-end notice, got ${n.length}`);
+  same(n[0].args, ['thread', 'send', thread, '-'], `${what}: the notice goes to the thread, message on stdin`);
+  if (!n[0].stdin.includes(`ended: ${runOut.result.outcome}.`)) fail(`${what}: notice does not say the outcome: ${n[0].stdin}`);
 }
 
 // each way the run can end sends one notice to the thread it was given
 const completed = await runAsync('change', changePayload(repo, { notifyThreadId: NOTE }));
 dropWorktree(repo, completed.result);
 expectNotice('completed', completed, 'completed');
+if (!completed.result.worktreePath || !endNotices(completed.result.name)[0].stdin.includes(`Worktree: ${completed.result.worktreePath}`)) fail('the completed notice does not name the worktree');
 
 script.reply = (name) => (name.startsWith('diff-review') ? 'VERDICT: FAIL' : 'VERDICT: PASS');
+// a failing review is a churn stop now: the first round fixes, the second judge call (no progress) asks the owner, who aborts
+script.answer = (name) => (name.startsWith('repair-stop') ? 'abort' : 'approve');
 const reviewFailed = await runAsync('change', changePayload(repo, { notifyThreadId: NOTE }));
 dropWorktree(repo, reviewFailed.result);
 expectNotice('review-failed', reviewFailed, 'review-failed');
 script.reply = passReply;
+script.answer = () => 'approve';
 
 execFileSync('git', ['-C', repo, 'branch', 'taken'], { stdio: 'ignore' });
 expectNotice('worktree-failed', await runAsync('change', changePayload(repo, { notifyThreadId: NOTE, branch: 'taken' })), 'worktree-failed');
@@ -739,32 +783,32 @@ process.env.SEAT_MODELS_PATH = '/nonexistent/models.json';
 expectNotice('config-failed', await runAsync('change', changePayload(repo, { notifyThreadId: NOTE })), 'config-failed');
 process.env.SEAT_MODELS_PATH = modelsPath;
 
-// without notifyThreadId nothing is sent
-const quiet = await runAsync('change', changePayload(repo));
-dropWorktree(repo, quiet.result);
-if (notices(quiet.calls).length !== 0) fail('a run with no notifyThreadId sent a notice');
+// no notifyThreadId in the payload: the environment's Coordinator thread is used
+const fromEnv = await runAsync('change', changePayload(repo));
+dropWorktree(repo, fromEnv.result);
+expectNotice('env thread', fromEnv, 'completed', 'coord-thread');
+
+// no thread id anywhere: the run stops before any agent starts and says so
+const savedEnv = process.env.AGENT_COORDINATOR_THREAD_ID;
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+const noThread = await runAsync('change', changePayload(repo, { name: 'no-thread' }));
+process.env.AGENT_COORDINATOR_THREAD_ID = savedEnv;
+same(noThread.result.outcome, 'notify-thread-failed', 'a run with no Coordinator thread id stops');
+if (noThread.calls.length !== 0) fail(`an agent started although there was no Coordinator thread: ${JSON.stringify(noThread.calls.map((c) => c.name))}`);
+if (!logRows().some((r) => r.run === 'no-thread' && r.stage === 'end' && r.outcome === 'notify-thread-failed')) fail('notify-thread-failed is not logged as the end row');
+if (endNotices('no-thread').length !== 0) fail('a notice was sent with no thread');
 
 // a notice that cannot be delivered never changes what the run reports, and the failure is logged
-script.fails = (name) => (name === 'notify-coordinator' ? 'thread not found' : null);
+setSendMode('fail');
 const lost = await runAsync('change', changePayload(repo, { name: 'notice-lost', notifyThreadId: NOTE }));
 dropWorktree(repo, lost.result);
+setSendMode('ok');
 if (lost.result.outcome !== 'completed') fail(`a failed notice masked the real outcome: ${JSON.stringify(lost.result)}`);
-const row = logRows().find((r) => r.run === 'notice-lost' && r.stage === 'notify');
-if (!row || row.outcome !== 'notify-failed') fail(`notice failure not logged as notify-failed: ${JSON.stringify(row)}`);
-if (typeof row.duration_ms !== 'number') fail(`a failed notice row has no duration_ms: ${JSON.stringify(row)}`);
-same(row.detail, 'thread not found', 'a failed notice row says why');
-// a long reason is cut to the first 300 characters
-const longWhy = 'w'.repeat(250) + 'END'.repeat(40);
-script.fails = (name) => (name === 'notify-coordinator' ? longWhy : null);
-const lostLong = await runAsync('change', changePayload(repo, { name: 'notice-lost-long', notifyThreadId: NOTE }));
-dropWorktree(repo, lostLong.result);
-const rowLong = logRows().find((r) => r.run === 'notice-lost-long' && r.stage === 'notify');
-same(rowLong.detail, longWhy.slice(0, 300), 'the failure detail is the first 300 characters of the reason');
-script.fails = () => null;
-const sent = logRows().find((r) => r.run === completed.result.name && r.stage === 'notify');
-if (!sent || sent.outcome !== 'sent') fail(`a delivered notice is not logged as sent: ${JSON.stringify(sent)}`);
-if (typeof sent.duration_ms !== 'number') fail(`a sent notice row has no duration_ms: ${JSON.stringify(sent)}`);
-if ('detail' in sent) fail(`a sent notice row carries a failure detail: ${JSON.stringify(sent)}`);
+const lostRow = logRows().find((r) => r.run === 'notice-lost' && r.stage === 'ask-owner' && r.outcome === 'notify-failed');
+if (!lostRow) fail('a failed notice is not logged as notify-failed');
+if (!String(lostRow.detail).includes('t3 exit 1')) fail(`a failed notice row says why: ${JSON.stringify(lostRow)}`);
+const sent = logRows().find((r) => r.run === completed.result.name && r.stage === 'ask-owner' && r.outcome === 'run-end-notified');
+if (!sent || sent.runOutcome !== 'completed') fail(`a delivered notice is not logged as run-end-notified: ${JSON.stringify(sent)}`);
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -844,7 +888,7 @@ for (const d of sliceWorktrees(bad.calls)) if (fs.existsSync(d)) fail(`slice wor
 if (gitIn(bad.result.worktreePath, 'status', '--porcelain').trim()) fail('the run worktree is left mid-merge');
 if (!gitIn(repo, 'branch', '--list', '*-slice-*').includes('slice-')) fail('slice branches should be kept after a conflict so no work is lost');
 if (!bad.result.summary.includes('slice branches kept')) fail(`summary should name the kept branches: ${bad.result.summary}`);
-if (names(bad.calls, 'notify-coordinator').length !== 1) fail('a conflict still sends the one notice');
+if (sends().filter((x) => x.stdin.startsWith(`[change · ${bad.result.name}] ended: slice-merge-conflict`)).length !== 1) fail('a conflict still sends the one notice');
 const conflictRows = logRows().filter((r) => r.run === bad.result.name).map((r) => `${r.stage}:${r.outcome}`);
 for (const want of ['merge-slices:slice-merge-conflict', 'end:slice-merge-conflict']) if (!conflictRows.includes(want)) fail(`log lacks ${want}: ${conflictRows.join(', ')}`);
 if (conflictRows.some((r) => r.startsWith('verify:'))) fail('verify ran after a conflict');
@@ -1346,7 +1390,7 @@ const writes = (file, text = 'x\n', commit = true) => (name, opts) => {
 const recordOf = (res) => JSON.parse(fs.readFileSync(res.summary.match(/Change record: (\S+)/)[1], 'utf8'));
 const recordFileFor = (name) => path.join(tmpState, 'agent-ops', 'change-records', `${name}.json`);
 const endRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === 'end').map((r) => r.outcome);
-const reset = () => { script.reply = passReply; script.answer = () => 'approve'; script.reason = () => 'a stated reason'; script.fails = () => null; asks.length = 0; setIntentMode('pass'); setCs('clean'); setVouch('ok'); };
+const reset = () => { script.reply = passReply; script.answer = () => 'approve'; script.reason = () => 'a stated reason'; script.fails = () => null; asks.length = 0; fs.writeFileSync(churnCalls, ''); fs.writeFileSync(churnQueue, ''); setChurnDefault('churn'); setIntentMode('pass'); setCs('clean'); setVouch('ok'); };
 const done = async (payload) => { const r = await runAsync('change', payload); dropWorktree(repo, r.result); return r; };
 const artifactOf = (name) => path.join(os.tmpdir(), `t3-change-${name}-intent.md`);
 """
@@ -1402,6 +1446,45 @@ for (const answer of [{ choice: 'override', reason: '  ' }, 'override']) {
   script.answer = (n) => (n === 'intent-blockers' ? answer : 'approve');
   script.reason = () => '';
   same((await done(changePayload(repo, { ownerIntent: INTENT_TEXT }))).result.outcome, 'intent-failed', `override with no reason: ${JSON.stringify(answer)}`);
+}
+
+// the plan loop has no cap of one: while the judge sees progress the planner keeps revising; the first churn (or a judge that cannot tell) asks the owner, naming why the loop stopped
+reset();
+scripted({ 'intent-check-neon*': 'VERDICT: FAIL\nstill wrong', 'revise-plan-*': (n) => `PLAN-${n}` });
+script.answer = (n) => (n === 'intent-blockers' ? 'stop' : 'approve');
+queueChurn('progress', 'progress');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'intent-failed', 'a plan that never passes ends when the judge sees churn');
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1', 'revise-plan-r2', 'revise-plan-r3'], 'three revises while the judge sees progress');
+same(names(r.calls).filter((n) => n.startsWith('intent-check-neon')), ['intent-check-neon', 'intent-check-neon-r1', 'intent-check-neon-r2', 'intent-check-neon-r3'], 'the reviewers look again after each revise');
+same(churnInputs().map((c) => [c.input.kind, c.input.rounds.map((x) => x.round)]), [['plan', [0, 1]], ['plan', [0, 1, 2]], ['plan', [0, 1, 2, 3]]], 'the judge gets every plan round, the first review being round 0');
+if (!churnInputs()[0].input.rounds[1].diff.includes('PLAN-revise-plan-r1')) fail('the judge was not shown what the revise changed');
+if (!churnInputs()[0].input.rounds[0].findings.some((f) => f.includes('neon: still wrong'))) fail('the judge was not shown the findings');
+same(asks.map((a) => a.name), ['intent-blockers'], 'one question, when the loop stops');
+if (!asks[0].opts.title.includes('the repair loop stopped: churn: stub churn')) fail(`the question must say why the loop stopped: ${asks[0].opts.title}`);
+same(logRows().filter((x) => x.run === p.name && x.stage === 'repair-round').map((x) => [x.kind, x.round, x.outcome]), [['plan', 1, 'progress'], ['plan', 2, 'progress'], ['plan', 3, 'churn']], 'every plan verdict is logged');
+// a judge that cannot run is a stop, not a free pass
+reset();
+scripted({ 'intent-check-neon*': 'VERDICT: FAIL\nstill wrong' });
+script.answer = (n) => (n === 'intent-blockers' ? 'stop' : 'approve');
+queueChurn('error');
+r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
+same(r.result.outcome, 'intent-failed', 'a judge that cannot run stops the plan loop');
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1'], 'no second revise');
+if (!asks[0].opts.title.includes('uncertain')) fail(`the question must say the judge could not tell: ${asks[0].opts.title}`);
+// the budget stops a plan loop the judge keeps calling progress
+{
+  const savedBudget = process.env.CHANGE_REPAIR_BUDGET_MS;
+  process.env.CHANGE_REPAIR_BUDGET_MS = '1';
+  reset();
+  scripted({ 'intent-check-neon*': 'VERDICT: FAIL\nstill wrong' });
+  script.answer = (n) => (n.startsWith('repair-budget') ? 'abort' : n === 'intent-blockers' ? 'stop' : 'approve');
+  queueChurn('progress');
+  r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
+  if (savedBudget === undefined) delete process.env.CHANGE_REPAIR_BUDGET_MS; else process.env.CHANGE_REPAIR_BUDGET_MS = savedBudget;
+  same(asks.map((a) => a.name), ['repair-budget-plan-r2', 'intent-blockers'], 'the budget question, then the blockers');
+  same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1'], 'no revise past the budget');
 }
 
 // a reply with no verdict at all is a blocker, and so is a verdict word that is not after the label
@@ -1559,7 +1642,6 @@ runScenario(async () => {
 """ + CHANGE_COMMON + r"""
 const INTENT_TEXT = 'LOOP-OWNER-INTENT-SENTINEL';
 const GAPS = 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.ts:1';
-const askFix = (n) => (n.startsWith('checkin-gaps') ? 'fix' : 'approve');
 const baseHead = gitIn(repo, 'rev-parse', 'HEAD').trim();
 
 // a clean run: the check-in sits between implement and the diff review, is done by the reviewers on fresh threads, and the record ties it all to the head
@@ -1585,13 +1667,13 @@ same(rec.reviews.map((x) => [x.name, x.verdict]), [['opus', 'pass'], ['neon', 'p
 same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate accepts the record');
 if (!logRows().some((x) => x.run === p.name && x.stage === 'checkin' && x.outcome === 'passed')) fail('the check-in is not logged');
 
-// gaps then a fix, then a failed review and a second fix: the P0 case. Names never collide (the journal rejects a repeat) and the check-in runs again on every new head
+// gaps then a fix, then a failed review and a second fix: the P0 case. Names never collide (the journal rejects a repeat) and the check-in runs again on every new head.
+// The first round of a loop fixes without asking anyone and without the churn judge.
 reset();
 scripted({
   implement: writes('a.txt'), 'checkin-c1-*': GAPS, 'fix-gaps-f1': writes('b.txt'),
   'diff-review-neon-f1': 'VERDICT: FAIL\nneeds more', 'fix-review-f2': writes('c.txt'),
 });
-script.answer = askFix;
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
 same(r.result.outcome, 'completed', 'a check-in fix, then a review fix');
@@ -1601,7 +1683,8 @@ same(names(r.calls), [
   'checkin-c2-opus', 'checkin-c2-neon', 'diff-review-opus-f1', 'diff-review-neon-f1', 'fix-review-f2',
   'checkin-c3-opus', 'checkin-c3-neon', 'diff-review-opus-f2', 'diff-review-neon-f2',
 ], 'agent order with two fix rounds');
-same(asks.map((a) => a.name), ['checkin-gaps-c1'], 'one check-in question');
+same(asks.map((a) => a.name), [], 'no question: the first gaps round and the first review round fix at once');
+same(churnInputs().length, 0, 'the churn judge is not called on the first round of a loop');
 rec = recordOf(r.result);
 same([rec.fixRounds, rec.checkin.state, rec.checkin.head === rec.head], [2, 'passed', true], 'the record after two fix rounds');
 for (const c of r.calls.filter((x) => x.name.startsWith('fix-'))) {
@@ -1610,41 +1693,92 @@ for (const c of r.calls.filter((x) => x.name.startsWith('fix-'))) {
 }
 if (!r.calls.find((c) => c.name === 'fix-gaps-f1').opts.brief.includes('dropped | a.ts:1')) fail('the fix brief lacks the gap rows');
 
-// the cap: two fix rounds in all, check-in fixes and review fixes together
+// the old cap of two fix rounds is gone: while the judge says progress the review loop goes on; the first non-progress verdict asks the owner, and an abort ends it
+const fixWrites = (name, opts) => writes(`${name}.txt`)(name, opts);
 reset();
-scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL\nno', 'fix-review-f1': writes('f1.txt'), 'fix-review-f2': writes('f2.txt') });
+scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL\nstill wrong', 'fix-review-*': fixWrites });
+script.answer = (n) => (n.startsWith('repair-stop') ? 'abort' : 'approve');
+queueChurn('progress', 'progress');
 p = changePayload(repo, {});
 r = await done(p);
-same(r.result.outcome, 'review-failed', 'reviews that keep failing');
-same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1', 'fix-review-f2'], 'two fix rounds, no third');
-same(names(r.calls).filter((n) => n.startsWith('diff-review-neon')), ['diff-review-neon', 'diff-review-neon-f1', 'diff-review-neon-f2'], 'a review per round');
+same(r.result.outcome, 'review-failed', 'a review that keeps failing ends when the judge sees churn and the owner stops it');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1', 'fix-review-f2', 'fix-review-f3'], 'three fix rounds: no cap of two');
+same(names(r.calls).filter((n) => n.startsWith('diff-review-neon')), ['diff-review-neon', 'diff-review-neon-f1', 'diff-review-neon-f2', 'diff-review-neon-f3'], 'a review per round');
+same(asks.map((a) => a.name), ['repair-stop-review-r4'], 'one question, at the first round the judge calls churn');
+same(asks[0].opts.choices.map((c) => c.value), ['continue', 'abort'], 'the review stop offers continue or abort');
+same(churnInputs().map((c) => [c.input.kind, c.input.rounds.length]), [['review', 2], ['review', 3], ['review', 4]], 'the judge sees every review round so far, from the second round on');
+if (!churnInputs()[2].input.rounds[3].diff.includes('fix-review-f3.txt')) fail('the judge was not shown what the last fix changed');
+if (!churnInputs()[0].input.rounds[0].findings.some((f) => f.includes('neon: still wrong'))) fail('the judge was not shown the findings');
 if (fs.existsSync(recordFileFor(p.name))) fail('a record was written for a failed review');
 if (!endRows(p.name).includes('review-failed')) fail('no end row');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'repair-round').map((x) => [x.kind, x.round, x.outcome]), [['review', 2, 'progress'], ['review', 3, 'progress'], ['review', 4, 'churn']], 'every judge verdict is logged');
+if (!logRows().some((x) => x.run === p.name && x.stage === 'repair-stop' && x.kind === 'review' && x.choice === 'abort')) fail('the stop and the owner\'s choice are not logged');
+// continue: one more fix round, then the judge looks again; no answer ends it
 reset();
-scripted({ implement: writes('a.txt'), 'checkin-c1-*': GAPS, 'fix-gaps-f1': writes('b.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-f2': writes('c.txt') });
-script.answer = askFix;
-r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
-same(r.result.outcome, 'review-failed', 'a check-in fix and a review fix use up the cap together');
-same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-gaps-f1', 'fix-review-f2'], 'the cap is shared');
-// at the cap a check-in gap cannot be sent to a fix: the question has no fix choice
+scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+script.answer = (n) => (n === 'repair-stop-review-r2' ? 'continue' : n.startsWith('repair-stop') ? 'timeout' : 'approve');
+r = await done(changePayload(repo, {}));
+same(r.result.outcome, 'review-failed', 'continue, then churn again, then no answer');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1', 'fix-review-f2'], 'continue buys exactly one more fix');
+same(asks.map((a) => a.name), ['repair-stop-review-r2', 'repair-stop-review-r3'], 'the judge is asked again after the extra round');
+// a judge that cannot run, or says it cannot tell, is a stop and never a silent continue
+for (const verdict of ['uncertain', 'error', 'garbage']) {
+  reset();
+  scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+  script.answer = (n) => (n.startsWith('repair-stop') ? 'abort' : 'approve');
+  queueChurn(verdict);
+  r = await done(changePayload(repo, {}));
+  same(r.result.outcome, 'review-failed', `judge ${verdict}`);
+  same(asks.map((a) => a.name), ['repair-stop-review-r2'], `judge ${verdict} asks the owner`);
+  same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1'], `judge ${verdict} does not go on`);
+}
+// the time budget is the backstop for a judge that never says churn: past it the owner is asked, and an abort stops the loop
+{
+  const savedBudget = process.env.CHANGE_REPAIR_BUDGET_MS;
+  process.env.CHANGE_REPAIR_BUDGET_MS = '1';
+  reset();
+  scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+  script.answer = (n) => (n.startsWith('repair-budget') ? 'abort' : 'approve');
+  queueChurn('progress');
+  r = await done(changePayload(repo, {}));
+  if (savedBudget === undefined) delete process.env.CHANGE_REPAIR_BUDGET_MS; else process.env.CHANGE_REPAIR_BUDGET_MS = savedBudget;
+  same(r.result.outcome, 'review-failed', 'a loop past its budget stops when the owner says so');
+  same(asks.map((a) => a.name), ['repair-budget-review-f1'], 'the budget question');
+  same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1'], 'no fix after the budget stop');
+}
+// a gaps loop and a review loop keep their own rounds: the review judge never sees gaps rounds, and the first failing review is round 1 even after a gaps fix
 reset();
-scripted({ implement: writes('a.txt'), 'checkin-c3-*': GAPS, 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-f1': writes('f1.txt'), 'fix-review-f2': writes('f2.txt') });
-script.answer = (n) => (n.startsWith('checkin-gaps') ? { choice: 'sign-off', reason: 'owner accepts at the cap' } : 'approve');
+scripted({ implement: writes('a.txt'), 'checkin-c1-*': GAPS, 'fix-gaps-*': fixWrites, 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+script.answer = (n) => (n.startsWith('repair-stop') ? 'abort' : 'approve');
 r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
-same(asks.map((a) => a.name), ['checkin-gaps-c3'], 'the gap at the cap');
-same(asks[0].opts.choices.map((c) => c.value), ['sign-off', 'abort'], 'no fix choice at the cap');
-same(asks[0].opts.choices[0].requireReason, true, 'a sign-off needs a reason');
+same(r.result.outcome, 'review-failed', 'a check-in fix, then reviews that keep failing');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-gaps-f1', 'fix-review-f2'], 'the review loop starts at its own round 1');
+same(churnInputs().map((c) => [c.input.kind, c.input.rounds.length]), [['review', 2]], 'the review judge holds review rounds only');
+same(asks.map((a) => a.name), ['repair-stop-review-r2'], 'one review stop');
 
-// a sign-off holds for its head only: a later fix changes the head and the check-in runs again
+// a gaps loop that keeps finding gaps: round 1 fixes, round 2 goes to the judge, and a stop offers continue, sign-off (with a reason) or abort
 reset();
-scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'diff-review-neon': 'VERDICT: FAIL', 'fix-review-f1': writes('c.txt') });
-script.answer = (n) => (n.startsWith('checkin-gaps') ? { choice: 'sign-off', reason: `owner read it (${n})` } : 'approve');
+scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'fix-gaps-*': fixWrites });
+script.answer = (n) => (n.startsWith('repair-stop-gaps') ? { choice: 'sign-off', reason: 'owner accepts the gaps' } : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'signed off at the stop');
+same(asks.map((a) => a.name), ['repair-stop-gaps-r2'], 'the gap question, at the second gaps round');
+same(asks[0].opts.choices.map((c) => c.value), ['continue', 'sign-off', 'abort'], 'a gaps stop offers continue, sign-off and abort');
+same(asks[0].opts.choices[1].requireReason, true, 'a sign-off needs a reason');
+same(churnInputs().map((c) => c.input.kind), ['gaps'], 'the gaps judge ran once');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-gaps-f1'], 'one gaps fix before the stop');
+
+// a sign-off holds for its head only: a later fix changes the head and the check-in runs again, with its own sign-off
+reset();
+scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'fix-*': fixWrites, 'diff-review-neon-f1': 'VERDICT: FAIL' });
+script.answer = (n) => (n.startsWith('repair-stop-gaps') ? { choice: 'sign-off', reason: `owner read it (${n})` } : 'approve');
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
 same(r.result.outcome, 'completed', 'signed off twice');
-same(asks.map((a) => a.name), ['checkin-gaps-c1', 'checkin-gaps-c2'], 'the new head needed its own check-in and sign-off');
+same(asks.map((a) => a.name), ['repair-stop-gaps-r2', 'repair-stop-gaps-r3'], 'the new head needed its own check-in and sign-off');
 rec = recordOf(r.result);
-same([rec.checkin.state, rec.checkin.reason, rec.checkin.head === rec.head, rec.fixRounds], ['signed-off', 'owner read it (checkin-gaps-c2)', true, 1], 'the record holds the sign-off for the final head');
+same([rec.checkin.state, rec.checkin.reason, rec.checkin.head === rec.head, rec.fixRounds], ['signed-off', 'owner read it (repair-stop-gaps-r3)', true, 2], 'the record holds the sign-off for the final head');
 same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate accepts a signed-off record');
 // an unchanged head is not checked twice
 reset();
@@ -1655,8 +1789,8 @@ same(names(r.calls).filter((n) => n.startsWith('checkin-')), ['checkin-c1-opus',
 // abort, an empty reason and an unanswered question end the run, keep the worktree, write no record
 for (const [what, answer] of [['abort', 'abort'], ['an empty reason', { choice: 'sign-off', reason: ' ' }], ['no answer', 'timeout']]) {
   reset();
-  scripted({ implement: writes('a.txt'), 'checkin-*': GAPS });
-  script.answer = (n) => (n.startsWith('checkin-gaps') ? answer : 'approve');
+  scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'fix-gaps-*': fixWrites });
+  script.answer = (n) => (n.startsWith('repair-stop-gaps') ? answer : 'approve');
   p = changePayload(repo, { ownerIntent: INTENT_TEXT, notifyThreadId: 'thr-n' });
   r = await runAsync('change', p);
   same(r.result.outcome, 'checkin-failed', what);
@@ -1664,7 +1798,7 @@ for (const [what, answer] of [['abort', 'abort'], ['an empty reason', { choice: 
   dropWorktree(repo, r.result);
   if (r.calls.some((c) => c.name.startsWith('diff-review'))) fail(`${what}: the review ran after a failed check-in`);
   if (fs.existsSync(recordFileFor(p.name))) fail(`${what}: a record was written`);
-  same(r.calls.filter((c) => c.name === 'notify-coordinator').length, 1, `${what}: the notice went out`);
+  same(sends().filter((x) => x.stdin.startsWith(`[change · ${p.name}] ended: checkin-failed`)).length, 1, `${what}: the notice went out`);
   if (!endRows(p.name).includes('checkin-failed')) fail(`${what}: no end row`);
 }
 
@@ -1680,6 +1814,58 @@ same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate acce
 reset();
 r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT, verifyCommand: 'exit 3' }));
 same(r.result.outcome, 'verify-failed', 'verify still gates');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+CHANGE_BAR = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'BAR-OWNER-INTENT-SENTINEL';
+const barBriefs = (calls) => calls.map((c) => String(c.opts.brief || ''));
+const barOf = (calls) => [...new Set(barBriefs(calls).flatMap((b) => (b.match(/^Bar: .*$/gm) || [])))];
+
+// a shared repo: the briefs say so, and the owner approves the intent, although the caller's payload claims personal
+reset();
+let p = { ...changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT }), bar: 'personal' };
+let r = await done(p);
+same(r.result.outcome, 'completed', 'a payload with a bar still decodes');
+same(barOf(r.calls), ['Bar: cartwmic/dotfiles = shared'], 'the briefs carry the repo slug and the bar from the data');
+same(asks.map((a) => a.name), ['approve-intent'], 'a shared repo needs the owner to approve the intent');
+if (!logRows().some((x) => x.run === p.name && x.stage === 'resolve-bar' && x.outcome === 'bar-resolved' && x.repo === 'cartwmic/dotfiles' && x.bar === 'shared')) fail('the resolved bar is not logged');
+if (!logRows().some((x) => x.run === p.name && x.stage === 'resolve-bar' && x.outcome === 'bar-payload-differs')) fail('a payload bar that differs from the data is not logged');
+// a personal repo whose payload claims shared: no approval ask
+reset();
+p = { ...changePayload(repo, { bar: 'personal', ownerIntent: INTENT_TEXT }), bar: 'shared' };
+r = await done(p);
+same(r.result.outcome, 'completed', 'a personal repo');
+same(barOf(r.calls), ['Bar: cartwmic/scratch = personal'], 'the payload cannot raise the bar');
+same(asks.map((a) => a.name), [], 'a personal repo needs no approval');
+
+// an unknown repo, a repo with no origin, a bad bars file: the run ends before any agent starts, and says so to the Coordinator thread
+const stop = async (what, outcome, prep, undo = () => {}) => {
+  reset();
+  const q = changePayload(repo, { ownerIntent: INTENT_TEXT });
+  prep();
+  const before = sends().length;
+  const out = await runAsync('change', q);
+  undo();
+  same(out.result.outcome, outcome, what);
+  same(out.calls.length, 0, `${what}: no agent started`);
+  if (out.result.worktreePath) fail(`${what}: a worktree was made`);
+  if (!endRows(q.name).includes(outcome)) fail(`${what}: no end row`);
+  const mine = sends().slice(before).filter((x) => x.stdin.startsWith(`[change · ${q.name}] ended: ${outcome}`));
+  same(mine.length, 1, `${what}: the end notice went out`);
+  return out;
+};
+const unknown = await stop('an unknown repo', 'bar-unknown', () => execFileSync('git', ['-C', repo, 'remote', 'set-url', 'origin', 'https://github.com/someone-else/thing.git'], { stdio: 'ignore' }));
+if (!unknown.result.summary.includes('someone-else/thing')) fail(`the summary names the repo: ${unknown.result.summary}`);
+await stop('a repo with no origin', 'bar-unknown', () => execFileSync('git', ['-C', repo, 'remote', 'remove', 'origin'], { stdio: 'ignore' }), () => setBar(repo, 'personal'));
+const goodBars = process.env.BARS_PATH;
+await stop('a missing bars file', 'config-failed', () => { process.env.BARS_PATH = '/nonexistent/bars.json'; }, () => { process.env.BARS_PATH = goodBars; });
+const badFile = path.join(tmpRoot, 'bars-bad.json');
+fs.writeFileSync(badFile, JSON.stringify({ version: 1, rows: 'nope' }));
+await stop('a malformed bars file', 'config-failed', () => { process.env.BARS_PATH = badFile; }, () => { process.env.BARS_PATH = goodBars; });
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -2976,13 +3162,16 @@ class T3WorkflowsTests(unittest.TestCase):
         # one status context only: a second context (merge-gate/failed) could never be cleared once posted
         self.assertNotIn("merge-gate/failed", source)
 
-    def test_change_intent_gate_revises_once_asks_the_owner_and_writes_a_readable_artifact(self):
+    def test_change_intent_gate_revises_while_the_churn_judge_sees_progress_asks_the_owner_and_writes_a_readable_artifact(self):
         run_harness("change-gate", CHANGE_GATE)
+
+    def test_change_takes_its_bar_from_the_repo_and_the_bars_file_and_ends_before_any_agent_when_it_cannot(self):
+        run_harness("change-bar", CHANGE_BAR)
 
     def test_change_fails_closed_on_vouch_and_unread_owner_comments(self):
         run_harness("change-locks", CHANGE_LOCKS)
 
-    def test_change_checks_in_on_dropped_asks_and_fixes_in_a_bounded_loop_with_unique_names(self):
+    def test_change_checks_in_on_dropped_asks_and_repairs_while_the_churn_judge_sees_progress_with_unique_names(self):
         run_harness("change-loop", CHANGE_LOOP)
 
     def test_a_steward_flag_nobody_answers_times_out_logs_it_and_finishes_the_run(self):

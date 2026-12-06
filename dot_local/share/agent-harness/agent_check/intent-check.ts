@@ -161,3 +161,40 @@ export function parseCheckin(text: string): CheckinVerdict {
   }
   return { pass: parseVerdict(text) === "pass" && rows > 0 && gaps === 0, rows, gaps };
 }
+
+export interface ChurnRoundInput {
+  round: number;
+  findings: string[];
+  /** The change since the previous round of the same kind (empty on the first round). */
+  diff: string;
+  diffStat: string;
+}
+
+export interface ChurnVerdict {
+  /** progress: keep repairing. churn: stop. uncertain: stop too (a judge that cannot tell never lets a loop run on). */
+  verdict: "progress" | "churn" | "uncertain";
+  summary: string;
+  /** hash, no-op, model, off, or error (the judge could not run). */
+  source: string;
+}
+
+/**
+ * Asks `agent-check churn` whether the rounds of one repair loop (`kind`: plan, gaps or review; every round of that kind, oldest first, the last is the current one) are making progress.
+ * The rounds go on stdin as JSON. It never rejects and never throws: a missing binary, a timeout, a non-zero exit or an unreadable answer is the verdict "uncertain" with source "error".
+ * The model and timeout are the CLI's own; no model is named here.
+ */
+export function runAgentCheckChurn(opts: { bin: string; kind: "plan" | "gaps" | "review"; rounds: ChurnRoundInput[]; timeoutMs?: number }): Promise<ChurnVerdict> {
+  return (async () => {
+    const error = (why: string): ChurnVerdict => ({ verdict: "uncertain", summary: `churn judge unavailable: ${why}`, source: "error" });
+    try {
+      const res = await runCommand(opts.bin, ["churn"], { timeout: opts.timeoutMs ?? 60_000, input: JSON.stringify({ kind: opts.kind, rounds: opts.rounds }) });
+      if (res.code === null) return error("could not run (missing binary or timeout)");
+      if (res.code !== 0) return error(`exit ${res.code}`);
+      const parsed = JSON.parse(res.stdout.trim().split("\n").pop() ?? "");
+      if (!["progress", "churn", "uncertain"].includes(parsed?.verdict)) return error("unreadable answer");
+      return { verdict: parsed.verdict, summary: String(parsed.summary ?? "").slice(0, 300), source: String(parsed.source ?? "model") };
+    } catch (err) {
+      return error(String((err as Error)?.message ?? err).slice(0, 120));
+    }
+  })();
+}
