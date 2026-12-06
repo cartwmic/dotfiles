@@ -5,8 +5,12 @@
 // The bar comes from ~/.local/share/agent-harness/seats/bars.json by the repo's `origin` remote, never from the caller (a `bar` in the payload is ignored); an unknown repo ends the run `bar-unknown` before any agent starts.
 // Every ask goes through `askOwner` (workflow_clients/ask-owner.ts), which sends a notice to the Coordinator thread first, and so does the run's end. The thread is `notifyThreadId`, else env AGENT_COORDINATOR_THREAD_ID,
 // else the file agent-ops/coordinator-thread-id; none ends the run `notify-thread-failed`. A failed notice never changes the run's outcome.
-// Reviewers of one stage run in parallel (payload `parallel: false` is the one-line way back to one after another). With `slices` of two or more, each slice is built in its own
-// git worktree at the same time and merged back into the run's branch by a journaled step that fails closed on a conflict (outcome `slice-merge-conflict`); with none or one, a single builder works in the run's worktree.
+// Reviewers of one stage run in parallel (payload `parallel: false` is the one-line way back to one after another). Every reviewer and scout is read-only (`interactionMode: "plan"`) and answers through a
+// structured `returns` schema (a verdict plus findings; a check-in is rows of `requirement`/`status`), so no prose is parsed for a verdict; a reply that misfits twice is a failed reviewer (stage `reviewer-failed`), never a pass.
+// The Owner Intent is read once into one `const` and is never rewritten; every review prompt (plan, check-in, diff, closeout) opens with the bar, the design principles path and that intent, apart from the plan.
+// Worktrees are T3's: the builder's `agent()` carries `workspace: { type: "worktree", baseRef, branch }` and this file runs no `git worktree add|remove|prune`. With `slices` of two or more, each slice builder gets its own T3 worktree
+// branched from the run branch, and a journaled step merges them back into it, failing closed on a conflict (outcome `slice-merge-conflict`); with none or one, a single builder works in the run's worktree.
+// The closeout is reviewed by every reviewer after it is vouched and before it is published; a fail asks the owner (continue with a reason, or abort `closeout-failed`).
 // Fail closed: `ownerIntentFile` must pass `vouch verify` at sign-off (a lowered pass is not one) before anything runs, again after the owner approves, and again before the record is written (`vouch-failed`, `intent-mismatch`);
 // `commentSync` targets (pr, shartifact) and every shartifact this run publishes must have no unread owner comment at the start and before the record (`comments-unread`, `comment-sync-failed`);
 // a payload that still carries `commentSync.planePage` ends the run (`bad-payload`): Plane Pages are retired, shartifacts is the only artifact surface;
@@ -30,7 +34,7 @@ import { execFileSync } from "node:child_process";
 import { URL } from "node:url";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
-import { agentCheckBin, isIntentRefusal, parseCheckin, parseVerdict, runAgentCheckChurn, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { agentCheckBin, isIntentRefusal, runAgentCheckChurn, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import type { ChurnRoundInput } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { loadBars, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
@@ -214,7 +218,73 @@ interface SliceRun {
   branch: string;
   worktreePath: string;
 }
-const SliceRunsJson = Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, json: Schema.String });
+
+// What a reviewer hands back. T3 decodes the reply against `returns` and re-asks twice on a misfit; after that `agent.try` gives `failed`, and that is a blocker, never a pass.
+// The plan review, the diff review and the closeout review share one shape. `deferrals` are the findings the reviewer defers to an open Plane item (`key` is `PROJ-N`); only the diff review may use them.
+const ReviewReturns = Schema.Struct({
+  verdict: Schema.Literals(["pass", "fail"]),
+  findings: Schema.String,
+  deferrals: Schema.Array(Schema.Struct({ key: Schema.String, text: Schema.String })),
+});
+// The dropped-asks check-in: one row per ask of the Owner Intent. The workflow decides the pass itself (see `checkinPassed`), not the reviewer's verdict word alone.
+const CheckinReturns = Schema.Struct({
+  verdict: Schema.Literals(["pass", "gaps"]),
+  rows: Schema.Array(
+    Schema.Struct({
+      requirement: Schema.String,
+      kind: Schema.Literals(["explicit", "implicit"]),
+      status: Schema.Literals(["done", "dropped", "half-wired", "deviated"]),
+      evidence: Schema.String,
+    }),
+  ),
+});
+interface ReviewValue {
+  verdict: "pass" | "fail";
+  findings: string;
+  deferrals: Array<{ key: string; text: string }>;
+}
+interface CheckinValue {
+  verdict: "pass" | "gaps";
+  rows: Array<{ requirement: string; kind: string; status: string; evidence: string }>;
+}
+/** One reviewer's answer as the rest of the workflow reads it. `text` is the struct rendered to the lines the downstream code reads (a VERDICT line, the findings, `DEFER (KEY): text` lines). A `failed` reviewer is a fail with a reason. */
+interface Reviewed {
+  name: string;
+  verdict: "pass" | "fail";
+  text: string;
+  failed: boolean;
+}
+function renderReview(v: ReviewValue): string {
+  return [`VERDICT: ${v.verdict.toUpperCase()}`, String(v.findings ?? "").trim(), ...(v.deferrals ?? []).map((d) => `DEFER (${d.key}): ${d.text}`)].filter(Boolean).join("\n");
+}
+/** A reviewer that ran `agent.try`: its decoded reply, or (T3 gave up after two re-asks, or the turn failed) a fail whose reason is never empty, so no loop is handed an empty finding list. */
+function reviewedFrom(name: string, res: { outcome?: string; value?: unknown; reason?: unknown } | null | undefined): Reviewed {
+  const v = res?.outcome === "done" ? (res.value as ReviewValue | undefined) : undefined;
+  if (!v || (v.verdict !== "pass" && v.verdict !== "fail")) {
+    const why = String(res?.reason ?? "no structured reply").replace(/\s+/g, " ").trim().slice(0, 300);
+    return { name, verdict: "fail", failed: true, text: `VERDICT: FAIL\nreviewer failed: ${why}` };
+  }
+  return { name, verdict: v.verdict, failed: false, text: renderReview(v) };
+}
+interface CheckinReviewed {
+  name: string;
+  text: string;
+  pass: boolean;
+  rows: number;
+  gaps: number;
+  failed: boolean;
+}
+/** The check-in's pass is the workflow's own rule: the reviewer said pass, there is at least one row, and every row is done. A failed reviewer is a gap with a reason. */
+function checkinFrom(name: string, res: { outcome?: string; value?: unknown; reason?: unknown } | null | undefined): CheckinReviewed {
+  const v = res?.outcome === "done" ? (res.value as CheckinValue | undefined) : undefined;
+  if (!v || (v.verdict !== "pass" && v.verdict !== "gaps") || !Array.isArray(v.rows)) {
+    const why = String(res?.reason ?? "no structured reply").replace(/\s+/g, " ").trim().slice(0, 300);
+    return { name, text: `VERDICT: GAPS\nreviewer failed: ${why}`, pass: false, rows: 0, gaps: 0, failed: true };
+  }
+  const gaps = v.rows.filter((r) => r.status !== "done").length;
+  const lines = v.rows.map((r) => `${r.requirement} | ${r.kind} | ${r.status} | ${r.evidence}`);
+  return { name, text: [`VERDICT: ${v.verdict.toUpperCase()}`, ...lines].join("\n"), pass: v.verdict === "pass" && v.rows.length > 0 && gaps === 0, rows: v.rows.length, gaps, failed: false };
+}
 
 // The unique part of a slice's branch and worktree name: its position plus its slug, so two slices called alike never collide.
 function sliceKey(index: number, name: string): string {
@@ -230,23 +300,6 @@ function gitErrorText(err: unknown): string {
 
 function git(dir: string, args: string[], timeout = 30_000): string {
   return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", timeout, stdio: ["ignore", "pipe", "pipe"] });
-}
-
-function removeSliceWorktrees(repoDir: string, slices: SliceRun[], deleteBranches: boolean): void {
-  for (const s of slices) {
-    try {
-      git(repoDir, ["worktree", "remove", "--force", s.worktreePath]);
-    } catch {
-      // already gone
-    }
-    if (deleteBranches) {
-      try {
-        git(repoDir, ["branch", "-d", s.branch]);
-      } catch {
-        // kept: unmerged work is never thrown away
-      }
-    }
-  }
 }
 
 // Runs the effects together when asked and there is more than one; otherwise one after another. The answers come back in the order given.
@@ -509,10 +562,11 @@ workflow(
     // `~/` is expanded before every vouch call: `vouch verify` echoes its argument verbatim and the pass words are compared against the same string.
     const closeoutRaw = payload.closeoutFile?.trim() ?? "";
     const closeoutFile = closeoutRaw.startsWith("~/") ? path.join(os.homedir(), closeoutRaw.slice(2)) : closeoutRaw ? path.resolve(repoPath, closeoutRaw) : "";
-    let ownerIntentText = payload.ownerIntent?.trim() ?? "";
-    let intentSha = "";
-    if (vouchFile) {
-      const lock = yield* step(
+    // The Owner Intent is the owner's, and nothing in this run writes it: it is read once here and both names below are `const`. A vouched file wins and is the only text agents see; the inline copy is the fallback.
+    // No agent reply, revised plan or reviewer finding is ever assigned to either name (tests/t3-workflows fails the build on a second assignment).
+    const inlineIntent = payload.ownerIntent?.trim() ?? "";
+    const lock = vouchFile
+      ? yield* step(
         "vouch-lock",
         { returns: Schema.Struct({ ok: Schema.Boolean, outcome: Schema.String, detail: Schema.String, text: Schema.String, sha: Schema.String }) },
         Effect.gen(function* () {
@@ -529,19 +583,54 @@ workflow(
               return no("vouch-failed", `owner intent file unreadable: ${vouchFile}`);
             }
             if (!(await verifyVouchSignOff(vouchFile))) return no("vouch-failed", `${vouchFile} does not pass vouch verify at level sign-off`);
-            if (ownerIntentText && ownerIntentText !== text.trim()) return no("intent-mismatch", "payload ownerIntent differs from ownerIntentFile: the vouched bytes are not what the agents would see");
+            if (inlineIntent && inlineIntent !== text.trim()) return no("intent-mismatch", "payload ownerIntent differs from ownerIntentFile: the vouched bytes are not what the agents would see");
             appendStageLog(payload.name, "vouch-lock", "passed", Date.now() - t0);
             return { ok: true, outcome: "passed", detail: "vouched", text, sha: sha256Text(text) };
           });
         }),
-      );
-      if (!lock.ok) return yield* endWith(lock.outcome, lock.detail);
-      ownerIntentText = lock.text.trim();
-      intentSha = lock.sha;
-    }
+      )
+      : null;
+    if (lock && !lock.ok) return yield* endWith(lock.outcome, lock.detail);
+    const ownerIntentText: string = lock ? lock.text.trim() : inlineIntent;
+    const intentSha: string = lock ? lock.sha : "";
     const ownerIntentBlock = ownerIntentText
       ? `\n\n## Owner Intent (verbatim — takes precedence)\n${ownerIntentText}\n`
       : "";
+    // What a reviewer is told about the Owner Intent: a vouched file is immutable and says so with its sha; an inline copy is the owner's text but not vouched, and is never called vouched.
+    const intentLabel = lock ? `immutable, vouched at sign-off, sha256 ${intentSha}` : ownerIntentText ? "owner-supplied, not vouched" : "";
+    const PRINCIPLES_PATH = "~/.local/share/agent-harness/design-principles.md";
+    /** The start of every reviewer's brief, for all four artifacts (Plan, Check-in, Diff, Closeout): the Bar, the design principles to review against, and the Owner Intent. Same words every time, so no artifact is reviewed against less. */
+    const reviewHeader = (kind: "Plan" | "Check-in" | "Diff" | "Closeout") =>
+      `${barLine}\n` +
+      `You are reviewing the ${kind}. Review it against the design principles in ${PRINCIPLES_PATH}, the Owner Intent and the Bar. The Owner Intent takes precedence; this run never changes it.\n\n` +
+      (ownerIntentText ? `## Owner Intent (${intentLabel})\n${ownerIntentText}\n` : `## Owner Intent\n(no Owner Intent given)\n`);
+    const STRUCTURED_REPLY = "Reply with the structured result only: `verdict` (pass or fail), `findings` (what is wrong and why; empty when you pass), and `deferrals` (a finding you defer instead of requiring a fix: `key` is an open Plane work item `PROJ-N`, `text` what is deferred; leave it empty unless you defer something).";
+    /** One reviewer, read-only (`interactionMode: "plan"`), with a structured reply (`returns`). `failed` after T3's two re-asks is a fail with a reason and a `reviewer-failed` row, never a pass. */
+    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, timeout: string, worktreePath = "") =>
+      Effect.gen(function* () {
+        const res = yield* agent.try(agentName, {
+          project: payload.project,
+          model: modelOf(r),
+          title,
+          brief: `Seat: Reviewer — ${r.label}\n${prompt}`,
+          ...(worktreePath ? { workspace: { type: "existing_worktree", worktreePath } } : {}),
+          returns: ReviewReturns,
+          interactionMode: "plan",
+          timeout,
+        });
+        const out = reviewedFrom(r.name, res);
+        if (out.failed) {
+          yield* step(
+            `log-reviewer-failed-${agentName}`,
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendStageLog(payload.name, "reviewer-failed", "failed", undefined, { agent: agentName, reviewer: r.name, reason: out.text.slice(0, 300) });
+              return { ok: true };
+            }),
+          );
+        }
+        return out;
+      });
 
     // Unread owner comments stop the run before it starts and again before the record: the caller reads them, acks them and reruns.
     // Every shartifact this run watches, in order: the caller's own, then the intent review and the closeout this run publishes (a caller's id is never overwritten). A run with no caller
@@ -612,6 +701,7 @@ workflow(
         `Local repo path: ${repoPath}\n\n` +
         `Explore the repository and produce a concise, verifiable plan (goal, constraints, files to edit, executable checks) for:\n${payload.goal}` +
         ownerIntentBlock,
+      interactionMode: "plan",
       timeout: "15 minutes",
     });
     yield* step(
@@ -628,42 +718,25 @@ workflow(
     // blockers that remain are put to the owner (override with a reason, or stop). The one fail-open left is `agent-check` itself erroring (a timeout, no binary): it is logged and noted, because it times out often.
     let planText = String(plan?.value ?? "").trim();
     const intentNotes: string[] = [];
-    interface IntentReply {
-      name: string;
-      verdict: string;
-      text: string;
-    }
+    type IntentReply = Reviewed;
     const intentRounds: Array<{ label: string; agentCheck: string; replies: IntentReply[] }> = [];
     const gateHistory: string[] = [];
     let intentOverride: { reason: string } | null = null;
 
     const intentCheckPrompt = (forPlan: string) =>
-      `Review this plan against the goal (${payload.goal}) and Owner Intent below for missing requirements, edge cases, and weak checks:\n` +
-      ownerIntentBlock +
-      `\n## Proposed Plan\n${forPlan}\n\n` +
-      `Begin your reply with VERDICT: PASS or VERDICT: NEEDS REVISION, then your findings.`;
+      `${reviewHeader("Plan")}\n` +
+      `Review this plan against the goal (${payload.goal}) for missing requirements, edge cases, and weak checks:\n\n` +
+      `## Proposed Plan\n${forPlan}\n\n` +
+      `${STRUCTURED_REPLY} A plan review defers nothing: leave \`deferrals\` empty.`;
     const intentReviewers = (suffix: string, forPlan: string) =>
       runAll<IntentReply>(
         payload,
-        seats.reviewers.map((r) =>
-          Effect.gen(function* () {
-            const res = yield* agent(`intent-check-${r.name}${suffix}`, {
-              project: payload.project,
-              model: modelOf(r),
-              title: `Intent check (${r.name}): ${payload.name}`,
-              brief: `Seat: Reviewer — ${r.label}\n${barLine}\n\n${intentCheckPrompt(forPlan)}`,
-              timeout: "10 minutes",
-            });
-            const text = String(res?.value ?? "").trim();
-            // The whole reply is parsed; only the note given to the builder is cut short.
-            return { name: r.name, verdict: parseVerdict(text), text };
-          }),
-        ),
+        seats.reviewers.map((r) => reviewOne(`intent-check-${r.name}${suffix}`, r, `Intent check (${r.name}): ${payload.name}`, intentCheckPrompt(forPlan), "10 minutes")),
       );
-    // What stops the plan: agent-check flagging a drop, or any reviewer that did not say PASS (a FAIL, NEEDS REVISION, or no verdict at all).
+    // What stops the plan: agent-check flagging a drop, or any reviewer that did not pass it (a fail, or a reviewer that gave no usable structured reply).
     const blockersOf = (agentCheck: string, replies: IntentReply[]) => [
       ...(agentCheck === "warn" ? ["agent-check intent flagged a possible drop of the Owner Intent"] : []),
-      ...replies.filter((r) => r.verdict !== "pass").map((r) => `${r.name}: ${r.verdict === "unknown" ? "no VERDICT line" : "did not pass the plan"}`),
+      ...replies.filter((r) => r.verdict !== "pass").map((r) => `${r.name}: ${r.failed ? "reviewer failed (no usable structured reply)" : "did not pass the plan"}`),
     ];
 
     let agentCheckOutcome = "not-run";
@@ -803,6 +876,7 @@ workflow(
           `Your plan for the goal below was judged against the Owner Intent and did not pass. Fix every finding and reply with the full revised plan only.\n\nGoal:\n${payload.goal}` +
           ownerIntentBlock +
           `\n## Current plan\n${planText}\n\n## Blockers\n${blockers.join("\n")}\n\n## Reviewer findings\n${findings}`,
+        interactionMode: "plan",
         timeout: "15 minutes",
       });
       const revisedText = String(revised?.value ?? "").trim();
@@ -868,6 +942,10 @@ workflow(
           `Owner intent sha256: ${intentSha || (ownerIntentText ? sha256Text(ownerIntentText) : "(none)")}${vouchFile ? ` (file ${vouchFile}, vouched at sign-off)` : ""}`,
           `Blockers left: ${blockers.length === 0 ? "none" : blockers.join("; ")}`,
           ...gateHistory.map((h) => `History: ${h}`),
+          "",
+          `## Owner Intent (${intentLabel || "none given"})`,
+          "",
+          ownerIntentText || "(no Owner Intent given)",
           "",
           "## Plan" + (intentRounds.length > 1 ? " (revised)" : ""),
           "",
@@ -1026,79 +1104,79 @@ workflow(
       if (!again.ok) return yield* endWith("vouch-failed", again.detail);
     }
 
-    // Create an isolated git worktree so main is never edited in-place.
-    // Fails closed if git worktree creation fails or if the target branch already exists (-b, never -B).
-    const wt = yield* step(
-      "prepare-worktree",
-      {
-        returns: Schema.Struct({
-          ok: Schema.Boolean,
-          worktreePath: Schema.String,
-          branch: Schema.String,
-          detail: Schema.String,
-          baseSha: Schema.String,
-        }),
-      },
+    // Worktrees are T3's: the builder's `agent()` call carries `workspace: { type: "worktree", baseRef, branch }` and T3 makes, owns and cleans the worktree. This workflow runs no `git worktree add`, `remove` or `prune`.
+    // Before any agent starts, one read-only journaled step checks the repo (`no-git-repo`), picks the base (`origin/main` when it exists, else `HEAD`, never fetched: no `startFromOrigin`, so the branch starts at exactly the commit pinned here)
+    // and refuses a branch that already exists (`branch-exists`). Every outcome of the three is `worktree-failed`; the builder is never called.
+    const wtCheck = yield* step(
+      "check-worktree-preconditions",
+      { returns: Schema.Struct({ ok: Schema.Boolean, branch: Schema.String, baseRef: Schema.String, baseSha: Schema.String, detail: Schema.String }) },
       Effect.gen(function* () {
         const t0 = Date.now();
-        const slug = slugify(payload.name);
-        const branch = payload.branch?.trim() || `change/${slug}`;
-        const worktreePath = path.join(os.tmpdir(), `t3-change-${slug}-${Date.now()}`);
-        try {
-          execFileSync("git", ["-C", repoPath, "rev-parse", "--git-dir"], {
-            encoding: "utf8",
-            timeout: 10_000,
-          });
-        } catch {
-          appendStageLog(payload.name, "prepare-worktree", "no-git-repo", Date.now() - t0);
-          appendStageLog(payload.name, "end", "worktree-failed");
-          return { ok: false, worktreePath: "", branch, detail: `not a git repo: ${repoPath}`, baseSha: "" };
-        }
-        let baseRef = "HEAD";
-        try {
-          execFileSync("git", ["-C", repoPath, "rev-parse", "--verify", "origin/main"], {
-            encoding: "utf8",
-            timeout: 10_000,
-          });
-          baseRef = "origin/main";
-        } catch {
-          baseRef = "HEAD";
-        }
-        try {
-          execFileSync("git", ["-C", repoPath, "worktree", "add", "-b", branch, worktreePath, baseRef], {
-            encoding: "utf8",
-            timeout: 30_000,
-          });
-          appendStageLog(payload.name, "prepare-worktree", "created", Date.now() - t0);
+        const branch = payload.branch?.trim() || `change/${slugify(payload.name)}`;
+        return yield* Effect.promise(async () => {
+          const g = (args: string[]) => runCommand("git", ["-C", repoPath, ...args], { timeout: 10_000 });
+          const no = (outcome: string, detail: string) => {
+            appendStageLog(payload.name, "prepare-worktree", outcome, Date.now() - t0);
+            appendStageLog(payload.name, "end", "worktree-failed");
+            return { ok: false, branch, baseRef: "", baseSha: "", detail };
+          };
+          if ((await g(["rev-parse", "--git-dir"])).code !== 0) return no("no-git-repo", `not a git repo: ${repoPath}`);
+          const baseRef = (await g(["rev-parse", "--verify", "origin/main"])).code === 0 ? "origin/main" : "HEAD";
           // Every later diff is against this commit, not against origin/main: a repo may have no such ref, and main moves under a long run.
-          const baseSha = execFileSync("git", ["-C", worktreePath, "rev-parse", "HEAD"], { encoding: "utf8", timeout: 10_000 }).trim();
-          return { ok: true, worktreePath, branch, detail: `created from ${baseRef}`, baseSha };
-        } catch (err) {
-          appendStageLog(payload.name, "prepare-worktree", "failed", Date.now() - t0);
-          appendStageLog(payload.name, "end", "worktree-failed");
-          return { ok: false, worktreePath: "", branch, detail: String(err).slice(0, 240), baseSha: "" };
-        }
+          const base = await g(["rev-parse", "--verify", baseRef]);
+          if (base.code !== 0) return no("failed", `cannot read ${baseRef} in ${repoPath}`);
+          if ((await g(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`])).code === 0) return no("branch-exists", `branch ${branch} already exists in ${repoPath}`);
+          appendStageLog(payload.name, "prepare-worktree", "checked", Date.now() - t0);
+          return { ok: true, branch, baseRef, baseSha: base.stdout.trim(), detail: `from ${baseRef}` };
+        });
       }),
     );
-
-    if (!wt.ok || !wt.worktreePath) {
-      return yield* finish({
-        name: payload.name,
-        outcome: "worktree-failed",
-        worktreePath: "",
-        branch: wt.branch,
-        summary: wt.detail,
-      });
+    if (!wtCheck.ok) {
+      return yield* finish({ name: payload.name, outcome: "worktree-failed", worktreePath: "", branch: wtCheck.branch, summary: wtCheck.detail });
     }
+    const wt = { branch: wtCheck.branch, baseSha: wtCheck.baseSha };
+    // Where T3 put a branch's worktree: `git worktree list --porcelain` read in the repo, matched by branch. An agent() call returns no path, so this is the one way to know it.
+    const resolveWorktree = (stepName: string, branches: string[]) =>
+      step(
+        stepName,
+        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, json: Schema.String }) },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          return yield* Effect.promise(async () => {
+            const res = await runCommand("git", ["-C", repoPath, "worktree", "list", "--porcelain"], { timeout: 15_000 });
+            if (res.code !== 0) return { ok: false, detail: `git worktree list failed: ${res.stderr.slice(0, 160)}`, json: "{}" };
+            const found: Record<string, string> = {};
+            let cur = "";
+            for (const line of res.stdout.split("\n")) {
+              if (line.startsWith("worktree ")) cur = line.slice("worktree ".length).trim();
+              else if (line.startsWith("branch refs/heads/")) found[line.slice("branch refs/heads/".length).trim()] = cur;
+            }
+            const missing = branches.filter((b) => !found[b]);
+            appendStageLog(payload.name, "worktree-resolve", missing.length ? "missing" : "resolved", Date.now() - t0, missing.length ? { branches: missing } : undefined);
+            return { ok: missing.length === 0, detail: missing.length ? `no worktree for branch ${missing.join(", ")}` : "resolved", json: JSON.stringify(Object.fromEntries(branches.filter((b) => found[b]).map((b) => [b, found[b]]))) };
+          });
+        }),
+      );
+    // The branch must still start at the commit pinned above (a worktree made from anything else would put other commits into every diff).
+    const checkBase = (stepName: string, dir: string) =>
+      step(
+        stepName,
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          const res = yield* Effect.promise(() => runCommand("git", ["-C", dir, "merge-base", "--is-ancestor", wt.baseSha, "HEAD"], { timeout: 15_000 }));
+          return { ok: res.code === 0 };
+        }),
+      );
 
-    const workDir = wt.worktreePath;
+    let workDir = "";
     const implMark = yield* markStageStart("mark-implement-start");
     const sliceSpecs = payload.slices ?? [];
     const useSlices = sliceSpecs.length >= 2;
+    // The builder is told its folder only when it is known: the run's worktree does not exist until T3 makes it for the first builder call.
     const builderBrief = (where: string, branch: string, goal: string, extra: string) =>
       `Seat: Builder — ${seats.builder.label}\n${barLine}\n` +
-      `Isolated worktree: ${where} (branch ${branch})\n\n` +
-      `Edit files ONLY inside ${where}. Do not touch main directly.\n\n` +
+      `Isolated worktree: ${where || "your working folder, made for you by T3"} (branch ${branch})\n\n` +
+      `Edit files ONLY inside ${where || "your working folder"}. Do not touch main directly. Commit your finished work on branch ${branch}.\n\n` +
       `Goal:\n${goal}` +
       ownerIntentBlock +
       `\nApproved plan:\n${planText}\n\n` +
@@ -1109,59 +1187,53 @@ workflow(
     // The item was claimed and moved to In Progress at the start (`plane-start`); the build starting is a progress comment.
     yield* planeProgress("build-started", `intent approved, building on branch ${wt.branch}`);
 
+    const worktreeFailed = (detail: string, branch: string) => finish({ name: payload.name, outcome: "worktree-failed", worktreePath: "", branch, summary: detail });
+    const baseMoved = () => endWith("worktree-failed", `branch ${wt.branch} does not start at the pinned base ${wt.baseSha}: its worktree was made from another commit`, workDir, wt.branch);
     let implSummary = "";
     if (!useSlices) {
       const impl = yield* agent("implement", {
         project: payload.project,
         model: modelOf(seats.builder),
         title: `Implement: ${payload.name}`,
-        workspace: { type: "existing_worktree", worktreePath: workDir, branch: wt.branch },
-        brief: builderBrief(workDir, wt.branch, payload.goal, ""),
+        workspace: { type: "worktree", baseRef: wtCheck.baseRef, branch: wt.branch },
+        brief: builderBrief("", wt.branch, payload.goal, ""),
         timeout: "30 minutes",
       });
       implSummary = String(impl?.value ?? "");
-    } else {
-      // One isolated worktree per slice, branched from the run's branch. Any failure here removes what was made and ends the run.
-      const prep = yield* step(
-        "prepare-slices",
-        { returns: SliceRunsJson },
-        Effect.gen(function* () {
-          const t0 = Date.now();
-          const made: SliceRun[] = [];
-          const stamp = Date.now();
-          try {
-            sliceSpecs.forEach((spec, i) => {
-              const key = sliceKey(i, spec.name);
-              const run: SliceRun = {
-                key,
-                name: spec.name,
-                goal: spec.goal,
-                branch: `${wt.branch}-slice-${key}`,
-                worktreePath: path.join(os.tmpdir(), `t3-change-slice-${slugify(payload.name)}-${key}-${stamp}`),
-              };
-              git(workDir, ["worktree", "add", "-b", run.branch, run.worktreePath, wt.branch]);
-              made.push(run);
-            });
-          } catch (err) {
-            removeSliceWorktrees(workDir, made, true);
-            appendStageLog(payload.name, "prepare-slices", "failed", Date.now() - t0);
-            appendStageLog(payload.name, "end", "slice-worktree-failed");
-            return { ok: false, detail: String(err).slice(0, 240), json: "" };
-          }
-          appendStageLog(payload.name, "prepare-slices", `created:${made.length}`, Date.now() - t0);
-          return { ok: true, detail: `${made.length} slices`, json: JSON.stringify(made) };
-        }),
-      );
-      if (!prep.ok) {
-        return yield* finish({
-          name: payload.name,
-          outcome: "slice-worktree-failed",
-          worktreePath: workDir,
-          branch: wt.branch,
-          summary: prep.detail,
-        });
+      const where = yield* resolveWorktree("resolve-worktree", [wt.branch]);
+      if (!where.ok) {
+        yield* step("log-end-worktree-resolve", { returns: Schema.Struct({ ok: Schema.Boolean }) }, Effect.gen(function* () {
+          appendStageLog(payload.name, "end", "worktree-failed", undefined, { detail: where.detail.slice(0, 300) });
+          return { ok: true };
+        }));
+        return yield* worktreeFailed(where.detail, wt.branch);
       }
-      const sliceRuns = JSON.parse(prep.json) as SliceRun[];
+      workDir = (JSON.parse(where.json) as Record<string, string>)[wt.branch];
+      if (!(yield* checkBase("check-worktree-base", workDir)).ok) return yield* baseMoved();
+    } else {
+      // The run's branch comes first, from a builder call that changes nothing: T3 makes the worktree and the branch, and every slice branches from it. Each slice then has a worktree of its own, made by T3, in parallel.
+      yield* agent("prepare-run-branch", {
+        project: payload.project,
+        model: modelOf(seats.builder_small),
+        title: `Prepare worktree: ${payload.name}`,
+        workspace: { type: "worktree", baseRef: wtCheck.baseRef, branch: wt.branch },
+        brief: `Seat: Builder — ${seats.builder_small.label}\n${barLine}\nMake no changes. Reply OK.`,
+        timeout: "5 minutes",
+      });
+      const runWhere = yield* resolveWorktree("resolve-worktree", [wt.branch]);
+      if (!runWhere.ok) {
+        yield* step("log-end-worktree-resolve", { returns: Schema.Struct({ ok: Schema.Boolean }) }, Effect.gen(function* () {
+          appendStageLog(payload.name, "end", "worktree-failed", undefined, { detail: runWhere.detail.slice(0, 300) });
+          return { ok: true };
+        }));
+        return yield* worktreeFailed(runWhere.detail, wt.branch);
+      }
+      workDir = (JSON.parse(runWhere.json) as Record<string, string>)[wt.branch];
+      if (!(yield* checkBase("check-worktree-base", workDir)).ok) return yield* baseMoved();
+      const sliceRuns: SliceRun[] = sliceSpecs.map((spec, i) => {
+        const key = sliceKey(i, spec.name);
+        return { key, name: spec.name, goal: spec.goal, branch: `${wt.branch}-slice-${key}`, worktreePath: "" };
+      });
       const others = (self: SliceRun) =>
         sliceRuns.filter((o) => o.key !== self.key).map((o) => `- ${o.name}: ${o.goal}`).join("\n");
       const replies = yield* runAll<string>(
@@ -1172,9 +1244,9 @@ workflow(
               project: payload.project,
               model: modelOf(seats.builder),
               title: `Implement slice ${sl.name}: ${payload.name}`,
-              workspace: { type: "existing_worktree", worktreePath: sl.worktreePath, branch: sl.branch },
+              workspace: { type: "worktree", baseRef: wt.branch, branch: sl.branch },
               brief: builderBrief(
-                sl.worktreePath,
+                "",
                 sl.branch,
                 `${payload.goal}\n\nYour slice: ${sl.name}\n${sl.goal}`,
                 `You build ONE slice of this change; other slices are built at the same time in their own worktrees, so stay inside your slice and do not edit what they own:\n${others(sl)}\n` +
@@ -1195,16 +1267,25 @@ workflow(
           return { ok: true };
         }),
       );
+      const sliceWhere = yield* resolveWorktree("resolve-slice-worktrees", sliceRuns.map((sl) => sl.branch));
+      if (!sliceWhere.ok) {
+        yield* step("log-end-slice-worktree-failed", { returns: Schema.Struct({ ok: Schema.Boolean }) }, Effect.gen(function* () {
+          appendStageLog(payload.name, "end", "slice-worktree-failed", undefined, { detail: sliceWhere.detail.slice(0, 300) });
+          return { ok: true };
+        }));
+        return yield* finish({ name: payload.name, outcome: "slice-worktree-failed", worktreePath: workDir, branch: wt.branch, summary: sliceWhere.detail });
+      }
+      const sliceDirs = JSON.parse(sliceWhere.json) as Record<string, string>;
+      for (const sl of sliceRuns) sl.worktreePath = sliceDirs[sl.branch];
 
       // Merge every slice back into the run's branch, in the order given, in two passes. Pass 1 commits whatever each builder left uncommitted, on every slice, before any merge can fail,
-      // so a conflict never leaves work that exists only in a worktree. Pass 2 merges. A conflict (or a failed commit) aborts the merge, removes only the worktrees whose work is committed
-      // (the branches all stay, so no work is lost) and ends the run.
+      // so a conflict never leaves work that exists only in a worktree. Pass 2 merges. A conflict (or a failed commit) aborts the merge and ends the run. The slice branches always stay, and so does their work:
+      // T3 owns the worktrees, so nothing here removes one.
       const merged = yield* step(
         "merge-slices",
         { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
         Effect.gen(function* () {
           const t0 = Date.now();
-          const committed: SliceRun[] = [];
           let failure = "";
           for (const sl of sliceRuns) {
             try {
@@ -1212,7 +1293,6 @@ workflow(
                 git(sl.worktreePath, ["add", "-A"]);
                 git(sl.worktreePath, ["commit", "-m", `slice ${sl.name}: builder changes left uncommitted`]);
               }
-              committed.push(sl);
             } catch (err) {
               failure ||= `could not commit slice ${sl.name}: ${gitErrorText(err)} (its worktree ${sl.worktreePath} is kept)`;
             }
@@ -1232,13 +1312,11 @@ workflow(
             }
           }
           if (failure) {
-            removeSliceWorktrees(workDir, committed, false);
             appendStageLog(payload.name, "merge-slices", "slice-merge-conflict", Date.now() - t0);
             appendStageLog(payload.name, "end", "slice-merge-conflict");
             const branches = sliceRuns.map((s) => s.branch).join(", ");
             return { ok: false, detail: `${failure.slice(0, 400)} (slice branches kept: ${branches})` };
           }
-          removeSliceWorktrees(workDir, sliceRuns, true);
           appendStageLog(payload.name, "merge-slices", "merged", Date.now() - t0);
           return { ok: true, detail: `merged ${sliceRuns.length} slices` };
         }),
@@ -1272,7 +1350,7 @@ workflow(
     let checkinSeq = 0;
     let lastCheckedHead = "";
     let checkin = { state: hasIntent ? "pending" : "not-applicable", head: "", reason: "" };
-    let reviews: Array<{ name: string; verdict: string; text: string }> = [];
+    let reviews: Reviewed[] = [];
     let finalOutcome = "review-failed";
     let head = "";
     // Per kind: the rounds the churn judge sees (findings, and the change since the round before) and the head the latest round's findings were made at. Never reset, never shared between kinds.
@@ -1294,7 +1372,7 @@ workflow(
         project: payload.project,
         model: modelOf(seats.builder),
         title,
-        workspace: { type: "existing_worktree", worktreePath: workDir, branch: wt.branch },
+        workspace: { type: "existing_worktree", worktreePath: workDir },
         brief: builderBrief(workDir, wt.branch, goal, ""),
         timeout: "30 minutes",
       });
@@ -1349,28 +1427,41 @@ workflow(
         const c = checkinSeq;
         const checkinStart = Date.now();
         const checkinPrompt =
+          `${reviewHeader("Check-in")}\n` +
           `Dropped-asks check-in. You are a fresh reader: you did not write this code.\n\nGoal: ${payload.goal}\n` +
-          ownerIntentBlock +
           `\n## Approved plan\n${planText}\n\n` +
           `## What was delivered\nWorktree: ${workDir} (branch ${wt.branch}), head ${head}, base ${baseSha}.\nRead the real diff: git -C ${workDir} diff ${baseSha}..HEAD\nDiff stat:\n${proof.diffStat}\n\n` +
           `## Proof (verify command exit ${proof.code}; last output)\n${proof.tail}\n\n` +
           `## Builder's report (do not trust it over the diff)\n${implSummary.slice(0, 1500)}\n\n` +
           `## Intent-gate notes\n${intentNotes.join("\n")}\n\n` +
           `Audit like this: first list every explicit ask (said outright) and every implicit ask or idea (implied, hinted or assumed) in the Owner Intent. Then, for each one, decide from the real diff and the proof whether it is done, dropped, half-wired or deviated, and cite file:line. Do not edit files.\n` +
-          `Reply with VERDICT: PASS or VERDICT: GAPS on the first line, then one row per ask: ASK | explicit/implicit | done/dropped/half-wired/deviated | file:line. PASS only if every row is done.`;
-        const checkinReplies = yield* runAll<{ name: string; text: string; pass: boolean; rows: number; gaps: number }>(
+          `Reply with the structured result only: \`verdict\` (pass or gaps) and \`rows\`, one per ask, each with \`requirement\` (the ask in your words), \`kind\` (explicit or implicit), \`status\` (done, dropped, half-wired or deviated) and \`evidence\` (file:line). Pass only if there is at least one row and every row is done.`;
+        const checkinReplies = yield* runAll<CheckinReviewed>(
           payload,
           seats.reviewers.map((r) =>
             Effect.gen(function* () {
-              const res = yield* agent(`checkin-c${c}-${r.name}`, {
+              const res = yield* agent.try(`checkin-c${c}-${r.name}`, {
                 project: payload.project,
                 model: modelOf(r),
                 title: `Dropped-asks check-in (${r.name}): ${payload.name}`,
-                brief: `Seat: Reviewer — ${r.label}\n${barLine}\n\n${checkinPrompt}`,
+                brief: `Seat: Reviewer — ${r.label}\n${checkinPrompt}`,
+                workspace: { type: "existing_worktree", worktreePath: workDir },
+                returns: CheckinReturns,
+                interactionMode: "plan",
                 timeout: "15 minutes",
               });
-              const text = String(res?.value ?? "").trim();
-              return { name: r.name, text, ...parseCheckin(text) };
+              const out = checkinFrom(r.name, res);
+              if (out.failed) {
+                yield* step(
+                  `log-reviewer-failed-checkin-c${c}-${r.name}`,
+                  { returns: Schema.Struct({ ok: Schema.Boolean }) },
+                  Effect.gen(function* () {
+                    appendStageLog(payload.name, "reviewer-failed", "failed", undefined, { agent: `checkin-c${c}-${r.name}`, reviewer: r.name, reason: out.text.slice(0, 300) });
+                    return { ok: true };
+                  }),
+                );
+              }
+              return out;
             }),
           ),
         );
@@ -1411,7 +1502,7 @@ workflow(
                 {
                   title:
                     `The dropped-asks check-in of "${payload.name}" still finds gaps at ${head.slice(0, 12)} after ${g - 1} fix round(s), and the churn judge says ${verdict.verdict}: ${verdict.summary} ` +
-                    `(${gapReplies.map((r) => `${r.name}: ${r.rows === 0 ? "no ask rows" : `${r.gaps} gap row(s)`}`).join("; ")}). Findings: ${gapText.slice(0, 1500)}`,
+                    `(${gapReplies.map((r) => `${r.name}: ${r.failed ? "reviewer failed" : r.rows === 0 ? "no ask rows" : `${r.gaps} gap row(s)`}`).join("; ")}). Findings: ${gapText.slice(0, 1500)}`,
                   choices: [
                     { value: "continue", description: "One more fix round, then the churn judge looks again" },
                     { value: "sign-off", description: "Accept the gaps as intended; your reason is recorded and holds only for this commit", requireReason: true },
@@ -1512,28 +1603,14 @@ workflow(
       // Fresh-context diff review by every configured reviewer, against Owner Intent verbatim. The change passes only if all of them say PASS.
       const reviewMark = yield* markStageStart(`mark-review-start${sfx}`);
       const reviewPrompt =
-        `Goal: ${payload.goal}\n` +
-        ownerIntentBlock +
-        `\nDiff stat in worktree ${workDir}:\n${verify.diffStat}\n\n` +
-        `Inspect the git diff in ${workDir} against the goal, Owner Intent above, and design-principles.md. ` +
-        `Do not edit files. A finding you defer instead of requiring a fix must be written as its own line, exactly \`DEFER (PROJ-N): what is deferred\`, where PROJ-N is an open Plane work item. ` +
-        `Begin your reply with VERDICT: PASS or VERDICT: FAIL.`;
+        `${reviewHeader("Diff")}\n` +
+        `Goal: ${payload.goal}\n\n` +
+        `Diff stat in worktree ${workDir}:\n${verify.diffStat}\n\n` +
+        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${STRUCTURED_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.`;
 
-      reviews = yield* runAll<{ name: string; verdict: string; text: string }>(
+      reviews = yield* runAll<Reviewed>(
         payload,
-        seats.reviewers.map((r) =>
-          Effect.gen(function* () {
-            const res = yield* agent(`diff-review-${r.name}${sfx}`, {
-              project: payload.project,
-              model: modelOf(r),
-              title: `Diff review (${r.name}): ${payload.name}`,
-              brief: `Seat: Reviewer — ${r.label}\n${barLine}\n\n${reviewPrompt}`,
-              timeout: "15 minutes",
-            });
-            const text = String(res?.value ?? "").trim();
-            return { name: r.name, verdict: parseVerdict(text), text };
-          }),
-        ),
+        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, "15 minutes", workDir)),
       );
       // A deferred finding must name an open Plane work item (`DEFER (PROJ-N): text`). A reviewer's pass with a bad deferral becomes a fail, with the reason in its text, so the builder, the churn judge and the
       // owner see why. A Plane that cannot be read is not a code problem: it ends the run `plane-failed` below instead of sending the builder to fix something.
@@ -1542,7 +1619,7 @@ workflow(
         { returns: Schema.Struct({ json: Schema.String }) },
         Effect.gen(function* () {
           const client = planeClient();
-          const checked: Array<{ name: string; verdict: string; text: string }> = [];
+          const checked: Reviewed[] = [];
           const unverified: string[] = [];
           for (const r of reviews) {
             const res = yield* Effect.promise(() => checkDeferrals(client, r.text));
@@ -1556,12 +1633,12 @@ workflow(
               continue;
             }
             const why = bad.map((i) => `- ${i.line} (${i.reason})`).join("\n");
-            checked.push({ ...r, verdict: "fail", text: `${r.text}\n\nDeferral check failed: a deferred finding must be \`DEFER (PROJ-N): text\` with PROJ-N an open Plane work item.\n${why}` });
+            checked.push({ ...r, verdict: "fail" as const, text: `${r.text}\n\nDeferral check failed: a deferred finding must be \`DEFER (PROJ-N): text\` with PROJ-N an open Plane work item.\n${why}` });
           }
           return { json: JSON.stringify({ reviews: checked, unverified }) };
         }),
       );
-      const deferChecked = JSON.parse(deferred.json) as { reviews: Array<{ name: string; verdict: string; text: string }>; unverified: string[] };
+      const deferChecked = JSON.parse(deferred.json) as { reviews: Reviewed[]; unverified: string[] };
       reviews = deferChecked.reviews;
       const allPassed = reviews.every((r) => r.verdict === "pass");
       if (allPassed && deferChecked.unverified.length > 0) {
@@ -1637,10 +1714,84 @@ workflow(
     // Only a run that completes writes the record merge-gate needs. Before it is written the vouched file and the owner comments are checked once more.
     let recordFile = "";
     let closeoutShartifactId = "";
+    let closeoutOverride: { reason: string; reviewers: Array<{ name: string; verdict: string }> } | null = null;
     if (finalOutcome === "completed") {
       if (vouchFile) {
         const fin = yield* vouchRecheck("vouch-recheck-final");
         if (!fin.ok) return yield* endWith("vouch-failed", fin.detail, workDir, wt.branch);
+      }
+      // The closeout review. The closeout is vouched bytes: it is read and verified first (so a missing or unvouched file ends the run `vouch-failed` with no reviewer spent), then every reviewer judges it against the principles,
+      // the Owner Intent and the Bar. A reviewer that fails it, or gives no usable reply, goes to the owner (continue with a reason, or abort). It never enters a repair loop: an agent edit would un-vouch it.
+      if (closeoutFile) {
+        const closeoutRead = yield* step(
+          "closeout-read",
+          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, text: Schema.String }) },
+          Effect.gen(function* () {
+            const t0 = Date.now();
+            return yield* Effect.promise(async () => {
+              const no = (detail: string) => {
+                appendStageLog(payload.name, "closeout-review", "vouch-failed", Date.now() - t0, { path: closeoutFile });
+                return { ok: false, detail, text: "" };
+              };
+              let text: string;
+              try {
+                text = await fs.promises.readFile(closeoutFile, "utf8");
+              } catch {
+                return no(`closeout file unreadable: ${closeoutFile}`);
+              }
+              if (!(await verifyVouchSignOff(closeoutFile))) return no(`closeout file ${closeoutFile} does not pass vouch verify at level sign-off`);
+              return { ok: true, detail: "vouched", text };
+            });
+          }),
+        );
+        if (!closeoutRead.ok) return yield* endWith("vouch-failed", closeoutRead.detail, workDir, wt.branch);
+        const closeoutPrompt =
+          `${reviewHeader("Closeout")}\n` +
+          `Goal: ${payload.goal}\n\n## Closeout (vouched file ${closeoutFile})\n${closeoutRead.text.slice(0, 40_000)}\n\n` +
+          `The change it closes out is in worktree ${workDir} (branch ${wt.branch}), head ${head}, base ${baseSha}: git -C ${workDir} diff ${baseSha}..HEAD. Check the closeout says what the change really did, and drops no ask of the Owner Intent. Do not edit files. ${STRUCTURED_REPLY} A closeout review defers nothing: leave \`deferrals\` empty.`;
+        const closeoutReviews = yield* runAll<Reviewed>(
+          payload,
+          seats.reviewers.map((r) => reviewOne(`closeout-review-${r.name}`, r, `Closeout review (${r.name}): ${payload.name}`, closeoutPrompt, "15 minutes", workDir)),
+        );
+        const closeoutBad = closeoutReviews.filter((r) => r.verdict !== "pass");
+        const closeoutVerdicts = closeoutReviews.map((r) => ({ name: r.name, verdict: r.verdict }));
+        yield* step(
+          "log-closeout-review",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            appendStageLog(payload.name, "closeout-review", closeoutBad.length === 0 ? "passed" : "failed", undefined, { reviewers: closeoutVerdicts });
+            return { ok: true };
+          }),
+        );
+        if (closeoutBad.length > 0) {
+          const closeoutOpt = yield* askOwner(
+            "closeout-review-failed",
+            {
+              title:
+                `The closeout review of "${payload.name}" did not pass (${closeoutBad.map((r) => `${r.name}${r.failed ? " failed to reply" : ""}`).join(", ")}). ` +
+                `Findings: ${closeoutBad.map((r) => `${r.name}: ${r.text.slice(0, 600)}`).join(" | ")}`,
+              choices: [
+                { value: "continue", description: "Publish the closeout anyway; your reason is recorded in the log and the change record", requireReason: true },
+                { value: "abort", description: "Stop the run" },
+              ],
+            },
+            owner,
+          );
+          const closeoutChoice = Option.isSome(closeoutOpt) ? String(closeoutOpt.value.choice ?? "") : "timeout";
+          const closeoutReason = Option.isSome(closeoutOpt) ? String(closeoutOpt.value.reason ?? closeoutOpt.value.note ?? "").trim() : "";
+          if (closeoutChoice !== "continue" || !closeoutReason) {
+            return yield* endWith("closeout-failed", `The closeout review did not pass (${closeoutBad.map((r) => r.name).join(", ")}) and the owner did not continue${closeoutChoice === "continue" ? " (no reason given)" : ""}.`, workDir, wt.branch);
+          }
+          closeoutOverride = { reason: closeoutReason, reviewers: closeoutVerdicts };
+          yield* step(
+            "log-closeout-override",
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendStageLog(payload.name, "closeout-review", "override", undefined, { reason: closeoutReason.slice(0, 200), reviewers: closeoutVerdicts });
+              return { ok: true };
+            }),
+          );
+        }
       }
       // Lock 3: a closeout reaches shartifacts only vouched. The file must pass `vouch verify` at sign-off here, and `shartifact-publish --sign-off` checks it again and publishes its own bytes.
       // A failed publish ends the run: there is no draft fallback for a sign-off document.
@@ -1698,6 +1849,7 @@ workflow(
             intentOverride,
             closeoutFile,
             closeoutShartifactId,
+            closeoutOverride,
             intentShartifactId: artifact.id,
             planeItem: planeItem || null,
             utc: new Date().toISOString(),

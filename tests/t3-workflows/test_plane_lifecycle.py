@@ -394,7 +394,7 @@ let r = await runAsync('change', p);
 dropWorktree(repo, r.result);
 same([r.result.outcome, r.calls.filter((c) => c.name.startsWith('fix-review')).length], ['completed', 0], 'an open item');
 // a closed item, a missing item and a malformed line each turn the pass into a fail, and the builder is told why
-for (const [what, line, reason] of [['a Done item', 'DEFER (WORK-501): later', 'defer-closed'], ['a missing item', 'DEFER (WORK-502): later', 'defer-plane-key'], ['a malformed line', 'DEFER later', 'defer-malformed']]) {
+for (const [what, line, reason] of [['a Done item', 'DEFER (WORK-501): later', 'defer-closed'], ['a missing item', 'DEFER (WORK-502): later', 'defer-plane-key'], ['a malformed key', 'DEFER (later): later', 'defer-malformed']]) {
   p = changePayload(repo, {});
   script.reply = reply(line);
   r = await runAsync('change', p);
