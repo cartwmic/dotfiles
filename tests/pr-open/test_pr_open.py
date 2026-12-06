@@ -10,11 +10,15 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import gitcopy  # noqa: E402
+import old_suite  # noqa: E402
 SCRIPT = ROOT / "dot_local/bin/executable_pr-open"
 LIMITS_CHECK = ROOT / "dot_local/share/agent-harness/bin/executable_known-limits-check"  # the real check, not a stand-in
 
@@ -63,6 +67,38 @@ echo "${FAKE_RECORD_DIR:-/records}/$2.md"
 
 
 class PrOpen(unittest.TestCase):
+    _seed_tmp = None
+    _seed_origin = None
+    _seed_repo = None
+
+    @classmethod
+    def setUpClass(cls):
+        if not old_suite.OLD:
+            cls._seed_tmp = Path(tempfile.mkdtemp(prefix="pr-open-seed-"))
+            cls._seed_origin = cls._seed_tmp / "origin.git"
+            cls._seed_repo = cls._seed_tmp / "work"
+            git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
+            def g(cwd, *args):
+                subprocess.run(["git", *args], cwd=cwd, env=git_env, check=True, capture_output=True, text=True)
+            g(cls._seed_tmp, "init", "-q", "--bare", "-b", "main", str(cls._seed_origin))
+            g(cls._seed_tmp, "clone", "-q", str(cls._seed_origin), str(cls._seed_repo))
+            (cls._seed_repo / "a.txt").write_text("one\n")
+            g(cls._seed_repo, "add", "a.txt")
+            g(cls._seed_repo, "commit", "-q", "-m", "first")
+            g(cls._seed_repo, "push", "-q", "origin", "main")
+            g(cls._seed_repo, "remote", "set-head", "origin", "main")
+            g(cls._seed_repo, "remote", "set-url", "origin", "https://github.com/cartwmic/scratch.git")
+            g(cls._seed_repo, "config", "remote.origin.pushurl", str(cls._seed_origin))
+            g(cls._seed_repo, "checkout", "-q", "-b", "feature")
+            (cls._seed_repo / "a.txt").write_text("two\n")
+            g(cls._seed_repo, "commit", "-q", "-am", "second")
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._seed_tmp is not None:
+            shutil.rmtree(cls._seed_tmp, ignore_errors=True)
+            cls._seed_tmp = cls._seed_origin = cls._seed_repo = None
+
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="pr-open-test-"))
         self.addCleanup(shutil.rmtree, self.dir, True)
@@ -75,18 +111,24 @@ class PrOpen(unittest.TestCase):
         self.posted = self.dir / "posted.md"
         self.origin = self.dir / "origin.git"
         self.repo = self.dir / "work"
-        self.git(self.dir, "init", "-q", "--bare", "-b", "main", str(self.origin))
-        self.git(self.dir, "clone", "-q", str(self.origin), str(self.repo))
-        (self.repo / "a.txt").write_text("one\n")
-        self.git(self.repo, "add", "a.txt")
-        self.git(self.repo, "commit", "-q", "-m", "first")
-        self.git(self.repo, "push", "-q", "origin", "main")
-        self.git(self.repo, "remote", "set-head", "origin", "main")
-        self.git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/scratch.git")
-        self.git(self.repo, "config", "remote.origin.pushurl", str(self.origin))  # `get-url` says GitHub, a push goes to the bare repo
-        self.git(self.repo, "checkout", "-q", "-b", "feature")
-        (self.repo / "a.txt").write_text("two\n")
-        self.git(self.repo, "commit", "-q", "-am", "second")
+        if self._seed_origin is not None:
+            gitcopy.copytree(self._seed_origin, self.origin)
+            gitcopy.copytree(self._seed_repo, self.repo)
+            cfg = self.repo / ".git/config"
+            cfg.write_text(cfg.read_text().replace(str(self._seed_origin), str(self.origin)))
+        else:
+            self.git(self.dir, "init", "-q", "--bare", "-b", "main", str(self.origin))
+            self.git(self.dir, "clone", "-q", str(self.origin), str(self.repo))
+            (self.repo / "a.txt").write_text("one\n")
+            self.git(self.repo, "add", "a.txt")
+            self.git(self.repo, "commit", "-q", "-m", "first")
+            self.git(self.repo, "push", "-q", "origin", "main")
+            self.git(self.repo, "remote", "set-head", "origin", "main")
+            self.git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/scratch.git")
+            self.git(self.repo, "config", "remote.origin.pushurl", str(self.origin))  # `get-url` says GitHub, a push goes to the bare repo
+            self.git(self.repo, "checkout", "-q", "-b", "feature")
+            (self.repo / "a.txt").write_text("two\n")
+            self.git(self.repo, "commit", "-q", "-am", "second")
         self.body = self.dir / "body.md"
         self.body.write_text("What changed and why.\n\nProven: ran it.\n")
 

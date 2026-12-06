@@ -15,7 +15,9 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const PATCH = join(ROOT, "dot_local/share/pi-patches/btw-native-session/patch.mjs");
 const PI_VERSION = "1.6.0";
 
-let work, pristine;
+let work, pristine, original;
+const files = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(dir, e.name)) : [join(dir, e.name)]));
+const tree = (dir) => Object.fromEntries(files(dir).map((f) => [relative(dir, f), createHash("sha256").update(readFileSync(f)).digest("hex")]));
 
 // The same package already installed under NODE_PATH (scripts/ci-linux.sh installs 1.6.0 there for the SDK tests) is copied into the layout a
 // local install has: pi-coding-agent and its @earendil-works dependencies side by side. Anything else (no NODE_PATH copy, another version) installs it here.
@@ -44,11 +46,9 @@ before(() => {
 	}
 	const version = JSON.parse(readFileSync(join(pristine, "pi-coding-agent/package.json"), "utf8")).version;
 	assert.equal(version, PI_VERSION);
+	original = tree(pristine);
 });
 after(() => rmSync(work, { recursive: true, force: true }));
-
-const files = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(dir, e.name)) : [join(dir, e.name)]));
-const tree = (dir) => Object.fromEntries(files(dir).map((f) => [relative(dir, f), createHash("sha256").update(readFileSync(f)).digest("hex")]));
 
 // Patches a private copy; the pristine install is never written. Only the @earendil-works scope is copied (the patch reads nothing else).
 function copy() {
@@ -64,7 +64,6 @@ function copy() {
 test("Pi 1.6.0: apply patches the real anchors, is idempotent, and rollback restores the pristine tree", () => {
 	const s = copy();
 	try {
-		const original = tree(s.scope);
 		const check = s.run("personal", "--check");
 		assert.equal(check.status, 0, check.stdout + check.stderr);
 		assert.match(check.stdout, /payload patch\.pi-1\.6\.0\.mjs/, "the dispatcher picks the 1.6.0 payload");
@@ -91,7 +90,6 @@ test("Pi 1.6.0: apply patches the real anchors, is idempotent, and rollback rest
 test("Pi 1.6.0: the work profile applies the same payload", () => {
 	const s = copy();
 	try {
-		const original = tree(s.scope);
 		const r = s.run("axon-work-computer");
 		assert.equal(r.status, 0, r.stdout + r.stderr);
 		assert.notDeepEqual(tree(s.scope), original, "work profile patched the tree");

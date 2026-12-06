@@ -9,7 +9,7 @@ import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,7 +18,9 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const PATCH = join(ROOT, "dot_local/share/pi-patches/btw-native-session/patch.mjs");
 const PI_VERSION = "1.8.0";
 
-let work, installedPrefix, pristine;
+let work, installedPrefix, pristine, original;
+const files = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(dir, e.name)) : [join(dir, e.name)]));
+const tree = (dir) => Object.fromEntries(files(dir).map((f) => [relative(dir, f), createHash("sha256").update(readFileSync(f)).digest("hex")]));
 
 function cacheDir() {
 	if (process.env.CI_OLD_SUITE === "1") return null;
@@ -42,28 +44,31 @@ before(() => {
 		assert.equal(r.status, 0, `npm install failed:\n${r.stdout}${r.stderr}`);
 		installedPrefix = work;
 		if (cached) {
+			let part;
 			try {
 				mkdirSync(dirname(cached), { recursive: true });
-				const part = mkdtempSync(join(dirname(cached), ".part-pi180-"));
+				part = mkdtempSync(join(dirname(cached), ".part-pi180-"));
 				cpSync(work, part, { recursive: true });
 				try {
 					renameSync(part, cached);
+					part = null;
 					installedPrefix = cached;
 				} catch {
 					rmSync(part, { recursive: true, force: true });
+					part = null;
 					if (hasVersion(cached)) installedPrefix = cached;
 				}
-			} catch {}
+			} catch {
+				if (part) rmSync(part, { recursive: true, force: true });
+			}
 		}
 	}
 	pristine = join(installedPrefix, "node_modules/@earendil-works");
 	const version = JSON.parse(readFileSync(join(pristine, "pi-coding-agent/package.json"), "utf8")).version;
 	assert.equal(version, PI_VERSION);
+	original = tree(pristine);
 });
 after(() => { if (work) rmSync(work, { recursive: true, force: true }); });
-
-const files = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(dir, e.name)) : [join(dir, e.name)]));
-const tree = (dir) => Object.fromEntries(files(dir).map((f) => [relative(dir, f), createHash("sha256").update(readFileSync(f)).digest("hex")]));
 
 // Patches a private copy; the pristine install is never written. Only the @earendil-works scope is copied (the patch reads nothing else).
 function copy() {
@@ -79,7 +84,6 @@ function copy() {
 test("Pi 1.8.0: apply patches the real anchors, is idempotent, and rollback restores the pristine tree", () => {
 	const s = copy();
 	try {
-		const original = tree(s.scope);
 		const check = s.run("personal", "--check");
 		assert.equal(check.status, 0, check.stdout + check.stderr);
 		assert.match(check.stdout, /payload patch\.pi-1\.8\.mjs/, "the dispatcher picks the 1.8 payload");
@@ -107,7 +111,7 @@ test("Pi 1.8.0: apply patches the real anchors, is idempotent, and rollback rest
 });
 
 test("Pi 1.8.0: select, input and confirm each hand their dialog a hosted-UI ticket", () => {
-	// A full install (not the @earendil-works-only copy): the probe imports the unbundled
+	// Needs hoisted dependencies alongside @earendil-works: the probe imports the unbundled
 	// interactive-mode.js, which pulls pi-ai and its hoisted dependencies.
 	const dir = mkdtempSync(join(tmpdir(), "btw-pi-180-probe-"));
 	try {
@@ -151,7 +155,6 @@ test("Pi 1.8.0: select, input and confirm each hand their dialog a hosted-UI tic
 test("Pi 1.8.0: the work profile applies the same payload", () => {
 	const s = copy();
 	try {
-		const original = tree(s.scope);
 		const r = s.run("axon-work-computer");
 		assert.equal(r.status, 0, r.stdout + r.stderr);
 		assert.notDeepEqual(tree(s.scope), original, "work profile patched the tree");

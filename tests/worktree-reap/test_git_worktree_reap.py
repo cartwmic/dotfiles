@@ -14,6 +14,8 @@ from pathlib import Path
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+import gitcopy  # noqa: E402
+import old_suite  # noqa: E402
 from old_suite import pruned  # noqa: E402
 
 FAKE_GH = """#!/bin/sh
@@ -33,10 +35,72 @@ def git(cwd, *args):
 
 @unittest.skipUnless(shutil.which("lsof"), "lsof is not installed")
 class WorktreeReap(unittest.TestCase):
+    _seed_root = None
+    _seed_work = None
+    _seed_saved = None
+
+    @classmethod
+    def setUpClass(cls):
+        if not old_suite.OLD:
+            cls._seed_root = Path(tempfile.mkdtemp(prefix="wt-reap-seed-")).resolve()
+            cls._seed_work = cls._seed_root / "t"
+            cls._seed_saved = cls._seed_root / "saved"
+            cls._seed_work.mkdir()
+            saved_env = {k: os.environ.get(k) for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")}
+            os.environ.update({"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+                               "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"})
+            try:
+                origin = cls._seed_work / "origin.git"
+                subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+                main = cls._seed_work / "repo"
+                subprocess.run(["git", "clone", str(origin), str(main)], check=True, capture_output=True)
+                git(main, "checkout", "-b", "main")
+                (main / "README").write_text("hello\n")
+                git(main, "add", "README")
+                git(main, "commit", "-m", "first")
+                git(main, "push", "-u", "origin", "main")
+                def _add(name):
+                    p = cls._seed_work / "wt" / name
+                    git(main, "worktree", "add", "-b", name, str(p))
+                    (p / f"{name}.txt").write_text(name + "\n")
+                    git(p, "add", f"{name}.txt")
+                    git(p, "commit", "-m", name)
+                    return p
+                _add("merged")
+                git(main, "merge", "--no-ff", "-m", "merge merged", "merged")
+                dirty = _add("dirty")
+                _add("busy")
+                git(main, "merge", "--no-ff", "-m", "merge dirty", "dirty")
+                git(main, "merge", "--no-ff", "-m", "merge busy", "busy")
+                git(main, "push", "origin", "main")
+                _add("unmerged")
+                (dirty / "README").write_text("changed\n")
+                gitcopy.copytree(cls._seed_work, cls._seed_saved)
+                shutil.rmtree(cls._seed_work)
+            finally:
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._seed_root is not None:
+            shutil.rmtree(cls._seed_root, ignore_errors=True)
+            cls._seed_root = cls._seed_work = cls._seed_saved = None
+
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        root = Path(self.tmp.name).resolve()
+        if self._seed_saved is not None:
+            root = self._seed_work
+            if root.exists():
+                shutil.rmtree(root)
+            gitcopy.copytree(self._seed_saved, root)
+            self.addCleanup(shutil.rmtree, root, True)
+        else:
+            self.tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(self.tmp.cleanup)
+            root = Path(self.tmp.name).resolve()
         self.root = root
         self.env = {**os.environ, "HOME": str(root), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
                     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
@@ -49,28 +113,31 @@ class WorktreeReap(unittest.TestCase):
         (root / "gh.new").chmod(0o755)
         os.replace(root / "gh.new", fake_gh)
         self.env.update({"FAKE": str(self.fake), "GIT_WORKTREE_REAP_GH": str(fake_gh)})
-        origin = root / "origin.git"
-        subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
         self.main = root / "repo"
-        subprocess.run(["git", "clone", str(origin), str(self.main)], check=True, capture_output=True)
-        git(self.main, "checkout", "-b", "main")
-        (self.main / "README").write_text("hello\n")
-        git(self.main, "add", "README")
-        git(self.main, "commit", "-m", "first")
-        git(self.main, "push", "-u", "origin", "main")
-        self.wt = {}
-        # merged: a commit of its own, then merged into main and pushed
-        self.add("merged", commit=True)
-        git(self.main, "merge", "--no-ff", "-m", "merge merged", "merged")
-        # fast-forward style: merged and busy / dirty are made from merged branches too
-        self.add("dirty", commit=True)
-        self.add("busy", commit=True)
-        git(self.main, "merge", "--no-ff", "-m", "merge dirty", "dirty")
-        git(self.main, "merge", "--no-ff", "-m", "merge busy", "busy")
-        git(self.main, "push", "origin", "main")
-        # unmerged: a commit that is not in main
-        self.add("unmerged", commit=True)
-        (self.wt["dirty"] / "README").write_text("changed\n")
+        if self._seed_saved is not None:
+            self.wt = {name: root / "wt" / name for name in ("merged", "dirty", "busy", "unmerged")}
+        else:
+            origin = root / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(origin), str(self.main)], check=True, capture_output=True)
+            git(self.main, "checkout", "-b", "main")
+            (self.main / "README").write_text("hello\n")
+            git(self.main, "add", "README")
+            git(self.main, "commit", "-m", "first")
+            git(self.main, "push", "-u", "origin", "main")
+            self.wt = {}
+            # merged: a commit of its own, then merged into main and pushed
+            self.add("merged", commit=True)
+            git(self.main, "merge", "--no-ff", "-m", "merge merged", "merged")
+            # fast-forward style: merged and busy / dirty are made from merged branches too
+            self.add("dirty", commit=True)
+            self.add("busy", commit=True)
+            git(self.main, "merge", "--no-ff", "-m", "merge dirty", "dirty")
+            git(self.main, "merge", "--no-ff", "-m", "merge busy", "busy")
+            git(self.main, "push", "origin", "main")
+            # unmerged: a commit that is not in main
+            self.add("unmerged", commit=True)
+            (self.wt["dirty"] / "README").write_text("changed\n")
         self.busy = subprocess.Popen(["sleep", "300"], cwd=self.wt["busy"])
         self.addCleanup(self.stop_busy)
 
