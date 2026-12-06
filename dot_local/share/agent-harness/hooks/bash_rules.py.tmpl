@@ -177,6 +177,12 @@ BODY_TITLE = "pr-body-check --title "  # prefix of the gated entry that names a 
 BODY_PAIR = "pr-body-check --body-file+title "  # prefix of the gated entry for one check that read both a file and a title: BODY_PAIR + F + "\0" + T
 PUBLIC_FILE = "public-text-check --file comment="  # prefix of the gated entry for a comment file that public-text-check already read: PUBLIC_FILE + F + "\0" + the lower-case repo it was given
 CHECK_COUNTS = "A check counts only when the command it guards runs on the check's success: join it with `&&` and nothing else (not after `!`, not before or after `||`, not with `;`, a pipe or `&`, not inside brackets). "
+MERGE_BARE_PINS = "pin bumps use loop_engine_bump.py or agent_kit_bump.py; "
+# The playbook-edit clause of MERGE_BARE: work only. The personal profile has no coordinator to hand a playbook edit to, so its text drops the whole clause.
+MERGE_BARE_PLAYBOOK = (
+    "a playbook edit is made only by the coordinator (any other session sends it to the coordinator by agent message): run the playbook verb on a branch in a worktree, without `--pr`, then `issue-open`, `pr-open` and `" + MERGE_PR + " PR`; never add `--merge` to the playbook CLI: the pinned kit refuses it, and an older kit that accepted it merged by itself and skipped both gates and the whole suite (playbook fab9b713). "
+    "An edit with Michael's own words goes out at once in its own PR; a bookkeeping edit (seats, tag, enforced) waits on branch `playbook/batch` for the coordinator's daily digest."
+)
 MERGE_BARE = (
     "`gh pr merge` without both gates in their real form is refused in agent sessions: it skips the red-main gate (playbook fab9b713) or the PR body check. "
     "A bare `ci-main-status` (or `--tip`) is not the gate, and a `pr-body-check` with `--body-file` is not the merge check: only `pr-body-check <repo> <pr>` reads the PR's head runs. "
@@ -186,8 +192,7 @@ MERGE_BARE = (
     "(--merge-gate lets an untested tip merge and stops only red, except in dotfiles and agent-kit, where a red main only prints a WARNING line; `--pr <pr>` after it passes a red main only for the PR that fixes it: one that names the red with a `Handles: <full sha>` line "
     "(in a commit message of the PR; in its description for a repo that squashes from the PR body) and whose own full-suite run on its head tree passed; pr-body-check enforces playbook rules ecd63156, 385acc43, ccc6c94b and 5a05bfe8; it reads the principles table, the Decisions line and the `Promises:` line (each promise `=>` its evidence, or `none, <reason>`) from the PR's agent record, `pr-record path <repo>#N` prints where, and a PR with none is refused; it also refuses a PR with an unresolved review thread, and a description with no Proven section); "
     "a one-time admin merge Michael approved (an answered ledger ask naming this PR) adds `--owner-approved ASK` to both checks, and `gh pr merge <pr> --admin`; the ledger decides whether the ask holds; "
-    "pin bumps use loop_engine_bump.py or agent_kit_bump.py; a playbook edit is made only by the coordinator (any other session sends it to the coordinator by agent message): run the playbook verb on a branch in a worktree, without `--pr`, then `issue-open`, `pr-open` and `" + MERGE_PR + " PR`; never add `--merge` to the playbook CLI: the pinned kit refuses it, and an older kit that accepted it merged by itself and skipped both gates and the whole suite (playbook fab9b713). "
-    "An edit with Michael's own words goes out at once in its own PR; a bookkeeping edit (seats, tag, enforced) waits on branch `playbook/batch` for the coordinator's daily digest."
+    + MERGE_BARE_PINS + MERGE_BARE_PLAYBOOK
 )
 PR_BODY = (
     "`gh pr %s` without a checked body file is refused in agent sessions: a description with agent bookkeeping (the principles table or a table in the Proven section, a Decisions: line, "
@@ -1505,14 +1510,13 @@ def _merge_pr(ctx):
 MERGE_BARE_COORDINATOR = "For cartwmic/coordinator use `" + MERGE_PR + " PR`; for other repos run "
 MERGE_BARE_ADMIN = ("a one-time admin merge Michael approved (an answered ledger ask naming this PR) adds `--owner-approved ASK` to both checks, and `gh pr merge <pr> --admin`; "
                     "the ledger decides whether the ask holds; ")
-MERGE_BARE_PLAYBOOK = "`issue-open`, `pr-open` and `" + MERGE_PR + " PR`"
 
 
 def _merge_bare(ctx):
     """MERGE_BARE for this profile: the work text names the coordinator's merge script; the personal one names the two gates only."""
     if ctx.profile == "personal":
         text = MERGE_BARE
-        for old, new in ((MERGE_BARE_COORDINATOR, "Run "), (MERGE_BARE_ADMIN, ""), (MERGE_BARE_PLAYBOOK, "`issue-open`, `pr-open` and the gated merge above")):
+        for old, new in ((MERGE_BARE_COORDINATOR, "Run "), (MERGE_BARE_ADMIN, ""), (MERGE_BARE_PINS + MERGE_BARE_PLAYBOOK, "pin bumps use loop_engine_bump.py or agent_kit_bump.py.")):
             assert old in text, old
             text = text.replace(old, new)
         return text

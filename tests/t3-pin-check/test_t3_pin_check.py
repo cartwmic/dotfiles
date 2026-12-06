@@ -690,7 +690,9 @@ class Notify(Case):
         args = ["python3", str(SCRIPT), "--dotfiles-source", str(self.dotfiles), "--steward-repo", str(self.steward), "--notify"]
         r = subprocess.run(args, capture_output=True, text=True, env=env, timeout=120)
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("no coordinator inbox is named", r.stdout)
+        said = "not posted: no coordinator inbox is named (set COORDINATOR_STATE_DIR or --coordinator-state)"
+        self.assertIn(said, r.stdout)
+        self.assertIn(said, (ROOT / "docs/profiles.md").read_text(), "docs/profiles.md must quote the exact line the script prints")
 
     def test_no_inbox_is_said_and_still_exits_1(self):
         r = self.run_check("--notify")

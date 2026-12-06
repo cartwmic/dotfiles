@@ -532,6 +532,21 @@ class Merge(unittest.TestCase):
                     self.assertNotIn(gone, personal)
                 self.assertIn("merge-pr.sh", work)
 
+    def test_every_personal_merge_refusal_has_no_coordinator_playbook_or_ledger_text(self):
+        bare = "gh pr merge 6 -R acme/app"
+        wrong_check = "ci-main-status --merge-gate acme/app && pr-body-check acme/app 5 && gh pr merge 6 -R acme/app"
+        wrong_gate = "ci-main-status --merge-gate acme/app --pr 5 && pr-body-check acme/app 6 && gh pr merge 6 -R acme/app"
+        for text in (bare, wrong_check, wrong_gate):
+            with self.subTest(text=text):
+                personal = (check(text, profile="personal") or "").lower()
+                self.assertIn("ci-main-status --merge-gate", personal)
+                self.assertIn("loop_engine_bump.py or agent_kit_bump.py", personal)
+                for gone in ("coordinator", "playbook edit", "playbook/batch", "digest", "ledger", "owner-approved", "merge-pr.sh"):
+                    self.assertNotIn(gone, personal)
+                work = check(text, profile="axon-work-computer") or ""
+                for kept in ("a playbook edit is made only by the coordinator", "daily digest", "--owner-approved ASK"):
+                    self.assertIn(kept, work)
+
     def test_the_gated_paths_are_not_gh_commands_the_hook_sees(self):
         for text in ["~/git/coordinator/scripts/merge-pr.sh 440",
                      "COORDINATOR_STATE_DIR=$HOME/.local/share/coordinator node --experimental-strip-types ~/git/coordinator/src/playbook/cli.ts retire fab9b713 --pr",
