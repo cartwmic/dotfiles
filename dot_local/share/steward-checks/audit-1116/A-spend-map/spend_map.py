@@ -915,7 +915,7 @@ def out_tables(db, rows, ustat, a, start_s, end_s, st, pi_other, cdx, cdx_files,
     O.text("q17", "Per change: median first-request prompt, median smallest prompt, median requests per unit, median largest prompt, for main sessions that started before / after the change went live (before = from 11-12T00:00Z)",
            md(["change", "live (UTC)", "seat", "cohort", "sessions", "median first prompt", "median smallest prompt", "median requests", "median max prompt"], chg_rows),
            "units table (data/requests.sqlite): main sessions (unit not 'sub:') with harness claude and seat as in q03, split by unit_start < / >= live time, medians in Python (statistics.median). 'first prompt' = ctx of the unit's first request seen in the scan; 'smallest prompt' = min ctx.", "complete before / after")
-    O.q("q17b", "Coordinator sessions in the 7d window: start and first-request prompt", "select unit_start, substr(unit,1,10), n, first_ctx, min_ctx, max_ctx from units where seat in ('coordinator') and harness='claude' order by unit_start", ["start", "session", "req", "first ctx", "min ctx", "max ctx"], WN["7d"])
+    O.q("q17b", "Coordinator sessions in the 7d window: start and first-request prompt", "select unit_start, substr(unit,1,10), n, first_ctx, min_ctx, max_ctx from units where seat in ('coordinator') and harness='claude' and substr(unit_start,1,19) >= '%s' and substr(unit_start,1,19) <= '%s' order by unit_start" % (S, E), ["start", "session", "req", "first ctx", "min ctx", "max ctx"], WN["7d"])
 
     # ---- coverage, advisor, units
     for w in ("7d", "complete"):
@@ -926,7 +926,7 @@ def out_tables(db, rows, ustat, a, start_s, end_s, st, pi_other, cdx, cdx_files,
         O.q("q19" + sfx, "Advisor-tool cost by seat (separate from main cost; priced at the advisor's model)", 
             "select seat, sum(adv_n), round(sum(adv_cost),2), round(sum(cost),2), round(100.0*sum(adv_cost)/sum(cost),1) from req where %s group by 1 having sum(adv_n)>0 order by 3 desc" % W[w],
             ["seat", "advisor calls billed", "advisor cost", "seat main cost", "advisor % of main"], WN[w], money=("advisor cost", "seat main cost"), pct=("advisor % of main",))
-    O.q("q20", "Top 15 units (transcripts) by cost, 7d", "select seat, substr(unit,1,14), n, max_ctx, round(cost,2), workstream, kind from units order by cost desc limit 15", ["seat", "unit", "req", "max ctx", "cost", "workstream", "kind"], WN["7d"], money=("cost",))
+    O.q("q20", "Top 15 units (transcripts) by cost, 7d", "select seat, substr(unit,1,14), count(*), max(ctx), round(sum(cost),2), workstream, kind from req where %s group by unit order by sum(cost) desc limit 15" % W["7d"], ["seat", "unit", "req", "max ctx", "cost", "workstream", "kind"], WN["7d"], money=("cost",))
     O.q("q21", "Task-tool subagents vs main sessions (7d)", "select case when is_sub=1 then 'subagent' else 'main' end, harness, count(*), round(sum(cost),2), round(100.0*sum(cost)/(select sum(cost) from req where %s),1), round(avg(ctx)) from req where %s group by 1,2" % (W["7d"], W["7d"]),
         ["kind", "harness", "req", "cost", "share", "avg ctx"], WN["7d"], money=("cost",), pct=("share",))
     # non-Claude lines

@@ -47,8 +47,12 @@ for dp, dn, fn in os.walk(P):
                         for k, rx in BASHRX.items():
                             if rx.search(c): res[s]["bash:" + k] += 1
             elif '"tool_result"' in line:
-                for k, sub in REFUSE.items():
-                    if sub in line: res[s]["refusal:" + k] += 1
+                hits = [k for k, sub in REFUSE.items() if sub in line]
+                if not hits: continue
+                try: r = json.loads(line)
+                except ValueError: continue
+                if (r.get("timestamp") or "")[:19] < ss or (es and (r.get("timestamp") or "")[:19] >= es): continue   # same window as the tool_use lines
+                for k in hits: res[s]["refusal:" + k] += 1
 json.dump({k: dict(v) for k, v in res.items()}, open(os.path.join(a.out, "compliance.json"), "w"), indent=1, sort_keys=True)
 tot = Counter()
 for v in res.values(): tot.update(v)

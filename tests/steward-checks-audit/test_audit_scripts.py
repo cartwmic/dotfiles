@@ -209,6 +209,9 @@ class CompleteWindowDefault(unittest.TestCase):
             self.assertEqual(rows("q03a"), rows("q03b"), "the complete window leaked requests from before --start")
             self.assertEqual(sum(r[1] for r in rows("q26")), 1, "q26 counted the older transcript as a unit")
             self.assertNotIn("70000", json.dumps(summary["q03b"]))
+            self.assertTrue(rows("q20"), "q20 lost the in-window session")
+            self.assertEqual(len(rows("q20")), 1, "q20 listed the session from before --start: %s" % rows("q20"))
+            self.assertNotIn("sess-old", json.dumps(summary["q20"]))
 
     def test_time_map_complete_window_ignores_runs_requested_before_start(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -235,6 +238,11 @@ class CompleteWindowDefault(unittest.TestCase):
                             [{"type": "tool_use", "id": "toolu_h", "name": "mcp__hindsight__recall", "input": {}}])
             with open(home / ".claude" / "projects" / "-work-example" / "sess-a.jsonl", "a") as f:
                 f.write(json.dumps(use, separators=(",", ":")) + "\n")
+            for uuid, ts in (("r_before", "2026-11-30T10:00:00.000Z"), ("r_in", "2026-12-05T11:00:00.000Z"), ("r_after", "2026-12-09T10:00:00.000Z")):
+                refusal = {"type": "user", "uuid": uuid, "timestamp": ts, "sessionId": "sess-a", "cwd": "/work/example",
+                           "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_" + uuid, "content": "sleep-poll loop is refused"}]}}
+                with open(home / ".claude" / "projects" / "-work-example" / "sess-a.jsonl", "a") as f:
+                    f.write(json.dumps(refusal, separators=(",", ":")) + "\n")
             (out / "instructions").mkdir(parents=True)
             (out / "instructions" / "sessions.jsonl").write_text(json.dumps({"path": "-work-example/sess-a.jsonl", "is_sub": False, "seat_label": "builder"}) + "\n")
             env = dict(os.environ, HOME=str(home), AUDIT_OUT=str(out), PYTHONDONTWRITEBYTECODE="1")
@@ -243,9 +251,10 @@ class CompleteWindowDefault(unittest.TestCase):
                 p = subprocess.run([sys.executable, "-I", str(AUDIT / "D-instructions/compliance_grep.py"), "--start", START, *args], env=env, cwd=tmp, capture_output=True, text=True, timeout=300)
                 self.assertEqual(p.returncode, 0, p.stdout[-1500:] + p.stderr[-1500:])
                 return json.loads((out / "instructions" / "compliance.json").read_text())
-            self.assertEqual(run("--end", "2026-12-04T00:00:00Z"), {})  # the call is after --end
-            self.assertEqual(run("--end", "2026-12-08T00:00:00Z"), {"builder": {"hindsight:recall": 1}})
-            self.assertEqual(run(), {"builder": {"hindsight:recall": 1}})  # no --end: open-ended
+            # the tool_use is on 12-05; the refusals are on 11-30 (before --start), 12-05 (in the window) and 12-09 (after the 12-08 --end)
+            self.assertEqual(run("--end", "2026-12-04T00:00:00Z"), {})  # the call and the 12-05 refusal are after --end; the 11-30 one is before --start
+            self.assertEqual(run("--end", "2026-12-08T00:00:00Z"), {"builder": {"hindsight:recall": 1, "refusal:sleep_poll_refused": 1}})  # only the 12-05 refusal
+            self.assertEqual(run(), {"builder": {"hindsight:recall": 1, "refusal:sleep_poll_refused": 2}})  # no --end: open-ended, so 12-05 and 12-09, still not 11-30
 
 
 if __name__ == "__main__":
