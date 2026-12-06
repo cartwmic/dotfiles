@@ -289,11 +289,15 @@ class BreakGlass(Gate):
         self.record.write_text(text, encoding="utf-8")
 
     def exempt_row(self):
-        rows = self.rows()
+        """The one gate row of the run (the native rules log their own `degraded` row after it)."""
+        rows = [r for r in self.rows() if r["mode"] == "gate"]
         self.assertEqual(len(rows), 1, rows)
         return rows[0]
 
-    def assert_refused_before_the_coordinator_check(self, result, rule):
+    def assert_native_rules_ran_after(self):
+        self.assertEqual([r["mode"] for r in self.rows()], ["gate", "degraded"], "an exempt PR still gets the other checks")
+
+    def assert_refused_by_the_gate(self, result, rule):
         self.refused(result, 1, rule)
         self.assertEqual(self.rows()[-1]["outcome"], "refused")
         self.assertEqual(self.lines("plane"), [], "no Plane call without a key")
@@ -312,7 +316,7 @@ class BreakGlassRecord(BreakGlass):
                          ("exempt", "break-glass", 3566, "OPNsense down, the fix only sticks once it merges", "12", "cartwmic/dotfiles"))
         self.assertEqual(self.lines("record"), ["path cartwmic/dotfiles#12"], "the record is found with pr-record, the one place that knows its path")
         self.assertEqual(self.lines("plane"), [], "no Plane call for an exempt PR")
-        self.assertIn("node cartwmic/dotfiles 12", self.lines("order"), "the coordinator check still runs after the gate")
+        self.assert_native_rules_ran_after()
 
     def test_the_skip_intent_review_and_pr_forms_read_the_record_too(self):
         self.set_pr(pr(body="Outage fix.\n"))
@@ -354,28 +358,28 @@ class NoKeyStillRefused(BreakGlass):
         return self.run_shim("cartwmic/dotfiles", "12", *args)
 
     def test_no_line_with_no_record(self):
-        self.assert_refused_before_the_coordinator_check(self.merge("Outage fix.\n"), "key-missing")
+        self.assert_refused_by_the_gate(self.merge("Outage fix.\n"), "key-missing")
 
     def test_plane_none_with_no_record(self):
-        self.assert_refused_before_the_coordinator_check(self.merge("Plane: none\n"), "none-refused")
+        self.assert_refused_by_the_gate(self.merge("Plane: none\n"), "none-refused")
 
     def test_a_record_with_no_break_glass_line(self):
-        self.assert_refused_before_the_coordinator_check(self.merge("Outage fix.\n", "Decisions: #3566\nRewinds: none\n"), "key-missing")
+        self.assert_refused_by_the_gate(self.merge("Outage fix.\n", "Decisions: #3566\nRewinds: none\n"), "key-missing")
 
     def test_a_break_glass_line_that_is_not_well_formed(self):
         for line in ("Break-glass: OPNsense down", "Break-glass: #3566", "Break-glass: #3566    ", "Break-glass: #abc outage", "Break-glass: 3566 outage", "Break-glass:#", "break-glass: #3566 outage",
                      "  Break-glass: #3566 outage", "see Break-glass: #3566 outage"):
             with self.subTest(line=line):
                 self.pbc_log.unlink(missing_ok=True)
-                self.assert_refused_before_the_coordinator_check(self.merge("Outage fix.\n", line + "\n"), "key-missing")
+                self.assert_refused_by_the_gate(self.merge("Outage fix.\n", line + "\n"), "key-missing")
 
     def test_a_break_glass_line_in_the_description_does_not_count(self):
-        self.assert_refused_before_the_coordinator_check(self.merge("Outage fix.\n%s\n" % GLASS_LINE), "key-missing")
+        self.assert_refused_by_the_gate(self.merge("Outage fix.\n%s\n" % GLASS_LINE), "key-missing")
 
     def test_the_create_time_form_never_reads_a_record(self):
         self.with_record(GLASS_LINE + "\n")
         result = self.run_shim("--body-file", self.body_file("Outage fix.\n"), "--repo", "cartwmic/dotfiles", "--title", "T")
-        self.assert_refused_before_the_coordinator_check(result, "key-missing")
+        self.assert_refused_by_the_gate(result, "key-missing")
         self.assertEqual(self.lines("record"), [], "no PR, so no record to look for")
 
     def test_a_flag_value_that_is_not_well_formed(self):
@@ -383,7 +387,7 @@ class NoKeyStillRefused(BreakGlass):
             with self.subTest(value=value):
                 self.pbc_log.unlink(missing_ok=True)
                 result = self.run_shim("--body-file", self.body_file("Outage fix.\n"), "--plane-break-glass", value)
-                self.assert_refused_before_the_coordinator_check(result, "key-missing")
+                self.assert_refused_by_the_gate(result, "key-missing")
 
     def test_a_key_plane_does_not_have_is_refused_even_next_to_a_valid_break_glass_record(self):
         result = self.merge("Plane: AGENT-99\n", GLASS_LINE + "\n")
@@ -395,7 +399,7 @@ class NoKeyStillRefused(BreakGlass):
 
 
 class BreakGlassFlag(BreakGlass):
-    """At create time there is no PR and no record: `--plane-break-glass '#<id> <reason>'` (from `pr-open --break-glass`) says it. The coordinator's check never sees the flag."""
+    """At create time there is no PR and no record: `--plane-break-glass '#<id> <reason>'` (from `pr-open --break-glass`) says it."""
 
     def test_the_flag_passes_a_body_with_no_plane_line_and_is_logged(self):
         body = self.body_file("Outage fix.\n")
@@ -403,7 +407,7 @@ class BreakGlassFlag(BreakGlass):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         row = self.exempt_row()
         self.assertEqual((row["outcome"], row["kind"], row["decision"], row["reason"], row["form"]), ("exempt", "break-glass", 3566, "OPNsense down, the fix only sticks once it merges", "body-file"))
-        self.assertEqual(self.lines("order"), ["node --body-file %s --title T" % body], "the coordinator check runs, without the flag or its value")
+        self.assert_native_rules_ran_after()
         self.assertEqual((self.lines("plane"), self.lines("record")), ([], []))
 
     def test_the_equals_form_and_any_position_work(self):
@@ -414,33 +418,32 @@ class BreakGlassFlag(BreakGlass):
                 self.pbc_log.unlink(missing_ok=True)
                 result = self.run_shim(*args)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                rest = [a for a in args if GLASS_VALUE not in a and a != "--plane-break-glass"]
-                self.assertEqual(self.lines("order"), ["node " + " ".join(rest)], "the other arguments reach the coordinator check unchanged and in order")
                 self.assertEqual(self.exempt_row()["decision"], 3566)
+                self.assert_native_rules_ran_after()
 
     def test_the_flag_gives_way_for_a_plane_none_body_and_for_a_body_read_from_stdin(self):
         self.assertEqual(self.run_shim("--body-file", self.body_file("Plane: none\n"), "--plane-break-glass", GLASS_VALUE).returncode, 0)
+        self.pbc_log.unlink()
         result = self.run_shim("--body-file", "-", "--plane-break-glass", GLASS_VALUE, stdin="Outage fix.\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("plane-break-glass", self.lines("order")[0])
+        self.assertEqual(self.exempt_row()["kind"], "break-glass")
 
     def test_a_real_key_is_still_checked_and_the_flag_is_not_used(self):
         result = self.run_shim("--body-file", self.body_file("Plane: AGENT-12\n"), "--plane-break-glass", GLASS_VALUE)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.lines("plane"), ["exists AGENT-12"])
-        self.assertEqual(self.rows()[-1]["outcome"], "ok")
+        self.assertEqual(self.rows()[0]["outcome"], "ok", "the gate row: a real key is checked, not exempted")
 
-    def test_in_a_pr_form_the_flag_is_taken_and_never_reaches_the_coordinator_check(self):
+    def test_in_a_pr_form_the_flag_is_taken_before_the_record_is_looked_up(self):
         self.set_pr(pr(body="Outage fix.\n"))
         result = self.run_shim("cartwmic/dotfiles", "12", "--plane-break-glass", GLASS_VALUE)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("node cartwmic/dotfiles 12", self.lines("order"))
+        self.assertEqual(self.exempt_row()["kind"], "break-glass")
         self.assertEqual(self.lines("record"), [], "the flag is the declaration: the record is not looked up")
 
-    def test_a_flag_with_no_value_is_a_usage_refusal(self):
+    def test_a_flag_with_no_value_is_a_refusal_not_a_pass(self):
         result = self.run_shim("--body-file", self.body_file("Outage fix.\n"), "--plane-break-glass")
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual(self.lines("order"), [])
+        self.assert_refused_by_the_gate(result, "key-missing")
 
 
 class RefusalText(BreakGlass):

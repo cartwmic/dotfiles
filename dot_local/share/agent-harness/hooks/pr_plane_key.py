@@ -12,7 +12,7 @@ helper, 2 for arguments the gate cannot read): the gate never passes on an error
 Break-glass: a change that cannot wait (an outage fix) has no Plane item to name. The same `Break-glass: #<ledger decision id> <reason>` line that the review check reads (coordinator
 scripts/intent-review-check.ts) is accepted in place of a Plane line, and is logged as `exempt` with kind `break-glass`, the decision number and the reason. Where it is read: the PR's agent
 record (found with `pr-record path REPO#N`) in every form that names a PR; never the description, because the coordinator's bookkeeping rule refuses that line there. At create time there is
-no PR and no record, so `--plane-break-glass '#<id> <reason>'` (the shim removes it before the coordinator check, which parses its options strictly; `pr-open --break-glass` passes it) says it
+no PR and no record, so `--plane-break-glass '#<id> <reason>'` (`pr-open --break-glass` passes it) says it
 instead. The gate checks only that the line is well formed: whether the decision exists is checked on every merge path by the review check. A line with a key (good or bad) next to it is not
 rescued: the key is checked or refused as above.
 

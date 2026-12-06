@@ -31,8 +31,8 @@ fi
 # carry `Plane: none` or no line, in the forms that name a PR. A missing key, a key Plane does not have and any Plane error is a refusal, never a pass. The gate runs first, before the stack map,
 # public-text and coordinator work, in the merge form and in the --body-file form alike.
 # A change that cannot wait (an outage fix) may declare break-glass in place of a Plane line: the `Break-glass: #<ledger decision id> <reason>` line of the PR's agent record, read by the
-# helper where a PR exists, or `--plane-break-glass '#<id> <reason>'` at create time (`pr-open --break-glass` passes it), when there is no PR and no record yet. The flag is the gate's alone:
-# this shim removes it (both `--flag value` and `--flag=value`) before the coordinator check, which parses its options strictly. Logged as `exempt`, kind `break-glass`.
+# helper where a PR exists, or `--plane-break-glass '#<id> <reason>'` at create time (`pr-open --break-glass` passes it), when there is no PR and no record yet. The helper reads the flag
+# from the arguments like its other options; the shim does nothing with it. Logged as `exempt`, kind `break-glass`.
 # The profile is also read at run time: a missing, unreadable or other value is a refusal (agent-refuse rule profile-unknown), never a fall back to the work behaviour.
 pbc_profile=$(cat "$HOME/.local/share/agent-harness/hooks/profile" 2>/dev/null) || pbc_profile=
 [ "$pbc_profile" = personal ] || exec agent-refuse pr-body-check profile-unknown 2 "the rendered profile file ~/.local/share/agent-harness/hooks/profile is missing, unreadable or does not say personal: apply the dotfiles (chezmoi renders it); the Plane gate never falls back to a pass"
@@ -42,15 +42,9 @@ command -v python3 >/dev/null 2>&1 || exec agent-refuse pr-body-check helper-mis
 # `--body-file -` reads the body from stdin, which the gate and the coordinator check would both need: buffer it in a temp file once and give both the file.
 pbc_tmp=
 trap 'rm -f "$pbc_tmp"' EXIT
-n=$#; prev=; pbc_glass=; pbc_glass_set=0; pbc_take=0
+n=$#; prev=
 while [ "$n" -gt 0 ]; do
   a=$1; shift; n=$((n - 1)); was=$a
-  # `--plane-break-glass VALUE` and `--plane-break-glass=VALUE` go to the gate only, never on to the coordinator check.
-  if [ "$pbc_take" = 1 ]; then pbc_glass=$a; pbc_take=0; prev=$was; continue; fi
-  case "$a" in
-    --plane-break-glass) pbc_glass_set=1; pbc_take=1; prev=$was; continue ;;
-    --plane-break-glass=*) pbc_glass=${a#*=}; pbc_glass_set=1; prev=$was; continue ;;
-  esac
   if [ "$a" = --body-file=- ] || { [ "$a" = - ] && [ "$prev" = --body-file ]; }; then
     if [ -z "$pbc_tmp" ]; then
       pbc_tmp=$(mktemp "${TMPDIR:-/tmp}/pr-body-check-stdin.XXXXXX") && cat > "$pbc_tmp" || exec agent-refuse pr-body-check stdin-unreadable 2 "cannot buffer the body read from stdin"
@@ -60,12 +54,7 @@ while [ "$n" -gt 0 ]; do
   prev=$was
   set -- "$@" "$a"
 done
-[ "$pbc_take" = 0 ] || exec agent-refuse pr-body-check usage 2 "--plane-break-glass needs a value: '#<decision id> <reason>'"
-if [ "$pbc_glass_set" = 1 ]; then
-  python3 "$pbc_helper" gate --plane-break-glass="$pbc_glass" "$@" || exit $?
-else
-  python3 "$pbc_helper" gate "$@" || exit $?
-fi
+python3 "$pbc_helper" gate "$@" || exit $?
 {{- end }}
 if [ "$merge_form" = 1 ]; then
   case "$1" in cartwmic/dotfiles|dotfiles) stack-map-merge-check "$1" "$2" || exit $? ;; esac
