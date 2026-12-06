@@ -1,5 +1,6 @@
 #!/bin/sh
 # Install one pinned tool for CI from its GitHub release file (.tar.gz, or .zip as bun's): retried download, sha256 check against scripts/ci-tool-pins.txt, unpack into a bin folder.
+# A pin whose last field is +PROGRAM installs a whole folder: the .tar.gz is unpacked into BIN_DIR/TOOL.d and BIN_DIR/TOOL links to PROGRAM in it (PowerShell).
 # Usage: scripts/ci-install-tool.sh TOOL [BIN_DIR]   (BIN_DIR defaults to $HOME/.local/bin)
 # Why not the tool's install script (get.chezmoi.io, mise.run): one bad answer from that site (HTTP 504, 2026-11-27) failed both CI jobs before any test ran.
 # CI_TOOL_BASE_URL replaces https://github.com as the download host, CI_TOOL_PINS the pin file, CI_TOOL_RETRY_DELAY (seconds, default 5) the wait between
@@ -37,6 +38,21 @@ fi
 
 if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$scratch/$file" | cut -d' ' -f1); else got=$(shasum -a 256 "$scratch/$file" | cut -d' ' -f1); fi
 [ "$got" = "$want" ] || fail "checksum mismatch for $file (from $url): pinned $want, got $got"
+
+case $member in
+  +*)
+    # A member written +PROGRAM: the tool is a folder (a runtime and its libraries), not one file. Unpack all of it into BIN_DIR/TOOL.d and link BIN_DIR/TOOL to PROGRAM in it.
+    program=${member#+}
+    case $file in *.zip) fail "a +PROGRAM pin must be a .tar.gz, not $file" ;; esac
+    mkdir -p "$bin/$tool.d"
+    tar -xzf "$scratch/$file" -C "$bin/$tool.d" || fail "cannot unpack $file"
+    [ -f "$bin/$tool.d/$program" ] || fail "cannot find $program in $file"
+    chmod 755 "$bin/$tool.d/$program"
+    ln -sf "$tool.d/$program" "$bin/$tool"
+    echo "ci-install-tool: installed $tool $version to $bin/$tool.d (sha256 $got)"
+    exit 0
+    ;;
+esac
 
 case $file in
   *.zip) python3 -I -m zipfile -e "$scratch/$file" "$scratch" && [ -f "$scratch/$member" ] || fail "cannot unpack $member from $file" ;;

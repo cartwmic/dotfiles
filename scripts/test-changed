@@ -69,9 +69,9 @@ def changed_files(base, cwd=ROOT):
 
 
 def ci_commands(runner_text):
-    """(suites, apart) read from every test command of ci-linux.sh. suites: {folder: ci-par argument} for what the ci-par pool runs (the per-test folders
-    carry their flag). apart: {folder: how} for what only ci-linux.sh runs: the sharded kgate call, pi-mcp-lazy and the node and bun test files."""
-    suites, apart = {}, {}
+    """(suites, apart) read from every test command of ci-linux.sh. suites: {folder: ci-par argument} for what the ci-par pool runs (the per-test and split folders
+    carry their flags). apart: {folder: how} for what only ci-linux.sh runs: the sharded kgate call and the node and bun test files."""
+    suites, apart, ci_par_seen = {}, {}, False
     for line in runner_text.replace("\\\n", " ").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
@@ -81,12 +81,16 @@ def ci_commands(runner_text):
         except ValueError:
             continue
         if "scripts/ci-par.py" in tokens:
-            args, per_test, shards = tokens[tokens.index("scripts/ci-par.py") + 1:], False, False
+            args, per_test, shards, split = tokens[tokens.index("scripts/ci-par.py") + 1:], False, False, None
+            pool = not ci_par_seen   # the first ci-par call is the pool; a later one runs its suites apart from it
+            ci_par_seen = True
             i = 0
             while i < len(args):
                 a = args[i]
                 if a == "--per-test":
                     per_test = True
+                elif a == "--split":
+                    split, i = args[i + 1], i + 1
                 elif a == "--shards":
                     shards, i = True, i + 1
                 elif a == "--hold-file" or a == "--hold":
@@ -94,14 +98,17 @@ def ci_commands(runner_text):
                 elif shards:
                     apart[a] = "tests that ci-linux.sh deals to shards"
                     shards = False
+                elif not pool:
+                    apart[a.split(":", 1)[0]] = "a ci-par run of its own"
+                    per_test, split = False, None
                 else:
-                    suites[a.split(":", 1)[0]] = ("--per-test " if per_test else "") + a
-                    per_test = False
+                    suites[a.split(":", 1)[0]] = ("--per-test " if per_test else "--split %s " % split if split else "") + a
+                    per_test, split = False, None
                 i += 1
         elif "unittest" in tokens and "discover" in tokens and "-s" in tokens:
             apart[tokens[tokens.index("-s") + 1]] = "a unittest run of its own"
         elif "unittest" in line and "cd tests/" in line:
-            apart[re.search(r"cd (tests/[\w-]+)", line).group(1)] = "a unittest run of its own"
+            apart.setdefault(re.search(r"cd (tests/[\w-]+)", line).group(1), "a unittest run of its own")   # a folder also dealt to shards keeps that name
         if tokens[:1] in (["node"], ["bun"]) or tokens[:2] == ["bun", "test"]:
             for token in tokens:
                 if NODE_TEST.search(token):

@@ -7,6 +7,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 PASS = "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n"
@@ -67,7 +71,7 @@ class TestChanged(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.template = Path(cls.tmp.name) / "template"
-        for name in ("test-changed", "check-untested-hunks.py", "commit_range.py", "ci-par.py"):
+        for name in ("test-changed", "check-untested-hunks.py", "commit_range.py", "ci-par.py", "ci-par-fork.py", "ci-par-suites.py"):
             (cls.template / "scripts").mkdir(parents=True, exist_ok=True)
             shutil.copy(REPO / "scripts" / name, cls.template / "scripts" / name)
         (cls.template / "scripts/ci-linux.sh").write_text(RUNNER)
@@ -285,7 +289,9 @@ class TestChanged(unittest.TestCase):
         self.assertEqual(suites["tests/heavy-gate"], "--per-test tests/heavy-gate")
         self.assertEqual(suites["dot_local/share/session-recap"], "dot_local/share/session-recap:test_*.py")
         self.assertEqual(apart["tests/kgate"], "tests that ci-linux.sh deals to shards")
-        self.assertEqual(apart["tests/pi-mcp-lazy"], "a unittest run of its own")
+        self.assertEqual(suites["tests/qmd"], "--split 4 tests/qmd")
+        self.assertFalse([f for f in suites if f.startswith("-") or f.isdigit()], "a flag or its number read as a folder")
+        self.assertIn("tests/pi-mcp-lazy", apart)   # runs after the pool until its idle clock lands in PR 2
         self.assertEqual(apart["dot_pi/private_agent/extensions/axon-playbook"], "node or bun tests")
         self.assertEqual(apart["tests/pi-patches"], "node or bun tests")
         self.assertEqual(set(suites) & set(apart), set())

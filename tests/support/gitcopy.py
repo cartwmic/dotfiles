@@ -1,0 +1,30 @@
+"""A copy of a folder that holds git repositories, where the object files are hard links.
+
+`git clone --local` links the objects of the repository it copies, because git never changes an object file in place: a commit writes a new
+object (a new file), `gc` and `repack` write new files and remove old ones, and every object is mode 0444. So a test's copy of a fixture
+repository (a template made once, copied for each test) can share the template's object files and still be its own repository. Everything
+else (the working tree, `index`, `HEAD`, refs, `config`, hooks) is copied for real: a test writes files in place, and a hard link would write
+through to the template. Where a link cannot be made (another filesystem), the file is copied.
+"""
+import os
+import shutil
+
+
+def _in_git_objects(parts):
+    """True when `parts` (the names from the copied folder's own name down to a file) go through an `objects` folder of a git folder (.git or *.git)."""
+    return "objects" in parts and any(p == ".git" or p.endswith(".git") for p in parts[:parts.index("objects")])
+
+
+def copytree(src, dst, **kw):
+    """shutil.copytree(src, dst, symlinks=True, **kw), with the files under a git folder's objects/ hard-linked."""
+    root, top = os.fspath(src), os.path.basename(os.path.normpath(os.fspath(src)))
+
+    def copy(s, d, *, follow_symlinks=True):
+        if not os.path.islink(s) and _in_git_objects([top, *os.path.relpath(s, root).split(os.sep)]):
+            try:
+                os.link(s, d)
+                return d
+            except OSError:   # another filesystem, or a limit on links
+                pass
+        return shutil.copy2(s, d, follow_symlinks=follow_symlinks)
+    return shutil.copytree(src, dst, symlinks=True, copy_function=copy, **kw)

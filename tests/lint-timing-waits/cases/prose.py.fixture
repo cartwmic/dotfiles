@@ -1,0 +1,3 @@
+def test_it(self):
+    # nothing happened within 2 s of the signal  EXPECT: timeout-passes
+    raise RuntimeError("claude did not answer within 600 seconds")

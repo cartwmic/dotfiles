@@ -8,6 +8,10 @@ import textwrap
 import unittest
 from unittest import mock
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 RUNNER = Path(__file__).resolve().parents[2] / "scripts" / "ci-par.py"
 
@@ -52,6 +56,85 @@ class CiParTest(unittest.TestCase):
         self.assertIn("marker-from-fail", out, "the failing test's output is printed")
         self.assertNotIn("FAIL test_many.T.test_ok", out)
         self.assertIn("1 failed", out)
+
+    def test_every_per_test_id_runs_in_its_own_process_that_shares_no_state_with_the_others(self):
+        (self.root / "iso").mkdir()
+        (self.root / "iso" / "test_iso.py").write_text(textwrap.dedent("""\
+            import os, unittest
+            SEEN = []
+            class T(unittest.TestCase):
+                def test_a(self):
+                    SEEN.append("a"); os.environ["CI_PAR_ISO"] = "a"
+                    open("pid.a", "w").write(str(os.getpid()))
+                def test_b(self):
+                    self.assertEqual(SEEN, [], "state set by another id leaked into this one")
+                    self.assertNotIn("CI_PAR_ISO", os.environ)
+                    open("pid.b", "w").write(str(os.getpid()))
+            """))
+        rc, out = self.run_runner("--per-test", "iso")
+        self.assertEqual(rc, 0, out)
+        pids = {(self.root / "iso" / f"pid.{n}").read_text() for n in "ab"}
+        self.assertEqual(len(pids), 2, "one process per id")
+        self.assertNotIn(str(os.getpid()), pids)
+
+    def test_split_deals_the_ids_to_n_processes_and_reports_a_failing_part(self):
+        (self.root / "spl").mkdir()
+        (self.root / "spl" / "test_spl.py").write_text(textwrap.dedent("""\
+            import os, unittest
+            class T(unittest.TestCase):
+                def test_a(self): open("pid.a", "w").write(str(os.getpid()))
+                def test_b(self): open("pid.b", "w").write(str(os.getpid()))
+                def test_c(self): open("pid.c", "w").write(str(os.getpid()))
+            """))
+        rc, out = self.run_runner("--split", "2", "spl")
+        self.assertEqual(rc, 0, out)
+        pids = {n: (self.root / "spl" / f"pid.{n}").read_text() for n in "abc"}
+        self.assertEqual(pids["a"], pids["c"], "round-robin: the first and third id share the first part")
+        self.assertNotEqual(pids["a"], pids["b"])
+        self.assertNotIn(str(os.getpid()), pids.values())
+        self.assertIn("  spl: 3 ran, 0 skipped", out)
+        (self.root / "spl" / "other_spl.py").write_text("import unittest\nclass O(unittest.TestCase):\n    def test_o(self):\n        pass\n")
+        rc, out = self.run_runner("--split", "2", "spl:other_*.py")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("  spl:other_*.py: 1 ran, 0 skipped", out)
+        (self.root / "spl" / "test_spl.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n    def test_b(self):\n        self.fail('marker-from-split')\n")
+        rc, out = self.run_runner("--split", "2", "spl")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL spl [part 2 of 2]", out)
+        self.assertIn("marker-from-split", out)
+        self.assertNotIn("FAIL spl [part 1 of 2]", out)
+
+    def test_a_split_runs_a_modules_prepare_once_before_forking_and_every_part_sees_what_it_made(self):
+        (self.root / "prep").mkdir()
+        (self.root / "prep" / "test_prep.py").write_text(textwrap.dedent("""\
+            import os, unittest
+            MADE = []
+            def ci_par_prepare():
+                open("prepared", "a").write(str(os.getpid()) + "\\n")
+                MADE.append(os.getpid())
+            class T(unittest.TestCase):
+                def check(self, n):
+                    self.assertEqual(len(MADE), 1, "the part inherits the one prepare")
+                    self.assertNotEqual(MADE[0], os.getpid(), "it ran before the fork, not in this part")
+                    open("pid." + n, "w").write(str(os.getpid()))
+                def test_a(self): self.check("a")
+                def test_b(self): self.check("b")
+            """))
+        rc, out = self.run_runner("--split", "2", "prep")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len((self.root / "prep" / "prepared").read_text().split()), 1, "one prepare for both parts")
+        self.assertNotEqual((self.root / "prep" / "pid.a").read_text(), (self.root / "prep" / "pid.b").read_text())
+        (self.root / "prep" / "test_prep.py").write_text(textwrap.dedent("""\
+            import unittest
+            def ci_par_prepare():
+                raise RuntimeError("no compiler here")
+            class T(unittest.TestCase):
+                def test_a(self): pass
+                def test_b(self): pass
+            """))
+        rc, out = self.run_runner("--split", "2", "prep")
+        self.assertEqual(rc, 0, "a prepare that fails leaves each part to make its own: " + out)
 
     def test_failing_suite_exits_one_and_prints_its_output(self):
         rc, out = self.run_runner("many")

@@ -1,0 +1,68 @@
+#!/bin/sh
+sleep 1 # EXPECT: fixed-sleep
+echo started; sleep 0.5 # EXPECT: fixed-sleep
+if [ -n "$X" ]; then sleep 2; fi # EXPECT: fixed-sleep
+exec sleep 30 # EXPECT: fixed-sleep
+sleep infinity
+# sleep 9 in a comment is prose
+
+# a loop that waits only on a condition
+until [ -e "$f" ]; do
+  sleep 0.1
+done
+while [ ! -s "$log" ]; do sleep 0.05; done
+while true; do
+  [ -e "$f" ] && break
+  sleep 0.1
+done
+
+# no condition at all
+while true; do
+  sleep 1 # EXPECT: fixed-sleep
+done
+while :; do
+  echo ping
+  sleep 5 # EXPECT: fixed-sleep
+done
+while read line; do
+  sleep 0.1 # EXPECT: fixed-sleep
+done < input
+for host in a b c; do
+  sleep 1 # EXPECT: fixed-sleep
+done
+
+# bounded by a count or a clock
+for i in $(seq 50); do # EXPECT: deadline-wait
+  [ -e "$f" ] && break
+  sleep 0.1
+done
+for i in 1 2 3 4 5; do # EXPECT: deadline-wait
+  [ -e "$f" ] && break
+  sleep 1
+done
+while [ "$SECONDS" -lt 30 ]; do # EXPECT: deadline-wait
+  [ -e "$f" ] && break
+  sleep 0.1
+done
+n=0
+while [ ! -e "$f" ]; do # EXPECT: deadline-wait
+  n=$((n + 1))
+  [ "$n" -gt 100 ] && break
+  sleep 0.1
+done
+
+# safety deadline: marked and loud, then marked and quiet
+# safety-deadline: fails loudly with exit 1
+for i in $(seq 600); do
+  [ -e "$f" ] && break
+  sleep 0.1
+done
+[ -e "$f" ] || { echo "timed out" >&2; exit 1; }
+# safety-deadline: claims to be loud
+for i in $(seq 600); do # EXPECT: quiet-deadline
+  [ -e "$f" ] && break
+  sleep 0.1
+done
+echo done
+out=$(run "while [ ! -e $dir/go ]; do sleep 0.2; done; echo done")
+out=$(run "for i in $(seq 9); do sleep 1; done") # EXPECT: deadline-wait
