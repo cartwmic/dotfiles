@@ -341,8 +341,104 @@ class Layering(unittest.TestCase):
                     self.assertNotIn(module.split(".")[0], {"agent_check", "agent_kit"}, f"{py.name} imports {module}")
 
 
+class IndependentReviewer(Base):
+    """The author of a file cannot vouch for it: `run` refuses a name that recorded these bytes, and `verify` ignores such a check."""
+
+    def append_record(self, record):
+        with open(self.work / ".vouch/records.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+    def test_the_writer_cannot_vouch_and_nothing_runs_or_is_recorded(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "alice", "--level", "answer")
+        ran = self.tmp / "ran"
+        r = self.vouch("run", "precision", f, "--by", "alice", "--", "touch", str(ran))
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.count("vouch:"), 1, r.stderr)  # one prefix, not "vouch: vouch:"
+        self.assertIn(f"vouch: {f}: alice wrote this file and cannot vouch for it", r.stderr)
+        nxt = next(line for line in r.stderr.splitlines() if line.startswith("Next:"))
+        self.assertIn("vouch run precision", nxt)
+        self.assertIn("--by REVIEWER", nxt)
+        self.assertFalse(ran.exists())  # the command never started
+        self.assertEqual([x["t"] for x in self.records()], ["content"])  # nothing appended
+        self.assertEqual(self.vouch("verify", f).returncode, 1)  # the refused run leaves the file not passed
+        row = [x for x in self.log_rows() if x["action"] == "run"][-1]
+        self.assertEqual((row["outcome"], row["why"], row["exit"], row["check"]), ("refused", "self-vouch", 1, "precision"))
+        self.assertEqual(len(row["fp"]), 12)
+
+    def test_case_and_spaces_do_not_make_a_different_person(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "Alice Smith", "--level", "answer")
+        for who in ("alice smith", "  ALICE SMITH  ", "Alice Smith"):
+            r = self.vouch("run", "precision", f, "--by", who, "--", "true")
+            self.assertEqual(r.returncode, 1, who)
+            self.assertIn("cannot vouch for it", r.stderr)
+        self.assertEqual([x["t"] for x in self.records()], ["content"])
+
+    def test_every_name_that_recorded_the_bytes_is_a_writer(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "alice", "--level", "answer")
+        # the same bytes under another file name get a second content record (under the same name `add` changes nothing)
+        self.vouch("add", self.write("copy.md"), "--by", "bob", "--level", "answer")
+        self.assertEqual([x["by"] for x in self.records()], ["alice", "bob"])
+        for who in ("alice", "bob"):
+            self.assertEqual(self.vouch("run", "precision", f, "--by", who, "--", "true").returncode, 1, who)
+        self.assertEqual(self.vouch("run", "precision", f, "--by", "carol", "--", "true").returncode, 0)
+        self.assertEqual(self.vouch("verify", f).returncode, 0)
+
+    def test_an_independent_reviewer_passes_and_verify_agrees(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "alice", "--level", "sign-off")
+        for check in ("recall", "precision", "facts"):
+            self.assertEqual(self.vouch("run", check, f, "--by", f"reviewer-{check}", "--", "true").returncode, 0)
+        r = self.vouch("verify", f)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, f"{f}: passed at level sign-off"))
+
+    def test_the_default_reviewer_is_command_and_is_refused_only_for_a_writer_named_command(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "command", "--level", "answer")
+        r = self.vouch("run", "precision", f, "--", "true")  # no --by
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("command wrote this file and cannot vouch for it", r.stderr)
+        self.assertEqual(self.vouch("run", "precision", f, "--by", "other", "--", "true").returncode, 0)
+        g = self.write("g.md", "another\n")
+        self.vouch("add", g, "--by", "alice", "--level", "answer")
+        self.assertEqual(self.vouch("run", "precision", g, "--", "true").returncode, 0)  # --by omitted, writer not `command`
+        self.assertEqual(self.vouch("verify", g).returncode, 0)
+
+    def test_verify_ignores_a_self_vouch_that_is_already_in_the_log(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "alice", "--level", "answer")
+        fp = self.records()[0]["fp"]
+        self.append_record({"t": "check", "fp": fp, "check": "precision", "passed": True, "by": " Alice ", "at": "2026-01-01T00:00:00.000Z",
+                            "kind": "command", "how": "true", "exit": 0, "out": ""})
+        r = self.vouch("verify", f)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("lacking: precision", r.stderr)
+        self.assertEqual(self.vouch("run", "precision", f, "--by", "bob", "--", "true").returncode, 0)
+        self.assertEqual(self.vouch("verify", f).returncode, 0)
+
+    def test_a_writers_failed_check_does_not_block_an_independent_pass(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "alice", "--level", "answer")
+        fp = self.records()[0]["fp"]
+        self.append_record({"t": "check", "fp": fp, "check": "precision", "passed": False, "by": "alice", "at": "2026-01-01T00:00:00.000Z",
+                            "kind": "command", "how": "false", "exit": 1, "out": ""})
+        self.assertEqual(self.vouch("run", "precision", f, "--by", "bob", "--", "true").returncode, 0)
+        self.assertEqual(self.vouch("verify", f).returncode, 0)
+
+    def test_new_bytes_have_their_own_writers(self):
+        f = self.write("r.md")
+        self.vouch("add", f, "--by", "alice", "--level", "answer")
+        Path(f).write_text("repaired\n")
+        self.vouch("add", f, "--by", "bob", "--level", "answer")
+        self.assertEqual(self.vouch("run", "precision", f, "--by", "alice", "--", "true").returncode, 0)  # alice did not write these bytes
+        self.assertEqual(self.vouch("run", "precision", f, "--by", "bob", "--", "true").returncode, 1)
+
+
 @unittest.skipUnless(shutil.which("node") and (KIT / "cli.js").is_file(), "the agent kit's vouch is not installed")
 class KitInterop(Base):
+    """The kit does not enforce the writer rule, so every case here names an independent reviewer."""
     def kit(self, *args):
         return subprocess.run(["node", str(KIT / "cli.js"), *args], capture_output=True, text=True, cwd=self.work, timeout=60)
 

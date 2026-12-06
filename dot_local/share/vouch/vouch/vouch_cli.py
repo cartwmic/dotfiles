@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from vouch import vouch_rules as d
 from vouch import vouch_actions as u
-from vouch.vouch_rules import LowerRefused, Usage, VouchError
+from vouch.vouch_rules import LowerRefused, SelfVouch, Usage, VouchError
 from vouch.vouch_disk import ports_for
 
 # ---- shared words for `Next:` lines -------------------------------------------------------------------------------------------------
@@ -77,8 +77,9 @@ def faults_next(t: Typed) -> str:
     return f"the failed check goes to the file's owner to fix; the fixed file is recorded again with {add_next(plain)}"
 
 
-def run_line(program: str, check: Optional[str], path: Optional[str], directory: str, words: str) -> str:
-    return f"{program} run {'CHECK' if check is None else shell_word(check)} {'FILE' if path is None else file_word(path)}{directory} -- {words}"
+def run_line(program: str, check: Optional[str], path: Optional[str], directory: str, words: str, by: str = "") -> str:
+    who = f" {option_word('--by', by)}" if by else ""
+    return f"{program} run {'CHECK' if check is None else shell_word(check)} {'FILE' if path is None else file_word(path)}{who}{directory} -- {words}"
 
 
 def _before_dashes(t: Typed) -> List[str]:
@@ -233,7 +234,11 @@ def cmd_run(call: Call) -> int:
     check, path = before
     by = text_of(call.values.get("by")) or "command"
     how = " ".join(shell_word(word) for word in call.after)
-    result = u.run_check(_ports(call, path), path, check, by, call.after, how)
+    try:
+        result = u.run_check(_ports(call, path), path, check, by, call.after, how)
+    except SelfVouch as error:
+        _note(call, path, error.fp, check=check.strip(), outcome="refused", why=error.why)
+        return call.stop(str(error), 1, run_line(call.program, check, path, dir_of(call.typed()), f"COMMAND {d.FILE_WORD}", "REVIEWER"))
     if not result.ran:
         _note(call, path, check=check.strip(), outcome="refused", why="bytes-changed" if result.bytes_changed else "not-recorded")
         t = Typed(call.program, [path], call.values, None)
