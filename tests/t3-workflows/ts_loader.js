@@ -42,4 +42,6 @@ function loadTs(filePath, globals = {}) {
   return mod.exports;
 }
 
-module.exports = { loadTs, SEATS_DIR };
+const inprocState = { gh: false, precheck: false, cs: false, vouch: false, intent: false, plane: false };
+
+module.exports = { loadTs, SEATS_DIR, inprocState };

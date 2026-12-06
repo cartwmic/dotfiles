@@ -37,7 +37,7 @@ class HookBase(Base):
         else:
             # Python wrapper so inproc._children runs check/ack in-process while check-all (which calls os._exit) stays a real subprocess.
             self.bin.write_text(
-                "#!/usr/bin/env python3\n"
+                "#!%s\n"
                 "import runpy, subprocess, sys\n"
                 "SCRIPT = %r\n"
                 "if len(sys.argv) > 1 and sys.argv[1] == 'check-all':\n"
@@ -46,7 +46,7 @@ class HookBase(Base):
                 "    sys.stderr.buffer.write(r.stderr)\n"
                 "    raise SystemExit(r.returncode)\n"
                 "sys.argv = [SCRIPT, *sys.argv[1:]]\n"
-                "runpy.run_path(SCRIPT, run_name='__main__')\n" % str(SCRIPT)
+                "runpy.run_path(SCRIPT, run_name='__main__')\n" % (sys.executable, str(SCRIPT))
             )
         self.bin.chmod(0o755)
         self.guard_log = self.dir / "guard.jsonl"

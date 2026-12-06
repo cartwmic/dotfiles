@@ -19,6 +19,10 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import gitcopy  # noqa: E402
+import inproc  # noqa: E402
+import old_suite  # noqa: E402
 SCRIPT = ROOT / "scripts/check-untested-hunks.py"
 
 CODE = "scripts/tool.py"
@@ -99,15 +103,37 @@ GIZMO_PERSONAL_TESTS = GIZMO_HEADER + "    def test_personal_mode(self):\n      
 
 
 class CheckUntestedHunks(unittest.TestCase):
+    _seed_tmp = None
+    _seed_repo = None
+
+    @classmethod
+    def setUpClass(cls):
+        if not old_suite.OLD:
+            cls._seed_tmp = tempfile.TemporaryDirectory()
+            cls._seed_repo = Path(cls._seed_tmp.name) / "repo"
+            cls._seed_repo.mkdir()
+            for args in (("init", "-q", "-b", "main"), ("config", "user.email", "t@example.invalid"), ("config", "user.name", "t")):
+                subprocess.run(["git", "-C", str(cls._seed_repo), *args], capture_output=True, text=True, check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._seed_tmp is not None:
+            cls._seed_tmp.cleanup()
+            cls._seed_tmp = None
+            cls._seed_repo = None
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.repo = Path(self._tmp.name) / "repo"
-        self.repo.mkdir()
         self.state = Path(self._tmp.name) / "state"  # the check's log goes here, not into the real ~/.local/state
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.email", "t@example.invalid")
-        self.git("config", "user.name", "t")
+        if self._seed_repo is not None:
+            gitcopy.copytree(self._seed_repo, self.repo)
+        else:
+            self.repo.mkdir()
+            self.git("init", "-q", "-b", "main")
+            self.git("config", "user.email", "t@example.invalid")
+            self.git("config", "user.name", "t")
 
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, text=True, check=True).stdout.strip()
@@ -127,8 +153,15 @@ class CheckUntestedHunks(unittest.TestCase):
         return dict(env, XDG_STATE_HOME=str(self.state), **extra)
 
     def run_check(self, base, head="HEAD", timeout="600", budget="1500"):
-        done = subprocess.run([sys.executable, str(SCRIPT), base, head], cwd=self.repo, capture_output=True, text=True,
-                              env=self.env(UNTESTED_HUNKS_TIMEOUT=timeout, UNTESTED_HUNKS_BUDGET=budget))
+        run_env = self.env(UNTESTED_HUNKS_TIMEOUT=timeout, UNTESTED_HUNKS_BUDGET=budget)
+        if old_suite.OLD:
+            done = subprocess.run([sys.executable, str(SCRIPT), base, head], cwd=self.repo, capture_output=True, text=True, env=run_env)
+            return done.returncode, done.stdout + done.stderr
+        prev_term = signal.getsignal(signal.SIGTERM)
+        try:
+            done = inproc.run(SCRIPT, base, head, cwd=self.repo, env=run_env, isolated=False)
+        finally:
+            signal.signal(signal.SIGTERM, prev_term)
         return done.returncode, done.stdout + done.stderr
 
     def sigterm_run(self, base):
