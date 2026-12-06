@@ -66,7 +66,8 @@ class BashTest(HookCase):
         verbs = ["sonarr lookup 'Graham Norton'", "sonarr add --tvdb-id 80660", "sonarr monitor 5 --all-seasons", "sonarr episodes 5 --season 2", "sonarr episode-search 11 12",
                  "radarr lookup Dune", "radarr add --tmdb-id 5", "radarr monitor 3 --search", "readarr lookup --kind ebook 'The Good Daughter'", "readarr add --kind ebook --foreign-book-id 1", "readarr kindle --book-id 3474 --to reader@kindle.com",
                  "yamtrack lookup --type book --query 'Slaughterhouse-Five'", "yamtrack add --type book --source hardcover --id 122240 --status Planning", "yamtrack status --type book --source hardcover --id 122240",
-                 "queue", "download status", "download status Dune", "jellyfin search Dune"]
+                 "queue", "download status", "download status Dune", "jellyfin search Dune", "discord history", "discord history --limit 50 --before 1578940016455979171",
+                 "readarr add --kind ebook --foreign-book-id 1 --for krcartwright", "readarr kindle --book-id 3474 --for krcartwright"]
         for path in (BOT, BOT_ABS):
             for verb in verbs:
                 with self.subTest(path=path, verb=verb):
@@ -99,7 +100,7 @@ class BashTest(HookCase):
     def test_verbs_off_the_list_are_refused_with_and_without_apply(self):
         for verb in ("board add t --note n", "tracker list", "tracker get x", "files ls /x", "files get /x", "sonarr rolling 5 --on", "arr preferences", "arr preferences --apply",
                      "kube get pods -n sonarr", "kube describe pod x -n sonarr", "kube logs x -n sonarr --tail 50", "kube top pods", "kube events -n sonarr",
-                     "kube delete pod x", "kube apply -f x", "kube exec x -- sh", "kube", "download", "download cancel 1", "jellyfin delete 1", "readarr monitor 1", "radarr episodes 1", "bogus", ""):
+                     "kube delete pod x", "kube apply -f x", "kube exec x -- sh", "kube", "download", "download cancel 1", "jellyfin delete 1", "readarr monitor 1", "radarr episodes 1", "discord", "discord post hi", "discord send x", "bogus", ""):
             with self.subTest(verb=verb):
                 self.denied(bash(("python3 %s %s" % (BOT, verb)).strip()))
 
