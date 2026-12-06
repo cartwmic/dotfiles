@@ -2,6 +2,7 @@
 files. This is what lets the other tests run the wrapper in the test process. GH_WRAPPER_REAL_STARTS=1 makes every other test use real starts too."""
 import json
 import os
+import re
 import shutil
 import signal
 import unittest
@@ -58,7 +59,7 @@ class Parity(WrapperBase):
         ("a plain api read with the layers on", ["api", "repos/a/b/branches/main"], {}, "other", "layers"),
         ("an override with an ask", ["pr", "comment", "5", "--body", PLANTED], {"LEAK_GUARD_SKIP": "ask 3: test reason"}, "guarded", ""),
         ("an override with no ask", ["pr", "comment", "5", "--body", PLANTED], {"LEAK_GUARD_SKIP": "no ask"}, "guarded", ""),
-        ("no real gh on PATH", ["pr", "view", "5"], {"PATH": "__WBIN__:/usr/bin:/bin"}, "other", ""),
+        ("no real gh on PATH", ["pr", "view", "5"], {"PATH": "__WBIN__"}, "other", ""),
     )
 
     def run_both(self, args, env, cwd, stdin):

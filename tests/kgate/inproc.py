@@ -482,7 +482,10 @@ def fakes_in_process(client, script, digests):
         path = shutil.which(program)
         if not path:
             continue
-        text = Path(path).read_text()
+        try:
+            text = Path(path).read_text()
+        except (OSError, UnicodeDecodeError):
+            continue  # a real program (an ELF binary), not the fake's text: it is started, not answered here
         if hashlib.sha256(text.encode()).hexdigest() == digest:
             fakes.append(FakeSsh(text, RealClock(), script, program))
     if fakes:
