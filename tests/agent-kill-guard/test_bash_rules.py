@@ -1238,6 +1238,7 @@ class Heavy(unittest.TestCase):
         ("scripts/ci-linux.sh", "ci-linux.sh"), ("./scripts/ci-linux.sh", "ci-linux.sh"), ("sh scripts/ci-linux.sh", "ci-linux.sh"), ("bash -e scripts/ci-linux.sh", "ci-linux.sh"),
         ("run-and-wake -- scripts/ci-linux.sh", "ci-linux.sh"),
         ("python3 scripts/ci-par.py tests/x", "ci-par.py"), ("scripts/ci-par.py --per-test tests/heavy-gate", "ci-par.py"), ("python3 -u scripts/ci-par.py", "ci-par.py"),
+        ("python3 scripts/check-untested-hunks.py origin/main HEAD", "check-untested-hunks.py"), ("scripts/check-untested-hunks.py origin/main HEAD", "check-untested-hunks.py"),
         ("scripts/test-changed", "test-changed"), ("scripts/test-changed --slow origin/main", "test-changed"), ("python3 scripts/test-changed", "test-changed"),
         # A runner script by its name, and a parallel run over a test folder by any program. 2026-11-30: `python3 tools/linux_check.py --jobs 6` (tests/t3-hub six times at once) took the host load to 42.
         ("python3 tools/linux_check.py --jobs 6", "linux_check.py"), ("python3 tools/linux_check.py", "linux_check.py"), ("tools/linux_check.py --jobs 6", "linux_check.py"),
@@ -1404,6 +1405,11 @@ class HeavyOutsideThePod(unittest.TestCase):
         for text in ("run-and-wake -- npm test", "heavy-gate -- npm test", "heavy-gate --wait 7200 -- npm test", "heavy-gate npm test", "heavy-gate -- true; npm test", "timeout 900 npm test"):
             with self.subTest(still_local=text):
                 self.assertEqual(self.outside(text)[0], "heavy")
+        rule, message, matched = self.outside("heavy-gate --wait 7200 -- /tmp/p5-all.sh")
+        self.assertEqual((rule, matched), ("heavy", "heavy-gate"))
+        self.assertIn("run-and-wake -- kgate -- /tmp/p5-all.sh", message)
+        self.assertIsNone(self.outside("heavy-gate priorities"))
+        self.assertIsNone(self.outside("kgate -- heavy-gate --wait 7200 -- /tmp/p5-all.sh"))
         for text in Heavy.ALLOWED:
             with self.subTest(light=text):
                 self.assertIsNone(self.outside(text))
