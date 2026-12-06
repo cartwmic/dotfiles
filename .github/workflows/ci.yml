@@ -112,6 +112,7 @@ jobs:
             tests/t3-workflows/test_t3_workflows_stewards.py \
             tests/t3-workflows/test_vouch_workflow.py \
             tests/t3-workflows/test_bars.py \
+            tests/t3-workflows/test_merge_gate_kit_run.py \
             tests/t3-workflows/test_ask_owner.py \
             tests/vouch/test_seat_rules.py \
             tests/vouch/test_vouch_bench.py \
