@@ -3410,7 +3410,8 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertNotIn("execFileSync", client)
         for name, step_name in (("change.ts", "plane-in-progress"), ("merge-gate.ts", "plane-done")):
             source = workflow_source(name)
-            step = source[source.index(f'"{step_name}"'):]
+            # The step call itself (`step(\n "name"`), not the first quoted name: a log row may carry the same word.
+            step = source[re.search(r'step\(\s*"%s"' % re.escape(step_name), source).start():]
             step = step[: step.index("\n      );")]
             self.assertIn("Effect.promise", step, f"{name}: {step_name} must await the command through Effect.promise")
             self.assertNotIn("execFileSync", step, f"{name}: {step_name} must not block the event loop")
