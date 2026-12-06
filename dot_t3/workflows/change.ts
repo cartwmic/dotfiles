@@ -1173,6 +1173,17 @@ workflow(
     const sliceSpecs = payload.slices ?? [];
     const useSlices = sliceSpecs.length >= 2;
     // The builder is told its folder only when it is known: the run's worktree does not exist until T3 makes it for the first builder call.
+    // AGENT-38: a builder turn is cut off at 30 minutes and its retry starts with no memory of what passed. The suites run as parallel jobs under run-and-wake,
+    // each wrapped in suite-receipt (docs/suite-receipt.md), so a retry gets the passes back instead of running every suite again. Repo-agnostic: the base is the pinned wt.baseSha.
+    const slowSuites =
+      `Slow suites. Your turn is cut off at 30 minutes and a retry thread remembers nothing, so never run suites one after another and never run a long suite bare. Use suite-receipt, which skips a suite that already passed for this exact tree:\n` +
+      `1. Finish and commit all edits first: any later edit changes the tree and voids every receipt. Run \`date\` at the start of your turn and again before each new suite.\n` +
+      `2. Pick the suites. If the repo has a changed-suites selector (in dotfiles: \`scripts/test-changed --list\`), run it and read its rows as printed: the suite path is the first column, used verbatim; skip its rule, summary and "!!" banner lines; run a Node or Bun suite with its own runner, not unittest. If it exits 2 (it refuses, as for a shared file), is missing, or lists no suite, run the suites the approved plan names; if the plan names none, one suite per touched folder (\`git diff --name-only ${wt.baseSha}...HEAD\`). Never run a whole-repo script such as scripts/ci-linux.sh in your turn unless the plan names it.\n` +
+      `3. Run \`suite-receipt status\` first. After a restart it lists what already passed for this exact tree. Re-issue the same commands: a passed suite returns at once and one still running is joined, not started twice.\n` +
+      `4. Launch each suite as its own job, in parallel, at most 6 at a time, with the wrapper inside run-and-wake: \`SUITE_RECEIPT_RUN=${payload.name} run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>\` (for a Python suite in dotfiles <suite-cmd> is \`python3 -m unittest discover -s <suite>\`). run-and-wake prints a job id for each launch.\n` +
+      `5. For each job id run \`run-and-wake --wait <JOB_ID>\` with Bash run_in_background, then call t3_background_wait with those task ids. A bare \`run-and-wake --wait\` exits 2.\n` +
+      `6. About 25 minutes after your first \`date\`, start no new suite: commit, and end the turn saying which suites passed and which are still running. The jobs go on and write their own receipts; the retry re-issues the same commands and gets hits.\n` +
+      `7. If a wake message arrives after your step has ended, reply in one line and change nothing.\n\n`;
     const builderBrief = (where: string, branch: string, goal: string, extra: string) =>
       `Seat: Builder — ${seats.builder.label}\n${barLine}\n` +
       `Isolated worktree: ${where || "your working folder, made for you by T3"} (branch ${branch})\n\n` +
@@ -1181,6 +1192,7 @@ workflow(
       ownerIntentBlock +
       `\nApproved plan:\n${planText}\n\n` +
       extra +
+      slowSuites +
       `Address these intent-check notes and run all verification checks:\n` +
       intentNotes.join("\n");
 
