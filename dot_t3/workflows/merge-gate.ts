@@ -8,6 +8,9 @@
 // The change record is an unsigned file and can be forged the same way. The measure: the gate logs the id of every status it posts (`status-posted`); any `merge-gate/*` status on the head that is not in that log is
 // logged as `foreign-status` in workflows.jsonl. Closing it needs a `gh_surface.py` row refusing status and check-run writes, and a GitHub App or token only the gate holds (follow-ups).
 // `agent-check intent` (MERGE_GATE_AGENT_CHECK_BIN overrides the binary) compares the PR's changed files with the owner's intent before the owner is asked. Only its refusal stops the merge ("intent-blocked").
+// A PR built with the agent kit's `change` run has no such record. Its payload names the run instead (`kitRun`, with the kit database and settings file when they are not the defaults). The gate reads the run with the kit's own `workflows show`, maps it to the same record shape
+// (`kitRunToRecord`) and checks that one shape with `validateChangeRecord`. The kit's own `change review-packet` proves the run's verified tree is the PR head's: it runs on a clean checkout of the head, and refuses when the tree differs. Every other check below runs for both kinds.
+// MERGE_GATE_WORKFLOWS_BIN, MERGE_GATE_CHANGE_BIN and MERGE_GATE_KIT_REMOTE (the git remote the PR head is fetched from; default the PR's GitHub repo) override the kit's `workflows` and `change` commands and that remote.
 // MERGE_GATE_VOUCH_BIN and MERGE_GATE_COMMENT_SYNC_BIN override `vouch` and `comment-sync`. MERGE_GATE_POLL_MS, MERGE_GATE_SETTLE_MS and MERGE_GATE_WAIT_MS set the poll interval, how long an empty check list counts as pending, and the longest wait.
 // Plane (workflow_clients/plane-lifecycle.ts): the gate needs one Plane key. It comes from the payload `planeItem`, the change record's `planeItem`, or the PR body's `Plane: PROJ-N` line; they must be valid and agree, and a body that says another key or `none` blocks
 // (`plane-key-mismatch`, `plane-key-malformed`, `plane-key-missing`) before anything merges. A refusal is also commented on the item (warn-and-continue). After a successful merge the item moves to Done (`plane-item transition`, MERGE_GATE_PLANE_ITEM_BIN overrides the binary);
@@ -80,7 +83,7 @@ export function validateChangeRecord(rec: unknown, prHead: string): { ok: boolea
   if (typeof r.head !== "string" || !/^[0-9a-f]{40}$/i.test(r.head)) return { ok: false, reason: "change record head is not a 40-hex commit" };
   if (r.head.toLowerCase() !== String(prHead).toLowerCase()) return { ok: false, reason: "change record head is not the PR head: the PR changed since the change run" };
   if (!Array.isArray(r.reviews) || r.reviews.length === 0) return { ok: false, reason: "change record holds no reviews" };
-  const failed = r.reviews.filter((x: any) => !x || x.verdict !== "pass").map((x: any) => String(x?.name ?? "?"));
+  const failed = r.reviews.filter((x: any) => !x || x.verdict !== "pass").map((x: any) => `${String(x?.name ?? "?")}${x?.why ? ` (${String(x.why).slice(0, 200)})` : ""}`);
   if (failed.length > 0) return { ok: false, reason: `reviewer(s) did not pass: ${failed.join(", ")}` };
   const c = r.checkin;
   if (!c || typeof c !== "object") return { ok: false, reason: "change record has no check-in" };
@@ -89,6 +92,120 @@ export function validateChangeRecord(rec: unknown, prHead: string): { ok: boolea
   if (c.state === "signed-off" && !String(c.reason ?? "").trim()) return { ok: false, reason: "check-in was signed off with no reason" };
   if (r.intentOverride && !String(r.intentOverride.reason ?? "").trim()) return { ok: false, reason: "intent override has no reason" };
   return { ok: true, reason: "record ok" };
+}
+
+const isBlank = (v: unknown) => typeof v !== "string" || /^\s*$/.test(v);
+const bySequence = (a: any, b: any) => Number(a?.sequence ?? 0) - Number(b?.sequence ?? 0);
+
+/** The parts of the kit's review check the gate relies on: an answers list, a findings list with unique non-blank ids, text and (with `findings_schema`) a severity, and a reviewer who is not the intent's author. */
+function wellFormedReview(d: Record<string, any> | null, author: string): boolean {
+  if (!d || typeof d !== "object" || !Array.isArray(d.answers) || !Array.isArray(d.findings)) return false;
+  const name = typeof d.reviewer === "string" ? d.reviewer : d.reviewer?.name;
+  if (isBlank(name) || String(name).trim().toLowerCase() === author) return false;
+  const ids = d.findings.map((f: any) => f?.id);
+  if (d.findings.some((f: any) => !f || isBlank(f.id) || isBlank(f.text)) || new Set(ids).size !== ids.length) return false;
+  return d.findings_schema === undefined || d.findings.every((f: any) => typeof f.severity === "string");
+}
+
+/**
+ * Maps what `workflows show RUN --view full` printed for a kit `change` run to the record shape `validateChangeRecord` checks. Pure.
+ * The record's `outcome` is `completed` only when the run is final, at `end`, completed with no override; otherwise it says what is wrong, so validation refuses it.
+ * One review stands for the run: the first well-formed review of the latest intent, by someone other than the intent's author (the kit's own rule, `reviewForm` in its reviewed gate; `wellFormedReview` is the gate's subset of it). It passes when every effectively blocking finding has a disposition with a reason
+ * (`fixed` or `rejected`, the kit's own rule) and every question it answered `fail` is covered by one of those findings. The kit has no single verdict, so this is the gate's reading of it.
+ * The dropped-asks check-in has no kit counterpart (`not-applicable`): the kit's `owner-decision` on the intent, which its own gates need before `end`, is the owner's sign-off. `head` is the PR head: the caller proves the run's tree is on it.
+ */
+export function kitRunToRecord(show: unknown, head: string): Record<string, any> {
+  const res = ((show as Record<string, any> | null)?.result ?? null) as Record<string, any> | null;
+  const base = { head, checkin: { state: "not-applicable", head: "" }, reviews: [] as Array<Record<string, unknown>> };
+  const refuse = (outcome: string) => ({ ...base, outcome });
+  if (!res || typeof res !== "object" || !Array.isArray(res.context)) return refuse("the kit run could not be read (no run in the answer)");
+  if (res.workflow_id !== "change") return refuse(`the kit run is a ${String(res.workflow_id)} run, not a change run`);
+  if (res.current_state !== "end" || res.lifecycle !== "final") return refuse(`the kit run is ${String(res.lifecycle)} at ${String(res.current_state)}, not final at end`);
+  if (res.completion_mode !== "completed" || res.has_overrides !== false || res.override_count !== 0) return refuse("the kit run was overridden or did not complete cleanly");
+  if (res.initial_input?.review !== true) return refuse("the kit run has no review (profile without a review state)");
+  const records = [...res.context].sort(bySequence);
+  const intent = [...records].reverse().find((r: any) => r?.kind === "intent");
+  if (!intent) return refuse("the kit run holds no intent");
+  const author = String((intent.data as Record<string, any>)?.author?.name ?? "").trim().toLowerCase();
+  const review = records.find((r: any) => r?.kind === "review" && r?.data?.intent === intent.id && wellFormedReview(r.data, author));
+  if (!review) return { ...base, outcome: "completed", intentText: "", reviews: [] };
+  const d = review.data as Record<string, any>;
+  const schema = d.findings_schema;
+  const findings: Array<Record<string, any>> = Array.isArray(d.findings) ? d.findings : [];
+  const blocking = findings.filter((f) => schema === undefined || (f?.severity === "blocking" && ["obligation", "evidence", "consequence"].every((k) => !isBlank(f?.[k]))));
+  const disposed = (f: Record<string, any>) => {
+    const latest = records.filter((r: any) => r?.kind === "finding-disposition" && r.data?.review === review.id && r.data?.finding === f.id).pop();
+    return !!latest && ["fixed", "rejected"].includes(latest.data.disposition) && !isBlank(latest.data.reason);
+  };
+  const open = blocking.filter((f) => !disposed(f)).map((f) => String(f.id));
+  const answers: Array<Record<string, any>> = Array.isArray(d.answers) ? d.answers : [];
+  const uncovered = answers.filter((a) => a?.verdict === "fail" && !blocking.some((f) => f.question === a.question && disposed(f))).map((a) => String(a.question));
+  const why = [open.length ? `open blocking finding ${open.join(", ")}` : "", uncovered.length ? `question answered fail with no disposed blocking finding: ${uncovered.join(", ")}` : ""].filter(Boolean).join("; ");
+  const reviewer = typeof d.reviewer === "string" ? d.reviewer : String(d.reviewer?.name ?? "?");
+  const int = intent.data as Record<string, any>;
+  const intentText = [`Goal: ${int.goal ?? ""}`, ...(Array.isArray(int.constraints) ? int.constraints.map((c: unknown) => `Constraint: ${c}`) : []), ...(Array.isArray(int.criteria) ? int.criteria.map((c: any) => `Criterion ${c?.id}: ${c?.statement}`) : [])].join("\n");
+  return {
+    ...base,
+    outcome: "completed",
+    intentText,
+    reviews: [{ name: reviewer, verdict: why ? "fail" : "pass", ...(why ? { why } : {}), text: answers.map((a) => `${a.question}: ${a.verdict}${a.note ? ` - ${a.note}` : ""}`).join("\n") }],
+  };
+}
+
+export { readKitRun };
+
+const workflowsBin = () => process.env.MERGE_GATE_WORKFLOWS_BIN || path.join(os.homedir(), ".local/share/agent-kit/bin/workflows");
+const changeBin = () => process.env.MERGE_GATE_CHANGE_BIN || path.join(os.homedir(), ".local/share/agent-kit/bin/change");
+
+/**
+ * Reads the kit run and proves it is the PR head's: the kit's own `change review-packet` is run on a clean checkout of the head (the show's repo path swapped for it) and refuses when the run's verified tree is not that checkout's.
+ * Never throws; a refusal says why. The checkout is a temp folder, removed before this returns.
+ */
+async function readKitRun(kit: { id: string; database?: string; config?: string }, prUrl: string, prHead: string): Promise<{ ok: true; record: Record<string, any> } | { ok: false; reason: string }> {
+  const no = (reason: string) => ({ ok: false as const, reason });
+  const pr = parsePr(prUrl);
+  if (!pr) return no("pr url not understood");
+  const opts = [...(kit.database ? ["--database", kit.database] : []), ...(kit.config ? ["--config", kit.config] : [])];
+  const shown = await runCommand(workflowsBin(), [...opts, "show", kit.id, "--view", "full"], { timeout: 120_000 });
+  if (shown.code !== 0) return no(`the kit run ${kit.id} could not be read (workflows show ${shown.code === null ? "did not run or timed out" : `exit ${shown.code}`})`);
+  let show: Record<string, any>;
+  try {
+    show = JSON.parse(shown.stdout);
+  } catch {
+    return no(`the kit run ${kit.id} could not be read (workflows show printed no JSON)`);
+  }
+  if (show?.status !== "completed" || show?.result?.run_id !== kit.id) return no(`the kit run ${kit.id} could not be read (the answer is not that run)`);
+  const record = kitRunToRecord(show, prHead);
+  if (record.outcome !== "completed" || record.reviews.length === 0) return { ok: true, record }; // validateChangeRecord names the refusal; no checkout for a run that fails anyway
+  let dir: string | undefined;
+  try {
+    dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "merge-gate-kit-"));
+    const repo = path.join(dir, "head");
+    const remote = process.env.MERGE_GATE_KIT_REMOTE || `https://github.com/${pr.owner}/${pr.repo}.git`;
+    const steps: Array<[string[], string]> = [
+      [["init", "-q", repo], "git init"],
+      [["-C", repo, "fetch", "-q", remote, `refs/pull/${pr.number}/head`], "fetching the PR head"],
+      [["-C", repo, "checkout", "-q", "--detach", "FETCH_HEAD"], "checking out the PR head"],
+    ];
+    for (const [args, what] of steps) {
+      const r = await runCommand("git", args, { timeout: 600_000 });
+      if (r.code !== 0) return no(`the kit run could not be checked against the PR head (${what} failed)`);
+    }
+    const checked = await runCommand("git", ["-C", repo, "rev-parse", "HEAD"], { timeout: 30_000 });
+    if (checked.code !== 0 || checked.stdout.trim().toLowerCase() !== prHead.toLowerCase()) return no("the PR's pull ref is not the PR head: it moved while the gate ran");
+    show.result.initial_input.repo = repo;
+    const packet = await runCommand(changeBin(), ["review-packet"], { timeout: 300_000, input: JSON.stringify(show) });
+    if (packet.code !== 0) {
+      const code = /"code":"([a-z-]+)"/.exec(packet.stderr)?.[1];
+      const stale = /stale: the tree changed/.test(packet.stderr);
+      return no(stale ? "the kit run was verified on another tree than the PR head (stale: the tree differs)" : `the kit refused the run on the PR head (${packet.code === null ? "did not run or timed out" : `exit ${packet.code}`}${code ? `, ${code}` : ""})`);
+    }
+    return { ok: true, record };
+  } catch {
+    return no("the kit run could not be checked against the PR head");
+  } finally {
+    if (dir) await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 function parsePr(url: string): { owner: string; repo: string; number: string } | null {
@@ -214,6 +331,7 @@ function reviewComment(rec: Record<string, any>, prUrl: string): string {
   const lines = [
     "## merge-gate: dual-reviewer summary",
     "",
+    ...(rec.kitRun ? [`Kit run: ${rec.kitRun}`] : []),
     `Head: \`${rec.head}\`  Intent sha: \`${rec.intentSha ?? "(none)"}\`  Fix rounds: ${rec.fixRounds ?? 0}`,
     `Dropped-asks check-in: ${rec.checkin?.state ?? "?"}${rec.checkin?.reason ? ` (${String(rec.checkin.reason).replace(/\s+/g, " ").slice(0, 300)})` : ""}`,
     ...(rec.intentOverride ? [`Intent gate override by the owner: ${String(rec.intentOverride.reason).replace(/\s+/g, " ").slice(0, 300)}`] : []),
@@ -236,6 +354,7 @@ workflow(
       bar: Schema.optionalKey(Schema.String), // ignored: the bar comes from seats/bars.json. Kept in the schema only so an old caller's value is seen and logged (`bar-payload-differs`) instead of dropped by the decoder
       mergeMethod: Schema.optionalKey(Schema.Literals(["squash", "merge", "rebase"])),
       changeRecord: Schema.optionalKey(Schema.String),
+      kitRun: Schema.optionalKey(Schema.Struct({ id: Schema.String, database: Schema.optionalKey(Schema.String), config: Schema.optionalKey(Schema.String) })),
       intentFile: Schema.optionalKey(Schema.String),
       planeItem: Schema.optionalKey(Schema.String),
     }),
@@ -252,6 +371,7 @@ workflow(
     notifyThreadId?: string;
     mergeMethod?: "squash" | "merge" | "rebase";
     changeRecord?: string;
+    kitRun?: { id: string; database?: string; config?: string };
     intentFile?: string;
     planeItem?: string;
   }) {
@@ -417,12 +537,21 @@ workflow(
       Effect.gen(function* () {
         return yield* Effect.promise(async () => {
           const fail = (reason: string) => ({ ok: false, reason, json: "", intentFile: "" });
-          if (!recordFile) return fail("no change record: the PR did not come through the change workflow");
+          const kit = payload.kitRun && !isBlank(payload.kitRun.id) ? { ...payload.kitRun, id: payload.kitRun.id.trim() } : undefined;
+          if (recordFile && payload.kitRun) return fail("both a change record and a kit run are named: name one");
+          if (!recordFile && !kit) return fail("no change record: the PR did not come through the change workflow");
           let record: Record<string, any>;
-          try {
-            record = JSON.parse(await fs.promises.readFile(recordFile, "utf8"));
-          } catch {
-            return fail("change record unreadable");
+          if (kit) {
+            const read = await readKitRun(kit, payload.prUrl, prInfo.head);
+            if (!read.ok) return fail(read.reason);
+            record = { ...read.record, kitRun: kit.id };
+            // The record's own intent text feeds `agent-check intent` below; there is no intent file or digest for a kit run (the kit's owner-decision on the intent is its sign-off).
+          } else {
+            try {
+              record = JSON.parse(await fs.promises.readFile(recordFile, "utf8"));
+            } catch {
+              return fail("change record unreadable");
+            }
           }
           const valid = validateChangeRecord(record, prInfo.head);
           if (!valid.ok) return fail(valid.reason);
@@ -520,13 +649,14 @@ workflow(
     // The owner's intent, when there is a file: ask `agent-check intent` before the owner is asked to approve, so a PR that dropped intent is not offered for merge.
     // A named file that does not exist blocks (it used to be skipped). The file's existence is read inside the step, so a durable replay reads the recorded result, not the disk.
     const gateIntentFile = payload.intentFile?.trim() || rec.intentFile;
-    if (gateIntentFile) {
+    const kitIntentText = typeof record.intentText === "string" ? record.intentText : "";
+    if (gateIntentFile || kitIntentText) {
       const intentFile = gateIntentFile;
       const intent = yield* step(
         "check-intent",
         { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String }) },
         Effect.gen(function* () {
-          if (!fs.existsSync(intentFile)) return { outcome: "missing", detail: "intent file does not exist" };
+          if (intentFile && !fs.existsSync(intentFile)) return { outcome: "missing", detail: "intent file does not exist" };
           const t0 = Date.now();
           const res = yield* Effect.promise(async () => {
             try {
@@ -537,7 +667,7 @@ workflow(
               if (!delivered) return { outcome: "error" as const, detail: "diff stat unavailable" };
               return await runAgentCheckIntent({
                 bin: agentCheckBin(process.env.MERGE_GATE_AGENT_CHECK_BIN),
-                ownerIntent: await fs.promises.readFile(intentFile, "utf8"),
+                ownerIntent: intentFile ? await fs.promises.readFile(intentFile, "utf8") : kitIntentText,
                 delivered,
                 turnKey: `merge-gate:${payload.prUrl}:${Date.now()}`,
               });
@@ -620,7 +750,7 @@ workflow(
       "post-status-success",
       { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
       Effect.gen(function* () {
-        const res = yield* Effect.promise(() => postGateStatus(payload.prUrl, "success", `change record ok; reviewers passed; check-in ${record.checkin?.state}`, record.head));
+        const res = yield* Effect.promise(() => postGateStatus(payload.prUrl, "success", `${record.kitRun ? `kit run ${String(record.kitRun).slice(0, 40)}` : "change record"} ok; reviewers passed; check-in ${record.checkin?.state}`, record.head));
         appendWorkflowLog({ action: "status", prUrl: payload.prUrl, state: "success", posted: res.posted, detail: res.detail });
         return { ok: res.posted, detail: res.detail };
       }),
