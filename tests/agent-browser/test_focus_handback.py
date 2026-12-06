@@ -15,6 +15,10 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 SCRIPT = Path(os.environ.get("AGENT_CHROME_SCRIPT")
               or (Path(__file__).resolve().parents[2] / "dot_local/bin/executable_agent-chrome"))
@@ -142,7 +146,10 @@ class LauncherFixture(unittest.TestCase):
             tool.write_text(body)
             tool.chmod(0o755)
 
-    def run_script(self, self_activate=True, osascript_works=False, focus_wait="1", timeout=60):
+    def run_script(self, self_activate=True, osascript_works=False, focus_wait="1", timeout=60, end_when=None):
+        """Run the launcher and return its result. With end_when (a callable), the call is ended by that fact, not by a
+        clock: once it is true the call is cut off the way a timeout cuts it off (TimeoutExpired), however slow the
+        machine. Without it, `timeout` seconds is only a guard against a launcher that never ends."""
         env = {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"], "HOME": str(self.home),
                "AGENT_CHROME_APP": str(self.bundle), "AGENT_CHROME_OS": "Darwin",
                "AGENT_CHROME_PORT": str(self.port), "AGENT_CHROME_WAIT": "10",
@@ -158,6 +165,12 @@ class LauncherFixture(unittest.TestCase):
         with subprocess.Popen(["sh", str(SCRIPT)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                               start_new_session=True) as proc:
             try:
+                if end_when is not None:
+                    deadline = time.monotonic() + timeout
+                    while proc.poll() is None and not end_when():
+                        self.assertLess(time.monotonic(), deadline, "the event that should end the call never happened")
+                        time.sleep(0.02)
+                    timeout = 0     # the event has happened: a call still running is cut off now
                 out, err = proc.communicate(timeout=timeout)
             finally:
                 try:
@@ -180,6 +193,9 @@ class LauncherFixture(unittest.TestCase):
 
     def setfront_calls(self):
         return [c for c in self.lsappinfo_calls() if c[:1] == ["setfront"]]
+
+    def launcher_is_watching_for_the_front(self):
+        return any("Chrome started" in line for line in self.record())
 
     def record(self):
         path = self.home / ".local/state/agent-chrome/agent-chrome.log"
@@ -287,7 +303,10 @@ class NothingLeftRunning(LauncherFixture):
     def test_after_a_call_that_times_out(self):
         self.install(fake_lsappinfo())
         with self.assertRaises(subprocess.TimeoutExpired):
-            self.run_script(self_activate=False, focus_wait="30", timeout=3)    # the launcher is still watching for the front
+            # The call is ended once the launcher has logged that Chrome started (the line it writes just before it begins
+            # watching for the front), not after a fixed number of seconds: a loaded machine may take longer than any
+            # fixed number to get there, and the point checked is what a cut-off call leaves behind.
+            self.run_script(self_activate=False, focus_wait="30", end_when=self.launcher_is_watching_for_the_front)
         self.assertTrue(self.chrome_pid.exists())
         self.assertEqual(leftovers(self.root), [])
 

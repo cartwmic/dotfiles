@@ -12,11 +12,14 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 TEMPLATE = ROOT / "dot_pi" / "private_agent" / "private_models.json.tmpl"
 STAND_IN = Path(__file__).resolve().parent / "fake_op" / "op"
 
@@ -69,7 +72,7 @@ class ModelsOpRead(unittest.TestCase):
         if token_env is not None:
             env["OP_SERVICE_ACCOUNT_TOKEN"] = token_env
         return subprocess.run(
-            ["chezmoi", "--source", str(ROOT), "--config", str(self.config), "--persistent-state",
+            ["chezmoi", "--source", str(source_slice.source_for(TEMPLATE.read_text(encoding="utf-8"))), "--config", str(self.config), "--persistent-state",
              str(self.tmp / "state.boltdb"), "--destination", str(self.home), "execute-template",
              "--override-data", json.dumps(data)],
             input=TEMPLATE.read_text(encoding="utf-8"), capture_output=True, text=True, timeout=120, env=env)

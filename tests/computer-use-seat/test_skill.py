@@ -6,25 +6,31 @@ is on both profiles and `agent-login` is personal only (.chezmoiignore). Fails (
     python3 tests/computer-use-seat/test_skill.py -v
 """
 
+import functools
 import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 SKILL = ROOT / "dot_local" / "share" / "agent-harness" / "canonical" / "skills" / "using-computer" / "SKILL.md.tmpl"
 
 
+@functools.cache
 def render(profile, chezmoi_os):
+    """The skill text for a profile and OS, from one chezmoi call per pair in a process (the render reads only those and the source)."""
     with tempfile.TemporaryDirectory() as home:
         config = Path(home) / "chezmoi.yaml"
         config.write_text("{}\n")
         override = json.dumps({"profile": profile, "chezmoi": {"os": chezmoi_os}})
         result = subprocess.run(
-            ["chezmoi", "--source", str(ROOT), "--config", str(config), "execute-template", "--override-data", override],
+            ["chezmoi", "--source", str(source_slice.source_for(SKILL.read_text(encoding="utf-8"))), "--config", str(config), "execute-template", "--override-data", override],
             input=SKILL.read_text(encoding="utf-8"), capture_output=True, text=True, timeout=120,
         )
     assert result.returncode == 0, result.stderr

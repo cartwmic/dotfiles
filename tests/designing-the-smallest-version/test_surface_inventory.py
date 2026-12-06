@@ -10,6 +10,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (repo_facts.py in this process after one real start)
+
 STATE = tempfile.mkdtemp(prefix="state-")  # the script logs each run (runlog.py): keep these runs out of the real log
 os.environ["XDG_STATE_HOME"] = STATE
 atexit.register(shutil.rmtree, STATE, True)
@@ -44,7 +47,7 @@ def make_repo(root, files):
 
 
 def run_facts(script, repo, *args):
-    return subprocess.run([sys.executable, "-B", str(script), str(repo), *args], capture_output=True, text=True)
+    return inproc.run(script, repo, *args, isolated=False, bytecode=False)
 
 
 class SurfaceInventoryTest(unittest.TestCase):

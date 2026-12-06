@@ -30,7 +30,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves the script's folder off the path
-sys.dont_write_bytecode = True  # the skill folder is deployed; leave no __pycache__ in it
+sys.dont_write_bytecode = not sys.pycache_prefix  # the skill folder is deployed; leave no __pycache__ in it
 from claims import PRINTED_BEGIN, PRINTED_END, TAG, appendix_index, appendix_lines, appendix_problems, multi_sentence_lines  # noqa: E402
 from runlog import log_run  # noqa: E402
 

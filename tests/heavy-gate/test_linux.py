@@ -17,6 +17,10 @@ from pathlib import Path
 import test_heavy_gate as macos
 import test_watchdog as macos_watchdog
 from test_heavy_gate import SCRIPT
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 TOTAL_KB = 16_000_000
 DF_HEADER = "Filesystem     1K-blocks      Used Available Use% Mounted on"
@@ -102,6 +106,7 @@ class LinuxGateCase(LinuxBase):
 
 
 class LinuxGate(LinuxGateCase):
+    @pruned
     def test_quiet_linux_host_is_allowed_without_reading_a_macos_figure(self):
         result = self.gate()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -113,6 +118,7 @@ class LinuxGate(LinuxGateCase):
         self.assertIn("memory free >= 30%", result.stderr)
         self.assertNotIn("level 1 to", result.stderr)
 
+    @pruned
     def test_memory_free_is_the_rule_and_30_percent_is_the_edge(self):
         for free, rc in ((62, 0), (31, 0), (30, 0), (29, 1), (4, 1)):
             with self.subTest(free):
@@ -123,12 +129,14 @@ class LinuxGate(LinuxGateCase):
                     self.assertIn(f"refused: memory free {free}% (needs >= 30%)", result.stderr)
         self.no_macos_figure_was_read()
 
+    @pruned
     def test_an_unreadable_meminfo_refuses(self):
         (self.proc / "meminfo").unlink()
         result = self.gate()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("refused: memory free unreadable% (needs >= 30%)", result.stderr)
 
+    @pruned
     def test_the_load_rule_reads_the_5_minute_figure(self):
         self.set_load("40.00", "3.00")           # a spike in the 1-minute figure does not refuse
         self.assertEqual(self.gate().returncode, 0)
@@ -138,12 +146,14 @@ class LinuxGate(LinuxGateCase):
         self.assertRegex(result.stderr, r"refused: 5-minute load average 14\.20 is above the 12 limit \(\d+ cores\); no new heavy job starts until it falls")
         self.no_macos_figure_was_read()
 
+    @pruned
     def test_an_unreadable_loadavg_refuses(self):
         (self.proc / "loadavg").unlink()
         result = self.gate()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("5-minute load average is unreadable", result.stderr)
 
+    @pruned
     def test_the_disk_floor_reads_linux_df(self):
         self.set_free(10)
         result = self.gate()
@@ -152,6 +162,7 @@ class LinuxGate(LinuxGateCase):
         self.set_free(15)
         self.assertEqual(self.gate().returncode, 0)
 
+    @pruned
     def test_a_job_runs_with_its_exit_status_and_holds_a_slot(self):
         result = self.gate("--", "sh", "-c", "exit 7")
         self.assertEqual(result.returncode, 7, result.stderr)
@@ -163,12 +174,16 @@ class LinuxGate(LinuxGateCase):
         job.wait(timeout=30)
         self.assertFalse(self.lock.is_symlink(), "the slot is released at exit")
 
+    @pruned
     def test_waiting_for_memory_runs_the_job_once_it_is_free(self):
         self.set_memory(10)
-        job = self.start("--wait", "30", "--", "sh", "-c", "echo ran")
-        self.assertTrue(self.wait_for(lambda: self.waiters.exists(), 10), "the job is waiting")
+        # The job waits as long as the test lets it (--wait 600): the memory change below, not a deadline, is what lets it run. The two
+        # waits are hang guards (60 s), so a slow start in a loaded pod cannot fail the test.
+        job = self.start("--wait", "600", "--", "sh", "-c", "echo ran")
+        self.addCleanup(macos.HeavyGate.end_job, job)
+        self.assertTrue(self.wait_for(lambda: self.waiters.exists(), 60), "the job is waiting")
         self.set_memory(60)
-        out, err = job.communicate(timeout=30)
+        out, err = job.communicate(timeout=60)
         self.assertEqual(job.returncode, 0, err)
         self.assertIn("ran", out)
 
@@ -199,6 +214,7 @@ class LinuxDiskPressure(LinuxGateCase):
     def limit(self, value):
         return {"env": {"HEAVY_GATE_MAX_IO_PRESSURE": value}}
 
+    @pruned
     def test_a_limit_refuses_above_it_at_either_reading(self):
         for first, second, rc, line in (("2.00", None, 0, ""), ("5.00", None, 0, ""), ("7.50", None, 1, "refused: disk pressure (some avg10) 7.50 is above the 5 limit"),
                                         ("2.00", "9.00", 1, "refused: disk pressure (some avg10) 9.00 is above the 5 limit")):
@@ -224,10 +240,11 @@ class LinuxDiskPressure(LinuxGateCase):
 
     def test_waiting_runs_the_job_once_pressure_falls(self):
         self.set_pressure("9.00")
-        job = self.start("--wait", "30", "--", "sh", "-c", "echo ran", env={"HEAVY_GATE_MAX_IO_PRESSURE": "5"})
-        self.assertTrue(self.wait_for(lambda: self.log_file.exists() and "refused" in self.log_file.read_text(), 10), "the job was refused and is waiting")
+        job = self.start("--wait", "600", "--", "sh", "-c", "echo ran", env={"HEAVY_GATE_MAX_IO_PRESSURE": "5"})   # released by the pressure change, not a deadline
+        self.addCleanup(macos.HeavyGate.end_job, job)
+        self.assertTrue(self.wait_for(lambda: self.log_file.exists() and "refused" in self.log_file.read_text(), 60), "the job was refused and is waiting")
         self.set_pressure("1.00")
-        out, err = job.communicate(timeout=30)
+        out, err = job.communicate(timeout=60)   # hang guard
         self.assertEqual(job.returncode, 0, err)
         self.assertIn("refused: disk pressure (some avg10) 9.00 is above the 5 limit", err)
         self.assertIn("ran", out)
@@ -243,6 +260,7 @@ class LinuxDiskPressure(LinuxGateCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertRegex(result.stderr, r"refused: disk pressure (limit: .* is \"busy\", not a number|\(some avg10\) is unreadable and a limit of 5 is set)")
 
+    @pruned
     def test_no_limit_changes_nothing(self):
         self.set_pressure("99.00")
         result = self.gate()
@@ -254,6 +272,7 @@ class LinuxGateLog(LinuxGateCase):
     def entries(self):
         return [json.loads(line) for line in self.log_file.read_text().splitlines()]
 
+    @pruned
     def test_a_check_writes_one_line_with_the_readings(self):
         (self.proc / "pressure").mkdir()
         (self.proc / "pressure" / "io").write_text(pressure("3.50"))
@@ -272,6 +291,7 @@ class LinuxGateLog(LinuxGateCase):
         self.assertEqual(end["exit_code"], 7)
         self.assertIsInstance(end["seconds"], int)
 
+    @pruned
     def test_a_refused_start_logs_no_start(self):
         self.set_memory(10)
         result = self.gate("--", "true")
@@ -295,6 +315,7 @@ class LinuxGateLog(LinuxGateCase):
         self.assertEqual(result.returncode, 137, result.stderr)
         self.assertEqual([(e["event"], e.get("exit_code")) for e in self.entries()][-1], ("end", 137))
 
+    @pruned
     def test_an_unwritable_log_changes_nothing(self):
         blocker = self.root / "blocker"
         blocker.write_text("")
@@ -328,6 +349,7 @@ class LinuxWatchdog(LinuxBase, macos_watchdog.WatchdogBase):
         self.assertTrue(any("heavy-gate-watchdog stopped pid" in line and "free memory 4%" in line for line in self.daemon_log().splitlines()), self.daemon_log())
         self.no_macos_figure_was_read()
 
+    @pruned
     def test_healthy_memory_stops_nothing(self):
         job = self.gate("a", "sleep 3\nexit 5")
         self.daemon()

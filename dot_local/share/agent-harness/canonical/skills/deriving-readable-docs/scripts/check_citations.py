@@ -76,7 +76,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves the script's folder off the path
-sys.dont_write_bytecode = True  # the skill folder is deployed; leave no __pycache__ in it
+sys.dont_write_bytecode = not sys.pycache_prefix  # the skill folder is deployed; leave no __pycache__ in it
 import early_exits  # noqa: E402
 from claims import (SAYS_SOURCE, SPAN, TAG, claims, doc_lines, line_items, prose_sentences, says_source, sentences, split_lines, strip_code, untagged_glossary_lines, word_count, words_of)  # noqa: E402
 

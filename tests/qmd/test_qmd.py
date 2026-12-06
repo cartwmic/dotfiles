@@ -13,6 +13,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 PIN = REPO / "dot_config/mise/conf.d/qmd.toml"
 INDEX = REPO / "dot_config/qmd/index.yml.tmpl"
@@ -47,7 +48,8 @@ class Chezmoi:
         self.env = source_tree.chezmoi_env(self.home)
 
     def run(self, *args, stdin=None):
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(self.cfg), "--config-format", "yaml",
+        source = source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()
+        r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(self.cfg), "--config-format", "yaml",
                             "--destination", str(self.home), *args],
                            input=stdin, capture_output=True, text=True, env=self.env, timeout=120)
         self.last = r

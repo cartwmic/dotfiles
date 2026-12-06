@@ -20,6 +20,10 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = Path(os.environ.get("LE_VERIFY_CLEAN") or HERE.parents[1] / "dot_local/bin/executable_le-verify-clean")

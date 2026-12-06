@@ -6,7 +6,6 @@ exits 1, `quiet-*` exits 0 and changes nothing, `late-*` becomes ready and then 
 
     python3 tests/cursor/test_mcp_login.py -v
 """
-import json
 import os
 import shutil
 import signal
@@ -19,6 +18,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_cursor-mcp-login"
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process as `python script` (tests/support/inproc.py)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 SECRET = "SECRET-VALUE-do-not-print"
 
 STUB = """#!/usr/bin/env python3
@@ -27,7 +32,7 @@ args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as handle:
     handle.write(" ".join(args) + "\\n")
 state_path = os.environ["STUB_STATE"]
-states = json.load(open(state_path))
+states = dict(line.rstrip("\\n").split(": ", 1) for line in open(state_path) if line.strip())
 if args[:2] == ["mcp", "list"]:
     assert args[2] == "--workspace", args
     mode = os.environ.get("STUB_LIST", "")
@@ -43,7 +48,7 @@ assert args[:2] == ["mcp", "login"] and args[3] == "--workspace", args
 name = args[2]
 def become_ready():
     states[name] = "ready"
-    json.dump(states, open(state_path, "w"))
+    open(state_path, "w").write("".join(k + ": " + v + "\\n" for k, v in states.items()))
 if name.startswith("hang-"):
     open(os.environ["STUB_PID"], "w").write(str(os.getpid()))
     time.sleep(120)
@@ -57,6 +62,35 @@ if name.startswith("late-"):
     sys.exit(1)
 """ % SECRET
 
+# The same stand-in as a shell script, for every test that does not make it hang. A start of the Python one cost about 38 ms of CPU and the suite started it
+# 53 times; a shell script costs about a tenth of that. The tests that need a hang (a `hang-*` login, `STUB_LIST=hang`) call hanging_stub() for the Python one,
+# which can sleep; this one refuses those inputs loudly, so a test that forgets fails instead of running a stand-in that cannot hang.
+# StubContract below runs the same calls through both and holds them to the same output, exit code, call log and state file.
+STUB_SH = """#!/bin/sh
+printf '%%s\\n' "$*" >> "$STUB_LOG"
+if [ "$1 $2" = "mcp list" ]; then
+  [ "$3" = "--workspace" ] || { echo "AssertionError: $*" >&2; exit 1; }
+  case "${STUB_LIST:-}" in
+    hang) echo "this stub cannot hang: call hanging_stub()" >&2; exit 97 ;;
+    fail) exit 1 ;;
+  esac
+  cat "$STUB_STATE" || exit 1
+  echo "noise line without a state delimiter %s"
+  exit 0
+fi
+{ [ "$1 $2" = "mcp login" ] && [ "$4" = "--workspace" ]; } || { echo "AssertionError: $*" >&2; exit 1; }
+name=$3
+case "$name" in
+  hang-*) echo "this stub cannot hang: call hanging_stub()" >&2; exit 97 ;;
+  bad-*) echo "stub: login failed for $name"; exit 1 ;;
+  quiet-*) exit 0 ;;
+esac
+awk -v n="$name" 'index($0, n ": ") == 1 { print n ": ready"; found = 1; next } { print } END { if (!found) print n ": ready" }' "$STUB_STATE" > "$STUB_STATE.new" \
+  && mv "$STUB_STATE.new" "$STUB_STATE"
+case "$name" in late-*) exit 1 ;; esac
+exit 0
+""" % SECRET
+
 
 class Login(unittest.TestCase):
     def setUp(self):
@@ -68,15 +102,19 @@ class Login(unittest.TestCase):
         self.work.mkdir()
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        stub = self.bin / "cursor-agent"
-        stub.write_text(STUB)
-        stub.chmod(0o755)
+        self.stub = self.bin / "cursor-agent"
+        self.stub.write_text(STUB_SH)
+        self.stub.chmod(0o755)
         self.log = self.tmp / "stub.log"
         self.pidfile = self.tmp / "stub.pid"
-        self.state = self.tmp / "state.json"
+        self.state = self.tmp / "state.txt"
+
+    def hanging_stub(self):
+        """Put the Python stand-in, which can hang, in place of the shell one: for the tests that make a login or the list hang."""
+        self.stub.write_text(STUB)
 
     def servers(self, **states):
-        self.state.write_text(json.dumps(states))
+        self.state.write_text("".join("%s: %s\n" % item for item in states.items()))
 
     def env(self, extra_path=True, **more):
         env = dict(os.environ, HOME=str(self.home), STUB_LOG=str(self.log), STUB_PID=str(self.pidfile), STUB_STATE=str(self.state),
@@ -87,8 +125,7 @@ class Login(unittest.TestCase):
         return env
 
     def run_script(self, *args, extra_path=True, **more):
-        return subprocess.run([sys.executable, str(SCRIPT), "--workspace", str(self.work), *args], env=self.env(extra_path, **more),
-                              capture_output=True, text=True, timeout=60)
+        return inproc.run(SCRIPT, "--workspace", str(self.work), *args, env=self.env(extra_path, **more), timeout=60, isolated=False)
 
     def calls(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
@@ -135,6 +172,7 @@ class Login(unittest.TestCase):
         self.assertEqual(self.calls(), ["mcp list " + want, "mcp login good-a " + want, "mcp list " + want])
 
     def test_a_hang_times_out_and_the_loop_goes_on(self):
+        self.hanging_stub()
         self.servers(**{"hang-a": "requires_authentication", "ok-b": "requires_authentication"})
         out = self.run_script("--timeout", "2")
         self.assertEqual(out.returncode, 1)
@@ -194,6 +232,7 @@ class Login(unittest.TestCase):
         self.assertEqual(self.run_script("--check").returncode, 0)  # an error state that was not picked does not fail the run
 
     def test_mcp_list_failure_or_hang_exits_2(self):
+        self.hanging_stub()
         self.servers(**{"good-a": "requires_authentication"})
         for mode in ({"STUB_LIST": "fail"}, {"STUB_LIST": "hang", "CURSOR_MCP_LOGIN_LIST_TIMEOUT": "2"}):
             out = self.run_script(**mode)
@@ -215,6 +254,7 @@ class Login(unittest.TestCase):
             self.assertNotIn(SECRET, out.stdout + out.stderr)  # the stub's list output carries an unrecognised line with a value
 
     def test_ctrl_c_stops_the_login(self):
+        self.hanging_stub()
         self.servers(**{"hang-a": "requires_authentication", "ok-b": "requires_authentication"})
         proc = subprocess.Popen([sys.executable, str(SCRIPT), "--workspace", str(self.work)], env=self.env(), stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, text=True)
@@ -245,6 +285,59 @@ class Login(unittest.TestCase):
         out = self.run_script("--timeout", "0")
         self.assertEqual(out.returncode, 2)
         self.assertEqual(self.calls(), [])
+
+
+class StubContract(unittest.TestCase):
+    """The shell stand-in does what the Python one does, on every input that does not make it hang: the same output, exit code, call log and state file."""
+
+    STATE = "good-a: requires_authentication\nready-b: ready\nerr-c: Error: Connection failed\n"
+
+    def run_stub(self, source, args, env_extra=None):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        stub = tmp / "cursor-agent"
+        stub.write_text(source)
+        stub.chmod(0o755)
+        (tmp / "state.txt").write_text(self.STATE)
+        env = {k: v for k, v in os.environ.items() if k != "STUB_LIST"}
+        env.update(STUB_LOG=str(tmp / "log"), STUB_STATE=str(tmp / "state.txt"), **(env_extra or {}))
+        out = subprocess.run([str(stub), *args], env=env, capture_output=True, text=True, timeout=60)
+        log = (tmp / "log").read_text() if (tmp / "log").exists() else ""
+        return out.returncode, out.stdout, log, (tmp / "state.txt").read_text()
+
+    def same(self, args, env_extra=None, compare_exit_only=False):
+        py, sh = self.run_stub(STUB, args, env_extra), self.run_stub(STUB_SH, args, env_extra)
+        if compare_exit_only:   # a Python assertion prints a traceback; the shell one a line: both exit 1 and log the call
+            self.assertEqual((py[0], py[2]), (sh[0], sh[2]), args)
+        else:
+            self.assertEqual(py, sh, args)
+        return sh
+
+    def test_list_prints_every_server_then_the_unrecognised_line(self):
+        out = self.same(["mcp", "list", "--workspace", "/w"])
+        self.assertIn("good-a: requires_authentication\n", out[1])
+        self.assertIn(SECRET, out[1])
+
+    def test_list_that_fails_exits_1(self):
+        self.assertEqual(self.same(["mcp", "list", "--workspace", "/w"], {"STUB_LIST": "fail"})[0], 1)
+
+    def test_every_kind_of_login_ends_the_same_way(self):
+        for name, code in (("good-a", 0), ("new-d", 0), ("bad-x", 1), ("quiet-y", 0), ("late-z", 1)):
+            with self.subTest(name):
+                out = self.same(["mcp", "login", name, "--workspace", "/w"])
+                self.assertEqual(out[0], code)
+        self.assertIn("good-a: ready\n", self.same(["mcp", "login", "good-a", "--workspace", "/w"])[3])
+        self.assertIn("new-d: ready\n", self.same(["mcp", "login", "new-d", "--workspace", "/w"])[3])   # a name the state file lacks is added
+        self.assertEqual(self.same(["mcp", "login", "quiet-y", "--workspace", "/w"])[3], self.STATE)       # a login that does nothing leaves the file as it was
+
+    def test_a_call_with_the_wrong_arguments_exits_1_and_is_logged(self):
+        self.same(["mcp", "list", "/w"], compare_exit_only=True)
+        self.same(["mcp", "login", "good-a", "/w", "--workspace"], compare_exit_only=True)
+        self.same(["status"], compare_exit_only=True)
+
+    def test_the_shell_stub_refuses_to_hang(self):
+        self.assertEqual(self.run_stub(STUB_SH, ["mcp", "list", "--workspace", "/w"], {"STUB_LIST": "hang"})[0], 97)
+        self.assertEqual(self.run_stub(STUB_SH, ["mcp", "login", "hang-a", "--workspace", "/w"])[0], 97)
 
 
 if __name__ == "__main__":

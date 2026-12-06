@@ -16,10 +16,14 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 SEED = REPO / "dot_local/user_scripts/executable_seed_op_connect_token.sh"
-SHIM = REPO / ".chezmoitemplates/op-shim-connect"
+SHIM = REPO / ".texts/op-shim-connect"
 CONNECT_REF = "op://developer/y3x5tr3p2calmede76mmkfdele/credential"
 FAKE_SA = "ops_fake-service-token-for-the-seed-tests"  # a stand-in service-account token; never a real one
 FAKE_CONNECT = "fake-connect-value-for-the-seed-tests"  # a stand-in Connect token; never a real one

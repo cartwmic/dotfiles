@@ -16,7 +16,7 @@ bash_rules = base.bash_rules
 ROOT = base.ROOT
 SOURCE = (base.HOOKS / "bash_rules.py").read_text()
 LIVE = "/home/user/git/coordinator"
-LIVE_KW = {"env": {"HOME": "/home/user"}, "cwd": "/home/user/tmp-home/x"}
+LIVE_KW = {"env": {"HOME": "/home/user"}, "cwd": "/home/user/tmp-home/x", "profile": "axon-work-computer"}  # the live checkout and the coordinator merge script exist on the work profile only
 
 
 def spellings(row_key):

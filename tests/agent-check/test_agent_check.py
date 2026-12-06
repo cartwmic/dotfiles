@@ -6,12 +6,17 @@ import ast
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import inproc  # noqa: E402  (the CLI in this process after one real start)
 
 REPO = Path(__file__).resolve().parents[2]
 CLI = REPO / "dot_local/bin/executable_agent-check"
@@ -155,14 +160,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _run(self, *args, env=None, stdin_text=None):
-        return subprocess.run(
-            [str(CLI), *args],
-            env=env or self.env,
-            input=stdin_text,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
+        return inproc.run(CLI, *args, env=env or self.env, input=stdin_text, timeout=10, isolated=False)
 
     def _action_logs(self):
         p = self.root / "state/agent-check.jsonl"

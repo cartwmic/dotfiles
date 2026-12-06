@@ -22,6 +22,10 @@ from test_gh_wrapper import LIB, ROOT, WrapperBase, spawn_ready
 sys.path.insert(0, str(LIB))
 import gh_layers as L      # noqa: E402
 import gh_log as G         # noqa: E402
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 DOCS = (ROOT / "docs/gh-wrapper.md").read_text()
 TOP_CALLERS = 'map(select(.event=="exit")) | group_by(.class,.who) | map({class:.[0].class,who:.[0].who,n:length,secs:(map(.dur_s)|add)}) | sort_by(-.n) | .[:10][] | @json'
@@ -115,6 +119,7 @@ class Pure(unittest.TestCase):
         self.assertEqual(ppid, os.getpid())
         self.assertEqual(name, os.path.basename(sys.executable) + " ci-main-status")
 
+    @pruned
     @unittest.skipUnless(sys.platform.startswith("linux"), "the calling process's directory comes from /proc")
     def test_a_relative_script_is_looked_up_in_the_calling_processs_directory_not_the_wrappers(self):
         tmp = tempfile.mkdtemp()
@@ -186,6 +191,7 @@ class LogFile(WrapperBase):
         self.assertTrue(r["parent"].startswith("python"), r["parent"])
         self.assertNotIn("interval", r)
 
+    @pruned
     def test_who_is_coordinator_who_then_gh_caller_then_null(self):
         for env, want in (({"COORDINATOR_WHO": "w", "GH_CALLER": "g"}, "w"), ({"COORDINATOR_WHO": "", "GH_CALLER": "g"}, "g"),
                           ({"COORDINATOR_WHO": "", "GH_CALLER": ""}, None)):
@@ -194,6 +200,7 @@ class LogFile(WrapperBase):
                 self.gh("pr", "view", "5", cwd=self.other_cwd, env=env)
                 self.assertEqual(self.records()[-1]["who"], want)
 
+    @pruned
     def test_a_shell_parent_contributes_its_program_name_and_never_the_command_text(self):
         """An agent shell runs gh as `sh -c "<whole command>"`. The command's body and the token in the environment must not reach the log."""
         cmd = '%s api -f body=MARKERBODY repos/o/r/issues; true' % (self.wbin / "gh")
@@ -205,6 +212,7 @@ class LogFile(WrapperBase):
         self.assertNotIn("MARKERTOKEN", self.log.read_text())
         self.assertEqual((self.records()[-1]["class"], self.records()[-1]["parent"]), ("api POST repos/o/r/issues", "sh"))
 
+    @pruned
     def test_a_watch_writes_a_start_line_then_an_exit_line_with_the_same_id(self):
         done = self.gh("run", "watch", "9", "-i", "30", cwd=self.other_cwd)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -214,12 +222,15 @@ class LogFile(WrapperBase):
         self.assertEqual(start["id"], end["id"])
         self.assertEqual((start["interval"], end["interval"]), (30, 30))
 
+    @pruned
     def test_pr_checks_with_watch_is_a_watch_too(self):
         self.gh("pr", "checks", "5", "--watch", cwd=self.other_cwd)
         self.assertEqual([(r["event"], r["class"], r["interval"]) for r in self.records()], [("start", "pr checks", None), ("exit", "pr checks", None)])
 
+    @pruned
     def test_a_watch_killed_hard_leaves_its_start_line_and_no_exit_line(self):
         # No pipes: the gh child a hard kill leaves behind would hold them open and the wait would hang on it.
+        self.use_process_fake()
         proc = subprocess.Popen([str(self.wbin / "gh"), "run", "watch", "9"], cwd=str(self.other_cwd), env=self.env({"FAKE_GH_SLEEP": "60"}),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         pidfile = self.fake / "gh.pid"
@@ -235,6 +246,7 @@ class LogFile(WrapperBase):
                 os.kill(gh_pid, signal.SIGKILL)
         self.assertEqual([r["event"] for r in self.records()], ["start"])
 
+    @pruned
     def test_a_refused_call_logs_its_exit_with_the_budget_facts_and_no_start_line(self):
         self.layer("gh_budget", "from gh_layers import Stop\ndef before(call):\n"
                    "    call.notes.update(urgent='no', budget='refused', budget_left=212)\n"
@@ -255,6 +267,7 @@ class LogFile(WrapperBase):
         longest = max(len(l) for l in self.log.read_text().splitlines())
         self.assertLess(self.log.stat().st_size, 2000 + longest + 1)
 
+    @pruned
     def test_a_log_that_cannot_be_written_never_changes_the_call(self):
         self.state.parent.mkdir(parents=True)
         self.state.write_text("a file where the log directory goes\n")
@@ -263,11 +276,13 @@ class LogFile(WrapperBase):
         self.assertIn("gh-wrapper: layer gh_log failed", done.stderr)
         self.assertIn("real gh err", done.stderr)
 
+    @pruned
     def test_with_the_budget_off_nothing_is_logged(self):
         (self.home / ".config" / "gh-wrapper" / "budget").write_text("off\n")
         self.assertEqual(self.gh("pr", "view", "5", cwd=self.other_cwd).returncode, 0)
         self.assertFalse(self.log.exists())
 
+    @pruned
     @unittest.skipUnless(shutil.which("jq"), "jq is needed for the documented command")
     def test_the_documented_top_callers_command_counts_a_watch_once(self):
         self.assertIn(TOP_CALLERS, DOCS)

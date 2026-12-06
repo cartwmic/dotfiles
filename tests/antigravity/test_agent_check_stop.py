@@ -18,6 +18,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agy_apply import HARNESS, ROOT, access  # noqa: E402
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 ADAPTER = HARNESS / "hooks/executable_antigravity_agent_check.py"
 HOOKS_TMPL = ROOT / "dot_gemini/config/modify_hooks.json.tmpl"

@@ -10,6 +10,11 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/share/agent-harness/hooks/refuse_pattern_kill.py"
 sys.path.insert(0, str(SCRIPT.parent))
 import refuse_pattern_kill as guard  # noqa: E402
+import hook_run  # noqa: E402
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 os.environ.setdefault("AGENT_HARNESS_GUARD_LOG", os.devnull)  # the hook logs each refusal; a test run leaves no record in the real state dir
 
@@ -142,12 +147,14 @@ class Classifier(unittest.TestCase):
 
 
 class Cli(unittest.TestCase):
-    def run_guard(self, payload=None, args=()):
-        return subprocess.run([sys.executable, str(SCRIPT), *args], input=json.dumps(payload) if payload is not None else "",
-                              capture_output=True, text=True, timeout=30)
+    def run_guard(self, payload=None, args=(), real=False):
+        if real:  # one real start of the command, as the harness runs it
+            return subprocess.run([sys.executable, str(SCRIPT), *args], input=json.dumps(payload) if payload is not None else "",
+                                  capture_output=True, text=True, timeout=30)
+        return hook_run.run_hook_script(str(SCRIPT), *args, input=json.dumps(payload) if payload is not None else "")
 
     def test_refusal_is_exit_2_with_the_reason_on_stderr(self):
-        r = self.run_guard({"tool_name": "Bash", "tool_input": {"command": "pkill -f something-harmless"}})
+        r = self.run_guard({"tool_name": "Bash", "tool_input": {"command": "pkill -f something-harmless"}}, real=True)
         self.assertEqual(r.returncode, 2)
         self.assertEqual(r.stdout, "")
         self.assertIn("pkill is refused in agent sessions", r.stderr)
@@ -165,7 +172,7 @@ class Cli(unittest.TestCase):
     def test_fails_open_on_input_it_cannot_read(self):
         for raw in ("", "not json", "[]", '{"tool_input": 5}', '{"tool_input": {"command": 7}}'):
             with self.subTest(raw=raw):
-                r = subprocess.run([sys.executable, str(SCRIPT)], input=raw, capture_output=True, text=True, timeout=30)
+                r = hook_run.run_hook_script(str(SCRIPT), input=raw)
                 self.assertEqual((r.returncode, r.stderr), (0, ""))
 
     def test_codex_style_command_list(self):

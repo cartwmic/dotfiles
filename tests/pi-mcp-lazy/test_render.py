@@ -4,14 +4,21 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 SCRIPT = ROOT / "dot_local" / "user_scripts" / "executable_apply_harness_config.sh"
 TMPL = ROOT / "dot_local" / "share" / "agent-harness" / "canonical" / "mcp" / "servers.json.tmpl"
 LIST = ROOT / "dot_local" / "share" / "pi-mcp-lazy" / "servers.list.tmpl"
@@ -56,7 +63,7 @@ def render_canonical(profile="personal"):
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text("{}\n")
-        rendered = subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "execute-template", "--override-data", json.dumps(data)],
+        rendered = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(TMPL.read_text())), "--config", str(cfg), "--config-format", "yaml", "execute-template", "--override-data", json.dumps(data)],
                                   input=TMPL.read_text(), text=True, capture_output=True, timeout=120, check=True).stdout
     return json.loads(rendered)
 
@@ -194,6 +201,27 @@ class RenderTests(unittest.TestCase):
         first = (w.home / ".pi" / "agent" / "mcp.json").read_text()
         w.run("pi")
         self.assertEqual((w.home / ".pi" / "agent" / "mcp.json").read_text(), first)
+
+    def test_a_reference_is_filled_from_the_environment_unless_inline_secrets_is_off(self):
+        for inline, want in (("1", "Bearer from-env"), ("0", "Bearer ${APPLY_TEST_VALUE}")):
+            w = self.world()
+            canonical = json.loads((w.canon / "mcp" / "servers.json").read_text())
+            canonical["mcpServers"]["context7"]["headers"]["X-Test"] = "Bearer ${APPLY_TEST_VALUE}"
+            (w.canon / "mcp" / "servers.json").write_text(json.dumps(canonical))
+            r = w.run("claude", extra={"APPLY_TEST_VALUE": "from-env", "AGENT_HARNESS_INLINE_SECRETS": inline})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(w.claude_servers()["context7"]["headers"]["X-Test"], want, "inline secrets " + inline)
+
+    def test_the_rendered_file_is_owner_only_even_when_an_open_file_was_there_before(self):
+        for inline in ("1", "0"):
+            w = self.world(with_list=False)
+            out = w.tmp / "generated" / "claude" / "mcp-resolved.json"
+            out.parent.mkdir(parents=True)
+            out.write_text("{}")
+            out.chmod(0o666)
+            r = w.run("claude", extra={"AGENT_HARNESS_INLINE_SECRETS": inline})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600, "inline secrets " + inline)
 
     def test_no_secret_value_in_logs(self):
         w = self.world()
@@ -336,7 +364,7 @@ class JiraTests(unittest.TestCase):
         if not shutil.which("chezmoi"):
             self.skipTest("chezmoi not installed")
         for profile in ("personal", "axon-work-computer"):
-            r = subprocess.run(["chezmoi", "--source", str(ROOT), "execute-template", "--override-data", json.dumps({"profile": profile, **(WORK_DATA if profile == "axon-work-computer" else {})})],
+            r = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(LIST.read_text())), "execute-template", "--override-data", json.dumps({"profile": profile, **(WORK_DATA if profile == "axon-work-computer" else {})})],
                                input=LIST.read_text(), capture_output=True, text=True, timeout=120)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(r.stdout, render_list(profile), profile)

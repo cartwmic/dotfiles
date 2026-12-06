@@ -1,0 +1,20 @@
+import time
+
+
+def check(self, started, elapsed):
+    self.assertLess(time.monotonic() - started, 30)  # EXPECT: elapsed-assert
+    self.assertGreaterEqual(elapsed, 0.8)  # EXPECT: elapsed-assert
+    assert elapsed < 2  # EXPECT: elapsed-assert
+    assert time.time() - started < 5  # EXPECT: elapsed-assert
+    self.assertLess(len(started), 30)
+    self.assertEqual(elapsed_count, 3)
+    started = time.monotonic()
+    t0 = time.time()
+    return started - t0
+
+
+def names_in_strings(self, rows):
+    self.assertTrue(all("duration_ms" in r for r in rows))
+    self.assertFalse(path.exists(), "waited for the call to finish")
+    self.assertEqual(rows[0]["took"], 1)
+    self.assertTrue(pid, "the doorbell waited for the window instead of detaching")

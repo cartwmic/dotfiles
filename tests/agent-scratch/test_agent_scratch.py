@@ -280,6 +280,24 @@ class MoveScriptTest(unittest.TestCase):
         self.assertIn("HOLD        cwd", r.stdout)
         self.assertFalse((self.src / "cwd").is_symlink())
 
+    def test_both_ways_of_listing_open_paths_see_a_held_file_and_directory(self):
+        # Linux reads /proc; macOS (no /proc) runs lsof. Each must report what another process holds.
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("agent_tmp_move_under_test", str(MOVE))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        d = self.tree("both")
+        self.hold_open(d / "sub/f0.md")
+        self.hold_cwd(d / "sub")
+        listers = [("lsof", mod.lsof_open_paths)] + ([("proc", mod.proc_open_paths)] if os.path.isdir("/proc/self/fd") else [])
+        for name, lister in listers:
+            paths = lister()
+            with self.subTest(lister=name):
+                self.assertEqual(mod.held_by(paths, d / "sub/f0.md"), str(d / "sub/f0.md"))
+                self.assertEqual(mod.held_by(paths, d / "sub"), str(d / "sub"))
+                self.assertIsNone(mod.held_by(paths, self.src / "nothing-here"))
+
     def test_a_recent_mtime_holds_a_tree_back(self):
         self.tree("fresh", hours=0.5)
         r = self.run_move("--apply")

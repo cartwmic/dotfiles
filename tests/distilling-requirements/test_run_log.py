@@ -14,6 +14,10 @@ from pathlib import Path
 
 import runlog_support  # first: keeps the run out of the real log
 import test_requirements_v2 as T
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 
 class RunLogTest(unittest.TestCase):

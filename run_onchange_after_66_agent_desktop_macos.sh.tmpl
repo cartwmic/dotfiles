@@ -1,18 +1,18 @@
 #!/bin/sh
-# Install agent-desktop on a Mac: copy the macOS script (.chezmoitemplates/agent-desktop-macos.sh) to ~/.local/bin/agent-desktop, and
+# Install agent-desktop on a Mac: copy the macOS script (.texts/agent-desktop-macos.sh) to ~/.local/bin/agent-desktop, and
 # download Vercel's agent-desktop (the program behind `agent-desktop ui`) at one fixed version into ~/.local/share/agent-desktop/vercel/.
 # Runs on a Mac only, on both profiles (.chezmoiignore leaves it out on Linux and Windows), and again when the script or this file changes.
 # The script is a run step and not a managed file because chezmoi refuses two source files for one destination, and
 # ~/.local/bin/agent-desktop is already the Linux script's. The script is copied first, so a failed download still leaves the eight actions.
 # Applying again downloads nothing and changes nothing. Docs and how to redo it by hand: docs/agent-desktop.md.
 # Personal profile only, a second part (the work profile leaves it out: docs/agent-desktop.md, "Work Mac"): the kitty helper
-# (.chezmoitemplates/agent-desktop-relay.sh, copied to ~/.local/bin/agent-desktop-relay), the login item that starts it
+# (.texts/agent-desktop-relay.sh, copied to ~/.local/bin/agent-desktop-relay), the login item that starts it
 # (~/Library/LaunchAgents/com.cartwmic.agent-desktop-relay.plist, written below) and a start of the helper now, so an apply over ssh
 # leaves it working without a login. Neither a login item that will not load nor a helper that will not start fails the apply:
 # the files are in place and the login item starts the helper at the next login.
-# agent-desktop-macos.sh: {{ include ".chezmoitemplates/agent-desktop-macos.sh" | sha256sum }}
+# agent-desktop-macos.sh: {{ include ".texts/agent-desktop-macos.sh" | sha256sum }}
 {{- if eq .profile "personal" }}
-# agent-desktop-relay.sh: {{ include ".chezmoitemplates/agent-desktop-relay.sh" | sha256sum }}
+# agent-desktop-relay.sh: {{ include ".texts/agent-desktop-relay.sh" | sha256sum }}
 {{- end }}
 set -eu
 log() { printf '[agent_desktop_macos] %s: %s\n' "$1" "$2"; }
@@ -29,7 +29,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 # 1. The script.
 cat >"$tmp/agent-desktop" <<'AGENT_DESKTOP_MACOS_EOF'
-{{ include ".chezmoitemplates/agent-desktop-macos.sh" -}}
+{{ include ".texts/agent-desktop-macos.sh" -}}
 AGENT_DESKTOP_MACOS_EOF
 mkdir -p "$HOME/.local/bin"
 if [ ! -f "$dest" ] || ! cmp -s "$tmp/agent-desktop" "$dest"; then
@@ -45,7 +45,7 @@ relay="$HOME/.local/bin/agent-desktop-relay"
 label="com.cartwmic.agent-desktop-relay"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 cat >"$tmp/relay" <<'AGENT_DESKTOP_RELAY_EOF'
-{{ include ".chezmoitemplates/agent-desktop-relay.sh" -}}
+{{ include ".texts/agent-desktop-relay.sh" -}}
 AGENT_DESKTOP_RELAY_EOF
 relay_changed=
 if [ ! -f "$relay" ] || ! cmp -s "$tmp/relay" "$relay"; then

@@ -9,15 +9,15 @@ Personal Mac only (.chezmoiignore). Deterministic, no judgment. Docs: docs/agent
 
 A top-level entry of ~/tmp moves only when ALL of these hold:
   - it is a real directory or file, not already a link, and not on the keep list (ssd-move, ssd-scratch, --keep NAME);
-  - nothing has it open: one `lsof` snapshot, taken right before the move, checked against its old and new path
-    (an open file or a process whose current directory is inside it holds it);
+  - nothing has it open: one snapshot of every open path (read from /proc on Linux, `lsof` where there is no /proc), taken right before
+    the move, checked against its old and new path (an open file or a process whose current directory is inside it holds it);
   - its newest mtime (the entry, every directory and every file in it) is older than --min-age-hours (default 2);
   - copying it leaves at least --reserve-gb (default 100) GB free on the destination disk, checked with df right before each copy;
   - it holds no registered git worktree, and is not inside one: `git worktree list` of the repos under
     /Volumes/Workshop/macbook/git, ~/.local/share/chezmoi and ~/.t3/worktrees/*/* (or the --repo list).
 
 The move: rsync -a into <dest>/.NAME.partial, check the copy (entry count and file bytes, and that the source did not change
-while copying), look at lsof once more, rename the original aside, link <source>/NAME -> <dest>/NAME, and remove the renamed
+while copying), look at the open paths once more, rename the original aside, link <source>/NAME -> <dest>/NAME, and remove the renamed
 original. Nothing is removed before the check passes. A failed or held-back entry stays where it is; the partial copy stays too
 (a rerun reuses it). Each decision of an --apply run (moved, held, failed, with the reason) is one line in the log (--log).
 
@@ -70,10 +70,47 @@ def walk_stats(path):
     return count, size, newest
 
 
-def open_paths():
-    """Sorted list of every path any of this user's processes has open or as its current directory (one lsof call)."""
+def proc_open_paths(proc="/proc"):
+    """The paths lsof lists for this user's processes, read from /proc: current and root directory, executable, open
+    files and mapped files. Processes this user cannot read are skipped, as lsof -w skips them."""
+    found = set()
+    for pid in os.listdir(proc):
+        if not pid.isdigit():
+            continue
+        base = "%s/%s/" % (proc, pid)
+        for link in ("cwd", "root", "exe"):
+            try:
+                found.add(os.readlink(base + link))
+            except OSError:
+                pass
+        try:
+            for fd in os.listdir(base + "fd"):
+                try:
+                    found.add(os.readlink("%sfd/%s" % (base, fd)))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        try:
+            with open(base + "maps", "rb") as f:
+                for ln in f:
+                    cols = ln.split(None, 5)  # address perms offset dev inode path; a mapping with no file has no path
+                    if len(cols) == 6 and cols[5].startswith(b"/"):
+                        found.add(os.fsdecode(cols[5].rstrip(b"\n")))
+        except OSError:
+            pass
+    return sorted(p for p in found if p.startswith("/"))
+
+
+def lsof_open_paths():
+    """The same list from one lsof call (macOS has no /proc)."""
     out = subprocess.run(["lsof", "-n", "-P", "-w", "-F", "n"], capture_output=True, text=True).stdout
     return sorted({ln[1:] for ln in out.splitlines() if ln.startswith("n/")})
+
+
+def open_paths():
+    """Sorted list of every path any of this user's processes has open or as its current directory."""
+    return proc_open_paths() if os.path.isdir("/proc/self/fd") else lsof_open_paths()
 
 
 def held_by(paths, entry):

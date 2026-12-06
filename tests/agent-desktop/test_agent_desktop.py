@@ -14,6 +14,10 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "dot_local/bin/executable_agent-desktop"
@@ -188,6 +192,7 @@ class DesktopTest(unittest.TestCase):
         return log.read_text().splitlines() if log.exists() else []
 
     # shot
+    @pruned
     def test_shot_writes_the_file_and_prints_its_path(self):
         r = self.run_script("shot", "/x/shot.png")
         self.assertEqual((r.returncode, r.stdout), (0, "/x/shot.png\n"), r.stderr)
@@ -204,12 +209,14 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     # windows
+    @pruned
     def test_windows_lists_class_title_at_size_workspace_xwayland(self):
         r = self.run_script("windows")
         self.assertEqual((r.returncode, r.stdout), (0, WINDOWS_OUT), r.stderr)
         self.assertEqual(self.calls(), ["hyprctl [clients] [-j]"])
 
     # focus
+    @pruned
     def test_focus_dispatches_the_lua_string_with_the_class_quoted(self):
         r = self.run_script("focus", "com.onepassword.OnePassword")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -229,11 +236,13 @@ class DesktopTest(unittest.TestCase):
         self.assertIn("window not found", r.stderr)
 
     # move
+    @pruned
     def test_move_dispatches_cursor_move_in_logical_coordinates(self):
         r = self.run_script("move", "737", "277")
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
         self.assertEqual(self.calls(), [MOVE_737])
 
+    @pruned
     def test_move_accepts_negative_coordinates(self):
         r = self.run_script("move", "-5", "0")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -246,12 +255,14 @@ class DesktopTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 2, r.stderr)
         self.assertEqual(self.calls(), [])
 
+    @pruned
     def test_a_failed_dispatch_is_exit_one_with_the_lua_error(self):
         r = self.run_script("move", "1", "2", FAKE_DISPATCH_EXIT="7")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("lua syntax", r.stderr)
 
     # click
+    @pruned
     def test_click_moves_then_clicks_left_by_default(self):
         r = self.run_script("click", "737", "277")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -272,22 +283,26 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertEqual(self.calls(), ["hyprctl [dispatch] [hl.dsp.cursor.move({x=1,y=2})]"])
 
+    @pruned
     def test_click_reports_a_wlrctl_failure(self):
         r = self.run_script("click", "1", "2", FAKE_WLRCTL_EXIT="3")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("wlrctl pointer click left failed", r.stderr)
 
     # type and key
+    @pruned
     def test_type_passes_the_text_as_one_argument_after_double_dash(self):
         r = self.run_script("type", "hello world")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls(), ["wtype [--] [hello world]"])
 
+    @pruned
     def test_type_text_that_starts_with_a_dash_is_still_text(self):
         r = self.run_script("type", "-n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls(), ["wtype [--] [-n]"])
 
+    @pruned
     def test_type_log_records_the_length_not_the_text(self):
         r = self.run_script("type", "typed phrase")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -306,6 +321,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.calls(), [
             "wtype [-M] [ctrl] [-M] [shift] [-k] [a] [-m] [ctrl] [-m] [shift]"])
 
+    @pruned
     def test_key_without_modifiers(self):
         r = self.run_script("key", "Return")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -319,6 +335,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     # cursor
+    @pruned
     def test_cursor_prints_x_and_y_space_separated(self):
         r = self.run_script("cursor")
         self.assertEqual((r.returncode, r.stdout), (0, "961 553\n"), r.stderr)
@@ -333,6 +350,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     # exit 69: a missing tool stops the command before any tool runs
+    @pruned
     def test_a_missing_tool_exits_69_naming_its_package_before_acting(self):
         cases = [
             (["shot", "/x/a.png"], "grim", "Arch package grim"),
@@ -366,11 +384,13 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return self.env_file.read_text().splitlines()[-1]
 
+    @pruned
     @unittest.skipUnless(LINUX, "needs /proc")
     def test_wayland_and_hyprland_are_found_when_the_shell_has_neither(self):
         make_instance(self.runtime, "abc_1000_1", os.getpid())
         self.assertEqual(self.seen(), "hyprctl HYPRLAND_INSTANCE_SIGNATURE=abc_1000_1 WAYLAND_DISPLAY=wayland-1")
 
+    @pruned
     @unittest.skipUnless(LINUX, "needs /proc")
     def test_a_stale_folder_that_sorts_first_is_passed_over_for_the_live_one(self):
         # After a Hyprland restart the old folder stays. "aaa" sorts before "bbb", so a first-match lookup takes the dead one.
@@ -378,29 +398,34 @@ class DesktopTest(unittest.TestCase):
         make_instance(self.runtime, "bbb_2000_1", os.getpid())
         self.assertEqual(self.seen(), "hyprctl HYPRLAND_INSTANCE_SIGNATURE=bbb_2000_1 WAYLAND_DISPLAY=wayland-1")
 
+    @pruned
     @unittest.skipUnless(LINUX, "needs /proc")
     def test_a_newer_stale_folder_does_not_beat_an_older_live_one(self):
         make_instance(self.runtime, "aaa_1000_1", os.getpid())
         make_instance(self.runtime, "bbb_2000_1", dead_pid(), display="wayland-2")
         self.assertEqual(self.seen(), "hyprctl HYPRLAND_INSTANCE_SIGNATURE=aaa_1000_1 WAYLAND_DISPLAY=wayland-1")
 
+    @pruned
     @unittest.skipUnless(LINUX, "needs /proc")
     def test_of_two_live_instances_the_newest_start_wins_not_the_first_name(self):
         make_instance(self.runtime, "zzz_1000_1", os.getpid(), display="wayland-0")
         make_instance(self.runtime, "aaa_2000_1", os.getpid(), display="wayland-1")
         self.assertEqual(self.seen(), "hyprctl HYPRLAND_INSTANCE_SIGNATURE=aaa_2000_1 WAYLAND_DISPLAY=wayland-1")
 
+    @pruned
     @unittest.skipUnless(LINUX, "needs /proc")
     def test_a_folder_with_a_socket_but_no_lock_is_not_live(self):
         make_instance(self.runtime, "abc_1000_1", os.getpid(), lock=False)
         self.assertEqual(self.seen(), "hyprctl HYPRLAND_INSTANCE_SIGNATURE=unset WAYLAND_DISPLAY=unset")
 
+    @pruned
     def test_no_session_at_all_sets_nothing_and_says_nothing(self):
         self.assertEqual(self.seen(), "hyprctl HYPRLAND_INSTANCE_SIGNATURE=unset WAYLAND_DISPLAY=unset")
         (self.runtime / "hypr").mkdir()   # the folder with no instance in it
         r = self.run_script("cursor", unset=("WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"))
         self.assertEqual((r.returncode, r.stderr), (0, ""))
 
+    @pruned
     @unittest.skipUnless(LINUX, "needs /proc")
     def test_a_set_signature_whose_instance_is_dead_is_replaced_with_the_display_too(self):
         # t3code started under an earlier Hyprland (the shell inherits its pair), then Hyprland restarted.
@@ -411,6 +436,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.env_file.read_text().splitlines(),
                          ["hyprctl HYPRLAND_INSTANCE_SIGNATURE=new_2000_1 WAYLAND_DISPLAY=wayland-1"])
 
+    @pruned
     @unittest.skipUnless(LINUX, "needs /proc")
     def test_a_set_signature_with_no_folder_is_replaced(self):
         make_instance(self.runtime, "new_2000_1", os.getpid())
@@ -419,6 +445,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.env_file.read_text().splitlines(),
                          ["hyprctl HYPRLAND_INSTANCE_SIGNATURE=new_2000_1 WAYLAND_DISPLAY=wayland-1"])
 
+    @pruned
     @unittest.skipUnless(LINUX, "needs /proc")
     def test_a_set_signature_whose_instance_is_live_is_kept_even_when_a_newer_one_exists(self):
         make_instance(self.runtime, "old_1000_1", os.getpid(), display="wayland-0")
@@ -428,6 +455,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.env_file.read_text().splitlines(),
                          ["hyprctl HYPRLAND_INSTANCE_SIGNATURE=old_1000_1 WAYLAND_DISPLAY=wayland-0"])
 
+    @pruned
     @unittest.skipUnless(LINUX, "needs /proc")
     def test_a_live_signature_with_no_display_gets_that_instances_display(self):
         make_instance(self.runtime, "old_1000_1", os.getpid(), display="wayland-0")
@@ -437,6 +465,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.env_file.read_text().splitlines(),
                          ["hyprctl HYPRLAND_INSTANCE_SIGNATURE=old_1000_1 WAYLAND_DISPLAY=wayland-0"])
 
+    @pruned
     def test_a_set_signature_is_kept_when_no_session_is_live(self):
         # Nothing to replace it with: keep what is set, say nothing.
         for dead in (False, True):
@@ -448,6 +477,7 @@ class DesktopTest(unittest.TestCase):
                 self.assertEqual(self.env_file.read_text().splitlines()[-1],
                                  "hyprctl HYPRLAND_INSTANCE_SIGNATURE=old_1000_1 WAYLAND_DISPLAY=wayland-0")
 
+    @pruned
     @unittest.skipUnless(LINUX, "needs /proc")
     def test_a_set_live_session_is_left_alone(self):
         make_instance(self.runtime, "sig_test", os.getpid())
@@ -456,6 +486,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.env_file.read_text().splitlines(),
                          ["hyprctl HYPRLAND_INSTANCE_SIGNATURE=sig_test WAYLAND_DISPLAY=wayland-1"])
 
+    @pruned
     def test_a_set_session_with_nothing_running_is_left_alone(self):
         r = self.run_script("cursor")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -463,6 +494,7 @@ class DesktopTest(unittest.TestCase):
                          ["hyprctl HYPRLAND_INSTANCE_SIGNATURE=sig_test WAYLAND_DISPLAY=wayland-1"])
 
     # log: one line per step, in order
+    @pruned
     def test_click_logs_the_dispatch_then_the_click(self):
         r = self.run_script("click", "737", "277")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -473,6 +505,7 @@ class DesktopTest(unittest.TestCase):
         ])
 
     # save and restore: give back the focus and the pointer an agent run used (Linux only; see docs/agent-desktop.md)
+    @pruned
     def test_save_restore_round_trip(self):
         r = self.run_script("save")
         self.assertEqual((r.returncode, r.stdout), (0, f"saved window {WIN_A} pointer 961,553\n"), r.stderr)
@@ -498,6 +531,7 @@ class DesktopTest(unittest.TestCase):
         focus = f'hyprctl [dispatch] [hl.dsp.focus({{window="address:{WIN_A}"}})]'
         self.assertEqual(self.calls(), ["hyprctl [activewindow] [-j]", focus, MOVE_CURSORPOS, "hyprctl [activewindow] [-j]", focus])
 
+    @pruned
     def test_restore_with_nothing_saved_exits_1(self):
         r = self.run_script("restore")
         self.assertEqual(r.returncode, 1, r.stderr)
@@ -514,6 +548,7 @@ class DesktopTest(unittest.TestCase):
         self.assertIn(MOVE_CURSORPOS, self.calls(), "the pointer still moves")
         self.assertFalse(self.saved_file().exists(), "the record is deleted even when the window is gone")
 
+    @pruned
     def test_save_with_no_active_window_restores_the_pointer_only(self):
         for none in (None, ""):   # `{}` and no output at all
             with self.subTest(active=none):
@@ -533,6 +568,7 @@ class DesktopTest(unittest.TestCase):
                                                 "hyprctl [activewindow] [-j]"], "only the pointer moves, then focus is checked")
                 self.assertFalse(self.saved_file().exists())
 
+    @pruned
     def test_second_save_keeps_the_first(self):
         self.assertEqual(self.run_script("save").returncode, 0)
         self.set_active(WIN_CHROME)
@@ -553,6 +589,7 @@ class DesktopTest(unittest.TestCase):
         self.assertIn(f"restored: {WIN_A} was already active; pointer left", r.stdout)
         self.assertFalse(self.saved_file().exists())
 
+    @pruned
     def test_save_and_restore_log_one_line_each(self):
         self.assertEqual(self.run_script("save").returncode, 0)
         self.set_active(WIN_CHROME)
@@ -566,6 +603,7 @@ class DesktopTest(unittest.TestCase):
         self.assertRegex(restores[0], rf"^\S+ run=\d{{8}}T\d{{6}}Z-\d+ elapsed=\d+s restore window={WIN_A} pointer=961,553 refocused$")
 
     # restore puts back only what the agent moved
+    @pruned
     def test_restore_keeps_a_window_michael_switched_to(self):
         self.assertEqual(self.run_script("save").returncode, 0)
         self.calls_file.unlink()
@@ -579,6 +617,7 @@ class DesktopTest(unittest.TestCase):
         restores = [x.split(" ", 3)[3] for x in self.log_lines() if x.split(" ", 3)[3].startswith("restore ")]
         self.assertEqual(restores, [f"restore window={WIN_A} kept focus on {WIN_B} pointer=left"])
 
+    @pruned
     def test_restore_refocuses_a_window_the_agent_focused(self):
         self.assertEqual(self.run_script("save").returncode, 0)
         self.set_active(WIN_B)   # not agent Chrome; only the focus verb says it is the agent's
@@ -590,6 +629,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.dispatches("hl.dsp.focus"), [f'hyprctl [dispatch] [hl.dsp.focus({{window="address:{WIN_A}"}})]'])
         self.assertIn(MOVE_CURSORPOS, self.calls())
 
+    @pruned
     def test_restore_keeps_a_window_michael_took_after_an_agent_focus(self):
         self.assertEqual(self.run_script("save").returncode, 0)
         self.set_active(WIN_B)
@@ -600,6 +640,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.dispatches("hl.dsp."), [])
 
+    @pruned
     def test_restore_moves_the_pointer_back_when_it_is_where_the_agent_put_it(self):
         self.assertEqual(self.run_script("save").returncode, 0)
         self.assertEqual(self.run_script("move", "10", "20").returncode, 0)
@@ -611,6 +652,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.dispatches("hl.dsp."), [MOVE_CURSORPOS])
 
+    @pruned
     def test_restore_leaves_a_pointer_michael_moved(self):
         self.assertEqual(self.run_script("save").returncode, 0)
         self.assertEqual(self.run_script("click", "10", "20").returncode, 0)
@@ -632,6 +674,7 @@ class DesktopTest(unittest.TestCase):
     def active_address(self):
         return json.loads((self.fixtures / "activewindow.json").read_text())["address"]
 
+    @pruned
     def test_restore_gives_michael_his_window_back_when_the_pointer_move_hands_focus_away(self):
         self.agent_moved_pointer()
         self.set_active(WIN_B)   # Michael switched to WIN_B; the pointer is still the agent's, so it goes back
@@ -642,6 +685,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.active_address(), WIN_B, "Michael's window has focus again")
         self.assertIn(f"kept focus on {WIN_B}", r.stdout)
 
+    @pruned
     def test_restore_keeps_the_saved_window_focused_when_the_pointer_move_hands_focus_away(self):
         self.agent_moved_pointer()   # the saved window never lost focus
         self.calls_file.unlink()
@@ -659,6 +703,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.active_address(), WIN_B)
 
+    @pruned
     def test_restore_makes_no_focus_dispatch_when_the_pointer_move_hands_focus_nowhere(self):
         self.agent_moved_pointer()
         self.set_active(WIN_B)
@@ -686,6 +731,7 @@ class DesktopTest(unittest.TestCase):
                 restores = [x.split(" ", 3)[3] for x in self.log_lines() if x.split(" ", 3)[3].startswith("restore ")]
                 self.assertEqual(restores, [f"restore window={WIN_A} no active window pointer=left"])
 
+    @pruned
     def test_restore_with_no_active_window_still_puts_back_the_pointer_the_agent_moved(self):
         self.agent_moved_pointer()
         self.set_active(None)
@@ -702,6 +748,7 @@ class DesktopTest(unittest.TestCase):
     def focus_dispatch(self, address):
         return f'hyprctl [dispatch] [hl.dsp.focus({{window="address:{address}"}})]'
 
+    @pruned
     def test_two_callers_each_get_their_own_window_back(self):
         self.set_active(WIN_A)
         self.assertEqual(self.as_caller("thread-one", "save").returncode, 0)
@@ -722,6 +769,7 @@ class DesktopTest(unittest.TestCase):
         self.assertFalse(self.saved_file("thread-one").exists())
         self.assertFalse(self.saved_file("thread-two").exists())
 
+    @pruned
     def test_a_caller_with_no_record_of_its_own_gets_nothing_saved(self):
         self.assertEqual(self.as_caller("thread-one", "save").returncode, 0)
         self.calls_file.unlink()
@@ -731,12 +779,14 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.calls(), [], "the second caller's restore acted on the first caller's record")
         self.assertTrue(self.saved_file("thread-one").exists())
 
+    @pruned
     def test_a_second_save_by_the_same_caller_keeps_its_first_record(self):
         self.assertEqual(self.as_caller("thread-one", "save").returncode, 0)
         self.set_active(WIN_CHROME)
         r = self.as_caller("thread-one", "save")   # a separate call of the same agent: same thread id
         self.assertRegex(r.stdout, r"^already saved \d+s ago; first record kept\n$")
 
+    @pruned
     def test_focus_and_move_note_the_agent_in_the_callers_own_record(self):
         self.assertEqual(self.as_caller("thread-one", "save").returncode, 0)
         self.assertEqual(self.as_caller("thread-two", "save").returncode, 0)
@@ -749,6 +799,7 @@ class DesktopTest(unittest.TestCase):
         two = self.saved_file("thread-two").read_text()
         self.assertNotIn("agent_", two, "thread-one's focus and move were written into thread-two's record")
 
+    @pruned
     def test_a_caller_and_a_plain_call_do_not_share_a_record(self):
         self.assertEqual(self.run_script("save").returncode, 0)   # no key: the shared record
         self.assertEqual(self.as_caller("thread-one", "save").returncode, 0)
@@ -757,6 +808,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.run_script("restore").returncode, 0)
         self.assertTrue(self.saved_file("thread-one").exists(), "a plain restore removed a caller's record")
 
+    @pruned
     def test_the_claude_code_session_is_the_key_when_there_is_no_t3_thread(self):
         r = self.run_script("save", CLAUDE_CODE_SESSION_ID="sess-1")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -774,6 +826,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(files, ["saved-focus.mcp_launch_.._.._x_y_z"])
         self.assertEqual(self.as_caller(key, "restore").returncode, 0)
 
+    @pruned
     def test_focus_move_and_click_write_no_record_when_nothing_is_saved(self):
         for args in (("focus", "Steam"), ("move", "10", "20"), ("click", "10", "20")):
             with self.subTest(verb=args[0]):

@@ -293,7 +293,7 @@ Done means all of the following that apply:
   pull request over every commit) fails a commit that removes text from an existing test file unless its message has a
   `Test-edit: <why the removed text was wrong>` line in its message (any paragraph). Fix the code first; the line is for a test that was wrong.
 - A changed script line has a test that notices it. CI step `Untested hunks` (`scripts/check-untested-hunks.py`, run on each
-  pull request after the suites) undoes each changed hunk of a Python script in a copy of the pull request's head and runs the
+  pull request after the suites) undoes each changed hunk of a Python script (a template of one is rendered for both the work and the personal profile, so a hunk inside a profile gate counts) in a copy of the pull request's head and runs the
   test files that name the script; a hunk whose undoing leaves them all passing fails the check, until some commit of the pull request
   adds a test that depends on it. A hunk no test can see (a refactor, a rename) is declared in a commit message of the pull request:
   `Untested-change: <script path>: <why no test can see it>`; it excuses the hunks that commit already holds, so a later change to the script needs its own line. A new script that no test file names fails the same way (add a test that depends on it, or declare it). Each run's record (outcome, counts and the failing, unchecked and declared script paths) is a CI workflow artifact, `check-untested-hunks-log`, and on the run's summary page. Add the test for the rule you rewrote, not only for the case the finding named.

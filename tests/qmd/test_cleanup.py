@@ -10,6 +10,10 @@ import unittest
 
 from test_refresh import Base, until
 from test_schedule import Chezmoi, render, REPO, DOC
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 CONF = REPO / "dot_config/qmd/refresh.conf.tmpl"
 DAY = 86400

@@ -16,6 +16,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_kgate as TK  # noqa: E402  (renders kgate once, and gives the fake ssh and op)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 K = TK.K
 DOCKER_IMG = "docker:29.9.3-dind@sha256:" + "dd" * 32
@@ -38,6 +42,7 @@ def docker_profile(extra="", table=DOCKER_TABLE):
 
 
 class Profile(unittest.TestCase):
+    @pruned
     def test_a_docker_profile_has_a_pinned_image_and_sizes_of_its_own(self):
         d = K.parse_profile(docker_profile())["docker"]
         self.assertEqual(d, {"image": DOCKER_IMG, "cpu": 2, "cpu_limit": None, "memory": "4Gi", "memory_limit": "4Gi", "ready_s": K.DOCKER_READY_S})
@@ -64,6 +69,7 @@ class Profile(unittest.TestCase):
             with self.assertRaises(K.Unavailable, msg=why):
                 K.parse_profile(text)
 
+    @pruned
     def test_a_docker_job_always_runs_in_its_own_class_so_a_priority_class_with_it_is_refused(self):
         for key in ("kgate", "kgate-first", "kgate-main", "kgate-docker"):
             with self.assertRaises(K.Unavailable, msg=key) as e:
@@ -76,6 +82,7 @@ class Profile(unittest.TestCase):
             with self.assertRaises(K.Unavailable, msg=text):
                 K.parse_profile(text)
 
+    @pruned
     def test_a_docker_profile_always_has_a_disk_request_and_a_limit_the_kubelet_enforces(self):
         # a Docker pod always has a disk bound the kubelet enforces: the profile gets the campaign default, not an error
         p = K.parse_profile(docker_profile())
@@ -94,6 +101,7 @@ class Profile(unittest.TestCase):
         plain = K.parse_profile(TK.Profile.GOOD)
         self.assertEqual((plain["ephemeral_storage"], plain["ephemeral_storage_limit"]), (None, None), "a job without docker keeps today's defaults")
 
+    @pruned
     def test_a_profile_without_the_service_is_as_before(self):
         self.assertIsNone(K.parse_profile(TK.Profile.GOOD)["docker"])
         self.assertEqual(K.parse_profile(TK.Profile.GOOD)["services"], [])
@@ -106,6 +114,7 @@ class PodSpec(unittest.TestCase):
         manifests = K.pod_manifests("kgate-1-2", TK.DIGEST, 1, "2Gi", None, {}, None, memory_limit="4Gi", priority_class=K.DOCKER_CLASS, docker=docker, **kw)
         return manifests["items"][-1]["spec"]
 
+    @pruned
     def test_the_sidecar_is_a_privileged_native_dind_sidecar_with_its_own_sizes_and_a_startup_probe(self):
         spec = self.pod()
         (side,) = spec["initContainers"]
@@ -118,6 +127,7 @@ class PodSpec(unittest.TestCase):
         self.assertEqual(side["startupProbe"]["failureThreshold"] * side["startupProbe"]["periodSeconds"], 120)
         self.assertEqual(side["resources"], {"requests": {"cpu": "4", "memory": "8Gi", "ephemeral-storage": K.DOCKER_SIDECAR_DISK}, "limits": {"memory": "16Gi", "ephemeral-storage": K.DOCKER_SIDECAR_DISK_LIMIT}})
 
+    @pruned
     def test_the_sidecar_runs_the_image_entrypoint_with_its_own_cgroup_bind_mounted_as_the_cgroup_root_in_a_private_mount_namespace(self):
         (side,) = self.pod()["initContainers"]
         command = side["command"]
@@ -128,6 +138,7 @@ class PodSpec(unittest.TestCase):
         self.assertTrue(script.endswith('exec dockerd-entrypoint.sh "$@"'), "then the image's own entrypoint, with the args the pod gives")
         self.assertLess(script.index("mount --bind"), script.index("dockerd-entrypoint.sh"), "the mount comes before the entrypoint's dind script touches the cgroup root")
 
+    @pruned
     def test_the_sidecar_has_no_host_path_no_socket_and_only_its_own_data_root(self):
         spec = self.pod()
         (side,) = spec["initContainers"]
@@ -138,6 +149,7 @@ class PodSpec(unittest.TestCase):
         mounted = {m["name"] for m in side["volumeMounts"]}
         self.assertFalse(any("hostPath" in volumes[n] for n in mounted))
 
+    @pruned
     def test_the_job_container_is_not_privileged_keeps_the_cache_and_finds_the_daemon_on_the_pods_loopback(self):
         spec = self.pod()
         (job,) = spec["containers"]
@@ -153,6 +165,7 @@ class PodSpec(unittest.TestCase):
         (side,) = self.pod(docker={**self.DOCKER, "cpu_limit": 6})["initContainers"]
         self.assertEqual(side["resources"]["limits"], {"memory": "16Gi", "cpu": "6", "ephemeral-storage": K.DOCKER_SIDECAR_DISK_LIMIT})
 
+    @pruned
     def test_every_container_has_a_disk_request_and_limit_and_the_data_root_is_sized_by_the_jobs_limit(self):
         # the kubelet enforces the pod's disk only when EVERY container has a limit; the data root is the pod's biggest user of disk
         # the API server does not force these (a pod with none is admitted, and a quota counts it as 0), so the client sets both on every container
@@ -171,6 +184,7 @@ class PodSpec(unittest.TestCase):
         self.assertEqual((job["resources"]["requests"]["ephemeral-storage"], job["resources"]["limits"]["ephemeral-storage"]), ("24064Mi", "39936Mi"))
         self.assertEqual(next(v for v in spec["volumes"] if v["name"] == "docker-data")["emptyDir"], {"sizeLimit": "40Gi"})
 
+    @pruned
     def test_a_profiles_disk_limit_reaches_the_pod_through_the_whole_path(self):
         prof = K.parse_profile(docker_profile(extra='ephemeral_storage = "6Gi"\nephemeral_storage_limit = "12Gi"'))
         spec = self.pod(ephemeral=prof["ephemeral_storage"], ephemeral_limit=prof["ephemeral_storage_limit"])
@@ -181,6 +195,7 @@ class PodSpec(unittest.TestCase):
         self.assertEqual(next(v for v in spec["volumes"] if v["name"] == "docker-data")["emptyDir"], {"sizeLimit": "40Gi"})
         self.assertEqual(spec["containers"][0]["resources"]["requests"]["ephemeral-storage"], "24064Mi", "24Gi in total less the sidecar's 512Mi")
 
+    @pruned
     def test_a_pod_without_docker_has_no_sidecar_no_data_root_and_no_docker_host(self):
         spec = K.pod_manifests("kgate-1-2", TK.DIGEST, 2, "1Gi", None, {}, None)["items"][-1]["spec"]
         self.assertNotIn("initContainers", spec)
@@ -191,6 +206,7 @@ class PodSpec(unittest.TestCase):
 class Shape(unittest.TestCase):
     """What a pod asks of the cluster, as the queue sees it (blocks() and cluster_full())."""
 
+    @pruned
     def test_a_docker_pods_shape_is_the_job_container_and_its_sidecar_together(self):
         spec = {"image": DOCKER_IMG, "cpu": 4, "cpu_limit": None, "memory": "8Gi", "memory_limit": "16Gi", "ready_s": 120}
         pod = K.pod_manifests("kgate-1-2", TK.DIGEST, 1, "2Gi", None, {}, None, ephemeral="24Gi", priority_class=K.DOCKER_CLASS, docker=spec)["items"][-1]
@@ -285,12 +301,14 @@ class DockerJobs(unittest.TestCase):
         spec = self.manifest()["items"][-1]["spec"]
         self.assertEqual((spec["priorityClassName"], [c["name"] for c in spec["containers"]], [c["name"] for c in spec["initContainers"]]), ("kgate-docker", ["job"], ["dind"]))
 
+    @pruned
     def test_the_sidecars_ready_wait_is_the_profiles(self):
         self.use_docker(table=DOCKER_TABLE + "ready_s = 45\n")
         self.kgate("--", "true", env={"FAKE_DOCKER": "ready"})
         probe = self.manifest()["items"][-1]["spec"]["initContainers"][0]["startupProbe"]
         self.assertEqual(probe["failureThreshold"] * probe["periodSeconds"], 45)
 
+    @pruned
     def test_priority_class_from_the_environment_is_refused_with_a_docker_service(self):
         self.use_docker()
         done = self.kgate("--", "true", env={"KGATE_PRIORITY_CLASS": "kgate-main"})
@@ -298,6 +316,7 @@ class DockerJobs(unittest.TestCase):
         self.assertIn("kgate-docker", done.stdout)
         self.assertFalse(any("manifest" in c for c in self.calls()), "refused before anything was created")
 
+    @pruned
     def test_a_sidecar_that_dies_after_cmd_started_leaves_cmds_exit_code_and_says_so(self):
         self.use_docker()
         done = self.kgate("--", "sh", "-c", "echo cmd-failed-by-itself; exit 3", env={"FAKE_DOCKER": "dies"})
@@ -310,6 +329,7 @@ class DockerJobs(unittest.TestCase):
         logs = [c["kubectl"] for c in self.calls() if c.get("kubectl", [""])[0] == "logs"]
         self.assertTrue(logs and "--previous" in logs[0], "the log of the container that died")
 
+    @pruned
     def test_a_job_that_passed_keeps_its_exit_code_0_when_the_daemon_died_after_it(self):
         self.use_docker()
         done = self.kgate("--", "true", env={"FAKE_DOCKER": "dies"})
@@ -317,6 +337,7 @@ class DockerJobs(unittest.TestCase):
         self.assertIn("the docker daemon restarted during the job", done.stdout)
         self.assertEqual(self.records()[-1]["docker_sidecar"]["restarts"], 1)
 
+    @pruned
     def test_a_daemon_the_kubelet_has_not_restarted_yet_is_still_named(self):
         self.use_docker()
         done = self.kgate("--", "sh", "-c", "exit 5", env={"FAKE_DOCKER": "stopped"})
@@ -324,6 +345,7 @@ class DockerJobs(unittest.TestCase):
         self.assertIn("the docker daemon stopped during the job (0 restarts, last exit 137, reason OOMKilled)", done.stdout)
         self.assertEqual(self.records()[-1]["docker_sidecar"], {"restarts": 0, "exit": 137, "reason": "OOMKilled"})
 
+    @pruned
     def test_a_death_the_kubelet_shows_a_moment_after_cmd_ended_is_not_missed(self):
         # round-3 review n1: a docker client is cut off the moment the daemon dies, and the pod's status changes about a second later. The status is read again for a few seconds.
         self.use_docker()
@@ -332,6 +354,7 @@ class DockerJobs(unittest.TestCase):
         self.assertIn("the docker daemon restarted during the job", done.stdout)
         self.assertEqual(self.reads_after_cmd(), 5, "four reads said nothing, the fifth said restarted")
 
+    @pruned
     def test_a_failed_command_with_a_healthy_daemon_ends_its_rereads_by_the_real_clock(self):
         self.launcher = lambda: TK.stub_launcher(self.tmp, "docker_launch_real_clock.py", SHORT_WINDOW)
         self.use_docker()
@@ -340,6 +363,7 @@ class DockerJobs(unittest.TestCase):
         self.assertNotIn("docker daemon", done.stdout.replace("docker daemon ready", ""))
         self.assertLess(self.reads_after_cmd(), 10, "slow reads use up the 1.5 s window in a few reads; a clock that moves only on sleeps would make 16")
 
+    @pruned
     def test_a_daemon_that_is_fine_is_read_once_when_cmd_passed_and_a_few_times_when_cmd_failed(self):
         self.use_docker()
         done = self.kgate("--", "true", env={"FAKE_DOCKER": "ready"})
@@ -352,6 +376,7 @@ class DockerJobs(unittest.TestCase):
         self.assertNotIn("docker daemon", done.stdout.replace("docker daemon ready", ""))
         self.assertNotIn("docker_sidecar", self.records()[-1])
 
+    @pruned
     def test_a_job_whose_cmd_never_started_says_nothing_about_the_daemon(self):
         self.use_docker()
         done = self.kgate("--", "true", env={"FAKE_DOCKER": "dies", "FAKE_TAMPER": str(self.repo / "tracked.txt")})   # the tree differs in the pod: CMD is not run
@@ -360,6 +385,7 @@ class DockerJobs(unittest.TestCase):
         self.assertNotIn("docker daemon", done.stdout)
         self.assertEqual((self.reads_after_cmd(), "docker_sidecar" in self.records()[-1]), (0, False))
 
+    @pruned
     def test_a_pod_without_the_service_is_not_read_for_a_sidecar(self):
         (self.repo / "kgate.toml").write_text('image = "%s"\ncpu = 2\nmemory = "1Gi"\n' % TK.DIGEST)
         done = self.kgate("--", "sh", "-c", "exit 4", env={"FAKE_DOCKER": "dies"})
@@ -369,12 +395,14 @@ class DockerJobs(unittest.TestCase):
         self.assertTrue("services" not in rec and "docker_sidecar" not in rec and "docker_peak" not in rec, rec)
         self.assertEqual(self.reads_after_cmd(), 0)
 
+    @pruned
     def test_the_other_services_are_still_refused_on_the_homelab(self):
         (self.repo / "kgate.toml").write_text('image = "%s"\nservices = ["mssql"]\n' % TK.DIGEST)
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertIn("needs mssql", done.stdout)
 
+    @pruned
     def test_a_pod_the_job_never_gets_is_still_deleted_with_its_secrets(self):
         self.use_docker()
         done = self.kgate("--wait", "30", "--", "true", env={"FAKE_DOCKER": "crash"})
@@ -383,12 +411,12 @@ class DockerJobs(unittest.TestCase):
         self.assertEqual(deleted, [self.records()[-1]["id"]])
 
 
-class DockerQueue(unittest.TestCase):
+class DockerQueue(TK.OnThreads, unittest.TestCase):
     """The queue rule (coordinator decision #5350): a ticket a quota refused holds back only the jobs that quota counts. The fake cluster's ResourceQuota is 4 CPU; a Docker
     job asks 4 (the job container's 2 and the sidecar's 2) and so does an ordinary job (2, raised to a slot of 4). `kgate-docker` is scoped to its class; `kgate-cpu` is not."""
-    for _name in ("kgate", "kgate_popen", "records", "calls", "op_env", "profile"):
+    for _name in ("kgate_popen", "records", "calls", "op_env", "profile"):
         locals()[_name] = getattr(TK.Black, _name)
-    for _name in ("read_until", "start", "creates"):
+    for _name in ("read_until", "creates"):
         locals()[_name] = getattr(TK.QueueHomelab, _name)
     for _name in ("created", "room"):
         locals()[_name] = getattr(TK.QuotaHomelab, _name)
@@ -396,7 +424,10 @@ class DockerQueue(unittest.TestCase):
     def launcher(self):
         return TK.stub_launcher(self.tmp, "docker_queue_launch.py", LAUNCH)
 
-    def setUp(self):
+    def stub_text(self):
+        return LAUNCH
+
+    def base_setUp(self):
         TK.Black.setUp(self)
         (self.tmp / "docker.toml").write_text(docker_profile())
         (self.tmp / "plain.toml").write_text('image = "%s"\ncpu = 2\nmemory = "1Gi"\n' % TK.DIGEST)
@@ -422,6 +453,7 @@ class DockerQueue(unittest.TestCase):
         self.assertEqual([p.returncode for p in procs], [0] * len(procs), "".join(outs))
         return outs
 
+    @pruned
     def test_a_docker_job_the_docker_quota_refuses_does_not_hold_back_an_ordinary_job(self):
         env = self.quota("kgate-docker", scoped=True)
         first, ticket = self.waiting_first("docker", env)
@@ -436,6 +468,7 @@ class DockerQueue(unittest.TestCase):
         (out,) = self.finish(first)
         self.assertIn("first-ran", out)
 
+    @pruned
     def test_a_second_docker_job_waits_behind_the_first_the_docker_quota_refused(self):
         env = self.quota("kgate-docker", scoped=True)
         first, ticket = self.waiting_first("docker", env)
@@ -449,6 +482,7 @@ class DockerQueue(unittest.TestCase):
         made = [c["created"] for c in self.calls() if "created" in c]
         self.assertEqual((len(made), made[0]), (2, ticket.stem), "the job the quota refused first is the first pod the cluster accepts")
 
+    @pruned
     def test_a_job_an_unscoped_quota_refused_holds_back_ordinary_and_docker_jobs_alike(self):
         env = self.quota("kgate-cpu", scoped=False)
         first, ticket = self.waiting_first("plain", env)
@@ -469,6 +503,7 @@ class DockerQueue(unittest.TestCase):
                  "shape": {"cpu": 12.0, "mem": float(1 << 30), "disk": float(4 << 30), "pin": None, "priority": -100}}
         (queue / "kgate-1-1.json").write_text(json.dumps(entry))
 
+    @pruned
     def test_a_ticket_from_an_older_client_or_naming_a_quota_this_client_does_not_know_holds_everyone_as_before(self):
         for quota in (True, "some-other-quota"):
             with self.subTest(quota=quota):

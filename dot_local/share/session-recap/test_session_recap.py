@@ -13,6 +13,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 CLI = REPO_ROOT / "dot_local" / "bin" / "executable_session-recap"
 IMPLEMENTATION = REPO_ROOT / "dot_local" / "share" / "session-recap" / "session_recap.py"
 FAKE_BACKEND = REPO_ROOT / "tests" / "recap-proof" / "fake_recap_backend.py"
+sys.path.insert(0, str(REPO_ROOT / "tests" / "support"))
+import inproc  # noqa: E402  (repeats of a subcommand run in this process: tests/support/inproc.py)
+_STARTED = set()
 SUCCESS = "Recent work is complete. Present state: ready for the next step."
 
 
@@ -54,16 +57,22 @@ class SessionRecapCliTests(unittest.TestCase):
         input_text: str | None = None,
         check: bool = True,
     ) -> subprocess.CompletedProcess[str]:
-        result = subprocess.run(
-            [str(CLI), *args],
-            input=input_text,
-            text=True,
-            encoding="utf-8",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=self.environment(),
-            check=False,
-        )
+        # Each subcommand starts for real through the CLI wrapper the first time it is used; after that the implementation the wrapper
+        # execs (`python session_recap.py ARGS`, not -I) runs in this process with the same environment and input.
+        if args[:1] and args[0] not in _STARTED:
+            _STARTED.add(args[0])
+            result = subprocess.run(
+                [str(CLI), *args],
+                input=input_text,
+                text=True,
+                encoding="utf-8",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self.environment(),
+                check=False,
+            )
+        else:
+            result = inproc.run_script(IMPLEMENTATION, *args, input=input_text, env=self.environment(), isolated=False)
         if check and result.returncode != 0:
             self.fail(f"CLI failed ({result.returncode}): {result.stderr}")
         return result

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bump the Loop Engine pins and skills to a release in one command: PR, merge, scoped apply on this machine.
+"""Bump the four Loop Engine tool pins to a release in one command: PR, merge, scoped apply on this machine.
 
     loop_engine_bump.py vX.Y.Z [--source DIR]
 
@@ -36,7 +36,7 @@ anything. The steps, and the step a stop names:
 
 A PR that also carries agent-kit's two pin files (a combined bump, opened when two releases landed close together) is fine: the
 drift check and the apply here ignore those two files, and agent_kit_bump.py X.Y.Z --pr N applies them. Any other file outside
-the pins and skills still stops it at drift.
+the pins and skills tree still stops it at drift.
 
 Every later chezmoi command runs with a copy of the config that has no hooks, so no configured hook runs.
 A rerun picks up where it stopped. If the version is already pinned on origin/main and the import changes nothing, it
@@ -83,22 +83,22 @@ PIN_FIX_RED = re.compile(r"^  pin-fix-red: ([0-9a-f]{40})$", re.M)  # the line c
 
 # The design principles (~/.local/share/agent-harness/design-principles.md), one row each: name, result, evidence.
 PRINCIPLES = [
-    ("Composable components", "n/a", "No component is added; the import copies skill bundles and moves four pins."),
+    ("Composable components", "n/a", "No component is added; the import moves four pins and imports no skill bundle."),
     ("Kernel and adapters", "n/a", "No component is added or changed."),
     ("Clean architecture inside each component", "n/a", "No code layer is added or changed."),
     ("YAGNI and KISS", "pass", "The apply writes only the PR's own targets; the drift check stops on anything else."),
     ("Written contracts and invariants", "n/a", "No contract changes."),
     ("Conformance suites", "n/a", "No adapter changes."),
     ("No cross-component imports", "n/a", "No import is added."),
-    ("Judgment in agents, mechanism in code", "pass", "The import, the pins and the apply are mechanical; the skill text is the release's own."),
+    ("Judgment in agents, mechanism in code", "pass", "The import, the pins and the apply are mechanical."),
     ("Fix the cause; no arbitrary caps or unrequested defense in depth", "n/a", "No cap, threshold or extra guard is added."),
     ("Good enough for personal software", "pass", "Personal profile only for the apply; the work Mac takes the merged pins with its own chezmoi update."),
-    ("Prior art before building", "n/a", "No new capability; the bundles come from the Loop Engine release."),
-    ("Verified from the outside", "pass", "Before the merge the script compared every skill file with the release tag (the PR description's Proven section); after it, it runs verify-deployed on the changed bundles and reads the active mise versions back."),
+    ("Prior art before building", "n/a", "No new capability; the pins come from the Loop Engine release."),
+    ("Verified from the outside", "pass", "Before the merge the script compared every file it imported with the release tag (the PR description's Proven section); after it, it runs verify-deployed on any changed bundle and reads the active mise versions back."),
     ("Resolve intent tensions and preserve design freedom", "n/a", "No promised outcome changes; the owner's standing grant lets the script merge a Loop Engine release bump once its checks pass."),
     ("Logs that replay the user's experience and show how it is used", "pass", "One JSON line per step with its outcome, UTC time and seconds, tied by one run id, in ~/.local/state/loop-engine-bump/log.jsonl."),
     ("Fast proof", "n/a", "The import runs no journey; the proof is the PR's CI run."),
-    ("Built to last", "pass", "The script replaces the pins and shipped skills in place; nothing old is left behind."),
+    ("Built to last", "pass", "The script replaces the pins in place; nothing old is left behind."),
 ]
 
 
@@ -136,7 +136,7 @@ def pr_body(tag, report, head, day):
     return "\n".join([
         "## What changes",
         "",
-        "Imports the %s skill bundles and moves the four Loop Engine pins (%s) to %s. Made by `loop_engine_bump.py %s`. Every Loop Engine release updates the dotfiles pins and skills." % (tag, ", ".join(TOOLS), tag[1:], tag),
+        "Moves the four Loop Engine pins (%s) to %s (release %s). Made by `loop_engine_bump.py %s`. Every Loop Engine release updates the dotfiles pins. Dotfiles ships no Loop Engine skill, so the import brings in no skill bundle; a release that adds a new one stops the import until the owner decides." % (", ".join(TOOLS), tag[1:], tag, tag),
         "",
         "```",
         "\n".join(lines),
@@ -144,7 +144,7 @@ def pr_body(tag, report, head, day):
         "",
         "## Why",
         "",
-        "Each Loop Engine release moves these pins and the skills that ship with it, so the installed tools and skills are the released ones.",
+        "Each Loop Engine release moves these pins, so the installed tools are the released ones.",
         "",
         "## How it was checked",
         "",
@@ -152,13 +152,13 @@ def pr_body(tag, report, head, day):
         "",
         "## Proven",
         "",
-        "Before the PR, %s, head %s, the import tool compared every imported file with the release's tree hashes and moved the pins. It reported %s." % (day, head, " and ".join("`%s`" % line for line in checked) or "nothing it could quote"),
+        "Before the PR, %s, head %s, the import tool read the release's tree, checked every file it imported against its tree hash and moved the pins. It reported %s." % (day, head, " and ".join("`%s`" % line for line in checked) or "nothing it could quote"),
         "",
-        "Not yet run, after the merge: the scoped apply of the PR's own files on the personal computer, `mise install`, and `import_release_skills.py verify-deployed` on the changed bundles with a read-back that the active version of each tool is %s." % tag[1:],
+        "Not yet run, after the merge: the scoped apply of the PR's own files on the personal computer, `mise install`, and `import_release_skills.py verify-deployed` on any changed bundle, with a read-back that the active version of each tool is %s." % tag[1:],
         "",
         "## Risk and rollback",
         "",
-        "Low. Both profiles get the pins and skills; the script applies them on the personal profile only, and the work Mac gets them with its own chezmoi update. "
+        "Low. Both profiles get the pins; the script applies them on the personal profile only, and the work Mac gets them with its own chezmoi update. "
         "Revert the merge to go back.",
         "",
     ])
@@ -210,13 +210,29 @@ def git(source, *args, step, check=True):
     return run(["git", "-C", source, *args], step, check=check)
 
 
-def git_bytes(source, spec):
-    """File content at REV:PATH, or None if the path is not in that commit."""
-    result = subprocess.run(["git", "-C", str(source), "show", spec], capture_output=True)
-    return result.stdout if result.returncode == 0 else None
+def git_bytes_many(source, specs):
+    """File content at each REV:PATH, or None where the path is not a file in that commit: one `git cat-file --batch` for all of them, in order."""
+    specs = list(specs)
+    result = subprocess.run(["git", "-C", str(source), "cat-file", "--batch"], input="".join(s + "\n" for s in specs).encode(), capture_output=True)
+    if result.returncode != 0:
+        return [None] * len(specs)
+    out, at, found = result.stdout, 0, []
+    for _ in specs:
+        end = out.index(b"\n", at)
+        header = out[at:end]
+        if header.endswith((b" missing", b" ambiguous")):
+            found.append(None)
+            at = end + 1
+            continue
+        _oid, kind, size = header.rsplit(b" ", 2)
+        stop = end + 1 + int(size)
+        found.append(out[end + 1:stop] if kind == b"blob" else None)
+        at = stop + 1  # the batch ends each object with a newline
+    return found
 
 
 HOOKLESS_CONFIG = []  # the hook-free config file, once bump() has written it
+MISE_DESTINATIONS = {}  # (worktree, config.toml destination) -> the mise pin file chezmoi manages there, as mise_destination found it
 
 
 def chezmoi(source, *args, step, check=True):
@@ -291,7 +307,7 @@ def publish(source, tag, branch, log):
             log.record("import", "ok", "%s changes nothing on origin/main" % tag)
             return None
         log.record("import", "ok", "%d path(s) changed" % len(changed))
-        title = "feat(loop-engine): import %s skills; bump pins to %s" % (tag, version)
+        title = "feat(loop-engine): bump pins to %s" % version
         git(wt.path, "switch", "-q", "-C", branch, step="publish")
         wt.branch = branch
         git(wt.path, "add", "-A", step="publish")
@@ -426,11 +442,14 @@ def merge(source, pr, pinned, log):
 def mise_destination(wt, config_dest):
     """The mise pin file this machine manages: config_dest (~/.config/mise/config.toml), or on the agent host pod its conf.d/container.toml.
     chezmoi answers (`managed`): .chezmoiignore leaves exactly one of the two out. Stops when it is not exactly one."""
+    if (str(wt), config_dest) in MISE_DESTINATIONS:  # pr_targets and check_drift ask for the same worktree and file
+        return MISE_DESTINATIONS[(str(wt), config_dest)]
     candidates = [config_dest, config_dest.parent / MISE_CONTAINER]
     listed = {Path(line) for line in chezmoi(wt, "managed", "--include=files", "--path-style=absolute", *candidates, step="drift").stdout.split("\n") if line}
     managed = [c for c in candidates if c in listed]
     if len(managed) != 1:
         raise Stop("drift", "chezmoi manages %s of %s; expected exactly one" % (", ".join(str(c) for c in managed) or "neither", " and ".join(str(c) for c in candidates)))
+    MISE_DESTINATIONS[(str(wt), config_dest)] = managed[0]
     return managed[0]
 
 
@@ -459,8 +478,9 @@ def pr_targets(wt, sha):
     destinations = [d for d in chezmoi(wt, "target-path", *[wt / n for n in names], step="drift").stdout.split("\n") if d]
     if len(destinations) != len(names):
         raise Stop("drift", "chezmoi target-path gave %d paths for %d files" % (len(destinations), len(names)))
-    targets = {Path(d): (n, git_bytes(wt, "%s^:%s" % (sha, n)), git_bytes(wt, "%s:%s" % (sha, n)))
-               for n, d in zip(names, destinations)}
+    before = git_bytes_many(wt, ["%s^:%s" % (sha, n) for n in names])
+    after = git_bytes_many(wt, ["%s:%s" % (sha, n) for n in names])
+    targets = {Path(d): (n, b, a) for n, d, b, a in zip(names, destinations, before, after)}
     for config_dest, (name, _, _) in list(targets.items()):
         if name == MISE_CONFIG:
             mise_dest = mise_destination(wt, config_dest)
@@ -478,11 +498,14 @@ def check_drift(wt, dest, targets, log):
     # A new bundle's directories are pending too; they are the PR's when a PR file is below them.
     outside = sorted(str(p) for p in pending if p not in targets and not any(p in t.parents for t in targets))
     drifted, moved = [], []
-    for destination, (name, before, after) in sorted(targets.items()):
+    ordered = sorted(targets.items())
+    on_main = git_bytes_many(wt, ["origin/main:%s" % name for _, (name, _, _) in ordered])  # the source file, not `after` (the pod's is rendered)
+    at_head = git_bytes_many(wt, ["HEAD:%s" % name for _, (name, _, _) in ordered])
+    for (destination, (name, before, after)), main_bytes, head_bytes in zip(ordered, on_main, at_head):
         live = destination.read_bytes() if destination.is_file() else None
         if live != before and live != after:
             drifted.append(str(destination))
-        if git_bytes(wt, "origin/main:%s" % name) != git_bytes(wt, "HEAD:%s" % name):  # the source file, not `after` (the pod's is rendered)
+        if main_bytes != head_bytes:
             moved.append(name)
     shown = outside + drifted if (outside or drifted or moved) else [str(p) for p in pending]
     if shown:
@@ -616,6 +639,7 @@ def bump(args, log):
             return bump_personal(args, Path(config["destDir"]), log)
         finally:
             HOOKLESS_CONFIG.clear()
+            MISE_DESTINATIONS.clear()
 
 
 def bump_personal(args, dest, log):

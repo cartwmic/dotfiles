@@ -123,7 +123,7 @@
 # 76 refused for free disk space (the disk floor, or a watched volume that is not mounted; the last try's reason, for a check and for a job whose --wait ran out).
 #
 # Environment: HEAVY_GATE_MAX_IO_PRESSURE the disk pressure limit (none), HEAVY_GATE_MAX_IO_PRESSURE_FILE its file, HEAVY_GATE_LOG the log file, HEAVY_GATE_MIN_FREE_GB the disk floor in GB (15), HEAVY_GATE_VOLUMES_FILE the extra volumes to watch, HEAVY_GATE_SLOTS the slot limit, HEAVY_GATE_SLOTS_FILE its file, HEAVY_GATE_MAX_LOAD the 5-minute load limit (12), HEAVY_GATE_MAX_LOAD_FILE its file, HEAVY_GATE_PRIORITY see above, HEAVY_GATE_PRIORITIES the file.
-# The central rank file is WORKSTREAM_RANK_FILE (read by workstream-rank), else ~/.local/share/coordinator/rank.
+# The central rank file is WORKSTREAM_RANK_FILE (read by workstream-rank), else the file workstream-rank names: on the personal profile ~/.local/state/workstream-rank/rank, on the work profile ~/.local/share/coordinator/rank.
 # For tests: HEAVY_GATE_RANK_TIMEOUT seconds the reader may take (2), HEAVY_GATE_CHECK_WINDOW seconds between the two readings (20), HEAVY_GATE_POLL seconds between tries while waiting
 # (15), HEAVY_GATE_LOCK the slot 1 path (/tmp/heavy-gate-<uid>.lock; the other files are named from it).
 
@@ -162,16 +162,39 @@ refuse() { note_reason "$*"; log WARN "refused: $*"; }
 refuse_disk() { note_reason "$*"; log REFUSED "$*"; }
 note_reason() { said=$*; REASONS="$REASONS${REASONS:+; }${said%%;*}"; }
 usage() { sed -n '3,/^$/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
-number() { awk -v v="$1" 'BEGIN { exit !(v ~ /^[0-9]+(\.[0-9]+)?$/) }'; }
+# digits, or digits.digits (the regex ^[0-9]+(\.[0-9]+)?$), matched in the shell: the gate calls this tens of times a run
+number() { case $1 in ''|*[!0-9.]*|.*|*.|*.*.*) return 1 ;; esac; }
 
 
 # ---- the figures (each prints one value, or nothing if unreadable) ----
-case $(uname -s) in
+OS=$(uname -s) || OS=   # asked once: the second use below reads the same answer
+case $OS in
   Darwin)
     LEVEL_RULE=1
     pressure_level() { sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null; }
-    mem_free_pct() { memory_pressure 2>/dev/null | awk '/free percentage/ {gsub("%", "", $NF); print $NF}'; }
-    load_all() { sysctl -n vm.loadavg 2>/dev/null | awk '{ print $2, $3, $4 }'; }   # "{ 1m 5m 15m }": the figures are fields 2 to 4
+    # As on Linux, read and not an awk start, giving what the awk in each comment gives; each runs in $( ).
+    # memory_pressure | awk '/free percentage/ {gsub("%", "", $NF); print $NF}'
+    mem_free_pct() {
+      mp=$(memory_pressure 2>/dev/null) || true
+      [ -n "$mp" ] || return 0
+      set -f
+      while IFS= read -r line; do
+        case $line in *"free percentage"*) ;; *) continue ;; esac
+        set -- $line; eval "f=\${$#}"
+        while case $f in *%*) ;; *) false ;; esac; do f=${f%%%*}${f#*%}; done
+        printf '%s\n' "$f"
+      done <<MP
+$mp
+MP
+    }
+    # "{ 1m 5m 15m }": the figures are fields 2 to 4. sysctl -n vm.loadavg | awk '{ print $2, $3, $4 }'
+    load_all() {
+      la=$(sysctl -n vm.loadavg 2>/dev/null) || true
+      [ -n "$la" ] || return 0
+      while read -r _ l1 l5 l15 _; do printf '%s %s %s\n' "$l1" "$l5" "$l15"; done <<LA
+$la
+LA
+    }
     io_pressure() { :; }
     ncores() { sysctl -n hw.ncpu 2>/dev/null; }
     ;;
@@ -179,31 +202,105 @@ case $(uname -s) in
     LEVEL_RULE=0   # no kernel pressure level on Linux; MemAvailable is the memory figure
     PROC=${HEAVY_GATE_PROC:-/proc}
     pressure_level() { :; }
-    mem_free_pct() { awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { if (t > 0 && a != "") printf "%d\n", a * 100 / t }' "$PROC/meminfo" 2>/dev/null; }
-    load_all() { awk '{ print $1, $2, $3 }' "$PROC/loadavg" 2>/dev/null; }   # "1m 5m 15m running/total lastpid": the first three figures
-    io_pressure() { awk '$1 == "some" { for (i = 2; i <= NF; i++) if ($i ~ /^avg10=/) { print substr($i, 7); exit } }' "$PROC/pressure/io" 2>/dev/null; }
+    # These run on every reading, so they use read, not an awk start, and give what the awk in each comment gives. Each runs in $( ).
+    # awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { if (t > 0 && a != "") printf "%d\n", a * 100 / t }'
+    mem_free_pct() {
+      t=; a=
+      { while read -r k v _ || [ -n "$k" ]; do case $k in MemTotal:) t=$v ;; MemAvailable:) a=$v ;; esac; k=; done < "$PROC/meminfo"; } 2>/dev/null || return 0
+      case "$t $a " in *[!0-9\ ]* | 0[0-9]* | *\ 0[0-9]*) awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { if (t > 0 && a != "") printf "%d\n", a * 100 / t }' "$PROC/meminfo" 2>/dev/null; return ;; esac
+      # whole numbers of at most 9 digits with a <= t: a * 100 / t is then exact to well within a double's error, so the
+      # truncation awk's %d makes and the shell's are the same; anything else is left to awk
+      if [ -n "$a" ] && [ -n "$t" ] && [ ${#a} -le 9 ] && [ ${#t} -le 9 ] && [ "$a" -le "$t" ]; then
+        [ "$t" -gt 0 ] && printf '%d\n' $((a * 100 / t)); return 0
+      fi
+      [ -z "$a" ] || [ -z "$t" ] && return 0
+      awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { if (t > 0 && a != "") printf "%d\n", a * 100 / t }' "$PROC/meminfo" 2>/dev/null
+    }
+    # "1m 5m 15m running/total lastpid": the first three figures. awk '{ print $1, $2, $3 }'
+    load_all() { { while read -r l1 l5 l15 _ || [ -n "$l1" ]; do printf '%s %s %s\n' "$l1" "$l5" "$l15"; l1=; done < "$PROC/loadavg"; } 2>/dev/null; }
+    # awk '$1 == "some" { for (i = 2; i <= NF; i++) if ($i ~ /^avg10=/) { print substr($i, 7); exit } }'
+    io_pressure() {
+      set -f
+      { while read -r w rest || [ -n "$w" ]; do
+          if [ "$w" = some ]; then for f in $rest; do case $f in avg10=*) printf '%s\n' "${f#avg10=}"; return 0 ;; esac; done; fi; w=
+        done < "$PROC/pressure/io"; } 2>/dev/null
+    }
     ncores() { getconf _NPROCESSORS_ONLN 2>/dev/null; }
     ;;
   *) LEVEL_RULE=0 ;;   # refused below, before any figure is read
 esac
 
 # $1 figure, $2 operator (lt, le or ge), $3 limit: true when the figure is a number that meets the rule
-meets() { number "$1" && awk -v v="$1" -v l="$3" -v op="$2" 'BEGIN { exit !(op == "lt" ? v + 0 < l + 0 : op == "le" ? v + 0 <= l + 0 : v + 0 >= l + 0) }'; }
+# Compared in the shell when both are numbers of at most 15 characters (decimals that short compare the same exactly as awk's doubles do),
+# else by awk, which reads a limit that is not a number as its leading number or 0. This runs several times on every reading.
+meets() {
+  number "$1" || return 1
+  if number "$3" && [ ${#1} -le 15 ] && [ ${#3} -le 15 ]; then
+    dec_cmp "$1" "$3"
+    case $2 in lt) [ "$CMP" -lt 0 ] ;; le) [ "$CMP" -le 0 ] ;; *) [ "$CMP" -ge 0 ] ;; esac
+    return
+  fi
+  awk -v v="$1" -v l="$3" -v op="$2" 'BEGIN { exit !(op == "lt" ? v + 0 < l + 0 : op == "le" ? v + 0 <= l + 0 : v + 0 >= l + 0) }'
+}
+# $1 $2 numbers (number() holds) of at most 15 characters: CMP is -1, 0 or 1 as $1 is below, equal to or above $2. test's -lt reads base 10,
+# so leading zeros are fine; the fractions are padded to one length, so they compare as whole numbers.
+dec_cmp() {
+  di=${1%%.*}; ei=${2%%.*}; df=; ef=
+  case $1 in *.*) df=${1#*.} ;; esac
+  case $2 in *.*) ef=${2#*.} ;; esac
+  while [ ${#df} -lt ${#ef} ]; do df=${df}0; done
+  while [ ${#ef} -lt ${#df} ]; do ef=${ef}0; done
+  if [ "$di" -lt "$ei" ]; then CMP=-1; elif [ "$di" -gt "$ei" ]; then CMP=1
+  elif [ -z "$df" ] || [ "$df" -eq "$ef" ]; then CMP=0; elif [ "$df" -lt "$ef" ]; then CMP=-1; else CMP=1; fi
+}
 
 # $1 pressure level: true when it is a whole number from 1 to MAX_PRESSURE_LEVEL
-level_ok() { case $1 in '' | *[!0-9]*) return 1 ;; esac; awk -v v="$1" -v m="$MAX_PRESSURE_LEVEL" 'BEGIN { exit !(v + 0 >= 1 && v + 0 <= m + 0) }'; }
+level_ok() { case $1 in '' | *[!0-9]*) return 1 ;; esac; meets "$1" ge 1 && meets "$1" le "$MAX_PRESSURE_LEVEL"; }
 
 # The disk floor. Prints one REFUSED line per broken volume and returns 1 when the volume holding $HOME, or any volume in the volumes
 # file, has less than MIN_FREE_GB free or cannot be read, or when a volume in the file is not mounted. Every volume is checked.
 # df prints the available KB in field 4 and the mount point after the last field that ends in '%' (macOS: %iused; Linux: Use%).
 # $1 path: prints "<available KB> <mount point>", or nothing when df cannot read the path.
-disk_free() { df -k "$1" 2>/dev/null | awk 'NR == 2 { for (i = NF; i > 1; i--) if ($i ~ /%$/) break; m = $(i + 1); for (j = i + 2; j <= NF; j++) m = m " " $j; print $4, m; exit }'; }
+# Read, not an awk start, as the figures above are. Line 2 of df's answer is split into fields; i is the last field that ends in %
+# (1 if none), m the fields after it joined by one space. Runs in $( ), so the set -f and the positional parameters stay in the subshell.
+#   df -k "$1" | awk 'NR == 2 { for (i = NF; i > 1; i--) if ($i ~ /%$/) break; m = $(i + 1); for (j = i + 2; j <= NF; j++) m = m " " $j; print $4, m; exit }'
+DFNL='
+'
+disk_free() {
+  # The answer as df printed it: an x after it keeps $( ) from dropping trailing newlines, and one newline goes, so the here-document below
+  # puts back exactly that one (a blank line 2 stays a line 2, as awk sees it).
+  dfo=$(df -k "$1" 2>/dev/null; printf x); dfo=${dfo%x}; dfo=${dfo%"$DFNL"}
+  dn=0; dl=
+  while IFS= read -r dr; do
+    dn=$((dn + 1))
+    if [ "$dn" = 2 ]; then dl=$dr; break; fi
+  done <<DFOUT
+$dfo
+DFOUT
+  [ "$dn" = 2 ] || return 0
+  set -f; set -- $dl
+  dnf=$#; di=$dnf
+  while [ "$di" -gt 1 ]; do eval "dx=\${$di}"; case $dx in *%) break ;; esac; di=$((di - 1)); done
+  dj=$((di + 1)); eval "dm=\${$dj:-}"
+  dj=$((di + 2))
+  while [ "$dj" -le "$dnf" ]; do eval "dx=\${$dj}"; dm="$dm $dx"; dj=$((dj + 1)); done
+  printf '%s %s\n' "${4:-}" "$dm"
+}
 # The mount points to watch besides $HOME's volume, one per line, trailing slashes dropped.
-watched_volumes() { awk '/^[ \t\r]*(#|$)/ { next } { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); if (length($0) > 1) sub(/\/+$/, ""); print }' "$VOLUMES_FILE" 2>/dev/null || true; }
+watched_volumes() { [ -e "$VOLUMES_FILE" ] || return 0; awk '/^[ \t\r]*(#|$)/ { next } { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); if (length($0) > 1) sub(/\/+$/, ""); print }' "$VOLUMES_FILE" 2>/dev/null || true; }
 # For the check line: said only when the volumes file names a volume.
 also_watched() { [ -z "$(watched_volumes)" ] || printf ' and on each volume in %s (which must be mounted)' "$VOLUMES_FILE"; }
+# MIN_FREE_GB in KB. A whole number up to 2047 (as many KB as awk's %d keeps: some awks stop at 2^31 - 1) is worked out in the shell; anything
+# else, a decimal or a big number, is left to awk.   awk -v g=GB 'BEGIN { printf "%d", g * 1048576 }'
+floor_kb_of() {
+  case $1 in
+    '' | *[!0-9]* | ?????*) ;;
+    *) g=${1#"${1%%[!0]*}"}; if [ "${g:-0}" -le 2047 ]; then printf '%d' $(( ${g:-0} * 1048576 )); return 0; fi ;;
+  esac
+  awk -v g="$1" 'BEGIN { printf "%d", g * 1048576 }'
+}
 disk_rule() {
-  floor_kb=$(awk -v g="$MIN_FREE_GB" 'BEGIN { printf "%d", g * 1048576 }')
+  floor_kb=${FLOOR_KB:=$(floor_kb_of "$MIN_FREE_GB")}   # MIN_FREE_GB is fixed for the run: worked out once
   broken=0
   v=$(disk_free "$HOME"); kb=${v%% *}; mnt=${v#* }
   FREE_KB=$kb
@@ -241,14 +338,14 @@ memory_rules() {
 
 # ---- the load limit ----
 # The limit now in MAX_LOAD; what was ignored in MAX_LOAD_NOTE (empty if nothing). Read on every try.
-positive() { number "$1" && awk -v v="$1" 'BEGIN { exit !(v + 0 > 0) }'; }
+positive() { number "$1" && case $1 in *[1-9]*) ;; *) return 1 ;; esac; }   # a number with a nonzero digit is above 0
 resolve_max_load() {
   MAX_LOAD_NOTE=
   if [ -n "${HEAVY_GATE_MAX_LOAD:-}" ]; then
     if positive "$HEAVY_GATE_MAX_LOAD"; then MAX_LOAD=$HEAVY_GATE_MAX_LOAD; return 0; fi
     MAX_LOAD_NOTE="HEAVY_GATE_MAX_LOAD is \"$HEAVY_GATE_MAX_LOAD\", not a number above 0"
   fi
-  lraw=$(awk '/^[ \t\r]*(#|$)/ { next } { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$MAX_LOAD_FILE" 2>/dev/null) || lraw=
+  lraw=; [ ! -e "$MAX_LOAD_FILE" ] || lraw=$(awk '/^[ \t\r]*(#|$)/ { next } { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$MAX_LOAD_FILE" 2>/dev/null) || lraw=
   if [ -n "$lraw" ]; then
     if positive "$lraw"; then MAX_LOAD=$lraw; return 0; fi
     MAX_LOAD_NOTE="$MAX_LOAD_NOTE${MAX_LOAD_NOTE:+; }the max-load file is \"$lraw\", not a number above 0"
@@ -278,7 +375,7 @@ resolve_max_io() {
   MAX_IO=; MAX_IO_BAD=
   if [ -n "${HEAVY_GATE_MAX_IO_PRESSURE:-}" ]; then io_raw=$HEAVY_GATE_MAX_IO_PRESSURE; io_from=HEAVY_GATE_MAX_IO_PRESSURE
   else
-    io_raw=$(awk '/^[ \t\r]*(#|$)/ { next } { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$MAX_IO_FILE" 2>/dev/null) || io_raw=
+    io_raw=; [ ! -e "$MAX_IO_FILE" ] || io_raw=$(awk '/^[ \t\r]*(#|$)/ { next } { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$MAX_IO_FILE" 2>/dev/null) || io_raw=
     io_from="the max-io-pressure file"
   fi
   [ -n "$io_raw" ] || return 0
@@ -370,7 +467,7 @@ resolve_slots() {
     if norm_slots "$HEAVY_GATE_SLOTS" HEAVY_GATE_SLOTS; then SLOTS=$sv; SLOTS_FROM="HEAVY_GATE_SLOTS in the environment"; return 0; fi
     SLOTS_ENV_BAD=1
   fi
-  sraw=$(awk '/^[ \t\r]*(#|$)/ { next } { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$SLOTS_FILE" 2>/dev/null) || sraw=
+  sraw=; [ ! -e "$SLOTS_FILE" ] || sraw=$(awk '/^[ \t\r]*(#|$)/ { next } { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$SLOTS_FILE" 2>/dev/null) || sraw=
   if [ -n "$sraw" ] && norm_slots "$sraw" "the slots file"; then SLOTS=$sv; SLOTS_FROM="the file $SLOTS_FILE"; return 0; fi
   SLOTS=$DEFAULT_SLOTS; SLOTS_FROM="the default"
 }
@@ -384,7 +481,9 @@ warn_slots() {
 held_slots() {
   nheld=0; held=; open_slots=; k=1
   while [ "$k" -le "$MAX_SLOTS" ]; do
-    h=$(holder "$(slot_path "$k")")
+    # slot_path and holder inline, and readlink only for a link that is there: this runs every poll, for every slot
+    if [ "$k" = 1 ]; then slot_p=$LOCK; else slot_p=$LOCK.$k; fi
+    h=; [ -L "$slot_p" ] && h=$(holder "$slot_p")
     if alive "$h"; then nheld=$((nheld + 1)); held="$held $h"; else open_slots="$open_slots $k"; fi
     k=$((k + 1))
   done
@@ -462,6 +561,7 @@ RANK_TIMEOUT=${HEAVY_GATE_RANK_TIMEOUT:-2}
 # deadline kill happens while the wrapper still has not reaped the reader. The kill after a normal exit hits only left-over children
 # (an empty group is harmless: no such process). Its stderr is dropped (it warns on every call).
 rank_read() {
+  command -v workstream-rank >/dev/null 2>&1 || return 127   # not installed: the wrapper's exec would fail and give 127 the same way
   perl -e '
     my $t = shift; my $p = fork; defined $p or exit 1;
     if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
@@ -482,7 +582,7 @@ resolve_priority() {
     if [ -n "$r" ]; then r=$(cap "$r"); if [ "$r" -lt "$UNRANKED" ]; then printf '%s' "$r"; return 0; fi; fi
     base=$UNRANKED
   fi
-  r=$(GG_CWD=$PWD GG_CMD=$JOB awk "$AWK_RULES"'
+  r=; [ ! -e "$PRIORITIES" ] || r=$(GG_CWD=$PWD GG_CMD=$JOB awk "$AWK_RULES"'
     isrule($0) { t = rtext($0); if (t != "" && (index(ENVIRON["GG_CWD"], t) || index(ENVIRON["GG_CMD"], t))) { n = $1; print n; exit } }' "$PRIORITIES" 2>/dev/null) || r=
   r=$(cap "${r:-$DEFAULT_PRIORITY}")
   if [ "$base" -eq 0 ]; then printf '%s' "$r"; return 0; fi
@@ -518,7 +618,7 @@ set_priority() {
 # (so heavy-gate-watchdog can tell it from a process that reused its pid; older readers stop at line 4). Written atomically.
 GATE_START=
 write_entry() {
-  { mkdir -p "$WAITERS" && printf '%s\n%s\n%s\n%s\n%s\n' "$PRIORITY" "$1" "$PWD" "$JOB" "$GATE_START" > "$WAITERS/$$.new" && mv "$WAITERS/$$.new" "$WAITERS/$$"; } 2>/dev/null ||
+  { { [ -d "$WAITERS" ] || mkdir -p "$WAITERS"; } && printf '%s\n%s\n%s\n%s\n%s\n' "$PRIORITY" "$1" "$PWD" "$JOB" "$GATE_START" > "$WAITERS/$$.new" && mv "$WAITERS/$$.new" "$WAITERS/$$"; } 2>/dev/null ||
     log WARN "could not write the waiter entry; this job's priority is not seen by others"
 }
 unregister() { rm -f "$WAITERS/$$" "$WAITERS/$$.new"; }
@@ -580,11 +680,25 @@ watchdog_alive() {
   [ "$age" -le $((hb * 3)) ]
 }
 
-json_text() { printf '"%s"' "$(printf '%s' "$1" | tr '\n\t\r' '   ' | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"; }
+json_text() {
+  case $1 in *[\\\"]* | *[![:print:]]*) ;; *) printf '"%s"' "$1"; return 0 ;; esac   # printable, with no \ or ": nothing to change
+  printf '"%s"' "$(printf '%s' "$1" | tr '\n\t\r' '   ' | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+}
 json_number() { if number "$1"; then printf '%s' "$1"; else printf null; fi; }
 slots_in_use() ( held_slots; printf '%s' "$nheld" )
+# KB as GB to one decimal, or null: awk -v k=KB 'BEGIN { if (k ~ /^[0-9]+$/) printf "%.1f", k / 1048576; else printf "null" }'. k / 2^20 is exact
+# in a double, so %.1f rounds the exact value: to the nearer tenth, and a tie to the even one. Up to 12 digits in the shell, else awk.
+gb_tenths() {
+  case $1 in '' | *[!0-9]*) printf null; return 0 ;; esac
+  if [ ${#1} -le 12 ]; then
+    k=${1#"${1%%[!0]*}"}; k=$(( ${k:-0} * 10 )); q=$(( k / 1048576 )); r=$(( k % 1048576 ))
+    if [ "$r" -gt 524288 ] || { [ "$r" -eq 524288 ] && [ $((q % 2)) -eq 1 ]; }; then q=$((q + 1)); fi
+    printf '%d.%d' $((q / 10)) $((q % 10)); return 0
+  fi
+  awk -v k="$1" 'BEGIN { printf "%.1f", k / 1048576 }'
+}
 log_event() {
-  free_gb=$(awk -v k="${FREE_KB:-}" 'BEGIN { if (k ~ /^[0-9]+$/) printf "%.1f", k / 1048576; else printf "null" }')
+  free_gb=$(gb_tenths "${FREE_KB:-}")
   l1=; l5=; l15=
   read -r l1 l5 l15 <<LOADS || true
 ${LOAD_ALL:-}
@@ -595,7 +709,7 @@ LOADS
     "$(json_number "${3:-}")" "$(json_number "${4:-}")" "$(json_number "${5:-}")" "$(json_number "${MEM_SEEN:-}")" "$(json_number "${IO_SEEN:-}")" "$free_gb" \
     "$(slots_in_use)" "$(if [ -n "${JOB:-}" ]; then json_text "$JOB"; else printf null; fi)")
   rec="$rec${LOG_TAIL:-}}"
-  if ! { mkdir -p "$(dirname "$LOG")" && printf '%s\n' "$rec" >> "$LOG"; } 2>/dev/null; then
+  if ! { { [ -d "${LOG%/*}" ] || mkdir -p "$(dirname "$LOG")"; } && printf '%s\n' "$rec" >> "$LOG"; } 2>/dev/null; then
     [ -n "$LOG_WARNED" ] || log WARN "could not write the log $LOG; decisions and jobs are not recorded there"
     LOG_WARNED=1
   fi
@@ -664,7 +778,7 @@ resolve_slots
 resolve_max_load
 [ "$SLOTS_ENV_BAD" = 0 ] || { log ERROR "HEAVY_GATE_SLOTS must be a whole number, 1 or more"; exit 2; }
 case ${HEAVY_GATE_PRIORITY:-0} in '' | *[!0-9]* | ???????*) log ERROR "HEAVY_GATE_PRIORITY must be a whole number of at most 6 digits (lower is more important)"; exit 2 ;; esac
-case $(uname -s) in Darwin | Linux) ;; *) log ERROR "macOS and Linux only"; exit 2 ;; esac
+case $OS in Darwin | Linux) ;; *) log ERROR "macOS and Linux only"; exit 2 ;; esac
 if [ $# -eq 0 ]; then
   log INFO "check: a start is admitted on free disk space, memory pressure and the 5-minute load average: >= $MIN_FREE_GB GB free on the volume that holds \$HOME$(also_watched), $([ "$LEVEL_RULE" = 1 ] && printf 'level 1 to %s, ' "$MAX_PRESSURE_LEVEL")memory free >= $MEM_FREE_MIN_PCT% and a 5-minute load average of at most $MAX_LOAD$(resolve_max_io; [ -z "$MAX_IO" ] || printf ' and disk pressure (some avg10) of at most %s' "$MAX_IO") on two readings ${CHECK_WINDOW}s apart, and a free slot. Not checked: free swap, Swapouts."
   if try_gate 0; then log INFO "allowed"; exit 0; fi
@@ -675,7 +789,17 @@ fi
 deadline=$(( $(date +%s) + WAIT ))
 JOB=$*
 # C locale and UTC, whatever the caller has: the daemon reads the same string under launchd, which has neither TZ nor a locale
-GATE_START=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$$" 2>/dev/null | awk 'NF >= 5 { print $1 "_" $2 "_" $3 "_" $4 "_" $5; exit }')
+# The first line of ps's answer with five fields or more, its first five joined by _ (read in the shell, not an awk start; $$ is this shell's pid in $( ) too).
+start_time() {
+  st_out=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$$" 2>/dev/null) || st_out=
+  while IFS= read -r st_line; do
+    set -f; set -- $st_line; set +f
+    if [ "$#" -ge 5 ]; then printf '%s_%s_%s_%s_%s' "$1" "$2" "$3" "$4" "$5"; return 0; fi
+  done <<STOUT
+$st_out
+STOUT
+}
+GATE_START=$(start_time)
 trap 'status=$?; log_end "$status"; drop_guard; drop_admit; drop_slot; unregister; rm -f "$LOCK.stopped.$$"' EXIT
 trap 'exit 143' INT TERM HUP
 until try_gate 1; do

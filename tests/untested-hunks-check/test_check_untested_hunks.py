@@ -78,6 +78,25 @@ TMPL_HEADER = (
 TMPL_TESTS = TMPL_HEADER + INSIDE
 TMPL_TESTS_BOTH = TMPL_TESTS + NEW_LABEL + EDGE
 
+# A shebang template with a personal-only branch (`dot_local/bin/executable_gizmo.tmpl`, like executable_kgate.tmpl): the work render never
+# holds the personal branch, so only a check that renders both profiles sees a hunk inside it.
+GIZMO = "dot_local/bin/executable_gizmo.tmpl"
+GIZMO_TEST = "tests/gizmo/test_gizmo.py"
+GIZMO_TEXT = '#!/usr/bin/env python3\n{{ if eq .profile "personal" }}\nMODE = "a"\n{{ else }}\nMODE = "w"\n{{ end }}\n'
+GIZMO_PERSONAL_CHANGED = GIZMO_TEXT.replace('MODE = "a"', 'MODE = "b"')
+GIZMO_HEADER = (
+    "import json\nimport subprocess\nimport unittest\nfrom pathlib import Path\n\n"
+    "SOURCE = Path(__file__).resolve().parents[2] / 'dot_local/bin/executable_gizmo.tmpl'\n\n\n"
+    "def mode(profile):\n"
+    "    text = subprocess.run(['chezmoi', 'execute-template', '--override-data', json.dumps({'profile': profile})],\n"
+    "                          input=SOURCE.read_text(), capture_output=True, text=True, check=True).stdout\n"
+    "    scope = {}\n    exec(text, scope)\n    return scope['MODE']\n\n\n"
+    "class GizmoTest(unittest.TestCase):\n"
+    "    def test_work_mode(self):\n        self.assertEqual(mode('axon-work-computer'), 'w')\n\n"
+)
+GIZMO_TESTS = GIZMO_HEADER
+GIZMO_PERSONAL_TESTS = GIZMO_HEADER + "    def test_personal_mode(self):\n        self.assertEqual(mode('personal'), 'b')\n\n"
+
 
 class CheckUntestedHunks(unittest.TestCase):
     def setUp(self):
@@ -294,6 +313,49 @@ class CheckUntestedHunks(unittest.TestCase):
     def test_a_comment_added_inside_a_template_gate_is_not_a_change(self):
         base = self.pr({TMPL: TOOL_TMPL.replace("EXTRA = 1", "EXTRA = 1  # same")}, first={TMPL: TOOL_TMPL, TEST: TMPL_TESTS})
         self.assertEqual(self.run_check(base)[0], 0)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed to render the template")
+    def test_a_personal_only_hunk_of_a_shebang_template_no_test_depends_on_fails(self):
+        base = self.pr({GIZMO: GIZMO_PERSONAL_CHANGED}, first={GIZMO: GIZMO_TEXT, GIZMO_TEST: GIZMO_TESTS})
+        code, out = self.run_check(base)
+        self.assertEqual(code, 1, out)
+        self.assertIn(GIZMO, out)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed to render the template")
+    def test_a_personal_only_hunk_passes_when_a_test_reads_the_personal_render(self):
+        base = self.pr({GIZMO: GIZMO_PERSONAL_CHANGED, GIZMO_TEST: GIZMO_PERSONAL_TESTS}, first={GIZMO: GIZMO_TEXT, GIZMO_TEST: GIZMO_TESTS})
+        code, out = self.run_check(base)
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 changed code hunks", out)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed to render the template")
+    def test_a_comment_only_change_in_a_shebang_template_is_skipped(self):
+        base = self.pr({GIZMO: GIZMO_TEXT.replace("{{ else }}", "# the work branch\n{{ else }}")}, first={GIZMO: GIZMO_TEXT, GIZMO_TEST: GIZMO_TESTS})
+        code, out = self.run_check(base)
+        self.assertEqual(code, 0, out)
+        self.assertIn("0 changed code hunks", out)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed to render the template")
+    def test_an_unparseable_template_is_flagged_not_skipped(self):
+        both = GIZMO_TEXT.replace('MODE = "a"', 'MODE = = "a"').replace('MODE = "w"', 'MODE = = "w"')  # no render parses
+        base = self.pr({GIZMO: both}, first={GIZMO: GIZMO_TEXT, GIZMO_TEST: GIZMO_TESTS})
+        self.assertIn("2 changed code hunks", self.run_check(base)[1])
+        # an unparseable template before and after, with a change in between that leaves it unparseable: still a change
+        again = both.replace('= = "a"', '= = "c"')
+        base = self.git("rev-parse", "HEAD")
+        self.commit({GIZMO: again}, "again")
+        self.assertIn("1 changed code hunks", self.run_check(base)[1])
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed to render the template")
+    def test_a_personal_only_hunk_of_a_py_tmpl_script_is_seen(self):
+        """The work render of a `.py.tmpl` never holds a personal-only branch: before the check read both profiles it skipped this hunk."""
+        path = "dot_local/share/gizmo.py.tmpl"
+        tests = GIZMO_TESTS.replace("dot_local/bin/executable_gizmo.tmpl", path)
+        first = {path: GIZMO_TEXT, GIZMO_TEST: tests}
+        base = self.pr({path: GIZMO_PERSONAL_CHANGED}, first=first)
+        code, out = self.run_check(base)
+        self.assertEqual(code, 1, out)
+        self.assertIn(path, out)
 
     def test_a_range_that_adds_a_binary_file_passes_without_a_traceback(self):
         base = self.pr({"README.md": "x\n"})

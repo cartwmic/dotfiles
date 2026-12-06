@@ -10,6 +10,10 @@ import time
 import unittest
 
 from test_leak_guard import ZERO, Base, SCRIPT, load_guard
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 
 TARGET = "fooco-dev/guarded"       # the repository the text is posted to, as the gh wrapper names it
@@ -17,17 +21,8 @@ OTHER = "fooco-dev/other"          # a different repository, whose checkout must
 
 
 class RepoContextBase(Base):
-    def setUp(self):
-        super().setUp()
-        self.remote = self.tmp / "remote.git"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.remote)], check=True)
-        # The remote is named as its public URL; git rewrites it to the local bare repo for transport, as insteadOf does on a real machine.
-        self.git("remote", "add", "origin", "https://github.com/%s.git" % TARGET)
-        self.git("config", "url.file://%s.insteadOf" % self.remote, "https://github.com/%s.git" % TARGET)
-        (self.repo / "docs.txt").write_text("The Halcyon tools live here\n")
-        self.git("add", "-A")
-        self.git("commit", "-q", "-m", "docs", "--no-verify")
-        self.git("push", "-q", "origin", "main", "--no-verify")
+    REMOTE = "https://github.com/%s.git" % TARGET      # named as its public URL; git rewrites it to the local bare repo for transport, as insteadOf does on a real machine
+    DOCS = "The Halcyon tools live here\n"
 
     def body(self, text):
         path = self.tmp / "body.txt"
@@ -56,6 +51,7 @@ class TextModeRepoContext(RepoContextBase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertNotIn("do not report them", (self.fake / "stdin.txt").read_text())
 
+    @pruned
     def test_a_repo_known_name_reported_anyway_is_skipped_not_blocked(self):
         done = self.guard_text("see the Halcyon docs\n", self.judge("Halcyon"))
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -63,6 +59,7 @@ class TextModeRepoContext(RepoContextBase):
         self.assertIn("Halcyon", done.stderr)
         self.assertEqual(self.log()[-1]["known_skipped"], 1)
 
+    @pruned
     def test_a_layer_1_term_still_blocks_even_when_the_branch_publishes_it(self):
         (self.repo / "docs.txt").write_text("The Halcyon tools live here\nand fooco runs them\n")
         self.git("add", "-A")
@@ -74,6 +71,7 @@ class TextModeRepoContext(RepoContextBase):
         self.assertIn("body.txt:1: term 1", done.stderr)
         self.assertEqual(self.calls(), 0, "layer 1 blocks before any judge is called")
 
+    @pruned
     def test_a_checkout_of_another_repository_never_names_its_names_as_published(self):
         # The gh wrapper runs leak-guard in the caller's directory: a checkout of repo Y, posting to repo X, must not get Y's names as a base.
         other_remote = self.tmp / "other.git"
@@ -98,6 +96,7 @@ class TextModeRepoContext(RepoContextBase):
                 self.assertEqual("do not report them" in sent, not blocks, sent[-400:])
                 self.assertEqual("skipped, its name is already in the repository" in done.stderr, not blocks)
 
+    @pruned
     def test_no_remote_or_no_repository_gives_no_repo_context(self):
         lonely = self.tmp / "lonely"
         lonely.mkdir()
@@ -116,6 +115,7 @@ class CommitAndPushShareTheContext(RepoContextBase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("do not report them: Halcyon", (self.fake / "stdin.txt").read_text())
 
+    @pruned
     def test_the_pre_push_prompt_names_what_the_remote_already_publishes(self):
         self.git("checkout", "-q", "-b", "feature")
         (self.repo / "notes.txt").write_text("see the Halcyon docs\n")
@@ -128,6 +128,7 @@ class CommitAndPushShareTheContext(RepoContextBase):
         self.assertIn("do not report them: Halcyon", (self.fake / "stdin.txt").read_text())
         self.assertIn("skipped, its name is already in the repository", done.stderr)
 
+    @pruned
     def test_a_name_added_by_an_earlier_commit_of_the_same_push_is_not_named_as_published(self):
         self.git("checkout", "-q", "-b", "feature")
         for name, text in (("one.txt", "The Zephyrine tools live here\n"), ("two.txt", "see the Zephyrine docs\n")):
@@ -143,6 +144,7 @@ class CommitAndPushShareTheContext(RepoContextBase):
         self.assertNotIn(", Zephyrine", sent)
         self.assertNotIn("skipped", done.stderr)
 
+    @pruned
     def test_a_name_the_branch_lacks_is_not_named_in_the_pre_push_prompt(self):
         self.git("checkout", "-q", "-b", "feature")
         (self.repo / "notes.txt").write_text("see the Zephyrine docs\n")
@@ -203,6 +205,7 @@ class PublishedBase(RepoContextBase):
     def push_line(self, tip, remote_sha=ZERO):
         return "refs/heads/feature %s refs/heads/feature %s\n" % (tip, remote_sha)
 
+    @pruned
     def test_pre_push_with_many_tracking_refs_greps_only_the_default_and_pushed_trees(self):
         self.side_branches(300)
         self.assertEqual(len(set(self.git("for-each-ref", "--format=%(objectname)", "refs/remotes/origin/").stdout.split())), 301,
@@ -249,6 +252,7 @@ class PublishedBase(RepoContextBase):
         self.assertEqual(self.default_branch_case("master", set_head=False), [head], "with no HEAD and no main, master")
         self.assertEqual(self.default_branch_case("develop", set_head=False), [], "no HEAD, main or master: no base, so nothing counts as published")
 
+    @pruned
     def test_a_name_only_a_side_branch_holds_is_not_published_at_pre_push(self):
         self.side_branch_with("Sidewinder")
         tip = self.feature_commit("notes.txt", "see the Sidewinder docs\n")
@@ -257,6 +261,7 @@ class PublishedBase(RepoContextBase):
         self.assertNotIn("do not report them", (self.fake / "stdin.txt").read_text())
         self.assertNotIn("skipped", done.stderr)
 
+    @pruned
     def test_a_name_only_a_side_branch_holds_is_not_published_in_text_mode(self):
         self.side_branch_with("Sidewinder")
         done = self.guard("text", "--repo", TARGET, self.body("see the Sidewinder docs\n"), env=self.judge("Sidewinder"))
@@ -264,6 +269,7 @@ class PublishedBase(RepoContextBase):
         self.assertNotIn("do not report them", (self.fake / "stdin.txt").read_text())
         self.assertNotIn("skipped", done.stderr)
 
+    @pruned
     def test_a_pushed_branch_the_remote_already_has_joins_the_base(self):
         self.git("checkout", "-q", "-b", "feature")
         (self.repo / "one.txt").write_text("The Sidewinder tools live here\n")

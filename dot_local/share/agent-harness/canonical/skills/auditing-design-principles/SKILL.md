@@ -1,6 +1,6 @@
 ---
 name: auditing-design-principles
-description: Use when asked to audit, review or check an existing repo, component or folder against Michael's design principles (~/.local/share/agent-harness/design-principles.md), including clean, hexagonal, onion or ports-and-adapters architecture and the dependency rule, or when a codebase shows drift from them — logic in the wrong layer, outward or cross-component imports, framework types in domain code, mock-heavy tests, speculative abstraction, arbitrary caps, missing contracts, conformance suites or action logs, slow or sleep-based tests. Reads the live principles file and gives every section a verdict with evidence, plus findings that cite the section they break, as one PRINCIPLES-AUDIT.md. Read-only. Not for reviewing one change or PR (reviewer-brief.md, reviewing-prs), designing the target and path (designing-the-smallest-version), or a general code-quality cleanup plan (desloppify).
+description: Use when asked to audit, review or check an existing repo, component or folder against Michael's design principles (~/.local/share/agent-harness/design-principles.md), including clean, hexagonal, onion or ports-and-adapters architecture and the dependency rule, or when a codebase shows drift from them — logic in the wrong layer, outward or cross-component imports, framework types in domain code, mock-heavy tests, speculative abstraction, arbitrary caps, missing contracts, conformance suites or action logs, slow or sleep-based tests. Reads the live principles file and gives every section a verdict with evidence, plus findings that cite the section they break, as one PRINCIPLES-AUDIT.md. Read-only. Not for reviewing one change or PR (reviewer-brief.md, reviewing-prs), or designing the target and path (designing-the-smallest-version).
 ---
 
 # Auditing design principles
@@ -84,7 +84,7 @@ Also list **removable machinery**: code, config, layers or checks that could be 
 <commands run and what they showed; verdicts that rest on reading alone; what could not run and why; tools recommended but not installed>
 
 ## Out of scope
-<seen but not a principles matter (naming, formatting, local duplication: desloppify); drift between this skill and the principles file>
+<seen but not a principles matter (naming, formatting, local duplication); drift between this skill and the principles file>
 ```
 
 An audit with no findings still has every section, with `## Findings` empty.

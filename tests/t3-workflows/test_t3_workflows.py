@@ -21,7 +21,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 import source_tree  # noqa: E402
+import node_worker  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 WF_DIR = REPO / "dot_t3/workflows"
@@ -491,7 +493,24 @@ const T3 = {
     }),
   },
 };
-const globals = { T3, Effect, Schema, Option };
+// The workflows' own timers (the watchdog's 5 s and 30 s command timeouts) belong to the test, not to the clock. In `held` mode setTimeout only records the
+// timer, and it fires when `fireTimer` says so; in the default mode it is the real one.
+const timers = { held: false, all: [] };
+const heldSetTimeout = (fn, ms) => {
+  if (!timers.held) return setTimeout(fn, ms);
+  const t = { fn, ms, cleared: false, fired: false };
+  timers.all.push(t);
+  return t;
+};
+const heldClearTimeout = (t) => { if (t && typeof t === 'object' && 'cleared' in t) t.cleared = true; else clearTimeout(t); };
+const armedTimers = (ms) => timers.all.filter((t) => t.ms === ms && !t.cleared && !t.fired);
+const fireTimer = (ms) => {
+  const [t] = armedTimers(ms);
+  if (!t) fail(`no armed ${ms} ms timer to fire; armed: ${JSON.stringify(timers.all.filter((x) => !x.cleared && !x.fired).map((x) => x.ms))}`);
+  t.fired = true;
+  t.fn();
+};
+const globals = { T3, Effect, Schema, Option, setTimeout: heldSetTimeout, clearTimeout: heldClearTimeout };
 
 const stewardsMod = loadTs(path.join(wfDir, 'stewards.ts'), globals);
 const mergeGateMod = loadTs(path.join(wfDir, 'merge-gate.ts'), globals);
@@ -520,7 +539,8 @@ async function runAsync(name, payload) {
   const result = await runEffectSync(wf.body(payload));
   return { result, calls: agentCalls.slice(from) };
 }
-const runScenario = (body) => body().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
+// the promise goes on `globalThis` so node_worker.js, which runs this script in a process that has more to do, can wait for the scenario to end
+const runScenario = (body) => { globalThis.__scenarioDone = body().catch((e) => { console.error(e && e.stack || e); process.exit(1); }); };
 
 function fail(msg) { throw new Error(msg); }
 function same(actual, expected, what) {
@@ -2345,6 +2365,25 @@ console.log(JSON.stringify({ ok: true }));
 WATCHDOG = r"""
 runScenario(async () => {
 const WD = 'watchdog-hourly';
+// Every command timer of the watchdog is the test's from here on: a stand-in that starts slowly on a loaded machine cannot be killed by a clock.
+timers.held = true;
+// A stand-in tells the test it is running by calling this server; the test waits on that call, never on the clock.
+async function standInSignal() {
+  const http = require('node:http');
+  let signalled;
+  const started = new Promise((resolve) => { signalled = resolve; });
+  const server = http.createServer((req, res) => { res.end('ok'); signalled(); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  // The 60 s bound is only for a deadlocked watchdog (a blocked event loop never answers): then the stand-in exits non-zero and the test fails. A healthy run
+  // answers at once and never reaches it, however slow the machine is to start the stand-in.
+  const call = `'${process.execPath}' -e "require('http').get('http://127.0.0.1:${server.address().port}/', (r) => r.resume().on('end', () => process.exit(0))).setTimeout(60000, function () { this.destroy(); }).on('error', () => process.exit(5))" || exit 5`;
+  // Resolves when the stand-in has called back; fails if the watchdog's run ended without that call.
+  const running = async (pending) => {
+    const first = await Promise.race([started.then(() => 'running'), pending.then(() => 'ended')]);
+    if (first !== 'running') fail('the watchdog finished before the stand-in could call back: it blocked the event loop');
+  };
+  return { running, call, close: () => server.close() };
+}
 const opsDir = path.join(tmpState, 'agent-ops');
 const wfLog = path.join(opsDir, 'workflows.jsonl');
 const acLog = path.join(opsDir, 'agent-check.jsonl');
@@ -2371,6 +2410,7 @@ function reset() {
   process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
   process.env.WATCHDOG_TRIAGE_BIN = triageOk();
   fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
+  timers.all.length = 0;
   asks.length = 0;
   script.answer = () => 'ack';
 }
@@ -2458,13 +2498,49 @@ for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'ech
   neverHealthy(`t3 list ${what}`, await runAsync(WD, {}));
   same(scans()[0].crashedRuns, 1, `t3 list ${what}: crashedRuns`);
 }
-// a command that hangs past the timeout fails closed
-reset();
-process.env.WATCHDOG_T3_LIST_FILE = '';
-process.env.WATCHDOG_T3_BIN = fakeBin('t3-hang', 'exec sleep 30');
-const hung = await runAsync(WD, {});
-neverHealthy('t3 list timeout', hung);
-same(scans()[0].crashedRuns, 1, 't3 list timeout: crashedRuns');
+// a command that hangs past the timeout is killed and fails closed. The test says when the 5 s timer fires, once the stand-in is running.
+{
+  reset();
+  const sig = await standInSignal();
+  process.env.WATCHDOG_T3_LIST_FILE = '';
+  process.env.WATCHDOG_T3_BIN = fakeBin('t3-hang', `${sig.call}\nexec sleep 30`);
+  const pending = runAsync(WD, {});
+  await sig.running(pending);
+  same(timers.all.map((t) => t.ms), [5000], 'the watchdog gives `t3 workflow list` 5 s');
+  fireTimer(5000);
+  const hung = await pending; // settles only when the killed stand-in has gone
+  sig.close();
+  neverHealthy('t3 list timeout', hung);
+  same(scans()[0].crashedRuns, 1, 't3 list timeout: crashedRuns');
+  if (!scans()[0].detail.includes('timed out after 5000 ms')) fail(`t3 list timeout: not named as a timeout: ${scans()[0].detail}`);
+}
+// the triage helper that hangs past its 30 s timeout is killed too: the alert goes out without a verdict
+{
+  reset();
+  const sig = await standInSignal();
+  process.env.WATCHDOG_TRIAGE_BIN = fakeBin('triage-hang', `${sig.call}\nexec sleep 30`);
+  writeJsonl(wfLog, [{ utc: iso(1000), workflow: 'change', outcome: 'worktree-failed' }]);
+  const pending = runAsync(WD, {});
+  await sig.running(pending);
+  same(timers.all.map((t) => t.ms), [30000], 'the watchdog gives the triage helper 30 s');
+  fireTimer(30000);
+  const r = await pending;
+  sig.close();
+  neverHealthy('triage timeout', r);
+  same(r.result.triage, 'failed', 'triage timeout: triage result');
+  const done = wdRows().find((row) => row.outcome === 'alerted:ack');
+  if (!done || done.triageOk !== false || !done.triageError.includes('timed out after 30000 ms')) fail(`triage timeout: alert row: ${JSON.stringify(done)}`);
+}
+// the real clock kills a hung command too (not a test of the watchdog's 5 s: a short timeout, and only a hang can pass it)
+{
+  const { runCommand } = stewardsMod;
+  const hungForReal = fakeBin('hang-real', 'exec sleep 30');
+  let message = '';
+  timers.held = false;
+  await runCommand(hungForReal, [], { timeout: 200 }).catch((e) => { message = e.message; });
+  timers.held = true;
+  if (!message.includes('timed out after 200 ms')) fail(`runCommand on the real clock did not kill a hung command: ${message}`);
+}
 reset();
 process.env.WATCHDOG_T3_LIST_FILE = '';
 process.env.WATCHDOG_T3_BIN = fakeBin('t3-clean2', `[ "$1" = workflow ] && [ "$2" = list ] && [ "$3" = --json ] || exit 9\necho '${jsonList(['completed', 'vouch'], ['waiting', 'steward-budget'])}'`);
@@ -2593,19 +2669,23 @@ same([scans().length, calls(triageCalls).length, asks.length], [0, 0, 0], 'a dis
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
-  const callBack = (url) => `'${process.execPath}' -e "require('http').get('http://127.0.0.1:${port}${url}', (r) => { let d = ''; r.on('data', (c) => d += c); r.on('end', () => process.stdout.write(d)); }).on('error', () => process.exit(5))"`;
+  const callBack = (url) => `'${process.execPath}' -e "require('http').get('http://127.0.0.1:${port}${url}', (r) => { let d = ''; r.on('data', (c) => d += c); r.on('end', () => process.stdout.write(d)); }).setTimeout(60000, function () { this.destroy(); }).on('error', () => process.exit(5))"`;
   reset();
+  // Both commands are slow to start as far as the watchdog can tell: the test holds its 5 s and 30 s timers and never fires them here, so how long a
+  // stand-in takes to reach the server cannot decide the result. The run ends when both answered.
   process.env.WATCHDOG_T3_LIST_FILE = '';
   process.env.WATCHDOG_T3_BIN = fakeBin('t3-callback', `[ "$1" = workflow ] && [ "$2" = list ] && [ "$3" = --json ] || exit 9\ncat /dev/null\nexec ${callBack('/mcp')}`);
   process.env.WATCHDOG_TRIAGE_BIN = fakeBin('triage-callback', `cat > /dev/null\nexec ${callBack('/triage')}`);
-  const started = Date.now();
   const r = await runAsync(WD, {});
+  same(timers.all.map((t) => t.ms).sort((x, y) => x - y), [5000, 30000], 'the watchdog gives `t3 workflow list` 5 s and the triage helper 30 s');
+  same(timers.all.filter((t) => !t.cleared && !t.fired).length, 0, 'a command that answered leaves no timer armed');
   server.close();
   same(hits, 2, 'the stand-in t3 and triage helper both reached the server while the watchdog waited on them');
   neverHealthy('t3 list that calls back into the event loop', r);
   same(scans()[0].crashedRuns, 1, 'the paused run came back from the HTTP answer, not from a timeout');
   same(r.result.triage, 'ok', 'triage answered through the event loop');
-  if (Date.now() - started > 4000) fail(`the callbacks took ${Date.now() - started}ms: the event loop was blocked`);
+  // No clock check: a blocking call would deadlock the stand-ins until their timeouts killed them, so the paused run and the 'ok' triage above
+  // could not come back. Those are the condition. A 4000 ms bar failed a correct watchdog at 34486 ms in a loaded CI_OLD_SUITE=1 pod.
 }
 
 // 9. Plane sync (github, ticktick): the sync's own `consecutive_failures` counts, read straight from plane-sync.jsonl. Only a host that runs the plane-sync timer (omarchy) reads the log.
@@ -3261,14 +3341,8 @@ console.log(JSON.stringify({ ok: true }));
 
 
 def run_harness(scenario, body, models=MODELS, extra=()):
-    node = shutil.which("node")
-    if not node:
-        raise unittest.SkipTest("node not installed")
     with tempfile.TemporaryDirectory() as td:
-        r = subprocess.run(
-            [node, "-e", PRELUDE + body, str(WF_DIR), str(APPROVALS), str(TS_LOADER), str(models), scenario, *extra],
-            capture_output=True, text=True, timeout=60, env={**dict(subprocess.os.environ), "XDG_STATE_HOME": td},
-        )
+        r = node_worker.run_node(PRELUDE + body, [str(WF_DIR), str(APPROVALS), str(TS_LOADER), str(models), scenario, *extra], 60, {"XDG_STATE_HOME": td})
     if r.returncode != 0:
         raise AssertionError(f"{scenario} harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
     return json.loads(r.stdout.strip().splitlines()[-1])
@@ -3428,6 +3502,7 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertIn("Effect.promise", step, f"{name}: check-intent must await the command through Effect.promise")
             self.assertNotIn("execFileSync", step, f"{name}: check-intent must not block the event loop")
 
+    @pruned
     def test_change_tells_the_notify_thread_how_every_run_ended_and_a_lost_notice_never_changes_the_outcome(self):
         run_harness("notify", NOTIFY)
 
@@ -3564,6 +3639,10 @@ console.log(JSON.stringify({ ok: true }));
 
             # termux gets no workflows (tests/t3-hub checks the rest of .t3 there and leaves the workflows to this test)
             self.assertEqual([p for p in managed("termux") if p == ".t3/workflows" or p.startswith(".t3/workflows/")], [])
+
+
+def tearDownModule():
+    node_worker.close()
 
 
 if __name__ == "__main__":

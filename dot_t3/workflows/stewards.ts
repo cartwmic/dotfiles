@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
-import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
@@ -294,6 +294,7 @@ const STEWARDS: StewardSpec[] = [
     task:
       "Weekly intent replay (Mondays): pick up to 10 PRs merged in the last 7 days that cite asks or touch leads, briefs or permissions. " +
       "For each, generate the Owner intent block with `review-intent` and run one fresh Opus reviewer on its merged head against that block. " +
+      "On the personal profile `review-intent` has no ledger: it reads the intent file named by the PR's change record, and exits 2 with the reason when the PR has no record for its merged head or the file is gone; skip such a PR and name it on the page as unreviewable. " +
       "Publish one page of the departures on shartifacts, each with its PR link, and put the page link in your reply. " +
       `${PUBLISH_PAGE_RULE} Reply NONE, and publish no page, if no PR departs from its intent.`,
   },
@@ -443,7 +444,7 @@ function completedWithin(name: string, days: number, now: number): boolean {
 }
 
 for (const spec of STEWARDS) {
-  const helpers = makeAskOwner(T3, { Effect, Schema, runCommand }, { workflow: spec.name });
+  const helpers = makeAskOwner(T3, { Effect, Schema, runCommand: runIntentCommand }, { workflow: spec.name });
   workflow(
     spec.name,
     {
@@ -675,7 +676,7 @@ function linkRenewBin(): string {
   return process.env.STEWARD_LINK_RENEW_BIN || path.join(os.homedir(), ".local/bin/t3-link-renew");
 }
 
-const linkHelpers = makeAskOwner(T3, { Effect, Schema, runCommand }, { workflow: "link-renew-daily" });
+const linkHelpers = makeAskOwner(T3, { Effect, Schema, runCommand: runIntentCommand }, { workflow: "link-renew-daily" });
 
 workflow(
   "link-renew-daily",
@@ -818,12 +819,19 @@ function isWorkflowFailureOutcome(outcome: string): boolean {
 
 // Runs a command without blocking the event loop. T3 runs these workflows on its own server's single Node event loop, and `t3 workflow list`
 // calls back into that same server over HTTP: a blocking execFileSync would deadlock it. Rejects on non-zero exit and on timeout.
-function runText(bin: string, args: string[], opts: { timeout: number; input?: string }): Promise<string> {
+// The timeout is a plain setTimeout that kills the child, so a test that owns setTimeout decides when it fires.
+export function runText(bin: string, args: string[], opts: { timeout: number; input?: string }): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
-      if (err) reject(err);
+    let timedOut = false;
+    const child = execFile(bin, args, { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+      clearTimeout(timer);
+      if (err) reject(timedOut ? new Error(`${path.basename(bin)} timed out after ${opts.timeout} ms`) : err); // a timeout settles when the killed child has really gone
       else resolve(String(stdout));
     });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, opts.timeout);
     child.stdin?.on("error", () => {}); // a command that exits before reading its input is reported by its exit code
     child.stdin?.end(opts.input ?? "");
   });
@@ -1268,7 +1276,8 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
 }
 
 // Crash-aware hourly watchdog. Zero model calls when the deterministic scan finds nothing; the scan is always logged before anything can pause the run.
-const watchdogHelpers = makeAskOwner(T3, { Effect, Schema, runCommand }, { workflow: "watchdog-hourly" });
+const watchdogHelpers = makeAskOwner(T3, { Effect, Schema, runCommand: runIntentCommand }, { workflow: "watchdog-hourly" });
+export { runText as runCommand };
 workflow(
   "watchdog-hourly",
   {

@@ -1,0 +1,6 @@
+#include <unistd.h>
+int main(void) {
+  usleep(1000); // EXPECT: fixed-sleep
+  while (!ready()) { usleep(10); }
+  return 0;
+}

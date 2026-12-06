@@ -10,6 +10,7 @@ real ~/git or the network. Edits are committed and pushed, because the script re
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,13 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import gitcopy  # noqa: E402
+import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process as `python script` (tests/support/inproc.py)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 SCRIPT = ROOT / "dot_local/user_scripts/executable_stack_map.py"
 HARNESS = "dot_local/share/agent-harness"
 FAKE_KEY = "sk-FAKE-do-not-print-0123456789"
@@ -126,18 +134,33 @@ def git(cwd, *args):
 class World:
     """Four clones under root/ with a bare origin each. `change` commits and pushes, which moves origin/main."""
 
+    _seed = None   # one built World per process; each test gets its own copy of it
+
     def __init__(self, base):
+        """A fresh copy of the seeded World under `base`: the same commits every time, built once (about 30 git starts) and copied for each test,
+        with each clone's origin pointed at its own copy's bare repository, so a test that commits or pushes changes only its own."""
         self.base = Path(base)
         self.root = self.base / "git"
+        if World._seed is None:
+            World._seed = tempfile.TemporaryDirectory()
+            World._build(Path(World._seed.name))
+        gitcopy.copytree(World._seed.name, self.base, dirs_exist_ok=True)
+        for name in FILES:
+            git(self.root / name, "remote", "set-url", "origin", str(self.base / "origins" / (name + ".git")))
+
+    @staticmethod
+    def _build(base):
+        root = base / "git"
         for name, files in FILES.items():
-            origin, work = self.base / "origins" / (name + ".git"), self.root / name
+            origin, work = base / "origins" / (name + ".git"), root / name
             origin.mkdir(parents=True)
             subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
             work.mkdir(parents=True)
             subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
             git(work, "remote", "add", "origin", str(origin))
             for path, text in files.items():
-                self.write(name, path, text)
+                (work / path).parent.mkdir(parents=True, exist_ok=True)
+                (work / path).write_text(text, encoding="utf-8")
             git(work, "add", "-A")
             git(work, "commit", "-q", "-m", "seed")
             git(work, "push", "-q", "origin", "main")
@@ -176,7 +199,7 @@ class StackMapTest(unittest.TestCase):
         page = Path(self.tmp.name) / out
         env = {k: v for k, v in os.environ.items() if k != "STACK_MAP_LOG"}
         env["XDG_STATE_HOME"] = str(self.state)
-        done = subprocess.run([sys.executable, str(SCRIPT), "--out", str(page), "--repos-root", str(self.world.root), *extra], capture_output=True, text=True, env=env)
+        done = inproc.run(SCRIPT, "--out", page, "--repos-root", self.world.root, *extra, env=env, isolated=False)
         return done, page
 
     def test_clean_run_writes_a_page_with_the_facts(self):

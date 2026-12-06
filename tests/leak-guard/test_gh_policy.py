@@ -14,6 +14,10 @@ from test_gh_wrapper import LIB, WrapperBase, load_wrapper
 
 sys.path.insert(0, str(LIB))
 import gh_policy as P      # noqa: E402
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 W = load_wrapper()
 
@@ -88,6 +92,7 @@ class Policy(WrapperBase):
 
     # ---- the switch ---------------------------------------------------------------------------------------------------------------------------------
 
+    @pruned
     def test_with_the_switch_off_or_missing_every_command_goes_through_as_before(self):
         for setting in ("off", None):
             with self.subTest(setting):
@@ -108,6 +113,7 @@ class Policy(WrapperBase):
 
     # ---- issue first --------------------------------------------------------------------------------------------------------------------------------
 
+    @pruned
     def test_a_pull_request_with_no_linked_issue_is_refused_and_the_sentence_says_what_to_run(self):
         for args in (["--title", "t", "--body", "no link here"], ["--title", "t", "--body", "text\nCloses #5"], ["--title", "t", "--body", "closes #5"],
                      ["--title", "t", "--body-file", self.body("Closes #5 and more words\n")]):
@@ -123,6 +129,7 @@ class Policy(WrapperBase):
             with self.subTest(args):
                 self.refused(self.run_gh("pr", "create", *args), why)
 
+    @pruned
     def test_a_pull_request_linked_to_an_open_issue_goes_through_with_its_arguments_untouched(self):
         env = {"FAKE_ISSUES": json.dumps({**OPEN, "6": {"state": "OPEN", "url": ISSUE % 6}})}
         for first, n in (("Closes #5", "5"), ("Refs #6", "6")):
@@ -134,6 +141,7 @@ class Policy(WrapperBase):
                 self.assertEqual([c["argv"] for c in read], [["issue", "view", n, "--json", "state,url"]])
                 self.assertEqual(read[0]["prompt_disabled"], "1")
 
+    @pruned
     def test_the_issue_is_read_in_the_repository_the_command_names(self):
         done = self.run_gh("pr", "create", "--repo", "someone/other", "--title", "t", "--body", "Closes #5", env={"FAKE_ISSUES": json.dumps(OPEN)})
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -153,7 +161,8 @@ class Policy(WrapperBase):
         ("release", "release/v0.76.3", "release: v0.76.3"),
         ("release", "release/v0.71.1", "release: prepare v0.71.1"),
         ("agent-kit pin bump", "agent-kit-v0.82.0", "chore(agent-kit): pin @cartwmic/agent-kit 0.82.0"),
-        ("loop-engine pin bump", "loop-engine-v0.71.2", "feat(loop-engine): import v0.71.2 skills; bump pins to 0.71.2"),
+        ("loop-engine pin bump", "loop-engine-v0.71.2", "feat(loop-engine): bump pins to 0.71.2"),
+        ("loop-engine pin bump", "loop-engine-v0.71.2", "feat(loop-engine): import v0.71.2 skills; bump pins to 0.71.2"),  # the title before 2026-12-05
         ("t3 pin bump", "t3-pin/0.0.31", "t3 pin: 0.0.31"),
         ("revert", "revert-12-fix-the-thing", 'Revert "fix(area): the thing (#12)"'),
     )
@@ -169,6 +178,7 @@ class Policy(WrapperBase):
                 self.assertEqual([(r["rule"], r["outcome"], r["kind"]) for r in self.policy_log()][-1], ("issue-first", "exempt", kind))
                 self.assertNotIn(head, json.dumps(self.policy_log()))
 
+    @pruned
     def test_a_look_alike_made_by_hand_is_still_refused(self):
         for head, title, why in (("feature/x", "release: v1.2.3", "the title alone"), ("release/v1.2.3", "add a thing", "the branch alone"),
                                  ("feature/x", 'Revert "something"', "a revert title on an ordinary branch"), ("revert-1-x", "undo it", "a revert branch with an ordinary title"),
@@ -177,12 +187,14 @@ class Policy(WrapperBase):
             with self.subTest(why, head=head, title=title):
                 self.refused(self.run_gh("pr", "create", "--head", head, "--title", title, "--body", "no link"), "not linked to an issue")
 
+    @pruned
     def test_an_exempt_form_with_no_head_or_no_title_is_refused(self):
         self.refused(self.run_gh("pr", "create", "--title", "release: v1.2.3", "--body", "no link"), "not linked to an issue")
         self.refused(self.run_gh("pr", "create", "--head", "release/v1.2.3", "--body", "no link"), "not linked to an issue")
 
     # ---- squash only --------------------------------------------------------------------------------------------------------------------------------
 
+    @pruned
     def test_a_merge_commit_or_a_rebase_merge_is_refused_in_every_spelling(self):
         for flag, word in (("--merge", "--merge"), ("-m", "--merge"), ("--rebase", "--rebase"), ("-r", "--rebase")):
             with self.subTest(flag):
@@ -219,6 +231,7 @@ class Policy(WrapperBase):
                 self.refused(self.run_gh("pr", "create", "--title", "t", "--body-file", path), "regular file")
                 self.refused(self.run_gh("issue", "create", "--title", "t", "--body-file", path, "--label", "bug"), "regular file")
 
+    @pruned
     def test_a_call_with_the_repository_flag_before_the_group_that_follows_the_rules_goes_through_and_reads_that_repository(self):
         env = {"FAKE_ISSUES": json.dumps(OPEN)}
         args = ["-R", "x/y", "pr", "create", "--title", "t", "--body", "Closes #5"]
@@ -227,6 +240,7 @@ class Policy(WrapperBase):
         for squash in (["--repo", "x/y", "pr", "merge", "5", "--squash"], ["--help=false", "pr", "merge", "5", "--squash"], ["-R", "x/y", "-R", "z/w", "pr", "merge", "5", "-s"]):
             self.passed(self.run_gh(*squash), *squash)
 
+    @pruned
     def test_only_a_true_help_value_skips_the_rules(self):
         for flag in ("--help=false", "-h=false", "--help=0", "--help=false", "--help=nonsense"):
             with self.subTest(flag):
@@ -252,6 +266,7 @@ class Policy(WrapperBase):
         self.reset()
         return subprocess.run(["sh", script, *flags], cwd=str(self.other_cwd), capture_output=True, text=True, env=self.env(env), timeout=60)
 
+    @pruned
     def test_no_caller_may_merge_with_a_merge_commit_or_a_rebase_the_coordinators_merge_script_included(self):
         named = self.merge_script("export GH_CALLER=merge-pr")      # what the coordinator's merge script sets, run as a script of that name
         for flag in ("--merge", "--rebase"):
@@ -283,6 +298,7 @@ class Policy(WrapperBase):
                 self.refused(done, sentence)
                 self.assertIn("issue-open" if "no " in sentence else "gh label create", done.stderr)
 
+    @pruned
     def test_a_well_formed_issue_goes_through_and_other_labels_do_not_count(self):
         for tail in (["--label", "bug"], ["--label", "Flaky Test"], ["--label", "change", "--label", "help wanted"], ["-l", "docs,urgent"], ["--label=question"]):
             with self.subTest(tail):
@@ -325,6 +341,7 @@ class Policy(WrapperBase):
 
     # ---- a flag the wrapper cannot read -------------------------------------------------------------------------------------------------------------
 
+    @pruned
     def test_a_flag_that_is_not_in_the_table_is_refused_for_these_commands_only(self):
         self.refused(self.run_gh("pr", "merge", "5", "--squash", "--no-such-flag"), "not in the wrapper's table")
         done = self.run_gh("pr", "view", "5", "--no-such-flag")      # another command: left alone

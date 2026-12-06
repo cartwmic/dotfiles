@@ -1,0 +1,41 @@
+import time
+
+
+def wait_until(check, timeout=30):
+    deadline = time.monotonic() + timeout
+    # safety-deadline: fails loudly, the caller asserts the flag
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def raises_at_the_end(check, deadline):
+    while time.monotonic() < deadline:  # safety-deadline: raises when it runs out
+        if check():
+            return
+        time.sleep(0.05)
+    raise AssertionError("never")
+
+
+def asserts_inside(check, deadline):
+    while time.monotonic() < deadline:  # safety-deadline: asserts
+        assert time.monotonic() < deadline + 100
+        time.sleep(0.05)
+
+
+def quiet(check, deadline):
+    # safety-deadline: claims to fail loudly but does not
+    while time.monotonic() < deadline:  # EXPECT: quiet-deadline
+        if check():
+            return True
+        time.sleep(0.05)
+    return True
+
+
+def marker_without_a_reason(check, deadline):
+    # safety-deadline:
+    while time.monotonic() < deadline:  # EXPECT: deadline-wait
+        raise AssertionError("loud, but the marker gives no reason")
+        time.sleep(0.05)

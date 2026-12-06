@@ -292,13 +292,23 @@ else
 fi
 cmd_pid=""
 watchdog_pid=""
+# End the watchdog subshell and its sleep with signals that cannot be lost. A SIGTERM that reaches a just-forked subshell before it has
+# cleared the traps it inherited is dropped (dash notes the signal, then clears the trap that would have run it), so a subshell
+# stopped with SIGTERM could live on for the whole bound, holding the caller's stdout and stderr (dash's saved copies of them), and
+# the `wait` below would wait that long too. STOP first: the subshell then cannot run its `kill -9` when its sleep dies. Then kill
+# the sleep (the subshell's only child), then the subshell.
+stop_watchdog() {
+	kill -STOP "$1" 2>/dev/null || return 0
+	pkill -9 -P "$1" 2>/dev/null || true
+	kill -9 "$1" 2>/dev/null || true
+}
 run_bounded() {
 	"$@" &
 	cmd_pid=$!
 	( sleep "$op_timeout_seconds"; kill -9 "$cmd_pid" 2>/dev/null ) >/dev/null 2>&1 &
 	watchdog_pid=$!
 	cmd_rc=0; wait "$cmd_pid" || cmd_rc=$?
-	kill "$watchdog_pid" 2>/dev/null || true
+	stop_watchdog "$watchdog_pid"
 	wait "$watchdog_pid" 2>/dev/null || true
 	return "$cmd_rc"
 }
@@ -324,7 +334,7 @@ on_caller_kill() {
 	[ -n "$cmd_pid" ] || { [ "$cur_bang" != "$bang_before" ] && cmd_pid=$cur_bang; } || true
 	[ -n "$watchdog_pid" ] || { [ -n "$cmd_pid" ] && [ "$cur_bang" != "$cmd_pid" ] && watchdog_pid=$cur_bang; } || true
 	[ -n "$cmd_pid" ] && kill -9 "$cmd_pid" 2>/dev/null || true
-	[ -n "$watchdog_pid" ] && kill "$watchdog_pid" 2>/dev/null || true
+	[ -z "$watchdog_pid" ] || stop_watchdog "$watchdog_pid"
 	rm -f "$op_out" "$op_err"
 	record_event op-failed "$ref" "$(printf '"reason":"caller-killed","op_exit":null,"op_seconds":%s' "$(($(date +%s) - op_started))")"
 	exit 143

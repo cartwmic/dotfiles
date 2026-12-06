@@ -115,6 +115,43 @@ class SourceTreeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 127)
         self.assertIn("no chezmoi on PATH", r.stderr)
 
+    def _go_settings_seen_by(self, extra_env, found_on_path=False):
+        """The Go settings a chezmoi started through the offline wrapper sees: the wrapper runs a stand-in that prints them. `found_on_path` takes the branch with no CI_OFFLINE_REAL_CHEZMOI."""
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / ("bin/chezmoi" if found_on_path else "real-chezmoi")
+            stub.parent.mkdir(exist_ok=True)
+            stub.write_text('#!/bin/sh\necho "GOGC=${GOGC-unset} GOMEMLIMIT=${GOMEMLIMIT-unset} GOMAXPROCS=${GOMAXPROCS-unset}"\n')
+            stub.chmod(0o755)
+            env = {"PATH": "%s:%s" % (OFFLINE, stub.parent) if found_on_path else str(OFFLINE), "HOME": tmp, **extra_env}
+            if not found_on_path:
+                env["CI_OFFLINE_REAL_CHEZMOI"] = str(stub)
+            r = subprocess.run([str(OFFLINE / "chezmoi"), "--version"], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_the_offline_chezmoi_starts_chezmoi_with_the_collector_off_a_memory_cap_and_one_thread(self):
+        """Each of the run's ~2,400 chezmoi starts is a short process: the wrapper turns the collector off (GOGC=off) and runs it on one thread, with a memory cap as a net."""
+        self.assertEqual(self._go_settings_seen_by({}), "GOGC=off GOMEMLIMIT=256MiB GOMAXPROCS=1")
+        self.assertEqual(self._go_settings_seen_by({}, found_on_path=True), "GOGC=off GOMEMLIMIT=256MiB GOMAXPROCS=1")
+
+    def test_a_caller_that_sets_a_go_setting_for_itself_keeps_it(self):
+        mine = {"GOGC": "100", "GOMEMLIMIT": "1GiB", "GOMAXPROCS": "4"}
+        self.assertEqual(self._go_settings_seen_by(mine), "GOGC=100 GOMEMLIMIT=1GiB GOMAXPROCS=4")
+        self.assertEqual(self._go_settings_seen_by(mine, found_on_path=True), "GOGC=100 GOMEMLIMIT=1GiB GOMAXPROCS=4")
+
+    def test_the_go_settings_do_not_change_what_a_real_chezmoi_renders(self):
+        real = shutil.which("chezmoi", path=os.environ["PATH"].replace(str(OFFLINE) + ":", ""))
+        text = '{{ .chezmoi.os }} {{ add 1 2 }} {{ "a,b" | splitList "," | join "-" }} {{ .chezmoi.arch }}'
+        outs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            for go in ({}, {"GOGC": "100", "GOMEMLIMIT": "9223372036854775807B", "GOMAXPROCS": str(os.cpu_count())}):
+                r = subprocess.run([str(OFFLINE / "chezmoi"), "execute-template", text], capture_output=True, text=True,
+                                   env={"PATH": str(OFFLINE), "HOME": tmp, "CI_OFFLINE_REAL_CHEZMOI": real, **go})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                outs.append(r.stdout)
+        self.assertEqual(outs[0], outs[1])
+        self.assertIn(" 3 a-b ", outs[0])
+
     def test_an_include_pattern_of_an_unknown_shape_is_refused_by_name(self):
         with self.assertRaisesRegex(AssertionError, "cannot build an archive"):
             source_tree._stand_in_archive("skills/**")
@@ -142,7 +179,8 @@ class SourceTreeTest(unittest.TestCase):
         self.assertNotEqual(direct.returncode, 0)
         self.assertIn("a test must not reach 1Password", direct.stderr)
         # Without a token the shim refuses (exit 69) before it runs any op, so give it one: only then does it go on to the first op on PATH.
-        shim_call = '{{ output "sh" (joinPath .chezmoi.sourceDir ".chezmoitemplates" "op-shim-service-account") "read" "op://v/i/f" }}'
+        shim_rel = ".texts" if (source_tree.REPO / ".texts/op-shim-service-account").exists() else ".chezmoitemplates"
+        shim_call = '{{ output "sh" (joinPath .chezmoi.sourceDir "%s" "op-shim-service-account") "read" "op://v/i/f" }}' % shim_rel
         with unittest.mock.patch.dict(os.environ, {"OP_SERVICE_ACCOUNT_TOKEN": "dummy-token-for-the-fake-op"}):
             shim = scratch.run("execute-template", shim_call, text=True)
         self.assertNotEqual(shim.returncode, 0)
@@ -154,6 +192,89 @@ class SourceTreeTest(unittest.TestCase):
             env = source_tree.chezmoi_env("/h")
         self.assertNotIn("NO_PROXY", env)
         self.assertEqual((env["HOME"], env["HTTPS_PROXY"], env["KEEP_ME"]), ("/h", "http://127.0.0.1:1", "1"))
+
+
+def tree_of(root):
+    """Every path under `root` with what it holds: a link's target, a file's bytes (a large file's size and time), or None for a folder."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            p = Path(dirpath) / name
+            rel = str(p.relative_to(root))
+            if p.is_symlink():
+                out[rel] = ("link", os.readlink(p))
+            elif p.is_dir():
+                out[rel] = None
+            else:   # a file's bytes, or for a large one (the copy is mostly a few of them) its size and time, which a link or copy2 keeps
+                st = p.stat()
+                out[rel] = ("file", p.read_bytes()) if st.st_size <= 65536 else ("big file", st.st_size, st.st_mtime_ns)
+    return out
+
+
+SNIPPET = ("import sys; sys.path.insert(0, %r); import source_tree, source_slice; "
+           "print(source_tree.source()); print(source_slice.source_for('{{ .profile }}')); print(source_tree.externals_file())" % str(Path(__file__).resolve().parent))
+
+
+def paths_in_a_new_process(**env):
+    r = subprocess.run([sys.executable, "-c", SNIPPET], capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if k != source_tree.SHARED_ENV}, **env})
+    assert r.returncode == 0, r.stderr
+    return [Path(line) for line in r.stdout.split("\n") if line]
+
+
+class SharedSourceTest(unittest.TestCase):
+    """DOTFILES_TEST_SOURCE_DIR (scripts/ci-linux.sh sets it): every process of a run reads one copy, one set of stand-in archives and one slice per set of files."""
+
+    def test_two_processes_share_one_copy_one_slice_and_one_externals_file_in_the_folder_and_it_holds_what_a_fresh_build_holds(self):
+        with tempfile.TemporaryDirectory() as shared, tempfile.TemporaryDirectory() as fresh:
+            first = paths_in_a_new_process(**{source_tree.SHARED_ENV: shared})
+            second = paths_in_a_new_process(**{source_tree.SHARED_ENV: shared})
+            self.assertEqual(first, second)
+            copy, slice_, externals = first
+            self.assertEqual((copy, slice_.parent, externals), (Path(shared) / "source", Path(shared), Path(shared) / "externals" / "externals.toml"))
+            self.assertEqual(sorted(p.name for p in Path(shared).iterdir() if not p.name.endswith(".lock")), sorted(["externals", "source", slice_.name]), "no half-built folder is left")
+            # The same bytes as a build of its own: the tracked tree (as the working copy holds it) with the stand-in externals file in place of the real one.
+            own = Path(fresh) / "source"
+            source_tree._make_source(own, externals)
+            self.assertEqual(tree_of(copy), tree_of(own))
+            with unittest.mock.patch.object(source_tree, "_externals", externals):   # the archives it names are the shared ones
+                self.assertEqual(tree_of(slice_), tree_of(slice_of_its_own(Path(fresh) / "slice")))
+            self.assertEqual((copy / source_tree.EXTERNALS).read_text(), externals.read_text())
+
+    def test_processes_that_start_together_build_each_folder_once_and_all_get_the_same_paths(self):
+        with tempfile.TemporaryDirectory() as shared:
+            env = {**{k: v for k, v in os.environ.items()}, source_tree.SHARED_ENV: shared}
+            procs = [subprocess.Popen([sys.executable, "-c", SNIPPET], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) for _ in range(4)]
+            outs = [p.communicate(timeout=120) for p in procs]
+            self.assertEqual([p.returncode for p in procs], [0] * 4, [o[1] for o in outs])
+            self.assertEqual(len({o[0] for o in outs}), 1, "one answer")
+            self.assertEqual(sorted(p.name for p in Path(shared).glob("*.part*")), [])
+
+    def test_without_the_folder_each_process_builds_its_own_and_removes_it_when_it_ends(self):
+        first, second = paths_in_a_new_process(), paths_in_a_new_process()
+        self.assertNotEqual(first[0], second[0])
+        self.assertFalse(first[0].exists() or second[0].exists())
+
+    def test_a_process_that_finds_the_folder_in_the_environment_leaves_it_in_place_when_it_ends(self):
+        with tempfile.TemporaryDirectory() as shared:
+            copy = paths_in_a_new_process(**{source_tree.SHARED_ENV: shared})[0]
+            self.assertTrue(copy.is_dir())
+
+    def test_ci_linux_makes_the_folder_before_the_first_suite_and_removes_it_on_both_exits(self):
+        text = (source_tree.REPO / "scripts/ci-linux.sh").read_text()
+        self.assertLess(text.index("DOTFILES_TEST_SOURCE_DIR=$(mktemp -d"), text.index("python3 scripts/ci-par.py"))
+        self.assertIn("export DOTFILES_TEST_SOURCE_DIR", text)
+        traps = [line for line in text.splitlines() if line.startswith(("trap ", "  trap "))]
+        self.assertGreaterEqual(len(traps), 1)
+        for line in traps:   # the second trap replaces the first, so each must name the folder
+            self.assertIn('"$DOTFILES_TEST_SOURCE_DIR"', line)
+
+
+def slice_of_its_own(out):
+    """A slice built the old way, in `out`, for the same text as SNIPPET."""
+    import source_slice
+    out.mkdir()
+    source_slice._fill(out, source_slice.closure("{{ .profile }}"))
+    return out
 
 
 if __name__ == "__main__":

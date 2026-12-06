@@ -27,7 +27,7 @@ With --open-prs, when the pins are behind the host, it opens one PR per repo tha
 --dry-run prints each diff and PR body and pushes and opens nothing. Each PR is made in a fresh worktree of origin/main, so a dirty checkout is not touched. The PR description says what changes, why, how it was checked and the risk. The design-principles table
 and the Decisions line go in each PR's agent record (`pr-record path REPO#N`, the budget-steward PR included), which the merge checks read; a dry run prints the record too.
 
-With --notify, drift (and a source that cannot be read) is also posted once a day to the coordinator inbox (source t3-pin-drift), so the coordinator sees it.
+With --notify, drift (and a source that cannot be read) is also posted once a day to the coordinator inbox (source t3-pin-drift) when COORDINATOR_STATE_DIR or --coordinator-state names its folder; with none it says nothing was posted (no default folder).
 Every run appends one JSON line to $XDG_STATE_HOME/t3-pin-check/log.jsonl (default ~/.local/state).
 
 Needs git, t3 and, for --open-prs, an authenticated gh and a git credential for the Gitea host. Python 3 standard library.
@@ -458,6 +458,8 @@ def open_prs(args, host, pins, report, log):
 
 def notify_inbox(state_dir, text, signature):
     """One line on the coordinator's inbox socket: the same protocol `coordinator schedules check` posts on. A repeat on the same UTC day is dropped by the key."""
+    if not state_dir:  # no inbox named: this script reads no coordinator folder of its own
+        return "not posted: no coordinator inbox is named (set COORDINATOR_STATE_DIR or --coordinator-state)"
     path = Path(state_dir) / "inbox.sock"
     event = {"source": "t3-pin-drift", "external_key": "t3-pin-drift:%s:%s" % (hashlib.sha256(signature.encode()).hexdigest()[:12],
                                                                               datetime.now(timezone.utc).strftime("%Y-%m-%d")),
@@ -492,7 +494,7 @@ def main(argv=None):
     parser.add_argument("--dotfiles-source", default=os.environ.get("CHEZMOI_SOURCE_DIR") or str(home / ".local/share/chezmoi"))
     parser.add_argument("--steward-repo", default=os.environ.get("T3_PIN_CHECK_STEWARD_REPO") or str(home / "git/budget-steward"))
     parser.add_argument("--release-base", default=os.environ.get("T3_PIN_CHECK_RELEASE_BASE") or RELEASE_BASE)
-    parser.add_argument("--coordinator-state", default=os.environ.get("COORDINATOR_STATE_DIR") or str(home / ".local/share/coordinator"))
+    parser.add_argument("--coordinator-state", default=os.environ.get("COORDINATOR_STATE_DIR") or None, help="the folder holding inbox.sock; with none, --notify says it posted nothing")
     args = parser.parse_args(argv)
     log = make_log()
     try:

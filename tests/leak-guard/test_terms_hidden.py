@@ -7,6 +7,10 @@ import unittest
 
 from test_gh_wrapper import WrapperBase
 from test_leak_guard import Base, ZERO
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 PLANTED = "zxq-planted-term"
 
@@ -23,15 +27,18 @@ class TermsHidden(Base):
         log = self.home / ".local" / "state" / "leak-guard" / "log.jsonl"
         self.assertNotIn(PLANTED, log.read_text())
 
+    @pruned
     def test_pre_commit(self):
         self.stage("notes.txt", "a line with %s in it\n" % PLANTED)
         self.assertHidden(self.guard("pre-commit"))
 
+    @pruned
     def test_commit_msg(self):
         msg = self.tmp / "MSG"
         msg.write_text("subject\n\nbody with %s\n" % PLANTED)
         self.assertHidden(self.guard("commit-msg", str(msg)))
 
+    @pruned
     def test_pre_push(self):
         remote = self.tmp / "remote.git"
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
@@ -44,11 +51,13 @@ class TermsHidden(Base):
         done = self.guard("pre-push", "origin", str(remote), stdin="refs/heads/feature %s refs/heads/feature %s\n" % (tip, ZERO))
         self.assertHidden(done)
 
+    @pruned
     def test_text(self):
         path = self.tmp / "body.txt"
         path.write_text("a line with %s in it\n" % PLANTED)
         self.assertHidden(self.guard("text", str(path)))
 
+    @pruned
     def test_a_term_in_a_file_name_is_hidden_too_and_a_bad_regex_is_named_by_number(self):
         self.stage("%s.txt" % "x", "fine\n")
         (self.home / ".config" / "leak-guard" / "terms").write_text("harmless-term\n%s(unclosed\n" % PLANTED)
@@ -57,6 +66,7 @@ class TermsHidden(Base):
         self.assertIn("term 2 of the terms file", done.stderr)
         self.assertNotIn(PLANTED, done.stdout + done.stderr)
 
+    @pruned
     def test_the_term_number_counts_terms_not_blank_or_comment_lines(self):
         (self.home / ".config" / "leak-guard" / "terms").write_text("# one\n\nharmless-term\n  # two\n\n%s\n" % PLANTED)
         self.stage("notes.txt", "%s\n" % PLANTED)
@@ -65,6 +75,7 @@ class TermsHidden(Base):
 
 
 class TermsHiddenInTheWrapper(WrapperBase):
+    @pruned
     def test_the_wrappers_block_output_and_both_logs_name_the_term_by_number_only(self):
         (self.home / ".config" / "leak-guard" / "terms").write_text("# invented\nharmless-term\n%s\n" % PLANTED)
         done = self.gh("pr", "comment", "5", "--body", "a line with %s in it" % PLANTED)

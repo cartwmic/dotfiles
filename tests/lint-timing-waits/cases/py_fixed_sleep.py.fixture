@@ -1,0 +1,40 @@
+import asyncio
+import threading
+import time
+from time import sleep
+
+
+def waits_for_a_while():
+    time.sleep(1)  # EXPECT: fixed-sleep
+    sleep(2)  # EXPECT: fixed-sleep
+    threading.Timer(5, print).start()  # EXPECT: fixed-sleep
+
+
+async def waits_async():
+    await asyncio.sleep(0.5)  # EXPECT: fixed-sleep
+
+
+def fake_tool(n, args):
+    # a fake tool that sleeps for the number of seconds a test passes it
+    if n == "slow":
+        time.sleep(float(args.get("seconds", 1)))  # EXPECT: fixed-sleep
+
+
+def shell_in_strings():
+    run(["sh", "-c", "echo started; sleep 1"])  # EXPECT: fixed-sleep
+    run(["sh", "-c", "sleep 5"])  # EXPECT: fixed-sleep
+    run(["python3", "-c", "import time; time.sleep(300)"])  # EXPECT: fixed-sleep
+    run(["node", "-e", "setTimeout(() => {}, 100)"])  # EXPECT: fixed-sleep
+
+
+def sleeps_in_loops_that_wait_on_nothing(items):
+    while True:
+        time.sleep(60)  # EXPECT: fixed-sleep
+    for item in items:
+        time.sleep(0.1)  # EXPECT: fixed-sleep
+
+
+def pings():
+    while True:
+        send("ping")
+        time.sleep(ping_every)  # EXPECT: fixed-sleep

@@ -18,7 +18,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from test_leak_guard import FAKE_CHECKER, FAKE_CLAUDE
+import gh_inproc
+from test_leak_guard import FAKE_CHECKER, FAKE_CLAUDE, FAKE_CLAUDE_PROCESS
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 WRAPPER = ROOT / "scripts/gh-wrapper"
@@ -28,8 +33,11 @@ GUARDED = "fooco-dev/guarded"
 PLANTED = "an invented sentence naming fooco here"
 CLEAN = "an invented sentence about gardens"
 
-FAKE_GH = '''#!%s
-import json, os, signal, sys
+# The fake real gh. FAKE_GH does nothing a process does differently from a call in the test process (no pid, signal or sleep), so the in-process
+# wrapper (gh_inproc.py) can run it in process after its first real start. FAKE_GH_PROCESS adds FAKE_GH_SLEEP (write gh.pid, then sleep) and
+# FAKE_GH_SIGNAL (kill itself): a test that uses them installs it with WrapperBase.use_process_fake(). FAKE_GH refuses those variables.
+_FAKE_GH_HEAD = '''#!%s
+import json, os, sys
 if sys.argv[1:3] == ["alias", "list"]:
     print(os.environ.get("FAKE_ALIASES", "co: pr checkout"))
     sys.exit(int(os.environ.get("FAKE_ALIASES_EXIT", "0")))
@@ -37,17 +45,22 @@ d = os.environ["FAKE"]
 stdin = sys.stdin.read() if os.environ.get("FAKE_GH_STDIN") else ""
 with open(os.path.join(d, "gh-calls.jsonl"), "a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "stdin": stdin, "prompt_disabled": os.environ.get("GH_PROMPT_DISABLED")}) + "\\n")
-if os.environ.get("FAKE_GH_SLEEP"):
+'''
+_FAKE_GH_TAIL = '''sys.stdout.write("real gh out\\n")
+sys.stderr.write("real gh err\\n")
+sys.exit(int(os.environ.get("FAKE_GH_EXIT", "0")))
+'''
+FAKE_GH = (_FAKE_GH_HEAD + '''if os.environ.get("FAKE_GH_SLEEP") or os.environ.get("FAKE_GH_SIGNAL"):
+    sys.exit("fake gh: FAKE_GH_SLEEP and FAKE_GH_SIGNAL need the process fake (WrapperBase.use_process_fake)")
+''' + _FAKE_GH_TAIL) % sys.executable
+FAKE_GH_PROCESS = (_FAKE_GH_HEAD + '''if os.environ.get("FAKE_GH_SLEEP"):
     with open(os.path.join(d, "gh.pid"), "w") as f:
         f.write(str(os.getpid()))
     import time
     time.sleep(float(os.environ["FAKE_GH_SLEEP"]))
 if os.environ.get("FAKE_GH_SIGNAL"):
     os.kill(os.getpid(), int(os.environ["FAKE_GH_SIGNAL"]))
-sys.stdout.write("real gh out\\n")
-sys.stderr.write("real gh err\\n")
-sys.exit(int(os.environ.get("FAKE_GH_EXIT", "0")))
-''' % sys.executable
+''' + _FAKE_GH_TAIL) % sys.executable
 
 
 def lib_copy(dest):
@@ -130,6 +143,11 @@ class WrapperBase(unittest.TestCase):
         shutil.rmtree(self.fake)
         self.fake.mkdir()
 
+    def use_process_fake(self, process=True):
+        """The fake real gh that can sleep and kill itself (FAKE_GH_SLEEP, FAKE_GH_SIGNAL), or with process=False the plain one setUp installs."""
+        (self.realbin / "gh").write_text(FAKE_GH_PROCESS if process else FAKE_GH)
+        (self.realbin / "gh").chmod(0o755)
+
     def env(self, extra=None):
         e = {k: v for k, v in os.environ.items() if k not in ("GH_REPO", "GH_HOST", "LEAK_GUARD_SKIP", "XDG_STATE_HOME", "FAKE_CLAUDE")}
         e.update(HOME=str(self.home), FAKE=str(self.fake), LEAK_GUARD_BIN=str(self.tmp / "leak-guard"), FAKE_GH_STDIN="1",
@@ -138,8 +156,7 @@ class WrapperBase(unittest.TestCase):
         return e
 
     def gh(self, *args, cwd=None, stdin="", env=None, timeout=60):
-        return subprocess.run([str(self.wbin / "gh"), *args], cwd=str(cwd or self.guarded_cwd), input=stdin, capture_output=True, text=True,
-                              env=self.env(env), timeout=timeout)
+        return gh_inproc.completed(self.wbin / "gh", args, self.env(env), cwd=cwd or self.guarded_cwd, stdin=stdin, timeout=timeout)
 
     def gh_tty(self, *args, cwd=None):
         """Run the wrapper with a pseudo-terminal as standard input, as a person's shell would."""
@@ -250,6 +267,7 @@ class FlagTables(unittest.TestCase):
 
 
 class WrapperRepo(WrapperBase):
+    @pruned
     def test_the_current_directorys_remote_decides_https_scp_and_ssh_forms(self):
         for n, url in enumerate(("https://github.com/Fooco-Dev/Guarded.git", "git@github.com:fooco-dev/guarded.git", "ssh://git@github.com/fooco-dev/guarded",
                                  "https://user@github.com/fooco-dev/guarded/")):
@@ -257,12 +275,14 @@ class WrapperRepo(WrapperBase):
                 cwd = self.repo("r%d" % n, url)
                 self.assertBlocked(self.gh("pr", "comment", "5", "--body", PLANTED, cwd=cwd), "term 1")
 
+    @pruned
     def test_an_unguarded_remote_or_no_repository_passes_straight_through_without_a_check(self):
         for cwd in (self.other_cwd, self.files):
             self.assertRan(self.gh("pr", "comment", "5", "--body", PLANTED, cwd=cwd), "pr", "comment", "5", "--body", PLANTED)
             self.reset()
         self.assertEqual(self.claude_calls(), 0)
 
+    @pruned
     def test_dash_R_and_repo_name_the_repository_from_any_directory(self):
         for flags in (["-R", GUARDED], ["--repo", GUARDED], ["--repo=" + GUARDED], ["-R" + GUARDED.upper()]):
             with self.subTest(flags):
@@ -273,6 +293,7 @@ class WrapperRepo(WrapperBase):
         self.assertRan(self.gh(*args, cwd=self.other_cwd), *args)                      # only unguarded targets: gh runs as typed, nothing checked
         self.assertEqual(self.claude_calls(), 0)
 
+    @pruned
     def test_a_github_url_argument_names_the_repository_from_any_directory(self):
         url = "https://github.com/%s/pull/5" % GUARDED
         self.assertBlocked(self.gh("pr", "comment", url, "--body", PLANTED, cwd=self.other_cwd), "term 1")
@@ -280,14 +301,17 @@ class WrapperRepo(WrapperBase):
         other = "https://github.com/someone/other/pull/5"
         self.assertRan(self.gh("pr", "comment", other, "--body", PLANTED, cwd=self.other_cwd), "pr", "comment", other, "--body", PLANTED)
 
+    @pruned
     def test_a_url_inside_the_body_text_does_not_name_the_repository(self):
         body = "see https://github.com/%s/pull/5 for details" % GUARDED
         self.assertRan(self.gh("pr", "comment", "5", "--body", body, cwd=self.other_cwd), "pr", "comment", "5", "--body", body)
         self.assertEqual(self.claude_calls(), 0)
 
+    @pruned
     def test_gh_repo_names_the_repository_from_any_directory(self):
         self.assertBlocked(self.gh("pr", "comment", "5", "--body", PLANTED, cwd=self.other_cwd, env={"GH_REPO": GUARDED}), "term 1")
 
+    @pruned
     def test_a_command_is_guarded_when_any_target_it_names_is_guarded_whichever_one_gh_prefers(self):
         # gh takes the repository from a URL and ignores -R, from -R before GH_REPO, from GH_REPO before the checkout; the wrapper checks the union.
         url = "https://github.com/%s/pull/3" % GUARDED
@@ -306,6 +330,7 @@ class WrapperRepo(WrapperBase):
                 self.reset()
                 self.assertBlocked(self.gh(*args, "-b", PLANTED, cwd=cwd, env=env), "term 1")
 
+    @pruned
     def test_a_guarded_remote_among_several_remotes_of_the_checkout_guards_the_command(self):
         cwd = self.repo("multi", "https://github.com/someone/first.git")
         for name, url in (("second", "https://github.com/someone/second.git"), ("fork", "git@github.com:%s.git" % GUARDED), ("fourth", "https://github.com/someone/fourth.git")):
@@ -315,6 +340,7 @@ class WrapperRepo(WrapperBase):
         self.reset()
         self.assertBlocked(self.gh("pr", "comment", "3", "-b", PLANTED, cwd=cwd), "term 1")          # the fetch URL alone is enough
 
+    @pruned
     def test_a_clean_command_with_only_unguarded_targets_passes_straight_through_untouched(self):
         other_url = "https://github.com/someone/other/pull/3"
         for args, env in ((["pr", "comment", "3", "-R", "someone/other", "-b", PLANTED], {}), (["pr", "comment", other_url, "-b", PLANTED], {}),
@@ -328,6 +354,7 @@ class WrapperRepo(WrapperBase):
                 self.assertIsNone(self.real_calls()[0]["prompt_disabled"])
         self.assertEqual(self.gh_log(), [])
 
+    @pruned
     def test_the_repos_file_may_name_another_host_and_a_foreign_host_with_the_same_name_is_not_guarded(self):
         (self.home / ".config" / "leak-guard" / "repos").write_text("git.example.test/team/proj\n")
         cwd = self.repo("ghe", "git@git.example.test:team/proj.git")
@@ -352,6 +379,7 @@ class WrapperTextTarget(WrapperBase):
     def guard_args(self):
         return json.loads((self.fake / "guard-args").read_text())
 
+    @pruned
     def test_a_text_command_aimed_at_one_guarded_repo_passes_it_as_repo(self):
         done = self.gh("pr", "comment", "5", "--body", CLEAN, env={"LEAK_GUARD_BIN": str(self.recording_guard())})
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -360,6 +388,7 @@ class WrapperTextTarget(WrapperBase):
         self.assertEqual(args[args.index("--repo") + 1], "github.com/%s" % GUARDED)
         self.assertIn("--result", args)
 
+    @pruned
     def test_a_repo_named_by_both_repo_and_the_checkout_is_one_target_and_is_passed_as_repo(self):
         for spelling in (GUARDED, GUARDED.upper(), "https://github.com/%s.git" % GUARDED):
             done = self.gh("pr", "comment", "5", "--body", CLEAN, "--repo", spelling, env={"LEAK_GUARD_BIN": str(self.recording_guard())})
@@ -368,6 +397,7 @@ class WrapperTextTarget(WrapperBase):
             self.assertIn("--repo", args, spelling)
             self.assertEqual(args[args.index("--repo") + 1], "github.com/%s" % GUARDED, spelling)
 
+    @pruned
     def test_a_command_aimed_at_two_guarded_repos_passes_no_repo(self):
         (self.home / ".config" / "leak-guard" / "repos").write_text("%s\nfooco-dev/second\n" % GUARDED)
         done = self.gh("pr", "comment", "5", "--body", CLEAN, "--repo", "fooco-dev/second", env={"LEAK_GUARD_BIN": str(self.recording_guard())})
@@ -394,6 +424,7 @@ class WrapperText(Decisions):
     def fill(self, args, text):
         return [a.replace("{}", text) for a in args]
 
+    @pruned
     def test_every_listed_command_gathers_its_text_under_the_part_that_carries_it(self):
         for args, label in self.CASES:
             with self.subTest(args):
@@ -401,11 +432,13 @@ class WrapperText(Decisions):
                 self.assertEqual(name, " ".join(args[:2]))
                 self.assertIn(PLANTED, texts[label])
 
+    @pruned
     def test_the_commands_for_a_guarded_repository_that_send_no_text_gather_none(self):
         for args in (("pr", "edit", "5", "--add-label", "bug"), ("pr", "merge", "5", "--squash"), ("issue", "close", "5")):
             with self.subTest(args):
                 self.assertEqual(self.decide(*args), (" ".join(args[:2]), {}))
 
+    @pruned
     def test_a_listed_command_blocks_a_term_names_the_part_the_line_and_the_term_number_and_runs_nothing(self):
         for args, label in self.CASES[::6]:
             with self.subTest(args):
@@ -415,6 +448,7 @@ class WrapperText(Decisions):
                 self.assertIn("LEAK_GUARD_SKIP", done.stderr)
                 self.assertNotIn(str(self.tmp), done.stderr)      # no temporary path in the message
 
+    @pruned
     def test_a_listed_command_runs_the_real_gh_with_the_same_arguments_on_a_clean_text(self):
         for args, label in self.CASES[::6]:
             with self.subTest(args):
@@ -422,6 +456,7 @@ class WrapperText(Decisions):
                 clean = self.fill(args, CLEAN)
                 self.assertRan(self.gh(*clean), *clean)
 
+    @pruned
     def test_a_term_in_any_one_of_title_and_body_blocks_and_both_are_sent_to_claude(self):
         done = self.gh("pr", "create", "--title", "first words", "--body", "second words")
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -431,15 +466,18 @@ class WrapperText(Decisions):
         self.assertIn("=== file: title", sent)
         self.assertIn("=== file: body", sent)
 
+    @pruned
     def test_a_claude_leak_verdict_blocks_the_real_gh(self):
         self.assertBlocked(self.gh("pr", "comment", "5", "--body", CLEAN, env={"FAKE_CLAUDE": "leak"}), "BLOCKED by Claude")
 
+    @pruned
     def test_the_real_ghs_exit_code_and_output_come_back(self):
         done = self.gh("pr", "comment", "5", "--body", CLEAN, env={"FAKE_GH_EXIT": "5"})
         self.assertEqual(done.returncode, 5)
         self.assertIn("real gh out", done.stdout)
         self.assertIn("real gh err", done.stderr)
 
+    @pruned
     def test_a_command_with_no_text_flag_runs_without_a_check(self):
         self.assertRan(self.gh("pr", "edit", "5", "--add-label", "bug"), "pr", "edit", "5", "--add-label", "bug")
         self.assertEqual(self.claude_calls(), 0)
@@ -504,6 +542,7 @@ class WrapperText(Decisions):
                         self.assertIn((text_long, "SECRET"), flags, (group, verb, prefix, text_args))
                         self.assertEqual(positionals, [], (group, verb, prefix, text_args))
 
+    @pruned
     def test_the_reviewers_examples_with_short_switches_before_a_text_flag(self):
         for args, label, want in ((("pr", "review", "3", "-r", "-b", "SECRET"), "body", "SECRET"), (("pr", "review", "3", "-a", "-b", "SECRET"), "body", "SECRET"),
                                   (("pr", "review", "3", "-c", "-b", "SECRET"), "body", "SECRET"), (("pr", "merge", "3", "-r", "--body", "SECRET"), "body", "SECRET"),
@@ -530,6 +569,7 @@ class WrapperText(Decisions):
         args = ["pr", "create", "--frobnicate", "-t", PLANTED]
         self.assertRan(self.gh(*args, cwd=self.other_cwd), *args)               # another repository: gh runs as typed
 
+    @pruned
     def test_the_short_form_of_a_composed_text_flag_is_refused_too(self):
         for args in (["pr", "create", "-f"], ["pr", "create", "-df"], ["pr", "create", "-t", "x", "-f"], ["pr", "create", "-e"], ["pr", "create", "-w"],
                      ["pr", "create", "-T", "t.md"], ["issue", "create", "-w"], ["pr", "comment", "5", "-e"], ["pr", "comment", "5", "-w"]):
@@ -550,15 +590,19 @@ class WrapperText(Decisions):
         self.assertEqual(self.decide("pr", "comment", url, "-R", "someone/other", "-b", "x", repo="someone/other")[0], "pr comment")     # a guarded URL beats -R in gh
         self.assertEqual(self.decide("pr", "comment", "https://github.com/someone/other/pull/3", "-R", GUARDED, "-b", "x", repo="someone/other")[0], "pr comment")
 
+    @pruned
     def test_a_gh_killed_by_a_signal_exits_as_a_shell_reports_it(self):
+        self.use_process_fake()
         done = self.gh("pr", "comment", "5", "--body-file", "-", stdin=CLEAN, env={"FAKE_GH_SIGNAL": "15"})      # stdin was read, so the wrapper runs gh as a child
         self.assertEqual(done.returncode, 143)
 
+    @pruned
     def test_a_cluster_of_switches_ending_in_a_value_flag_is_parsed_like_gh_does(self):
         self.assertBlocked(self.gh("pr", "create", "-dt", PLANTED), "title:1: term 1")
 
 
 class WrapperBodyFile(WrapperBase):
+    @pruned
     def test_body_file_and_dash_F_are_read_and_checked(self):
         bad, ok = self.file("bad.md", "line one\n%s\n" % PLANTED), self.file("ok.md", CLEAN + "\n")
         for flag in ("--body-file", "-F"):
@@ -568,14 +612,17 @@ class WrapperBodyFile(WrapperBase):
                 self.assertRan(self.gh("pr", "create", "--title", "t", flag, ok), "pr", "create", "--title", "t", flag, ok)
                 self.reset()
 
+    @pruned
     def test_notes_file_is_read_and_checked(self):
         self.assertBlocked(self.gh("release", "create", "v1", "--notes-file", self.file("n.md", PLANTED)), "notes:1: term 1")
 
+    @pruned
     def test_a_body_file_of_dash_reads_stdin_and_the_real_gh_gets_the_same_stdin(self):
         self.assertBlocked(self.gh("pr", "comment", "5", "--body-file", "-", stdin=PLANTED + "\n"), "body:1: term 1")
         done = self.gh("pr", "comment", "5", "--body-file", "-", stdin=CLEAN + "\n")
         self.assertRan(done, "pr", "comment", "5", "--body-file", "-", stdin=CLEAN + "\n")
 
+    @pruned
     def test_an_unreadable_file_blocks(self):
         self.assertBlocked(self.gh("pr", "comment", "5", "--body-file", str(self.files / "nope.md")), "cannot read")
         self.assertEqual(self.claude_calls(), 0)
@@ -587,6 +634,7 @@ class WrapperBodyFile(WrapperBase):
         done = self.gh_tty("pr", "review", "5", "--approve")
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    @pruned
     def test_stdin_is_untouched_for_an_unguarded_repository_even_with_a_body_file_of_dash(self):
         done = self.gh("pr", "comment", "5", "-R", "someone/other", "--body-file", "-", stdin="from stdin\n")
         self.assertRan(done, "pr", "comment", "5", "-R", "someone/other", "--body-file", "-", stdin="from stdin\n")
@@ -595,6 +643,7 @@ class WrapperBodyFile(WrapperBase):
 class WrapperApi(Decisions):
     EP = "repos/%s/issues/1/comments" % GUARDED
 
+    @pruned
     def test_a_field_with_no_dash_X_is_a_write_and_the_endpoint_names_the_repository_from_any_directory(self):
         self.assertBlocked(self.gh("api", self.EP, "-f", "body=" + PLANTED, cwd=self.other_cwd), "field 1:1: term 1")
         clean = ["api", self.EP, "-f", "body=" + CLEAN]
@@ -612,6 +661,7 @@ class WrapperApi(Decisions):
                     self.assertEqual(name, "api")
                     self.assertIn(PLANTED, " ".join(texts.values()))
 
+    @pruned
     def test_input_files_and_stdin_are_checked_end_to_end(self):
         self.assertBlocked(self.gh("api", self.EP, "-F", "body=@-", stdin=PLANTED, cwd=self.other_cwd), "term 1")
         self.assertBlocked(self.gh("api", self.EP, "--input", self.file("in.json", json.dumps({"body": PLANTED})), cwd=self.other_cwd), "input:1: term 1")
@@ -620,11 +670,13 @@ class WrapperApi(Decisions):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.real_calls()[-1]["stdin"], json.dumps({"body": CLEAN}))
 
+    @pruned
     def test_placeholders_name_the_repository_from_the_current_directory(self):
         self.assertBlocked(self.gh("api", "repos/{owner}/{repo}/issues/1/comments", "-f", "body=" + PLANTED, cwd=self.guarded_cwd), "term 1")
         args = ["api", "repos/{owner}/{repo}/issues/1/comments", "-f", "body=" + PLANTED]
         self.assertRan(self.gh(*args, cwd=self.other_cwd), *args)
 
+    @pruned
     def test_reads_other_repositories_and_non_repository_endpoints_pass_straight_through(self):
         for args in (["api", self.EP], ["api", self.EP, "-X", "GET", "-f", "q=" + PLANTED], ["api", self.EP, "--method", "HEAD"],
                      ["api", "repos/someone/other/issues/1/comments", "-f", "body=" + PLANTED], ["api", "user/starred/x/y", "-X", "PUT"],
@@ -660,6 +712,7 @@ class WrapperApi(Decisions):
             name, texts, _targets = self.W.decide(["api", "--hostname", "ghe.example.test", "repos/team/proj/issues", "-f", "body=x"], {("ghe.example.test", "team/proj")})
         self.assertEqual(name, "api")
 
+    @pruned
     def test_field_keys_are_checked_as_text_and_a_hit_names_the_field_by_position_not_by_its_key(self):
         done = self.gh("api", self.EP, "-f", "body=" + CLEAN, "-f", "fooco-key=1", cwd=self.other_cwd)
         self.assertBlocked(done, "field 2 key:1: term 1")
@@ -667,6 +720,7 @@ class WrapperApi(Decisions):
         name, texts = self.decide("api", self.EP, "-f", "body=x", "-F", "k=@" + self.file("v.txt", "vv"))
         self.assertEqual(texts, {"field 1": "x", "field 1 key": "body", "field 2": "vv", "field 2 key": "k"})
 
+    @pruned
     def test_a_write_to_the_repository_with_no_text_passes_and_is_logged_without_a_check(self):
         args = ["api", "repos/%s/issues/1/comments/5" % GUARDED, "-X", "DELETE"]
         self.assertRan(self.gh(*args, cwd=self.other_cwd), *args)
@@ -678,6 +732,7 @@ class WrapperGraphql(Decisions):
     MUT = 'mutation { addComment(input: {subjectId: "X", body: "%s"}) { clientMutationId } }'
     MUTV = "mutation($b: String!) { addComment(input: {subjectId: \"X\", body: $b}) { clientMutationId } }"
 
+    @pruned
     def test_a_mutation_is_checked_for_every_directory_and_repository(self):
         for cwd in (self.other_cwd, self.files):
             with self.subTest(cwd):
@@ -686,6 +741,7 @@ class WrapperGraphql(Decisions):
         clean = ["api", "graphql", "-f", "query=" + self.MUT % CLEAN]
         self.assertRan(self.gh(*clean, cwd=self.other_cwd), *clean)
 
+    @pruned
     def test_the_variables_are_checked_too(self):
         self.assertBlocked(self.gh("api", "graphql", "-f", "query=" + self.MUTV, "-F", "b=" + PLANTED, cwd=self.other_cwd), "field 2:1: term 1")
         name, texts = self.decide("api", "graphql", "-F", "query=@" + self.file("q.graphql", self.MUTV), "-f", "b=" + PLANTED)
@@ -693,6 +749,7 @@ class WrapperGraphql(Decisions):
         name, texts = self.decide("api", "graphql", "-F", "query=@" + self.file("q2.graphql", self.MUT % PLANTED))
         self.assertIn(PLANTED, texts["field 1"])
 
+    @pruned
     def test_json_input_on_stdin_or_in_a_file_is_parsed_and_its_query_and_variables_are_checked(self):
         body = json.dumps({"query": self.MUTV, "variables": {"b": PLANTED}})
         self.assertBlocked(self.gh("api", "graphql", "--input", "-", stdin=body, cwd=self.other_cwd), "term 1")
@@ -712,15 +769,18 @@ class WrapperGraphql(Decisions):
         self.assertRan(done, "api", "graphql", "--input", "-", stdin=body)
         self.assertEqual(self.claude_calls(), 0)
 
+    @pruned
     def test_a_full_graphql_url_is_the_graphql_endpoint(self):
         for ep in ("https://api.github.com/graphql", "/graphql", "api/graphql"):
             name, texts = self.decide("api", ep, "-f", "query=" + self.MUT % PLANTED)
             self.assertEqual(name, "api graphql", ep)
 
+    @pruned
     def test_the_skip_override_keeps_the_stdin_the_wrapper_read(self):
         done = self.gh("api", "graphql", "--input", "-", stdin="not json", env={"LEAK_GUARD_SKIP": "ask 1: t"})
         self.assertRan(done, "api", "graphql", "--input", "-", stdin="not json")
 
+    @pruned
     def test_the_word_mutation_in_a_comment_is_not_a_mutation(self):
         args = ["api", "graphql", "-f", "query=# a mutation would go here\nquery { viewer { login } }"]
         self.assertRan(self.gh(*args), *args)
@@ -732,6 +792,7 @@ class WrapperGraphql(Decisions):
 
 
 class WrapperUnrecognised(Decisions):
+    @pruned
     def test_a_write_command_it_does_not_recognise_blocks_and_names_the_command(self):
         for args, named in ((["repo", "edit", "--description", "x"], "gh repo edit"), (["label", "create", "bug"], "gh label create"),
                             (["workflow", "run", "ci.yml"], "gh workflow run"), (["secret", "set", "X"], "gh secret set"), (["pr", "frobnicate"], "gh pr frobnicate"),
@@ -786,6 +847,7 @@ class WrapperUnrecognised(Decisions):
                     self.assertIn("alias", self.refused("whatever", repo=GUARDED))                       # aimed at a guarded repository: refused
                     self.assertEqual(self.decide("whatever", repo="someone/other"), ("", None))          # not aimed at one: an extension still runs
 
+    @pruned
     def test_a_write_alias_with_only_flags_is_blocked_end_to_end_and_a_bare_group_passes(self):
         done = self.gh("prc", "--draft", env={"FAKE_ALIASES": "prc: pr create --fill"})
         self.assertBlocked(done, "--fill")
@@ -796,6 +858,7 @@ class WrapperUnrecognised(Decisions):
         self.reset()
         self.assertRan(self.gh("some-extension", "run", cwd=self.other_cwd), "some-extension", "run")
 
+    @pruned
     def test_an_unrecognised_command_for_an_unguarded_repository_passes(self):
         for args in (["label", "create", "bug"], ["repo", "edit", "someone/other", "--description", "x"], ["some-extension"]):
             with self.subTest(args):
@@ -822,6 +885,7 @@ class WrapperUnrecognised(Decisions):
         self.assertBlocked(self.gh("-b", "S", "pr", "comment", "3"), "Put the command group first")                # guarded checkout, nothing else names it
         self.assertEqual([r["command"] for r in self.gh_log()], ["unrecognised", "unrecognised"])
 
+    @pruned
     def test_a_flags_first_command_with_only_unguarded_targets_passes_straight_through_untouched(self):
         for args in (["-R", "someone/other", "pr", "comment", "3", "-b", PLANTED], ["--repo=someone/other", "pr", "create", "-t", PLANTED],
                      ["-b", PLANTED, "pr", "comment", "https://github.com/someone/other/pull/3"], ["-X", "POST", "api", "repos/someone/other/issues/1/comments", "-f", "body=" + PLANTED]):
@@ -833,6 +897,7 @@ class WrapperUnrecognised(Decisions):
                 self.assertIsNone(self.real_calls()[0]["prompt_disabled"])
                 self.assertEqual(self.claude_calls(), 0)
 
+    @pruned
     def test_a_lone_version_or_help_flag_passes_and_so_does_a_flags_first_line_when_help_is_all_there_is(self):
         for args in (["--version"], ["-h"], ["--help"]):
             with self.subTest(args):
@@ -841,6 +906,7 @@ class WrapperUnrecognised(Decisions):
                 self.assertEqual(self.decide(*args), ("", None))
         self.assertEqual(self.decide("--version", repo="someone/other"), ("", None))
 
+    @pruned
     def test_a_subcommand_position_that_could_be_a_flag_value_is_refused_on_a_guarded_context(self):
         # gh takes the first non-flag argument as the subcommand; a flag in front of it makes any word after the flag's value a possible verb
         for args in (["pr", "-t", "view", "create", "-b", "SECRET"], ["pr", "-t", "x", "list"], ["pr", "--", "view", "3"], ["pr", "--frob", "view", "3"],
@@ -851,16 +917,19 @@ class WrapperUnrecognised(Decisions):
         self.assertEqual(self.decide("pr", "--help"), ("", None))
         self.assertEqual(self.decide("pr", "create", "-b", "x", "-t", "y")[0], "pr create")                                # the subcommand first: no doubt
 
+    @pruned
     def test_an_unknown_write_subcommand_is_not_taken_for_a_read_because_a_later_argument_is_a_read_verb(self):
         for args in (["release", "upload", "v1", "view"], ["pr", "revert", "3", "-t", "SECRET", "-b", "view"], ["issue", "frobnicate", "list"]):
             with self.subTest(args):
                 self.assertIn("not a command this wrapper knows", self.refused(*args))
 
+    @pruned
     def test_an_unknown_flag_does_not_hide_a_guarded_repository_named_after_it(self):
         self.assertIn("does not know", self.refused("pr", "create", "--newflag", "x", "-R", GUARDED, "-t", "T", "-b", "B", repo="someone/other"))
         self.assertIn("does not know", self.refused("pr", "create", "--newflag", "x", "-t", "T", "https://github.com/%s/pull/3" % GUARDED, repo="someone/other"))
         self.assertEqual(self.decide("pr", "create", "--newflag", "x", "-R", "someone/other", "-t", "T", repo="someone/other"), ("", None))
 
+    @pruned
     def test_repo_commands_take_the_repository_from_their_argument_and_flags_before_the_verb_are_seen(self):
         self.assertBlocked(self.gh("repo", "edit", GUARDED, "--description", "x", cwd=self.other_cwd), "repo edit")
         self.assertBlocked(self.gh("pr", "-R", GUARDED, "create", "--body", PLANTED, cwd=self.other_cwd), "term 1")
@@ -924,6 +993,7 @@ class WrapperGroupFlags(Decisions):
             if result[0] == "help":
                 self.assertEqual(result[1][-1], "--help")
 
+    @pruned
     def test_h_before_the_verb_is_never_a_switch_because_gh_takes_the_next_argument_as_its_value(self):
         """gh has no -h at group level: `gh pr -h view` shows `gh pr`'s help (view is skipped as -h's value), and `gh repo -h view edit ...` runs `repo edit` with
         `-h view` read as --homepage. So -h in that position, in every form, leaves the verb unknown: help is rebuilt, never the user's arguments."""
@@ -936,6 +1006,7 @@ class WrapperGroupFlags(Decisions):
                     self.assertNotIn(PLANTED, " ".join(result[1]))
         self.assertEqual(outcome(self, "repo", "-h", "view", "edit", GUARDED, "--description", PLANTED, repo="someone/other")[0], "help")
 
+    @pruned
     def test_end_to_end_the_reviewers_repo_h_view_edit_command_never_reaches_gh_with_its_arguments(self):
         for argv in (["repo", "-h", "view", "edit", GUARDED, "--description", PLANTED], ["repo", "-h=x", "view", "edit", GUARDED, "--description", PLANTED]):
             with self.subTest(argv):
@@ -944,24 +1015,28 @@ class WrapperGroupFlags(Decisions):
                 self.assertEqual([c["argv"] for c in self.real_calls()], [["repo", "view", "--help"]], done.stderr)
                 self.assertEqual(self.claude_calls(), 0)
 
+    @pruned
     def test_a_read_with_a_group_flag_before_the_verb_is_not_refused(self):
         for args in (["pr", "-R", GUARDED, "view", "3"], ["pr", "--repo=" + GUARDED, "list"], ["issue", "-R" + GUARDED, "view", "3"], ["run", "-R", GUARDED, "view", "7"],
                      ["pr", "-R", GUARDED, "ready", "3"], ["pr", "-R", GUARDED], ["pr", "-h", "view", "3"], ["pr", "--help", "view"]):
             with self.subTest(args):
                 self.assertEqual(self.decide(*args, repo="someone/other"), ("", None))
 
+    @pruned
     def test_a_write_after_a_group_flag_gathers_its_text_and_an_unknown_write_is_refused_as_before(self):
         name, texts = self.decide("pr", "-R", GUARDED, "comment", "3", "-b", PLANTED, repo="someone/other")
         self.assertEqual((name, texts), ("pr comment", {"body": PLANTED}))
         self.assertIn("not a command this wrapper knows", self.refused("pr", "-R", GUARDED, "frobnicate", repo="someone/other"))
         self.assertIn("--body-file", self.refused("pr", "-R", GUARDED, "create", "--fill", repo="someone/other"))
 
+    @pruned
     def test_any_other_flag_or_a_double_dash_in_that_position_stays_refused(self):
         for args in (["pr", "--frob", "view", "3"], ["pr", "-t", "view", "3"], ["pr", "--", "view", "3"], ["pr", "-R", "x/y", "-t", "view", "3"], ["issue", "--title", "x", "comment", "3"],
                      ["repo", "-R", GUARDED, "view"]):          # `gh repo` has no -R of its own
             with self.subTest(args):
                 self.assertIn("right after", self.refused(*args))
 
+    @pruned
     def test_end_to_end_a_read_runs_untouched_and_a_write_is_checked_with_the_original_arguments(self):
         args = ["pr", "-R", GUARDED, "view", "3"]
         self.assertRan(self.gh(*args, cwd=self.other_cwd), *args)
@@ -977,6 +1052,7 @@ class WrapperGroupFlags(Decisions):
 
 
 class WrapperComposed(Decisions):
+    @pruned
     def test_every_way_for_gh_to_write_the_text_itself_blocks_for_a_guarded_repository(self):
         cases = [["pr", "create", f] for f in ("--fill", "--fill-first", "--fill-verbose", "--web", "-w", "--editor", "-e")]
         cases += [["pr", "create", "--template", "t.md"], ["pr", "create", "-T", "t.md"], ["pr", "create", "--recover", "key"],
@@ -1000,6 +1076,7 @@ class WrapperComposed(Decisions):
                 self.assertBlocked(done, "terminal")
                 self.assertIn("--body-file" if args[0] != "pr" or args[1] != "merge" else "--squash", done.stderr)
 
+    @pruned
     def test_commands_with_what_gh_needs_do_not_prompt_so_they_pass_on_a_terminal(self):
         for args in (["pr", "edit", "5", "--add-label", "bug"], ["pr", "create", "-t", "x", "-b", CLEAN], ["release", "create", "v1", "-t", "x", "-n", CLEAN],
                      ["release", "create", "v1", "--generate-notes"], ["pr", "merge", "5", "--squash"], ["pr", "merge", "5", "--merge", "--auto"],
@@ -1011,6 +1088,7 @@ class WrapperComposed(Decisions):
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertEqual(len(self.real_calls()), 1)
 
+    @pruned
     def test_the_real_gh_for_a_guarded_write_runs_with_prompts_switched_off_and_other_commands_are_left_alone(self):
         self.assertRan(self.gh("pr", "comment", "5", "--body", CLEAN), "pr", "comment", "5", "--body", CLEAN)
         self.assertEqual(self.real_calls()[0]["prompt_disabled"], "1")
@@ -1025,18 +1103,21 @@ class WrapperComposed(Decisions):
         self.gh("pr", "comment", "5", "--body", PLANTED, env={"LEAK_GUARD_SKIP": "ask 2: r"})        # an override is plain gh
         self.assertIsNone(self.real_calls()[0]["prompt_disabled"])
 
+    @pruned
     def test_the_same_flags_pass_for_an_unguarded_repository(self):
         for args in (["pr", "create", "--fill"], ["pr", "create", "--web"], ["pr", "comment", "5", "--edit-last"], ["issue", "create", "--template", "x"]):
             with self.subTest(args):
                 self.reset()
                 self.assertRan(self.gh(*args, cwd=self.other_cwd), *args)
 
+    @pruned
     def test_a_title_and_a_body_file_pass_the_check(self):
         args = ["pr", "create", "--title", "t", "--body-file", self.file("ok.md", CLEAN)]
         self.assertRan(self.gh(*args), *args)
 
 
 class WrapperPassThrough(WrapperBase):
+    @pruned
     def test_arguments_stdin_and_exit_code_are_untouched_for_reads_and_unguarded_repositories(self):
         odd = ["pr", "list", "--search", "has space", "", "--json", "a,b", "--", "-x", "ünï", "--body", PLANTED]
         for args, cwd in ((odd, self.guarded_cwd), (["pr", "create", "--title", PLANTED, "--body", PLANTED], self.other_cwd), (["issue", "view", "5"], self.guarded_cwd)):
@@ -1059,6 +1140,7 @@ class WrapperPassThrough(WrapperBase):
 
 
 class WrapperRealGh(WrapperBase):
+    @pruned
     def test_copies_symlinks_and_duplicate_path_entries_are_skipped_and_the_real_gh_runs_once(self):
         link = self.tmp / "linkbin"
         link.mkdir()
@@ -1073,6 +1155,7 @@ class WrapperRealGh(WrapperBase):
         done = self.gh("pr", "comment", "5", "--body", CLEAN, env={"PATH": path}, timeout=60)
         self.assertRan(done, "pr", "comment", "5", "--body", CLEAN)
 
+    @pruned
     def test_a_gh_that_is_not_executable_is_skipped(self):
         dud = self.tmp / "dud"
         dud.mkdir()
@@ -1088,6 +1171,7 @@ class WrapperRealGh(WrapperBase):
 
 
 class WrapperFailClosed(WrapperBase):
+    @pruned
     def test_leak_guard_missing_or_failing_blocks_and_the_real_gh_does_not_run(self):
         done = self.gh("pr", "comment", "5", "--body", CLEAN, env={"LEAK_GUARD_BIN": str(self.tmp / "no-such-leak-guard")})
         self.assertBlocked(done, "cannot be run")
@@ -1096,12 +1180,15 @@ class WrapperFailClosed(WrapperBase):
         done = self.gh("pr", "comment", "5", "--body", CLEAN, env={"LEAK_GUARD_BIN": str(self.tmp / "failing")})
         self.assertBlocked(done)
 
+    @pruned
     def test_a_missing_claude_or_a_timeout_blocks_through_leak_guard(self):
         done = self.gh("pr", "comment", "5", "--body", CLEAN, env={"PATH": "%s:%s:/usr/bin:/bin" % (self.wbin, self.realbin)})
         self.assertBlocked(done, "claude CLI is not on PATH")
-        done = self.gh("pr", "comment", "5", "--body", CLEAN, env={"FAKE_CLAUDE": "sleep", "LEAK_GUARD_TIMEOUT_S": "1"})
+        (self.cbin / "claude").write_text(FAKE_CLAUDE_PROCESS)
+        done = self.gh("pr", "comment", "5", "--body", CLEAN, env={"FAKE_CLAUDE": "hang", "LEAK_GUARD_TIMEOUT_S": "1"})
         self.assertBlocked(done, "timed out")
 
+    @pruned
     def test_with_no_repos_file_or_an_empty_one_everything_passes_straight_through(self):
         repos = self.home / ".config" / "leak-guard" / "repos"
         for content in (None, "# nothing\n"):
@@ -1113,6 +1200,7 @@ class WrapperFailClosed(WrapperBase):
             self.assertRan(self.gh("pr", "comment", "5", "--body", PLANTED), "pr", "comment", "5", "--body", PLANTED)
         self.assertEqual(self.claude_calls(), 0)
 
+    @pruned
     def test_the_skip_override_runs_the_real_gh_and_is_logged_with_its_ask(self):
         done = self.gh("pr", "comment", "5", "--body", PLANTED, env={"LEAK_GUARD_SKIP": "ask 3: test reason"})
         self.assertRan(done, "pr", "comment", "5", "--body", PLANTED)
@@ -1135,6 +1223,7 @@ class WrapperFailClosed(WrapperBase):
         done = self.gh("pr", "comment", "5", "--body", PLANTED, env={"LEAK_GUARD_SKIP": "ask 5: reason"})
         self.assertBlocked(done, "no approval checker on this machine")
 
+    @pruned
     def test_one_ask_cannot_pass_text_and_then_gh(self):
         # leak-guard and the wrapper share one used-asks record: a text run spends the ask, so gh cannot reuse it
         body = self.file("body.md", PLANTED)
@@ -1158,6 +1247,7 @@ class WrapperFailClosed(WrapperBase):
                 self.assertNotIn("Traceback", done.stderr)
                 self.assertEqual(self.gh_log()[-1]["verdict"], "block")
 
+    @pruned
     def test_a_checker_that_says_no_refuses_with_its_stderr_and_a_yes_lets_the_skip_through_once(self):
         done = self.gh("pr", "comment", "5", "--body", PLANTED, env={"LEAK_GUARD_SKIP": "ask 5: reason", "FAKE_CHECKER": "refuse"})
         self.assertBlocked(done, "the checker says no")
@@ -1172,6 +1262,7 @@ class WrapperFailClosed(WrapperBase):
 
 
 class WrapperLog(WrapperBase):
+    @pruned
     def test_a_pass_a_block_and_a_wrapper_only_block_are_logged_without_text_term_path_or_repository(self):
         self.gh("pr", "create", "--title", "t", "--body-file", self.file("ok.md", CLEAN))
         self.gh("pr", "comment", "5", "--body", PLANTED)
@@ -1195,6 +1286,7 @@ class WrapperLog(WrapperBase):
         self.gh("pr", "view", "5", "-R", "someone/other")
         self.assertEqual(self.log(), [])
 
+    @pruned
     def test_the_log_file_is_mode_600_in_a_700_directory(self):
         self.gh("pr", "comment", "5", "--body", CLEAN)
         d = self.home / ".local" / "state" / "leak-guard"
@@ -1207,6 +1299,7 @@ class WrapperHelpValue(Decisions):
     TRUE = ("true", "TRUE", "True", "t", "T", "1")
     NOT_TRUE = ("false", "FALSE", "False", "f", "F", "0", "no", "")      # the first six are false; "no" and "" gh rejects as invalid, and neither is help here
 
+    @pruned
     def test_help_with_a_value_that_is_not_true_does_not_hide_the_text_in_any_position(self):
         for value in self.NOT_TRUE:
             for flag in ("--help=" + value, "-h=" + value):
@@ -1229,6 +1322,7 @@ class WrapperHelpValue(Decisions):
         for flag in ("--help=true", "--help"):
             self.assertEqual(outcome(self, "api", ep, "-f", "body=" + PLANTED, flag, repo="someone/other"), ("help", ["api", "--help"], None))
 
+    @pruned
     def test_end_to_end_help_false_is_checked_and_help_true_runs_the_rebuilt_help(self):
         for args in (["pr", "comment", "3", "--help=false", "-b", PLANTED, "-R", GUARDED],):
             with self.subTest(args):
@@ -1274,10 +1368,12 @@ class WrapperHelpNeverSkipsTheCheck(Decisions):
             return all(w in self.BUILT_IN_WORDS for w in result[1] or []) and (result[1] or ["--help"])[-1] == "--help"
         return result[0] == "refused" or any(PLANTED in text for text in (result[2] or {}).values())
 
+    @pruned
     def test_a_help_flag_in_any_spelling_count_or_position_never_skips_the_text_check(self):
         unchecked = [(label, argv) for label, argv in self.cases() if not self.blocked(argv)]
         self.assertEqual(unchecked, [], self.WHY + "%d of the cases ran gh unchecked, e.g. %s" % (len(unchecked), unchecked[:3]))
 
+    @pruned
     def test_end_to_end_a_planted_term_is_blocked_whatever_the_help_flags(self):
         for argv in (["pr", "comment", "3", "--help", "--help=false", "-b", PLANTED, "-R", GUARDED],
                      ["pr", "comment", "3", "--help=true", "--help=false", "--body", PLANTED, "-R", GUARDED],
@@ -1286,6 +1382,7 @@ class WrapperHelpNeverSkipsTheCheck(Decisions):
                 self.reset()
                 self.assertBlocked(self.gh(*argv, cwd=self.other_cwd), "term 1")
 
+    @pruned
     def test_a_plain_help_request_reaches_ghs_help_without_a_claude_call(self):
         for argv, ran in ((["pr", "comment", "--help", "-R", GUARDED], ["pr", "comment", "--help"]), (["pr", "comment", "-h", "-R", GUARDED], ["pr", "comment", "--help"]),
                           (["pr", "--help", "comment", "-R", GUARDED], ["pr", "comment", "--help"]), (["issue", "create", "--help", "-R", GUARDED], ["issue", "create", "--help"]),
@@ -1328,6 +1425,7 @@ class WrapperHelpRunsOnlyBuiltInNames(WrapperBase):
         ("non-shell alias", ["prc", "--help", "--title", PLANTED, "-R", GUARDED], ALIAS, ["pr", "create", "--help"], "prc = pr create --fill"),
         ("extension", ["some-extension", "--help", "-R", GUARDED], {}, None, "own code"),
     ]
+    @pruned
     def test_each_command_reaches_the_real_gh_with_exactly_this_argument_list(self):
         for label, argv, extra, ran, said in self.ROWS:
             with self.subTest(label):
@@ -1345,6 +1443,7 @@ class WrapperHelpRunsOnlyBuiltInNames(WrapperBase):
                 else:
                     self.assertNotIn("BLOCKED", done.stderr)
 
+    @pruned
     def test_help_on_a_repository_that_is_not_guarded_is_not_rewritten(self):
         self.assertRan(self.gh("pr", "comment", "3", "--help", "-R", "someone/other", cwd=self.other_cwd), "pr", "comment", "3", "--help", "-R", "someone/other")
 

@@ -1,0 +1,56 @@
+import time
+
+
+def clock_loop(deadline):
+    while time.monotonic() < deadline:  # EXPECT: deadline-wait
+        time.sleep(0.05)
+
+
+def clock_in_body(path):
+    end = time.time() + 10
+    while True:  # EXPECT: deadline-wait
+        if os.path.exists(path):
+            return
+        if time.time() > end:
+            raise AssertionError("never")
+        time.sleep(0.1)
+
+
+def counted_for(path):
+    for _ in range(50):  # EXPECT: deadline-wait
+        if os.path.exists(path):
+            break
+        time.sleep(0.1)
+
+
+def counted_while(path):
+    tries = 0
+    while not os.path.exists(path):  # EXPECT: deadline-wait
+        tries += 1
+        if tries > 100:
+            break
+        time.sleep(0.1)
+
+
+def named_deadline(path):
+    while not ready() and not timed_out:  # EXPECT: deadline-wait
+        time.sleep(0.1)
+
+
+def one_line(end):
+    while time.time() < end: time.sleep(0.1)  # EXPECT: deadline-wait
+
+
+def timed_call(q, end):
+    while time.monotonic() < end:  # EXPECT: deadline-wait
+        q.get(timeout=0.1)
+
+
+def timeout_kwarg_outside_a_bounded_loop(q):
+    return q.get(timeout=5)
+
+
+def two_sleeps_one_finding(deadline):
+    while time.monotonic() < deadline:  # EXPECT: deadline-wait
+        time.sleep(0.05)
+        time.sleep(0.05)

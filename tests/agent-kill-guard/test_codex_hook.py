@@ -14,6 +14,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 os.environ.setdefault("AGENT_HARNESS_GUARD_LOG", os.devnull)  # the hook logs each refusal; a test run leaves no record in the real state dir
 
@@ -23,6 +27,8 @@ except ImportError:  # Python before 3.11
     tomllib = None
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 HOOKS_TMPL = ROOT / "dot_codex/modify_hooks.json.tmpl"
 CONFIG_TMPL = ROOT / "dot_codex/modify_private_config.toml.tmpl"
 TRUST = ROOT / "dot_local/user_scripts/executable_codex_trust_hooks.py"
@@ -56,11 +62,13 @@ def adapter_prompt(profile):
 
 
 def render(template, data):
+    text = template.read_text()
+    source = source_slice.source_for(text) if source_slice.closure(text) is not None else ROOT   # .chezmoiignore walks the source: the whole tree
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": data}))
-        r = subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
-                           input=template.read_text(), capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=tmp))
+        r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
+                           input=text, capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=tmp))
     assert r.returncode == 0, r.stderr
     return r.stdout
 

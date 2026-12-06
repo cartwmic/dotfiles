@@ -12,11 +12,14 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 MODELS = ROOT / "dot_pi" / "private_agent" / "private_models.json.tmpl"
 WRAPPER = ROOT / "dot_local" / "bin" / "private_executable_pi.tmpl"
 KEY_REF = "op://test/gateway"
@@ -40,10 +43,12 @@ class PiKeyFromEnv(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def render(self, template, data):
+        text = template.read_text(encoding="utf-8")
+        source = source_slice.source_for(text) if source_slice.closure(text) is not None else ROOT   # .chezmoiignore walks the source: the whole tree
         done = subprocess.run(
-            ["chezmoi", "--source", str(ROOT), "--config", str(self.config), "--persistent-state", str(self.tmp / "state.boltdb"),
+            ["chezmoi", "--source", str(source), "--config", str(self.config), "--persistent-state", str(self.tmp / "state.boltdb"),
              "--destination", str(self.home), "execute-template", "--override-data", json.dumps(data)],
-            input=template.read_text(encoding="utf-8"), capture_output=True, text=True, timeout=120, env=self.env)
+            input=text, capture_output=True, text=True, timeout=120, env=self.env)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 

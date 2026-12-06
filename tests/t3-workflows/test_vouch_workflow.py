@@ -17,6 +17,11 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import node_worker  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 WF = REPO / "dot_t3/workflows/vouch.ts"
@@ -173,10 +178,7 @@ def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False,
 
 
 def run_scenario(sc):
-    node = shutil.which("node")
-    if not node:
-        raise unittest.SkipTest("node not installed")
-    r = subprocess.run([node, "-e", HARNESS, str(WF), json.dumps(sc), str(TS_LOADER)], capture_output=True, text=True, timeout=240)
+    r = node_worker.run_node(HARNESS, [str(WF), json.dumps(sc), str(TS_LOADER)], 240)
     if r.returncode != 0:
         raise AssertionError(f"harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
     return json.loads(r.stdout.strip().splitlines()[-1])
@@ -198,6 +200,7 @@ def checks_for_final_bytes(out):
 
 
 class VouchWorkflow(unittest.TestCase):
+    @pruned
     def test_three_readers_run_in_parallel_and_the_pass_is_vouch_verify_exit_zero(self):
         out = run_scenario(scenario("s1"))
         res = out["result"]
@@ -227,6 +230,7 @@ class VouchWorkflow(unittest.TestCase):
         self.assertEqual(repair["model"], {k: builder[k] for k in ("instanceId", "model", "options")})
         self.assertTrue(repair["brief"].startswith(f"Seat: Builder — {builder['label']}\n"))
 
+    @pruned
     def test_a_missing_or_invalid_seat_file_refuses_the_run_before_anything_is_recorded_or_any_agent_runs(self):
         with tempfile.TemporaryDirectory() as td:
             bad = Path(td) / "models.json"
@@ -237,6 +241,7 @@ class VouchWorkflow(unittest.TestCase):
                 end = next(r for r in out["rows"] if r["stage"] == "end")
                 self.assertEqual((end["outcome"], end["passed"]), ("refused-no-seat-models", False), what)
 
+    @pruned
     def test_parallel_false_runs_the_readers_one_after_another_with_the_same_result(self):
         out = run_scenario(scenario("s8", {"parallel": False}))
         self.assertEqual((out["result"]["passed"], out["allCalls"]), (True, []))
@@ -247,6 +252,7 @@ class VouchWorkflow(unittest.TestCase):
         out = run_scenario(scenario("s8b", no_all=True))
         self.assertEqual((out["result"]["passed"], out["allCalls"]), (True, []))
 
+    @pruned
     def test_a_failed_check_goes_to_a_repair_agent_that_is_not_the_writer_or_a_reader_and_fresh_readers_check_again(self):
         out = run_scenario(scenario("s2", {"fast": False}, verdicts={"1:recall": "FAIL"}))
         res = out["result"]
@@ -306,6 +312,7 @@ class VouchWorkflow(unittest.TestCase):
         out = run_scenario(scenario("s5d", {"oneReaderMaxLines": 1, "fast": False}, verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, repair_lines={1: 1, 2: 2}))
         self.assertEqual([r["path"] for r in out["rows"] if r["stage"] == "round"], ["full", "full", "diff-three"])
 
+    @pruned
     def test_the_run_stops_at_max_rounds_and_when_a_repair_changes_nothing(self):
         out = run_scenario(scenario("s6", {"maxRounds": 2}, verdicts={"*:precision": "FAIL"}))
         res = out["result"]
@@ -315,6 +322,7 @@ class VouchWorkflow(unittest.TestCase):
         res = out["result"]
         self.assertEqual((res["outcome"], res["passed"], res["rounds"]), ("repair-failed", False, 1))
 
+    @pruned
     def test_answer_level_asks_one_precision_reader_not_three(self):
         out = run_scenario(scenario("s7", {"level": "answer"}))
         self.assertEqual([c["name"] for c in out["agentCalls"]], ["read-r1-precision"])
@@ -329,6 +337,7 @@ class VouchWorkflow(unittest.TestCase):
         out = run_scenario(scenario("s9b", {"level": "read-only"}))
         self.assertEqual((out["result"]["outcome"], out["agentCalls"]), ("refused-level", []))
 
+    @pruned
     def test_bytes_already_recorded_at_a_lighter_level_cannot_pass_as_a_sign_off(self):
         # `vouch add` keeps the first level of the same bytes, so `answer` + one passing precision reader would verify at exit 0
         for seed in ("answer", "lowered"):
@@ -339,6 +348,7 @@ class VouchWorkflow(unittest.TestCase):
             end = next(r for r in out["rows"] if r["stage"] == "end")
             self.assertEqual((end["outcome"], end["passed"]), ("refused-level-mismatch", False))
 
+    @pruned
     def test_a_file_lowered_while_the_readers_read_is_not_a_sign_off_even_though_verify_exits_zero(self):
         out = run_scenario(scenario("s13", lower_during_read=True))
         res = out["result"]
@@ -347,6 +357,7 @@ class VouchWorkflow(unittest.TestCase):
         round_row = next(r for r in out["rows"] if r["stage"] == "round")
         self.assertEqual((round_row["verify_exit"], round_row["at_level"], round_row["outcome"]), (0, False, "not-passed"))
 
+    @pruned
     def test_step_and_agent_names_carry_the_round_so_a_replay_cannot_confuse_rounds(self):
         out = run_scenario(scenario("s11", {"fast": False}, verdicts={"1:facts": "FAIL"}))  # the mock refuses a name used twice
         for name in out["stepNames"]:
@@ -364,6 +375,7 @@ class VouchWorkflow(unittest.TestCase):
         self.assertEqual((res["outcome"], res["passed"]), ("no-verdicts", False))
         self.assertNotEqual(out["finalVerify"], 0)
 
+    @pruned
     def test_round_three_falls_back_to_full_read_on_binary_diff(self):
         # Round 3 diff -u emits "Binary files ... differ" (0 +/- lines); must NOT select diff-one, must fall back to full.
         out = run_scenario(scenario("s15-bin", {"fast": False}, verdicts={"1:facts": "FAIL", "2:precision": "FAIL"}, writeBinaryInRound=2))
@@ -729,6 +741,10 @@ class VouchFast(unittest.TestCase):
     def test_the_departure_from_checks_md_is_written_down_and_checks_md_itself_is_untouched(self):
         self.assertIn("DEVIATION from references/checks.md", WF.read_text(encoding="utf-8"))
         self.assertIn("the three read the whole repaired report again", CHECKS_MD.read_text(encoding="utf-8"))
+
+
+def tearDownModule():
+    node_worker.close()
 
 
 if __name__ == "__main__":

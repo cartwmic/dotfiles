@@ -1,0 +1,6 @@
+Start-Sleep -Seconds 1 # EXPECT: fixed-sleep
+while (-not (Test-Path $file)) { Start-Sleep -Milliseconds 100 }
+$end = (Get-Date).AddSeconds(10)
+while ((Get-Date) -lt $end) { # EXPECT: deadline-wait
+  Start-Sleep -Milliseconds 100
+}

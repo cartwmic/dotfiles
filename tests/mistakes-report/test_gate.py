@@ -8,11 +8,14 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 IGNORE = REPO / ".chezmoiignore"
 CONFIG = REPO / ".chezmoitemplates/mistakes_report_config"
 RETIRE = REPO / "run_onchange_after_78_retire_mistakes_report_timer.sh"
@@ -22,6 +25,8 @@ PATHS = (".local/bin/mistakes-report", ".local/share/mistakes-report")
 
 
 def render(path, profile="personal", os_name="linux", data=None, installed=False):
+    text = Path(path).read_text()
+    source = source_slice.source_for(text) if source_slice.closure(text) is not None else REPO   # .chezmoiignore walks the source: the whole tree
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text("{}\n")
@@ -32,8 +37,8 @@ def render(path, profile="personal", os_name="linux", data=None, installed=False
         override = {"profile": profile, "chezmoi": {"os": os_name, "destDir": str(dest)}}
         if data is not None:
             override["mistakesReport"] = data
-        return subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "execute-template", "--override-data", json.dumps(override)],
-                              input=Path(path).read_text(), capture_output=True, text=True, timeout=120, env={**os.environ, "HOME": tmp})
+        return subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "execute-template", "--override-data", json.dumps(override)],
+                              input=text, capture_output=True, text=True, timeout=120, env={**os.environ, "HOME": tmp})
 
 
 def ignored(**kw):

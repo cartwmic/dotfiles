@@ -17,7 +17,7 @@ whether this end follows its own refusal.
 - **Which sessions:** a Pi session with `T3CODE_THREAD_ID` set (T3 starts `pi` and `pi-lead` sessions with it). The coordinator itself answers "not a lead" (allow) for any other seat.
 - **Only clean ends:** an end whose last assistant message did not stop cleanly (abort, error) is left alone.
 - **Where the checkout and state are:** `config.json`, rendered per profile from [config.json.tmpl](./config.json.tmpl): personal `instances.coordinator.repo` (else `~/git/coordinator`) with state
-  `~/.local/share/coordinator`; `axon-work-computer` `~/coordinator-work` with state `~/.local/share/coordinator-work`. `agentHost.removeCoordinatorHook` renders it off.
+  `~/.local/share/coordinator`; `axon-work-computer` `~/coordinator-work` with state `~/.local/share/coordinator-work`. `agentHost.removeCoordinatorHook` renders it off. The personal desktop renders it off by default too (`.chezmoitemplates/coordinator_hook_off`); it stays on for the work profile, the agent host pod and a personal machine whose local data sets `instances.coordinator.repo`.
   The session's `COORDINATOR_STATE_DIR` wins when set.
 - **Fails open:** no `T3CODE_THREAD_ID`, no `config.json` or switched off lets the end stand without a trace (this is not a lead session, or it is not set up). Once a thread and an enabled config are there,
   an end that stands because the check could not run (no checkout or state directory, a command that times out, is missing or prints something unreadable) writes one JSON line to

@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SHIMS = (ROOT / ".chezmoitemplates/op-shim-connect", ROOT / ".chezmoitemplates/op-shim-service-account")  # personal, then every other profile
+SHIMS = (ROOT / ".texts/op-shim-connect", ROOT / ".texts/op-shim-service-account")  # personal, then every other profile
 NAME = re.compile(r"\$\{([A-Z][A-Z0-9_]*):-\}")
 EXPECTED = {"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CODEX_SANDBOX"}
 

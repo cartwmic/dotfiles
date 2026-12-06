@@ -10,6 +10,10 @@ import hooks_render  # noqa: E402
 HOOKS = hooks_render.hooks_dir()  # bash_rules.py is a template: the work render
 sys.path.insert(0, str(HOOKS))
 import bash_rules  # noqa: E402
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 os.environ.setdefault("AGENT_HARNESS_GUARD_LOG", os.devnull)
 

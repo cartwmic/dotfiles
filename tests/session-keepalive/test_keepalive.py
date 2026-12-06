@@ -16,6 +16,12 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import inproc  # noqa: E402  (the tick in this process after one real start)
 
 SCRIPT = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_session-keepalive"
 CONN = "Test VPN"
@@ -57,17 +63,18 @@ FAKE_ORPHAN_SLEEPER = """#!/bin/sh
 sleep 30
 """
 
-# R6-B1: a leftover child that ignores SIGTERM (only SIGKILL stops it).
+# R6-B1: a leftover child that ignores SIGTERM (only SIGKILL stops it). It never ends by itself (ten minutes): a tick that returns did not wait for it.
 FAKE_TERM_IGNORER = """#!/bin/sh
 trap '' TERM
-sleep 25
+sleep 600
 """
 
-# R6-B1: a child that leaves the probe's process group (its own session) and keeps the stdout pipe open.
+# R6-B1: a child that leaves the probe's process group (its own session) and keeps the stdout pipe open. It never ends by itself (ten minutes).
 FAKE_SESSION_ESCAPER = """#!/usr/bin/env python3
 import os, sys, time
 os.setsid()
-time.sleep(25)
+open(os.path.join(os.environ["FAKE"], "escaped"), "w").close()   # the test waits for this: from here on the group kill cannot reach it
+time.sleep(600)
 """
 
 
@@ -116,8 +123,7 @@ class Env:
                 del self.env[k]
 
     def run(self, **env):
-        return subprocess.run([str(SCRIPT)], capture_output=True, text=True, timeout=120,
-                              env=dict(self.env, **env))
+        return inproc.run(SCRIPT, timeout=120, env=dict(self.env, **env), isolated=False)
 
     def write_probe(self, label, fail_first=0, token=None, body=None):
         """A command check's probe as a script: logs to the shared calls file, fails its first
@@ -588,7 +594,7 @@ class CommandCheckTest(unittest.TestCase):
         r = self.env.run()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.env.lines()[-1]["probe"]["exitCode"], 124)
-        left = subprocess.run(["pgrep", "-f", "orphan-sleeper"], capture_output=True, text=True)
+        left = subprocess.run(["pgrep", "-f", str(self.env.bin / "orphan-sleeper")], capture_output=True, text=True)
         self.assertNotEqual(left.returncode, 0, left.stdout)
 
     def test_a_backgrounded_child_holding_stdout_is_bounded(self):
@@ -601,7 +607,7 @@ class CommandCheckTest(unittest.TestCase):
         self.assertEqual(self.env.lines()[-1]["probe"]["exitCode"], 124)
         self.assertNotIn("STDOUT-TOKEN-5z", self.env.log_text())
         self.assertNotIn("STDOUT-TOKEN-5z", r.stdout + r.stderr)
-        left = subprocess.run(["pgrep", "-f", "orphan-sleeper"], capture_output=True, text=True)
+        left = subprocess.run(["pgrep", "-f", str(self.env.bin / "orphan-sleeper")], capture_output=True, text=True)
         self.assertNotEqual(left.returncode, 0, left.stdout)
 
     def test_a_leftover_child_that_ignores_sigterm_does_not_hold_the_tick(self):
@@ -610,13 +616,12 @@ class CommandCheckTest(unittest.TestCase):
         # within seconds, not when the child's 25 s sleep ends, and nothing is left running.
         probe = self.env.write_probe("aws", body="term-ignorer & wait")
         self.configure(command_check("aws", probe, probeTimeoutSeconds=1))
-        start = time.monotonic()
+        # The child sleeps ten minutes, so the tick can return only because it did not wait on it (the run's own 120 s hang guard fails a
+        # tick that did); there is no bar on the wall time of a tick that returns.
         r = self.env.run()
-        took = time.monotonic() - start
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertLess(took, 12, "the tick waited on a child that ignored SIGTERM")
         self.assertEqual(self.env.lines()[-1]["probe"]["exitCode"], 124)
-        left = subprocess.run(["pgrep", "-f", "term-ignorer"], capture_output=True, text=True)
+        left = subprocess.run(["pgrep", "-f", str(self.env.bin / "term-ignorer")], capture_output=True, text=True)
         self.assertNotEqual(left.returncode, 0, left.stdout)
 
     def test_a_child_that_left_the_group_cannot_hold_the_tick_on_the_pipe(self):
@@ -624,13 +629,31 @@ class CommandCheckTest(unittest.TestCase):
         # collection after a timeout is bounded, so the tick still ends within seconds.
         probe = self.env.write_probe("aws", body="session-escaper & exit 0")
         self.configure(command_check("aws", probe, probeTimeoutSeconds=1))
+        # The probe's 1 s timeout starts when the probe does, and a python child that is slow to start (a loaded pod) is still in the probe's group
+        # when it fires, so the group kill takes it and there is nothing left to escape. The tick's first read of the probe's output therefore waits
+        # until the child has left the group, so the timeout can only fire on a child that is already out of reach.
+        escaped, real_communicate, reads = self.env.fake / "escaped", subprocess.Popen.communicate, []
+        self.configure()
+        self.env.run()   # a script's first run in a process is a real start (inproc.run); this tick takes it, so the run below is in this process, where its read can be held
+        self.configure(command_check("aws", probe, probeTimeoutSeconds=1))
+
+        def communicate_once_escaped(popen, *args, **kwargs):
+            if not reads and "probe-aws" in " ".join(map(str, popen.args)):   # the probe's own read: the tick may run other commands first
+                reads.append(popen)
+                end = time.monotonic() + 120
+                # safety-deadline: a child that never leaves the group fails the test
+                while not escaped.exists():
+                    if time.monotonic() > end:
+                        raise AssertionError("the child never left the probe's group")
+                    time.sleep(0.02)
+            return real_communicate(popen, *args, **kwargs)
         try:
-            start = time.monotonic()
-            r = self.env.run()
-            took = time.monotonic() - start
+            with mock.patch.object(subprocess.Popen, "communicate", communicate_once_escaped):
+                r = self.env.run()   # the child sleeps ten minutes and holds the pipe: the tick returning (or the run's 120 s guard) is the check
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertLess(took, 12, "the tick waited on a pipe held by an escaped child")
             self.assertEqual(self.env.lines()[-1]["probe"]["exitCode"], 124)
+            escaped = subprocess.run(["pgrep", "-f", str(self.env.bin / "session-escaper")], capture_output=True, text=True)
+            self.assertEqual(escaped.returncode, 0, "the child was still holding the pipe when the tick returned")
         finally:
             subprocess.run(["pkill", "-f", str(self.env.bin / "session-escaper")], capture_output=True)
 

@@ -10,15 +10,23 @@ const { stripTypeScriptTypes } = require('node:module');
 const HARNESS_DIR = path.resolve(__dirname, '../../dot_local/share/agent-harness');
 const SEATS_DIR = path.join(HARNESS_DIR, 'seats');
 
+// Stripping types is most of a load's cost; a process that loads the same file for many scenarios (node_worker.js) strips each text once. The vm context a
+// load runs in is still new every time, so no scenario sees another's state.
+const stripped = new Map();
+function strip(text) {
+  if (!stripped.has(text)) stripped.set(text, stripTypeScriptTypes(text));
+  return stripped.get(text);
+}
+
 function loadTs(filePath, globals = {}) {
-  const js = stripTypeScriptTypes(fs.readFileSync(filePath, 'utf8'))
+  const js = strip(fs.readFileSync(filePath, 'utf8'))
     .replace(/^import \{([^}]+)\} from "[^"]*\.local\/share\/agent-harness\/([\w\/-]+\.ts)";$/gm, (_m, names, rel) => `const {${names}} = __loadHarnessFile(${JSON.stringify(rel)});`)
     .replace(/^import \* as (\w+) from "([^"]+)";$/gm, 'const $1 = require("$2");')
     .replace(/^import \{([^}]+)\} from "([^"]+)";$/gm, 'const {$1} = require("$2");')
     .replace(/^export function (\w+)/gm, 'const $1 = exports.$1 = function $1');
   const mod = { exports: {} };
   const sandbox = {
-    require, module: mod, exports: mod.exports, process, console, Buffer, Date, RegExp, JSON, Array, Object, String, Number, Boolean, Math,
+    require, module: mod, exports: mod.exports, process, console, Buffer, setTimeout, clearTimeout, Date, RegExp, JSON, Array, Object, String, Number, Boolean, Math,
     __loadHarnessFile: (rel) => loadTs(path.join(HARNESS_DIR, rel), globals),
     ...globals,
   };

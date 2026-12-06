@@ -9,13 +9,13 @@ the reason names it.
 """
 import importlib.util
 import json
-import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+import inproc
 
 HERE = Path(__file__).resolve().parent
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 24
@@ -23,7 +23,7 @@ ROWS = ["J0", "J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", "N1", "N2", "N3", 
 OMARCHY_NOT_OFFERED = ["N1", "N2", "N3", "N4", "N5"]
 SOURCES = {
     "dot_local/bin/executable_agent-desktop": "#!/bin/sh\necho linux script\n",
-    ".chezmoitemplates/agent-desktop-macos.sh": "#!/bin/sh\necho macos body\n",
+    ".texts/agent-desktop-macos.sh": "#!/bin/sh\necho macos body\n",
     "run_onchange_after_66_agent_desktop_macos.sh.tmpl": "#!/bin/sh\necho install step\n",
     ".chezmoiignore": "windows\n",
     "windows/install.ps1": "Write-Output install\n",
@@ -101,11 +101,7 @@ class Case(unittest.TestCase):
 
     def run_check(self, device, out, root=None):
         root = root or self.root
-        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-        return subprocess.run(
-            [sys.executable, "-I", str(root / "tests/agent-desktop/check_record.py"), "--device", device, "--record", str(out / "record.json")],
-            capture_output=True, text=True, env=env, timeout=60,
-        )
+        return inproc.run(root / "tests/agent-desktop/check_record.py", "--device", device, "--record", str(out / "record.json"))
 
     def edit(self, out, fn):
         p = out / "record.json"
@@ -370,8 +366,7 @@ class Sources(Case):
     """Which files bind each device's record (proof_sources.py)."""
 
     def digest(self, device, root=None):
-        r = subprocess.run([sys.executable, "-I", str((root or self.root) / "tests/agent-desktop/proof_sources.py"), device],
-                           capture_output=True, text=True, timeout=30, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        r = inproc.run((root or self.root) / "tests/agent-desktop/proof_sources.py", device)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
 
@@ -385,7 +380,7 @@ class Sources(Case):
             d["files"],
             sorted([
                 ".chezmoiignore",
-                ".chezmoitemplates/agent-desktop-macos.sh",
+                ".texts/agent-desktop-macos.sh",
                 "dot_local/bin/executable_agent-desktop",
                 "run_onchange_after_66_agent_desktop_macos.sh.tmpl",
             ]),
@@ -425,7 +420,7 @@ class Sources(Case):
 
     def test_no_files_for_a_device_is_an_error(self):
         empty = self.make_root("empty", {"README.md": "x\n"})
-        r = subprocess.run([sys.executable, "-I", str(empty / "tests/agent-desktop/proof_sources.py"), "g14"], capture_output=True, text=True)
+        r = inproc.run(empty / "tests/agent-desktop/proof_sources.py", "g14")
         self.assertEqual(r.returncode, 1)
         self.assertIn("no source files", r.stderr)
 
@@ -499,8 +494,7 @@ class DryRun(unittest.TestCase):
     def run_dry(self, device):
         out = Path(tempfile.mkdtemp(prefix="live-dry-"))
         self.addCleanup(shutil.rmtree, out, True)
-        r = subprocess.run([sys.executable, "-I", str(HERE / "live_run.py"), device, "--dry-run", "--out", str(out / "proof")],
-                           capture_output=True, text=True, timeout=60, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        r = inproc.run(HERE / "live_run.py", device, "--dry-run", "--out", str(out / "proof"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(list(out.iterdir()), [], "a dry run must write nothing")
         return r.stdout
@@ -521,8 +515,7 @@ class DryRun(unittest.TestCase):
     def test_work_mac_run_on_a_machine_that_is_not_a_mac_stops_before_doing_anything(self):
         out = Path(tempfile.mkdtemp(prefix="live-notmac-"))
         self.addCleanup(shutil.rmtree, out, True)
-        r = subprocess.run([sys.executable, "-I", str(HERE / "live_run.py"), "work-mac", "--out", str(out / "proof")],
-                           capture_output=True, text=True, timeout=60, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        r = inproc.run(HERE / "live_run.py", "work-mac", "--out", str(out / "proof"))
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("precondition this machine is a Mac (uname -s is Darwin): MISSING", r.stdout)
         self.assertEqual([p.name for p in (out / "proof").iterdir()], [], "nothing is run or saved when the precondition is missing")

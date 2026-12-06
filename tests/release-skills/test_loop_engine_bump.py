@@ -9,6 +9,8 @@ source or the real home directory.
     python3 -m unittest discover -s tests/release-skills -v
 """
 
+import atexit
+import hashlib
 import importlib.util
 import json
 import os
@@ -21,7 +23,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_import_release_skills import FAKE_GH, GOOD_TREE, Fixture
+from test_import_release_skills import FAKE_GH, GOOD_TREE, RESEARCH_BUNDLES, RETIRED_BUNDLES, UNIMPORTED_DOCS, Fixture, importer_text
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import gitcopy  # noqa: E402
+import inproc  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(os.environ.get("LOOP_ENGINE_BUMP_SCRIPT") or ROOT / "dot_local/user_scripts/executable_loop_engine_bump.py")   # a red control: another copy of the script (the one before this change); the tests must fail
@@ -189,8 +196,41 @@ def assert_clean_body(test, body, *scratch):
     test.assertEqual(body_problems(body, *scratch), [], "the PR body carries script bookkeeping")
 
 
+def tree_digest(path):
+    """Paths, modes, link targets and contents under `path` (a file or a folder)."""
+    h = hashlib.sha256()
+    for p in [path] + (sorted(path.rglob("*")) if path.is_dir() and not path.is_symlink() else []):
+        st = p.lstat()
+        h.update(("%s %o\0" % (p.relative_to(path.parent), st.st_mode)).encode())
+        h.update(os.readlink(p).encode() if p.is_symlink() else p.read_bytes() if p.is_file() else b"")
+    return h.hexdigest()
+
+
+def copy_entry(src, dst):
+    """A file, link or folder copied as it is (links stay links, modes and times kept)."""
+    if src.is_dir() and not src.is_symlink():
+        gitcopy.copytree(src, dst)
+    else:
+        shutil.copy2(src, dst, follow_symlinks=False)
+
+
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("git"), "needs chezmoi and git")
 class BumpTests(Fixture):
+    # Built worlds, one per distinct set of inputs (world_key), restored for each later test that asks for the same one. Every test of a
+    # process gets the same folder path (_root/t), so the absolute paths a world holds (git remotes, chezmoi's config and state) stay true.
+    _root = None
+    _worlds = {}
+
+    def make_dir(self):
+        if BumpTests._root is None or BumpTests._root[0] != os.getpid():   # a forked child makes its own
+            root = Path(tempfile.mkdtemp(prefix="bump-worlds-"))
+            atexit.register(shutil.rmtree, root, True)
+            BumpTests._root, BumpTests._worlds = (os.getpid(), root), {}
+        d = BumpTests._root[1] / "t"
+        d.mkdir()
+        self.addCleanup(shutil.rmtree, d)
+        return d
+
     def setUp(self):
         super().setUp()  # the scripted release v1.0.0 (GOOD_TREE) and a fake gh
         (self.bin / "gh").write_text(FAKE_GH_WITH_PRS)
@@ -239,16 +279,46 @@ class BumpTests(Fixture):
                 "XDG_STATE_HOME": str(self.home / ".local/state"), "FAKE_GH_STATE": str(self.state_path),
                 "FAKE_MISE_STATE": str(self.dir / "mise.json"), "LOOP_ENGINE_BUMP_POLL_SECONDS": "0",
                 "FAKE_CALL_LOG": str(self.dir / "calls.log"), "FAKE_GH_ENV_LOG": str(self.dir / "gh-env.jsonl"),
-                "FAKE_ORIGIN": str(self.origin), "FAKE_GATE_REFUSE": self.refuse, "FAKE_SETTINGS_OUT": self.settings_out, "FAKE_SETTINGS_EXIT": str(self.settings_exit), "FAKE_TRACES_DIR": str(self.dir / "traces"), "TMPDIR": str(self.dir), **self.git_env}
+                "FAKE_ORIGIN": str(self.origin), "FAKE_GATE_REFUSE": self.refuse, "FAKE_SETTINGS_OUT": self.settings_out, "FAKE_SETTINGS_EXIT": str(self.settings_exit), "FAKE_TRACES_DIR": str(self.dir / "traces"), "TMPDIR": str(self.dir), **self.git_env,
+                # Where this machine keeps compiled Python (a read-only stdlib has none): without it each of the ~1000 Python processes a run starts
+                # compiles json, re and subprocess again.
+                **{k: os.environ[k] for k in ("PYTHONPYCACHEPREFIX",) if k in os.environ}}
 
     def sh(self, *cmd, cwd=None):
         result = subprocess.run([str(c) for c in cmd], cwd=cwd, env=self.env(), capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, "%s: %s%s" % (cmd, result.stdout, result.stderr))
         return result.stdout
 
-    def world(self, profile="personal", extra=None, container=False, unrelated_pending=False):
+    def world_key(self, profile, extra, container, unrelated_pending, real_importer=False):
+        """Everything a world is built from: the arguments, the seed, the fakes on PATH, the copied tools, the git identity and the gate settings."""
+        tools = [(ROOT / "dot_local/user_scripts" / n).read_bytes() for n in ("executable_import_release_skills.py", "executable_apply_harness_config.sh")]
+        return json.dumps([profile, extra, container, unrelated_pending, real_importer, self.seed, self.git_env, self.refuse, self.settings_out, self.settings_exit,
+                           tree_digest(self.bin), hashlib.sha256(b"\0".join(tools)).hexdigest()], sort_keys=True)
+
+    def world(self, profile="personal", extra=None, container=False, unrelated_pending=False, real_importer=False):
         """Origin with the seed plus one later unrelated commit; HOME applied from the seed commit. `container` makes it the agent host pod. That later
-        commit is already on this machine (dotfiles-apply stops at anything pending that the PR did not make), unless `unrelated_pending`."""
+        commit is already on this machine (dotfiles-apply stops at anything pending that the PR did not make), unless `unrelated_pending`.
+        Built once per set of inputs in this process and restored, byte for byte at the same paths, for the next test that asks for the same."""
+        key = self.world_key(profile, extra, container, unrelated_pending, real_importer)
+        saved = BumpTests._worlds.get(key)
+        if saved is not None:
+            for name in sorted(os.listdir(saved)):
+                copy_entry(saved / name, self.dir / name)
+        else:
+            state = lambda: {k: v for k, v in json.loads(self.state_path.read_text()).items() if k != "calls"}
+            before, state_before = {n: tree_digest(self.dir / n) for n in os.listdir(self.dir) if n != "state.json"}, state()
+            self.build_world(profile, extra, container, unrelated_pending, real_importer)
+            made = sorted(set(os.listdir(self.dir)) - set(before) - {"state.json"})
+            if state() == state_before and all(tree_digest(self.dir / n) == d for n, d in before.items()):   # only new folders and files: keep them
+                saved = Path(tempfile.mkdtemp(prefix="world-", dir=BumpTests._root[1]))
+                for name in made:
+                    copy_entry(self.dir / name, saved / name)
+                BumpTests._worlds[key] = saved
+        self.load()
+        self.state.pop("calls", None)
+        self.save()
+
+    def build_world(self, profile, extra, container, unrelated_pending, real_importer=False):
         self.sh("git", "init", "-q", "--bare", "-b", "main", self.origin)
         self.sh("git", "clone", "-q", self.origin, self.checkout)
         for path, text in {**self.seed, **(extra or {})}.items():
@@ -256,8 +326,9 @@ class BumpTests(Fixture):
             (self.checkout / path).write_text(text)
         tools = self.checkout / "dot_local/user_scripts"
         tools.mkdir(parents=True, exist_ok=True)
-        for name in ("executable_import_release_skills.py", "executable_apply_harness_config.sh"):
-            shutil.copy(ROOT / "dot_local/user_scripts" / name, tools / name)
+        shutil.copy(ROOT / "dot_local/user_scripts/executable_apply_harness_config.sh", tools / "executable_apply_harness_config.sh")
+        # The made-up bundles of GOOD_TREE are imported by a copy of the importer that switches them on; the real one imports none (real_importer).
+        (tools / "executable_import_release_skills.py").write_text((ROOT / "dot_local/user_scripts/executable_import_release_skills.py").read_text() if real_importer else importer_text())
         self.sh("git", "-C", self.checkout, "add", "-A")
         self.sh("git", "-C", self.checkout, "commit", "-q", "-m", "seed")
         self.sh("git", "-C", self.checkout, "push", "-q", "origin", "main")
@@ -278,9 +349,6 @@ class BumpTests(Fixture):
         self.sh("git", "-C", other, "push", "-q", "origin", "main")
         if not unrelated_pending:
             (self.home / ".unrelated").write_text("unrelated v2\n")
-        self.load()
-        self.state.pop("calls", None)
-        self.save()
 
     def hook(self):
         """Add a side-effecting read-source-state hook to the scratch chezmoi config; return the file it would make."""
@@ -291,8 +359,7 @@ class BumpTests(Fixture):
         return marker
 
     def bump(self, tag="v1.0.0"):
-        return subprocess.run([sys.executable, SCRIPT, tag, "--source", self.checkout], env=self.env(),
-                              capture_output=True, text=True, timeout=300)
+        return inproc.run(SCRIPT, tag, "--source", self.checkout, env=self.env())  # a real start the first time, in process after (tests/support/inproc.py)
 
     def record(self, item):
         path = self.dir / "traces/emitted/review" / item / "pr-record.md"
@@ -325,8 +392,33 @@ class BumpTests(Fixture):
         self.assertEqual(self.log_lines()[-1]["step"], step)
         self.assertEqual(self.log_lines()[-1]["outcome"], "stopped")
 
+    # the fixture ---------------------------------------------------------------------------------
+
+    def test_a_world_is_reused_only_for_the_same_inputs_and_restored_as_built(self):
+        """world() reuses a world built by an earlier test only when every input is the same: a change to any argument, the seed, a fake on
+        PATH or a gate setting gets a world of its own. A restored world is the built one, file for file."""
+        args = ("personal", None, False, False)
+        base = self.world_key(*args)
+        changed = [self.world_key("axon-work-computer", *args[1:]), self.world_key(args[0], {"dot_x": "x\n"}, *args[2:]),
+                   self.world_key(*args[:2], True, False), self.world_key(*args[:3], True)]
+        for change in (lambda: self.seed.update({"dot_unrelated": "other\n"}), lambda: (self.bin / "mise").write_text(FAKE_MISE + "\n"),
+                       lambda: setattr(self, "refuse", "kgate"), lambda: setattr(self, "settings_exit", 1)):
+            keep = (dict(self.seed), (self.bin / "mise").read_text(), self.refuse, self.settings_exit)
+            change()
+            changed.append(self.world_key(*args))
+            self.seed, self.refuse, self.settings_exit = keep[0], keep[2], keep[3]
+            (self.bin / "mise").write_text(keep[1])
+        self.assertEqual(self.world_key(*args), base)
+        self.assertEqual(len(set(changed + [base])), len(changed) + 1, changed)
+        self.world()
+        saved = BumpTests._worlds[base]
+        names = sorted(os.listdir(saved))
+        self.assertTrue({"checkout", "origin.git", "other", "scratch-home", "mise.json"} <= set(names), names)
+        self.assertEqual({n: tree_digest(saved / n) for n in names}, {n: tree_digest(self.dir / n) for n in names})
+
     # d1 -------------------------------------------------------------------------------------------
 
+    @pruned
     def test_every_gh_call_of_a_bump_is_urgent_and_names_the_script(self):
         # Reads too (pr list, pr checks, pr view, release view), not only the merge: the gh budget guard never refuses a
         # GH_URGENT=1 call, and GH_CALLER names the script in the gh wrapper's log.
@@ -349,7 +441,7 @@ class BumpTests(Fixture):
         self.assertEqual(len(self.gh_calls("merge")), 1)
         pr = self.load()["prs"][0]
         self.assertEqual(pr["head"], "loop-engine-v1.0.0")
-        self.assertIn("Both profiles get the pins and skills", pr["body"])
+        self.assertIn("Both profiles get the pins;", pr["body"])
         # The description holds none of the bookkeeping; the agent record, at the path `pr-record path dotfiles#100` gave, holds all of it.
         self.assertNotIn("| %d | %s |" % LAST_PRINCIPLE, pr["body"])
         self.assertNotIn("Decisions:", pr["body"])
@@ -395,8 +487,32 @@ class BumpTests(Fixture):
         self.assertEqual(len(self.gh_calls("merge")), 1)
         self.assertEqual(self.live(".unrelated"), "unrelated v2\n")
 
+    def test_a_tag_that_ships_only_skipped_bundles_bumps_the_four_pins_and_nothing_else(self):
+        """Since 2026-12-05 every bundle a Loop Engine tag ships is skipped, so the import reports 0 bundles: the bump must still reach the merge, drift and verify."""
+        self.release("v1.0.0", {**RETIRED_BUNDLES, **RESEARCH_BUNDLES, **UNIMPORTED_DOCS})
+        self.world(real_importer=True)
+        result = self.bump()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pr = self.load()["prs"][0]
+        self.assertEqual(pr["title"], "feat(loop-engine): bump pins to 1.0.0")
+        self.assertIn("0 bundles, 0 files", pr["body"])
+        sha = pr["mergeCommit"]["oid"]
+        changed = self.sh("git", "--git-dir", self.origin, "diff", "--name-only", sha + "^", sha).split()
+        self.assertEqual(changed, ["dot_config/mise/config.toml"])  # the pins, no skill file
+        self.assertEqual(self.live(".config/mise/config.toml"), 'gh = "latest"\n' + pins("1.0.0"))
+        self.assertEqual(self.live(SKILLS_DEST + "/using-foo-provider/SKILL.md"), "foo skill v0\n")  # a bundle the tag does not ship is left alone
+        for retired in ("using-loop-engine", "coordinating-loop-engine", "using-lean-change-provider", "using-policy-document-provider"):
+            self.assertIsNone(self.live(SKILLS_DEST + "/" + retired + "/SKILL.md"), retired)
+        self.assertEqual(self.mise_installs()[-1], ["install", *TOOLS])
+        self.assertIn("installed: loop-engine 1.0.0, lean-change 1.0.0, policy-document 1.0.0, bookends-check 1.0.0", result.stdout)
+        lines = self.log_lines()
+        self.assertEqual([line["step"] for line in lines],
+                         ["profile", "settings", "pr", "import", "publish", "checks", "gates", "receipt", "merge", "drift", "apply", "install", "verify"])
+        self.assertTrue(all(line["outcome"] == "ok" for line in lines))
+
     POD_PIN = "# Generated by chezmoi from dot_config/mise/config.toml\n"
 
+    @pruned
     def test_d1_a_normal_machine_gets_the_pins_in_config_toml_and_has_no_container_file(self):
         self.world()
         self.assertFalse((self.home / ".config/mise/conf.d/container.toml").exists())
@@ -435,6 +551,7 @@ class BumpTests(Fixture):
         self.assertTrue(container.read_text().endswith("# local\n"))
         self.assertEqual(self.live(SKILLS_DEST + "/using-foo-provider/SKILL.md"), "foo skill v0\n")
 
+    @pruned
     def test_d2_a_pod_rerun_after_the_apply_passes_the_drift_step_and_changes_nothing(self):
         """The live container file is the PR's rendered content, so a rerun's drift step accepts it."""
         self.world(container=True)
@@ -481,6 +598,7 @@ class BumpTests(Fixture):
         self.assertEqual(self.script_runs(), ["06"])
         self.assertEqual([line["step"] for line in self.log_lines()][-1], "verify")
 
+    @pruned
     def test_d2_a_failing_container_script_stops_at_scripts_and_a_rerun_picks_up_there(self):
         self.world(container=True, extra=self.SCRIPTS)
         (self.home / "container-tools.fail").write_text("")
@@ -496,6 +614,7 @@ class BumpTests(Fixture):
         self.assertEqual(self.script_runs(), ["05", "06", "05", "05"])
         self.assertEqual(self.pending_scripts(), ["06_other.sh"])
 
+    @pruned
     def test_d1_pending_checks_are_waited_for(self):
         self.world()
         self.state["checks"] = [[{"name": "tests", "bucket": "pending"}], [], [{"name": "tests", "bucket": "pass"}]]
@@ -511,7 +630,7 @@ class BumpTests(Fixture):
         self.state.update(how)
         self.save()
         try:
-            result = subprocess.run([sys.executable, SCRIPT, "v1.0.0", "--source", self.checkout], env=self.env(), capture_output=True, text=True, timeout=60)
+            result = inproc.run(SCRIPT, "v1.0.0", "--source", self.checkout, env=self.env(), timeout=60)   # in process after the first real start, still ended at 60 s
         except subprocess.TimeoutExpired:
             self.fail("the bump is still waiting for checks that will never come")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -521,6 +640,7 @@ class BumpTests(Fixture):
 
     SUITES = ["kgate -- python3 -m unittest discover -s tests/release-skills", "kgate -- python3 -m unittest discover -s tests/loop-engine-bump"]
 
+    @pruned
     def test_the_bump_runs_its_suites_on_kgate_on_the_pr_head_before_the_merge_and_starts_no_main_run(self):
         self.world()
         result = self.bump()
@@ -555,6 +675,7 @@ class BumpTests(Fixture):
 
     # d2 -------------------------------------------------------------------------------------------
 
+    @pruned
     def test_d1_a_rerun_repairs_links_a_failed_run_left_behind(self):
         self.world()
         blocker = self.home / ".codex/skills"
@@ -602,6 +723,7 @@ class BumpTests(Fixture):
         self.assertEqual(len(self.gh_calls("create")), 1)
         self.assertEqual(self.live(".config/mise/config.toml"), 'gh = "latest"\n' + pins("1.0.0"))
 
+    @pruned
     def test_d2_a_change_outside_the_pr_under_the_skills_tree_stops_before_apply(self):
         self.world()
         (self.home / SKILLS_DEST / "my-own-skill/SKILL.md").write_text("edited live\n")
@@ -621,6 +743,7 @@ class BumpTests(Fixture):
         self.assertFalse(marker.exists(), "a configured chezmoi hook ran before the drift stop")
         self.assert_nothing_applied()
 
+    @pruned
     def test_d2_a_live_edit_to_a_pr_target_stops_before_apply(self):
         self.world()
         config = self.home / ".config/mise/config.toml"
@@ -640,6 +763,7 @@ class BumpTests(Fixture):
         self.assertEqual(self.sh("git", "--git-dir", self.origin, "branch", "--list", "loop-engine-*"), "")
         self.assert_nothing_applied()
 
+    @pruned
     def test_d2_the_work_profile_is_refused_before_anything(self):
         self.refused("axon-work-computer")
 
@@ -685,6 +809,7 @@ class BumpTests(Fixture):
         self.settings_run(self.DIFFERS)
         self.assertEqual([l["outcome"] for l in self.log_lines() if l["step"] == "settings"][-1], "skipped")
 
+    @pruned
     def test_the_title_the_settings_step_writes_is_the_one_the_merge_gate_shows(self):
         self.world()
         (issue,) = self.settings_run(self.DIFFERS)
@@ -754,6 +879,7 @@ class BumpTests(Fixture):
     def merge_args(self):
         return self.load()["prs"][0]["merge_args"]
 
+    @pruned
     def test_the_merge_body_handles_exactly_the_reds_the_gate_printed_as_pin_fix_red(self):
         self.world()
         self.git_env = {**self.git_env, "FAKE_GATE_OUT": self.GATE_OUT}
@@ -764,6 +890,7 @@ class BumpTests(Fixture):
         self.assertEqual(args.count("--body"), 1, args)
         self.assertIn("--squash", args)
 
+    @pruned
     def test_a_gate_that_printed_no_pin_fix_red_leaves_the_merge_without_a_body(self):
         self.world()
         self.git_env = {**self.git_env, "FAKE_GATE_OUT": "dotfiles: GREEN  run 3 passed on abcdef1; main tip is tested"}
@@ -771,6 +898,7 @@ class BumpTests(Fixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("--body", self.merge_args())
 
+    @pruned
     def test_a_pin_fix_red_line_from_a_gate_that_refused_links_nothing(self):
         self.world()
         self.refuse = "ci-main-status"
@@ -779,6 +907,7 @@ class BumpTests(Fixture):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(any(c.startswith("gh pr merge") for c in self.ordered_calls()))
 
+    @pruned
     def test_d3_checks_then_both_gates_then_a_merge_that_names_the_head_the_checks_ran_on(self):
         self.world()
         result = self.bump()
@@ -809,6 +938,7 @@ class BumpTests(Fixture):
         self.assert_nothing_applied()
         self.assertEqual(self.checkout_head(), before)  # the source checkout did not move
 
+    @pruned
     def test_d3_a_pr_body_that_fails_the_body_check_stops_before_the_merge_and_applies_nothing(self):
         self.world()
         self.refuse = "pr-body-check"
@@ -833,6 +963,7 @@ class BumpTests(Fixture):
         self.assert_stopped(result, "gates", "pr-body-check dotfiles 100 exited 1: an unresolved review thread on the PR refuses it (resolve each thread, then run the bump again)")
         self.assert_nothing_applied()
 
+    @pruned
     def test_d3_a_body_check_refusal_that_is_not_a_thread_gets_no_thread_hint(self):
         self.world()
         self.refuse = "pr-body-check"
@@ -850,6 +981,7 @@ class BumpTests(Fixture):
         self.assertEqual(self.load()["prs"][0]["state"], "OPEN")
         self.assert_nothing_applied()
 
+    @pruned
     def test_d3_the_source_checkout_moves_to_the_merge_commit(self):
         self.world()
         result = self.bump()
@@ -869,6 +1001,7 @@ class BumpTests(Fixture):
         again = self.bump()
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
 
+    @pruned
     def test_d3_a_source_checkout_that_cannot_fast_forward_stops_before_apply_and_a_rerun_applies(self):
         self.world()
         self.sh("git", "-C", self.checkout, "commit", "-q", "--allow-empty", "-m", "local only, not pushed")
@@ -884,6 +1017,7 @@ class BumpTests(Fixture):
         self.assertEqual(self.checkout_head(), self.load()["prs"][0]["mergeCommit"]["oid"])
         self.assertEqual(self.live(".config/mise/config.toml"), 'gh = "latest"\n' + pins("1.0.0"))
 
+    @pruned
     def test_d3_a_source_checkout_not_on_main_stops_before_apply(self):
         self.world()
         self.sh("git", "-C", self.checkout, "checkout", "-q", "-b", "wip")
@@ -924,9 +1058,11 @@ class ReleaseBodyTests(unittest.TestCase):
         self.assertEqual(body_problems(clean), [])
         self.assertEqual(body_problems(clean + "the merge runs under the standing grant (rule 7c57de5a)"), ["a rule id: rule 7c57de5a"])
 
+    @pruned
     def test_the_body_has_no_scratch_path_next_line_or_rule_id(self):
         assert_clean_body(self, self.body())
 
+    @pruned
     def test_the_body_keeps_the_bundle_summary_and_drops_the_operator_steps(self):
         body = self.body()
         self.assertIn("coordinating-loop-engine           +0 added  ~1 changed", body)
@@ -934,6 +1070,7 @@ class ReleaseBodyTests(unittest.TestCase):
         self.assertNotIn("get approval", body)
         self.assertNotIn("applied to", body)
 
+    @pruned
     def test_the_proven_section_names_what_the_script_checked(self):
         proven = self.body().split("## Proven\n", 1)[1].split("\n## ", 1)[0]
         self.assertIn("tag v0.60.0 of cartwmic/loop-engine = commit e1e526b9", proven)
@@ -943,11 +1080,12 @@ class ReleaseBodyTests(unittest.TestCase):
         self.assertIn("2026-11-20", proven)
         self.assertIn(self.HEAD, proven)
 
+    @pruned
     def test_the_body_holds_no_bookkeeping_and_says_both_profiles_get_the_pins(self):
         body = self.body()
         self.assertNotIn("| %d | %s |" % LAST_PRINCIPLE, body)
         self.assertNotIn("Decisions:", body)
-        self.assertIn("Both profiles get the pins and skills", body)
+        self.assertIn("Both profiles get the pins;", body)
         for heading in ("What changes", "Why", "How it was checked", "Proven", "Risk and rollback"):
             self.assertIn("## " + heading, body)
 
@@ -994,10 +1132,12 @@ class PrTargetsTests(unittest.TestCase):
         with self.env:
             return self.module.pr_targets(self.repo, sha)
 
+    @pruned
     def test_a_combined_pr_gives_the_loop_engine_files_and_leaves_the_agent_kit_pins_out(self):
         targets = self.targets(self.LE + self.KIT)
         self.assertEqual(sorted(name for name, _, _ in targets.values()), sorted(self.LE))
 
+    @pruned
     def test_a_third_file_in_a_combined_pr_still_stops_and_the_message_names_only_it(self):
         with self.assertRaises(self.module.Stop) as stop:
             self.targets(self.LE + self.KIT + ("dot_unrelated",))

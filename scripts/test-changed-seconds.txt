@@ -19,6 +19,5 @@ tests/distilling-requirements 63
 tests/session-keepalive 58
 tests/auditing-obligations 54
 termux/tests 54
-tests/status-page 54
 tests/t3-hub 52
 tests/untested-hunks-check 107

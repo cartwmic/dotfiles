@@ -4,7 +4,14 @@
 
 Every test name here contains 'fallback'. Black-box, as connect_support.py describes: the real shim and a fake op. The silent
 host case takes about 4 s, the Connect attempt's limit.
+
+The silent host case checks the shim's own cut-off, not the wall time of the whole run: the promise is that Connect is cut off at
+4 s, so the service account answers within 9 s. A loaded machine can add seconds to starting the shim, perl and the fake op, and
+that is not the cut-off. The test watches the hung Connect op itself: it must be gone (killed) within the limit plus a margin for
+this test's own wake-ups. A shim that does not kill it, or waits longer than 4 s, fails.
 """
+import os
+import subprocess
 import time
 import unittest
 
@@ -66,14 +73,42 @@ class ConnectFallback(ShimCase):
         self.assertEqual(calls[0]["connect"], "match")
         self.assertNotIn("retrying", result.stderr)
 
+    def hung_connect_pid(self, shim, deadline):
+        """The pid of the fake op's Connect call, once it has logged itself (it then execs sleep, so the pid is the hung process)."""
+        while time.monotonic() < deadline and shim.poll() is None:
+            calls = self.calls() if self.log.exists() else []
+            if calls and calls[0].get("pid", "").isdigit() and calls[0].get("connect") is not None:
+                return int(calls[0]["pid"])
+            time.sleep(0.005)
+        self.fail("the Connect call never started")
+
     def test_fallback_a_silent_connect_host_is_cut_off_and_the_service_account_answers_within_nine_seconds(self):
-        started = time.monotonic()
-        result = self.run_shim(["read", "op://v/i/f"], env={**CONNECT_ENV, "FAKE_CONNECT_MODE": "hang"})
-        elapsed = time.monotonic() - started
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "from-service-account")
-        self.assertLess(elapsed, 9, "the fallback took %.1f s" % elapsed)
-        self.assertIn("timed out", result.stderr)
+        limit = 4  # the promise: Connect is cut off after 4 s, so a silent host still answers within 9 s
+        margin = 3  # this test's own wake-ups under load; a shim that cuts off at 2 x the limit (8 s) or never (30 s) is over it
+        shim = subprocess.Popen(["op", "read", "op://v/i/f"], env=self.shim_env({**CONNECT_ENV, "FAKE_CONNECT_MODE": "hang"}),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            pid = self.hung_connect_pid(shim, time.monotonic() + 60)
+            seen = time.monotonic()
+            gone = None
+            end = seen + 20  # a guard against a shim that never cuts off; the fake op hangs for 30 s
+            while time.monotonic() < end:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    gone = time.monotonic()
+                    break
+                time.sleep(0.005)
+            stdout, stderr = shim.communicate(timeout=60)
+        finally:
+            if shim.poll() is None:
+                shim.kill()
+                shim.communicate()
+        self.assertIsNotNone(gone, "the shim did not cut the hung Connect call off within 20 s")
+        self.assertLessEqual(gone - seen, limit + margin, "the hung Connect call lived %.1f s; the limit is %d s" % (gone - seen, limit))
+        self.assertEqual(shim.returncode, 0, stderr)
+        self.assertEqual(stdout, "from-service-account")
+        self.assertIn("timed out after %d s" % limit, stderr)
         self.assertEqual([c["token"] for c in self.calls()], ["unset", "match"])
 
     def test_fallback_the_service_account_call_gets_no_connect_variables(self):

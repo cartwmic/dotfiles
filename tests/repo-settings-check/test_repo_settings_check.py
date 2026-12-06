@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process as `python script` (tests/support/inproc.py)
 SCRIPT = ROOT / "dot_local/bin/executable_repo-settings-check"
 SHIPPED = ROOT / "dot_local/share/repo-settings-check/expected.toml"
 REPO = "cartwmic/loop-engine"
@@ -146,7 +148,7 @@ class RepoSettingsCheck(unittest.TestCase):
 
     def run_check(self, live, *args, repo=REPO):
         self.live.write_text(json.dumps(live))
-        result = subprocess.run([sys.executable, str(SCRIPT), *(args or ["--expected", str(self.expected)]), repo], capture_output=True, text=True, env=self.env, timeout=60)
+        result = inproc.run(SCRIPT, *(args or ["--expected", str(self.expected)]), repo, env=self.env, timeout=60, isolated=False)
         return result.returncode, result.stdout.splitlines(), result.stderr
 
     def log(self):

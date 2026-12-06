@@ -25,6 +25,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/share/agent-harness/bin/executable_known-limits-check"
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process (tests/support/inproc.py)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 PAST_MISTAKE = (
     "# PR\n\n"
@@ -43,8 +49,7 @@ LOG = str(Path(SCRATCH_LOG) / "log.jsonl")
 
 def run(*args, stdin=None, env=None):
     env = dict(os.environ if env is None else env, KNOWN_LIMITS_LOG=LOG)
-    return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True,
-                          timeout=30, input=stdin, env=env)
+    return inproc.run(SCRIPT, *args, timeout=30, input=stdin, env=env, isolated=False)
 
 
 def log_records():

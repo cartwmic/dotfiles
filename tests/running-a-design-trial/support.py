@@ -13,6 +13,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402
+
 REAL_HOME = os.environ.get("HOME", "")
 SCRATCH = tempfile.mkdtemp(prefix="design-trial-skill-test-")
 STATE = os.path.join(SCRATCH, "state")
@@ -95,9 +98,17 @@ while True:
 '''
 
 
+_started = set()
+
+
 def run(script, *args, env=None, cwd=None):
-    return subprocess.run([sys.executable, "-I", str(SCRIPTS / script), *map(str, args)], capture_output=True, text=True,
-                          env={**os.environ, **(env or {})}, cwd=cwd, timeout=120)
+    """A skill script as `python -I` runs it. Each script is started for real the first time a run uses it; later runs of it call the same file in this process (tests/support/inproc.py).
+    shoot.py is always started for real: it runs a browser process through pipes and a timeout."""
+    e = {**os.environ, **(env or {})}
+    if script == "shoot.py" or script not in _started:
+        _started.add(script)
+        return subprocess.run([sys.executable, "-I", str(SCRIPTS / script), *map(str, args)], capture_output=True, text=True, env=e, cwd=cwd, timeout=120)
+    return inproc.run_script(SCRIPTS / script, *args, env=e, cwd=cwd)
 
 
 def log_lines():

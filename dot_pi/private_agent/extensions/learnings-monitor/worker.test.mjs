@@ -22,6 +22,9 @@ if (!sdkPath) throw new Error("Set NODE_PATH to the global node_modules director
 const packageRoot = path.dirname(path.dirname(sdkPath));
 const piAiPath = path.join(packageRoot, "node_modules", "@earendil-works", "pi-ai", "dist", "index.js");
 const sdk = await import(pathToFileURL(sdkPath).href);
+
+// A hang guard, not a measure: it only fails a call that never returns, so it is far beyond anything load can reach.
+const HANG_GUARD_MS = 60_000;
 const piAi = await import(pathToFileURL(piAiPath).href);
 
 function emptyCost() {
@@ -374,10 +377,13 @@ test("native observer stats do not queue behind a held model response", async (t
 		await started;
 		const state = await store.getOperationalState(sourceId);
 		assert.ok(state.workerSession);
+		let guard;
 		const stats = await Promise.race([
 			runner.stats(sourceId),
-			new Promise((_, reject) => setTimeout(() => reject(new Error("stats waited on the held observer")), 150)),
+			// The held model response is not released until the finally below, so stats that wait on it never return: this only fails that hang.
+			new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("stats waited on the held observer")), HANG_GUARD_MS); }),
 		]);
+		clearTimeout(guard);
 		assert.equal(stats.running, true);
 		assert.equal(stats.sessionFile, state.workerSession);
 		assert.equal(stats.available, true);
@@ -402,11 +408,51 @@ test("the native OpenAI-compatible stream completes a read tool round-trip befor
 	]);
 	await fs.writeFile(filename, "Relevant content from the scripted local provider.", "utf8");
 	const requests = [];
+	// Two hang guards, one at a time, and neither counts time the stream does not owe. SETUP_STALL_MS runs from the start of the run until the scripted
+	// server gets the first request: the observer is creating its session and loading extensions, which a loaded machine slows a lot, so the bound is
+	// generous and only catches a setup that never ends. From then on STREAM_STALL_MS runs and restarts at each server event: the observer settles at
+	// most that long after the server last heard from it or finished a response. A run that errors earlier fails at once.
+	// A hung observer leaves its event loop idle: its guard timer fires on time and the process has used almost no CPU since the guard started. A timer
+	// that fires much later than it was set, or a process that has used CPU since then, was starved or blocked in a synchronous load, not hung (a loaded
+	// pod showed 10 s for a 5 s timer, with 1.5 s of CPU used): the guard then starts counting again and keeps waiting. It never lets the test pass.
+	// Those two guards can wait for ever on a process that keeps using CPU, so HARD_CAP_MS from the start of the run is a backstop that never re-arms.
+	const SETUP_STALL_MS = 60_000;
+	const STREAM_STALL_MS = 5_000;
+	const HARD_CAP_MS = 180_000;
+	let lastEvent = "run started";
+	let stallMs = SETUP_STALL_MS;
+	let cpuUsedMs = 0;
+	let settled = false;
+	let stallTimer;
+	let stalled;
+	const stall = new Promise((resolve) => { stalled = resolve; });
+	const armStall = (ms) => {
+		clearTimeout(stallTimer);
+		if (settled) return;
+		stallMs = ms;
+		const armedAt = performance.now();
+		const cpuAtArm = process.cpuUsage();
+		stallTimer = setTimeout(() => {
+			const cpu = process.cpuUsage(cpuAtArm);
+			cpuUsedMs = (cpu.user + cpu.system) / 1000;
+			if (performance.now() - armedAt > ms * 1.5 || cpuUsedMs > ms * 0.01) armStall(ms);
+			else stalled();
+		}, ms);
+	};
+	const streamEvent = (name) => {
+		lastEvent = name;
+		armStall(STREAM_STALL_MS);
+	};
+	let capTimer;
+	let capped;
+	const cap = new Promise((resolve) => { capped = resolve; });
+	t.after(() => { clearTimeout(stallTimer); clearTimeout(capTimer); });
 	const server = createServer(async (req, res) => {
 		let body = "";
 		for await (const chunk of req) body += chunk;
 		const request = JSON.parse(body);
 		requests.push(request);
+		streamEvent(`request ${requests.length} received`);
 		const common = {
 			id: `chatcmpl-scripted-${requests.length}`,
 			object: "chat.completion.chunk",
@@ -429,6 +475,8 @@ test("the native OpenAI-compatible stream completes a read tool round-trip befor
 				{ choices: [{ index: 0, delta: { content: JSON.stringify({ proposals: [] }) }, finish_reason: null }] },
 				{ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
 			];
+		const number = requests.length;
+		res.on("finish", () => streamEvent(`response ${number} sent`));
 		res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
 		for (const chunk of [...chunks, { choices: [], usage: { prompt_tokens: 30, completion_tokens: 12, total_tokens: 42 } }]) {
 			res.write(`data: ${JSON.stringify({ ...common, ...chunk })}\n\n`);
@@ -468,21 +516,25 @@ test("the native OpenAI-compatible stream completes a read tool round-trip befor
 	});
 	const sourceId = "pi-source-openai-stream-round-trip";
 	t.after(async () => runner.close());
-	let timeout;
 	let result;
+	armStall(SETUP_STALL_MS);
+	capTimer = setTimeout(capped, HARD_CAP_MS);
 	const runPromise = runner.run(makeBatch(sourceId, cwd, "openai-stream-read", {
 		primaryModel: { provider: "openai", id: "dummy-model" },
 	}));
 	try {
 		result = await Promise.race([
 			runPromise,
-			new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error("native streamed tool round-trip did not settle")), 5_000); }),
+			cap.then(() => { throw new Error(`native streamed tool round-trip hit the hard cap: not settled ${HARD_CAP_MS} ms after the run started, though it kept using CPU (last event "${lastEvent}", ${requests.length} request(s) received)`); }),
+			stall.then(() => { throw new Error(`native streamed tool round-trip did not settle: ${stallMs} ms after "${lastEvent}" (${requests.length} request(s) received${requests.length === 0 ? "; still in setup" : ""}; ${Math.round(cpuUsedMs)} ms of CPU used meanwhile)`); }),
 		]);
 	} catch (error) {
 		await runner.abort(sourceId).catch(() => {});
 		throw error;
 	} finally {
-		clearTimeout(timeout);
+		settled = true;
+		clearTimeout(stallTimer);
+		clearTimeout(capTimer);
 	}
 
 	assert.equal(requests.length, 2, "the observer must request a final response after the read result");
@@ -502,12 +554,17 @@ test("aborting an observer leaves durable activity pending and does not abort th
 	let signalObserver;
 	let observerStartedResolve;
 	const observerStarted = new Promise((resolve) => { observerStartedResolve = resolve; });
+	// The primary reply stays open until the test has checked the observer's abort, so how long the observer
+	// takes to start (slow under load) cannot end the primary turn first.
+	let releasePrimary;
+	const primaryMayFinish = new Promise((resolve) => { releasePrimary = resolve; });
+	t.after(() => releasePrimary());
 	let firstObserverRequest = true;
 	const { cwd, agentDir, sessionDir, store, runner } = await fixture(t, async ({ options, lastUser }) => {
 		const prompt = lastUserText(lastUser);
 		if (prompt.includes("primary work should continue")) {
 			signalPrimary = options.signal;
-			await new Promise((resolve) => setTimeout(resolve, 150));
+			await primaryMayFinish;
 			return { kind: "text", text: "Primary completed normally." };
 		}
 		if (prompt.includes("Serialized activity batch") && firstObserverRequest) {
@@ -523,7 +580,7 @@ test("aborting an observer leaves durable activity pending and does not abort th
 	});
 	const primaryRuntime = await makeRuntime(agentDir, "primary", async ({ options, lastUser }) => {
 		signalPrimary = options.signal;
-		await new Promise((resolve) => setTimeout(resolve, 150));
+		await primaryMayFinish;
 		return { kind: "text", text: "Primary completed normally." };
 	});
 	const primary = await createPrimarySession({ cwd, agentDir, sessionDir: path.join(sessionDir, "primary"), runtime: primaryRuntime });
@@ -535,13 +592,27 @@ test("aborting an observer leaves durable activity pending and does not abort th
 	};
 	await store.enqueuePending(sourceId, { id: "pending-cancel-evidence", payload: activity, cursorAfter: { last: "cancel-evidence" } });
 	const scheduled = [];
+	// Events the test waits on instead of timers: the retry's batch completing, or going wrong first (its run
+	// failing, or a batch completing before the retry started, which would mean the abort lost the pending work).
+	let retryStarted = false;
+	let retryDone;
+	const retryFinished = new Promise((resolve, reject) => { retryDone = { resolve, reject }; });
+	retryFinished.catch(() => {}); // awaited below; this only keeps an early failure from being an unhandled rejection
+	const retryHook = (error) => retryDone.reject(error);
+	const completePending = store.completePending.bind(store);
+	store.completePending = async (...args) => {
+		const result = await completePending(...args);
+		if (!retryStarted) retryDone.reject(new Error("a pending batch was completed although its observer run was aborted"));
+		else if (!(await store.getOperationalState(sourceId)).pending.length) retryDone.resolve();
+		return result;
+	};
 	const capture = createPiCaptureBridge({
 		store,
 		batchThreshold: 3,
 		scheduleBatch: async (batch) => {
 			const run = runner.run(batch);
 			scheduled.push(run);
-			const result = await run;
+			const result = await run.catch((error) => { if (scheduled.length >= 2) retryHook(error); throw error; });
 			const records = await store.readRecords(sourceId);
 			const parsed = JSON.parse(result.text);
 			const review = reviewActivity({ activity: batch.payload, proposals: parsed.proposals, records });
@@ -566,13 +637,15 @@ test("aborting an observer leaves durable activity pending and does not abort th
 	assert.equal(signalPrimary.aborted, false);
 	assert.equal(primary.isStreaming, true);
 	assert.equal((await store.getOperationalState(sourceId)).pending.length, 1);
+	releasePrimary();
 	await primaryPrompt;
 	assert.equal([...primary.messages].reverse().find((message) => message.role === "assistant")?.stopReason, "stop");
 
-	await capture.flush(context);
-	for (let tries = 0; tries < 200 && (await store.getOperationalState(sourceId)).pending.length; tries++) {
-		await new Promise((resolve) => setTimeout(resolve, 5));
-	}
+	// The retry runs detached (flush never waits for the model), so wait for its own event: the capture bridge
+	// completes a pending batch only after an observer run succeeded. A retry that fails rejects at once.
+	retryStarted = true;
+	assert.equal((await capture.flush(context)).scheduled, true, "the aborted batch must still be pending for the retry");
+	await retryFinished;
 	assert.equal((await store.getOperationalState(sourceId)).pending.length, 0, "retry should finish the durable batch");
 	assert.ok(scheduled.length >= 2);
 	primary.dispose();

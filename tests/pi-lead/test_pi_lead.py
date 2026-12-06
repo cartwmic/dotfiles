@@ -7,6 +7,10 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 WRAPPER = Path(os.environ.get("PI_LEAD_UNDER_TEST") or Path(__file__).resolve().parents[2] / "dot_local/user_scripts/executable_pi_lead.sh")
 STUB = '#!/bin/sh\nprintf "path=%s\\nstate=%s\\nwhich=%s\\n" "$PATH" "${COORDINATOR_STATE_DIR-unset}" "$0"\nfor a in "$@"; do printf "arg=<%s>\\n" "$a"; done\n'

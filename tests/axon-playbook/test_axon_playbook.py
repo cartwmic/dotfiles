@@ -13,12 +13,19 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 APPLY = ROOT / "dot_local/user_scripts/executable_apply_harness_config.sh"
 EXTERNAL = ROOT / ".chezmoiexternal.toml"
 SETTINGS = ROOT / "dot_claude/modify_settings.json.tmpl"
@@ -34,11 +41,12 @@ MODEL_FIT = ROOT / "dot_local/share/agent-harness/external-skills/coordinator/sy
 
 def render(template, data):
     """Render a source template with the real chezmoi and the given data (no hooks, no override-data flag needed)."""
+    text = Path(template).read_text()
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": data}))
-        r = subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml",
-                            "execute-template"], input=Path(template).read_text(), capture_output=True, text=True,
+        r = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(text)), "--config", str(cfg), "--config-format", "yaml",
+                            "execute-template"], input=text, capture_output=True, text=True,
                            timeout=120, env=dict(os.environ, HOME=tmp))
     assert r.returncode == 0, r.stderr
     return r.stdout

@@ -6,11 +6,14 @@ three states (no key, true, false) and for bad values.
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 CHEZMOI = shutil.which("chezmoi")
 
 WORKSHOP_ONLY = {
@@ -21,10 +24,11 @@ WORKSHOP_ONLY = {
 
 def render(path_or_text, data, is_file=True):
     text = (REPO / path_or_text).read_text() if is_file else path_or_text
+    source = source_slice.source_for(text) if source_slice.closure(text) is not None else REPO   # .chezmoiignore walks the source: the whole tree
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "c.yaml"
         cfg.write_text("{}\n")
-        return subprocess.run([CHEZMOI, "--source", str(REPO), "--config", str(cfg), "execute-template", "--override-data", json.dumps(data)],
+        return subprocess.run([CHEZMOI, "--source", str(source), "--config", str(cfg), "execute-template", "--override-data", json.dumps(data)],
                               input=text, text=True, capture_output=True, timeout=60)
 
 

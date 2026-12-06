@@ -1,6 +1,6 @@
 // node --test tests/pi-patches/btw_pi_160.test.mjs
 // btw-native-session against the real, published Pi 1.6.0 package (the one anchor set the other tests cannot fake).
-// Needs the network and npm: it installs @earendil-works/pi-coding-agent@1.6.0 into a temp dir, then copies the tree before each patch run.
+// Needs the network and npm: it installs @earendil-works/pi-coding-agent@1.6.0 into a temp dir (or copies the one under NODE_PATH), then copies the tree before each patch run.
 // A failed install fails the test; it is not skipped, so CI cannot pass without the real package.
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -17,11 +17,31 @@ const PI_VERSION = "1.6.0";
 
 let work, pristine;
 
+// The same package already installed under NODE_PATH (scripts/ci-linux.sh installs 1.6.0 there for the SDK tests) is copied into the layout a
+// local install has: pi-coding-agent and its @earendil-works dependencies side by side. Anything else (no NODE_PATH copy, another version) installs it here.
+function installed() {
+	for (const dir of (process.env.NODE_PATH || "").split(":").filter(Boolean)) {
+		const pkg = join(dir, "@earendil-works/pi-coding-agent");
+		try {
+			if (JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).version === PI_VERSION) return pkg;
+		} catch {}
+	}
+	return null;
+}
+
 before(() => {
 	work = mkdtempSync(join(tmpdir(), "btw-pi-160-"));
-	const r = spawnSync("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", work, `@earendil-works/pi-coding-agent@${PI_VERSION}`], { encoding: "utf8" });
-	assert.equal(r.status, 0, `npm install failed:\n${r.stdout}${r.stderr}`);
 	pristine = join(work, "node_modules/@earendil-works");
+	const have = installed();
+	if (have) {   // the scope as a local install lays it out: pi-coding-agent and its @earendil-works dependencies side by side, which the payload reads too
+		const own = (dir) => (src) => relative(dir, src).split("/")[0] !== "node_modules";
+		cpSync(have, join(pristine, "pi-coding-agent"), { recursive: true, filter: own(have) });
+		const deps = join(have, "node_modules/@earendil-works");
+		for (const name of (() => { try { return readdirSync(deps); } catch { return []; } })()) cpSync(join(deps, name), join(pristine, name), { recursive: true, filter: own(join(deps, name)) });
+	} else {
+		const r = spawnSync("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", work, `@earendil-works/pi-coding-agent@${PI_VERSION}`], { encoding: "utf8" });
+		assert.equal(r.status, 0, `npm install failed:\n${r.stdout}${r.stderr}`);
+	}
 	const version = JSON.parse(readFileSync(join(pristine, "pi-coding-agent/package.json"), "utf8")).version;
 	assert.equal(version, PI_VERSION);
 });

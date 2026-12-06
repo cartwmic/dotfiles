@@ -16,6 +16,10 @@ from test_gh_wrapper import GUARDED, LIB, PLANTED, WrapperBase, load_wrapper
 sys.path.insert(0, str(LIB))
 import gh_classify as C      # noqa: E402
 import gh_layers as G      # noqa: E402
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 RECORD = '''
 import json, os
@@ -30,6 +34,7 @@ def after(call): rec("after", call)
 
 
 class Classify(unittest.TestCase):
+    @pruned
     def test_commands_spend_the_bucket_the_design_table_names(self):
         for name, bucket in (("pr view", "graphql"), ("pr list", "graphql"), ("pr checks", "graphql"), ("pr status", "graphql"), ("issue view", "graphql"),
                              ("issue comment", "graphql"), ("run list", "core"), ("run watch", "core"), ("workflow run", "core"), ("search", "search"),
@@ -118,6 +123,7 @@ class Layers(WrapperBase):
         path = self.fake / "layers.jsonl"
         return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
 
+    @pruned
     def test_with_no_budget_file_or_off_the_budget_layer_is_never_read_and_the_real_gh_runs(self):
         self.layer("gh_budget", SEEING)
         for setting in (None, "off", "", "yes"):
@@ -141,6 +147,7 @@ class Layers(WrapperBase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("gh-wrapper: the layers could not start (RuntimeError", done.stderr)
 
+    @pruned
     def test_with_the_budget_on_each_layer_sees_the_classified_call_before_and_after(self):
         self.layer("gh_budget", SEEING)
         self.budget("on")
@@ -171,6 +178,7 @@ class Layers(WrapperBase):
                 self.assertNotIn("before", [r["kind"] for r in self.seen()])      # the budget layer never judged the call: the rules come first
                 self.assertEqual(self.real_calls(), [])
 
+    @pruned
     def test_a_layer_is_given_the_real_gh_to_read_state_with(self):
         self.layer("gh_policy", RECORD + "def before(call): rec('before', call, real=call.real)\n")
         done = self.gh("pr", "view", "5", cwd=self.other_cwd)
@@ -186,6 +194,7 @@ class Layers(WrapperBase):
         self.assertEqual(self.seen(), [])
         self.assertEqual(len(self.real_calls()), 2)
 
+    @pruned
     def test_a_layer_can_change_the_arguments_and_the_real_gh_gets_the_new_ones(self):
         self.layer("gh_rewrite", "def before(call):\n    call.args = call.args + ['--interval', '60']\n    call.action = 'rewrite'\n")
         self.layer("gh_log", SEEING)
@@ -195,6 +204,7 @@ class Layers(WrapperBase):
         self.assertEqual(self.real_calls()[0]["argv"], ["run", "watch", "9", "--interval", "60"])
         self.assertEqual([(s["kind"], s["action"]) for s in self.seen()], [("before", "rewrite"), ("after", "rewrite")])
 
+    @pruned
     def test_a_stop_refuses_the_call_with_its_exit_code_and_message_and_every_after_hook_still_runs(self):
         self.layer("gh_budget", "from gh_layers import Stop\ndef before(call):\n    raise Stop(75, 'gh-wrapper: refused for the test')\n")
         self.layer("gh_log", SEEING)
@@ -204,6 +214,7 @@ class Layers(WrapperBase):
         self.assertEqual(self.real_calls(), [])
         self.assertEqual([(s["kind"], s["action"], s["rc"]) for s in self.seen()], [("after", "refused", 75)])
 
+    @pruned
     def test_a_layer_with_an_after_hook_keeps_gh_exit_code_output_and_standard_input(self):
         self.layer("gh_log", SEEING)
         self.budget("on")
@@ -212,6 +223,7 @@ class Layers(WrapperBase):
         self.assertEqual(self.real_calls()[0]["stdin"], "typed\n")
         self.assertEqual(self.seen()[-1]["rc"], 3)
 
+    @pruned
     def test_a_leak_guard_block_still_reaches_the_after_hooks(self):
         self.layer("gh_log", SEEING)
         self.budget("on")
@@ -232,11 +244,13 @@ class Layers(WrapperBase):
         for name in ("gh_rewrite", "gh_budget", "gh_log"):
             self.assertIn("gh-wrapper: layer %s failed" % name, done.stderr)
 
+    @pruned
     def test_a_signal_to_the_wrapper_reaches_gh_and_the_after_hooks_still_run(self):
         """With an after hook the wrapper is gh's parent, not gh itself, so a timeout's SIGTERM, a hangup or an interrupt (SIGINT) sent to the wrapper must be
         passed on to gh: an orphaned `gh run watch` would keep polling."""
         self.layer("gh_log", SEEING)
         self.budget("on")
+        self.use_process_fake()
         for sig, code in ((signal.SIGTERM, 143), (signal.SIGHUP, 129), (signal.SIGINT, 130)):
             with self.subTest(sig):
                 self.reset()
@@ -253,6 +267,7 @@ class Layers(WrapperBase):
                 self.assertFalse(os.path.exists("/proc/%d" % gh_pid) and "Z" not in open("/proc/%d/stat" % gh_pid).read().split(") ")[-1][:1], "gh outlived the wrapper")
                 self.assertEqual([(s["kind"], s["rc"]) for s in self.seen()], [("before", None), ("after", code)])
 
+    @pruned
     def test_with_the_budget_on_and_no_lib_the_call_goes_on_with_a_note_and_leak_guard_still_blocks(self):
         self.budget("on")
         os.rename(self.lib, self.tmp / "lib-gone")
@@ -263,6 +278,7 @@ class Layers(WrapperBase):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertEqual(len(self.real_calls()), 1)
 
+    @pruned
     def test_a_layer_with_no_file_is_skipped_quietly(self):
         self.budget("on")
         done = self.gh("pr", "view", "5", cwd=self.other_cwd)

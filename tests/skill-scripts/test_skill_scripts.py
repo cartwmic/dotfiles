@@ -57,20 +57,24 @@ class NoBytecodeInDeployedSkills(unittest.TestCase):
     def test_a_script_that_imports_a_sibling_writes_no_pycache_when_run_plainly(self):
         importers = [p for p in scripts() if sibling_imports(p)]
         env = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "PYTHONPATH")}
-        for script in importers:
-            with self.subTest(script=str(script.relative_to(SKILLS))), tempfile.TemporaryDirectory() as tmp:
-                skills = Path(tmp) / "skills"
-                shutil.copytree(SKILLS, skills, ignore=shutil.ignore_patterns("__pycache__"))
-                home = Path(tmp) / "home"
-                work = Path(tmp) / "work"
-                home.mkdir()
-                work.mkdir()
-                run_env = dict(env, HOME=str(home), XDG_STATE_HOME=str(home / "state"))
-                # Plain python3: no -I, no -B. The sibling is imported before the script reads its arguments, so a bare run is enough.
-                subprocess.run([sys.executable, str(skills / script.relative_to(SKILLS)), "--help"], cwd=work, env=run_env,
-                               stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
-                stray = [str(p.relative_to(tmp)) for p in Path(tmp).rglob("__pycache__")]
-                self.assertEqual(stray, [], "running %s left bytecode behind" % script.name)
+        with tempfile.TemporaryDirectory() as shared:   # the skills tree is copied once; each run's bytecode is looked for and removed before the next script runs
+            skills = Path(shared) / "skills"
+            shutil.copytree(SKILLS, skills, ignore=shutil.ignore_patterns("__pycache__"))
+            for script in importers:
+                with self.subTest(script=str(script.relative_to(SKILLS))), tempfile.TemporaryDirectory() as tmp:
+                    home = Path(tmp) / "home"
+                    work = Path(tmp) / "work"
+                    home.mkdir()
+                    work.mkdir()
+                    run_env = dict(env, HOME=str(home), XDG_STATE_HOME=str(home / "state"))
+                    # Plain python3: no -I, no -B. The sibling is imported before the script reads its arguments, so a bare run is enough.
+                    subprocess.run([sys.executable, str(skills / script.relative_to(SKILLS)), "--help"], cwd=work, env=run_env,
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+                    folders = [*Path(shared).rglob("__pycache__"), *Path(tmp).rglob("__pycache__")]
+                    stray = [str(p.relative_to(Path(p).anchor)) for p in folders]
+                    for folder in folders:
+                        shutil.rmtree(folder, ignore_errors=True)   # so the next script's check sees only its own
+                    self.assertEqual(stray, [], "running %s left bytecode behind" % script.name)
 
 
 if __name__ == "__main__":

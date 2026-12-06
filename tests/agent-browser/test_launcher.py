@@ -2,12 +2,18 @@
 Never starts a real Chrome and never touches the real profile directory."""
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import procscan  # noqa: E402  (kills by command line from /proc, with no pkill to start: tests/support/procscan.py)
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_agent-chrome"
@@ -109,7 +115,7 @@ class LauncherTest(unittest.TestCase):
         self.port = free_port()
 
     def tearDown(self):
-        subprocess.run(["pkill", "-f", str(self.root)], check=False)
+        procscan.kill_matching(str(self.root), signal.SIGTERM)
         self.tmp.cleanup()
 
     def fake(self, body=FAKE_CHROME):

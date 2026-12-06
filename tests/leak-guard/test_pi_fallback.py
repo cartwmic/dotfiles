@@ -7,7 +7,11 @@ import os
 import shutil
 import unittest
 
-from test_leak_guard import Base
+from test_leak_guard import FAKE_CLAUDE_PROCESS, Base
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 FAKE_PI = r'''#!/usr/bin/env python3
 import json, os, sys, time
@@ -50,6 +54,7 @@ class PiBase(Base):
 
 
 class SpendLimitFallsBack(PiBase):
+    @pruned
     def test_a_spend_limit_429_falls_back_to_pi_and_its_verdict_is_used(self):
         done = self.guard("text", self.body(), env={"FAKE_CLAUDE": "spend429", "FAKE_PI": "clean"})
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -67,6 +72,7 @@ class SpendLimitFallsBack(PiBase):
         self.assertEqual(self.pi_calls(), 1)
         self.assertEqual(self.log()[-1]["judge"], "pi")
 
+    @pruned
     def test_the_pi_verdict_blocks_too_and_is_named_as_the_judge(self):
         done = self.guard("text", self.body(), env={"FAKE_CLAUDE": "spend429", "FAKE_PI": "leak"})
         self.assertEqual(done.returncode, 1, done.stderr)
@@ -75,6 +81,7 @@ class SpendLimitFallsBack(PiBase):
         rec = self.log()[-1]
         self.assertEqual((rec["verdict"], rec["layer"], rec["judge"], rec["findings"]), ("block", 2, "pi", 1))
 
+    @pruned
     def test_pi_runs_without_tools_extensions_mcp_or_a_session_in_an_empty_directory(self):
         self.guard("text", self.body(), env={"FAKE_CLAUDE": "spend429", "FAKE_PI": "clean"})
         args = json.loads((self.fake / "pi-args.json").read_text())
@@ -98,18 +105,21 @@ class SpendLimitFallsBack(PiBase):
         for flag in ("--no-tools", "--no-extensions", "--no-mcp", "--no-session", "--no-context-files", "--no-skills"):
             self.assertIn(flag, args)
 
+    @pruned
     def test_a_not_signed_in_failure_with_a_429_elsewhere_in_the_output_never_falls_back(self):
         done = self.guard("text", self.body(), env={"FAKE_CLAUDE": "notsignedin", "FAKE_PI": "clean"})
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("claude exited 1", done.stderr)
         self.assertEqual(self.pi_calls(), 0, "a duration_ms of 429 is not claude saying it hit its limit")
 
+    @pruned
     def test_another_failure_whose_text_holds_the_words_and_the_number_never_falls_back(self):
         done = self.guard("text", self.body(), env={"FAKE_CLAUDE": "servererror", "FAKE_PI": "clean"})
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("claude exited 1", done.stderr)
         self.assertEqual(self.pi_calls(), 0)
 
+    @pruned
     def test_a_429_or_the_words_in_the_judged_text_itself_never_fall_back(self):
         done = self.guard("text", self.body("the usage limit is 429 requests a minute\n"), env={"FAKE_CLAUDE": "clean"})
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -117,6 +127,7 @@ class SpendLimitFallsBack(PiBase):
         self.assertEqual(self.pi_calls(), 0)
         self.assertEqual(self.log()[-1]["judge"], "claude")
 
+    @pruned
     def test_the_env_var_override_beats_the_pin(self):
         (self.home / ".config" / "leak-guard" / "pi-judge").write_text("pi -p --provider pinprovider --model pinmodel\n")
         done = self.guard("text", self.body(), env={"FAKE_CLAUDE": "spend429", "FAKE_PI": "clean",
@@ -126,6 +137,7 @@ class SpendLimitFallsBack(PiBase):
         self.assertEqual(args[args.index("--provider") + 1], "other")
         self.assertEqual(args[args.index("--model") + 1], "other-model")
 
+    @pruned
     def test_pi_answers_wrapped_in_text_are_still_read(self):
         done = self.guard("text", self.body(), env={"FAKE_CLAUDE": "spend429", "FAKE_PI": "wrapped"})
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -142,7 +154,8 @@ class NoFallbackOnOtherFailures(PiBase):
                 self.assertEqual(self.pi_calls(), 0, "no pi retry for %s" % mode)
 
     def test_a_timeout_never_falls_back(self):
-        done = self.guard("text", self.body(), env={"FAKE_CLAUDE": "sleep", "LEAK_GUARD_TIMEOUT_S": "1"})
+        (self.bin / "claude").write_text(FAKE_CLAUDE_PROCESS)
+        done = self.guard("text", self.body(), env={"FAKE_CLAUDE": "hang", "LEAK_GUARD_TIMEOUT_S": "1"})
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("timed out", done.stderr)
         self.assertEqual(self.pi_calls(), 0)

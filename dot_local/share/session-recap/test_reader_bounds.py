@@ -45,6 +45,11 @@ def record(index: int, source_id: str, status: str = "published", version: int =
 
 
 class ReaderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        # The 120 records' JSON (about 18 MB) is the same for every test: serialise it once, and write the saved text in each setUp.
+        cls.record_texts = [recap._json_text(record(index, SOURCES[index % len(SOURCES)])) for index in range(120)]
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -53,15 +58,15 @@ class ReaderTests(unittest.TestCase):
         self.records = []
         for index in range(120):  # about 18 MB on disk
             self.records.append(record(index, SOURCES[index % len(SOURCES)]))
-        for value in self.records:
-            self.put(value)
+        for value, text in zip(self.records, self.record_texts):
+            self.put(value, text=text)
         self.store_bytes = sum(p.stat().st_size for p in (self.root / "records").glob("*/*.json"))
 
-    def put(self, value: dict, name: str | None = None, day: str | None = None) -> Path:
+    def put(self, value: dict, name: str | None = None, day: str | None = None, text: str | None = None) -> Path:
         directory = self.root / "records" / (day or value["created_at"][:10])
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"{name or value['record_id']}.json"
-        path.write_text(recap._json_text(value), encoding="utf-8")
+        path.write_text(recap._json_text(value) if text is None else text, encoding="utf-8")
         return path
 
     def run_cli(self, *argv: str) -> tuple[int, str]:
@@ -77,6 +82,11 @@ class ReaderTests(unittest.TestCase):
 
     def test_store_is_large_enough_for_the_bound_to_mean_something(self) -> None:
         self.assertGreater(self.store_bytes, 15_000_000)
+
+    def test_each_stored_record_is_the_json_of_its_record_though_the_text_was_made_once_for_the_class(self) -> None:
+        for value in self.records:
+            path = self.root / "records" / value["created_at"][:10] / f"{value['record_id']}.json"
+            self.assertEqual(path.read_text(encoding="utf-8"), recap._json_text(value), path.name)
 
     def test_scoped_list_returns_exactly_the_matching_records(self) -> None:
         code, everything = self.run_cli("list", "--json")

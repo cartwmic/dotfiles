@@ -18,6 +18,9 @@ from pathlib import Path
 
 from test_render import ROOT, chezmoi
 
+sys.path.append(str(ROOT / "tests" / "support"))
+import procscan  # noqa: E402  (kills by command line from /proc, with no pkill to start: tests/support/procscan.py)
+
 LAUNCHER = ROOT / "dot_local/bin/executable_agent-chrome"
 UNIT = ROOT / "dot_config/systemd/user/agent-chrome.service"
 LOADER = ROOT / "run_onchange_after_78_agent_chrome_systemd.sh.tmpl"
@@ -122,7 +125,7 @@ class RestartJourneyTest(unittest.TestCase):
     def tearDown(self):
         self.ctl("stop", self.name)
         self.ctl("disable", self.name)
-        subprocess.run(["pkill", "-9", "-f", str(self.tmp)], check=False)
+        procscan.kill_matching(str(self.tmp))
         self.ctl("daemon-reload")
         shutil.rmtree(self.tmp, ignore_errors=True)
 

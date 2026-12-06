@@ -15,8 +15,10 @@ sys.path.insert(0, str(REPO / "tests/support"))
 import source_tree  # noqa: E402
 
 KIT_FILES = {".local/share/agent-kit/bin/workflows", ".local/share/agent-kit/bin/change", ".local/share/agent-kit/libexec/kit.sh", ".config/workflows/workflows.toml"}
-CHANGE_SKILL = {".local/share/agent-harness/canonical/skills/using-change/SKILL.md", ".local/share/agent-harness/canonical/skills/using-change/references/README.md"}
-OLD_SKILL = {".local/share/agent-harness/canonical/skills/using-lean-change-provider/SKILL.md", ".local/share/agent-harness/canonical/skills/using-lean-change-provider/references/README.md"}
+SKILLS = ".local/share/agent-harness/canonical/skills"
+# The eight skills retired on 2026-12-05, on every profile: no file of any of them is managed (.chezmoiremove takes the deployed folders away).
+RETIRED_SKILLS = ("status-page", "catching-up-the-owner", "coordinating-loop-engine", "using-loop-engine", "using-change", "using-lean-change-provider",
+                  "using-policy-document-provider", "desloppify")
 MISE_OFF = ".config/mise/conf.d/agent-kit.toml"   # the file that tells mise not to install the Rust lean-change: personal only
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
@@ -39,16 +41,41 @@ class ProfileGate(unittest.TestCase):
     def test_personal_manages_the_four_files(self):
         self.assertEqual(KIT_FILES - managed("personal"), set())
 
-    def test_personal_gets_the_change_skill_and_the_mise_file_and_not_the_old_skill_or_the_old_wrapper(self):
+    def test_personal_gets_the_mise_file_and_not_the_old_wrapper(self):
         files = managed("personal")
-        self.assertEqual((CHANGE_SKILL | {MISE_OFF}) - files, set())
-        self.assertEqual((OLD_SKILL | {".local/share/agent-kit/bin/lean-change"}) & files, set())
+        self.assertIn(MISE_OFF, files)
+        self.assertNotIn(".local/share/agent-kit/bin/lean-change", files)
 
-    def test_the_work_profile_is_unchanged_it_keeps_the_rust_skill_and_gets_no_new_tool(self):
-        """The work profile has no kit: the new tool is installed on the personal profile only, so work keeps the Rust `lean-change`, its skill and the shared pin."""
+    def test_none_of_the_eight_retired_skills_has_a_managed_file_on_any_profile(self):
+        for profile, extra in (("personal", ""), ("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items())), ("termux", "")):
+            with self.subTest(profile=profile):
+                files = managed(profile, extra)
+                stale = sorted(f for f in files for name in RETIRED_SKILLS if f == "%s/%s" % (SKILLS, name) or f.startswith("%s/%s/" % (SKILLS, name)))
+                self.assertEqual(stale, [])
+                self.assertEqual([f for f in files if f.startswith(".chezmoitemplates/skill-texts")], [])
+                if profile != "termux":  # termux ignores the whole harness tree; elsewhere a kept skill shows the listing is not empty for a trivial reason
+                    self.assertTrue([f for f in files if f.startswith(SKILLS + "/reviewing-prs/")])
+
+    def test_systematic_debugging_names_the_change_command_where_the_kit_is_and_lean_change_where_it_is_not(self):
+        """The skill's one profile-gated line (a template): it names the command that exists on the machine, and no retired skill."""
+        dest = ".local/share/agent-harness/canonical/skills/systematic-debugging/SKILL.md"
+        for profile, extra, command in (("personal", "", "`change` command"), ("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()), "`lean-change` command")):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "chezmoi.yaml").write_text("data:\n  profile: %s\n%s" % (profile, extra))
+                home = root / "home"
+                home.mkdir()
+                run = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(root / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(home),
+                                      "cat", str(home / dest)], capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=300)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("the %s's old-versus-new check enforces failing-first" % command, run.stdout)
+                self.assertNotIn("using-change", run.stdout)
+                self.assertNotIn("using-lean-change-provider", run.stdout)
+
+    def test_the_work_profile_has_no_kit_so_it_keeps_the_shared_rust_pin_and_gets_no_mise_file(self):
+        """The work profile has no kit: the new tool is installed on the personal profile only, so work keeps the Rust `lean-change` and the shared pin."""
         files = managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()))
-        self.assertEqual(OLD_SKILL - files, set())
-        self.assertEqual((CHANGE_SKILL | {MISE_OFF}) & files, set())
+        self.assertNotIn(MISE_OFF, files)
         pins = (REPO / "dot_config/mise/config.toml").read_text()
         self.assertIn('lean-change = "github:cartwmic/loop-engine"', pins)
         self.assertNotIn("disable_tools", pins)   # the shared config is not where lean-change is switched off

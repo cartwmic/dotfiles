@@ -14,6 +14,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci-reuse.py"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests/support"))
+import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process (tests/support/inproc.py)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 REPO = "owner/repo"
 TREE = "a" * 40
@@ -66,8 +72,7 @@ class CiReuse(unittest.TestCase):
     def ask(self, attempt="1", **fixture):
         self.fixture.write_text(json.dumps(fixture))
         self.out.unlink(missing_ok=True)
-        r = subprocess.run([sys.executable, str(SCRIPT), "--repo", REPO, "--tree", TREE, "--attempt", attempt, "--github-output", str(self.out)],
-                           capture_output=True, text=True, env=self.env, timeout=60)
+        r = inproc.run(SCRIPT, "--repo", REPO, "--tree", TREE, "--attempt", attempt, "--github-output", str(self.out), env=self.env, timeout=60, isolated=False)
         self.assertEqual(r.returncode, 0, r.stderr)   # never a failure: a doubt runs the suite, it does not break the run
         return r.stdout, self.out.read_text().strip()
 

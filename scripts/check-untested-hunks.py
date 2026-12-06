@@ -24,7 +24,9 @@ parents only), in any paragraph, with the script's path (or its file name) befor
 The declaration excuses the hunks that commit already holds, not later changes to the script: a later hunk needs its own line. A
 declared hunk passes and is printed, so the CI log and the reviewer see each one.
 
-A Python script is a .py file, a .py.tmpl file (a chezmoi template of one: it is rendered for the work profile, the one that holds the whole file, before it is compared) or a file whose first line is a python shebang. Tests are chosen by name: the test files (test_*.py,
+A Python script is a .py file, a .py.tmpl file or a file whose first line is a python shebang. A chezmoi template of one (any .tmpl that is a
+Python script, such as `executable_kgate.tmpl`) is rendered for the work profile and for the personal profile before it is compared, so a hunk
+inside a profile gate counts when either render changes. A template that does not render or parse counts as a change, never as unchanged. Tests are chosen by name: the test files (test_*.py,
 *_test.py) that mention the script's file name as a whole word, with or without chezmoi's source prefixes and without ".tmpl" or ".py"
 (`kgate` or `executable_kgate.tmpl`).
 A changed script that no test mentions, or whose tests fail, all skip or hang (see TIMEOUT) before anything is undone, prints NOT CHECKED
@@ -94,25 +96,41 @@ def strip_docstrings(tree):
     return tree
 
 
-def rendered(path, text):
-    """`text` as it is to be parsed: a chezmoi template of a Python script (`*.py.tmpl`) is rendered first, for the work profile, which
-    holds the whole file (a profile gate only ever leaves lines out). None when the template does not render."""
-    if not path.endswith(".py.tmpl"):
+# The profiles a chezmoi template of a script is rendered for. A profile gate only ever leaves lines out of one of them, so a hunk that
+# sits inside a personal-only gate is invisible in the work render and the other way round: the check reads both.
+PROFILES = ("axon-work-computer", "personal")
+
+
+def rendered(path, text, profile):
+    """`text` as it is to be parsed for `profile`: a chezmoi template of a Python script (any `*.tmpl` that is_python accepts: a `.py.tmpl`
+    or one with a python shebang, such as `executable_kgate.tmpl`) is rendered first. None when the template does not render."""
+    if not path.endswith(".tmpl"):
         return text
-    done = subprocess.run(["chezmoi", "execute-template", "--override-data", '{"profile": "axon-work-computer"}'], input=text,
+    done = subprocess.run(["chezmoi", "execute-template", "--override-data", json.dumps({"profile": profile})], input=text,
                           capture_output=True, text=True)
     return done.stdout if done.returncode == 0 else None
 
 
 def shape(text, path=""):
-    """The syntax tree of Python text without docstrings, as a string; None when it does not parse (or, for a template, render)."""
-    text = rendered(path, text)
-    if text is None:
-        return None
-    try:
-        return ast.dump(strip_docstrings(ast.parse(text)))
-    except (SyntaxError, ValueError, RecursionError):
-        return None
+    """The syntax trees of Python text without docstrings, as a tuple of strings: one for a script, one per profile (work, then personal) for
+    a template. An entry is None when the text does not parse (or, for a template, render)."""
+    out = []
+    for profile in (PROFILES if path.endswith(".tmpl") else (None,)):
+        text_for = rendered(path, text, profile)
+        if text_for is None:
+            out.append(None)
+            continue
+        try:
+            out.append(ast.dump(strip_docstrings(ast.parse(text_for))))
+        except (SyntaxError, ValueError, RecursionError):
+            out.append(None)
+    return tuple(out)
+
+
+def differs(before, after):
+    """Do two shape() results differ in what they do. A tree that did not parse (None) always counts as a change: comparing the tuples
+    whole would read (None, None) == (None, None) as unchanged and silently skip an unparseable template."""
+    return any(b is None or b != a for b, a in zip(before, after))
 
 
 def undo(text, removed, added, start, count):
@@ -282,8 +300,7 @@ def code_hunks(merge_base, head):
         if not is_python(path, after[path]):
             continue
         hunk = (removed, added, start, count)
-        before = shape(undo(after[path], *hunk), path)
-        if before is None or before != shape(after[path], path):
+        if differs(shape(undo(after[path], *hunk), path), shape(after[path], path)):
             out.append((path, hunk))
     return out, new
 

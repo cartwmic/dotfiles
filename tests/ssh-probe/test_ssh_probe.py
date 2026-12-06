@@ -7,8 +7,11 @@ import shutil
 import socket
 import subprocess
 import tempfile
-import time
 import unittest
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 CHEZMOI = shutil.which("chezmoi")
@@ -55,12 +58,12 @@ class SshProbeTests(unittest.TestCase):
         try:
             _, (probe, *_) = probes("linux")
             command = probe.replace("8022", str(port))
-            self.assertEqual(subprocess.run(["zsh" if shutil.which("zsh") else "sh", "-c", command], timeout=10).returncode, 0)   # the login shell is zsh where installed
+            self.assertEqual(subprocess.run(["zsh" if shutil.which("zsh") else "sh", "-c", command], timeout=60).returncode, 0)   # the login shell is zsh where installed
         finally:
             server.close()
-        started = time.monotonic()
-        self.assertNotEqual(subprocess.run(["zsh" if shutil.which("zsh") else "sh", "-c", command], timeout=10).returncode, 0)
-        self.assertLess(time.monotonic() - started, 3)
+        # Refused at once is bash's own failure (1); a probe that had to be cut off by `timeout 1` (checked in the test above) would be 124.
+        refused = subprocess.run(["zsh" if shutil.which("zsh") else "sh", "-c", command], timeout=60).returncode
+        self.assertNotIn(refused, (0, 124), "the closed port must fail on its own, not be cut off by the probe's 1 s timeout")
 
 
 OURS = "AAAAC3NzaC1lZDI1NTE5AAAAIIe/9P7N9fERnMuJZoaiKQToUkAie/ktc6xz1QoNp5uH"
@@ -100,6 +103,7 @@ class AuthorizedKeysTests(unittest.TestCase):
             (tmp / "src/private_dot_ssh").mkdir(parents=True)
             shutil.copy(ROOT / "private_dot_ssh/modify_private_authorized_keys.tmpl", tmp / "src/private_dot_ssh/")
             shutil.copytree(ROOT / ".chezmoitemplates", tmp / "src/.chezmoitemplates")
+            shutil.copytree(ROOT / ".texts", tmp / "src/.texts")
             (tmp / "c.yaml").write_text("data:\n  profile: personal\n")
             ssh = tmp / "home/.ssh"
             ssh.mkdir(parents=True)

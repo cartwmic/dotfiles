@@ -179,12 +179,6 @@ bin/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
-# status-page: personal only (docs/profiles.md). Its feed reads the coordinator ledger and writes to the owner's page service, and the work machine has neither.
-.local/share/agent-harness/canonical/skills/status-page
-.local/share/agent-harness/canonical/skills/status-page/**
-{{- end }}
-
-{{- if ne .profile "personal" }}
 # Minimal T3-native coordination stack (per-seat playbooks, System One agent-check CLI, standalone vouch CLI, native T3 workflows, and schedule approvals): personal only (docs/profiles.md; WORK-1 keeps all new coordination tooling off axon-work-computer).
 .local/share/agent-harness/seats
 .local/share/agent-harness/seats/**
@@ -260,12 +254,8 @@ Library/LaunchAgents/local.agent-events.plist
 # Their links in ~/.local/bin: that folder is on the PATH the agent harness kept from its own start, which the kit's folder is not (it did not exist then).
 .local/bin/change
 .local/bin/workflows
-# The kit's change skill, and the mise file that keeps the Rust `lean-change` off PATH where the kit is.
-.local/share/agent-harness/canonical/skills/using-change
+# The mise file that keeps the Rust `lean-change` off PATH where the kit is.
 .config/mise/conf.d/agent-kit.toml
-{{- else }}
-# Where the kit is enabled the Rust `lean-change` skill is not deployed (using-change replaces it); the run script 64_retire_rust_lean_change_skill.sh takes an applied copy away.
-.local/share/agent-harness/canonical/skills/using-lean-change-provider
 {{- end }}
 
 {{- if and (ne .chezmoi.os "darwin") (ne .chezmoi.os "linux") }}
@@ -311,7 +301,7 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- end }}
 
 {{- if ne .chezmoi.os "darwin" }}
-# Agent desktop helper, macOS back end: the 66 step copies .chezmoitemplates/agent-desktop-macos.sh to ~/.local/bin/agent-desktop and installs Vercel's agent-desktop. Both profiles, on a Mac only (docs/agent-desktop.md). chezmoi refuses two sources for one destination, so the Mac script cannot be a second managed file next to the Linux one.
+# Agent desktop helper, macOS back end: the 66 step copies .texts/agent-desktop-macos.sh to ~/.local/bin/agent-desktop and installs Vercel's agent-desktop. Both profiles, on a Mac only (docs/agent-desktop.md). chezmoi refuses two sources for one destination, so the Mac script cannot be a second managed file next to the Linux one.
 66_agent_desktop_macos.sh
 {{- end }}
 

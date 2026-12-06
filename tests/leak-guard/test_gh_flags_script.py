@@ -12,6 +12,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import inproc  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/leak-guard-gh-flags"
@@ -77,8 +82,9 @@ class FlagsScript(unittest.TestCase):
         self.wrapper.write_text(STALE)
 
     def run_script(self, *args, gh=None):
-        return subprocess.run([sys.executable, str(SCRIPT), "--gh", str(gh or self.gh), "--wrapper", str(self.wrapper), *args], capture_output=True, text=True,
-                              env={"FAKE_HELP": str(self.help), "PATH": "/usr/bin:/bin"}, timeout=60)
+        # The first run of the script is a real start; later runs (and the fake gh it asks for help, each time) run in this process (tests/support/inproc.py).
+        return inproc.run(SCRIPT, "--gh", str(gh or self.gh), "--wrapper", str(self.wrapper), *args,
+                          env={"FAKE_HELP": str(self.help), "PATH": "/usr/bin:/bin"}, timeout=60, isolated=False)
 
     def test_it_rewrites_the_tables_and_the_release_from_the_help_of_every_command_already_in_the_table(self):
         done = self.run_script()
@@ -98,6 +104,7 @@ class FlagsScript(unittest.TestCase):
         self.assertTrue(text.startswith('#!/usr/bin/env python3\n"""stub"""\nMARK = "x"\n'))
         self.assertTrue(text.endswith("TEXT = {}\n"))
 
+    @pruned
     def test_it_names_each_flag_added_or_removed_per_command_so_a_person_can_classify_them(self):
         out = self.run_script().stdout
         self.assertRegex(out, r"pr create.*added.*--newflag")

@@ -4,6 +4,10 @@ import sys
 import unittest
 
 from harness import Env, Session, STANDIN, procs, read_saved, text_of, wait_until, write_copy
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 
 class CoreTests(unittest.TestCase):

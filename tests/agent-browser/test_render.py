@@ -1,6 +1,7 @@
 """The agent-browser pieces as chezmoi renders them for both desktop profiles (real chezmoi, scratch config and HOME).
 Both profiles (personal macOS and Linux, work macOS): the `browse` MCP entry (OpenCode Browse), its mise pin, the download helper and the skill.
 browser-harness is on neither. The agent-chrome launcher: macOS on both profiles, Linux on personal only."""
+import functools
 import json
 import os
 import subprocess
@@ -11,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 TMPL = ROOT / "dot_local/share/agent-harness/canonical/mcp/servers.json.tmpl"
 PROFILES = ("personal", "axon-work-computer")
@@ -37,12 +39,20 @@ def expected(profile):
 
 
 def chezmoi(profile, *args, stdin=None):
+    return _chezmoi(profile, args, stdin)
+
+
+@functools.cache
+def _chezmoi(profile, args, stdin):
+    """The stdout of one chezmoi call, made once per profile, arguments and stdin in a process. Every caller runs execute-template or managed on a
+    fresh empty home, so the output depends on those alone and the four test modules that ask for the same renders share one call."""
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp) / "home"
         home.mkdir()
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text("data:\n  profile: %s\n" % profile + "".join("  %s: %s\n" % kv for kv in (WORK_DATA.items() if profile == "axon-work-computer" else ())))
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml",
+        source = source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()
+        r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml",
                             "--destination", str(home), *args],
                            input=stdin, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
     if r.returncode:

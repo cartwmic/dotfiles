@@ -659,6 +659,9 @@ function Invoke-OneRequest([string]$Dir) {
     $false
 }
 
+# The longest an idle worker sleeps before it looks for a request again; a new request file wakes it at once (tests read this line).
+$WorkerWakeSeconds = 1
+
 function Invoke-Worker {
     # Lives in the desktop session until the task is ended or this script file changes. One worker at a time: the lock file.
     $dir = Get-StateDir
@@ -684,7 +687,7 @@ function Invoke-Worker {
         while ($true) {
             if ((Get-ScriptStamp $PSCommandPath) -ne $stamp) { $script:RunId = Get-RunId; Write-Log 'worker exits: its script file changed'; break }
             if (Invoke-OneRequest $dir) { continue }
-            [void](Wait-Event -Timeout 1)   # woken by a new request file; the timeout is the safety net and the script check
+            [void](Wait-Event -Timeout $WorkerWakeSeconds)   # woken by a new request file; the timeout is the safety net and the script check
             Get-Event | Remove-Event
         }
     } finally {

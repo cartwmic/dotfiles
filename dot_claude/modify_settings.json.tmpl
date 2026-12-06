@@ -20,7 +20,7 @@
 # SessionStart playbook hook (axon-work-computer only): runs the private playbook's bin/playbook-context so the session starts
 # with that repo's context; stdout becomes session context. It is silent when the playbook is not cloned. The entry is found by
 # the playbook path in its command: other profiles remove only that entry, and user-added hooks are never touched.
-# T3 hook (both desktop profiles, and only while <repo>/src/t3-hook/hook.ts exists at apply time): the coordinator's hook prints the
+# T3 hook (the work profile, the agent host pod and a personal machine whose local data sets instances.coordinator.repo; NOT the personal desktop by default: .chezmoitemplates/coordinator_hook_off, which also governs the lead turn-end Stop hook below; and only while <repo>/src/t3-hook/hook.ts exists at apply time): the coordinator's hook prints the
 # settings entries it needs (`hook.ts --print-settings-json`; src/t3-hook/settings-entries.ts and the "Settings" section of
 # src/t3-hook/README.md there). Each apply installs exactly those entries, in the order printed, one group per entry, so a change to
 # what the hook needs reaches every profile with no edit here. The template reads no hook source text. Each profile runs its own
@@ -90,7 +90,7 @@ HOOK_MARKER='axon-agents-playbook/bin/playbook-context'
 {{- end }}
 {{ $t3hook := printf "%s/src/t3-hook/hook.ts" $t3repo }}
 {{- $t3printed := "" }}
-{{- if (includeTemplate "agent_host_config" . | fromJson).removeCoordinatorHook }}
+{{- if eq (includeTemplate "coordinator_hook_off" .) "true" }}
 {{- /* agentHost.removeCoordinatorHook: the coordinator runs elsewhere (the agent host). T3_WANT=false is mode off: the printed entries are neither looked for nor run, and the installed ones are removed. */ -}}
 T3_WANT=false
 {{- else if and $t3repo (stat $t3hook) }}
@@ -112,7 +112,7 @@ T3_MARKER='src/t3-hook/hook.ts'
 {{- $leadEscalation := "" }}
 {{- if eq .profile "personal" }}{{ $leadEscalation = " --escalation native-t3" }}{{ end }}
 {{- $leadCommand := printf `g="$HOME/.local/share/agent-harness/hooks/lead_turn_end.py"; [ -r "$g" ] || exit 0; python3 "$g" --repo %s --state %s%s; [ $? -eq 2 ] && exit 2; exit 0` (includeTemplate "shquote" $leadRepo) (includeTemplate "shquote" $leadState) $leadEscalation }}
-{{- if (includeTemplate "agent_host_config" . | fromJson).removeCoordinatorHook }}
+{{- if eq (includeTemplate "coordinator_hook_off" .) "true" }}
 LEAD_STOP_WANT=false
 {{- else }}
 LEAD_STOP_WANT=true

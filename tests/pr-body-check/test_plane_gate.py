@@ -221,7 +221,7 @@ class PlaneKey(Gate):
 class PlaneNoneExemption(Gate):
     PINS = {
         "agent-kit-pin": ("cartwmic/dotfiles", "chore(agent-kit): pin @cartwmic/agent-kit 1.2.3", "agent-kit-v1.2.3", ["dot_local/share/agent-kit/package.json", "dot_local/share/agent-kit/package-lock.json"]),
-        "loop-engine-pin": ("cartwmic/dotfiles", "feat(loop-engine): import v0.9.0 skills; bump pins to 0.9.0", "loop-engine-v0.9.0",
+        "loop-engine-pin": ("cartwmic/dotfiles", "feat(loop-engine): bump pins to 0.9.0", "loop-engine-v0.9.0",
                             ["dot_config/mise/config.toml", "dot_local/share/agent-harness/canonical/skills/x/SKILL.md", "dot_local/share/agent-kit/package.json"]),
         "agent-kit-release-prep": ("cartwmic/agent-kit", "release: v1.2.3", "release/1.2.3", ["package.json", "package-lock.json"]),
         "loop-engine-release-prep": ("cartwmic/loop-engine", "release: prepare v0.9.0", "release/0.9.0", ["CHANGELOG.md", "Cargo.toml", "Cargo.lock"]),

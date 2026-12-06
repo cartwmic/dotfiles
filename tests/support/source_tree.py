@@ -8,6 +8,11 @@ URL points at a small archive generated here (`file://`), shaped by that externa
 the real file, so the real chezmoi still reads the real externals table, and templates that read `.chezmoiexternal.toml` (the seat files)
 still can.
 
+When DOTFILES_TEST_SOURCE_DIR names a folder (scripts/ci-linux.sh makes one per run), the full copy, the stand-in archives and
+tests/support/source_slice.py's slices are built there once for every process of the run, not once per process: the first process that
+needs one builds it under a file lock and renames it into place, and the folder is the script's to remove. With the variable unset, each
+process builds and removes its own, as before.
+
 `chezmoi_env()` also points HTTPS_PROXY at a closed port, so a test that reaches the network anyway fails on every run, with the address
 in the message, instead of once in a while when GitHub is slow.
 
@@ -23,12 +28,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 EXTERNALS = ".chezmoiexternal.toml"
 # A `url = "....tar.gz"` line and the first `include = ["..."]` after it in the same table.
 ARCHIVE = re.compile(r'url = "(https://[^"\n]+\.tar\.gz)"\n(?:(?!\n\[)[^\n]*\n)*?\s*include = \["([^"\n]+)"\]')
+SHARED_ENV = "DOTFILES_TEST_SOURCE_DIR"
 _source = None
 
 
@@ -54,24 +61,93 @@ def _stand_in_archive(include):
     return buf.getvalue()
 
 
+_root = None
+_externals = None
+_lock = threading.RLock()  # tests that start chezmoi from several threads (setUpClass pools) share one copy, made once
+
+
+def shared_root():
+    """The run's shared folder (DOTFILES_TEST_SOURCE_DIR), or None when this process keeps its own copies."""
+    folder = os.environ.get(SHARED_ENV)
+    return Path(folder) if folder and Path(folder).is_dir() else None
+
+
+def build_once(path, fill):
+    """`path`, built by fill(folder, path) the first time any process asks: `folder` is where to write now, `path` is where it ends up. Others wait on a lock,
+    then find it. The folder is filled under another name and renamed, so a reader never sees half a copy. Only for the shared folder."""
+    import fcntl
+    if not path.exists():
+        with open(str(path) + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not path.exists():
+                part = Path("%s.part%d" % (path, os.getpid()))
+                shutil.rmtree(part, ignore_errors=True)
+                part.mkdir()
+                fill(part, path)
+                os.rename(part, path)
+    return path
+
+
+def _scratch_root():
+    global _root
+    with _lock:
+        if _root is None:
+            _root = shared_root()
+            if _root is None:
+                _root = Path(tempfile.mkdtemp(prefix="dotfiles-source-"))
+                atexit.register(shutil.rmtree, _root, ignore_errors=True)
+    return _root
+
+
+def _make_externals(root, final=None):
+    """The stand-in archives and the externals file that points at them, written into `root` (which `final`, when given, is renamed to)."""
+    final = final or root
+    text = (REPO / EXTERNALS).read_text()
+    for n, (url, include) in enumerate(ARCHIVE.findall(text)):
+        stand_in = root / ("archive-%d.tar.gz" % n)
+        stand_in.write_bytes(_stand_in_archive(include))
+        text = text.replace(url, (final / stand_in.name).as_uri())
+    if re.search(r'url\s*=\s*"https?://', text):
+        raise AssertionError("%s still has an https URL after the stand-ins: a test would download it" % EXTERNALS)
+    (root / "externals.toml").write_text(text)
+
+
+def _make_source(copy, externals):
+    # __pycache__ is left out: git ignores it, so it is not the tracked tree, and a Python that runs without PYTHONPYCACHEPREFIX (a test
+    # that clears the environment) writes one into the checkout mid-run, so two copies taken seconds apart could differ by it.
+    shutil.copytree(REPO, copy, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__"), copy_function=_link_or_copy, dirs_exist_ok=True)
+    (copy / EXTERNALS).unlink()  # a hard link to the repo's file, so write a new one
+    (copy / EXTERNALS).write_text(externals.read_text())
+
+
+def externals_file():
+    """The path of .chezmoiexternal.toml with each archive URL pointed at a stand-in `file://` archive; made once per process (once per run in the shared folder).
+    Every source this process hands to chezmoi (the full copy, tests/support/source_slice.py's slices) carries this file, never the real one."""
+    global _externals
+    with _lock:
+        if _externals is None:
+            root = _scratch_root()
+            if shared_root() is None:
+                _make_externals(root)
+            else:   # archives and file are one unit: the file names the archives, so they go in together and the file's folder is the unit
+                build_once(root / "externals", _make_externals)
+                root = root / "externals"
+            _externals = root / "externals.toml"
+    return _externals
+
+
 def source():
-    """The path of the copy, made once per process and removed when the process ends."""
+    """The path of the copy, made once per process (once per run in the shared folder) and removed when the process (the run) ends."""
     global _source
-    if _source is None:
-        root = Path(tempfile.mkdtemp(prefix="dotfiles-source-"))
-        atexit.register(shutil.rmtree, root, ignore_errors=True)
-        copy = root / "source"
-        shutil.copytree(REPO, copy, symlinks=True, ignore=shutil.ignore_patterns(".git"), copy_function=_link_or_copy)
-        text = (REPO / EXTERNALS).read_text()
-        for n, (url, include) in enumerate(ARCHIVE.findall(text)):
-            stand_in = root / ("archive-%d.tar.gz" % n)
-            stand_in.write_bytes(_stand_in_archive(include))
-            text = text.replace(url, stand_in.as_uri())
-        if re.search(r'url\s*=\s*"https?://', text):
-            raise AssertionError("%s still has an https URL after the stand-ins: a test would download it" % EXTERNALS)
-        (copy / EXTERNALS).unlink()  # a hard link to the repo's file, so write a new one
-        (copy / EXTERNALS).write_text(text)
-        _source = copy
+    with _lock:
+        if _source is None:
+            if shared_root() is None:
+                copy = _scratch_root() / "source"
+                _make_source(copy, externals_file())
+            else:
+                externals = externals_file()
+                copy = build_once(shared_root() / "source", lambda part, final: _make_source(part, externals))
+            _source = copy
     return _source
 
 

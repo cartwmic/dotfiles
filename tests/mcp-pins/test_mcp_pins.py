@@ -1,8 +1,8 @@
-"""rea and browse start straight from a pinned mise install, never through `npx` / `npm exec`; the Playwright MCP server and browser-harness are gone.
+"""rea and browse start straight from a pinned mise install, never through `npx` / `npm exec`; the Playwright MCP server is gone.
 
 Renders the canonical MCP file with real chezmoi for both desktop profiles and checks that rea and browse run a mise shim, that mise
 pins the npm package behind each shim at an exact version (browse's pin is in conf.d/browse.toml, rea's in config.toml), that no
-`playwright` or `browser-harness` server is rendered, and that applying Claude's MCP step removes a leftover `playwright` registration.
+`playwright` server is rendered, and that applying Claude's MCP step removes a leftover `playwright` registration.
 """
 import json
 import os
@@ -57,11 +57,6 @@ class McpPinTests(unittest.TestCase):
         tool = tomllib.loads(BROWSE_MISE.read_text())["tools"]["npm:@opencode/browse"]
         self.assertIs(tool.get("allow_low_downloads"), True,
                       "mise's package-age guard refuses npm:@opencode/browse without allow_low_downloads (ledger #3148); the install fails at apply")
-
-    def test_browser_harness_is_gone(self):
-        for profile in PROFILES:
-            with self.subTest(profile=profile):
-                self.assertNotIn("browser-harness", render(profile))
 
     def test_playwright_mcp_server_is_gone(self):
         for profile in PROFILES:

@@ -13,7 +13,7 @@ PR_FILE = "/tmp/pr-1-body.aB3xY9"
 EDIT_FILE = "/tmp/pr-5-body.aB3xY9"
 LIVE = "/home/user/git/coordinator"
 SHA = "0123456789abcdef0123456789abcdef01234567"
-LIVE_KW = {"env": {"HOME": "/home/user"}, "cwd": "/home/user/tmp-home/x"}
+LIVE_KW = {"env": {"HOME": "/home/user"}, "cwd": "/home/user/tmp-home/x", "profile": "axon-work-computer"}  # the live checkout and the coordinator merge script exist on the work profile only
 GATES = "ci-main-status --merge-gate coordinator && pr-body-check coordinator 5 && "
 
 
@@ -26,7 +26,7 @@ def verdict(text, **kw):
 # (name, Context keywords, the long form, its other spellings, the rule that refuses the long form or None when it is allowed)
 CASES = [
     # gh pr merge: the repo flag (#450, #1605), in every place and spelling gh reads it
-    ("merge: coordinator by --repo", {}, GATES + "gh pr merge 5 --repo cartwmic/coordinator",
+    ("merge: coordinator by --repo", {"profile": "axon-work-computer"}, GATES + "gh pr merge 5 --repo cartwmic/coordinator",
      [GATES + "gh pr merge 5 --repo=cartwmic/coordinator", GATES + "gh pr merge 5 -R cartwmic/coordinator", GATES + "gh pr merge 5 -Rcartwmic/coordinator",
       GATES + "gh pr merge 5 -R=cartwmic/coordinator", GATES + "gh -R cartwmic/coordinator pr merge 5", GATES + "gh pr -R cartwmic/coordinator merge 5",
       GATES + "gh pr merge -dRcartwmic/coordinator 5", GATES + "gh pr merge -d -R cartwmic/coordinator 5", GATES + "gh pr merge --delete-branch --repo cartwmic/coordinator 5"], "merge"),

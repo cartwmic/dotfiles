@@ -1,4 +1,4 @@
-"""Black-box tests for .chezmoitemplates/op-shim-connect, the personal-profile op shim Pi's shells see (dot_pi/private_agent/bin/executable_op.tmpl picks it).
+"""Black-box tests for .texts/op-shim-connect, the personal-profile op shim Pi's shells see (dot_pi/private_agent/bin/executable_op.tmpl picks it).
 
     python3 -m unittest discover -s tests/pi-op-shim -v
 
@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SHIM = Path(__file__).resolve().parents[2] / ".chezmoitemplates/op-shim-connect"
+SHIM = Path(__file__).resolve().parents[2] / ".texts/op-shim-connect"
 FAKE_TOKEN = "ops_fake-token-for-the-shim-test"  # a stand-in service-account token; never a real one
 NO_TOKEN = "1Password service account token not set; refusing to use the desktop app (playbook 78819cbd)"
 MARKERS = {  # one per agent shell marker the shim reads; each is set to a non-empty value

@@ -30,7 +30,9 @@ A "started" line with no result line after it is a command that was killed befor
 `dotfiles-apply` and `ci-main-status --tip` read the same run: a main commit counts as tested when a run of the workflow on it finished green, a manual run
 included. A run started here that passes makes that commit the newest green one, and `dotfiles-apply` then takes a merge it contains without asking for receipts.
 
-The measures file is MAIN_BATCH_MEASURES, else ~/.local/share/coordinator/workstreams/setup-design-sweep/fast-tests/m30/measures.jsonl.
+The measures file is MAIN_BATCH_MEASURES (when not empty); else, on the personal profile (AGENT_HARNESS_PROFILE, else the file ~/.local/share/agent-harness/hooks/profile reads `personal`),
+${XDG_STATE_HOME:-~/.local/state}/main-batch-run/measures.jsonl; else ~/.local/share/coordinator/workstreams/setup-design-sweep/fast-tests/m30/measures.jsonl (work, or a profile not known).
+`dotfiles-apply` resolves the same file by the same rule, so its curated-apply rows land beside this command's rows. The file at the old path is not moved or read on personal.
 Exit 0: the run passed. Exit 1: anything else (the result line says what). Exit 2: wrong usage. The way back: stop calling it; nothing else depends on it.
 """
 import argparse
@@ -43,7 +45,29 @@ import sys
 import time
 
 TARGETS = {"dotfiles": ("cartwmic/dotfiles", "ci.yml"), "agent-kit": ("cartwmic/agent-kit", "unit.yml")}
-MEASURES = "~/.local/share/coordinator/workstreams/setup-design-sweep/fast-tests/m30/measures.jsonl"
+MEASURES = "~/.local/share/coordinator/workstreams/setup-design-sweep/fast-tests/m30/measures.jsonl"   # the work profile's file
+
+
+def is_personal():
+    """The personal profile: AGENT_HARNESS_PROFILE, else the file ~/.local/share/agent-harness/hooks/profile (chezmoi renders it). A missing file or another value is not personal."""
+    given = os.environ.get("AGENT_HARNESS_PROFILE", "").strip()
+    if not given:
+        try:
+            with open(os.path.expanduser("~/.local/share/agent-harness/hooks/profile"), encoding="utf-8") as handle:
+                given = handle.read().strip()
+        except (OSError, ValueError):
+            given = ""
+    return given == "personal"
+
+
+def measures_path():
+    """MAIN_BATCH_MEASURES (not empty), else the personal profile's file under the state folder, else the old coordinator workstream file. dotfiles-apply has the same rule."""
+    given = os.environ.get("MAIN_BATCH_MEASURES")
+    if given:
+        return os.path.expanduser(given)
+    if is_personal():
+        return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "main-batch-run", "measures.jsonl")
+    return os.path.expanduser(MEASURES)
 
 
 class Failed(Exception):
@@ -83,7 +107,7 @@ def main(argv=None):
     parser.add_argument("--find-wait", type=float, default=5)
     args = parser.parse_args(argv)
     repo, workflow = TARGETS[args.repo]
-    path = os.path.expanduser(os.environ.get("MAIN_BATCH_MEASURES", MEASURES))
+    path = measures_path()
     try:
         prs = [int(n) for n in args.prs.split(",") if n.strip()]
     except ValueError:

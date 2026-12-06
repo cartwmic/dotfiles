@@ -10,6 +10,10 @@ import unittest
 from pathlib import Path
 
 from test_ci_main_status import Fixture, git, run
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 CMD = "python3 tests/main-batch-run/test_main_batch_run.py"
 

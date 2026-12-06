@@ -18,6 +18,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import inproc  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local" / "user_scripts" / "executable_import_release_skills.py"
 SKILLS = Path("dot_local/share/agent-harness/canonical/skills")
@@ -55,15 +59,45 @@ fail("fake gh: unexpected " + " ".join(args))
 '''
 
 
+# The real script imports no bundle (IMPORTED_BUNDLES is empty), so these tests run a copy with the made-up bundles of GOOD_TREE (and the names the
+# attribute test tries) switched on: the import's own machinery (diffs, orphans, symlink and path checks) stays tested. PinsOnlyTests runs the real one.
+IMPORTED = ("using-foo-provider", "using-other", "using-root-thing", "dot_extra", "private_x", "x.tmpl", ".hidden")
+
+
+def importer_text():
+    text = SCRIPT.read_text()
+    assert text.count("IMPORTED_BUNDLES = ()") == 1, "the script no longer declares an empty IMPORTED_BUNDLES"
+    return text.replace("IMPORTED_BUNDLES = ()", "IMPORTED_BUNDLES = %r" % (IMPORTED,))
+
+
 def blob_sha(data):
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
-GOOD_TREE = {
+# The four Loop Engine skills dotfiles retired on 2026-12-05: the tag still ships them, and the importer skips them (SKIPPED_BUNDLES).
+RETIRED_BUNDLES = {
     "skills/using-loop-engine/SKILL.md": b"root skill v1\n",
+    "skills/coordinating-loop-engine/SKILL.md": b"coordinating skill\n",
+    "crates/lean-change-provider/skills/using-lean-change-provider/SKILL.md": b"lean-change skill\n",
+    "crates/policy-document-provider/skills/using-policy-document-provider/SKILL.md": b"policy-document skill\n",
+}
+# The research crate: shipped by the tag, imported by nobody (SKIPPED_BUNDLES).
+RESEARCH_BUNDLES = {
+    "crates/research/README.md": b"research readme\n",
+    "crates/research/data/r.json": b"{}\n",
+    "crates/research/skills/using-research-provider/SKILL.md": b"research skill\n",
+    "crates/research/skills/using-generate-prd/SKILL.md": b"generate prd skill\n",
+}
+# Docs the tag ships that nothing imports.
+UNIMPORTED_DOCS = {
     "docs/agent-usage.md": b"agent usage v1\n",
     "docs/PRD.md": b"prd\n",
     "docs/not-a-reference.md": b"stays in the repo\n",
+}
+GOOD_TREE = {
+    **RETIRED_BUNDLES,
+    **UNIMPORTED_DOCS,
+    "skills/using-root-thing/SKILL.md": b"root thing v1\n",  # a repo-root skill that is not skipped: the non-crate branch of plan_bundles
     "crates/foo-provider/README.md": b"foo readme\n",
     "crates/foo-provider/data/a.json": b"{\"a\":1}\n",
     "crates/foo-provider/data/deep/b.txt": b"b\n",
@@ -71,19 +105,13 @@ GOOD_TREE = {
     "crates/foo-provider/src/lib.rs": b"not a reference\n",
     "crates/foo-provider/skills/using-foo-provider/SKILL.md": b"foo skill v1\n",
     "crates/foo-provider/skills/using-other/SKILL.md": b"other skill\n",
-    # The research crate: shipped by the tag, imported by nobody (SKIPPED_BUNDLES).
-    "crates/research/README.md": b"research readme\n",
-    "crates/research/data/r.json": b"{}\n",
-    "crates/research/skills/using-research-provider/SKILL.md": b"research skill\n",
-    "crates/research/skills/using-generate-prd/SKILL.md": b"generate prd skill\n",
+    **RESEARCH_BUNDLES,
 }
 
 
 class Fixture(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.dir = Path(self.temp.name)
+        self.dir = self.make_dir()
         self.source = self.dir / "source"
         (self.source / SKILLS).mkdir(parents=True)
         (self.source / "dot_config/mise").mkdir(parents=True)
@@ -94,9 +122,17 @@ class Fixture(unittest.TestCase):
         gh = self.bin / "gh"
         gh.write_text(FAKE_GH)
         gh.chmod(0o755)
+        self.script = self.dir / "import_release_skills_with_test_bundles.py"
+        self.script.write_text(importer_text())
         self.state_path = self.dir / "state.json"
         self.state = {"releases": {}, "refs": {}, "tag_objects": {}, "trees": {}, "tarballs": {}}
         self.release("v1.0.0", dict(GOOD_TREE))
+
+    def make_dir(self):
+        """The test's own empty folder, removed after it."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        return Path(temp.name)
 
     def release(self, tag, files, commit=COMMIT, modes=None, **release):
         """Serve a release: a tree listing with real blob hashes and an archive of the same files."""
@@ -117,7 +153,7 @@ class Fixture(unittest.TestCase):
     def run_tool(self, *argv, **env):
         merged = {**os.environ, "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE_GH_STATE": str(self.state_path),
                   "HOME": str(self.home), "XDG_STATE_HOME": str(self.dir / "state"), "AGENT_HARNESS_CANONICAL_ROOT": str(self.dir / "deployed"), **env}
-        return subprocess.run([sys.executable, str(SCRIPT), *argv], capture_output=True, text=True, env=merged, timeout=60)
+        return inproc.run(self.script, *argv, env=merged)  # a real start the first time, in process after (tests/support/inproc.py)
 
     def do_import(self, *flags, tag="v1.0.0"):
         return self.run_tool("import", tag, "--source", str(self.source), *flags)
@@ -128,6 +164,7 @@ class Fixture(unittest.TestCase):
 
 
 class ImportTests(Fixture):
+    @pruned
     def test_dry_run_reports_and_writes_nothing(self):
         result = self.do_import()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -136,12 +173,12 @@ class ImportTests(Fixture):
         self.assertIn("dry run", result.stdout)
         self.assertEqual(self.tree_state(), {})
 
+    @pruned
     def test_apply_writes_exactly_the_manifest_bytes(self):
         result = self.do_import("--apply")
         self.assertEqual(result.returncode, 0, result.stderr)
         expected = {
-            "using-loop-engine/SKILL.md": b"root skill v1\n",
-            "using-loop-engine/references/agent-usage.md": b"agent usage v1\n",
+            "using-root-thing/SKILL.md": b"root thing v1\n",
             "using-foo-provider/SKILL.md": b"foo skill v1\n",
             "using-foo-provider/references/README.md": b"foo readme\n",
             "using-foo-provider/references/data/a.json": b'{"a":1}\n',
@@ -149,11 +186,12 @@ class ImportTests(Fixture):
             "using-foo-provider/references/docs/d.md": b"d\n",
             "using-other/SKILL.md": b"other skill\n",  # a crate's references go to using-<crate> only
         }
-        self.assertEqual(self.tree_state(), expected)  # no using-research-provider, no using-generate-prd, no references/PRD.md
+        self.assertEqual(self.tree_state(), expected)  # none of the six skipped bundles, no references/agent-usage.md, no references/PRD.md
         again = self.do_import()
         self.assertIn("+0 added  ~0 changed  -0 orphan", again.stdout)
         self.assertEqual([l for l in again.stdout.splitlines() if l.startswith("    ")], [])  # no per-file change lines
 
+    @pruned
     def test_update_changes_only_what_differs(self):
         self.do_import("--apply")
         files = dict(GOOD_TREE)
@@ -285,6 +323,7 @@ class ImportTests(Fixture):
             self.assertIn("symlink", result.stderr)
         self.assertEqual({p.relative_to(outside).as_posix(): p.read_bytes() for p in outside.rglob("*") if p.is_file()}, before)
 
+    @pruned
     def test_a_symlinked_bundle_root_is_refused(self):
         self.do_import("--apply")
         outside = self.dir / "outside-root"
@@ -308,18 +347,23 @@ class ImportTests(Fixture):
         self.release("v1.0.0", dict(GOOD_TREE), modes={"crates/foo-provider/data/a.json": "100755"})
         self.assertEqual(self.do_import("--apply").returncode, 0)
 
-    def test_a_missing_root_reference_doc_is_refused(self):
-        files = dict(GOOD_TREE)
-        del files["docs/agent-usage.md"]
-        self.release("v1.0.0", files)
-        result = self.do_import("--apply")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("docs/agent-usage.md", result.stderr)
-
-    def test_no_bundles_in_the_tag_is_an_error(self):
+    def test_a_tag_that_ships_no_skill_at_all_is_a_success_that_writes_nothing(self):
         self.release("v1.0.0", {"README.md": b"x\n"})
-        self.assertEqual(self.do_import().returncode, 1)
+        result = self.do_import("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0 bundles, 0 files", result.stdout)
+        self.assertEqual(self.tree_state(), {})
 
+    def test_the_six_skipped_bundles_are_never_named_or_written(self):
+        skipped = ("using-loop-engine", "coordinating-loop-engine", "using-lean-change-provider", "using-policy-document-provider",
+                   "using-research-provider", "using-generate-prd")
+        for flags in ((), ("--apply",)):
+            output = self.do_import(*flags).stdout
+            for name in skipped:
+                self.assertNotIn(name, output)
+        self.assertEqual({n for n in skipped if (self.source / SKILLS / n).exists()}, set())
+
+    @pruned
     def test_pins_move_with_the_import_and_only_the_four_tool_lines(self):
         config = self.source / "dot_config/mise/config.toml"
         original = (
@@ -339,6 +383,7 @@ class ImportTests(Fixture):
         self.assertEqual(config.read_text(), moved.replace('research = { version = "1.0.0"', 'research = { version = "0.9.0"'))
         self.assertIn('other = { version = "0.9.0" }', config.read_text())
 
+    @pruned
     def test_pins_move_the_bookends_check_pin(self):
         config = self.source / "dot_config/mise/config.toml"
         line = 'bookends-check = { version = "%s", matching_regex = "^bookends-check-", rename_exe = "bookends-check" }\n'
@@ -360,10 +405,12 @@ class ImportTests(Fixture):
         self.assertEqual(result.returncode, 1)
         self.assertIn("found 3", result.stderr)
 
+    @pruned
     def test_the_pins_flag_says_how_many_tools_it_moves(self):
         result = self.run_tool("import", "--help")
         self.assertIn("also move the four mise tool pins", " ".join(result.stdout.split()))
 
+    @pruned
     def test_pins_refuse_a_config_that_does_not_have_the_four_lines(self):
         (self.source / "dot_config/mise/config.toml").write_text('gh = "latest"\n')
         result = self.do_import("--pins", "--apply")
@@ -409,6 +456,7 @@ class CheckTests(Fixture):
     def check(self, *flags, **env):
         return self.run_tool("check", "--repo-dir", str(self.repo), "--source", str(self.source), *flags, **env)
 
+    @pruned
     def test_a_release_the_bump_can_take_passes_and_nothing_is_written(self):
         before = self.tree_state()
         result = self.check("--plan", str(self.plan))
@@ -416,18 +464,17 @@ class CheckTests(Fixture):
         self.assertIn("4 pins resolve", result.stdout)
         self.assertEqual(self.tree_state(), before)
 
+    @pruned
     def test_it_needs_neither_a_published_release_nor_gh(self):
         self.state_path.write_text(json.dumps({"releases": {}, "refs": {}, "tag_objects": {}, "trees": {}, "tarballs": {}}))
         self.assertEqual(self.check().returncode, 0)
 
-    def test_a_commit_that_removes_a_file_the_importer_lists_stops_naming_the_file(self):
-        files = dict(GOOD_TREE)
-        del files["docs/agent-usage.md"]
+    def test_a_commit_without_a_doc_nothing_imports_still_passes(self):
+        files = {p: d for p, d in GOOD_TREE.items() if p not in UNIMPORTED_DOCS}
         self.write_repo(files)
         result = self.check("--plan", str(self.plan))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("docs/agent-usage.md", result.stderr)
-        self.assertIn("ROOT_REFERENCES", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("4 pins resolve", result.stdout)
 
     def test_a_file_the_bundle_holds_that_the_commit_no_longer_ships_stops_naming_the_file(self):
         files = dict(GOOD_TREE)
@@ -440,15 +487,16 @@ class CheckTests(Fixture):
 
     def test_an_empty_file_stops_it(self):
         files = dict(GOOD_TREE)
-        files["docs/agent-usage.md"] = b""
+        files["skills/using-root-thing/SKILL.md"] = b""
         self.write_repo(files)
         result = self.check()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("docs/agent-usage.md is empty", result.stderr)
+        self.assertIn("skills/using-root-thing/SKILL.md is empty", result.stderr)
 
+    @pruned
     def test_an_unsafe_file_stops_it(self):
         self.write_repo(GOOD_TREE)
-        (self.repo / "skills/using-loop-engine/link").symlink_to("SKILL.md")
+        (self.repo / "skills/using-root-thing/link").symlink_to("SKILL.md")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "link")
         result = self.check()
@@ -476,13 +524,13 @@ class CheckTests(Fixture):
     def test_each_run_leaves_one_json_line_that_replays_it(self):
         self.assertEqual(self.check("--plan", str(self.plan), XDG_STATE_HOME=str(self.dir / "state")).returncode, 0)
         files = dict(GOOD_TREE)
-        del files["docs/agent-usage.md"]
+        del files["crates/foo-provider/docs/d.md"]
         self.write_repo(files)
         self.assertEqual(self.check("--plan", str(self.plan), XDG_STATE_HOME=str(self.dir / "state")).returncode, 1)
         passed, refused = self.log_lines()
         self.assertEqual((passed["action"], passed["outcome"], passed["plan"]), ("check", "pass", True))
         self.assertEqual((refused["outcome"], len(refused["commit"])), ("refused", 40))
-        self.assertIn("docs/agent-usage.md", refused["reason"])
+        self.assertIn("using-foo-provider/references/docs/d.md", refused["reason"])
         self.assertNotEqual(passed["commit"], refused["commit"])
 
     def test_a_log_that_cannot_be_written_does_not_change_the_result(self):
@@ -490,6 +538,7 @@ class CheckTests(Fixture):
         blocked.write_text("a file, not a directory\n")
         self.assertEqual(self.check(XDG_STATE_HOME=str(blocked)).returncode, 0)
 
+    @pruned
     def test_a_subfolder_of_the_checkout_reads_the_whole_tree(self):
         result = self.run_tool("check", "--repo-dir", str(self.repo / "docs"), "--source", str(self.source))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -511,12 +560,77 @@ class CheckTests(Fixture):
         self.assertIn("git ls-tree", result.stderr)
 
 
+class PinsOnlyTests(Fixture):
+    """A tag whose every skill bundle is skipped (the real case since 2026-12-05): the import moves the four pins and nothing else, and `check` passes."""
+
+    PINS = "".join('%s = { version = "0.9.0", matching_regex = "^%s-", rename_exe = "%s" }\n' % (tool, archive, tool)
+                   for tool, archive in (("loop-engine", "loop-cli"), ("lean-change", "lean-change-provider"),
+                                         ("policy-document", "policy-document-provider"), ("bookends-check", "bookends-check")))
+    SKIPPED_ONLY = {**RETIRED_BUNDLES, **RESEARCH_BUNDLES, **UNIMPORTED_DOCS, "crates/foo-provider/src/lib.rs": b"not a skill\n"}
+
+    def setUp(self):
+        super().setUp()
+        self.script = SCRIPT  # the real one: it imports nothing
+        self.release("v1.0.0", dict(self.SKIPPED_ONLY))
+        self.config = self.source / "dot_config/mise/config.toml"
+        self.config.write_text('gh = "latest"\n' + self.PINS)
+        mine = self.source / SKILLS / "my-own-skill/SKILL.md"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("mine\n")
+
+    def test_the_import_succeeds_with_no_bundle_and_moves_only_the_four_pin_lines(self):
+        before = self.tree_state()
+        result = self.do_import("--pins", "--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0 bundles, 0 files", result.stdout)
+        self.assertEqual(self.tree_state(), before)  # the canonical tree is unchanged and holds none of the retired names
+        self.assertEqual(list(before), ["my-own-skill/SKILL.md"])
+        self.assertEqual(self.config.read_text(), 'gh = "latest"\n' + self.PINS.replace('version = "0.9.0"', 'version = "1.0.0"'))
+
+    def release_repo(self, files):
+        repo = self.dir / "release-repo"
+        repo.mkdir(exist_ok=True)
+        for path, data in files.items():
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_bytes(data)
+        for argv in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "release")):
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *argv], check=True, capture_output=True)
+        return repo
+
+    def test_a_new_bundle_in_the_tag_stops_the_import_and_the_check_naming_it_and_writes_nothing(self):
+        """A skill the owner has not decided on would reach both profiles (the work Mac too): the import stops, whatever the bump would do with it."""
+        files = {**self.SKIPPED_ONLY, "skills/using-bookends-check/SKILL.md": b"new skill\n"}
+        self.release("v1.0.0", files)
+        before, config = self.tree_state(), self.config.read_text()
+        result = self.do_import("--pins", "--apply")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("using-bookends-check", result.stderr)
+        self.assertIn("SKIPPED_BUNDLES", result.stderr)
+        self.assertEqual((self.tree_state(), self.config.read_text()), (before, config))
+        plan = self.dir / "plan.json"
+        plan.write_text(json.dumps(CheckTests.PLAN))
+        checked = self.run_tool("check", "--repo-dir", str(self.release_repo(files)), "--source", str(self.source), "--plan", str(plan))
+        self.assertEqual(checked.returncode, 1)
+        self.assertIn("using-bookends-check", checked.stderr)
+
+    def test_check_passes_on_that_tree_and_resolves_the_four_pins(self):
+        repo = self.release_repo(self.SKIPPED_ONLY)
+        plan = self.dir / "plan.json"
+        plan.write_text(json.dumps(CheckTests.PLAN))
+        before = self.tree_state()
+        result = self.run_tool("check", "--repo-dir", str(repo), "--source", str(self.source), "--plan", str(plan))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0 bundles, 0 files", result.stdout)
+        self.assertIn("4 pins resolve", result.stdout)
+        self.assertEqual(self.tree_state(), before)
+
+
 class VerifyDeployedTests(Fixture):
     def setUp(self):
         super().setUp()
         self.do_import("--apply")
         self.deployed = self.dir / "deployed" / "skills"
-        for name in ("using-loop-engine", "using-foo-provider", "using-other"):
+        for name in ("using-root-thing", "using-foo-provider", "using-other"):
             for path in (self.source / SKILLS / name).rglob("*"):
                 if path.is_file():
                     target = self.deployed / path.relative_to(self.source / SKILLS)
@@ -535,6 +649,7 @@ class VerifyDeployedTests(Fixture):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("3 bundle(s) checked, 0 problem(s)", result.stdout)
 
+    @pruned
     def test_changed_missing_and_orphan_deployed_files_fail(self):
         (self.deployed / "using-foo-provider/SKILL.md").write_text("drift\n")
         (self.deployed / "using-foo-provider/references/README.md").unlink()

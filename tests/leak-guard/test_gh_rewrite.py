@@ -12,6 +12,10 @@ from test_gh_wrapper import GUARDED, LIB, PLANTED, WrapperBase, load_wrapper
 sys.path.insert(0, str(LIB))
 import gh_layers as L        # noqa: E402
 import gh_rewrite as R       # noqa: E402
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 RUN, CHECKS, CACHE = ("run watch", "core"), ("pr checks", "graphql"), ("api GET repos/a/b", "core")
 
@@ -222,6 +226,7 @@ class Wrapper(WrapperBase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return self.real_calls()[-1]["argv"]
 
+    @pruned
     def test_watch_commands_get_the_default_interval_and_keep_the_callers(self):
         self.assertEqual(self.run_gh("run", "watch", "9"), ["run", "watch", "9", "--interval", "60"])
         self.assertEqual(self.run_gh("run", "watch", "9", "-i", "3"), ["run", "watch", "9", "-i", "3"])
@@ -236,6 +241,7 @@ class Wrapper(WrapperBase):
         self.assertEqual(text.count(key), 1, "the installed wrapper has no FLAGS row %s" % row)
         path.write_text(text.replace(key, key + flag + ",", 1))
 
+    @pruned
     def test_a_flag_added_to_a_watch_row_in_the_wrappers_flags_is_read_by_the_layer(self):
         """The flag rows are the wrapper's only: add a flag there and the layer reads it (it would otherwise leave the call at gh's 3 s poll)."""
         self.with_flag('("run", "watch")', "madeup-flag")
@@ -243,14 +249,17 @@ class Wrapper(WrapperBase):
         self.assertEqual(self.run_gh("run", "watch", "9", "--madeup-flag"), ["run", "watch", "9", "--madeup-flag", "--interval", "60"])
         self.assertEqual(self.run_gh("pr", "checks", "5", "--watch", "--madeup-flag"), ["pr", "checks", "5", "--watch", "--madeup-flag", "--interval", "60"])
 
+    @pruned
     def test_a_flag_that_is_in_no_flags_row_leaves_the_watch_alone(self):
         self.assertEqual(self.run_gh("run", "watch", "9", "--madeup-flag"), ["run", "watch", "9", "--madeup-flag"])
 
+    @pruned
     def test_plain_api_reads_get_the_cache_unless_urgent(self):
         self.assertEqual(self.run_gh("api", "repos/a/b/branches/main"), ["api", "repos/a/b/branches/main", "--cache", "15s"])
         self.assertEqual(self.run_gh("api", "repos/a/b/branches/main", urgent=True), ["api", "repos/a/b/branches/main"])
         self.assertEqual(self.run_gh("api", "rate_limit"), ["api", "rate_limit"])
 
+    @pruned
     def test_writes_and_bodies_are_left_alone(self):
         self.assertEqual(self.run_gh("api", "-X", "POST", "repos/a/b/issues", "-f", "title=x"), ["api", "-X", "POST", "repos/a/b/issues", "-f", "title=x"])
         self.assertEqual(self.run_gh("api", "repos/a/b/issues", "--input", "x.json", "-X", "GET"), ["api", "repos/a/b/issues", "--input", "x.json", "-X", "GET"])
@@ -259,6 +268,7 @@ class Wrapper(WrapperBase):
         self.assertEqual(self.run_gh("api", "repos/%s/branches/main" % GUARDED, cwd=self.guarded_cwd),
                          ["api", "repos/%s/branches/main" % GUARDED, "--cache", "15s"])
 
+    @pruned
     def test_with_the_budget_off_only_the_watch_default_runs_and_the_budget_and_log_layers_are_not_read(self):
         (self.lib / "gh_budget.py").write_text(RECORDER)
         (self.lib / "gh_log.py").write_text(RECORDER)
@@ -276,6 +286,7 @@ class Wrapper(WrapperBase):
                 self.assertEqual(self.run_gh("api", "repos/a/b"), ["api", "repos/a/b"])
                 self.assertEqual(self.recorded(), [])
 
+    @pruned
     def test_a_later_layer_sees_what_was_rewritten(self):
         (self.lib / "gh_log.py").write_text(
             "import json, os\n"
@@ -289,6 +300,7 @@ class Wrapper(WrapperBase):
                                 {"action": "pass", "rewrite": None, "interval": 3, "rc": 0}])
 
 
+    @pruned
     def test_a_rewritten_guarded_read_reaches_gh_with_the_rewrite(self):
         self.assertEqual(self.run_gh("run", "watch", "9", cwd=self.guarded_cwd), ["run", "watch", "9", "--interval", "60"])
 

@@ -4,14 +4,16 @@
 #   workstream-rank of [--pane P] [--cwd D] [--cmd C]   print one integer rank
 #   workstream-rank show                                print the stack
 #
-# The coordinator publishes a tab-separated file; this script only reads it.
+# The coordinator publishes a tab-separated file; this script only reads it. The personal profile has no coordinator, so there nothing publishes one
+# yet and every rank reads UNRANKED (1000) until something writes the file the personal default names (below).
 # Format v1 (never changes meaning; only more trailing fields / # lines are added):
 #
 #   #workstream-rank v1
 #   # comment lines start with #
 #   RANK<TAB>NAME<TAB>PANE[<TAB>ignored extra fields...]
 #
-# File: $WORKSTREAM_RANK_FILE, else ~/.local/share/coordinator/rank.
+# File: $WORKSTREAM_RANK_FILE, else ${XDG_STATE_HOME:-~/.local/state}/workstream-rank/rank on the personal profile (AGENT_HARNESS_PROFILE, else the file
+# ~/.local/share/agent-harness/hooks/profile that chezmoi renders reads `personal`), else ~/.local/share/coordinator/rank (work, or a profile not known).
 # Lower rank = more important. Ranks are relative positions, so never store one.
 # "of" prints the BEST (lowest) rank among rows whose PANE equals P. With no --pane, P is the workstream
 # of the calling T3 thread: t3:$T3CODE_THREAD_ID if a row holds it (the reference the coordinator writes
@@ -41,13 +43,22 @@ of    print the best (lowest) rank of workstreams on pane P (default: the workst
       --cwd and --cmd are accepted and ignored (reserved for later).
 show  print the stack, best first: RANK<TAB>NAME<TAB>PANE
 
-File: $WORKSTREAM_RANK_FILE, else ~/.local/share/coordinator/rank
+File: $WORKSTREAM_RANK_FILE, else on the personal profile ${XDG_STATE_HOME:-~/.local/state}/workstream-rank/rank, else ~/.local/share/coordinator/rank
 EOF
 }
 
 die() { warn "$*"; usage >&2; exit 2; }
 
-file=${WORKSTREAM_RANK_FILE:-${HOME:-}/.local/share/coordinator/rank}
+profile=${AGENT_HARNESS_PROFILE:-}
+if [ -z "$profile" ] && [ -r "${HOME:-}/.local/share/agent-harness/hooks/profile" ]; then
+    profile=$(tr -d ' \t\r\n' < "${HOME:-}/.local/share/agent-harness/hooks/profile") || profile=
+fi
+if [ "$profile" = personal ]; then
+    default_file=${XDG_STATE_HOME:-${HOME:-}/.local/state}/workstream-rank/rank
+else
+    default_file=${HOME:-}/.local/share/coordinator/rank
+fi
+file=${WORKSTREAM_RANK_FILE:-$default_file}
 
 # Returns 0 if the file is a readable v1 rank file; otherwise warns once and returns 1.
 usable() {

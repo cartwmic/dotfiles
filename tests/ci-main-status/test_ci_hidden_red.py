@@ -13,6 +13,10 @@ from pathlib import Path
 
 import test_ci_main_status as base
 from test_ci_main_status import (SCRIPT, REPOS_GITHUB, git, commit, run, is_ancestor, steps, ci_jobs, red_unit_jobs, full_suite_jobs, pull_request_jobs, UNIT_STEP, FLOOR_STEP, KIT_FILES)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 
 class HiddenRed(base.Fixture):

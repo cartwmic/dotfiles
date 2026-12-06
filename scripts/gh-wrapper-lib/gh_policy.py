@@ -40,7 +40,7 @@ _VERSION = r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?"
 PR_WITHOUT_ISSUE = (
     ("release", r"^release/%s$" % _VERSION, r"^release: (?:prepare )?%s$" % _VERSION),
     ("agent-kit pin bump", r"^agent-kit-%s$" % _VERSION, r"^chore\(agent-kit\): pin @cartwmic/agent-kit \S+$"),
-    ("loop-engine pin bump", r"^loop-engine-%s$" % _VERSION, r"^feat\(loop-engine\): import %s skills; bump pins to \S+$" % _VERSION),
+    ("loop-engine pin bump", r"^loop-engine-%s$" % _VERSION, r"^feat\(loop-engine\): (?:import %s skills; )?bump pins to \S+$" % _VERSION),
     ("t3 pin bump", r"^t3-pin/\S+$", r"^t3 pin: \S+$"),
     ("revert", r"^revert-\d+(?:-\S+)?$", r'^Revert ".+"$'),
 )

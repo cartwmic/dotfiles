@@ -17,6 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_public-text-check"
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process as `python script` (tests/support/inproc.py)
 TABLE = ROOT / "dot_local/share/agent-harness/public-text-classes.json"
 
 FAKE_GH = r'''#!/usr/bin/env python3
@@ -81,7 +83,7 @@ class PublicTextCheck(unittest.TestCase):
                     XDG_STATE_HOME=str(self.state), FAKE_PR=str(self.pr))
         full.pop("PUBLIC_TEXT_SKIP", None)
         full.update(env or {})
-        return subprocess.run([sys.executable, str(SCRIPT), "--repo", repo, *args], capture_output=True, text=True, env=full)
+        return inproc.run(SCRIPT, "--repo", repo, *args, env=full, isolated=False)
 
     def body(self, text):
         path = self.dir / "body.md"

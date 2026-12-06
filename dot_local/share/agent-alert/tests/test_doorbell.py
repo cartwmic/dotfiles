@@ -16,15 +16,19 @@ doorbell state whose last ring is 28 seconds old, so the window ends about two s
 later. Every test stops the held-ring process it caused before its scratch directory goes.
 """
 
+import contextlib
+import fcntl
 import json
 import os
 import re
 import stat
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
@@ -111,29 +115,76 @@ class DoorbellTestCase(unittest.TestCase):
         self.scratch.log.parent.mkdir(parents=True, exist_ok=True)
         return self.scratch.log.parent / "claude-doorbell.last"
 
+    # The state file is shared with the held-ring process, which rewrites it in place (truncate, then write) under an exclusive flock. Every
+    # touch from a test takes the same flock, shared to read and exclusive to write: an unlocked read can land between the truncate and the
+    # write and see an empty state (no flusher, nothing held), and an unlocked write can be read by the held-ring process half done.
+    @contextlib.contextmanager
+    def locked_state_file(self, exclusive):
+        """The state file's contents (None if there is none) under the doorbell's lock; `exclusive` also yields a `put(text)` that replaces them."""
+        path = self.throttle_file()
+        try:
+            handle = open(path, "a+" if exclusive else "r", encoding="utf-8")
+        except FileNotFoundError:
+            handle = None
+        if handle is None:
+            yield None, None
+            return
+        with handle:
+            fcntl.flock(handle, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            handle.seek(0)
+            raw = handle.read()
+
+            def put(text):
+                handle.seek(0)
+                handle.truncate()
+                handle.write(text)
+            yield raw, put
+
+    def put_state_text(self, text):
+        """Replace the state file's contents (creating it) under the exclusive lock."""
+        with self.locked_state_file(True) as (_, put):
+            put(text)
+
+    def raw_state(self):
+        """The state file's text, read under the shared lock; None if there is no file."""
+        with self.locked_state_file(False) as (raw, _):
+            return raw
+
     def age_throttle(self, seconds=31):
         """Make the last ring look `seconds` old, instead of sleeping."""
-        path = self.throttle_file()
-        path.write_text(repr(time.time() - seconds), encoding="utf-8")
+        self.put_state_text(repr(time.time() - seconds))
 
     def read_state(self):
         try:
-            stored = json.loads(self.throttle_file().read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            stored = json.loads(self.raw_state() or "")
+        except ValueError:
             return {}
         return stored if isinstance(stored, dict) else {}
 
+    def state_for(self, seconds_ago, held=None, more=0, latest=None, flusher=None):
+        return json.dumps({"last": time.time() - seconds_ago, "held": held or [], "more": more, "latest": latest, "flusher": flusher})
+
     def write_state(self, seconds_ago, held=None, more=0, latest=None, flusher=None):
         """Write the doorbell state as if the last ring were `seconds_ago` old."""
-        state = {"last": time.time() - seconds_ago, "held": held or [], "more": more, "latest": latest, "flusher": flusher}
-        self.throttle_file().write_text(json.dumps(state), encoding="utf-8")
+        self.put_state_text(self.state_for(seconds_ago, held, more, latest, flusher))
 
     def flusher_pid(self):
         flusher = self.read_state().get("flusher")
         return flusher["pid"] if flusher else None
 
     def stop_flusher(self):
-        pid = self.flusher_pid()
+        self.stop_flusher_pid(self.flusher_pid())
+
+    def stop_flusher_locked(self, raw):
+        """Kill the flusher the state text `raw` names (the caller holds the exclusive lock)."""
+        try:
+            flusher = json.loads(raw or "").get("flusher")
+        except (ValueError, AttributeError):
+            flusher = None
+        self.stop_flusher_pid(flusher["pid"] if flusher else None)
+
+    @staticmethod
+    def stop_flusher_pid(pid):
         if pid:
             try:
                 os.kill(pid, 9)
@@ -149,9 +200,16 @@ class DoorbellTestCase(unittest.TestCase):
         the window, and starts a flusher by hand (`--flush`), which finds the window over and rings what is held at once.
         Returns that flusher's process; `env_options` are the doorbell's environment, as for `run_doorbell`.
         """
-        self.stop_flusher()
-        state = self.read_state()
-        self.write_state(100, held=state.get("held"), more=state.get("more", 0), latest=state.get("latest"))
+        # One exclusive lock across the kill, the read and the write: a flusher killed between its truncate and its write would leave an empty
+        # file (the held events lost), and one that is mid-write when the lock is asked for finishes first.
+        with self.locked_state_file(True) as (raw, put):
+            self.stop_flusher_locked(raw)
+            try:
+                state = json.loads(raw or "")
+            except ValueError:
+                state = {}
+            state = state if isinstance(state, dict) else {}
+            put(self.state_for(100, state.get("held"), state.get("more", 0), state.get("latest")))
         flusher = subprocess.Popen(
             [sys.executable, str(self.doorbell), "--flush"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -159,6 +217,20 @@ class DoorbellTestCase(unittest.TestCase):
         )
         self.addCleanup(lambda: (flusher.poll() is None and flusher.kill(), flusher.wait()))
         return flusher
+
+    def end_window_in_state(self):
+        """End the throttle window by the state alone: the last ring is made to look 100 s old, under the doorbell's own lock.
+
+        The flusher that is sleeping for the window looks at the state about once a second and rings when it says the window is over,
+        so this does not stop or replace it. What is held and which flusher is registered stay as they are.
+        """
+        with open(self.throttle_file(), "r+", encoding="utf-8") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            state = json.loads(handle.read())
+            state["last"] = time.time() - 100
+            handle.seek(0)
+            handle.truncate()
+            handle.write(json.dumps(state))
 
     def rings(self):
         """The message of every claude call so far (one call records six arguments)."""
@@ -190,6 +262,21 @@ class DoorbellTestCase(unittest.TestCase):
         except OSError:
             return True
         return True
+
+    @staticmethod
+    def running(pid):
+        """True while pid runs (a zombie that nobody reaped does not count: in a pod, pid 1 may never reap it)."""
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except FileNotFoundError:
+            return False
+        except OSError:   # no /proc (macOS)
+            try:
+                os.kill(pid, 0)
+                return True
+            except OSError:
+                return False
 
     @staticmethod
     def process_gone(pid):
@@ -290,11 +377,10 @@ class DirectSinkTests(DoorbellTestCase):
 
     def test_claude_that_sleeps_past_the_limit_is_killed_logged_and_exit_is_zero(self):
         pid_file = self.root / "pid.txt"
-        self.install_fake_claude('echo $$ > "%s"\nexec sleep 30\n' % pid_file)
+        self.install_fake_claude('echo $$ > "%s"\nexec sleep 600\n' % pid_file)   # never ends by itself: only the doorbell's limit can end it
         self.write_doorbell_config(session_id=SCRATCH_SESSION_ID)
-        result = self.run_doorbell()
+        result = self.run_doorbell(timeout=60)   # a hang guard: the run returning at all shows the limit fired (no bar on its wall time)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertLess(result.elapsed, 10)
         log = self.doorbell_log_lines()
         self.assertEqual(len(log), 1, log)
         self.assertIn("timed out after 4 seconds", log[0])
@@ -359,7 +445,7 @@ class DirectSinkTests(DoorbellTestCase):
     def test_unreadable_throttle_state_still_rings(self):
         self.install_fake_claude("exit 0\n")
         self.write_doorbell_config(session_id=SCRATCH_SESSION_ID)
-        self.throttle_file().write_text("not a number", encoding="utf-8")
+        self.put_state_text("not a number")
         self.assertEqual(self.run_doorbell().returncode, 0)
         self.assert_rang_with("pane-3", "finished", seq=7)
 
@@ -420,11 +506,107 @@ class HeldRingTests(DoorbellTestCase):
         self.install_fake_claude("exit 0\n")
         self.write_doorbell_config(session_id=SCRATCH_SESSION_ID)
 
+    def last_ring(self):
+        """The last ring's time from the state file (either format), or None."""
+        try:
+            stored = json.loads(self.raw_state() or "")
+        except ValueError:
+            return None
+        return stored.get("last") if isinstance(stored, dict) else stored
+
     def run_held(self, line):
+        # An event inside an open window is held, and the flusher it relies on sleeps until the window ends. The doorbell has detached if it
+        # returned while that flusher still sleeps: one that waited for the window (or for the flusher's pipes) returns only after the flusher
+        # rang and ended. A condition, not a clock (a 3 s bar failed at 4.29 s in a loaded pod). Every test that holds an event opens its window
+        # fresh (age 0 or the first ring), so the window cannot end inside a slow call, and ends it by hand with end_window_now().
+        last = self.last_ring()
+        held = last is not None and 0 <= time.time() - last < 30
         result = self.run_doorbell(line=line)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertLess(result.elapsed, 3, "the doorbell waited for the window instead of detaching")
+        if held:
+            pid = self.flusher_pid()
+            self.assertTrue(pid and self.running(pid), "the doorbell waited for the window instead of detaching")
         return result
+
+    def run_during_lock(self, holder, target):
+        """Run `holder(release)` in a thread that holds the state file's lock as the held-ring process does, and `target()` in another that
+        wants the same lock. Returns once `target` has either asked for the lock (it blocks there until `release` is set) or finished
+        without asking; `finish()` then releases the holder and returns `target`'s result. A condition, not a clock."""
+        settled, release, in_lock = threading.Event(), threading.Event(), threading.Event()
+        results = []
+        real_flock = fcntl.flock
+        reader = None
+
+        def watching_flock(handle, operation):
+            if threading.current_thread() is reader:
+                settled.set()               # the caller is about to wait for (or take) the lock
+            return real_flock(handle, operation)
+
+        def hold():
+            holder(in_lock, release)
+
+        def want():
+            try:
+                results.append(target())
+            finally:
+                settled.set()
+
+        patch = mock.patch.object(fcntl, "flock", watching_flock)
+        patch.start()
+        self.addCleanup(patch.stop)
+        holding = threading.Thread(target=hold, daemon=True)
+        holding.start()
+        self.assertTrue(in_lock.wait(20), "the holder has the lock")
+        reader = threading.Thread(target=want, daemon=True)
+        reader.start()
+        self.assertTrue(settled.wait(20), "the caller reached the lock or finished")
+
+        def finish():
+            release.set()
+            reader.join(20)
+            holding.join(20)
+            self.assertFalse(reader.is_alive() or holding.is_alive(), "both threads ended")
+            return results[0]
+        return finish
+
+    def test_reading_the_state_waits_for_a_rewrite_in_progress(self):
+        # The held-ring process rewrites the state in place: truncate, then write, under the lock. A read that did not take the lock could land
+        # between the two and see an empty state: no flusher, nothing held.
+        sleeper = subprocess.Popen(["sleep", "30"])    # a registered held-ring process: the cleanup kills the pid the state names
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
+        full = self.state_for(0, held=[["pane-4", "finished", "8"]], flusher={"pid": sleeper.pid, "until": time.time() + 40})
+        self.put_state_text(full)
+
+        def rewriting(in_lock, release):
+            with open(self.throttle_file(), "a+", encoding="utf-8") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                handle.seek(0)
+                handle.truncate()
+                in_lock.set()               # the file is empty now
+                release.wait(20)
+                handle.write(full)
+
+        finish = self.run_during_lock(rewriting, self.read_state)
+        self.assertEqual(finish(), json.loads(full), "a read saw the state half written")
+
+    def test_writing_the_state_waits_for_a_reader_holding_the_lock(self):
+        # The held-ring process reads the state under the lock. A test's write that did not take it would truncate the file under that reader.
+        full = self.state_for(0, held=[["pane-4", "finished", "8"]])
+        self.put_state_text(full)
+
+        seen = []
+
+        def reading(in_lock, release):
+            with open(self.throttle_file(), encoding="utf-8") as handle:
+                fcntl.flock(handle, fcntl.LOCK_SH)
+                in_lock.set()
+                release.wait(20)
+                seen.append(handle.read())
+
+        finish = self.run_during_lock(reading, lambda: self.write_state(100))
+        finish()
+        self.assertEqual(seen, [full], "the reader's state was changed under it")
+        self.assertLess(json.loads(self.raw_state())["last"], time.time() - 90)
 
     def test_single_event_rings_at_once_and_holds_nothing(self):
         self.run_held(EVENT_LINE)
@@ -485,7 +667,7 @@ class HeldRingTests(DoorbellTestCase):
         self.run_held(EVENT_LINE)
         line = self.event_line(8, "pane-4", context={"workspace_label": "SECRET-LABEL"}, summary="SECRET-TEXT")
         self.run_held(line)
-        stored = self.throttle_file().read_text(encoding="utf-8")
+        stored = self.raw_state()
         self.assertNotIn("SECRET", stored)
         self.assertEqual(self.read_state()["held"], [["pane-4", "finished", "8"]])
         self.end_window_now()
@@ -544,15 +726,16 @@ class HeldRingTests(DoorbellTestCase):
     def test_a_registered_process_that_is_gone_is_replaced(self):
         dead = subprocess.Popen(["true"])
         dead.wait()
-        self.write_state(28, held=[["pane-1", "finished", "1"]], latest="1",
+        self.write_state(0, held=[["pane-1", "finished", "1"]], latest="1",
                          flusher={"pid": dead.pid, "until": time.time() + 40})
         self.run_held(self.event_line(8, "pane-4"))
         pid = self.flusher_pid()
         self.assertNotEqual(pid, dead.pid)
+        self.end_window_now()
         self.assertEqual(self.wait_for_rings(1)[0], "agent-alert: 2 events: pane-1 finished #1, pane-4 finished #8")
 
     def test_an_old_plain_number_state_file_still_means_the_last_ring_time(self):
-        self.age_throttle(20)  # the format earlier doorbells wrote
+        self.age_throttle(0)  # the format earlier doorbells wrote
         self.run_held(EVENT_LINE)
         self.assertIsNone(self.recorded_arguments())
         self.assertEqual(self.read_state()["held"], [["pane-3", "finished", "7"]])
@@ -577,13 +760,14 @@ class HeldRingTests(DoorbellTestCase):
         # the arriving event starts a replacement instead.
         doorbell = self.load_doorbell()
         self.with_doorbell_env()
-        self.write_state(28, flusher={"pid": os.getpid(), "until": time.time() + 40})
+        self.write_state(0, flusher={"pid": os.getpid(), "until": time.time() + 40})
         doorbell.flush_held()  # as that flusher: nothing is held, so it retires
         self.assertIsNone(self.read_state()["flusher"])
         # an event arriving now sees no live flusher and starts one for its held ring
         self.run_held(self.event_line(8, "pane-4"))
         self.assertIsNotNone(self.flusher_pid())
         self.assertNotEqual(self.flusher_pid(), os.getpid())
+        self.end_window_now()
         self.assertEqual(self.wait_for_rings(1)[0], "agent-alert: pane-4 finished #8")
 
     def test_a_flusher_does_not_clear_a_replacements_registration(self):
@@ -600,9 +784,12 @@ class HeldRingTests(DoorbellTestCase):
         self.with_doorbell_env()
         doorbell.FLUSHER_MAX_SECONDS = 2
         self.write_state(0, held=[["pane-4", "finished", "8"]], latest="8", flusher={"pid": os.getpid(), "until": time.time() + 40})
-        started = time.monotonic()
-        doorbell.flush_held()  # the window ends in 30 s, far past the 2 s budget
-        self.assertLess(time.monotonic() - started, 2)
+        # the registered flusher is this very process: if the call below fails, forget it before the cleanup that kills a registered flusher
+        self.addCleanup(self.write_state, 0)
+        # The window ends in 30 s, far past the 2 s budget, so the flusher must return without waiting at all: no sleep, however slow
+        # the machine is (a bar of 2 s on the call's wall time failed in loaded pods).
+        with mock.patch.object(doorbell.time, "sleep", side_effect=AssertionError("the flusher waited for a window past its budget")):
+            doorbell.flush_held()
         self.assertIsNone(self.recorded_arguments())
         state = self.read_state()
         self.assertEqual((state["held"], state["flusher"]), ([["pane-4", "finished", "8"]], None))
@@ -643,34 +830,80 @@ class ThroughCoreTests(DoorbellTestCase):
         self.assert_rang_with("pane-3", "finished", seq=1)
         self.assertEqual(self.scratch.log_text(), "")
 
-    def test_sleeping_claude_does_not_hold_emit_past_the_bound_and_event_is_kept(self):
-        self.install_fake_claude("exec sleep 30\n")
-        self.write_doorbell_config(session_id=SCRATCH_SESSION_ID)
-        self.configure_core()
+    # The two limits below are separate promises, each tested with the other's timer out of the way, so neither depends on which one
+    # wins in a loaded pod: the core's bound on a sink, with a sink that never ends on its own; the doorbell's own limit on claude,
+    # with the core's bound set so high that it never fires.
+
+    def test_a_hung_sink_does_not_hold_emit_past_the_bound_and_event_is_kept(self):
+        # The sink never ends by itself (ten minutes), so emit can only return because the core cut it off at its bound.
+        sink = self.root / "hung-sink.sh"
+        pid_file = self.root / "sink.pid"
+        sink.write_text('#!/bin/sh\necho $$ > "%s"\nexec sleep 600\n' % pid_file)
+        sink.chmod(0o755)
+        self.scratch.write_config(sink=[str(sink)], sink_timeout_seconds=1)
         result = self.emit()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertLess(result.elapsed, 5 + 3)
         self.assertEqual(len(self.scratch.events()), 1)
-        self.assertIn("claude-doorbell: claude timed out", self.scratch.log_text())
+        self.assertIn("timed out after 1 seconds and was killed", self.scratch.log_text())
+        self.assertFalse(self.running(int(pid_file.read_text())), "the core left the sink running")
+
+    def test_sleeping_claude_is_killed_and_logged_by_the_doorbells_own_limit_and_event_is_kept(self):
+        # claude never ends by itself (ten minutes) and the core's bound is high, so only the doorbell's own limit can end it.
+        pid_file = self.root / "claude.pid"
+        self.install_fake_claude('echo $$ > "%s"\nexec sleep 600\n' % pid_file)
+        self.write_doorbell_config(session_id=SCRATCH_SESSION_ID)
+        self.configure_core(sink_timeout_seconds=600)
+        result = self.emit()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.scratch.events()), 1)
+        log = self.scratch.log_text()
+        self.assertIn("claude-doorbell: claude timed out", log)
+        self.assertNotIn("core: sink", log, "the core's bound fired before the doorbell's limit")
+        self.assertFalse(self.running(int(pid_file.read_text())), "claude survived the doorbell's limit")
 
     def test_held_ring_survives_the_core_killing_the_sink_group(self):
-        # A sink wrapper that starts the real doorbell and then outlives the core's bound, so the
-        # core really kills its process group. The held-ring process is in its own session.
+        # A sink wrapper that runs the real doorbell to its end, then SIGKILLs its own process group, as the core's kill of a sink does. The
+        # kill waits for the doorbell to finish (a condition), not for a clock; the core's bound is high here so that its timer never fires
+        # (test_a_hung_sink_does_not_hold_emit_past_the_bound_and_event_is_kept covers the core's own kill at the bound). The held-ring
+        # process is in its own session, so it must survive, and it must be the one that rings: the fake claude records which process called it.
         wrapper = self.root / "wrapper.sh"
-        wrapper.write_text('#!/bin/sh\n"%s" || true\nexec sleep 30\n' % self.doorbell)
+        wrapper_pid = self.root / "wrapper.pid"
+        wrapper.write_text('#!/bin/sh\necho $$ > "%s"\n"%s" || true\nkill -KILL 0\nsleep 30\n' % (wrapper_pid, self.doorbell))
         wrapper.chmod(0o755)
-        self.install_fake_claude("exit 0\n")
+        self.install_fake_claude(
+            'echo "$PPID $(cut -d" " -f6 /proc/$PPID/stat)" >> "$FAKE_CLAUDE_RECORD.from"\n'   # parent pid and its session
+            "exit 0\n")
         self.write_doorbell_config(session_id=SCRATCH_SESSION_ID)
-        self.scratch.write_config(sink=[str(wrapper)], sink_timeout_seconds=1)
+        self.configure_core()   # the first event rings at once, through the doorbell alone
         self.assertEqual(self.emit(worker="w15:p3V").returncode, 0)
         self.assertEqual(self.rings(), ["agent-alert: w15:p3V finished #1"])
-        self.write_state(28)
+        # A full window is open, so it cannot end inside a slow emit. The second event is held and a flusher (its own session) is started.
+        self.scratch.write_config(sink=[str(wrapper)], sink_timeout_seconds=600)
+        self.write_state(0)
         second = self.emit(worker="w19:p1", kind="finished")
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertLess(second.elapsed, 4)  # emit did not wait for the window
-        self.assertIn("timed out after 1 seconds and was killed", self.scratch.log_text())  # the group kill happened
+        self.assertIn("exited with status -9", self.scratch.log_text())  # the wrapper's group was killed
+        wrapper_group = int(wrapper_pid.read_text())
+        self.assertFalse(self.running(wrapper_group), "the wrapper is gone")
+        # the held-ring process is still there, sleeping for the window, in a session of its own
+        pid = self.flusher_pid()
+        self.assertTrue(pid and self.running(pid), "the group kill took the held-ring process with it, or emit waited for the window")
+        self.assertEqual(os.getsid(pid), pid, "the held-ring process is not in its own session")
+        self.assertNotEqual(os.getpgid(pid), wrapper_group)
         self.assertEqual(len(self.rings()), 1)
+        # End the window as the state says it (the flusher reads the state), without replacing the flusher. First wait until that process
+        # has read the window and says which end it waits for: one that has not yet read the state would see the ended window at once,
+        # which proves nothing about noticing a change.
+        window_end = self.read_state()["last"] + 30
+        self.assertTrue(self.wait_until(lambda: (self.read_state().get("flusher") or {}).get("window_end") == window_end),
+                        "the held-ring process is waiting for the window")
+        self.end_window_in_state()
         self.assertEqual(self.wait_for_rings(2)[1], "agent-alert: w19:p1 finished #2")
+        callers = Path(str(self.record) + ".from")   # the fake claude writes its caller after the arguments: wait for the second line
+        self.assertTrue(self.wait_until(lambda: callers.exists() and len(callers.read_text().splitlines()) >= 2), "the second ring named its caller")
+        caller, caller_session = callers.read_text().splitlines()[1].split()
+        self.assertEqual((int(caller), int(caller_session)), (pid, pid), "the ring came from the surviving held-ring process")
+        self.assertTrue(self.wait_until(lambda: not self.running(pid)), "the held-ring process did not end")
         self.assertEqual([e["worker"] for e in self.scratch.events()], ["w15:p3V", "w19:p1"])
 
 

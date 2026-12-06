@@ -2,6 +2,7 @@
 """review-intent: print the "Owner intent" block for a reviewer brief, from the ledger, verbatim.
 
 usage: review-intent [--pr OWNER/REPO#N | --pr REPO#N] [--body-file F ...] [--ask N ...] [--decision N ...] [--state-dir DIR] [--skip-record-check]
+       review-intent [--pr OWNER/REPO#N] --intent-file F [--body-file F ...] [--skip-record-check]      (the personal profile: no ledger)
 
 A reviewer judges a change against the owner's words, not against a lead's restatement of them (findings-contract.md, "The owner-intent block").
 This script collects the ledger ids a change cites and prints one markdown block that quotes each ask and decision exactly, so the driver appends it to the
@@ -37,12 +38,28 @@ Decisions scan (--pr only): last, because it costs a model call. When the record
 for a material choice with no decision record (reviewer-brief section 1). When the scan names a choice whose quote it found in the change, review-intent prints the choices and the two ways out (a ledger decision, or a
 `Not material, not logged:` item in the record) to stderr and goes on: the exit and the block are what they would be without the scan. It warns and does not refuse because the judge is a model that is not deterministic and
 its flags are not yet shown right (35% of the newest `none` records were flagged, six of seven with no review finding). It becomes a refusal (exit 3) once at least half of the logged flags are confirmed. A scan that cannot run (not on PATH, no model, gh failed, too large) is a warning and the run goes on. --skip-record-check turns it off too.
-Exit 0 the block is printed; 1 an id is unknown; 2 bad arguments, no ledger, or gh failed; 3 the PR's agent record fails pr-body-check, or the repo's merge script refuses it before the review.
+Exit 0 the block is printed; 1 an id is unknown; 2 bad arguments, no ledger (or, on the personal profile, no intent source), or gh failed; 3 the PR's agent record fails pr-body-check, or the repo's merge script refuses it before the review.
 Log: every run appends one JSON line to $XDG_STATE_HOME/review-intent/log.jsonl (else ~/.local/state/review-intent/log.jsonl), written at the one place main() returns, so a
 refusal added later is recorded without more code. Fields: ts, tool ("review-intent"), pr (the --pr value or ""), outcome (done: exit 0; refused: exit 1 or 3; failed: exit 2),
 exit, reason (the first line the run printed to stderr, or ""; when the merge script refuses, "the repo's merge script refused: " and the first line of its output that says REFUSED, the check that failed), record_check (passed, refused, skipped-flag, fail-open-missing, fail-open-error, fail-open-timeout, not-run: no --pr),
-merge_check (the same values, for the repo's merge script), decisions_scan (clear, warned, skipped, fail-open-missing, fail-open-error, fail-open-timeout, skipped-flag, not-run; `warned` only when the scan exited 1 and printed its flag block, so a crash is never counted as a flag), duration_ms.
+merge_check (the same values, for the repo's merge script, and `skipped-coordinator` on the personal profile for the repo coordinator), intent_source (ledger: the work profile; intent-file, change-record: the personal profile's source; none: no source found or the run ended first), decisions_scan (clear, warned, skipped, fail-open-missing, fail-open-error, fail-open-timeout, skipped-flag, not-run; `warned` only when the scan exited 1 and printed its flag block, so a crash is never counted as a flag), duration_ms.
 A log line that cannot be written never changes the exit code.
+
+The personal profile (AGENT_HARNESS_PROFILE, else the file ~/.local/share/agent-harness/hooks/profile that chezmoi renders, reads `personal`; any other value or no file is the work
+behaviour above, unchanged) has no coordinator ledger and reads none. The intent is the owner's intent file the `change` workflow was signed off against (the vouched file that
+`change` takes as `ownerIntentFile`), and the block quotes that file instead of ledger rows:
+  1. `--intent-file F` names it. This is the route while a change is in flight, because `change` writes its record only when a run completes, after its reviews.
+  2. With `--pr` and no `--intent-file`, the change record is the source: $XDG_STATE_HOME/agent-ops/change-records/*.json (else ~/.local/state/agent-ops/change-records/), the records with
+     outcome `completed` whose `head` is the PR's head (gh pr view --json headRefOid; compared without regard to case, as merge-gate does); the newest by `utc` (else file time) wins, its
+     `intentFile` is read, and its sha256 must equal the record's `intentSha`. `merge-gate` is the check that also runs `vouch verify`; this is a subset of it, not the same check.
+  The intent file may be gone (`change` writes intent files under /tmp/phase4-intents/), changed, or never named (an older record holds `""`): exit 2, naming the reason, and the fix is `--intent-file`.
+  No intent source at all (no `--pr` and no `--intent-file`, or a PR whose head no completed record holds) is exit 2 too. `--ask`, `--decision` and `--state-dir` are exit 2 on this profile (no ledger).
+  `--intent-file` is exit 2 on any other profile. On this profile the `pr` record check and the repo's merge script run as above, except that the merge script of the repo `coordinator` is
+  not run (merge_check `skipped-coordinator`); the ledger is not read, so a PR's `leads/<type>.json` approvals and linked decisions are not looked for. A refusal here is written to the guard log
+  (${XDG_STATE_HOME:-~/.local/state}/agent-harness/guard.jsonl: rules no-intent-source, intent-file-missing, intent-sha-mismatch, ledger-flag-unsupported) as well as this tool's own log.
+  The block's marker says `asks=none decisions=none`, and agent-kit's brief check accepts that only when the brief, outside the block, cites no `ask #N` and no `Decisions: #N` line: a brief
+  that cites one fails that check, and this script warns about a --body-file that does.
+  The block's body is: an intro line, `Source: <path> (sha256 <hex of the file>)`, then the file's text, trimmed, every line quoted with `> `. The sha256 in the marker is of the body.
 
 The block (one per brief):
     ## Owner intent (generated by review-intent)
@@ -50,8 +67,9 @@ The block (one per brief):
     <body: every line between this marker line and the end marker, each ending in a newline>
     <!-- /review-intent -->
 The sha256 is of the body's UTF-8 bytes (LF line ends). Nothing time-dependent is in the body, so the same ledger gives the same sha.
-The ledger is $COORDINATOR_STATE_DIR, else ~/.local/share/coordinator, else ~/.local/share/coordinator-work (the work Mac); --state-dir wins.
+The ledger (the work profile only) is $COORDINATOR_STATE_DIR, else ~/.local/share/coordinator, else ~/.local/share/coordinator-work (the work Mac); --state-dir wins.
 """
+import glob
 import hashlib
 import json
 import os
@@ -65,6 +83,10 @@ HEADER = "## Owner intent (generated by review-intent)"
 END = "<!-- /review-intent -->"
 INTRO = (
     "The owner's own words are quoted below from the ledger, exactly as recorded. Judge the change against them ahead of any restated intent in this brief. "
+    "A guarantee quoted here that the change does not keep is a finding, even when the restated intent does not mention it."
+)
+PERSONAL_INTRO = (
+    "The owner's intent is quoted below from the intent file this change was signed off against, exactly as written. Judge the change against it ahead of any restated intent in this brief. "
     "A guarantee quoted here that the change does not keep is a finding, even when the restated intent does not mention it."
 )
 NONE_LINE = "No ask or decision is cited by this change: judge it on the principles and the restated intent only, and say that no owner approval is cited."
@@ -85,6 +107,14 @@ LOOSE_ITEM_RE = re.compile(r"(?:%s)|(?:%s)" % (LOOSE_FIRST, ITEM))
 
 class Usage(Exception):
     pass
+
+
+class Refused(Usage):
+    """A personal-profile refusal (exit 2) with a rule name: it is said on stderr, written to the guard log through agent-refuse, and logged by main() like every run."""
+
+    def __init__(self, rule, message):
+        super().__init__("review-intent: " + message)
+        self.rule, self.plain = rule, message
 
 
 class RecordRefused(Exception):
@@ -218,6 +248,99 @@ def default_state_dir():
         if os.access(os.path.join(d, "pane-bin", "ledger"), os.X_OK):
             return d
     return os.path.join(home, ".local/share/coordinator")
+
+
+def profile():
+    """The chezmoi profile: AGENT_HARNESS_PROFILE, else the file `profile` the hooks folder holds (chezmoi renders it); "" when neither is there."""
+    given = os.environ.get("AGENT_HARNESS_PROFILE", "").strip()
+    if given:
+        return given
+    try:
+        with open(os.path.join(os.path.expanduser("~"), ".local/share/agent-harness/hooks/profile"), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def is_personal():
+    return profile() == "personal"
+
+
+def guard_row(rule, message):
+    """One row in the guard log for a personal refusal, through agent-refuse run as a child (never exec: main() still has to write this tool's own log line). Its own
+    stderr is dropped: the message is printed once, by run(). A machine with no agent-refuse, or one that fails, changes nothing."""
+    exe = shutil.which("agent-refuse")
+    if exe:
+        try:
+            subprocess.run([exe, "review-intent", rule, "2", message], capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def change_records_dir():
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local/state")
+    return os.path.join(state, "agent-ops", "change-records")
+
+
+def read_intent_file(path, why):
+    """(text, sha256 hex of the file's bytes) of an owner intent file; raises Refused intent-file-missing when it is gone, unreadable, not UTF-8 or empty."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        text = raw.decode("utf-8")
+    except (OSError, ValueError) as e:
+        raise Refused("intent-file-missing", "the intent file %s (%s) cannot be read: %s. Pass --intent-file with the vouched intent file of this change" % (path, why, getattr(e, "strerror", None) or e))
+    if not text.strip():
+        raise Refused("intent-file-missing", "the intent file %s (%s) is empty. Pass --intent-file with the vouched intent file of this change" % (path, why))
+    return text, hashlib.sha256(raw).hexdigest()
+
+
+def record_intent(spec):
+    """(path, text, sha) of the owner intent file named by the change record of the PR's head, for the personal profile. The records are what `change` wrote when a run completed
+    (outcome completed, head, intentFile, intentSha, utc); the newest one for the head wins. Raises Refused when none holds the head, or its intent file is missing or changed."""
+    repo, n = pr_ref(spec)
+    head = gh(["pr", "view", n, "--repo", repo, "--json", "headRefOid", "--jq", ".headRefOid"], "%s#%s" % (repo, n)).strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise Refused("no-intent-source", "gh gave no full 40-hex head for %s#%s (got %r), so no change record can be matched. Pass --intent-file with the vouched intent file" % (repo, n, head[:60]))
+    found = []
+    for path in glob.glob(os.path.join(change_records_dir(), "*.json")):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                rec = json.load(fh)
+            mtime = os.path.getmtime(path)
+        except (OSError, ValueError):
+            continue  # not a record: a corrupt or half-written file is ignored
+        if isinstance(rec, dict) and rec.get("outcome") == "completed" and isinstance(rec.get("head"), str) and rec["head"].lower() == head:
+            found.append((str(rec.get("utc") or ""), mtime, path, rec))
+    if not found:
+        raise Refused("no-intent-source", "no completed change record in %s holds the head %s of %s#%s (the PR changed after its change run, or it did not come through `change`). Pass --intent-file with the vouched intent file" % (change_records_dir(), head[:12], repo, n))
+    _, _, record_file, rec = max(found, key=lambda f: (f[0], f[1]))
+    name = os.path.basename(record_file)
+    file = rec.get("intentFile")
+    if not isinstance(file, str) or not file.strip() or "\n" in file:
+        raise Refused("intent-file-missing", "the change record %s names no intent file (an older run). Pass --intent-file with the vouched intent file" % name)
+    text, sha = read_intent_file(file, "named by the change record %s" % name)
+    if sha != rec.get("intentSha"):
+        raise Refused("intent-sha-mismatch", "the intent file %s differs from the digest in the change record %s: it changed after the change run. Pass --intent-file if the file is the right one" % (file, name))
+    return file, text, sha
+
+
+def personal_block(o, texts):
+    """The owner-intent block of the personal profile: no ledger, so `asks=none decisions=none` and the intent file's text, quoted. Sets RUN["intent_source"]."""
+    if o["intent_file"] is not None:
+        path, text, sha = o["intent_file"], *read_intent_file(o["intent_file"], "given with --intent-file")
+        RUN["intent_source"] = "intent-file"
+    elif o["pr"]:
+        path, text, sha = record_intent(o["pr"])
+        RUN["intent_source"] = "change-record"
+    else:
+        raise Refused("no-intent-source", "no intent source: pass --pr (the PR's change record names the intent file) or --intent-file F")
+    cited = sorted({n for t in texts for n in ask_refs(without_spans(without_fences(without_block(t))))})
+    if cited or any(line_ids(without_fences(without_block(t)), "Decisions") for t in texts):
+        print("review-intent: warning: a --body-file cites asks or decisions; this profile has no ledger, so the block lists none, and agent-kit's brief check will refuse the brief until the citation is out of it", file=sys.stderr)
+    body = "\n\n".join([PERSONAL_INTRO, "Source: %s (sha256 %s)" % (path, sha), quote(text.strip())]) + "\n"
+    marker = "<!-- review-intent v1 asks=none decisions=none sha256=%s -->" % hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return "%s\n%s\n%s%s\n" % (HEADER, marker, body, END)
 
 
 def gh(args, what):
@@ -454,6 +577,9 @@ def record_precheck(spec):
 def merge_check(spec):
     """Runs the repo's merge script in check-only mode on the PR. Returns the warnings to print; raises MergeRefused (with the script's output) when it refuses. Sets RUN["merge_check"]."""
     repo, n = pr_ref(spec)
+    if is_personal() and repo.split("/")[1] == "coordinator":  # the personal profile does not run the coordinator's own merge script: a coordinator PR merges through the generic gate
+        RUN["merge_check"] = "skipped-coordinator"
+        return []
     root = os.environ.get("REVIEW_INTENT_CHECKOUTS") or os.path.join(os.path.expanduser("~"), "git")
     script = os.path.join(root, repo.split("/")[1], "scripts", "merge-pr.sh")
     if not os.path.isfile(script):
@@ -502,7 +628,7 @@ def decisions_scan(spec):
 
 
 def parse(argv):
-    opts = {"pr": None, "files": [], "asks": [], "decisions": [], "state": None, "skip_record": False}
+    opts = {"pr": None, "files": [], "asks": [], "decisions": [], "state": None, "skip_record": False, "intent_file": None}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -513,7 +639,7 @@ def parse(argv):
             opts["skip_record"] = True
             i += 1
             continue
-        if a not in ("--pr", "--body-file", "--ask", "--decision", "--state-dir") or i + 1 >= len(argv):
+        if a not in ("--pr", "--body-file", "--ask", "--decision", "--state-dir", "--intent-file") or i + 1 >= len(argv):
             raise Usage("review-intent: unknown or incomplete option %r (see review-intent --help)" % a)
         v = argv[i + 1]
         i += 2
@@ -523,6 +649,8 @@ def parse(argv):
             opts["files"].append(v)
         elif a == "--state-dir":
             opts["state"] = v
+        elif a == "--intent-file":
+            opts["intent_file"] = v
         else:
             if not v.isdigit():
                 raise Usage("review-intent: %s takes a number, got %r" % (a, v))
@@ -533,6 +661,11 @@ def parse(argv):
 def run(argv):
     try:
         o = parse(argv)
+        personal = is_personal()
+        if o["intent_file"] is not None and not personal:
+            raise Usage("review-intent: --intent-file is for the personal profile (no ledger there); this profile reads the ledger (see review-intent --help)")
+        if personal and (o["asks"] or o["decisions"] or o["state"] is not None):
+            raise Refused("ledger-flag-unsupported", "--ask, --decision and --state-dir need the coordinator ledger, which the personal profile does not have: name the intent with --intent-file or --pr")
         if o["pr"] and not o["skip_record"]:
             for check in (record_precheck, merge_check, decisions_scan):  # each prints its warnings before the next runs, so a refusal by the second still shows the first's
                 for w in check(o["pr"]):
@@ -547,15 +680,19 @@ def run(argv):
                     texts.append(fh.read())
             except OSError as e:
                 raise Usage("review-intent: cannot read %s: %s" % (f, e.strerror))
-        if o["pr"]:
-            text, from_record = pr_text(o["pr"])
-            pr_texts.append(text)
-            if from_record:
-                linked_pr = pr_ref(o["pr"])
-        approvals = pr_approvals(o["pr"]) if o["pr"] else []
-        ledger = Ledger(o["state"] or default_state_dir())
-        linked = ledger.decisions_for_pr(*linked_pr) if linked_pr else []
-        block, errors = build(texts, o["asks"], o["decisions"], ledger, approvals, linked, pr_texts)
+        if personal:  # no ledger: the intent file the change was signed off against is the source
+            block, errors = personal_block(o, texts), []
+        else:
+            RUN["intent_source"] = "ledger"
+            if o["pr"]:
+                text, from_record = pr_text(o["pr"])
+                pr_texts.append(text)
+                if from_record:
+                    linked_pr = pr_ref(o["pr"])
+            approvals = pr_approvals(o["pr"]) if o["pr"] else []
+            ledger = Ledger(o["state"] or default_state_dir())
+            linked = ledger.decisions_for_pr(*linked_pr) if linked_pr else []
+            block, errors = build(texts, o["asks"], o["decisions"], ledger, approvals, linked, pr_texts)
     except RecordRefused as e:
         print(e, file=sys.stderr)
         print("review-intent: the PR's agent record fails pr-body-check (above). Fix the record, then build the brief; nothing was printed", file=sys.stderr)
@@ -565,6 +702,11 @@ def run(argv):
         print(e, file=sys.stderr)
         print("review-intent: fix what the merge script names (above) before building the brief; nothing was printed", file=sys.stderr)
         return 3
+    except Refused as e:
+        print(e, file=sys.stderr)
+        RUN["reason"] = str(e)  # the refusal, not a warning an earlier check printed first
+        guard_row(e.rule, e.plain)
+        return 2
     except Usage as e:
         print(e, file=sys.stderr)
         return 2
@@ -606,7 +748,7 @@ def log_run(pr, code, reason, started):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tool": "review-intent", "pr": pr or "",
                "outcome": "done" if code == 0 else "failed" if code == 2 else "refused", "exit": code, "reason": RUN["reason"] or reason,
-               "record_check": RUN["record_check"], "merge_check": RUN["merge_check"], "decisions_scan": RUN["decisions_scan"], "duration_ms": int((time.monotonic() - started) * 1000)}
+               "record_check": RUN["record_check"], "merge_check": RUN["merge_check"], "decisions_scan": RUN["decisions_scan"], "intent_source": RUN["intent_source"], "duration_ms": int((time.monotonic() - started) * 1000)}
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(row) + "\n")
     except Exception:
@@ -617,6 +759,7 @@ def main(argv):
     """The one exit point of every run: runs, then logs the exit it is about to return."""
     started = time.monotonic()
     RUN["record_check"] = RUN["merge_check"] = RUN["decisions_scan"] = "not-run"
+    RUN["intent_source"] = "none"
     RUN["reason"] = ""
     real = sys.stderr
     tee = sys.stderr = Tee(real)

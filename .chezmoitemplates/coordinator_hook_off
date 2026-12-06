@@ -1,0 +1,14 @@
+{{- /* coordinator_hook_off: "true" when this machine installs none of the coordinator's hooks, "false" when it installs them. Prints a bare word, read with `eq (includeTemplate "coordinator_hook_off" .) "true"`.
+The coordinator's hooks are the T3 hook entries in ~/.claude/settings.json and ~/.cursor/hooks.json, the lead turn-end Stop hook, the door (hooks/door.json) and the two Pi extension configs
+(lead-turn-end, coordinator-helper-gate). Off means each of them is removed or switched off at the next apply, and no coordinator checkout is run while rendering.
+  axon-work-computer  on, as before (the work Mac runs its own coordinator).
+  personal            OFF by default: the personal profile does not depend on ~/git/coordinator. On when the machine is the agent host pod (container.enabled: the coordinator runs there),
+                      or when local data names a coordinator checkout (instances.coordinator.repo) on purpose.
+  any profile         agentHost.removeCoordinatorHook true is off, as it always was.
+Way back for one personal desktop: set instances.coordinator.repo in ~/.config/chezmoi/chezmoi.yaml and apply. Way back for everyone: revert the commit that added this file. */ -}}
+{{- $off := (includeTemplate "agent_host_config" . | fromJson).removeCoordinatorHook -}}
+{{- if and (not $off) (eq (printf "%v" (dig "profile" "" .)) "personal") -}}
+{{-   $kept := or (includeTemplate "container" . | fromJson).enabled (ne (printf "%v" (dig "instances" "coordinator" "repo" "" .)) "") -}}
+{{-   $off = not $kept -}}
+{{- end -}}
+{{- if $off }}true{{ else }}false{{ end -}}

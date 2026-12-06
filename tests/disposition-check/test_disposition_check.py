@@ -17,6 +17,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process as `python script` (tests/support/inproc.py)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 SCRIPT = ROOT / "dot_local/share/agent-harness/bin/executable_disposition-check"
 
 OUTSIDE = "0123456789abcdef0123456789abcdef01234567"
@@ -52,7 +58,7 @@ class Scratch(unittest.TestCase):
     def run_check(self, *args):
         # the run log goes to a scratch file, never to the real state folder
         env = dict(os.environ, DISPOSITION_CHECK_LOG=self.runlog)
-        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, timeout=30, env=env)
+        return inproc.run(SCRIPT, *args, env=env, timeout=30, isolated=False)
 
     def run_records(self):
         p = Path(self.runlog)

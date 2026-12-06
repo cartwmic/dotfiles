@@ -1,0 +1,45 @@
+import queue
+import subprocess
+import unittest
+
+
+class T(unittest.TestCase):
+    def test_nothing_arrives(self):
+        self.assertFalse(wait_until(lambda: log.exists(), timeout=1))  # EXPECT: timeout-passes
+        self.assertFalse(self.wait_until(lambda: log.exists()))  # EXPECT: timeout-passes
+        assert not wait_for(lambda: log.exists())  # EXPECT: timeout-passes
+
+    def test_expected_timeout(self):
+        with self.assertRaises(subprocess.TimeoutExpired):  # EXPECT: timeout-passes
+            proc.wait(timeout=0.5)
+
+    def test_swallowed(self, q):
+        try:
+            q.get(timeout=1)
+        except queue.Empty:  # EXPECT: timeout-passes
+            pass
+        try:
+            proc.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired): return None  # EXPECT: timeout-passes
+        try:
+            proc.wait(timeout=1)
+        except TimeoutError:  # EXPECT: timeout-passes
+            seen = False
+
+    def test_loud(self, q):
+        self.assertTrue(wait_until(lambda: log.exists()))
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            raise
+        try:
+            q.get(timeout=1)
+        except ValueError:
+            pass
+        self.assertFalse(log.exists())
+        # nothing was written to the log in the usual way
+        self.assertEqual(wait_until(lambda: 1), True)
