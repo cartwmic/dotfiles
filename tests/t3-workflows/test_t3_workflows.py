@@ -103,6 +103,19 @@ function fakeBin(name, body) {
   fs.writeFileSync(f, '#!/bin/sh\n' + body + '\n', { mode: 0o755 });
   return f;
 }
+// A command that has to be waited for: it writes `up`, then waits until the test says `release()`, then runs `after`. A later call finds it released and does not
+// wait. `running()` resolves once the first call is up.
+function heldCommand(name, after) {
+  const up = path.join(tmpRoot, name + '-up');   // a fifo: the open of each end waits for the other, so `running()` ends when the command has started
+  const released = path.join(tmpRoot, name + '-released');
+  execFileSync('mkfifo', [up]);
+  return {
+    bin: fakeBin(name, `[ -e '${released}' ] || echo up > '${up}'\nuntil [ -e '${released}' ]; do sleep 0.05; done\n${after}`),
+    running: () => fs.promises.readFile(up),
+    release: () => fs.writeFileSync(released, 'go\n'),
+  };
+}
+const loopTurns = async (n) => { for (let i = 0; i < n; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 const okVerdict = { severity: 'warn', summary: 'TRIAGE-SUMMARY-SENTINEL', recommended_action: 'investigate' };
 fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
 const triageOk = () => fakeBin('triage', `echo "$@" >> '${triageCalls}'\ncat > '${triageInput}'\ncat '${verdictFile}'`);
@@ -655,8 +668,9 @@ const T3 = {
 // The workflows' own timers (the watchdog's 5 s and 30 s command timeouts) belong to the test, not to the clock. In `held` mode setTimeout only records the
 // timer, and it fires when `fireTimer` says so; in the default mode it is the real one.
 const timers = { held: false, all: [] };
+const realSetTimeout = globalThis.setTimeout;   // handed on as it is when the timers are not held: the workflow's own timer, not a wait of the test
 const heldSetTimeout = (fn, ms) => {
-  if (!timers.held) return setTimeout(fn, ms);
+  if (!timers.held) return realSetTimeout(fn, ms);
   const t = { fn, ms, cleared: false, fired: false };
   timers.all.push(t);
   return t;
@@ -1394,16 +1408,18 @@ same(intentCalls().length, before, 'agent-check intent was not called without an
 
 // the client: a command that hangs is an error after its timeout, and while it runs the event loop keeps turning
 const client = loadTs(path.join(process.argv[6], 'intent-check.ts'), globals);
-const slow = fakeBin('slow-intent', 'sleep 5');
+const slow = fakeBin('slow-intent', 'exec sleep infinity');   // only the client's own timeout ends it
 const hung = await client.runAgentCheckIntent({ bin: slow, ownerIntent: 'x', delivered: 'y', turnKey: 'k', timeoutMs: 300 });
 same(hung, { outcome: 'error', detail: 'could not run (missing binary or timeout)' }, 'a hung agent-check');
-const waits = fakeBin('wait-intent', 'sleep 0.6\necho "intent-preservation: pass"');
-let ticks = 0;
-const timer = setInterval(() => { ticks += 1; }, 50);
-const waited = await client.runAgentCheckIntent({ bin: waits, ownerIntent: 'x', delivered: 'y', turnKey: 'k' });
-clearInterval(timer);
+// The command says it is running, then waits to be let go: the event loop must turn while it does. A client that blocked the loop would never get
+// to the release below, and the harness's hang guard fails the test.
+const held = heldCommand('wait-intent', 'echo "intent-preservation: pass"');
+const pendingCheck = client.runAgentCheckIntent({ bin: held.bin, ownerIntent: 'x', delivered: 'y', turnKey: 'k' });
+await held.running();
+await loopTurns(20);   // twenty turns of the event loop with the command still waiting
+held.release();
+const waited = await pendingCheck;
 same(waited.outcome, 'passed', 'a slow agent-check that passes');
-if (ticks < 6) fail(`the event loop ran only ${ticks} ticks while agent-check ran: it was blocked`);
 const leftovers = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('agent-check-intent-'));
 same(leftovers.length, 0, 'the client removes its temp files');
 
@@ -2822,7 +2838,7 @@ async function standInSignal() {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   // The 60 s bound is only for a deadlocked watchdog (a blocked event loop never answers): then the stand-in exits non-zero and the test fails. A healthy run
   // answers at once and never reaches it, however slow the machine is to start the stand-in.
-  const call = `'${process.execPath}' -e "require('http').get('http://127.0.0.1:${server.address().port}/', (r) => r.resume().on('end', () => process.exit(0))).setTimeout(60000, function () { this.destroy(); }).on('error', () => process.exit(5))" || exit 5`;
+  const call = `'${process.execPath}' -e "require('http').get('http://127.0.0.1:${server.address().port}/', { timeout: 60000 }, (r) => r.resume().on('end', () => process.exit(0))).on('timeout', function () { this.destroy(); }).on('error', () => process.exit(5))" || exit 5`;
   // Resolves when the stand-in has called back; fails if the watchdog's run ended without that call.
   const running = async (pending) => {
     const first = await Promise.race([started.then(() => 'running'), pending.then(() => 'ended')]);
@@ -2980,7 +2996,7 @@ for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'ech
 // the real clock kills a hung command too (not a test of the watchdog's 5 s: a short timeout, and only a hang can pass it)
 {
   const { runCommand } = stewardsMod;
-  const hungForReal = fakeBin('hang-real', 'exec sleep 30');
+  const hungForReal = fakeBin('hang-real', 'exec sleep infinity');
   let message = '';
   timers.held = false;
   await runCommand(hungForReal, [], { timeout: 200 }).catch((e) => { message = e.message; });
@@ -3115,7 +3131,7 @@ same([scans().length, calls(triageCalls).length, asks.length], [0, 0, 0], 'a dis
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
-  const callBack = (url) => `'${process.execPath}' -e "require('http').get('http://127.0.0.1:${port}${url}', (r) => { let d = ''; r.on('data', (c) => d += c); r.on('end', () => process.stdout.write(d)); }).setTimeout(60000, function () { this.destroy(); }).on('error', () => process.exit(5))"`;
+  const callBack = (url) => `'${process.execPath}' -e "require('http').get('http://127.0.0.1:${port}${url}', { timeout: 60000 }, (r) => { let d = ''; r.on('data', (c) => d += c); r.on('end', () => process.stdout.write(d)); }).on('timeout', function () { this.destroy(); }).on('error', () => process.exit(5))"`;
   reset();
   // Both commands are slow to start as far as the watchdog can tell: the test holds its 5 s and 30 s timers and never fires them here, so how long a
   // stand-in takes to reach the server cannot decide the result. The run ends when both answered.
@@ -3816,16 +3832,16 @@ for (const [what, apply, undo, detail] of [
 }
 
 // change: plane-item runs without blocking the event loop
-const slow = fakeBin('slow-plane', 'sleep 0.6');
-process.env.CHANGE_PLANE_ITEM_BIN = slow;
-let ticks = 0;
-const timer = setInterval(() => { ticks += 1; }, 50);
+const held = heldCommand('slow-plane', '');   // up, then waits to be let go: the event loop must turn meanwhile (a blocked one never reaches the release: the hang guard fails the test)
+process.env.CHANGE_PLANE_ITEM_BIN = held.bin;
 const p3 = changePayload(repo, {});
-const r3 = await runAsync('change', p3);
-clearInterval(timer);
+const pending3 = runAsync('change', p3);
+await held.running();
+await loopTurns(20);
+held.release();
+const r3 = await pending3;
 process.env.CHANGE_PLANE_ITEM_BIN = planeBin;
 same(r3.result.outcome, 'plane-failed', 'a plane-item that answers nothing');
-if (ticks < 6) fail(`the event loop ran only ${ticks} ticks while plane-item ran: it was blocked`);
 
 // change: an unexpected abort/cancel after plane-start rolls the item back to Todo and posts the ended marker
 {
@@ -3904,9 +3920,17 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+# Real seconds. A scenario takes about 3 s alone and was seen past 60 s in a whole-suite run on a 4-CPU pod (the suite ran 20 times slower there): the bound
+# is for a scenario that hangs (a blocked event loop never reaches its release), not for one that is slow.
+HANG_GUARD = 300
+
+
 def run_harness(scenario, body, models=MODELS, extra=()):
     with tempfile.TemporaryDirectory() as td:
-        r = node_worker.run_node(PRELUDE + body, [str(WF_DIR), str(APPROVALS), str(TS_LOADER), str(models), scenario, *extra], 180, {"XDG_STATE_HOME": td, "TMPDIR": td})
+        # A private TMPDIR: a scenario that counts the temp files its client left must not count another run's (a run killed on its timeout leaves its own)
+        private_tmp = Path(td) / "tmp"
+        private_tmp.mkdir()
+        r = node_worker.run_node(PRELUDE + body, [str(WF_DIR), str(APPROVALS), str(TS_LOADER), str(models), scenario, *extra], HANG_GUARD, {"XDG_STATE_HOME": td, "TMPDIR": str(private_tmp)})
     if r.returncode != 0:
         raise AssertionError(f"{scenario} harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
     return json.loads(r.stdout.strip().splitlines()[-1])

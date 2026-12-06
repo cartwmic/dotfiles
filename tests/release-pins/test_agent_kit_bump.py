@@ -9,6 +9,7 @@ read back. Nothing here reaches GitHub, the real chezmoi source or the real home
     python3 -m unittest discover -s tests/release-pins -v
 """
 
+import atexit
 import importlib.util
 import json
 import os
@@ -22,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
+import gitcopy  # noqa: E402
 import inproc  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -171,9 +173,27 @@ else:
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("git"), "needs chezmoi and git")
 class AgentKitBumpTests(unittest.TestCase):
+    # Built worlds, one per distinct set of inputs, restored for each later test that asks for the same one. Every test of a
+    # process gets the same folder path (_root/t), so the absolute paths a world holds (git remotes, chezmoi's config and state) stay true.
+    _root = None
+    _worlds = {}
+
+    def _make_dir(self):
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            d = Path(tempfile.mkdtemp(prefix="agent-kit-bump-test-"))
+            self.addCleanup(shutil.rmtree, d, True)
+            return d
+        if AgentKitBumpTests._root is None or AgentKitBumpTests._root[0] != os.getpid():   # a forked child makes its own
+            root = Path(tempfile.mkdtemp(prefix="agent-kit-bump-worlds-"))
+            atexit.register(shutil.rmtree, root, True)
+            AgentKitBumpTests._root, AgentKitBumpTests._worlds = (os.getpid(), root), {}
+        d = AgentKitBumpTests._root[1] / "t"
+        d.mkdir()
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
+
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp(prefix="agent-kit-bump-test-"))
-        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.dir = self._make_dir()
         self.bin = self.dir / "bin"
         self.bin.mkdir()
         for name, text in (("gh", FAKE_GH), ("npm", FAKE_NPM), ("ci-main-status", FAKE_GATE), ("pr-body-check", FAKE_GATE), ("kgate", FAKE_KGATE), ("pr-record", FAKE_PR_RECORD)):
@@ -220,6 +240,24 @@ class AgentKitBumpTests(unittest.TestCase):
     def world(self, profile="personal", unrelated_pending=False):
         """Origin with the seed plus one later unrelated commit on main; HOME applied from the seed without scripts. That later commit is already on
         this machine (dotfiles-apply stops at anything pending that the PR did not make), unless `unrelated_pending`."""
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            self._build_world(profile, unrelated_pending)
+            return
+        key = json.dumps([profile, unrelated_pending, self.seed, self.git_env], sort_keys=True)
+        saved = AgentKitBumpTests._worlds.get(key)
+        if saved is not None:
+            for name in ("origin.git", "checkout", "home", "other"):
+                if (saved / name).exists():
+                    gitcopy.copytree(saved / name, self.dir / name)
+            return
+        self._build_world(profile, unrelated_pending)
+        saved = Path(tempfile.mkdtemp(prefix="world-", dir=AgentKitBumpTests._root[1]))
+        for name in ("origin.git", "checkout", "home", "other"):
+            if (self.dir / name).exists():
+                gitcopy.copytree(self.dir / name, saved / name)
+        AgentKitBumpTests._worlds[key] = saved
+
+    def _build_world(self, profile="personal", unrelated_pending=False):
         self.sh("git", "init", "-q", "--bare", "-b", "main", self.origin)
         self.sh("git", "clone", "-q", self.origin, self.checkout)
         files = {**self.seed, INSTALL_TEMPLATE: (ROOT / INSTALL_TEMPLATE).read_text(encoding="utf-8")}

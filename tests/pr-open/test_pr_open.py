@@ -75,6 +75,7 @@ class PrOpen(unittest.TestCase):
     def setUpClass(cls):
         if not old_suite.OLD:
             cls._seed_tmp = Path(tempfile.mkdtemp(prefix="pr-open-seed-"))
+            cls.addClassCleanup(shutil.rmtree, cls._seed_tmp, True)
             cls._seed_origin = cls._seed_tmp / "origin.git"
             cls._seed_repo = cls._seed_tmp / "work"
             git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")

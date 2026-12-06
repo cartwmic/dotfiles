@@ -41,8 +41,14 @@ fi
 exec /bin/ps "$@"'''
 
 # about 80 MB resident, so its tree is far bigger than a sleeping shell's
-BIG = f"exec {sys.executable} -c \"import time; x = b'x' * (80 * 1024 * 1024); open('ready.big', 'w').close(); time.sleep(120)\""
-SMALL = "exec sleep 120"
+BIG = f"exec {sys.executable} -c \"import signal; x = b'x' * (80 * 1024 * 1024); open('ready.big', 'w').close(); signal.pause()\""
+SMALL = "exec sleep infinity"
+
+# The daemon's clock. Its `sleep` (a poll, or a second of the grace period) is this fake, first on its PATH: it says it is waiting (one line
+# in $FAKE/sleeps) and returns when the test sends a tick (one line on the fifo $FAKE/tick). So a test says exactly how many polls pass, and
+# nothing here depends on how fast the host runs them.
+CLOCK = '''echo "$1" >> "$FAKE/sleeps"
+read _ < "$FAKE/tick"'''
 
 
 # A wait for something that must happen is a hang guard, not a measure: a loaded host can take far longer than any figure a test could pick.
@@ -69,6 +75,14 @@ class WatchdogBase(unittest.TestCase):
         (self.psbin / "ps").write_text(f"#!/bin/sh\n{FAILING_PS}\n")
         (self.psbin / "ps").chmod(0o755)
         self.set(**QUIET)
+        self.tickbin = self.root / "tickbin"
+        self.tickbin.mkdir()
+        (self.tickbin / "sleep").write_text(f"#!/bin/sh\n{CLOCK}\n")
+        (self.tickbin / "sleep").chmod(0o755)
+        os.mkfifo(self.fake / "tick")
+        self.tick_fd = self.open_fifo(self.fake / "tick")  # read-write, so a tick sent before the daemon reads it waits in the pipe
+        self.scripted = 0
+        self.last_daemon = None
         host_path = [d for d in os.environ["PATH"].split(":") if not (Path(d) / "workstream-rank").exists()]
         env = {k: v for k, v in os.environ.items() if not k.startswith("HEAVY_GATE_") and k not in ("T3CODE_THREAD_ID", "WORKSTREAM_RANK_FILE")}
         self.env = {**env, "PATH": ":".join([str(self.bin), *host_path]), "FAKE": str(self.fake), "HEAVY_GATE_LOCK": str(self.root / "heavy-gate.lock"),
@@ -80,6 +94,26 @@ class WatchdogBase(unittest.TestCase):
         self.procs = []
         self.addCleanup(self.reap)
 
+    def open_fifo(self, path):
+        """The test's own end of a fifo, opened read-write: opening it never waits for the other side, and a line written waits in the pipe."""
+        fd = os.open(path, os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def sleeps(self):
+        """How many times the daemon has gone to sleep (each is one line in $FAKE/sleeps)."""
+        try:
+            return len((self.fake / "sleeps").read_text().splitlines())
+        except FileNotFoundError:
+            return 0
+
+    def step(self, polls=1):
+        """Lets the daemon's clock run `polls` sleeps, one at a time: a poll, or a second of the grace period. Returns once it is asleep again."""
+        for _ in range(polls):
+            asleep = self.sleeps()
+            os.write(self.tick_fd, b"\n")
+            self.assertTrue(self.wait_for(lambda: self.sleeps() > asleep or self.last_daemon.poll() is not None), "the daemon went back to sleep")
+
     def set(self, **figures):
         for key, value in figures.items():
             (self.fake / key).write_text(value + "\n")
@@ -89,29 +123,21 @@ class WatchdogBase(unittest.TestCase):
         so the gate's own read of the memory figure when the job ends (which takes the next scripted line) cannot come between two of the daemon's."""
         fifo = self.root / "release.fifo"
         os.mkfifo(fifo)
+        self.release_fd = self.open_fifo(fifo)
         return self.gate(name, f"read _ < {fifo}\nexit {code}")
 
     def release_job(self, job):
-        """Waits until the daemon has read every scripted line but the repeating last one (or the job is already gone: a daemon that stopped it), then lets the job end."""
-        seq = self.fake / "mp_seq"
-        read = lambda: job.poll() is not None or (seq.exists() and len(seq.read_text().splitlines()) <= 1)
-        self.assertTrue(self.wait_for(read, 120), "the daemon read the scripted readings")
-
-        def released():
-            if job.poll() is not None:
-                return True
-            try:
-                os.close(os.open(self.root / "release.fifo", os.O_WRONLY | os.O_NONBLOCK))  # fails until the job is blocked reading it
-                return True
-            except OSError:
-                return False
-        self.assertTrue(self.wait_for(released, 120), "the job was released")
+        """Lets the daemon read every scripted line (one poll each), then lets the job end."""
+        self.step(self.scripted)
+        os.write(self.release_fd, b"\n")
+        job.wait(timeout=HANG_GUARD)
 
     def readings(self, *lines):
         """From now on the fake memory_pressure prints these, one per call, the last one repeating."""
         new = self.fake / "mp_seq.new"
         new.write_text("\n".join(lines) + "\n")
         new.rename(self.fake / "mp_seq")
+        self.scripted = len(lines)
 
     def reap(self):
         """A failed test must leave nothing running: KILL every process group and pid the test started or its jobs named."""
@@ -139,11 +165,11 @@ class WatchdogBase(unittest.TestCase):
 
     def wait_for(self, condition, seconds=HANG_GUARD):
         end = time.monotonic() + seconds
-        while time.monotonic() < end:
+        while time.monotonic() < end:  # safety-deadline: a hang guard; a wait that runs out fails the test
             if condition():
                 return True
             time.sleep(0.05)
-        return False
+        raise AssertionError(f"nothing changed in {seconds} s: {condition}")
 
     @staticmethod
     def alive(pid):
@@ -153,7 +179,10 @@ class WatchdogBase(unittest.TestCase):
             return False
         except PermissionError:
             return True
-        return True
+        try:  # a process that is killed but not yet reaped (a zombie) is not running
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except (OSError, IndexError):
+            return True
 
     def gone_soon(self, *pids, seconds=HANG_GUARD):
         for pid in pids:
@@ -185,8 +214,19 @@ class WatchdogBase(unittest.TestCase):
         self.addCleanup(log.close)
         popen.setdefault("stdout", log)
         popen.setdefault("stderr", log)
-        proc = subprocess.Popen(["sh", str(script or DAEMON)], env={**self.env, **(env or {})}, start_new_session=True, **popen)
+        proc = subprocess.Popen(["sh", str(script or DAEMON)], env=self.clocked(env), start_new_session=True, **popen)
+        return self.started(proc)
+
+    def clocked(self, env=None):
+        """The test's environment (and `env`) with the daemon's fake sleep first on PATH."""
+        merged = {**self.env, **(env or {})}
+        return {**merged, "PATH": f"{self.tickbin}:{merged['PATH']}"}
+
+    def started(self, proc):
+        """Registers a daemon and returns once it is at its first sleep (or has exited): from there only the test's ticks move it."""
         self.procs.append(proc)
+        self.last_daemon = proc
+        self.assertTrue(self.wait_for(lambda: self.sleeps() >= 1 or proc.poll() is not None), "the daemon went to sleep")
         return proc
 
     def daemon_log(self):
@@ -202,14 +242,17 @@ class Watchdog(WatchdogBase):
         self.assertTrue(self.wait_for((self.root / "ready.big").exists, HANG_GUARD), "the big job has its memory")
         self.daemon()
         self.set(memory_pressure=self.LOW)
-        big.wait(timeout=30)
-        stopped_big = time.monotonic()
+        self.step(2)  # two low readings in a row: the big one is stopped
+        self.assertTrue(self.wait_for(lambda: big.poll() is not None or small.poll() is not None, HANG_GUARD), "a job stopped")
+        self.assertIsNone(small.poll(), "the smaller job stopped before the larger one")
+        big.wait(timeout=HANG_GUARD)
         self.assertEqual(big.returncode, 137, self.err("big"))
-        time.sleep(1.2)  # one poll later
-        self.assertIsNone(small.poll(), "the smaller job is still alive one poll later")
-        small.wait(timeout=30)
+        self.step()  # its tree is gone, so the grace period ends
+        self.step()  # one low reading
+        self.assertEqual(self.daemon_log().count("stopped pid"), 1, "one more low reading stops nothing")
+        self.step()  # the second
+        small.wait(timeout=HANG_GUARD)
         self.assertEqual(small.returncode, 137, self.err("small"))
-        self.assertGreater(time.monotonic() - stopped_big, 1.0, "it took two more low readings")
         lines = [l for l in self.daemon_log().splitlines() if "stopped pid" in l]
         self.assertEqual(len(lines), 2, self.daemon_log())
         self.assertIn(f"(heavy-gate {big.pid}): free memory 4%, tree RSS ", lines[0])
@@ -224,12 +267,14 @@ class Watchdog(WatchdogBase):
         self.assertTrue(self.wait_for((self.root / "ready.big").exists, HANG_GUARD))
         self.daemon(env={"HEAVY_GATE_WATCH_POLL": "3"})
         self.set(memory_pressure=self.LOW)
-        big.wait(timeout=30)
-        stopped_big = time.monotonic()
-        small.wait(timeout=30)
-        gap = time.monotonic() - stopped_big
+        self.step(2)
+        big.wait(timeout=HANG_GUARD)
+        self.step()  # the grace period ends
+        self.step()
+        self.assertEqual(self.daemon_log().count("stopped pid"), 1, "one more low reading is not enough")
+        self.step()
+        small.wait(timeout=HANG_GUARD)
         self.assertEqual(small.returncode, 137, self.err("small"))
-        self.assertGreater(gap, 5.0, "two more readings at 3 s each (one reading would take about 4 s with the stop itself)")
 
     @pruned
     def test_heavy_gate_says_the_watchdog_stopped_the_job_and_exits_137(self):
@@ -237,7 +282,8 @@ class Watchdog(WatchdogBase):
         self.assertTrue(self.wait_for((self.root / "ready.big").exists, HANG_GUARD))
         self.daemon()
         self.set(memory_pressure=self.LOW)
-        job.wait(timeout=30)
+        self.step(2)
+        job.wait(timeout=HANG_GUARD)
         err = self.err("big")
         self.assertEqual(job.returncode, 137, err)
         self.assertEqual(err.count("the memory watchdog"), 1, err)
@@ -248,7 +294,6 @@ class Watchdog(WatchdogBase):
         self.daemon()
         self.readings(self.LOW, self.OK)
         self.release_job(job)
-        job.wait(timeout=30)
         self.assertEqual(job.returncode, 5, self.err("a"))
         self.assertNotIn("stopped pid", self.daemon_log())
         self.assertNotIn("the memory watchdog", self.err("a"))
@@ -259,7 +304,6 @@ class Watchdog(WatchdogBase):
         self.daemon()
         self.readings(self.LOW, self.OK, self.LOW, self.OK, self.LOW, self.OK)
         self.release_job(job)
-        job.wait(timeout=30)
         self.assertEqual(job.returncode, 5, self.err("a"))
         self.assertNotIn("stopped pid", self.daemon_log())
 
@@ -269,7 +313,6 @@ class Watchdog(WatchdogBase):
         d = self.daemon()
         self.readings("FAIL", "EMPTY", "System-wide memory free percentage: lots%", self.LOW, "FAIL", self.LOW, "EMPTY", self.OK)
         self.release_job(job)
-        job.wait(timeout=30)
         self.assertEqual(job.returncode, 6, self.err("a"))
         self.assertIsNone(d.poll(), "the daemon is still running")
         self.assertNotIn("stopped pid", self.daemon_log())
@@ -280,92 +323,111 @@ class Watchdog(WatchdogBase):
         self.procs.append(bystander)
         d = self.daemon()
         self.set(memory_pressure=self.LOW)
-        time.sleep(4.5)
+        self.step(4)
         self.assertIsNone(bystander.poll(), "a process that is not under a holder is left alone")
         self.assertIsNone(d.poll())
         self.assertNotIn("stopped pid", self.daemon_log())
 
     @pruned
     def test_processes_that_are_not_under_a_holder_are_left_alone_even_if_bigger(self):
-        bystander = subprocess.Popen([sys.executable, "-c", "import time; x = b'x' * (200 * 1024 * 1024); time.sleep(300)"], start_new_session=True)
+        bystander = subprocess.Popen([sys.executable, "-c", f"import signal; x = b'x' * (200 * 1024 * 1024); open({str(self.root / 'ready.bystander')!r}, 'w').close(); signal.pause()"], start_new_session=True)
         self.procs.append(bystander)
         small = self.gate("small", SMALL)
-        time.sleep(1)
+        self.assertTrue(self.wait_for((self.root / "ready.bystander").exists), "the bystander has its memory")
         self.daemon()
         self.set(memory_pressure=self.LOW)
-        small.wait(timeout=30)
+        self.step(2)
+        small.wait(timeout=HANG_GUARD)
         self.assertEqual(small.returncode, 137, self.err("small"))
-        time.sleep(3)  # two more polls with memory still low and no holder left
+        self.step(3)  # the grace period ends, then two more polls with memory still low and no holder left
         self.assertIsNone(bystander.poll(), "the bigger process outside the gate was not touched")
 
     # --- how it stops a tree ---
     @pruned
     def test_a_job_that_handles_term_runs_its_trap(self):
         marker = self.root / "trapped"
-        job = self.gate("a", f"trap 'sleep 1; echo trapped > {marker}; exit 9' TERM\nwhile :; do sleep 0.1; done")
+        fifo = self.root / "trap.fifo"  # the trap takes as long as the test says
+        os.mkfifo(fifo)
+        trap_fd = self.open_fifo(fifo)
+        job = self.gate("a", f"trap 'read _ < {fifo}; echo trapped > {marker}; exit 9' TERM\nsleep infinity &\nwait")
         self.daemon(env={"HEAVY_GATE_STOP_GRACE": "10"})
         self.set(memory_pressure=self.LOW)
-        job.wait(timeout=30)
+        self.step(3)  # two readings stop it; one second of the grace period passes
+        self.assertIsNone(job.poll(), "it is not killed while its trap runs inside the grace period")
+        os.write(trap_fd, b"\n")
+        job.wait(timeout=HANG_GUARD)
         self.assertEqual(job.returncode, 137, "exit 137 whatever the trap's non-zero status")
         self.assertEqual(marker.read_text().strip(), "trapped")
 
     def test_a_process_that_ignores_term_is_killed_after_the_grace_period(self):
-        job = self.gate("a", "trap '' TERM\necho $$ > pid.a\n(trap '' TERM; exec sleep 300) &\necho $! > child.a\nwait")
+        job = self.gate("a", "trap '' TERM\necho $$ > pid.a\n(trap '' TERM; exec sleep infinity) &\necho $! > child.a\nwait")
         pid, child = self.pid_of("pid.a"), self.pid_of("child.a")
         self.daemon()
-        began = time.monotonic()
         self.set(memory_pressure=self.LOW)
-        job.wait(timeout=30)
+        self.step(4)  # two readings, then two seconds of the 3 s grace period
+        self.assertIsNone(job.poll(), "it ignored TERM and the grace period is not over")
+        self.step()  # the third second
+        job.wait(timeout=HANG_GUARD)
         self.assertEqual(job.returncode, 137, self.err("a"))
-        self.assertGreaterEqual(time.monotonic() - began, 4.5, "two readings (about 2 s) plus the 3 s grace period")
         self.gone_soon(pid, child)
 
-    def late_signal_daemon(self, pid):
-        # One kill call gives no order among its pids, so this fake `kill` takes the worst one: in each TERM or KILL call, every other pid
-        # first, then a second, then PID (the job's shell). It works because the watchdog calls the shell's `kill` builtin by name, which a
-        # function overrides in sh; if the watchdog ever calls /bin/kill or `command kill`, these tests stop forcing the order.
+    def late_signal_daemon(self, pid, sig="-KILL"):
+        # One kill call gives no order among its pids, so this fake `kill` takes the worst one for `sig`: every other pid first, then wait
+        # for PID (the job's shell) to exit on its own (when named in the same call as its children), then PID. It works because the watchdog
+        # calls the shell's `kill` builtin by name, which a function overrides in sh; if the watchdog ever calls /bin/kill or `command kill`,
+        # these tests stop forcing the order.
         wrapper = self.root / "watchdog-late-signal.sh"
         wrapper.write_text(
             "kill() {\n"
-            "  case $1 in -TERM|-KILL) sig=$1; shift; late=\n"
-            "    for p in \"$@\"; do if [ \"$p\" = \"$LATE_PID\" ]; then late=$p; else command kill $sig \"$p\"; fi; done\n"
-            "    [ -z \"$late\" ] || { sleep 1; command kill $sig \"$late\"; } ;;\n"
-            "  *) command kill \"$@\" ;; esac\n"
+            "  if [ \"$1\" = \"$LATE_SIG\" ]; then\n"
+            "    sig=$1; shift; late=; others=\n"
+            "    for p in \"$@\"; do if [ \"$p\" = \"$LATE_PID\" ]; then late=$p; else others=1; command kill $sig \"$p\"; fi; done\n"
+            "    if [ -n \"$late\" ]; then\n"
+            "      # the job's shell is delayed until, with its children dead, it has ended on its own (when it was named in the same call as them)\n"
+            "      if [ -n \"$others\" ]; then while command kill -0 \"$late\" 2>/dev/null; do :; done; fi\n"
+            "      command kill $sig \"$late\"\n"
+            "    fi\n"
+            "  else command kill \"$@\"; fi\n"
             "}\n"
             f". '{DAEMON}'\n")
-        self.daemon(env={"LATE_PID": str(pid)}, script=wrapper)
+        self.daemon(env={"LATE_PID": str(pid), "LATE_SIG": sig}, script=wrapper)
 
     def test_a_job_that_waits_for_its_children_is_not_reported_passed_when_killed(self):
         # dotfiles#1339: a shell's bare `wait` returns 0 when its children die. If the KILL reaches the child first and the shell runs
         # before its own KILL, the job exits 0 and heavy-gate keeps that 0 for a job it stopped. The job must still end 137.
-        job = self.gate("a", "trap '' TERM\necho $$ > pid.a\n(trap '' TERM; exec sleep 300) &\necho $! > child.a\nwait")
+        job = self.gate("a", "trap '' TERM\necho $$ > pid.a\n(trap '' TERM; exec sleep infinity) &\necho $! > child.a\nwait")
         pid, child = self.pid_of("pid.a"), self.pid_of("child.a")
-        self.late_signal_daemon(pid)
+        self.late_signal_daemon(pid, "-KILL")
         self.set(memory_pressure=self.LOW)
-        job.wait(timeout=30)
+        self.step(5)  # two readings, then the 3 s grace period (TERM is ignored)
+        job.wait(timeout=HANG_GUARD)
         self.assertEqual(job.returncode, 137, self.err("a"))
         self.gone_soon(pid, child)
 
     def test_a_job_that_waits_for_its_children_is_not_reported_passed_when_termed(self):
         # The same race one step earlier: a shell that keeps the default TERM action and waits for a child that dies on TERM exits 0 if the
         # child's TERM lands first. The job must still end 137.
-        job = self.gate("a", "echo $$ > pid.a\nsleep 300 &\necho $! > child.a\nwait")
+        job = self.gate("a", "echo $$ > pid.a\nsleep infinity &\necho $! > child.a\nwait")
         pid, child = self.pid_of("pid.a"), self.pid_of("child.a")
-        self.late_signal_daemon(pid)
+        self.late_signal_daemon(pid, "-TERM")
         self.set(memory_pressure=self.LOW)
-        job.wait(timeout=30)
+        self.step(2)
+        job.wait(timeout=HANG_GUARD)
         self.assertEqual(job.returncode, 137, self.err("a"))
         self.gone_soon(pid, child)
 
     @pruned
     def test_a_child_whose_parent_died_on_term_is_still_killed(self):
         # the parent exits on TERM, so the child is re-parented to launchd (no longer under the holder), and it ignores TERM
-        job = self.gate("a", "(trap '' TERM; exec sleep 300) &\necho $! > child.a\ntrap 'exit 5' TERM\nwait")
+        job = self.gate("a", "(trap '' TERM; exec sleep infinity) &\necho $! > child.a\ntrap 'exit 5' TERM\nwait")
         child = self.pid_of("child.a")
         self.daemon()
         self.set(memory_pressure=self.LOW)
-        job.wait(timeout=30)
+        self.step(2)
+        job.wait(timeout=HANG_GUARD)
         self.assertEqual(job.returncode, 137, self.err("a"))
+        self.assertTrue(self.alive(child), "the child ignored TERM and the grace period is not over")
+        self.step(3)  # the grace period
         self.gone_soon(child)
 
     # --- the daemon survives its own trouble ---
@@ -373,7 +435,9 @@ class Watchdog(WatchdogBase):
         self.set(memory_pressure=self.OK)  # a start needs memory free
         job = self.gate(name, SMALL)
         self.set(memory_pressure=self.LOW)
-        job.wait(timeout=30)
+        self.step(2)
+        job.wait(timeout=HANG_GUARD)
+        self.step()  # the grace period ends: its tree is gone
         return job
 
     @pruned
@@ -390,8 +454,7 @@ class Watchdog(WatchdogBase):
         self.assertEqual(job.returncode, 137, "and it stops the next job too")
 
     def test_the_daemon_survives_closed_stdout_and_stderr_descriptors(self):
-        proc = subprocess.Popen(["sh", "-c", 'exec sh "$0" >&- 2>&-', str(DAEMON)], env=self.env, start_new_session=True, stdin=subprocess.DEVNULL)
-        self.procs.append(proc)
+        proc = self.started(subprocess.Popen(["sh", "-c", 'exec sh "$0" >&- 2>&-', str(DAEMON)], env=self.clocked(), start_new_session=True, stdin=subprocess.DEVNULL))
         job = self.stop_one_job(proc)
         self.assertEqual(job.returncode, 137, self.err("a"))
         self.assertIn("free memory 4%", self.err("a"))
@@ -403,11 +466,12 @@ class Watchdog(WatchdogBase):
         d = self.daemon(env={"PATH": f"{self.psbin}:{self.env['PATH']}"})
         (self.fake / "ps_fail").write_text("")
         self.set(memory_pressure=self.LOW)
-        time.sleep(5)
+        self.step(4)
         self.assertIsNone(job.poll(), "the job was not touched while ps failed")
         self.assertIsNone(d.poll(), "the daemon survived")
         (self.fake / "ps_fail").unlink()
-        job.wait(timeout=30)
+        self.step(2)
+        job.wait(timeout=HANG_GUARD)
         self.assertEqual(job.returncode, 137, self.err("a"))
 
     def test_the_settings_must_be_whole_numbers(self):
@@ -417,7 +481,7 @@ class Watchdog(WatchdogBase):
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertIn(f"HEAVY_GATE_{var} must be", r.stderr)
         d = self.daemon(env={"HEAVY_GATE_WATCH_POLL": "01", "HEAVY_GATE_STOP_FREE_PCT": "08", "HEAVY_GATE_STOP_GRACE": "09"})
-        time.sleep(1.5)
+        self.step(2)
         self.assertIsNone(d.poll(), "leading zeros are decimal, not octal")
 
     # --- only real heavy-gate holders are touched ---
@@ -425,7 +489,7 @@ class Watchdog(WatchdogBase):
         """A process that passes for a heavy-gate holder (`sh .../heavy-gate`) with one child (a sleep), and a waiter entry for it."""
         script = self.root / "fakegate" / "heavy-gate"
         script.parent.mkdir(exist_ok=True)
-        script.write_text("#!/bin/sh\nsleep 300 &\necho $! > " + str(self.root / "child.fake") + "\nwait\n")
+        script.write_text("#!/bin/sh\nsleep infinity &\necho $! > " + str(self.root / "child.fake") + "\nwait\n")
         proc = subprocess.Popen(["sh", str(script)], start_new_session=True)
         self.procs.append(proc)
         child = self.pid_of("child.fake")
@@ -439,18 +503,20 @@ class Watchdog(WatchdogBase):
         proc, child, entry, start = self.fake_holder("waiting")
         self.daemon()
         self.set(memory_pressure=self.LOW)
-        time.sleep(4.5)
+        self.step(4)
         self.assertTrue(self.alive(child), "a waiting entry is not a holder")
         entry.write_text(f"5\nrunning\n{self.root}\nfake job\n{start}\n")
+        self.step(2)
         self.gone_soon(child)  # the same process, now marked running, is stopped: the check above was about the state
 
     def test_a_holder_whose_start_time_is_not_the_recorded_one_is_not_touched(self):
         proc, child, entry, start = self.fake_holder("running", start="Mon_Jan_1_00:00:00_1999")
         self.daemon()
         self.set(memory_pressure=self.LOW)
-        time.sleep(4.5)
+        self.step(4)
         self.assertTrue(self.alive(child), "a pid whose start time differs from the one heavy-gate recorded is a reused pid")
         entry.write_text(f"5\nrunning\n{self.root}\nfake job\n{start}\n")
+        self.step(2)
         self.gone_soon(child)
 
     @pruned
@@ -466,49 +532,52 @@ class Watchdog(WatchdogBase):
                 self.set(memory_pressure=self.OK)  # a start needs memory free
                 job = self.gate(f"c{n}", SMALL, env=env)
                 self.set(memory_pressure=self.LOW)
-                job.wait(timeout=30)
+                self.step(2)
+                job.wait(timeout=HANG_GUARD)
                 self.assertEqual(job.returncode, 137, self.err(f"c{n}"))
+                self.step()  # the grace period ends
 
     @pruned
     def test_a_forged_slot_link_to_a_process_that_is_not_heavy_gate_is_not_followed(self):
         # `nvim /x/executable_heavy-gate`: the script's path is an argument of something else
         editor = self.root / "fakeeditor" / "executable_heavy-gate"
         editor.parent.mkdir()
-        editor.write_text("import subprocess, time\nc = subprocess.Popen(['sleep', '300'])\nopen(" + repr(str(self.root / "child.editor")) + ", 'w').write(str(c.pid))\ntime.sleep(300)\n")
+        editor.write_text("import signal, subprocess\nc = subprocess.Popen(['sleep', 'infinity'])\nopen(" + repr(str(self.root / "child.editor")) + ", 'w').write(str(c.pid))\nsignal.pause()\n")
         proc = subprocess.Popen(["nvim", str(editor)], executable=sys.executable, start_new_session=True)
         self.procs.append(proc)
         child = self.pid_of("child.editor")
         os.symlink(str(proc.pid), self.lock)
         d = self.daemon()
         self.set(memory_pressure=self.LOW)
-        time.sleep(4.5)
+        self.step(4)
         self.assertIsNone(proc.poll(), "the editor was left alone")
         self.assertTrue(self.alive(child), "and so was its child")
         self.assertIsNone(d.poll())
         self.assertNotIn("stopped pid", self.daemon_log())
 
     def test_a_forged_slot_link_to_any_other_process_is_not_followed_either(self):
-        other = subprocess.Popen(["sh", "-c", "sleep 300 & echo $! > " + str(self.root / "child.other") + "; wait"], start_new_session=True)
+        other = subprocess.Popen(["sh", "-c", "sleep infinity & echo $! > " + str(self.root / "child.other") + "; wait"], start_new_session=True)
         self.procs.append(other)
         child = self.pid_of("child.other")
         os.symlink(str(other.pid), self.lock)
         self.daemon()
         self.set(memory_pressure=self.LOW)
-        time.sleep(4.5)
+        self.step(4)
         self.assertTrue(self.alive(child))
         self.assertIsNone(other.poll())
 
     @pruned
     def test_a_process_that_is_not_the_one_named_but_has_its_pid_is_not_signalled(self):
         # after TERM the parent exits and the child (ignoring TERM) is re-parented; ps now says its pid has another start time (a reused pid)
-        job = self.gate("a", "(trap '' TERM; exec sleep 300) &\necho $! > child.a\ntrap 'exit 5' TERM\nwait")
+        job = self.gate("a", "(trap '' TERM; exec sleep infinity) &\necho $! > child.a\ntrap 'exit 5' TERM\nwait")
         child = self.pid_of("child.a")
         (self.fake / "ps_reuse_pid").write_text(f"{child}\n")
         self.daemon(env={"PATH": f"{self.psbin}:{self.env['PATH']}"})
         self.set(memory_pressure=self.LOW)
-        job.wait(timeout=30)
+        self.step(2)
+        job.wait(timeout=HANG_GUARD)
         self.assertEqual(job.returncode, 137, self.err("a"))
-        time.sleep(5)  # past the 3 s grace period
+        self.step(3)  # the 3 s grace period, and the KILL decision at its end
         self.assertTrue(self.alive(child), "a process with a different start time is not the one that was named, so it is not KILLed")
 
     # --- marker and heartbeat ---
@@ -520,7 +589,8 @@ class Watchdog(WatchdogBase):
         os.symlink(str(victim), self.root / f"heavy-gate.lock.stopped.{job.pid}")
         self.daemon()
         self.set(memory_pressure=self.LOW)
-        job.wait(timeout=30)
+        self.step(2)
+        job.wait(timeout=HANG_GUARD)
         self.assertEqual(victim.read_text(), "keep\n", "nothing was written through the link")
         self.assertIn("is a symlink", self.daemon_log())
         self.assertEqual(job.returncode, 143, "no marker was written, so heavy-gate reports the job's own status: " + self.err("a"))
@@ -556,10 +626,10 @@ class Watchdog(WatchdogBase):
     @pruned
     def test_the_daemon_rewrites_a_heartbeat_every_poll(self):
         self.daemon()
-        self.assertTrue(self.wait_for(self.heartbeat().exists, HANG_GUARD))
         self.assertEqual(self.heartbeat().read_text().strip(), "1", "it says its poll interval")
-        first = self.heartbeat().stat().st_mtime
-        self.assertTrue(self.wait_for(lambda: self.heartbeat().stat().st_mtime > first, HANG_GUARD), "and rewrites it every poll")
+        os.utime(self.heartbeat(), (1000, 1000))
+        self.step()
+        self.assertGreater(self.heartbeat().stat().st_mtime, 10 ** 6, "and rewrites it every poll")
 
     def test_heavy_gate_warns_when_the_heartbeat_is_missing_or_older_than_three_polls(self):
         warning = "memory watchdog not running; this job is admitted unwatched"
@@ -577,8 +647,7 @@ class Watchdog(WatchdogBase):
             job = self.gate(name, "exit 0")
             job.wait(timeout=30)
             self.assertEqual(warning in self.err(name), warns, f"heartbeat {age} s old, poll 100 s: " + self.err(name))
-        self.daemon()
-        self.assertTrue(self.wait_for(lambda: self.heartbeat().exists() and time.time() - self.heartbeat().stat().st_mtime < 2, 10))
+        self.daemon(env={"HEAVY_GATE_WATCH_POLL": "100"})  # its heartbeat is good for 300 s, however long the gate takes to start
         job = self.gate("live", "exit 0")
         job.wait(timeout=30)
         self.assertNotIn(warning, self.err("live"), "a running daemon's heartbeat")
@@ -592,7 +661,7 @@ class Watchdog(WatchdogBase):
             (spy / name).chmod(0o755)
         d = self.daemon(env={"PATH": f"{spy}:{self.env['PATH']}"})
         self.set(memory_pressure=self.LOW)
-        time.sleep(3.5)
+        self.step(3)
         self.assertIsNone(d.poll())
         self.assertFalse((self.fake / "calls").exists(), "nothing ran but the shell's own builtins and sleep: " + ((self.fake / "calls").read_text() if (self.fake / "calls").exists() else ""))
         self.assertTrue(self.heartbeat().exists())
@@ -621,7 +690,7 @@ class Watchdog(WatchdogBase):
     @pruned
     def test_a_group_sigkill_of_the_caller_still_kills_the_job(self):
         # Pi's process.kill(-pid, SIGKILL): the job is in the caller's process group, as on main
-        job = self.gate("a", "echo $$ > pid.a\n(exec sleep 300) &\necho $! > child.a\nwait")
+        job = self.gate("a", "echo $$ > pid.a\n(exec sleep infinity) &\necho $! > child.a\nwait")
         pid, child = self.pid_of("pid.a"), self.pid_of("child.a")
         os.killpg(job.pid, signal.SIGKILL)
         job.wait(timeout=10)

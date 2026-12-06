@@ -19,6 +19,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402
+import source_slice  # noqa: E402
 HOOK = ROOT / "dot_local/share/agent-harness/hooks/lead_turn_end.py"
 MODIFY = ROOT / "dot_claude/modify_settings.json.tmpl"
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
@@ -69,8 +72,10 @@ class RenderTest(unittest.TestCase):
         """The modify script rendered for a profile, as a file under this test's folder (HOME is the folder, so the paths in it are this test's own)."""
         cfg = self.root / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": {"profile": profile, "hub": {"enabled": False}, **(WORK_DATA if profile == "axon-work-computer" else {}), **(extra or {})}}))
-        done = subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
-                              input=MODIFY.read_text(), capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(self.root)))
+        text = MODIFY.read_text()
+        source = ROOT if os.environ.get("CI_OLD_SUITE") == "1" else source_slice.source_for(text)
+        done = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
+                              input=text, capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(self.root)))
         self.assertEqual(done.returncode, 0, done.stderr)
         path = self.root / f"modify-{profile}-{abs(hash(json.dumps(extra, sort_keys=True)))}.sh"
         path.write_text(done.stdout)
@@ -85,8 +90,10 @@ class RenderTest(unittest.TestCase):
     def render_seat(self, seat, profile):
         cfg = self.root / "seat.yaml"
         cfg.write_text(json.dumps({"data": {"profile": profile}}))
-        done = subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
-                              input=(ROOT / f"dot_claude/fleet/seat-{seat}.json.tmpl").read_text(), capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(self.root)))
+        text = (ROOT / f"dot_claude/fleet/seat-{seat}.json.tmpl").read_text()
+        source = ROOT if os.environ.get("CI_OLD_SUITE") == "1" else source_slice.source_for(text)
+        done = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
+                              input=text, capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(self.root)))
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
@@ -177,7 +184,9 @@ class SeatGuardTest(unittest.TestCase):
         env.update({"T3CODE_THREAD_ID": "thread:x", "LEAD_TURN_END_PS": str(self.ps), "STUB_RECORD": str(self.record), "RUN_AND_WAKE_STATE": str(Path(self.tmp.name) / "rw"), "KGATE_STATE": str(Path(self.tmp.name) / "kg")})
         if seat is not None:
             env["COORDINATOR_SEAT"] = seat
-        return subprocess.run([sys.executable, str(HOOK), "--repo", str(repo or self.repo), "--state", str(self.state)], input="{}", capture_output=True, text=True, env=env, timeout=60)
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            return subprocess.run([sys.executable, str(HOOK), "--repo", str(repo or self.repo), "--state", str(self.state)], input="{}", capture_output=True, text=True, env=env, timeout=60)
+        return inproc.run(HOOK, "--repo", str(repo or self.repo), "--state", str(self.state), input="{}", env=env, timeout=60, isolated=False)
 
     def calls(self):
         return self.record.read_text().splitlines() if self.record.exists() else []

@@ -9,7 +9,9 @@ Antigravity's mcp_config.json in a scratch HOME with a fake `op`.
 """
 from __future__ import annotations
 
+import functools
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -24,6 +26,7 @@ sys.path.insert(0, str(ROOT / "tests/antigravity"))
 sys.path.insert(0, str(ROOT / "tests/support"))
 import agy_apply  # noqa: E402
 import cursor_apply  # noqa: E402
+import source_slice  # noqa: E402
 import source_tree  # noqa: E402
 
 access = cursor_apply.access
@@ -31,8 +34,35 @@ FLEET = ROOT / "dot_claude/fleet"
 WORK_DATA = access.WORK_DATA
 
 
+@functools.cache
+def _render_cached(tmpl, profile, os_name, container):
+    text = Path(tmpl).read_text()
+    data = {"profile": profile}
+    if profile == "axon-work-computer":
+        data.update(WORK_DATA)
+    if container:
+        data["container"] = {"enabled": True}
+    args = ["execute-template"]
+    if os_name:
+        args += ["--override-data", json.dumps({"chezmoi": {"os": os_name}})]
+    source = source_slice.source_for(text)
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp) / "home"
+        home.mkdir()
+        cfg = Path(tmp) / "chezmoi.yaml"
+        cfg.write_text(json.dumps({"data": data}))  # JSON is YAML
+        done = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml",
+                               "--destination", str(home), *args], input=text, capture_output=True, text=True,
+                              env=source_tree.chezmoi_env(home), timeout=120)
+    if done.returncode:
+        raise AssertionError("chezmoi execute-template %s (%s) failed: %s" % (tmpl, profile, done.stderr))
+    return done.stdout
+
+
 def render(tmpl, profile, *, os_name=None, container=False):
     """execute-template of `tmpl` (a repo path) for `profile`, optionally on another OS and in container mode."""
+    if os.environ.get("CI_OLD_SUITE") != "1":
+        return _render_cached(str(tmpl), profile, os_name, container)
     data = {"profile": profile}
     if profile == "axon-work-computer":
         data.update(WORK_DATA)

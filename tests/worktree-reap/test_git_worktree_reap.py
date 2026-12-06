@@ -43,6 +43,7 @@ class WorktreeReap(unittest.TestCase):
     def setUpClass(cls):
         if not old_suite.OLD:
             cls._seed_root = Path(tempfile.mkdtemp(prefix="wt-reap-seed-")).resolve()
+            cls.addClassCleanup(shutil.rmtree, cls._seed_root, True)
             cls._seed_work = cls._seed_root / "t"
             cls._seed_saved = cls._seed_root / "saved"
             cls._seed_work.mkdir()

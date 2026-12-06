@@ -1,7 +1,7 @@
 # Timing waits per file (scripts/lint-timing-waits --baseline): a file may not rise, and lowers its entry when it falls.
 # Regenerate with: python3 scripts/lint-timing-waits --baseline scripts/lint-timing-waits.baseline --write-baseline
 2 dot_local/share/agent-alert/tests/test_core.py
-8 dot_local/share/agent-alert/tests/test_doorbell.py
+7 dot_local/share/agent-alert/tests/test_doorbell.py
 1 dot_local/share/passage-review/test_passage_review.py
 10 dot_local/share/session-recap/test_requests.py
 1 dot_pi/private_agent/extensions/axon-playbook/index.test.ts
@@ -44,9 +44,7 @@
 1 tests/dotfiles-update/test_dotfiles_update.py
 3 tests/heavy-gate/heavy-gate-v69.sh
 1 tests/heavy-gate/mutate.py
-20 tests/heavy-gate/test_heavy_gate.py
-2 tests/heavy-gate/test_linux.py
-28 tests/heavy-gate/test_watchdog.py
+1 tests/heavy-gate/test_heavy_gate.py
 2 tests/hill-climb/test_hill_climb.py
 1 tests/homelab-chat/test_allowlist.py
 1 tests/homelab-chat/test_live_check.py
@@ -103,7 +101,7 @@
 2 tests/system-one/gate-journey.mjs
 1 tests/t3-workflows/node_worker.py
 2 tests/t3-workflows/test_node_worker.py
-10 tests/t3-workflows/test_t3_workflows.py
+3 tests/t3-workflows/test_t3_workflows.py
 3 tests/terminal-review-recording/action-overlays.py
 2 tests/terminal-review-recording/proof.py
 8 tests/untested-hunks-check/test_check_untested_hunks.py

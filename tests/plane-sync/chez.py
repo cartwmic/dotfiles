@@ -1,6 +1,7 @@
 """Real chezmoi against this source for the plane-sync gate tests: a throwaway HOME, a config of its own (no read-source-state hook, none of the machine's data) and the
 network-free copy of the source. A helper, not a test file."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -8,6 +9,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests/support"))
+import source_slice  # noqa: E402
 import source_tree  # noqa: E402
 
 COMMAND = {".local/bin/plane-sync"}
@@ -24,7 +26,8 @@ def chezmoi(profile, verb, *args, data=None, stdin=None):
         home.mkdir()
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": dict(data or {}, profile=profile)}))   # JSON is YAML
-        return subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home), verb, *args],
+        source = source_slice.source_for(stdin) if (verb == "execute-template" and stdin is not None and os.environ.get("CI_OLD_SUITE") != "1") else source_tree.source()
+        return subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home), verb, *args],
                               input=stdin, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=180)
 
 

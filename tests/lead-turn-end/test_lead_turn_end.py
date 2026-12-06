@@ -18,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 HOOK = ROOT / "dot_local/share/agent-harness/hooks/lead_turn_end.py"
 EXT = ROOT / "dot_pi/private_agent/extensions/lead-turn-end"
@@ -62,8 +63,11 @@ class HookTest(unittest.TestCase):
         env.update({"LEAD_TURN_END_PS": "/nonexistent/ps", "STUB_RECORD": str(self.record), "RUN_AND_WAKE_STATE": str(Path(self.tmp.name) / "rw"), "KGATE_STATE": str(Path(self.tmp.name) / "kg"), **(extra or {})})
         if thread:
             env["T3CODE_THREAD_ID"] = thread
-        return subprocess.run([sys.executable, str(self.hooks / "lead_turn_end.py"), "--repo", str(repo or self.repo), "--state", str(state or self.state)],
-                              input=hook_input, capture_output=True, text=True, env=env, timeout=60)
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            return subprocess.run([sys.executable, str(self.hooks / "lead_turn_end.py"), "--repo", str(repo or self.repo), "--state", str(state or self.state)],
+                                  input=hook_input, capture_output=True, text=True, env=env, timeout=60)
+        return inproc.run(self.hooks / "lead_turn_end.py", "--repo", str(repo or self.repo), "--state", str(state or self.state),
+                          input=hook_input, env=env, command="lead_turn_end.py", timeout=60, isolated=False)
 
     def asked(self):
         return [json.loads(line) for line in self.record.read_text().splitlines()] if self.record.exists() else []
@@ -81,8 +85,11 @@ class HookTest(unittest.TestCase):
     def run_real_refusal(self, *flags):
         env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "COORDINATOR_STATE_DIR", "COORDINATOR_SEAT")}
         env.update({"LEAD_TURN_END_PS": "/nonexistent/ps", "STUB_RECORD": str(self.record), "STUB_MODE": "real-refusal", "T3CODE_THREAD_ID": "thread:lead"})
-        return subprocess.run([sys.executable, str(self.hooks / "lead_turn_end.py"), "--repo", str(self.repo), "--state", str(self.state), *flags],
-                              input="{}", capture_output=True, text=True, env=env, timeout=60)
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            return subprocess.run([sys.executable, str(self.hooks / "lead_turn_end.py"), "--repo", str(self.repo), "--state", str(self.state), *flags],
+                                  input="{}", capture_output=True, text=True, env=env, timeout=60)
+        return inproc.run(self.hooks / "lead_turn_end.py", "--repo", str(self.repo), "--state", str(self.state), *flags,
+                          input="{}", env=env, command="lead_turn_end.py", timeout=60, isolated=False)
 
     def test_on_personal_the_ledger_open_line_of_the_refusal_names_t3_thread_send_instead(self):
         done = self.run_real_refusal("--escalation", "native-t3")
