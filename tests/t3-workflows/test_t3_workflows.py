@@ -510,7 +510,92 @@ const fireTimer = (ms) => {
   t.fired = true;
   t.fn();
 };
-const globals = { T3, Effect, Schema, Option, setTimeout: heldSetTimeout, clearTimeout: heldClearTimeout };
+const _realChildProcess = require('node:child_process');
+const _inprocState = (globalThis.__t3WfInproc = globalThis.__t3WfInproc || { gh: false, precheck: false });
+function _runFakeGhInproc(a) {
+  fs.appendFileSync(ghCallsPath, JSON.stringify(a) + '\n');
+  const st = JSON.parse(fs.readFileSync(ghStatePath, 'utf8'));
+  const save = () => fs.writeFileSync(ghStatePath, JSON.stringify(st));
+  if (a[0] === 'pr' && a[1] === 'view') {
+    if (st.failView) return { code: 1, stdout: '', stderr: '' };
+    const out = {};
+    for (const k of a[a.indexOf('--json') + 1].split(',')) if (k in st.pr) out[k] = st.pr[k];
+    return { code: 0, stdout: JSON.stringify(out) + '\n', stderr: '' };
+  }
+  if (a[0] === 'api') {
+    const post = a.includes('-X') && a[a.indexOf('-X') + 1] === 'POST';
+    const route = a.find((x) => x.startsWith('repos/')) || '';
+    if (!post && /\/commits\/[0-9a-f]+\/statuses/.test(route)) return { code: 0, stdout: JSON.stringify(st.statuses) + '\n', stderr: '' };
+    const fields = {};
+    a.forEach((x, i) => { if ((x === '-f' || x === '-F') && a[i + 1]) { const [k, ...v] = a[i + 1].split('='); fields[k] = v.join('='); } });
+    if (post && /\/statuses\/[0-9a-f]+$/.test(route)) {
+      if (st.failPost) return { code: 1, stdout: '', stderr: '' };
+      const id = st.nextId++;
+      const rec = { kind: 'status', id, sha: route.split('/').pop(), state: fields.state, context: fields.context, description: fields.description, target_url: fields.target_url };
+      st.posts.push(rec); st.statuses.unshift({ id, context: rec.context, state: rec.state, creator: { login: 'gate' } });
+      if (st.moveAfterPost && rec.state === 'success') st.pr.headRefOid = 'd'.repeat(40);
+      save();
+      return { code: 0, stdout: JSON.stringify({ id }) + '\n', stderr: '' };
+    }
+    if (post && /\/issues\/\d+\/comments$/.test(route)) {
+      if (st.failComment) return { code: 1, stdout: '', stderr: '' };
+      const id = st.nextId++;
+      st.posts.push({ kind: 'comment', id, route, body: fs.readFileSync(fields.body.slice(1), 'utf8') }); save();
+      return { code: 0, stdout: JSON.stringify({ id }) + '\n', stderr: '' };
+    }
+  }
+  return { code: 1, stdout: '', stderr: '' };
+}
+function _wrappedExecFile(bin, args, opts, cb) {
+  if (typeof opts === 'function') { cb = opts; opts = {}; }
+  const useInproc = process.env.CI_OLD_SUITE !== '1' && process.env.T3_WF_NODE_ISOLATED !== '1';
+  if (useInproc && bin === 'gh' && typeof cb === 'function' && (process.env.PATH || '').split(path.delimiter)[0] === ghDir) {
+    if (!_inprocState.gh) {
+      _inprocState.gh = true;
+      return _realChildProcess.execFile(bin, args, opts, cb);
+    }
+    setImmediate(() => {
+      const r = _runFakeGhInproc(args);
+      const err = r.code === 0 ? null : Object.assign(new Error(`Command failed: gh ${args.join(' ')}`), { code: r.code });
+      cb(err, r.stdout, r.stderr);
+    });
+    return { stdin: { on() {}, end() {} } };
+  }
+  if (useInproc && bin === process.execPath && Array.isArray(args) && args[0] === '--experimental-strip-types' && typeof cb === 'function') {
+    const scriptIdx = args.findIndex((a) => typeof a === 'string' && path.dirname(a) === leadsDir);
+    if (scriptIdx !== -1) {
+      const script = path.basename(args[scriptIdx]);
+      if (script === 'burn-check-main.ts' || script === 'lead-upgrade-main.ts') {
+        if (!_inprocState.precheck) {
+          _inprocState.precheck = true;
+          return _realChildProcess.execFile(bin, args, opts, cb);
+        }
+        let inp = '';
+        let ended = false;
+        const finish = () => {
+          if (ended) return;
+          ended = true;
+          setImmediate(() => {
+            fs.writeFileSync(checkIn(script), inp);
+            fs.appendFileSync(checkLog, script + ' ' + args.slice(scriptIdx + 1).join(' ') + ' cwd=' + (opts && opts.cwd ? opts.cwd : process.cwd()) + '\n');
+            const mode = fs.readFileSync(checkMode(script), 'utf8');
+            if (mode.startsWith('exit:')) {
+              const code = Number(mode.slice(5));
+              cb(Object.assign(new Error(`exit ${code}`), { code }), '', 'stand-in check failed\n');
+            } else {
+              cb(null, mode + '\n', '');
+            }
+          });
+        };
+        return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { if (c !== undefined) inp += String(c); finish(); } } };
+      }
+    }
+  }
+  return _realChildProcess.execFile(bin, args, opts, cb);
+}
+const _wrappedCp = { ..._realChildProcess, execFile: _wrappedExecFile };
+const _wrappedRequire = (id) => (id === 'node:child_process' || id === 'child_process' ? _wrappedCp : require(id));
+const globals = { T3, Effect, Schema, Option, setTimeout: heldSetTimeout, clearTimeout: heldClearTimeout, require: _wrappedRequire };
 
 const stewardsMod = loadTs(path.join(wfDir, 'stewards.ts'), globals);
 const mergeGateMod = loadTs(path.join(wfDir, 'merge-gate.ts'), globals);

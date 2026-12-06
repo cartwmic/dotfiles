@@ -26,14 +26,17 @@ GONE = "http://127.0.0.1:9/api"  # nothing listens: a shartifacts fetch fails fa
 PR = "octo/repo#7"
 SECRET = "please rename the flag, token-looking-text-ghp_NOTREAL"
 
-FAKE_GH = """#!/usr/bin/env python3
-import json, os, sys, time
-with open(os.environ["FAKE_CALLS"], "a") as f:
-    f.write("gh " + " ".join(sys.argv[1:]) + "\\n")
-if os.environ.get("FAKE_GH_SLOW"):
+FAKE_GH_SLOW_BLOCK = """if os.environ.get("FAKE_GH_SLOW"):
+    import time
     time.sleep(float(os.environ["FAKE_GH_SLOW"]))
     with open(os.environ["FAKE_CALLS"], "a") as f:
         f.write("gh-finished\\n")
+"""
+
+FAKE_GH = """#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["FAKE_CALLS"], "a") as f:
+    f.write("gh " + " ".join(sys.argv[1:]) + "\\n")
 if sys.argv[1:3] == ["pr", "view"]:
     url = os.environ.get("FAKE_GH_PR_URL")
     if not url:
@@ -49,6 +52,8 @@ else:
     sys.stderr.write("404 " + path)
     sys.exit(1)
 """
+
+FAKE_GH_SLOW = FAKE_GH.replace('if sys.argv[1:3] == ["pr", "view"]:', FAKE_GH_SLOW_BLOCK + 'if sys.argv[1:3] == ["pr", "view"]:', 1)
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -216,6 +221,7 @@ class CheckAll(Base):
         self.assertIn("could not check shartifact", r.stdout)
 
     def test_a_slow_target_times_out_with_a_visible_notice_inside_the_budget(self):
+        (self.dir / "gh").write_text(FAKE_GH_SLOW)
         self.run_script("watch", "--pr", PR)
         started = time.monotonic()
         r = self.run_script("check-all", "--cwd", str(self.work), "--timeout", "1", FAKE_GH_SLOW="5")
@@ -224,6 +230,7 @@ class CheckAll(Base):
         self.assertIn("could not check pr:%s: no answer within 1.0 seconds" % PR, r.stdout)
 
     def test_a_slow_gh_child_is_killed_at_the_budget_not_left_running(self):
+        (self.dir / "gh").write_text(FAKE_GH_SLOW)
         self.run_script("watch", "--pr", PR)
         self.run_script("check-all", "--cwd", str(self.work), "--timeout", "1", FAKE_GH_SLOW="3")
         time.sleep(3.5)  # past the stand-in's own sleep: a child left running would have written its finish line by now

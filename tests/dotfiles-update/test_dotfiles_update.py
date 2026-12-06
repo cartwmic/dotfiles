@@ -27,19 +27,35 @@ GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("git"), "chezmoi and git needed")
 class DotfilesUpdate(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._seed = Path(tempfile.mkdtemp(prefix="dotfiles-update-seed-"))
+        bare = cls._seed / "remote.git"
+        src = cls._seed / "src"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+        subprocess.run(["git", "clone", "-q", str(bare), str(src)], check=True, capture_output=True)
+        (src / "dot_a").write_text("one\n")
+        (src / "dot_b").write_text("one\n")
+        (src / "dot_c").write_text("one\n")
+        (src / "run_onchange_after_10_mark.sh").write_text("#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v1\n")
+        subprocess.run(["git", "-C", str(src), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(src), *GIT[1:], "commit", "-qm", "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(src), "push", "-q", "origin", "HEAD:main"], check=True, capture_output=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._seed, ignore_errors=True)
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.home = self.tmp / "home"
         self.home.mkdir()
         self.bare = self.tmp / "remote.git"
         self.src = self.tmp / "src"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.bare)], check=True)
-        subprocess.run(["git", "clone", "-q", str(self.bare), str(self.src)], check=True, capture_output=True)
-        self.write("dot_a", "one\n")
-        self.write("dot_b", "one\n")
-        self.write("dot_c", "one\n")
-        self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v1\n")
-        self.commit("init")
+        shutil.copytree(self._seed / "remote.git", self.bare)
+        shutil.copytree(self._seed / "src", self.src)
+        cfg = self.src / ".git/config"
+        cfg.write_text(cfg.read_text().replace(str(self._seed), str(self.tmp)))
         self.cfg = self.tmp / "chezmoi.yaml"
         self.cfg.write_text("sourceDir: %s\n" % self.src)
         self.env = dict(os.environ, HOME=str(self.home), DOTFILES_UPDATE_CHEZMOI_ARGS="--config %s --config-format yaml --source %s --destination %s" % (

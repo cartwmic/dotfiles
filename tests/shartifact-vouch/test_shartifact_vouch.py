@@ -16,7 +16,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import hooks_render  # noqa: E402
+import inproc  # noqa: E402
+import old_suite  # noqa: E402
 from support import FakeShartifacts, PUBLISH, sha, write_fake_vouch  # noqa: E402
+
+_GATE_CONTRACT_RAN = False
+_PUB_CONTRACT_RAN = False
 
 HOOKS = hooks_render.hooks_dir("personal")
 GATE = HOOKS / "shartifact_vouch_gate.py"
@@ -63,8 +68,13 @@ class Base(unittest.TestCase):
         return env
 
     def gate(self, tool, tool_input, **env):
+        global _GATE_CONTRACT_RAN
         payload = {"tool_name": tool, "tool_input": tool_input, "cwd": str(self.dir)}
-        return subprocess.run([sys.executable, "-I", str(GATE)], input=json.dumps(payload), capture_output=True, text=True, timeout=60, env=self.env(**env))
+        run_env = self.env(**env)
+        if old_suite.OLD or not _GATE_CONTRACT_RAN:
+            _GATE_CONTRACT_RAN = True
+            return subprocess.run([sys.executable, "-I", str(GATE)], input=json.dumps(payload), capture_output=True, text=True, timeout=60, env=run_env)
+        return inproc.run_script(GATE, input=json.dumps(payload), env=run_env)
 
     def guard_rows(self):
         return [json.loads(line) for line in self.guard.read_text().splitlines()] if self.guard.exists() else []
@@ -303,7 +313,12 @@ class RawCurl(Base):
 
 class Publisher(Base):
     def run_publish(self, *args, **env):
-        return subprocess.run([sys.executable, "-I", str(PUBLISH), *args], capture_output=True, text=True, timeout=60, env=self.env(**env))
+        global _PUB_CONTRACT_RAN
+        run_env = self.env(**env)
+        if old_suite.OLD or not _PUB_CONTRACT_RAN:
+            _PUB_CONTRACT_RAN = True
+            return subprocess.run([sys.executable, "-I", str(PUBLISH), *args], capture_output=True, text=True, timeout=60, env=run_env)
+        return inproc.run_script(PUBLISH, *args, env=run_env)
 
     def test_sign_off_publishes_the_marker_and_the_files_own_bytes_and_prints_id_and_url(self):
         r = self.run_publish("--title", "Phase 4 Closeout", "--sign-off", str(self.doc))

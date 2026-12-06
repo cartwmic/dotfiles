@@ -12,11 +12,15 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import old_suite  # noqa: E402
+import source_slice  # noqa: E402
 MODIFY = ROOT / "dot_claude/modify_settings.json.tmpl"
 IGNORE = ROOT / ".chezmoiignore"
 HOOKS = ".local/share/agent-harness/hooks/"
@@ -34,17 +38,26 @@ def ours(settings, event, marker):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi not installed")
 class Settings(unittest.TestCase):
+    _rendered = {}
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
     def render(self, template, profile, os_name="linux"):
+        key = (str(template), profile, os_name)
+        if not old_suite.OLD and key in Settings._rendered:
+            return Settings._rendered[key]
+        text = template.read_text()
+        source = source_slice.source_for(text) if (not old_suite.OLD and source_slice.closure(text) is not None) else ROOT
         cfg = self.root / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": {"profile": profile, "hub": {"enabled": False}, **(WORK_DATA if profile == "axon-work-computer" else {})}}))
-        done = subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "execute-template", "--override-data", json.dumps({"chezmoi": {"os": os_name, "homeDir": str(self.root), "sourceDir": str(ROOT), "destDir": str(self.root)}})],
-                              input=template.read_text(), capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(self.root)))
+        done = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml", "execute-template", "--override-data", json.dumps({"chezmoi": {"os": os_name, "homeDir": str(self.root), "sourceDir": str(source), "destDir": str(self.root)}})],
+                              input=text, capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(self.root)))
         self.assertEqual(done.returncode, 0, done.stderr)
+        if not old_suite.OLD:
+            Settings._rendered[key] = done.stdout
         return done.stdout
 
     def apply(self, profile, settings):

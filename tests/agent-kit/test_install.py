@@ -117,7 +117,7 @@ mkdir -p node_modules/@cartwmic/agent-kit && echo new > node_modules/@cartwmic/a
         # curl: records its argv (what `ps` would show) and hands over to the real one.
         self.write_exe(bindir / "curl", "#!/bin/sh\necho \"$@\" >> \"$CURL_ARGS\"\nexec %s \"$@\"\n" % shutil.which("curl"))
         registry = http.server.HTTPServer(("127.0.0.1", 0), self.handler())
-        threading.Thread(target=registry.serve_forever, daemon=True).start()
+        threading.Thread(target=registry.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(registry.server_close)
         self.addCleanup(registry.shutdown)
         npm_log = home.root / "npm.log"

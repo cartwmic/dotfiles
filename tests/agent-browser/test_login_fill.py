@@ -135,7 +135,7 @@ class LoginFillTest(unittest.TestCase):
         cls.http = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
         cls.http.daemon_threads = True  # as ThreadingHTTPServer: closing does not wait for handler threads
         cls.port = cls.http.server_address[1]
-        threading.Thread(target=cls.http.serve_forever, daemon=True).start()
+        threading.Thread(target=cls.http.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         cls.profile = tempfile.mkdtemp(prefix="agent-login-test-")
         cls.chrome = subprocess.Popen([chrome_app(), "--headless=new", "--disable-extensions", "--remote-debugging-port=0", "--user-data-dir=" + cls.profile, "--no-first-run",
                                        "--no-default-browser-check", "--no-sandbox", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

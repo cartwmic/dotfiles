@@ -19,6 +19,18 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 import hooks_render  # noqa: E402
+import inproc  # noqa: E402
+import old_suite  # noqa: E402
+
+_HOOK_CONTRACT_RAN = False
+
+
+def _run_hook_proc(script, *args, input="", env=None, cwd=None):
+    global _HOOK_CONTRACT_RAN
+    if old_suite.OLD or not _HOOK_CONTRACT_RAN:
+        _HOOK_CONTRACT_RAN = True
+        return subprocess.run([sys.executable, str(script), *args], input=input, capture_output=True, text=True, env=env, cwd=cwd, timeout=30)
+    return inproc.run_script(script, *args, input=input, env=env, cwd=cwd, isolated=False)
 
 HOOKS = hooks_render.hooks_dir()  # the hooks folder as the work profile renders it: bash_rules.py is a template, and the work render holds every rule
 sys.path.insert(0, str(HOOKS))
@@ -296,12 +308,12 @@ class Rollout(unittest.TestCase):
         self.addCleanup(shutil.rmtree, log.parent, True)
         payload = {"tool_name": "Bash", "cwd": "/tmp", "tool_input": {"command": "kubectl rollout restart deploy/agent-host -n agent-host"}}
         env = dict(os.environ, AGENT_HARNESS_PROFILE="personal", AGENT_HARNESS_GUARD_LOG=str(log), KUBECONFIG="/nonexistent")
-        done = subprocess.run([sys.executable, str(HOOKS / "refuse_pattern_kill.py")], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+        done = _run_hook_proc(HOOKS / "refuse_pattern_kill.py", input=json.dumps(payload), env=env)
         self.assertEqual(done.returncode, 2, done.stderr)
         self.assertIn("move-rwo-workload.py", done.stderr)
         self.assertEqual([json.loads(x)["rule"] for x in log.read_text().splitlines()], ["rollout"])
         env["AGENT_HARNESS_PROFILE"] = "axon-work-computer"
-        done = subprocess.run([sys.executable, str(HOOKS / "refuse_pattern_kill.py")], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+        done = _run_hook_proc(HOOKS / "refuse_pattern_kill.py", input=json.dumps(payload), env=env)
         self.assertEqual(done.returncode, 0, done.stderr)
 
 
@@ -881,7 +893,7 @@ class IssueBodyRealHook(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k not in ("AGENT_HARNESS_CONTAINER", "AGENT_HARNESS_PROFILE", "AGENT_HARNESS_COORDINATOR_REPO")}
         env.update(AGENT_HARNESS_GUARD_LOG=str(self.log), AGENT_HARNESS_COORDINATOR_REPO=str(repo or self.repo))
         payload = {"tool_name": "Bash", "cwd": self.tmp, "tool_input": {"command": command}}
-        return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+        return _run_hook_proc(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=env)
 
     def test_a_bare_issue_create_exits_2_naming_issue_open_and_issue_open_exits_0(self):
         refused = self.run_hook("gh issue create --title t --body-file /tmp/b.md")
@@ -1035,8 +1047,7 @@ class PrBodyViaApiLog(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k not in ("AGENT_HARNESS_CONTAINER", "AGENT_HARNESS_GUARD_LOG", "AGENT_HARNESS_PROFILE")}
         env["AGENT_HARNESS_GUARD_LOG"] = str(self.log)
         payload = {"tool_name": "Bash", "cwd": self.tmp, "tool_input": {"command": command}}
-        return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload),
-                              capture_output=True, text=True, env=env, timeout=30)
+        return _run_hook_proc(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=env)
 
     def records(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
@@ -1918,7 +1929,7 @@ class DoorDelivery(unittest.TestCase):
         env["AGENT_HARNESS_GUARD_LOG"] = str(self.log)
         body = {"tool_name": "Bash", "cwd": self.tmp, "session_id": "run-1", "tool_input": {"command": command}}
         body.update(payload or {})
-        return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(body), capture_output=True, text=True, env=env, timeout=30)
+        return _run_hook_proc(self.hooks / "refuse_pattern_kill.py", input=json.dumps(body), env=env)
 
     def test_a_command_at_a_door_is_refused_with_the_rule_text_and_names_the_run(self):
         run = self.run_hook("gh pr create --title x")
@@ -2132,8 +2143,7 @@ class Hook(unittest.TestCase):
         payload = {"tool_name": tool, "cwd": cwd or self.tmp, "tool_input": {"command": command}}
         if tool is None:
             del payload["tool_name"]
-        return subprocess.run([sys.executable, str((hooks or self.hooks) / "refuse_pattern_kill.py")] + (argv or []),
-                              input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+        return _run_hook_proc((hooks or self.hooks) / "refuse_pattern_kill.py", *(argv or []), input=json.dumps(payload), env=env)
 
     def set_profile_file(self, text):
         path = self.hooks / "profile"
@@ -2210,8 +2220,7 @@ class Hook(unittest.TestCase):
             env["AGENT_HARNESS_CONTAINER"] = container_env
         env["AGENT_HARNESS_GUARD_LOG"] = str(log or os.devnull)
         payload = {"tool_name": "Bash", "cwd": self.tmp, "tool_input": {"command": command}}
-        return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload),
-                              capture_output=True, text=True, env=env, timeout=30)
+        return _run_hook_proc(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=env)
 
     def test_the_pod_comes_from_the_container_file_beside_the_script(self):
         for text, want in [("true\n", 2), ("false\n", 0), (None, 0), ("", 0)]:
@@ -2329,8 +2338,7 @@ class Hook(unittest.TestCase):
         env["HOME"] = home
         if profile:
             env["AGENT_HARNESS_PROFILE"] = profile
-        return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload),
-                              capture_output=True, text=True, env=env, timeout=30)
+        return _run_hook_proc(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=env)
 
     def test_the_real_live_checkout_commands_are_refused_through_the_real_script(self):
         """2026-11-16: a builder ran `git merge origin/main` in ~/git/coordinator (and reset it 13 s later); 2026-11-11: a reviewer checked out

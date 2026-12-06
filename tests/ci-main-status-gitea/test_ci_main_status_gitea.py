@@ -15,7 +15,12 @@ from pathlib import Path
 os.environ.setdefault("AGENT_HARNESS_PROFILE", "axon-work-computer")  # these tests assert the work behaviour of the script, whatever profile this machine rendered
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import inproc  # noqa: E402
+import old_suite  # noqa: E402
+
 SCRIPT = REPO / "dot_local/bin/executable_ci-main-status"
+_GITEA_CONTRACT_RAN = False
 TOKEN = "tok-secret-0123456789"
 SUITE = "sh -c 'npm ci && npm run typecheck && npm test'"
 API = "/api/v1/repos/cartwmic/budget-steward"
@@ -85,7 +90,7 @@ class GiteaGate(unittest.TestCase):
         self.server.calls = []
         self.server.require_token = True
         self.server.state = {"tip": self.tip, "status": {}, "pulls": {"7": {"state": "open", "head": {"sha": self.head}, "base": {"ref": "main"}}}}
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.kgate_log = t / "kgate.jsonl"
         self.records = []
         home = t / "home"
@@ -107,9 +112,16 @@ class GiteaGate(unittest.TestCase):
     def record(self, tree, exit=0, cmd=SUITE, ran=True, **extra):
         self.records.append({"id": f"kgate-{len(self.records) + 1}", "repo": "budget-steward", "tree": tree, "cmd": cmd, "ran": ran, "exit": exit, **extra})
 
+    def _run_script(self, *args):
+        global _GITEA_CONTRACT_RAN
+        if old_suite.OLD or not _GITEA_CONTRACT_RAN:
+            _GITEA_CONTRACT_RAN = True
+            return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=self.env, timeout=120)
+        return inproc.run_script(SCRIPT, *args, env=self.env, isolated=False)
+
     def status(self, *args):
         self.kgate_log.write_text("".join(json.dumps(r) + "\n" for r in self.records))
-        r = subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=self.env, timeout=120)
+        r = self._run_script(*args)
         out = r.stdout + r.stderr
         self.assertNotIn(TOKEN, out)   # the token is never printed
         if self.gitea_log.exists():
@@ -287,12 +299,12 @@ class GiteaGate(unittest.TestCase):
     def test_a_torn_log_line_is_skipped(self):
         self.record(self.head_tree)
         self.kgate_log.write_text(json.dumps(self.records[0]) + "\n{\"id\": \"kgate-2\", \"repo\": \"bud")
-        r = subprocess.run([sys.executable, str(SCRIPT), "--merge-gate", "budget-steward", "--pr", "7"], capture_output=True, text=True, env=self.env)
+        r = self._run_script("--merge-gate", "budget-steward", "--pr", "7")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_a_missing_log_is_no_evidence(self):
         self.env["CI_MAIN_STATUS_KGATE_LOG"] = str(Path(self.tmp.name) / "none.jsonl")
-        r = subprocess.run([sys.executable, str(SCRIPT), "--merge-gate", "budget-steward", "--pr", "7"], capture_output=True, text=True, env=self.env)
+        r = self._run_script("--merge-gate", "budget-steward", "--pr", "7")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
     def test_no_pr_number_is_1_and_reads_nothing(self):

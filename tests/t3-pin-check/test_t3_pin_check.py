@@ -125,7 +125,7 @@ def gitea_server():
     """One in-process Gitea for the whole run: a test only resets FakeGitea's state, so none pays a server, a thread and a 0.5 s shutdown poll."""
     if not _GITEA:
         server = HTTPServer(("127.0.0.1", 0), FakeGitea)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         _GITEA.append(server)
 
         def stop():
@@ -671,7 +671,7 @@ class Notify(Case):
         sock = self.dir / "inbox.sock"
         Inbox.events = []
         server = Inbox(str(sock), Inbox.Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         r = self.run_check("--notify", state=self.dir)
@@ -703,7 +703,7 @@ class Notify(Case):
         sock = self.dir / "inbox.sock"
         Inbox.events = []
         server = Inbox(str(sock), Inbox.Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.run_check("--notify", state=self.dir)
@@ -719,7 +719,7 @@ class Notify(Case):
         sock = self.dir / "inbox.sock"
         Inbox.events = []
         server = Inbox(str(sock), Inbox.Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         shutil.rmtree(self.steward)
@@ -733,7 +733,7 @@ class Notify(Case):
         sock = self.dir / "inbox.sock"
         Inbox.events = []
         server = Inbox(str(sock), Inbox.Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         r = self.run_check("--notify", state=self.dir)

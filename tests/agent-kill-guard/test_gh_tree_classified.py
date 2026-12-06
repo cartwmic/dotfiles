@@ -5,6 +5,7 @@ the verbs of `gh pr`, `gh issue` and `gh agent-task`, and the aliases each of th
 refuses on purpose is listed, a verb it has no row for is not. A command that is off the PR/issue surface is on the table as ALLOW; it must still be named, so that someone
 decides it is off the surface. Needs the real gh: skipped without one (CI's runner has it), like the flag-table test in tests/leak-guard.
 """
+import concurrent.futures
 import importlib.machinery
 import importlib.util
 import os
@@ -28,12 +29,14 @@ installed_gh = FLAGS_SCRIPT.installed_gh  # LEAK_GUARD_TEST_GH, else the first r
 GROUPS_WITH_VERBS = ("pr", "issue", "agent-task")
 
 
+_EMPTY_GH_CONFIG = tempfile.TemporaryDirectory(prefix="gh-tree-cfg-")
+
+
 def help_text(gh, *command):
-    with tempfile.TemporaryDirectory() as config:
-        env = dict(os.environ, GH_CONFIG_DIR=config, GH_NO_UPDATE_NOTIFIER="1", GH_PROMPT_DISABLED="1", NO_COLOR="1")
-        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
-            env.pop(name, None)
-        done = subprocess.run([gh, *command, "--help"], capture_output=True, text=True, timeout=60, env=env)
+    env = dict(os.environ, GH_CONFIG_DIR=_EMPTY_GH_CONFIG.name, GH_NO_UPDATE_NOTIFIER="1", GH_PROMPT_DISABLED="1", NO_COLOR="1")
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+        env.pop(name, None)
+    done = subprocess.run([gh, *command, "--help"], capture_output=True, text=True, timeout=60, env=env)
     if done.returncode != 0:
         raise AssertionError("`gh %s --help` failed: %s" % (" ".join(command), done.stderr.strip()))
     return done.stdout
@@ -96,19 +99,23 @@ class EveryGhVerbIsOnTheTable(unittest.TestCase):
         self.assertTrue({"create", "edit", "comment", "close"} <= set(self.verbs["issue"]), self.verbs)
 
     def test_every_top_level_command_and_its_aliases(self):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            helps = dict(zip(self.top, ex.map(lambda c: help_text(self.gh, c), self.top)))
         for command in self.top:
             with self.subTest(command=command):
                 self.assertListed(["api", "user"] if command == "api" else [command])  # `gh api` alone names no endpoint, which the table refuses
-                for alias in aliases_listed(help_text(self.gh, command)):
+                for alias in aliases_listed(helps[command]):
                     self.assertListed(alias)
 
     def test_every_verb_of_pr_issue_and_agent_task_and_its_aliases(self):
-        for group, verbs in self.verbs.items():
-            for verb in verbs:
-                with self.subTest(command="%s %s" % (group, verb)):
-                    self.assertListed([group, verb])
-                    for alias in aliases_listed(help_text(self.gh, group, verb)):
-                        self.assertListed(alias)
+        pairs = [(group, verb) for group, verbs in self.verbs.items() for verb in verbs]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            helps = dict(zip(pairs, ex.map(lambda gv: help_text(self.gh, gv[0], gv[1]), pairs)))
+        for group, verb in pairs:
+            with self.subTest(command="%s %s" % (group, verb)):
+                self.assertListed([group, verb])
+                for alias in aliases_listed(helps[(group, verb)]):
+                    self.assertListed(alias)
 
     def test_the_edit_flags_are_the_flags_gh_lists(self):
         """`gh pr edit --help` and `gh issue edit --help` name the flags FLAG_ROWS has, and so EDIT_FLAGS: a gh upgrade that adds a text flag fails here, whatever the wrapper's table says."""

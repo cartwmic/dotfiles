@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import old_suite  # noqa: E402
 from old_suite import pruned  # noqa: E402
 import inproc  # noqa: E402  (the CLI in this process after one real start)
 
@@ -987,7 +988,9 @@ class UnvouchedArtifactTests(unittest.TestCase):
             handle.write(self.support.sha(Path(path).read_bytes()) + "\n")
 
     def run_cli(self, *args, stdin=None, env=None):
-        return subprocess.run([str(CLI), *args], env=env or self.env, input=stdin, capture_output=True, text=True, timeout=30)
+        if old_suite.OLD:
+            return subprocess.run([str(CLI), *args], env=env or self.env, input=stdin, capture_output=True, text=True, timeout=30)
+        return inproc.run(CLI, *args, env=env or self.env, input=stdin, timeout=30, isolated=False)
 
     def stop(self, reply, *, mode="once", turn="t1", extra=(), payload=None, env=None):
         if mode:
