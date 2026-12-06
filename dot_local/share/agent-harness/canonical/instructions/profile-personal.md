@@ -53,3 +53,5 @@ First match wins. (`cartwmic/coordinator` and `cartwmic/agent-kit` are frozen fo
 | `github.com/cartwmic/dotfiles`, `gitea.internal.cartwmic.com/cartwmic/dotfiles` | shared |
 | `github.com/cartwmic/pi-response-visibility`, `gitea.internal.cartwmic.com/cartwmic/pi-response-visibility` | shared |
 | `github.com/cartwmic/*`, `gitea.internal.cartwmic.com/cartwmic/*` | personal |
+
+The bar table is rendered from `seats/bars.json`, the one source the `change` and `merge-gate` workflows read. Edit that file, then run `python3 scripts/render-bar-table.py`; never edit the table by hand. [tier: actual=4 should=4 id=P-25]
