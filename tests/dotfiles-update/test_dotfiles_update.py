@@ -29,6 +29,25 @@ class DotfilesUpdate(unittest.TestCase):
     _world_root = None
 
     @classmethod
+    def _build_world(cls, work):
+        work.mkdir(parents=True, exist_ok=True)
+        home = work / "home"
+        home.mkdir()
+        copy = shutil.copytree if old_suite.OLD else gitcopy.copytree
+        copy(cls._seed / "remote.git", work / "remote.git")
+        copy(cls._seed / "src", work / "src")
+        cfg_git = work / "src/.git/config"
+        cfg_git.write_text(cfg_git.read_text().replace(str(cls._seed), str(work)))
+        cfg = work / "chezmoi.yaml"
+        cfg.write_text("sourceDir: %s\n" % (work / "src"))
+        env = dict(os.environ, HOME=str(home), DOTFILES_UPDATE_CHEZMOI_ARGS="--config %s --config-format yaml --source %s --destination %s" % (
+            cfg, work / "src", home))
+        r = subprocess.run(["chezmoi", "--no-tty", *shlex.split(env["DOTFILES_UPDATE_CHEZMOI_ARGS"]), "apply"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=120)
+        assert r.returncode == 0, r.stderr
+        (home / "script-ran").unlink()
+
+    @classmethod
     def setUpClass(cls):
         cls._seed = Path(tempfile.mkdtemp(prefix="dotfiles-update-seed-"))
         bare = cls._seed / "remote.git"
@@ -45,21 +64,7 @@ class DotfilesUpdate(unittest.TestCase):
         if not old_suite.OLD:
             cls._world_root = Path(tempfile.mkdtemp(prefix="dotfiles-update-world-"))
             work = cls._world_root / "t"
-            work.mkdir()
-            home = work / "home"
-            home.mkdir()
-            gitcopy.copytree(bare, work / "remote.git")
-            gitcopy.copytree(src, work / "src")
-            cfg_git = work / "src/.git/config"
-            cfg_git.write_text(cfg_git.read_text().replace(str(cls._seed), str(work)))
-            cfg = work / "chezmoi.yaml"
-            cfg.write_text("sourceDir: %s\n" % (work / "src"))
-            env = dict(os.environ, HOME=str(home), DOTFILES_UPDATE_CHEZMOI_ARGS="--config %s --config-format yaml --source %s --destination %s" % (
-                cfg, work / "src", home))
-            r = subprocess.run(["chezmoi", "--no-tty", *shlex.split(env["DOTFILES_UPDATE_CHEZMOI_ARGS"]), "apply"],
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=120)
-            assert r.returncode == 0, r.stderr
-            (home / "script-ran").unlink()
+            cls._build_world(work)
             gitcopy.copytree(work, cls._world_root / "saved")
             shutil.rmtree(work)
 
@@ -76,28 +81,15 @@ class DotfilesUpdate(unittest.TestCase):
             if self.tmp.exists():
                 shutil.rmtree(self.tmp)
             gitcopy.copytree(self._world_root / "saved", self.tmp)
-            self.home = self.tmp / "home"
-            self.bare = self.tmp / "remote.git"
-            self.src = self.tmp / "src"
-            self.cfg = self.tmp / "chezmoi.yaml"
-            self.env = dict(os.environ, HOME=str(self.home), DOTFILES_UPDATE_CHEZMOI_ARGS="--config %s --config-format yaml --source %s --destination %s" % (
-                self.cfg, self.src, self.home))
-            return
-        self.tmp = Path(tempfile.mkdtemp())
+        else:
+            self.tmp = Path(tempfile.mkdtemp())
+            self._build_world(self.tmp)
         self.home = self.tmp / "home"
-        self.home.mkdir()
         self.bare = self.tmp / "remote.git"
         self.src = self.tmp / "src"
-        shutil.copytree(self._seed / "remote.git", self.bare)
-        shutil.copytree(self._seed / "src", self.src)
-        cfg = self.src / ".git/config"
-        cfg.write_text(cfg.read_text().replace(str(self._seed), str(self.tmp)))
         self.cfg = self.tmp / "chezmoi.yaml"
-        self.cfg.write_text("sourceDir: %s\n" % self.src)
         self.env = dict(os.environ, HOME=str(self.home), DOTFILES_UPDATE_CHEZMOI_ARGS="--config %s --config-format yaml --source %s --destination %s" % (
             self.cfg, self.src, self.home))
-        self.chezmoi("apply")  # first apply: everything clean
-        (self.home / "script-ran").unlink()
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)

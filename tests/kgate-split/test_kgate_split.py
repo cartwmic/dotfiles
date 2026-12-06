@@ -24,9 +24,7 @@ from pathlib import Path
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
-import atexit  # noqa: E402
 import gitcopy  # noqa: E402
-import old_suite  # noqa: E402
 from old_suite import pruned  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -87,23 +85,10 @@ sys.exit(code)
 '''
 
 
-_EMPTY_GIT = None
-
-
 def write_repo(tmp, tests, split_extra=""):
-    global _EMPTY_GIT
     repo = Path(tmp) / "repo"
-    if not old_suite.OLD:
-        if _EMPTY_GIT is None or not _EMPTY_GIT.exists():
-            seed = Path(tempfile.mkdtemp(prefix="ks-git-seed-"))
-            atexit.register(shutil.rmtree, seed, True)
-            subprocess.run(["git", "init", "-q", str(seed)], check=True)
-            _EMPTY_GIT = seed
-        gitcopy.copytree(_EMPTY_GIT, repo)
-        (repo / "tests").mkdir(parents=True, exist_ok=True)
-    else:
-        (repo / "tests").mkdir(parents=True)
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    gitcopy.init_empty(repo)
+    (repo / "tests").mkdir(parents=True, exist_ok=True)
     for name, body in tests.items():
         (repo / "tests" / name).write_text(body)
     (repo / "kgate.toml").write_text('image = "x"\n[split]\nlist = "ls tests"\nrun = "sh tests/$(cat {items})"\n' + split_extra)

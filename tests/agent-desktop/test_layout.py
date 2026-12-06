@@ -47,8 +47,7 @@ def managed(source, system, profile):
     return set(chezmoi(source, system, profile, "managed").split())
 
 
-@functools.cache
-def _ignored_cached(system, profile):
+def _render_ignored(system, profile):
     text = (REPO / ".chezmoiignore").read_text()
     src = REPO if old_suite.OLD else source_slice.source_for(text)
     with tempfile.TemporaryDirectory() as tmp:
@@ -62,19 +61,12 @@ def _ignored_cached(system, profile):
     return frozenset(line.strip() for line in r.stdout.splitlines() if line.strip() and not line.startswith("#"))
 
 
+_ignored_cached = functools.cache(_render_ignored)
+
+
 def ignored(system, profile):
     """The destination patterns .chezmoiignore lists for this system and profile."""
-    if old_suite.OLD:
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = Path(tmp) / "chezmoi.yaml"
-            cfg.write_text("{}\n")
-            override = json.dumps({"profile": profile, "chezmoi": {"os": system, "destDir": str(Path(tmp) / "dest")}})
-            r = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "execute-template", "--override-data", override],
-                               input=(REPO / ".chezmoiignore").read_text(), capture_output=True, text=True, timeout=120,
-                               env=dict(os.environ, HOME=tmp))
-        assert r.returncode == 0, r.stderr
-        return {line.strip() for line in r.stdout.splitlines() if line.strip() and not line.startswith("#")}
-    return set(_ignored_cached(system, profile))
+    return set(_render_ignored(system, profile) if old_suite.OLD else _ignored_cached(system, profile))
 
 
 @functools.cache
