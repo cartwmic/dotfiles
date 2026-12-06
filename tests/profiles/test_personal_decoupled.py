@@ -56,7 +56,6 @@ ALLOWLIST = {
     "dot_local/share/agent-harness/public-text-classes.json": "a private-detail pattern list, not a read",
     "dot_local/share/agent-harness/reviewer-brief.md": "text for reviewers",
     "dot_local/share/agent-harness/README.md": "documentation",
-    "dot_local/share/agent-harness/canonical/skills/status-page/SKILL.md": "documentation",
     "dot_local/share/agent-alert/core/executable_agent-alert": "still writes coordinator/inbox.jsonl; do not re-route callers until it moves",
     "dot_local/share/agent-alert/README.md": "documentation",
     "dot_local/share/agent-alert/SPEC.md": "documentation",
