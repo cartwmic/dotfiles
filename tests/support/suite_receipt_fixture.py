@@ -82,6 +82,7 @@ class Fixture:
         self.bin = self.root / "bin"
         self.fake = self.root / "fake"
         self.repo = self.root / "repo"
+        self.procs = []
         for d in (self.home, self.state, self.bin, self.fake, self.repo):
             d.mkdir()
         (self.bin / "kgate").write_text(FAKE_KGATE)
@@ -94,6 +95,13 @@ class Fixture:
         git(self.repo, "commit", "-qm", "init")
 
     def close(self):
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe:
+                    pipe.close()
         shutil.rmtree(self.root, True)
 
     def env(self, **extra):
@@ -107,8 +115,10 @@ class Fixture:
         return [sys.executable, "-I", str(HELPER), sub, *extra, "--suite", suite, "--", "kgate", *flags, "--", *command]
 
     def start(self, suite="tests/x", command=("true",), cwd=None, flags=(), extra=(), **env):
-        return subprocess.Popen(self.cmd(suite, command, flags, extra=extra), cwd=str(cwd or self.repo), env=self.env(**env),
+        proc = subprocess.Popen(self.cmd(suite, command, flags, extra=extra), cwd=str(cwd or self.repo), env=self.env(**env),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.procs.append(proc)
+        return proc
 
     def run(self, suite="tests/x", command=("true",), cwd=None, flags=(), extra=(), **env):
         done = subprocess.run(self.cmd(suite, command, flags, extra=extra), cwd=str(cwd or self.repo), env=self.env(**env), capture_output=True, text=True, timeout=120)

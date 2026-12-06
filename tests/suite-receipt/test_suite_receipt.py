@@ -221,7 +221,8 @@ class HashAgreement(Base):
 
     def test_the_helper_knows_every_kgate_flag(self):
         src = F.kgate_script().read_text()
-        body = src[src.index("def parse_args(argv):"):src.index("def main(argv):")]
+        start = src.index("def parse_args(argv):")
+        body = src[start:src.index("\ndef ", start + 1)]
         theirs = set(re.findall(r'p\.add_argument\("(--[a-z-]+)"', body))
         mine = {a.option_strings[0] for a in load_helper().kgate_parser()._actions if a.option_strings and a.option_strings[0] != "-h"}
         self.assertEqual(mine, theirs)
@@ -257,7 +258,7 @@ class InFlightLock(Base):
         first = self.f.start(FAKE_HOLD="1")
         wait_for(self.f.fake / "started")
         second = self.f.start(SUITE_RECEIPT_LOCK_WAIT="0.2", SUITE_RECEIPT_LOCK_POLL="0.05", FAKE_HOLD="1")
-        self.assertIn("waiting", second.stdout.readline())
+        self.assertIn("ran out", second.stderr.readline())   # the cap has passed and the second run has started its own kgate
         (self.f.fake / "release").touch()
         self.assertEqual(first.wait(), 0)
         self.assertEqual(second.wait(), 0)

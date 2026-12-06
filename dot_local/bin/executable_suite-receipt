@@ -305,9 +305,10 @@ def parse_run(args):
     return opts.suite, opts.run, rest
 
 
-def profile_sha(flags):
+def profile_sha(rest):
+    """sha256 of the --profile file, whatever its place (one outside the tree is not covered by the tree hash). `rest` is kgate's argv after `kgate`."""
     try:
-        given = kgate_parser().parse_args(flags).profile
+        given = kgate_parser().parse_args(rest[:rest.index("--")]).profile
     except (argparse.ArgumentError, SystemExit):
         return None
     if not given:
