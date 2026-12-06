@@ -1681,10 +1681,24 @@ class LiveGit(unittest.TestCase):
 
     def test_the_work_profile_and_no_profile_run_it_and_personal_does_not(self):
         self.assertIsNone(self.live("cd ~/git/coordinator && git merge origin/main", profile="personal"))
+        self.assertTrue(self.live("cd ~/git/coordinator && git merge origin/main", profile="personal", container=True))
         for profile in ("axon-work-computer", None):
             with self.subTest(profile=profile):
                 self.assertTrue(self.live("cd ~/git/coordinator && git merge origin/main", profile=profile))
                 self.assertIsNone(self.live("cd ~/git/coordinator && git merge --ff-only " + self.SHA, profile=profile))
+
+    def test_the_agent_host_pod_keeps_coordinator_merge_and_issue_guards_on_personal(self):
+        merge_cmd = "pr-body-check cartwmic/coordinator 1 && ci-main-status --merge-gate cartwmic/coordinator --pr 1 && gh pr merge 1 -R cartwmic/coordinator"
+        self.assertIsNone(check(merge_cmd, profile="personal", container=False))
+        pod_merge = check(merge_cmd, profile="personal", container=True)
+        self.assertIsNotNone(pod_merge)
+        self.assertIn("merge-pr", pod_merge)
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / "src" / "claims" / "cli.ts"
+            cli.parent.mkdir(parents=True)
+            cli.write_text("")
+            self.assertFalse(bash_rules._issue_open_armed(ctx(profile="personal", container=False, coordinator_repo=tmp)))
+            self.assertTrue(bash_rules._issue_open_armed(ctx(profile="personal", container=True, coordinator_repo=tmp)))
 
     def test_home_comes_from_the_context_not_the_test_machine(self):
         text = "cd ~/git/coordinator && git merge origin/main"

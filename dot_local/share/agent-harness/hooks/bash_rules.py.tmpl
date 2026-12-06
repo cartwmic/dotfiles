@@ -999,7 +999,7 @@ def merge_rule(walk, ctx):
         gated_prs = {e[len(GATE_PR):] for e in cmd.gated if e.startswith(GATE_PR)}
         if merged and gated_prs and str(int(merged)) not in gated_prs:
             return _merge_refusal(MERGE_OTHER_GATE % (" and ".join(sorted(gated_prs, key=int)), merged) + _merge_bare(ctx), "the gate names another pull request")
-        if repo and COORDINATOR.search(repo) and ctx.profile != "personal":  # the personal profile has no coordinator merge script: its merges take the generic gate above
+        if repo and COORDINATOR.search(repo) and not _coordinator_off(ctx):  # the personal desktop has no coordinator merge script (the pod still runs the coordinator)
             return _merge_refusal(MERGE_COORDINATOR.replace(MERGE_PR, _merge_pr(ctx)), "coordinator merge goes through its merge script")
     return None
 
@@ -1152,10 +1152,15 @@ def pr_body_rule(walk, ctx):
     return None
 
 
+def _coordinator_off(ctx):
+    """True when this machine runs no coordinator: personal desktop outside the agent host pod."""
+    return ctx.profile == "personal" and not ctx.container
+
+
 def _issue_open_armed(ctx):
     """True when this machine can run `issue-open`: the coordinator checkout (ctx.coordinator_repo, else ~/git/coordinator) holds the claims command. Until it does, a refusal
     would leave an agent with no way to file an issue, so the rule waits for it, whatever order the dotfiles apply and the coordinator pull land in."""
-    if ctx.profile == "personal":  # the personal profile reads no coordinator checkout, so it never arms this rule
+    if _coordinator_off(ctx):  # the personal desktop reads no coordinator checkout; the agent host pod still runs it
         return False
     home = (ctx.env or {}).get("HOME") or os.path.expanduser("~")
     repo = ctx.coordinator_repo or os.path.join(home, LIVE_CHECKOUT)
@@ -1538,7 +1543,7 @@ def stash_rule(walk, ctx):
 
 
 def live_git_rule(walk, ctx):
-    if ctx.profile == "personal":  # there is no coordinator daemon checkout on the personal profile to protect
+    if _coordinator_off(ctx):  # the personal desktop has no coordinator daemon checkout to protect; the pod still does
         return None
     for cmd in walk.cmds:
         name = _base(cmd.words[0])
