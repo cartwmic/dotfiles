@@ -22,8 +22,9 @@ from test_pr_body_check import render_shim  # noqa: E402
 
 HELPER = ROOT / "dot_local/share/agent-harness/hooks/pr_plane_key.py"
 PERSONAL, WORK = render_shim("personal"), render_shim("axon-work-computer")
-# The work render is pinned to the shim as it was before the Plane gate (git show 5fe97327:dot_local/bin/executable_pr-body-check): a change to it must be deliberate.
-WORK_SHA256 = "aea8c058bc579704cb9648c6befb957507df6069bf544ab3fe082fc0e00d2cde"
+# The work render is pinned: a change to it must be deliberate. It was the shim as it was before the Plane gate (git show 5fe97327:dot_local/bin/executable_pr-body-check),
+# and was re-pinned on 2026-12-05 when the stack-map-merge-check call was retired (the work profile never kept the checkouts that check built from).
+WORK_SHA256 = "76d6bb50606ee4f0d4062245041671aead2fddaeb327e1e8893229ecf2279d64"
 
 FAKE_GH = r'''#!/bin/sh
 # gh pr view N --repo R --json FIELDS: answers the file FAKE_PR_JSON (a whole PR object); any other call exits 1. Records the call.
@@ -82,7 +83,7 @@ class Gate(unittest.TestCase):
         self.bin, self.home = self.dir / "bin", self.dir / "home"
         self.bin.mkdir()
         (self.bin / "agent-refuse").symlink_to(ROOT / "dot_local/bin/executable_agent-refuse")
-        for name, text in (("gh", FAKE_GH), ("plane-item", FAKE_PLANE_ITEM), ("node", FAKE_NODE), ("public-text-check", FAKE_OTHER), ("stack-map-merge-check", FAKE_OTHER),
+        for name, text in (("gh", FAKE_GH), ("plane-item", FAKE_PLANE_ITEM), ("node", FAKE_NODE), ("public-text-check", FAKE_OTHER),
                            ("ci-main-status", FAKE_OTHER)):
             (self.bin / name).write_text(text, encoding="utf-8")
             (self.bin / name).chmod(0o755)
@@ -192,7 +193,7 @@ class PlaneKey(Gate):
         self.assertEqual(self.lines("plane"), ["exists AGENT-12"])
         self.assertIn("pr view 12 --json body,title,headRefName,files,changedFiles --repo cartwmic/dotfiles", self.lines("gh")[0])
         order = self.lines("order")
-        self.assertEqual(order[0], "stack-map-merge-check cartwmic/dotfiles 12", "the gate ran first and passed; the stack map is next")
+        self.assertTrue(order[0].startswith("public-text-check "), "the gate ran first and passed; public-text-check is next")
         self.assertEqual([x for x in order if x.startswith("node")], [], "personal never starts the coordinator check")
         self.assertEqual(order[-1], "ci-main-status --threads cartwmic/dotfiles 12", "the thread check runs last")
 
@@ -257,7 +258,7 @@ class PlaneKey(Gate):
                          "the buffer is removed")
         self.refused(self.run_shim("--body-file=-", stdin="Body.\n"), 1, "key-missing")
 
-    def test_the_gate_runs_before_the_stack_map_and_the_coordinator_check(self):
+    def test_the_gate_runs_before_public_text_and_the_coordinator_check(self):
         self.set_pr(pr(body="no key"))
         self.refused(self.run_shim("cartwmic/dotfiles", "12"), 1, "key-missing")
         self.assertEqual(self.lines("order"), [])

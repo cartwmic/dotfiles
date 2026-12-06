@@ -8,16 +8,13 @@
 # After the body check passes on `pr-body-check REPO PR`, it also runs `ci-main-status --threads REPO PR`: no unresolved review thread may be left (playbook 580f3e02 step 3). So every merge chain
 # that runs this check runs the thread check too, and an unresolved thread is exit 1 like a broken body rule. It is not run for a body-only check (--body-file), a check made before a review round
 # (--skip-intent-review: threads are rarely there yet and a PR owes them only at merge), or the --pr/--repo/--base forms (no REPO PR pair). An unreadable thread state is also exit 1: no silent pass.
-# For a cartwmic/dotfiles PR (`cartwmic/dotfiles` or `dotfiles`), the merge form first runs `stack-map-merge-check REPO PR`: it builds the agent stack map page
-# from the PR merged with main and refuses (exit 1) a PR that would break it, before any body rule is read (docs/stack-map/README.md, "Before a merge"). A missing
-# stack-map-merge-check is a failure too (exit 127), never a skip. It is not run for the same forms the thread check skips.
 # The Known limits section of the live description is judged by the coordinator script, not here: its rule `known-limits-record` (coordinator scripts/pr-body-check.ts) runs `known-limits-check` on the description as it is on GitHub
 # against the PR's agent record, for every repo, in every form with a REPO PR pair and no --body-file (the merge form and --skip-intent-review). It catches a description set any way, including the one `pr-open` cannot check
 # (`gh issue edit <PR number> --body-file`), and a permanent limit that needs the record, which does not exist when `pr-open` posts the body. This wrapper adds nothing to it (docs/gate-coverage.md).
 # The gh calls are made by pr-body-check.ts, started below, so they inherit these. They are merge-chain reads: GH_URGENT=1 keeps the
 # gh budget guard from refusing them, and GH_CALLER names this check in the gh wrapper's log.
 export GH_URGENT=1 GH_CALLER=pr-body-check
-# The merge form is `pr-body-check REPO PR` with no --skip-intent-review or --body-file: both checks that belong to a merge (the stack map build, the thread check) run only then.
+# The merge form is `pr-body-check REPO PR` with no --skip-intent-review or --body-file: both checks that belong to a merge (public-text, the thread check) run only then.
 merge_form=0
 if [ -n "${1:-}" ] && [ "${1#-}" = "$1" ]; then
   case "${2:-}" in ''|*[!0-9]*) ;; *) merge_form=1 ;; esac
@@ -28,7 +25,7 @@ fi
 {{- if eq .profile "personal" }}
 # Personal profile only (this block is rendered by chezmoi on `personal`; the work render holds none of it): the Plane key gate. Every PR body must hold a `Plane: PROJ-N` line naming a work item
 # that exists in the personal Plane, checked with `plane-item exists` by ~/.local/share/agent-harness/hooks/pr_plane_key.py. A script-made pin or release PR (title, branch and files all matching) may
-# carry `Plane: none` or no line, in the forms that name a PR. A missing key, a key Plane does not have and any Plane error is a refusal, never a pass. The gate runs first, before the stack map,
+# carry `Plane: none` or no line, in the forms that name a PR. A missing key, a key Plane does not have and any Plane error is a refusal, never a pass. The gate runs first, before the
 # public-text and coordinator work, in the merge form and in the --body-file form alike.
 # The profile is also read at run time: a missing, unreadable or other value is a refusal (agent-refuse rule profile-unknown), never a fall back to the work behaviour.
 pbc_profile=$(cat "$HOME/.local/share/agent-harness/hooks/profile" 2>/dev/null) || pbc_profile=
@@ -53,9 +50,6 @@ while [ "$n" -gt 0 ]; do
 done
 python3 "$pbc_helper" gate "$@" || exit $?
 {{- end }}
-if [ "$merge_form" = 1 ]; then
-  case "$1" in cartwmic/dotfiles|dotfiles) stack-map-merge-check "$1" "$2" || exit $? ;; esac
-fi
 # The merge form also reads the title, the description and the commit messages of the PR for private details (public-text-check, docs/public-text-check.md): they are what a squash merge
 # puts on the main branch. A private repository is not checked (public-text-check decides that). A missing public-text-check is a failure (exit 127), never a skip.
 if [ "$merge_form" = 1 ]; then
@@ -67,7 +61,7 @@ fi
 # Personal profile only (the work render below holds none of this, and keeps the comments above for its own checkout): the coordinator's pr-body-check.ts is never run here. The legacy coordinator
 # checkout, COORDINATOR_REPO and the coordinator-instance file are not read, and node is not started, so this shim does not depend on that checkout. What runs is pr_plane_key.py degraded (the name is
 # kept for the log's mode field): raw claim tokens are refused, --claims-out for pr-open gets the body, the merge form needs the head's own check runs complete and green, and it prints the rules it
-# did not run (LOST, in the helper). Then, in the merge form, the thread check. The Plane key gate, the stack map and public-text above ran before it (docs/gate-coverage.md).
+# did not run (LOST, in the helper). Then, in the merge form, the thread check. The Plane key gate and public-text above ran before it (docs/gate-coverage.md).
 python3 "$pbc_helper" degraded "$@" || exit $?
 [ "$merge_form" = 1 ] || exit 0
 exec ci-main-status --threads "$1" "$2"

@@ -21,6 +21,9 @@
 # needs a separate catch-up). Source deletion alone leaves the deployed workflow live. Personal only. Its state file ~/.local/state/agent-ops/catchup-state.json is user state and is left alone.
 # Prune once every personal machine has applied.
 .t3/workflows/workstream-catchup.ts
+# Retired 2026-12-05: the stack map generator (docs/stack-map/ and its tests are gone). Personal only: the work Mac never had the script
+# (it read checkouts the work Mac does not keep). Prune once the personal machines have applied.
+.local/user_scripts/stack_map.py
 
 {{ end -}}
 
@@ -39,6 +42,10 @@
 # no coordinator ledger). Source deletion alone leaves the deployed folder; apply_harness_config.sh then prunes the dangling skill links in every harness.
 # Its check_verdict.py moved into auditing-obligations; its ledger dump went with catching-up-the-owner (retired 2026-12-05 below). Prune once every machine has applied.
 .local/share/agent-harness/canonical/skills/auditing-dropped-asks
+
+# Retired 2026-12-05: stack-map-merge-check, the merge-time build of the agent stack map page. pr-body-check no longer calls it, and the page and its generator are gone.
+# Both profiles had the script. Prune once every machine has applied.
+.local/bin/stack-map-merge-check
 
 # Retired 2026-11-13: viz, the homelab page host, and its tools; agents publish charts, diagrams and pictures on shartifacts.
 # Source deletion alone leaves the deployed CLI, its code, its machine file and the skill. apply_harness_config.sh then prunes

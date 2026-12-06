@@ -49,7 +49,6 @@ EXPECTED_STEWARDS = {
     "steward-x-list-audit": {"kind": "daily", "t": "12:00"},
     "steward-token-efficiency": {"kind": "daily", "t": "08:00"},
     "steward-token-burn-rate": {"kind": "every", "i": "30 minutes"},
-    "steward-token-lead-upgrade": {"kind": "every", "i": "1 hour"},
     "steward-retro": {"kind": "daily", "t": "17:30"},
     "steward-retro-mistakes-report": {"kind": "daily", "t": "07:30"},
     "steward-retro-token-audit": {"kind": "daily", "t": "07:00"},
@@ -119,19 +118,19 @@ fs.writeFileSync(t3EnvListFile, '[]');
 process.env.WATCHDOG_T3_ENV_LIST_FILE = t3EnvListFile;
 process.env.PLANE_SYNC_LOG = path.join(tmpState, 'agent-ops', 'plane-sync.jsonl');
 
-// The stewards' model-free prechecks. Nothing here reaches the real coordinator checkout, the limits hub or the mistakes report: STEWARD_COORDINATOR_DIR holds two stand-in scripts
+// The stewards' model-free prechecks. Nothing here reaches the real steward-checks folder, the limits hub or the mistakes report: STEWARD_CHECKS_DIR holds a stand-in script
 // (run by the real node with --experimental-strip-types, as in production) that log their arguments and stdin and print what the mode file says; `exit:N` makes one fail.
-const coordDir = path.join(tmpRoot, 'coordinator');
-const leadsDir = path.join(coordDir, 'src/coordinatord/leads');
-fs.mkdirSync(leadsDir, { recursive: true });
+const checksDir = path.join(tmpRoot, 'steward-checks');
+fs.mkdirSync(checksDir, { recursive: true });
 const checkLog = path.join(tmpRoot, 'check-calls.log');
 const checkIn = (script) => path.join(tmpRoot, `${script}.stdin`);
 const checkMode = (script) => path.join(tmpRoot, `${script}.mode`);
-for (const script of ['burn-check-main.ts', 'lead-upgrade-main.ts']) {
-  fs.writeFileSync(path.join(leadsDir, script), `const fs = require('node:fs');
+for (const script of ['burn-check.ts']) {
+  fs.writeFileSync(path.join(checksDir, script), `const fs = require('node:fs');
 let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   fs.writeFileSync(${JSON.stringify(checkIn(script))}, inp);
+  fs.writeFileSync(${JSON.stringify(checkIn(script) + '.path')}, process.env.PATH);
   fs.appendFileSync(${JSON.stringify(checkLog)}, ${JSON.stringify(script)} + ' ' + process.argv.slice(2).join(' ') + ' cwd=' + process.cwd() + '\\n');
   const mode = fs.readFileSync(${JSON.stringify(checkMode(script))}, 'utf8');
   if (mode.startsWith('exit:')) { process.stderr.write('stand-in check failed\\n'); process.exit(Number(mode.slice(5))); }
@@ -142,9 +141,8 @@ process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
 const setCheck = (script, out) => fs.writeFileSync(checkMode(script), typeof out === 'string' ? out : JSON.stringify(out));
 const checkCalls = () => (fs.existsSync(checkLog) ? fs.readFileSync(checkLog, 'utf8').trim().split('\n').filter(Boolean) : []);
 const checkInput = (script) => JSON.parse(fs.readFileSync(checkIn(script), 'utf8'));
-setCheck('burn-check-main.ts', { wake: true, text: 'BURN-TEXT-SENTINEL', result: { key: 'burn-gap:2026-12-09T00:00:00.000Z' } });
-setCheck('lead-upgrade-main.ts', { wake: false, text: '', result: {} });
-process.env.STEWARD_COORDINATOR_DIR = coordDir;
+setCheck('burn-check.ts', { wake: true, text: 'BURN-TEXT-SENTINEL', result: { key: 'burn-gap:2026-12-09T00:00:00.000Z' } });
+process.env.STEWARD_CHECKS_DIR = checksDir;
 process.env.STEWARD_NODE_BIN = process.execPath;
 const mistakesMode = path.join(tmpRoot, 'mistakes.mode');
 fs.writeFileSync(mistakesMode, 'url');
@@ -726,10 +724,10 @@ function _wrappedExecFile(bin, args, opts, cb) {
       return _asyncReply(cb, () => runPlaneInproc(''));
     }
     if (bin === process.execPath && Array.isArray(args) && args[0] === '--experimental-strip-types') {
-      const scriptIdx = args.findIndex((a) => typeof a === 'string' && path.dirname(a) === leadsDir);
+      const scriptIdx = args.findIndex((a) => typeof a === 'string' && path.dirname(a) === checksDir);
       if (scriptIdx !== -1) {
         const script = path.basename(args[scriptIdx]);
-        if (script === 'burn-check-main.ts' || script === 'lead-upgrade-main.ts') {
+        if (script === 'burn-check.ts') {
           if (!_inprocState.precheck) { _inprocState.precheck = true; return _realChildProcess.execFile(bin, args, opts, cb); }
           let inp = '';
           let ended = false;
@@ -738,6 +736,7 @@ function _wrappedExecFile(bin, args, opts, cb) {
             ended = true;
             setImmediate(() => {
               fs.writeFileSync(checkIn(script), inp);
+              fs.writeFileSync(checkIn(script) + '.path', String((opts && opts.env ? opts.env : process.env).PATH));   // what the real child would have as PATH
               fs.appendFileSync(checkLog, script + ' ' + args.slice(scriptIdx + 1).join(' ') + ' cwd=' + (opts && opts.cwd ? opts.cwd : process.cwd()) + '\n');
               const mode = fs.readFileSync(checkMode(script), 'utf8');
               if (mode.startsWith('exit:')) {
@@ -2315,7 +2314,6 @@ same((await runAsync('steward-board-grooming', {})).result.outcome, 'flagged', '
 script.reply = () => 'HEALTHY';
 
 // the steward briefs: every steward that wakes a model says it is read-only and never tells the scout to run the retired coordinator or ledger commands
-setCheck('lead-upgrade-main.ts', { wake: true, text: 'LEAD-TEXT', result: {} });
 const WEEKDAY = { 'steward-x-list-audit': 0, 'steward-retro-token-audit': 1, 'steward-retro-intent-replay': 1 };
 const origDay = Date.prototype.getDay;
 for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-retro-mistakes-report')) {
@@ -2331,13 +2329,14 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
       if (!/Edit no repo or file, open no PR/.test(brief)) fail(`${st} must still forbid repo edits and PRs: ${brief}`);
     } else if (!/read-only/i.test(brief) && !/change nothing/i.test(brief)) fail(`${st} brief must say it is read-only: ${brief}`);
     if (st === 'steward-retro-token-audit' && !/audit-1116/.test(brief)) fail(`${st} must rerun the audit-1116 scripts: ${brief}`);
+    if (st === 'steward-retro-token-audit' && (!/~\/\.local\/share\/steward-checks\/audit-1116\//.test(brief) || /coordinator-workspace/.test(brief))) fail(`${st} must run the audit scripts from steward-checks, not the coordinator workspace: ${brief}`);
+    if (st === 'steward-retro-token-audit' && !/before/.test(brief)) fail(`${st} must say what "before" is: ${brief}`);
     if (st === 'steward-retro-intent-replay' && !(/review-intent/.test(brief) && /fresh Opus reviewer/.test(brief) && /merged head/.test(brief))) fail(`${st} must run review-intent and a fresh Opus reviewer on the merged head: ${brief}`);
     if (/run (the )?`?(coordinator|ledger)\b/i.test(brief) && !/run no `coordinator` or `ledger` command/.test(brief)) fail(`${st} brief tells the scout to run a retired command: ${brief}`);
   } finally {
     Date.prototype.getDay = origDay;
   }
 }
-setCheck('lead-upgrade-main.ts', { wake: false, text: '', result: {} });
 // the Monday retro: deterministically exercise both Monday (getDay=1) and non-Monday (getDay=2)
 const origGetDay = Date.prototype.getDay;
 try {
@@ -2411,25 +2410,35 @@ const threadsFile = process.env.STEWARD_THREADS_PATH;
 const saved = () => (fs.existsSync(threadsFile) ? JSON.parse(fs.readFileSync(threadsFile, 'utf8')) : {});
 const rowsOf = (name) => logRows().filter((r) => r.workflow === name && r.stage !== 'ask-owner'); // the wrapper's notice rows (stage ask-owner) are asserted on their own
 const outcomesOf = (name) => rowsOf(name).map((r) => r.outcome);
-const BURN = 'burn-check-main.ts';
-const LEAD = 'lead-upgrade-main.ts';
+const BURN = 'burn-check.ts';
 const day = (d) => { Date.prototype.getDay = () => d; };
 const realGetDay = Date.prototype.getDay;
 const clearLog = () => fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true });
 const writeRows = (rows) => { fs.mkdirSync(path.join(tmpState, 'agent-ops'), { recursive: true }); fs.writeFileSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n'); };
 const ago = (ms) => new Date(Date.now() - ms).toISOString();
 
-// 1. steward-token-burn-rate: the legacy burn-check script decides; a "no" costs no model call
+// 1. steward-token-burn-rate: the burn-check script decides; a "no" costs no model call
 let r = await runAsync('steward-token-burn-rate', {});
 same(r.calls.map((c) => c.name), ['run-steward'], 'burn-rate wake: one scout turn');
 if (!r.calls[0].opts.brief.includes('BURN-TEXT-SENTINEL')) fail(`the check output must reach the brief: ${r.calls[0].opts.brief}`);
 if (!r.calls[0].opts.brief.startsWith('Seat: Scout')) fail('burn-rate brief must open with the scout seat line');
 same(r.calls[0].opts.model, modelOf(seatModels.scout), 'burn-rate runs on the scout model');
 if (!checkCalls().some((c) => c.startsWith(`${BURN}  cwd=`) || c.startsWith(`${BURN} cwd=`))) fail(`burn-check was not run with no extra args: ${JSON.stringify(checkCalls())}`);
-if (!checkCalls().every((c) => c.includes(`cwd=${fs.realpathSync(coordDir)}`) || c.includes(`cwd=${coordDir}`))) fail(`the check must run in the coordinator checkout: ${JSON.stringify(checkCalls())}`);
+if (!checkCalls().every((c) => c.includes(`cwd=${fs.realpathSync(checksDir)}`) || c.includes(`cwd=${checksDir}`))) fail(`the check must run in the steward-checks folder: ${JSON.stringify(checkCalls())}`);
 let input = checkInput(BURN);
 same([input.v, input.schedule, input.run.reason, input.earlier, input.lead.type], [1, 'burn-rate', 'scheduled', [], 'steward'], 'burn-rate check input');
 if (!Number.isInteger(input.run.id) || !input.run.occurrence) fail(`check input run: ${JSON.stringify(input.run)}`);
+// the check's PATH finds `op` where the mise shims, the op shim and the command wrappers put it, ahead of the daemon's own PATH
+{
+  const checkPathDirs = fs.readFileSync(`${checkIn(BURN)}.path`, 'utf8').split(':');
+  const home = os.homedir();
+  for (const dir of ['.local/bin', '.local/share/mise/command-wrappers/bin', '.local/share/op-shim', '.local/share/mise/shims']) {
+    if (!checkPathDirs.includes(path.join(home, dir))) fail(`the check PATH must include ~/${dir}: ${checkPathDirs.join(':')}`);
+  }
+}
+// the run id the check was given is the `run_id` of the steward's log rows for that run, so a steward-checks.jsonl row can be matched to them
+const burnRows = rowsOf('steward-token-burn-rate');
+if (!burnRows.length || !burnRows.every((x) => x.run_id === input.run.id)) fail(`the burn-rate rows must carry run_id ${input.run.id}: ${JSON.stringify(burnRows)}`);
 same(saved()['steward-token-burn-rate'] !== undefined, true, 'burn-rate has its own thread key');
 same(saved()['steward-token-efficiency'], undefined, 'burn-rate does not share the daily token steward thread');
 
@@ -2453,14 +2462,14 @@ for (const [what, mode] of Object.entries(failures)) {
   same([r.result.outcome, r.calls.length], ['precheck-failed', 0], `burn-rate check ${what}`);
   if (!outcomesOf('steward-token-burn-rate').includes('precheck-failed')) fail(`burn-rate check ${what}: not logged as precheck-failed`);
 }
-// a missing checkout is a failure too
+// a missing script folder is a failure too
 clearLog();
-const realDir = process.env.STEWARD_COORDINATOR_DIR;
-process.env.STEWARD_COORDINATOR_DIR = '/nonexistent/coordinator';
+const realDir = process.env.STEWARD_CHECKS_DIR;
+process.env.STEWARD_CHECKS_DIR = '/nonexistent/steward-checks';
 r = await runAsync('steward-token-burn-rate', {});
-same([r.result.outcome, r.calls.length], ['precheck-failed', 0], 'no coordinator checkout');
+same([r.result.outcome, r.calls.length], ['precheck-failed', 0], 'no steward-checks folder');
 if (!rowsOf('steward-token-burn-rate').some((x) => x.outcome === 'precheck-failed' && x.detail.includes('not found'))) fail('the failed precheck must say what was missing');
-process.env.STEWARD_COORDINATOR_DIR = realDir;
+process.env.STEWARD_CHECKS_DIR = realDir;
 // and a precheck that fails never runs the model even when it printed a wake
 setCheck(BURN, 'exit:1');
 same((await runAsync('steward-token-burn-rate', {})).calls.length, 0, 'failed check starts no agent');
@@ -2479,34 +2488,6 @@ if (r.calls[0].opts.brief.includes('Check output')) fail('no check output expect
 const effRows = outcomesOf('steward-token-efficiency');
 if (!effRows.includes('precheck-unavailable')) fail(`unavailable reading not logged: ${JSON.stringify(effRows)}`);
 if (effRows.some((o) => o.endsWith('-failed'))) fail('an unavailable optional reading must not look like a failed run to the watchdog');
-
-// 3. steward-token-lead-upgrade: remembers what it told the model (the check's `earlier` input), but only once the turn ended
-setCheck(LEAD, { wake: true, text: 'LEAD-FLAGS', result: { flagged: ['lead-7'] } });
-r = await runAsync('steward-token-lead-upgrade', {});
-same(r.calls.length, 1, 'lead-upgrade wake');
-same(checkInput(LEAD).earlier, [], 'first lead-upgrade run has no earlier runs');
-same(checkInput(LEAD).schedule, 'lead-upgrade', 'lead-upgrade schedule name');
-const keptFile = path.join(tmpState, 'agent-ops', 'steward-checks', 'steward-token-lead-upgrade.jsonl');
-const kept = fs.readFileSync(keptFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-same(kept.length, 1, 'one delivered run recorded');
-same([kept[0].result.sent, kept[0].result.wake, kept[0].result.text, kept[0].result.result, kept[0].outcome], [true, true, 'LEAD-FLAGS', { flagged: ['lead-7'] }, 'done'], 'recorded run has the stored-result shape the check reads');
-await runAsync('steward-token-lead-upgrade', {});
-const earlier2 = checkInput(LEAD).earlier;
-same([earlier2.length, earlier2[0].result.sent, earlier2[0].result.result], [1, true, { flagged: ['lead-7'] }], 'second run sees the first delivery');
-// a quiet check records nothing; a turn that failed records nothing (the model never heard it)
-setCheck(LEAD, { wake: false, text: '', result: {} });
-await runAsync('steward-token-lead-upgrade', {});
-same(fs.readFileSync(keptFile, 'utf8').trim().split('\n').length, 2, 'a quiet run is not recorded');
-setCheck(LEAD, { wake: true, text: 'LEAD-FLAGS-2', result: {} });
-script.fails = (n) => (n === 'run-steward' ? 'turn timed out' : null);
-r = await runAsync('steward-token-lead-upgrade', {});
-script.fails = () => null;
-same(r.result.outcome, 'failed', 'a failed turn');
-same(fs.readFileSync(keptFile, 'utf8').trim().split('\n').length, 2, 'a failed turn is not recorded as delivered');
-// the file stays bounded
-for (let i = 0; i < 60; i++) await runAsync('steward-token-lead-upgrade', {});
-same(fs.readFileSync(keptFile, 'utf8').trim().split('\n').length, 50, 'earlier runs kept are bounded to 50');
-same(fs.readdirSync(path.dirname(keptFile)).filter((f) => f.endsWith('.tmp')), [], 'no temp files left');
 
 // 4. steward-retro-mistakes-report: Mondays only; it runs the report and logs the page URL; it never wakes a model
 clearLog();
@@ -2582,9 +2563,8 @@ await runAsync('steward-x-list-audit', {}); // Sunday-gated: skipped today unles
 await runAsync('steward-board-grooming', {});
 await runAsync('steward-token-burn-rate', {});
 await runAsync('steward-token-efficiency', {});
-await runAsync('steward-token-lead-upgrade', {});
 const keys = Object.keys(saved()).sort();
-same(keys, ['steward-board-grooming', 'steward-retro', 'steward-retro-lead', 'steward-token-burn-rate', 'steward-token-efficiency', 'steward-token-lead-upgrade', 'steward-x-list'].sort(), 'one thread per family/seat, one per standalone steward');
+same(keys, ['steward-board-grooming', 'steward-retro', 'steward-retro-lead', 'steward-token-burn-rate', 'steward-token-efficiency', 'steward-x-list'].sort(), 'one thread per family/seat, one per standalone steward');
 const ids = Object.values(saved());
 same(new Set(ids).size, ids.length, 'no two families share a thread');
 
@@ -3100,7 +3080,7 @@ fs.writeFileSync(t3EnvListFile, '[]');
 // 11. Missed wakes: an approved workflow on this host with no row for longer than its period plus slack. The watchdog's own rows (and the missed one's absence) are the evidence.
 const alertedFile = path.join(opsDir, 'watchdog-alerted.json');
 const seenLongAgo = (names, msAgo) => fs.writeFileSync(alertedFile, JSON.stringify({ plane: {}, planeStale: '', wake: {}, link: {}, seen: Object.fromEntries(names.map((n) => [n, iso(msAgo)])) }));
-const everyWake = ['steward-x-list', 'steward-x-list-audit', 'steward-token-efficiency', 'steward-token-burn-rate', 'steward-token-lead-upgrade', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-token-audit', 'steward-retro-intent-replay', 'steward-board-grooming', 'steward-board-gaps', 'link-renew-daily', WD];
+const everyWake = ['steward-x-list', 'steward-x-list-audit', 'steward-token-efficiency', 'steward-token-burn-rate', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-token-audit', 'steward-retro-intent-replay', 'steward-board-grooming', 'steward-board-gaps', 'link-renew-daily', WD];
 const onTime = (msAgo = 1000) => everyWake.map((workflow) => ({ utc: iso(msAgo), workflow, action: 'scheduled-run', outcome: 'precheck-quiet' }));
 process.env.STEWARD_HOSTNAME = 'agent-host';
 // every approved schedule logged recently: quiet

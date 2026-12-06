@@ -20,7 +20,7 @@ pull request itself (so only where a PR exists: the `REPO PR` forms). The four k
 `degraded` is what `pr-body-check` runs on `personal` after the gate (the coordinator's pr-body-check.ts and the legacy coordinator checkout are not used there): the checks that need only text or GitHub. It refuses a
 body that still holds a raw claim token (the expansion needs the coordinator's claims store), copies the body to `--claims-out` for `pr-open`, and, in the merge form, requires the head's
 own check runs to be complete and green (`gh pr view --json statusCheckRollup`: none, pending or red is a refusal, as nothing else then looks at the PR's head). It prints and logs the
-rules it did not run (LOST). Public-text, the stack map and the review-thread checks are already native in the shim and run either way.
+rules it did not run (LOST). Public-text and the review-thread checks are already native in the shim and run either way.
 
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/pr-body-check.jsonl (PR_BODY_CHECK_LOG names another file): time, mode, form, repo, PR number, outcome
 (`ok`, `exempt`, `refused`, `degraded`), the reason, a kind for an exemption, the keys checked and the duration. Never a body, a title or a token.

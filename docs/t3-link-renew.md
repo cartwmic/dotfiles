@@ -12,7 +12,6 @@ renewed, how to park coordinatord, and what to watch.
 | `steward-x-list-audit` | Sundays (fires daily 12:00, skips other days) | pod | blocklist audit |
 | `steward-token-efficiency` | daily 08:00 | pod | token and weekly-limit audit; the `burn-daily` reading is added when the limits hub answers |
 | `steward-token-burn-rate` | every 30 min | pod | wakes the scout only when the burn-rate check finds a new gap |
-| `steward-token-lead-upgrade` | hourly | pod | wakes the scout only when the lead-upgrade check flags a lead |
 | `steward-retro` | daily 17:30 (weekly retro Mondays) | pod | retro of recurring mistakes; reads `~/git/retro` |
 | `steward-retro-mistakes-report` | Mondays 07:30 | pod | runs `mistakes-report`, logs the page URL; no model |
 | `steward-retro-token-audit`, `steward-retro-intent-replay` | Mondays 07:00, 08:00 | pod | weekly rerun of the token audit; replay of merged PRs against the intent they cite |
@@ -24,9 +23,12 @@ renewed, how to park coordinatord, and what to watch.
 Stewards that share a family share one T3 thread (`steward-retro` family; `steward-board-grooming` family; `steward-x-list` family), so two turns never
 run on one thread at once. Every other steward has its own.
 
-A steward that has a model-free check runs it first (`precheck`): the legacy `burn-check-main.ts` and `lead-upgrade-main.ts` from `~/git/coordinator`
-(run by node, read-only) and `mistakes-report`. A "no" costs no model call. A check that cannot run logs `precheck-failed`, which the watchdog counts as a
+A steward that has a model-free check runs it first (`precheck`): `burn-check.ts` from `~/.local/share/steward-checks/` (dotfiles deploys it; node runs it, read-only)
+and `mistakes-report`. A "no" costs no model call. A check that cannot run logs `precheck-failed`, which the watchdog counts as a
 failure. The one optional check (`burn-daily` on `steward-token-efficiency`) logs `precheck-unavailable` and the steward still runs without it.
+The burn check reads the limits hub with the host-local file `~/.config/agent-harness/token-burn.json` (mode 0600, never in a repo: `limits_hub_url`, `limits_hub_key` as an `op://` reference, optional `burn_accounts`),
+keeps its history under `~/.local/state/steward-checks/burn-rate/`, and adds one row per call to `~/.local/state/agent-ops/steward-checks.jsonl` (outcome, hub status, config source, never a key). The row's `run_id` is the
+`run_id` on the steward's own rows in `workflows.jsonl`, so the two can be matched. Where the file is missing the check falls back, once, to the old coordinator config and copies it into place (marked `FALLBACK-REMOVE`).
 
 Every steward task is read-only and tells the scout to run no `coordinator` or `ledger` command (those stop working once coordinatord is parked).
 
@@ -91,4 +93,3 @@ Rollback for the whole slice: `coordinatord-keeper enable`; revert the PR and ru
 
 - `schedules-check.timer` and its service are gone (`91_retire_schedules_check_timer.sh` removes them where they are still installed). Its `coordinator schedules check` has nothing left to check: every approved schedule is a T3 workflow or a systemd timer on the approvals file, and the watchdog's missed-wake rule reads that file.
 - The T3 pin check (`t3_pin_check.py --notify`) ran as that unit's `ExecStopPost`. It has no scheduler now; run `t3_pin_check.py` by hand after a `t3 update`. A scheduled replacement is a follow-up.
-- `lead-upgrade` still reads the coordinator's ledger read-only. After coordinatord is parked the ledger stops moving, so that check goes quiet for new leads; parity is kept, and the check should be retired or rebuilt on T3 data once the ledger is gone.

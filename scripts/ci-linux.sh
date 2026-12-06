@@ -167,6 +167,9 @@ node_tests() {
     tests/pi-patches/btw_pi_160.test.mjs \
     tests/pi-patches/btw_pi_180.test.mjs \
     tests/node-no-leak/leak-guard.test.mjs \
+    tests/steward-checks/burn-rate.test.ts \
+    tests/steward-checks/burn-check.test.ts \
+    tests/steward-checks/burn-check-process.test.ts \
     dot_pi/private_agent/extensions/browse-only/index.test.ts \
     dot_pi/private_agent/extensions/anthropic-stall-retry/index.test.ts >"$iso_log" 2>&1 &
   iso_pid=$!
@@ -282,8 +285,6 @@ python3 scripts/ci-par.py \
   tests/agent-scratch \
   tests/dotfiles-update \
   tests/pr-open \
-  tests/stack-map-merge-check \
-  tests/stack-map \
   tests/untested-hunks-check \
   dot_local/share/agent-alert/tests:test_core.py \
   tests/container-mode \
@@ -320,6 +321,7 @@ python3 scripts/ci-par.py \
   tests/ci-main-status-any-repo \
   tests/t3-pin \
   tests/session-cost \
+  tests/steward-checks-audit \
   tests/designing-the-smallest-version \
   tests/t3-hook \
   tests/distilling-requirements \
