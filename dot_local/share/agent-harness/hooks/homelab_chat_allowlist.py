@@ -52,6 +52,7 @@ BOT_VERBS = {
     "download": ("status",),
     "jellyfin": ("search",),
     "yamtrack": ("lookup", "add", "status"),
+    "seedbox": ("status",),    # read-only: qBittorrent state and its warning log on the seedbox
     "discord": ("history",),   # read-only: the last messages of #homelab only (the channel is fixed in homelab_bot.py; there is no channel argument)
 }
 LEAD = "HomelabChat"
