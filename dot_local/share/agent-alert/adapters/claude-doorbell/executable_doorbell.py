@@ -33,6 +33,7 @@ Python 3 standard library only.
 import contextlib
 import datetime
 import fcntl
+import math
 import json
 import os
 import subprocess
@@ -65,7 +66,9 @@ def current_time():
     frozen = os.environ.get("AGENT_ALERT_DOORBELL_NOW")
     if frozen:
         try:
-            return float(frozen)
+            value = float(frozen)
+            if math.isfinite(value):
+                return value
         except ValueError:
             pass
     return time.time()

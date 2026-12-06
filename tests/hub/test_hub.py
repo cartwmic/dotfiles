@@ -119,17 +119,25 @@ def chezmoi(src, data, *args, stdin=None, home=None, cwd=None):
     return r.stdout
 
 
+_RENDER_CACHE = {}
+
+
 def render(path, case, home=None):
+    if home is None:  # the T3 script reads active.json through the HOME the template sees
+        home = HOME_DIR
+    key = (path, case, str(home))
+    if os.environ.get("CI_OLD_SUITE") != "1" and key in _RENDER_CACHE:
+        return _RENDER_CACHE[key]
     extra, os_name, profile = CASES[case]
     # a missing coordinator repo keeps the T3 hook out of the Claude settings
     data = dict({"profile": profile, "instances": {"coordinator": {"repo": "/nonexistent/coordinator"}}}, **extra)
-    if home is None:  # the T3 script reads active.json through the HOME the template sees
-        home = HOME_DIR
     # the pretend OS reaches the gates (hub, t3_hub) and the template's own .chezmoi.os (the T3 script's worktrees directory depends on it)
     text = chezmoi(source(), data, "execute-template", "--override-data", json.dumps({"chezmoi": {"os": os_name}}), stdin=(ROOT / path).read_text(), home=home)
     # These tests are about the hub and the names. The "Auto-compact after" values and the "Compact idle threads" mode the T3 script also sets
     # are tests/t3-hub's; blank them here (an empty value adds nothing) so the fixture comparisons stay about the hub.
     if path != T3:
+        if os.environ.get("CI_OLD_SUITE") != "1":
+            _RENDER_CACHE[key] = text
         return text
     # The four seat-* instances are tests/t3-hub's too: take them out of WANT and OWNED.
     def drop_seats(m):
@@ -140,7 +148,10 @@ def render(path, case, home=None):
     text = re.sub(r"(?m)^AUTO_COMPACT_WINDOWS=.*$", "AUTO_COMPACT_WINDOWS='{}'", text)
     text = re.sub(r"(?m)^ENV_VARS=.*$", "ENV_VARS='{}'", text)  # the CLAUDE_CODE_FIZZY_GROVE environment entry is tests/t3-hub's too
     text = text.replace("\n  | .workflowsEnabled = true", "")  # the personal merge's workflows switch is tests/t3-hub's too
-    return re.sub(r"(?m)^IDLE_COMPACTION=.*$", "IDLE_COMPACTION=''", text)
+    out = re.sub(r"(?m)^IDLE_COMPACTION=.*$", "IDLE_COMPACTION=''", text)
+    if os.environ.get("CI_OLD_SUITE") != "1":
+        _RENDER_CACHE[key] = out
+    return out
 
 
 def run(script, stdin, home=None, full=False):

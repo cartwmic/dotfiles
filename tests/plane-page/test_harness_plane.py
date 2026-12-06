@@ -34,8 +34,7 @@ FLEET = ROOT / "dot_claude/fleet"
 WORK_DATA = access.WORK_DATA
 
 
-@functools.cache
-def _render_cached(tmpl, profile, os_name, container):
+def _render(tmpl, profile, os_name, container, use_slice):
     text = Path(tmpl).read_text()
     data = {"profile": profile}
     if profile == "axon-work-computer":
@@ -45,7 +44,7 @@ def _render_cached(tmpl, profile, os_name, container):
     args = ["execute-template"]
     if os_name:
         args += ["--override-data", json.dumps({"chezmoi": {"os": os_name}})]
-    source = source_slice.source_for(text)
+    source = source_slice.source_for(text) if use_slice else source_tree.source()
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp) / "home"
         home.mkdir()
@@ -59,29 +58,16 @@ def _render_cached(tmpl, profile, os_name, container):
     return done.stdout
 
 
+@functools.cache
+def _render_cached(tmpl, profile, os_name, container):
+    return _render(tmpl, profile, os_name, container, use_slice=True)
+
+
 def render(tmpl, profile, *, os_name=None, container=False):
     """execute-template of `tmpl` (a repo path) for `profile`, optionally on another OS and in container mode."""
     if os.environ.get("CI_OLD_SUITE") != "1":
         return _render_cached(str(tmpl), profile, os_name, container)
-    data = {"profile": profile}
-    if profile == "axon-work-computer":
-        data.update(WORK_DATA)
-    if container:
-        data["container"] = {"enabled": True}
-    args = ["execute-template"]
-    if os_name:
-        args += ["--override-data", json.dumps({"chezmoi": {"os": os_name}})]
-    with tempfile.TemporaryDirectory() as tmp:
-        home = Path(tmp) / "home"
-        home.mkdir()
-        cfg = Path(tmp) / "chezmoi.yaml"
-        cfg.write_text(json.dumps({"data": data}))  # JSON is YAML
-        done = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml",
-                               "--destination", str(home), *args], input=Path(tmpl).read_text(), capture_output=True, text=True,
-                              env=source_tree.chezmoi_env(home), timeout=120)
-    if done.returncode:
-        raise AssertionError("chezmoi execute-template %s (%s) failed: %s" % (tmpl, profile, done.stderr))
-    return done.stdout
+    return _render(tmpl, profile, os_name, container, use_slice=False)
 
 
 def server_keys(tmpl, profile, **kw):

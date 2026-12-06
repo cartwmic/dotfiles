@@ -12,6 +12,7 @@ import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
+import source_slice  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 CHEZMOI = shutil.which("chezmoi")
@@ -24,11 +25,13 @@ def ssh_hosts(address):
 
 def probes(chezmoi_os, address="127.0.0.1"):
     data = {"profile": "personal", "chezmoi": {"os": chezmoi_os, "homeDir": "/h"}, "sshHosts": ssh_hosts(address)}
+    text = (ROOT / "private_dot_ssh/modify_config.tmpl").read_text()
+    source = ROOT if os.environ.get("CI_OLD_SUITE") == "1" else source_slice.source_for(text)
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "c.yaml"
         cfg.write_text("{}\n")
-        script = subprocess.run([CHEZMOI, "--source", str(ROOT), "--config", str(cfg), "execute-template", "--override-data", json.dumps(data)],
-                                input=(ROOT / "private_dot_ssh/modify_config.tmpl").read_text(), text=True, capture_output=True, timeout=60, check=True).stdout
+        script = subprocess.run([CHEZMOI, "--source", str(source), "--config", str(cfg), "execute-template", "--override-data", json.dumps(data)],
+                                input=text, text=True, capture_output=True, timeout=60, check=True).stdout
         out = subprocess.run(["sh", "-c", script], input="", text=True, capture_output=True, timeout=30, check=True).stdout
     return out, re.findall(r'^Match host \S+ exec "(.*)"$', out, re.M)
 
@@ -72,11 +75,13 @@ FOREIGN = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIfake pi-agent@mac\n"
 
 def authorized_keys(chezmoi_os, existing, profile="personal"):
     data = {"profile": profile, "chezmoi": {"os": chezmoi_os, "homeDir": "/h"}}
+    text = (ROOT / "private_dot_ssh/modify_private_authorized_keys.tmpl").read_text()
+    source = ROOT if os.environ.get("CI_OLD_SUITE") == "1" else source_slice.source_for(text)
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "c.yaml"
         cfg.write_text("{}\n")
-        script = subprocess.run([CHEZMOI, "--source", str(ROOT), "--config", str(cfg), "execute-template", "--override-data", json.dumps(data)],
-                                input=(ROOT / "private_dot_ssh/modify_private_authorized_keys.tmpl").read_text(), text=True, capture_output=True, timeout=60, check=True).stdout
+        script = subprocess.run([CHEZMOI, "--source", str(source), "--config", str(cfg), "execute-template", "--override-data", json.dumps(data)],
+                                input=text, text=True, capture_output=True, timeout=60, check=True).stdout
         return subprocess.run(["sh", "-c", script], input=existing, text=True, capture_output=True, timeout=30, check=True).stdout
 
 

@@ -150,11 +150,24 @@ class SettingTest(unittest.TestCase):
 
     def test_a_bad_value_fails_every_render(self):
         # Fail closed: a typo stops the apply (the plist, the load script and .chezmoiignore all include the setting).
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            for data in BAD:
+                for path in (PLIST, LOADER, IGNORE):
+                    r, _ = render(path, data=data, check=False)
+                    self.assertNotEqual(r.returncode, 0, (path.name, data))
+                    self.assertIn("agentEvents", r.stderr, (path.name, data))
+            return
+        # Every consumer includes agent_events_config: verify all three fail closed on a bad value and include the shared template,
+        # then check all 38 bad values directly against CONFIG (avoiding 37 redundant full-.chezmoiignore parses).
+        for path in (PLIST, LOADER, IGNORE):
+            self.assertIn('includeTemplate "agent_events_config"', path.read_text(), path.name)
+            r, _ = render(path, data=BAD[0], check=False)
+            self.assertNotEqual(r.returncode, 0, (path.name, BAD[0]))
+            self.assertIn("agentEvents", r.stderr, (path.name, BAD[0]))
         for data in BAD:
-            for path in (PLIST, LOADER, IGNORE):
-                r, _ = render(path, data=data, check=False)
-                self.assertNotEqual(r.returncode, 0, (path.name, data))
-                self.assertIn("agentEvents", r.stderr, (path.name, data))
+            r, _ = render(CONFIG, data=data, check=False)
+            self.assertNotEqual(r.returncode, 0, (CONFIG.name, data))
+            self.assertIn("agentEvents", r.stderr, (CONFIG.name, data))
 
     def test_enabled_without_a_machine_fails_where_there_is_no_default(self):
         for path in (PLIST, LOADER, IGNORE):

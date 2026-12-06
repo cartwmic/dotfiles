@@ -24,6 +24,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_coverage  # noqa: E402,F401  (puts tests/support on the path)
 import hooks_render  # noqa: E402
+import source_slice  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 PERSONAL = "personal"
@@ -264,12 +265,7 @@ def load_script(name, path):
 def render(template, profile, home, extra_data="", env=None):
     """One template through real chezmoi with a throwaway config (the user's own config and its hooks are never read) and HOME set to `home`."""
     text = (REPO / template).read_text()
-    if os.environ.get("CI_OLD_SUITE") == "1":
-        source = REPO
-    else:
-        sys.path.insert(0, str(REPO / "tests/support"))
-        import source_slice
-        source = source_slice.source_for(text)
+    source = REPO if os.environ.get("CI_OLD_SUITE") == "1" else source_slice.source_for(text)
     with tempfile.TemporaryDirectory(prefix="personal-render-") as tmp:
         config = Path(tmp) / "chezmoi.yaml"
         config.write_text("data:\n  profile: %s\n%s" % (profile, "".join("  " + line + "\n" for line in extra_data.splitlines())))

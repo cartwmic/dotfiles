@@ -85,10 +85,17 @@ class UnitTest(unittest.TestCase):
         self.assertNotIn("otel-collector", SERVICE.read_text().split("\n", 1)[1].replace("{{", ""), "no endpoint hard-coded in the unit")
 
     def test_a_bad_value_fails_the_render_of_the_unit_and_the_loader(self):
-        for data in BAD:
-            for path in (SERVICE, LOADER):
-                r, _ = render(path, data=data, check=False)
-                self.assertNotEqual(r.returncode, 0, (path.name, data))
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            for data in BAD:
+                for path in (SERVICE, LOADER):
+                    r, _ = render(path, data=data, check=False)
+                    self.assertNotEqual(r.returncode, 0, (path.name, data))
+            return
+        # Both templates include agent_events_config (all 38 BAD values are checked directly against CONFIG in test_config.py).
+        for path in (SERVICE, LOADER):
+            self.assertIn('includeTemplate "agent_events_config"', path.read_text(), path.name)
+            r, _ = render(path, data=BAD[0], check=False)
+            self.assertNotEqual(r.returncode, 0, (path.name, BAD[0]))
 
     def test_the_timer_ticks_every_two_minutes_from_load(self):
         p = parse(TIMER.read_text())

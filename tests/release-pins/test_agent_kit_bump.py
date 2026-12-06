@@ -185,6 +185,7 @@ class AgentKitBumpTests(unittest.TestCase):
             return d
         if AgentKitBumpTests._root is None or AgentKitBumpTests._root[0] != os.getpid():   # a forked child makes its own
             root = Path(tempfile.mkdtemp(prefix="agent-kit-bump-worlds-"))
+            self.__class__.addClassCleanup(shutil.rmtree, root, True)
             atexit.register(shutil.rmtree, root, True)
             AgentKitBumpTests._root, AgentKitBumpTests._worlds = (os.getpid(), root), {}
         d = AgentKitBumpTests._root[1] / "t"

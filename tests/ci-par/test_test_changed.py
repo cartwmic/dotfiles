@@ -11,6 +11,8 @@ import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
+import gitcopy  # noqa: E402
+import inproc  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 PASS = "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n"
@@ -86,12 +88,17 @@ class TestChanged(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(dir=self.tmp.name))
         shutil.rmtree(self.root)
-        shutil.copytree(self.template, self.root, symlinks=True)
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            shutil.copytree(self.template, self.root, symlinks=True)
+        else:
+            gitcopy.copytree(self.template, self.root)
         self.state = Path(tempfile.mkdtemp(dir=self.tmp.name))
 
     def run_it(self, *args):
         env = {**os.environ, "XDG_STATE_HOME": str(self.state)}
-        return subprocess.run([sys.executable, "scripts/test-changed", *args], cwd=self.root, capture_output=True, text=True, timeout=120, env=env)
+        if os.environ.get("CI_OLD_SUITE") == "1" or "--list" not in args:
+            return subprocess.run([sys.executable, "scripts/test-changed", *args], cwd=self.root, capture_output=True, text=True, timeout=120, env=env)
+        return inproc.run(self.root / "scripts/test-changed", *args, cwd=self.root, env=env, command="test-changed", timeout=120, isolated=False)
 
     def log(self):
         path = self.state / "test-changed/runs.jsonl"

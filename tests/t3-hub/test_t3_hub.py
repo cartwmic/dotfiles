@@ -381,16 +381,42 @@ class ApplyPathTest(unittest.TestCase):
             env.close()
 
 
+_MANAGED_CACHE = {}  # (profile, os_name) -> list of managed paths from chezmoi managed
+
+
+def cached_managed(profile, os_name=None):
+    """`chezmoi managed` for `(profile, os_name)` on an empty home, cached per process unless CI_OLD_SUITE=1."""
+    key = (profile, os_name)
+    if os.environ.get("CI_OLD_SUITE") != "1" and key in _MANAGED_CACHE:
+        return list(_MANAGED_CACHE[key])
+    env = Env(profile=profile, codex_active=False)
+    try:
+        args = ("managed", "--override-data", json.dumps({"chezmoi": {"os": os_name}})) if os_name else ("managed",)
+        out = env.chezmoi(*args).split()
+    finally:
+        env.close()
+    if os.environ.get("CI_OLD_SUITE") != "1":
+        _MANAGED_CACHE[key] = out
+    return list(out)
+
+
 class CodexBlockTest(unittest.TestCase):
     SRC = "dot_codex/modify_private_config.toml.tmpl"
     BLOCK = 'a = 1\n\n# chezmoi:cliproxy-hub:begin\n[model_providers.cliproxy]\nname = "stale"\n# chezmoi:cliproxy-hub:end\n'
+    _rendered = {}
 
     def render(self, profile, enabled=True):
+        key = (profile, enabled)
+        if os.environ.get("CI_OLD_SUITE") != "1" and key in self._rendered:
+            return self._rendered[key]
         env = Env(profile, enabled=enabled)
         try:
-            return env.render(self.SRC)
+            out = env.render(self.SRC)
         finally:
             env.close()
+        if os.environ.get("CI_OLD_SUITE") != "1":
+            self._rendered[key] = out
+        return out
 
     @on_mac
     def test_personal_adds_block_once_and_keeps_the_rest(self):
@@ -421,11 +447,7 @@ class CodexBlockTest(unittest.TestCase):
 
 class ProfileGateTest(unittest.TestCase):
     def hub_paths(self, profile):
-        env = Env(profile)
-        try:
-            managed = set(env.chezmoi("managed").split())
-        finally:
-            env.close()
+        managed = set(cached_managed(profile))
         # .t3/workflows (personal only) is tests/t3-workflows' to check, not the hub's
         return {p for p in managed if (p == ".t3" or p.startswith(".t3/") or p == CLAUDE_FILE) and not (p == ".t3/workflows" or p.startswith(".t3/workflows/"))}
 
@@ -521,21 +543,13 @@ class LinuxSettingsTest(unittest.TestCase):
     def test_the_work_profile_keeps_the_settings_file_but_not_the_wrapper(self):
         """Work manages the T3 settings file (the restricted work mode, WorkModeTest) on either OS, and still no wrapper."""
         for os_name in ("linux", "darwin"):
-            env = Env(profile="axon-work-computer", codex_active=False)
-            try:
-                managed = env.chezmoi("managed", "--override-data", json.dumps({"chezmoi": {"os": os_name}})).split()
-            finally:
-                env.close()
+            managed = cached_managed("axon-work-computer", os_name)
             self.assertEqual([m for m in managed if m.endswith("pi_lead.sh")], [], os_name)
             self.assertEqual([m for m in managed if m.startswith(".t3")], [".t3", ".t3/userdata", ".t3/userdata/settings.json"], os_name)
 
     def test_personal_linux_manages_the_wrapper_and_the_mac_does_not(self):
         for os_name, expect in (("linux", True), ("darwin", False)):
-            env = Env(codex_active=False)
-            try:
-                managed = env.chezmoi("managed", "--override-data", json.dumps({"chezmoi": {"os": os_name}})).split()
-            finally:
-                env.close()
+            managed = cached_managed("personal", os_name)
             self.assertEqual(".local/user_scripts/pi_lead.sh" in managed, expect, os_name)
 
     def usage_input(self, ids):
@@ -1250,11 +1264,7 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         """Work manages .t3 (the settings file) but not the hub's Claude settings file; personal macOS manages both (the hub's
         Claude settings file is gated to macOS, so personal Linux manages only .t3); termux neither."""
         for profile, expect_t3, expect_claude in (("axon-work-computer", True, False), ("personal", True, DARWIN), ("termux", False, False)):
-            env = Env(profile=profile, codex_active=False)
-            try:
-                managed = set(env.chezmoi("managed").split())
-            finally:
-                env.close()
+            managed = set(cached_managed(profile))
             t3 = {m for m in managed if m == ".t3" or m.startswith(".t3/")}
             self.assertEqual(bool(t3), expect_t3, profile)
             self.assertEqual((CLAUDE_FILE in managed), expect_claude, profile)
