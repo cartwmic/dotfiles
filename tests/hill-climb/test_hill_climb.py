@@ -21,6 +21,8 @@ from unittest import mock
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+import gitcopy  # noqa: E402
+import old_suite  # noqa: E402
 from old_suite import pruned  # noqa: E402
 
 
@@ -39,24 +41,57 @@ def git(*args):
 
 
 class ClimbTest(unittest.TestCase):
+    _seed_tmp = None
+    _seed_repo = None
+
+    @classmethod
+    def setUpClass(cls):
+        if not old_suite.OLD:
+            cls._seed_tmp = tempfile.TemporaryDirectory()
+            cls._seed_repo = Path(cls._seed_tmp.name) / "repo"
+            cls._seed_repo.mkdir()
+            prev = Path.cwd()
+            os.chdir(cls._seed_repo)
+            try:
+                git("init", "-q", "-b", "main")
+                git("config", "user.email", "test@example.com")
+                git("config", "user.name", "Test")
+                Path("value.txt").write_text("3\n")
+                Path("check.sh").write_text("echo noise 99\ncat value.txt\n")
+                git("add", ".")
+                git("commit", "-q", "-m", "start")
+            finally:
+                os.chdir(prev)
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._seed_tmp is not None:
+            cls._seed_tmp.cleanup()
+            cls._seed_tmp = cls._seed_repo = None
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.repo = Path(temporary.name) / "repo"
-        self.repo.mkdir()
         environment = mock.patch.dict(os.environ, {"HILL_CLIMB_HOME": temporary.name})
         environment.start()
         self.addCleanup(environment.stop)
         previous = Path.cwd()
-        os.chdir(self.repo)
-        self.addCleanup(os.chdir, previous)
-        git("init", "-q", "-b", "main")
-        git("config", "user.email", "test@example.com")
-        git("config", "user.name", "Test")
-        Path("value.txt").write_text("3\n")
-        Path("check.sh").write_text("echo noise 99\ncat value.txt\n")
-        git("add", ".")
-        git("commit", "-q", "-m", "start")
+        if self._seed_repo is not None:
+            gitcopy.copytree(self._seed_repo, self.repo)
+            os.chdir(self.repo)
+            self.addCleanup(os.chdir, previous)
+        else:
+            self.repo.mkdir()
+            os.chdir(self.repo)
+            self.addCleanup(os.chdir, previous)
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            Path("value.txt").write_text("3\n")
+            Path("check.sh").write_text("echo noise 99\ncat value.txt\n")
+            git("add", ".")
+            git("commit", "-q", "-m", "start")
 
     def run_climb(self, *args):
         out, err = io.StringIO(), io.StringIO()

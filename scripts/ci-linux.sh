@@ -252,28 +252,28 @@ lint_pid=$!
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
 python3 scripts/ci-par.py \
   --split 16 tests/pi-mcp-lazy \
-  --shards 10 tests/kgate --hold-file "$kgate_timing" \
+  --shards 3 tests/kgate --hold-file "$kgate_timing" \
   --per-test tests/heavy-gate \
-  --split 4 dot_local/share/agent-alert/tests:test_doorbell.py \
-  --split 4 tests/kgate-split \
-  --split 4 tests/ci-main-status-gitea \
-  --split 4 tests/ci-install-tool \
-  --split 4 tests/ci-main-status-threads \
-  --split 4 tests/chromium-wrapper \
   --split 4 tests/qmd \
-  --split 4 tests/agent-browser \
-  --split 4 tests/run-and-wake \
-  --split 4 tests/session-keepalive \
-  --split 4 tests/pi-op-shim \
-  --split 4 tests/op-token \
-  --split 4 tests/instances \
-  --split 4 tests/agent-desktop \
-  --split 4 tests/rustdesk \
-  --split 4 tests/release-skills \
-  --split 4 tests/t3-workflows \
-  --split 4 tests/comment-sync \
-  --split 4 tests/cursor \
-  --split 4 tests/dotfiles-apply \
+  --split 2 tests/agent-desktop \
+  tests/release-skills \
+  tests/agent-browser \
+  tests/run-and-wake \
+  tests/t3-workflows \
+  tests/session-keepalive \
+  tests/comment-sync \
+  tests/kgate-split \
+  dot_local/share/agent-alert/tests:test_doorbell.py \
+  tests/dotfiles-apply \
+  tests/cursor \
+  tests/pi-op-shim \
+  tests/rustdesk \
+  tests/instances \
+  tests/op-token \
+  tests/chromium-wrapper \
+  tests/ci-main-status-gitea \
+  tests/ci-install-tool \
+  tests/ci-main-status-threads \
   'dot_local/share/session-recap:test_*.py' \
   tests/leak-guard \
   tests/t3-hub \
