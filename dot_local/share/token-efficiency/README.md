@@ -5,7 +5,8 @@ Measures what the Claude Code agent fleet costs at list price, from the session 
 ```sh
 session-cost                         # list-price $/day per seat: last 7 days next to the 7 days before
 session-cost --days 3                # windows of 3 days
-session-cost --refresh               # run collect.py first (about 10 seconds), so the last hour is in
+session-cost --refresh               # run collect.py first, so the last hour is in
+session-cost --refresh --workers 8   # the scan uses 4 worker processes; N raises or lowers that
 session-cost --since ISO --until ISO # one window, e.g. the published baseline below
 session-cost workstreams --since 2026-11-21   # list-price spend per coordinator workstream (below)
 ```
@@ -26,7 +27,7 @@ How a request gets its workstream: its transcript file belongs to a Claude sessi
 ## What runs when
 
 - `session-cost.timer` (systemd user timer, daily at midnight PST = 08:00 UTC, `Persistent`) runs `session-cost.service`: `collect.py`, then `session_cost.py --snapshot`.
-- `collect.py` reads the logs (read-only) and rebuilds `~/.local/state/token-efficiency/usage.sqlite` (numbers only).
+- `collect.py` reads the logs (read-only) and rebuilds `~/.local/state/token-efficiency/usage.sqlite` (numbers only). It scans with 4 worker processes: the scan waits on the disk, so a pool as wide as the host slows everything else down. `--workers N` changes that (`collect.py`, `rereads.py` and `session_cost.py --refresh` all take it; below 1 is refused). Each run adds one JSON line to `log.jsonl` in the same folder (run id, workers, outcome, seconds, files, requests).
 - `session_cost.py --snapshot` writes `~/.local/share/token-efficiency-snapshots/YYYY-MM-DD.json` (PST day). Snapshots are never deleted or rewritten except a rerun on the same day, which replaces that day's file. Each holds the two windows per seat and a per-day, per-seat table, so two dates compare with `jq` even after Claude Code prunes old logs.
 - On the agent host pod there is no systemd user manager, so the timer and units are left out (`docs/container-mode.md`); the command and code folder are installed there.
 - The unit logs to the journal: `journalctl --user -u session-cost`. Run it now: `systemctl --user start session-cost.service`.

@@ -5,7 +5,10 @@ Reads ~/.claude/projects/**/*.jsonl (read-only) and writes numbers only
 (plus a 200-char prefix of each session's first prompt, used to name the seat)
 to OUT/usage.sqlite. No transcript content is copied.
 
-Usage: collect.py [OUT_DIR]   (default: ~/.local/state/token-efficiency)
+Usage: collect.py [OUT_DIR] [--workers N]   (OUT_DIR default: ~/.local/state/token-efficiency)
+
+The scan runs in 4 worker processes unless --workers says otherwise. It waits on the disk, so a pool as
+wide as the host slows everything else down. Each run adds one JSON line to OUT_DIR/log.jsonl.
 
 Counting rules (see README.md):
 - One API request = one assistant message id. Streaming writes several records
@@ -15,19 +18,49 @@ Counting rules (see README.md):
 - Token kinds are kept apart: fresh input, cache write (1h, 5m), cache read,
   output. Nothing is summed across kinds here.
 """
+import argparse
 import glob
 import json
 import os
 import re
 import sqlite3
 import sys
+import time
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from multiprocessing import Pool
 
 ROOT = os.path.expanduser('~/.claude/projects')
 # Where usage.sqlite lives. The source folder is managed by chezmoi, so the database is kept outside it.
 STATE_DIR = os.path.expanduser('~/.local/state/token-efficiency')
+DEFAULT_WORKERS = 4
 SEAT_RE = re.compile(r'Seat:\s*\**\s*([A-Za-z][A-Za-z -]{1,24}?)\s*[\.\(\n,;:]')
+
+
+def worker_count(value=None):
+    if value is None:
+        return DEFAULT_WORKERS
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError('must be a whole number of 1 or more, got %r' % (value,))
+    if count < 1:
+        raise argparse.ArgumentTypeError('must be 1 or more, got %d' % count)
+    return count
+
+
+def add_workers_argument(ap):
+    ap.add_argument('--workers', type=worker_count, default=None, metavar='N',
+                    help='scanner processes (default %d; the scan waits on the disk, so a wide pool slows the whole host)' % DEFAULT_WORKERS)
+
+
+def log_action(state_dir, record):
+    """One JSON line per run in state_dir/log.jsonl: what ran, how it ended. A failure to write it is ignored."""
+    try:
+        with open(os.path.join(state_dir, 'log.jsonl'), 'a') as fh:
+            fh.write(json.dumps(record) + '\n')
+    except OSError:
+        pass
 
 
 def text_of(content):
@@ -307,15 +340,29 @@ def scan(path):
 CHUNK = 4   # files handed to a worker at a time
 
 
-def pool_size(n_files):
-    """Workers for scanning n_files: one fewer than the CPUs (at least 2) as before, but never more than there are chunks of files to hand out.
-    Each worker is a new interpreter that imports this module, so a worker that never gets a chunk is only start-up cost (on a 40-CPU machine,
-    39 of them for 5 files, which make two chunks)."""
-    return max(1, min(max(2, (os.cpu_count() or 4) - 1), -(-n_files // CHUNK)))
+def pool_size(n_files, workers=None):
+    """Workers for scanning n_files: the requested count (DEFAULT_WORKERS unless given), but never more than there are chunks of files to hand out.
+    Each worker is a new interpreter that imports this module, so a worker that never gets a chunk is only start-up cost."""
+    return max(1, min(worker_count(workers), -(-n_files // CHUNK)))
 
 
-def main(out_dir=None):
-    out_dir = out_dir or (sys.argv[1] if len(sys.argv) > 1 else STATE_DIR)
+def main(out_dir=None, workers=None):
+    out_dir = out_dir or STATE_DIR
+    record = dict(ts=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), run=os.urandom(6).hex(), action='collect',
+                  workers=worker_count(workers), outcome='failed')
+    started = time.time()
+    try:
+        record.update(build(out_dir, workers))
+        record['outcome'] = 'ok'
+    except BaseException as e:
+        record['error'] = '%s: %s' % (type(e).__name__, e)
+        raise
+    finally:
+        record['seconds'] = round(time.time() - started, 1)
+        log_action(out_dir, record)
+
+
+def build(out_dir, workers):
     os.makedirs(out_dir, exist_ok=True)
     db_path = os.path.join(out_dir, 'usage.sqlite')
     final_path = db_path
@@ -342,7 +389,8 @@ def main(out_dir=None):
     files = sorted(glob.glob(os.path.join(ROOT, '**', '*.jsonl'), recursive=True))
     seen = {}
     pending = []
-    with Pool(pool_size(len(files))) as pool:
+    size = pool_size(len(files), workers)
+    with Pool(size) as pool:
         for r in pool.imap_unordered(scan, files, chunksize=CHUNK):
             if not r:
                 continue
@@ -408,7 +456,16 @@ def main(out_dir=None):
     db.close()
     os.replace(db_path, final_path)
     print('wrote', final_path)
+    return dict(workers=size, files=len(pending), requests=n[0])
+
+
+def cli(argv=None):
+    ap = argparse.ArgumentParser(description='Collect token usage from Claude Code transcripts into usage.sqlite.')
+    ap.add_argument('out_dir', nargs='?', default=None, help='where usage.sqlite goes (default %s)' % STATE_DIR)
+    add_workers_argument(ap)
+    a = ap.parse_args(argv)
+    main(a.out_dir, a.workers)
 
 
 if __name__ == '__main__':
-    main()
+    cli()
