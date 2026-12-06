@@ -18,10 +18,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
+import gitcopy  # noqa: E402
 import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process as `python script` (tests/support/inproc.py)
-import sys as _sys
-from pathlib import Path as _Path
-_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+import old_suite  # noqa: E402
 from old_suite import pruned  # noqa: E402
 SCRIPT = ROOT / "dot_local/share/agent-harness/bin/executable_disposition-check"
 
@@ -66,10 +65,44 @@ class Scratch(unittest.TestCase):
 
 
 class DispositionCheck(Scratch):
+    _seed_tmp = None
+    _seed_repo = None
+    _seed_shas = None
+
+    @classmethod
+    def setUpClass(cls):
+        if old_suite.OLD:
+            return
+        cls._seed_tmp = tempfile.mkdtemp(prefix="disp-check-seed-")
+        cls.addClassCleanup(shutil.rmtree, cls._seed_tmp, True)
+        repo = Path(cls._seed_tmp) / "repo"
+        repo.mkdir()
+        def g(*args):
+            return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=30, check=True)
+        g("init", "-q", ".")
+        g("config", "user.email", "test@example.invalid")
+        g("config", "user.name", "test")
+        (repo / "f").write_text("root\n")
+        g("add", "f")
+        g("commit", "-qm", "root")
+        root_sha = g("rev-parse", "HEAD").stdout.strip()
+        (repo / "f").write_text("base\n")
+        g("commit", "-qam", "base")
+        base_sha = g("rev-parse", "HEAD").stdout.strip()
+        (repo / "f").write_text("head\n")
+        g("commit", "-qam", "fix")
+        head_sha = g("rev-parse", "HEAD").stdout.strip()
+        cls._seed_repo = repo
+        cls._seed_shas = (root_sha, base_sha, head_sha)
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.runlog = str(Path(self.tmp) / "run-log" / "log.jsonl")
         self.repo = Path(self.tmp) / "repo"
+        if self._seed_repo is not None:
+            gitcopy.copytree(self._seed_repo, self.repo)
+            self.root, self.base, self.head = self._seed_shas
+            return
         self.repo.mkdir()
         self.git("init", "-q", ".")
         self.git("config", "user.email", "test@example.invalid")
@@ -512,34 +545,75 @@ class Sweep(Scratch):
 
     OLD = "tool --legacy-run tests/x"
     NEW = "tool tests/x/test_a.py"
+    _seed_tmp = None
+    _seed_repo = None
+    _seed_shas = None
+
+    @classmethod
+    def setUpClass(cls):
+        if old_suite.OLD:
+            return
+        cls._seed_tmp = tempfile.mkdtemp(prefix="disp-sweep-seed-")
+        cls.addClassCleanup(shutil.rmtree, cls._seed_tmp, True)
+        repo = Path(cls._seed_tmp) / "repo"
+        (repo / "docs").mkdir(parents=True)
+        (repo / "tests/x").mkdir(parents=True)
+        def g(*args):
+            return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=30, check=True)
+        g("init", "-q", ".")
+        g("config", "user.email", "test@example.invalid")
+        g("config", "user.name", "test")
+        (repo / "docs/a.md").write_text("run: %s\n" % cls.OLD)
+        (repo / "tests/x/test_a.py").write_text('"""Run: %s"""\n' % cls.OLD)
+        (repo / "tests/x/guard.py").write_text('REFUSED = "%s"\n' % cls.OLD)
+        g("add", "-A")
+        g("commit", "-qm", "base")
+        base_sha = g("rev-parse", "HEAD").stdout.strip()
+        (repo / "docs/a.md").write_text("run: %s\n" % cls.NEW)
+        g("commit", "-qam", "fix the named doc")
+        partial_sha = g("rev-parse", "HEAD").stdout.strip()
+        (repo / "tests/x/test_a.py").write_text('"""Run: %s"""\n' % cls.NEW)
+        g("commit", "-qam", "fix the rest of the class")
+        head_sha = g("rev-parse", "HEAD").stdout.strip()
+        g("checkout", "-q", "-b", "touching", base_sha)
+        (repo / "tests/x/test_a.py").write_text('"""Run: %s"""\n# edited, the old form stays\n' % cls.OLD)
+        g("commit", "-qam", "edit the file but leave the old form in it")
+        touching_sha = g("rev-parse", "HEAD").stdout.strip()
+        g("checkout", "-q", "--detach", head_sha)
+        cls._seed_repo = repo
+        cls._seed_shas = (base_sha, partial_sha, head_sha, touching_sha)
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.runlog = str(Path(self.tmp) / "run-log" / "log.jsonl")
         self.repo = Path(self.tmp) / "repo"
-        (self.repo / "docs").mkdir(parents=True)
-        (self.repo / "tests/x").mkdir(parents=True)
-        self.git("init", "-q", ".")
-        self.git("config", "user.email", "test@example.invalid")
-        self.git("config", "user.name", "test")
-        (self.repo / "docs/a.md").write_text("run: %s\n" % self.OLD)
-        (self.repo / "tests/x/test_a.py").write_text('"""Run: %s"""\n' % self.OLD)
-        (self.repo / "tests/x/guard.py").write_text('REFUSED = "%s"\n' % self.OLD)
-        self.git("add", "-A")
-        self.git("commit", "-qm", "base")
-        self.base = self.git("rev-parse", "HEAD").stdout.strip()
-        # the fix covers the file the finding named, not the class
-        (self.repo / "docs/a.md").write_text("run: %s\n" % self.NEW)
-        self.git("commit", "-qam", "fix the named doc")
-        self.partial = self.git("rev-parse", "HEAD").stdout.strip()
-        (self.repo / "tests/x/test_a.py").write_text('"""Run: %s"""\n' % self.NEW)
-        self.git("commit", "-qam", "fix the rest of the class")
-        self.head = self.git("rev-parse", "HEAD").stdout.strip()
-        self.git("checkout", "-q", "-b", "touching", self.base)
-        (self.repo / "tests/x/test_a.py").write_text('"""Run: %s"""\n# edited, the old form stays\n' % self.OLD)
-        self.git("commit", "-qam", "edit the file but leave the old form in it")
-        self.touching = self.git("rev-parse", "HEAD").stdout.strip()
-        self.git("checkout", "-q", "--detach", self.head)
+        if self._seed_repo is not None:
+            gitcopy.copytree(self._seed_repo, self.repo)
+            self.base, self.partial, self.head, self.touching = self._seed_shas
+        else:
+            (self.repo / "docs").mkdir(parents=True)
+            (self.repo / "tests/x").mkdir(parents=True)
+            self.git("init", "-q", ".")
+            self.git("config", "user.email", "test@example.invalid")
+            self.git("config", "user.name", "test")
+            (self.repo / "docs/a.md").write_text("run: %s\n" % self.OLD)
+            (self.repo / "tests/x/test_a.py").write_text('"""Run: %s"""\n' % self.OLD)
+            (self.repo / "tests/x/guard.py").write_text('REFUSED = "%s"\n' % self.OLD)
+            self.git("add", "-A")
+            self.git("commit", "-qm", "base")
+            self.base = self.git("rev-parse", "HEAD").stdout.strip()
+            # the fix covers the file the finding named, not the class
+            (self.repo / "docs/a.md").write_text("run: %s\n" % self.NEW)
+            self.git("commit", "-qam", "fix the named doc")
+            self.partial = self.git("rev-parse", "HEAD").stdout.strip()
+            (self.repo / "tests/x/test_a.py").write_text('"""Run: %s"""\n' % self.NEW)
+            self.git("commit", "-qam", "fix the rest of the class")
+            self.head = self.git("rev-parse", "HEAD").stdout.strip()
+            self.git("checkout", "-q", "-b", "touching", self.base)
+            (self.repo / "tests/x/test_a.py").write_text('"""Run: %s"""\n# edited, the old form stays\n' % self.OLD)
+            self.git("commit", "-qam", "edit the file but leave the old form in it")
+            self.touching = self.git("rev-parse", "HEAD").stdout.strip()
+            self.git("checkout", "-q", "--detach", self.head)
         self.item = Path(self.tmp) / "item#1"
         (self.item / "round-1").mkdir(parents=True)
 
@@ -781,33 +855,74 @@ class SweepOfPullRequest(Scratch):
     """A fix recorded with an artifact and no sha is swept at the pull request's head, not at what the driver has checked out."""
 
     OLD = "tool --legacy-run tests/x"
+    _seed_tmp = None
+    _seed_pr_head = None
+
+    @classmethod
+    def setUpClass(cls):
+        if old_suite.OLD:
+            return
+        cls._seed_tmp = tempfile.mkdtemp(prefix="disp-pr-seed-")
+        cls.addClassCleanup(shutil.rmtree, cls._seed_tmp, True)
+        remote = Path(cls._seed_tmp) / "owner" / "sweeprepo.git"
+        remote.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        repo = Path(cls._seed_tmp) / "checkout"
+        repo.mkdir()
+        def g(*args):
+            return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=30, check=True)
+        g("init", "-q", "-b", "main", ".")
+        g("config", "user.email", "test@example.invalid")
+        g("config", "user.name", "test")
+        g("remote", "add", "origin", str(remote))
+        (repo / "a.md").write_text("run: %s\n" % cls.OLD)
+        (repo / "other.md").write_text("an old doc: %s\n" % cls.OLD)
+        g("add", "-A")
+        g("commit", "-qm", "main still holds the old form")
+        g("push", "-q", "origin", "main")
+        g("checkout", "-q", "-b", "fix")
+        (repo / "a.md").write_text("fixed\n")
+        g("commit", "-qam", "the pull request fixes it")
+        cls._seed_pr_head = g("rev-parse", "HEAD").stdout.strip()
+        g("push", "-q", "origin", "HEAD:refs/pull/7/head")
+        g("checkout", "-q", "main")
+        g("update-ref", "-d", "refs/heads/fix")
+        g("reflog", "expire", "--expire=now", "--all")
+        g("gc", "-q", "--prune=now")
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.runlog = str(Path(self.tmp) / "run-log" / "log.jsonl")
-        remote = Path(self.tmp) / "owner" / "sweeprepo.git"
-        remote.mkdir(parents=True)
-        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
         self.repo = Path(self.tmp) / "checkout"
-        self.repo.mkdir()
-        self.git("init", "-q", "-b", "main", ".")
-        self.git("config", "user.email", "test@example.invalid")
-        self.git("config", "user.name", "test")
-        self.git("remote", "add", "origin", str(remote))
-        (self.repo / "a.md").write_text("run: %s\n" % self.OLD)
-        (self.repo / "other.md").write_text("an old doc: %s\n" % self.OLD)  # on main, and the pull request never touches it
-        self.git("add", "-A")
-        self.git("commit", "-qm", "main still holds the old form")
-        self.git("push", "-q", "origin", "main")
-        self.git("checkout", "-q", "-b", "fix")
-        (self.repo / "a.md").write_text("fixed\n")
-        self.git("commit", "-qam", "the pull request fixes it")
-        self.pr_head = self.git("rev-parse", "HEAD").stdout.strip()
-        self.git("push", "-q", "origin", "HEAD:refs/pull/7/head")
-        self.git("checkout", "-q", "main")  # the driver sits on main
-        self.git("update-ref", "-d", "refs/heads/fix")
-        self.git("reflog", "expire", "--expire=now", "--all")
-        self.git("gc", "-q", "--prune=now")  # the PR head is only on the remote
+        if self._seed_tmp is not None:
+            gitcopy.copytree(Path(self._seed_tmp) / "owner", Path(self.tmp) / "owner")
+            gitcopy.copytree(Path(self._seed_tmp) / "checkout", self.repo)
+            cfg = self.repo / ".git/config"
+            cfg.write_text(cfg.read_text().replace(self._seed_tmp, self.tmp))
+            self.pr_head = self._seed_pr_head
+        else:
+            remote = Path(self.tmp) / "owner" / "sweeprepo.git"
+            remote.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+            self.repo.mkdir()
+            self.git("init", "-q", "-b", "main", ".")
+            self.git("config", "user.email", "test@example.invalid")
+            self.git("config", "user.name", "test")
+            self.git("remote", "add", "origin", str(remote))
+            (self.repo / "a.md").write_text("run: %s\n" % self.OLD)
+            (self.repo / "other.md").write_text("an old doc: %s\n" % self.OLD)  # on main, and the pull request never touches it
+            self.git("add", "-A")
+            self.git("commit", "-qm", "main still holds the old form")
+            self.git("push", "-q", "origin", "main")
+            self.git("checkout", "-q", "-b", "fix")
+            (self.repo / "a.md").write_text("fixed\n")
+            self.git("commit", "-qam", "the pull request fixes it")
+            self.pr_head = self.git("rev-parse", "HEAD").stdout.strip()
+            self.git("push", "-q", "origin", "HEAD:refs/pull/7/head")
+            self.git("checkout", "-q", "main")  # the driver sits on main
+            self.git("update-ref", "-d", "refs/heads/fix")
+            self.git("reflog", "expire", "--expire=now", "--all")
+            self.git("gc", "-q", "--prune=now")  # the PR head is only on the remote
         self.item = Path(self.tmp) / "sweeprepo#7"
         (self.item / "round-1").mkdir(parents=True)
         sweep = {"pattern": "tool --legacy-run", "paths": ["*.md"]}
@@ -839,8 +954,8 @@ exec %s "$@"
             (item_dir / "round-1").mkdir(exist_ok=True)
             (item_dir / "round-1" / "findings.json").write_text((self.item / "round-1" / "findings.json").read_text())
         run_env = dict(os.environ, DISPOSITION_CHECK_LOG=self.runlog, PATH="%s:%s" % (self.bin, os.environ["PATH"]), **env)
-        return subprocess.run([sys.executable, str(SCRIPT), "--sweep-only", "--item-dir", str(item_dir), "--finding", "r1.old", "--repo", str(self.repo), *extra],
-                              capture_output=True, text=True, timeout=60, env=run_env)
+        return inproc.run(SCRIPT, "--sweep-only", "--item-dir", str(item_dir), "--finding", "r1.old", "--repo", str(self.repo), *extra,
+                          env=run_env, timeout=60, isolated=False)
 
     def test_a_driver_on_main_is_not_refused_for_main_the_pull_requests_head_is_swept(self):
         out = self.sweep_only()

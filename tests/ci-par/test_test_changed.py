@@ -296,9 +296,9 @@ class TestChanged(unittest.TestCase):
         self.assertEqual(suites["tests/heavy-gate"], "--per-test tests/heavy-gate")
         self.assertEqual(suites["dot_local/share/session-recap"], "dot_local/share/session-recap:test_*.py")
         self.assertEqual(apart["tests/kgate"], "tests that ci-linux.sh deals to shards")
-        self.assertEqual(suites["tests/qmd"], "--split 4 tests/qmd")
+        self.assertEqual(suites["tests/qmd"], "--split 2 tests/qmd")
         self.assertFalse([f for f in suites if f.startswith("-") or f.isdigit()], "a flag or its number read as a folder")
-        self.assertEqual(suites["tests/pi-mcp-lazy"], "--split 16 tests/pi-mcp-lazy")   # in the pool, with the others
+        self.assertEqual(suites["tests/pi-mcp-lazy"], "--split 4 tests/pi-mcp-lazy")   # in the pool, with the others
         self.assertEqual(apart["dot_pi/private_agent/extensions/axon-playbook"], "node or bun tests")
         self.assertEqual(apart["tests/pi-patches"], "node or bun tests")
         self.assertEqual(set(suites) & set(apart), set())

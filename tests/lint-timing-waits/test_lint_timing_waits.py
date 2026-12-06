@@ -80,6 +80,27 @@ for case in sorted(CASES.glob("*.fixture")):
     add_case(case)
 
 
+import atexit as _atexit
+import shutil as _shutil
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import gitcopy as _gitcopy  # noqa: E402
+import old_suite as _old_suite  # noqa: E402
+_EMPTY_GIT = None
+
+
+def _init_git(root):
+    global _EMPTY_GIT
+    if _old_suite.OLD:
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        return
+    if _EMPTY_GIT is None or not _EMPTY_GIT.exists():
+        seed = Path(tempfile.mkdtemp(prefix="ltw-git-seed-"))
+        _atexit.register(_shutil.rmtree, seed, True)
+        subprocess.run(["git", "init", "-q"], cwd=seed, check=True)
+        _EMPTY_GIT = seed
+    _gitcopy.copytree(_EMPTY_GIT, root, dirs_exist_ok=True)
+
+
 class Ratchet(unittest.TestCase):
     """--baseline: a file's count may not rise, and when it falls the entry must be lowered, so freed room cannot be used again."""
 
@@ -87,7 +108,7 @@ class Ratchet(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        _init_git(self.root)
         self.baseline = self.root / "waits.baseline"
         self.put("tests/a/test_a.py", "import time\n" + (SLEEP + "(1)\n") * 3)
         self.put("tests/b/test_b.py", SLEEPING)
@@ -181,7 +202,7 @@ class Repo(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        _init_git(self.root)
 
     def put(self, rel, text, mode=None):
         path = self.root / rel

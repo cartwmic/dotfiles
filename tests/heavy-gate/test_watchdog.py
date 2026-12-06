@@ -21,7 +21,9 @@ from test_heavy_gate import FAKES, QUIET, SCRIPT
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+import old_suite  # noqa: E402
 from old_suite import pruned  # noqa: E402
+import source_slice  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 DAEMON = Path(os.environ.get("HEAVY_GATE_WATCHDOG_SCRIPT") or REPO / "dot_local/bin/executable_heavy-gate-watchdog")
@@ -714,11 +716,13 @@ class Install(unittest.TestCase):
     LOAD = REPO / "run_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl"
 
     def render(self, path):
+        text = path.read_text()
+        src = REPO if old_suite.OLD else source_slice.source_for(text)
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "chezmoi.yaml"
             cfg.write_text("data:\n  profile: personal\n")
-            r = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
-                               input=path.read_text(), capture_output=True, text=True, timeout=60, env={**os.environ, "HOME": tmp})
+            r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
+                               input=text, capture_output=True, text=True, timeout=60, env={**os.environ, "HOME": tmp})
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 

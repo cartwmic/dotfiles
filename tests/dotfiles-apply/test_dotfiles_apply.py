@@ -17,6 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
+import gitcopy  # noqa: E402
 import inproc  # noqa: E402
 import old_suite  # noqa: E402
 
@@ -59,6 +60,8 @@ exec "$CHEZMOI_REAL" "$@"
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("git"), "chezmoi and git needed")
 class DotfilesApply(unittest.TestCase):
+    _world_root = None
+
     @classmethod
     def setUpClass(cls):
         cls._seed = Path(tempfile.mkdtemp(prefix="dotfiles-apply-seed-"))
@@ -76,12 +79,68 @@ class DotfilesApply(unittest.TestCase):
         subprocess.run(["git", "-C", str(author), "push", "-q", "origin", "HEAD:main"], check=True, capture_output=True)
         cls._seed_base = subprocess.run(["git", "-C", str(author), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
         subprocess.run(["git", "clone", "-q", str(bare), str(src)], check=True, capture_output=True)
+        if not old_suite.OLD:
+            cls._world_root = Path(tempfile.mkdtemp(prefix="dotfiles-apply-world-"))
+            work = cls._world_root / "t"
+            work.mkdir()
+            home = work / "home"
+            home.mkdir()
+            bin_dir = work / "bin"
+            bin_dir.mkdir()
+            for name, text in (("ci-main-status", GATE), ("chezmoi", CHEZMOI_SHIM),
+                               ("dotfiles-update", '#!/bin/sh\nexec python3 "%s" "$@"\n' % UPDATE)):
+                (bin_dir / name).write_text(text)
+                (bin_dir / name).chmod(0o755)
+            for name in ("remote.git", "author", "src"):
+                gitcopy.copytree(cls._seed / name, work / name)
+            for repo in (work / "author", work / "src"):
+                cfg_git = repo / ".git/config"
+                cfg_git.write_text(cfg_git.read_text().replace(str(cls._seed), str(work)))
+            cfg = work / "chezmoi.yaml"
+            cfg.write_text("sourceDir: %s\ndata:\n  profile: personal\n" % (work / "src"))
+            env = dict(os.environ, HOME=str(home), PATH="%s:%s" % (bin_dir, os.environ["PATH"]), CHEZMOI_REAL=shutil.which("chezmoi"),
+                       XDG_STATE_HOME=str(home / ".local/state"),
+                       DOTFILES_APPLY_CHEZMOI_ARGS="--config %s --config-format yaml --source %s --destination %s" % (cfg, work / "src", home))
+            r = subprocess.run(["chezmoi", "--no-tty", *shlex.split(env["DOTFILES_APPLY_CHEZMOI_ARGS"]), "apply"],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=120)
+            assert r.returncode == 0, r.stderr
+            (home / "script-ran").unlink()
+            gitcopy.copytree(work, cls._world_root / "saved")
+            shutil.rmtree(work)
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls._seed, ignore_errors=True)
+        if cls._world_root is not None:
+            shutil.rmtree(cls._world_root, ignore_errors=True)
+            cls._world_root = None
 
     def setUp(self):
+        if self._world_root is not None:
+            self.tmp = self._world_root / "t"
+            if self.tmp.exists():
+                shutil.rmtree(self.tmp)
+            gitcopy.copytree(self._world_root / "saved", self.tmp)
+            self.home = self.tmp / "home"
+            self.bare = self.tmp / "remote.git"
+            self.src = self.tmp / "src"
+            self.author = self.tmp / "author"
+            self.bin = self.tmp / "bin"
+            self.green = self.tmp / "green"
+            self.curated = self.tmp / "curated"
+            self.tip = self.tmp / "tip"
+            self.measures = self.tmp / "measures.jsonl"
+            self.gate_log = self.tmp / "gate.log"
+            self.state = self.home / ".local/state/dotfiles-apply"
+            self.base = self._seed_base
+            self.cfg = self.tmp / "chezmoi.yaml"
+            self.env = dict(os.environ, HOME=str(self.home), PATH="%s:%s" % (self.bin, os.environ["PATH"]), CHEZMOI_REAL=shutil.which("chezmoi"),
+                            GATE_GREEN=str(self.green), GATE_CURATED=str(self.curated), GATE_TIP=str(self.tip), MAIN_BATCH_MEASURES=str(self.measures), GATE_LOG=str(self.gate_log), GATE_REMOTE=str(self.bare), XDG_STATE_HOME=str(self.home / ".local/state"),
+                            DOTFILES_APPLY_CHEZMOI_ARGS="--config %s --config-format yaml --source %s --destination %s" % (self.cfg, self.src, self.home))
+            for name in ("T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
+                self.env.pop(name, None)
+            self.set_green(self.base)
+            return
         self.tmp = Path(tempfile.mkdtemp())
         self.home = self.tmp / "home"
         self.home.mkdir()
