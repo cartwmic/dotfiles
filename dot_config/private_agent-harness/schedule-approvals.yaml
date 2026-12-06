@@ -130,7 +130,7 @@ schedules:
     approved_by: "michael (Syncthing plan, cartwmic-homelab-v2 issue #881)"
     approved_at: "2026-12-06"
     notes: "Daily leftover sweeper CronJob in namespace seedbox-watch (cartwmic-homelab-v2 k8s/seedbox-watch): deletes seedbox files older than 30 days that no qBittorrent torrent owns; never touches .st* paths; refuses on an empty or unreadable torrent list. Ships in dry-run (SWEEP_APPLY=false); every run is logged. No model call."
-  seedbox-syncthing-watch:
+  syncthing-watch:
     kind: k8s-cronjob
     schedule: "*/10 * * * * (every 10 minutes)"
     enabled: true
