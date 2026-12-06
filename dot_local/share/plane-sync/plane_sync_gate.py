@@ -1,8 +1,12 @@
-"""plane_sync_gate: the `--scheduled` approval gate. A small stdlib reader that mirrors isScheduleEnabledInText in dot_t3/workflows/stewards.ts.
+"""plane_sync_gate: the `--scheduled` approval gate. A small stdlib reader that mirrors scheduleApproval in dot_t3/workflows/stewards.ts.
 
 It reads ~/.config/agent-harness/schedule-approvals.yaml (PLANE_SYNC_APPROVALS names another file): the entry `  plane-sync:` at two-space indent, its `enabled:` and its
-`hosts:` (inline `[a, b]` or `- a` lines; hostnames compared case-insensitively; none means any host). `enabled: false` or another host: disabled. A missing or
+`hosts:` (inline `[a, b]` or `- a` lines; hostnames compared case-insensitively; none means any host). `enabled: false` or another host: disabled. An entry that is
+enabled for this host but has no `approved_by`, or an `approved_at` that is not a YYYY-MM-DD date, is disabled too (reason `approval-incomplete`). A missing or
 unreadable file, or one with no `plane-sync:` entry, is "unreadable": the caller fails closed.
+
+`approval()` and `check_reason()` return the reason as well: ok | disabled | host-mismatch | approval-incomplete (checked in that order). `is_enabled()` and `check()`
+keep returning a bool.
 """
 import os
 import re
