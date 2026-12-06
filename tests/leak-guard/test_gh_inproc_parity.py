@@ -2,6 +2,7 @@
 files. This is what lets the other tests run the wrapper in the test process. GH_WRAPPER_REAL_STARTS=1 makes every other test use real starts too."""
 import json
 import os
+import re
 import shutil
 import signal
 import unittest
@@ -24,6 +25,9 @@ def stable(value):
     return value
 
 
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
 def side_files(*roots):
     """Every file under `roots` (except the wrapper's own copy and the repositories) as {path: text}, a JSON-lines file with its clocks and ids removed."""
     found = {}
@@ -37,6 +41,8 @@ def side_files(*roots):
                     raw = json.dumps([stable(json.loads(line)) for line in raw.splitlines()], sort_keys=True)
                 elif name.endswith(".json"):
                     raw = json.dumps(stable(json.loads(raw)), sort_keys=True)
+                if name == "device-id" and os.path.basename(base) == "gh":      # a real gh on PATH (CI's /usr/bin/gh) writes its telemetry device id, a fresh UUID per home
+                    raw = UUID.sub("<uuid>", raw)
                 found[os.path.relpath(path, root) + "@" + os.path.basename(root)] = raw
     return found
 

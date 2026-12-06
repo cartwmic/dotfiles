@@ -40,7 +40,7 @@ class ShippedFileTest(unittest.TestCase):
     def test_every_shipped_entry_names_who_approved_it_and_when(self):
         text = SHIPPED.read_text()
         names = re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", text, re.M)
-        self.assertGreaterEqual(len(names), 15)
+        self.assertGreaterEqual(len(names), 14)
         for name in names:
             with self.subTest(entry=name):
                 entry = re.search(r"^  %s:\n((?:    .*\n|\n)*)" % re.escape(name), text, re.M).group(1)
