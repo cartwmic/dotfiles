@@ -173,7 +173,7 @@ class WorkstreamsTest(unittest.TestCase):
 
     def test_the_run_is_logged_as_one_json_line(self):
         lines = (self.home / ".local/state/token-efficiency/log.jsonl").read_text().splitlines()
-        rec = json.loads(lines[0])
+        rec = next(r for r in map(json.loads, lines) if r["action"] == "workstreams")
         self.assertEqual((rec["action"], rec["outcome"], rec["collected"], rec["requests"]), ("workstreams", "ok", True, 8))
         self.assertAlmostEqual(rec["list_usd"], 14.30)
         self.assertAlmostEqual(rec["unmapped_share"], 0.60 / 14.30, places=3)

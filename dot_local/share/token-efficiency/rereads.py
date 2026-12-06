@@ -2,7 +2,7 @@
 """Split cache-read tokens by WHAT is being re-read, and flag re-reading that
 looks avoidable. Needs usage.sqlite from collect.py.
 
-Usage: rereads.py [--since ISO] [--until ISO] [--json OUT]
+Usage: rereads.py [--since ISO] [--until ISO] [--json OUT] [--workers N]   (4 worker processes unless --workers says otherwise)
 
 Method. For each session the script rebuilds what was in the prompt at every
 request: the fixed start-up text, then each prompt, tool result, attachment and
@@ -25,7 +25,7 @@ from multiprocessing import Pool
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from analyze import seat_of, fmt, table  # noqa: E402
-from collect import bash_head, STATE_DIR  # noqa: E402
+from collect import add_workers_argument, bash_head, worker_count, STATE_DIR  # noqa: E402
 
 ROOT = os.path.expanduser('~/.claude/projects')
 CPT = 3.0  # chars per token for sizing text pieces against model output tokens
@@ -389,6 +389,7 @@ def main():
     ap.add_argument('--until', default='2026-11-13T01:14:00Z')
     ap.add_argument('--db', default=os.path.join(STATE_DIR, 'usage.sqlite'))
     ap.add_argument('--json', default=None)
+    add_workers_argument(ap)
     a = ap.parse_args()
     db = sqlite3.connect(a.db)
     db.row_factory = sqlite3.Row
@@ -412,7 +413,7 @@ def main():
     flags = defaultdict(float)
     cnt = defaultdict(float)
     got = 0
-    with Pool(max(2, (os.cpu_count() or 4) - 1)) as pool:
+    with Pool(worker_count(a.workers)) as pool:
         for r in pool.imap_unordered(scan, jobs, chunksize=4):
             if not r:
                 continue
