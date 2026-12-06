@@ -203,19 +203,32 @@ class CodexAdapterCases(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def _run_classifier_inproc(self, raw):
+    def _run_classifier_inproc(self, raw, home, state):
         old_in, old_out, old_err = sys.stdin, sys.stdout, sys.stderr
+        old_home, old_state = os.environ.get("HOME"), os.environ.get("XDG_STATE_HOME")
+        old_path = list(sys.path)
         out_buf, err_buf = io.StringIO(), io.StringIO()
         try:
+            os.environ["HOME"] = str(home)
+            os.environ["XDG_STATE_HOME"] = str(state)
             sys.stdin = io.StringIO(raw)
             sys.stdout = out_buf
             sys.stderr = err_buf
             try:
                 rc = self._classifier_mod.main([])
             except SystemExit as exc:
-                rc = exc.code if isinstance(exc.code, int) else 1
+                rc = 0 if exc.code is None else (exc.code if isinstance(exc.code, int) else 1)
             return subprocess.CompletedProcess([str(CLASSIFIER)], int(rc or 0), out_buf.getvalue(), err_buf.getvalue())
         finally:
+            sys.path[:] = old_path
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+            if old_state is None:
+                os.environ.pop("XDG_STATE_HOME", None)
+            else:
+                os.environ["XDG_STATE_HOME"] = old_state
             sys.stdin, sys.stdout, sys.stderr = old_in, old_out, old_err
 
     def run_command(self, profile, payload, force_subprocess=False):
@@ -225,7 +238,7 @@ class CodexAdapterCases(unittest.TestCase):
         if old_suite.OLD or force_subprocess:
             return subprocess.run(["sh", "-c", COMMAND], input=raw, capture_output=True, text=True, timeout=30,
                                   env=dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(state)))
-        r1 = self._run_classifier_inproc(raw)
+        r1 = self._run_classifier_inproc(raw, home, state)
         if r1.returncode == 2:
             return r1
         return _runner.run_hook_inproc(raw, harness="codex", home=home, state=state)

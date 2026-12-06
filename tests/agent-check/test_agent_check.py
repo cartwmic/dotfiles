@@ -1241,7 +1241,7 @@ class UnvouchedArtifactTests(unittest.TestCase):
         r = self.stop(self.PLAN + " ".join(str(d) for d in docs), extra=("--deadline", "3"), env=env)
         took = time.monotonic() - started
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertLess(took, 15.0, "the whole run, key lookup, classifier and every vouch call, stays inside the one deadline (plus a margin)")
+        self.assertLess(took, 8.5, "the whole run, key lookup, classifier and every vouch call, stays inside the one deadline (plus a margin)")
         self.assertEqual(self.last(), "verify-error-let-through")
 
     def test_the_rule_is_listed_with_its_playbook_and_runs_after_the_other_stop_rules(self):
