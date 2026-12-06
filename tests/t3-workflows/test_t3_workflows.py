@@ -60,6 +60,7 @@ EXPECTED_STEWARDS = {
 LINK_RENEW = {"link-renew-daily": {"kind": "daily", "t": "05:15"}}
 EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *LINK_RENEW, "watchdog-hourly")
 EXPECTED_SYSTEMD_TIMERS = ("qmd-refresh", "plane-sync")   # approved schedules that are systemd user timers, not T3 workflows (no model runs)
+EXPECTED_K8S_CRONJOBS = ("seedbox-sweeper", "seedbox-syncthing-watch")   # approved schedules that are CronJobs in the homelab cluster (cartwmic-homelab-v2 k8s/seedbox-watch; no model runs)
 REMOVED_STEWARDS = ("steward-email", "steward-backups", "steward-security", "steward-dotfiles-hygiene", "steward-alert", "steward-budget", "steward-homelab")
 SEAT_NAMES = ("coordinator", "lead", "planner", "builder", "builder_small", "scout")
 
@@ -4035,7 +4036,7 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_workflows_satisfy_t3_runtime_contract_and_js_schedule_parser(self):
         for name in EXPECTED_FILES:
             self.assertTrue((WF_DIR / name).is_file(), f"missing workflow file: {name}")
-        data = run_harness("contract", CONTRACT, extra=(json.dumps((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS)), json.dumps(REMOVED_STEWARDS)))
+        data = run_harness("contract", CONTRACT, extra=(json.dumps((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS)), json.dumps(REMOVED_STEWARDS)))
         for name in (*EXPECTED_SCHEDULED, "merge-gate", "change", "vouch"):
             self.assertIn(name, data["workflows"])
         for name in REMOVED_STEWARDS:
@@ -4210,12 +4211,15 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_approvals_list_exactly_the_stewards_and_the_watchdog_all_enabled(self):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
-        self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS)))
+        self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS)))
         self.assertEqual(text.count("    enabled: true\n"), len(names))
         self.assertIsNone(re.search(r"^\s+enabled: false", text, re.M))
         self.assertEqual(text.count("    kind: t3-workflow\n"), len(EXPECTED_SCHEDULED))
         self.assertEqual(text.count("    kind: systemd-timer\n"), 1)
         self.assertEqual(text.count("    kind: systemd-user-timer\n"), 1)
+        self.assertEqual(text.count("    kind: k8s-cronjob\n"), len(EXPECTED_K8S_CRONJOBS))
+        for name in EXPECTED_K8S_CRONJOBS:
+            self.assertRegex(text, r"  %s:\n    kind: k8s-cronjob\n" % name)
         self.assertRegex(text, r"  qmd-refresh:\n    kind: systemd-timer\n")
         self.assertRegex(text, r"  plane-sync:\n    kind: systemd-user-timer\n")
         # four original schedules (x-list, retro, board-grooming, the watchdog) were approved on 2026-12-02 and token-efficiency a day later;
