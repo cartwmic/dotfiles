@@ -93,9 +93,15 @@ class Gate(unittest.TestCase):
         self.bin.mkdir()
         (self.bin / "agent-refuse").symlink_to(ROOT / "dot_local/bin/executable_agent-refuse")
         for name, text in (("gh", FAKE_GH), ("plane-item", FAKE_PLANE_ITEM), ("node", FAKE_NODE), ("public-text-check", FAKE_OTHER), ("stack-map-merge-check", FAKE_OTHER),
-                           ("ci-main-status", FAKE_OTHER), ("pr-record", FAKE_PR_RECORD), ("ledger", FAKE_LEDGER)):
+                           ("ci-main-status", FAKE_OTHER), ("pr-record", FAKE_PR_RECORD)):
             (self.bin / name).write_text(text, encoding="utf-8")
             (self.bin / name).chmod(0o755)
+        # The fake ledger is NOT on PATH (a real run on this host has none there): LEDGER_BIN names it, and the tests of the other lookup steps put it where that step looks.
+        self.ledger_dir = self.dir / "ledger-bin"
+        self.ledger_dir.mkdir()
+        self.fake_ledger = self.ledger_dir / "ledger"
+        self.fake_ledger.write_text(FAKE_LEDGER, encoding="utf-8")
+        self.fake_ledger.chmod(0o755)
         self.hooks = self.home / ".local/share/agent-harness/hooks"
         self.hooks.mkdir(parents=True)
         shutil.copy(HELPER, self.hooks / "pr_plane_key.py")
@@ -114,7 +120,7 @@ class Gate(unittest.TestCase):
 
     def run_shim(self, *args, shim=None, keys="AGENT-12", env_extra=None, stdin=None):
         env = {"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "FAKE_GH_LOG": str(self.logs["gh"]), "FAKE_PLANE_LOG": str(self.logs["plane"]),
-               "FAKE_ORDER_LOG": str(self.logs["order"]), "FAKE_RECORD_LOG": str(self.logs["record"]), "LEDGER_BIN": str(self.bin / "ledger"), "FAKE_LEDGER_LOG": str(self.logs["ledger"]), "FAKE_LEDGER_DECISIONS": "4711", "FAKE_RECORD_FILE": str(self.record), "FAKE_BODY_SEEN": str(self.logs["body"]), "FAKE_PR_JSON": str(self.pr_json), "FAKE_PLANE_KEYS": keys,
+               "FAKE_ORDER_LOG": str(self.logs["order"]), "FAKE_RECORD_LOG": str(self.logs["record"]), "LEDGER_BIN": str(self.fake_ledger), "FAKE_LEDGER_LOG": str(self.logs["ledger"]), "FAKE_LEDGER_DECISIONS": "4711", "FAKE_RECORD_FILE": str(self.record), "FAKE_BODY_SEEN": str(self.logs["body"]), "FAKE_PR_JSON": str(self.pr_json), "FAKE_PLANE_KEYS": keys,
                "PR_BODY_CHECK_LOG": str(self.pbc_log), "AGENT_HARNESS_GUARD_LOG": str(self.guard_log), "PR_BODY_CHECK_TIMEOUT": "3"}
         env.update(env_extra or {})
         for name in ("gh", "plane", "order", "body", "record", "ledger"):  # each run reads the logs of that run only
@@ -476,17 +482,34 @@ class BreakGlassDecisionChecked(BreakGlass):
     def test_the_state_dir_names_the_ledger_when_no_ledger_bin_is_set(self):
         state = self.dir / "state"
         (state / "pane-bin").mkdir(parents=True)
-        shutil.copy(self.bin / "ledger", state / "pane-bin/ledger")
+        shutil.copy(self.fake_ledger, state / "pane-bin/ledger")
         (state / "pane-bin/ledger").chmod(0o755)
         self.ledger_env = {"LEDGER_BIN": "", "COORDINATOR_STATE_DIR": str(state)}
         self.assertEqual(self.declare_in_record().returncode, 0)
         self.assertEqual(self.lines("ledger"), ["show decision 4711 --json"])
 
 
-    def test_with_nothing_set_the_state_dir_that_holds_a_ledger_is_used_work_dir_too(self):
+    def test_with_nothing_set_the_ledger_on_path_is_used(self):
+        self.ledger_env = {"LEDGER_BIN": "", "PATH": "%s:%s:/usr/bin:/bin" % (self.bin, self.ledger_dir)}
+        self.assertEqual(self.declare_in_record().returncode, 0)
+        self.assertEqual(self.lines("ledger"), ["show decision 4711 --json"])
+
+    def test_with_nothing_set_and_no_ledger_on_path_the_state_dirs_are_tried_personal_first(self):
+        for name in ("coordinator-work", "coordinator"):
+            d = self.home / ".local/share" / name / "pane-bin"
+            d.mkdir(parents=True)
+            shutil.copy(self.fake_ledger, d / "ledger")
+            (d / "ledger").chmod(0o755)
+        (self.home / ".local/share/coordinator/pane-bin/ledger").write_text("#!/bin/sh\necho personal >> \"$FAKE_LEDGER_LOG\"\nexit 1\n")
+        self.ledger_env = {"LEDGER_BIN": ""}
+        result = self.declare_in_record()
+        self.assert_refused_by_the_gate(result, "glass-decision")
+        self.assertEqual(self.lines("ledger"), ["personal"], "the personal state dir is asked first")
+
+    def test_with_nothing_set_and_no_ledger_on_path_the_work_state_dir_is_used_when_it_alone_holds_one(self):
         d = self.home / ".local/share/coordinator-work/pane-bin"
         d.mkdir(parents=True)
-        shutil.copy(self.bin / "ledger", d / "ledger")
+        shutil.copy(self.fake_ledger, d / "ledger")
         (d / "ledger").chmod(0o755)
         self.ledger_env = {"LEDGER_BIN": ""}
         self.assertEqual(self.declare_in_record().returncode, 0)
