@@ -130,6 +130,7 @@ for (const script of ['burn-check.ts']) {
 let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   fs.writeFileSync(${JSON.stringify(checkIn(script))}, inp);
+  fs.writeFileSync(${JSON.stringify(checkIn(script) + '.path')}, process.env.PATH);
   fs.appendFileSync(${JSON.stringify(checkLog)}, ${JSON.stringify(script)} + ' ' + process.argv.slice(2).join(' ') + ' cwd=' + process.cwd() + '\\n');
   const mode = fs.readFileSync(${JSON.stringify(checkMode(script))}, 'utf8');
   if (mode.startsWith('exit:')) { process.stderr.write('stand-in check failed\\n'); process.exit(Number(mode.slice(5))); }
@@ -2426,6 +2427,14 @@ if (!checkCalls().every((c) => c.includes(`cwd=${fs.realpathSync(checksDir)}`) |
 let input = checkInput(BURN);
 same([input.v, input.schedule, input.run.reason, input.earlier, input.lead.type], [1, 'burn-rate', 'scheduled', [], 'steward'], 'burn-rate check input');
 if (!Number.isInteger(input.run.id) || !input.run.occurrence) fail(`check input run: ${JSON.stringify(input.run)}`);
+// the check's PATH finds `op` where the mise shims, the op shim and the command wrappers put it, ahead of the daemon's own PATH
+{
+  const checkPathDirs = fs.readFileSync(`${checkIn(BURN)}.path`, 'utf8').split(':');
+  const home = os.homedir();
+  for (const dir of ['.local/bin', '.local/share/mise/command-wrappers/bin', '.local/share/op-shim', '.local/share/mise/shims']) {
+    if (!checkPathDirs.includes(path.join(home, dir))) fail(`the check PATH must include ~/${dir}: ${checkPathDirs.join(':')}`);
+  }
+}
 // the run id the check was given is the `run_id` of the steward's log rows for that run, so a steward-checks.jsonl row can be matched to them
 const burnRows = rowsOf('steward-token-burn-rate');
 if (!burnRows.length || !burnRows.every((x) => x.run_id === input.run.id)) fail(`the burn-rate rows must carry run_id ${input.run.id}: ${JSON.stringify(burnRows)}`);

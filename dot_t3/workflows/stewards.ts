@@ -163,7 +163,7 @@ function stewardChecksDir(): string {
 // The PATH a check or a report runs with: ~/.local/bin, the mise command wrappers and the op shim ahead of the daemon's own PATH (a T3 daemon starts with little of it).
 function checkPath(): string {
   const home = os.homedir();
-  return [path.join(home, ".local/bin"), path.join(home, ".local/share/mise/command-wrappers/bin"), path.join(home, ".local/share/op-shim"), process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"].join(":");
+  return [path.join(home, ".local/bin"), path.join(home, ".local/share/mise/command-wrappers/bin"), path.join(home, ".local/share/op-shim"), path.join(home, ".local/share/mise/shims"), process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"].join(":");
 }
 function nodeBin(): string {
   if (process.env.STEWARD_NODE_BIN) return process.env.STEWARD_NODE_BIN;
