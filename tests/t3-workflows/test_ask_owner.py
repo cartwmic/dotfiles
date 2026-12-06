@@ -238,6 +238,30 @@ class AskBan(unittest.TestCase):
         self.assertEqual(ask_ban.ALLOWED, {"ask-owner.ts"})
         self.assertTrue(ask_ban.violations(ASK_OWNER.read_text(encoding="utf-8")), "the wrapper itself does read T3.ask, which is why it alone is exempt")
 
+    def test_no_workflow_or_harness_helper_reaches_t3_ask_except_through_the_wrapper(self):
+        # the live tree: every callers converted, so a bare `ask` anywhere in dot_t3/workflows or the harness helpers is a failure (CI refuses it)
+        self.assertEqual(ask_ban.scan_tree(REPO), {})
+
+    def test_the_scan_names_a_workflow_that_goes_back_to_a_bare_ask(self):
+        import shutil
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "dot_t3/workflows").mkdir(parents=True)
+            (root / "dot_local/share/agent-harness/workflow_clients").mkdir(parents=True)
+            for f in (REPO / "dot_t3/workflows").glob("*.ts"):
+                shutil.copy(f, root / "dot_t3/workflows" / f.name)
+            shutil.copy(ASK_OWNER, root / "dot_local/share/agent-harness/workflow_clients/ask-owner.ts")
+            self.assertEqual(ask_ban.scan_tree(root), {})
+            stew = root / "dot_t3/workflows/stewards.ts"
+            stew.write_text(stew.read_text(encoding="utf-8").replace("helpers.askOwner(", "ask(", 1), encoding="utf-8")
+            found = ask_ban.scan_tree(root)
+            self.assertEqual(list(found), ["dot_t3/workflows/stewards.ts"])
+            # and a new helper that reads T3.ask is caught too, in a file the scan has never seen
+            (root / "dot_local/share/agent-harness/workflow_clients/other.ts").write_text("const a = T3.ask;\n", encoding="utf-8")
+            self.assertIn("dot_local/share/agent-harness/workflow_clients/other.ts", ask_ban.scan_tree(root))
+
 
 if __name__ == "__main__":
     unittest.main()
