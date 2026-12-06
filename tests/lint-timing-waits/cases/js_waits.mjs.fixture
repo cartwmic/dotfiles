@@ -1,0 +1,60 @@
+import fs from "node:fs";
+
+const pause = () => new Promise((resolve) => setTimeout(resolve, 5)); // EXPECT: fixed-sleep
+await new Promise((r) => setTimeout(r, 100)); // EXPECT: fixed-sleep
+await sleep(50); // EXPECT: fixed-sleep
+// setTimeout(r, 1) in a comment is prose
+const text = "setTimeout(r, 1) in a string is prose";
+
+// a loop that waits only on a condition
+while (!fs.existsSync(process.env.PROBE_RELEASE)) await new Promise((r) => setTimeout(r, 20));
+while (!fs.existsSync(path)) {
+  await new Promise((r) => setTimeout(r, 20));
+}
+while (true) {
+  if (ready()) break;
+  await new Promise((r) => setTimeout(r, 20));
+}
+
+// no condition
+while (true) {
+  await new Promise((r) => setTimeout(r, 1000)); // EXPECT: fixed-sleep
+}
+for (const item of items) {
+  await new Promise((r) => setTimeout(r, 10)); // EXPECT: fixed-sleep
+}
+
+// bounded by a clock or a count
+const end = Date.now() + 5000;
+while (Date.now() < end) { // EXPECT: deadline-wait
+  await new Promise((r) => setTimeout(r, 20));
+}
+for (let i = 0; i < 50; i++) { // EXPECT: deadline-wait
+  if (fs.existsSync(path)) break;
+  await new Promise((r) => setTimeout(r, 20));
+}
+let tries = 0;
+while (!fs.existsSync(path)) { // EXPECT: deadline-wait
+  tries++;
+  if (tries > 100) break;
+  await new Promise((r) => setTimeout(r, 20));
+}
+
+// a timer that fails the test when it fires
+const watchdog = new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("never")), 5000); }); // EXPECT: deadline-wait
+// safety-deadline: fails loudly, the race rejects
+const marked = new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("never")), 5000); });
+
+// a marked loop: loud, then quiet
+// safety-deadline: fails loudly
+while (Date.now() < end) {
+  if (fs.existsSync(path)) break;
+  await new Promise((r) => setTimeout(r, 20));
+}
+if (!fs.existsSync(path)) throw new Error("never appeared");
+// safety-deadline: claims to be loud
+while (Date.now() < end) { // EXPECT: quiet-deadline
+  await new Promise((r) => setTimeout(r, 20));
+}
+console.log("done");
+setTimeout(listServed, 0);

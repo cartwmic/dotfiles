@@ -7,6 +7,15 @@
 # tests/support/source_tree.py, whose archives are local files.
 # `execute-template` and `data` download nothing and are unaffected.
 # scripts/ci-linux.sh names the real chezmoi, so a test that links this file into a folder of its own (tests/container-mode) still reaches it.
+#
+# It also starts chezmoi with Go's collector off (GOGC=off), capped at 256 MiB (GOMEMLIMIT, so a render that did grow would still be collected) and on one thread
+# (GOMAXPROCS=1). The CI path starts chezmoi about 2,400 times, each a process of a few dozen milliseconds that exits before a collection is worth its CPU;
+# the collector's threads and work were a third of every start (measured: 40% of `managed`, 45% of rendering .chezmoiignore). Peak memory stays small
+# (60 MB at most; `status` and `apply` rise from 42 to 60 MB). The output is not changed. A caller that sets one of the three for itself keeps its value.
+GOGC=${GOGC:-off}
+GOMEMLIMIT=${GOMEMLIMIT:-256MiB}
+GOMAXPROCS=${GOMAXPROCS:-1}
+export GOGC GOMEMLIMIT GOMAXPROCS
 if [ -n "${CI_OFFLINE_REAL_CHEZMOI:-}" ] && [ -x "$CI_OFFLINE_REAL_CHEZMOI" ]; then
   unset https_proxy http_proxy all_proxy ALL_PROXY no_proxy
   HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 NO_PROXY= exec "$CI_OFFLINE_REAL_CHEZMOI" "$@"

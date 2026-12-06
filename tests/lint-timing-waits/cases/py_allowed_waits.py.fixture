@@ -1,0 +1,47 @@
+import os
+import signal
+import subprocess
+import time
+
+
+def fake_tool(n, args):
+    # a fake tool that waits until a file exists, with no deadline
+    if n == "slow":
+        if "until" in args:
+            while not os.path.exists(args["until"]):
+                time.sleep(0.02)
+
+
+def one_line_poll(path):
+    while not os.path.exists(path): time.sleep(0.05)
+
+
+def exits_on_a_condition(q):
+    while True:
+        if q.ready():
+            break
+        time.sleep(0.01)
+
+
+def is_not_a_sleep(proc):
+    """Docstring that says time.sleep(5) and sleep 3 is prose, not a wait."""
+    # time.sleep(9) in a comment is prose too
+    proc.wait(timeout=30)
+    signal.pause()
+    run(["sh", "-c", "sleep infinity"])
+    run(["sh", "-c", "until [ -e f ]; do sleep 0.1; done"])
+    run(["python3", "-c", "import os,time\nwhile not os.path.exists('f'): time.sleep(0.02)\n"])
+
+
+def sleep(self):
+    return 1
+
+
+class Page:
+    def sleep(self):
+        return 2
+
+
+def measures():
+    started = time.monotonic()
+    return started

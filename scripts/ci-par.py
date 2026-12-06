@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Run the Linux unittest suites in parallel (CI).
 
-usage: ci-par.py [--per-test DIR]... [--shards N DIR [--hold ID]... [--hold-file FILE]] [SUITE[:PATTERN]]...
+usage: ci-par.py [--per-test DIR]... [--split N DIR]... [--shards N DIR [--hold ID]... [--hold-file FILE]] [SUITE[:PATTERN]]...
 
 --per-test DIR   every test id that `unittest discover -s DIR` finds runs in its own process,
-                 16 at a time, with DIR as the working directory.
+                 16 at a time, with DIR as the working directory. The processes are forked from one that has imported the test
+                 modules (scripts/ci-par-fork.py), so each id has its own process and status without a new interpreter and imports.
+--split N DIR[:PATTERN]  the test ids that `unittest discover -s DIR [-p PATTERN]` finds, dealt round-robin to N processes (so slow tests spread) that run at once,
+                 with DIR as the working directory. Each process is forked from one that has imported the test modules (scripts/ci-par-fork.py)
+                 and runs its ids one after another. For a suite whose tests mostly wait: its wall time falls to about its slowest part, and
+                 a module's start-up is paid N times, not once per test. Repeatable. Each part reports as `DIR [part K of N]`.
 --shards N DIR   the test ids that `unittest discover -s DIR` finds run in N processes (every Nth id to each, so slow tests spread),
                  with DIR as the working directory, in the suite pool. For a suite whose start-up is dear (a process per test
                  would pay it 600 times) and whose tests share nothing on disk. Its counts are summed under DIR. It prints the selection first, e.g.
@@ -12,18 +17,22 @@ usage: ci-par.py [--per-test DIR]... [--shards N DIR [--hold ID]... [--hold-file
 --hold ID        with --shards: leave this test id out of the shards (a timing-bound test that fails under load). The caller runs
                  it, and an id that DIR does not hold is an error, so a stale name cannot drop a test unseen.
 --hold-file FILE one test id a line, each held as --hold ID holds it (blank lines are skipped).
-SUITE[:PATTERN]  one `python3 -m unittest discover -s SUITE [-p PATTERN] -v` process, one per CPU at a time
-                 run from the current directory (the repo root in CI).
+SUITE[:PATTERN]  `python3 -m unittest discover -s SUITE [-p PATTERN] -v`, one per CPU at a time, run from the current directory (the repo
+                 root in CI). Each suite gets its own process, forked from one that has started Python and imported unittest
+                 (scripts/ci-par-suites.py), so the interpreter start is paid once, not once per suite.
 
 Both pools run at once. Prints the wall time and, for each failure, its name and its full output.
 Exits 1 if anything fails, including a per-test directory whose tests cannot be listed or are empty.
 """
 import argparse
 import concurrent.futures as cf
+import glob
+import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 
 TEST_PROCESSES = 16
@@ -60,29 +69,65 @@ def available_cpus(cgroup="/sys/fs/cgroup"):
 SUITE_PROCESSES = available_cpus()
 LIST_TESTS = """
 import sys, unittest
+pattern = sys.argv[1] if len(sys.argv) > 1 else "test*.py"
 def ids(suite):
     for t in suite:
         if isinstance(t, unittest.TestSuite):
             yield from ids(t)
         else:
             yield t.id()
-for tid in ids(unittest.TestLoader().discover('.')):
+for tid in ids(unittest.TestLoader().discover('.', pattern=pattern)):
     print(tid)
 """
 
 
-def list_tests(d):
-    """The test ids `discover -s d` finds, or raise with the listing's output."""
-    r = subprocess.run([sys.executable, "-c", LIST_TESTS], cwd=d, capture_output=True, text=True)
+def list_tests(d, pattern="test*.py"):
+    """The test ids `discover -s d -p pattern` finds, or raise with the listing's output."""
+    r = subprocess.run([sys.executable, "-c", LIST_TESTS, pattern], cwd=d, capture_output=True, text=True)
     if r.returncode or not r.stdout.strip():
         raise RuntimeError(f"could not list tests in {d} (exit {r.returncode}):\n{r.stdout}{r.stderr}")
     return r.stdout.split()
 
 
+HELD = []   # (job, seconds the output pipe stayed open after the job exited, holders): printed with the summary
+
+
+def pipe_holders(inode):
+    """Each other process that still has the pipe open, as "pid cmdline". Reads /proc only."""
+    found = []
+    for fd in glob.glob("/proc/[0-9]*/fd/*"):
+        try:
+            if os.readlink(fd) == f"pipe:[{inode}]":
+                pid = fd.split("/")[2]
+                if pid == str(os.getpid()):   # this runner, reading the pipe
+                    continue
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    line = f.read().replace(bytes(1), b" ").decode(errors="replace").strip()
+                found.append(f"{pid} {line[:160]}")
+        except OSError:
+            pass
+    return sorted(set(found))
+
+
 def run(cmd, cwd):
+    """Run cmd and return (rc, output, secs). A job's output ends only when every process holding its pipe exits, so a test that
+    leaves a background process behind holds the pass open with no CPU in use. When the pipe outlives the job by over 2 s, name the
+    holders in HELD, so the stall is visible instead of silent."""
     start = time.monotonic()
-    r = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    return r.returncode, r.stdout, time.monotonic() - start
+    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    inode = os.fstat(p.stdout.fileno()).st_ino
+    chunks = []
+    reader = threading.Thread(target=lambda: chunks.append(p.stdout.read()), daemon=True)
+    reader.start()
+    p.wait()
+    exited = time.monotonic()
+    reader.join(2)
+    if reader.is_alive():
+        holders = pipe_holders(inode)
+        reader.join()
+        HELD.append((" ".join(cmd[1:3])[:120], time.monotonic() - exited, holders))
+    p.stdout.close()
+    return p.returncode, b"".join(chunks).decode(errors="replace"), time.monotonic() - start
 
 
 def counts(output):
@@ -99,6 +144,7 @@ def counts(output):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--per-test", action="append", default=[], metavar="DIR")
+    ap.add_argument("--split", nargs=2, action="append", default=[], metavar=("N", "DIR"))
     ap.add_argument("--shards", nargs=2, metavar=("N", "DIR"))
     ap.add_argument("--hold", action="append", default=[], metavar="ID")
     ap.add_argument("--hold-file", metavar="FILE")
@@ -111,55 +157,80 @@ def main():
             ap.error(f"--hold-file: {e}")
     if args.hold and not args.shards:
         ap.error("--hold and --hold-file need --shards")
+    if any(not (n.isdigit() and int(n) > 0) for n, _ in args.split):
+        ap.error("--split N must be a positive integer")
     if args.shards and not (args.shards[0].isdigit() and int(args.shards[0]) > 0):
         ap.error("--shards N must be a positive integer")
 
-    # name, command, cwd, pool
-    jobs = []
     failures = []   # (name, secs, output) for work that never started
     test_count = 0
-    for d in args.per_test:
-        try:
-            ids = list_tests(d)
-        except RuntimeError as e:
-            failures.append((d, 0.0, str(e)))
-            continue
-        test_count += len(ids)
-        jobs += [(tid, [sys.executable, "-m", "unittest", tid], d, "test", d) for tid in ids]
-    if args.shards:
-        n, d = int(args.shards[0]), args.shards[1]
-        try:
-            ids = list_tests(d)
-            if [h for h in args.hold if h not in ids]:
-                raise RuntimeError(f"--hold names tests that {d} does not hold: {[h for h in args.hold if h not in ids]}")
-        except RuntimeError as e:
-            failures.append((d, 0.0, str(e)))
-        else:
-            listed = len(ids)
-            ids = [i for i in ids if i not in args.hold]
-            print(f"{d}: {listed} ids, {len(args.hold)} held, the other {len(ids)} dealt round-robin to {n} parts: "
-                  + ", ".join(str(len(ids[k::n])) for k in range(n)), flush=True)
-            for k in range(n):
-                part = ids[k::n]
-                if part:   # no ids would make unittest discover everything in DIR
-                    jobs.append((f"{d} [part {k + 1} of {n}]", [sys.executable, "-m", "unittest", "-v", *part], d, "suite", d))
-    for spec in args.suites:
-        suite, _, pattern = spec.partition(":")
-        cmd = [sys.executable, "-m", "unittest", "discover", "-s", suite, "-v"]
-        if pattern:
-            cmd += ["-p", pattern]
-        jobs.append((spec, cmd, None, "suite", spec))
-
     start = time.monotonic()
     results = []   # (name, rc, output, secs)
-    with cf.ThreadPoolExecutor(TEST_PROCESSES) as tests_pool, cf.ThreadPoolExecutor(SUITE_PROCESSES) as suite_pool:
+    with cf.ThreadPoolExecutor(TEST_PROCESSES) as tests_pool, cf.ThreadPoolExecutor(SUITE_PROCESSES) as suite_pool, cf.ThreadPoolExecutor(1) as suites_pool:
         pending = {}
-        for name, cmd, cwd, kind, group in jobs:
-            pool = tests_pool if kind == "test" else suite_pool
-            pending[pool.submit(run, cmd, cwd or os.getcwd())] = (name, group)
+
+        def submit(name, cmd, cwd, kind, group):
+            pool = tests_pool if kind == "fork" else suites_pool if kind == "suites" else suite_pool
+            fut = pool.submit(run, cmd, cwd or os.getcwd())
+            pending[fut] = (name, group, kind)
+            return fut
+
+        if args.suites:   # one process forks each suite from an interpreter that has imported unittest (scripts/ci-par-suites.py), SUITE_PROCESSES at a time
+            # started first: it needs no listing, so it runs while the directories below are listed
+            submit("the suite pool", [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(SUITE_PROCESSES), *args.suites],
+                   None, "suites", None)
+        # Each directory's jobs are forked from one process that finds the ids itself (scripts/ci-par-fork.py), so a directory's test modules are imported
+        # once, not once to list the ids and again to run them. The jobs start in the order given, so the slow ones still go first.
+        fork_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-fork.py")
+
+        def submit_fork(d, pattern, parts, jobs, name, group):
+            forks[submit(name, [sys.executable, fork_py, d, pattern, str(parts), str(jobs), name], None, "fork", group)] = d
+
+        forks = {}   # a fork job's future -> its directory
+        for d in args.per_test:
+            submit_fork(d, "test*.py", 0, TEST_PROCESSES, d, d)
+        for n, spec in args.split:
+            d, _, pattern = spec.partition(":")
+            submit_fork(d, pattern or "test*.py", int(n), int(n), spec, spec)
+        if args.shards:
+            n, d = int(args.shards[0]), args.shards[1]
+            try:
+                ids = list_tests(d)   # the shards are separate `python3 -m unittest` processes (kgate's tests fail forked from one that imported them all), so this listing is theirs alone
+                if [h for h in args.hold if h not in ids]:
+                    raise RuntimeError(f"--hold names tests that {d} does not hold: {[h for h in args.hold if h not in ids]}")
+            except RuntimeError as e:
+                failures.append((d, 0.0, str(e)))
+            else:
+                listed = len(ids)
+                ids = [i for i in ids if i not in args.hold]
+                print(f"{d}: {listed} ids, {len(args.hold)} held, the other {len(ids)} dealt round-robin to {n} parts: "
+                      + ", ".join(str(len(ids[k::n])) for k in range(n)), flush=True)
+                for k in range(n):
+                    part = ids[k::n]
+                    if part:   # no ids would make unittest discover everything in DIR
+                        submit(f"{d} [part {k + 1} of {n}]", [sys.executable, "-m", "unittest", "-v", *part], d, "suite", d)
         for fut in cf.as_completed(pending):
             rc, out, secs = fut.result()
-            results.append((pending[fut][0], rc, out, secs, pending[fut][1]))
+            name, group, kind = pending[fut]
+            if kind == "suites":   # the suite runner's answer: one record per suite
+                try:
+                    results += [(r["suite"], r["rc"], r["out"], r["secs"], r["suite"]) for r in json.loads(out)]
+                except ValueError:
+                    failures += [(spec, secs, f"the suite runner gave no result (exit {rc}):\n{out}") for spec in args.suites]   # a FAIL line per suite, as the gate reads them
+            elif kind == "fork":   # the fork runner's answer: what it found and one record per id (or per part)
+                d = forks[fut]
+                try:
+                    answer = json.loads(out)
+                except ValueError:
+                    failures.append((name, secs, f"the per-test runner gave no result (exit {rc}):\n{out}"))
+                    continue
+                if "error" in answer:
+                    failures.append((d, 0.0, answer["error"]))
+                    continue
+                test_count += answer["listed"]
+                results += [(r["name"], r["rc"], r["out"], r["secs"], group) for r in answer["results"]]
+            else:
+                results.append((name, rc, out, secs, group))
     wall = time.monotonic() - start
 
     for name, secs, output in failures:
@@ -183,6 +254,8 @@ def main():
     slowest = sorted(results, key=lambda r: r[3], reverse=True)[:3]
     print(f"ci-par: {len(args.suites)} suites ({SUITE_PROCESSES} at a time), {test_count} per-test ids ({TEST_PROCESSES} at a time), "
           f"wall {wall:.1f}s, serial sum {serial:.0f}s, {failed} failed")
+    for job, secs, holders in HELD:
+        print(f"HELD {job}: its output pipe stayed open {secs:.1f}s after it exited, held by: " + ("; ".join(holders) or "none found"))
     print("slowest: " + ", ".join(f"{name} {secs:.0f}s" for name, _, _, secs, _ in slowest))
     sys.stdout.flush()
     return 1 if failed else 0
