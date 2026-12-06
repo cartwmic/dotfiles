@@ -1749,6 +1749,7 @@ workflow(
           `${reviewHeader("Closeout")}\n` +
           `Goal: ${payload.goal}\n\n## Closeout (vouched file ${closeoutFile})\n${closeoutRead.text.slice(0, 40_000)}\n\n` +
           `The change it closes out is in worktree ${workDir} (branch ${wt.branch}), head ${head}, base ${baseSha}: git -C ${workDir} diff ${baseSha}..HEAD. Check the closeout says what the change really did, and drops no ask of the Owner Intent. Do not edit files. ${STRUCTURED_REPLY} A closeout review defers nothing: leave \`deferrals\` empty.`;
+        const closeoutMark = yield* markStageStart("mark-closeout-review-start");
         const closeoutReviews = yield* runAll<Reviewed>(
           payload,
           seats.reviewers.map((r) => reviewOne(`closeout-review-${r.name}`, r, `Closeout review (${r.name}): ${payload.name}`, closeoutPrompt, "15 minutes", workDir)),
@@ -1759,7 +1760,7 @@ workflow(
           "log-closeout-review",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendStageLog(payload.name, "closeout-review", closeoutBad.length === 0 ? "passed" : "failed", undefined, { reviewers: closeoutVerdicts });
+            appendStageLog(payload.name, "closeout-review", closeoutBad.length === 0 ? "passed" : "failed", Date.now() - closeoutMark.startedAtMs, { reviewers: closeoutVerdicts });
             return { ok: true };
           }),
         );

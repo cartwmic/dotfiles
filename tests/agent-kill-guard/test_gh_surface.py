@@ -182,6 +182,16 @@ ROWS = [
     ("ST13", "gh api -X POST repos/o/r/statuses -f state=success", "status", gs.REFUSE),
     ("ST14", "gh api -X POST https://ghe.example.com/api/v3/repos/o/r/statuses/0123abc -f state=success", "status", gs.REFUSE),
     ("ST15", "gh api -X DELETE repos/o/r/statuses/0123abc", "status", gs.REFUSE),
+    # a spelling the table cannot match, that GitHub decodes or normalises to the same route: still the status write
+    ("ST16", "gh api -X POST repos/o/r/statuses/0123%61bc -f state=success", "status", gs.REFUSE),
+    ("ST17", "gh api -X POST repos/o/r/./statuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST18", "gh api -X POST repos/o/r/x/../statuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST19", "gh api -X POST repos/o/r/statuse%73/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST20", "gh api repos/o/r/%73tatuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST21", "gh api -X POST repos/o/r%2Fstatuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST22", "gh api -X POST repos/o/r/statuse%2573/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST23", "gh api -X POST repositories/1/./statuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("O20", "gh api -X GET repos/o/r/statuses/0123%61bc", UNLISTED, gs.REFUSE),
     ("O15", "gh api repos/o/r/commits/0123abc/statuses", "", gs.ALLOW),
     ("O16", "gh api repos/o/r/statuses/0123abc", "", gs.ALLOW),
     ("O17", "gh api repos/o/r/commits/0123abc/status --jq .state", "", gs.ALLOW),
@@ -320,6 +330,9 @@ class StatusWrites(unittest.TestCase):
             with self.subTest(command=command):
                 effects, verdict, listed = classify(command)
                 self.assertEqual((gs.STATUS in effects, verdict, listed), (True, gs.REFUSE, False))
+        for command in ("gh api -X POST repos/o/r/./statuses/abc --newflag x", "gh api repos/o/r/stat%75ses/abc repos/o/r/issues"):
+            with self.subTest(command=command):
+                self.assertIn(gs.STATUS, classify(command)[0], "an obfuscated status path is still a status write when the command cannot be read")
         for command in ("gh api repos/o/r/pulls/5 --newflag x", "gh api repos/o/r/issues repos/o/r/pulls"):
             with self.subTest(command=command):
                 self.assertNotIn(gs.STATUS, classify(command)[0], "an unlisted command that names no status carries no status effect")

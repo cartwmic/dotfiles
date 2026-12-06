@@ -21,6 +21,7 @@ No I/O and no import from the rest of the hook: the caller parses, this module d
 """
 import re
 from collections import namedtuple
+from urllib.parse import unquote
 
 MERGE, PR_CREATE, ISSUE_CREATE, TITLE, BODY, COMMENT, STATUS, OTHER = "merge", "pr-create", "issue-create", "title", "body", "comment", "status", "other"
 ALLOW, PR_BODY, ISSUE_OPEN, MERGE_GATE, REFUSE = "allow", "pr-body", "issue-open", "merge-gate", "refuse"
@@ -171,6 +172,36 @@ def _segments(endpoint):
     return segments[2:] if segments[:2] == ["api", "v3"] else segments
 
 
+def _decoded_segments(segments):
+    """The segments as GitHub reads them: percent-decoded until stable, split again on `/`, `?` and `#`, with `.` dropped and `..` taking the segment before it. Lowercased, so it is only for asking whether a path
+    names a collection, never for matching a table row."""
+    text = "/".join(segments)
+    for _ in range(4):
+        decoded = unquote(text)
+        if decoded == text:
+            break
+        text = decoded
+    out = []
+    for segment in re.split(r"[/?#]", text):
+        if segment == "..":
+            if out:
+                out.pop()
+        elif segment not in ("", "."):
+            out.append(segment.lower())
+    return out
+
+
+def _names_statuses(segments):
+    """True when an endpoint's path, once decoded and with its dot segments collapsed, is `repos/<o>/<r>/statuses...` or `repositories/<id>/statuses...`: a spelling the table does not read, that GitHub still routes to the
+    status write."""
+    decoded = _decoded_segments(segments)
+    if decoded[:1] == ["repos"] and len(decoded) >= 3:
+        return decoded[3:4] == ["statuses"]
+    if decoded[:1] == ["repositories"] and len(decoded) >= 2:
+        return decoded[2:3] == ["statuses"]
+    return False
+
+
 def _fields(argv):
     return argv.values("raw-field") + argv.values("field")
 
@@ -178,6 +209,8 @@ def _fields(argv):
 def _rest(gh, method, segments):
     route = "gh api %s %s" % (method, "/".join(segments))
     if any(s in (".", "..") or "%" in s for s in segments):
+        if method not in READ_METHODS and _names_statuses(segments):
+            return _surface({STATUS}, REFUSE, route, WHY_STATUS)  # a status write spelled so the table cannot match it: refused all the same
         return _unlisted(route, "a path with `.`, `..` or `%` in it")
     if segments[:1] == ["repos"] and len(segments) >= 3:
         rest = segments[3:]
@@ -287,7 +320,7 @@ def _unlisted_api(gh, why):
     """An unlisted `gh api` command. When it names a `statuses` endpoint it also carries the STATUS effect: its method cannot be read (an unknown flag may change it, or it names several endpoints), so it is
     treated as the write it may be, and the rule that refuses status writes sees it."""
     surface = _unlisted("gh api", why)
-    if any(_rest_path(endpoint)[:1] == ["statuses"] for endpoint in gh.operands):
+    if any(_rest_path(endpoint)[:1] == ["statuses"] or _names_statuses(_segments(endpoint)) for endpoint in gh.operands):
         return Surface(frozenset({STATUS}), REFUSE, False, WHY_STATUS % surface.route, surface.route)
     return surface
 

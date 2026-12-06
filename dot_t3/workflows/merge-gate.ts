@@ -92,6 +92,7 @@ export function validateChangeRecord(rec: unknown, prHead: string): { ok: boolea
   if (c.state !== "not-applicable" && String(c.head ?? "").toLowerCase() !== r.head.toLowerCase()) return { ok: false, reason: "check-in covered a different head than the record" };
   if (c.state === "signed-off" && !String(c.reason ?? "").trim()) return { ok: false, reason: "check-in was signed off with no reason" };
   if (r.intentOverride && !String(r.intentOverride.reason ?? "").trim()) return { ok: false, reason: "intent override has no reason" };
+  if (r.closeoutOverride && !String(r.closeoutOverride.reason ?? "").trim()) return { ok: false, reason: "closeout override has no reason" };
   return { ok: true, reason: "record ok" };
 }
 

@@ -1474,6 +1474,7 @@ same(v({ checkin: { state: 'signed-off', head: HEAD, reason: '  ' } }).ok, false
 same(v({ checkin: { state: 'signed-off', head: HEAD, reason: 'owner read it' } }).ok, true, 'sign-off with a reason');
 same(v({ checkin: { state: 'not-applicable', head: '' } }).ok, true, 'a run with no owner intent');
 same(v({ intentOverride: { reason: '' } }).ok, false, 'override with no reason');
+same(v({ closeoutOverride: { reason: ' ' } }).ok, false, 'closeout override with no reason');
 
 // no record at all: blocked on both bars, with a failure status on the PR head
 {
@@ -3583,6 +3584,7 @@ same(cro.res.result.outcome, 'completed', 'a closeout both reviewers pass');
 same(cro.res.calls.filter((c) => c.name.startsWith('closeout-review')).map((c) => [c.name, c.opts.interactionMode]), [['closeout-review-opus', 'plan'], ['closeout-review-neon', 'plan']], 'every reviewer reads the closeout, read-only');
 for (const c of cro.res.calls.filter((x) => x.name.startsWith('closeout-review'))) for (const want of ['design-principles.md', INTENT_TEXT, 'Bar: cartwmic/scratch = personal', '# Closeout']) if (!c.opts.brief.includes(want)) fail(`${c.name} brief lacks ${want}`);
 same(asks.map((a) => a.name), [], 'no question when the closeout passes');
+if (!logRows().some((x) => x.run === cro.q.name && x.stage === 'closeout-review' && x.outcome === 'passed' && typeof x.duration_ms === 'number')) fail('the closeout-review stage logs its duration_ms');
 // a reviewer that fails it: the owner is asked, and an abort ends the run before anything is published; no builder is ever called for a closeout
 cro = await closeoutReviewRun('abort', 'VERDICT: FAIL\nthe closeout says more than the diff did');
 same(cro.res.result.outcome, 'closeout-failed', 'a failed closeout review and the owner aborts');

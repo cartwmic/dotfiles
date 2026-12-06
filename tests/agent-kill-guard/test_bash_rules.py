@@ -879,7 +879,9 @@ class StatusWrite(unittest.TestCase):
                "gh api -X POST https://api.github.com/repos/o/r/statuses/0123abc -f state=success", "gh api -X POST repos/o/r/statuses/0123abc/ -f state=success",
                "gh api -XPOST repos/o/r/statuses/0123abc -f state=success", "gh api --method=POST repos/o/r/statuses/0123abc -f state=success",
                "gh api -X POST repos/o/r/statuses/0123abc --a-flag-gh-adds-later -f state=success", "cd /tmp && gh api -X POST repos/o/r/statuses/0123abc -f state=success",
-               "sh -c 'gh api -X POST repos/o/r/statuses/0123abc -f state=success'", "GH_TOKEN=x gh api -X POST repos/o/r/statuses/0123abc -f state=success", "echo 1 | gh api repos/o/r/statuses/0123abc -f state=success"]
+               "sh -c 'gh api -X POST repos/o/r/statuses/0123abc -f state=success'", "GH_TOKEN=x gh api -X POST repos/o/r/statuses/0123abc -f state=success", "echo 1 | gh api repos/o/r/statuses/0123abc -f state=success",
+               "gh api -X POST repos/o/r/statuses/0123%61bc -f state=success", "gh api -X POST repos/o/r/./statuses/0123abc -f state=success",
+               "gh api -X POST repos/o/r/x/../statuses/0123abc -f state=success", "gh api -X POST repos/o/r/statuse%73/0123abc -f state=success"]
     PASSES = ["gh api repos/o/r/statuses/0123abc", "gh api repos/o/r/commits/0123abc/statuses", "gh api repos/o/r/commits/0123abc/status --jq .state", "gh api -X GET repos/o/r/statuses/0123abc -f per_page=1",
               "gh api -X POST repos/o/r/issues/5/comments -f body=hi", "gh api -X POST repos/o/r/check-runs -f name=x", "gh api user", "gh pr list", "gh pr view 5 --json statusCheckRollup",
               "echo gh api -X POST repos/o/r/statuses/0123abc", "grep 'repos/o/r/statuses' notes.md", "ci-main-status dotfiles", "ci-main-status --merge-gate dotfiles"]
