@@ -68,7 +68,7 @@ const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { loadTs } = require(process.argv[3]);
+const { loadTs, inprocState: _inprocState } = require(process.argv[3]);
 
 const wfDir = process.argv[1];
 const approvalsPath = process.argv[2];
@@ -511,7 +511,6 @@ const fireTimer = (ms) => {
   t.fn();
 };
 const _realChildProcess = require('node:child_process');
-const _inprocState = (globalThis.__t3WfInproc = globalThis.__t3WfInproc || { gh: false, precheck: false });
 function _runFakeGhInproc(a) {
   fs.appendFileSync(ghCallsPath, JSON.stringify(a) + '\n');
   const st = JSON.parse(fs.readFileSync(ghStatePath, 'utf8'));
@@ -546,48 +545,97 @@ function _runFakeGhInproc(a) {
   }
   return { code: 1, stdout: '', stderr: '' };
 }
+function _asyncReply(cb, fn) {
+  setImmediate(() => {
+    const r = fn();
+    const err = r.code === 0 ? null : Object.assign(new Error(`Command failed (exit ${r.code})`), { code: r.code });
+    cb(err, r.stdout, r.stderr);
+  });
+  return { stdin: { on() {}, end() {} }, kill() { return true; } };
+}
 function _wrappedExecFile(bin, args, opts, cb) {
   if (typeof opts === 'function') { cb = opts; opts = {}; }
   const useInproc = process.env.CI_OLD_SUITE !== '1' && process.env.T3_WF_NODE_ISOLATED !== '1';
-  if (useInproc && bin === 'gh' && typeof cb === 'function' && (process.env.PATH || '').split(path.delimiter)[0] === ghDir) {
-    if (!_inprocState.gh) {
-      _inprocState.gh = true;
-      return _realChildProcess.execFile(bin, args, opts, cb);
+  if (useInproc && typeof cb === 'function') {
+    if (bin === 'gh' && (process.env.PATH || '').split(path.delimiter)[0] === ghDir) {
+      if (!_inprocState.gh) { _inprocState.gh = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      return _asyncReply(cb, () => _runFakeGhInproc(args));
     }
-    setImmediate(() => {
-      const r = _runFakeGhInproc(args);
-      const err = r.code === 0 ? null : Object.assign(new Error(`Command failed: gh ${args.join(' ')}`), { code: r.code });
-      cb(err, r.stdout, r.stderr);
-    });
-    return { stdin: { on() {}, end() {} } };
-  }
-  if (useInproc && bin === process.execPath && Array.isArray(args) && args[0] === '--experimental-strip-types' && typeof cb === 'function') {
-    const scriptIdx = args.findIndex((a) => typeof a === 'string' && path.dirname(a) === leadsDir);
-    if (scriptIdx !== -1) {
-      const script = path.basename(args[scriptIdx]);
-      if (script === 'burn-check-main.ts' || script === 'lead-upgrade-main.ts') {
-        if (!_inprocState.precheck) {
-          _inprocState.precheck = true;
-          return _realChildProcess.execFile(bin, args, opts, cb);
+    if (bin === csBin) {
+      if (!_inprocState.cs) { _inprocState.cs = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      return _asyncReply(cb, () => {
+        fs.appendFileSync(csCallsFile, args.join(' ') + '\n');
+        if (args[0] === 'watch') fs.appendFileSync(csWatchDirsFile, fs.realpathSync(opts && opts.cwd ? opts.cwd : process.cwd()) + '\n');
+        const mode = fs.readFileSync(csMode, 'utf8').trim();
+        if (args[0] === 'ack') return { code: mode === 'ackfail' ? 1 : 0, stdout: '', stderr: '' };
+        if (mode === 'unread') return { code: 1, stdout: 'comment-sync: 1 unread comment(s) on pr:o/r#7\n  issue:5  owner  now  please read\n', stderr: '' };
+        if (mode === 'bad') return { code: 2, stdout: '', stderr: '' };
+        if (mode === 'unreadable') return { code: 3, stdout: '', stderr: '' };
+        return { code: 0, stdout: '', stderr: '' };
+      });
+    }
+    if (bin === vouchBinFake) {
+      if (!_inprocState.vouch) { _inprocState.vouch = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      return _asyncReply(cb, () => {
+        fs.appendFileSync(vouchCallsFile, args.join(' ') + '\n');
+        const mode = fs.readFileSync(vouchMode, 'utf8').trim();
+        if (args[0] !== 'verify') return { code: 2, stdout: '', stderr: '' };
+        if (mode === 'ok') return { code: 0, stdout: `${args[1]}: passed at level sign-off\n`, stderr: '' };
+        if (mode === 'lowered') return { code: 0, stdout: `${args[1]}: let out at a lowered level read-only (from sign-off) by x: y\n`, stderr: '' };
+        if (mode === 'answer') return { code: 0, stdout: `${args[1]}: passed at level answer\n`, stderr: '' };
+        return { code: 1, stdout: '', stderr: 'vouch: not passed\n' };
+      });
+    }
+    if (bin === intentBin) {
+      if (!_inprocState.intent) { _inprocState.intent = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      return _asyncReply(cb, () => {
+        fs.appendFileSync(path.join(intentCapture, 'calls.log'), args.join(' ') + '\n');
+        for (let i = 0; i < args.length; i++) {
+          if (args[i] === '--messages' && args[i + 1]) fs.copyFileSync(args[i + 1], path.join(intentCapture, 'messages'));
+          if (args[i] === '--diff-stat' && args[i + 1]) fs.copyFileSync(args[i + 1], path.join(intentCapture, 'delivered'));
+          if (args[i] === '--asks' && args[i + 1]) fs.copyFileSync(args[i + 1], path.join(intentCapture, 'asks'));
         }
-        let inp = '';
-        let ended = false;
-        const finish = () => {
-          if (ended) return;
-          ended = true;
-          setImmediate(() => {
-            fs.writeFileSync(checkIn(script), inp);
-            fs.appendFileSync(checkLog, script + ' ' + args.slice(scriptIdx + 1).join(' ') + ' cwd=' + (opts && opts.cwd ? opts.cwd : process.cwd()) + '\n');
-            const mode = fs.readFileSync(checkMode(script), 'utf8');
-            if (mode.startsWith('exit:')) {
-              const code = Number(mode.slice(5));
-              cb(Object.assign(new Error(`exit ${code}`), { code }), '', 'stand-in check failed\n');
-            } else {
-              cb(null, mode + '\n', '');
-            }
-          });
-        };
-        return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { if (c !== undefined) inp += String(c); finish(); } } };
+        const mode = fs.readFileSync(intentMode, 'utf8').trim();
+        if (mode === 'refused') return { code: 2, stdout: '', stderr: 'agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with `agent-check mode intent-preservation off`\n' };
+        if (mode === 'invalid') return { code: 2, stdout: '', stderr: 'agent-check: unapproved model\n' };
+        if (mode === 'exit1') return { code: 1, stdout: '', stderr: '' };
+        if (mode === 'garbage') return { code: 0, stdout: 'hello\n', stderr: '' };
+        return { code: 0, stdout: `intent-preservation: ${mode}\n`, stderr: '' };
+      });
+    }
+    if (bin === planeBin) {
+      if (!_inprocState.plane) { _inprocState.plane = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      return _asyncReply(cb, () => {
+        fs.appendFileSync(planeCallsFile, `${args[0] || ''}|${args[1] || ''}|${args[2] || ''}|${args[3] || ''}\n`);
+        const ok = fs.readFileSync(planeMode, 'utf8').trim() === 'ok';
+        return { code: ok ? 0 : 1, stdout: '', stderr: '' };
+      });
+    }
+    if (bin === process.execPath && Array.isArray(args) && args[0] === '--experimental-strip-types') {
+      const scriptIdx = args.findIndex((a) => typeof a === 'string' && path.dirname(a) === leadsDir);
+      if (scriptIdx !== -1) {
+        const script = path.basename(args[scriptIdx]);
+        if (script === 'burn-check-main.ts' || script === 'lead-upgrade-main.ts') {
+          if (!_inprocState.precheck) { _inprocState.precheck = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+          let inp = '';
+          let ended = false;
+          const finish = () => {
+            if (ended) return;
+            ended = true;
+            setImmediate(() => {
+              fs.writeFileSync(checkIn(script), inp);
+              fs.appendFileSync(checkLog, script + ' ' + args.slice(scriptIdx + 1).join(' ') + ' cwd=' + (opts && opts.cwd ? opts.cwd : process.cwd()) + '\n');
+              const mode = fs.readFileSync(checkMode(script), 'utf8');
+              if (mode.startsWith('exit:')) {
+                const code = Number(mode.slice(5));
+                cb(Object.assign(new Error(`exit ${code}`), { code }), '', 'stand-in check failed\n');
+              } else {
+                cb(null, mode + '\n', '');
+              }
+            });
+          };
+          return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { if (c !== undefined) inp += String(c); finish(); } }, kill() { return true; } };
+        }
       }
     }
   }

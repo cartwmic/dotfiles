@@ -9,8 +9,8 @@ import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -18,17 +18,49 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const PATCH = join(ROOT, "dot_local/share/pi-patches/btw-native-session/patch.mjs");
 const PI_VERSION = "1.8.0";
 
-let work, pristine;
+let work, installedPrefix, pristine;
+
+function cacheDir() {
+	if (process.env.CI_OLD_SUITE === "1") return null;
+	const base = process.env.XDG_CACHE_HOME || (process.env.HOME ? join(process.env.HOME, ".cache") : join(homedir(), ".cache"));
+	return base ? join(base, "dotfiles-ci", `pi-sdk-${PI_VERSION}-node${process.version}`) : null;
+}
+
+function hasVersion(prefix) {
+	try {
+		return JSON.parse(readFileSync(join(prefix, "node_modules/@earendil-works/pi-coding-agent/package.json"), "utf8")).version === PI_VERSION;
+	} catch { return false; }
+}
 
 before(() => {
-	work = mkdtempSync(join(tmpdir(), "btw-pi-180-"));
-	const r = spawnSync("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", work, `@earendil-works/pi-coding-agent@${PI_VERSION}`], { encoding: "utf8" });
-	assert.equal(r.status, 0, `npm install failed:\n${r.stdout}${r.stderr}`);
-	pristine = join(work, "node_modules/@earendil-works");
+	const cached = cacheDir();
+	if (cached && hasVersion(cached)) {
+		installedPrefix = cached;
+	} else {
+		work = mkdtempSync(join(tmpdir(), "btw-pi-180-"));
+		const r = spawnSync("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", work, `@earendil-works/pi-coding-agent@${PI_VERSION}`], { encoding: "utf8" });
+		assert.equal(r.status, 0, `npm install failed:\n${r.stdout}${r.stderr}`);
+		installedPrefix = work;
+		if (cached) {
+			try {
+				mkdirSync(dirname(cached), { recursive: true });
+				const part = mkdtempSync(join(dirname(cached), ".part-pi180-"));
+				cpSync(work, part, { recursive: true });
+				try {
+					renameSync(part, cached);
+					installedPrefix = cached;
+				} catch {
+					rmSync(part, { recursive: true, force: true });
+					if (hasVersion(cached)) installedPrefix = cached;
+				}
+			} catch {}
+		}
+	}
+	pristine = join(installedPrefix, "node_modules/@earendil-works");
 	const version = JSON.parse(readFileSync(join(pristine, "pi-coding-agent/package.json"), "utf8")).version;
 	assert.equal(version, PI_VERSION);
 });
-after(() => rmSync(work, { recursive: true, force: true }));
+after(() => { if (work) rmSync(work, { recursive: true, force: true }); });
 
 const files = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(dir, e.name)) : [join(dir, e.name)]));
 const tree = (dir) => Object.fromEntries(files(dir).map((f) => [relative(dir, f), createHash("sha256").update(readFileSync(f)).digest("hex")]));
@@ -79,8 +111,22 @@ test("Pi 1.8.0: select, input and confirm each hand their dialog a hosted-UI tic
 	// interactive-mode.js, which pulls pi-ai and its hoisted dependencies.
 	const dir = mkdtempSync(join(tmpdir(), "btw-pi-180-probe-"));
 	try {
-		const install = spawnSync("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", dir, `@earendil-works/pi-coding-agent@1.8.0`], { encoding: "utf8" });
-		assert.equal(install.status, 0, `npm install failed:\n${install.stdout}${install.stderr}`);
+		if (process.env.CI_OLD_SUITE === "1") {
+			const install = spawnSync("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", dir, `@earendil-works/pi-coding-agent@1.8.0`], { encoding: "utf8" });
+			assert.equal(install.status, 0, `npm install failed:\n${install.stdout}${install.stderr}`);
+		} else {
+			// Copy only @earendil-works (what patch.mjs mutates) and symlink hoisted dependencies from the cached prefix.
+			const srcNm = join(installedPrefix, "node_modules");
+			const dstNm = join(dir, "node_modules");
+			mkdirSync(dstNm, { recursive: true });
+			for (const entry of readdirSync(srcNm)) {
+				if (entry === "@earendil-works") {
+					cpSync(join(srcNm, entry), join(dstNm, entry), { recursive: true });
+				} else {
+					symlinkSync(join(srcNm, entry), join(dstNm, entry));
+				}
+			}
+		}
 		const root = join(dir, "node_modules/@earendil-works/pi-coding-agent");
 		const run = (...args) => spawnSync(process.execPath, [PATCH, ...args], {
 			encoding: "utf8", env: { PATH: dirname(process.execPath), HOME: dir, PI_ROOT: root, PI_CHEZMOI_PROFILE: "personal" },

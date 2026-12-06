@@ -46,6 +46,7 @@ class Settings(unittest.TestCase):
         self.root = Path(self.tmp.name)
 
     def render(self, template, profile, os_name="linux"):
+        # Neither MODIFY nor IGNORE embeds homeDir/destDir (hook commands use literal $HOME), so (template, profile, os_name) uniquely keys the render.
         key = (str(template), profile, os_name)
         if not old_suite.OLD and key in Settings._rendered:
             return Settings._rendered[key]
