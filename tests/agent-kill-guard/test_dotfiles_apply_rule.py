@@ -185,7 +185,7 @@ class RealHook(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp()
         cls.hooks = Path(cls.tmp) / "hooks"
         cls.hooks.mkdir()
-        for name in ("refuse_pattern_kill.py", "bash_rules.py"):
+        for name in ("refuse_pattern_kill.py", "bash_rules.py", "gh_surface.py"):
             shutil.copy(HOOKS / name, cls.hooks / name)
         (cls.hooks / "profile").write_text("personal\n")
         cls.log = Path(cls.tmp) / "guard.jsonl"

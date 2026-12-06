@@ -2,7 +2,7 @@
 
 `surface(gh)` takes a parsed command (bash_rules.GhCommand: `group`, `verb`, `argv`, `operands`, `before_verb`) and returns a Surface:
 
-  effects  what it writes, a subset of MERGE, PR_CREATE, ISSUE_CREATE, TITLE, BODY, COMMENT, OTHER. Empty for a read and for a command off the PR/issue surface.
+  effects  what it writes, a subset of MERGE, PR_CREATE, ISSUE_CREATE, TITLE, BODY, COMMENT, STATUS, OTHER. Empty for a read and for a command off the PR/issue surface.
   verdict  what the hook should do with it: ALLOW; PR_BODY (allowed only through the checked-body form, `pr-open`); ISSUE_OPEN (only through `issue-open`);
            MERGE_GATE (allowed only behind both merge gates, or `merge-pr.sh`); REFUSE. Several effects give the strictest verdict.
   listed   True when a row of this module names the command. False is a refusal too: the command is on the PR/issue surface and no row says what it does, or the
@@ -14,7 +14,7 @@ The same effect can have different verdicts by route: `gh pr edit -b` is PR_BODY
 is a pull request, is REFUSE: the hook cannot tell a PR number from an issue number, and no checked route to an issue's text exists yet (issue-open --edit). The tables below
 are the only place that is decided; a rule must not read a gh verb, endpoint or mutation name itself.
 
-Covered: `gh pr`, `gh issue`, `gh agent-task`, and `gh api` on REST paths under `pulls` and `issues` (including `repositories/<id>/...`, a full URL, a trailing slash, a query
+Covered: `gh pr`, `gh issue`, `gh agent-task`, and `gh api` on REST paths under `pulls`, `issues` and `statuses` (a commit status is the merge gate's own proof: only the gate writes one; including `repositories/<id>/...`, a full URL, a trailing slash, a query
 string, and `merges` / `merge-upstream`) and on graphql (every operation in the query is read by one tokenizer that skips comments and strings). Every other gh command is off the
 surface and ALLOW. Not covered, and not claimed: an alias, `curl`, a script file, `$cmd`, a query built by a shell expansion, `git push`, and REST writes to `git/refs` or `contents`.
 No I/O and no import from the rest of the hook: the caller parses, this module decides.
@@ -22,7 +22,7 @@ No I/O and no import from the rest of the hook: the caller parses, this module d
 import re
 from collections import namedtuple
 
-MERGE, PR_CREATE, ISSUE_CREATE, TITLE, BODY, COMMENT, OTHER = "merge", "pr-create", "issue-create", "title", "body", "comment", "other"
+MERGE, PR_CREATE, ISSUE_CREATE, TITLE, BODY, COMMENT, STATUS, OTHER = "merge", "pr-create", "issue-create", "title", "body", "comment", "status", "other"
 ALLOW, PR_BODY, ISSUE_OPEN, MERGE_GATE, REFUSE = "allow", "pr-body", "issue-open", "merge-gate", "refuse"
 SEVERITY = (ALLOW, PR_BODY, ISSUE_OPEN, MERGE_GATE, REFUSE)  # several effects give the last one that applies
 
@@ -37,6 +37,8 @@ WHY_PR_TEXT = "`%s` sets the title or body of a pull request without the check t
 WHY_PR_OR_ISSUE = ("`%s` sets the title or body of an issue or pull request without a check, and the hook cannot tell a PR number from an issue number. "
                   "For a pull request use `pr-open --edit N --body-file F [--title T]`. For an issue there is no checked route yet (follow-up: `issue-open --edit`, owed #4493).")
 WHY_ISSUE = "`%s` sets the title or body of an issue that nothing checked. There is no checked route to an issue's text yet (follow-up: `issue-open --edit`, owed #4493)."
+WHY_STATUS = ("`%s` writes a commit status. The merge gate's `merge-gate/passed` status is the proof that a pull request came through `change` and passed review, and only the gate workflow may write it: "
+              "an agent that can post a status can forge that proof. A status read (`gh api repos/<o>/<r>/commits/<sha>/status`) is allowed.")
 WHY_UNLISTED = ("`%s` is not on the allow table in dot_local/share/agent-harness/hooks/gh_surface.py, so the hook cannot tell what it does to a pull request or issue and refuses it "
                 "(%s). Add a row there for it, then run the command again.")
 
@@ -144,9 +146,10 @@ def _edit(gh, route):
 
 
 # --- gh api
-# REST: the path after `repos/<owner>/<repo>/` (or `repositories/<id>/`). `*` is one segment, a number or an id. A write on `pulls` or `issues` that no row names is unlisted.
+# REST: the path after `repos/<owner>/<repo>/` (or `repositories/<id>/`). `*` is one segment, a number, a sha or an id. A write on `pulls`, `issues` or `statuses` that no row names is unlisted.
 REST = (
     (("pulls", "*", "merge"), {MERGE}, REFUSE, WHY_MERGE), (("merges",), {MERGE}, REFUSE, WHY_MERGE), (("merge-upstream",), {MERGE}, REFUSE, WHY_MERGE),
+    (("statuses",), {STATUS}, REFUSE, WHY_STATUS), (("statuses", "*"), {STATUS}, REFUSE, WHY_STATUS),
     (("pulls",), NEW_PR, REFUSE, WHY_PR_TEXT),
     (("issues",), NEW_ISSUE, ISSUE_OPEN, ""),
     (("pulls", "*", "comments"), {COMMENT}, ALLOW, ""), (("pulls", "*", "comments", "*", "replies"), {COMMENT}, ALLOW, ""), (("pulls", "comments", "*"), {COMMENT}, ALLOW, ""),
@@ -182,7 +185,7 @@ def _rest(gh, method, segments):
         rest = segments[2:]
     else:
         return _surface((), ALLOW, route)  # not under a repository: not a pull request or an issue
-    if method in READ_METHODS or not rest or rest[0] not in ("pulls", "issues", "merges", "merge-upstream"):
+    if method in READ_METHODS or not rest or rest[0] not in ("pulls", "issues", "merges", "merge-upstream", "statuses"):
         return _surface((), ALLOW, route)
     for pattern, effects, verdict, reason in REST:
         if len(pattern) == len(rest) and all(p in ("*", s) for p, s in zip(pattern, rest)):
@@ -270,12 +273,31 @@ def _graphql(gh):
     return _join(parts, route) if parts else _surface((), ALLOW, route)
 
 
+def _rest_path(endpoint):
+    """The segments after `repos/<owner>/<repo>/` or `repositories/<id>/` of a gh api endpoint, else []."""
+    segments = _segments(endpoint)
+    if segments[:1] == ["repos"] and len(segments) >= 3:
+        return segments[3:]
+    if segments[:1] == ["repositories"] and len(segments) >= 2:
+        return segments[2:]
+    return []
+
+
+def _unlisted_api(gh, why):
+    """An unlisted `gh api` command. When it names a `statuses` endpoint it also carries the STATUS effect: its method cannot be read (an unknown flag may change it, or it names several endpoints), so it is
+    treated as the write it may be, and the rule that refuses status writes sees it."""
+    surface = _unlisted("gh api", why)
+    if any(_rest_path(endpoint)[:1] == ["statuses"] for endpoint in gh.operands):
+        return Surface(frozenset({STATUS}), REFUSE, False, WHY_STATUS % surface.route, surface.route)
+    return surface
+
+
 def _api(gh):
     argv = gh.argv
     if argv.unknown:
-        return _unlisted("gh api", "a flag the hook's table does not know: `%s`" % argv.unknown[0])
+        return _unlisted_api(gh, "a flag the hook's table does not know: `%s`" % argv.unknown[0])
     if len(gh.operands) != 1:
-        return _unlisted("gh api", "it names %d endpoints" % len(gh.operands))
+        return _unlisted_api(gh, "it names %d endpoints" % len(gh.operands))
     segments = _segments(gh.operands[0])
     if segments == ["graphql"]:
         return _graphql(gh)
