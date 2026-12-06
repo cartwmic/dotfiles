@@ -14,6 +14,10 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 SCRIPT = Path(os.environ.get("HEAVY_GATE_SCRIPT") or Path(__file__).resolve().parents[2] / "dot_local/bin/executable_heavy-gate")
 # The central-rank reader the gate calls by name (dotfiles PR #76). Tests put it on PATH as workstream-rank when they want the rank on.
@@ -22,20 +26,28 @@ RANK_SHARE = Path(__file__).resolve().parents[2] / "dot_local/share"   # holds w
 # The gate as it was before the second slot (PR #69), frozen: jobs already running when the new version is installed still run it.
 OLD_SCRIPT = Path(__file__).resolve().parent / "heavy-gate-v69.sh"
 
+# A fake prints a figure file without starting `cat`: the gate runs these tens of times a test, and each start is a process. rd FILE prints exactly
+# what `cat FILE` prints (the lines as they are, no newline added to a last line that has none) and leaves a file it cannot read to `cat`.
+RD = '''rd() { [ -r "$1" ] || { cat "$1"; return; }; while IFS= read -r l; do printf '%s\\n' "$l"; done < "$1"; [ -z "$l" ] || printf %s "$l"; }
+'''
 FAKES = {
     "uname": 'echo Darwin',
-    "sysctl": '''case "$2" in
-  vm.loadavg) cat "$FAKE/loadavg"; echo read >> "$FAKE/loadavg_reads" ;;
+    "sysctl": RD + '''case "$2" in
+  vm.loadavg) rd "$FAKE/loadavg"; echo read >> "$FAKE/loadavg_reads" ;;
   hw.ncpu) if [ -f "$FAKE/ncpu" ]; then cat "$FAKE/ncpu"; else echo 8; fi ;;
-  vm.swapusage) cat "$FAKE/swapusage" ;;
-  kern.memorystatus_vm_pressure_level) v=$(cat "$FAKE/pressure"); echo "$v"; echo read >> "$FAKE/pressure_reads"
+  vm.swapusage) rd "$FAKE/swapusage" ;;
+  kern.memorystatus_vm_pressure_level) v=$(rd "$FAKE/pressure"); echo "$v"; echo read >> "$FAKE/pressure_reads"
     if [ -f "$FAKE/on_pressure" ]; then sh "$FAKE/on_pressure"; fi ;;
 esac''',
-    "df": '''for p; do :; done
-f="$FAKE/df$(printf %s "$p" | tr / _)"
-if [ -f "$f" ] && [ "$(cat "$f")" = MISSING ]; then echo "df: $p: No such file or directory" >&2; exit 1; fi
-if [ -f "$f" ]; then cat "$f"; else cat "$FAKE/df"; fi''',
-    "memory_pressure": 'cat "$FAKE/memory_pressure"\nif [ -f "$FAKE/on_memory_pressure" ]; then sh "$FAKE/on_memory_pressure"; fi',
+    "df": RD + '''for p; do :; done
+q=$p; s=; while case $q in */*) true ;; *) false ;; esac; do s=$s${q%%/*}_; q=${q#*/}; done   # printf %s "$p" | tr / _
+f="$FAKE/df$s$q"
+if [ -f "$f" ]; then
+  { IFS= read -r a; IFS= read -r b; } < "$f" || true
+  if [ "$a" = MISSING ] && [ -z "$b" ]; then echo "df: $p: No such file or directory" >&2; exit 1; fi
+  rd "$f"
+else rd "$FAKE/df"; fi''',
+    "memory_pressure": RD + 'rd "$FAKE/memory_pressure"\nif [ -f "$FAKE/on_memory_pressure" ]; then sh "$FAKE/on_memory_pressure"; fi',
     # the gate no longer reads vm_stat; the frozen v69 gate in OLD_SCRIPT does
     "vm_stat": '''n=$(cat "$FAKE/swapouts")
 [ -f "$FAKE/swapouts_step" ] && echo $((n + $(cat "$FAKE/swapouts_step"))) > "$FAKE/swapouts"
@@ -60,6 +72,25 @@ QUIET = {
     "swapouts": "5000",
     "df": df_output(500),   # plenty free; tests of the disk floor use set_free
 }
+
+
+def group_alive(pgid):
+    """True while a process of group `pgid` runs (a zombie waiting to be reaped does not count: it can no longer write)."""
+    if os.path.isdir("/proc/self"):
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % entry) as f:
+                    fields = f.read().rsplit(")", 1)[1].split()
+            except (OSError, IndexError):
+                continue
+            if fields[0] != "Z" and int(fields[2]) == pgid:
+                return True
+        return False
+    ps = next(p for p in ("/bin/ps", "/usr/bin/ps") if os.path.exists(p))
+    rows = subprocess.run([ps, "-A", "-o", "pgid=,stat="], capture_output=True, text=True).stdout.split("\n")
+    return any(r.split()[:1] == [str(pgid)] and not r.split()[1].startswith("Z") for r in rows if len(r.split()) >= 2)
 
 
 class HeavyGate(unittest.TestCase):
@@ -143,7 +174,7 @@ class HeavyGate(unittest.TestCase):
         release = Path(self.tmp.name) / f"{name}.release"
         job = self.start("--wait", "30", "--", "sh", "-c", f"touch {started}; while [ ! -f {release} ]; do sleep 0.1; done", script=script, env=env, cwd=cwd)
         self.addCleanup(self.finish, job, release)
-        self.assertTrue(self.wait_for(started.exists, 20), f"{name} is running")
+        self.assertTrue(self.wait_for(started.exists, 120), f"{name} is running")
         return job, release
 
     @staticmethod
@@ -152,13 +183,28 @@ class HeavyGate(unittest.TestCase):
         try:
             job.wait(timeout=30)
         finally:
-            if job.poll() is None:
-                job.kill()
-                job.wait()
-            job.stdout.close()
-            job.stderr.close()
+            HeavyGate.end_job(job)
 
-    def wait_for(self, condition, seconds=10):
+    @staticmethod
+    def end_job(job):
+        """End a job from start() and everything it started, then wait until none of them is left. A job is its own session (start_new_session), so
+        its process group is its own pid: killing only the gate's shell left a fake it had just started (sysctl appends to $FAKE/loadavg_reads) writing
+        into the test's folder while the folder was being removed."""
+        try:
+            os.killpg(job.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        job.wait()
+        end = time.monotonic() + 10
+        while group_alive(job.pid):
+            if time.monotonic() > end:
+                raise AssertionError("processes of job %d's group still run 10 s after it was killed" % job.pid)
+            time.sleep(0.01)
+        for stream in (job.stdout, job.stderr):
+            if stream:
+                stream.close()
+
+    def wait_for(self, condition, seconds=120):   # waiting for something that must happen: a hang guard, not a measure (a loaded host can take far longer than any figure)
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             if condition():
@@ -167,11 +213,13 @@ class HeavyGate(unittest.TestCase):
         return False
 
     # --- one check ---
+    @pruned
     def test_quiet_host_is_allowed(self):
         result = self.gate()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("[heavy-gate] INFO: allowed", result.stderr)
 
+    @pruned
     def test_each_rule_refuses_on_its_own(self):
         cases = [
             ({"pressure": "4"}, "memory pressure level 4 (needs 1 to 2)"),
@@ -194,6 +242,7 @@ class HeavyGate(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(f"refused: {expected}", result.stderr)
 
+    @pruned
     def test_level_2_is_admitted_when_memory_free_is_at_least_30_percent(self):
         # owner decision 2026-10-30: level 2 (warn) admits like level 1 while memory free is 30% or more; the Mac sat at level 2 and 40% free
         for free in ("30", "40", "100"):
@@ -205,6 +254,7 @@ class HeavyGate(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(marker.exists(), "a job runs at level 2")
 
+    @pruned
     def test_level_2_with_too_little_memory_free_is_refused(self):
         for free in ("29", "20"):
             with self.subTest(free):
@@ -214,6 +264,7 @@ class HeavyGate(unittest.TestCase):
                 self.assertIn(f"refused: memory free {free}% (needs >= 30%)", result.stderr)
                 self.assertNotIn("memory pressure level", result.stderr, "the level is fine; only memory free refuses")
 
+    @pruned
     def test_level_2_admits_a_second_and_a_third_start(self):
         self.hold("a")
         self.set(pressure="2", memory_pressure="System-wide memory free percentage: 40%")
@@ -223,6 +274,7 @@ class HeavyGate(unittest.TestCase):
         self.hold("c")
         self.assertEqual(self.gate("--", "true").returncode, 75, "three hold the gate: the slot cap still refuses")
 
+    @pruned
     def test_level_2_on_both_readings_and_a_turn_to_2_during_the_window_admit(self):
         for start, hook in (("2", 'echo 2 > "$FAKE/pressure"'), ("1", 'echo 2 > "$FAKE/pressure"'), ("2", 'echo 1 > "$FAKE/pressure"')):
             with self.subTest(f"{start} then {hook}"):
@@ -234,6 +286,7 @@ class HeavyGate(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(len((self.fake / "pressure_reads").read_text().split()), 2, "read before and after the window")
 
+    @pruned
     def test_the_edges_of_the_two_memory_rules_are_allowed(self):
         # level 1 and exactly 30% free are fine; so is 100% free
         for free in ("30", "31", "100"):
@@ -268,6 +321,7 @@ class HeavyGate(unittest.TestCase):
         (self.fake / "swapouts_step").unlink(missing_ok=True)
         self.set(**figures)
 
+    @pruned
     def test_the_removed_checks_no_longer_refuse_a_check(self):
         for name, figures in self.RELAXED:
             with self.subTest(name):
@@ -278,6 +332,7 @@ class HeavyGate(unittest.TestCase):
                 for word in ("load1", "5-minute load", "swap free", "Swapouts"):
                     self.assertNotIn(f"refused: {word}", result.stderr)
 
+    @pruned
     def test_the_removed_checks_no_longer_stop_a_command(self):
         for name, figures in self.RELAXED:
             with self.subTest(name):
@@ -288,6 +343,7 @@ class HeavyGate(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(marker.exists(), "the job ran")
 
+    @pruned
     def test_all_the_removed_checks_at_their_worst_at_once_still_admit_and_run(self):
         self.set(loadavg="{ 90.00 3.00 70.00 }", swapusage="total = 4096.00M  used = 4096.00M  free = 0.00M  (encrypted)")
         (self.fake / "swapouts_step").write_text("500\n")
@@ -296,6 +352,7 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(marker.exists())
 
+    @pruned
     def test_the_removed_checks_going_bad_during_the_check_window_do_not_refuse(self):
         # swap and Swapouts are not read again after the window: turning bad between the readings changes nothing
         (self.fake / "on_pressure").write_text('rm -f "$FAKE/on_pressure"\n'
@@ -309,6 +366,7 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual((self.fake / "loadavg").read_text().split()[1], "30.00", "the hook ran, between the two readings")
         self.assertEqual(self.fake.joinpath("swapouts_step").read_text().strip(), "100")
 
+    @pruned
     def test_a_host_that_turns_bad_during_the_check_window_is_refused_on_each_rule(self):
         # both memory rules are read again after the window; a first reading that was fine is not enough
         cases = [
@@ -326,6 +384,7 @@ class HeavyGate(unittest.TestCase):
                 self.assertFalse(marker.exists())
                 self.assertFalse(self.lock.is_symlink(), "a refused start gives its slot back")
 
+    @pruned
     def test_the_two_readings_are_20_seconds_apart(self):
         # the real window, not the tests' 1 second: the pressure level is read at the start and the end of the check
         del self.env["HEAVY_GATE_CHECK_WINDOW"]
@@ -347,6 +406,7 @@ class HeavyGate(unittest.TestCase):
                 self.assertIn(name, result.stderr)
                 self.env[name] = "1"
 
+    @pruned
     def test_every_broken_rule_is_reported(self):
         self.set(pressure="4", memory_pressure="System-wide memory free percentage: 5%")
         result = self.gate()
@@ -378,6 +438,7 @@ class HeavyGate(unittest.TestCase):
         path = self.fake / "loadavg_reads"
         return len(path.read_text().split()) if path.exists() else 0
 
+    @pruned
     def test_a_5_minute_load_above_the_limit_refuses_a_check_with_one_line_and_exit_1(self):
         self.load("14.20")
         result = self.gate()
@@ -387,6 +448,7 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(result.stderr.count("5-minute load average 14.20"), 1, "one line for one refusal")
         self.assertNotIn("INFO: allowed", result.stderr)
 
+    @pruned
     def test_a_5_minute_load_above_the_limit_refuses_a_command_and_exits_75_after_the_wait(self):
         self.load("14.20")
         marker = Path(self.tmp.name) / "ran"
@@ -410,18 +472,21 @@ class HeavyGate(unittest.TestCase):
                 self.load(five)
                 self.assertEqual(self.gate().returncode, 1)
 
+    @pruned
     def test_only_the_5_minute_figure_decides(self):
         self.load("3.00", one="90.00", fifteen="90.00")
         self.assertEqual(self.gate().returncode, 0)
         self.load("30.00", one="0.10", fifteen="0.10")
         self.assertEqual(self.gate().returncode, 1)
 
+    @pruned
     def test_the_cores_are_left_out_of_the_line_when_they_cannot_be_read(self):
         self.load("14.20")
         self.set(ncpu="many")
         result = self.gate()
         self.assertIn("is above the 12 limit; no new heavy job starts", result.stderr)
 
+    @pruned
     def test_a_5_minute_figure_that_cannot_be_read_as_a_number_refuses(self):
         for raw in ("", "{ 1.00 nonsense 1.00 }", "{ 1.00 }", "{ 1.00 -3.00 1.00 }", "garbage"):
             with self.subTest(raw):
@@ -431,6 +496,7 @@ class HeavyGate(unittest.TestCase):
                 self.assertRegex(result.stderr, r"refused: 5-minute load average (\S+ is not a number|is unreadable); no new heavy job starts until it can be read")
                 self.assertEqual(self.gate("--wait", "0", "--", "true").returncode, 75)
 
+    @pruned
     def test_a_missing_sysctl_figure_is_unreadable(self):
         (self.fake / "loadavg").unlink()
         result = self.gate()
@@ -441,6 +507,7 @@ class HeavyGate(unittest.TestCase):
         """Fake sysctl: the load jumps to 25 once the pressure level has been read twice (the second reading of a try)."""
         (self.fake / "on_pressure").write_text('if [ "$(wc -l < "$FAKE/pressure_reads")" -ge 2 ]; then echo "{ 1.00 25.00 1.00 }" > "$FAKE/loadavg"; fi\n')
 
+    @pruned
     def test_the_load_rule_holds_on_the_second_reading_too(self):
         # fine on the first reading, bad after the window: refused, nothing runs, the slot is given back
         self.load_turns_bad_after_the_first_reading()
@@ -452,6 +519,7 @@ class HeavyGate(unittest.TestCase):
         self.assertFalse(self.lock.is_symlink())
         self.assertEqual(self.load_reads(), 2, "read before and after the window")
 
+    @pruned
     def test_the_load_rule_is_read_on_both_readings_of_a_start_on_a_later_slot(self):
         self.hold("a")
         self.load("2.00")
@@ -462,6 +530,7 @@ class HeavyGate(unittest.TestCase):
         self.assertIn("5-minute load average 25.00", result.stderr)
         self.assertFalse(self.lock2.is_symlink())
 
+    @pruned
     def test_every_broken_rule_is_reported_together_with_load(self):
         self.set(pressure="4", memory_pressure="System-wide memory free percentage: 5%")
         self.load("30.00")
@@ -470,6 +539,7 @@ class HeavyGate(unittest.TestCase):
         for expected in ("memory pressure level 4", "memory free 5%", "5-minute load average 30.00 is above the 12 limit"):
             self.assertIn(expected, result.stderr)
 
+    @pruned
     def test_load_is_not_read_when_the_disk_floor_already_refused(self):
         self.set_free(5)
         self.load("30.00")
@@ -477,6 +547,7 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(result.returncode, 76, "the disk refusal keeps its own exit code")
         self.assertNotIn("refused: 5-minute load", result.stderr)
 
+    @pruned
     def test_the_memory_and_disk_rules_still_refuse_at_a_quiet_load(self):
         self.load("1.00")
         self.set(pressure="4")
@@ -529,21 +600,22 @@ class HeavyGate(unittest.TestCase):
     def test_a_bad_limit_warns_once_however_many_tries_a_waiting_job_makes(self):
         self.load("14.20")
         job = self.start("--wait", "60", "--", "true", env={"HEAVY_GATE_MAX_LOAD": "zero"})
-        self.addCleanup(lambda: (job.poll() is None and job.kill(), job.wait(), job.stdout.close(), job.stderr.close()))
+        self.addCleanup(self.end_job, job)
         # the third load reading comes after tries 1 and 2 have printed their refusals; no timing window is needed
-        self.assertTrue(self.wait_for(lambda: self.load_reads() >= 3, 20), "it tried more than once")
+        self.assertTrue(self.wait_for(lambda: self.load_reads() >= 3, 120), "it tried more than once")
         job.terminate()   # the gate traps TERM and exits 143
         out, err = job.communicate(timeout=30)
         self.assertEqual(job.returncode, 143, err)
         self.assertGreaterEqual(err.count("5-minute load average 14.20"), 2, "it tried more than once")
         self.assertEqual(err.count("WARN: max load:"), 1)
 
+    @pruned
     def test_a_waiting_job_prints_one_line_per_try_and_starts_when_the_load_falls(self):
         self.load("14.20")
         marker = Path(self.tmp.name) / "ran"
         job = self.start("--wait", "60", "--", "touch", str(marker))
-        self.addCleanup(lambda: (job.poll() is None and job.kill(), job.wait(), job.stdout.close(), job.stderr.close()))
-        self.assertTrue(self.wait_for(lambda: self.load_reads() >= 2, 20), "it tried more than once")
+        self.addCleanup(self.end_job, job)
+        self.assertTrue(self.wait_for(lambda: self.load_reads() >= 2, 120), "it tried more than once")
         self.assertIsNone(job.poll(), "still waiting")
         self.assertFalse(marker.exists())
         self.load("11.90")
@@ -555,17 +627,19 @@ class HeavyGate(unittest.TestCase):
         self.assertLessEqual(err.count("refused: 5-minute load average 14.20"), self.load_reads(), "at most one line per reading")
         self.assertIn("allowed; running: touch", err)
 
+    @pruned
     def test_an_edit_of_the_limit_file_reaches_a_job_that_is_already_waiting(self):
         self.load("14.20")
         marker = Path(self.tmp.name) / "ran"
         job = self.start("--wait", "60", "--", "touch", str(marker))
-        self.addCleanup(lambda: (job.poll() is None and job.kill(), job.wait(), job.stdout.close(), job.stderr.close()))
-        self.assertTrue(self.wait_for(lambda: self.load_reads() >= 2, 20))
+        self.addCleanup(self.end_job, job)
+        self.assertTrue(self.wait_for(lambda: self.load_reads() >= 2, 120))
         self.max_load_file.write_text("16\n")
         out, err = job.communicate(timeout=30)
         self.assertEqual(job.returncode, 0, err)
         self.assertTrue(marker.exists())
 
+    @pruned
     def test_a_job_that_is_running_is_not_touched_when_the_load_rises(self):
         job, release = self.hold("a")
         self.load("40.00")
@@ -590,6 +664,7 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(lines, [], "comments only, so the script's default stays the default")
 
     # --- the disk floor ---
+    @pruned
     def test_free_space_under_the_floor_refuses_with_one_line_and_its_own_exit_code(self):
         self.set_free(9.8)
         result = self.gate()
@@ -597,18 +672,21 @@ class HeavyGate(unittest.TestCase):
         self.assertIn("[heavy-gate] REFUSED: 9.8 GB free on /System/Volumes/Data, under the 15 GB floor; free space and retry", result.stderr)
         self.assertNotIn("allowed", result.stderr.replace("is admitted", ""))   # no "INFO: allowed" line
 
+    @pruned
     def test_free_space_over_the_floor_is_admitted(self):
         self.set_free(15.1)
         result = self.gate()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("REFUSED", result.stderr)
 
+    @pruned
     def test_the_edge_of_the_floor_is_admitted_and_just_under_it_is_not(self):
         self.set_free(15)
         self.assertEqual(self.gate().returncode, 0)
         self.set_free(14.99)
         self.assertEqual(self.gate().returncode, 76)
 
+    @pruned
     def test_the_floor_can_be_set_by_HEAVY_GATE_MIN_FREE_GB(self):
         self.set_free(20)
         self.assertEqual(self.gate().returncode, 0)
@@ -626,6 +704,7 @@ class HeavyGate(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("HEAVY_GATE_MIN_FREE_GB", result.stderr)
 
+    @pruned
     def test_free_space_that_cannot_be_read_refuses(self):
         for output in ("", "df: nope", DF_HEADER + "\n/dev/disk3s5 1 2 lots 99% 1 2 11% /"):
             with self.subTest(output):
@@ -634,10 +713,12 @@ class HeavyGate(unittest.TestCase):
                 self.assertEqual(result.returncode, 76, result.stderr)
                 self.assertIn("REFUSED: free space on the volume that holds", result.stderr)
 
+    @pruned
     def test_a_mount_point_with_a_space_is_named_whole(self):
         self.set_free(3, mount="/Volumes/My Disk")
         self.assertIn("3.0 GB free on /Volumes/My Disk, under", self.gate().stderr)
 
+    @pruned
     def test_the_gate_reads_the_volume_that_holds_HOME(self):
         (self.bin / "df").write_text('#!/bin/sh\necho "$@" > "$FAKE/df_args"\ncat "$FAKE/df"\n')   # no volumes file here: one call
         self.gate(env={"HOME": "/some/home"})
@@ -652,6 +733,7 @@ class HeavyGate(unittest.TestCase):
         self.assertIn("REFUSED: 9.8 GB free", result.stderr)
         self.assertFalse(self.lock.is_symlink(), "nothing is held")
 
+    @pruned
     def test_a_job_that_waits_runs_once_space_is_freed(self):
         self.set_free(9.8)
         marker = Path(self.tmp.name) / "ran"
@@ -667,6 +749,7 @@ class HeavyGate(unittest.TestCase):
     # --- watched volumes (the volumes file): the same floor, and a volume that is not mounted is its own refusal ---
     WORKSHOP = "/Volumes/Workshop"
 
+    @pruned
     def test_a_watched_volume_over_the_floor_is_admitted_and_df_reads_each_path(self):
         self.watch(self.WORKSHOP)
         self.set_volume(self.WORKSHOP, 200)
@@ -683,6 +766,7 @@ class HeavyGate(unittest.TestCase):
         self.assertIn("[heavy-gate] REFUSED: 9.8 GB free on /Volumes/Workshop, under the 15 GB floor; free space and retry", result.stderr)
         self.assertNotIn("/System/Volumes/Data", result.stderr)   # the internal disk is fine; only Workshop is named
 
+    @pruned
     def test_a_watched_volume_uses_the_same_floor_and_its_edge(self):
         self.watch(self.WORKSHOP)
         self.set_volume(self.WORKSHOP, 15)
@@ -694,6 +778,7 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(result.returncode, 76, result.stderr)
         self.assertIn("20.0 GB free on /Volumes/Workshop, under the 25 GB floor", result.stderr)
 
+    @pruned
     def test_a_watched_volume_that_is_not_mounted_is_a_loud_refusal_with_76(self):
         self.watch(self.WORKSHOP)
         self.unmount(self.WORKSHOP)
@@ -701,6 +786,7 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(result.returncode, 76, result.stderr)
         self.assertEqual([l for l in result.stderr.splitlines() if "REFUSED" in l], ["[heavy-gate] REFUSED: /Volumes/Workshop is not mounted; mount it and retry"])
 
+    @pruned
     def test_a_watched_path_that_df_reports_on_another_volume_counts_as_not_mounted(self):
         # the mount point is gone but the directory is not: df answers with the volume that holds it
         self.watch(self.WORKSHOP)
@@ -717,6 +803,7 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(result.returncode, 76, result.stderr)
         self.assertIn("REFUSED: free space on /Volumes/Workshop is unreadable; free space and retry", result.stderr)
 
+    @pruned
     def test_every_broken_volume_gets_its_own_line(self):
         self.watch(self.WORKSHOP, "/Volumes/Other")
         self.set_free(9.8)
@@ -727,6 +814,7 @@ class HeavyGate(unittest.TestCase):
                                  "[heavy-gate] REFUSED: /Volumes/Workshop is not mounted; mount it and retry",
                                  "[heavy-gate] REFUSED: 3.0 GB free on /Volumes/Other, under the 15 GB floor; free space and retry"])
 
+    @pruned
     def test_the_volumes_file_ignores_comments_blank_lines_and_a_trailing_slash(self):
         self.volumes_file.write_text(f"# watched\n\n   \n  {self.WORKSHOP}/  \n")
         self.unmount(self.WORKSHOP)
@@ -734,6 +822,7 @@ class HeavyGate(unittest.TestCase):
         self.set_volume(self.WORKSHOP, 100)
         self.assertEqual(self.gate().returncode, 0)
 
+    @pruned
     def test_no_volumes_file_or_an_empty_one_watches_nothing_extra(self):
         self.unmount(self.WORKSHOP)   # would refuse if it were watched
         self.assertEqual(self.gate().returncode, 0)
@@ -750,6 +839,7 @@ class HeavyGate(unittest.TestCase):
         self.assertIn("REFUSED: /Volumes/Workshop is not mounted", result.stderr)
         self.assertFalse(self.lock.is_symlink(), "nothing is held")
 
+    @pruned
     def test_a_job_that_waits_runs_once_the_volume_is_mounted(self):
         self.watch(self.WORKSHOP)
         self.unmount(self.WORKSHOP)
@@ -763,18 +853,21 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(job.returncode, 0)
         self.assertTrue(marker.exists())
 
+    @pruned
     def test_the_check_says_it_also_watches_the_volumes_file(self):
         self.watch(self.WORKSHOP)
         self.set_volume(self.WORKSHOP, 200)
         result = self.gate()
         self.assertIn(f"on each volume in {self.volumes_file}", result.stderr)
 
+    @pruned
     def test_memory_refusal_after_wait_is_still_75(self):
         self.set(pressure="4")
         self.assertEqual(self.gate("--wait", "1", "--", "true").returncode, 75)
         self.assertEqual(self.gate().returncode, 1)
 
     # --- running a command ---
+    @pruned
     def test_runs_the_command_on_a_quiet_host_and_passes_its_status_through(self):
         marker = Path(self.tmp.name) / "ran"
         result = self.gate("--", "sh", "-c", f"echo heavy > {marker}; echo out; exit 7")
@@ -783,6 +876,7 @@ class HeavyGate(unittest.TestCase):
         self.assertIn("out", result.stdout)
         self.assertFalse(self.lock.is_symlink(), "the gate is released when the command ends")
 
+    @pruned
     def test_does_not_run_the_command_when_memory_is_under_pressure(self):
         self.set(pressure="4")
         marker = Path(self.tmp.name) / "ran"
@@ -791,6 +885,7 @@ class HeavyGate(unittest.TestCase):
         self.assertFalse(marker.exists(), "a refused job must not start")
         self.assertIn("memory pressure level 4", result.stderr)
 
+    @pruned
     def test_waits_for_the_host_to_quiet_down_then_runs(self):
         self.set(pressure="4")
         marker = Path(self.tmp.name) / "ran"
@@ -803,6 +898,7 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(job.returncode, 0)
         self.assertTrue(marker.exists())
 
+    @pruned
     def test_gives_up_after_the_wait(self):
         self.set(pressure="4")
         started = time.monotonic()
@@ -865,10 +961,12 @@ class HeavyGate(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertTrue(guard.is_dir(), "a guard this run did not make is left alone")
 
+    @pruned
     def test_the_guard_is_not_left_behind(self):
         self.assertEqual(self.gate("--", "true").returncode, 0)
         self.assertFalse(Path(str(self.lock) + ".guard").exists())
 
+    @pruned
     def test_no_new_try_starts_at_the_deadline(self):
         # one try fails; the host is quiet again by the time the nap ends, but the deadline has passed, so nothing runs
         self.env["HEAVY_GATE_POLL"] = "5"
@@ -886,6 +984,7 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(job.returncode, 75)
         self.assertFalse(marker.exists())
 
+    @pruned
     def test_the_gate_is_released_when_the_job_is_killed(self):
         pidfile = Path(self.tmp.name) / "pid"
         job = self.start("--", "sh", "-c", f"echo $$ > {pidfile}; sleep 30")
@@ -927,6 +1026,7 @@ class HeavyGate(unittest.TestCase):
             self.assertFalse(leftover.is_symlink() or leftover.exists(), leftover)
         self.assertEqual(list(self.waiters.glob("*")), [])
 
+    @pruned
     def test_the_number_of_slots_is_HEAVY_GATE_SLOTS(self):
         self.env["HEAVY_GATE_SLOTS"] = "2"
         for name in "ab":
@@ -956,10 +1056,12 @@ class HeavyGate(unittest.TestCase):
                 self.assertFalse(marker.exists(), "a refused start must not run")
                 self.assertFalse(slot.is_symlink(), "a refused start gives its slot back")
 
+    @pruned
     def test_every_rule_still_refuses_a_second_start(self):
         self.hold("a")
         self.assert_rules_refuse_a_start(self.lock2)
 
+    @pruned
     def test_the_removed_checks_do_not_refuse_a_second_or_third_start(self):
         # the slot cap is the only limit left: with one and then two jobs running, a start on a loaded, swapping host is admitted
         self.hold("a")
@@ -973,6 +1075,7 @@ class HeavyGate(unittest.TestCase):
             self.hold(f"b{slot.name}")
         self.assertEqual(self.gate("--", "true").returncode, 75, "three hold the gate: the slot cap still refuses")
 
+    @pruned
     def test_a_third_start_is_refused_if_the_host_turns_bad_during_its_check(self):
         # the figures are read again after the check window for a start on slot 3 too
         self.hold("a")
@@ -1002,6 +1105,7 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
+    @pruned
     def test_the_slots_file_can_lower_the_limit_below_the_default(self):
         self.slots_file.write_text("# how many\n\n2\n")
         for name in "ab":
@@ -1011,6 +1115,7 @@ class HeavyGate(unittest.TestCase):
         self.assertIn("all 2 heavy slot(s) are held", third.stderr)
         self.assertFalse(self.lock3.is_symlink())
 
+    @pruned
     def test_the_slots_file_can_raise_the_limit_above_the_default(self):
         self.slots_file.write_text("4\n")
         for name in "abcd":
@@ -1020,6 +1125,7 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(fifth.returncode, 75, fifth.stderr)
         self.assertIn("all 4 heavy slot(s) are held", fifth.stderr)
 
+    @pruned
     def test_a_limit_of_one_in_the_file_allows_one_job(self):
         self.slots_file.write_text("1\n")
         self.hold("a")
@@ -1028,11 +1134,13 @@ class HeavyGate(unittest.TestCase):
         self.assertIn("all 1 heavy slot(s) are held", second.stderr)
         self.assertFalse(self.lock2.is_symlink())
 
+    @pruned
     def test_every_rule_still_refuses_a_third_start(self):
         self.hold("a")
         self.hold("b")
         self.assert_rules_refuse_a_start(self.lock3)
 
+    @pruned
     def test_the_environment_beats_the_file_and_the_file_beats_the_default(self):
         self.assertIn("slots: 3\nfrom: the default", self.slots_out())
         self.slots_file.write_text("4\n")
@@ -1046,21 +1154,23 @@ class HeavyGate(unittest.TestCase):
         self.assertIn("all 1 heavy slot(s) are held", refused.stderr)
         self.assertEqual(self.gate("--", "true").returncode, 0, "without the variable the file's 4 applies")
 
+    @pruned
     def test_an_edit_reaches_a_waiting_job_without_a_restart(self):
         self.slots_file.write_text("1\n")
         self.hold("a")
         marker = Path(self.tmp.name) / "ran"
         waiter = self.start("--wait", "60", "--", "touch", str(marker))
-        self.addCleanup(lambda: (waiter.kill(), waiter.wait(), waiter.stdout.close(), waiter.stderr.close()))
+        self.addCleanup(self.end_job, waiter)
         self.assertTrue(self.wait_for(lambda: (self.waiters / str(waiter.pid)).exists()), "the job is waiting")
         time.sleep(2.5)
         self.assertIsNone(waiter.poll(), "one slot, held: still waiting")
         self.assertFalse(marker.exists())
         self.slots_file.write_text("2\n")
-        self.assertTrue(self.wait_for(marker.exists, 30), "the waiting job took the new second slot on its next try")
+        self.assertTrue(self.wait_for(marker.exists, 120), "the waiting job took the new second slot on its next try")
         waiter.communicate(timeout=20)
         self.assertEqual(waiter.returncode, 0)
 
+    @pruned
     def test_lowering_the_limit_stops_nothing_and_admits_nobody_until_the_holders_are_below_it(self):
         self.slots_file.write_text("3\n")
         a, release_a = self.hold("a")
@@ -1090,6 +1200,7 @@ class HeavyGate(unittest.TestCase):
             self.assertFalse(leftover.is_symlink(), leftover)
         self.assertEqual(list(self.waiters.glob("*")), [])
 
+    @pruned
     def test_a_missing_empty_or_comment_only_file_means_three_without_a_warning(self):
         for text in (None, "", "\n\n", "# 5\n# only comments\n", "   \n"):
             with self.subTest(text):
@@ -1122,6 +1233,7 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(fourth.returncode, 75, fourth.stderr)
         self.assertIn("all 3 heavy slot(s) are held", fourth.stderr)
 
+    @pruned
     def test_a_huge_value_counts_as_eight_and_leading_zeros_are_plain_decimal(self):
         for text, shown in (("8", "8"), ("9", "8"), ("100", "8"), ("99999999999999999999999999", "8"), ("0000000000000009", "8"),
                             ("007", "7"), ("08", "8"), ("0003", "3")):
@@ -1134,6 +1246,7 @@ class HeavyGate(unittest.TestCase):
         self.assertIn("slots: 8\nfrom: HEAVY_GATE_SLOTS in the environment", out)
         self.assertEqual(self.gate(env={"HEAVY_GATE_SLOTS": "9999"}).returncode, 0)
 
+    @pruned
     def test_the_first_number_in_the_file_is_the_one_used(self):
         for text in ("# 5\n\n  3  \n7\n", "3\r\n7\r\n", "\t3\n"):
             with self.subTest(text):
@@ -1149,22 +1262,25 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(self.gate("slots", "5").returncode, 0)
         self.assertEqual(self.slots_file.read_bytes(), b"# comment\r\n\r\n5\n# tail\r\n", "the number replaces the number, not a blank line")
 
-    def fake_readlink(self, plan):
-        """A readlink that does what the real one does, then does something else after its Nth call: an older heavy-gate (which knows
-        only slot 1) taking or giving up slot 1 at an exact point of a new start. plan: {call number: shell command}. The first eight
-        calls are the start's count of the slots; the ninth is its read of the slot it failed to claim."""
-        real = "/usr/bin/readlink" if os.path.exists("/usr/bin/readlink") else "/bin/readlink"
-        fake = Path(self.tmp.name) / "bin/readlink"
-        cases = "\n".join(f"  {n}) {command} ;;" for n, command in plan.items())
-        fake.write_text(f'''#!/bin/sh
-n=$(cat "$FAKE/readlinks" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$FAKE/readlinks"
-{real} "$@"; rc=$?
-case $n in
-{cases}
-esac
-exit $rc
-''')
-        fake.chmod(0o755)
+    def fake_hooks(self, guard=None, readlink=None):
+        """An older heavy-gate (which knows only slot 1) taking or giving up slot 1 at an exact point of a new start. guard: {N: shell
+        command} run just before the start takes the claim guard ($HEAVY_GATE_LOCK.guard) for the Nth time: 1 is its claim of the admission
+        lock, 2 its claim of slot 1 (after its count of the slots), 3 a claim of the next slot. readlink: {N: shell command} run just after the
+        Nth readlink, which a start makes only for a slot link that is there (the first is its read of the slot it failed to claim). Both
+        then do what the real command does."""
+        def fake(name, plan, before):
+            real = next(p for p in (f"/usr/bin/{name}", f"/bin/{name}") if os.path.exists(p))
+            cases = "\n".join(f"  {n}) {command} ;;" for n, command in (plan or {}).items())
+            count = f'n=$(cat "$FAKE/{name}s" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$FAKE/{name}s"\ncase $n in\n{cases}\nesac'
+            if before:   # only a take of the claim guard counts
+                body = f'last=; for a; do last=$a; done\nif [ "$last" = "$HEAVY_GATE_LOCK.guard" ]; then\n{count}\nfi\nexec {real} "$@"\n'
+            else:
+                body = f'{real} "$@"; rc=$?\n{count}\nexit $rc\n'
+            path = Path(self.tmp.name) / "bin" / name
+            path.write_text("#!/bin/sh\n" + body)
+            path.chmod(0o755)
+        fake("mkdir", guard, True)
+        fake("readlink", readlink, False)
 
     def plant(self, name):
         sleeper = self.sleeper()
@@ -1173,7 +1289,7 @@ exit $rc
 
     def test_a_job_that_takes_the_free_slot_during_a_start_does_not_push_it_past_the_limit(self):
         # An older heavy-gate takes slot 1 right after this start's count. With a limit of 1 the start must not move on to slot 2.
-        self.fake_readlink({8: self.plant("holder_a")})
+        self.fake_hooks(guard={2: self.plant("holder_a")})
         self.slots_file.write_text("1\n")
         marker = Path(self.tmp.name) / "ran"
         result = self.gate("--", "touch", str(marker))
@@ -1184,9 +1300,9 @@ exit $rc
         self.assertFalse(self.lock2.is_symlink(), "and the start did not take slot 2 behind its back")
 
     def test_a_holder_that_comes_and_goes_during_a_start_does_not_push_it_past_the_limit(self):
-        # Older job A takes slot 1 after the count and is gone again by the time the start looks (call 9 removes it); older job B
-        # takes slot 1 after that. A start that counted again and then went on to slot 2 would run next to B with a limit of 1.
-        self.fake_readlink({8: self.plant("holder_a"), 9: 'rm -f "$HEAVY_GATE_LOCK"', 17: self.plant("holder_b")})
+        # Older job A takes slot 1 after the count and is gone again by the time the start looks (its read of slot 1 removes it); older
+        # job B takes slot 1 before any further claim. A start that counted again and then went on to slot 2 would run next to B with a limit of 1.
+        self.fake_hooks(guard={2: self.plant("holder_a"), 3: self.plant("holder_b")}, readlink={1: 'rm -f "$HEAVY_GATE_LOCK"'})
         self.slots_file.write_text("1\n")
         marker = Path(self.tmp.name) / "ran"
         result = self.gate("--", "touch", str(marker))
@@ -1224,6 +1340,7 @@ exit $rc
         warned = self.gate("slots", "2", env={"HEAVY_GATE_SLOTS": "6"})
         self.assertIn("HEAVY_GATE_SLOTS=6 is set", warned.stdout)
 
+    @pruned
     def test_the_slots_command_rejects_bad_arguments(self):
         for args in (("0",), ("9",), ("abc",), ("-1",), ("",), ("2.5",), ("1000",), ("99999999999999999999",), ("1", "2")):
             with self.subTest(args):
@@ -1233,6 +1350,7 @@ exit $rc
         self.assertEqual(self.gate("slots", "9").returncode, 2)
         self.assertEqual(self.slots_file.read_text(), "3\n")
 
+    @pruned
     def test_slots_reports_the_holders_and_priorities_shows_the_limit(self):
         self.slots_file.write_text("3\n")
         self.hold("a")
@@ -1240,6 +1358,7 @@ exit $rc
         out = self.gate("priorities").stdout
         self.assertIn("slots: 3 (from the file", out)
 
+    @pruned
     def test_starts_do_not_share_a_check_window(self):
         # the pressure level is read at the start and the end of each job's check; the log says which job read it
         self.env["HEAVY_GATE_CHECK_WINDOW"] = "2"
@@ -1254,6 +1373,7 @@ exit $rc
             self.assertEqual(log[first], log[second], f"each start was alone in its window: {log}")
         self.assertEqual(len(set(log)), 3, f"three starts, three separate windows: {log}")
 
+    @pruned
     def test_nothing_is_left_behind(self):
         self.assertEqual(self.gate("--", "true").returncode, 0)
         for leftover in (self.lock, self.lock2, self.lock3, Path(str(self.lock) + ".admit"), Path(str(self.lock) + ".guard")):
@@ -1261,6 +1381,7 @@ exit $rc
         self.assertEqual(list(self.waiters.glob("*")) if self.waiters.exists() else [], [])
 
     # --- old and new gate side by side ---
+    @pruned
     def test_an_old_holder_and_new_jobs_run_together_on_the_other_slots(self):
         old, _ = self.hold("old", script=OLD_SCRIPT)
         self.assertEqual(self.lock.readlink().as_posix(), str(old.pid), "the old gate holds slot 1 as it always did")
@@ -1277,6 +1398,7 @@ exit $rc
         self.assertEqual(old_waiter.returncode, 75, "an old job still sees slot 1 held")
         self.assertIn("another heavy job holds the gate", old_waiter.stderr)
 
+    @pruned
     def test_a_new_holder_on_slot_1_keeps_an_old_job_out(self):
         new, release = self.hold("new")
         self.assertEqual(self.lock.readlink().as_posix(), str(new.pid), "a new job takes slot 1 first")
@@ -1297,6 +1419,7 @@ exit $rc
         self.waiters.mkdir(exist_ok=True)
         (self.waiters / str(pid)).write_text(f"{number}\n{state}\n/somewhere\nsome command\n")
 
+    @pruned
     def test_a_live_waiter_with_a_lower_number_defers_a_try(self):
         waiter = self.sleeper()
         marker = Path(self.tmp.name) / "ran"
@@ -1307,6 +1430,7 @@ exit $rc
         self.assertFalse(marker.exists())
         self.assertEqual(self.gate().returncode, 0, "a plain check does not wait, so it does not defer")
 
+    @pruned
     def test_the_same_or_a_higher_number_or_a_running_job_does_not_defer(self):
         waiter = self.sleeper()
         for number, state in ((5, "waiting"), (9, "waiting"), (1, "running")):
@@ -1314,6 +1438,7 @@ exit $rc
                 self.entry(waiter.pid, number, state)
                 self.assertEqual(self.gate("--", "true").returncode, 0)
 
+    @pruned
     def test_a_stale_waiter_is_ignored(self):
         dead = subprocess.Popen(["true"])
         dead.wait()
@@ -1327,16 +1452,18 @@ exit $rc
         self.hold("b")
         order = Path(self.tmp.name) / "order"
         c = self.start("--wait", "90", "--", "sh", "-c", f"echo C >> {order}; sleep 3")
-        time.sleep(0.5)
+        self.assertTrue(self.wait_for(lambda: (self.waiters / str(c.pid)).exists(), 120), "C waits first")   # a condition, not a 0.5 s guess
         d = self.start("--wait", "90", "--", d_command, "-c", f"echo D >> {order}; sleep 3", env=d_env)
-        self.addCleanup(lambda: [(j.kill() if j.poll() is None else None, j.wait(), j.stdout.close(), j.stderr.close()) for j in (c, d)])
+        self.addCleanup(lambda: [self.end_job(j) for j in (c, d)])
         self.assertTrue(self.wait_for(lambda: (self.waiters / str(d.pid)).exists() and (self.waiters / str(c.pid)).exists()), "both are waiting")
         time.sleep(1.5)
         self.assertFalse(order.exists(), "both slots are held, nobody runs yet")
         if before_release:
             before_release(d)
         release_a.write_text("")
-        self.assertTrue(self.wait_for(order.exists, 30), "a freed slot is taken")
+        # wait for the first name, not the file: `>>` creates the file before echo writes, and under load a read between the two saw
+        # an empty file (relock of 2026-12-04: [] != ['D'])
+        self.assertTrue(self.wait_for(lambda: order.exists() and order.read_text().split(), 120), "a freed slot is taken")
         first = order.read_text().split()
         for job in (c, d):
             job.communicate(timeout=60)
@@ -1344,6 +1471,7 @@ exit $rc
         self.assertEqual(first, order.read_text().split()[:1])
         return order.read_text().split()
 
+    @pruned
     def test_a_waiter_with_a_lower_number_is_admitted_first(self):
         self.assertEqual(self.full_house_order(d_env={"HEAVY_GATE_PRIORITY": "1"}), ["D", "C"])
 
@@ -1370,18 +1498,21 @@ exit $rc
         (self.bin / "workstream-rank").write_text(f"#!/bin/sh\n{body}\n")
         (self.bin / "workstream-rank").chmod(0o755)
 
-    def waiting_number(self, env=None, cwd=None):
-        """The number a job registers while it waits: it defers to a waiter of number 0, so it stays a waiter and its entry shows its number."""
+    def waiting_number(self, env=None, cwd=None, within=None):
+        """The number a job registers while it waits: it defers to a waiter of number 0, so it stays a waiter and its entry shows its number.
+
+        `within` is how long to wait for the entry: a hang guard, not a measure (HANG_GUARD unless a test passes another)."""
         blocker = self.sleeper()
         self.entry(blocker.pid, 0)
         job = self.start("--wait", "60", "--", "sh", "-c", "echo D", env=env, cwd=cwd)
-        self.addCleanup(lambda: (job.kill(), job.wait(), job.stdout.close(), job.stderr.close()))
+        self.addCleanup(self.end_job, job)
         entry = self.waiters / str(job.pid)
-        self.assertTrue(self.wait_for(lambda: entry.exists() and entry.read_text().count("\n") >= 4), "the job registered")
+        self.assertTrue(self.wait_for(lambda: entry.exists() and entry.read_text().count("\n") >= 4, within or self.HANG_GUARD), "the job registered")
         return entry.read_text().split("\n")[0]
 
     RANKED = (("1", "first", "t3:w1"), ("3", "third", "t3:w3"), ("7", "seventh", "t3:w7"))
 
+    @pruned
     def test_a_job_in_a_workstream_thread_takes_the_workstreams_rank(self):
         self.use_rank(*self.RANKED)
         for thread, number in (("w1", "1"), ("w3", "3"), ("w7", "7")):
@@ -1399,6 +1530,7 @@ exit $rc
         db.close()
         self.env["WORKSTREAM_RANK_T3_DB"] = str(path)
 
+    @pruned
     def test_a_builder_thread_takes_the_rank_of_the_lead_thread_above_it(self):
         self.use_rank(*self.RANKED)
         self.use_thread_tree({"w1": None, "w3": None, "builder-of-w1": "w1", "builder-of-w3": "w3", "helper-of-w3": "builder-of-w3", "stray": None})
@@ -1406,6 +1538,7 @@ exit $rc
             with self.subTest(thread):
                 self.assertEqual(self.waiting_number(env={"T3CODE_THREAD_ID": thread}), number)
 
+    @pruned
     def test_two_builders_go_in_the_order_of_their_leads_ranks(self):
         self.use_rank(("1", "third", "t3:w3"), ("2", "first", "t3:w1"))
         self.use_thread_tree({"w1": None, "w3": None, "builder-of-w1": "w1", "builder-of-w3": "w3"})
@@ -1413,6 +1546,7 @@ exit $rc
         self.env["T3CODE_THREAD_ID"] = "builder-of-w1"
         self.assertEqual(self.full_house_order(d_env={"T3CODE_THREAD_ID": "builder-of-w3"}), ["D", "C"])
 
+    @pruned
     def test_the_rank_beats_the_rules_and_the_environment_beats_the_rank(self):
         self.use_rank(*self.RANKED)
         self.priorities.write_text("1  echo D\n")
@@ -1423,6 +1557,7 @@ exit $rc
         self.use_rank(("1", "first", "t3:w1"), ("2", "pane", "w:p1"))
         self.assertEqual(self.waiting_number(env={"HERDR_PANE_ID": "w:p1"}), "1005", "unranked: the default 5, after the stack")
 
+    @pruned
     def test_a_job_with_no_workstream_goes_after_the_whole_stack_and_the_rules_still_order_it(self):
         self.use_rank(*self.RANKED)
         for label, env in (("unknown thread", {"T3CODE_THREAD_ID": "other"}), ("no thread at all", {}), ("empty thread", {"T3CODE_THREAD_ID": ""})):
@@ -1435,6 +1570,7 @@ exit $rc
         self.priorities.write_text("999999  echo D\n")
         self.assertEqual(self.waiting_number(), "999999", "capped like every other number")
 
+    @pruned
     def test_without_a_usable_rank_nothing_changes(self):
         self.priorities.write_text("2  echo D\n")
         cases = {
@@ -1458,6 +1594,7 @@ exit $rc
         (self.bin / "workstream-rank").unlink(missing_ok=True)
         self.assertEqual(self.waiting_number(env={"T3CODE_THREAD_ID": "w1"}), "5")
 
+    @pruned
     def test_a_reader_that_fails_or_prints_nonsense_is_ignored(self):
         # (reader stub body, number of a job in w:p1 with the rule 2). A reader whose show fails, or prints nothing, leaves the rank off: the plain rule.
         # A reader whose show works but whose of fails or prints no number is a rank on and a job with no workstream: the rule plus 1000.
@@ -1477,18 +1614,23 @@ exit $rc
                 self.stub_reader(body)
                 self.assertEqual(self.waiting_number(env={"T3CODE_THREAD_ID": "w1"}), expected)
 
+    HANG_GUARD = 120   # seconds to wait for a registration that only a gate that waits on its reader would never make
+
+    @pruned
     def test_a_slow_reader_never_holds_the_gate_up(self):
+        # Each reader below blocks for ten minutes (far longer than any test), so the only way the job can register is for the gate to cut
+        # the reader off at HEAVY_GATE_RANK_TIMEOUT. That is the promise, checked by the job registering while the reader is still blocked: no
+        # wall-clock bound on the whole test (a bar of 15 s failed in a loaded pod, where starting the gate alone took most of it). The wait
+        # below is only a guard against a gate that waits on the reader, which never registers.
         self.priorities.write_text("2  echo D\n")
-        for label, body, expected in (("both calls hang", "sleep 60", "2"),
-                                      ("of hangs", 'case "$1" in show) echo x ;; of) sleep 60 ;; esac', "1002"),
-                                      ("a child of the reader hangs, holding its output", 'case "$1" in show) echo x ;; of) sleep 60 & wait ;; esac', "1002"),
-                                      ("the reader exits and leaves a child holding its output", 'case "$1" in show) echo x ;; of) sleep 60 & echo 4 ;; esac', "4")):
+        for label, body, expected in (("both calls hang", "sleep 600", "2"),
+                                      ("of hangs", 'case "$1" in show) echo x ;; of) sleep 600 ;; esac', "1002"),
+                                      ("a child of the reader hangs, holding its output", 'case "$1" in show) echo x ;; of) sleep 600 & wait ;; esac', "1002"),
+                                      ("the reader exits and leaves a child holding its output", 'case "$1" in show) echo x ;; of) sleep 600 & echo 4 ;; esac', "4")):
             with self.subTest(label):
                 self.stub_reader(body)
                 env = {"T3CODE_THREAD_ID": "w1", "HEAVY_GATE_RANK_TIMEOUT": "1"}
-                started = time.monotonic()
-                self.assertEqual(self.waiting_number(env=env), expected)
-                self.assertLess(time.monotonic() - started, 15, "the reader was cut off, not waited for")
+                self.assertEqual(self.waiting_number(env=env, within=self.HANG_GUARD), expected, "the reader was cut off, not waited for")
 
     def test_a_hanging_reader_does_not_hold_up_a_job_or_its_deadline(self):
         self.priorities.write_text("2  echo D\n")
@@ -1503,6 +1645,7 @@ exit $rc
                 self.assertTrue(marker.exists())
                 self.assertNotIn("Killed", result.stderr, "the shell's report of the killed reader is not shown")
 
+    @pruned
     def test_the_readers_warnings_are_not_repeated_by_the_gate(self):
         self.stub_reader('echo "noise on stderr" >&2; case "$1" in show) echo x ;; of) echo 4 ;; esac')
         marker = Path(self.tmp.name) / "ran"
@@ -1511,23 +1654,26 @@ exit $rc
         self.assertNotIn("noise", result.stderr, "the reader would warn at every try")
         self.assertTrue(marker.exists())
 
+    @pruned
     def test_a_new_rank_reaches_a_job_that_is_already_waiting(self):
         self.use_rank(*self.RANKED)
         blocker = self.sleeper()
         self.entry(blocker.pid, 0)
         job = self.start("--wait", "60", "--", "sh", "-c", "echo D", env={"T3CODE_THREAD_ID": "w3"})
-        self.addCleanup(lambda: (job.kill(), job.wait(), job.stdout.close(), job.stderr.close()))
+        self.addCleanup(self.end_job, job)
         entry = self.waiters / str(job.pid)
         self.assertTrue(self.wait_for(lambda: entry.exists() and entry.read_text().startswith("3\n")))
         self.use_rank(("1", "third", "t3:w3"), ("2", "first", "t3:w1"))
-        self.assertTrue(self.wait_for(lambda: entry.read_text().startswith("1\n"), 20), "the next try registers the new rank")
+        self.assertTrue(self.wait_for(lambda: entry.read_text().startswith("1\n"), 120), "the next try registers the new rank")
         self.rank_file.unlink()
-        self.assertTrue(self.wait_for(lambda: entry.read_text().startswith("5\n"), 20), "and deleting the file goes back to the rules")
+        self.assertTrue(self.wait_for(lambda: entry.read_text().startswith("5\n"), 120), "and deleting the file goes back to the rules")
 
+    @pruned
     def test_a_ranked_job_is_admitted_before_one_with_no_workstream(self):
         self.use_rank(*self.RANKED)
         self.assertEqual(self.full_house_order(d_env={"T3CODE_THREAD_ID": "w7"}), ["D", "C"], "even the worst rank beats a job with no workstream")
 
+    @pruned
     def test_a_worse_rank_waits_for_a_better_one(self):
         self.use_rank(*self.RANKED)
         waiter = self.sleeper()
@@ -1548,6 +1694,7 @@ exit $rc
         self.assertEqual(self.gate("--wait", "1", "--", "touch", str(marker)).returncode, 75, "no workstream (1005) waits for the old 5")
         self.assertEqual(self.gate("--", "touch", str(marker), env={"T3CODE_THREAD_ID": "w3"}).returncode, 0, "rank 3 goes first")
 
+    @pruned
     def test_priorities_says_whether_the_central_rank_is_on(self):
         self.assertIn("central rank: off", self.gate("priorities").stdout)
         self.use_rank(*self.RANKED)
@@ -1566,7 +1713,7 @@ exit $rc
             "env": self.hold("envjob", env={"HEAVY_GATE_PRIORITY": "9"}),    # the environment beats every rule
         }
         waiter = self.start("--wait", "60", "--", "true", env={"HEAVY_GATE_PRIORITY": "4"})
-        self.addCleanup(lambda: (waiter.kill(), waiter.wait(), waiter.stdout.close(), waiter.stderr.close()))
+        self.addCleanup(self.end_job, waiter)
         self.assertTrue(self.wait_for(lambda: (self.waiters / str(waiter.pid)).exists()))
         out = self.gate("priorities").stdout
         self.assertIn(f"priorities file: {self.priorities}", out)
@@ -1607,6 +1754,7 @@ exit $rc
         self.assertEqual(self.gate("priority", "x", "8").returncode, 0)
         self.assertEqual(file.read_text(), "# only comments\n8  x\n")
 
+    @pruned
     def test_the_priority_command_rejects_bad_arguments(self):
         for args in (("x",), ("x", "soon"), ("x", "-1"), ("x", ""), ("  ", "1"), ("", "1"), ("x", "1", "2")):
             with self.subTest(args):
@@ -1614,6 +1762,7 @@ exit $rc
         self.assertFalse(self.priorities.exists(), "a rejected command writes nothing")
         self.assertEqual(self.gate("priorities", "extra").returncode, 2)
 
+    @pruned
     def test_a_huge_number_still_ranks_below_a_lower_one(self):
         waiter = self.sleeper()
         self.entry(waiter.pid, 1)

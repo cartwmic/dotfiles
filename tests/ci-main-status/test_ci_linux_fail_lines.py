@@ -1,7 +1,7 @@
 """The merge gate reads the failed suites of a red main from `FAIL <suite> (...)` lines (ci-main-status, FAIL_LINE; dotfiles issue 1129).
 
-scripts/ci-par.py prints one for each suite it runs. scripts/ci-linux.sh also runs test sets outside ci-par (tests/kgate's timing-bound tests, tests/pi-mcp-lazy); one of
-those failing used to leave no FAIL line, and the gate judged the red as if only the other suites had failed. These tests keep that from coming back: `ci_wait` prints the
+scripts/ci-par.py prints one for each suite it runs (a failed part of a split suite as `FAIL <suite> [part N of M] (...)`). scripts/ci-linux.sh also runs test sets outside ci-par
+(tests/kgate's timing-bound tests); one of those failing used to leave no FAIL line, and the gate judged the red as if only the other suites had failed. These tests keep that from coming back: `ci_wait` prints the
 line (run under dash, the shell `#!/bin/sh` is on Ubuntu, the way ci-linux.sh runs it), and the script may not gain a test run that is neither inside ci-par, nor waited
 for with `ci_wait`, nor a foreground run before the ci-par call (decision 8478: `set -e` stops the script there, no FAIL line is printed, and the gate refuses a log
 with no FAIL line). The static check finds a run by the word `unittest` or a runner named below; a run written another way (`python3 tests/x/run.py`) is not seen.
@@ -62,11 +62,13 @@ class CiWait(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "status=0", r.stdout + r.stderr)
 
     def test_the_lines_of_ci_linux_that_wait_name_both_runs_when_both_fail_under_the_shell_ci_uses(self):
-        """The lines from sourcing the helper to the shard run, as ci-linux.sh has them, with `python3` a stub that fails: no $SECONDS is set by this test."""
+        """The lines from sourcing the helper to the last wait (the pool run, which ci-par itself names, sits between), as ci-linux.sh has them, with
+        `python3` a stub that fails: no $SECONDS is set by this test. The run outside ci-par that is waited for with ci_wait (the kgate tests held out of
+        the shards) is named; the pool's own failure comes through `|| status=1` and ci-par names it."""
         lines = CI_LINUX.splitlines()
         first = next(i for i, line in enumerate(lines) if line.startswith(". scripts/ci-wait.sh"))
-        last = next(i for i, line in enumerate(lines) if line.startswith("python3 scripts/ci-par.py --shards"))
-        snippet = "\n".join(lines[first:last])
+        last = max(i for i, line in enumerate(lines) if line.startswith("ci_wait tests/"))
+        snippet = "\n".join(lines[first:last + 1])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "scripts").mkdir()
@@ -81,7 +83,7 @@ class CiWait(unittest.TestCase):
             r = self.sh(body, cwd=root)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("status=1", r.stdout)
-        self.assertEqual(sorted(name for name in fail_line().findall(r.stdout)), ["tests/kgate", "tests/pi-mcp-lazy"], r.stdout)
+        self.assertEqual(sorted(name for name in fail_line().findall(r.stdout)), ["tests/kgate"], r.stdout)
 
 
 class CiLinuxKeepsTheRule(unittest.TestCase):

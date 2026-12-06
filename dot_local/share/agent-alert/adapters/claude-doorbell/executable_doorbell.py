@@ -12,8 +12,9 @@ the command runs from a neutral directory that holds no CLAUDE.md.
 A ring is sent at most once every 30 seconds. An event that arrives inside the
 window is held, not dropped: the doorbell records it (worker, kind and seq only)
 and starts one short-lived detached process, which waits for the window to end
-and then sends one combined ring for everything held ("agent-alert: 2 events:
-...", see combined_message). That process lives in its own session so the core's
+(it looks at the state once a second, so a window the state says is over is
+noticed at once) and then sends one combined ring for everything held
+("agent-alert: 2 events: ...", see combined_message). That process lives in its own session so the core's
 kill of the sink does not reach it, ends as soon as nothing is held, and at the
 latest after FLUSHER_MAX_SECONDS. Only one exists at a time. The inbox still has
 every event; a ring that fails is logged and not retried.
@@ -46,6 +47,9 @@ THROTTLE_SECONDS = 30
 # The detached flusher: it ends at the latest after this many seconds (rings are 30 s apart,
 # so this is about ten windows; measured on the monotonic clock) and is never alive when nothing is held.
 FLUSHER_MAX_SECONDS = 300
+# The flusher looks at the state at least this often while it waits, so a window that ends early (the state says so) is noticed
+# within a second instead of at the end of one long sleep.
+FLUSHER_POLL_SECONDS = 1
 # How long past its planned ring a registered flusher is still believed alive.
 FLUSHER_SLACK_SECONDS = 10
 # A combined ring names this many events, then says how many more there were.
@@ -119,11 +123,14 @@ def locked_state():
     with open(path, "a+", encoding="utf-8") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         handle.seek(0)
-        state = parse_state(handle.read())
+        raw = handle.read()
+        state = parse_state(raw)
         yield state
-        handle.seek(0)
-        handle.truncate()
-        handle.write(json.dumps(state))
+        written = json.dumps(state)
+        if written != raw:   # a flusher that only looked (once a second) leaves the file alone
+            handle.seek(0)
+            handle.truncate()
+            handle.write(written)
 
 
 def field(value):
@@ -244,6 +251,8 @@ def claim(event):
 def flush_held():
     """The detached flusher: wait for each window to end, ring what is held, stop when nothing is.
 
+    It waits in steps of at most FLUSHER_POLL_SECONDS and reads the state each time, so it sees the window end as the state says it.
+
     It ends by itself at the latest FLUSHER_MAX_SECONDS after it starts (monotonic clock): it neither
     sleeps nor starts a ring that would cross that bound. Retiring (nothing held) and clearing its
     registration happen in one locked step, so an event cannot be left held behind a flusher that is
@@ -273,9 +282,13 @@ def flush_held():
                 if wait <= 0:
                     state["last"] = now
                     claimed = take_held(state)
-                state["flusher"] = {"pid": me, "until": now + max(wait, 0) + TIMEOUT_SECONDS + FLUSHER_SLACK_SECONDS}
+                until = now + max(wait, 0) + TIMEOUT_SECONDS + FLUSHER_SLACK_SECONDS
+                window_end = state["last"] + THROTTLE_SECONDS   # the end of the window it is waiting for, as it read it
+                if (not flusher or flusher["pid"] != me or flusher.get("window_end") != window_end
+                        or abs(flusher["until"] - until) > 1):   # unchanged while it only waits
+                    state["flusher"] = {"pid": me, "until": until, "window_end": window_end}
             if claimed is None:
-                time.sleep(wait)
+                time.sleep(min(wait, FLUSHER_POLL_SECONDS))
                 continue
             session = session_id()
             if not session:

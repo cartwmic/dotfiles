@@ -9,9 +9,13 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
-BODY = REPO / ".chezmoitemplates/agent-desktop-macos.sh"
+BODY = REPO / ".texts/agent-desktop-macos.sh"
 REAL = ("cat", "date", "mkdir", "tr")
 
 FAKE_UI = """#!/bin/sh
@@ -83,6 +87,7 @@ class UiTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, "snapshot\tout"), r.stderr)
         self.assertEqual(self.calls(), ["vercel [snapshot]"])
 
+    @pruned
     def test_ui_without_the_program_exits_69_and_says_how_to_install_it(self):
         for ui_bin in (self.tmp / "nothing-here", False):
             with self.subTest(ui_bin=ui_bin):

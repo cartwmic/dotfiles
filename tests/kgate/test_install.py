@@ -14,6 +14,10 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_kgate  # noqa: E402  (renders and loads kgate)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 K = test_kgate.K
 FAKE_NPM, FAKE_NODE = test_kgate.FAKE_NPM, test_kgate.FAKE_NODE
@@ -53,6 +57,7 @@ class CachedNpmCi(unittest.TestCase):
     def rows(self):
         return [l.split()[0] for l in self.result.read_text().splitlines()]
 
+    @pruned
     def test_the_first_npm_ci_installs_and_keeps_the_result_and_the_second_unpacks_it(self):
         first = self.npm("ci")
         self.assertEqual(first.returncode, 0, first.stdout)
@@ -70,6 +75,7 @@ class CachedNpmCi(unittest.TestCase):
         for line in self.result.read_text().splitlines():
             self.assertRegex(line, r"^(hit|miss) [0-9]+(\.[0-9])?$")
 
+    @pruned
     def test_a_changed_lock_file_is_a_miss(self):
         self.npm("ci")
         (self.root / "package-lock.json").write_text("lock v2")
@@ -77,12 +83,14 @@ class CachedNpmCi(unittest.TestCase):
         self.assertEqual(self.rows(), ["miss", "miss"])
         self.assertEqual(len(list(self.repo_cache.glob("*.tar"))), 2)
 
+    @pruned
     def test_arguments_after_ci_are_part_of_the_key_and_reach_npm(self):
         self.npm("ci")
         self.npm("ci", "--omit=dev")
         self.assertEqual(self.rows(), ["miss", "miss"])
         self.assertTrue(any("--omit=dev" in l for l in self.calls("ci")))
 
+    @pruned
     def test_a_damaged_tar_is_removed_and_the_install_runs_for_real(self):
         self.npm("ci")
         tar = next(self.repo_cache.glob("*.tar"))
@@ -126,6 +134,7 @@ class CachedNpmCi(unittest.TestCase):
         self.assertEqual((done.returncode, self.rows()), (0, []))
         self.assertEqual(self.calls("ci"), ["npm ci"])
 
+    @pruned
     def test_a_clone_in_another_folder_hits_the_same_repo_cache(self):
         self.npm("ci")
         elsewhere = self.tmp / "other-clone"
@@ -134,6 +143,7 @@ class CachedNpmCi(unittest.TestCase):
         self.assertIn("kgate-install: hit", done.stdout)
         self.assertEqual(len(self.calls("ci")), 1)
 
+    @pruned
     def test_each_repo_keeps_its_own_two_newest_keys(self):
         mine, theirs = self.repo_cache, self.repo_cache.parent / "budget-steward"
         theirs.mkdir(parents=True)
@@ -160,6 +170,7 @@ class CachedNpmCi(unittest.TestCase):
 
 
 class InstallProfile(unittest.TestCase):
+    @pruned
     def test_install_npm_parses_and_is_off_without_the_table(self):
         self.assertEqual(K.parse_profile("[install]\nnpm = true\n")["install"], {"npm": True})
         self.assertEqual(K.parse_profile("")["install"], {"npm": False})

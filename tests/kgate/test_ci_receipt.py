@@ -14,6 +14,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_kgate as TK  # noqa: E402  (renders kgate once, and gives the fake ssh and op)
+import inproc  # noqa: E402
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 K = TK.K
 TABLE = {"workflow": "ci.yml", "suites": ["tests/heavy-gate", "scripts/ci-linux.sh"]}
@@ -71,6 +76,7 @@ class Decision(unittest.TestCase):
 
 
 class ProfileTable(unittest.TestCase):
+    @pruned
     def test_parses_and_is_absent_by_default(self):
         p = K.parse_profile('[github_ci]\nworkflow = "ci.yml"\nsuites = ["a", "b"]\n')
         self.assertEqual(p["github_ci"], {"workflow": "ci.yml", "suites": ["a", "b"]})
@@ -115,8 +121,14 @@ class Black(unittest.TestCase):
                "OP_SERVICE_ACCOUNT_TOKEN": TK.FAKE_TOKEN, "FAKE_TOKEN": TK.FAKE_TOKEN, "FAKE_GH_RUNS": json.dumps(runs or [])}
         if gh_fail:
             env["FAKE_GH_FAIL"] = gh_fail
-        return subprocess.run([sys.executable, str(TK.SCRIPT), "--", "sh", "-c", cmd], cwd=self.repo, env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        if self._testMethodName in self.REAL_START:
+            return subprocess.run([sys.executable, str(TK.SCRIPT), "--", "sh", "-c", cmd], cwd=self.repo, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        clock = inproc.Clock()
+        return inproc.run_client(TK.SCRIPT, None, ["--", "sh", "-c", cmd], self.repo, env, [inproc.FakeSsh(TK.FAKE_SSH, clock, TK.SCRIPT)], clock)
+
+    # One test starts the script as a process; the others call its main in this process, with the fake ssh run here too (tests/kgate/inproc.py).
+    REAL_START = {"test_a_failed_run_runs"}
 
     def lines(self, name):
         path = self.fake / name
@@ -130,6 +142,7 @@ class Black(unittest.TestCase):
         self.assertIn("ran-the-suite", done.stdout)
         self.assertTrue(self.lines("calls.jsonl"))
 
+    @pruned
     def test_green_run_on_a_clean_tree_refuses_before_any_ssh_call(self):
         done = self.kgate(self.SUITE, self.GREEN_RUNS)
         self.assertEqual(done.returncode, 69, done.stdout)
@@ -141,15 +154,18 @@ class Black(unittest.TestCase):
         self.assertEqual(Path(call["cwd"]).resolve(), self.repo)
         self.assertEqual(call["args"], ["run", "list", "--workflow", "ci.yml", "--commit", self.head, "--json", "status,conclusion,headSha,url,databaseId,event", "-L", "20"])
 
+    @pruned
     def test_a_modified_tracked_file_runs(self):
         (self.repo / "tracked.txt").write_text("changed\n")
         self.assertRan(self.kgate(self.SUITE, self.GREEN_RUNS))
         self.assertEqual(self.lines("gh-calls.jsonl"), [])      # no need to ask GitHub
 
+    @pruned
     def test_an_untracked_file_runs(self):
         (self.repo / "new.txt").write_text("new\n")
         self.assertRan(self.kgate(self.SUITE, self.GREEN_RUNS))
 
+    @pruned
     def test_an_ignored_file_does_not_make_the_tree_dirty(self):
         (self.repo / ".gitignore").write_text("ignored.txt\n")
         TK.git(self.repo, "add", "-A")
@@ -158,26 +174,33 @@ class Black(unittest.TestCase):
         self.head = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
         self.assertEqual(self.kgate(self.SUITE, self.GREEN_RUNS).returncode, 69)
 
+    @pruned
     def test_a_green_pull_request_run_at_head_does_not_refuse(self):
         self.assertRan(self.kgate(self.SUITE, [{**self.GREEN_RUNS[0], "event": "pull_request"}]))
 
+    @pruned
     def test_a_failed_run_runs(self):
         self.assertRan(self.kgate(self.SUITE, [{**self.GREEN_RUNS[0], "conclusion": "failure"}]))
 
+    @pruned
     def test_an_in_progress_run_runs(self):
         self.assertRan(self.kgate(self.SUITE, [{**self.GREEN_RUNS[0], "status": "in_progress", "conclusion": None}]))
 
+    @pruned
     def test_a_green_run_on_another_sha_runs(self):
         self.assertRan(self.kgate(self.SUITE, [{**self.GREEN_RUNS[0], "headSha": "b" * 40}]))
 
+    @pruned
     def test_no_run_at_all_runs(self):
         self.assertRan(self.kgate(self.SUITE, []))
 
+    @pruned
     def test_a_cmd_no_suite_names_runs_without_asking_github(self):
         done = self.kgate("echo ran-the-suite", self.GREEN_RUNS)
         self.assertRan(done)
         self.assertEqual(self.lines("gh-calls.jsonl"), [])
 
+    @pruned
     def test_a_profile_without_the_table_runs_without_asking_github(self):
         self.profile(table="")
         TK.git(self.repo, "add", "-A")
@@ -185,6 +208,7 @@ class Black(unittest.TestCase):
         self.assertRan(self.kgate(self.SUITE, self.GREEN_RUNS))
         self.assertEqual(self.lines("gh-calls.jsonl"), [])
 
+    @pruned
     def test_a_malformed_table_is_refused_as_a_profile_error(self):
         self.profile(table='[github_ci]\nworkflow = "ci.yml"\n')
         done = self.kgate(self.SUITE, self.GREEN_RUNS)
@@ -192,6 +216,7 @@ class Black(unittest.TestCase):
         self.assertIn("profile [github_ci] must be a table with exactly workflow and suites", done.stdout)
         self.assertEqual(self.lines("gh-calls.jsonl"), [])
 
+    @pruned
     def test_gh_failing_prints_one_note_and_runs(self):
         done = self.kgate(self.SUITE, self.GREEN_RUNS, gh_fail="gh: To get started with GitHub CLI, please run:  gh auth login")
         self.assertRan(done)
@@ -200,6 +225,7 @@ class Black(unittest.TestCase):
         self.assertIn("kgate: could not check GitHub's CI run for this commit (gh: To get started with GitHub CLI, please run:  gh auth login)", notes[0])
         self.assertNotIn("second line", done.stdout)
 
+    @pruned
     def test_gh_missing_prints_a_note_and_runs(self):
         (self.bin / "gh").unlink()
         sysbin = self.tmp / "sysbin"                 # a PATH with the tools the job needs but no gh

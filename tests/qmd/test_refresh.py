@@ -15,6 +15,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import procscan  # noqa: E402  (finds and signals processes from /proc, with no pkill or ps to start: tests/support/procscan.py)
 
 SCRIPT = Path(os.environ.get("QMD_REFRESH_SCRIPT") or Path(__file__).resolve().parents[2] / "dot_local/bin/executable_qmd-refresh")
 MODEL = "hf_ggml-org_embeddinggemma-300M-Q8_0.gguf"
@@ -173,7 +178,7 @@ class Env:
                 os.kill(int(pid.read_text()), signal.SIGKILL)
             except (ProcessLookupError, ValueError):
                 pass
-        subprocess.run(["pkill", "-KILL", "-f", str(self.root)], check=False)
+        procscan.kill_matching(str(self.root))
         self.tmp.cleanup()
 
 
@@ -570,7 +575,7 @@ class LockTest(Base):
 class SignalTest(Base):
     def start_embed(self, **env):
         p = self.e.popen(FAKE_QMD_SLEEP="embed", **env)
-        qpid = self.e.qmd_pid()
+        qpid = self.e.qmd_pid(60)   # waits for the job's pid file: 60 s is a hang guard, a loaded machine can be slow to get the job going
         self.assertTrue(self.e.assert_started, "job never started")
         return p, qpid
 
@@ -578,13 +583,11 @@ class SignalTest(Base):
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             with self.subTest(sig=sig.name):
                 (self.e.fake / "qmd.pid").unlink(missing_ok=True)
-                p, qpid = self.start_embed()
-                t0 = time.time()
+                p, qpid = self.start_embed(FAKE_QMD_SECS="600")   # the embed never ends by itself: a run that ends did not wait it out
                 p.send_signal(sig)
-                p.communicate(timeout=30)
+                p.communicate(timeout=60)   # hang guard: a wrapper that waited out the embed fails here, however slow the machine is
                 self.assertEqual(p.returncode, 143)
-                self.assertLess(time.time() - t0, 10, "must not wait out the embed")
-                self.assertTrue(until(lambda: not alive(qpid), 5), "qmd child survived")
+                self.assertTrue(until(lambda: not alive(qpid), 60), "qmd child survived")
                 self.assertFalse(self.e.stamp.exists())
                 self.assertEqual(self.e.run(), 0, "the lock is free again")
                 (self.e.fake / "calls").unlink()
@@ -624,15 +627,8 @@ class SignalTest(Base):
 
     def job_pids(self):
         """Every process of the job a test started, whatever its parent or process group: the ones whose environment carries this test's FAKE folder.
-        `ps eww` prints a process's environment after its command on Linux and on macOS, where there is no /proc."""
-        marker = "FAKE=%s" % self.e.fake
-        out = subprocess.run(["ps", "axeww", "-o", "pid=,command="], capture_output=True, text=True).stdout
-        found = []
-        for line in out.splitlines():
-            pid, _, rest = line.strip().partition(" ")
-            if pid.isdigit() and int(pid) != os.getpid() and marker in (rest + " ").split(" "):
-                found.append(int(pid))
-        return found
+        procscan reads /proc/PID/environ; on macOS, where there is no /proc, it reads the `ps eww` line the test read before."""
+        return procscan.with_environment("FAKE=%s" % self.e.fake)
 
     def kill_leftover_job(self):
         """Clears what a failed subtest left of the job: a TERM-deaf process holds the lock and the pipes for the rest of its 60 s, and every later

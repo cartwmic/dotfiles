@@ -37,8 +37,14 @@ VERSION = "1"
 # directly while the stand-in is still running; once the stand-in has exited, only a SIGTERM follows. The stand-in's own tidy-up (this
 # grace, then SIGKILL by process id) is therefore what stops a SIGTERM-ignoring server on the normal exit path, and it also serves the
 # idle stop, where the stand-in keeps running and never signals a group.
-GRACE = float(os.environ.get("PI_MCP_LAZY_GRACE", "1.0"))
+GRACE_DEFAULT = 1.0
+KILL_WAIT = 1.0  # seconds a SIGKILL round waits for the server and its tree to die; with GRACE it is the longest the tidy-up in Child.stop() can take
+GRACE = float(os.environ.get("PI_MCP_LAZY_GRACE", GRACE_DEFAULT))
 START_TIMEOUT = float(os.environ.get("PI_MCP_LAZY_START_TIMEOUT", "120"))
+# Test hook: the idle clock (and only it: not the grace, the SIGKILL wait or the start timeout) reads "now" from this file, one number, instead of the
+# system clock. A test then moves the idle clock by writing the file (atomically: a temp file, then a rename) and waits on events, not on elapsed time.
+# The idle watcher appends the clock value of each pass to TEST_CLOCK + ".seen", after it has decided whether to stop. Unset: the system clock, nothing else changes.
+TEST_CLOCK = os.environ.get("PI_MCP_LAZY_TEST_CLOCK")
 STDERR_KEEP = 4000
 # List requests that are empty while no real server runs (the answer key in the result).
 EMPTY_LISTS = {"prompts/list": "prompts", "resources/list": "resources", "resources/templates/list": "resourceTemplates"}
@@ -58,6 +64,14 @@ def internal_id(line):
             return line[i + 1:j].decode() if j != -1 else None
         i = line.find(b'"pml-', i + 1)
     return None
+
+
+def clock():
+    """Now, for the idle clock: the system clock, or the number in the test hook's file."""
+    if TEST_CLOCK is None:
+        return time.time()
+    with open(TEST_CLOCK) as f:
+        return float(f.read())
 
 
 def log(msg):
@@ -148,20 +162,56 @@ def canon_tools(tools_raw):
     return json.dumps(sorted(tools, key=lambda t: str(t.get("name"))), sort_keys=True)
 
 
-def descendants(roots):
-    """Every process below any of the given pids (one ps listing); [] if ps fails."""
+def _children_from_proc():
+    """{ppid: [pid, ...]} read from /proc (Linux): no process, no timeout. A process that ends mid-read is skipped."""
+    kids = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % name, "rb") as f:
+                stat = f.read()
+        except OSError:
+            continue  # gone since the listing
+        # "pid (comm) state ppid ...": comm may hold spaces and brackets, so split after the LAST ")"
+        rest = stat[stat.rfind(b")") + 1:].split()
+        if len(rest) >= 2 and rest[1].isdigit():
+            kids.setdefault(int(rest[1]), []).append(int(name))
+    return kids
+
+
+def _children_from_ps():
+    """{ppid: [pid, ...]} from one `ps` listing (macOS has no /proc); None if ps could not give one after three tries. A slow
+    ps is waited for, not abandoned: the guard below only stops a ps that has hung."""
     import subprocess
+    for _ in range(3):
+        try:
+            r = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=10)
+        except Exception:
+            continue
+        if r.returncode != 0:
+            continue
+        kids = {}
+        for line in r.stdout.splitlines():
+            p = line.split()
+            if len(p) == 2 and p[0].isdigit() and p[1].isdigit():
+                kids.setdefault(int(p[1]), []).append(int(p[0]))
+        return kids
+    return None
+
+
+def descendants(roots):
+    """Every process below any of the given pids, or None if the process table could not be read (never [] for "could not
+    read": an empty answer would let a helper the server started go unstopped). PI_MCP_LAZY_NO_PROC=1 (test seam) uses ps even
+    where /proc exists."""
     if isinstance(roots, int):
         roots = [roots]
-    try:
-        out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=0.5).stdout
-    except Exception:
-        return []
-    kids = {}
-    for line in out.splitlines():
-        p = line.split()
-        if len(p) == 2 and p[0].isdigit() and p[1].isdigit():
-            kids.setdefault(int(p[1]), []).append(int(p[0]))
+    if os.path.isdir("/proc/self") and not os.environ.get("PI_MCP_LAZY_NO_PROC"):
+        kids = _children_from_proc()
+    else:
+        kids = _children_from_ps()
+    if kids is None:
+        return None
     res, stack = [], list(roots)
     while stack:
         for c in kids.get(stack.pop(), []):
@@ -192,6 +242,7 @@ class Child:
         self.stopping = False
         self.tree = set()  # the server's descendants, snapshotted before anything is signalled and kept for later stops
         self.snapshotted = False
+        self.sweep_failed = False
         self.err = bytearray()
         self.cond = threading.Condition()
         self.internal = {}
@@ -205,9 +256,12 @@ class Child:
         except OSError as e:
             raise StartError("MCP server '%s' failed to start: %s" % (name, e))
         try:
-            pause = float(os.environ.get("PI_MCP_LAZY_TEST_PAUSE_AFTER_SPAWN", "0"))  # test hook: widens the spawn window
-            if pause > 0:
-                time.sleep(pause)
+            hold = os.environ.get("PI_MCP_LAZY_TEST_HOLD_AFTER_SPAWN")  # test hook: widens the spawn window. Say so (HOLD.held), wait for HOLD.release or for a signal to ask this process to exit
+            if hold:
+                open(hold + ".held", "w").close()
+                end = time.time() + 60  # a test that never releases must not hang the stand-in for good
+                while not os.path.exists(hold + ".release") and not self.owner.exit_requested and time.time() < end:
+                    time.sleep(0.02)
             threading.Thread(target=self._read_out, daemon=True).start()
             threading.Thread(target=self._read_err, daemon=True).start()
         except BaseException:
@@ -295,7 +349,12 @@ class Child:
         """Add to self.tree every process now below the server or any process already in the tree; returns the new ones. The
         walk starts from the whole tree, not only the server, so a child forked by a helper whose parent has since gone is still
         found while that helper lives."""
-        new = set(descendants([self.proc.pid] + list(self.tree))) - self.tree
+        found = descendants([self.proc.pid] + list(self.tree))
+        if found is None:  # the process table could not be read: say so, and let the caller walk again (stop() sweeps several times)
+            self.sweep_failed = True
+            sys.stderr.write("pi-mcp-lazy: could not list processes; will look again\n")
+            return set()
+        new = set(found) - self.tree
         self.tree |= new
         return new
 
@@ -310,11 +369,15 @@ class Child:
         self.stopping = True
         pid = self.proc.pid
         if not self.snapshotted:
+            self.sweep_failed = False
             self.sweep()
-            self.snapshotted = True
-            pause = float(os.environ.get("PI_MCP_LAZY_TEST_PAUSE_AFTER_WALK", "0"))  # test hook: a helper forks after this walk
-            if pause > 0:
-                time.sleep(pause)
+            self.snapshotted = not self.sweep_failed  # a failed walk is not a snapshot: the next stop walks again
+            hold = os.environ.get("PI_MCP_LAZY_TEST_HOLD_AFTER_WALK")  # test hook: a helper forks after this walk. Say so (HOLD.held), wait for HOLD.release
+            if hold:
+                open(hold + ".held", "w").close()
+                end = time.time() + 60  # a test that never releases must not hang the stand-in for good
+                while not os.path.exists(hold + ".release") and time.time() < end:
+                    time.sleep(0.02)
         if not again:
             self.sweep()  # just before stdin is closed: a closed stdin may end the server (and the chance to walk from it) at once
 
@@ -333,10 +396,14 @@ class Child:
                 except (ProcessLookupError, PermissionError):
                     pass
 
-        for sig, wait in (((signal.SIGKILL, 1.0),) if again else ((signal.SIGTERM, GRACE), (signal.SIGKILL, 1.0))):
+        for sig, wait in (((signal.SIGKILL, KILL_WAIT),) if again else ((signal.SIGTERM, GRACE), (signal.SIGKILL, KILL_WAIT))):
             if sig == signal.SIGKILL and not again:
                 self.sweep()
             send(sig, [pid] + list(self.tree))
+            hold = os.environ.get("PI_MCP_LAZY_TEST_HOLD_AFTER_TERM")  # test hook: the first stop sat in its grace period. Say so (create HOLD), then stay
+            if hold and sig == signal.SIGTERM:  # there until the process is gone: a second stop (Pi's SIGTERM) must then reach the whole tree on its own
+                open(hold, "w").close()
+                time.sleep(60)  # a test that never signals must not hang the stand-in for good
             end, walked = time.time() + wait, time.time()
             while time.time() < end and any_alive():
                 time.sleep(0.05)
@@ -363,7 +430,7 @@ class Lazy:
         self.cache = None
         self.inflight = {}
         self.server_pending = set()
-        self.last = time.time()
+        self.last = clock()
         self.closing = False
         self.spawning = False
         self.exit_requested = 0
@@ -419,7 +486,7 @@ class Lazy:
 
     def touch(self):
         with self.state_lock:
-            self.last = time.time()
+            self.last = clock()
 
     # ---- saved copy
     def load(self):
@@ -451,7 +518,7 @@ class Lazy:
                 if rid is not None:
                     with self.state_lock:
                         self.inflight.pop(idkey(rid), None)
-                        self.last = time.time()
+                        self.last = clock()
             if method != "notifications/initialized":
                 c = self.child
                 if c and c.alive():
@@ -463,7 +530,7 @@ class Lazy:
             with self.state_lock:
                 if idkey(msg["id"]) in self.server_pending:  # answer to a server request that counted as activity (not a ping)
                     self.server_pending.discard(idkey(msg["id"]))
-                    self.last = time.time()
+                    self.last = clock()
             c = self.child
             if c and c.alive():
                 try:
@@ -513,7 +580,7 @@ class Lazy:
                 self.to_client({"jsonrpc": "2.0", "method": "notifications/prompts/list_changed"})
             with self.state_lock:
                 self.inflight[idkey(rid)] = rid
-                self.last = time.time()
+                self.last = clock()
             try:
                 self.child.send(line)
             except Exception:
@@ -625,13 +692,13 @@ class Lazy:
         if method is None and "id" in msg:                      # response to a request Pi sent
             with self.state_lock:
                 self.inflight.pop(idkey(mid), None)
-                self.last = time.time()
+                self.last = clock()
             return self.to_client(raw)
         if method is not None and "id" in msg:                  # request from the server to Pi
             if method != "ping":  # a server's own keep-alive is not use: it must not hold the server up
                 with self.state_lock:
                     self.server_pending.add(idkey(mid))
-                    self.last = time.time()
+                    self.last = clock()
             return self.to_client(raw)
         if method == "notifications/tools/list_changed":
             threading.Thread(target=self.refresh_tools, args=(child,), daemon=True).start()
@@ -668,7 +735,7 @@ class Lazy:
 
     # ---- idle watcher and shutdown
     def watch(self):
-        tick = max(0.05, min(1.0, self.idle / 5.0))
+        tick = 0.05 if TEST_CLOCK else max(0.05, min(1.0, self.idle / 5.0))   # under the test clock only the clock decides; the tick is just how soon a move of it is looked at
         while not self.closing:
             time.sleep(tick)
             with self.lock:
@@ -682,11 +749,15 @@ class Lazy:
                     continue
                 with self.state_lock:
                     busy = bool(self.inflight or self.server_pending)
-                    quiet = time.time() - self.last
+                    now = clock()
+                    quiet = now - self.last
                 if not busy and quiet >= self.idle:
                     log("%s: idle for %ss, stopping" % (self.name, int(self.idle)))
                     c.stop()
                     self.child = None
+                if TEST_CLOCK:   # test hook: this pass is over, a stop it decided on has finished
+                    with open(TEST_CLOCK + ".seen", "a") as f:
+                        f.write("%r\n" % now)
 
     def shutdown(self):
         """Stop the real server. Deliberately does not take self.lock: another thread (the idle watcher, or a request that is

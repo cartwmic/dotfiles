@@ -4,10 +4,13 @@ chezmoi-managed PATH wrapper around the mise shim; test_wrapper.py)."""
 import os
 import subprocess
 import tempfile
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import source_slice  # noqa: E402  (a render reads a slice of the source: only the templates its text reaches)
 TMPL = ROOT / "run_onchange_after_91_browse_setup.sh.tmpl"
 SHIM = '#!/bin/sh\necho "$@" >> "$FAKE_LOG"\n[ "$1" = --version ] && echo 0.1.0\nexit 0\n'
 
@@ -19,7 +22,7 @@ def render(profile):
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text("data:\n  profile: %s\n" % profile)
-        return subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
+        return subprocess.run(["chezmoi", "--source", str(source_slice.source_for(TMPL.read_text())), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
                               input=TMPL.read_text(), capture_output=True, text=True, timeout=60, check=True,
                               env=dict(os.environ, HOME=tmp)).stdout
 

@@ -20,6 +20,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import inproc  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(os.environ.get("AGENT_KIT_BUMP_SCRIPT") or ROOT / "dot_local/user_scripts/executable_agent_kit_bump.py")   # a red control: another copy of the script (the one before this change); the tests must fail
 PRINCIPLE_HEADINGS = re.findall(r"(?m)^## (\d+)\. (.+)$", (ROOT / "dot_local/share/agent-harness/design-principles.md").read_text())
@@ -203,7 +207,10 @@ class AgentKitBumpTests(unittest.TestCase):
                 "FAKE_GH_ENV_LOG": str(self.dir / "gh-env.jsonl"),
                 "FAKE_GH_STATE": str(self.gh_state), "FAKE_ORIGIN": str(self.origin), "FAKE_GATE_REFUSE": self.refuse,
                 "FAKE_NPM_INSTALLS": self.npm_installs, "FAKE_NPM_FAIL": self.npm_fails, "NODE_AUTH_TOKEN": "fake-token", "FAKE_TRACES_DIR": str(self.dir / "traces"),
-                "AGENT_KIT_BUMP_POLL_SECONDS": "0", "TMPDIR": str(self.dir), **self.git_env}
+                "AGENT_KIT_BUMP_POLL_SECONDS": "0", "TMPDIR": str(self.dir), **self.git_env,
+                # Where this machine keeps compiled Python (a read-only stdlib has none): without it each Python process a run starts compiles
+                # json, re and subprocess again.
+                **{k: os.environ[k] for k in ("PYTHONPYCACHEPREFIX",) if k in os.environ}}
 
     def sh(self, *cmd, cwd=None):
         result = subprocess.run([str(c) for c in cmd], cwd=cwd, env=self.env(), capture_output=True, text=True, timeout=120)
@@ -236,8 +243,7 @@ class AgentKitBumpTests(unittest.TestCase):
             (self.home / ".unrelated").write_text("unrelated v2\n", encoding="utf-8")
 
     def bump(self, version=NEW, *extra):
-        return subprocess.run([sys.executable, str(SCRIPT), version, "--source", str(self.checkout), *extra], env=self.env(),
-                              capture_output=True, text=True, timeout=300)
+        return inproc.run(SCRIPT, version, "--source", self.checkout, *extra, env=self.env())  # a real start the first time, in process after (tests/support/inproc.py)
 
     def live(self, path):
         target = self.home / path
@@ -268,6 +274,7 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assertEqual(self.log_lines()[-1]["step"], step)
         self.assertEqual(self.log_lines()[-1]["outcome"], "stopped")
 
+    @pruned
     def test_every_gh_call_of_a_bump_is_urgent_and_names_the_script(self):
         # Reads too (pr list, pr checks, pr view), not only the merge: the gh budget guard never refuses a GH_URGENT=1
         # call, and GH_CALLER names the script in the gh wrapper's log.
@@ -280,6 +287,7 @@ class AgentKitBumpTests(unittest.TestCase):
             self.assertIn(verb, verbs)
         self.assertEqual({(c["urgent"], c["caller"]) for c in calls}, {("1", "agent_kit_bump")})
 
+    @pruned
     def test_an_existing_record_is_never_overwritten(self):
         self.world()
         existing = self.dir / "traces/emitted/review/dotfiles#100/pr-record.md"
@@ -354,6 +362,7 @@ class AgentKitBumpTests(unittest.TestCase):
     def pending_scripts(self):
         return self.sh("chezmoi", "--source", self.checkout, "--no-tty", "status", "--include", "scripts").split()[1::2]
 
+    @pruned
     def test_the_install_runs_through_chezmoi_so_the_script_is_not_left_pending(self):
         self.world()
         self.assertEqual(self.pending_scripts(), ["65_agent_kit_install.sh"])  # the world applied without scripts
@@ -361,12 +370,14 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.pending_scripts(), [])  # chezmoi recorded the run
 
+    @pruned
     def test_a_failing_install_stops_at_apply_and_a_rerun_runs_it_again(self):
         self.world()
         self.npm_fails = "1"
         result = self.bump()
         self.assert_stopped(result, "apply", "dotfiles-apply exited 1")
         self.assertIn("registry unreachable", result.stdout + result.stderr)
+        self.assertIn("run this script again once that is settled", result.stderr)  # the stop says how to resume
         self.assertEqual(self.pending_scripts(), ["65_agent_kit_install.sh"])  # a failed run is not recorded
         self.npm_fails = ""
         again = self.bump()
@@ -375,6 +386,7 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assertEqual(self.pending_scripts(), [])
         self.assertEqual(self.log_lines()[-1]["step"], "verify")
 
+    @pruned
     def test_red_checks_stop_with_the_pr_open_and_a_rerun_merges_it(self):
         self.world()
         self.gh_state.write_text(json.dumps({"prs": [], "checks": [[{"name": "tests", "bucket": "fail"}]]}), encoding="utf-8")
@@ -424,6 +436,7 @@ class AgentKitBumpTests(unittest.TestCase):
     def merge_args(self):
         return self.prs()[0]["merge_args"]
 
+    @pruned
     def test_the_merge_body_handles_exactly_the_reds_the_gate_printed_as_pin_fix_red(self):
         self.world()
         self.git_env = {**self.git_env, "FAKE_GATE_OUT": self.GATE_OUT}
@@ -434,6 +447,7 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assertEqual(args.count("--body"), 1, args)
         self.assertIn("--squash", args)
 
+    @pruned
     def test_a_gate_that_printed_no_pin_fix_red_leaves_the_merge_without_a_body(self):
         self.world()
         self.git_env = {**self.git_env, "FAKE_GATE_OUT": "dotfiles: GREEN  run 3 passed on abcdef1; main tip is tested"}
@@ -441,6 +455,7 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("--body", self.merge_args())
 
+    @pruned
     def test_a_pin_fix_red_line_from_a_gate_that_refused_links_nothing(self):
         self.world()
         self.refuse = "ci-main-status"
@@ -449,6 +464,7 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(any(c.startswith("gh pr merge") for c in self.calls()))
 
+    @pruned
     def test_a_red_main_stops_before_the_merge_and_applies_nothing(self):
         self.refused_gate("ci-main-status")
 
@@ -456,6 +472,7 @@ class AgentKitBumpTests(unittest.TestCase):
         result = self.refused_gate("ci-main-status")
         self.assertIn("ci-main-status: RED on stdout\nci-main-status: refused by the test", result.stderr)
 
+    @pruned
     def test_a_pr_body_that_fails_the_body_check_stops_before_the_merge_and_applies_nothing(self):
         self.refused_gate("pr-body-check")
 
@@ -464,6 +481,7 @@ class AgentKitBumpTests(unittest.TestCase):
         result = self.refused_gate("pr-body-check")
         self.assertIn("pr-body-check: RED on stdout\npr-body-check: refused by the test", result.stderr)
 
+    @pruned
     def test_an_unresolved_thread_refusal_says_so_in_the_stop_message(self):
         self.world()
         self.refuse = "pr-body-check"
@@ -472,6 +490,7 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assert_stopped(result, "gates", "pr-body-check dotfiles 100 exited 1: an unresolved review thread on the PR refuses it (resolve each thread, then run the bump again)")
         self.assert_nothing_applied()
 
+    @pruned
     def test_a_body_check_refusal_that_is_not_a_thread_gets_no_thread_hint(self):
         result = self.refused_gate("pr-body-check")
         self.assertNotIn("unresolved review thread", result.stderr)
@@ -503,6 +522,7 @@ class AgentKitBumpTests(unittest.TestCase):
     def test_the_work_profile_is_refused_before_anything(self):
         self.refused_profile("axon-work-computer")
 
+    @pruned
     def test_the_termux_profile_is_refused_before_anything(self):
         self.refused_profile("termux")
 
@@ -518,6 +538,7 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assertEqual(len([c for c in self.calls() if c.startswith("gh pr create")]), 1)
 
 
+    @pruned
     def test_another_merged_change_still_pending_stops_the_apply_and_nothing_of_it_is_applied(self):
         self.world(unrelated_pending=True)
         result = self.bump()
@@ -532,6 +553,7 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertEqual(json.loads(self.live(KIT_DEST + "/package.json"))["dependencies"][PACKAGE], NEW)
 
+    @pruned
     def test_a_source_checkout_that_cannot_fast_forward_stops_before_apply_and_a_rerun_applies(self):
         self.world()
         self.sh("git", "-C", self.checkout, "commit", "-q", "--allow-empty", "-m", "local only, not pushed")
@@ -580,6 +602,7 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assertEqual(taken.returncode, 0, taken.stdout + taken.stderr)
         return self.bump(NEW, "--pr", "7")
 
+    @pruned
     def test_pr_pins_onto_the_existing_pr_and_applies_only_the_agent_kit_files(self):
         self.world()
         self.existing_pr()
@@ -646,6 +669,7 @@ class AgentKitBumpTests(unittest.TestCase):
 
     SUITE = "kgate -- python3 -m unittest discover -s tests/release-pins"
 
+    @pruned
     def test_the_bump_runs_its_suites_on_kgate_on_the_pr_head_before_the_merge_and_starts_no_main_run(self):
         self.world()
         result = self.bump()
@@ -677,6 +701,7 @@ class AgentKitBumpTests(unittest.TestCase):
     def test_a_pr_for_which_gh_reports_no_checks_is_not_waited_for_forever(self):
         self.no_checks_bump(no_checks=True)
 
+    @pruned
     def test_the_checks_wait_for_github_to_report_the_pushed_head(self):
         self.world()
         self.existing_pr()
@@ -734,6 +759,7 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assert_refused_untouched(result, "outside the agent-kit pins and the Loop Engine pins and skills: dot_unrelated_feature")
         self.assertNotIn("dot_unrelated_feature", self.sh("git", "--git-dir", self.origin, "ls-tree", "-r", "--name-only", "refs/heads/main"))
 
+    @pruned
     def test_a_third_file_beside_the_loop_engine_files_is_refused_before_anything_is_pushed(self):
         result = self.refused_pr(files={**self.LE_FILES, "dot_unrelated_new": "not a pin\n"})
         self.assert_refused_untouched(result, "outside the agent-kit pins and the Loop Engine pins and skills: dot_unrelated_new")
@@ -785,6 +811,7 @@ class BodyTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
+    @pruned
     def test_the_generated_description_has_no_bookkeeping_and_says_what_why_how_and_risk(self):
         body = self.module().pr_body(NEW, "1" * 40, "2026-11-20")
         self.assertNotIn("|", body)

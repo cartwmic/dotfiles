@@ -1,4 +1,4 @@
-"""The kitty helper for agent-desktop on a Mac (.chezmoitemplates/agent-desktop-relay.sh, installed as ~/.local/bin/agent-desktop-relay)
+"""The kitty helper for agent-desktop on a Mac (.texts/agent-desktop-relay.sh, installed as ~/.local/bin/agent-desktop-relay)
 and the macOS script's side of it: an ssh call is handed to the helper, which runs it inside kitty (the app that holds the macOS
 permissions) and hands back stdout, stderr and the exit code.
 
@@ -16,10 +16,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
-BODY = REPO / ".chezmoitemplates/agent-desktop-macos.sh"
-RELAY = REPO / ".chezmoitemplates/agent-desktop-relay.sh"
+BODY = REPO / ".texts/agent-desktop-macos.sh"
+RELAY = REPO / ".texts/agent-desktop-relay.sh"
 REAL = ("cat", "cut", "date", "head", "id", "ln", "mkdir", "mkfifo", "mktemp", "mv", "nohup", "ps", "rm", "sleep", "tr")
 DOC = "docs/agent-desktop.md"
 
@@ -48,7 +52,11 @@ case ${1:-} in
   pwd) pwd -P ;;
   env) printf '%s|%s|%s' "${AGENT_DESKTOP_IN_RELAY:-}" "${AGENT_DESKTOP_RUN_ID:-}" "${SSH_CONNECTION:-}" ;;
   echo-after) sleep "$2"; printf '%s' "$3" ;;
-  kill-helper) kill -9 "$(cat "$XDG_STATE_HOME/agent-desktop/relay/pid")"; sleep 8 ;;
+  kill-helper)  # kill the helper this runs in, then hold until the test lets go (it never finishes by itself within the test)
+    kill -9 "$(cat "$XDG_STATE_HOME/agent-desktop/relay/pid")"
+    n=0
+    while [ ! -e "$XDG_STATE_HOME/release" ] && [ "$n" -lt 1200 ]; do sleep 0.1; n=$((n + 1)); done
+    : > "$XDG_STATE_HOME/script-finished" ;;
 esac
 """
 
@@ -133,6 +141,17 @@ class Base(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r
 
+    def count_sleeps(self):
+        """Put a counting `sleep` on the scripts' PATH; returns a function giving how many times it has been called. The scripts wait only by
+        sleeping in a loop whose length is counted, so the count shows what a script waited for without timing it."""
+        link = self.bin / "sleep"
+        real = os.readlink(link)
+        log = self.tmp / "sleeps"
+        link.unlink()
+        link.write_text('#!/bin/sh\necho "$1" >> "%s"\nexec "%s" "$@"\n' % (log, real))
+        link.chmod(0o755)
+        return lambda: len(log.read_text().splitlines()) if log.exists() else 0
+
     def calls(self):
         f = self.tmp / "calls"
         return f.read_text().splitlines() if f.exists() else []
@@ -148,16 +167,19 @@ class RelayTest(Base):
     def call(self, *args, **kw):
         return self.relay_cmd("call", *args, **kw)
 
+    @pruned
     def test_stdout_stderr_and_exit_code_come_back_unchanged(self):
         r = self.call("bytes")
         self.assertEqual((r.stdout, r.stderr, r.returncode), (b"out-no-newline", b"err\n\n", 7))
 
+    @pruned
     def test_arguments_with_spaces_quotes_newlines_and_nothing_arrive_unchanged(self):
         args = ["argv", "a b", "it's \"q\"", "line1\nline2", "ends\n\n", "", "-n", "$HOME `x` $(y)", "*", "  lead", "tab\tx", "back\\slash"]
         r = self.call(*args)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, b"".join(a.encode() + b"\0" for a in args))
 
+    @pruned
     def test_the_call_runs_in_the_callers_directory(self):
         d = self.tmp / "work dir"
         d.mkdir()
@@ -172,6 +194,7 @@ class RelayTest(Base):
         line = [l for l in (self.state / "agent-desktop.log").read_text().splitlines() if "relay call" in l][-1]
         self.assertIn("run=%s " % run_id, line)
 
+    @pruned
     def test_callers_at_the_same_time_each_get_their_own_output(self):
         results = {}
 
@@ -219,14 +242,19 @@ class RelayTest(Base):
         self.assertIn(b"already running", r.stderr)
         self.assertEqual(self.pid(), other.pid)
 
+    @pruned
     def test_the_helper_dying_during_a_call_ends_it_with_exit_one(self):
-        t0 = time.time()
-        r = self.call("kill-helper", timeout=20)
+        # The script holds until released, so the call can only end by noticing that the helper is gone; a call that does not notice
+        # never ends, and fails at the hang guard (60 s). No measure of how fast it noticed: that is the load's.
+        release = self.state.parent / "release"
+        self.addCleanup(release.touch)  # cleanups run last-in first: the held script is let go before the folder is removed
+        r = self.call("kill-helper", timeout=60)
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout, b"")
         self.assertIn(b"agent-desktop-relay", r.stderr)
-        self.assertLess(time.time() - t0, 6, "waited for the call to finish instead of noticing the helper was gone")
+        self.assertFalse((self.state.parent / "script-finished").exists(), "waited for the call to finish instead of noticing the helper was gone")
 
+    @pruned
     def test_start_brings_the_helper_back_after_it_was_killed(self):
         old = self.pid()
         os.kill(old, signal.SIGKILL)
@@ -246,6 +274,7 @@ class RelayTest(Base):
         self.start_helper(AGENT_DESKTOP_BIN=str(self.fake_body))
         self.assertEqual(self.call("bytes").returncode, 7)
 
+    @pruned
     def test_stop_signal_removes_its_state(self):
         os.kill(self.pid(), signal.SIGTERM)
         deadline = time.time() + 5
@@ -264,12 +293,14 @@ class NotRunningTest(Base):
         for word in ("helper", "agent-desktop-relay start", DOC):
             self.assertIn(word, lines[0])
 
+    @pruned
     def test_with_no_helper_an_ssh_call_exits_one_with_one_line_that_says_how_to_start_it(self):
-        t0 = time.time()
-        self.assert_names_the_helper(self.ssh("cursor", timeout=10))
-        self.assertLess(time.time() - t0, 5)
+        sleeps = self.count_sleeps()
+        self.assert_names_the_helper(self.ssh("cursor", timeout=60))  # 60 s: a hang guard for a call that waits on a helper that is not there
+        self.assertEqual(sleeps(), 0, "the call waited (slept) for a helper that is not there instead of failing at once")
         self.assertEqual(self.calls(), [], "the call started something")
 
+    @pruned
     def test_state_left_by_a_dead_helper_does_not_hang_the_call(self):
         relay = self.state / "relay"
         relay.mkdir(parents=True)
@@ -279,6 +310,7 @@ class NotRunningTest(Base):
         os.mkfifo(relay / "requests")
         self.assert_names_the_helper(self.ssh("cursor", timeout=10))
 
+    @pruned
     def test_a_pid_that_another_program_now_holds_is_not_the_helper(self):
         relay = self.state / "relay"
         relay.mkdir(parents=True)
@@ -289,12 +321,14 @@ class NotRunningTest(Base):
         self.assert_names_the_helper(self.ssh("cursor", timeout=10))
         self.assertEqual(self.relay_cmd("status").returncode, 1)
 
+    @pruned
     def test_start_gives_up_with_exit_one_when_kitty_does_not_bring_the_helper_up(self):
-        t0 = time.time()
-        r = self.relay_cmd("start", FAKE_OPEN_NOOP="1", AGENT_DESKTOP_RELAY_START_WAIT="1", timeout=15)
+        # `start` waits by sleeping 0.1 s, START_WAIT x 10 times, then gives up: the count is what the wait is, whatever the load does to its length.
+        sleeps = self.count_sleeps()
+        r = self.relay_cmd("start", FAKE_OPEN_NOOP="1", AGENT_DESKTOP_RELAY_START_WAIT="1", timeout=60)
         self.assertEqual(r.returncode, 1)
         self.assertIn(b"agent-desktop-relay", r.stderr)
-        self.assertLess(time.time() - t0, 5)
+        self.assertEqual(sleeps(), 10, "start waited %d ticks of 0.1 s; START_WAIT=1 is 10" % sleeps())
 
 
 class ThroughTheScriptTest(Base):
@@ -310,6 +344,7 @@ class ThroughTheScriptTest(Base):
         env.pop("SSH_CONNECTION")
         return subprocess.run(["/bin/sh", str(self.body), *args], env=env, capture_output=True, timeout=30, **kw)
 
+    @pruned
     def test_a_call_over_ssh_gives_what_running_it_directly_gives(self):
         for args in (("windows",), ("cursor",), ("focus", "Nothing"), ("move", "x", "y"), ("bogus",), ()):
             with self.subTest(args=args):
@@ -320,17 +355,20 @@ class ThroughTheScriptTest(Base):
         self.assertEqual(self.ssh("focus", "Nothing").returncode, 1)
         self.assertEqual(self.ssh("move", "1").returncode, 2)
 
+    @pruned
     def test_text_to_type_arrives_unchanged_including_trailing_newlines(self):
         text = "line1\nline2 \"quoted\" it's\n\n"
         r = self.ssh("type", text)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.tmp / "typed").read_bytes(), text.encode())
 
+    @pruned
     def test_the_script_inside_the_helper_does_not_hand_the_call_back_to_the_helper(self):
         # the helper was started from a shell with SSH_CONNECTION set; the call still finishes
         r = self.ssh("cursor", timeout=10)
         self.assertEqual((r.stdout, r.returncode), (b"961 553\n", 0), r.stderr)  # 961 553 is what the helper's environment answers
 
+    @pruned
     def test_one_log_line_for_the_forwarded_call_and_the_steps_inside_share_its_run_id(self):
         self.assertEqual(self.ssh("move", "3", "4").returncode, 0)
         lines = (self.state / "agent-desktop.log").read_text().splitlines()
@@ -342,10 +380,12 @@ class ThroughTheScriptTest(Base):
         self.assertIn("run=%s " % run_id, steps[0])
         self.assertIn("exit=0", relay_line[0])
 
+    @pruned
     def test_the_log_for_a_forwarded_call_never_holds_the_typed_text(self):
         self.ssh("type", "secret phrase here")
         self.assertNotIn("secret phrase", (self.state / "agent-desktop.log").read_text())
 
+    @pruned
     def test_the_forwarding_adds_little_time(self):
         def median(call):
             times = []
@@ -381,6 +421,7 @@ class HideTheWindowTest(Base):
         self.start_helper(FAKE_KITTY=str(self.kitty), AGENT_DESKTOP_BIN=str(self.fake_body))
         self.assertEqual(self.hides(), ["hide %d" % self.kitty_pid()])
 
+    @pruned
     def test_starting_a_helper_that_is_already_running_hides_nothing_more(self):
         self.start_helper(FAKE_KITTY=str(self.kitty))
         r = self.relay_cmd("start")
@@ -394,6 +435,7 @@ class HideTheWindowTest(Base):
         self.assertEqual(self.relay_cmd("status").returncode, 0)
         self.assertIn("could not hide", (self.state / "agent-desktop.log").read_text())
 
+    @pruned
     def test_a_parent_that_is_not_kitty_is_never_hidden(self):
         self.start_helper()
         self.assertEqual(self.hides(), [])
@@ -406,11 +448,13 @@ class HideTheWindowTest(Base):
 
 
 class WithoutTheHelperTest(Base):
+    @pruned
     def test_a_mac_with_no_helper_installed_runs_the_call_itself_even_over_ssh(self):
         self.relay.unlink()
         r = self.ssh("cursor")
         self.assertEqual((r.stdout, r.returncode), (b"1 1\n", 0), r.stderr)
 
+    @pruned
     def test_not_over_ssh_the_script_runs_the_call_itself_whether_or_not_the_helper_runs(self):
         env = self.env()
         env.pop("SSH_CONNECTION")

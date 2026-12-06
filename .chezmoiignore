@@ -301,7 +301,7 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- end }}
 
 {{- if ne .chezmoi.os "darwin" }}
-# Agent desktop helper, macOS back end: the 66 step copies .chezmoitemplates/agent-desktop-macos.sh to ~/.local/bin/agent-desktop and installs Vercel's agent-desktop. Both profiles, on a Mac only (docs/agent-desktop.md). chezmoi refuses two sources for one destination, so the Mac script cannot be a second managed file next to the Linux one.
+# Agent desktop helper, macOS back end: the 66 step copies .texts/agent-desktop-macos.sh to ~/.local/bin/agent-desktop and installs Vercel's agent-desktop. Both profiles, on a Mac only (docs/agent-desktop.md). chezmoi refuses two sources for one destination, so the Mac script cannot be a second managed file next to the Linux one.
 66_agent_desktop_macos.sh
 {{- end }}
 

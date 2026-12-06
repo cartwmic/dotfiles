@@ -18,6 +18,8 @@ ap.add_argument("--noise", action="store_true")
 ap.add_argument("--escaped-helper", action="store_true", help="start a SIGTERM-ignoring helper in its own session; the server itself exits on SIGTERM")
 ap.add_argument("--late-fork", action="store_true", help="start a helper in its own session that, once <dir>/fork.now exists, starts a SIGTERM-ignoring child of its own; the helper itself dies on SIGTERM")
 ap.add_argument("--ignore-term", action="store_true", help="ignore SIGTERM (server and grandchild), so only SIGKILL stops them")
+ap.add_argument("--hold-on-eof", action="store_true", help="when stdin closes, do not exit: block until a signal arrives, so the stop's SIGTERM always reaches the server (a test that waits for that SIGTERM cannot lose a race with the server ending on EOF). The wake-up pipe is set up at start, before the server can answer anything")
+ap.add_argument("--fail-initialize", action="store_true", help="answer initialize with an error: the stand-in's start fails at once, with the server already up (and, with --ignore-term, already holding its SIGTERM handler)")
 ap.add_argument("--resources", action="store_true")
 ap.add_argument("--prompts", action="store_true", help="advertise prompts (listChanged) and answer prompts/list with one real prompt")
 ap.add_argument("--start-delay", type=float, default=0)
@@ -34,10 +36,19 @@ if a.noise:
     for i in range(30):
         sys.stderr.write("fake_server noise line %d\n" % i)
     sys.stderr.flush()
+if a.hold_on_eof:
+    # Set up before the SIGTERM handlers and before the server can answer anything. Every signal from then on writes a byte to this pipe, and
+    # the only call this process blocks in after EOF is the read of that pipe (the end of this file), so no SIGTERM can arrive in a moment
+    # that does not wake it: the handler (which ends the server, or notes the signal and is ignored) always runs. A bare time.sleep() or
+    # a wake-up fd set only after EOF leaves a few instructions in which a signal waits for the call to end.
+    import signal
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_w, False)
+    signal.set_wakeup_fd(wake_w)
 if a.ignore_term:
     import signal
-    def _term(signum, frame):  # note it (a test waits for this), then ignore it
-        open(os.path.join(a.dir, "term.seen"), "w").write("1")
+    def _term(signum, frame):  # note it, one character per signal (a test waits for this and counts them), then ignore it
+        open(os.path.join(a.dir, "term.seen"), "a").write("1")
     signal.signal(signal.SIGTERM, _term)
 if a.escaped_helper:
     import signal
@@ -62,8 +73,10 @@ open(os.path.join(a.dir, "server.pid"), "w").write(str(os.getpid()))
 with open(os.path.join(a.dir, "events.log"), "a") as f:
     f.write("start %d\n" % os.getpid())
 if a.grandchild:
-    code = ("import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);" if a.ignore_term else "import time;") + "time.sleep(300)"
-    g = subprocess.Popen([sys.executable, "-c", code, a.marker + "-grandchild"])
+    # a SIGTERM-ignoring grandchild notes one character per SIGTERM it gets, in its own file: the server may be gone by then (it ends on a closed stdin)
+    code = ("import os,signal,sys,time;signal.signal(signal.SIGTERM,lambda *_: open(os.path.join(sys.argv[2],'gc-term.seen'),'a').write('1'));"
+            if a.ignore_term else "import time;") + "time.sleep(300)"
+    g = subprocess.Popen([sys.executable, "-c", code, a.marker + "-grandchild", a.dir])
     open(os.path.join(a.dir, "grandchild.pid"), "w").write(str(g.pid))
 
 def _chatter():
@@ -92,7 +105,9 @@ def tool_def(n):
 
 def handle(msg):
     m, rid, p = msg.get("method"), msg.get("id"), msg.get("params") or {}
-    if m == "initialize":
+    if m == "initialize" and a.fail_initialize:
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "fake_server cannot initialize"}})
+    elif m == "initialize":
         caps = {"tools": {"listChanged": True}}
         if a.resources:
             caps["resources"] = {}
@@ -113,13 +128,21 @@ def handle(msg):
         if n == "echo":
             text = "echo:" + str(args.get("text", ""))
         elif n == "slow":
-            time.sleep(float(args.get("seconds", 1)))
+            open(os.path.join(a.dir, "slow.started"), "w").write("1")  # tells the test the call has reached the server
+            if args.get("until"):  # a call that lasts until the test says so (a file appears), not for a time
+                while not os.path.exists(args["until"]):
+                    time.sleep(0.02)
+            else:
+                time.sleep(float(args.get("seconds", 1)))
             if args.get("noreply"):
                 return  # does the work, then never answers (a cancelled call on a server such as rea)
             text = "slow-done"
         elif n == "hang":
-            # does the work, then never answers (like a server that drops the reply of a cancelled call)
+            # does the work, then never answers (like a server that drops the reply of a cancelled call); <dir>/hang.started and
+            # <dir>/hang.done say when it has begun and when its work is over
+            open(os.path.join(a.dir, "hang.started"), "w").write("1")
             time.sleep(float(args.get("seconds", 0.2)))
+            open(os.path.join(a.dir, "hang.done"), "w").write("1")
             return
         elif n == "roots":
             ev = threading.Event()
@@ -151,3 +174,6 @@ for line in sys.stdin:
     if "method" in msg and "id" not in msg:
         continue
     threading.Thread(target=handle, args=(msg,), daemon=True).start()
+if a.hold_on_eof:
+    while True:
+        os.read(wake_r, 1)  # one byte per signal: the signal's handler has run (or runs now) by the time this returns; then block again

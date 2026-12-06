@@ -7,11 +7,14 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 TEMPLATE = ROOT / "run_onchange_after_45_kgate_cluster_files.sh.tmpl"
 CLUSTER = 'kind = "kubectl"\nkubeconfig = "~/.kube/example"\ncontext = "example-ctx"\nnamespace = "jobs"\n'
 PROFILE = 'cluster = "example"\nimage = "registry.example/ci/runner:1@sha256:' + "ab" * 32 + '"\ncpu = 2\n'
@@ -27,7 +30,7 @@ class ClusterFiles(unittest.TestCase):
     def render(self, data_yaml, profile="personal"):
         cfg = self.tmp / "chezmoi.yaml"
         cfg.write_text("data:\n  profile: %s\n%s" % (profile, data_yaml))
-        return subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "--destination", str(self.home),
+        return subprocess.run(["chezmoi", "--source", str(source_slice.source_for(TEMPLATE.read_text())), "--config", str(cfg), "--config-format", "yaml", "--destination", str(self.home),
                                "execute-template"], input=TEMPLATE.read_text(), capture_output=True, text=True, env=dict(os.environ, HOME=str(self.home)), timeout=60)
 
     def run_script(self, script):

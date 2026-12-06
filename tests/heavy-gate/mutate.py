@@ -67,33 +67,32 @@ RANK_MUTATIONS = [
     ("priorities always says off", "  if rank_on; then printf 'central rank: on", "  if false; then printf 'central rank: on"),
 ]
 
-PRESSURE = '  v=$(pressure_level); level_ok "$v"                      || {'
+PRESSURE = '    v=$(pressure_level); level_ok "$v"                    || {'
 MAXLEVEL = "MAX_PRESSURE_LEVEL=2  #"
-LEVEL_OK = "level_ok() { case $1 in '' | *[!0-9]*) return 1 ;; esac; awk -v v=\"$1\" -v m=\"$MAX_PRESSURE_LEVEL\" 'BEGIN { exit !(v + 0 >= 1 && v + 0 <= m + 0) }'; }"
-MEMORY = '  v=$(mem_free_pct);   meets "$v" ge "$MEM_FREE_MIN_PCT"  || {'
+LEVEL_OK = "level_ok() { case $1 in '' | *[!0-9]*) return 1 ;; esac; meets \"$1\" ge 1 && meets \"$1\" le \"$MAX_PRESSURE_LEVEL\"; }"
+MEMORY = '  v=$(mem_free_pct); MEM_SEEN=$v;   meets "$v" ge "$MEM_FREE_MIN_PCT"  || {'
 TRY = "  if host_rules && wait_window && host_rules && {"
-HOST = "host_rules() { rc=0; memory_rules || rc=1; load_rule || rc=1; return \"$rc\"; }"
-LOADV = "load5() { sysctl -n vm.loadavg 2>/dev/null | awk '{print $3}'; }"
+HOST = "host_rules() { rc=0; memory_rules || rc=1; load_rule || rc=1; io_rule || rc=1; return \"$rc\"; }"
+LOADV = 'v=${LOAD_ALL#* }; v=${v%% *}'
 LOADOK = 'if meets "$v" le "$MAX_LOAD"; then return 0; fi'
 
-BROKEN0 = "  broken=0\n" + PRESSURE
+BROKEN0 = "memory_rules() {\n  broken=0\n"
 WAIT = '  sleep "$CHECK_WINDOW" || { refuse "could not wait out the ${CHECK_WINDOW}s check window"; return 1; }'
 # the three removed checks, as they were before this change
-LOAD_BACK = ('  broken=0\n  v=$(sysctl -n vm.loadavg 2>/dev/null | awk \'{print $2}\'); meets "$v" lt 8 || { refuse "load1 ${v:-unreadable} (needs < 8)"; broken=1; }\n'
-             + PRESSURE)
-SWAP_BACK = ('  broken=0\n  v=$(sysctl -n vm.swapusage 2>/dev/null | awk \'{for (i = 1; i <= NF; i++) if ($i == "free") { v = $(i + 2); if (v !~ /^[0-9]+(\\.[0-9]+)?[KMG]$/) next; '
+LOAD_BACK = (BROKEN0 + '  v=$(sysctl -n vm.loadavg 2>/dev/null | awk \'{print $2}\'); meets "$v" lt 8 || { refuse "load1 ${v:-unreadable} (needs < 8)"; broken=1; }\n')
+SWAP_BACK = (BROKEN0 + '  v=$(sysctl -n vm.swapusage 2>/dev/null | awk \'{for (i = 1; i <= NF; i++) if ($i == "free") { v = $(i + 2); if (v !~ /^[0-9]+(\\.[0-9]+)?[KMG]$/) next; '
              'u = substr(v, length(v)); n = substr(v, 1, length(v) - 1) + 0; if (u == "G") n *= 1024; else if (u == "K") n /= 1024; printf "%d", n } }\'); '
-             'meets "$v" ge 500 || { refuse "swap free ${v:-unreadable} MB (needs >= 500)"; broken=1; }\n' + PRESSURE)
+             'meets "$v" ge 500 || { refuse "swap free ${v:-unreadable} MB (needs >= 500)"; broken=1; }\n')
 SWAPOUTS_BACK = ('  a=$(vm_stat | awk \'/^Swapouts:/ {sub(/\\.$/, "", $2); print $2}\'); sleep "$CHECK_WINDOW"; b=$(vm_stat | awk \'/^Swapouts:/ {sub(/\\.$/, "", $2); print $2}\')\n'
                  '  [ "$a" = "$b" ] || { refuse "Swapouts rose over ${CHECK_WINDOW}s (the machine is swapping)"; return 1; }')
 
 LOAD_MUTATIONS = [
     ("the load rule is not checked", HOST, HOST.replace("load_rule || rc=1", "true || rc=1")),
     ("the memory rules are not checked once the load rule is added", HOST, HOST.replace("memory_rules || rc=1", "true || rc=1")),
-    ("only the first broken rule is reported", HOST, "host_rules() { memory_rules && load_rule; }"),
-    ("the load rule is read on the first reading only", HOST, "host_rules() { rc=0; memory_rules || rc=1; if [ ! -f \"$LOCK.once\" ]; then : > \"$LOCK.once\"; load_rule || rc=1; fi; return \"$rc\"; }"),
-    ("the 1-minute load is read, not the 5-minute", LOADV, LOADV.replace("$3", "$2")),
-    ("the 15-minute load is read, not the 5-minute", LOADV, LOADV.replace("$3", "$4")),
+    ("only the first broken rule is reported", HOST, "host_rules() { memory_rules && load_rule && io_rule; }"),
+    ("the load rule is read on the first reading only", HOST, "host_rules() { rc=0; memory_rules || rc=1; if [ ! -f \"$LOCK.once\" ]; then : > \"$LOCK.once\"; load_rule || rc=1; fi; io_rule || rc=1; return \"$rc\"; }"),
+    ("the 1-minute load is read, not the 5-minute", LOADV, 'v=${LOAD_ALL%% *}'),
+    ("the 15-minute load is read, not the 5-minute", LOADV, 'v=${LOAD_ALL##* }'),
     ("a load at the limit is refused", LOADOK, LOADOK.replace(" le ", " lt ")),
     ("a load just above the limit is admitted", LOADOK, 'if meets "$v" le "$((MAX_LOAD + 1))"; then return 0; fi'),
     ("an unreadable load counts as fine", LOADOK, 'if meets "${v:-0}" le "$MAX_LOAD" || ! number "$v"; then return 0; fi'),
@@ -102,21 +101,21 @@ LOAD_MUTATIONS = [
     ("the load limit in the environment is ignored", 'if [ -n "${HEAVY_GATE_MAX_LOAD:-}" ]; then\n    if positive', 'if false; then\n    if positive'),
     ("the load limit file is not read", 'MAX_LOAD_FILE=${HEAVY_GATE_MAX_LOAD_FILE:-$HOME/.config/heavy-gate/max-load}', 'MAX_LOAD_FILE=/dev/null'),
     ("the load limit file beats the environment", 'if positive "$HEAVY_GATE_MAX_LOAD"; then MAX_LOAD=$HEAVY_GATE_MAX_LOAD; return 0; fi', 'if positive "$HEAVY_GATE_MAX_LOAD" && [ ! -s "$MAX_LOAD_FILE" ]; then MAX_LOAD=$HEAVY_GATE_MAX_LOAD; return 0; fi'),
-    ("a load limit of 0 is accepted", "positive() { number \"$1\" && awk -v v=\"$1\" 'BEGIN { exit !(v + 0 > 0) }'; }", "positive() { number \"$1\"; }"),
+    ("a load limit of 0 is accepted", "positive() { number \"$1\" && case $1 in *[1-9]*) ;; *) return 1 ;; esac; }", "positive() { number \"$1\"; }"),
     ("a bad load limit is ignored without a warning", 'if [ -n "$MAX_LOAD_NOTE" ] && [ "$MAX_LOAD_NOTE" != "$MAX_LOAD_WARNED" ]; then log WARN', 'if false; then log WARN'),
     ("a bad load limit warns on every try", "  MAX_LOAD_WARNED=$MAX_LOAD_NOTE\n}", "  :\n}"),
     ("the load limit is not read again on each try", "  resolve_max_load; warn_max_load\n", "  [ -n \"${MAX_LOAD:-}\" ] || { resolve_max_load; warn_max_load; }\n"),
-    ("the load refusal leaves out that running jobs are not stopped", "; running jobs are not stopped\"\n  else", "\"\n  else"),
+    ("the load refusal leaves out that running jobs are not stopped", "limit${c:+ ($c cores)}; no new heavy job starts until it falls; running jobs are not stopped\"", "limit${c:+ ($c cores)}; no new heavy job starts until it falls\""),
     ("the load refusal leaves out the core count", '${c:+ ($c cores)}', ''),
-    ("the check mode does not name the load limit", "and a 5-minute load average of at most $MAX_LOAD on two", "and nothing on load on two"),
+    ("the check mode does not name the load limit", "and a 5-minute load average of at most $MAX_LOAD$(", "and nothing on load$("),
 ]
 
 GATE_MUTATIONS = [
-    ("the pressure level is not checked", PRESSURE, '  v=$(pressure_level); true || {'),
+    ("the pressure level is not checked", PRESSURE, '    v=$(pressure_level); true || {'),
     ("level 2 refuses again (the rule before 2026-10-30)", MAXLEVEL, "MAX_PRESSURE_LEVEL=1  #"),
     ("level 3 is admitted", MAXLEVEL, "MAX_PRESSURE_LEVEL=3  #"),
     ("level 4 (critical) is admitted", MAXLEVEL, "MAX_PRESSURE_LEVEL=4  #"),
-    ("level 0 is admitted", LEVEL_OK, LEVEL_OK.replace("v + 0 >= 1 &&", "v + 0 >= 0 &&")),
+    ("level 0 is admitted", LEVEL_OK, LEVEL_OK.replace('ge 1 &&', 'ge 0 &&')),
     ("a level that is not a whole number is read as one", LEVEL_OK, LEVEL_OK.replace("'' | *[!0-9]*) return 1", "'') return 1")),
     ("an unreadable pressure level counts as normal", PRESSURE, PRESSURE.replace('level_ok "$v"', 'level_ok "${v:-1}"')),
     ("memory free is not checked", MEMORY, '  v=$(mem_free_pct);   true || {'),
@@ -130,20 +129,20 @@ GATE_MUTATIONS = [
     ("the readings are 60 seconds apart", "CHECK_WINDOW=${HEAVY_GATE_CHECK_WINDOW:-20}", "CHECK_WINDOW=${HEAVY_GATE_CHECK_WINDOW:-60}"),
     ("the check mode does not say the rule", '  log INFO "check: a start is admitted on free disk space', '  : log INFO "check: a start is admitted on free disk space'),
     ("the disk floor is not checked", '  disk_rule || { DISK_REFUSED=1; return 1; }', '  true || { DISK_REFUSED=1; return 1; }'),
-    ("an unreadable disk figure counts as fine", 'mnt=${v#* }\n  if ! meets "$kb" ge "$floor_kb"; then', 'mnt=${v#* }\n  if ! meets "${kb:-999999999}" ge "$floor_kb"; then'),
+    ("an unreadable disk figure counts as fine", 'FREE_KB=$kb\n  if ! meets "$kb" ge "$floor_kb"; then', 'FREE_KB=$kb\n  if ! meets "${kb:-999999999}" ge "$floor_kb"; then'),
     ("an unreadable volume figure counts as fine", 'elif ! meets "$kb" ge "$floor_kb"; then', 'elif number "$kb" && ! meets "$kb" ge "$floor_kb"; then'),
     ("a watched volume under the floor is admitted", 'elif ! meets "$kb" ge "$floor_kb"; then', 'elif false; then'),
     ("the volumes file is not read", 'VOLUMES_FILE=${HEAVY_GATE_VOLUMES_FILE:-$HOME/.config/heavy-gate/volumes}', 'VOLUMES_FILE=/dev/null'),
     ("the watched volumes are not checked", '  volumes=$(watched_volumes)\n', '  volumes=\n'),
     ("an unmounted volume is skipped", 'if [ "$mnt" != "$vol" ]; then', 'if false; then'),
     ("a path that df reports on another volume counts as mounted", 'if [ "$mnt" != "$vol" ]; then', 'if [ -z "$v" ]; then'),
-    ("an unmounted volume does not refuse", 'broken=1; log REFUSED "$vol is not mounted; mount it and retry"', 'log REFUSED "$vol is not mounted; mount it and retry"'),
+    ("an unmounted volume does not refuse", 'broken=1; refuse_disk "$vol is not mounted; mount it and retry"', 'refuse_disk "$vol is not mounted; mount it and retry"'),
     ("a trailing slash on a volume is kept", 'if (length($0) > 1) sub(/\\/+$/, ""); ', ''),
     ("the floor is 10 GB", 'MIN_FREE_GB=${HEAVY_GATE_MIN_FREE_GB:-15}', 'MIN_FREE_GB=${HEAVY_GATE_MIN_FREE_GB:-10}'),
     ("the environment floor is ignored", 'MIN_FREE_GB=${HEAVY_GATE_MIN_FREE_GB:-15}', 'MIN_FREE_GB=15'),
     ("a disk refusal exits 1 in a check", '  [ "$DISK_REFUSED" = 0 ] || exit "$EXIT_DISK"\n', '  :\n'),
     ("a disk refusal exits 75 after the wait", 'if [ "$DISK_REFUSED" = 1 ]; then exit "$EXIT_DISK"; fi; exit 75', 'exit 75'),
-    ("df is read for the current directory, not HOME", 'v=$(disk_free "$HOME")', 'v=$(disk_free .)'),
+    ("df is read for the current directory, not HOME", 'v=$(disk_free "$HOME"); kb=', 'v=$(disk_free .); kb='),
     ("the load1 check is back", BROKEN0, LOAD_BACK),
     ("the swap floor is back", BROKEN0, SWAP_BACK),
     ("the Swapouts check is back", WAIT, SWAPOUTS_BACK),

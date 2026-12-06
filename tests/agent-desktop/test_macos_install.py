@@ -23,10 +23,12 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
-BODY = REPO / ".chezmoitemplates/agent-desktop-macos.sh"
+BODY = REPO / ".texts/agent-desktop-macos.sh"
 STEP = REPO / "run_onchange_after_66_agent_desktop_macos.sh.tmpl"
-RELAY = REPO / ".chezmoitemplates/agent-desktop-relay.sh"
+RELAY = REPO / ".texts/agent-desktop-relay.sh"
 LAUNCHD_LIB = REPO / "dot_local/share/launchd-reload/launchd_reload.sh"
 LABEL = "com.cartwmic.agent-desktop-relay"
 PROFILES = ("personal", "axon-work-computer")
@@ -119,7 +121,7 @@ def chezmoi(*args, system="darwin", profile="personal", stdin=None):
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text("data:\n  profile: %s\n" % profile)
         override = json.dumps({"profile": profile, "chezmoi": {"os": system}})
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
+        r = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
                             "--override-data", override, *args], input=stdin, capture_output=True, text=True,
                            env=source_tree.chezmoi_env(home), timeout=120)
     if r.returncode:
@@ -243,6 +245,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.calls("curl"), [])
 
     # applying again
+    @pruned
     def test_applying_again_downloads_nothing_and_changes_nothing(self):
         self.assertEqual(self.run_step().returncode, 0)
         before = snapshot(self.home)
@@ -316,6 +319,7 @@ class InstallTest(unittest.TestCase):
     def other_calls(self, tool):
         return [l for l in self.calls_file.read_text().splitlines() if l.startswith(tool + " ")] if self.calls_file.exists() else []
 
+    @pruned
     def test_personal_gets_the_helper_a_login_item_and_a_running_helper(self):
         r = self.run_step("personal")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -330,12 +334,14 @@ class InstallTest(unittest.TestCase):
         status = subprocess.run(["/bin/sh", str(self.relay), "status"], env={"PATH": str(self.bin), "HOME": str(self.home)}, capture_output=True, text=True)
         self.assertEqual(status.returncode, 0, "the helper is not running after the step: " + status.stdout)
 
+    @pruned
     def test_the_helper_is_started_in_kitty_with_the_helper_loop(self):
         self.assertEqual(self.run_step("personal").returncode, 0)
         opens = self.other_calls("open")
         self.assertEqual(len(opens), 1, opens)
         self.assertRegex(opens[0], r"^open -na \S*kitty\.app --args .*/bin/sh %s serve$" % re.escape(str(self.relay)))
 
+    @pruned
     def test_after_the_step_an_ssh_call_works_without_a_login(self):
         self.assertEqual(self.run_step("personal").returncode, 0)
         r = subprocess.run(["/bin/sh", str(self.script_path), "cursor"], capture_output=True, text=True, timeout=30,
@@ -352,6 +358,7 @@ class InstallTest(unittest.TestCase):
         self.assertTrue(self.script_path.is_file(), "the rest of the setup stays on the work profile")
         self.assertTrue((self.vercel / "agent-desktop").is_file())
 
+    @pruned
     def test_applying_again_touches_neither_the_login_item_nor_the_helper(self):
         self.assertEqual(self.run_step().returncode, 0)
         before, pid = snapshot(self.home), self.helper_pid()
@@ -363,6 +370,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.helper_pid(), pid)
         self.assertEqual(snapshot(self.home), before)
 
+    @pruned
     def test_a_changed_helper_copy_is_put_back_and_the_helper_restarts_on_the_new_one(self):
         self.assertEqual(self.run_step().returncode, 0)
         old = self.helper_pid()

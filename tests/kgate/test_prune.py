@@ -15,18 +15,35 @@ import sys
 import tempfile
 import time
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_kgate as T  # noqa: E402
+import inproc  # noqa: E402
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 K = T.K
-# test_kgate deletes its rendered script when its own module ends, which can come before this module runs, so render a copy here.
-_SCRIPT_DIR = tempfile.mkdtemp(prefix="kgate-prune-script-")
-SCRIPT = Path(_SCRIPT_DIR) / "kgate"
-SCRIPT.write_text(T.render_script("personal"))
-SCRIPT.chmod(0o755)
+# test_kgate deletes its rendered script when its own module ends, which can come before this module runs, so render a copy here. A script that KGATE_SCRIPT names
+# (the CI script renders it once for every process) is never deleted by a module: use it as it is, with no chezmoi run of its own.
+if T.SCRIPT_IS_SHARED:
+    SCRIPT = T.SCRIPT
+else:
+    _SCRIPT_DIR = tempfile.mkdtemp(prefix="kgate-prune-script-")
+    SCRIPT = Path(_SCRIPT_DIR) / "kgate"
+    SCRIPT.write_text(T.render_script("personal"))
+    SCRIPT.chmod(0o755)
+
+
+def one_mib(name):
+    """1 MiB that differs from folder to folder (its own name over and over), so content moved from one folder to another shows in the digest."""
+    unit = (name + "\n").encode()
+    return (unit * (2**20 // len(unit) + 1))[:2**20]
+
 
 NOW = datetime.datetime.now(datetime.timezone.utc)
 DAY = 86400
@@ -71,7 +88,8 @@ class Plan(unittest.TestCase):
 
 
 def tree_digest(root):
-    """Every path under root with its mode and the hash of each file: equal before and after means nothing changed."""
+    """Every path under root and a checksum over each file's whole content: equal before and after means nothing changed. The names go through sha256 and the content
+    through crc32, which sees every changed, added, dropped or cut byte and costs a sixth of what sha256 does over the seven 1 MiB files each test makes."""
     h = hashlib.sha256()
     for dirpath, dirnames, filenames in sorted(os.walk(root)):
         dirnames.sort()
@@ -79,7 +97,7 @@ def tree_digest(root):
             p = os.path.join(dirpath, name)
             h.update((os.path.relpath(p, root) + "\0").encode())
             if os.path.isfile(p) and not os.path.islink(p):
-                h.update(Path(p).read_bytes())
+                h.update(zlib.crc32(Path(p).read_bytes()).to_bytes(4, "big"))
     return h.hexdigest()
 
 
@@ -118,7 +136,7 @@ class Process(unittest.TestCase):
     def job_dir(self, fid):
         d = self.state / (fid + ".out")
         d.mkdir()
-        (d / "journeys.log").write_bytes(os.urandom(2**20))
+        (d / "journeys.log").write_bytes(one_mib(fid))   # real blocks, not a hole, so the folder reads 1.0 MiB
 
     def write_log(self, rows, nul_line=None):
         """log.jsonl with one record per row; `nul_line` (bytes, no newline) goes in as line 2, after the first row."""
@@ -143,13 +161,19 @@ class Process(unittest.TestCase):
         e.update(env)
         return e
 
+    # One test starts the script as a process (REAL_START); the others call its main in this process, which is the same code without the second Python start.
+    REAL_START = {"test_dry_run_says_what_it_would_remove_and_changes_nothing"}
+
     def prune(self, *args, **env):
         e = self.environment(**env)
-        return subprocess.run([sys.executable, str(SCRIPT), "prune", *args], capture_output=True, text=True, env=e, timeout=60)
+        if self._testMethodName in self.REAL_START:
+            return subprocess.run([sys.executable, str(SCRIPT), "prune", *args], capture_output=True, text=True, env=e, timeout=60)
+        return inproc.run_client(SCRIPT, None, ["prune", *args], os.getcwd(), e, [], inproc.Clock(), split=True)
 
     def present(self):
         return {n for n, fid in self.ids.items() if (self.state / (fid + ".out")).is_dir()}
 
+    @pruned
     def test_dry_run_says_what_it_would_remove_and_changes_nothing(self):
         before = tree_digest(self.state)
         r = self.prune()
@@ -161,6 +185,7 @@ class Process(unittest.TestCase):
                       "cited by the main-run journal 1, cited in an open PR body 1); 1 younger left alone", r.stdout)
         self.assertIn("PRs not scanned (no GitHub repo of that name that gh lists): scratch-clone", r.stdout)
 
+    @pruned
     def test_delete_removes_exactly_the_planned_folders(self):
         job_folders = {i + ".out" for i in self.ids.values()}
         outside = {p.name for p in self.state.iterdir()} - job_folders
@@ -248,6 +273,7 @@ class Process(unittest.TestCase):
                                  [l for l in clean.stdout.splitlines() if l.startswith("would delete kgate-")])
                 self.assertEqual(r.stderr, self.nul_report(line, outcome))
 
+    @pruned
     def test_delete_with_a_nul_line_removes_the_old_folder_and_keeps_what_the_log_protects(self):
         # "logged" is recorded before the NUL line, "other" after it, both inside the 7 days: both stay. "old" is in no source: it goes.
         rows = [(self.ids["logged"], 5, "coordinator"), (self.ids["other"], 2, "coordinator")]
@@ -268,6 +294,7 @@ class Process(unittest.TestCase):
         rec = {"id": self.ids[name], "start": iso(days), "end": iso(days), "repo": "coordinator", "exit": 0}
         return b"\0" * 1278 + json.dumps(rec).encode()
 
+    @pruned
     def test_a_job_whose_only_record_is_on_a_nul_line_in_the_window_is_kept(self):
         # "old" is older than 3 days and in no other source: only the record behind the NULs protects it.
         self.write_log([(self.ids["logged"], 5, "coordinator")], nul_line=self.nul_line_for("old", 2))
@@ -283,6 +310,7 @@ class Process(unittest.TestCase):
         self.assertEqual(self.prune("--delete").returncode, 0)
         self.assertEqual(self.present(), {"running", "logged", "cited", "pr", "young"})
 
+    @pruned
     def test_the_run_record_names_the_nul_lines(self):
         rows = [(self.ids["logged"], 5, "coordinator")]
         self.write_log(rows, nul_line=self.NUL_LINES["NULs then a record"][0])
@@ -327,6 +355,7 @@ class Process(unittest.TestCase):
         return "kgate prune: journal %s line %d: receipt %s is from another machine (%s): cites nothing\n" % (
             self.journal, line, ", ".join("%s/%s.log" % (base, k) for k in ("cluster", "host", "bookends")), reason)
 
+    @pruned
     def test_a_receipt_from_another_machine_cites_nothing_and_is_named(self):
         self.prepend_to_journal(self.foreign_line("r1"))
         before = tree_digest(self.state)
@@ -382,6 +411,7 @@ class Process(unittest.TestCase):
         self.prepend_to_journal(self.foreign_line("r1", home=str(mine)))
         self.assertEqual(self.prune(HOME=str(home)).returncode, 69)
 
+    @pruned
     def test_delete_records_the_receipts_from_another_machine_and_a_dry_run_records_nothing(self):
         self.prepend_to_journal(self.foreign_line("r1"), self.foreign_line("r2"))
         self.assertEqual(self.prune().returncode, 0)
@@ -410,6 +440,7 @@ class Process(unittest.TestCase):
         r = self.refused("active/ unreadable")
         self.assertIn("running jobs (%s/active)" % self.state, r.stderr)
 
+    @pruned
     def test_a_folder_that_cannot_be_removed_is_a_failure_and_the_rest_still_go(self):
         # Run in this process, with the removal failing for one folder: a read-only folder would not fail for root
         stuck = self.state / (self.ids["old"] + ".out")
@@ -430,6 +461,7 @@ class Process(unittest.TestCase):
         rec = json.loads((self.state / "prune.jsonl").read_text())
         self.assertEqual((rec["deleted"], rec["planned"]), (1, 2))
 
+    @pruned
     def test_a_run_record_that_cannot_be_written_is_one_line_and_exit_69(self):
         (self.state / "prune.jsonl").mkdir()   # opening it for append fails, whoever runs this
         r = self.prune("--delete")

@@ -1,7 +1,7 @@
 #!/bin/sh
 # agent-desktop for macOS: screenshot, list windows, focus, move and click the pointer, type and press keys, report the pointer,
 # and `ui` (Vercel's agent-desktop: list and click an app's controls by name). Agents call it; Michael can run it too.
-# Source: .chezmoitemplates/agent-desktop-macos.sh. Chezmoi never deploys this file on its own: the install step
+# Source: .texts/agent-desktop-macos.sh. Chezmoi never deploys this file on its own: the install step
 # run_onchange_after_66_agent_desktop_macos.sh.tmpl copies it to ~/.local/bin/agent-desktop on a Mac (both profiles).
 # Contract, permissions and how to reproduce: docs/agent-desktop.md.
 #

@@ -12,6 +12,10 @@ from pathlib import Path
 
 import test_t3_hub as base  # a module import, so the suite's own test classes are not collected a second time here
 from test_t3_hub import (FIXTURE, FIZZY, HELPER_MODEL, HELPER_SEATS, KEEP, REPO, SCOUT_DENY, SEATS, UNUSED_TOOLS, WORKER_ENV, fleet_env, run_script)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 PROFILES = ("personal", "axon-work-computer")
 
@@ -24,6 +28,7 @@ def instances():
 
 class BuilderAdvisorModelTest(unittest.TestCase):
 
+    @pruned
     def test_the_builder_instance_keeps_its_advisor_switched_on_and_the_global_advisor_is_unchanged(self):
         inst, _ = instances()
         self.assertNotIn("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", [e["name"] for e in inst["seat-builder"]["environment"]])
@@ -48,12 +53,8 @@ class ScoutSeatTest(unittest.TestCase):
 
     def test_the_scout_seat_file_and_mcp_file_are_managed_on_both_profiles(self):
         for profile in PROFILES:
-            env = fleet_env(profile)
-            try:
-                managed = set(env.chezmoi("managed", "--include=files").split())
-                self.assertTrue({".claude/fleet/seat-scout.json", ".claude/fleet/mcp-scout.json"} <= managed, profile)
-            finally:
-                env.close()
+            managed = set(base.fleet_chezmoi(profile, "managed", "--include=files").split())
+            self.assertTrue({".claude/fleet/seat-scout.json", ".claude/fleet/mcp-scout.json"} <= managed, profile)
 
 
 if __name__ == "__main__":

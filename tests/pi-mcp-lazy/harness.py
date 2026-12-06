@@ -17,12 +17,35 @@ STANDIN = str(ROOT / "dot_local" / "bin" / "executable_pi-mcp-lazy")
 FAKE = str(Path(__file__).resolve().parent / "fake_server.py")
 
 
-def procs(marker):
-    """Command lines of processes carrying the marker, excluding stand-ins and the ps itself."""
+def _process_lines_ps():
+    """"PID COMMAND" for every process, from one `ps` (macOS has no /proc)."""
     out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+    return [line.strip() for line in out.splitlines() if "ps -axo" not in line]   # not the ps itself; ps pads the pid column
+
+
+def _process_lines_proc():
+    """"PID COMMAND" for every process that has a command line, read from /proc: the arguments joined by spaces, as `ps` prints them.
+    No process is started, which is the point: a test polls this in a wait loop, and a `ps` per poll cost about 27 ms of CPU each time.
+    A process that ends mid-read is skipped; a kernel thread or a zombie has no command line, and `ps` shows neither with a marker either."""
+    lines = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % name, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if raw:
+            lines.append("%s %s" % (name, " ".join(a.decode("utf-8", "replace") for a in raw.rstrip(b"\0").split(b"\0"))))
+    return lines
+
+
+def procs(marker):
+    """Command lines of processes carrying the marker, excluding stand-ins."""
     res = []
-    for line in out.splitlines():
-        if marker not in line or "ps -axo" in line:
+    for line in (_process_lines_proc() if os.path.isdir("/proc/self") else _process_lines_ps()):
+        if marker not in line:
             continue
         tokens = line.split()[1:]
         script = os.path.basename(tokens[1]) if len(tokens) > 1 and "python" in os.path.basename(tokens[0]).lower() else os.path.basename(tokens[0])
@@ -107,6 +130,7 @@ class Session:
         self.env, self.n = env, 0
         self.q = queue.Queue()
         self.notes, self.stderr = [], bytearray()
+        self.pings = 0  # pings the server sent through the stand-in
         self.roots = roots or [{"uri": "file:///tmp/x", "name": "x"}]
         cmd = [sys.executable, STANDIN, name, str(idle), "--"] + env.fake_cmd(*fake_args)
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -121,6 +145,7 @@ class Session:
                 if msg["method"] == "roots/list":
                     self.send({"jsonrpc": "2.0", "id": msg["id"], "result": {"roots": self.roots}})
                 elif msg["method"] == "ping":
+                    self.pings += 1  # counted before it is answered: a test that sees the count rise knows the stand-in has handled that ping
                     self.send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
             elif "method" in msg:
                 self.notes.append(msg["method"])
@@ -139,12 +164,15 @@ class Session:
         self.n += 1
         rid = self.n
         self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
+        return self.answer_to(rid, method, timeout)
+
+    def answer_to(self, rid, what="the request", timeout=30):
         end = time.time() + timeout
         while True:
             try:
                 msg = self.q.get(timeout=max(0.05, end - time.time()))
             except queue.Empty:
-                raise AssertionError("no response to %s within %ss" % (method, timeout))
+                raise AssertionError("no response to %s within %ss" % (what, timeout))
             if msg.get("id") == rid:
                 return msg
 
@@ -176,6 +204,43 @@ class Session:
                 pipe.close()
             except Exception:
                 pass
+
+
+class IdleClock:
+    """The stand-in's idle clock, moved by the test (PI_MCP_LAZY_TEST_CLOCK). The test says when time passes, so no assertion depends on how
+    long anything took: it moves the clock, waits until the idle watcher has looked at the new value (it notes each pass, after it has
+    stopped the server if it was going to), and only then judges what the stand-in did."""
+
+    START = 1000.0
+
+    def __init__(self, env):
+        self.path = env.tmp / "idle-clock"
+        env.tmp.mkdir(parents=True, exist_ok=True)
+        self.now = None
+        self.set(self.START)
+
+    def env(self):
+        return {"PI_MCP_LAZY_TEST_CLOCK": str(self.path)}
+
+    def set(self, value):
+        tmp = self.path.with_name(self.path.name + ".new")
+        tmp.write_text("%r" % value)
+        os.replace(tmp, self.path)  # atomic: the stand-in never reads half a number
+        self.now = value
+
+    def advance(self, seconds):
+        self.set(self.now + seconds)
+
+    def looked_at(self, timeout=60):
+        """Wait until a whole pass of the idle watcher has run on the current clock value (or a later one); False if none did."""
+        seen = self.path.with_name(self.path.name + ".seen")
+
+        def done():
+            try:
+                return any(float(x) >= self.now for x in seen.read_text().split())
+            except (OSError, ValueError):
+                return False
+        return wait_until(done, timeout=timeout, step=0.02)
 
 
 def text_of(resp):

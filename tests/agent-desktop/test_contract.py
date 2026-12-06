@@ -1,7 +1,7 @@
 """c5: one list of bad calls, three scripts. The same command means the same thing on every computer.
 
 The Linux script (dot_local/bin/executable_agent-desktop, stub Hyprland tools), the macOS script
-(.chezmoitemplates/agent-desktop-macos.sh, stub screencapture and osascript) and the Windows script (windows/agent-desktop.ps1,
+(.texts/agent-desktop-macos.sh, stub screencapture and osascript) and the Windows script (windows/agent-desktop.ps1,
 under PowerShell 7 with the stub task module) all get the same bad calls. Each must exit 2, run no tool and write nothing.
 
 Two kinds of bad call, and what is asserted for each:
@@ -54,23 +54,31 @@ VALUE_CALLS = [
 ]
 
 
-def check_contract(case, run, nothing_happened):
-    """The one test body. `run(argv)` runs a script and returns a CompletedProcess; `nothing_happened()` returns a problem or ''."""
-    for argv in SHAPE_CALLS:
+def check_contract(case, run, nothing_happened, run_all=None):
+    """The one test body. `run(argv)` runs a script and returns a CompletedProcess; `nothing_happened()` returns a problem or ''.
+    `run_all(argvs)`, when a script has one, returns the results of all the calls at once (one PowerShell for the Windows script, which is
+    slow to start); then nothing_happened() is asked once, after the calls."""
+    done = run_all(SHAPE_CALLS + VALUE_CALLS) if run_all else [None] * (len(SHAPE_CALLS) + len(VALUE_CALLS))
+    shape, value = done[:len(SHAPE_CALLS)], done[len(SHAPE_CALLS):]
+    for argv, r in zip(SHAPE_CALLS, shape):
         with case.subTest(kind="shape", argv=argv):
-            r = run(argv)
+            r = r or run(argv)
             case.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
             case.assertIn("usage:", r.stderr)
             for action in EIGHT:
                 case.assertIn(action, r.stderr, "usage must name %s" % action)
-            case.assertEqual(nothing_happened(), "")
-    for argv in VALUE_CALLS:
+            if not run_all:
+                case.assertEqual(nothing_happened(), "")
+    for argv, r in zip(VALUE_CALLS, value):
         with case.subTest(kind="value", argv=argv):
-            r = run(argv)
+            r = r or run(argv)
             case.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
             case.assertIn("%s:" % argv[0], r.stderr, "the error must name the action")
             case.assertEqual(r.stdout, "")
-            case.assertEqual(nothing_happened(), "")
+            if not run_all:
+                case.assertEqual(nothing_happened(), "")
+    if run_all:
+        case.assertEqual(nothing_happened(), "")
 
 
 class ContractTest(unittest.TestCase):
@@ -134,7 +142,7 @@ class WindowsContractTest(wt.WindowsTestCase):
                 return "the task was started: %s" % box.calls()
             return ""
 
-        check_contract(self, run, nothing_happened)
+        check_contract(self, run, nothing_happened, run_all=lambda argvs: box.run_many(script, argvs, env=env))
 
 
 if __name__ == "__main__":

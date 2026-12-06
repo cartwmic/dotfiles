@@ -304,6 +304,16 @@ def scan(path):
                 shape_use=dict(shape_use), cost_states=cost_states)
 
 
+CHUNK = 4   # files handed to a worker at a time
+
+
+def pool_size(n_files):
+    """Workers for scanning n_files: one fewer than the CPUs (at least 2) as before, but never more than there are chunks of files to hand out.
+    Each worker is a new interpreter that imports this module, so a worker that never gets a chunk is only start-up cost (on a 40-CPU machine,
+    39 of them for 5 files, which make two chunks)."""
+    return max(1, min(max(2, (os.cpu_count() or 4) - 1), -(-n_files // CHUNK)))
+
+
 def main(out_dir=None):
     out_dir = out_dir or (sys.argv[1] if len(sys.argv) > 1 else STATE_DIR)
     os.makedirs(out_dir, exist_ok=True)
@@ -332,8 +342,8 @@ def main(out_dir=None):
     files = sorted(glob.glob(os.path.join(ROOT, '**', '*.jsonl'), recursive=True))
     seen = {}
     pending = []
-    with Pool(max(2, (os.cpu_count() or 4) - 1)) as pool:
-        for r in pool.imap_unordered(scan, files, chunksize=4):
+    with Pool(pool_size(len(files))) as pool:
+        for r in pool.imap_unordered(scan, files, chunksize=CHUNK):
             if not r:
                 continue
             pending.append(r)

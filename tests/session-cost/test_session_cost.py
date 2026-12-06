@@ -227,5 +227,24 @@ class SessionCostTest(unittest.TestCase):
         self.assertIn("$3.65", r.stdout)
 
 
+PROBE = """import contextlib, io, runpy, sys
+script, names = sys.argv[1], sys.argv[2:]
+sys.argv = [script, "-h"]
+try:
+    with contextlib.redirect_stdout(io.StringIO()):
+        runpy.run_path(script, run_name="__main__")
+except SystemExit:
+    pass
+print(" ".join(n for n in names if n in sys.modules))
+"""
+
+
+class StartupImports(unittest.TestCase):
+    def test_the_default_report_does_not_import_what_only_other_paths_use(self):
+        # workstreams and uuid are for `session-cost workstreams`, tempfile for --snapshot: importing them costs every start about 30 ms of CPU.
+        r = run([sys.executable, "-c", PROBE, str(SHARE / "session_cost.py"), "workstreams", "uuid", "tempfile"], Path(tempfile.gettempdir()))
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, ""), r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
