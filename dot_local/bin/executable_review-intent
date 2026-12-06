@@ -300,6 +300,8 @@ def record_intent(spec):
     (outcome completed, head, intentFile, intentSha, utc); the newest one for the head wins. Raises Refused when none holds the head, or its intent file is missing or changed."""
     repo, n = pr_ref(spec)
     head = gh(["pr", "view", n, "--repo", repo, "--json", "headRefOid", "--jq", ".headRefOid"], "%s#%s" % (repo, n)).strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise Refused("no-intent-source", "gh gave no full 40-hex head for %s#%s (got %r), so no change record can be matched. Pass --intent-file with the vouched intent file" % (repo, n, head[:60]))
     found = []
     for path in glob.glob(os.path.join(change_records_dir(), "*.json")):
         try:

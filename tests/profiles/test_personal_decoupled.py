@@ -6,7 +6,7 @@ Two checks:
   may appear, and no refusal text may send the agent to a coordinator path. The homelab merge keeps naming its own script.
 - Allowlist: every source file that names a coordinator path is in ALLOWLIST with the reason it still does. A new file that names one fails here until it is decoupled or listed.
 
-    python3 -m unittest discover -s tests/profiles -p test_personal_decoupled.py
+    python3 tests/profiles/test_personal_decoupled.py
 """
 import json
 import re
@@ -174,6 +174,19 @@ class Tripwire(unittest.TestCase):
         self.assertIn("asks=none decisions=none", r.stdout)
         self.assertIn("> Decouple personal from the coordinator.", r.stdout)
         self.assertEqual(self.run_script([sys.executable, script, "--ask", "5"]).returncode, 2)
+        self.assertEqual(self.tripped(), "")
+
+    def test_workstream_rank_reads_the_state_folder_and_never_the_coordinators_rank_file(self):
+        (self.home / ".local/share/coordinator").mkdir(parents=True, exist_ok=True)
+        (self.home / ".local/share/coordinator/rank").write_text("3|Coordinator row|pD\n")
+        r = self.run_script(["sh", str(REPO / "dot_local/bin/executable_workstream-rank"), "of", "--pane", "pD"])
+        self.assertEqual((r.returncode, r.stdout), (0, "1000\n"), r.stderr)
+        self.assertIn("state/workstream-rank/rank", r.stderr)
+        self.assertEqual(self.tripped(), "")
+
+    def test_ci_main_status_lists_no_coordinator_and_runs_no_ledger(self):
+        r = self.run_script([sys.executable, str(REPO / "dot_local/bin/executable_ci-main-status")])
+        self.assertNotIn("coordinator", r.stdout + r.stderr)
         self.assertEqual(self.tripped(), "")
 
 

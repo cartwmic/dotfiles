@@ -123,7 +123,7 @@
 # 76 refused for free disk space (the disk floor, or a watched volume that is not mounted; the last try's reason, for a check and for a job whose --wait ran out).
 #
 # Environment: HEAVY_GATE_MAX_IO_PRESSURE the disk pressure limit (none), HEAVY_GATE_MAX_IO_PRESSURE_FILE its file, HEAVY_GATE_LOG the log file, HEAVY_GATE_MIN_FREE_GB the disk floor in GB (15), HEAVY_GATE_VOLUMES_FILE the extra volumes to watch, HEAVY_GATE_SLOTS the slot limit, HEAVY_GATE_SLOTS_FILE its file, HEAVY_GATE_MAX_LOAD the 5-minute load limit (12), HEAVY_GATE_MAX_LOAD_FILE its file, HEAVY_GATE_PRIORITY see above, HEAVY_GATE_PRIORITIES the file.
-# The central rank file is WORKSTREAM_RANK_FILE (read by workstream-rank), else ~/.local/share/coordinator/rank.
+# The central rank file is WORKSTREAM_RANK_FILE (read by workstream-rank), else the file workstream-rank names: on the personal profile ~/.local/state/workstream-rank/rank, on the work profile ~/.local/share/coordinator/rank.
 # For tests: HEAVY_GATE_RANK_TIMEOUT seconds the reader may take (2), HEAVY_GATE_CHECK_WINDOW seconds between the two readings (20), HEAVY_GATE_POLL seconds between tries while waiting
 # (15), HEAVY_GATE_LOCK the slot 1 path (/tmp/heavy-gate-<uid>.lock; the other files are named from it).
 

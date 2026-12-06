@@ -1043,6 +1043,14 @@ class ReviewIntentPersonal(unittest.TestCase):
         self.assertEqual((row["exit"], row["outcome"], row["intent_source"]), (2, "failed", "none"))
         self.assertIn("no completed change record", row["reason"])
 
+    def test_a_head_that_is_not_40_hex_is_refused_before_any_record_is_matched(self):
+        self.record("short", head="abc123")
+        (self.dir / "gh.json").write_text(json.dumps({"body": "", "files": [], "contents": {}, "head": "abc123", "fail": {}}), encoding="utf-8")
+        r = self.run_script("--pr", "cartwmic/dotfiles#9")
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("40-hex", r.stderr)
+        self.assertEqual([g["rule"] for g in self.guard()], ["no-intent-source"])
+
     def test_a_record_with_no_intent_file_or_a_gone_one_is_refused(self):
         self.record("none", intentFile="", intentSha="")
         r = self.run_script("--pr", "cartwmic/dotfiles#9")
