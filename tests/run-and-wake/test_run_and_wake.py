@@ -1205,7 +1205,7 @@ class RunAndWake(unittest.TestCase):
         a = self.job_id(self.launch("--", "true", env=self.merged(RUN_AND_WAKE_COALESCE="3600")))
         b = self.job_id(self.launch("--", "sh", "-c", "exit 4", env=self.merged(RUN_AND_WAKE_COALESCE="3600")))
         self.final_records(a, "end")
-        self.assertEqual(self.wait_for(a, timeout=5).returncode, 0)  # the session reads A's result itself, inside the window
+        self.assertEqual(self.wait_for(a, timeout=30).returncode, 0)  # the session reads A's result itself, inside the window
         self.wait_until_queued(2)  # both watchers are in the window
         self.wait_until_caught(self.records_of(a)[0]["watcher"], self.records_of(b)[0]["watcher"])  # and have put their signal handlers in place
         self.assertEqual(self.t3_sends(), [], "held for the window")

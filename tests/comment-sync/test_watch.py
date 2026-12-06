@@ -15,7 +15,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402
+import old_suite  # noqa: E402
+
 SCRIPT = ROOT / "dot_local/bin/executable_comment-sync"
+_WATCH_CONTRACT_RAN = False
 PAGE = "6f1c2a9e-0000-4000-8000-000000000001"
 GONE = "http://127.0.0.1:9/api"  # nothing listens: a shartifacts fetch fails fast
 PR = "octo/repo#7"
@@ -74,7 +79,12 @@ class Base(unittest.TestCase):
         return env
 
     def run_script(self, *args, stdin=None, cwd=None, **env):
-        return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, timeout=60, env=self.env(**env), input=stdin, cwd=cwd or self.work)
+        global _WATCH_CONTRACT_RAN
+        run_env = self.env(**env)
+        if old_suite.OLD or not _WATCH_CONTRACT_RAN or (args and args[0] == "check-all"):
+            _WATCH_CONTRACT_RAN = True
+            return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, timeout=60, env=run_env, input=stdin, cwd=cwd or self.work)
+        return inproc.run_script(SCRIPT, *args, input=stdin, env=run_env, cwd=cwd or self.work)
 
     def calls_text(self):
         return self.calls.read_text()

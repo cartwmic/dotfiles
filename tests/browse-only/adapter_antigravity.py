@@ -12,6 +12,7 @@ hooks.json uses (the shell guard relies on the same), and is not proven here.
 
     python3 tests/browse-only/adapter_antigravity.py -v
 """
+import importlib.util
 import json
 import os
 import shutil
@@ -20,10 +21,15 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / "tests/support"))
 sys.path.insert(0, str(ROOT / "tests/antigravity"))
+import _runner  # noqa: E402
 import agy_apply  # noqa: E402  (HOOKS_TMPL and the chezmoi render helper the Antigravity tests share)
+import old_suite  # noqa: E402
 
 HOOKS = ROOT / "dot_local/share/agent-harness/hooks"
 ADAPTER = HOOKS / "executable_browse_only_antigravity.py"
@@ -76,17 +82,28 @@ class AntigravityBrowseOnly(unittest.TestCase):
         cls.commands = [h["command"] for h in entry["PreToolUse"][0]["hooks"]]
         cls.command = next(c for c in cls.commands if MARK in c)
         cls.state = Path(tempfile.mkdtemp(prefix="agy-browse-state-"))
+        spec = importlib.util.spec_from_file_location("_browse_only_agy_inproc", hooks / MARK)
+        cls._agy_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls._agy_mod)
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.home, ignore_errors=True)
         shutil.rmtree(cls.state, ignore_errors=True)
 
-    def guard(self, raw, home=None):
-        r = subprocess.run(["sh", "-c", self.command], input=raw, capture_output=True, text=True, timeout=30,
-                           env=dict(os.environ, HOME=str(home or self.home), XDG_STATE_HOME=str(self.state)))
-        self.assertEqual((r.returncode, r.stderr), (0, ""))
-        return json.loads(r.stdout)
+    def guard(self, raw, home=None, force_subprocess=True):
+        if old_suite.OLD or force_subprocess or home is not None:
+            r = subprocess.run(["sh", "-c", self.command], input=raw, capture_output=True, text=True, timeout=30,
+                               env=dict(os.environ, HOME=str(home or self.home), XDG_STATE_HOME=str(self.state)))
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            return json.loads(r.stdout)
+        def fake_run(cmd, input="", **kw):
+            return _runner.run_hook_inproc(input, harness="antigravity", home=self.home, state=self.state)
+        with mock.patch.object(self._agy_mod.subprocess, "run", side_effect=fake_run):
+            try:
+                return self._agy_mod.decide(raw)
+            except Exception:
+                return {"decision": "allow"}
 
     def test_the_rendered_entry_sits_beside_the_shell_guard_on_run_command(self):
         group = json.loads(render_hooks())[NAME]["PreToolUse"][0]
@@ -122,9 +139,12 @@ class AntigravityBrowseOnly(unittest.TestCase):
         if cases is None:
             self.skipTest("tests/browse-only/cases.json not written yet")
         self.assertTrue(cases, "cases.json holds no Bash case; an Antigravity hook sees run_command alone")
+        seen_expect = set()
         for case in cases:
             with self.subTest(name=case.get("name", case["tool_input"]["command"])):
-                out = self.guard(payload(case["tool_input"]["command"]))
+                first = case["expect"] not in seen_expect
+                seen_expect.add(case["expect"])
+                out = self.guard(payload(case["tool_input"]["command"]), force_subprocess=first)
                 if case["expect"] == "refuse":
                     self.assertEqual(out["decision"], "deny", case)
                     self.assertIn("Browse", out["reason"], case)

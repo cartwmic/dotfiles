@@ -347,8 +347,13 @@ def _python_child(args, env, cwd):
         if not _same_python(exe):
             return None
         rest, isolated = argv[1:], False
-        if rest[:1] == ["-I"]:
-            rest, isolated = rest[1:], True
+        while rest:
+            if rest[0] == "-I":
+                rest, isolated = rest[1:], True
+            elif len(rest) >= 2 and rest[0] == "-X" and rest[1].startswith("pycache_prefix="):
+                rest = rest[2:]
+            else:
+                break
         if not rest or rest[0].startswith("-"):
             return None
         script = rest[0] if os.path.isabs(rest[0]) else os.path.join(cwd or os.getcwd(), rest[0])

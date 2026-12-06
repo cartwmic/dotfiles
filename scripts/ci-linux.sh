@@ -269,8 +269,11 @@ python3 scripts/ci-par.py \
   --split 4 tests/instances \
   --split 4 tests/agent-desktop \
   --split 4 tests/rustdesk \
-  tests/release-skills \
-  tests/t3-workflows \
+  --split 4 tests/release-skills \
+  --split 4 tests/t3-workflows \
+  --split 4 tests/comment-sync \
+  --split 4 tests/cursor \
+  --split 4 tests/dotfiles-apply \
   'dot_local/share/session-recap:test_*.py' \
   tests/leak-guard \
   tests/t3-hub \
@@ -279,8 +282,6 @@ python3 scripts/ci-par.py \
   tests/dotfiles-update \
   tests/pr-open \
   tests/stack-map-merge-check \
-  tests/cursor \
-  tests/dotfiles-apply \
   tests/stack-map \
   tests/untested-hunks-check \
   dot_local/share/agent-alert/tests:test_core.py \
@@ -312,7 +313,6 @@ python3 scripts/ci-par.py \
   tests/workstream-rank \
   dot_local/share/agent-alert/tests:test_docs.py \
   tests/pr-redact \
-  tests/comment-sync \
   tests/pi-settings-render \
   'dot_local/share/passage-review:test_*.py' \
   tests/hub \

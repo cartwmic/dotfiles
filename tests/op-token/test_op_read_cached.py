@@ -222,9 +222,14 @@ class OpReadCached(unittest.TestCase):
                         left.append(int(d))
             except (OSError, ValueError):
                 continue
+        alive = []
         for pid in left:
-            os.kill(pid, 9)
-        self.assertEqual(left, [], "the watchdog's sleep outlived the read")
+            try:
+                os.kill(pid, 9)
+                alive.append(pid)
+            except ProcessLookupError:
+                pass
+        self.assertEqual(alive, [], "the watchdog's sleep outlived the read")
 
     def test_a_failed_read_with_no_cache_is_recorded(self):
         (self.bin / "op").write_text("#!/bin/sh\nexit 1\n")

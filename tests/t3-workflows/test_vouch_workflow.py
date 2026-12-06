@@ -10,7 +10,9 @@ text; a diff-only round still records all three checks; a reader never has the w
 
 The reader and repair models come from the repo's real seats/models.json (the builder_small and builder seats), read by the repo's real loader.
 """
+import atexit
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -20,6 +22,7 @@ from pathlib import Path
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+import old_suite  # noqa: E402
 from old_suite import pruned  # noqa: E402
 import node_worker  # noqa: E402
 
@@ -27,11 +30,53 @@ REPO = Path(__file__).resolve().parents[2]
 WF = REPO / "dot_t3/workflows/vouch.ts"
 VOUCH = REPO / "dot_local/bin/executable_vouch"
 VERDICT = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts/check_verdict.py"
+VOUCH_HELPER = Path(__file__).resolve().parent / "vouch_helper.py"
 MODELS = REPO / "dot_local/share/agent-harness/seats/models.json"
 TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
 SEATS = json.loads(MODELS.read_text(encoding="utf-8"))
 CHECKS_MD = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/references/checks.md"
 GOLDEN = json.loads((Path(__file__).resolve().parent / "vouch_main_briefs.json").read_text(encoding="utf-8"))  # the briefs main wrote before `fast` existed
+
+_HELPER_STATE = {"proc": None, "dir": None, "req": None, "resp": None, "contract_ran": False}
+
+
+def _stop_helper():
+    proc = _HELPER_STATE["proc"]
+    if proc is not None:
+        try:
+            fd = os.open(_HELPER_STATE["req"], os.O_WRONLY | os.O_NONBLOCK)
+            try:
+                os.write(fd, b"__QUIT__\n")
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        _HELPER_STATE["proc"] = None
+    if _HELPER_STATE["dir"] is not None:
+        shutil.rmtree(_HELPER_STATE["dir"], ignore_errors=True)
+        _HELPER_STATE["dir"] = None
+
+
+atexit.register(_stop_helper)
+
+
+def _ensure_helper():
+    if _HELPER_STATE["proc"] is not None and _HELPER_STATE["proc"].poll() is None:
+        return _HELPER_STATE["req"], _HELPER_STATE["resp"]
+    _stop_helper()
+    td = tempfile.mkdtemp(prefix="vouch-helper-")
+    req = os.path.join(td, "req.fifo")
+    resp = os.path.join(td, "resp.fifo")
+    os.mkfifo(req)
+    os.mkfifo(resp)
+    proc = subprocess.Popen([_sys.executable, str(VOUCH_HELPER), req, resp], stdin=subprocess.DEVNULL)
+    _HELPER_STATE.update(proc=proc, dir=td, req=req, resp=resp)
+    return req, resp
 
 HARNESS = r"""
 const os = require('node:os'); const fs = require('node:fs'); const path = require('node:path');
@@ -134,13 +179,60 @@ const T3 = {
     return mkYieldable(() => { behave(name, opts); return { value: 'VERDICT: PASS', thread: { id: 't-' + name } }; });
   },
 };
+const cp = require('node:child_process');
+const realExecFileSync = cp.execFileSync;
+const realSpawnSync = cp.spawnSync;
+let reqFd = null, respFd = null;
+function callVouchHelper(args) {
+  if (reqFd === null) {
+    reqFd = fs.openSync(sc.vouchReqFifo, fs.constants.O_RDWR);
+    respFd = fs.openSync(sc.vouchRespFifo, fs.constants.O_RDWR);
+  }
+  fs.writeSync(reqFd, JSON.stringify({ argv: args, env: { ...process.env } }) + '\n');
+  const chunks = [];
+  const buf = Buffer.alloc(65536);
+  while (true) {
+    const n = fs.readSync(respFd, buf, 0, buf.length, null);
+    if (n <= 0) break;
+    const slice = Buffer.from(buf.subarray(0, n));
+    chunks.push(slice);
+    if (slice.includes(10)) break;
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8').trim());
+}
+if (sc.vouchReqFifo && sc.vouchRespFifo) {
+  cp.execFileSync = function (cmd, args, opts) {
+    if (cmd === sc.vouchBin) {
+      const ans = callVouchHelper(args || []);
+      if (ans.status !== 0) {
+        const err = new Error(`Command failed: ${cmd}`);
+        err.status = ans.status; err.stdout = ans.stdout; err.stderr = ans.stderr;
+        throw err;
+      }
+      return ans.stdout;
+    }
+    return realExecFileSync.apply(this, arguments);
+  };
+  cp.spawnSync = function (cmd, args, opts) {
+    if (cmd === sc.vouchBin) {
+      const ans = callVouchHelper(args || []);
+      return { status: ans.status, stdout: ans.stdout, stderr: ans.stderr };
+    }
+    return realSpawnSync.apply(this, arguments);
+  };
+  process.on('exit', () => {
+    cp.execFileSync = realExecFileSync;
+    cp.spawnSync = realSpawnSync;
+    if (reqFd !== null) { try { fs.closeSync(reqFd); } catch {} reqFd = null; }
+    if (respFd !== null) { try { fs.closeSync(respFd); } catch {} respFd = null; }
+  });
+}
 loadTs(wfPath, { T3, Effect, Schema, Option });
 const wf = registered.find((w) => w.name === 'vouch');
 
 const dir = path.join(root, 'work'); fs.mkdirSync(dir, { recursive: true });
 const file = path.join(dir, 'report.md'); fs.writeFileSync(file, sc.fileLines ? Array.from({ length: sc.fileLines }, (_, i) => `line ${i}\n`).join('') : 'the report\n');
 for (const [rel, body] of Object.entries(sc.ctxFiles || {})) { const f = path.join(root, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, typeof body === 'string' ? body : 'x'.repeat(body.repeat)); }
-const cp = require('node:child_process');
 const vouchCmd = (...a) => cp.spawnSync(sc.vouchBin, a, { encoding: 'utf8' });
 // bytes already on record at a lighter level, as a caller who vouched an earlier answer would leave them
 if (sc.seed === 'answer') vouchCmd('add', file, '--by', 'seed', '--level', 'answer');
@@ -176,6 +268,11 @@ def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False,
 
 
 def run_scenario(sc):
+    use_helper = (not old_suite.OLD) and _HELPER_STATE["contract_ran"]
+    _HELPER_STATE["contract_ran"] = True
+    if use_helper:
+        req, resp = _ensure_helper()
+        sc = {**sc, "vouchReqFifo": req, "vouchRespFifo": resp}
     r = node_worker.run_node(HARNESS, [str(WF), json.dumps(sc), str(TS_LOADER)], 240)
     if r.returncode != 0:
         raise AssertionError(f"harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
@@ -742,6 +839,7 @@ class VouchFast(unittest.TestCase):
 
 
 def tearDownModule():
+    _stop_helper()
     node_worker.close()
 
 

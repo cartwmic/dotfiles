@@ -16,12 +16,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import hooks_render  # noqa: E402
+import inproc  # noqa: E402
+import old_suite  # noqa: E402
 from test_watch import Base, GONE, PAGE, PR, SCRIPT, SECRET  # noqa: E402
 
 HOOKS = hooks_render.hooks_dir("personal")
 GATE = HOOKS / "comment_sync_gate.py"
 INJECT = HOOKS / "comment_sync_inject.py"
 COMMENT = {"id": 1, "user": {"login": "owner"}, "created_at": "2026-12-03T01:02:03Z", "body": SECRET}
+_HOOK_CONTRACT_RAN = False
 
 
 class HookBase(Base):
@@ -37,8 +40,13 @@ class HookBase(Base):
         return self.env(**dict({"COMMENT_SYNC_BIN": str(self.bin), "AGENT_HARNESS_GUARD_LOG": str(self.guard_log)}, **extra))
 
     def gate(self, command=None, tool="Bash", cwd=None, tool_input=None, script=GATE, **env):
+        global _HOOK_CONTRACT_RAN
         payload = {"tool_name": tool, "tool_input": tool_input if tool_input is not None else {"command": command}, "cwd": str(cwd or self.work)}
-        return subprocess.run([sys.executable, "-I", str(script)], input=json.dumps(payload), capture_output=True, text=True, timeout=60, env=self.hook_env(**env))
+        run_env = self.hook_env(**env)
+        if old_suite.OLD or not _HOOK_CONTRACT_RAN:
+            _HOOK_CONTRACT_RAN = True
+            return subprocess.run([sys.executable, "-I", str(script)], input=json.dumps(payload), capture_output=True, text=True, timeout=60, env=run_env)
+        return inproc.run_script(script, input=json.dumps(payload), env=run_env)
 
     def guard_rows(self):
         return [json.loads(line) for line in self.guard_log.read_text().splitlines()] if self.guard_log.exists() else []

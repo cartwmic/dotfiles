@@ -2,9 +2,11 @@
 
 Nothing here touches the network, 1Password or a real account. Every fake records what it was asked, so the read-only test can assert that the upstream fakes saw no write.
 """
+import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -12,12 +14,53 @@ import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fake_gh  # noqa: E402
+import old_suite  # noqa: E402
+
 LIB = ROOT / "dot_local/share/plane-sync"
 SCRIPT = ROOT / "dot_local/bin/executable_plane-sync"
 FAKE_GH = Path(__file__).with_name("fake_gh.py")
+
+_CONTRACT_RAN = False
+_CLI_MOD = None
+_GH_MOD = None
+
+
+def _load_cli():
+    global _CLI_MOD, _GH_MOD
+    if _CLI_MOD is None:
+        if str(LIB) not in sys.path:
+            sys.path.insert(0, str(LIB))
+        import plane_sync_cli
+        import plane_sync_github
+        _CLI_MOD = plane_sync_cli
+        _GH_MOD = plane_sync_github
+    return _CLI_MOD, _GH_MOD
+
+
+def _run_fake_gh_inproc(argv):
+    old_argv = sys.argv
+    old_out, old_err = sys.stdout, sys.stderr
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    try:
+        sys.argv = list(argv)
+        sys.stdout = out_buf
+        sys.stderr = err_buf
+        try:
+            fake_gh.main()
+            rc = 0
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 1
+        return subprocess.CompletedProcess(argv, int(rc or 0), out_buf.getvalue(), err_buf.getvalue())
+    finally:
+        sys.argv = old_argv
+        sys.stdout, sys.stderr = old_out, old_err
 
 STATES = [("Backlog", "backlog"), ("Todo", "unstarted"), ("In Progress", "started"), ("Done", "completed"), ("Cancelled", "cancelled")]
 
@@ -85,7 +128,7 @@ class FakePlane:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()
 
     def close(self):
@@ -227,7 +270,7 @@ class FakeTickTick:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     def close(self):
         self.server.shutdown()
@@ -323,8 +366,40 @@ class Env:
         return {k: v for k, v in e.items() if v is not None}   # a None value removes the variable
 
     def run(self, *args, timeout=120, **env):
-        done = subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, env=self.env(**env), timeout=timeout)
-        return done.returncode, done.stdout, done.stderr
+        global _CONTRACT_RAN
+        run_env = self.env(**env)
+        if old_suite.OLD or not _CONTRACT_RAN or threading.current_thread() is not threading.main_thread():
+            _CONTRACT_RAN = True
+            done = subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, env=run_env, timeout=timeout)
+            return done.returncode, done.stdout, done.stderr
+        cli, gh_mod = _load_cli()
+        real_run = subprocess.run
+        gh_bin = str(self.gh.bin) if self.gh else None
+
+        def patched_run(argv, *rargs, **rkw):
+            if gh_bin and argv and str(argv[0]) == gh_bin:
+                return _run_fake_gh_inproc(argv)
+            return real_run(argv, *rargs, **rkw)
+
+        old_env = dict(os.environ)
+        old_out, old_err = sys.stdout, sys.stderr
+        old_sigterm = signal.getsignal(signal.SIGTERM)
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        try:
+            os.environ.clear()
+            os.environ.update(run_env)
+            sys.stdout, sys.stderr = out_buf, err_buf
+            with mock.patch.object(gh_mod.subprocess, "run", side_effect=patched_run):
+                try:
+                    rc = cli.main(list(args))
+                except SystemExit as exc:
+                    rc = exc.code if isinstance(exc.code, int) else 1
+            return int(rc or 0), out_buf.getvalue(), err_buf.getvalue()
+        finally:
+            signal.signal(signal.SIGTERM, old_sigterm)
+            sys.stdout, sys.stderr = old_out, old_err
+            os.environ.clear()
+            os.environ.update(old_env)
 
     def lines(self):
         return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []

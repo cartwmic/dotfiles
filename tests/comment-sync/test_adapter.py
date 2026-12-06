@@ -18,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shartifact-vouch"))
 import hooks_render  # noqa: E402
+import inproc  # noqa: E402
+import old_suite  # noqa: E402
 import support  # noqa: E402
 from test_hooks import COMMENT, HookBase  # noqa: E402
 from test_watch import PR  # noqa: E402
@@ -25,6 +27,7 @@ from test_watch import PR  # noqa: E402
 HOOKS = hooks_render.hooks_dir("personal")
 ADAPTER = HOOKS / "executable_comment_sync_adapter.py"
 CLOSEOUT = "closeout for the change"
+_ADAPTER_CONTRACT_RAN = False
 
 
 class AdapterBase(HookBase):
@@ -37,9 +40,14 @@ class AdapterBase(HookBase):
         self.vouch = support.write_fake_vouch(self.dir)
 
     def run_adapter(self, harness, payload, event="gate", raw=None, **env):
-        env = self.hook_env(**dict({"SHARTIFACT_VOUCH_BIN": str(self.vouch), "SHARTIFACT_API_URL": self.server.url, "FAKE_VOUCHED": str(self.vouched), "SHARTIFACT_VOUCH_TIMEOUT": "10", "HOME": str(self.dir)}, **env))
-        return subprocess.run([sys.executable, "-I", str(ADAPTER), "--harness", harness, "--event", event], input=raw if raw is not None else json.dumps(payload),
-                              capture_output=True, text=True, timeout=90, env=env, cwd=self.work)
+        global _ADAPTER_CONTRACT_RAN
+        run_env = self.hook_env(**dict({"SHARTIFACT_VOUCH_BIN": str(self.vouch), "SHARTIFACT_API_URL": self.server.url, "FAKE_VOUCHED": str(self.vouched), "SHARTIFACT_VOUCH_TIMEOUT": "10", "HOME": str(self.dir)}, **env))
+        text_in = raw if raw is not None else json.dumps(payload)
+        if old_suite.OLD or not _ADAPTER_CONTRACT_RAN:
+            _ADAPTER_CONTRACT_RAN = True
+            return subprocess.run([sys.executable, "-I", str(ADAPTER), "--harness", harness, "--event", event], input=text_in,
+                                  capture_output=True, text=True, timeout=90, env=run_env, cwd=self.work)
+        return inproc.run_script(ADAPTER, "--harness", harness, "--event", event, input=text_in, env=run_env, cwd=self.work)
 
     def vouched_file(self, text="# Closeout\nall done\n"):
         path = self.dir / "closeout.md"
