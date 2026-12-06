@@ -278,6 +278,7 @@ workflow(
       branch: Schema.optionalKey(Schema.String),
       verifyCommand: Schema.optionalKey(Schema.String),
       notifyThreadId: Schema.optionalKey(Schema.String),
+      bar: Schema.optionalKey(Schema.String), // ignored: the bar comes from seats/bars.json. Kept in the schema only so an old caller's value is seen and logged (`bar-payload-differs`) instead of dropped by the decoder
       parallel: Schema.optionalKey(Schema.Boolean),
       slices: Schema.optionalKey(Schema.Array(Schema.Struct({ name: Schema.String, goal: Schema.String }))),
     }),
@@ -674,6 +675,7 @@ workflow(
       ...findingLines(replies),
     ];
 
+    // The plan stage offers override or stop, not `continue`, when the loop stops: a plan the judge calls churn or "cannot tell" needs the owner's intent or a new plan, not another identical revise round; the owner can stop and re-run.
     // The plan loop. Round 0 is the first review. Each round: revise, agent-check intent, every reviewer. From the second round on (the first revise has run) the churn judge compares the latest round with the ones before.
     let blockers = blockersOf(agentCheckOutcome, firstReplies);
     let lastReplies = firstReplies;
@@ -1343,6 +1345,7 @@ workflow(
               gapReason = Option.isSome(gapOpt) ? String(gapOpt.value.reason ?? gapOpt.value.note ?? "").trim() : "";
               yield* logRepairStop("gaps", `r${g}`, verdict.verdict, gapChoice, g - 1);
               fixIt = gapChoice === "continue";
+              if (fixIt) yield* startRepairClock("gaps", `-stop-r${g}`); // the time the owner took to answer is not repair time
             }
           }
           if (fixIt) {
@@ -1484,6 +1487,7 @@ workflow(
             const stopChoice = Option.isSome(stopOpt) ? String(stopOpt.value.choice ?? "") : "timeout";
             yield* logRepairStop("review", `r${r}`, verdict.verdict, stopChoice, r - 1);
             willFix = stopChoice === "continue";
+            if (willFix) yield* startRepairClock("review", `-stop-r${r}`); // the time the owner took to answer is not repair time
           }
         }
       }

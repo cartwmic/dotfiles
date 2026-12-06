@@ -1796,6 +1796,8 @@ r = await done(changePayload(repo, {}));
 same(r.result.outcome, 'review-failed', 'continue, then churn again, then no answer');
 same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1', 'fix-review-f2'], 'continue buys exactly one more fix');
 same(asks.map((a) => a.name), ['repair-stop-review-r2', 'repair-stop-review-r3'], 'the judge is asked again after the extra round');
+// the owner's thinking time is not repair time: the budget clock is marked again when they say continue
+if (!stepNames.includes('mark-repair-start-review-stop-r2')) fail('the repair clock did not restart after the owner chose continue');
 // a judge that cannot run, or says it cannot tell, is a stop and never a silent continue
 for (const verdict of ['uncertain', 'error', 'garbage']) {
   reset();

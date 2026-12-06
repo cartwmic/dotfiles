@@ -230,6 +230,7 @@ workflow(
       prUrl: Schema.String,
       projectPath: Schema.optionalKey(Schema.String),
       notifyThreadId: Schema.optionalKey(Schema.String),
+      bar: Schema.optionalKey(Schema.String), // ignored: the bar comes from seats/bars.json. Kept in the schema only so an old caller's value is seen and logged (`bar-payload-differs`) instead of dropped by the decoder
       mergeMethod: Schema.optionalKey(Schema.Literals(["squash", "merge", "rebase"])),
       changeRecord: Schema.optionalKey(Schema.String),
       intentFile: Schema.optionalKey(Schema.String),

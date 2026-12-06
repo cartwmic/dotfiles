@@ -172,5 +172,15 @@ class Loader(unittest.TestCase):
         self.assertEqual((none, dead, boom), (False, False, False))
 
 
+class PayloadBarIsSeenTests(unittest.TestCase):
+    """The test harness stands Schema.Struct in as the identity, so it never drops an unknown key. The real decoder does: a `bar` that is not in the schema
+    never reaches the body and `bar-payload-differs` could not fire. These read the shipped schemas."""
+
+    def test_change_and_merge_gate_keep_an_optional_bar_in_their_payload_schema(self):
+        for name in ("change.ts", "merge-gate.ts"):
+            src = (REPO / "dot_t3/workflows" / name).read_text()
+            self.assertIn("bar: Schema.optionalKey(Schema.String)", src, f"{name} payload schema drops an old caller's `bar` before it can be logged")
+
+
 if __name__ == "__main__":
     unittest.main()
