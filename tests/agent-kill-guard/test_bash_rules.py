@@ -2056,15 +2056,21 @@ class DoorDelivery(unittest.TestCase):
         home, work = self.render("axon-work-computer")
         self.assertEqual(work["state"], str(home / ".local/share/coordinator-work"))
         self.assertEqual(work["command"][-2:], [str(home / "coordinator-work/src/t3-hook/hook.ts"), "--door"])
-        for config in (personal, work):
-            self.assertIs(config["enabled"], True)
+        self.assertIs(work["enabled"], True)
+        self.assertIs(personal["enabled"], False)   # the personal desktop installs none of the coordinator's hooks by default (coordinator_hook_off)
+        _, named = self.render("personal", "  instances:\n    coordinator:\n      repo: /srv/coordinator\n")
+        self.assertIs(named["enabled"], True)   # on when local data names a checkout on purpose
 
     @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is not installed")
     def test_remove_coordinator_hook_renders_the_door_off(self):
         _, off = self.render("personal", "  agentHost:\n    removeCoordinatorHook: true\n")
         self.assertIs(off["enabled"], False)
-        _, on = self.render("personal", "  agentHost:\n    removeCoordinatorHook: false\n")
+        _, on = self.render("personal", "  agentHost:\n    removeCoordinatorHook: false\n  instances:\n    coordinator:\n      repo: /srv/coordinator\n")
         self.assertIs(on["enabled"], True)
+        _, wins = self.render("personal", "  agentHost:\n    removeCoordinatorHook: true\n  instances:\n    coordinator:\n      repo: /srv/coordinator\n")
+        self.assertIs(wins["enabled"], False)
+        _, work = self.render("axon-work-computer", "  agentHost:\n    removeCoordinatorHook: false\n")
+        self.assertIs(work["enabled"], True)
 
     def test_a_renderer_that_tells_once_per_run_lets_the_same_command_pass_the_second_time(self):
         told = Path(self.tmp) / "told.json"
