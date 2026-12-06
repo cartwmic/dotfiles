@@ -670,11 +670,60 @@ function _wrappedExecFile(bin, args, opts, cb) {
     }
     if (bin === planeBin) {
       if (!_inprocState.plane) { _inprocState.plane = true; return _realChildProcess.execFile(bin, args, opts, cb); }
-      return _asyncReply(cb, () => {
-        fs.appendFileSync(planeCallsFile, `${args[0] || ''}|${args[1] || ''}|${args[2] || ''}|${args[3] || ''}\n`);
-        const ok = fs.readFileSync(planeMode, 'utf8').trim() === 'ok';
-        return { code: ok ? 0 : 1, stdout: '', stderr: '' };
-      });
+      const runPlaneInproc = (stdinText) => {
+        const a = Array.isArray(args) ? args : [];
+        const [cmd, key] = a;
+        const mode = fs.readFileSync(planeMode, 'utf8').trim();
+        const st = JSON.parse(fs.readFileSync(planeStatePath, 'utf8'));
+        const save = () => fs.writeFileSync(planeStatePath, JSON.stringify(st));
+        let text = '';
+        if (cmd === 'comment') {
+          const i = a.indexOf('--text');
+          text = i !== -1 && a[i + 1] === '-' ? stdinText : (i !== -1 ? a[i + 1] : '');
+        }
+        fs.appendFileSync(planeAllFile, JSON.stringify({ cmd, key, args: a, text }) + '\n');
+        if (cmd === 'transition') fs.appendFileSync(planeCallsFile, a.slice(0, 4).join('|') + '\n');
+        if (mode === 'down') return { code: 1, stdout: '', stderr: '' };
+        if (st.missing.includes(key)) return { code: cmd === 'show' ? 3 : 1, stdout: '', stderr: '' };
+        const item = st.items[key] || (st.items[key] = { state: 'Todo', group: 'unstarted', comments: [] });
+        const GROUPS = { 'Todo': 'unstarted', 'In Progress': 'started', 'Done': 'completed', 'Cancelled': 'cancelled' };
+        if (cmd === 'show') {
+          if (st.failShow) return { code: 1, stdout: '', stderr: '' };
+          return { code: 0, stdout: JSON.stringify({ key, state: item.state, group: item.group, comments: a.includes('--no-comments') ? [] : item.comments }) + '\n', stderr: '' };
+        }
+        if (cmd === 'comment') {
+          if (st.failComment) return { code: 1, stdout: '', stderr: '' };
+          st.clock += 1;
+          item.comments.push({ id: 'c' + st.clock, created_at: new Date(Date.UTC(2026, 11, 6, 10, 0, st.clock)).toISOString(), text });
+          save();
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'transition') {
+          if (mode === 'fail') return { code: 1, stdout: '', stderr: '' };
+          const state = a[a.indexOf('--state') + 1];
+          item.state = state;
+          item.group = GROUPS[state] || 'unstarted';
+          save();
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        return { code: 2, stdout: '', stderr: '' };
+      };
+      const needsStdin = Array.isArray(args) && args[0] === 'comment' && args[args.indexOf('--text') + 1] === '-';
+      if (needsStdin) {
+        let inp = '';
+        let ended = false;
+        const finish = () => {
+          if (ended) return;
+          ended = true;
+          setImmediate(() => {
+            const res = runPlaneInproc(inp);
+            if (res.code) cb(Object.assign(new Error(`exit ${res.code}`), { code: res.code }), res.stdout, res.stderr);
+            else cb(null, res.stdout, res.stderr);
+          });
+        };
+        return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { if (c !== undefined) inp += String(c); finish(); } }, kill() { return true; } };
+      }
+      return _asyncReply(cb, () => runPlaneInproc(''));
     }
     if (bin === process.execPath && Array.isArray(args) && args[0] === '--experimental-strip-types') {
       const scriptIdx = args.findIndex((a) => typeof a === 'string' && path.dirname(a) === leadsDir);
