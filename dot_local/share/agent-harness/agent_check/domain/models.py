@@ -206,6 +206,75 @@ def summarize_candidates(c: WatchdogCandidates) -> str:
     return (", ".join(parts) or "no signals") + " in the last hour"
 
 
+# `agent-check churn` (AGENT-30): after a plan, gap or review round, say whether the loop is making progress or going in circles. Hash and no-op
+# checks decide first with no model; three yes/no questions decide the rest. The judge is not a rule (it is not in ALL_RULES, so `mode all`, `mode
+# status`'s rule list, bench and the stop hooks never reach it), but it has its own kill switch: `agent-check mode churn-judge off`. Its default mode is
+# ALWAYS (on); only `off` changes anything. It never blocks: a failure is verdict "uncertain", exit 0.
+CHURN_JUDGE = "churn-judge"
+TOGGLEABLE_JUDGES = frozenset({CHURN_JUDGE})
+CHURN_DEFAULT_MODE = CheckMode.ALWAYS
+CHURN_KINDS: Tuple[str, ...] = ("plan", "gaps", "review")
+CHURN_VERDICTS: Tuple[str, ...] = ("progress", "churn", "uncertain")
+CHURN_Q_REPEAT = "Do the findings of the CURRENT round substantially repeat the findings of an earlier round?"
+CHURN_Q_OSCILLATE = "Does the diff of the CURRENT round reverse or undo a change made in an earlier round?"
+CHURN_Q_FEWER = "Are fewer problems remaining in the CURRENT round than before, or were the earlier problems resolved?"
+# What the model sees is capped (the hash and no-op checks see everything): the last rounds only, and a fixed size per diff, finding and list.
+CHURN_MAX_ROUNDS = 6
+CHURN_MAX_FINDINGS = 40
+CHURN_MAX_FINDING_CHARS = 400
+CHURN_MAX_DIFF_CHARS = 6000
+
+
+@dataclass(frozen=True)
+class ChurnRound:
+    round: int
+    findings: Tuple[str, ...]
+    diff: str
+    diff_stat: str
+
+
+@dataclass(frozen=True)
+class ChurnInput:
+    kind: str
+    rounds: Tuple[ChurnRound, ...]  # oldest first; the last one is the current round
+
+
+@dataclass(frozen=True)
+class ChurnResult:
+    verdict: str
+    summary: str
+    source: str  # "hash" | "no-op" | "model" | "off" | "error"
+
+
+def parse_churn_input(obj: object) -> ChurnInput:
+    """Parse the churn input (already decoded). Anything malformed, or fewer than two rounds, is a ValueError."""
+    if not isinstance(obj, dict):
+        raise ValueError("churn: input must be a JSON object")
+    kind = obj.get("kind")
+    if kind not in CHURN_KINDS:
+        raise ValueError(f"churn: kind must be one of {', '.join(CHURN_KINDS)}")
+    raw = obj.get("rounds")
+    if not isinstance(raw, list):
+        raise ValueError("churn: rounds must be a list")
+    rounds: List[ChurnRound] = []
+    for i, r in enumerate(raw):
+        if not isinstance(r, dict):
+            raise ValueError(f"churn: rounds[{i}] must be an object")
+        num = r.get("round")
+        if not isinstance(num, int) or isinstance(num, bool):
+            raise ValueError(f"churn: rounds[{i}].round must be an integer")
+        findings = r.get("findings")
+        if not isinstance(findings, list) or not all(isinstance(f, str) for f in findings):
+            raise ValueError(f"churn: rounds[{i}].findings must be a list of strings")
+        diff, stat = r.get("diff"), r.get("diffStat")
+        if not isinstance(diff, str) or not isinstance(stat, str):
+            raise ValueError(f"churn: rounds[{i}].diff and diffStat must be strings")
+        rounds.append(ChurnRound(num, tuple(findings), diff, stat))
+    if len(rounds) < 2:
+        raise ValueError("churn: need at least 2 rounds")
+    return ChurnInput(kind, tuple(rounds))
+
+
 @dataclass(frozen=True)
 class DecisionVerdict:
     positive: bool
