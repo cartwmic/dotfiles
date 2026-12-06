@@ -19,11 +19,16 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / "tests/support"))
+import _runner  # noqa: E402
+import old_suite  # noqa: E402
 SETTINGS = ROOT / "dot_claude/modify_settings.json.tmpl"
 CASES = ROOT / "tests/browse-only/cases.json"
 HOOK = ROOT / "dot_local/share/agent-harness/hooks/browse_only_hook.py"
@@ -55,9 +60,25 @@ class ClaudeAdapterCases(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp())
         cls.scripts = {}
+        cls.commands = {}
+        cls.homes = {}
+        cls.states = {}
         for profile in ("personal", "axon-work-computer"):
             cls.scripts[profile] = cls.tmp / ("modify-" + profile)
             cls.scripts[profile].write_text(render(profile))
+            home = cls.tmp / ("home-" + profile)
+            state = cls.tmp / ("state-" + profile)
+            deployed = home / ".local/share/agent-harness/hooks"
+            deployed.mkdir(parents=True, exist_ok=True)
+            state.mkdir(parents=True, exist_ok=True)
+            for src in (HOOK, HOOK_CORE):
+                if src.is_file():
+                    shutil.copy(src, deployed / src.name)
+            cls.homes[profile] = home
+            cls.states[profile] = state
+            r = subprocess.run(["sh", str(cls.scripts[profile])], input="{}", capture_output=True, text=True, timeout=30)
+            assert r.returncode == 0, r.stderr
+            cls.commands[profile] = browse_guards(json.loads(r.stdout))[0][1]
 
     @classmethod
     def tearDownClass(cls):
@@ -68,18 +89,14 @@ class ClaudeAdapterCases(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
 
-    def run_hook(self, profile, payload):
+    def run_hook(self, profile, payload, force_subprocess=False):
         """Run the rendered browse-only hook command with HOME and XDG_STATE_HOME in a scratch dir and the clone's
         hook scripts deployed where chezmoi would deploy them (see module docstring)."""
-        home = self.tmp / ("home-" + profile)
-        state = self.tmp / ("state-" + profile)
-        deployed = home / ".local/share/agent-harness/hooks"
-        deployed.mkdir(parents=True, exist_ok=True)
-        for src in (HOOK, HOOK_CORE):
-            shutil.copy(src, deployed / src.name)
-        command = browse_guards(self.modify(profile, {}))[0][1]
-        return subprocess.run(["sh", "-c", command], input=json.dumps(payload), capture_output=True, text=True, timeout=30,
-                              env=dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(state)))
+        raw = json.dumps(payload)
+        if old_suite.OLD or force_subprocess:
+            return subprocess.run(["sh", "-c", self.commands[profile]], input=raw, capture_output=True, text=True, timeout=30,
+                                  env=dict(os.environ, HOME=str(self.homes[profile]), XDG_STATE_HOME=str(self.states[profile])))
+        return _runner.run_hook_inproc(raw, harness="claude", home=self.homes[profile], state=self.states[profile])
 
     def test_both_profiles_get_exactly_one_browse_guard_with_the_right_matcher(self):
         for profile in self.scripts:
@@ -124,10 +141,13 @@ class ClaudeAdapterCases(unittest.TestCase):
         cases = json.loads(CASES.read_text())
         self.assertTrue(cases, "cases.json is empty")
         for profile in self.scripts:
+            seen_expect = set()
             for case in cases:
                 with self.subTest(profile=profile, case=case.get("name", case)):
                     payload = {"tool_name": case["tool_name"], "tool_input": case["tool_input"]}
-                    r = self.run_hook(profile, payload)
+                    first = case["expect"] not in seen_expect
+                    seen_expect.add(case["expect"])
+                    r = self.run_hook(profile, payload, force_subprocess=first)
                     if case["expect"] == "refuse":
                         self.assertEqual(r.returncode, 2, r.stderr)
                         self.assertIn("Browse", r.stderr)

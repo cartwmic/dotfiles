@@ -8,6 +8,8 @@ adapter test replays); "rule" names the rule-table row the case exercises. Cases
 file on disk (script files the guard reads through read_text) are not in cases.json: the test
 files here create those in the scratch home, because an adapter test cannot.
 """
+import importlib.util
+import io
 import json
 import os
 import shutil
@@ -18,9 +20,62 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import old_suite  # noqa: E402
+
 HOOK = ROOT / "dot_local/share/agent-harness/hooks/browse_only_hook.py"
 CORE = ROOT / "dot_local/share/agent-harness/hooks/browse_only.py"
 CASES = ROOT / "tests/browse-only/cases.json"
+
+_HOOK_MOD = None
+_CONTRACT_RAN = False
+
+
+def _load_hook():
+    global _HOOK_MOD
+    if _HOOK_MOD is None:
+        spec = importlib.util.spec_from_file_location("_browse_only_hook_inproc", HOOK)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _HOOK_MOD = mod
+    return _HOOK_MOD
+
+
+def run_hook_inproc(raw_input, harness="claude", home=None, state=None, cwd=None):
+    """Run browse_only_hook.main in-process with isolated stdin/stdout/stderr, HOME, XDG_STATE_HOME, and optional cwd."""
+    mod = _load_hook()
+    old_in, old_out, old_err = sys.stdin, sys.stdout, sys.stderr
+    old_home = os.environ.get("HOME")
+    old_state = os.environ.get("XDG_STATE_HOME")
+    old_cwd = os.getcwd() if cwd else None
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    try:
+        sys.stdin = io.StringIO(raw_input)
+        sys.stdout = out_buf
+        sys.stderr = err_buf
+        if home is not None:
+            os.environ["HOME"] = str(home)
+        if state is not None:
+            os.environ["XDG_STATE_HOME"] = str(state)
+        if cwd:
+            os.chdir(str(cwd))
+        try:
+            rc = mod.main(["--harness", harness])
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 1
+        return subprocess.CompletedProcess([str(HOOK), "--harness", harness], int(rc or 0), out_buf.getvalue(), err_buf.getvalue())
+    finally:
+        if old_cwd is not None:
+            os.chdir(old_cwd)
+        if old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = old_home
+        if old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = old_state
+        sys.stdin, sys.stdout, sys.stderr = old_in, old_out, old_err
 
 
 def cases(rule=None, expect=None):
@@ -47,10 +102,16 @@ class HookCase(unittest.TestCase):
         shutil.rmtree(self._tmp, ignore_errors=True)
 
     def run_hook(self, payload, harness="claude", hook=None, cwd=None):
-        env = dict(os.environ, HOME=str(self.home), XDG_STATE_HOME=str(self.state))
-        return subprocess.run([sys.executable, "-I", str(hook or HOOK), "--harness", harness],
-                              input=json.dumps(payload), capture_output=True, text=True,
-                              timeout=60, env=env, cwd=str(cwd) if cwd else None)
+        global _CONTRACT_RAN
+        raw = json.dumps(payload)
+        if old_suite.OLD or hook is not None or not _CONTRACT_RAN:
+            if hook is None:
+                _CONTRACT_RAN = True
+            env = dict(os.environ, HOME=str(self.home), XDG_STATE_HOME=str(self.state))
+            return subprocess.run([sys.executable, "-I", str(hook or HOOK), "--harness", harness],
+                                  input=raw, capture_output=True, text=True,
+                                  timeout=60, env=env, cwd=str(cwd) if cwd else None)
+        return run_hook_inproc(raw, harness=harness, home=self.home, state=self.state, cwd=cwd)
 
     def run_command(self, command, harness="claude", tool="Bash", cwd=None):
         return self.run_hook({"tool_name": tool, "tool_input": {"command": command}},

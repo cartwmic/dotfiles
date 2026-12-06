@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import procscan  # noqa: E402
 
-SLEEP = "import signal; signal.pause()"   # waits for a signal, not for a clock
+SLEEP = "import signal, sys; sys.stdout.write('ready\\n'); sys.stdout.flush(); signal.pause()"   # waits for a signal, not for a clock
 
 
 @unittest.skipUnless(os.path.isdir("/proc/self") and shutil.which("pkill") and shutil.which("ps"), "needs /proc, pkill and ps")
@@ -23,8 +23,10 @@ class ProcScanTests(unittest.TestCase):
         self.addCleanup(self.reap)
 
     def start(self, *extra, env=None):
-        p = subprocess.Popen([sys.executable, "-c", SLEEP, *extra], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p = subprocess.Popen([sys.executable, "-c", SLEEP, *extra], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.started.append(p)
+        p.stdout.readline()   # wait until execve finishes so /proc/<pid>/cmdline and environ hold the child's args
+        p.stdout.close()
         return p
 
     def reap(self):

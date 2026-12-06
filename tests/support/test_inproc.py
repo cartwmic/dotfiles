@@ -294,6 +294,11 @@ class ChildrenTest(unittest.TestCase):
         inproc.run_script(self.dir / "p2.py", env=dict(self.env, CHILD_LOG=str(log), INPROC_CHILDREN="0"))
         self.assertEqual(log.read_text().split(), ["real", "kid.py"] * 3)
 
+    def test_python_child_with_x_pycache_prefix_runs_in_process(self):
+        kid = self.dir / "kid.py"
+        parsed = inproc._python_child([sys.executable, "-I", "-X", "pycache_prefix=/var/empty", str(kid), "arg1"], self.env, str(self.dir))
+        self.assertEqual(parsed, (str(kid), True, str(kid), ["arg1"]))
+
 
 class EnvironmentTest(unittest.TestCase):
     """The call's environment is swapped in and out by what differs, and every call leaves os.environ and sys.modules as it found them."""

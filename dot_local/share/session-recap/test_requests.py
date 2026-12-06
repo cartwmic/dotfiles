@@ -113,8 +113,8 @@ class RequestCLI(unittest.TestCase):
 
     def test_timeout_and_one_retry(self):
         calls = self.root / 'calls'
-        self.backend.write_text('import pathlib,time\np=pathlib.Path(' + repr(str(calls)) + ')\np.open("a").write("call\\n")\ntime.sleep(5)\n')
-        process, _ = self.start(timeout_seconds=1)
+        self.backend.write_text('import pathlib,time\np=pathlib.Path(' + repr(str(calls)) + ')\np.open("a").write("call\\n")\ntime.sleep(10)\n')
+        process, _ = self.start(timeout_seconds=2)
         terminal = self.finish(process)
         self.assertEqual(terminal['status'], 'failed')
         self.assertEqual(terminal['failure']['reason'], 'timed_out')

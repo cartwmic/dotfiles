@@ -24,6 +24,9 @@ with $HOME expanded when it runs. The test points HOME at a scratch dir and copi
 command runs the clone's hooks under the rendered wiring. XDG_STATE_HOME points at a second scratch dir, so the refusal log
 lands outside the real home.
 """
+import functools
+import importlib.util
+import io
 import json
 import os
 import re
@@ -43,8 +46,11 @@ except ImportError:  # Python before 3.11
     tomllib = None
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "tests/support"))
+import _runner  # noqa: E402
 import hooks_render  # noqa: E402  (the hooks folder as a profile renders it: bash_rules.py is a template)
+import old_suite  # noqa: E402
 
 HOOKS_TMPL = ROOT / "dot_codex/modify_hooks.json.tmpl"
 CONFIG_TMPL = ROOT / "dot_codex/modify_private_config.toml.tmpl"
@@ -62,14 +68,19 @@ PROFILES = {"personal": PERSONAL, "axon-work-computer": WORK}
 BROWSER_SERVER = re.compile(r"playwright|puppeteer|selenium|chrome|chromium|browser", re.IGNORECASE)
 
 
-def render(template, data):
+@functools.lru_cache(maxsize=None)
+def _render_cached(template_str, data_json):
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
-        cfg.write_text(json.dumps({"data": data}))
+        cfg.write_text(json.dumps({"data": json.loads(data_json)}))
         r = subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
-                           input=template.read_text(), capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=tmp))
+                           input=Path(template_str).read_text(), capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=tmp))
     assert r.returncode == 0, r.stderr
     return r.stdout
+
+
+def render(template, data):
+    return _render_cached(str(template), json.dumps(data, sort_keys=True))
 
 
 def run_rendered(script, existing):
@@ -177,15 +188,60 @@ class CodexAdapterCases(unittest.TestCase):
                 if src.is_file():
                     shutil.copy(src, deployed / src.name)
             (cls.tmp / ("state-" + profile)).mkdir(parents=True)
+        # Load rendered refuse_pattern_kill.py once for in-process fast-path replay.
+        rendered_cls = rendered / CLASSIFIER.name
+        old_path = list(sys.path)
+        sys.path.insert(0, str(rendered))
+        try:
+            spec = importlib.util.spec_from_file_location("_codex_classifier_inproc", rendered_cls)
+            cls._classifier_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(cls._classifier_mod)
+        finally:
+            sys.path[:] = old_path
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def run_command(self, profile, payload):
-        return subprocess.run(["sh", "-c", COMMAND], input=json.dumps(payload), capture_output=True, text=True, timeout=30,
-                              env=dict(os.environ, HOME=str(self.tmp / ("home-" + profile)),
-                                       XDG_STATE_HOME=str(self.tmp / ("state-" + profile))))
+    def _run_classifier_inproc(self, raw, home, state):
+        old_in, old_out, old_err = sys.stdin, sys.stdout, sys.stderr
+        old_home, old_state = os.environ.get("HOME"), os.environ.get("XDG_STATE_HOME")
+        old_path = list(sys.path)
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        try:
+            os.environ["HOME"] = str(home)
+            os.environ["XDG_STATE_HOME"] = str(state)
+            sys.stdin = io.StringIO(raw)
+            sys.stdout = out_buf
+            sys.stderr = err_buf
+            try:
+                rc = self._classifier_mod.main([])
+            except SystemExit as exc:
+                rc = 0 if exc.code is None else (exc.code if isinstance(exc.code, int) else 1)
+            return subprocess.CompletedProcess([str(CLASSIFIER)], int(rc or 0), out_buf.getvalue(), err_buf.getvalue())
+        finally:
+            sys.path[:] = old_path
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+            if old_state is None:
+                os.environ.pop("XDG_STATE_HOME", None)
+            else:
+                os.environ["XDG_STATE_HOME"] = old_state
+            sys.stdin, sys.stdout, sys.stderr = old_in, old_out, old_err
+
+    def run_command(self, profile, payload, force_subprocess=False):
+        raw = json.dumps(payload)
+        home = self.tmp / ("home-" + profile)
+        state = self.tmp / ("state-" + profile)
+        if old_suite.OLD or force_subprocess:
+            return subprocess.run(["sh", "-c", COMMAND], input=raw, capture_output=True, text=True, timeout=30,
+                                  env=dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(state)))
+        r1 = self._run_classifier_inproc(raw, home, state)
+        if r1.returncode == 2:
+            return r1
+        return _runner.run_hook_inproc(raw, harness="codex", home=home, state=state)
 
     @unittest.skipUnless(HOOK.is_file() and HOOK_CORE.is_file(), "browse_only_hook.py / browse_only.py not in the tree yet (core step)")
     @unittest.skipUnless(CASES.is_file(), "tests/browse-only/cases.json not in the tree yet (core step)")
@@ -195,9 +251,12 @@ class CodexAdapterCases(unittest.TestCase):
         cases = [c for c in json.loads(CASES.read_text()) if c["tool_name"] == "Bash"]
         self.assertTrue(cases, "cases.json holds no Bash case")
         for profile in PROFILES:
+            seen_expect = set()
             for case in cases:
                 with self.subTest(profile=profile, case=case.get("name", case)):
-                    r = self.run_command(profile, {"tool_name": "Bash", "tool_input": case["tool_input"]})
+                    first = case["expect"] not in seen_expect
+                    seen_expect.add(case["expect"])
+                    r = self.run_command(profile, {"tool_name": "Bash", "tool_input": case["tool_input"]}, force_subprocess=first)
                     if case["expect"] == "refuse":
                         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                         self.assertIn("Browse", r.stderr)

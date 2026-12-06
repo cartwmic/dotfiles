@@ -20,17 +20,24 @@ and copies the clone's hook scripts into <scratch>/.local/share/agent-harness/ho
 dot_local/share/agent-harness/hooks/*. XDG_STATE_HOME points at a second scratch dir, so the refusal log lands outside the
 real home.
 """
+import functools
 import importlib.util
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / "tests/support"))
+import _runner  # noqa: E402
+import old_suite  # noqa: E402
 HOOKS_TMPL = ROOT / "dot_cursor/modify_hooks.json.tmpl"
 ADAPTER = ROOT / "dot_cursor/hooks/executable_browse_only_guard.py"
 CASES = ROOT / "tests/browse-only/cases.json"
@@ -42,6 +49,7 @@ UNMATCHED = ["Glob", "Task"]
 PROFILES = ("personal", "axon-work-computer")
 
 
+@functools.lru_cache(maxsize=None)
 def render(profile):
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
@@ -141,15 +149,46 @@ class CursorAdapterCases(unittest.TestCase):
                     shutil.copy(src, deployed / src.name)
             (cls.tmp / ("state-" + profile)).mkdir(parents=True)
 
+        spec = importlib.util.spec_from_file_location("_browse_only_guard_inproc", ADAPTER)
+        cls._guard_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls._guard_mod)
+
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def run_guard(self, profile, payload):
-        command = 'python3 -I "$HOME/.cursor/hooks/browse_only_guard.py"'
-        return subprocess.run(["sh", "-c", command], input=json.dumps(payload), capture_output=True, text=True, timeout=30,
-                              env=dict(os.environ, HOME=str(self.tmp / ("home-" + profile)),
-                                       XDG_STATE_HOME=str(self.tmp / ("state-" + profile))))
+    def run_guard(self, profile, payload, force_subprocess=False):
+        raw = json.dumps(payload)
+        home = self.tmp / ("home-" + profile)
+        state = self.tmp / ("state-" + profile)
+        if old_suite.OLD or force_subprocess:
+            command = 'python3 -I "$HOME/.cursor/hooks/browse_only_guard.py"'
+            return subprocess.run(["sh", "-c", command], input=raw, capture_output=True, text=True, timeout=30,
+                                  env=dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(state)))
+        def fake_run(cmd, input="", **kw):
+            return _runner.run_hook_inproc(input, harness="cursor", home=home, state=state, cwd=kw.get("cwd"))
+        old_home = os.environ.get("HOME")
+        old_state = os.environ.get("XDG_STATE_HOME")
+        try:
+            os.environ["HOME"] = str(home)
+            os.environ["XDG_STATE_HOME"] = str(state)
+            with mock.patch.object(self._guard_mod.subprocess, "run", side_effect=fake_run):
+                try:
+                    answer = self._guard_mod.decide(raw)
+                except Exception:
+                    return subprocess.CompletedProcess([str(ADAPTER)], 1, "", "")
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+            if old_state is None:
+                os.environ.pop("XDG_STATE_HOME", None)
+            else:
+                os.environ["XDG_STATE_HOME"] = old_state
+        if answer is None:
+            return subprocess.CompletedProcess([str(ADAPTER)], 1, "", "")
+        return subprocess.CompletedProcess([str(ADAPTER)], 0, json.dumps(answer) + "\n", "")
 
     @unittest.skipUnless(HOOK.is_file() and HOOK_CORE.is_file(), "browse_only_hook.py / browse_only.py not in the tree yet (core step)")
     @unittest.skipUnless(CASES.is_file(), "tests/browse-only/cases.json not in the tree yet (core step)")
@@ -157,9 +196,12 @@ class CursorAdapterCases(unittest.TestCase):
         cases = json.loads(CASES.read_text())
         self.assertTrue(cases, "cases.json is empty")
         for profile in PROFILES:
+            seen_expect = set()
             for case in filter(reaches_cursor, cases):
                 with self.subTest(profile=profile, case=case.get("name", case)):
-                    r = self.run_guard(profile, cursor_payload(case))
+                    first = case["expect"] not in seen_expect
+                    seen_expect.add(case["expect"])
+                    r = self.run_guard(profile, cursor_payload(case), force_subprocess=first)
                     if case["expect"] == "refuse":
                         self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout + r.stderr)
                         answer = json.loads(r.stdout)

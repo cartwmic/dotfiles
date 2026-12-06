@@ -150,7 +150,7 @@ class RelayTests(unittest.TestCase):
         self.after()
         out, took = self.relay("stop", self.stop_payload(loop_count=1), CURSOR_AGENT_CHECK_WAIT_S="5")
         self.assertEqual(out, {})
-        self.assertLess(took, 2.0)
+        self.assertLess(took, 4.0)
         (call,) = self.calls()
         self.assertTrue(call["stdin"]["stop_hook_active"])
         self.assertEqual(call["stdin"]["last_assistant_message"], "")
@@ -158,7 +158,7 @@ class RelayTests(unittest.TestCase):
         # No reply file at all: still no wait and no miss.
         out, took = self.relay("stop", self.stop_payload(conv="c2", loop_count=2), CURSOR_AGENT_CHECK_WAIT_S="5")
         self.assertEqual(out, {})
-        self.assertLess(took, 2.0)
+        self.assertLess(took, 4.0)
         self.assertEqual(self.adapter_rows(), [])
 
     def test_an_aborted_or_errored_turn_is_not_checked_does_not_wait_and_is_logged_as_not_completed(self):

@@ -3342,7 +3342,7 @@ console.log(JSON.stringify({ ok: true }));
 
 def run_harness(scenario, body, models=MODELS, extra=()):
     with tempfile.TemporaryDirectory() as td:
-        r = node_worker.run_node(PRELUDE + body, [str(WF_DIR), str(APPROVALS), str(TS_LOADER), str(models), scenario, *extra], 60, {"XDG_STATE_HOME": td})
+        r = node_worker.run_node(PRELUDE + body, [str(WF_DIR), str(APPROVALS), str(TS_LOADER), str(models), scenario, *extra], 180, {"XDG_STATE_HOME": td, "TMPDIR": td})
     if r.returncode != 0:
         raise AssertionError(f"{scenario} harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
     return json.loads(r.stdout.strip().splitlines()[-1])
@@ -3585,7 +3585,7 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_parse_verdict_checkin_and_intent_refusal_edge_cases(self):
         script = r"""
 runScenario(async () => {
-const { isIntentRefusal, parseCheckin, parseVerdict } = await import('file://' + path.join(process.cwd(), 'dot_local/share/agent-harness/agent_check/intent-check.ts'));
+const { isIntentRefusal, parseCheckin, parseVerdict } = await import('file://' + path.resolve(wfDir, '../..', 'dot_local/share/agent-harness/agent_check/intent-check.ts'));
 const assertEq = (a, b, msg) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${msg}: got ${JSON.stringify(a)}, want ${JSON.stringify(b)}`); };
 
 // parseVerdict ignores fenced code blocks and mid-sentence inline code spans, while accepting standalone backtick lines

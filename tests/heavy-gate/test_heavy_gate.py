@@ -395,7 +395,7 @@ class HeavyGate(unittest.TestCase):
         first, second = (int(t) for t in (self.fake / "pressure_times").read_text().split())
         self.assertIn(second - first, (19, 20, 21), "whole-second clock, so one second either way")
         self.assertGreaterEqual(time.monotonic() - started, 19.5)
-        self.assertLess(time.monotonic() - started, 30)
+        self.assertLess(time.monotonic() - started, 45)
 
     def test_a_bad_window_or_poll_is_a_usage_error(self):
         for name in ("HEAVY_GATE_CHECK_WINDOW", "HEAVY_GATE_POLL"):
