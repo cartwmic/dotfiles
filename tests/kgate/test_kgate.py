@@ -5520,21 +5520,29 @@ class BrakeHomelab(unittest.TestCase):
         self.assertNotIn("paused", done.stdout)
         self.assertNotIn("brake_wait_s", self.records()[-1])
 
-    def test_the_state_dir_defaults_to_the_coordinators_folder_under_home(self):
-        folder = self.home / ".local" / "share" / "coordinator" / "brake"
-        folder.mkdir(parents=True)
-        (folder / "lag").write_text("2026-11-22T10:00:00Z held\n")
-        env = {"COORDINATOR_STATE_DIR": "", "KGATE_BRAKE_POLL_S": "0.2"}
-        proc = self.start("--", "true", env=env)
+    def test_with_no_state_dir_the_personal_profile_has_no_pause_folder_and_a_brake_folder_in_the_cwd_is_not_one(self):
+        """The personal profile has no coordinator, so with COORDINATOR_STATE_DIR unset there is no pause folder: the home's coordinator folder is not read, and an empty default
+        must not become the relative path `brake/` (the job's own directory). The cwd of the job here holds a `brake/` folder with a file in it."""
+        for folder in (self.home / ".local" / "share" / "coordinator" / "brake", self.repo / "brake"):
+            folder.mkdir(parents=True)
+            (folder / "lag").write_text("2026-11-22T10:00:00Z held\n")
+        done = self.kgate("--", "true", env={"COORDINATOR_STATE_DIR": "", "KGATE_BRAKE_POLL_S": "0.2"})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertNotIn("paused", done.stdout)
+        self.assertNotIn("brake_wait_s", self.records()[-1])
+
+    def test_the_personal_profile_still_pauses_on_an_explicit_state_dir(self):
+        folder = self.brake(lag="2026-11-22T10:00:00Z held")
+        proc = self.start("--", "true", env=self.env())
         self.read_until(proc, "lag: held")
         (folder / "lag").unlink()
         out, _ = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 0, out)
 
-    def test_the_default_folder_is_the_profiles_own_coordinator_state(self):
-        """With COORDINATOR_STATE_DIR unset, each profile reads its own coordinator's folder: personal `~/.local/share/coordinator`, work `~/.local/share/coordinator-work`
-        (the work coordinator's state, README.md "work profile"). The script is rendered for each profile by real chezmoi."""
-        for profile, name in (("personal", "coordinator"), ("work", "coordinator-work")):
+    def test_the_default_folder_is_the_work_coordinators_state_and_the_personal_profile_has_none(self):
+        """With COORDINATOR_STATE_DIR unset, work reads its coordinator's folder `~/.local/share/coordinator-work/brake` and personal has none (brake_dir() is None). An explicit folder
+        wins on both. The script is rendered for each profile by real chezmoi."""
+        for profile, expected in (("personal", None), ("work", "coordinator-work")):
             with self.subTest(profile):
                 path = self.tmp / ("kgate-" + profile)
                 path.write_text(render_script(profile))
@@ -5543,7 +5551,8 @@ class BrakeHomelab(unittest.TestCase):
                 module = importlib.util.module_from_spec(spec)
                 loader.exec_module(module)
                 with mock.patch.dict(os.environ, {"HOME": str(self.home), "COORDINATOR_STATE_DIR": ""}):
-                    self.assertEqual(module.brake_dir(), str(self.home / ".local" / "share" / name / "brake"))
+                    self.assertEqual(module.brake_dir(), expected and str(self.home / ".local" / "share" / expected / "brake"))
+                    self.assertEqual(module.brake_reasons(), [], "no folder, no reasons")
                 with mock.patch.dict(os.environ, {"HOME": str(self.home), "COORDINATOR_STATE_DIR": str(self.tmp / "set")}):
                     self.assertEqual(module.brake_dir(), str(self.tmp / "set" / "brake"), "an explicit folder wins on both profiles")
 

@@ -2,10 +2,43 @@
 # pr-record path REPO#N | pr-record import REPO#N [--body-file F]: a PR's agent record (the file that holds the bookkeeping its description may not
 # carry: principles table, proof table, `Decisions:` line, job ids, `Rewinds:`, `Break-glass:`, the route run; playbook 5a05bfe8). `path` prints where
 # the record lives; `import` copies the bookkeeping lines out of a description that still has them. Exit 0 done, 1 the record exists or there is
-# nothing to copy, 2 bad arguments or gh failed. Runs the script in the deployed coordinator checkout. Both desktop profiles (docs/gate-coverage.md).
+# nothing to copy, 2 bad arguments or gh failed. Both desktop profiles (docs/gate-coverage.md). On the work profile (and when the profile is not known) it
+# runs the script in the deployed coordinator checkout. On the personal profile it needs no coordinator: `path` and `src-path` are answered here, from the
+# same rules as src/pr-record.ts (the folder `$AGENT_TRACES_DIR`, else ~/.local/share/agent-traces; the file `emitted/review/<repo>#N/pr-record.md`, and
+# `body.src.md` beside it); `import` is not supported there (it refuses, exit 2). The profile is AGENT_HARNESS_PROFILE, else the file
+# ~/.local/share/agent-harness/hooks/profile that chezmoi renders; a missing or other value is the work behaviour below.
 # The gh call is made by pr-record.ts, started below, so it inherits these. It is a merge-chain read: GH_URGENT=1 keeps the gh budget guard from
 # refusing it, and GH_CALLER names this command in the gh wrapper's log.
 export GH_URGENT=1 GH_CALLER=pr-record
+
+# The profile (the same two sources as the bash hook's load_profile).
+profile="${AGENT_HARNESS_PROFILE:-}"
+if [ -z "$profile" ] && [ -f "$HOME/.local/share/agent-harness/hooks/profile" ]; then
+  profile="$(tr -d ' \t\r\n' < "$HOME/.local/share/agent-harness/hooks/profile" 2>/dev/null || true)"
+fi
+if [ "$profile" = personal ]; then
+  usage='usage: pr-record path REF   |   pr-record src-path REF   (REF is OWNER/REPO#N, REPO#N or a PR URL; `import` is not available on this profile)'
+  [ "$#" -ge 1 ] || exec agent-refuse pr-record usage 2 "$usage"
+  case "$1" in
+    path|src-path) ;;
+    import) exec agent-refuse pr-record import-unsupported 2 "import is not supported on the personal profile: write the record by hand at the path \`pr-record path REF\` prints" ;;
+    *) exec agent-refuse pr-record usage 2 "$usage" ;;
+  esac
+  [ "$#" -eq 2 ] || exec agent-refuse pr-record usage 2 "$usage"
+  ref="$2"
+  case "$ref" in
+    *'
+'*) exec agent-refuse pr-record bad-ref 2 "not a pull request reference (want OWNER/REPO#N or REPO#N)" ;;
+  esac
+  # OWNER/REPO#N, REPO#N (the owner is cartwmic) or https://github.com/OWNER/REPO/pull/N (then a /, ? or # and anything): the item is REPO#N.
+  item="$(printf '%s\n' "$ref" | sed -nE 's|^https?://github\.com/[A-Za-z0-9_.-]+/([A-Za-z0-9_.-]+)/pull/([0-9]+)([/?#].*)?$|\1#\2|p;t;s|^([A-Za-z0-9_.-]+/)?([A-Za-z0-9_.-]+)#([0-9]+)$|\2#\3|p')"
+  [ -n "$item" ] || exec agent-refuse pr-record bad-ref 2 "not a pull request reference: \"$ref\" (want OWNER/REPO#N or REPO#N)"
+  traces="${AGENT_TRACES_DIR:-$HOME/.local/share/agent-traces}"
+  while [ "${traces%/}" != "$traces" ]; do traces="${traces%/}"; done
+  if [ "$1" = src-path ]; then file=body.src.md; else file=pr-record.md; fi
+  printf '%s\n' "$traces/emitted/review/$item/$file"
+  exit 0
+fi
 # The coordinator checkout: COORDINATOR_REPO, else line 1 of ~/.local/share/agent-harness/coordinator-instance (chezmoi renders it per profile: personal
 # ~/git/coordinator, work the work coordinator's checkout), else ~/git/coordinator. On the work profile line 2 is the work coordinator's state dir; it is used
 # only when COORDINATOR_STATE_DIR is unset and that dir holds pane-bin/ledger, so the ledger read is the work instance's, never the personal default.

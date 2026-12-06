@@ -433,6 +433,42 @@ class WorkstreamRank(unittest.TestCase):
         p = self.run_rank("of", "--pane", "pD", rank_file=None, home=home)
         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "3\n", ""))
 
+    def personal_home(self, profile="personal\n"):
+        home = self.dir / "home"
+        (home / ".local/share/agent-harness/hooks").mkdir(parents=True, exist_ok=True)
+        (home / ".local/share/agent-harness/hooks/profile").write_text(profile)
+        (home / ".local/share/coordinator").mkdir(parents=True, exist_ok=True)
+        (home / ".local/share/coordinator/rank").write_text(self.rows("3|Coordinator row|pD"))  # a file the personal profile must not read
+        return home
+
+    def test_the_personal_default_is_the_state_folder_and_never_the_coordinators_file(self):
+        home = self.personal_home()
+        p = self.run_rank("of", "--pane", "pD", rank_file=None, home=home)
+        self.assertEqual((p.returncode, p.stdout), (0, "1000\n"))  # nothing publishes the personal file: unranked
+        self.assertIn(str(home / ".local/state/workstream-rank/rank"), p.stderr)
+        (home / ".local/state/workstream-rank").mkdir(parents=True)
+        (home / ".local/state/workstream-rank/rank").write_text(self.rows("7|Personal row|pD"))
+        p = self.run_rank("of", "--pane", "pD", rank_file=None, home=home)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "7\n", ""))
+
+    def test_the_personal_default_follows_xdg_state_home_and_the_environment_file_still_wins(self):
+        home = self.personal_home()
+        xdg = self.dir / "xdg"
+        (xdg / "workstream-rank").mkdir(parents=True)
+        (xdg / "workstream-rank/rank").write_text(self.rows("9|Xdg row|pD"))
+        env = {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_STATE_HOME": str(xdg), "WORKSTREAM_RANK_STATE_DIR": str(self.dir / "state")}
+        self.assertEqual(subprocess.run(["sh", str(SCRIPT), "of", "--pane", "pD"], env=env, capture_output=True, text=True, timeout=20).stdout, "9\n")
+        self.write(self.rows("5|Env|pD"))
+        env["WORKSTREAM_RANK_FILE"] = str(self.file)
+        self.assertEqual(subprocess.run(["sh", str(SCRIPT), "of", "--pane", "pD"], env=env, capture_output=True, text=True, timeout=20).stdout, "5\n")
+
+    def test_the_profile_variable_beats_the_file_and_another_profile_keeps_the_coordinators_default(self):
+        home = self.personal_home("axon-work-computer\n")
+        env = {"PATH": os.environ["PATH"], "HOME": str(home), "WORKSTREAM_RANK_STATE_DIR": str(self.dir / "state")}
+        self.assertEqual(subprocess.run(["sh", str(SCRIPT), "of", "--pane", "pD"], env=env, capture_output=True, text=True, timeout=20).stdout, "3\n")
+        env["AGENT_HARNESS_PROFILE"] = "personal"
+        self.assertEqual(subprocess.run(["sh", str(SCRIPT), "of", "--pane", "pD"], env=env, capture_output=True, text=True, timeout=20).stdout, "1000\n")
+
     def test_the_environment_file_beats_the_default_path(self):
         home = self.dir / "home"
         (home / ".local/share/coordinator").mkdir(parents=True)

@@ -32,7 +32,14 @@ from analyze import COMPLETE_FROM, fmt, load_files, load_requests, parse_ts  # n
 
 SNAPSHOT_DIR = os.path.expanduser('~/.local/share/token-efficiency-snapshots')
 T3_DB = os.path.expanduser('~/.t3/userdata/statev2.sqlite')
-LEDGER_DB = os.path.expanduser('~/.local/share/coordinator/ledger.sqlite')
+
+
+def default_ledger():
+    """The coordinator ledger to read: <COORDINATOR_STATE_DIR>/ledger.sqlite when that is set, else none. No folder under the home is assumed: a machine with no
+    coordinator reports every session's spend as 'no workstream' and reads no coordinator state."""
+    state = os.environ.get('COORDINATOR_STATE_DIR')
+    return os.path.join(state, 'ledger.sqlite') if state else None
+
 PST = timedelta(hours=8)   # the harness counts days in PST (UTC-8), all year
 
 
@@ -207,7 +214,7 @@ def workstreams_main(argv):
     ap.add_argument('--until', default=None, help='end (default: now)')
     ap.add_argument('--db', default=os.path.join(collect.STATE_DIR, 'usage.sqlite'))
     ap.add_argument('--t3-db', default=T3_DB, help='T3 database, opened read-only (default %s)' % T3_DB)
-    ap.add_argument('--ledger', default=LEDGER_DB, help='coordinator ledger, opened read-only (default %s)' % LEDGER_DB)
+    ap.add_argument('--ledger', default=default_ledger(), help='coordinator ledger, opened read-only (default: $COORDINATOR_STATE_DIR/ledger.sqlite when set, else none: every session is then "no workstream")')
     ap.add_argument('--no-collect', action='store_true', help='use the usage database as it is; by default collect.py runs first')
     a = ap.parse_args(argv)
     state_dir = os.path.dirname(os.path.abspath(a.db))
@@ -217,11 +224,11 @@ def workstreams_main(argv):
             with contextlib.redirect_stdout(sys.stderr):   # collect prints its own counts; keep stdout for the report
                 collect.main(state_dir)
         for label, path in (('usage database', a.db), ('T3 database', a.t3_db), ('ledger', a.ledger)):
-            if not os.path.exists(path):
+            if path is not None and not os.path.exists(path):
                 sys.exit('session-cost workstreams: %s not found at %s' % (label, path))
         since = when(a.since)
         until = when(a.until) if a.until else iso(datetime.now(timezone.utc))
-        rep = workstreams.build(a.db, workstreams.load_t3(a.t3_db), workstreams.load_ledger(a.ledger), since, until)
+        rep = workstreams.build(a.db, workstreams.load_t3(a.t3_db), workstreams.load_ledger(a.ledger) if a.ledger else {}, since, until)
         mtime = datetime.fromtimestamp(os.path.getmtime(a.db), timezone.utc).strftime('%Y-%m-%dT%H:%MZ')
         print(workstreams.render(rep, a.db, mtime))
         outcome = 'ok'

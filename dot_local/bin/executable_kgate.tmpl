@@ -1707,7 +1707,10 @@ def archive(wt, common, files, extra, history=True, skipped=()):
     return buf.getvalue()
 
 
-{{ if eq .profile "personal" -}}
+{{- $coord_off := eq (includeTemplate "coordinator_hook_off" .) "true" }}
+{{ if $coord_off -}}
+BRAKE_DEFAULT_STATE = ""   # the personal desktop has no coordinator, so no pause folder of its own: only an explicit COORDINATOR_STATE_DIR names one
+{{- else if eq .profile "personal" -}}
 BRAKE_DEFAULT_STATE = "~/.local/share/coordinator"
 {{- else -}}
 BRAKE_DEFAULT_STATE = "~/.local/share/coordinator-work"
@@ -1715,15 +1718,26 @@ BRAKE_DEFAULT_STATE = "~/.local/share/coordinator-work"
 
 
 def brake_dir():
-    """The coordinator's pause folder: `$COORDINATOR_STATE_DIR/brake/`, else the profile's own coordinator state: `~/.local/share/coordinator/brake/` on personal, `~/.local/share/coordinator-work/brake/`
+{{- if $coord_off }}
+    """The pause folder: `$COORDINATOR_STATE_DIR/brake/` when that variable is set (the personal desktop has no coordinator, so it has no folder of its own and the job is never paused without it), else None.
+    One file per reason; the pause is on while it holds any file."""
+    state = os.environ.get("COORDINATOR_STATE_DIR") or BRAKE_DEFAULT_STATE
+    return os.path.join(state, "brake") if state else None
+{{- else }}
+    """The coordinator's pause folder: `$COORDINATOR_STATE_DIR/brake/`, else the profile's own coordinator state: `~/.local/share/coordinator/brake/` on personal (pod/explicit checkout), `~/.local/share/coordinator-work/brake/`
     on work (the profile this script was rendered for). One file per reason; the pause is on while it holds any file."""
     return os.path.join(os.environ.get("COORDINATOR_STATE_DIR") or os.path.expanduser(BRAKE_DEFAULT_STATE), "brake")
+{{- end }}
 
 
 def brake_reasons():
     """Every reason the pause holds, as (name, words), sorted by name. Empty when the folder is empty or missing. It never looks at which reasons exist: any file counts,
     except a dot file or a folder (the coordinator's own reader skips the same). The words are the file's line without its leading time."""
     folder = brake_dir()
+{{- if $coord_off }}
+    if folder is None:
+        return []
+{{- end }}
     try:
         names = sorted(os.listdir(folder))
     except OSError:

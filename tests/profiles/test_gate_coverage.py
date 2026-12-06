@@ -280,11 +280,11 @@ class WrapperTest(Base):
         self.assertIn("state=/mine", self.run_wrapper("pr-body-check", COORDINATOR_STATE_DIR="/mine").stdout)
 
     def test_personal_wrappers_still_use_git_coordinator_and_leave_the_state_dir_alone(self):
-        """pr-record, intent-review-check and claims still run the checkout's script on personal; pr-body-check no longer does (the next test)."""
+        """intent-review-check and claims still run the checkout's script on personal; pr-body-check and pr-record no longer do (the next tests)."""
         repo = self.home / "git/coordinator"
         self.install(personal_data(), repo, self.home / ".local/share/coordinator-work")
         for name, script in self.WRAPPERS.items():
-            if name == "pr-body-check":
+            if name in ("pr-body-check", "pr-record"):
                 continue
             with self.subTest(wrapper=name):
                 r = self.run_wrapper(name)
@@ -301,9 +301,22 @@ class WrapperTest(Base):
         r = self.run_wrapper("pr-body-check", COORDINATOR_REPO=str(repo))
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
 
+    def test_the_personal_pr_record_never_runs_the_coordinator_script_even_when_the_checkout_holds_one(self):
+        repo = self.home / "git/coordinator"
+        self.install(personal_data(), repo, self.home / ".local/share/coordinator-work")
+        for argv in (("path", "x/y#1"), ("src-path", "x/y#1")):
+            with self.subTest(argv=argv):
+                r = subprocess.run(["/usr/bin/env", "-i", "HOME=%s" % self.home, "PATH=%s:/usr/bin:/bin" % self.bin, "/bin/sh",
+                                    str(REPO / "dot_local/bin/executable_pr-record"), *argv], capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("script=", r.stdout)  # the stub node prints `script=...`: it was not started
+                self.assertTrue(r.stdout.startswith(str(self.home / ".local/share/agent-traces/emitted/review/y#1/")), r.stdout)
+        r = self.run_wrapper("pr-record", COORDINATOR_REPO=str(repo))  # the coordinator override does not bring node back
+        self.assertNotIn("script=", r.stdout)
+
     def test_without_the_instance_file_the_default_is_git_coordinator(self):
         repo = self.home / "git/coordinator"
-        self.install(personal_data(), repo, with_instance_file=False)
+        self.install(work_data(), repo, with_instance_file=False)
         self.assertIn("script=%s/scripts/pr-record.ts" % repo, self.run_wrapper("pr-record").stdout)
 
     def test_coordinator_repo_overrides_the_file(self):

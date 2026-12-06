@@ -6,5 +6,5 @@ agentHost.removeCoordinatorHook (the coordinator runs elsewhere) turns the gate 
 {{- if eq .profile "axon-work-computer" -}}
 {{-   $state = printf "%s/.local/share/coordinator-work" .chezmoi.homeDir -}}
 {{- end -}}
-{{- $enabled := not (includeTemplate "agent_host_config" . | fromJson).removeCoordinatorHook -}}
+{{- $enabled := ne (includeTemplate "coordinator_hook_off" .) "true" -}}
 {{ dict "enabled" $enabled "coordinatorRepo" $repo "stateDir" $state | toPrettyJson }}

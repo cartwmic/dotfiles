@@ -99,7 +99,7 @@ for a repo whose main has no required status check to verify. Without the flag a
 required checks: under --pr the PR's own checks decide (below), and the flag waives only their "nothing to verify" verdict — never a
 red or pending check of the PR's own. It runs `ledger approves-pr ASK OWNER/REPO#N`: ask ASK must be answered by Michael himself (not an agent)
 and his answer must name this PR; an ask reused for another PR, an open ask or a missing ledger refuses (exit 1, "--owner-approved ASK is
-refused: <why>"). It waives that one verdict and nothing else: a red or pending check (a required one, or the PR's own) still exits 1 or 2 exactly as without the flag,
+refused: <why>"). On the personal profile (AGENT_HARNESS_PROFILE, else the file ~/.local/share/agent-harness/hooks/profile reads `personal`) there is no coordinator: the ledger is LEDGER_BIN or a `ledger` on PATH, and with neither the flag is refused ("no ledger on this machine"); the repo `coordinator` is not in the table (`cartwmic/coordinator` takes the any-repo path, GitHub's required checks), --all leaves it out, and the coordinator's journal below is not read. It waives that one verdict and nothing else: a red or pending check (a required one, or the PR's own) still exits 1 or 2 exactly as without the flag,
 and so does an unreadable state (an unknown rule type, a failed read). A waived gate prints one `WAIVED` line, exits 0 and appends one JSON line
 (at, action, gate, pr, head, ask, waived, outcome "waived") to ${XDG_STATE_HOME:-~/.local/state}/coordinator-ci/owner-approved.jsonl (OWNER_APPROVED_LOG
 overrides it), the file `pr-body-check --owner-approved` writes to as well. Every refusal of the flag leaves a line there too (at, action, gate, pr
@@ -365,6 +365,31 @@ REPOS = {
 }
 # budget-steward is not in ORDER: --all must not fail on a machine that cannot reach Gitea (the work Mac, a pod with no token).
 ORDER = ["dotfiles", "loop-engine", "agent-kit", "coordinator", "homelab", "amazon-itemizer", "alert-steward", "retro", "eval-cases"]
+
+
+def is_personal():
+    """The personal profile: AGENT_HARNESS_PROFILE, else the file ~/.local/share/agent-harness/hooks/profile (chezmoi renders it) reads `personal`. Any other value, or no file, is the work behaviour."""
+    given = os.environ.get("AGENT_HARNESS_PROFILE", "").strip()
+    if not given:
+        try:
+            given = (Path.home() / ".local/share/agent-harness/hooks/profile").read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            given = ""
+    return given == "personal"
+
+
+def repos():
+    """The repo table as this profile sees it, read at call time (REPOS itself is never changed, so a test or a caller that imports it sees the whole table). The personal profile has no
+    coordinator: its row is a journal the coordinator wrote, which is not there, so the repo is left out, and `cartwmic/coordinator` takes the any-repo path (GitHub's required checks)."""
+    return {k: v for k, v in REPOS.items() if k != "coordinator"} if is_personal() else REPOS
+
+
+USAGE_REPOS = ("dotfiles", "loop-engine", "agent-kit", "coordinator", "homelab", "amazon-itemizer", "alert-steward", "retro", "eval-cases", "budget-steward")
+
+
+def order():
+    """ORDER for --all, without the repos this profile does not have."""
+    return [n for n in ORDER if n in repos()]
 JOURNAL = Path(os.environ.get("CI_MAIN_STATUS_JOURNAL")
                or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "coordinator-ci/main-journeys.jsonl")
 LOCK = Path(os.environ.get("CI_MAIN_STATUS_LOCK") or "/tmp/coordinator-main-journeys.lock.d")
@@ -819,9 +844,12 @@ def owner_log_path():
 
 
 def ledger_bin():
-    """The ledger CLI: LEDGER_BIN, else COORDINATOR_STATE_DIR's pane-bin/ledger, else `ledger` on PATH, else the personal default."""
+    """The ledger CLI: LEDGER_BIN, else COORDINATOR_STATE_DIR's pane-bin/ledger, else `ledger` on PATH, else the coordinator's own copy. The personal profile has no coordinator: it uses
+    LEDGER_BIN or a `ledger` on PATH only (COORDINATOR_STATE_DIR is not looked at), and None when there is neither."""
     if os.environ.get("LEDGER_BIN"):
         return os.environ["LEDGER_BIN"]
+    if is_personal():
+        return shutil.which("ledger")
     if os.environ.get("COORDINATOR_STATE_DIR"):
         return str(Path(os.environ["COORDINATOR_STATE_DIR"]) / "pane-bin/ledger")
     return shutil.which("ledger") or str(Path.home() / ".local/share/coordinator/pane-bin/ledger")
@@ -834,6 +862,8 @@ def owner_waiver(ask, slug, pr):
     if not ask.isdigit() or int(ask) < 1:
         return False, f"--owner-approved takes the id of an answered ledger ask (a number), got {ask!r}"
     bin_ = ledger_bin()
+    if not bin_:
+        return False, "no ledger on this machine (set LEDGER_BIN, or put `ledger` on PATH); --owner-approved is unavailable"
     try:
         r = subprocess.run([bin_, "approves-pr", ask, f"{slug}#{pr}"], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as e:
@@ -2548,9 +2578,9 @@ def gitea_threads(repo, pr):
 
 def thread_repo(arg):
     """(OWNER/REPO, on Gitea?) for a table name, OWNER/REPO, or a bare name taken as cartwmic/NAME."""
-    spec = REPOS.get(arg)
+    spec = repos().get(arg)
     slug = (spec.get("github") or spec["gitea"]) if spec else arg if "/" in arg else "cartwmic/" + arg
-    gitea = {v["gitea"].lower() for v in REPOS.values() if v and "gitea" in v}
+    gitea = {v["gitea"].lower() for v in repos().values() if v and "gitea" in v}
     return slug, slug.lower() in gitea
 
 
@@ -2608,7 +2638,7 @@ def check(name, tip_only=False, pr=None, gate=False, rec=None, soft=False):
     and exits 0 instead of 1; an unreadable state (ERROR) and every other mode stay as they were. The PR's own head is still read after it."""
     global SOFT_MAIN
     SOFT_MAIN = soft
-    spec = REPOS[name]
+    spec = repos()[name]
     if spec is None:
         return 0, [f"{name}: n/a (gate is per-PR only)"]
     if spec.get("no_ci"):
@@ -2711,7 +2741,7 @@ def green_containing(name, sha):
 
     Main's newest green commit is the only candidate worth asking about: any older green commit is an ancestor of it and contains less.
     A cancelled run gives its commit no verdict, so the walk passes over it to the commit below."""
-    spec = REPOS[name]
+    spec = repos()[name]
     repo = spec["github"]
     try:
         verdicts, going = github_verdicts(spec)
@@ -2754,7 +2784,7 @@ def curated_containing(name, sha):
 
     Yes when main has a newest green commit and every pull request merged since it (each first-parent commit above it) has a green kgate receipt for the head
     it merged at: the same reader as the soft kit gate (receipt_state). The answer is main's head. One red pull request names itself and refuses the rest."""
-    spec = REPOS[name]
+    spec = repos()[name]
     repo = spec["github"]
     try:
         verdicts, going = github_verdicts(spec)
@@ -2804,9 +2834,9 @@ def contains_main(argv):
     sha = (argv[k + 1] if k is not None and k + 1 < len(argv) else "").lower()
     rest = [] if k is None else argv[:k] + argv[k + 2:]
     names = [a for a in rest if a != "--tip"]
-    by_slug = {(v.get("github") or v["gitea"]).lower(): n for n, v in REPOS.items() if v}
+    by_slug = {(v.get("github") or v["gitea"]).lower(): n for n, v in repos().items() if v}
     name = by_slug.get(names[0].lower(), names[0]) if len(names) == 1 else None
-    spec = REPOS.get(name) if name else None
+    spec = repos().get(name) if name else None
     ok = (rest.count("--tip") == 1 and len(rest) == 2 and re.fullmatch(r"[0-9a-f]{7,40}", sha) and spec and "github" in spec
           and "journal" not in spec and "gitea" not in spec and not spec.get("no_ci"))
     if not ok:
@@ -2873,7 +2903,7 @@ def final_exit(merge_gate, code):
 
 def describe(name, tip_only=False, pr=None, gate=False, merge_gate=False):
     """Run one repo. A state it cannot read is one ERROR line and exit 1; the other repos still run."""
-    spec = REPOS[name]
+    spec = repos()[name]
     rec = {}
     started = time.time()
     try:
@@ -2937,7 +2967,7 @@ def main(argv):
     merge_gate = "--merge-gate" in argv
     URGENT = tip_only or merge_gate
     argv = [a for a in argv if a not in ("--tip", "--merge-gate")]
-    by_slug = {(v.get("github") or v["gitea"]).lower(): k for k, v in REPOS.items() if v}
+    by_slug = {(v.get("github") or v["gitea"]).lower(): k for k, v in repos().items() if v}
     argv = [by_slug.get(a.lower(), a) for a in argv]   # every table repo's OWNER/REPO is its table entry: the any-repo path reads only GitHub's required checks, a weaker gate than the table's whole-run read
     pr = None
     if "--pr" in argv:
@@ -2945,24 +2975,24 @@ def main(argv):
         value = argv[k + 1] if k + 1 < len(argv) else ""
         pr = int(value) if value.isdigit() and int(value) > 0 else 0
         del argv[k:k + 2]
-        if not pr or not merge_gate or tip_only or len(argv) != 1 or (argv[0] not in REPOS and "/" not in argv[0]):
+        if not pr or not merge_gate or tip_only or len(argv) != 1 or (argv[0] not in repos() and "/" not in argv[0]):
             argv = []   # --pr needs a PR number, --merge-gate and one repo (not --all): usage error
     if tip_only and merge_gate:
         argv = []   # the two flags disagree about UNTESTED: usage error
     if argv == ["--all"]:
-        names = ORDER
-    elif len(argv) == 1 and argv[0] in REPOS:
+        names = order()
+    elif len(argv) == 1 and argv[0] in repos():
         names = argv
     elif len(argv) == 1 and "/" in argv[0] and not tip_only:
         names = argv   # OWNER/REPO: a GitHub repo not in the table; --tip is not for these repos
     else:
         if owner_ask is not None:
             owner_refused(owner_ask, None, "usage: --owner-approved ASK goes with --merge-gate OWNER/REPO --pr N and nothing else")
-        print(__doc__.split("\n\n")[0] + "\n\nusage: ci-main-status [--tip | --merge-gate] REPO | [--tip | --merge-gate] --all | --merge-gate REPO --pr N | [--merge-gate] OWNER/REPO [--pr N] | --threads REPO PR  (REPO: dotfiles, loop-engine, agent-kit, coordinator, homelab, amazon-itemizer, alert-steward, retro, eval-cases, budget-steward)", file=sys.stderr)
+        print(__doc__.split("\n\n")[0] + "\n\nusage: ci-main-status [--tip | --merge-gate] REPO | [--tip | --merge-gate] --all | --merge-gate REPO --pr N | [--merge-gate] OWNER/REPO [--pr N] | --threads REPO PR  (REPO: " + ", ".join(n for n in USAGE_REPOS if n in repos()) + ")", file=sys.stderr)
         return 1
     waiver = None
     if owner_ask is not None:
-        if not (pr and merge_gate and len(names) == 1 and names[0] not in REPOS):   # only OWNER/REPO --merge-gate --pr N: a table repo has no "no required checks" gap to waive
+        if not (pr and merge_gate and len(names) == 1 and names[0] not in repos()):   # only OWNER/REPO --merge-gate --pr N: a table repo has no "no required checks" gap to waive
             owner_refused(owner_ask, f"{names[0]}#{pr}" if pr and len(names) == 1 else None,
                           "--owner-approved ASK goes only with --merge-gate OWNER/REPO --pr N (a repo outside the table)")
             print("ci-main-status: --owner-approved ASK goes only with --merge-gate OWNER/REPO --pr N (a repo outside the table)", file=sys.stderr)
@@ -2976,7 +3006,7 @@ def main(argv):
     rank = {0: 0, 2: 1, 1: 2}   # 1 beats 2 beats 0
     worst = 0
     for name in names:
-        if name in REPOS:
+        if name in repos():
             code, lines = describe(name, tip_only, pr, merge_gate and len(names) == 1, merge_gate)
         else:
             code, lines = describe_any(name, pr, waiver)
@@ -2987,7 +3017,7 @@ def main(argv):
             worst = code
     # UNTESTED passes the merge gate only for the table repos (main is not red). For OWNER/REPO a pending, missing
     # or never-reported required check never passes it (lead decision, 2026-11-18): non-zero either way.
-    return final_exit(merge_gate, worst) if names[0] in REPOS else worst
+    return final_exit(merge_gate, worst) if names[0] in repos() else worst
 
 
 if __name__ == "__main__":
