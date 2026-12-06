@@ -23,21 +23,16 @@
 # runs in Herdr now. Removes the whole deployed directory on apply. Prune once every machine has applied.
 .pi/agent/extensions/notify-owner
 
-# Retired 2026-11-27: operational-ux-capture.schema.json in the using-loop-engine skill. Loop Engine v0.71.3 no longer ships the file (nothing read it),
-# and the release importer no longer lists it. A machine that deployed it still has the file, which chezmoi does not delete by itself.
-.local/share/agent-harness/canonical/skills/using-loop-engine/references/operational-ux-capture.schema.json
-
 # Retired 2026-11-27: the research workflow and the requirements-document skill it drove. Dotfiles no longer installs the `research` program, ships the skills
-# using-research-provider and using-generate-prd, or keeps a copy of Loop Engine's PRD.md in the using-loop-engine skill. Source deletion alone leaves the
+# using-research-provider and using-generate-prd. Source deletion alone leaves the
 # deployed files, so chezmoi removes them on apply; apply_harness_config.sh then prunes the dangling skill links. The `research` program itself is a mise
 # install that no longer appears in the config, so it stays until `mise uninstall research` is run by hand. Prune these entries once every machine has applied.
 .local/share/agent-harness/canonical/skills/using-research-provider
 .local/share/agent-harness/canonical/skills/using-generate-prd
-.local/share/agent-harness/canonical/skills/using-loop-engine/references/PRD.md
 
 # Retired 2026-12-05: the auditing-dropped-asks skill, replaced by auditing-obligations (generic: any intent, ask, decision or promise, checked against live state;
 # no coordinator ledger). Source deletion alone leaves the deployed folder; apply_harness_config.sh then prunes the dangling skill links in every harness.
-# Its check_verdict.py moved into auditing-obligations and its ledger dump into catching-up-the-owner (ledger_dump.py). Prune once every machine has applied.
+# Its check_verdict.py moved into auditing-obligations; its ledger dump went with catching-up-the-owner (retired 2026-12-05 below). Prune once every machine has applied.
 .local/share/agent-harness/canonical/skills/auditing-dropped-asks
 
 # Retired 2026-11-13: viz, the homelab page host, and its tools; agents publish charts, diagrams and pictures on shartifacts.
@@ -209,11 +204,21 @@ bin/herdr-jump
 # on the managed Pi. herdr is dropped as a multiplexer. Prune once every machine has applied.
 .pi/agent/extensions/inspect-prompt/scenario.py
 
-# Retired 2026-11-28: operational-ux-contracts.md in the using-loop-engine skill. It was a stale copy of agent-usage.md, nothing read it, and the release importer no longer lists it.
-# A machine that deployed it still has the file, which chezmoi does not delete by itself.
-.local/share/agent-harness/canonical/skills/using-loop-engine/references/operational-ux-contracts.md
-
 # Retired 2026-12-04: Plane Pages. Agents publish artifacts only on shartifacts (Plane is Work Items & Boards only), so the plane-page helper and the plane-sync
 # knowledge-docs mirror are gone. A machine that deployed them still has the files, which chezmoi does not delete by itself.
 .local/bin/plane-page
 .local/share/plane-sync/plane_sync_knowledge.py
+
+# Retired 2026-12-05: eight legacy canonical skills, on every profile: status-page, catching-up-the-owner, coordinating-loop-engine, using-loop-engine,
+# using-change, using-lean-change-provider, using-policy-document-provider and desloppify. The four loop-engine tool pins and the kit wrappers
+# (`change`, `workflows`) stay; only the skills go. Source deletion alone leaves the deployed folders (and the files that earlier entries here removed
+# from using-loop-engine/references), so chezmoi removes each directory on apply; apply_harness_config.sh then prunes the dangling skill links in
+# every harness. The release importer skips the Loop Engine bundles, so a bump does not bring them back. Prune once every machine has applied.
+.local/share/agent-harness/canonical/skills/status-page
+.local/share/agent-harness/canonical/skills/catching-up-the-owner
+.local/share/agent-harness/canonical/skills/coordinating-loop-engine
+.local/share/agent-harness/canonical/skills/using-loop-engine
+.local/share/agent-harness/canonical/skills/using-change
+.local/share/agent-harness/canonical/skills/using-lean-change-provider
+.local/share/agent-harness/canonical/skills/using-policy-document-provider
+.local/share/agent-harness/canonical/skills/desloppify

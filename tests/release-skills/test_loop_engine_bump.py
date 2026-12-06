@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_import_release_skills import FAKE_GH, GOOD_TREE, Fixture
+from test_import_release_skills import FAKE_GH, GOOD_TREE, RESEARCH_BUNDLES, RETIRED_BUNDLES, UNIMPORTED_DOCS, Fixture, importer_text
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(os.environ.get("LOOP_ENGINE_BUMP_SCRIPT") or ROOT / "dot_local/user_scripts/executable_loop_engine_bump.py")   # a red control: another copy of the script (the one before this change); the tests must fail
@@ -246,7 +246,7 @@ class BumpTests(Fixture):
         self.assertEqual(result.returncode, 0, "%s: %s%s" % (cmd, result.stdout, result.stderr))
         return result.stdout
 
-    def world(self, profile="personal", extra=None, container=False, unrelated_pending=False):
+    def world(self, profile="personal", extra=None, container=False, unrelated_pending=False, real_importer=False):
         """Origin with the seed plus one later unrelated commit; HOME applied from the seed commit. `container` makes it the agent host pod. That later
         commit is already on this machine (dotfiles-apply stops at anything pending that the PR did not make), unless `unrelated_pending`."""
         self.sh("git", "init", "-q", "--bare", "-b", "main", self.origin)
@@ -256,8 +256,9 @@ class BumpTests(Fixture):
             (self.checkout / path).write_text(text)
         tools = self.checkout / "dot_local/user_scripts"
         tools.mkdir(parents=True, exist_ok=True)
-        for name in ("executable_import_release_skills.py", "executable_apply_harness_config.sh"):
-            shutil.copy(ROOT / "dot_local/user_scripts" / name, tools / name)
+        shutil.copy(ROOT / "dot_local/user_scripts/executable_apply_harness_config.sh", tools / "executable_apply_harness_config.sh")
+        # The made-up bundles of GOOD_TREE are imported by a copy of the importer that switches them on; the real one imports none (real_importer).
+        (tools / "executable_import_release_skills.py").write_text((ROOT / "dot_local/user_scripts/executable_import_release_skills.py").read_text() if real_importer else importer_text())
         self.sh("git", "-C", self.checkout, "add", "-A")
         self.sh("git", "-C", self.checkout, "commit", "-q", "-m", "seed")
         self.sh("git", "-C", self.checkout, "push", "-q", "origin", "main")
@@ -349,7 +350,7 @@ class BumpTests(Fixture):
         self.assertEqual(len(self.gh_calls("merge")), 1)
         pr = self.load()["prs"][0]
         self.assertEqual(pr["head"], "loop-engine-v1.0.0")
-        self.assertIn("Both profiles get the pins and skills", pr["body"])
+        self.assertIn("Both profiles get the pins;", pr["body"])
         # The description holds none of the bookkeeping; the agent record, at the path `pr-record path dotfiles#100` gave, holds all of it.
         self.assertNotIn("| %d | %s |" % LAST_PRINCIPLE, pr["body"])
         self.assertNotIn("Decisions:", pr["body"])
@@ -394,6 +395,29 @@ class BumpTests(Fixture):
         self.assertEqual(len(self.gh_calls("create")), 1)
         self.assertEqual(len(self.gh_calls("merge")), 1)
         self.assertEqual(self.live(".unrelated"), "unrelated v2\n")
+
+    def test_a_tag_that_ships_only_skipped_bundles_bumps_the_four_pins_and_nothing_else(self):
+        """Since 2026-12-05 every bundle a Loop Engine tag ships is skipped, so the import reports 0 bundles: the bump must still reach the merge, drift and verify."""
+        self.release("v1.0.0", {**RETIRED_BUNDLES, **RESEARCH_BUNDLES, **UNIMPORTED_DOCS})
+        self.world(real_importer=True)
+        result = self.bump()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pr = self.load()["prs"][0]
+        self.assertEqual(pr["title"], "feat(loop-engine): bump pins to 1.0.0")
+        self.assertIn("0 bundles, 0 files", pr["body"])
+        sha = pr["mergeCommit"]["oid"]
+        changed = self.sh("git", "--git-dir", self.origin, "diff", "--name-only", sha + "^", sha).split()
+        self.assertEqual(changed, ["dot_config/mise/config.toml"])  # the pins, no skill file
+        self.assertEqual(self.live(".config/mise/config.toml"), 'gh = "latest"\n' + pins("1.0.0"))
+        self.assertEqual(self.live(SKILLS_DEST + "/using-foo-provider/SKILL.md"), "foo skill v0\n")  # a bundle the tag does not ship is left alone
+        for retired in ("using-loop-engine", "coordinating-loop-engine", "using-lean-change-provider", "using-policy-document-provider"):
+            self.assertIsNone(self.live(SKILLS_DEST + "/" + retired + "/SKILL.md"), retired)
+        self.assertEqual(self.mise_installs()[-1], ["install", *TOOLS])
+        self.assertIn("installed: loop-engine 1.0.0, lean-change 1.0.0, policy-document 1.0.0, bookends-check 1.0.0", result.stdout)
+        lines = self.log_lines()
+        self.assertEqual([line["step"] for line in lines],
+                         ["profile", "settings", "pr", "import", "publish", "checks", "gates", "receipt", "merge", "drift", "apply", "install", "verify"])
+        self.assertTrue(all(line["outcome"] == "ok" for line in lines))
 
     POD_PIN = "# Generated by chezmoi from dot_config/mise/config.toml\n"
 
@@ -947,7 +971,7 @@ class ReleaseBodyTests(unittest.TestCase):
         body = self.body()
         self.assertNotIn("| %d | %s |" % LAST_PRINCIPLE, body)
         self.assertNotIn("Decisions:", body)
-        self.assertIn("Both profiles get the pins and skills", body)
+        self.assertIn("Both profiles get the pins;", body)
         for heading in ("What changes", "Why", "How it was checked", "Proven", "Risk and rollback"):
             self.assertIn("## " + heading, body)
 
