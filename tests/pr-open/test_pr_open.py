@@ -651,7 +651,7 @@ class PrOpen(PrOpenBase):
 class BreakGlassFlag(PrOpenBase):
     """`--break-glass '#<id> <reason>'`: the Plane gate's escape for a change that cannot wait, handed to pr-body-check as `--plane-break-glass` (the personal render of pr-body-check reads it)."""
 
-    GLASS = "#3566 OPNsense down, the fix only sticks once it merges"
+    GLASS = "#4711 service outage, the fix only sticks once it merges"
 
     def checks(self):
         return [c for c in self.calls() if c.startswith("pr-body-check")]

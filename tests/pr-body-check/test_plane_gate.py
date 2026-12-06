@@ -47,6 +47,19 @@ echo "$*" >> "$FAKE_RECORD_LOG"
 [ "$1" = path ] || exit 2
 echo "$FAKE_RECORD_FILE"
 '''
+FAKE_LEDGER = r'''#!/bin/sh
+# ledger show decision N --json: a decision listed in $FAKE_LEDGER_DECISIONS (space separated) answers with its JSON row, any other exits 1 as the real ledger does.
+# FAKE_LEDGER_EXIT makes it fail with that code, FAKE_LEDGER_OUT replaces the answer, FAKE_LEDGER_SLEEP stalls it. Records the call.
+echo "$*" >> "$FAKE_LEDGER_LOG"
+[ -z "${FAKE_LEDGER_SLEEP-}" ] || sleep "$FAKE_LEDGER_SLEEP"
+[ -n "${FAKE_LEDGER_EXIT-}" ] && { echo "ledger: cannot open the database" >&2; exit "$FAKE_LEDGER_EXIT"; }
+[ "$1 $2 $4" = "show decision --json" ] || exit 2
+case " $FAKE_LEDGER_DECISIONS " in
+  *" $3 "*) if [ -n "${FAKE_LEDGER_OUT-}" ]; then echo "$FAKE_LEDGER_OUT"; else echo "{\"id\": $3, \"summary\": \"a made-up decision\", \"door\": \"two-way\"}"; fi; exit 0 ;;
+esac
+echo "ledger: no decision $3" >&2
+exit 1
+'''
 FAKE_NODE = r'''#!/bin/sh
 # The coordinator check: records its arguments (the script path dropped) and, for --body-file, the file's text.
 shift 3
@@ -80,7 +93,7 @@ class Gate(unittest.TestCase):
         self.bin.mkdir()
         (self.bin / "agent-refuse").symlink_to(ROOT / "dot_local/bin/executable_agent-refuse")
         for name, text in (("gh", FAKE_GH), ("plane-item", FAKE_PLANE_ITEM), ("node", FAKE_NODE), ("public-text-check", FAKE_OTHER), ("stack-map-merge-check", FAKE_OTHER),
-                           ("ci-main-status", FAKE_OTHER), ("pr-record", FAKE_PR_RECORD)):
+                           ("ci-main-status", FAKE_OTHER), ("pr-record", FAKE_PR_RECORD), ("ledger", FAKE_LEDGER)):
             (self.bin / name).write_text(text, encoding="utf-8")
             (self.bin / name).chmod(0o755)
         self.hooks = self.home / ".local/share/agent-harness/hooks"
@@ -89,7 +102,7 @@ class Gate(unittest.TestCase):
         (self.hooks / "profile").write_text("personal\n")
         (self.home / "git/coordinator/scripts").mkdir(parents=True)
         (self.home / "git/coordinator/scripts/pr-body-check.ts").write_text("// stand-in\n")
-        self.logs = {n: self.dir / (n + ".log") for n in ("gh", "plane", "order", "body", "record")}
+        self.logs = {n: self.dir / (n + ".log") for n in ("gh", "plane", "order", "body", "record", "ledger")}
         self.record = self.dir / "pr-record.md"  # the PR's agent record; absent until a test writes it
         self.pr_json = self.dir / "pr.json"
         self.set_pr(pr(body="Plane: AGENT-12\n"))
@@ -101,10 +114,10 @@ class Gate(unittest.TestCase):
 
     def run_shim(self, *args, shim=None, keys="AGENT-12", env_extra=None, stdin=None):
         env = {"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "FAKE_GH_LOG": str(self.logs["gh"]), "FAKE_PLANE_LOG": str(self.logs["plane"]),
-               "FAKE_ORDER_LOG": str(self.logs["order"]), "FAKE_RECORD_LOG": str(self.logs["record"]), "FAKE_RECORD_FILE": str(self.record), "FAKE_BODY_SEEN": str(self.logs["body"]), "FAKE_PR_JSON": str(self.pr_json), "FAKE_PLANE_KEYS": keys,
+               "FAKE_ORDER_LOG": str(self.logs["order"]), "FAKE_RECORD_LOG": str(self.logs["record"]), "LEDGER_BIN": str(self.bin / "ledger"), "FAKE_LEDGER_LOG": str(self.logs["ledger"]), "FAKE_LEDGER_DECISIONS": "4711", "FAKE_RECORD_FILE": str(self.record), "FAKE_BODY_SEEN": str(self.logs["body"]), "FAKE_PR_JSON": str(self.pr_json), "FAKE_PLANE_KEYS": keys,
                "PR_BODY_CHECK_LOG": str(self.pbc_log), "AGENT_HARNESS_GUARD_LOG": str(self.guard_log), "PR_BODY_CHECK_TIMEOUT": "3"}
         env.update(env_extra or {})
-        for name in ("gh", "plane", "order", "body", "record"):  # each run reads the logs of that run only
+        for name in ("gh", "plane", "order", "body", "record", "ledger"):  # each run reads the logs of that run only
             self.logs[name].unlink(missing_ok=True)
         return subprocess.run(["sh", str(shim or PERSONAL), *args], env=env, capture_output=True, text=True, timeout=60, input=stdin)
 
@@ -278,8 +291,8 @@ class PlaneNoneExemption(Gate):
             self.refused(self.run_shim("--body-file", self.body_file(body), "--repo", repo, "--title", title), 1)
 
 
-GLASS_LINE = "Break-glass: #3566 OPNsense down, the fix only sticks once it merges"
-GLASS_VALUE = "#3566 OPNsense down, the fix only sticks once it merges"
+GLASS_LINE = "Break-glass: #4711 service outage, the fix only sticks once it merges"
+GLASS_VALUE = "#4711 service outage, the fix only sticks once it merges"
 
 
 class BreakGlass(Gate):
@@ -308,12 +321,12 @@ class BreakGlassRecord(BreakGlass):
 
     def test_a_pr_with_no_plane_line_passes_on_a_break_glass_line_in_its_record_and_the_use_is_logged(self):
         self.set_pr(pr(body="Outage fix.\n"))
-        self.with_record("Decisions: #3566\n%s\nPrinciples: n/a\n" % GLASS_LINE)
+        self.with_record("Decisions: #4711\n%s\nPrinciples: n/a\n" % GLASS_LINE)
         result = self.run_shim("cartwmic/dotfiles", "12")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         row = self.exempt_row()
         self.assertEqual((row["outcome"], row["kind"], row["decision"], row["reason"], row["pr"], row["repo"]),
-                         ("exempt", "break-glass", 3566, "OPNsense down, the fix only sticks once it merges", "12", "cartwmic/dotfiles"))
+                         ("exempt", "break-glass", 4711, "service outage, the fix only sticks once it merges", "12", "cartwmic/dotfiles"))
         self.assertEqual(self.lines("record"), ["path cartwmic/dotfiles#12"], "the record is found with pr-record, the one place that knows its path")
         self.assertEqual(self.lines("plane"), [], "no Plane call for an exempt PR")
         self.assert_native_rules_ran_after()
@@ -338,7 +351,7 @@ class BreakGlassRecord(BreakGlass):
         self.set_pr(pr(body="Outage fix.\n"))
         self.with_record("# Record\r\n\r\n%s\r\nDecisions: none material\r\n" % GLASS_LINE)
         self.assertEqual(self.run_shim("cartwmic/dotfiles", "12").returncode, 0)
-        self.assertEqual(self.exempt_row()["reason"], "OPNsense down, the fix only sticks once it merges")
+        self.assertEqual(self.exempt_row()["reason"], "service outage, the fix only sticks once it merges")
 
     def test_the_log_line_carries_no_body_or_record_text(self):
         self.set_pr(pr(body="secret body words\n"))
@@ -364,11 +377,11 @@ class NoKeyStillRefused(BreakGlass):
         self.assert_refused_by_the_gate(self.merge("Plane: none\n"), "none-refused")
 
     def test_a_record_with_no_break_glass_line(self):
-        self.assert_refused_by_the_gate(self.merge("Outage fix.\n", "Decisions: #3566\nRewinds: none\n"), "key-missing")
+        self.assert_refused_by_the_gate(self.merge("Outage fix.\n", "Decisions: #4711\nRewinds: none\n"), "key-missing")
 
     def test_a_break_glass_line_that_is_not_well_formed(self):
-        for line in ("Break-glass: OPNsense down", "Break-glass: #3566", "Break-glass: #3566    ", "Break-glass: #abc outage", "Break-glass: 3566 outage", "Break-glass:#", "break-glass: #3566 outage",
-                     "  Break-glass: #3566 outage", "see Break-glass: #3566 outage"):
+        for line in ("Break-glass: service outage", "Break-glass: #4711", "Break-glass: #4711    ", "Break-glass: #abc outage", "Break-glass: 4711 outage", "Break-glass:#", "break-glass: #4711 outage",
+                     "  Break-glass: #4711 outage", "see Break-glass: #4711 outage"):
             with self.subTest(line=line):
                 self.pbc_log.unlink(missing_ok=True)
                 self.assert_refused_by_the_gate(self.merge("Outage fix.\n", line + "\n"), "key-missing")
@@ -383,7 +396,7 @@ class NoKeyStillRefused(BreakGlass):
         self.assertEqual(self.lines("record"), [], "no PR, so no record to look for")
 
     def test_a_flag_value_that_is_not_well_formed(self):
-        for value in ("", "outage", "#3566", "#3566  ", "3566 outage", "#x outage"):
+        for value in ("", "outage", "#4711", "#4711  ", "4711 outage", "#x outage"):
             with self.subTest(value=value):
                 self.pbc_log.unlink(missing_ok=True)
                 result = self.run_shim("--body-file", self.body_file("Outage fix.\n"), "--plane-break-glass", value)
@@ -398,6 +411,78 @@ class NoKeyStillRefused(BreakGlass):
         self.refused(self.merge("Plane: AGENT\n", GLASS_LINE + "\n"), 1, "key-malformed")
 
 
+class BreakGlassDecisionChecked(BreakGlass):
+    """The gate asks the ledger (read-only) whether the named decision exists, and fails closed: on personal nothing else checks the id."""
+
+    def declare_in_record(self, line=GLASS_LINE):
+        self.set_pr(pr(body="Outage fix.\n"))
+        self.with_record(line + "\n")
+        return self.run_shim("cartwmic/dotfiles", "12", env_extra=self.ledger_env)
+
+    ledger_env = {}
+
+    def test_a_decision_the_ledger_has_passes_after_one_read_only_lookup(self):
+        result = self.declare_in_record()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.lines("ledger"), ["show decision 4711 --json"])
+        self.assertEqual(self.exempt_row()["decision"], 4711)
+
+    def test_a_decision_the_ledger_does_not_have_is_refused_and_not_logged_as_exempt(self):
+        result = self.declare_in_record("Break-glass: #9999 service outage, the fix only sticks once it merges")
+        self.assert_refused_by_the_gate(result, "glass-decision")
+        self.assertEqual(self.lines("ledger"), ["show decision 9999 --json"])
+        self.assertIn("no decision #9999", result.stdout + result.stderr)
+        self.assertEqual([r for r in self.rows() if r["outcome"] == "exempt"], [])
+
+    def test_the_create_time_flag_is_checked_the_same_way(self):
+        body = self.body_file("Outage fix.\n")
+        result = self.run_shim("--body-file", body, "--title", "T", "--plane-break-glass", "#9999 service outage")
+        self.assert_refused_by_the_gate(result, "glass-decision")
+        self.pbc_log.unlink()
+        self.assertEqual(self.run_shim("--body-file", body, "--title", "T", "--plane-break-glass", GLASS_VALUE).returncode, 0)
+
+    def test_a_ledger_that_cannot_be_read_is_a_refusal_not_a_pass(self):
+        self.ledger_env = {"FAKE_LEDGER_EXIT": "3"}
+        result = self.declare_in_record()
+        self.assert_refused_by_the_gate(result, "glass-decision")
+        self.assertIn("could not be read", result.stdout + result.stderr)
+
+    def test_a_ledger_that_is_not_there_is_a_refusal_not_a_pass(self):
+        self.ledger_env = {"LEDGER_BIN": str(self.dir / "no-such-ledger")}
+        result = self.declare_in_record()
+        self.assert_refused_by_the_gate(result, "glass-ledger")
+
+    def test_a_ledger_that_stalls_is_a_refusal_not_a_pass(self):
+        self.ledger_env = {"FAKE_LEDGER_SLEEP": "30", "PR_BODY_CHECK_TIMEOUT": "1"}
+        self.assert_refused_by_the_gate(self.declare_in_record(), "glass-ledger")
+
+    def test_an_answer_that_is_not_that_decision_is_a_refusal(self):
+        for out in ("not json", "[]", "{}", '{"id": 12}', '{"id": "4711"}'):
+            with self.subTest(out=out):
+                self.pbc_log.unlink(missing_ok=True)
+                self.ledger_env = {"FAKE_LEDGER_OUT": out}
+                self.assert_refused_by_the_gate(self.declare_in_record(), "glass-decision")
+
+    def test_the_ledger_is_not_asked_when_a_real_key_or_no_line_is_there(self):
+        self.set_pr(pr(body="Plane: AGENT-12\n"))
+        self.with_record(GLASS_LINE + "\n")
+        self.assertEqual(self.run_shim("cartwmic/dotfiles", "12").returncode, 0)
+        self.assertEqual(self.lines("ledger"), [])
+        self.set_pr(pr(body="Outage fix.\n"))
+        self.with_record("no line here\n")
+        self.assertEqual(self.run_shim("cartwmic/dotfiles", "12").returncode, 1)
+        self.assertEqual(self.lines("ledger"), [])
+
+    def test_the_state_dir_names_the_ledger_when_no_ledger_bin_is_set(self):
+        state = self.dir / "state"
+        (state / "pane-bin").mkdir(parents=True)
+        shutil.copy(self.bin / "ledger", state / "pane-bin/ledger")
+        (state / "pane-bin/ledger").chmod(0o755)
+        self.ledger_env = {"LEDGER_BIN": "", "COORDINATOR_STATE_DIR": str(state)}
+        self.assertEqual(self.declare_in_record().returncode, 0)
+        self.assertEqual(self.lines("ledger"), ["show decision 4711 --json"])
+
+
 class BreakGlassFlag(BreakGlass):
     """At create time there is no PR and no record: `--plane-break-glass '#<id> <reason>'` (from `pr-open --break-glass`) says it."""
 
@@ -406,7 +491,7 @@ class BreakGlassFlag(BreakGlass):
         result = self.run_shim("--body-file", body, "--title", "T", "--plane-break-glass", GLASS_VALUE)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         row = self.exempt_row()
-        self.assertEqual((row["outcome"], row["kind"], row["decision"], row["reason"], row["form"]), ("exempt", "break-glass", 3566, "OPNsense down, the fix only sticks once it merges", "body-file"))
+        self.assertEqual((row["outcome"], row["kind"], row["decision"], row["reason"], row["form"]), ("exempt", "break-glass", 4711, "service outage, the fix only sticks once it merges", "body-file"))
         self.assert_native_rules_ran_after()
         self.assertEqual((self.lines("plane"), self.lines("record")), ([], []))
 
@@ -418,7 +503,7 @@ class BreakGlassFlag(BreakGlass):
                 self.pbc_log.unlink(missing_ok=True)
                 result = self.run_shim(*args)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(self.exempt_row()["decision"], 3566)
+                self.assertEqual(self.exempt_row()["decision"], 4711)
                 self.assert_native_rules_ran_after()
 
     def test_the_flag_gives_way_for_a_plane_none_body_and_for_a_body_read_from_stdin(self):

@@ -13,8 +13,10 @@ Break-glass: a change that cannot wait (an outage fix) has no Plane item to name
 scripts/intent-review-check.ts) is accepted in place of a Plane line, and is logged as `exempt` with kind `break-glass`, the decision number and the reason. Where it is read: the PR's agent
 record (found with `pr-record path REPO#N`) in every form that names a PR; never the description, because the coordinator's bookkeeping rule refuses that line there. At create time there is
 no PR and no record, so `--plane-break-glass '#<id> <reason>'` (`pr-open --break-glass` passes it) says it
-instead. The gate checks only that the line is well formed: whether the decision exists is checked on every merge path by the review check. A line with a key (good or bad) next to it is not
-rescued: the key is checked or refused as above.
+instead. The gate checks that the line is well formed and that the decision exists: a read-only `ledger show decision N --json` (the ledger CLI is found the way ci-main-status finds it:
+LEDGER_BIN, else $COORDINATOR_STATE_DIR/pane-bin/ledger, else `ledger` on PATH, else the personal default). A decision the ledger does not have, a ledger that cannot run or answers with
+anything but that decision, and a timeout are all a refusal: the gate fails closed. The review check does not run on personal merges (the coordinator's merge script runs it for the
+coordinator repo only), so this lookup is the only check of the id there. A line with a key (good or bad) next to it is not rescued: the key is checked or refused as above.
 
 `Plane: none` (or no Plane line at all) is accepted for one thing only: a script-made pin or release PR, found by its title, its head branch and every changed file together, from the
 pull request itself (so only where a PR exists: the `REPO PR` forms). The four kinds are written below (PIN_KINDS); a normal PR with `Plane: none` is refused unless it declares break-glass. Every use is logged as `exempt`.
@@ -26,7 +28,7 @@ rules it did not run (LOST). Public-text, the stack map and the review-thread ch
 
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/pr-body-check.jsonl (PR_BODY_CHECK_LOG names another file): time, mode, form, repo, PR number, outcome
 (`ok`, `exempt`, `refused`, `degraded`), the reason, a kind for an exemption (and, for break-glass, the decision number and its reason), the keys checked and the duration. Never a body, a title or a token.
-Environment (the tests use these): PR_BODY_CHECK_GH (the gh binary), PR_BODY_CHECK_PLANE_ITEM (the plane-item binary), PR_BODY_CHECK_PR_RECORD (the pr-record binary), PR_BODY_CHECK_REFUSE (the agent-refuse binary), PR_BODY_CHECK_TIMEOUT (seconds, default 90).
+Environment (the tests use these): PR_BODY_CHECK_GH (the gh binary), PR_BODY_CHECK_PLANE_ITEM (the plane-item binary), PR_BODY_CHECK_PR_RECORD (the pr-record binary), LEDGER_BIN (the ledger CLI), PR_BODY_CHECK_REFUSE (the agent-refuse binary), PR_BODY_CHECK_TIMEOUT (seconds, default 90).
 Exit 0 passed, 1 refused, 2 arguments the gate cannot read, 127 a helper is missing.
 """
 import json
@@ -183,6 +185,34 @@ def record_text(args):
         return ""
 
 
+def ledger_bin():
+    """The ledger CLI, found as ci-main-status finds it: LEDGER_BIN, else COORDINATOR_STATE_DIR's pane-bin/ledger, else `ledger` on PATH, else the personal default."""
+    if os.environ.get("LEDGER_BIN"):
+        return os.environ["LEDGER_BIN"]
+    if os.environ.get("COORDINATOR_STATE_DIR"):
+        return str(Path(os.environ["COORDINATOR_STATE_DIR"]) / "pane-bin/ledger")
+    return shutil.which("ledger") or str(Path.home() / ".local/share/coordinator/pane-bin/ledger")
+
+
+def decision_exists(number):
+    """Raises Refuse unless the ledger holds decision `number`. Read-only (`ledger show decision N --json`); fails closed on a ledger that cannot run, a timeout, a missing decision and an answer that is not that decision."""
+    binary = ledger_bin()
+    fix = "A break-glass line must name a real ledger decision: log the reason with `ledger decide`, and use its id"
+    try:
+        done = subprocess.run([binary, "show", "decision", str(number), "--json"], capture_output=True, text=True, timeout=TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Refuse("glass-ledger", "the ledger could not be asked about decision #%d (%s): the gate does not pass a break-glass line it cannot check. %s" % (number, type(exc).__name__, fix))
+    if done.returncode != 0:
+        detail = " ".join((done.stderr or done.stdout or "").split())[:200]
+        raise Refuse("glass-decision", "the ledger has no decision #%d, or could not be read (ledger exit %d: %s). %s" % (number, done.returncode, detail, fix))
+    try:
+        row = json.loads(done.stdout)
+    except ValueError:
+        row = None
+    if not isinstance(row, dict) or row.get("id") != number:
+        raise Refuse("glass-decision", "the ledger's answer for decision #%d was not that decision: the gate does not pass a break-glass line it cannot check. %s" % (number, fix))
+
+
 def declared_break_glass(args, pr_bound):
     """The break-glass this run declares: the create-time flag, else the record of a PR that exists. None when neither holds a well-formed line."""
     if args["glass"] is not None:
@@ -235,6 +265,7 @@ def gate(args):
             return "exempt", {"kind": kind}
         glass = declared_break_glass(args, pr_bound) if not keys else None
         if glass:
+            decision_exists(glass[0])
             return "exempt", {"kind": "break-glass", "decision": glass[0], "reason": glass[1]}
         if nones and not kind:
             raise Refuse("none-refused", "`Plane: none` is accepted only for a script-made pin or release PR (title, branch and files all matching: agent-kit pin, Loop Engine pin, the two release-prep kinds), "
