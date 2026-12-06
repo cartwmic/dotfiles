@@ -1297,6 +1297,7 @@ class Heavy(unittest.TestCase):
         ("scripts/ci-linux.sh", "ci-linux.sh"), ("./scripts/ci-linux.sh", "ci-linux.sh"), ("sh scripts/ci-linux.sh", "ci-linux.sh"), ("bash -e scripts/ci-linux.sh", "ci-linux.sh"),
         ("run-and-wake -- scripts/ci-linux.sh", "ci-linux.sh"),
         ("python3 scripts/ci-par.py tests/x", "ci-par.py"), ("scripts/ci-par.py --per-test tests/heavy-gate", "ci-par.py"), ("python3 -u scripts/ci-par.py", "ci-par.py"),
+        ("python3 scripts/check-untested-hunks.py origin/main HEAD", "check-untested-hunks.py"), ("scripts/check-untested-hunks.py origin/main HEAD", "check-untested-hunks.py"),
         ("scripts/test-changed", "test-changed"), ("scripts/test-changed --slow origin/main", "test-changed"), ("python3 scripts/test-changed", "test-changed"),
         # A runner script by its name, and a parallel run over a test folder by any program. 2026-11-30: `python3 tools/linux_check.py --jobs 6` (tests/t3-hub six times at once) took the host load to 42.
         ("python3 tools/linux_check.py --jobs 6", "linux_check.py"), ("python3 tools/linux_check.py", "linux_check.py"), ("tools/linux_check.py --jobs 6", "linux_check.py"),
@@ -1334,7 +1335,7 @@ class Heavy(unittest.TestCase):
         "cd tests/x && python3 -m unittest pkg.module.Class.test_a", "timeout 60 python3 -m unittest pkg.module.Class.test_a",
         "pytest tests/x/test_y.py::test_x", "pytest tests/x/test_y.py::Class::test_x", "python3 -m pytest tests/x/test_y.py::test_x -q", "pytest -k expr", "pytest tests -k expr",
         "pytest -k 'a and b' tests/x", "pytest -xk expr", "pytest -kexpr", "python3 -m pytest -k expr", "uv run pytest tests/x/test_y.py::test_x", "py.test -k expr",
-        "python3 tests/x/test_y.py", "python3 tests/x/test_y.py Class.test_m", "python3 -I tests/status-page/test_feed.py",
+        "python3 tests/x/test_y.py", "python3 tests/x/test_y.py Class.test_m", "python3 -I tests/zzz-sample/test_feed.py",
         "python3 tests/agent-browser/test_login_unit.py", "python3 tests/leak-guard/test_gh_policy.py", "python3 tests/leak-guard/test_gh_rewrite.py",   # the forms docs/kgate.md and docs/gh-wrapper.md give
         "python3 tests/mise/test_install_rust.py -v", "python3 dot_local/share/agent-alert/tests/test_core.py", "PYTHONDONTWRITEBYTECODE=1 python3 dot_local/share/agent-alert/tests/test_doorbell.py", "python3 -I tests/agent-kill-guard/test_bash_rules.py",
         "python3 -m json.tool x.json", "python3 -m venv .venv", "python3 -m pip install pytest", "pip install pytest", "python3 -m py_compile x.py", "python3 -m http.server",
@@ -1463,6 +1464,11 @@ class HeavyOutsideThePod(unittest.TestCase):
         for text in ("run-and-wake -- npm test", "heavy-gate -- npm test", "heavy-gate --wait 7200 -- npm test", "heavy-gate npm test", "heavy-gate -- true; npm test", "timeout 900 npm test"):
             with self.subTest(still_local=text):
                 self.assertEqual(self.outside(text)[0], "heavy")
+        rule, message, matched = self.outside("heavy-gate --wait 7200 -- /tmp/p5-all.sh")
+        self.assertEqual((rule, matched), ("heavy", "heavy-gate"))
+        self.assertIn("run-and-wake -- kgate -- /tmp/p5-all.sh", message)
+        self.assertIsNone(self.outside("heavy-gate priorities"))
+        self.assertIsNone(self.outside("kgate -- heavy-gate --wait 7200 -- /tmp/p5-all.sh"))
         for text in Heavy.ALLOWED:
             with self.subTest(light=text):
                 self.assertIsNone(self.outside(text))

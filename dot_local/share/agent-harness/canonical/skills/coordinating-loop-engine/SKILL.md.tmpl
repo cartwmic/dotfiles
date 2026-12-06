@@ -1,6 +1,0 @@
-{{- /* Personal (agent kit enabled): the kit's text. Otherwise the Rust Loop Engine text, byte for byte. The raw texts are in .chezmoitemplates/skill-texts, so nothing here is read as a template. */ -}}
-{{- if (includeTemplate "agent_kit_config" . | fromJson).enabled -}}
-{{ include ".chezmoitemplates/skill-texts/coordinating-loop-engine/SKILL.kit.md" -}}
-{{- else -}}
-{{ include ".chezmoitemplates/skill-texts/coordinating-loop-engine/SKILL.rust.md" -}}
-{{- end -}}

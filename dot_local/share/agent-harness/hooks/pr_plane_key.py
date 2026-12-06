@@ -46,7 +46,7 @@ LOOP_ENGINE_SKILLS = "dot_local/share/agent-harness/canonical/skills/"
 PIN_KINDS = (
     {"kind": "agent-kit-pin", "repo": "cartwmic/dotfiles", "title": re.compile(r"chore\(agent-kit\): pin @cartwmic/agent-kit \d+\.\d+\.\d+"), "branch": re.compile(r"agent-kit-v\d.*"),
      "files": lambda p: p in KIT_PIN_FILES},
-    {"kind": "loop-engine-pin", "repo": "cartwmic/dotfiles", "title": re.compile(r"feat\(loop-engine\): import v\d[\w.-]* skills; bump pins to \d[\w.-]*"),
+    {"kind": "loop-engine-pin", "repo": "cartwmic/dotfiles", "title": re.compile(r"feat\(loop-engine\): (?:import v\d[\w.-]* skills; )?bump pins to \d[\w.-]*"),
      "branch": re.compile(r"loop-engine-v\d.*"), "files": lambda p: p == "dot_config/mise/config.toml" or p.startswith(LOOP_ENGINE_SKILLS) or p in KIT_PIN_FILES},
     {"kind": "agent-kit-release-prep", "repo": "cartwmic/agent-kit", "title": re.compile(r"release: v\d+\.\d+\.\d+"), "branch": None,
      "files": lambda p: p in ("package.json", "package-lock.json")},

@@ -16,6 +16,7 @@
    ]
   },
   "bot_verbs": [
+   "discord history",
    "download status",
    "jellyfin search",
    "queue",
@@ -162,6 +163,8 @@
   "bot_verbs": [
    "arr preferences",
    "board add",
+   "discord history",
+   "discord post",
    "download cancel",
    "download status",
    "files get",
