@@ -724,10 +724,10 @@ function _wrappedExecFile(bin, args, opts, cb) {
       return _asyncReply(cb, () => runPlaneInproc(''));
     }
     if (bin === process.execPath && Array.isArray(args) && args[0] === '--experimental-strip-types') {
-      const scriptIdx = args.findIndex((a) => typeof a === 'string' && path.dirname(a) === leadsDir);
+      const scriptIdx = args.findIndex((a) => typeof a === 'string' && path.dirname(a) === checksDir);
       if (scriptIdx !== -1) {
         const script = path.basename(args[scriptIdx]);
-        if (script === 'burn-check-main.ts' || script === 'lead-upgrade-main.ts') {
+        if (script === 'burn-check.ts') {
           if (!_inprocState.precheck) { _inprocState.precheck = true; return _realChildProcess.execFile(bin, args, opts, cb); }
           let inp = '';
           let ended = false;
@@ -736,6 +736,7 @@ function _wrappedExecFile(bin, args, opts, cb) {
             ended = true;
             setImmediate(() => {
               fs.writeFileSync(checkIn(script), inp);
+              fs.writeFileSync(checkIn(script) + '.path', String((opts && opts.env ? opts.env : process.env).PATH));   // what the real child would have as PATH
               fs.appendFileSync(checkLog, script + ' ' + args.slice(scriptIdx + 1).join(' ') + ' cwd=' + (opts && opts.cwd ? opts.cwd : process.cwd()) + '\n');
               const mode = fs.readFileSync(checkMode(script), 'utf8');
               if (mode.startsWith('exit:')) {
