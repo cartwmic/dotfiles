@@ -69,7 +69,7 @@ ALLOWLIST = {
     "dot_claude/modify_settings.json.tmpl": "installs the coordinator's T3 hook and lead turn-end hook for the work profile and the agent host pod; the personal desktop removes them (coordinator_hook_off, HookInstallers below)",
     "dot_cursor/modify_hooks.json.tmpl": "installs the coordinator's Cursor T3 hook for the work profile and the agent host pod; the personal desktop removes it (coordinator_hook_off, HookInstallers below)",
     "dot_t3/private_userdata/modify_settings.json.tmpl": "T3 seat settings name the coordinator's pane-bin",
-    "dot_t3/workflows/stewards.ts": "steward prompts name the token-efficiency workspace",
+    "dot_t3/workflows/stewards.ts": "OPEN DECISION for the owner: coordinatorDir() runs burn-check-main.ts and lead-upgrade-main.ts from ~/git/coordinator (STEWARD_COORDINATOR_DIR moves it; two of the three prechecks are not optional, so a missing checkout fails those stewards), and the weekly audit prompt names ~/.local/share/coordinator-workspace",
     "dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl": "a coordinator extension",
     "dot_pi/private_agent/extensions/coordinator-helper-gate/index.test.ts": "a coordinator extension",
     "dot_pi/private_agent/extensions/coordinator-helper-gate/README.md": "a coordinator extension",
