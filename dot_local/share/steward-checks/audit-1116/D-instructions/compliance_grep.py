@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Compliance signals per seat: hindsight use, release/bump scripts, hook refusals, reviewer-brief reads by any tool.
-    nice -n 10 python3 compliance_grep.py --start ISO_START [--out DIR]   (--out defaults to $AUDIT_OUT/instructions)
-Counts tool_use blocks (deduped by tool_use id) in assistant messages inside the window, and refusal strings in tool results.
+    nice -n 10 python3 compliance_grep.py --start ISO_START [--end ISO_END] [--out DIR]   (--out defaults to $AUDIT_OUT/instructions)
+Counts tool_use blocks (deduped by tool_use id) in assistant messages inside the window (--start up to --end, when given), and refusal strings in tool results.
 Seat comes from <out>/sessions.jsonl (path -> seat_label). Output: <out>/compliance.json"""
 import argparse, datetime as dt, json, os, re
 from collections import Counter, defaultdict
-ap = argparse.ArgumentParser(); ap.add_argument("--start", required=True); ap.add_argument("--out", default=os.path.join(os.environ.get("AUDIT_OUT") or os.path.join(os.path.expanduser("~"), ".local", "state", "steward-checks", "audit-1116"), "instructions")); a = ap.parse_args()
+ap = argparse.ArgumentParser(); ap.add_argument("--start", required=True); ap.add_argument("--end", default=""); ap.add_argument("--out", default=os.path.join(os.environ.get("AUDIT_OUT") or os.path.join(os.path.expanduser("~"), ".local", "state", "steward-checks", "audit-1116"), "instructions")); a = ap.parse_args()
 start = dt.datetime.fromisoformat(a.start.replace("Z", "+00:00")); ss = start.strftime("%Y-%m-%dT%H:%M:%S")
+es = dt.datetime.fromisoformat(a.end.replace("Z", "+00:00")).strftime("%Y-%m-%dT%H:%M:%S") if a.end else ""   # no --end: open-ended
 P = os.path.expanduser("~/.claude/projects")
 seat = {}
 for l in open(os.path.join(a.out, "sessions.jsonl")):
@@ -32,7 +33,7 @@ for dp, dn, fn in os.walk(P):
                 if '"tool_use"' not in line: continue
                 try: r = json.loads(line)
                 except ValueError: continue
-                if (r.get("timestamp") or "")[:19] < ss: continue
+                if (r.get("timestamp") or "")[:19] < ss or (es and (r.get("timestamp") or "")[:19] >= es): continue
                 for b in (r.get("message") or {}).get("content") or []:
                     if not isinstance(b, dict) or b.get("type") != "tool_use" or b.get("id") in seen: continue
                     seen.add(b.get("id")); nm = b.get("name") or ""; inp = b.get("input") or {}

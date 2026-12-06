@@ -186,5 +186,67 @@ class AuditChain(unittest.TestCase):
             self.assertIsNone(private.search(path.read_text()), "%s names the coordinator" % path.name)
 
 
+class CompleteWindowDefault(unittest.TestCase):
+    """AUDIT_COMPLETE_FROM unset: the "complete" window is the --start..--end window, so a transcript from before --start must not leak into it."""
+
+    def test_spend_map_complete_tables_ignore_requests_before_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, out = Path(tmp) / "home", Path(tmp) / "out"
+            make_home(home)
+            old = [
+                {"type": "user", "uuid": "o1", "timestamp": "2026-11-20T10:00:00.000Z", "sessionId": "sess-old", "cwd": "/work/example", "entrypoint": "cli",
+                 "turnOrigin": "human", "message": {"role": "user", "content": "Seat: builder\nAn older job."}},
+                assistant("o2", "msg_old", "2026-11-20T10:00:05.000Z", "claude-sonnet-5-5", usage(100, 70000, 0, 300), [{"type": "text", "text": "old"}]),
+            ]
+            (home / ".claude" / "projects" / "-work-example" / "sess-old.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in old))
+            env = dict(os.environ, HOME=str(home), AUDIT_OUT=str(out), AUDIT_OWNER_NAME=OWNER, PYTHONDONTWRITEBYTECODE="1")
+            for k in ("AUDIT_COMPLETE_FROM", "XDG_STATE_HOME"):
+                env.pop(k, None)
+            p = subprocess.run([sys.executable, "-I", str(AUDIT / "A-spend-map/spend_map.py"), "--start", START, "--end", END], env=env, cwd=tmp, capture_output=True, text=True, timeout=300)
+            self.assertEqual(p.returncode, 0, p.stdout[-1500:] + p.stderr[-1500:])
+            summary = json.loads((out / "spend-map" / "summary.json").read_text())
+            rows = lambda q: summary[q]["rows"]
+            self.assertEqual(rows("q03a"), rows("q03b"), "the complete window leaked requests from before --start")
+            self.assertEqual(sum(r[1] for r in rows("q26")), 1, "q26 counted the older transcript as a unit")
+            self.assertNotIn("70000", json.dumps(summary["q03b"]))
+
+    def test_time_map_complete_window_ignores_runs_requested_before_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, out = Path(tmp) / "home", Path(tmp) / "out"
+            make_home(home)
+            con = sqlite3.connect(home / ".t3" / "userdata" / "statev2.sqlite")
+            con.execute("insert into orchestration_v2_projection_threads values ('t1','Example','2026-11-30T20:00:00.000Z',null,null,'p1','{}')")
+            # requested the day before --start, failed inside the window: in the full window, not in the complete one
+            con.execute("insert into orchestration_v2_projection_runs values ('r1','t1','failed','2026-11-30T23:00:00.000Z','2026-12-01T01:00:00.000Z','p1','{}')")
+            con.commit()
+            con.close()
+            env = dict(os.environ, HOME=str(home), AUDIT_OUT=str(out), AUDIT_OWNER_NAME=OWNER, PYTHONDONTWRITEBYTECODE="1")
+            for k in ("AUDIT_COMPLETE_FROM", "XDG_STATE_HOME"):
+                env.pop(k, None)
+            p = subprocess.run([sys.executable, "-I", str(AUDIT / "C-time/time_map.py"), "--start", START, "--end", END], env=env, cwd=tmp, capture_output=True, text=True, timeout=300)
+            self.assertEqual(p.returncode, 0, p.stdout[-1500:] + p.stderr[-1500:])
+            self.assertIn("complete window: 0 failed of 0 requested", (out / "time-map" / "time_map_report.txt").read_text())
+
+    def test_compliance_grep_stops_at_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, out = Path(tmp) / "home", Path(tmp) / "out"
+            make_home(home)
+            use = assistant("h1", "msg_h", "2026-12-05T10:00:00.000Z", "claude-sonnet-5-5", usage(1, 0, 0, 1),
+                            [{"type": "tool_use", "id": "toolu_h", "name": "mcp__hindsight__recall", "input": {}}])
+            with open(home / ".claude" / "projects" / "-work-example" / "sess-a.jsonl", "a") as f:
+                f.write(json.dumps(use, separators=(",", ":")) + "\n")
+            (out / "instructions").mkdir(parents=True)
+            (out / "instructions" / "sessions.jsonl").write_text(json.dumps({"path": "-work-example/sess-a.jsonl", "is_sub": False, "seat_label": "builder"}) + "\n")
+            env = dict(os.environ, HOME=str(home), AUDIT_OUT=str(out), PYTHONDONTWRITEBYTECODE="1")
+
+            def run(*args):
+                p = subprocess.run([sys.executable, "-I", str(AUDIT / "D-instructions/compliance_grep.py"), "--start", START, *args], env=env, cwd=tmp, capture_output=True, text=True, timeout=300)
+                self.assertEqual(p.returncode, 0, p.stdout[-1500:] + p.stderr[-1500:])
+                return json.loads((out / "instructions" / "compliance.json").read_text())
+            self.assertEqual(run("--end", "2026-12-04T00:00:00Z"), {})  # the call is after --end
+            self.assertEqual(run("--end", "2026-12-08T00:00:00Z"), {"builder": {"hindsight:recall": 1}})
+            self.assertEqual(run(), {"builder": {"hindsight:recall": 1}})  # no --end: open-ended
+
+
 if __name__ == "__main__":
     unittest.main()

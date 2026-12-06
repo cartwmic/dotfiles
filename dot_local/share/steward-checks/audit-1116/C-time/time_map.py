@@ -107,7 +107,7 @@ def analyze(args, snap, tr, prs, scan):
     out = args.out
     S = ts(iso(args.start))
     E = ts(iso(args.end))
-    C = ts(COMPLETE_FROM)
+    C = max(S, ts(COMPLETE_FROM))
     res = {}
     lines = []   # printed report
 
@@ -695,7 +695,7 @@ def errors(snap, runs, by_thread, tseat, S, E, C, P, out, q, res):
     threads = snap["threads"]
     failed = [r for r in runs if r["status"] == "failed" and S <= r["rq"] < E]
     fc = [r for r in failed if r["rq"] >= C]
-    P("complete window (>=11-12): %d failed of %d requested" % (len(fc), sum(1 for r in runs if C <= r["rq"] < E)))
+    P("complete window: %d failed of %d requested" % (len(fc), sum(1 for r in runs if C <= r["rq"] < E)))
     cls = collections.Counter()
     ex = {}
     for r in failed:

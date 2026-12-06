@@ -31,7 +31,7 @@ Two optional name settings keep a private name out of the scripts: `AUDIT_OWNER_
 4. `D-instructions/instruction_load.py --start S --end E`, then, from the folder it wrote:
    - `D-instructions/session_start_cost.py`
    - `D-instructions/fixed_cost_from_requests.py` (reads `requests.jsonl.gz` from step 1)
-   - `D-instructions/compliance_grep.py --start S`
+   - `D-instructions/compliance_grep.py --start S --end E`
 
 `session_start_cost.py` and `fixed_cost_from_requests.py` take their window from `summary.json` in the D folder unless `--start`/`--end` are given.
 

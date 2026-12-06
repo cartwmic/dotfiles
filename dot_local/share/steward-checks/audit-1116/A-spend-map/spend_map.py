@@ -47,7 +47,8 @@ PT = ZoneInfo("America/Los_Angeles")
 
 # ------------------------------------------------------------------ fixed windows and change times
 BASE_START, BASE_END = "2026-11-11T18:07:51", "2026-11-13T01:14:00"   # published baseline window (analyze.py output)
-COMPLETE_START = "2026-11-12T00:00:00"                                  # start of the "complete" window (older transcripts are only partly on this machine)
+CHANGES_FROM = "2026-11-12T00:00:00"                                    # the before/after change tables (q17) compare units from here
+COMPLETE_FROM = (os.environ.get("AUDIT_COMPLETE_FROM") or "0000-01-01T00:00:00")[:19]   # the "complete" window starts at max(--start, this); unset, it is the whole window
 BASELINE_PUBLISHED = dict(requests=34503, cache_read=6.52e9, cache_write=132.45e6, output=26.10e6, files=784)
 # live times (UTC) of the changes the before/after tables compare
 CHANGES = [
@@ -752,8 +753,9 @@ def out_tables(db, rows, ustat, a, start_s, end_s, st, pi_other, cdx, cdx_files,
     O = Out(db, a.out, st)
     S, E = start_s, end_s
     pred = lambda lo, hi=E: "(substr(ts,1,19) >= '%s' and substr(ts,1,19) <= '%s')" % (lo, hi)
-    W = {"7d": pred(S), "complete": pred(COMPLETE_START), "baseline-rerun": pred(BASE_START, BASE_END)}
-    WN = {"7d": "%s..%s (7 days, Mac-era partial before 11-12)" % (S, E), "complete": "%s..%s (complete window)" % (COMPLETE_START, E),
+    CS = max(S, COMPLETE_FROM)
+    W = {"7d": pred(S), "complete": pred(CS), "baseline-rerun": pred(BASE_START, BASE_END)}
+    WN = {"7d": "%s..%s (window)" % (S, E), "complete": "%s..%s (complete window)" % (CS, E),
           "baseline-rerun": "%s..%s (published baseline window, rerun)" % (BASE_START, BASE_END)}
     COSTSHARE = "round(100.0*sum(cost)/(select sum(cost) from req where %s),1)"
     H_AGG = ["req", "fresh in", "cache write 5m", "cache write 1h", "cache read", "output", "avg ctx", "cost", "share"]
@@ -902,7 +904,7 @@ def out_tables(db, rows, ustat, a, start_s, end_s, st, pi_other, cdx, cdx_files,
     for name, t in CHANGES:
         seats = ("coordinator",) if any(k in name for k in ("#530", "#567", "#581", "#728")) else ("coordinator", "lead", "builder", "planner", "reviewer")
         for sb in seats:
-            for lab, cond in (("before", "unit_start >= '%s' and unit_start < '%s'" % (COMPLETE_START, t)), ("after", "unit_start >= '%s'" % t)):
+            for lab, cond in (("before", "unit_start >= '%s' and unit_start < '%s'" % (CHANGES_FROM, t)), ("after", "unit_start >= '%s'" % t)):
                 rws = db.execute("select first_ctx, min_ctx, n, max_ctx from units where harness='claude' and seat=? and %s and substr(unit,1,4) != 'sub:'" % cond, (sb,)).fetchall()
                 if not rws:
                     chg_rows.append([name, t, sb, lab, 0, None, None, None, None])
@@ -948,7 +950,7 @@ def out_tables(db, rows, ustat, a, start_s, end_s, st, pi_other, cdx, cdx_files,
         "select seat, count(*), round(avg(ctx)), round(sum(cost),2), round(100.0*sum(cost)/(select sum(cost) from req r2 where r2.seat=req.seat and %s),1), round(avg(cw5m+cw1h)) from req where seq_first=1 and %s and substr(unit_start,1,19)=substr(ts,1,19) group by seat order by 4 desc" % (W["complete"], W["complete"]),
         ["seat", "units", "avg first ctx", "first-request cost", "% of seat cost", "avg cache write on first req"], WN["complete"], money=("first-request cost",), pct=("% of seat cost",))
     O.q("q26", "Units per seat and requests per unit (complete window; a unit = one transcript file)",
-        "select seat, count(*), sum(n), round(avg(n),1), round(sum(cost),2), round(sum(cost)/count(*),2) from units where unit_start >= '%s' group by seat order by 5 desc" % COMPLETE_START,
+        "select seat, count(*), sum(n), round(avg(n),1), round(sum(cost),2), round(sum(cost)/count(*),2) from units where unit_start >= '%s' group by seat order by 5 desc" % CS,
         ["seat", "units started", "requests", "avg req / unit", "cost", "cost / unit"], WN["complete"], money=("cost",))
     O.q("q12d", "Baseline window: share of requests and cost at ctx > 300K (same query as q12c)",
         "select 'baseline', round(sum(case when ctx>300000 then 1 end)*100.0/count(*),1), round(100.0*sum(case when ctx>300000 then cost end)/sum(cost),1), count(distinct case when ctx>300000 then unit end), count(distinct unit), round(sum(case when ctx>300000 then cost end)), round(sum(cost)) from req where %s" % W["baseline-rerun"],
