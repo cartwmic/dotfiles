@@ -21,19 +21,13 @@
   The advisor model is not set here except for the builder (below); the MCP servers and the compaction window are not set here: they belong to the T3 instance (modify_settings.json.tmpl) or to the
   launch arguments.
 */ -}}
-{{- $keeps := dict
-      "coordinator" (list "auditing-obligations" "correcting-repeated-mistakes" "deriving-readable-docs" "no-ai-slop" "omarchy" "running-a-design-trial" "using-shartifacts")
-      "lead" (list "auditing-obligations" "correcting-repeated-mistakes" "creating-formal-verification" "deriving-readable-docs" "hill-climb" "no-ai-slop" "omarchy" "research-method" "running-a-design-trial" "statechart" "using-shartifacts")
-      "builder" (list "correcting-repeated-mistakes" "creating-formal-verification" "deriving-readable-docs" "hill-climb" "no-ai-slop" "omarchy" "research-method" "statechart" "systematic-debugging")
-      "planner" (list "correcting-repeated-mistakes" "designing-the-smallest-version" "no-ai-slop" "research-method")
-      "reviewer" (list "correcting-repeated-mistakes" "designing-the-smallest-version" "review-plans" "reviewing-prs")
-      "computer" (list "correcting-repeated-mistakes" "using-computer" "using-browse")
-      "scout" (list "correcting-repeated-mistakes")
-      "homelab-chat" (list) -}}
-{{- /* The seats that drive PRs also keep the review-bot loop and reviewing-prs, which its last step runs (SkillRequiresTest). */ -}}
-{{- range $seat := list "lead" "builder" -}}{{- $_ := set $keeps $seat (concat (get $keeps $seat) (list "reviewing-prs" "triaging-automated-review")) -}}{{- end -}}
-{{- if not (hasKey $keeps .seat) -}}{{ fail (printf "fleet_seat: unknown seat %q" .seat) }}{{- end -}}
-{{- $keep := get $keeps .seat -}}
+{{- /* The per-seat policy is data: dot_local/share/agent-harness/seats/seats.json (contract: seats/CONTRACT.md; the reasons for the keep-lists are in the comment above). This template is the Claude Code adapter: it reads that file and keeps only the skeleton (hooks, env, the homelab allow list, the bundled-skill and skill-discovery rules). */ -}}
+{{- $policy := include "dot_local/share/agent-harness/seats/seats.json" | fromJson -}}
+{{- if not (hasKey $policy.seats .seat) -}}{{ fail (printf "fleet_seat: unknown seat %q" .seat) }}{{- end -}}
+{{- $def := get $policy.seats .seat -}}
+{{- if not (hasKey $def "claude") -}}{{ fail (printf "fleet_seat: seat %q has no Claude Code seat file" .seat) }}{{- end -}}
+{{- $claude := get $def "claude" -}}
+{{- $keep := $claude.skills_keep -}}
 {{- $off := dict -}}
 {{- $canonical := joinPath .ctx.chezmoi.sourceDir "dot_local/share/agent-harness/canonical/skills" -}}
 {{- /* a canonical skill is a directory whose SKILL.md is plain or a template (reviewing-prs) */ -}}
@@ -65,7 +59,7 @@
   its name is added here: tests/t3-hub test_every_bundled_skill_is_off_or_workflow_authoring runs the binary and fails naming it. */ -}}
 {{- $bundledOff := list "artifact-design" "artifact-diagramming" "claude-api" "code-review" "dataviz" "fewer-permission-prompts" "init" "keybindings-help" "loop" "plugin-authoring" "run" "security-review" "simplify" "update-config" -}}
 {{- /* Every seat but homelab-chat denies the Workflow tool (below), so none has a use for workflow-authoring: it goes in their off list. The homelab chat seat keeps the tool (its allow-list hook decides what runs), so it keeps the skill listed. */ -}}
-{{- $fourOff := ne .seat "homelab-chat" -}}
+{{- $fourOff := ne $def.capability "chat" -}}
 {{- if $fourOff -}}{{- $bundledOff = append $bundledOff "workflow-authoring" -}}{{- end -}}
 {{- range $name := $bundledOff -}}{{- if has $name $keep -}}{{ fail (printf "fleet_seat: seat %s keeps %q, which is also a Claude Code bundled skill turned off above; rename the kept skill or drop the name from $bundledOff" $.seat $name) }}{{- end -}}{{- $_ := set $off $name "off" -}}{{- end -}}
 {{- /* Every seat but homelab-chat: four tools nobody uses are denied, which takes them out of the tools array (4,898 tokens, measured in every request). ReportFindings (typed review findings for a host UI),
@@ -75,10 +69,10 @@
   The homelab chat seat is left alone: its tool list is held by its own hook. Probe and numbers: coordinator-workspace token-efficiency/build-1116/L5/PROBE.md. */ -}}
 {{- $deny := list "Artifact" -}}
 {{- if $fourOff -}}{{- $deny = concat $deny (list "ListAgents" "ReportFindings" "ScheduleWakeup" "Workflow") -}}{{- end -}}
-{{- /* Scout only: a read-only seat (wide reading and searching; it reports what it found and changes nothing). Besides the four tools above, the tools that write files or start or change work are denied: Edit, Write, NotebookEdit, the worktree tools, cron, messaging, the T3 MCP server (it launches and messages threads) and design sync. Bash stays, because searching runs through it (rg, find, git log, gh reads): the seat's instructions say it changes nothing. The reader helper is the model for this list (Read, Grep and Glob only). */ -}}
-{{- if eq .seat "scout" -}}{{- $deny = concat $deny (list "Edit" "Write" "NotebookEdit" "EnterWorktree" "ExitWorktree" "CronCreate" "CronDelete" "SendMessage" "TaskStop" "DesignSync" "mcp__t3-code") -}}{{- end -}}
-{{- /* Coordinator only: seven tools it did not call in a measured window are denied: the four above, which the coordinator shares with the worker seats, and three more here (decision #6154, narrowing #6147; the session start carried about 17K tokens of tool definitions, about 10.7K of them for tools it never called). Workflow (the coordinator hands work to leads; workflow-authoring goes off with it), AskUserQuestion (playbook rule 8c5b8ab2: the coordinator never uses the question tool, because it holds the pane and blocks every inbox event; every ask goes through the ledger), Edit and Write (it changes no file: builders do). Kept on purpose: Agent (the reader helper), Skill, Read (attachments and images), the T3 MCP tools request_secret, task_status and task_cancel (its seat text tracks and stops the delegates it starts with them, and T3 forbids stopping a delegate any other way), and the advisor. The t3-hook still allows the question tool on the coordinator's thread; this file is what takes it away. */ -}}
-{{- if eq .seat "coordinator" -}}{{- $deny = concat $deny (list "AskUserQuestion" "Edit" "Write") -}}{{- end -}}
+{{- /* Scout (seats.json claude.deny_extra): a read-only seat (wide reading and searching; it reports what it found and changes nothing). Besides the four tools above, the tools that write files or start or change work are denied: Edit, Write, NotebookEdit, the worktree tools, cron, messaging, the T3 MCP server (it launches and messages threads) and design sync. Bash stays, because searching runs through it (rg, find, git log, gh reads): the seat's instructions say it changes nothing. The reader helper is the model for this list (Read, Grep and Glob only). */ -}}
+{{- $deny = concat $deny $claude.deny_extra -}}
+{{- /* Coordinator (seats.json claude.deny_extra): seven tools it did not call in a measured window are denied: the four above, which the coordinator shares with the worker seats, and three more here (decision #6154, narrowing #6147; the session start carried about 17K tokens of tool definitions, about 10.7K of them for tools it never called). Workflow (the coordinator hands work to leads; workflow-authoring goes off with it), AskUserQuestion (playbook rule 8c5b8ab2: the coordinator never uses the question tool, because it holds the pane and blocks every inbox event; every ask goes through the ledger), Edit and Write (it changes no file: builders do). Kept on purpose: Agent (the reader helper), Skill, Read (attachments and images), the T3 MCP tools request_secret, task_status and task_cancel (its seat text tracks and stops the delegates it starts with them, and T3 forbids stopping a delegate any other way), and the advisor. The t3-hook still allows the question tool on the coordinator's thread; this file is what takes it away. */ -}}
+
 {{- $perms := dict "deny" $deny -}}
 {{- /* Homelab chat seat runs at approval-required (the bridge cannot drive full-access), so pre-allow the tool patterns its PreToolUse allowlist hook already permits; the hook still runs on every call and enforces exact verbs, quoting, and event-id rules. */ -}}
 {{- if eq .seat "homelab-chat" -}}
@@ -87,12 +81,12 @@
 {{-   $_ := set $perms "allow" (list (printf "Bash(HOMELAB_BOT_EVENT_ID=* python3 %s *)" $bot) (printf "Bash(python3 %s *)" $bot) (printf "Bash(HOMELAB_BOT_EVENT_ID=* python3 %s *)" $botTilde) (printf "Bash(python3 %s *)" $botTilde) "WebSearch" "WebFetch" "mcp__hindsight__*") -}}
 {{- end -}}
 {{- $seatFile := dict "permissions" $perms "syncClaudeAiSkills" false "disableBundledSkills" false "skillOverrides" $off -}}
-{{- /* Builder only: its advisor runs on Opus 5.5, not on the global advisorModel in ~/.claude/settings.json (Fable 5.2). A --settings file is read over the user settings, so the key here wins for this seat's sessions only (checked on the installed binary: the advisor tool in the request carried claude-opus-5-5, and the usage iterations list an advisor_message from claude-opus-5-5). Every other seat keeps the global advisor. */ -}}
-{{- if eq .seat "builder" -}}{{- $_ := set $seatFile "advisorModel" "claude-opus-5-5" -}}{{- end -}}
-{{- /* Scout only: the model and effort the seat is meant to run, as a default for a session started without a pick; a caller's pick still wins. */ -}}
-{{- if eq .seat "scout" -}}{{- $_ := set $seatFile "model" "claude-haiku-5-5" -}}{{- $_ := set $seatFile "modelSettings" (dict "claude-haiku-5-5" (dict "effortLevel" "xhigh")) -}}{{- end -}}
-{{- /* Builder, planner and reviewer only: ~/.claude/CLAUDE.md (with the hindsight memory guide) is not loaded; the same text without the guide comes from the worker folder (claudeMdExcludes only skips this one file). The T3 instance adds --add-dir and CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 (modify_settings.json.tmpl) and tests/t3-hub keeps the three halves together: an exclude without them would leave the seat with no user instructions at all. */ -}}
-{{- if has .seat (list "builder" "planner" "reviewer" "computer" "scout") -}}
+{{- /* Builder only (claude.advisor_model): its advisor runs on Opus 5.5, not on the global advisorModel in ~/.claude/settings.json (Fable 5.2). A --settings file is read over the user settings, so the key here wins for this seat's sessions only (checked on the installed binary: the advisor tool in the request carried claude-opus-5-5, and the usage iterations list an advisor_message from claude-opus-5-5). Every other seat keeps the global advisor. */ -}}
+{{- if hasKey $claude "advisor_model" -}}{{- $_ := set $seatFile "advisorModel" (get $policy.models $claude.advisor_model).model -}}{{- end -}}
+{{- /* Scout only (claude.seat_default_model): the model and effort the seat is meant to run, as a default for a session started without a pick; a caller's pick still wins. */ -}}
+{{- if hasKey $claude "seat_default_model" -}}{{- $m := get $policy.models $def.model -}}{{- $_ := set $seatFile "model" $m.model -}}{{- $_ := set $seatFile "modelSettings" (dict $m.model (dict "effortLevel" $m.option.value)) -}}{{- end -}}
+{{- /* The seats with claude.excludes_user_claude_md (builder, planner, reviewer, computer, scout): ~/.claude/CLAUDE.md (with the hindsight memory guide) is not loaded; the same text without the guide comes from the worker folder (claudeMdExcludes only skips this one file). The T3 instance adds --add-dir and CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 (modify_settings.json.tmpl) and tests/t3-hub keeps the three halves together: an exclude without them would leave the seat with no user instructions at all. */ -}}
+{{- if hasKey $claude "excludes_user_claude_md" -}}
 {{-   $_ := set $seatFile "claudeMdExcludes" (list (joinPath .ctx.chezmoi.homeDir ".claude" "CLAUDE.md")) -}}
 {{- end -}}
 {{- /* Every seat file tells its session which seat it is: COORDINATOR_SEAT=<seat> in `env`. Claude Code puts a settings `env` into the session's process environment, so a hook sees it from SessionStart on (checked: tests/t3-hub/test_seat_env_binary.py runs the installed binary). The coordinator repo's rules hook reads it instead of asking T3 for the thread's parent, which timed out for 62.6% of sessions (they were told "unknown"). The coordinator's own session gets the same name from `coordinator t3 setup`, which never takes `env` from this file; the line is here so every seat file names its seat. */ -}}

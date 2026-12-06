@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Protocol, Sequence
 
 from vouch import vouch_rules as d
-from vouch.vouch_rules import LowerRefused, Record, Usage, VouchError
+from vouch.vouch_rules import LowerRefused, Record, SelfVouch, Usage, VouchError
 
 
 @dataclass
@@ -125,8 +125,9 @@ def lower_file(ports: Ports, path: str, level: str, by: str, reason: str) -> Rec
 
 def run_check(ports: Ports, path: str, check: str, by: str, argv: Sequence[str], how: str) -> Ran:
     """Run `argv` with `{file}` in any argument replaced by `path`, and record the result as the check `check` for exactly this file's
-    bytes: a clean exit is a pass, anything else a fail. The file must be recorded, or nothing runs. A file that changes while the command
-    runs is refused: the result would not be for the bytes that were recorded."""
+    bytes: a clean exit is a pass, anything else a fail. The file must be recorded, or nothing runs. Whoever recorded these bytes (any content
+    record's `by`, compared trimmed and lower-cased) cannot run a check for them: SelfVouch, and nothing runs or is appended. A file that
+    changes while the command runs is refused: the result would not be for the bytes that were recorded."""
     if check.strip() == "":
         raise Usage("name the check (CHECK)")
     if by.strip() == "":
@@ -138,6 +139,8 @@ def run_check(ports: Ports, path: str, check: str, by: str, argv: Sequence[str],
     files = d.contents(ports.store.records())
     if not any(r.get("fp") == fp for r in files):
         return Ran(ran=False, bytes_changed=any(r.get("name") == d.name_of(path) for r in files))
+    if d.same_person(by) in d.writers(files, fp):
+        raise SelfVouch(f"{path}: {by.strip()} wrote this file and cannot vouch for it", fp)
     result = ports.runner.run([word.replace(d.FILE_WORD, path) for word in argv])
     if d.fingerprint(ports.files.read(path)) != fp:
         raise VouchError(f"{path} changed while the command ran, so no result was recorded")
@@ -161,11 +164,12 @@ def _failed_of(records: Sequence[Record], fp: str, checks: Sequence[str]) -> Lis
 
 
 def verify_file(ports: Ports, path: str) -> Verdict:
-    """Has this exact text been checked at the level recorded for it? The recorded level governs; the caller names none. A level that needs
-    no check is a pass only when it was reached by lowering. A lowered file is not a pass while any check ran and found faults."""
+    """Has this exact text been checked at the level recorded for it? The recorded level governs; the caller names none. A check made by
+    a writer of these bytes does not count. A level that needs no check is a pass only when it was reached by lowering. A lowered file is not a pass while any check ran and found faults."""
     fp = d.fingerprint(ports.files.read(path))
-    records = ports.store.records()
-    files = d.contents(records)
+    stored = ports.store.records()
+    files = d.contents(stored)
+    records = d.independent_checks(stored, fp)
     if any(r.get("fp") == fp for r in files):
         level = d.level_of(records, fp)
         if level is None:

@@ -1521,7 +1521,7 @@ class SeatFilesRefreshTest(unittest.TestCase):
             # canonical skills (their SKILL.md only: the template reads each skill's name and the link script each SKILL.md, so a skill's other files, and the
             # skills past these, only cost copying, rendering and link passes in every apply). A skill no seat keeps, skills some seats keep, and one a
             # template renders are all here.
-            for rel in (".chezmoidata.toml", ".chezmoiignore", ".chezmoitemplates",
+            for rel in (".chezmoidata.toml", ".chezmoiignore", ".chezmoitemplates", "dot_local/share/agent-harness/seats/seats.json",  # seats.json: the seat files' data (fleet_seat includes it)
                         "dot_local/user_scripts/executable_apply_harness_config.sh", "dot_local/user_scripts/executable_refresh_seat_files.sh",
                         "run_after_21_link_skills_and_refresh_seat_files.sh"):
                 dest = src / rel
@@ -1627,25 +1627,30 @@ class FleetFilesTest(unittest.TestCase):
         # skillOverrides is by name: a kept personal skill called "loop" or "run" would be switched off with the bundled one
         for seat, keep in KEEP.items():
             self.assertEqual(sorted(keep & BUNDLED_OFF), [], seat)
-        # and the template refuses to render a seat that keeps one: render a copy of fleet_seat whose planner keep-list adds "loop"
+        # and the template refuses to render a seat that keeps one: render a copy of fleet_seat whose data (seats.json, which the template includes) gives the planner "loop"
         text = (REPO / ".chezmoitemplates/fleet_seat").read_text()
-        old = '"planner" (list "correcting-repeated-mistakes"'
-        self.assertIn(old, text)
-        clashing = text.replace(old, old + ' "loop"')
+        include = 'include "dot_local/share/agent-harness/seats/seats.json"'
+        self.assertIn(include, text)
+        policy = json.loads((REPO / "dot_local/share/agent-harness/seats/seats.json").read_text())
+
+        def with_keep(**extra):
+            """A copy of fleet_seat that reads the data with `extra` ({seat: [skills]}) added to the seats' keep-lists, as a template definition."""
+            data = copy.deepcopy(policy)
+            for seat, skills in extra.items():
+                data["seats"][seat]["claude"]["skills_keep"] += skills
+            return '{{ define "fleet_seat_clash" }}' + text.replace(include, "`" + json.dumps(data) + "`") + "{{ end }}"
+
         env = fleet_env("personal")
         try:
             call = '{{ template "fleet_seat_clash" (dict "seat" "%s" "ctx" .) }}'
-            define = '{{ define "fleet_seat_clash" }}' + clashing + "{{ end }}"
+            define = with_keep(planner=["loop"])
             with self.assertRaises(AssertionError) as raised:
                 env.chezmoi("execute-template", stdin=define + call % "planner")
             self.assertIn('seat planner keeps "loop"', str(raised.exception))
             # the same copy renders for a seat that does not keep "loop": the failure is the clash, not the copy
             self.assertEqual(set(json.loads(env.chezmoi("execute-template", stdin=define + call % "reviewer"))["skillOverrides"]) >= BUNDLED_OFF, True)
             # workflow-authoring is off for every seat that denies the Workflow tool, so the refusal covers the planner and the lead (and not the homelab chat seat, which keeps the tool and the skill listed)
-            wf = text.replace('"planner" (list "correcting-repeated-mistakes"', '"planner" (list "workflow-authoring" "correcting-repeated-mistakes"').replace(
-                '"lead" (list "auditing-obligations"', '"lead" (list "workflow-authoring" "auditing-obligations"').replace(
-                '"homelab-chat" (list)', '"homelab-chat" (list "workflow-authoring")')
-            wfdef = '{{ define "fleet_seat_clash" }}' + wf + "{{ end }}"
+            wfdef = with_keep(**{"planner": ["workflow-authoring"], "lead": ["workflow-authoring"], "homelab-chat": ["workflow-authoring"]})
             for seat in ("planner", "lead"):
                 with self.assertRaises(AssertionError) as raised:
                     env.chezmoi("execute-template", stdin=wfdef + call % seat)

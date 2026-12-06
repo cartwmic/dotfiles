@@ -855,7 +855,8 @@ for (const name of JSON.parse(process.argv[7])) {
 }
 
 // `hosts:` on an entry: it runs only on a listed host (case ignored); without `hosts:` it runs anywhere; a damaged list is never "everywhere"
-const entry = (lines) => `version: 1\nschedules:\n  other:\n    enabled: true\n    hosts: [elsewhere]\n  mine:\n${lines.map((l) => `    ${l}`).join('\n')}\n  after:\n    enabled: true\n`;
+const APPROVED = ['approved_by: michael', 'approved_at: "2026-12-02"']; // an entry runs only when it also says who approved it and when
+const entry = (lines) => `version: 1\nschedules:\n  other:\n    enabled: true\n    hosts: [elsewhere]\n${APPROVED.map((l) => `    ${l}`).join('\n')}\n  mine:\n${[...lines, ...APPROVED].map((l) => `    ${l}`).join('\n')}\n  after:\n    enabled: true\n${APPROVED.map((l) => `    ${l}`).join('\n')}\n`;
 const on = (lines, host) => stewardsMod.isScheduleEnabledInText(entry(lines), 'mine', host);
 same(on(['enabled: true'], 'any-host'), true, 'no hosts: runs on any host');
 same(on(['enabled: true'], undefined), true, 'no hosts: needs no hostname');
@@ -876,6 +877,26 @@ for (const bad of ['hosts: []', 'hosts:', 'hosts: omarchy', 'hosts: {omarchy: 1}
 }
 same(stewardsMod.isScheduleEnabledInText(entry(['enabled: true']), 'other', 'omarchy'), false, 'the neighbour entry list is its own');
 same(stewardsMod.isScheduleEnabledInText(entry(['enabled: true']), 'after', 'omarchy'), true, 'the entry after one with hosts: is unaffected');
+
+// One table of approval cases (tests/support/schedule_approval_cases.json), run by every reader of the file: this one, plane_sync_gate and qmd_refresh_check each run every row.
+const caseTable = JSON.parse(fs.readFileSync(path.resolve(path.dirname(approvalsPath), '../../tests/support/schedule_approval_cases.json'), 'utf8')).cases;
+if (caseTable.length < 30) fail(`the approval case table shrank to ${caseTable.length} rows`);
+for (const c of caseTable) {
+  const text = c.yaml.join('\n') + '\n';
+  same(stewardsMod.scheduleApproval(text, c.name, c.host), { ok: c.ok, reason: c.reason }, `approval case ${c.id}`);
+  same(stewardsMod.isScheduleEnabledInText(text, c.name, c.host), c.ok, `isScheduleEnabledInText case ${c.id}`);
+}
+// the reasons come in a fixed order: not-found, disabled, host-mismatch, approval-incomplete
+same(stewardsMod.scheduleApproval(entry(['enabled: true', 'hosts: [omarchy]']), 'mine', undefined).reason, 'host-mismatch', 'hosts: with no hostname is a host mismatch, not an incomplete approval');
+// the HEALTHY reply rule: the bare token, in any case, with at most one wrapper and one closing . or !; extra words are a report
+for (const reply of ['HEALTHY', 'healthy', 'HEALTHY.', 'HEALTHY!', 'NONE', 'none', '**HEALTHY**', '`HEALTHY`', '__NONE__', '*healthy*', '**HEALTHY.**', '`HEALTHY`.', '  HEALTHY\n', '']) {
+  same(stewardsMod.isHealthyReply(reply), true, `a healthy reply: ${JSON.stringify(reply)}`);
+}
+for (const reply of ['HEALTHY but X', 'HEALTHY\nbut X', 'HEALTHY \u2014 nothing to report', 'NOT HEALTHY', 'UNHEALTHY', 'HEALTHY-ish', 'HEALTHY..', '**HEALTHY', 'HEALTHYX', 'NONE of the above', 'pod x is down']) {
+  same(stewardsMod.isHealthyReply(reply), false, `a flagged reply: ${JSON.stringify(reply)}`);
+}
+same(['HEALTHY but X', 'HEALTHY-ish', 'NONE of the above', '**HEALTHY**'].map(stewardsMod.startsWithAllClear), [true, true, true, true], 'replies that begin with the all-clear word');
+same(['NOT HEALTHY', 'UNHEALTHY', 'pod x is down'].map(stewardsMod.startsWithAllClear), [false, false, false], 'replies that do not');
 // the repo's own approvals file pins every entry: no entry leaves out `hosts:`; each steward and the link renewal runs on the pod only (never on both machines); the systemd timers stay on omarchy; the watchdog is on both
 const shippedNames = [...approvalsRaw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);
 const shippedHosts = approvalsRaw.match(/^    hosts: \[[^\]]+\]\s*$/gm) || [];
@@ -885,6 +906,8 @@ for (const entryName of shippedNames) {
   for (const host of ['omarchy', 'agent-host']) {
     same(stewardsMod.isScheduleEnabledInText(approvalsRaw, entryName, host), want.includes(host), `${entryName} on ${host}`);
   }
+  // every shipped entry names who approved it and when: none is refused as incomplete on the host it runs on
+  same(stewardsMod.scheduleApproval(approvalsRaw, entryName, want[0]), { ok: true, reason: 'ok' }, `${entryName} is fully approved`);
 }
 
 // 3. A steward body runs under the strict mock
@@ -2205,11 +2228,91 @@ fs.writeFileSync(threadsFile, '{not json');
 const healed = (await runAsync('steward-board-grooming', {}));
 if (healed.calls[0].opts.thread !== undefined || !saved()['steward-board-grooming']) fail('a damaged steward-threads.json must lead to a new thread and a rewritten file');
 
+// a damaged thread file is set aside, not dropped: one copy named by the hash of its bytes, the new thread saved to a clean file
+const threadsDir = path.dirname(threadsFile);
+const asideFiles = () => fs.readdirSync(threadsDir).filter((f) => f.startsWith('steward-threads.json.corrupt-')).sort();
+const clearAside = () => { for (const f of asideFiles()) fs.rmSync(path.join(threadsDir, f)); fs.rmSync(threadsFile, { force: true }); };
+const corruptRows = () => logRows().filter((r) => r.workflow === 'stewards' && r.outcome === 'threads-file-corrupt');
+const asideName = (bytes) => `steward-threads.json.corrupt-${sha256(bytes).slice(0, 12)}`;
+same(asideFiles(), [asideName('{not json')], 'the damaged file was set aside under the hash of its bytes');
+same(fs.readFileSync(path.join(threadsDir, asideName('{not json')), 'utf8'), '{not json', 'the set-aside copy holds the original bytes');
+if (corruptRows().length < 1) fail('a damaged steward-threads.json was not logged');
+for (const [label, bytes] of [['invalid JSON', '{oops'], ['an array', '["a"]'], ['a number', '42'], ['a string', '"x"'], ['null', 'null']]) {
+  clearAside();
+  fs.writeFileSync(threadsFile, bytes);
+  const rowsBefore = corruptRows().length;
+  const r = await runAsync('steward-board-grooming', {});
+  if (r.calls[0].opts.thread !== undefined) fail(`${label}: a damaged threads file must start a new thread: ${JSON.stringify(r.calls[0].opts)}`);
+  same(asideFiles(), [asideName(bytes)], `${label}: one copy, named by the hash`);
+  same(fs.readFileSync(path.join(threadsDir, asideName(bytes)), 'utf8'), bytes, `${label}: the copy holds the original bytes`);
+  same(Object.keys(saved()), ['steward-board-grooming'], `${label}: the new thread is saved to a clean file`);
+  same(corruptRows().length - rowsBefore, 1, `${label}: logged once`);
+  // the next run finds a clean file and sets nothing aside
+  await runAsync('steward-board-grooming', {});
+  same([asideFiles().length, corruptRows().length - rowsBefore], [1, 1], `${label}: a second run quarantines nothing`);
+}
+// the same bytes twice give one file, not two (a replay, or damage that comes back)
+clearAside();
+fs.writeFileSync(threadsFile, '[1]');
+await runAsync('steward-board-grooming', {});
+fs.writeFileSync(threadsFile, '[1]');
+await runAsync('steward-board-grooming', {});
+same(asideFiles(), [asideName('[1]')], 'the same damaged bytes twice make one set-aside file');
+// some keys good, some not: the good ones are kept and written back clean, the original is kept whole
+clearAside();
+const mixed = JSON.stringify({ 'steward-x-list': 'T-keep', 'steward-retro': 7, 'steward-board-grooming': null });
+fs.writeFileSync(threadsFile, mixed);
+const keptRun = await runAsync('steward-x-list', {});
+same(keptRun.calls[0].opts.thread, { threadId: 'T-keep' }, 'the string-valued key survives and is continued');
+same(saved(), { 'steward-x-list': 'T-keep' }, 'the clean file holds only the string-valued keys');
+same(asideFiles(), [asideName(mixed)], 'one copy of the mixed file');
+same(fs.readFileSync(path.join(threadsDir, asideName(mixed)), 'utf8'), mixed, 'the copy of the mixed file is whole');
+// a folder that cannot be written (EROFS) ends the save, not the run, and never writes over the damaged bytes
+clearAside();
+fs.writeFileSync(threadsFile, '{oops');
+const realRename = fs.renameSync;
+fs.renameSync = () => { const e = new Error('EROFS: read-only file system, rename'); e.code = 'EROFS'; throw e; };
+let roRun;
+try {
+  roRun = await runAsync('steward-board-grooming', {});
+} finally {
+  fs.renameSync = realRename;
+}
+if (!['healthy', 'flagged'].includes(roRun.result.outcome)) fail(`a read-only folder must not stop the run: ${JSON.stringify(roRun.result)}`);
+same(fs.readFileSync(threadsFile, 'utf8'), '{oops', 'a failed set-aside leaves the damaged bytes where they are (never written over)');
+same(asideFiles(), [], 'nothing was set aside when the rename failed');
+const roRows = corruptRows().slice(-2);
+if (roRows.length < 2 || !roRows.every((r) => /could not set the file aside/.test(r.detail) && /EROFS/.test(r.detail))) fail(`the failed step was not logged by both the load and the save: ${JSON.stringify(roRows)}`);
+// a thread file that cannot be written at all (its folder is a file): the save is logged and skipped, the run still ends
+clearAside();
+const notADir = path.join(tmpRoot, 'not-a-dir');
+fs.writeFileSync(notADir, 'x');
+process.env.STEWARD_THREADS_PATH = path.join(notADir, 'steward-threads.json');
+const rowsBeforeWrite = corruptRows().length;
+const noWrite = await runAsync('steward-board-grooming', {});
+process.env.STEWARD_THREADS_PATH = threadsFile;
+if (!['healthy', 'flagged'].includes(noWrite.result.outcome)) fail(`an unwritable thread file must not stop the run: ${JSON.stringify(noWrite.result)}`);
+if (!corruptRows().slice(rowsBeforeWrite).some((r) => /could not write the thread file/.test(r.detail))) fail('the failed write was not logged');
+clearAside();
+
 // a stored reply that is not HEALTHY/NONE is flagged
 script.reply = () => 'pod x is in CrashLoopBackOff';
 if ((await runAsync('steward-board-grooming', {})).result.outcome !== 'flagged') fail('a real finding was not flagged');
 script.reply = () => 'HEALTHY';
 if ((await runAsync('steward-board-grooming', {})).result.outcome !== 'healthy') fail('HEALTHY was flagged');
+// the exact token rule, through a real run: a wrapped bare token is healthy; words after it are a report, logged as a HEALTHY-prefixed flag
+script.reply = () => '**HEALTHY**';
+same((await runAsync('steward-board-grooming', {})).result.outcome, 'healthy', 'a wrapped HEALTHY is healthy');
+script.reply = () => 'HEALTHY but the PR queue is stuck';
+same((await runAsync('steward-board-grooming', {})).result.outcome, 'flagged', 'HEALTHY followed by a report is flagged');
+const prefixed = logRows().filter((r) => r.workflow === 'steward-board-grooming' && r.outcome === 'flagged').pop();
+same(prefixed.healthyPrefix, true, 'the flagged row says the reply began with HEALTHY (the false-flag measure)');
+script.reply = () => 'pod x is down';
+await runAsync('steward-board-grooming', {});
+same(logRows().filter((r) => r.workflow === 'steward-board-grooming' && r.outcome === 'flagged').pop().healthyPrefix, undefined, 'a real finding carries no healthyPrefix');
+script.reply = () => 'NOT HEALTHY';
+same((await runAsync('steward-board-grooming', {})).result.outcome, 'flagged', 'NOT HEALTHY is flagged');
+script.reply = () => 'HEALTHY';
 
 // the steward briefs: every steward that wakes a model says it is read-only and never tells the scout to run the retired coordinator or ledger commands
 setCheck('lead-upgrade-main.ts', { wake: true, text: 'LEAD-TEXT', result: {} });
@@ -3057,6 +3160,68 @@ same((await runAsync(WD, {})).result.outcome, 'healthy', 'a damaged watchdog-ale
 // the state file is written whole (no temp file left)
 const stateLeft = fs.readdirSync(opsDir).filter((f) => f.startsWith('watchdog-alerted.json') && f !== 'watchdog-alerted.json');
 same(stateLeft, [], 'temp files left beside watchdog-alerted.json');
+fs.rmSync(alertedFile, { force: true });
+
+// 11b. An entry that is enabled on this host but names no approver or date is refused by every reader. The watchdog says so once, naming the entry; completing it clears the alert.
+const cfgApprovalsFile = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
+const withoutApproval = (name, keys = ['approved_by', 'approved_at']) => fs.readFileSync(approvalsPath, 'utf8').replace(new RegExp(`(  ${name}:\\n[\\s\\S]*?)${keys.map((k) => `    ${k}: [^\\n]*\\n`).join('')}`), '$1');
+const alertsAgain = (what, r) => { if (!String(r.result.outcome).startsWith('alerted:') || r.result.candidateCount !== 1) fail(`${what}: expected one alert, got ${JSON.stringify(r.result)}`); };
+const approvalAlerts = () => JSON.parse(fs.readFileSync(alertedFile, 'utf8')).approval;
+process.env.STEWARD_HOSTNAME = 'agent-host';
+reset();
+writeJsonl(wfLog, onTime().filter((r) => r.workflow !== 'steward-retro'));
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro', ['approved_by']));
+neverHealthy('an enabled entry with no approver', await runAsync(WD, {}));
+const incompleteScan = scans().pop();
+same([incompleteScan.incompleteApprovals, incompleteScan.missedWakes, incompleteScan.candidateCount], [1, 0, 1], 'incomplete approval scan counts');
+if (!/approval incomplete: steward-retro is enabled on agent-host but has no approved_by or approved_at/.test(incompleteScan.detail)) fail(`the alert must name the entry: ${incompleteScan.detail}`);
+same(JSON.parse(fs.readFileSync(triageInput, 'utf8')).incompleteApprovals, 1, 'the count reaches triage');
+same(approvalAlerts(), { 'steward-retro': 'incomplete' }, 'the alert is remembered');
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same incomplete entry does not alert twice');
+same(approvalAlerts(), { 'steward-retro': 'incomplete' }, 'a still-incomplete entry stays remembered');
+// a second entry broken as well alerts on its own, once
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro', ['approved_by']).replace(/(  steward-x-list:\n[\s\S]*?)    approved_at: [^\n]*\n/, '$1    approved_at: soon\n'));
+alertsAgain('a second incomplete entry', await runAsync(WD, {}));
+if (!scans().pop().detail.includes('steward-x-list') || scans().pop().detail.includes('steward-retro')) fail(`only the new entry alerts: ${scans().pop().detail}`);
+// the entry is completed: nothing is remembered; breaking it again alerts again
+fs.copyFileSync(approvalsPath, cfgApprovalsFile);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a completed entry is quiet');
+same(approvalAlerts(), {}, 'a completed entry is forgotten');
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro', ['approved_at']));
+alertsAgain('broken again', await runAsync(WD, {}));
+// a switched-off entry or one for another host is not "incomplete": it is simply not here
+reset();
+writeJsonl(wfLog, onTime().filter((r) => r.workflow !== 'steward-retro'));
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro').replace(/(  steward-retro:\n[\s\S]*?enabled:\s*)true/, '$1false'));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a disabled entry with no approver is not an alert');
+reset();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+writeJsonl(wfLog, [{ utc: iso(1000), workflow: WD, action: 'scheduled-run', outcome: 'precheck-quiet' }]);
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro'));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'an entry pinned to another host is not an alert here');
+process.env.STEWARD_HOSTNAME = 'agent-host';
+// the incomplete entry itself starts nothing and says why (not as a plain off switch)
+reset();
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro', ['approved_by']));
+const skipped = await runAsync('steward-retro', {});
+same([skipped.result.outcome, skipped.calls.length], ['skipped-disabled', 0], 'an incomplete steward starts nothing');
+same(logRows().filter((r) => r.workflow === 'steward-retro' && r.outcome === 'skipped-disabled').pop().detail, 'approval incomplete: missing approved_by/approved_at', 'the skip row says the approval is incomplete');
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro', ['approved_by']).replace(/(  steward-retro:\n[\s\S]*?enabled:\s*)true/, '$1false'));
+await runAsync('steward-retro', {});
+if (!/^not enabled for host/.test(logRows().filter((r) => r.workflow === 'steward-retro' && r.outcome === 'skipped-disabled').pop().detail)) fail('a disabled steward keeps the plain "not enabled" skip row');
+// the watchdog's own approval incomplete: it runs no scan, says why in its skip row, and alerts once, naming itself (nothing else watches it)
+reset();
+fs.rmSync(alertedFile, { force: true });
+fs.writeFileSync(cfgApprovalsFile, withoutApproval(WD));
+alertsAgain('a watchdog with an incomplete approval', await runAsync(WD, {}));
+same(logRows().filter((r) => r.workflow === WD && r.outcome === 'skipped-disabled').pop().detail, 'approval incomplete: missing approved_by/approved_at', 'the watchdog skip row says why');
+const ownTriage = JSON.parse(fs.readFileSync(triageInput, 'utf8'));
+same(ownTriage.incompleteApprovals, 1, 'the watchdog alert count reaches triage');
+if (!/approval incomplete: watchdog-hourly is enabled on agent-host but has no approved_by or approved_at/.test(JSON.stringify(ownTriage))) fail(`the watchdog's own alert must name it: ${JSON.stringify(ownTriage)}`);
+same(approvalAlerts(), { 'watchdog-hourly': 'incomplete' }, 'the watchdog alert is remembered');
+same((await runAsync(WD, {})).result.outcome, 'skipped-disabled', 'the same incomplete watchdog entry does not alert twice');
+fs.copyFileSync(approvalsPath, cfgApprovalsFile);
+reset();
 fs.rmSync(alertedFile, { force: true });
 
 // 12. An `[info]` stop is logged, not asked. Four things are never quiet: a failed triage, a paused or failed run that is not an expected wait, a notice that could not be delivered, and a run with no thread to tell.

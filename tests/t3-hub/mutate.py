@@ -15,6 +15,7 @@ from pathlib import Path
 T = "dot_t3/private_userdata/modify_settings.json.tmpl"
 C = "dot_codex/modify_private_config.toml.tmpl"
 F = ".chezmoitemplates/fleet_seat"
+S = "dot_local/share/agent-harness/seats/seats.json"  # the seat policy the seat-file template reads
 L = "run_after_21_link_skills_and_refresh_seat_files.sh"
 R = "dot_local/user_scripts/executable_refresh_seat_files.sh"
 
@@ -115,20 +116,21 @@ MUTATIONS = [
     ("codex: the hub block is written with both switches off", 'elif os.environ.get("HUB_HOME"):', "elif True:", C),
     # seat-file template
     ("fleet: Artifact is not denied", '{{- $deny := list "Artifact" -}}', "{{- $deny := list -}}", F),
-    ("fleet: the lead keeps the four unused tools", '{{- $fourOff := ne .seat "homelab-chat" -}}', '{{- $fourOff := not (has .seat (list "homelab-chat" "lead")) -}}', F),
-    ("fleet: every seat sets the advisor model", '{{- if eq .seat "builder" -}}{{- $_ := set $seatFile "advisorModel"', '{{- if true -}}{{- $_ := set $seatFile "advisorModel"', F),
-    ("fleet: the lead excludes ~/.claude/CLAUDE.md", '{{- if has .seat (list "builder" "planner" "reviewer" "computer" "scout") -}}',
-     '{{- if has .seat (list "lead" "builder" "planner" "reviewer" "computer" "scout") -}}', F),
+    ("fleet: the lead keeps the four unused tools", '{{- $fourOff := ne $def.capability "chat" -}}', '{{- $fourOff := not (has .seat (list "homelab-chat" "lead")) -}}', F),
+    ("fleet: the builder has no advisor model", '        "advisor_model": "opus-medium",\n', "", S),
+    ("fleet: the lead excludes ~/.claude/CLAUDE.md", '"using-shartifacts"],\n        "deny_extra": []\n      }\n    },\n    "planner"',
+     '"using-shartifacts"],\n        "deny_extra": [],\n        "excludes_user_claude_md": true\n      }\n    },\n    "planner"', S),
     ("fleet: COORDINATOR_SEAT is not the seat", '(dict "COORDINATOR_SEAT" .seat)', '(dict "COORDINATOR_SEAT" "seat")', F),
     ("fleet: a kept canonical skill is turned off", '{{-   $name := base (dir $f) -}}\n{{-   if not (has $name $keep) -}}{{- $_ := set $off $name "off" -}}{{- end -}}',
      '{{-   $name := base (dir $f) -}}\n{{-   if true -}}{{- $_ := set $off $name "off" -}}{{- end -}}', F),
     ("fleet: an installed skill is not turned off", '{{-     if not (has $name $keep) -}}', "{{-     if false -}}", F),
-    ("fleet: the scout can edit and write", '(list "Edit" "Write" "NotebookEdit" "EnterWorktree"', '(list "NotebookEdit" "EnterWorktree"', F),
+    ("fleet: the scout can edit and write", '["Edit", "Write", "NotebookEdit", "EnterWorktree"', '["NotebookEdit", "EnterWorktree"', S),
     ("fleet: the homelab hook allows a call when unsure", 'python3 -I "$g"; [ $? -eq 0 ] || exit 2', 'python3 -I "$g"; exit 0', F),
     ("fleet: a kept skill that clashes with a bundled one renders", "{{- range $name := $bundledOff -}}{{- if has $name $keep -}}{{ fail",
      "{{- range $name := $bundledOff -}}{{- if false -}}{{ fail", F),
     ("fleet: the builder has no Stop hook", '{{- if eq .seat "builder" -}}\n{{-   $_ := set $seatFile "hooks"', '{{- if false -}}\n{{-   $_ := set $seatFile "hooks"', F),
-    ("fleet: the builder does not keep the review skills", '{{- range $seat := list "lead" "builder" -}}', '{{- range $seat := list "lead" -}}', F),
+    ("fleet: the builder does not keep the review skills", '"research-method", "reviewing-prs", "statechart", "systematic-debugging", "triaging-automated-review"]',
+     '"research-method", "statechart", "systematic-debugging"]', S),
     # link-and-refresh run script and the refresh script
     ("link: a failed link does not stop the refresh", '  cat "$out" >&2\n  exit 1\n', '  cat "$out" >&2\n', L),
     ("link: the refresh is not run", '\n"$REFRESH"\n', "\n", L),

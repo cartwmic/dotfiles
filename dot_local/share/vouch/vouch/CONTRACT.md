@@ -18,10 +18,23 @@ vouch lower FILE LEVEL --by WHO --reason TEXT [--dir DIR]
 - `add` records the file's SHA-256, its name, who recorded it, when, and its level. The same bytes under the same name again change nothing.
 - `run` runs the command (stdin closed, stdout and stderr merged, last 16384 bytes kept) and records its exit code as the check: 0 is a pass. It exits 0 whether the
   check passed or failed (`verify` decides). It refuses when the bytes are not recorded, and when the file changed while the command ran.
-- `verify` exits 0 only when every check the recorded level needs has a latest record for these bytes that passed.
-- `lower` records that a file goes out at a lighter level, with a reason. It is refused when any check ran and failed for these bytes.
+  It also refuses when `--by` (the name that ran the check; `command` when omitted) is a writer of these bytes (see Independent reviewer): nothing runs and nothing is appended.
+- `verify` exits 0 only when every check the recorded level needs has a latest record for these bytes that passed, counting only checks made by someone who is not a writer of these bytes.
+- `lower` records that a file goes out at a lighter level, with a reason. It is refused when any check ran and failed for these bytes. It records a lowering, not a review, so the writer rule does not apply to it.
 - A reader's judgment is recorded by running a command that turns it into an exit code, for example the auditing skill's `check_verdict.py`.
   `vouch` never calls a model and never reads a verdict's text.
+
+## Independent reviewer
+
+The author of a file cannot vouch for it. The **writers** of some bytes are the `by` of every `content` record that holds them (any level; a second `add` of the same bytes under
+another name, or a repair that adds them again, adds a writer), compared after trimming and lower-casing.
+
+- `run` refuses when its `--by` is a writer of the bytes: exit 1, `vouch: FILE: NAME wrote this file and cannot vouch for it`, and a `Next:` line that is the `run` command with `--by REVIEWER`.
+  The file must be recorded first (an unrecorded file is refused as before). The command is not started and no record is appended. Log: `outcome` `refused`, `why` `self-vouch`, with `fp`.
+- `--by` omitted means `command`. It is refused only when some writer is named `command`.
+- `verify` drops every `check` record for the bytes whose `by` is a writer of them before it decides, so a self-vouch that is already in a log (hand-written, or from before this rule) counts for nothing.
+- Writers belong to bytes: a file that changes and is recorded again has its own writers, and a name that wrote only the old bytes may check the new ones.
+- The agent kit's own `vouch` does not enforce this. The `KitInterop` tests therefore use independent names, and a log written through the kit can hold a self-vouch that this command's `verify` will not count.
 
 ## Levels
 
@@ -51,7 +64,8 @@ A half-written last line (a crash mid-append) is skipped with one warning and re
 
 One JSON line per run, including refusals and usage errors, in `${XDG_STATE_HOME:-~/.local/state}/agent-ops/vouch.jsonl` (`VOUCH_LOG` moves it):
 `utc`, `action` (`add`, `run`, `verify`, `lower`, `help`, `usage`), `outcome` (`recorded`, `already-recorded`, `check-passed`, `check-failed`, `pass`, `not-passed`, `lowered`,
-`refused`, `usage-error`, `error`, `crashed`, `help`), `exit`, `duration_ms`, and when known `name`, `fp` (12 characters), `level`, `check`, `command_exit`, `lacking`, `failed`, `reason`.
+`refused`, `usage-error`, `error`, `crashed`, `help`), `exit`, `duration_ms`, and when known `name`, `fp` (12 characters), `level`, `check`, `command_exit`, `lacking`, `failed`, `reason`,
+`why` (on a refusal: `not-recorded`, `bytes-changed`, `self-vouch`, and for `lower` `no-level`, `faults`, `not-lighter`, `lightest`).
 It never holds a file's text, a command or its output. A log that cannot be written never changes the exit code.
 
 ## Layering (principles 2, 3, 7)

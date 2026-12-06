@@ -175,7 +175,7 @@ twin of the launchd agent above. It uses the same chezmoi data (`qmd.refresh.ena
 **Three off switches**, fastest first:
 
 1. The approval row. `qmd-refresh` in `~/.config/agent-harness/schedule-approvals.yaml` has `enabled:` and `hosts:`. The unit's `ExecCondition` reads
-   it at every tick; `enabled: false`, a missing row, or a host not in `hosts:` (the short hostname, or `STEWARD_HOSTNAME`) exits 1 and systemd skips the run quietly.
+   it at every tick; `enabled: false`, a missing row, a host not in `hosts:` (the short hostname, or `STEWARD_HOSTNAME`), or a row with no `approved_by` or an `approved_at` that is not a YYYY-MM-DD date (logged `approval-incomplete`) exits 1 and systemd skips the run quietly.
    No apply is needed, but the file is chezmoi-managed: edit the source and apply, or an apply restores the row.
 2. `qmd.refresh.enabled: false` in local chezmoi data, then `chezmoi apply`: the units render empty and loader 93 stops the timer and removes them.
 3. By hand, until the next apply: `systemctl --user disable --now qmd-refresh.timer`.

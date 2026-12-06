@@ -36,5 +36,5 @@ then one paragraph of reason. PASS means the file can go to the owner as it is f
 - Round 2, after the repair: the three read the whole repaired report again.
 - From round 3: each new reader reads only the change (the diff between the versions), plus the rows and files the change touches. When the change is small (a handful of lines), one reader makes all three checks.
 - Keep every version in `OUT/rN/`. Every round's repairs name which finding each fixes.
-- After a repair, record the new bytes with `vouch add` and run the checks again with `vouch run`; a record counts only for the exact bytes it was made for.
+- After a repair, record the new bytes with `vouch add` and run the checks again with `vouch run`; a record counts only for the exact bytes it was made for. The repairer (who ran `vouch add`) cannot run these checks: `vouch run` refuses a name that recorded the bytes, so the readers keep their own names.
 - More than two rounds means the writer's checklist missed something. Add it to `repair.md` and log the audit.

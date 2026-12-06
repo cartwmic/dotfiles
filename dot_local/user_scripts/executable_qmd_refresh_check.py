@@ -6,9 +6,11 @@
 
 `enabled` is the unit's ExecCondition. It reads the `qmd-refresh` block of the approvals file
 ($SCHEDULE_APPROVALS_FILE, default ~/.config/agent-harness/schedule-approvals.yaml) and exits 0 only when that block has
-`enabled: true` and this host is in its `hosts:` list (the hostname, or STEWARD_HOSTNAME). Anything else exits 1, which systemd reads as
+`enabled: true`, this host is in its `hosts:` list (the hostname, or STEWARD_HOSTNAME) and it names who approved it and when (`approved_by` not empty,
+`approved_at` a YYYY-MM-DD date; the same rule as scheduleApproval in dot_t3/workflows/stewards.ts). Anything else exits 1, which systemd reads as
 "skip this run quietly" (not a failure). The outcome is one JSON line in $QMD_REFRESH_LOG_DIR/qmd-refresh-check.jsonl:
-  enabled | disabled | row-missing | unreadable | host-not-listed
+  enabled | disabled | row-missing | unreadable | host-not-listed | approval-incomplete
+(checked in that order after the file is read; this reader keeps its own contract that `hosts:` must be present, as an inline `[a, b]` list, compared case-sensitively.)
 
 `collections` runs `qmd collection list` ($QMD_BIN, default qmd), prints `collection=<name> files=<N>` for each, and appends one JSON line
 to $QMD_REFRESH_LOG_DIR/collection-counts.jsonl: {ts, action, outcome, total, empty (the names), counts, duration_ms}. outcome is pass | empty |
@@ -49,9 +51,22 @@ def hostname():
     return os.environ.get("STEWARD_HOSTNAME") or socket.gethostname().split(".")[0]
 
 
+def scalar(rest):
+    """One YAML scalar: a quoted value is its inside; an unquoted one stops at a ` #` comment; `null` and `~` are empty."""
+    rest = rest.strip()
+    quoted = re.match(r"^([\"'])(.*?)\1\s*(?:#.*)?$", rest)
+    if quoted:
+        return quoted.group(2).strip()
+    bare = re.sub(r"(^|\s)#.*$", "", rest).strip()
+    return "" if bare in ("null", "~") else bare
+
+
+APPROVED_AT = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
+
+
 def read_block(text, name):
-    """The (enabled, hosts) of the `schedules:` entry called `name`, or None when it has no block. A line parser, not YAML."""
-    inside, found, enabled, hosts = False, False, None, None
+    """The (enabled, hosts, approved_by, approved_at) of the `schedules:` entry called `name`, or None when it has no block. A line parser, not YAML."""
+    inside, found, enabled, hosts, by, at = False, False, None, None, None, None
     for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
@@ -67,12 +82,32 @@ def read_block(text, name):
         if not inside:
             continue
         key, _, value = body.partition(":")
+        if key in ("approved_by", "approved_at"):
+            if key == "approved_by" and by is None:
+                by = scalar(value)
+            elif key == "approved_at" and at is None:
+                at = scalar(value)
+            continue
         value = value.split(" #")[0].strip()
         if key == "enabled":
             enabled = value.lower()
         elif key == "hosts":
             hosts = [h.strip().strip("\"'") for h in value.strip("[]").split(",") if h.strip()]
-    return (enabled, hosts) if found else None
+    return (enabled, hosts, by or "", at or "") if found else None
+
+
+def approval_outcome(text, name, host):
+    """enabled | row-missing | disabled | host-not-listed | approval-incomplete, in that order of checking."""
+    block = read_block(text, name)
+    if block is None:
+        return "row-missing"
+    if block[0] != "true":
+        return "disabled"
+    if host not in (block[1] or []):
+        return "host-not-listed"
+    if block[2] == "" or not APPROVED_AT.match(block[3]):
+        return "approval-incomplete"
+    return "enabled"
 
 
 def cmd_enabled():
@@ -83,15 +118,7 @@ def cmd_enabled():
     except OSError:
         outcome = "unreadable"
     else:
-        block = read_block(text, ROW)
-        if block is None:
-            outcome = "row-missing"
-        elif block[0] != "true":
-            outcome = "disabled"
-        elif host not in (block[1] or []):
-            outcome = "host-not-listed"
-        else:
-            outcome = "enabled"
+        outcome = approval_outcome(text, ROW, host)
     record("qmd-refresh-check.jsonl", {"action": "approval-gate", "outcome": outcome, "host": host})
     if outcome != "enabled":
         print("qmd_refresh_check: not running (%s)" % outcome)

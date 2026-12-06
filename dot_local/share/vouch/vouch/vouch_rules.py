@@ -39,6 +39,15 @@ class LowerRefused(VouchError):
         self.why = why
 
 
+class SelfVouch(VouchError):
+    """The name given as the checker is one that recorded these bytes: the author of a file cannot vouch for it."""
+
+    def __init__(self, message: str, fp: str) -> None:
+        super().__init__(message)
+        self.why = "self-vouch"
+        self.fp = fp
+
+
 Record = Dict[str, Any]
 
 
@@ -87,6 +96,28 @@ def recorded_level(records: Sequence[Record], fp: str) -> Optional[str]:
         if record.get("fp") == fp and has_level(record):
             return record["level"]
     return None
+
+
+def same_person(name: Any) -> str:
+    """A name as compared for independence: trimmed and lower-cased. Not text gives the empty name, which no one has."""
+    return name.strip().lower() if isinstance(name, str) else ""
+
+
+def writers(records: Sequence[Record], fp: str) -> List[str]:
+    """Who recorded these bytes: the `by` of every content record that holds them, whatever its level, normalised by `same_person`.
+    A second `add` of the same bytes under another name, or a repair that adds them again, adds a writer."""
+    out: List[str] = []
+    for record in contents(records):
+        who = same_person(record.get("by"))
+        if record.get("fp") == fp and who != "" and who not in out:
+            out.append(who)
+    return out
+
+
+def independent_checks(records: Sequence[Record], fp: str) -> List[Record]:
+    """The records with every check of these bytes that a writer of them made taken out: an author's own check counts for nothing."""
+    own = writers(records, fp)
+    return [r for r in records if not (r.get("t") == "check" and r.get("fp") == fp and same_person(r.get("by")) in own)]
 
 
 def latest_check(records: Sequence[Record], fp: str, check: str) -> Optional[Record]:
