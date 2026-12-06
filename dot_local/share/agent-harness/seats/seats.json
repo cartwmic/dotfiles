@@ -1,0 +1,151 @@
+{
+  "version": 1,
+  "models": {
+    "opus-medium": {
+      "label": "Opus 5.5 medium (via Claude Code)",
+      "harness": "claude",
+      "model": "claude-opus-5-5",
+      "option": { "id": "effort", "value": "medium" },
+      "pi": { "providers": { "personal": "claude-compat", "work": "anthropic" } }
+    },
+    "sonnet-high": {
+      "label": "Sonnet 5.5 high (via Claude Code)",
+      "harness": "claude",
+      "model": "claude-sonnet-5-5",
+      "option": { "id": "effort", "value": "high" },
+      "pi": { "providers": { "personal": "claude-compat", "work": "anthropic" } }
+    },
+    "haiku-xhigh": {
+      "label": "Haiku 5.5 xhigh (via Claude Code)",
+      "harness": "claude",
+      "model": "claude-haiku-5-5",
+      "option": { "id": "effort", "value": "xhigh" },
+      "pi": { "providers": { "personal": "claude-compat", "work": "anthropic" } }
+    },
+    "gemini-neon-high": {
+      "label": "Gemini 4 Neon high (via Antigravity)",
+      "harness": "antigravity",
+      "model": "gemini-4-neon",
+      "option": { "id": "thought_level", "value": "high" }
+    },
+    "gpt-sol-high": {
+      "label": "GPT 6.1 Sol high (via Pi, openai-codex)",
+      "harness": "pi",
+      "model": "gpt-6.1-sol",
+      "option": { "id": "thinking", "value": "high" },
+      "pi": { "providers": { "personal": "openai-codex" } }
+    },
+    "gpt-astra-high": {
+      "label": "GPT 6 Astra high (via Pi, openai-codex)",
+      "harness": "pi",
+      "model": "gpt-6-astra",
+      "option": { "id": "thinking", "value": "high" },
+      "pi": { "providers": { "personal": "openai-codex" } }
+    }
+  },
+  "pi": {
+    "defaultModel": "opus-medium",
+    "subagentModel": { "personal": "haiku-xhigh" },
+    "thinkingLevels": {
+      "personal": ["gpt-sol-high", "gpt-astra-high", "opus-medium", "sonnet-high", "haiku-xhigh"],
+      "work": ["opus-medium"]
+    }
+  },
+  "seats": {
+    "coordinator": {
+      "playbook": "coordinator.md",
+      "capability": "coordinator",
+      "model": "opus-medium",
+      "instance": "coordinator",
+      "claude": {
+        "skills_keep": ["auditing-obligations", "correcting-repeated-mistakes", "deriving-readable-docs", "no-ai-slop", "omarchy", "running-a-design-trial", "using-shartifacts"],
+        "deny_extra": ["AskUserQuestion", "Edit", "Write"]
+      }
+    },
+    "lead": {
+      "playbook": "lead.md",
+      "capability": "lead",
+      "model": "sonnet-high",
+      "instance": "seat-lead",
+      "claude": {
+        "skills_keep": ["auditing-obligations", "correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "no-ai-slop", "omarchy", "research-method", "reviewing-prs", "running-a-design-trial", "statechart", "triaging-automated-review", "using-shartifacts"],
+        "deny_extra": []
+      }
+    },
+    "planner": {
+      "playbook": "planner.md",
+      "capability": "worker",
+      "model": "sonnet-high",
+      "instance": "seat-planner",
+      "claude": {
+        "skills_keep": ["correcting-repeated-mistakes", "designing-the-smallest-version", "no-ai-slop", "research-method"],
+        "deny_extra": [],
+        "excludes_user_claude_md": true
+      }
+    },
+    "builder": {
+      "playbook": "builder.md",
+      "capability": "worker",
+      "model": "sonnet-high",
+      "instance": "seat-builder",
+      "claude": {
+        "skills_keep": ["correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "no-ai-slop", "omarchy", "research-method", "reviewing-prs", "statechart", "systematic-debugging", "triaging-automated-review"],
+        "deny_extra": [],
+        "advisor_model": "opus-medium",
+        "excludes_user_claude_md": true
+      }
+    },
+    "builder_small": {
+      "variant_of": "builder",
+      "model": "haiku-xhigh"
+    },
+    "reviewer": {
+      "playbook": "reviewer.md",
+      "capability": "worker",
+      "model": "opus-medium",
+      "instance": "seat-reviewer",
+      "reviewer_name": "opus",
+      "extra_reviewers": [
+        { "name": "neon", "model": "gemini-neon-high", "instance": "antigravity" }
+      ],
+      "claude": {
+        "skills_keep": ["correcting-repeated-mistakes", "designing-the-smallest-version", "review-plans", "reviewing-prs"],
+        "deny_extra": [],
+        "excludes_user_claude_md": true
+      }
+    },
+    "computer": {
+      "playbook": "computer.md",
+      "capability": "worker",
+      "model": "unset: the computer seat is not in models.json (no workflow starts it); its instance seat-computer picks its own model",
+      "instance": "seat-computer",
+      "claude": {
+        "skills_keep": ["correcting-repeated-mistakes", "using-browse", "using-computer"],
+        "deny_extra": [],
+        "excludes_user_claude_md": true
+      }
+    },
+    "scout": {
+      "playbook": "scout.md",
+      "capability": "read-only",
+      "model": "haiku-xhigh",
+      "instance": "seat-scout",
+      "claude": {
+        "skills_keep": ["correcting-repeated-mistakes"],
+        "deny_extra": ["Edit", "Write", "NotebookEdit", "EnterWorktree", "ExitWorktree", "CronCreate", "CronDelete", "SendMessage", "TaskStop", "DesignSync", "mcp__t3-code"],
+        "seat_default_model": true,
+        "excludes_user_claude_md": true
+      }
+    },
+    "homelab-chat": {
+      "playbook": "none: the homelab chat seat is steered by the homelab repo's bot, not a playbook",
+      "capability": "chat",
+      "model": "unset: the homelab chat seat is not in models.json (the homelab bot picks it)",
+      "instance": "seat-homelab-chat",
+      "claude": {
+        "skills_keep": [],
+        "deny_extra": []
+      }
+    }
+  }
+}

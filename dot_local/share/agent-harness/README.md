@@ -309,6 +309,15 @@ Shartifacts is the only place an agent publishes a readable artifact; Plane is W
 
 Procedure: when the gate refuses, read what it lists, answer it, run the `comment-sync ack` it names, then run the command again. See `docs/gate-coverage.md` ("The comment-sync hooks") for scope, what is not covered, the measures and the way back. Tests: `tests/comment-sync/`.
 
+## Seat policy as data (AGENT-34)
+
+`seats/seats.json` says once what each seat is: its playbook, capability class, model and effort, and the Claude Code skill and tool rules. Per-harness files are projections of it, so a model or a keep-list changes in one place. Contract: `seats/CONTRACT.md`. Loader and checker: `scripts/seat_policy.py`.
+
+- **Claude Code:** `.chezmoitemplates/fleet_seat` reads it and keeps only the skeleton (hooks, env, the homelab allow list, the bundled-skill rules).
+- **Pi:** `.chezmoitemplates/pi_settings_desired` renders the default model, the personal subagent model and the thinking levels from it (an ordered list per profile). `enabledModels`, `packages` and the work profile's `work-glm/<workGlmModelId>` stay literal.
+- **Workflows:** `seats/models.json` (what `load-seat-models.ts` reads) is generated: `python3 scripts/render_seat_models.py`; `--check` fails on drift. Antigravity runs only the cross-review model, the reviewer entry.
+- **Proof:** `python3 -m unittest discover -s tests/seat-policy -v`. The `axon-work-computer` render of every seat file and of `pi_settings_desired` is byte for byte what it was before the data moved.
+
 ## Workflow bars, notices and repair loops (personal profile)
 
 The T3 workflows in `dot_t3/workflows/` (`change`, `merge-gate`, `vouch`, `stewards`) share three things, all personal profile only (`seats/**` and `.t3/workflows` are ignored on the work profile). AGENT-30 built them.

@@ -277,6 +277,7 @@ python3 scripts/ci-par.py \
   'dot_local/share/session-recap:test_*.py' \
   tests/leak-guard \
   tests/t3-hub \
+  tests/seat-policy \
   tests/worktree-reap \
   tests/agent-scratch \
   tests/dotfiles-update \

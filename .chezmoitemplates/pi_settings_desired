@@ -14,31 +14,31 @@
 */ -}}
 {{- $_ := includeTemplate "require_work_data" . -}}
 {{- $workGlm := and (eq .profile "axon-work-computer") (hasKey . "workGlmBaseUrl") (hasKey . "workGlmKeyRef") (hasKey . "workGlmModelId") -}}
+{{- /* The default model, the personal subagent model and the thinking levels come from seats/seats.json (the Pi adapter of the seat policy; contract: seats/CONTRACT.md). Pi names a model <provider>/<id>, and the provider differs by profile. The thinking levels are an ordered list per profile because the output order is part of the file. The work profile's subagent model (work-glm/<workGlmModelId>), enabledModels and packages stay literal here: the first is machine data, the others are not seat policy (tests/seat-policy asserts every Pi model a seat uses is in enabledModels). */ -}}
+{{- $policy := include "dot_local/share/agent-harness/seats/seats.json" | fromJson -}}
+{{- $side := ternary "personal" "work" (eq .profile "personal") -}}
+{{- $default := get $policy.models $policy.pi.defaultModel -}}
 {
 {{- if eq .profile "personal" }}
-  "defaultProvider": "claude-compat",
-  "defaultModel": "claude-opus-5-5",
+{{- $sub := get $policy.models (get $policy.pi.subagentModel "personal") }}
+  "defaultProvider": "{{ get $default.pi.providers $side }}",
+  "defaultModel": "{{ $default.model }}",
   "subagents": {
-    "defaultModel": "claude-compat/claude-haiku-5-5"
+    "defaultModel": "{{ get $sub.pi.providers $side }}/{{ $sub.model }}"
   },
 {{- else }}
-  "defaultProvider": "anthropic",
-  "defaultModel": "claude-opus-5-5",
+  "defaultProvider": "{{ get $default.pi.providers $side }}",
+  "defaultModel": "{{ $default.model }}",
 {{- end }}
   "defaultThinkingLevel": "high",
   "tuiMode": "regular",
-{{- if eq .profile "personal" }}
   "modelThinkingLevels": {
-    "openai-codex/gpt-6.1-sol": "high",
-    "openai-codex/gpt-6-astra": "high",
-    "claude-compat/claude-opus-5-5": "medium",
-    "claude-compat/claude-sonnet-5-5": "high",
-    "claude-compat/claude-haiku-5-5": "xhigh"
+{{- range $i, $key := get $policy.pi.thinkingLevels $side }}{{ if $i }},{{ end }}
+{{- $m := get $policy.models $key }}
+    "{{ get $m.pi.providers $side }}/{{ $m.model }}": "{{ $m.option.value }}"
+{{- end }}
   },
-{{- else }}
-  "modelThinkingLevels": {
-    "anthropic/claude-opus-5-5": "medium"
-  },
+{{- if ne .profile "personal" }}
   "subagents": {
     "defaultModel": "work-glm/{{ .workGlmModelId }}",
     "disableThinking": true
