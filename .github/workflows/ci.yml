@@ -84,6 +84,25 @@ jobs:
         run: python3 scripts/check-refusal-log.py --base "$BASE_SHA"
       - name: "CI coverage: fail on a test file that neither CI runs nor scripts/ci-not-run.txt names (scripts/check-ci-coverage.py)"
         run: python3 scripts/check-ci-coverage.py
+      # A fix that adds a branch its tests never reach passes every test with the branch deleted (dotfiles#1405 round 2). The full "untested hunks" step in `tests` below
+      # is skipped on every pull request, so this is the part of it a pull request gets: one run of the tests that name each changed script, on a copy that records which
+      # lines ran, and a note (a warning on the changed line, and the run's summary) for each added statement none of them ran. It does not fail the job: on 16 past
+      # pull requests a failing version stopped about half of those it could judge. A builder or a reviewer of a fix round runs it with --strict, which fails. The way back: delete these two steps.
+      - name: "Reached lines: note each added statement no test of its script runs (scripts/check-untested-hunks.py --reached)"
+        timeout-minutes: 10
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          XDG_STATE_HOME: ${{ runner.temp }}/state
+          UNTESTED_HUNKS_BUDGET: "540" # the check stops itself with a verdict before the step's 10 minutes
+        run: python3 -u scripts/check-untested-hunks.py --reached "$BASE_SHA" "$HEAD_SHA"
+      - name: "Reached lines: save the record (log.jsonl) as a workflow artifact"
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: check-reached-lines-log
+          path: ${{ runner.temp }}/state/check-untested-hunks/log.jsonl
+          if-no-files-found: warn
       # Every command runs even if an earlier one fails, and the step fails at the end naming each failed file, so one red does not hide another.
       - name: "Fast suites: agent-check, T3 workflows, vouch, seat rules, profile coverage, PR-check shim and Plane gate, Plane item, Bash rules"
         run: |
