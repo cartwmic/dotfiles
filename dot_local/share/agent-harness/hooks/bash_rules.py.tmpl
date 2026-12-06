@@ -67,8 +67,8 @@
               test method of a class, as many as you like), `pytest path::test_x`, `pytest -k expr`, and one test file run directly (`python3 tests/x/test_y.py`).
               The spelling in the refusal and the guard log is fixed (`python3 -m unittest discover`, `pytest`, `ci-linux.sh`), never the directory, pattern or path typed.
               The pod is known by the `container` file beside this script (chezmoi renders it from container mode, true only there) or
-              AGENT_HARNESS_CONTAINER=true. Outside the pod, on a personal Linux machine (the host's platform), the same commands are refused unless they run inside
-              `heavy-gate -- ...` (also `heavy-gate --wait N -- ...`, and under `run-and-wake`); the refusal shows the command rewritten as `heavy-gate --wait 7200 -- <cmd>`.
+              AGENT_HARNESS_CONTAINER=true. Outside the pod, on a personal Linux machine (the host's platform), the same commands are refused unless they run under
+              `kgate -- ...` (including under `run-and-wake`, even if wrapped in `heavy-gate`); the refusal shows the command rewritten as `run-and-wake -- kgate -- <cmd>`.
               On macOS and on the work profile the rule does nothing.
   docker      (personal, Linux only)  `docker run`, `docker build`, `docker compose up` and their spellings (`docker container run`,
               `docker image build`, `docker buildx build`, `docker builder build`, `docker-compose up`, global options before the
@@ -294,7 +294,7 @@ HEAVY = (
 
 
 HEAVY_UNGATED = (
-    "`%s` is refused in agent sessions on this machine unless it runs through the load gate: `heavy-gate` starts a heavy job (tests, journeys, stress runs) only when memory, load and, where the machine sets a limit, the disk are quiet, and logs every job. "
+    "`%s` is refused in agent sessions on this machine: heavy jobs (tests, journeys, stress runs) run on the cluster via kgate, not locally or through heavy-gate. "
     "Run it as `%s`. " + ONE_TEST
 )
 
@@ -1420,9 +1420,8 @@ def heavy_rule(walk, ctx):
             continue
         if in_pod:
             return Matched(HEAVY % spelling, spelling)
-        if "heavy-gate" not in cmd.under:
-            gated = " ".join(list(cmd.assigns) + ["heavy-gate --wait 7200 --"] + [shlex.quote(word) for word in cmd.words])
-            return Matched(HEAVY_UNGATED % (spelling, gated), spelling)
+        gated = " ".join(["run-and-wake -- kgate --"] + list(cmd.assigns) + [shlex.quote(word) for word in cmd.words])
+        return Matched(HEAVY_UNGATED % (spelling, gated), spelling)
     return None
 
 

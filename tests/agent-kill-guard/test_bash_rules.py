@@ -1321,10 +1321,12 @@ class Heavy(unittest.TestCase):
 
     def test_only_the_pod_runs_it(self):
         text = "heavy-gate -- npx vitest run"
-        for profile, container, want in [("personal", True, True), ("axon-work-computer", True, True), (None, True, True),
-                                         ("personal", False, False), ("axon-work-computer", False, False), (None, False, False)]:
-            with self.subTest(profile=profile, container=container):
-                self.assertEqual(bool(check(text, profile=profile, container=container)), want)
+        for profile, container, platform, want in [("personal", True, "linux", True), ("axon-work-computer", True, "linux", True), (None, True, "linux", True),
+                                                   ("personal", False, "linux", True), ("personal", False, "darwin", False),
+                                                   ("axon-work-computer", False, "linux", False), (None, False, "linux", False)]:
+            with self.subTest(profile=profile, container=container, platform=platform):
+                c = bash_rules.Context(**dict(ctx(profile=profile, container=container)._asdict(), platform=platform))
+                self.assertEqual(bool(bash_rules.refusal(text, c)), want)
 
     def test_the_rule_is_named_in_the_refusal_record(self):
         full = bash_rules.Context(**dict(ctx(container=True)._asdict(), platform="linux"))
@@ -1381,17 +1383,17 @@ class DocumentedSingleTestRuns(unittest.TestCase):
 
 
 class HeavyOutsideThePod(unittest.TestCase):
-    WRAPS = ["heavy-gate -- %s", "heavy-gate --wait 60 -- %s", "run-and-wake -- heavy-gate -- %s", "run-and-wake -- heavy-gate --wait 7200 -- %s"]
+    WRAPS = ["kgate -- %s", "kgate --wait 60 -- %s", "run-and-wake -- kgate -- %s", "run-and-wake -- kgate --wait 7200 -- %s"]
 
     def outside(self, text, platform="linux", **kw):
         return bash_rules.refusal(text, bash_rules.Context(**dict(ctx(**kw)._asdict(), platform=platform)))
 
-    def test_a_heavy_command_needs_the_gate_outside_the_pod(self):
+    def test_a_heavy_command_needs_kgate_outside_the_pod(self):
         for text, spelling in Heavy.REFUSED:
             with self.subTest(bare=text):
                 rule, message, matched = self.outside(text)
                 self.assertEqual((rule, matched), ("heavy", spelling))
-                self.assertIn("heavy-gate --wait 7200 -- ", message)
+                self.assertIn("run-and-wake -- kgate -- ", message)
             for wrap in self.WRAPS[:2]:
                 with self.subTest(wrapped=wrap % text):
                     self.assertIsNone(self.outside(wrap % ("sh -c " + shlex.quote(text))))
@@ -1399,8 +1401,8 @@ class HeavyOutsideThePod(unittest.TestCase):
             for wrap in self.WRAPS:
                 with self.subTest(wrapped=wrap % text):
                     self.assertIsNone(self.outside(wrap % text))
-        for text in ("run-and-wake -- npm test", "heavy-gate npm test", "heavy-gate -- true; npm test", "timeout 900 npm test"):
-            with self.subTest(still_bare=text):
+        for text in ("run-and-wake -- npm test", "heavy-gate -- npm test", "heavy-gate --wait 7200 -- npm test", "heavy-gate npm test", "heavy-gate -- true; npm test", "timeout 900 npm test"):
+            with self.subTest(still_local=text):
                 self.assertEqual(self.outside(text)[0], "heavy")
         for text in Heavy.ALLOWED:
             with self.subTest(light=text):
@@ -2128,7 +2130,7 @@ class Hook(unittest.TestCase):
         for text, want in [("true\n", 2), ("false\n", 0), (None, 0), ("", 0)]:
             with self.subTest(container_file=text):
                 self.set_container_file(text)
-                run = self.run_pod_hook("npx vitest run" if want else "heavy-gate -- npx vitest run")
+                run = self.run_pod_hook("npx vitest run" if want else "kgate -- npx vitest run")
                 self.assertEqual(run.returncode, want)
                 if want:
                     self.assertIn("kgate", run.stderr)
@@ -2138,7 +2140,7 @@ class Hook(unittest.TestCase):
         self.set_container_file("false\n")
         self.assertEqual(self.run_pod_hook("npm test", container_env="true").returncode, 2)
         self.set_container_file("true\n")
-        self.assertEqual(self.run_pod_hook("heavy-gate -- npm test", container_env="false").returncode, 0)
+        self.assertEqual(self.run_pod_hook("kgate -- npm test", container_env="false").returncode, 0)
         self.set_container_file(None)
 
     def test_the_heavy_refusal_carries_the_phrase_the_pi_extension_blocks_on(self):   # refuse-pattern-kill/index.ts REFUSAL_MARK
@@ -2160,7 +2162,7 @@ class Hook(unittest.TestCase):
                         "kgate -- python3 -m unittest discover -s tests/x", "run-and-wake -- kgate -- python3 tools/linux_check.py --jobs 6"):
             with self.subTest(allowed=command):
                 self.assertEqual(self.run_pod_hook(command).returncode, 0)
-        self.assertEqual(self.run_pod_hook("heavy-gate -- python3 -m unittest discover -s tests/x", container_env="false").returncode, 0)
+        self.assertEqual(self.run_pod_hook("kgate -- python3 -m unittest discover -s tests/x", container_env="false").returncode, 0)
         self.set_container_file(None)
 
     def test_in_the_pod_kgate_runs_and_light_commands_pass_through_the_real_script(self):
@@ -2176,7 +2178,7 @@ class Hook(unittest.TestCase):
         log.unlink(missing_ok=True)
         self.assertEqual(self.run_pod_hook("npm test", container_env="true", log=log).returncode, 2)
         self.assertEqual(self.run_pod_hook("git status", container_env="true", log=log).returncode, 0)  # an allowed command writes nothing
-        self.assertEqual(self.run_pod_hook("heavy-gate -- npm test", container_env="false", log=log).returncode, 0)
+        self.assertEqual(self.run_pod_hook("kgate -- npm test", container_env="false", log=log).returncode, 0)
         records = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual(len(records), 1)
         self.assertEqual((records[0]["action"], records[0]["rule"], records[0]["tool"]), ("refuse", "heavy", "Bash"))
