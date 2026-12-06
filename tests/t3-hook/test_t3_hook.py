@@ -15,11 +15,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import source_slice  # noqa: E402  (a render reads a slice of the source: only the templates its text reaches)
 SETTINGS = ROOT / "dot_claude/modify_settings.json.tmpl"
 WORK, PERSONAL = "axon-work-computer", "personal"
 SCRATCH = Path(tempfile.mkdtemp())
@@ -119,7 +122,7 @@ def render(data, prepare=None):
             prepare(Path(tmp))
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": dict(data, hub={"enabled": False})}))  # the hub keys are tests/hub-claude's
-        r = subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
+        r = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(SETTINGS.read_text())), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
                            input=SETTINGS.read_text(), capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=tmp))
     assert r.returncode == 0, r.stderr
     return r.stdout
@@ -445,8 +448,9 @@ class T3HookSettingsTest(unittest.TestCase):
         home = repo[: -len("/coordinator-work")]
         cfg = SCRATCH / "unit.yaml"
         cfg.write_text(json.dumps({"data": {"profile": WORK}}))
-        unit = subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
-                              input=(ROOT / "dot_local/share/instances/launchd/local.coordinatord.work.plist.tmpl").read_text(),
+        unit_text = (ROOT / "dot_local/share/instances/launchd/local.coordinatord.work.plist.tmpl").read_text()
+        unit = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(unit_text)), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
+                              input=unit_text,
                               capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=home)).stdout
         self.assertIn("<key>WorkingDirectory</key><string>%s</string>" % repo, unit)
         # Personal and work never share a state dir.

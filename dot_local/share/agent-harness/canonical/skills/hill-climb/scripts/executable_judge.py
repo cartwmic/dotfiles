@@ -18,7 +18,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-sys.dont_write_bytecode = True
+sys.dont_write_bytecode = not sys.pycache_prefix
 
 IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 REPLY = re.compile(r"\{[^{}]*\"score\"[^{}]*\}", re.S)

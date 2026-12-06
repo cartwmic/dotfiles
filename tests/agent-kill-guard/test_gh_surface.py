@@ -15,6 +15,10 @@ import test_bash_rules as base
 bash_rules = base.bash_rules
 ROOT = base.ROOT
 import gh_surface as gs  # noqa: E402  (test_bash_rules put the hooks directory on sys.path)
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 F = "/tmp/pr-5-body.aB3xY9"
 NEW_PR, NEW_ISSUE = "pr-create title body", "issue-create title body"

@@ -18,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 ZSHENV = ROOT / "dot_zshenv"
 CONFIG = ROOT / "dot_config/agent-docker/config.json"

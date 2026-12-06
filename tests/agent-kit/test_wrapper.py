@@ -5,15 +5,19 @@ the node command line.
 The wrapper is rendered by real chezmoi and run under `env -i` (no PATH unless a case gives one) against fake node scripts and a fake kit file,
 so nothing here needs the kit or a real node. Needs chezmoi, sh.
 """
+import functools
 import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 FLAG = "--disable-warning=ExperimentalWarning"
 # A fake node: `-p` answers with $FAKE_NODE_VERSION (nothing if it is "none"); anything else records who ran and with what.
 FAKE_NODE = """#!/bin/sh
@@ -27,6 +31,22 @@ exit 0
 """
 
 
+@functools.cache
+def wrapper_text():
+    """The agent-traces wrapper as chezmoi renders it for the personal profile, from one call per process: the template names no path of the render, and
+    every rig needs the same text."""
+    with tempfile.TemporaryDirectory() as tmp:
+        config = Path(tmp) / "chezmoi.yaml"
+        config.write_text("data:\n  profile: personal\n")
+        text = (REPO / "dot_local/bin/executable_agent-traces.tmpl").read_text()
+        rendered = subprocess.run(
+            ["chezmoi", "--source", str(source_slice.source_for(text)), "--config", str(config), "--config-format", "yaml", "--destination", str(Path(tmp) / "home"),
+             "--no-tty", "execute-template"],
+            input=text, capture_output=True, text=True, env=dict(os.environ, HOME=tmp), timeout=120)
+    assert rendered.returncode == 0, rendered.stderr
+    return rendered.stdout
+
+
 class Rig:
     def __init__(self, test):
         tmp = tempfile.TemporaryDirectory()
@@ -37,16 +57,8 @@ class Rig:
         self.empty = self.root / "empty-path"  # a PATH with nothing on it
         self.empty.mkdir()
         self.log = self.root / "node.log"
-        config = self.root / "chezmoi.yaml"
-        config.write_text("data:\n  profile: personal\n")
-        rendered = subprocess.run(
-            ["chezmoi", "--source", str(REPO), "--config", str(config), "--config-format", "yaml", "--destination", str(self.home),
-             "--no-tty", "execute-template"],
-            input=(REPO / "dot_local/bin/executable_agent-traces.tmpl").read_text(), capture_output=True, text=True,
-            env=dict(os.environ, HOME=str(self.home)), timeout=120)
-        assert rendered.returncode == 0, rendered.stderr
         self.wrapper = self.root / "agent-traces"
-        self.wrapper.write_text(rendered.stdout)
+        self.wrapper.write_text(wrapper_text())
         self.kit = self.root / "kit"
         self.cli = self.kit / "node_modules/@cartwmic/agent-kit/dist/traces/cli.js"
         self.cli.parent.mkdir(parents=True)

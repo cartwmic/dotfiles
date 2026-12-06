@@ -17,6 +17,9 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(os.environ.get("VIDEO_RENAME_SCRIPT") or ROOT / "dot_local/bin/executable_video-rename")
 
@@ -122,9 +125,7 @@ class SearchTest(unittest.TestCase):
         return sorted(p.name for p in (folder or self.folder).iterdir())
 
     def search(self, *args, config=None):
-        return subprocess.run(
-            [sys.executable, str(SCRIPT), "--search", *args, "--config", str(config or self.config())],
-            capture_output=True, text=True, env=dict(os.environ, HOME=str(self.home)), timeout=60)
+        return inproc.run_script(SCRIPT, "--search", *args, "--config", str(config or self.config()), env=dict(os.environ, HOME=str(self.home)))
 
     def run_log(self):
         path = self.home / ".local/state/video-rename/search.jsonl"
@@ -150,8 +151,7 @@ class SearchTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.names(), ["101 - An Example File Name.mp4"])
         self.assertEqual((self.folder / "101 - An Example File Name.mp4").read_text(), "video bytes of An Example File Name.mp4")
-        undo = subprocess.run([sys.executable, str(SCRIPT), "--undo", str(self.undo_logs()[0])],
-                              capture_output=True, text=True, env=dict(os.environ, HOME=str(self.home)), timeout=60)
+        undo = inproc.run_script(SCRIPT, "--undo", str(self.undo_logs()[0]), env=dict(os.environ, HOME=str(self.home)))
         self.assertEqual(undo.returncode, 0, undo.stderr)
         self.assertEqual(self.names(), ["An Example File Name.mp4"])
 
@@ -285,19 +285,17 @@ class SearchTest(unittest.TestCase):
             self.assertNotIn("Traceback", r.stderr)
 
     def test_without_search_one_folder_is_still_required(self):
-        r = subprocess.run([sys.executable, str(SCRIPT), str(self.folder), str(self.folder)],
-                           capture_output=True, text=True, env=dict(os.environ, HOME=str(self.home)), timeout=60)
+        r = inproc.run_script(SCRIPT, str(self.folder), str(self.folder), env=dict(os.environ, HOME=str(self.home)))
         self.assertEqual(r.returncode, 2)
         self.assertIn("give one FOLDER", r.stderr)
 
     def test_undo_takes_only_a_log_file(self):
-        r = subprocess.run([sys.executable, str(SCRIPT), "--undo", "x.jsonl", "--search"],
-                           capture_output=True, text=True, env=dict(os.environ, HOME=str(self.home)), timeout=60)
+        r = inproc.run_script(SCRIPT, "--undo", "x.jsonl", "--search", env=dict(os.environ, HOME=str(self.home)))
         self.assertEqual(r.returncode, 1)
         self.assertIn("--undo takes only a log file", r.stderr)
 
     def test_help_describes_search(self):
-        r = subprocess.run([sys.executable, str(SCRIPT), "--help"], capture_output=True, text=True,
+        r = subprocess.run([sys.executable, str(SCRIPT), "--help"], capture_output=True, text=True,  # a real start: the command as it is launched
                            env=dict(os.environ, HOME=str(self.home)), timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("--search", r.stdout)
@@ -332,8 +330,7 @@ class SearchTest(unittest.TestCase):
         self.assertEqual(len({e["run"] for e in log}), 2)
 
     def test_the_old_mode_still_needs_a_url_template(self):
-        r = subprocess.run([sys.executable, str(SCRIPT), str(self.folder), "--config", str(self.config())],
-                           capture_output=True, text=True, env=dict(os.environ, HOME=str(self.home)), timeout=60)
+        r = inproc.run_script(SCRIPT, str(self.folder), "--config", str(self.config()), env=dict(os.environ, HOME=str(self.home)))
         self.assertEqual(r.returncode, 1)
         self.assertIn('config url_template must be a string containing "{id}"', r.stderr)
 

@@ -7,14 +7,18 @@ and personal carries the native T3 escalation paragraph (P-24). Skipped when che
     python3 -m unittest discover -s tests/instructions-profile -v
 """
 
+import functools
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import source_slice  # noqa: E402  (a render reads a slice of the source: only the templates its text reaches)
 INSTR = ROOT / "dot_local" / "share" / "agent-harness" / "canonical" / "instructions"
 TEMPLATES = {
     "claude": ROOT / "dot_claude" / "CLAUDE.md.tmpl",
@@ -153,12 +157,18 @@ WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gatew
 
 
 def render(template, profile):
+    return _render(template.read_text(encoding="utf-8"), profile)
+
+
+@functools.cache
+def _render(text, profile):
+    """One chezmoi call per template text and profile in a process: the render reads only those (and the source), and the tests ask for the same pairs again and again."""
     with tempfile.TemporaryDirectory() as home:
         config = Path(home) / "chezmoi.yaml"
         config.write_text("{}\n")
         result = subprocess.run(
-            ["chezmoi", "--source", str(ROOT), "--config", str(config), "execute-template", "--override-data", json.dumps({"profile": profile, **(WORK_DATA if profile == "axon-work-computer" else {})})],
-            input=template.read_text(encoding="utf-8"), capture_output=True, text=True, timeout=120,
+            ["chezmoi", "--source", str(source_slice.source_for(text)), "--config", str(config), "execute-template", "--override-data", json.dumps({"profile": profile, **(WORK_DATA if profile == "axon-work-computer" else {})})],
+            input=text, capture_output=True, text=True, timeout=120,
         )
     assert result.returncode == 0, result.stderr
     return result.stdout

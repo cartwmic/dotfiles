@@ -10,6 +10,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (repo_facts.py in this process after one real start)
+
 STATE = tempfile.mkdtemp(prefix="state-")  # the script logs each run (runlog.py): keep these runs out of the real log
 os.environ["XDG_STATE_HOME"] = STATE
 atexit.register(shutil.rmtree, STATE, True)
@@ -56,7 +59,7 @@ def make_repo(root, files):
 
 
 def facts(repo, *args):
-    res = subprocess.run([sys.executable, "-B", str(REPO_FACTS), str(repo), *args], capture_output=True, text=True)
+    res = inproc.run(REPO_FACTS, repo, *args, isolated=False, bytecode=False)
     assert res.returncode == 0, res.stderr
     return json.loads(res.stdout)
 

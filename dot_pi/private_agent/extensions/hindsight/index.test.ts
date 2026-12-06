@@ -299,18 +299,23 @@ const turns = (from: number, to: number) =>
 const item = (r: Req) => (r.body.items as Array<Record<string, unknown>>)[0];
 const ok = (_r: Req, res: http.ServerResponse) => res.end("{}");
 const settle = () => new Promise((r) => setTimeout(r, 50));
+// Waits until the stand-in server has received n requests (a condition, not a clock: a fixed 50 ms settle saw 0 of 1 in a loaded pod). Gives up after 60 s (a guard for a request that never comes, not a measure).
+const received = async (requests: Req[], n: number) => {
+	for (const end = Date.now() + 60_000; requests.length < n && Date.now() < end; ) await new Promise((r) => setTimeout(r, 5));
+};
 
 test("auto-retain appends each run once, per session, never replacing history", async () => {
 	await withExtension(ok, async ({ requests, emit }) => {
 		for (let n = 1; n <= 10; n++) await emit("agent_end", run(n), "s1");
-		await settle();
+		await received(requests, 1);
+		await settle(); // a second, wrong retain would arrive in this time
 		assert.equal(requests.length, 1, "one retain after 10 cycles");
 		assert.equal(item(requests[0]).update_mode, "append");
 		assert.equal(item(requests[0]).content, turns(1, 10));
 		assert.equal(typeof requests[0].body.operation_id, "string");
 		for (let n = 11; n <= 12; n++) await emit("agent_end", run(n), "s1");
 		await emit("agent_end", run(13), "s2"); // session switch ships s1's buffer
-		await settle();
+		await received(requests, 2);
 		assert.equal(item(requests[1]).document_id, "pi-session-s1");
 		assert.equal(item(requests[1]).content, turns(11, 12));
 		await emit("session_shutdown", {}, "s2");

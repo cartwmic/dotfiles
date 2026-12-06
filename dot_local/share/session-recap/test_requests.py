@@ -73,8 +73,8 @@ class RequestCLI(unittest.TestCase):
     def report(self, what):
         return '%s; stdout: %r; stderr: %r' % (what, self.stdout_path.read_text(), self.stderr_path.read_text())
 
-    def finish(self, process):
-        process.wait(timeout=8)
+    def finish(self, process, wait=8):
+        process.wait(timeout=wait)
         self.assertEqual(process.returncode, 0, self.report('exit %s' % process.returncode))
         lines = self.stdout_path.read_text().splitlines()
         self.assertGreater(len(lines), 1, self.report('no terminal line'))
@@ -147,8 +147,12 @@ class RequestCLI(unittest.TestCase):
         # Scripted reducer removes padding, retaining every numbered fact across chunks.
         self.backend.write_text('import re,sys\nx=sys.stdin.read()\nprint(" ".join(re.findall(r"FACT[0-9]+", x)))\n')
         material = ''.join('FACT%d ' % i + ' ' * 80 for i in range(20))
-        process, _ = self.start(material=material, recursive=True, input_budget_bytes=350)
-        terminal = self.finish(process)
+        # The 20 chunks each start a backend process, so the supervisor's attempt deadline (timeout_seconds) is the
+        # time a loaded machine needs for them, not what this test checks (test_timeout_* checks the deadline). Give
+        # it room for two attempts and wait for the supervisor to exit, not for a clock.
+        attempt = 60
+        process, _ = self.start(material=material, recursive=True, input_budget_bytes=350, timeout_seconds=attempt)
+        terminal = self.finish(process, wait=2 * attempt + 10)
         self.assertEqual(terminal['status'], 'published')
         record = self.cli('read', terminal['record_id'], '--json')['record']
         for i in range(20):
@@ -266,7 +270,8 @@ class RequestCLI(unittest.TestCase):
         process, _ = self.start(material=material, recursive=True, input_budget_bytes=350, timeout_seconds=.3)
         terminal = self.finish(process)
         self.assertEqual(terminal['status'], 'failed')
-        self.assertLessEqual(len(calls.read_text().splitlines()), 6)
+        # On a loaded machine the 0.3 s deadline can pass before the backend starts once: no call is also within the bound, so the file may not exist.
+        self.assertLessEqual(len(calls.read_text().splitlines()) if calls.exists() else 0, 6)
         self.assertFalse(any(r['status'] == 'published' for r in self.cli('list', '--json')['records']))
 
     def test_cancel_preserves_already_saved_history(self):

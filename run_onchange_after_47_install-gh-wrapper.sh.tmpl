@@ -40,7 +40,7 @@ lib="$base/lib"
 mkdir -p "$dir" "$lib" "$HOME/.config/gh-wrapper" "$HOME/.config/mise/conf.d"
 # The lib first, the wrapper last: the wrapper never exists without the files it imports.
 names=""
-{{- range $f := glob (printf "%s/scripts/gh-wrapper-lib/*.py" .chezmoi.sourceDir) }}
+{{- range $f := glob (joinPath .chezmoi.sourceDir "scripts/gh-wrapper-lib" "*.py") }}
 printf '%s' {{ include (printf "scripts/gh-wrapper-lib/%s" (base $f)) | b64enc | quote }} | base64 -d > "$lib/{{ base $f }}.tmp"
 chmod 644 "$lib/{{ base $f }}.tmp"
 mv "$lib/{{ base $f }}.tmp" "$lib/{{ base $f }}"

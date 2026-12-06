@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import mutate
 
@@ -35,10 +36,23 @@ class NothingLeftRunning(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
 
     def test_a_mutant_that_loops_forever_is_killed_at_the_time_limit(self):
-        started = time.monotonic()
-        killed = mutate.run_suite(self.tmp.name, LOOPS_FOREVER, limit=3)    # under the suite's own 20 s per call
+        # The run really happens, and a spy on the wait for the suite records how it ended: by the time limit (TimeoutExpired, with the limit
+        # as its timeout), not by the suite failing on its own. A bar on the wall time of the call failed in loaded pods; the time limit is
+        # the product's own timer budget, so that is what is checked.
+        waits = []
+        real = subprocess.Popen.communicate
+
+        def spy(proc, *args, **kwargs):
+            try:
+                return real(proc, *args, **kwargs)
+            except subprocess.TimeoutExpired:
+                waits.append(kwargs.get("timeout"))
+                raise
+
+        with mock.patch.object(subprocess.Popen, "communicate", spy):
+            killed = mutate.run_suite(self.tmp.name, LOOPS_FOREVER, limit=3)    # under the suite's own 20 s per call
         self.assertTrue(killed)
-        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(waits, [3], "the run ended at its time limit")
         self.assertEqual(leftovers(self.tmp.name), [])
 
     def test_a_process_the_mutant_starts_does_not_outlive_the_run(self):

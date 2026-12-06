@@ -18,6 +18,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/share/agent-harness/bin/executable_log-probe"
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process (tests/support/inproc.py)
 
 # the shape of the failed fix: one line on stderr and an exit code, no file
 STDERR_ONLY = 'echo "wrapper: using fallback kit /x/kit" >&2; exit 3'
@@ -120,7 +122,7 @@ class LogProbe(ProbeCase):
         return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
     def run_raw(self, *args):
-        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=self.env, timeout=60)
+        return inproc.run(SCRIPT, *args, env=self.env, timeout=60, isolated=False)
 
     def test_every_usage_refusal_is_logged_with_a_reason(self):
         cases = [

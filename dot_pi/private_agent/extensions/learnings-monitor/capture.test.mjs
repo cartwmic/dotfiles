@@ -14,6 +14,9 @@ import {
 	registerPiCaptureLifecycle,
 } from "./capture.mjs";
 
+// A hang guard, not a measure: it only fails a call that never returns, so it is far beyond anything load can reach.
+const HANG_GUARD_MS = 60_000;
+
 class ScriptedSession {
 	constructor(id, { persisted = true, entries = [] } = {}) {
 		this.id = id;
@@ -465,7 +468,10 @@ test("shutdown cancels owned work and returns without waiting for a worker/model
 	const { sourceId } = await bridge.enable(ctx);
 	addExchange(session);
 	const settled = pi.handlers.get("agent_settled")({}, ctx);
-	await Promise.race([settled, new Promise((_, reject) => setTimeout(() => reject(new Error("settled waited on worker")), 100))]);
+	// pendingRun never settles, so a handler that waits on the worker never returns: this only fails that hang, after a guard that load cannot reach.
+	let guard;
+	await Promise.race([settled, new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("settled waited on worker")), HANG_GUARD_MS); })]);
+	clearTimeout(guard);
 	await waitFor(() => scheduled.length === 1);
 	const shutdownReturn = pi.handlers.get("session_shutdown")({ reason: "quit" }, ctx);
 	assert.equal(shutdownReturn, undefined);

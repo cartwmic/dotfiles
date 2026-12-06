@@ -15,6 +15,10 @@ from pathlib import Path
 
 import test_ci_main_status as base
 from test_ci_main_status import SCRIPT, git, commit, run, names, backing
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 FAIL_PROFILES = ("tests\tLinux checks\t2026-11-11T10:00:00Z FAIL tests/profiles (exit 1, 3.0s)\n"
                  "tests\tLinux checks\t2026-11-11T10:00:00Z FAILED (failures=1)")   # ci-par prints the suite's own output under its FAIL line
@@ -23,7 +27,7 @@ LAZY_LOG = "\n".join("tests\tLinux checks\t2026-11-11T10:00:00Z " + line for lin
     "test_second_stop_still_reaches_a_helper_reparented_by_the_first (test_lazy.Stop.test_second_stop_still_reaches_a_helper_reparented_by_the_first) ... FAIL",
     "FAIL: test_second_stop_still_reaches_a_helper_reparented_by_the_first (test_lazy.Stop.test_second_stop_still_reaches_a_helper_reparented_by_the_first)",
     "FAILED (failures=1)"])
-LAZY_FAIL_LINE = "tests\tLinux checks\t2026-11-11T10:00:00Z FAIL tests/pi-mcp-lazy (exit 1, 4.0s)"   # what scripts/ci-linux.sh prints now
+LAZY_FAIL_LINE = "tests\tLinux checks\t2026-11-11T10:00:00Z FAIL tests/pi-mcp-lazy [part 7 of 16] (exit 1, 4.0s)"   # what ci-par prints for a failed part of a split suite
 PASS_JOBS = [{"databaseId": 1, "name": "tests", "conclusion": "success", "steps": []}]
 FAIL_JOBS = [{"databaseId": 1, "name": "tests", "conclusion": "failure", "steps": [{"name": "Linux checks: scripts/ci-linux.sh", "conclusion": "failure"}]}]
 OVER_LINE = "Merged-over: "
@@ -66,7 +70,7 @@ class UnrelatedMerge(base.Fixture):
 
     def gate(self, *extra):
         self.write_fixture()
-        r = subprocess.run([sys.executable, str(SCRIPT), "--merge-gate", "dotfiles", *extra], capture_output=True, text=True, env=self.env, timeout=120)
+        r = base.run_gate(SCRIPT, ["--merge-gate", "dotfiles", *extra], self.env)   # in this process, as test_ci_main_status.py runs it (KitRealStart there checks the real starts)
         return r.returncode, r.stdout, r.stderr
 
     def hidden_log(self):
@@ -199,7 +203,7 @@ class UnrelatedMerge(base.Fixture):
         found = {name.partition(":")[0] for name in script.FAIL_LINE.findall(r.stdout)}
         self.assertEqual(found, {"tests/a", "tests/b", "tests/c"}, r.stdout)
 
-    # -- a test run outside ci-par (pi-mcp-lazy, kgate's timing-bound tests): its failure must be named, or the red is not fully named
+    # -- a failed part of a split suite (pi-mcp-lazy), or a test run outside ci-par (kgate's timing-bound tests): its failure must be named, or the red is not fully named
     def test_a_red_with_a_failed_run_that_no_fail_line_names_is_refused_even_for_a_change_to_that_suite(self):
         self.logs["2"] = FAIL_PROFILES + "\n" + LAZY_LOG
         self.prs["7"]["files"] = [{"path": "tests/pi-mcp-lazy/test_lazy.py"}]

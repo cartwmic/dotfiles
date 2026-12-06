@@ -15,6 +15,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 SCRIPT = ROOT / "dot_local/bin/executable_dotfiles-update"
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
 
@@ -57,8 +63,7 @@ class DotfilesUpdate(unittest.TestCase):
                               capture_output=True, text=True, env=self.env, timeout=120)
 
     def update(self, *args, pull=False):
-        return subprocess.run(["python3", str(SCRIPT), *([] if pull else ["--no-pull"]), *args], stdin=subprocess.DEVNULL, capture_output=True,
-                              text=True, env=self.env, timeout=180)
+        return inproc.run_script(SCRIPT, *([] if pull else ["--no-pull"]), *args, env=self.env)  # in this process; counted_update starts a real one
 
     def git_head(self):
         return subprocess.run(["git", "-C", str(self.src), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()

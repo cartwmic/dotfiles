@@ -4,6 +4,10 @@ import importlib.machinery
 import importlib.util
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_ci-main-status"
 loader = importlib.machinery.SourceFileLoader("ci_main_status_forms", str(SCRIPT))

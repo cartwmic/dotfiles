@@ -15,6 +15,9 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(os.environ.get("VIDEO_RENAME_SCRIPT") or ROOT / "dot_local/bin/executable_video-rename")
 
@@ -103,12 +106,15 @@ class VideoRenameTest(unittest.TestCase):
     def names(self):
         return sorted(p.name for p in self.folder.iterdir())
 
-    def run_cli(self, *args, config=None):
+    def run_cli(self, *args, config=None, real=False):
+        """The script in this process (tests/support/inproc.py), or as a real start when `real`."""
         args = list(args)
         if config is not None and "--undo" not in args:
             args += ["--config", str(config)]
-        return subprocess.run([sys.executable, str(SCRIPT)] + args, capture_output=True, text=True,
-                              env=dict(os.environ, HOME=str(self.home)), timeout=60)
+        env = dict(os.environ, HOME=str(self.home))
+        if real:
+            return subprocess.run([sys.executable, str(SCRIPT)] + args, capture_output=True, text=True, env=env, timeout=60)
+        return inproc.run_script(SCRIPT, *args, env=env)
 
     def undo_logs(self):
         return sorted((self.home / ".local/state/video-rename").glob("undo-*.jsonl"))
@@ -118,7 +124,7 @@ class VideoRenameTest(unittest.TestCase):
     def test_dry_run_prints_old_to_new_and_changes_nothing(self):
         cfg = self.html_config(r'strip = ["\\s*\\|\\s*SiteName$"]')
         self.touch("1.mp4", "2.mkv")
-        r = self.run_cli(str(self.folder), config=cfg)
+        r = self.run_cli(str(self.folder), config=cfg, real=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("1.mp4 -> First & Best.mp4", r.stdout)
         self.assertIn("2.mkv -> Second - part-one.mkv", r.stdout)   # / and : cannot be in a macOS name

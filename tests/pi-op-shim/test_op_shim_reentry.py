@@ -15,8 +15,10 @@ Three promises, each with a stand-in, never a real op:
 NEVER copy the unfixed shim against a stand-in that has no start cap.
 """
 import os
+import shutil
 import signal
 import subprocess
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -190,18 +192,27 @@ class ReentryConnect(ReentryBase, ShimCase):
     def connect_env(self, extra=None):
         return self.env({"OP_CONNECT_TOKEN": FAKE_CONNECT, "OP_CONNECT_HOST": "https://connect.example.test", **(extra or {})})
 
+    def no_clock(self):
+        """The depth guard is under test here, not the Connect limit: the runner's clock is never started (TIMER_HOOK with no gate, see below). Three nested shim starts
+        are slow on a loaded host, and a 4 s limit that came first would end the chain before the guard refused it and send it on to the service account."""
+        self.watch_the_timer(hold=True)
+
     def test_reentry_connect_path_with_a_service_account_does_not_retry(self):
+        self.no_clock()
         self.write_service_token()
         self.assert_refused_once(self.run_shim(["read", "op://v/i/f"], env=self.connect_env()))
 
     def test_reentry_connect_path_without_a_service_account(self):
+        self.no_clock()
         self.assert_refused_once(self.run_shim(["read", "op://v/i/f"], env=self.connect_env()))
 
     def test_reentry_op_run(self):
+        self.no_clock()
         self.write_service_token()
         self.assert_refused_once(self.run_shim(["run", "--", "cmd"], env=self.connect_env()))
 
     def test_depth_a_command_under_op_run_that_calls_op_once_works_on_the_connect_path(self):
+        self.no_clock()
         (self.real_dir / "op").write_text(
             "#!/bin/sh\n[ -n \"$REENTRY_COUNT\" ] || exit 98\necho start >> \"$REENTRY_COUNT\"\n"
             "if [ \"$1\" = run ]; then shift; [ \"$1\" = -- ] && shift; exec \"$@\"; fi\nprintf 'the-value'\n")
@@ -216,11 +227,75 @@ class ReentryConnect(ReentryBase, ShimCase):
         (self.real_dir / "op").write_text(
             "#!/bin/sh\n"
             "if [ -n \"${OP_CONNECT_TOKEN-}\" ]; then\n"
-            "  sleep 60 >/dev/null 2>&1 </dev/null &\n"
+            "  sleep 300 >/dev/null 2>&1 </dev/null &\n"
             "  echo $! > \"$GRANDCHILD_PID\"\n"
+            "  [ -z \"${TEST_TIMER_GATE-}\" ] || echo ready > \"$TEST_TIMER_GATE\"\n"   # the attempt is running: its clock may start
             "  sleep 30\n"
             "fi\n"
             "printf from-service-account\n")
+
+    # What the PATH `perl` stand-in puts in front of the shim's runner: it replaces `alarm`, the one call that starts the runner's clock, which comes after the runner has
+    # put its signal handlers in place. TEST_TIMER_GATE names a pipe: the outermost runner's alarm waits there until a stand-in writes to it, so the cut-off can only come
+    # after the attempt has done what the test needs it to have done. A nested runner's own limit is not the one under test and is never started. With no gate the alarm is
+    # not started at all. TEST_TIMER_ARMED names a pipe the runner writes to when it reaches the alarm: its handlers are in place by then.
+    TIMER_HOOK = r"""BEGIN { *CORE::GLOBAL::alarm = sub (;$) {
+    my $n = shift;
+    return CORE::alarm($n) unless $n;
+    return 0 if ($ENV{OP_SHIM_ACTIVE} // 0) > 1;
+    if (my $armed = $ENV{TEST_TIMER_ARMED}) { open(my $a, ">", $armed) or die "armed: $!"; print $a "armed\n"; close $a; }
+    my $gate = $ENV{TEST_TIMER_GATE} or return 0;
+    open(my $g, "<", $gate) or die "gate: $!"; <$g>; close $g;
+    if (my $log = $ENV{TEST_TIMER_LOG}) { open(my $l, ">>", $log) or die "log: $!"; print $l "gate opened\n"; close $l; }
+    return CORE::alarm($n);
+} }"""
+
+    def watch_the_timer(self, hold=False):
+        """A stand-in perl after the shim's own folder on PATH. It logs the limit the shim hands its runner (`perl -e SCRIPT -- LIMIT ...`) and runs the
+        real perl. Returns a function that gives the limits logged so far. The limit is the shim's timer budget: checking it needs no clock.
+        With hold, the runner also gets TIMER_HOOK, so its clock starts when the test says (timer_gate, timer_armed)."""
+        log = self.tmp / "limits"
+        real = shutil.which("perl", path="/usr/bin:/bin")
+        start = "exec %s -e '%s' -e \"$script\" -- \"$@\"" % (real, self.TIMER_HOOK) if hold else "exec %s -e \"$script\" -- \"$@\"" % real
+        (self.real_dir / "perl").write_text(
+            '#!/bin/sh\n'
+            'if [ "$3" = -- ]; then\n'   # the runner: perl -e SCRIPT -- LIMIT OP ARGS...
+            '  script=$2; echo "$4" >> "%s"; shift 3\n'
+            '  %s\n'
+            'fi\n'
+            'exec %s "$@"\n' % (log, start, real))
+        (self.real_dir / "perl").chmod(0o755)
+        return lambda: log.read_text().split() if log.exists() else []
+
+    def timer_gate(self):
+        """The pipe a stand-in writes to when the attempt is ready to be cut off; returns the env that makes the runner's alarm wait for it. If nothing ever writes, the
+        runner waits for ever and the test fails on its own limit, never passes: tearDown lets any waiting runner go."""
+        gate = self.tmp / "timer-gate"
+        os.mkfifo(gate)
+        self.gate = gate
+        self.gate_log = self.tmp / "timer-gate.log"
+        return {"TEST_TIMER_GATE": str(gate), "TEST_TIMER_LOG": str(self.gate_log)}
+
+    def assert_the_clock_waited_for_the_gate(self):
+        """The runner's clock started only after the gate was written to. A hook that no longer takes effect (a change in the runner's text) would leave the clock running
+        from the start, and a fast host would still pass: this is what says so."""
+        self.assertEqual(self.gate_log.read_text().splitlines() if self.gate_log.exists() else [], ["gate opened"], "the runner's clock did not wait for the gate")
+
+    def timer_armed(self):
+        """Returns (env, wait): the runner writes to a pipe when it reaches its alarm, which is after its signal handlers are in place; wait() returns when it has."""
+        armed = self.tmp / "timer-armed"
+        os.mkfifo(armed)
+        self.armed = armed
+        reached = threading.Event()
+
+        def read():
+            with open(armed) as pipe:
+                pipe.read()
+            reached.set()
+        threading.Thread(target=read, daemon=True).start()
+
+        def wait():
+            self.assertTrue(reached.wait(60), "the runner never reached its alarm")
+        return {"TEST_TIMER_ARMED": str(armed)}, wait
 
     def gone(self, pid):
         # ps, not /proc: macOS has no /proc. No state means no such process; a zombie is dead, its parent has not reaped it yet.
@@ -229,7 +304,18 @@ class ReentryConnect(ReentryBase, ShimCase):
 
     def tearDown(self):
         self.kill_grandchild()  # before the scratch folder (and the pid file in it) goes
+        self.release_pipes()
         super().tearDown()
+
+    def release_pipes(self):
+        """A runner still waiting on a timer pipe (a test that failed before its stand-in wrote) is let go: opening the other end for a moment is all it needs."""
+        for name in ("gate", "armed"):
+            pipe = getattr(self, name, None)
+            if pipe is not None:
+                try:
+                    os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+                except OSError:
+                    pass  # nobody is waiting on it
 
     def kill_grandchild(self):
         if getattr(self, "pids", None) and self.pids.exists():
@@ -240,13 +326,14 @@ class ReentryConnect(ReentryBase, ShimCase):
 
     def test_a_cut_off_connect_attempt_leaves_no_descendant_and_still_exits_124(self):
         self.hung_op_with_grandchild()
-        started = time.monotonic()
-        result = self.run_shim(["read", "op://v/i/f"], env=self.connect_env({"GRANDCHILD_PID": str(self.tmp / "grandchild.pid"),
+        limits = self.watch_the_timer(hold=True)  # the clock starts once the stand-in has started its grandchild: whatever the host's load, the cut-off finds one to end
+        result = self.run_shim(["read", "op://v/i/f"], env=self.connect_env({"GRANDCHILD_PID": str(self.tmp / "grandchild.pid"), **self.timer_gate(),
                                                                               "OP_CONNECT_TIMEOUT_SECONDS": "1"}))
         self.assertEqual(result.returncode, 124, result.stderr)
-        self.assertLess(time.monotonic() - started, 4, "OP_CONNECT_TIMEOUT_SECONDS should shorten the limit")
+        self.assert_the_clock_waited_for_the_gate()
+        self.assertEqual(limits(), ["1"], "OP_CONNECT_TIMEOUT_SECONDS should shorten the limit the shim's runner is started with")
         grandchild = int((self.tmp / "grandchild.pid").read_text())
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 60   # a guard: the grandchild would otherwise run for 300 s
         while not self.gone(grandchild) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue(self.gone(grandchild), "the grandchild of the cut-off attempt is still running")
@@ -256,22 +343,25 @@ class ReentryConnect(ReentryBase, ShimCase):
         # op runs in its own process group so the limit can kill it whole, so a terminal's signal (one sent to the shim's group) no
         # longer reaches op directly: the runner must pass it on. The limit is long so the alarm cannot be what ends op.
         self.hung_op_with_grandchild()
+        self.watch_the_timer(hold=True)  # no clock at all: nothing but the signal can end op before the stand-in's own 30 s, so a load that delays the signal cannot let the limit win
+        armed_env, runner_armed = self.timer_armed()
         proc = subprocess.Popen(["op", "read", "op://v/i/f"], start_new_session=True,
-                                env=self.shim_env(self.connect_env({"GRANDCHILD_PID": str(self.tmp / "grandchild.pid"),
+                                env=self.shim_env(self.connect_env({"GRANDCHILD_PID": str(self.tmp / "grandchild.pid"), **armed_env,
                                                                      "OP_CONNECT_TIMEOUT_SECONDS": "30"})),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        deadline = time.monotonic() + 10
+        self.addCleanup(proc.kill)
+        runner_armed()  # the runner has put its signal handlers in place
+        deadline = time.monotonic() + 60
         while not (self.tmp / "grandchild.pid").exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue((self.tmp / "grandchild.pid").exists(), "the stand-in never started")
-        time.sleep(0.2)
-        started = time.monotonic()
         os.killpg(proc.pid, signal.SIGHUP)  # what closing a terminal sends; INT and TERM take the same path in the runner
-        proc.communicate(timeout=10)
-        self.assertLess(time.monotonic() - started, 5, "the shim waited for the limit instead of ending")
+        _, err = proc.communicate(timeout=60)
+        # A shim that waited for the limit would report the cut-off and answer from the service account (exit 0); one that ends on the signal does neither.
+        self.assertNotIn("timed out", err, "the shim waited for the limit instead of ending")
         self.assertNotEqual(proc.returncode, 0)
         grandchild = int((self.tmp / "grandchild.pid").read_text())
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 60   # a guard: the grandchild would otherwise run for 300 s
         while not self.gone(grandchild) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue(self.gone(grandchild), "op's group was left running after the shim was hung up")
@@ -281,29 +371,34 @@ class ReentryConnect(ReentryBase, ShimCase):
 
     def test_the_timeout_override_cannot_switch_the_limit_off(self):
         (self.real_dir / "op").write_text("#!/bin/sh\nsleep 8\n")
+        limits = self.watch_the_timer()
         for value in ("99999", "4294967296", "5"):
             with self.subTest(value=value):
-                started = time.monotonic()
                 result = self.run_shim(["read", "op://v/i/f"], env=self.connect_env({"OP_CONNECT_TIMEOUT_SECONDS": value}))
                 self.assertEqual(result.returncode, 124, result.stderr)
                 self.assertIn("timed out after 4 s", result.stderr)
-                self.assertLess(time.monotonic() - started, 7)
+                self.assertEqual(limits()[-1:], ["4"], "the shim's runner is started with the 4 s limit, whatever the override says")
 
     # G: a nested runner stays in the outer attempt's process group, so the outer cut-off ends it too.
 
     def test_a_nested_attempt_dies_with_the_outer_cut_off(self):
-        self.hung_op_with_grandchild()
+        # The outer clock starts only once the nested attempt's stand-in has started its grandchild (it writes to the gate then), so the cut-off cannot come before there is
+        # a nested attempt to end, and the nested runner's own limit cannot come first. The grandchild outlives the poll below by far, so only the cut-off can end it.
+        self.watch_the_timer(hold=True)
+        env = self.timer_gate()
         (self.real_dir / "op").write_text(
             "#!/bin/sh\n"
             "if [ \"${OP_SHIM_ACTIVE-}\" = 1 ]; then OP_CONNECT_TIMEOUT_SECONDS=4 op read nested; exit $?; fi\n"
-            "sleep 60 >/dev/null 2>&1 </dev/null &\n"
+            "sleep 300 >/dev/null 2>&1 </dev/null &\n"
             "echo $! > \"$GRANDCHILD_PID\"\n"
+            "echo ready > \"$TEST_TIMER_GATE\"\n"
             "sleep 30\n")
-        result = self.run_shim(["read", "op://v/i/f"], env=self.connect_env({"GRANDCHILD_PID": str(self.tmp / "grandchild.pid"),
-                                                                              "OP_CONNECT_TIMEOUT_SECONDS": "1"}))
+        self.pids = self.tmp / "grandchild.pid"
+        result = self.run_shim(["read", "op://v/i/f"], env=self.connect_env({"GRANDCHILD_PID": str(self.pids), **env, "OP_CONNECT_TIMEOUT_SECONDS": "1"}))
         self.assertEqual(result.returncode, 124, result.stderr)
-        grandchild = int((self.tmp / "grandchild.pid").read_text())
-        deadline = time.monotonic() + 3
+        self.assert_the_clock_waited_for_the_gate()
+        grandchild = int(self.pids.read_text())
+        deadline = time.monotonic() + 60   # a guard: the grandchild would otherwise run for 300 s
         while not self.gone(grandchild) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue(self.gone(grandchild), "the nested attempt's process group outlived the outer cut-off")

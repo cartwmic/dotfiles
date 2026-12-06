@@ -9,6 +9,10 @@ import os
 from pathlib import Path
 
 from test_check_truth import CODEMAP, TRUTH, make, report, run
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 STATE = runlog_support.STATE  # runlog_support keeps these runs out of the real log
 

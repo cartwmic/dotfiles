@@ -15,6 +15,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402  the first run of each script is a real start, later runs in this process (as `python script`, its fakes too)
 _spec = importlib.util.spec_from_file_location("bootstrap_phone", ROOT / "termux/bootstrap-phone.py")
 _bootstrap = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_bootstrap)
@@ -48,6 +50,21 @@ PRIVATE = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="  # Dummy, never a real 
 OLD_PRIVATE = base64.b64encode(bytes([4]) * 32).decode()
 PUBLIC = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
 OLD_PUBLIC = base64.b64encode(bytes([3]) * 32).decode()
+
+# aapt and apksigner as POSIX sh: they only read the one-line apk stand-in ("package,version") named by the last argument and print what the Python STUB
+# printed. They do not touch the state file (the STUB rewrote it unchanged), and a shell start costs far less CPU than a Python one.
+STUB_AAPT = r'''#!/bin/sh
+for last; do :; done
+IFS=, read -r pkg version < "$last"
+printf "package: name='%s' versionCode='%s' versionName='test'\n" "$pkg" "$version"
+'''
+STUB_APKSIGNER = r'''#!/bin/sh
+for last; do :; done
+case $(cat "$last") in *BAD*) cert=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff ;; *) cert=${PHONE_TEST_CERT:?} ;; esac
+printf 'Signer #1 certificate SHA-256 digest: %s\n' "$cert"
+'''
+STUB_ZIPALIGN = "#!/bin/sh\nexit 98\n"
+STUBS = dict(aapt=STUB_AAPT, apksigner=STUB_APKSIGNER, zipalign=STUB_ZIPALIGN)
 
 STUB = r'''#!/usr/bin/env python3
 import base64, json, os, re, sys
@@ -83,13 +100,6 @@ if name=='adb':
     if a[:3]==['shell','dumpsys','activity']: finish(output='mResumedActivity: com.termux/.app.TermuxActivity\n')
     if a[:3]==['shell','input','text'] and 'sshd' in a[3]: state['ready']=True
     finish()
-if name=='apksigner':
-    pkg=Path(args[-1]).read_text()
-    cert=('f'*64 if 'BAD' in pkg else os.environ['PHONE_TEST_CERT'])
-    finish(output=f'Signer #1 certificate SHA-256 digest: {cert}\n')
-if name=='aapt':
-    pkg,version=Path(args[-1]).read_text().split(',')
-    finish(output=f"package: name='{pkg}' versionCode='{version}' versionName='test'\n")
 if name=='ssh':
     if 'root@192.0.2.1' in args:
         if '-i' not in args or 'PreferredAuthentications=publickey' not in args: finish(255)  # key only: no password fallback
@@ -201,7 +211,7 @@ class PhoneCLITest(unittest.TestCase):
         bin_dir.mkdir()
         for name in ("adb", "ssh", "op", "wg", "qrencode", "aapt", "apksigner", "zipalign"):
             file = bin_dir / name
-            file.write_text(STUB)
+            file.write_text(STUBS.get(name, STUB))
             file.chmod(0o755)
         (self.home / ".ssh").mkdir()
         (self.home / ".config/agent-harness").mkdir(parents=True)
@@ -231,8 +241,7 @@ class PhoneCLITest(unittest.TestCase):
         self.state_path.write_text(json.dumps(self.state))
 
     def invoke(self, file, *args):
-        result = subprocess.run([sys.executable, str(ROOT / "termux" / file), *args], env=self.env,
-                                capture_output=True, text=True, timeout=60)
+        result = inproc.run(ROOT / "termux" / file, *args, env=self.env, timeout=60, isolated=False)
         self.state = json.loads(self.state_path.read_text())
         self.assertNotIn(PRIVATE, result.stdout + result.stderr)
         self.assertNotIn(OLD_PRIVATE, result.stdout + result.stderr)

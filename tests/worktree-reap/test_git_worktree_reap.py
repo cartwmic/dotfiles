@@ -11,6 +11,10 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 FAKE_GH = """#!/bin/sh
 while [ $# -gt 0 ]; do case $1 in --head) br=$2; shift ;; --base) base=$2; shift ;; esac; shift; done
@@ -137,12 +141,14 @@ class WorktreeReap(unittest.TestCase):
         self.assertEqual(git(self.main, "worktree", "list", "--porcelain"), before)
         self.assertTrue(self.wt["merged"].exists())
 
+    @pruned
     def test_a_second_run_removes_nothing_more(self):
         self.reap(str(self.main))
         result = self.reap(str(self.main))
         self.assertNotIn("removed ", result.stdout)
         self.assertEqual(len(result.stdout.splitlines()), 4, result.stdout)
 
+    @pruned
     def test_a_worktree_is_removed_once_it_is_idle(self):
         self.stop_busy()
         result = self.reap(str(self.main))
@@ -160,6 +166,7 @@ class WorktreeReap(unittest.TestCase):
         self.assertTrue(self.main.exists())
         self.assertFalse(self.wt["merged"].exists())
 
+    @pruned
     def test_a_new_commit_on_main_that_the_branch_lacks_is_still_merged(self):
         (self.main / "later.txt").write_text("later\n")
         git(self.main, "add", "later.txt")
@@ -191,24 +198,28 @@ class WorktreeReap(unittest.TestCase):
         self.assertIn(f"kept {self.wt['squashed']}: squashed not merged into origin/main", result.stdout)
         self.assertTrue(self.wt["squashed"].exists())
 
+    @pruned
     def test_gh_is_not_asked_about_a_branch_that_is_an_ancestor(self):
         self.reap(str(self.main))
         calls = (self.fake / "gh_calls").read_text().split() if (self.fake / "gh_calls").exists() else []
         self.assertNotIn("merged", calls)
         self.assertIn("unmerged", calls)
 
+    @pruned
     def test_without_gh_a_branch_that_is_not_an_ancestor_is_kept_as_unknown_and_the_ancestor_rule_still_works(self):
         self.env["GIT_WORKTREE_REAP_GH"] = "gh-is-not-installed"
         result = self.reap(str(self.main))
         self.assertIn(f"kept {self.wt['unmerged']}: merged state unknown (no gh)", result.stdout)
         self.assertIn(f"removed {self.wt['merged']} (merged)", result.stdout)
 
+    @pruned
     def test_a_gh_that_fails_keeps_the_branch_and_says_so(self):
         (self.fake / "gh_fail").write_text("")
         result = self.reap(str(self.main))
         self.assertIn(f"kept {self.wt['unmerged']}: merged state unknown (gh failed: gh: To get started", result.stdout)
         self.assertTrue(self.wt["unmerged"].exists())
 
+    @pruned
     def test_the_pr_must_have_been_merged_into_main(self):
         self.add("stacked", commit=True)
         self.pr_merged("stacked", git(self.wt["stacked"], "rev-parse", "HEAD"))
@@ -232,6 +243,7 @@ class WorktreeReap(unittest.TestCase):
         self.assertIn(f"kept {path}: no own commits or fast-forward merged, younger than 24h", result.stdout)
         self.assertTrue(path.exists())
 
+    @pruned
     def test_an_old_worktree_with_no_commits_of_its_own_is_removed(self):
         path = self.fresh()
         self.make_old(path)
@@ -256,6 +268,7 @@ class WorktreeReap(unittest.TestCase):
             self.assertEqual(self.reap("--min-age", value, str(self.main)).returncode, 2, value)
         self.assertEqual(self.reap("--min-age").returncode, 2)
 
+    @pruned
     def test_a_worktree_with_commits_of_its_own_is_not_held_back_by_its_age(self):
         # merged (its own commit, merged with a merge commit) was created a moment ago and is removed at once
         self.assertIn(f"removed {self.wt['merged']} (merged)", self.reap(str(self.main)).stdout)
@@ -269,11 +282,13 @@ class WorktreeReap(unittest.TestCase):
         self.assertEqual(subprocess.run(["sh", "-n", str(path)]).returncode, 0)
         return path
 
+    @pruned
     def test_red_without_the_merged_check_an_unmerged_worktree_is_removed(self):
         mutant = self.mutant('merge-base --is-ancestor "$sha" refs/remotes/origin/main', 'merge-base --is-ancestor "$sha" "$sha"')
         result = self.reap(str(self.main), script=mutant)
         self.assertIn(f"removed {self.wt['unmerged']} (unmerged)", result.stdout)
 
+    @pruned
     def test_red_without_the_open_files_check_a_busy_worktree_is_removed(self):
         mutant = self.mutant('lsof +D "$real"', 'lsof +D /nonexistent-dir')
         result = self.reap(str(self.main), script=mutant)
@@ -285,6 +300,7 @@ class WorktreeReap(unittest.TestCase):
         result = self.reap(str(self.main), script=mutant)
         self.assertIn(f"removed {self.wt['dirty']} (dirty)", result.stdout)
 
+    @pruned
     def test_untracked_files_are_found_even_if_the_repo_hides_them(self):
         git(self.main, "config", "status.showUntrackedFiles", "no")   # the config is shared by every worktree
         (self.wt["merged"] / "notes.txt").write_text("not committed\n")
@@ -292,6 +308,7 @@ class WorktreeReap(unittest.TestCase):
         self.assertIn(f"kept {self.wt['merged']}: has modifications", result.stdout)
         self.assertEqual((self.wt["merged"] / "notes.txt").read_text(), "not committed\n")
 
+    @pruned
     def test_red_without_untracked_files_all_a_hidden_untracked_file_is_deleted(self):
         git(self.main, "config", "status.showUntrackedFiles", "no")
         (self.wt["merged"] / "notes.txt").write_text("not committed\n")
@@ -299,6 +316,7 @@ class WorktreeReap(unittest.TestCase):
         result = self.reap(str(self.main), script=mutant)
         self.assertIn(f"removed {self.wt['merged']} (merged)", result.stdout)
 
+    @pruned
     def test_ignored_files_go_with_the_worktree(self):
         exclude = Path(git(self.wt["merged"], "rev-parse", "--git-common-dir")) / "info" / "exclude"
         exclude.parent.mkdir(exist_ok=True)
@@ -307,6 +325,7 @@ class WorktreeReap(unittest.TestCase):
         self.assertIn(f"removed {self.wt['merged']} (merged)", self.reap(str(self.main)).stdout)
         self.assertFalse(self.wt["merged"].exists())
 
+    @pruned
     def test_red_without_git_refusing_a_dirty_worktree_stays_kept_by_git(self):
         # the status pre-check is for the message and for --dry-run; git itself still refuses without --force
         mutant = self.mutant('  if [ -n "$(git -C "$path" status --porcelain --untracked-files=all 2>/dev/null | head -n 1)" ]; then printf \'kept %s: has modifications\\n\' "$path"; return 0; fi\n', '')
@@ -323,6 +342,7 @@ class WorktreeReap(unittest.TestCase):
         mutant = self.mutant('grep -Eq "\\"headRefOid\\": *\\"$sha\\""', 'grep -Eq "\\"headRefOid\\""')
         self.assertIn(f"removed {self.wt['squashed']} (squashed)", self.reap(str(self.main), script=mutant).stdout)
 
+    @pruned
     def test_red_without_the_age_check_a_fresh_worktree_is_removed(self):
         path = self.fresh()
         mutant = self.mutant("if on_main_line && ! old_enough;", "if false;")

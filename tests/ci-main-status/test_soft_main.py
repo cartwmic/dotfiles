@@ -15,6 +15,10 @@ import unittest
 from pathlib import Path
 
 from test_ci_main_status import KIT_FILES, SCRIPT, Fixture, ci_jobs, commit, git, names, run, steps
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 DOTFILES = "cartwmic/dotfiles|ci.yml"
 KIT = "cartwmic/agent-kit"

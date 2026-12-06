@@ -10,6 +10,9 @@ import { piSourceId } from "./capture.mjs";
 import { createLearningsMonitorRuntime } from "./runtime.mjs";
 import { createLearningsMonitorControls } from "./control.mjs";
 
+// A hang guard, not a measure: it only fails a call that never returns, so it is far beyond anything load can reach.
+const HANG_GUARD_MS = 60_000;
+
 class ScriptedSession {
 	constructor(id, persisted = true) {
 		this.id = id;
@@ -323,10 +326,13 @@ test("a persistent warning never awaits observer stats during agent_settled", as
 	});
 	controls.register(pi);
 	controls.recordFailure(sourceId, "observer", new Error("persistent observer error"));
+	let guard;
 	await Promise.race([
 		pi.emit("agent_settled", {}, ctx),
-		new Promise((_, reject) => setTimeout(() => reject(new Error("warning hook waited on observer stats")), 150)),
+		// The observer's stats never settle, so a hook that waits on them never returns: this only fails that hang, after a guard that load cannot reach.
+		new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("warning hook waited on observer stats")), HANG_GUARD_MS); }),
 	]);
+	clearTimeout(guard);
 	assert.equal(statsCalls, 0);
 	assert.deepEqual(notifications, [{
 		message: "Learnings monitor has a persistent failure. Run /learnings status for details.",

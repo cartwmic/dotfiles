@@ -4,6 +4,7 @@ The helper is rendered by chezmoi for axon-work-computer on darwin and run with 
 pgrep (RustDesk running or not) and plist paths in the temp dir. Checks: RustDesk's own settings that keep it from being reachable are
 written; a rerun changes nothing; an installed launchd service or a running app stops it; the rendered scripts never call sudo, op,
 `--password` or launchctl; and .chezmoiignore gives the client files to work macOS only."""
+import functools
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,8 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 CHEZMOI = shutil.which("chezmoi")
 CFG = Path(tempfile.gettempdir()) / "rustdesk-client-test-chezmoi.yaml"
 CFG.write_text("{}\n")
@@ -26,8 +29,20 @@ CLIENT_ONLY = {"stop-service": "Y", "direct-server": "N", "enable-lan-discovery"
 
 
 def render(text, data):
-    return subprocess.run([CHEZMOI, "--source", str(ROOT), "--config", str(CFG), "--config-format", "yaml", "execute-template",
+    source = source_slice.source_for(text) if source_slice.closure(text) is not None else ROOT   # .chezmoiignore walks the source: the whole tree
+    return subprocess.run([CHEZMOI, "--source", str(source), "--config", str(CFG), "--config-format", "yaml", "execute-template",
                            "--override-data", json.dumps(data)], input=text, text=True, capture_output=True, timeout=60, check=True).stdout
+
+
+@functools.cache
+def _render_helper(data_json):
+    return render(HELPER.read_text(), json.loads(data_json))
+
+
+def render_helper(data):
+    """The helper script for `data`, from one chezmoi call per distinct data in a process. The helper template reads nothing of the machine (no stat,
+    include of a home file or env), so its text depends on the data alone; STAGE61 and .chezmoiignore do stat files, so they go through render()."""
+    return _render_helper(json.dumps(data, sort_keys=True))
 
 
 @unittest.skipUnless(CHEZMOI, "chezmoi is required")
@@ -47,7 +62,7 @@ class ClientHelper(unittest.TestCase):
 
     def run_helper(self, data=WORK):
         helper = self.t / "configure_rustdesk_client.sh"
-        helper.write_text(render(HELPER.read_text(), data))
+        helper.write_text(render_helper(data))
         env = {"PATH": f"{self.t / 'bin'}:/usr/bin:/bin", "HOME": str(self.t), "TMPDIR": str(self.t), "RUSTDESK_OS": "Darwin",
                "RUSTDESK_CONFIG_DIR": str(self.config.parent), "RUSTDESK_AGENT_PLIST": str(self.t / "agent.plist"),
                "RUSTDESK_DAEMON_PLIST": str(self.t / "daemon.plist"), "PYTHON_BIN": sys.executable}
@@ -108,7 +123,7 @@ class ClientHelper(unittest.TestCase):
             (self.t / name).unlink()
 
     def test_rendered_scripts_call_no_server_side_command(self):
-        for text in (render(HELPER.read_text(), {**WORK, "rustdesk": {"server": "rd.test"}}), render(STAGE61.read_text(), WORK)):
+        for text in (render_helper({**WORK, "rustdesk": {"server": "rd.test"}}), render(STAGE61.read_text(), WORK)):
             code = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
             for word in ("sudo ", "op read", "op://", "--password", "launchctl ", "systemctl"):
                 self.assertFalse([c for c in code if word in c and not c.startswith("die ")], word)

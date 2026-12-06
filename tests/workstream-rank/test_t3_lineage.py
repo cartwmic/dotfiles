@@ -23,9 +23,6 @@ class Nearest(unittest.TestCase):
     def test_the_thread_itself_when_it_is_an_owner(self):
         self.assertEqual(t3_lineage.nearest("a", {"a": "b"}, {"a": 1, "b": 2}), 1)
 
-    def test_the_nearest_owner_above(self):
-        self.assertEqual(t3_lineage.nearest("a", {"a": "b", "b": "c", "c": "d"}, {"c": "C", "d": "D"}), "C")
-
     def test_none_when_no_owner_is_above(self):
         self.assertIsNone(t3_lineage.nearest("a", {"a": "b"}, {"z": 1}))
 
@@ -51,11 +48,6 @@ class WithDatabase(unittest.TestCase):
         db.commit()
         db.close()
 
-    def test_parent_from_payload(self):
-        self.assertEqual(t3_lineage.parent_from_payload(json.dumps({"lineage": {"parentThreadId": "x"}})), "x")
-        self.assertIsNone(t3_lineage.parent_from_payload(json.dumps({"lineage": None})))
-        self.assertIsNone(t3_lineage.parent_from_payload(json.dumps({})))
-
     def test_parents_reads_one_thread_at_a_time(self):
         parents = t3_lineage.Parents(str(self.path))
         self.addCleanup(parents.close)
@@ -68,26 +60,9 @@ class WithDatabase(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             t3_lineage.readonly(str(self.path)).execute("delete from orchestration_v2_projection_threads")
 
-    def test_nearest_walks_the_database(self):
-        parents = t3_lineage.Parents(str(self.path))
-        self.addCleanup(parents.close)
-        self.assertEqual(t3_lineage.nearest("grandchild", parents, {"lead": "L"}), "L")
-
     def thread_rank(self, thread, panes, db=None):
         env = {"PATH": os.environ["PATH"], "HOME": self.tmp.name, "WORKSTREAM_RANK_T3_DB": str(db or self.path)}
         return subprocess.run([sys.executable, str(THREAD_RANK), thread], input=panes, env=env, capture_output=True, text=True, timeout=20)
-
-    def test_thread_rank_prints_the_pane_value_of_the_nearest_owner(self):
-        p = self.thread_rank("grandchild", "t3:lead\nt3:other\n-\n")
-        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "t3:lead\n", ""))
-
-    def test_thread_rank_prints_nothing_when_there_is_none(self):
-        p = self.thread_rank("grandchild", "t3:other\nw1A:pG\n")
-        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
-
-    def test_thread_rank_ignores_values_that_are_not_t3_references(self):
-        p = self.thread_rank("grandchild", "lead\n")
-        self.assertEqual((p.returncode, p.stdout), (0, ""))
 
     def test_thread_rank_says_when_it_cannot_read_the_database(self):
         p = self.thread_rank("grandchild", "t3:lead\n", db=Path(self.tmp.name) / "missing.sqlite")

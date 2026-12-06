@@ -8,6 +8,10 @@ from pathlib import Path
 
 from test_ci_main_status import Fixture, git, run
 from test_kit_suite_forms import ACCEPTED, REFUSED
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 KIT = "cartwmic/agent-kit"
 SUITE = "sh -c 'npm ci && npm run typecheck && npm test'"

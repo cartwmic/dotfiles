@@ -14,7 +14,7 @@ for _candidate in (
         sys.path.insert(0, str(_candidate))
         break
 
-sys.dont_write_bytecode = True
+sys.dont_write_bytecode = not sys.pycache_prefix
 from vouch.vouch_cli import main  # noqa: E402
 
 if __name__ == "__main__":

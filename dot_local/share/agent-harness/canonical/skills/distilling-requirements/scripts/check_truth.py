@@ -32,7 +32,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)  # python3 -I leaves the script's folder off the path
-sys.dont_write_bytecode = True  # the skill folders are deployed; leave no __pycache__ in them
+sys.dont_write_bytecode = not sys.pycache_prefix  # the skill folders are deployed; leave no __pycache__ in them
 from check_shape import R_COLS, evidence_parts, tables  # noqa: E402
 from logged import logged  # noqa: E402
 

@@ -10,11 +10,14 @@ sets the summary output cap (min(0.8 x reserveTokens, model max output)). Pi's d
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 TEMPLATE = ROOT / ".chezmoitemplates" / "pi_settings_desired"
 
 
@@ -28,7 +31,7 @@ def render(profile):
         config = Path(home) / "chezmoi.yaml"
         config.write_text("{}\n")  # no hooks from the developer's own config
         result = subprocess.run(
-            ["chezmoi", "--source", str(ROOT), "--config", str(config), "--destination", home,
+            ["chezmoi", "--source", str(source_slice.source_for(TEMPLATE.read_text(encoding="utf-8"))), "--config", str(config), "--destination", home,
              "execute-template", "--override-data", json.dumps({"profile": profile, **(WORK_DATA if profile == "axon-work-computer" else {})})],
             input=TEMPLATE.read_text(encoding="utf-8"), capture_output=True, text=True, timeout=120,
         )

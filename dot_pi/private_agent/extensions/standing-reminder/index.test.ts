@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { execFileSync } from "node:child_process";
 import { createRequire, registerHooks } from "node:module";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // Direct Node tests need the same TUI dependency Pi supplies to extensions.
 const piRequire = createRequire(join(execFileSync("npm", ["root", "-g"], { encoding: "utf8" }).trim(), "@earendil-works/pi-coding-agent/package.json"));
@@ -17,6 +17,21 @@ registerHooks({ resolve(specifier, context, nextResolve) {
 } });
 const { default: standingReminder } = await import("./index.ts");
 import { readTriggerConfig } from "./config.ts";
+
+// The extension reads config.json beside its own index.ts. A test that writes one beside the real source races any process copying
+// the source tree at that moment (chezmoi then sees config.json and create_config.json for one target), so those tests load a copy.
+async function copiedExtension() {
+	// the copy sits among links to its sibling extensions, which it imports by relative path (../inspect-prompt)
+	const root = mkdtempSync(join(tmpdir(), "standing-reminder-ext-"));
+	const here = fileURLToPath(new URL(".", import.meta.url));
+	const extensions = join(here, "..");
+	for (const name of readdirSync(extensions)) if (name !== "standing-reminder") symlinkSync(join(extensions, name), join(root, name));
+	const dir = join(root, "standing-reminder");
+	mkdirSync(dir);
+	for (const name of readdirSync(here)) if (name.endsWith(".ts") && !name.endsWith(".test.ts")) copyFileSync(join(here, name), join(dir, name));
+	const { default: plugin } = await import(pathToFileURL(join(dir, "index.ts")).href);
+	return { plugin, config: join(dir, "config.json"), cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
 
 test("exact trigger configuration defaults, empty, explicit and invalid", () => {
 	const root = mkdtempSync(join(tmpdir(), "reminder-config-"));
@@ -71,9 +86,9 @@ test("selected direct/nested/error completions coalesce; ordinary tools and UI d
 });
 
 test("custom selectors baseline history and occurrences across tree, compaction and startup", async () => {
-	const path = new URL("./config.json", import.meta.url);
-	assert.equal(existsSync(path), false, "test will not overwrite an operator config");
-	const h = createHarness();
+	const ext = await copiedExtension();
+	const path = ext.config;
+	const h = createHarness(undefined, undefined, ext.plugin);
 	const custom = { role: "custom", customType: "handoff", timestamp: 77, content: [] };
 	try {
 		writeFileSync(path, JSON.stringify({ triggers: ["message:handoff"] }));
@@ -93,13 +108,13 @@ test("custom selectors baseline history and occurrences across tree, compaction 
 		assert.equal(await h.call("context", { messages: [operator, custom, custom] }), undefined);
 		await start(h, "resume");
 		assert.equal(await h.call("context", { messages: [operator, custom, custom] }), undefined);
-	} finally { rmSync(path); h.cleanup(); }
+	} finally { ext.cleanup(); h.cleanup(); }
 });
 
 test("native custom_message history never refreshes an extension-only request", async () => {
-	const path = new URL("./config.json", import.meta.url);
-	assert.equal(existsSync(path), false, "test will not overwrite an operator config");
-	const h = createHarness();
+	const ext = await copiedExtension();
+	const path = ext.config;
+	const h = createHarness(undefined, undefined, ext.plugin);
 	const custom = { role: "custom", customType: "handoff", timestamp: 77, content: [] };
 	try {
 		writeFileSync(path, JSON.stringify({ triggers: ["message:handoff"] }));
@@ -114,7 +129,7 @@ test("native custom_message history never refreshes an extension-only request", 
 			assert.equal(await h.call("context", { messages: [operator, custom, extension] }), undefined, lifecycle);
 			await h.call("agent_settled");
 		}
-	} finally { rmSync(path); h.cleanup(); }
+	} finally { ext.cleanup(); h.cleanup(); }
 });
 
 test("idle warming and compaction do not consume pending saves; settlement preserves them", async () => {
@@ -168,7 +183,7 @@ type FakeContext = {
 	};
 };
 
-function createHarness(id = "session-parent", sharedSessionDir?: string) {
+function createHarness(id = "session-parent", sharedSessionDir?: string, plugin = standingReminder) {
 	const root = mkdtempSync(join(tmpdir(), "standing-reminder-test-"));
 	const project = join(root, "project");
 	const sessionDir = sharedSessionDir ?? join(root, "sessions");
@@ -246,7 +261,7 @@ function createHarness(id = "session-parent", sharedSessionDir?: string) {
 			},
 		},
 	};
-	standingReminder(api as any);
+	plugin(api as any);
 	const call = async (eventName: string, event: any = {}) => {
 		const handler = handlers.get(eventName);
 		assert.ok(handler, `missing ${eventName} handler`);

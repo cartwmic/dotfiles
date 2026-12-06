@@ -12,6 +12,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from common import BLOB, INSTALLER_TMPL, ROOT, STAGE_SRC, chezmoi, scratch_dir, write_exe  # noqa: E402
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 LOG = 'echo "$(basename "$0") $*" >> "$STUB_DIR/calls"\n'
 STUBS = {

@@ -11,7 +11,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import hook_run
 import test_bash_rules as base
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from old_suite import pruned  # noqa: E402
 
 bash_rules = base.bash_rules
 HOOKS = base.HOOKS
@@ -196,7 +201,7 @@ class RealHook(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "AGENT_HARNESS_PROFILE"}
         env.update(AGENT_HARNESS_GUARD_LOG=str(self.log), HOME=self.tmp)
         payload = {"tool_name": "Bash", "cwd": self.tmp, "tool_input": {"command": command}}
-        return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+        return hook_run.run_hook_script(str(self.hooks / "refuse_pattern_kill.py"), input=json.dumps(payload), env=env)
 
     def lines(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []

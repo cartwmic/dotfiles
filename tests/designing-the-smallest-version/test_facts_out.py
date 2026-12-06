@@ -10,6 +10,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402  (repo_facts.py in this process after one real start)
+
 STATE = tempfile.mkdtemp(prefix="state-")  # the script logs each run (runlog.py): keep these runs out of the real log
 os.environ["XDG_STATE_HOME"] = STATE
 atexit.register(shutil.rmtree, STATE, True)
@@ -21,8 +24,7 @@ ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid"
 
 
 def run(repo, *args, cwd=None):
-    return subprocess.run([sys.executable, "-B", str(REPO_FACTS), str(repo), *args], capture_output=True, text=True,
-                          cwd=cwd)
+    return inproc.run(REPO_FACTS, repo, *args, cwd=cwd, isolated=False, bytecode=False)
 
 
 class OutNeverLosesABlock(unittest.TestCase):
