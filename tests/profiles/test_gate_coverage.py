@@ -131,6 +131,7 @@ SAMPLES = {
     "`kubectl rollout restart` of the agent-host": "kubectl rollout restart deploy/agent-host -n agent-host",
     "local `docker run`": "docker run alpine",
     "`git stash` that writes the stash list": "git stash pop",
+    "`session-cost --refresh` and the token-efficiency": "session-cost --refresh",
     "hand-typed `loop-engine` write": "loop-engine append lead-demo-1 --record-id r --kind note",
     "an apply of an untested dotfiles commit": "chezmoi apply",
 }
