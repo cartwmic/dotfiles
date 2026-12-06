@@ -21,7 +21,16 @@ from agent_check.adapters.openrouter import (
 )
 from agent_check.adapters.storage import FileStateAdapter, JsonlLogAdapter
 from agent_check.adapters.vouch import VouchCliVerifier
-from agent_check.domain.models import APPROVED_MODELS, CheckMode, DEFAULT_MODEL, parse_candidates
+from agent_check.domain.models import (
+    APPROVED_MODELS,
+    CHURN_DEFAULT_MODE,
+    CHURN_JUDGE,
+    CheckMode,
+    DEFAULT_MODEL,
+    TOGGLEABLE_JUDGES,
+    parse_candidates,
+    parse_churn_input,
+)
 from agent_check.usecases.engine import (
     run_bench,
     run_intent_check,
@@ -30,6 +39,7 @@ from agent_check.usecases.engine import (
     run_stop_check,
     run_claim_check,
 )
+from agent_check.usecases.churn import run_churn
 from agent_check.usecases.triage import run_watchdog_triage
 
 
@@ -95,7 +105,7 @@ def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent-check",
-        description="System One OpenRouter decision-model checks (stop, intent, claim-check, triage, mode, bench).",
+        description="System One OpenRouter decision-model checks (stop, intent, claim-check, triage, churn, mode, bench).",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -135,6 +145,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_triage.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
     p_triage.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds per question.")
 
+    p_churn = sub.add_parser("churn", help="Say whether a plan, gap or review loop is making progress (JSON on stdin); prints JSON. Kill switch: mode churn-judge off.")
+    p_churn.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
+    p_churn.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds per question.")
+
     p_bench = sub.add_parser("bench", help="Evaluate a rule against a >=40y/40n gold set (>=90%% precision).")
     p_bench.add_argument("--rule", required=True, help="Rule name to benchmark.")
     p_bench.add_argument("--gold", type=Path, required=True, help="JSONL gold set file.")
@@ -158,6 +172,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.target == "status":
                 for name, m in state.all_modes().items():
                     print(f"{name}\t{m.value}")
+                # The churn judge is not a rule: its line shows only when its mode is not the default, so the rule list is unchanged and an `off` is visible.
+                judge = state.get_mode(CHURN_JUDGE, CHURN_DEFAULT_MODE)
+                if judge != CHURN_DEFAULT_MODE:
+                    print(f"{CHURN_JUDGE}\t{judge.value}")
+                return 0
+            if not args.value and args.target in TOGGLEABLE_JUDGES:
+                print(f"{args.target}\t{state.get_mode(args.target, CHURN_DEFAULT_MODE).value}")
                 return 0
             if not args.value:
                 print("agent-check: mode requires a value (off|count|once|always|default)", file=sys.stderr)
@@ -183,6 +204,29 @@ def main(argv: Optional[List[str]] = None) -> int:
                 session=session,
             )
             print(f"updated {', '.join(updated)} -> {args.value}")
+            return 0
+
+        if args.cmd == "churn":
+            mode = state.get_mode(CHURN_JUDGE, CHURN_DEFAULT_MODE)
+            data = None
+            if mode != CheckMode.OFF:  # off needs no input; a bad input is exit 2
+                try:
+                    data = parse_churn_input(json.loads(sys.stdin.read()))
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"churn: stdin is not JSON: {exc}") from exc
+            result = run_churn(
+                data=data,
+                model=args.model,
+                mode=mode,
+                session=session,
+                # Built only when the model is needed: the 1Password key lookup happens in the adapter's constructor.
+                get_classifier=lambda: OpenRouterDecisionAdapter(timeout_s=args.timeout),
+                log=log,
+                now_utc=_utc_now,
+                now_ms=_ms_now,
+                new_id=_new_id,
+            )
+            print(json.dumps({"verdict": result.verdict, "summary": result.summary, "source": result.source}, separators=(",", ":")))
             return 0
 
         classifier = OpenRouterDecisionAdapter(timeout_s=args.timeout)

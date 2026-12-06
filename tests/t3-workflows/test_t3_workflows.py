@@ -179,6 +179,34 @@ const intentBin = fakeBin('agent-check-intent', [
   `esac`,
 ].join('\n'));
 process.env.CHANGE_AGENT_CHECK_BIN = intentBin;
+
+// `agent-check churn` as change calls it (CHANGE_CHURN_BIN). It records the stdin each call got (churn-calls.jsonl), then answers from the queue (churn-queue, one verdict per line, used up
+// in order) and, when the queue is empty, from churn-default. A verdict word is progress, churn or uncertain; `error` exits 1; `garbage` prints nothing known. The default is churn so a run that
+// keeps failing always ends; a scenario that wants a longer loop queues `progress` lines first.
+const churnDir = path.join(tmpRoot, 'churn-bin');
+fs.mkdirSync(churnDir);
+const churnCalls = path.join(churnDir, 'churn-calls.jsonl');
+const churnQueue = path.join(churnDir, 'churn-queue');
+const churnDefault = path.join(churnDir, 'churn-default');
+fs.writeFileSync(churnDefault, 'churn');
+fs.writeFileSync(churnQueue, '');
+fs.writeFileSync(path.join(churnDir, 'churn'), `#!${process.execPath}
+const fs = require('fs');
+let inp = '';
+process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
+  fs.appendFileSync(${JSON.stringify(churnCalls)}, JSON.stringify({ args: process.argv.slice(2), input: inp }) + '\\n');
+  const q = fs.readFileSync(${JSON.stringify(churnQueue)}, 'utf8').split('\\n').filter(Boolean);
+  const word = q.length ? q.shift() : fs.readFileSync(${JSON.stringify(churnDefault)}, 'utf8').trim();
+  fs.writeFileSync(${JSON.stringify(churnQueue)}, q.map((x) => x + '\\n').join(''));
+  if (word === 'error') process.exit(1);
+  if (word === 'garbage') { console.log('hello'); process.exit(0); }
+  console.log(JSON.stringify({ verdict: word, summary: 'stub ' + word, source: 'stub' }));
+});
+`, { mode: 0o755 });
+process.env.CHANGE_CHURN_BIN = path.join(churnDir, 'churn');
+const queueChurn = (...words) => fs.writeFileSync(churnQueue, words.map((w) => w + '\n').join(''));
+const setChurnDefault = (w) => fs.writeFileSync(churnDefault, w);
+const churnInputs = () => (fs.existsSync(churnCalls) ? fs.readFileSync(churnCalls, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).map((c) => ({ ...c, input: JSON.parse(c.input) })) : []);
 process.env.MERGE_GATE_AGENT_CHECK_BIN = intentBin;
 
 // `plane-item transition` as change and merge-gate call it. Every scenario gets this stand-in for both variables, so no run can reach the real binary or Plane.
@@ -294,6 +322,30 @@ function writeRecord(over = {}) {
 // `shartifact-publish` as change calls it for the intent review (--draft) and the closeout (--sign-off). The default stand-in exits 1, so no scenario reaches the real binary or shartifacts and the review stays a local file;
 // the shartifacts scenarios point CHANGE_SHARTIFACT_BIN at their own stand-ins.
 process.env.CHANGE_SHARTIFACT_BIN = fakeBin('shartifact-publish-off', 'exit 1');
+
+// The bar table the workflows read: the repo's real seats/bars.json (BARS_PATH), as SEAT_MODELS_PATH points at the real seat file.
+const repoRoot = path.resolve(path.dirname(process.argv[3]), '../..');
+process.env.BARS_PATH = path.join(repoRoot, 'dot_local/share/agent-harness/seats/bars.json');
+
+// `t3 thread send <id> -` as askOwner and the run-end notices call it. Every scenario gets this recorder (ASK_OWNER_T3_BIN), so no run ever messages a real thread. It appends
+// { args, stdin } to t3-sends.jsonl and answers as t3-send-mode says: `ok` exits 0, `fail` exits 1. The Coordinator thread id comes from AGENT_COORDINATOR_THREAD_ID.
+const t3SendLog = path.join(tmpRoot, 't3-sends.jsonl');
+const t3SendMode = path.join(tmpRoot, 't3-send-mode');
+fs.writeFileSync(t3SendMode, 'ok');
+const setSendMode = (mode) => fs.writeFileSync(t3SendMode, mode);
+const t3Dir = path.join(tmpRoot, 't3-bin');
+fs.mkdirSync(t3Dir);
+fs.writeFileSync(path.join(t3Dir, 't3'), `#!${process.execPath}
+const fs = require('fs');
+let inp = '';
+process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
+  fs.appendFileSync(${JSON.stringify(t3SendLog)}, JSON.stringify({ args: process.argv.slice(2), stdin: inp }) + '\\n');
+  process.exit(fs.readFileSync(${JSON.stringify(t3SendMode)}, 'utf8') === 'ok' ? 0 : 1);
+});
+`, { mode: 0o755 });
+process.env.ASK_OWNER_T3_BIN = path.join(t3Dir, 't3');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+const sends = () => (fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 
 const Option = {
   some: (value) => ({ _tag: 'Some', value }),
@@ -506,7 +558,14 @@ function newRepo() {
   fs.writeFileSync(path.join(repo, 'README.md'), 'hi\n', 'utf8');
   execFileSync('git', ['-C', repo, 'add', 'README.md'], { stdio: 'ignore' });
   execFileSync('git', ['-C', repo, 'commit', '-m', 'init'], { stdio: 'ignore' });
+  setBar(repo, 'personal');
   return repo;
+}
+// The repo's bar comes from its origin remote and seats/bars.json, never from the payload: a scenario sets a repo's bar by changing the remote (the dotfiles repo is shared, any other cartwmic repo is personal).
+const BAR_REMOTES = { personal: 'https://github.com/cartwmic/scratch.git', shared: 'https://github.com/cartwmic/dotfiles.git' };
+function setBar(repo, bar) {
+  const has = (() => { try { execFileSync('git', ['-C', repo, 'remote', 'get-url', 'origin'], { stdio: 'ignore' }); return true; } catch { return false; } })();
+  execFileSync('git', ['-C', repo, 'remote', has ? 'set-url' : 'add', 'origin', BAR_REMOTES[bar]], { stdio: 'ignore' });
 }
 const dropWorktree = (repo, res) => { if (res.worktreePath) execFileSync('git', ['-C', repo, 'worktree', 'remove', '--force', res.worktreePath], { stdio: 'ignore' }); };
 const logRows = () => {
@@ -521,7 +580,12 @@ function seatFile(edit) {
   fs.writeFileSync(f, JSON.stringify(copy));
   return f;
 }
-const changePayload = (repo, extra = {}) => ({ name: 'n' + Math.random().toString(36).slice(2, 8), project: '/registered/path', projectPath: repo, bar: 'personal', goal: 'goal', ...extra });
+// `extra.bar` is the scenario's way to say which bar the repo has: it sets the remote and is NOT sent (the workflows take no bar from a caller).
+const changePayload = (repo, extra = {}) => {
+  const { bar, ...rest } = extra;
+  setBar(repo, bar || 'personal');
+  return { name: 'n' + Math.random().toString(36).slice(2, 8), project: '/registered/path', projectPath: repo, goal: 'goal', ...rest };
+};
 """
 
 CONTRACT = r"""
@@ -585,7 +649,8 @@ if (stewardRes.result.outcome !== 'healthy' && stewardRes.result.outcome !== 'fl
 const tmpRepo = newRepo();
 const sentinelIntent = 'OWNER-INTENT-VERBATIM-SENTINEL-F1-0';
 const customBranch = 'feat/f1-test-branch';
-const changeRun = await runAsync('change', { name: 'f1-test', project: '/registered/mac/path', projectPath: tmpRepo, bar: 'shared', goal: 'test goal', branch: customBranch, ownerIntent: sentinelIntent });
+setBar(tmpRepo, 'shared'); // the bar comes from the repo's origin remote, not the payload
+const changeRun = await runAsync('change', { name: 'f1-test', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: customBranch, ownerIntent: sentinelIntent });
 const changeRes = changeRun.result;
 if (changeRes.outcome !== 'completed') fail(`change workflow failed under strict mock: ${JSON.stringify(changeRes)}`);
 if (!changeRes.worktreePath || !changeRes.worktreePath.includes('t3-change-f1-test-')) fail(`change workflow did not create isolated worktree: ${JSON.stringify(changeRes)}`);
@@ -623,17 +688,17 @@ for (const st of ['explore-and-intent', 'intent-check', 'intent-approval', 'prep
 
 // 5. Fail closed: an existing branch must NOT invoke implement or edit main
 const callsBefore = intentCalls().length;
-const existing = await runAsync('change', { name: 'f1-fail-closed', project: '/registered/mac/path', projectPath: tmpRepo, bar: 'personal', goal: 'must fail closed on existing branch', branch: customBranch });
+const existing = await runAsync('change', { name: 'f1-fail-closed', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'must fail closed on existing branch', branch: customBranch });
 if (existing.result.outcome !== 'worktree-failed') fail(`expected worktree-failed on existing branch, got ${JSON.stringify(existing.result)}`);
 if (stepNames.filter((n) => n === 'check-intent').length !== 1 || intentCalls().length !== callsBefore) fail('a change with no ownerIntent ran agent-check intent');
 if (existing.calls.find((c) => c.name === 'implement')) fail('change workflow invoked implement after prepare-worktree failed (fail-open onto main)!');
 
 // 6. merge-gate never merges on a timeout or failing checks (it polls the PR's checks itself: pending past the ceiling is a timeout, a failing check blocks)
-const GATE_URL = 'https://github.com/o/r/pull/1';
+const GATE_URL = 'https://github.com/cartwmic/scratch/pull/1'; // a personal repo: merge-gate takes the bar from the PR's repo and seats/bars.json
 setGh({ pr: { statusCheckRollup: [{ status: 'IN_PROGRESS', name: 'ci' }] } });
-if ((await runAsync('merge-gate', { project: '/tmp', prUrl: GATE_URL, bar: 'personal', changeRecord: writeRecord() })).result.merged !== false) fail('merge-gate merged while a check was still pending past the ceiling!');
+if ((await runAsync('merge-gate', { project: '/tmp', prUrl: GATE_URL, changeRecord: writeRecord() })).result.merged !== false) fail('merge-gate merged while a check was still pending past the ceiling!');
 setGh({ pr: { statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'FAILURE', name: 'ci' }] } });
-if ((await runAsync('merge-gate', { project: '/tmp', prUrl: GATE_URL, bar: 'personal', changeRecord: writeRecord() })).result.merged !== false) fail('merge-gate merged when a check was failing!');
+if ((await runAsync('merge-gate', { project: '/tmp', prUrl: GATE_URL, changeRecord: writeRecord() })).result.merged !== false) fail('merge-gate merged when a check was failing!');
 resetGh();
 if (mergeGateMod.checksAreClean([{ state: 'FAILURE' }]).ok !== false) fail('checksAreClean failed open on StatusContext FAILURE!');
 if (mergeGateMod.checksAreClean([{ state: 'PENDING' }]).ok !== false) fail('checksAreClean failed open on StatusContext PENDING!');
@@ -698,27 +763,30 @@ NOTIFY = r"""
 runScenario(async () => {
 const repo = newRepo();
 const NOTE = 'thread-for-the-coordinator';
-const notices = (calls) => calls.filter((c) => c.name === 'notify-coordinator');
-function expectNotice(what, runOut, outcome) {
+// A run-end notice is one `t3 thread send <thread> -` whose stdin starts "[change · <run>] ended: <outcome>."
+const endNotices = (name) => sends().filter((s) => s.stdin.startsWith(`[change · ${name}] ended:`));
+function expectNotice(what, runOut, outcome, thread = NOTE) {
   if (!String(runOut.result.outcome).startsWith(outcome)) fail(`${what}: expected outcome ${outcome}, got ${JSON.stringify(runOut.result)}`);
-  const n = notices(runOut.calls);
-  if (n.length !== 1) fail(`${what}: expected one notice, got ${n.length}`);
-  same(Object.keys(n[0].opts).sort(), ['brief', 'thread', 'timeout'], `${what}: notice options (thread only, no project/model/title/workspace)`);
-  same(n[0].opts.thread, { threadId: NOTE }, `${what}: notice thread`);
-  same(n[0].opts.timeout, '10 minutes', `${what}: the notice waits as long as a stage (2 minutes failed 10 of 11 real notices)`);
-  if (!n[0].opts.brief.includes(runOut.result.outcome)) fail(`${what}: notice does not say the outcome: ${n[0].opts.brief}`);
+  const n = endNotices(runOut.result.name);
+  if (n.length !== 1) fail(`${what}: expected one run-end notice, got ${n.length}`);
+  same(n[0].args, ['thread', 'send', thread, '-'], `${what}: the notice goes to the thread, message on stdin`);
+  if (!n[0].stdin.includes(`ended: ${runOut.result.outcome}.`)) fail(`${what}: notice does not say the outcome: ${n[0].stdin}`);
 }
 
 // each way the run can end sends one notice to the thread it was given
 const completed = await runAsync('change', changePayload(repo, { notifyThreadId: NOTE }));
 dropWorktree(repo, completed.result);
 expectNotice('completed', completed, 'completed');
+if (!completed.result.worktreePath || !endNotices(completed.result.name)[0].stdin.includes(`Worktree: ${completed.result.worktreePath}`)) fail('the completed notice does not name the worktree');
 
 script.reply = (name) => (name.startsWith('diff-review') ? 'VERDICT: FAIL' : 'VERDICT: PASS');
+// a failing review is a churn stop now: the first round fixes, the second judge call (no progress) asks the owner, who aborts
+script.answer = (name) => (name.startsWith('repair-stop') ? 'abort' : 'approve');
 const reviewFailed = await runAsync('change', changePayload(repo, { notifyThreadId: NOTE }));
 dropWorktree(repo, reviewFailed.result);
 expectNotice('review-failed', reviewFailed, 'review-failed');
 script.reply = passReply;
+script.answer = () => 'approve';
 
 execFileSync('git', ['-C', repo, 'branch', 'taken'], { stdio: 'ignore' });
 expectNotice('worktree-failed', await runAsync('change', changePayload(repo, { notifyThreadId: NOTE, branch: 'taken' })), 'worktree-failed');
@@ -735,32 +803,32 @@ process.env.SEAT_MODELS_PATH = '/nonexistent/models.json';
 expectNotice('config-failed', await runAsync('change', changePayload(repo, { notifyThreadId: NOTE })), 'config-failed');
 process.env.SEAT_MODELS_PATH = modelsPath;
 
-// without notifyThreadId nothing is sent
-const quiet = await runAsync('change', changePayload(repo));
-dropWorktree(repo, quiet.result);
-if (notices(quiet.calls).length !== 0) fail('a run with no notifyThreadId sent a notice');
+// no notifyThreadId in the payload: the environment's Coordinator thread is used
+const fromEnv = await runAsync('change', changePayload(repo));
+dropWorktree(repo, fromEnv.result);
+expectNotice('env thread', fromEnv, 'completed', 'coord-thread');
+
+// no thread id anywhere: the run stops before any agent starts and says so
+const savedEnv = process.env.AGENT_COORDINATOR_THREAD_ID;
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+const noThread = await runAsync('change', changePayload(repo, { name: 'no-thread' }));
+process.env.AGENT_COORDINATOR_THREAD_ID = savedEnv;
+same(noThread.result.outcome, 'notify-thread-failed', 'a run with no Coordinator thread id stops');
+if (noThread.calls.length !== 0) fail(`an agent started although there was no Coordinator thread: ${JSON.stringify(noThread.calls.map((c) => c.name))}`);
+if (!logRows().some((r) => r.run === 'no-thread' && r.stage === 'end' && r.outcome === 'notify-thread-failed')) fail('notify-thread-failed is not logged as the end row');
+if (endNotices('no-thread').length !== 0) fail('a notice was sent with no thread');
 
 // a notice that cannot be delivered never changes what the run reports, and the failure is logged
-script.fails = (name) => (name === 'notify-coordinator' ? 'thread not found' : null);
+setSendMode('fail');
 const lost = await runAsync('change', changePayload(repo, { name: 'notice-lost', notifyThreadId: NOTE }));
 dropWorktree(repo, lost.result);
+setSendMode('ok');
 if (lost.result.outcome !== 'completed') fail(`a failed notice masked the real outcome: ${JSON.stringify(lost.result)}`);
-const row = logRows().find((r) => r.run === 'notice-lost' && r.stage === 'notify');
-if (!row || row.outcome !== 'notify-failed') fail(`notice failure not logged as notify-failed: ${JSON.stringify(row)}`);
-if (typeof row.duration_ms !== 'number') fail(`a failed notice row has no duration_ms: ${JSON.stringify(row)}`);
-same(row.detail, 'thread not found', 'a failed notice row says why');
-// a long reason is cut to the first 300 characters
-const longWhy = 'w'.repeat(250) + 'END'.repeat(40);
-script.fails = (name) => (name === 'notify-coordinator' ? longWhy : null);
-const lostLong = await runAsync('change', changePayload(repo, { name: 'notice-lost-long', notifyThreadId: NOTE }));
-dropWorktree(repo, lostLong.result);
-const rowLong = logRows().find((r) => r.run === 'notice-lost-long' && r.stage === 'notify');
-same(rowLong.detail, longWhy.slice(0, 300), 'the failure detail is the first 300 characters of the reason');
-script.fails = () => null;
-const sent = logRows().find((r) => r.run === completed.result.name && r.stage === 'notify');
-if (!sent || sent.outcome !== 'sent') fail(`a delivered notice is not logged as sent: ${JSON.stringify(sent)}`);
-if (typeof sent.duration_ms !== 'number') fail(`a sent notice row has no duration_ms: ${JSON.stringify(sent)}`);
-if ('detail' in sent) fail(`a sent notice row carries a failure detail: ${JSON.stringify(sent)}`);
+const lostRow = logRows().find((r) => r.run === 'notice-lost' && r.stage === 'ask-owner' && r.outcome === 'notify-failed');
+if (!lostRow) fail('a failed notice is not logged as notify-failed');
+if (!String(lostRow.detail).includes('t3 exit 1')) fail(`a failed notice row says why: ${JSON.stringify(lostRow)}`);
+const sent = logRows().find((r) => r.run === completed.result.name && r.stage === 'ask-owner' && r.outcome === 'run-end-notified');
+if (!sent || sent.runOutcome !== 'completed') fail(`a delivered notice is not logged as run-end-notified: ${JSON.stringify(sent)}`);
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -840,7 +908,7 @@ for (const d of sliceWorktrees(bad.calls)) if (fs.existsSync(d)) fail(`slice wor
 if (gitIn(bad.result.worktreePath, 'status', '--porcelain').trim()) fail('the run worktree is left mid-merge');
 if (!gitIn(repo, 'branch', '--list', '*-slice-*').includes('slice-')) fail('slice branches should be kept after a conflict so no work is lost');
 if (!bad.result.summary.includes('slice branches kept')) fail(`summary should name the kept branches: ${bad.result.summary}`);
-if (names(bad.calls, 'notify-coordinator').length !== 1) fail('a conflict still sends the one notice');
+if (sends().filter((x) => x.stdin.startsWith(`[change · ${bad.result.name}] ended: slice-merge-conflict`)).length !== 1) fail('a conflict still sends the one notice');
 const conflictRows = logRows().filter((r) => r.run === bad.result.name).map((r) => `${r.stage}:${r.outcome}`);
 for (const want of ['merge-slices:slice-merge-conflict', 'end:slice-merge-conflict']) if (!conflictRows.includes(want)) fail(`log lacks ${want}: ${conflictRows.join(', ')}`);
 if (conflictRows.some((r) => r.startsWith('verify:'))) fail('verify ran after a conflict');
@@ -1015,14 +1083,16 @@ const merges = [];
 T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push(action); return { ok: true }; });
 const intentFile = path.join(tmpRoot, 'owner-intent.txt');
 fs.writeFileSync(intentFile, INTENT);
-const PR = 'https://github.com/o/r/pull/7';
+const PR = 'https://github.com/cartwmic/scratch/pull/7';
+const SPR = 'https://github.com/cartwmic/dotfiles/pull/7'; // a shared repo
 const gateRows = () => logRows().filter((r) => r.workflow === 'merge-gate' && r.prUrl === PR && r.action === 'check-intent');
 const recordFor = (extra) => writeRecord(extra.intentFile && fs.existsSync(extra.intentFile) ? { intentFile: extra.intentFile, intentSha: sha256(fs.readFileSync(extra.intentFile, 'utf8')) } : extra.intentFile ? { intentFile: extra.intentFile, intentSha: 'f'.repeat(64) } : {});
 const gate = async (extra, mode = 'pass') => {
   setIntentMode(mode);
   merges.length = 0;
   asks.length = 0;
-  return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, bar: 'personal', changeRecord: recordFor(extra), ...extra })).result;
+  const { bar, ...rest } = extra; // a scenario's way to say which repo: the bar comes from the PR's repo, never from the payload
+  return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? SPR : PR, changeRecord: recordFor(rest), ...rest })).result;
 };
 
 // no intentFile: no check, the merge goes ahead. An intentFile that is named and does not exist now blocks: it used to be skipped.
@@ -1049,10 +1119,10 @@ same(await gate({ intentFile }, 'refused'), { merged: false, outcome: 'intent-bl
 same(merges, [], 'a refused PR was never merged');
 same(gateRows().slice(blockedBefore).map((r) => r.outcome), ['blocked'], 'the refusal is logged');
 // on a shared repo the check comes before the question to the owner, so a blocked PR is never offered for approval
-same(await gate({ intentFile, bar: 'shared' }, 'refused'), { merged: false, outcome: 'intent-blocked', prUrl: PR }, 'a refusal on a shared repo');
+same(await gate({ intentFile, bar: 'shared' }, 'refused'), { merged: false, outcome: 'intent-blocked', prUrl: SPR }, 'a refusal on a shared repo');
 same(asks.length, 0, 'the owner was not asked to approve a PR that agent-check refused');
 script.answer = () => 'merge';
-same(await gate({ intentFile, bar: 'shared' }, 'pass'), { merged: true, outcome: 'merged', prUrl: PR }, 'a pass on a shared repo goes on to the owner');
+same(await gate({ intentFile, bar: 'shared' }, 'pass'), { merged: true, outcome: 'merged', prUrl: SPR }, 'a pass on a shared repo goes on to the owner');
 same(asks.map((a) => a.name), ['approve-merge'], 'the owner was asked after the check passed');
 // a PR whose files cannot be read is an error (logged), not a block
 setGh({ pr: { files: [] } });
@@ -1094,10 +1164,11 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 GATE_COMMON = r"""
-const PRX = 'https://github.com/o/r/pull/7';
+const PRX = 'https://github.com/cartwmic/scratch/pull/7';
+const PRXS = 'https://github.com/cartwmic/dotfiles/pull/7';
 const merges = [];
 T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push(action); return { ok: true }; });
-const gate = async (extra = {}, rec = {}, rest = {}) => { merges.length = 0; asks.length = 0; return (await runAsync('merge-gate', { project: '/tmp', prUrl: PRX, bar: 'personal', changeRecord: writeRecord(rec), ...extra, ...rest })).result; };
+const gate = async (extra = {}, rec = {}, rest = {}) => { merges.length = 0; asks.length = 0; const { bar, ...ex } = extra; return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? PRXS : PRX, changeRecord: writeRecord(rec), ...ex, ...rest })).result; };
 const statusPosts = () => ghPosts('status');
 const lastStatus = () => statusPosts().slice(-1)[0];
 const blockedWith = async (what, outcome, extra = {}, rec = {}) => {
@@ -1133,10 +1204,10 @@ same(v({ intentOverride: { reason: '' } }).ok, false, 'override with no reason')
 
 // no record at all: blocked on both bars, with a failure status on the PR head
 {
-  const out = await runAsync('merge-gate', { project: '/tmp', prUrl: PRX, bar: 'personal' });
+  const out = await runAsync('merge-gate', { project: '/tmp', prUrl: PRX });
   same([out.result.merged, out.result.outcome], [false, 'blocked: change-record'], 'no changeRecord');
   same(statusPosts().map((x) => [x.context, x.state, x.sha]), [['merge-gate/passed', 'failure', HEAD]], 'no changeRecord: one failure status');
-  const sh = await runAsync('merge-gate', { project: '/tmp', prUrl: PRX, bar: 'shared' });
+  const sh = await runAsync('merge-gate', { project: '/tmp', prUrl: PRXS });
   same([sh.result.merged, sh.result.outcome], [false, 'blocked: change-record'], 'no changeRecord on the shared bar');
   same(asks.length, 0, 'the owner is not asked to merge a PR with no record');
 }
@@ -1193,7 +1264,79 @@ process.env.MERGE_GATE_COMMENT_SYNC_BIN = csBin;
 fs.writeFileSync(csCallsFile, '');
 same((await gate({}, { closeoutShartifactId: 'closeout77' })).outcome, 'merged', 'a clean closeout shartifact merges');
 if (!csCalls().includes('check --shartifact closeout77')) fail(`the closeout was not checked: ${JSON.stringify(csCalls())}`);
-if (!csCalls().some((c) => c === 'check --pr o/r#7')) fail(`comment-sync check was not run on the PR: ${JSON.stringify(csCalls())}`);
+if (!csCalls().some((c) => c === 'check --pr cartwmic/scratch#7')) fail(`comment-sync check was not run on the PR: ${JSON.stringify(csCalls())}`);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+GATE_BAR = r"""
+runScenario(async () => {
+""" + GATE_COMMON + r"""
+const endNotices = (url, outcome) => sends().filter((x) => x.stdin.startsWith(`[merge-gate · ${url}] ended: ${outcome}`));
+const rowsOf = (url, outcome) => logRows().filter((r) => r.workflow === 'merge-gate' && r.prUrl === url && r.action === 'resolve-bar' && r.outcome === outcome);
+const posts = () => ghState().posts.length;
+
+// a personal repo: the bar is read from the PR's repo and logged, the gate merges, and the Coordinator thread is told how the run ended
+same(await gate(), { merged: true, outcome: 'merged', prUrl: PRX }, 'a personal PR merges');
+if (!rowsOf(PRX, 'bar-resolved').some((r) => r.repo === 'cartwmic/scratch' && r.bar === 'personal')) fail('the resolved bar is not logged');
+same(endNotices(PRX, 'merged').length, 1, 'one run-end notice');
+same(endNotices(PRX, 'merged')[0].args, ['thread', 'send', 'coord-thread', '-'], 'it goes to the Coordinator thread, message on stdin');
+same(asks.length, 0, 'a personal PR asks nobody');
+
+// a shared repo with a payload that says personal: the payload is ignored, the owner is asked, and the difference is logged
+script.answer = () => 'hold';
+same((await gate({}, {}, { bar: 'personal', prUrl: PRXS })).outcome, 'held:hold', 'the payload cannot lower the bar');
+same(asks.map((a) => a.name), ['approve-merge'], 'a shared PR asks the owner');
+if (!rowsOf(PRXS, 'bar-payload-differs').length) fail('a payload bar that differs from the data is not logged');
+same(endNotices(PRXS, 'held:hold').length, 1, 'a hold is told to the Coordinator thread');
+// the notice comes before the card: the ask-notified row precedes the ask-answered row, and the thread was sent the question
+const askRows = logRows().filter((r) => r.workflow === 'merge-gate' && r.run === PRXS && r.stage === 'ask-owner').map((r) => r.outcome);
+same(askRows.filter((o) => o === 'ask-notified' || o === 'ask-answered'), ['ask-notified', 'ask-answered'], 'notice, then answer');
+if (!sends().some((x) => x.stdin.includes('ask "approve-merge"') && x.stdin.includes(PRXS))) fail('the ask was not told to the Coordinator thread with the PR link');
+script.answer = () => 'approve';
+
+// a payload that says shared on a personal repo cannot raise the bar either
+asks.length = 0;
+same((await gate({}, {}, { bar: 'shared' })).outcome, 'merged', 'a personal repo is not made shared by the payload');
+same(asks.length, 0, 'no owner question');
+
+// an unknown repo, a url that is not a github pull request, a bad bars file: nothing is posted to GitHub, nothing merges, and the end is told
+const stop = async (what, outcome, url, prep = () => {}, undo = () => {}, extra = {}) => {
+  resetGh(); merges.length = 0; asks.length = 0;
+  prep();
+  const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: url, changeRecord: writeRecord(), ...extra })).result;
+  undo();
+  same(out, { merged: false, outcome, prUrl: url }, what);
+  same(posts(), 0, `${what}: nothing was written to GitHub (no status, no comment)`);
+  same(merges, [], `${what}: nothing merged`);
+  same(endNotices(url, outcome).length >= 1, true, `${what}: the end was told to the Coordinator thread`);
+};
+await stop('an unknown repo', 'bar-unknown', 'https://github.com/someone-else/thing/pull/3');
+await stop('not a pull request url', 'bar-unknown', 'https://example.com/o/r/pull/3');
+const goodBars = process.env.BARS_PATH;
+await stop('a missing bars file', 'config-failed', PRX, () => { process.env.BARS_PATH = '/nonexistent/bars.json'; }, () => { process.env.BARS_PATH = goodBars; });
+// a local project path must be the PR's repo
+const local = newRepo();
+same((await gate({}, {}, { projectPath: local })).outcome, 'merged', 'a project path that is the PR repo');
+setBar(local, 'shared'); // origin is now cartwmic/dotfiles, not the PR's cartwmic/scratch
+await stop('a project path of another repo', 'bar-unknown', PRX, () => {}, () => {}, { projectPath: local });
+
+// no Coordinator thread id: the run ends `notify-thread-failed` before anything is posted to GitHub or asked, and the watchdog counts that outcome as a failure
+const savedEnv = process.env.AGENT_COORDINATOR_THREAD_ID;
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+resetGh(); script.answer = () => 'merge'; merges.length = 0; asks.length = 0;
+const before = sends().length;
+const noThread = (await runAsync('merge-gate', { project: '/tmp', prUrl: PRXS, changeRecord: writeRecord() })).result;
+process.env.AGENT_COORDINATOR_THREAD_ID = savedEnv;
+same(noThread, { merged: false, outcome: 'notify-thread-failed', prUrl: PRXS }, 'no thread id ends the run');
+same([posts(), merges.length, asks.length, sends().length - before], [0, 0, 0, 0], 'nothing posted, merged, asked or sent');
+if (!logRows().some((r) => r.workflow === 'merge-gate' && r.prUrl === PRXS && r.outcome === 'notify-thread-failed')) fail('notify-thread-failed is not logged');
+
+// a notice that cannot be delivered never changes the outcome, and the failure is logged
+resetGh(); setSendMode('fail');
+same((await gate()).outcome, 'merged', 'a failed notice leaves the outcome alone');
+setSendMode('ok');
+if (!logRows().some((r) => r.workflow === 'merge-gate' && r.stage === 'ask-owner' && r.outcome === 'notify-failed' && r.runOutcome === 'merged')) fail('a failed run-end notice is not logged as notify-failed');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -1208,10 +1351,10 @@ if (statusPosts()[0].description.length > 140) fail('the description is over 140
 const comments = ghPosts('comment');
 same(comments.length, 1, 'one summary comment');
 for (const want of ['opus: PASS', 'neon: PASS', HEAD, 'check-in']) if (!comments[0].body.toLowerCase().includes(want.toLowerCase())) fail(`the summary lacks ${want}: ${comments[0].body}`);
-same(comments[0].route, 'repos/o/r/issues/7/comments', 'the comment went to the PR');
+same(comments[0].route, 'repos/cartwmic/scratch/issues/7/comments', 'the comment went to the PR');
 same(merges, ['merge'], 'merged once');
 // the gate acked its own comment, so the next comment-sync check does not call it unread
-if (!csCalls().includes(`ack --pr o/r#7 --ids issue:${comments[0].id}`)) fail(`the gate's own comment was not acked: ${JSON.stringify(csCalls())}`);
+if (!csCalls().includes(`ack --pr cartwmic/scratch#7 --ids issue:${comments[0].id}`)) fail(`the gate's own comment was not acked: ${JSON.stringify(csCalls())}`);
 const order = (fs.readFileSync(ghCallsPath, 'utf8').trim().split('\n')).map((l) => JSON.parse(l)).filter((a) => a[0] === 'api' && a.includes('POST')).map((a) => (a.find((x) => x.startsWith('repos/')).includes('/comments') ? 'comment' : 'status'));
 same(order, ['comment', 'status'], 'the summary comment comes before the pass status');
 
@@ -1228,8 +1371,8 @@ setGh({ pr: { statusCheckRollup: [{ context: 'merge-gate/passed', state: 'FAILUR
 same(await gate(), { merged: true, outcome: 'merged', prUrl: PRX }, 'the rerun on the same SHA passes: no deadlock');
 same(statusPosts().map((x) => [x.context, x.state]), [['merge-gate/passed', 'failure'], ['merge-gate/passed', 'success'], ['merge-gate/passed', 'success']], 'only the one context');
 const calls = csCalls();
-const ackAt = calls.findIndex((c) => c.startsWith('ack --pr o/r#7 --ids ') && c.split('--ids ')[1].split(',').includes(`issue:${firstComment}`));
-if (ackAt < 0 || ackAt > calls.indexOf('check --pr o/r#7')) fail(`an earlier gate comment must be acked before the check: ${JSON.stringify(calls)}`);
+const ackAt = calls.findIndex((c) => c.startsWith('ack --pr cartwmic/scratch#7 --ids ') && c.split('--ids ')[1].split(',').includes(`issue:${firstComment}`));
+if (ackAt < 0 || ackAt > calls.indexOf('check --pr cartwmic/scratch#7')) fail(`an earlier gate comment must be acked before the check: ${JSON.stringify(calls)}`);
 // a real failing check still blocks, and the gate's own failure is not what blocks
 resetGh();
 setGh({ pr: { statusCheckRollup: [{ context: 'merge-gate/passed', state: 'FAILURE' }, { name: 'ci', status: 'COMPLETED', conclusion: 'FAILURE' }] } });
@@ -1342,7 +1485,7 @@ const writes = (file, text = 'x\n', commit = true) => (name, opts) => {
 const recordOf = (res) => JSON.parse(fs.readFileSync(res.summary.match(/Change record: (\S+)/)[1], 'utf8'));
 const recordFileFor = (name) => path.join(tmpState, 'agent-ops', 'change-records', `${name}.json`);
 const endRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === 'end').map((r) => r.outcome);
-const reset = () => { script.reply = passReply; script.answer = () => 'approve'; script.reason = () => 'a stated reason'; script.fails = () => null; asks.length = 0; setIntentMode('pass'); setCs('clean'); setVouch('ok'); };
+const reset = () => { script.reply = passReply; script.answer = () => 'approve'; script.reason = () => 'a stated reason'; script.fails = () => null; asks.length = 0; fs.writeFileSync(churnCalls, ''); fs.writeFileSync(churnQueue, ''); setChurnDefault('churn'); setIntentMode('pass'); setCs('clean'); setVouch('ok'); };
 const done = async (payload) => { const r = await runAsync('change', payload); dropWorktree(repo, r.result); return r; };
 const artifactOf = (name) => path.join(os.tmpdir(), `t3-change-${name}-intent.md`);
 """
@@ -1398,6 +1541,45 @@ for (const answer of [{ choice: 'override', reason: '  ' }, 'override']) {
   script.answer = (n) => (n === 'intent-blockers' ? answer : 'approve');
   script.reason = () => '';
   same((await done(changePayload(repo, { ownerIntent: INTENT_TEXT }))).result.outcome, 'intent-failed', `override with no reason: ${JSON.stringify(answer)}`);
+}
+
+// the plan loop has no cap of one: while the judge sees progress the planner keeps revising; the first churn (or a judge that cannot tell) asks the owner, naming why the loop stopped
+reset();
+scripted({ 'intent-check-neon*': 'VERDICT: FAIL\nstill wrong', 'revise-plan-*': (n) => `PLAN-${n}` });
+script.answer = (n) => (n === 'intent-blockers' ? 'stop' : 'approve');
+queueChurn('progress', 'progress');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'intent-failed', 'a plan that never passes ends when the judge sees churn');
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1', 'revise-plan-r2', 'revise-plan-r3'], 'three revises while the judge sees progress');
+same(names(r.calls).filter((n) => n.startsWith('intent-check-neon')), ['intent-check-neon', 'intent-check-neon-r1', 'intent-check-neon-r2', 'intent-check-neon-r3'], 'the reviewers look again after each revise');
+same(churnInputs().map((c) => [c.input.kind, c.input.rounds.map((x) => x.round)]), [['plan', [0, 1]], ['plan', [0, 1, 2]], ['plan', [0, 1, 2, 3]]], 'the judge gets every plan round, the first review being round 0');
+if (!churnInputs()[0].input.rounds[1].diff.includes('PLAN-revise-plan-r1')) fail('the judge was not shown what the revise changed');
+if (!churnInputs()[0].input.rounds[0].findings.some((f) => f.includes('neon: still wrong'))) fail('the judge was not shown the findings');
+same(asks.map((a) => a.name), ['intent-blockers'], 'one question, when the loop stops');
+if (!asks[0].opts.title.includes('the repair loop stopped: churn: stub churn')) fail(`the question must say why the loop stopped: ${asks[0].opts.title}`);
+same(logRows().filter((x) => x.run === p.name && x.stage === 'repair-round').map((x) => [x.kind, x.round, x.outcome]), [['plan', 1, 'progress'], ['plan', 2, 'progress'], ['plan', 3, 'churn']], 'every plan verdict is logged');
+// a judge that cannot run is a stop, not a free pass
+reset();
+scripted({ 'intent-check-neon*': 'VERDICT: FAIL\nstill wrong' });
+script.answer = (n) => (n === 'intent-blockers' ? 'stop' : 'approve');
+queueChurn('error');
+r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
+same(r.result.outcome, 'intent-failed', 'a judge that cannot run stops the plan loop');
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1'], 'no second revise');
+if (!asks[0].opts.title.includes('uncertain')) fail(`the question must say the judge could not tell: ${asks[0].opts.title}`);
+// the budget stops a plan loop the judge keeps calling progress
+{
+  const savedBudget = process.env.CHANGE_REPAIR_BUDGET_MS;
+  process.env.CHANGE_REPAIR_BUDGET_MS = '1';
+  reset();
+  scripted({ 'intent-check-neon*': 'VERDICT: FAIL\nstill wrong' });
+  script.answer = (n) => (n.startsWith('repair-budget') ? 'abort' : n === 'intent-blockers' ? 'stop' : 'approve');
+  queueChurn('progress');
+  r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
+  if (savedBudget === undefined) delete process.env.CHANGE_REPAIR_BUDGET_MS; else process.env.CHANGE_REPAIR_BUDGET_MS = savedBudget;
+  same(asks.map((a) => a.name), ['repair-budget-plan-r2', 'intent-blockers'], 'the budget question, then the blockers');
+  same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1'], 'no revise past the budget');
 }
 
 // a reply with no verdict at all is a blocker, and so is a verdict word that is not after the label
@@ -1555,7 +1737,6 @@ runScenario(async () => {
 """ + CHANGE_COMMON + r"""
 const INTENT_TEXT = 'LOOP-OWNER-INTENT-SENTINEL';
 const GAPS = 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.ts:1';
-const askFix = (n) => (n.startsWith('checkin-gaps') ? 'fix' : 'approve');
 const baseHead = gitIn(repo, 'rev-parse', 'HEAD').trim();
 
 // a clean run: the check-in sits between implement and the diff review, is done by the reviewers on fresh threads, and the record ties it all to the head
@@ -1581,13 +1762,13 @@ same(rec.reviews.map((x) => [x.name, x.verdict]), [['opus', 'pass'], ['neon', 'p
 same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate accepts the record');
 if (!logRows().some((x) => x.run === p.name && x.stage === 'checkin' && x.outcome === 'passed')) fail('the check-in is not logged');
 
-// gaps then a fix, then a failed review and a second fix: the P0 case. Names never collide (the journal rejects a repeat) and the check-in runs again on every new head
+// gaps then a fix, then a failed review and a second fix: the P0 case. Names never collide (the journal rejects a repeat) and the check-in runs again on every new head.
+// The first round of a loop fixes without asking anyone and without the churn judge.
 reset();
 scripted({
   implement: writes('a.txt'), 'checkin-c1-*': GAPS, 'fix-gaps-f1': writes('b.txt'),
   'diff-review-neon-f1': 'VERDICT: FAIL\nneeds more', 'fix-review-f2': writes('c.txt'),
 });
-script.answer = askFix;
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
 same(r.result.outcome, 'completed', 'a check-in fix, then a review fix');
@@ -1597,7 +1778,8 @@ same(names(r.calls), [
   'checkin-c2-opus', 'checkin-c2-neon', 'diff-review-opus-f1', 'diff-review-neon-f1', 'fix-review-f2',
   'checkin-c3-opus', 'checkin-c3-neon', 'diff-review-opus-f2', 'diff-review-neon-f2',
 ], 'agent order with two fix rounds');
-same(asks.map((a) => a.name), ['checkin-gaps-c1'], 'one check-in question');
+same(asks.map((a) => a.name), [], 'no question: the first gaps round and the first review round fix at once');
+same(churnInputs().length, 0, 'the churn judge is not called on the first round of a loop');
 rec = recordOf(r.result);
 same([rec.fixRounds, rec.checkin.state, rec.checkin.head === rec.head], [2, 'passed', true], 'the record after two fix rounds');
 for (const c of r.calls.filter((x) => x.name.startsWith('fix-'))) {
@@ -1606,41 +1788,94 @@ for (const c of r.calls.filter((x) => x.name.startsWith('fix-'))) {
 }
 if (!r.calls.find((c) => c.name === 'fix-gaps-f1').opts.brief.includes('dropped | a.ts:1')) fail('the fix brief lacks the gap rows');
 
-// the cap: two fix rounds in all, check-in fixes and review fixes together
+// the old cap of two fix rounds is gone: while the judge says progress the review loop goes on; the first non-progress verdict asks the owner, and an abort ends it
+const fixWrites = (name, opts) => writes(`${name}.txt`)(name, opts);
 reset();
-scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL\nno', 'fix-review-f1': writes('f1.txt'), 'fix-review-f2': writes('f2.txt') });
+scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL\nstill wrong', 'fix-review-*': fixWrites });
+script.answer = (n) => (n.startsWith('repair-stop') ? 'abort' : 'approve');
+queueChurn('progress', 'progress');
 p = changePayload(repo, {});
 r = await done(p);
-same(r.result.outcome, 'review-failed', 'reviews that keep failing');
-same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1', 'fix-review-f2'], 'two fix rounds, no third');
-same(names(r.calls).filter((n) => n.startsWith('diff-review-neon')), ['diff-review-neon', 'diff-review-neon-f1', 'diff-review-neon-f2'], 'a review per round');
+same(r.result.outcome, 'review-failed', 'a review that keeps failing ends when the judge sees churn and the owner stops it');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1', 'fix-review-f2', 'fix-review-f3'], 'three fix rounds: no cap of two');
+same(names(r.calls).filter((n) => n.startsWith('diff-review-neon')), ['diff-review-neon', 'diff-review-neon-f1', 'diff-review-neon-f2', 'diff-review-neon-f3'], 'a review per round');
+same(asks.map((a) => a.name), ['repair-stop-review-r4'], 'one question, at the first round the judge calls churn');
+same(asks[0].opts.choices.map((c) => c.value), ['continue', 'abort'], 'the review stop offers continue or abort');
+same(churnInputs().map((c) => [c.input.kind, c.input.rounds.length]), [['review', 2], ['review', 3], ['review', 4]], 'the judge sees every review round so far, from the second round on');
+if (!churnInputs()[2].input.rounds[3].diff.includes('fix-review-f3.txt')) fail('the judge was not shown what the last fix changed');
+if (!churnInputs()[0].input.rounds[0].findings.some((f) => f.includes('neon: still wrong'))) fail('the judge was not shown the findings');
 if (fs.existsSync(recordFileFor(p.name))) fail('a record was written for a failed review');
 if (!endRows(p.name).includes('review-failed')) fail('no end row');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'repair-round').map((x) => [x.kind, x.round, x.outcome]), [['review', 2, 'progress'], ['review', 3, 'progress'], ['review', 4, 'churn']], 'every judge verdict is logged');
+if (!logRows().some((x) => x.run === p.name && x.stage === 'repair-stop' && x.kind === 'review' && x.choice === 'abort')) fail('the stop and the owner\'s choice are not logged');
+// continue: one more fix round, then the judge looks again; no answer ends it
 reset();
-scripted({ implement: writes('a.txt'), 'checkin-c1-*': GAPS, 'fix-gaps-f1': writes('b.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-f2': writes('c.txt') });
-script.answer = askFix;
-r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
-same(r.result.outcome, 'review-failed', 'a check-in fix and a review fix use up the cap together');
-same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-gaps-f1', 'fix-review-f2'], 'the cap is shared');
-// at the cap a check-in gap cannot be sent to a fix: the question has no fix choice
+scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+script.answer = (n) => (n === 'repair-stop-review-r2' ? 'continue' : n.startsWith('repair-stop') ? 'timeout' : 'approve');
+r = await done(changePayload(repo, {}));
+same(r.result.outcome, 'review-failed', 'continue, then churn again, then no answer');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1', 'fix-review-f2'], 'continue buys exactly one more fix');
+same(asks.map((a) => a.name), ['repair-stop-review-r2', 'repair-stop-review-r3'], 'the judge is asked again after the extra round');
+// the owner's thinking time is not repair time: the budget clock is marked again when they say continue
+if (!stepNames.includes('mark-repair-start-review-stop-r2')) fail('the repair clock did not restart after the owner chose continue');
+// a judge that cannot run, or says it cannot tell, is a stop and never a silent continue
+for (const verdict of ['uncertain', 'error', 'garbage']) {
+  reset();
+  scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+  script.answer = (n) => (n.startsWith('repair-stop') ? 'abort' : 'approve');
+  queueChurn(verdict);
+  r = await done(changePayload(repo, {}));
+  same(r.result.outcome, 'review-failed', `judge ${verdict}`);
+  same(asks.map((a) => a.name), ['repair-stop-review-r2'], `judge ${verdict} asks the owner`);
+  same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1'], `judge ${verdict} does not go on`);
+}
+// the time budget is the backstop for a judge that never says churn: past it the owner is asked, and an abort stops the loop
+{
+  const savedBudget = process.env.CHANGE_REPAIR_BUDGET_MS;
+  process.env.CHANGE_REPAIR_BUDGET_MS = '1';
+  reset();
+  scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+  script.answer = (n) => (n.startsWith('repair-budget') ? 'abort' : 'approve');
+  queueChurn('progress');
+  r = await done(changePayload(repo, {}));
+  if (savedBudget === undefined) delete process.env.CHANGE_REPAIR_BUDGET_MS; else process.env.CHANGE_REPAIR_BUDGET_MS = savedBudget;
+  same(r.result.outcome, 'review-failed', 'a loop past its budget stops when the owner says so');
+  same(asks.map((a) => a.name), ['repair-budget-review-f1'], 'the budget question');
+  same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1'], 'no fix after the budget stop');
+}
+// a gaps loop and a review loop keep their own rounds: the review judge never sees gaps rounds, and the first failing review is round 1 even after a gaps fix
 reset();
-scripted({ implement: writes('a.txt'), 'checkin-c3-*': GAPS, 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-f1': writes('f1.txt'), 'fix-review-f2': writes('f2.txt') });
-script.answer = (n) => (n.startsWith('checkin-gaps') ? { choice: 'sign-off', reason: 'owner accepts at the cap' } : 'approve');
+scripted({ implement: writes('a.txt'), 'checkin-c1-*': GAPS, 'fix-gaps-*': fixWrites, 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+script.answer = (n) => (n.startsWith('repair-stop') ? 'abort' : 'approve');
 r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
-same(asks.map((a) => a.name), ['checkin-gaps-c3'], 'the gap at the cap');
-same(asks[0].opts.choices.map((c) => c.value), ['sign-off', 'abort'], 'no fix choice at the cap');
-same(asks[0].opts.choices[0].requireReason, true, 'a sign-off needs a reason');
+same(r.result.outcome, 'review-failed', 'a check-in fix, then reviews that keep failing');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-gaps-f1', 'fix-review-f2'], 'the review loop starts at its own round 1');
+same(churnInputs().map((c) => [c.input.kind, c.input.rounds.length]), [['review', 2]], 'the review judge holds review rounds only');
+same(asks.map((a) => a.name), ['repair-stop-review-r2'], 'one review stop');
 
-// a sign-off holds for its head only: a later fix changes the head and the check-in runs again
+// a gaps loop that keeps finding gaps: round 1 fixes, round 2 goes to the judge, and a stop offers continue, sign-off (with a reason) or abort
 reset();
-scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'diff-review-neon': 'VERDICT: FAIL', 'fix-review-f1': writes('c.txt') });
-script.answer = (n) => (n.startsWith('checkin-gaps') ? { choice: 'sign-off', reason: `owner read it (${n})` } : 'approve');
+scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'fix-gaps-*': fixWrites });
+script.answer = (n) => (n.startsWith('repair-stop-gaps') ? { choice: 'sign-off', reason: 'owner accepts the gaps' } : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'signed off at the stop');
+same(asks.map((a) => a.name), ['repair-stop-gaps-r2'], 'the gap question, at the second gaps round');
+same(asks[0].opts.choices.map((c) => c.value), ['continue', 'sign-off', 'abort'], 'a gaps stop offers continue, sign-off and abort');
+same(asks[0].opts.choices[1].requireReason, true, 'a sign-off needs a reason');
+same(churnInputs().map((c) => c.input.kind), ['gaps'], 'the gaps judge ran once');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-gaps-f1'], 'one gaps fix before the stop');
+
+// a sign-off holds for its head only: a later fix changes the head and the check-in runs again, with its own sign-off
+reset();
+scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'fix-*': fixWrites, 'diff-review-neon-f1': 'VERDICT: FAIL' });
+script.answer = (n) => (n.startsWith('repair-stop-gaps') ? { choice: 'sign-off', reason: `owner read it (${n})` } : 'approve');
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
 same(r.result.outcome, 'completed', 'signed off twice');
-same(asks.map((a) => a.name), ['checkin-gaps-c1', 'checkin-gaps-c2'], 'the new head needed its own check-in and sign-off');
+same(asks.map((a) => a.name), ['repair-stop-gaps-r2', 'repair-stop-gaps-r3'], 'the new head needed its own check-in and sign-off');
 rec = recordOf(r.result);
-same([rec.checkin.state, rec.checkin.reason, rec.checkin.head === rec.head, rec.fixRounds], ['signed-off', 'owner read it (checkin-gaps-c2)', true, 1], 'the record holds the sign-off for the final head');
+same([rec.checkin.state, rec.checkin.reason, rec.checkin.head === rec.head, rec.fixRounds], ['signed-off', 'owner read it (repair-stop-gaps-r3)', true, 2], 'the record holds the sign-off for the final head');
 same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate accepts a signed-off record');
 // an unchanged head is not checked twice
 reset();
@@ -1651,8 +1886,8 @@ same(names(r.calls).filter((n) => n.startsWith('checkin-')), ['checkin-c1-opus',
 // abort, an empty reason and an unanswered question end the run, keep the worktree, write no record
 for (const [what, answer] of [['abort', 'abort'], ['an empty reason', { choice: 'sign-off', reason: ' ' }], ['no answer', 'timeout']]) {
   reset();
-  scripted({ implement: writes('a.txt'), 'checkin-*': GAPS });
-  script.answer = (n) => (n.startsWith('checkin-gaps') ? answer : 'approve');
+  scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'fix-gaps-*': fixWrites });
+  script.answer = (n) => (n.startsWith('repair-stop-gaps') ? answer : 'approve');
   p = changePayload(repo, { ownerIntent: INTENT_TEXT, notifyThreadId: 'thr-n' });
   r = await runAsync('change', p);
   same(r.result.outcome, 'checkin-failed', what);
@@ -1660,7 +1895,7 @@ for (const [what, answer] of [['abort', 'abort'], ['an empty reason', { choice: 
   dropWorktree(repo, r.result);
   if (r.calls.some((c) => c.name.startsWith('diff-review'))) fail(`${what}: the review ran after a failed check-in`);
   if (fs.existsSync(recordFileFor(p.name))) fail(`${what}: a record was written`);
-  same(r.calls.filter((c) => c.name === 'notify-coordinator').length, 1, `${what}: the notice went out`);
+  same(sends().filter((x) => x.stdin.startsWith(`[change · ${p.name}] ended: checkin-failed`)).length, 1, `${what}: the notice went out`);
   if (!endRows(p.name).includes('checkin-failed')) fail(`${what}: no end row`);
 }
 
@@ -1676,6 +1911,58 @@ same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate acce
 reset();
 r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT, verifyCommand: 'exit 3' }));
 same(r.result.outcome, 'verify-failed', 'verify still gates');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+CHANGE_BAR = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'BAR-OWNER-INTENT-SENTINEL';
+const barBriefs = (calls) => calls.map((c) => String(c.opts.brief || ''));
+const barOf = (calls) => [...new Set(barBriefs(calls).flatMap((b) => (b.match(/^Bar: .*$/gm) || [])))];
+
+// a shared repo: the briefs say so, and the owner approves the intent, although the caller's payload claims personal
+reset();
+let p = { ...changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT }), bar: 'personal' };
+let r = await done(p);
+same(r.result.outcome, 'completed', 'a payload with a bar still decodes');
+same(barOf(r.calls), ['Bar: cartwmic/dotfiles = shared'], 'the briefs carry the repo slug and the bar from the data');
+same(asks.map((a) => a.name), ['approve-intent'], 'a shared repo needs the owner to approve the intent');
+if (!logRows().some((x) => x.run === p.name && x.stage === 'resolve-bar' && x.outcome === 'bar-resolved' && x.repo === 'cartwmic/dotfiles' && x.bar === 'shared')) fail('the resolved bar is not logged');
+if (!logRows().some((x) => x.run === p.name && x.stage === 'resolve-bar' && x.outcome === 'bar-payload-differs')) fail('a payload bar that differs from the data is not logged');
+// a personal repo whose payload claims shared: no approval ask
+reset();
+p = { ...changePayload(repo, { bar: 'personal', ownerIntent: INTENT_TEXT }), bar: 'shared' };
+r = await done(p);
+same(r.result.outcome, 'completed', 'a personal repo');
+same(barOf(r.calls), ['Bar: cartwmic/scratch = personal'], 'the payload cannot raise the bar');
+same(asks.map((a) => a.name), [], 'a personal repo needs no approval');
+
+// an unknown repo, a repo with no origin, a bad bars file: the run ends before any agent starts, and says so to the Coordinator thread
+const stop = async (what, outcome, prep, undo = () => {}) => {
+  reset();
+  const q = changePayload(repo, { ownerIntent: INTENT_TEXT });
+  prep();
+  const before = sends().length;
+  const out = await runAsync('change', q);
+  undo();
+  same(out.result.outcome, outcome, what);
+  same(out.calls.length, 0, `${what}: no agent started`);
+  if (out.result.worktreePath) fail(`${what}: a worktree was made`);
+  if (!endRows(q.name).includes(outcome)) fail(`${what}: no end row`);
+  const mine = sends().slice(before).filter((x) => x.stdin.startsWith(`[change · ${q.name}] ended: ${outcome}`));
+  same(mine.length, 1, `${what}: the end notice went out`);
+  return out;
+};
+const unknown = await stop('an unknown repo', 'bar-unknown', () => execFileSync('git', ['-C', repo, 'remote', 'set-url', 'origin', 'https://github.com/someone-else/thing.git'], { stdio: 'ignore' }));
+if (!unknown.result.summary.includes('someone-else/thing')) fail(`the summary names the repo: ${unknown.result.summary}`);
+await stop('a repo with no origin', 'bar-unknown', () => execFileSync('git', ['-C', repo, 'remote', 'remove', 'origin'], { stdio: 'ignore' }), () => setBar(repo, 'personal'));
+const goodBars = process.env.BARS_PATH;
+await stop('a missing bars file', 'config-failed', () => { process.env.BARS_PATH = '/nonexistent/bars.json'; }, () => { process.env.BARS_PATH = goodBars; });
+const badFile = path.join(tmpRoot, 'bars-bad.json');
+fs.writeFileSync(badFile, JSON.stringify({ version: 1, rows: 'nope' }));
+await stop('a malformed bars file', 'config-failed', () => { process.env.BARS_PATH = badFile; }, () => { process.env.BARS_PATH = goodBars; });
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -1698,7 +1985,7 @@ const id1 = saved()['steward-x-list'];
 if (!id1) fail(`first run did not save the thread id: ${JSON.stringify(saved())}`);
 
 // second run: continues that thread, with thread only
-const second = run('steward-x-list', {});
+const second = (await runAsync('steward-x-list', {}));
 const c2 = second.calls[0].opts;
 same(Object.keys(c2).sort(), ['brief', 'thread', 'timeout'], 'second run options (thread only)');
 same(c2.thread, { threadId: id1 }, 'second run continues the saved thread');
@@ -1712,19 +1999,19 @@ same(saved()['steward-x-list'], id1, 'a second steward leaves the first one\'s t
 
 // the saved thread is gone: start a new one, save its id, keep going
 script.deadThreads.add(id1);
-const recovered = run('steward-x-list', {});
+const recovered = (await runAsync('steward-x-list', {}));
 same(recovered.calls.map((c) => c.name), ['run-steward', 'run-steward-new-thread'], 'recovery agent calls');
 if (recovered.calls[1].opts.thread !== undefined || !recovered.calls[1].opts.project) fail(`recovery must start a new thread: ${JSON.stringify(recovered.calls[1].opts)}`);
 const id2 = saved()['steward-x-list'];
 if (!id2 || id2 === id1) fail(`recovery did not save the new thread id: ${JSON.stringify(saved())}`);
 if (!['healthy', 'flagged'].includes(recovered.result.outcome)) fail(`recovery run outcome: ${JSON.stringify(recovered.result)}`);
 if (!logRows().some((r) => r.workflow === 'steward-x-list' && r.outcome === 'thread-reuse-failed')) fail('lost thread not logged');
-const after = run('steward-x-list', {});
+const after = (await runAsync('steward-x-list', {}));
 same(after.calls[0].opts.thread, { threadId: id2 }, 'the run after recovery continues the new thread');
 
 // a turn failure (e.g. 10-minute timeout) on a live thread keeps the saved threadId and never spawns a second thread
 script.fails = (n) => (n === 'run-steward' ? 'turn timed out after 10 minutes' : null);
-const timedOut = run('steward-x-list', {});
+const timedOut = (await runAsync('steward-x-list', {}));
 script.fails = () => null;
 same(timedOut.calls.map((c) => c.name), ['run-steward'], 'timeout on live thread must not start a new thread');
 if (timedOut.result.outcome !== 'failed') fail(`timeout outcome must be failed: ${JSON.stringify(timedOut.result)}`);
@@ -1747,14 +2034,14 @@ same(leftovers, [], 'temp files left beside steward-threads.json');
 
 // a damaged thread file is the same as none: a new thread, no crash
 fs.writeFileSync(threadsFile, '{not json');
-const healed = run('steward-board-grooming', {});
+const healed = (await runAsync('steward-board-grooming', {}));
 if (healed.calls[0].opts.thread !== undefined || !saved()['steward-board-grooming']) fail('a damaged steward-threads.json must lead to a new thread and a rewritten file');
 
 // a stored reply that is not HEALTHY/NONE is flagged
 script.reply = () => 'pod x is in CrashLoopBackOff';
-if (run('steward-board-grooming', {}).result.outcome !== 'flagged') fail('a real finding was not flagged');
+if ((await runAsync('steward-board-grooming', {})).result.outcome !== 'flagged') fail('a real finding was not flagged');
 script.reply = () => 'HEALTHY';
-if (run('steward-board-grooming', {}).result.outcome !== 'healthy') fail('HEALTHY was flagged');
+if ((await runAsync('steward-board-grooming', {})).result.outcome !== 'healthy') fail('HEALTHY was flagged');
 
 // the steward briefs: every steward that wakes a model says it is read-only and never tells the scout to run the retired coordinator or ledger commands
 setCheck('lead-upgrade-main.ts', { wake: true, text: 'LEAD-TEXT', result: {} });
@@ -1804,7 +2091,7 @@ process.env.SEAT_MODELS_PATH = modelsPath;
 // a steward switched off in schedule-approvals.yaml starts nothing
 const off = approvalsRaw => approvalsRaw.replace(/(  steward-x-list:\n[\s\S]*?enabled:\s*)true/, '$1false');
 fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), off(fs.readFileSync(approvalsPath, 'utf8')));
-const disabled = run('steward-x-list', {});
+const disabled = (await runAsync('steward-x-list', {}));
 if (disabled.result.outcome !== 'skipped-disabled' || disabled.calls.length !== 0) fail(`a disabled steward ran: ${JSON.stringify(disabled)}`);
 
 // STEWARD_HOSTNAME decides where an entry with hosts: runs. The shipped approvals pin the stewards to agent-host: another host starts nothing and says which host it was in the log.
@@ -1851,7 +2138,7 @@ runScenario(async () => {
 script.reply = () => 'HEALTHY';
 const threadsFile = process.env.STEWARD_THREADS_PATH;
 const saved = () => (fs.existsSync(threadsFile) ? JSON.parse(fs.readFileSync(threadsFile, 'utf8')) : {});
-const rowsOf = (name) => logRows().filter((r) => r.workflow === name);
+const rowsOf = (name) => logRows().filter((r) => r.workflow === name && r.stage !== 'ask-owner'); // the wrapper's notice rows (stage ask-owner) are asserted on their own
 const outcomesOf = (name) => rowsOf(name).map((r) => r.outcome);
 const BURN = 'burn-check-main.ts';
 const LEAD = 'lead-upgrade-main.ts';
@@ -2105,7 +2392,7 @@ const HOUR = 3_600_000;
 const writeJsonl = (file, rows) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n'); };
 const nano = (msAgo) => String(BigInt(Date.now() - msAgo) * 1000000n);
 const calls = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean) : []);
-const wdRows = () => logRows().filter((r) => r.workflow === WD);
+const wdRows = () => logRows().filter((r) => r.workflow === WD && r.stage !== 'ask-owner'); // the wrapper's notice rows (stage ask-owner) are asserted on their own
 const scans = () => wdRows().filter((r) => r.action === 'watchdog-scan');
 // T3's own trace format: one `effect-span` JSON object per line, with nanosecond times and an `exit` of Success, Failure (cause is a stack-trace string) or Interrupted.
 const span = (exit, msAgo, extra = {}) => JSON.stringify({ type: 'effect-span', name: 'Some.span', traceId: 't', spanId: 's', sampled: true, kind: 'internal', startTimeUnixNano: nano(msAgo + 5), endTimeUnixNano: nano(msAgo), durationMs: 5, attributes: {}, events: [], links: [], exit, ...extra }) + '\n';
@@ -2604,6 +2891,97 @@ const stateLeft = fs.readdirSync(opsDir).filter((f) => f.startsWith('watchdog-al
 same(stateLeft, [], 'temp files left beside watchdog-alerted.json');
 fs.rmSync(alertedFile, { force: true });
 
+// 12. An `[info]` stop is logged, not asked. Four things are never quiet: a failed triage, a paused or failed run that is not an expected wait, a notice that could not be delivered, and a run with no thread to tell.
+// A routine `*-failed` run end is not one of them: it is most of what an info stop is made of.
+const setSeverity = (sev) => fs.writeFileSync(verdictFile, JSON.stringify({ ...okVerdict, severity: sev }));
+const routine = () => [
+  { utc: iso(1000), workflow: 'change', run: 'r1', stage: 'end', outcome: 'review-failed' },
+  { utc: iso(2000), workflow: 'change', run: 'r2', stage: 'end', outcome: 'worktree-failed' },
+  { utc: iso(3000), workflow: 'change', run: 'r3', stage: 'end', outcome: 'refused-bar' },
+];
+const pausedList = (detail, status = 'paused') => fs.writeFileSync(t3ListFile, JSON.stringify([{ runId: 'abcd1234ef567890', workflow: 'change', status, detail, title: 'change x' }]));
+const infoStop = async (what, rows, prep = () => {}) => {
+  reset(); setSeverity('info'); writeJsonl(wfLog, rows); prep();
+  const r = await runAsync(WD, {});
+  return { r, what };
+};
+// (a) only routine failures: logged as info-logged, no card, no agent, one triage call, and the row says what was seen
+{
+  const sentBefore = sends().length;
+  const { r } = await infoStop('routine failures', routine());
+  same([r.result.outcome, r.result.candidateCount > 0, r.result.triage], ['info-logged', true, 'ok'], 'info + routine failures: result');
+  same(asks.map((a) => a.name), [], 'info + routine failures: no card');
+  same(calls(triageCalls), ['triage'], 'info + routine failures: triage ran once');
+  const row = wdRows().find((x) => x.outcome === 'info-logged');
+  if (!row || row.workflowFailures !== 3 || row.crashedRuns !== 0 || row.triageSeverity !== 'info' || !String(row.detail).includes('TRIAGE-SUMMARY-SENTINEL')) fail(`info-logged row: ${JSON.stringify(row)}`);
+  if (wdRows().some((x) => x.outcome === 'healthy' || String(x.outcome).startsWith('alerted:'))) fail('an info stop logged healthy or alerted');
+  if ('notifyFailures' in JSON.parse(fs.readFileSync(triageInput, 'utf8'))) fail('notifyFailures must not reach the triage helper (it takes the counts it knows)');
+  if (sends().slice(sentBefore).length) fail('an info stop notified the Coordinator thread');
+  // the next hour does not count the info-logged row (or any wrapper row) as a failure
+  same(scans().slice(-1)[0].workflowFailures, 3, 'the scan counted only the three routine rows');
+}
+// (b) a failed triage still asks; a severity that is not exactly "info" still asks
+{
+  const { r } = await infoStop('failed triage', routine(), () => { process.env.WATCHDOG_TRIAGE_BIN = fakeBin('triage-down', `echo "$@" >> '${triageCalls}'\ncat > /dev/null\necho nope >&2\nexit 1`); });
+  neverHealthy('failed triage', r);
+  same(asks.map((a) => a.name), ['watchdog-alert'], 'failed triage still asks');
+  for (const sev of ['warn', 'critical']) {
+    reset(); setSeverity(sev); writeJsonl(wfLog, routine());
+    neverHealthy(`severity ${sev}`, await runAsync(WD, {}));
+  }
+}
+// (c) a paused or failed run that is not an expected wait still asks, even when the triage said info
+{
+  const { r } = await infoStop('crashed run', routine(), () => pausedList('Missing key\n  at ["value"]["x"]'));
+  neverHealthy('info + a paused run with a defect', r);
+  same(scans().slice(-1)[0].crashedRuns, 1, 'info + paused defect: crashedRuns');
+  const f = await infoStop('failed run', routine(), () => pausedList('', 'failed'));
+  neverHealthy('info + a failed run', f.r);
+}
+// (d) a run paused on an ask the wrapper notified and nobody has answered is an expected wait: it is not a crash, so the info stop is logged
+{
+  const asked = { utc: iso(5000), workflow: 'change', run: 'r9', stage: 'ask-owner', outcome: 'ask-notified', ask: 'approve-intent', notified: true };
+  const { r } = await infoStop('paused on an ask', [...routine(), asked], () => pausedList('approve-intent'));
+  same([r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'info + a run paused on an unanswered ask: logged, not alerted');
+  same(asks.map((a) => a.name), [], 'info + a run paused on an unanswered ask: no card');
+  // answered: the same paused run is no expected wait any more
+  const answered = { ...asked, utc: iso(4000), outcome: 'ask-answered', choice: 'approve' };
+  const b = await infoStop('paused after the ask was answered', [...routine(), asked, answered], () => pausedList('approve-intent'));
+  neverHealthy('paused after the ask was answered', b.r);
+  // another ask's name does not excuse it
+  const c = await infoStop('paused on another ask', [...routine(), asked], () => pausedList('approve-merge'));
+  neverHealthy('paused on a different ask than the one notified', c.r);
+  // a run `waiting` on an ask was never counted
+  const w = await infoStop('waiting', routine(), () => pausedList('approve-intent', 'waiting'));
+  same([w.r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'a waiting run is not a crash');
+}
+// (e) a notice that could not be delivered, or a run with no thread, is never silenced; the watchdog's own notice rows are left out of the scan
+{
+  const lost = { utc: iso(2000), workflow: 'change', run: 'r7', stage: 'ask-owner', outcome: 'notify-failed', detail: 't3 exit 1' };
+  const a = await infoStop('notify-failed', [...routine(), lost]);
+  neverHealthy('info + a notice that could not be delivered', a.r);
+  same(scans().slice(-1)[0].notifyFailures, 1, 'notifyFailures counts the lost notice');
+  const noThread = { utc: iso(2000), workflow: 'change', run: 'r8', stage: 'end', outcome: 'notify-thread-failed' };
+  neverHealthy('info + notify-thread-failed', (await infoStop('no thread', [...routine(), noThread])).r);
+  // the old `notify` stage (an agent turn that timed out) is not a broken notifier
+  const old = await infoStop('old notify stage', [...routine(), { utc: iso(2000), workflow: 'change', run: 'r6', stage: 'notify', outcome: 'notify-failed' }]);
+  same([old.r.result.outcome, scans().slice(-1)[0].notifyFailures], ['info-logged', 0], 'the old notify stage is not counted as a broken notifier');
+  // a lost notice of the watchdog's own card must not become the next hour's alert: an hour of only those is quiet
+  const own = { utc: iso(2000), workflow: WD, run: WD, stage: 'ask-owner', outcome: 'notify-failed', detail: 't3 exit 1' };
+  reset(); setSeverity('info'); writeJsonl(wfLog, [own, { ...own, outcome: 'notify-skipped', utc: iso(1500) }]);
+  const q = await runAsync(WD, {});
+  same([q.result.outcome, scans().slice(-1)[0].workflowFailures, scans().slice(-1)[0].notifyFailures], ['healthy', 0, 0], 'the watchdog own notice rows do not feed the next scan');
+}
+// (f) a warn alert is told to the Coordinator thread before the card: the notice carries the card's title
+{
+  reset(); setSeverity('warn'); writeJsonl(wfLog, routine());
+  const before = sends().length;
+  neverHealthy('warn alert', await runAsync(WD, {}));
+  const sent = sends().slice(before).filter((x) => x.stdin.includes('"watchdog-alert"'));
+  same(sent.length, 1, 'the alert was told to the Coordinator thread once');
+  if (!sent[0].stdin.includes('TRIAGE-SUMMARY-SENTINEL')) fail(`the notice lacks the card's title: ${sent[0].stdin}`);
+}
+
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -2611,14 +2989,14 @@ console.log(JSON.stringify({ ok: true }));
 
 STEWARD_FLAG = r"""
 runScenario(async () => {
-const rowsOf = (wf) => logRows().filter((r) => r.workflow === wf).map((r) => r.outcome);
+const rowsOf = (wf) => logRows().filter((r) => r.workflow === wf && r.stage !== 'ask-owner').map((r) => r.outcome); // the wrapper's notice rows are asserted on their own
 script.reply = () => 'the list is unreachable since 03:00';
 
 // nobody answers the flag: the run logs `flagged` BEFORE it asks, waits at most 4 hours, then logs `flag-timeout` and finishes (no hang, no pause)
 let seenAtAsk = null;
 script.timeoutAsks.add('steward-flag');
 script.beforeAsk = (n) => { seenAtAsk = rowsOf('steward-x-list'); };
-const timedOut = run('steward-x-list', {});
+const timedOut = (await runAsync('steward-x-list', {}));
 same(timedOut.result.outcome, 'flag-timeout', 'an unanswered flag finishes the run');
 same(asks.map((a) => a.name), ['steward-flag'], 'one flag question');
 same(asks[0].opts.timeout, '4 hours', 'the flag question must time out');
@@ -2631,15 +3009,51 @@ script.timeoutAsks.clear();
 script.beforeAsk = null;
 asks.length = 0;
 script.answer = () => ({ choice: 'investigate', reason: 'look at it today' });
-const answered = run('steward-x-list', {});
+const answered = (await runAsync('steward-x-list', {}));
 same(answered.result.outcome, 'flagged', 'an answered flag');
 same(rowsOf('steward-x-list').slice(2), ['flagged', 'flag-answered:investigate'], 'log rows of an answered flag');
 
 // healthy: no question at all
 asks.length = 0;
 script.reply = () => 'HEALTHY';
-same(run('steward-x-list', {}).result.outcome, 'healthy', 'a healthy run');
+same((await runAsync('steward-x-list', {})).result.outcome, 'healthy', 'a healthy run');
 same(asks.length, 0, 'a healthy run asks nothing');
+
+// the Coordinator thread is told first: the notice for the card went out before the card, with the steward's name, once per ask
+script.reply = () => 'the list is unreachable since 03:00';
+script.answer = () => 'ack';
+asks.length = 0;
+const sentBefore = sends().length;
+script.beforeAsk = () => { script.noticesAtAsk = sends().slice(sentBefore).length; };
+await runAsync('steward-x-list', {});
+script.beforeAsk = null;
+same(script.noticesAtAsk, 1, 'one notice was already sent when the card opened');
+const askNotice = sends().slice(sentBefore)[0];
+if (!askNotice.stdin.includes('steward-x-list') || !askNotice.stdin.includes('"steward-flag"')) fail(`the ask notice: ${askNotice.stdin}`);
+same(askNotice.args, ['thread', 'send', 'coord-thread', '-'], 'the notice goes to the Coordinator thread, message on stdin');
+
+// a routine end sends nothing; a failed end is told once
+script.reply = () => 'HEALTHY';
+const quietBefore = sends().length;
+await runAsync('steward-x-list', {});
+same(sends().length, quietBefore, 'a healthy run notifies nobody');
+script.reply = () => 'the list is unreachable since 03:00';
+script.fails = (name) => (name === 'run-steward' || name === 'run-steward-new-thread' ? 'the agent turn timed out' : null);
+const failBefore = sends().length;
+const failed = await runAsync('steward-x-list', {});
+script.fails = () => null;
+same(failed.result.outcome, 'failed', 'a failed turn ends failed');
+const failedNotices = sends().slice(failBefore).filter((x) => x.stdin.includes('ended: failed'));
+same(failedNotices.length, 1, 'a failed steward is told to the Coordinator thread once');
+// no thread id: the card still opens, marked NOT NOTIFIED, and nothing is sent
+const savedThread = process.env.AGENT_COORDINATOR_THREAD_ID;
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+asks.length = 0;
+const noThreadBefore = sends().length;
+await runAsync('steward-x-list', {});
+process.env.AGENT_COORDINATOR_THREAD_ID = savedThread;
+same(sends().length, noThreadBefore, 'nothing is sent with no thread id');
+if (!asks[0].opts.title.startsWith('NOT NOTIFIED')) fail(`the card must say it was not notified: ${asks[0].opts.title}`);
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -2868,9 +3282,10 @@ if (ticks < 6) fail(`the event loop ran only ${ticks} ticks while plane-item ran
 // merge-gate: the stand-in gh reads the PR as open and mergeable; the stand-in records merges and how many plane calls had happened when each ran
 const merges = [];
 T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push([action, planeCalls().length]); return { ok: true }; });
-const PR = 'https://github.com/o/r/pull/9';
+const PR = 'https://github.com/cartwmic/scratch/pull/9';
+const SPR = 'https://github.com/cartwmic/dotfiles/pull/9';
 const doneRows = () => logRows().filter((r) => r.workflow === 'merge-gate' && r.prUrl === PR && r.action === 'plane-done');
-const gate = async (extra) => { merges.length = 0; asks.length = 0; return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, bar: 'personal', changeRecord: writeRecord(), ...extra })).result; };
+const gate = async (extra) => { merges.length = 0; asks.length = 0; const { bar, ...ex } = extra || {}; return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? SPR : PR, changeRecord: writeRecord(), ...ex })).result; };
 const DONE = 'transition|WORK-12|--state|Done';
 
 // no planeItem: merged, no call
@@ -3010,6 +3425,9 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_merge_gate_blocks_without_a_good_change_record_vouched_intent_and_read_comments(self):
         run_harness("gate-record", GATE_RECORD)
 
+    def test_merge_gate_takes_its_bar_from_the_prs_repo_and_tells_the_coordinator_thread_first(self):
+        run_harness("gate-bar", GATE_BAR)
+
     def test_merge_gate_posts_one_status_context_and_a_summary_comment_and_never_deadlocks_a_rerun(self):
         run_harness("gate-status", GATE_STATUS)
 
@@ -3026,13 +3444,16 @@ class T3WorkflowsTests(unittest.TestCase):
         # one status context only: a second context (merge-gate/failed) could never be cleared once posted
         self.assertNotIn("merge-gate/failed", source)
 
-    def test_change_intent_gate_revises_once_asks_the_owner_and_writes_a_readable_artifact(self):
+    def test_change_intent_gate_revises_while_the_churn_judge_sees_progress_asks_the_owner_and_writes_a_readable_artifact(self):
         run_harness("change-gate", CHANGE_GATE)
+
+    def test_change_takes_its_bar_from_the_repo_and_the_bars_file_and_ends_before_any_agent_when_it_cannot(self):
+        run_harness("change-bar", CHANGE_BAR)
 
     def test_change_fails_closed_on_vouch_and_unread_owner_comments(self):
         run_harness("change-locks", CHANGE_LOCKS)
 
-    def test_change_checks_in_on_dropped_asks_and_fixes_in_a_bounded_loop_with_unique_names(self):
+    def test_change_checks_in_on_dropped_asks_and_repairs_while_the_churn_judge_sees_progress_with_unique_names(self):
         run_harness("change-loop", CHANGE_LOOP)
 
     def test_a_steward_flag_nobody_answers_times_out_logs_it_and_finishes_the_run(self):
@@ -3065,7 +3486,8 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertNotIn("execFileSync", client)
         for name, step_name in (("change.ts", "plane-in-progress"), ("merge-gate.ts", "plane-done")):
             source = workflow_source(name)
-            step = source[source.index(f'"{step_name}"'):]
+            # The step call itself (`step(\n "name"`), not the first quoted name: a log row may carry the same word.
+            step = source[re.search(r'step\(\s*"%s"' % re.escape(step_name), source).start():]
             step = step[: step.index("\n      );")]
             self.assertIn("Effect.promise", step, f"{name}: {step_name} must await the command through Effect.promise")
             self.assertNotIn("execFileSync", step, f"{name}: {step_name} must not block the event loop")

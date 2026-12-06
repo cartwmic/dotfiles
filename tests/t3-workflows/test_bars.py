@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""The bar table as data: seats/bars.json, its TypeScript reader, its rendered markdown copy and the lookup the tests use.
+
+  - the markdown table in profile-personal.md is exactly what scripts/render-bar-table.py renders from bars.json (and the check fails when the data changes);
+  - the table in the rendered CLAUDE.md and Pi guide (real chezmoi, scratch config, as test_bar_lookup.py does) lists the same rows as the data;
+  - one fixture of remotes goes through the TypeScript resolver (loaded with ts_loader.js), the Python twin and test_bar_lookup's lookup, and all three must agree;
+  - loadBars() refuses a missing or malformed file, so a workflow ends `config-failed` instead of guessing a bar.
+
+    python3 tests/t3-workflows/test_bars.py
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+BARS = REPO / "dot_local/share/agent-harness/seats/bars.json"
+LOAD_BARS = REPO / "dot_local/share/agent-harness/seats/load-bars.ts"
+PERSONAL_MD = REPO / "dot_local/share/agent-harness/canonical/instructions/profile-personal.md"
+RENDER = REPO / "scripts/render-bar-table.py"
+TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
+sys.path.insert(0, str(REPO / "tests/instructions-profile"))
+
+
+def _load(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+render_mod = _load(RENDER, "render_bar_table")
+
+# remote -> (bar, slug); None bar = no row matches (the workflow ends bar-unknown)
+FIXTURE = [
+    ("https://github.com/cartwmic/dotfiles.git", "shared", "cartwmic/dotfiles"),
+    ("https://github.com/cartwmic/dotfiles", "shared", "cartwmic/dotfiles"),
+    ("https://github.com/cartwmic/dotfiles/", "shared", "cartwmic/dotfiles"),
+    ("git@github.com:cartwmic/dotfiles.git", "shared", "cartwmic/dotfiles"),
+    ("ssh://git@gitea.internal.cartwmic.com/cartwmic/dotfiles.git", "shared", "cartwmic/dotfiles"),
+    ("ssh://git@gitea.internal.cartwmic.com:2222/cartwmic/dotfiles.git", "shared", "cartwmic/dotfiles"),
+    ("https://GitHub.com/cartwmic/loop-engine.git", "shared", "cartwmic/loop-engine"),
+    ("github.com/cartwmic/pi-response-visibility", "shared", "cartwmic/pi-response-visibility"),
+    ("https://gitea.internal.cartwmic.com/cartwmic/dotfiles", "shared", "cartwmic/dotfiles"),
+    ("https://github.com/cartwmic/scratch.git", "personal", "cartwmic/scratch"),
+    ("git@github.com:cartwmic/coordinator.git", "personal", "cartwmic/coordinator"),
+    ("https://github.com/cartwmic/agent-kit", "personal", "cartwmic/agent-kit"),
+    ("https://gitlab.com/some/one.git", None, "some/one"),
+    ("https://github.com/someone-else/dotfiles", None, "someone-else/dotfiles"),
+    ("", None, ""),
+]
+
+
+def node(script: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    prelude = f"const {{ loadTs }} = require({json.dumps(str(TS_LOADER))}); const lb = loadTs({json.dumps(str(LOAD_BARS))});\n"
+    return subprocess.run(["node", "-e", prelude + script], capture_output=True, text=True, env={**os.environ, **(env or {})}, timeout=60)
+
+
+class RenderedTable(unittest.TestCase):
+    def test_the_markdown_table_is_what_the_data_renders(self):
+        r = subprocess.run([sys.executable, str(RENDER), "--check"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_changed_row_fails_the_check_and_a_rewrite_fixes_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            bars = json.loads(BARS.read_text())
+            bars["rows"][1]["bar"] = "personal"
+            mutated = Path(d) / "bars.json"
+            mutated.write_text(json.dumps(bars))
+            target = Path(d) / "profile-personal.md"
+            target.write_text(PERSONAL_MD.read_text())
+            check = subprocess.run([sys.executable, str(RENDER), "--check", "--bars", str(mutated), "--target", str(target)], capture_output=True, text=True)
+            self.assertEqual(check.returncode, 1, check.stderr)
+            self.assertIn("drifted", check.stderr)
+            rewrite = subprocess.run([sys.executable, str(RENDER), "--bars", str(mutated), "--target", str(target)], capture_output=True, text=True)
+            self.assertEqual(rewrite.returncode, 0, rewrite.stderr)
+            again = subprocess.run([sys.executable, str(RENDER), "--check", "--bars", str(mutated), "--target", str(target)], capture_output=True, text=True)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertEqual(target.read_text().count("\n"), PERSONAL_MD.read_text().count("\n"), "a rewrite changes the table rows only")
+
+    def test_a_missing_table_is_an_error_not_a_silent_pass(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "x.md"
+            target.write_text("# nothing here\n")
+            r = subprocess.run([sys.executable, str(RENDER), "--check", "--target", str(target)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi not installed")
+    def test_the_rendered_guides_list_the_data_rows(self):
+        from test_bar_lookup import bar_rows  # noqa: E402
+        from test_instructions_profile import TEMPLATES, render  # noqa: E402
+
+        want = [(row["remotes"], row["bar"]) for row in json.loads(BARS.read_text())["rows"]]
+        for key in ("claude", "pi"):
+            self.assertEqual(bar_rows(render(TEMPLATES[key], "personal")), want, key)
+
+
+class Resolver(unittest.TestCase):
+    def test_every_fixture_remote_resolves_the_same_in_typescript_python_and_the_test_lookup(self):
+        from test_bar_lookup import lookup  # noqa: E402
+
+        rows = json.loads(BARS.read_text())["rows"]
+        pairs = [(row["remotes"], row["bar"]) for row in rows]
+        remotes = [f[0] for f in FIXTURE]
+        r = node(
+            f"process.env.BARS_PATH = {json.dumps(str(BARS))}; const bars = lb.loadBars();"
+            f"console.log(JSON.stringify({json.dumps(remotes)}.map((x) => [lb.resolveBar(bars, x), lb.repoSlug(x)])));"
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ts = json.loads(r.stdout)
+        for (remote, bar, slug), (ts_bar, ts_slug) in zip(FIXTURE, ts):
+            with self.subTest(remote=remote):
+                self.assertEqual(ts_bar, bar, "TypeScript bar")
+                self.assertEqual(render_mod.resolve_bar(rows, remote), bar, "Python bar")
+                self.assertEqual(lookup(pairs, remote) if remote else None, bar, "test_bar_lookup bar")
+                self.assertEqual(ts_slug, slug, "TypeScript slug")
+                self.assertEqual(render_mod.repo_slug(remote), slug, "Python slug")
+
+    def test_normalisation_agrees_between_the_two_implementations(self):
+        spellings = [r[0] for r in FIXTURE] + ["HTTPS://User@Example.COM:8443/a/b.git/", "host:sub/dir.git", "ssh://h:22", "git@h:o/r/"]
+        r = node(f"console.log(JSON.stringify({json.dumps(spellings)}.map(lb.normalizeRemote)));")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), [render_mod.normalize_remote(s) for s in spellings])
+
+    def test_a_pr_url_names_its_repo(self):
+        r = node("console.log(JSON.stringify([lb.remoteOfPrUrl('https://github.com/cartwmic/dotfiles/pull/12'), lb.remoteOfPrUrl('https://example.com/o/r/pull/1'), lb.remoteOfPrUrl('')]));")
+        self.assertEqual(json.loads(r.stdout), ["github.com/cartwmic/dotfiles", "", ""])
+
+
+class Loader(unittest.TestCase):
+    def _load(self, content: str | None):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "bars.json"
+            if content is not None:
+                f.write_text(content)
+            r = node("try { lb.loadBars(); console.log('LOADED'); } catch (e) { console.log('ERR ' + e.message); }", {"BARS_PATH": str(f)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_the_shipped_file_loads(self):
+        self.assertEqual(self._load(BARS.read_text()), "LOADED")
+
+    def test_a_missing_or_malformed_file_is_refused(self):
+        self.assertTrue(self._load(None).startswith("ERR cannot read bars"))
+        self.assertTrue(self._load("{not json").startswith("ERR cannot read bars"))
+        self.assertIn("rows", self._load(json.dumps({"version": 1, "rows": []})))
+        self.assertIn("bar", self._load(json.dumps({"version": 1, "rows": [{"remotes": ["x"], "bar": "maybe"}]})))
+        self.assertIn("remotes", self._load(json.dumps({"version": 1, "rows": [{"remotes": [], "bar": "shared"}]})))
+        self.assertIn("version", self._load(json.dumps({"rows": [{"remotes": ["x"], "bar": "shared"}]})))
+
+    def test_remote_of_repo_reads_origin_through_the_injected_runner(self):
+        script = (
+            "(async () => {"
+            " const ok = await lb.remoteOfRepo('/x', async (bin, args) => ({ code: 0, stdout: 'git@github.com:cartwmic/dotfiles.git\\n', stderr: '' }));"
+            " const none = await lb.remoteOfRepo('/x', async () => ({ code: 128, stdout: '', stderr: 'fatal' }));"
+            " const dead = await lb.remoteOfRepo('/x', async () => ({ code: null, stdout: '', stderr: '' }));"
+            " const boom = await lb.remoteOfRepo('/x', async () => { throw new Error('boom'); });"
+            " console.log(JSON.stringify([ok, none.ok, dead.ok, boom.ok]));"
+            "})();"
+        )
+        r = node(script)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ok, none, dead, boom = json.loads(r.stdout)
+        self.assertEqual(ok, {"ok": True, "remote": "git@github.com:cartwmic/dotfiles.git", "detail": ""})
+        self.assertEqual((none, dead, boom), (False, False, False))
+
+
+class PayloadBarIsSeenTests(unittest.TestCase):
+    """The test harness stands Schema.Struct in as the identity, so it never drops an unknown key. The real decoder does: a `bar` that is not in the schema
+    never reaches the body and `bar-payload-differs` could not fire. These read the shipped schemas."""
+
+    def test_change_and_merge_gate_keep_an_optional_bar_in_their_payload_schema(self):
+        for name in ("change.ts", "merge-gate.ts"):
+            src = (REPO / "dot_t3/workflows" / name).read_text()
+            self.assertIn("bar: Schema.optionalKey(Schema.String)", src, f"{name} payload schema drops an old caller's `bar` before it can be logged")
+
+
+if __name__ == "__main__":
+    unittest.main()

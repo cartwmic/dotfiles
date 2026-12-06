@@ -8,6 +8,7 @@ still catches every other cartwmic repo.
     python3 -m unittest discover -s tests/instructions-profile -v
 """
 
+import importlib.util
 import re
 import shutil
 import sys
@@ -32,10 +33,17 @@ def bar_rows(text):
     return [row for line in text.splitlines() if (row := parse_row(line))]
 
 
+def _normalize_remote():
+    """The one remote normaliser, from scripts/render-bar-table.py (the Python twin of normalizeRemote in seats/load-bars.ts)."""
+    spec = importlib.util.spec_from_file_location("render_bar_table", Path(__file__).resolve().parents[2] / "scripts" / "render-bar-table.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.normalize_remote
+
+
 def lookup(rows, remote):
-    """First match wins: scheme, a leading git@ and a trailing .git removed, then glob rows in order."""
-    remote = re.sub(r"^(https?|ssh)://|^git@", "", remote)
-    remote = remote.removesuffix(".git").removesuffix("/")
+    """First match wins: the remote is normalised (scheme, user@, :port, SCP form, trailing .git and /, host lowercased), then glob rows in order."""
+    remote = _normalize_remote()(remote)
     for patterns, bar in rows:
         for pattern in patterns:
             if fnmatch(remote, pattern):

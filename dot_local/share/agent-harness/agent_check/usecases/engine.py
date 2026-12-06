@@ -15,6 +15,8 @@ from agent_check.domain.models import (
     RuleSpec,
     STOP_RULES,
     CLAIM_CHECK_RULE,
+    CHURN_DEFAULT_MODE,
+    TOGGLEABLE_JUDGES,
     UNVOUCHED_ARTIFACT_RULE,
     ArtifactRef,
     evaluate_bench,
@@ -484,7 +486,7 @@ def run_mode_set(
 ) -> List[str]:
     names = list(ALL_RULES.keys()) if target == "all" else [target]
     for name in names:
-        if name not in ALL_RULES:
+        if name not in ALL_RULES and name not in TOGGLEABLE_JUDGES:
             raise ValueError(f"unknown rule: {name!r}")
     utc = now_utc()
     for name in names:
@@ -494,7 +496,7 @@ def run_mode_set(
             utc=utc,
             action="mode",
             rule=name,
-            playbook_id=ALL_RULES[name].playbook_id,
+            playbook_id=ALL_RULES[name].playbook_id if name in ALL_RULES else "",
             model="",
             mode=mode.value,
             outcome="mode-updated",
@@ -517,7 +519,7 @@ def run_mode_reset(
     """`mode RULE|all default`: drop the saved mode so each rule's built-in default applies. One `mode-reset` row per rule, with the default as its mode."""
     names = list(ALL_RULES.keys()) if target == "all" else [target]
     for name in names:
-        if name not in ALL_RULES:
+        if name not in ALL_RULES and name not in TOGGLEABLE_JUDGES:
             raise ValueError(f"unknown rule: {name!r}")
     utc = now_utc()
     for name in names:
@@ -527,9 +529,9 @@ def run_mode_reset(
             utc=utc,
             action="mode",
             rule=name,
-            playbook_id=ALL_RULES[name].playbook_id,
+            playbook_id=ALL_RULES[name].playbook_id if name in ALL_RULES else "",
             model="",
-            mode=ALL_RULES[name].default_mode.value,
+            mode=ALL_RULES[name].default_mode.value if name in ALL_RULES else CHURN_DEFAULT_MODE.value,
             outcome="mode-reset",
             confidence=None,
             duration_ms=0,

@@ -1,0 +1,10 @@
+{
+ "version": 1,
+ "note": "The bar of each repo, first match wins. `*` matches anything, `/` included. The table under `## Bar table` in canonical/instructions/profile-personal.md is rendered from this file by scripts/render-bar-table.py; edit this file, never the table. cartwmic/coordinator and cartwmic/agent-kit are frozen for deprecation and fall through to the personal wildcard.",
+ "rows": [
+  { "remotes": ["github.com/cartwmic/loop-engine", "gitea.internal.cartwmic.com/cartwmic/loop-engine"], "bar": "shared" },
+  { "remotes": ["github.com/cartwmic/dotfiles", "gitea.internal.cartwmic.com/cartwmic/dotfiles"], "bar": "shared" },
+  { "remotes": ["github.com/cartwmic/pi-response-visibility", "gitea.internal.cartwmic.com/cartwmic/pi-response-visibility"], "bar": "shared" },
+  { "remotes": ["github.com/cartwmic/*", "gitea.internal.cartwmic.com/cartwmic/*"], "bar": "personal" }
+ ]
+}

@@ -17,23 +17,18 @@ import * as crypto from "node:crypto";
 import * as timers from "node:timers/promises";
 import { agentCheckBin, isIntentRefusal, parseVerdict, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { planeItemBin, transitionPlaneItem } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
+import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { loadBars, remoteOfPrUrl, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 
-const { workflow, step, ask, pullRequests } = T3;
+const { workflow, step, pullRequests } = T3;
+// The one way this workflow asks the owner: a notice to the Coordinator thread first, then the ask card (workflow_clients/ask-owner.ts). A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
+const { askOwner, notifyRunEnd, resolveThread } = makeAskOwner(T3, { Effect, Schema, runCommand }, { workflow: "merge-gate" });
 
-const LOG_PATH = path.join(
-  process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"),
-  "agent-ops",
-  "workflows.jsonl",
-);
 const STATUS_CONTEXT = "merge-gate/passed";
 
 function appendWorkflowLog(entry: Record<string, unknown>): void {
-  fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
-  fs.appendFileSync(
-    LOG_PATH,
-    JSON.stringify({ utc: new Date().toISOString(), workflow: "merge-gate", ...entry }) + "\n",
-    "utf8",
-  );
+  appendWorkflowRow({ workflow: "merge-gate", ...entry });
 }
 
 /** A check that the gate itself posted: its own status must never count for or against it. */
@@ -111,7 +106,7 @@ const commentSyncBin = () => process.env.MERGE_GATE_COMMENT_SYNC_BIN || path.joi
 function loggedIds(action: string, match: (row: Record<string, unknown>) => boolean): Set<string> {
   const ids = new Set<string>();
   try {
-    for (const line of fs.readFileSync(LOG_PATH, "utf8").split("\n")) {
+    for (const line of fs.readFileSync(workflowLogPath(), "utf8").split("\n")) {
       if (!line.trim()) continue;
       try {
         const row = JSON.parse(line) as Record<string, unknown>;
@@ -208,8 +203,8 @@ async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed"
   }
 }
 
-function logPlaneDone(payload: { prUrl: string; bar: string }, item: string, res: { ok: boolean; detail: string }, outcome: string, t0: number): void {
-  appendWorkflowLog({ action: "plane-done", prUrl: payload.prUrl, bar: payload.bar, outcome, detail: res.ok ? item : `${item}: ${res.detail}`, duration_ms: Date.now() - t0 });
+function logPlaneDone(payload: { prUrl: string }, bar: string, item: string, res: { ok: boolean; detail: string }, outcome: string, t0: number): void {
+  appendWorkflowLog({ action: "plane-done", prUrl: payload.prUrl, bar, outcome, detail: res.ok ? item : `${item}: ${res.detail}`, duration_ms: Date.now() - t0 });
 }
 
 function reviewComment(rec: Record<string, any>, prUrl: string): string {
@@ -233,7 +228,9 @@ workflow(
     payload: Schema.Struct({
       project: Schema.String,
       prUrl: Schema.String,
-      bar: Schema.Literals(["personal", "shared"]),
+      projectPath: Schema.optionalKey(Schema.String),
+      notifyThreadId: Schema.optionalKey(Schema.String),
+      bar: Schema.optionalKey(Schema.String), // ignored: the bar comes from seats/bars.json. Kept in the schema only so an old caller's value is seen and logged (`bar-payload-differs`) instead of dropped by the decoder
       mergeMethod: Schema.optionalKey(Schema.Literals(["squash", "merge", "rebase"])),
       changeRecord: Schema.optionalKey(Schema.String),
       intentFile: Schema.optionalKey(Schema.String),
@@ -248,7 +245,8 @@ workflow(
   Effect.fn(function* (payload: {
     project: string;
     prUrl: string;
-    bar: "personal" | "shared";
+    projectPath?: string;
+    notifyThreadId?: string;
     mergeMethod?: "squash" | "merge" | "rebase";
     changeRecord?: string;
     intentFile?: string;
@@ -258,6 +256,66 @@ workflow(
     const method = payload.mergeMethod ?? "squash";
     const pr = parsePr(payload.prUrl);
 
+    // The Coordinator thread comes first: every ask and the run's end are told to it. No thread id ends the run before anything is posted to GitHub (`notify-thread-failed`, which the watchdog counts as a failure).
+    const owner: OwnerCtx = { run: payload.prUrl, threadId: "", threadSource: "none" };
+    const finish = (result: { merged: boolean; outcome: string; prUrl: string }) =>
+      Effect.gen(function* () {
+        yield* notifyRunEnd(owner, { outcome: result.outcome, summary: `${result.merged ? "merged" : "not merged"}: ${result.prUrl}` });
+        return result;
+      });
+    const thread = yield* resolveThread(payload.notifyThreadId);
+    owner.threadId = thread.threadId;
+    owner.threadSource = thread.source;
+    if (!thread.ok) {
+      yield* step(
+        "log-end-notify-thread-failed",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendWorkflowLog({ action: "merge-gate", prUrl: payload.prUrl, outcome: "notify-thread-failed", detail: "no Coordinator thread id (payload notifyThreadId, env AGENT_COORDINATOR_THREAD_ID, or the coordinator-thread-id file)" });
+          return { ok: true };
+        }),
+      );
+      return yield* finish({ merged: false, outcome: "notify-thread-failed", prUrl: payload.prUrl });
+    }
+
+    // The repo's bar comes from seats/bars.json by the PR's repo, never from the caller. When `projectPath` is given its origin remote must be the PR's repo. An unknown repo, a mismatch or a bad bars file
+    // ends the run before anything is posted: no status is written to GitHub, since a failure status on a repo the gate cannot place is not its to make.
+    const barRes = yield* step(
+      "resolve-bar",
+      { returns: Schema.Struct({ kind: Schema.String, bar: Schema.String, repo: Schema.String, detail: Schema.String }) },
+      Effect.gen(function* () {
+        const fail = (kind: string, detail: string, repo = "") => {
+          appendWorkflowLog({ action: "resolve-bar", prUrl: payload.prUrl, outcome: kind === "config" ? "config-failed" : "bar-unknown", detail: detail.slice(0, 240), repo });
+          return { kind, bar: "", repo, detail };
+        };
+        let bars;
+        try {
+          bars = loadBars();
+        } catch (err) {
+          return fail("config", String((err as Error).message ?? err));
+        }
+        const remote = remoteOfPrUrl(payload.prUrl);
+        if (!remote) return fail("unknown", "the PR url is not a github.com pull request url");
+        const repo = repoSlug(remote);
+        const local = payload.projectPath?.trim();
+        if (local) {
+          const rem = yield* Effect.promise(() => remoteOfRepo(local, runCommand));
+          if (!rem.ok) return fail("unknown", `cannot read the origin remote of ${local} (${rem.detail})`, repo);
+          if (repoSlug(rem.remote).toLowerCase() !== repo.toLowerCase()) return fail("unknown", `${local} is ${repoSlug(rem.remote) || "another repo"}, not the PR's repo ${repo}`, repo);
+        }
+        const found = resolveBar(bars, remote);
+        if (!found) return fail("unknown", `no bar is known for ${repo}: add it to seats/bars.json`, repo);
+        appendWorkflowLog({ action: "resolve-bar", prUrl: payload.prUrl, outcome: "bar-resolved", repo, bar: found });
+        const sent = (payload as unknown as { bar?: unknown }).bar;
+        if (sent !== undefined && sent !== found) appendWorkflowLog({ action: "resolve-bar", prUrl: payload.prUrl, outcome: "bar-payload-differs", repo, bar: found, payloadBar: String(sent).slice(0, 20) });
+        return { kind: "ok", bar: found, repo, detail: "" };
+      }),
+    );
+    if (barRes.kind !== "ok") {
+      return yield* finish({ merged: false, outcome: barRes.kind === "config" ? "config-failed" : "bar-unknown", prUrl: payload.prUrl });
+    }
+    const bar = barRes.bar as "personal" | "shared";
+
     // A definitive block: log it, post `merge-gate/passed` = failure on the PR's current head (when one can be read), return it. A timeout, a closed PR or a hold post nothing.
     const blockWith = (key: string, detail: string, outcome?: string) =>
       Effect.gen(function* () {
@@ -265,13 +323,13 @@ workflow(
           `block-${key}`,
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendWorkflowLog({ action: "merge-gate", prUrl: payload.prUrl, bar: payload.bar, outcome: "blocked", detail: `${key}: ${detail}`.slice(0, 300) });
+            appendWorkflowLog({ action: "merge-gate", prUrl: payload.prUrl, bar, outcome: "blocked", detail: `${key}: ${detail}`.slice(0, 300) });
             const res = yield* Effect.promise(() => postGateStatus(payload.prUrl, "failure", `${key}: ${detail}`));
             appendWorkflowLog({ action: "status", prUrl: payload.prUrl, state: "failure", posted: res.posted, detail: res.detail });
             return { ok: true };
           }),
         );
-        return { merged: false, outcome: outcome ?? `blocked: ${key}`, prUrl: payload.prUrl };
+        return yield* finish({ merged: false, outcome: outcome ?? `blocked: ${key}`, prUrl: payload.prUrl });
       });
 
     // Waits for the PR's other checks itself: T3's pullRequests.wait is not told to ignore this gate's own status, which would make a failure block its own rerun.
@@ -290,13 +348,13 @@ workflow(
         Effect.gen(function* () {
           appendWorkflowLog(
             timedOut
-              ? { action: "merge-gate", prUrl: payload.prUrl, bar: payload.bar, outcome: "checks-timeout" }
-              : { action: "merge-gate", prUrl: payload.prUrl, bar: payload.bar, outcome: "blocked", detail: waited.detail },
+              ? { action: "merge-gate", prUrl: payload.prUrl, bar, outcome: "checks-timeout" }
+              : { action: "merge-gate", prUrl: payload.prUrl, bar, outcome: "blocked", detail: waited.detail },
           );
           return { ok: true };
         }),
       );
-      return { merged: false, outcome: timedOut ? "blocked: checks timed out" : `blocked: ${waited.detail}`, prUrl: payload.prUrl };
+      return yield* finish({ merged: false, outcome: timedOut ? "blocked: checks timed out" : `blocked: ${waited.detail}`, prUrl: payload.prUrl });
     }
 
     const prInfo = yield* step(
@@ -440,7 +498,7 @@ workflow(
               return { outcome: "error" as const, detail: "diff stat or intent file unreadable" };
             }
           });
-          appendWorkflowLog({ action: "check-intent", prUrl: payload.prUrl, bar: payload.bar, outcome: res.outcome, detail: res.detail, duration_ms: Date.now() - t0 });
+          appendWorkflowLog({ action: "check-intent", prUrl: payload.prUrl, bar, outcome: res.outcome, detail: res.detail, duration_ms: Date.now() - t0 });
           return { outcome: res.outcome, detail: res.detail };
         }),
       );
@@ -483,26 +541,30 @@ workflow(
       return yield* blockWith("review-comment-failed", posted.detail);
     }
 
-    if (payload.bar === "shared") {
-      const decisionOpt = yield* ask("approve-merge", {
-        title: `Merge shared PR (${method}): ${prInfo.title}?`,
-        links: [{ label: "Pull Request", url: payload.prUrl }],
-        choices: [
-          { value: "merge", description: `Checks passed (${prInfo.detail}) — ${method} and merge now` },
-          { value: "hold", description: "Hold merge for changes", requireReason: true },
-        ],
-      });
+    if (bar === "shared") {
+      const decisionOpt = yield* askOwner(
+        "approve-merge",
+        {
+          title: `Merge shared PR (${method}): ${prInfo.title}?`,
+          links: [{ label: "Pull Request", url: payload.prUrl }],
+          choices: [
+            { value: "merge", description: `Checks passed (${prInfo.detail}) — ${method} and merge now` },
+            { value: "hold", description: "Hold merge for changes", requireReason: true },
+          ],
+        },
+        owner,
+      );
       const choice = Option.isSome(decisionOpt) ? decisionOpt.value.choice : "timeout";
       if (choice !== "merge") {
         yield* step(
           "log-held",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendWorkflowLog({ action: "merge-gate", prUrl: payload.prUrl, bar: payload.bar, outcome: `held:${choice}` });
+            appendWorkflowLog({ action: "merge-gate", prUrl: payload.prUrl, bar, outcome: `held:${choice}` });
             return { ok: true };
           }),
         );
-        return { merged: false, outcome: `held:${choice}`, prUrl: payload.prUrl };
+        return yield* finish({ merged: false, outcome: `held:${choice}`, prUrl: payload.prUrl });
       }
     }
 
@@ -533,7 +595,7 @@ workflow(
         appendWorkflowLog({
           action: "merge-gate",
           prUrl: payload.prUrl,
-          bar: payload.bar,
+          bar,
           outcome: "merged",
           detail: prInfo.detail,
         });
@@ -555,7 +617,7 @@ workflow(
           const res = yield* Effect.promise(() =>
             transitionPlaneItem(runCommand, { bin: planeItemBin(process.env.MERGE_GATE_PLANE_ITEM_BIN), item: planeItem, state: "Done" }),
           );
-          logPlaneDone(payload, planeItem, res, res.ok ? "moved" : "retrying", t0);
+          logPlaneDone(payload, bar, planeItem, res, res.ok ? "moved" : "retrying", t0);
           return { ok: res.ok };
         }),
       );
@@ -568,14 +630,14 @@ workflow(
             const res = yield* Effect.promise(() =>
               transitionPlaneItem(runCommand, { bin: planeItemBin(process.env.MERGE_GATE_PLANE_ITEM_BIN), item: planeItem, state: "Done" }),
             );
-            logPlaneDone(payload, planeItem, res, res.ok ? "moved" : "failed", t0);
+            logPlaneDone(payload, bar, planeItem, res, res.ok ? "moved" : "failed", t0);
             return { ok: res.ok };
           }),
         );
-        if (!second.ok) return { merged: true, outcome: "merged-plane-failed", prUrl: payload.prUrl };
+        if (!second.ok) return yield* finish({ merged: true, outcome: "merged-plane-failed", prUrl: payload.prUrl });
       }
     }
 
-    return { merged: true, outcome: "merged", prUrl: payload.prUrl };
+    return yield* finish({ merged: true, outcome: "merged", prUrl: payload.prUrl });
   }),
 );

@@ -6,8 +6,31 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { appendWorkflowRow, makeAskOwner } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
-const { workflow, step, agent, ask, daily, every } = T3;
+const { workflow, step, agent, daily, every } = T3;
+
+// Every steward asks the owner through `askOwner` (workflow_clients/ask-owner.ts): a notice to the Coordinator thread first, then the card. A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
+// The thread id is resolved the first time it is needed (an ask or a failed end), never on a routine run, so a healthy hourly run sends nothing. With no thread id the run still goes on: the notice is
+// logged `notify-skipped` and the card says NOT NOTIFIED.
+type OwnerHelpers = ReturnType<typeof makeAskOwner>;
+function ownerGetter(helpers: OwnerHelpers, run: string) {
+  let cached: OwnerCtx | undefined;
+  return () =>
+    Effect.gen(function* () {
+      if (!cached) {
+        const t = yield* helpers.resolveThread();
+        cached = { run, threadId: t.threadId, threadSource: t.source };
+      }
+      return cached;
+    });
+}
+// The ends worth telling the Coordinator: a failure the watchdog counts, an unanswered flag, a damaged threads file. A routine end (skipped, quiet, healthy, link-renewed, info-logged) sends nothing.
+function isNoticeOutcome(outcome: string): boolean {
+  return outcome.endsWith("-failed") || outcome === "failed" || outcome === "flag-timeout" || outcome === "threads-file-corrupt";
+}
 
 const APPROVALS_PATH = path.join(
   process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"),
@@ -73,19 +96,7 @@ function isScheduleEnabled(name: string): boolean {
 
 // The one writer of workflows.jsonl. `extra` adds fields to the row and may name a different `action` (the watchdog logs its scans as "watchdog-scan").
 function appendWorkflowLog(name: string, outcome: string, detail = "", extra: Record<string, unknown> = {}): void {
-  fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
-  fs.appendFileSync(
-    LOG_PATH,
-    JSON.stringify({
-      utc: new Date().toISOString(),
-      workflow: name,
-      action: "scheduled-run",
-      outcome,
-      detail: detail.slice(0, 240),
-      ...extra,
-    }) + "\n",
-    "utf8",
-  );
+  appendWorkflowRow({ workflow: name, action: "scheduled-run", outcome, detail: detail.slice(0, 240), ...extra });
 }
 
 // A schedule's period, for the watchdog's missed-wake rule (scanMissedWakes). `dailyMs` is one day for a `daily(...)` trigger; `everyMs` is set for an `every(...)` one.
@@ -433,6 +444,7 @@ function completedWithin(name: string, days: number, now: number): boolean {
 }
 
 for (const spec of STEWARDS) {
+  const helpers = makeAskOwner(T3, { Effect, Schema, runCommand: runIntentCommand }, { workflow: spec.name });
   workflow(
     spec.name,
     {
@@ -442,6 +454,14 @@ for (const spec of STEWARDS) {
       triggers: [spec.trigger],
     },
     Effect.fn(function* () {
+      // Per run, never shared between runs: a thread id cached in the module would outlive a replaced id.
+      const getOwner = ownerGetter(helpers, spec.name);
+      // Every way the run can end goes through here: a failure is told to the Coordinator thread, a routine end sends nothing.
+      const end = (result: { outcome: string; summary: string }) =>
+        Effect.gen(function* () {
+          if (isNoticeOutcome(result.outcome)) yield* helpers.notifyRunEnd(yield* getOwner(), { outcome: result.outcome, summary: result.summary });
+          return result;
+        });
       const gate = yield* step(
         "check-approval",
         { returns: Schema.Struct({ enabled: Schema.Boolean }) },
@@ -493,7 +513,7 @@ for (const spec of STEWARDS) {
             return r;
           }),
         );
-        if (pre.status === "failed") return { outcome: "precheck-failed", summary: pre.detail };
+        if (pre.status === "failed") return yield* end({ outcome: "precheck-failed", summary: pre.detail });
         if (pre.status === "quiet") return { outcome: "precheck-quiet", summary: pre.detail };
         checkText = pre.status === "wake" ? pre.text : "";
         checkResult = pre.resultJson;
@@ -519,7 +539,7 @@ for (const spec of STEWARDS) {
         }),
       );
       if (!loaded.ok) {
-        return { outcome: "config-failed", summary: loaded.detail };
+        return yield* end({ outcome: "config-failed", summary: loaded.detail });
       }
       const seatModel = JSON.parse(loaded.scoutJson);
       const seatTitle = spec.seat === "lead" ? "Lead" : "Scout";
@@ -546,7 +566,7 @@ for (const spec of STEWARDS) {
               return { ok: true };
             }),
           );
-          return { outcome: "failed", summary: reason.slice(0, 500) };
+          return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
         } else {
           yield* step(
             "log-thread-lost",
@@ -612,14 +632,18 @@ for (const spec of STEWARDS) {
           return { ok: true };
         }),
       );
-      const flagOpt = yield* ask("steward-flag", {
-        title: `${spec.name}: ${reply.slice(0, 140)}`,
-        timeout: "4 hours",
-        choices: [
-          { value: "ack", description: "Acknowledge" },
-          { value: "investigate", description: "Needs follow-up", requireReason: true },
-        ],
-      });
+      const flagOpt = yield* helpers.askOwner(
+        "steward-flag",
+        {
+          title: `${spec.name}: ${reply.slice(0, 140)}`,
+          timeout: "4 hours",
+          choices: [
+            { value: "ack", description: "Acknowledge" },
+            { value: "investigate", description: "Needs follow-up", requireReason: true },
+          ],
+        },
+        yield* getOwner(),
+      );
       if (Option.isNone(flagOpt)) {
         yield* step(
           "log-flag-timeout",
@@ -629,7 +653,7 @@ for (const spec of STEWARDS) {
             return { ok: true };
           }),
         );
-        return { outcome: "flag-timeout", summary: reply.slice(0, 500) };
+        return yield* end({ outcome: "flag-timeout", summary: reply.slice(0, 500) });
       }
       const choice = String(flagOpt.value.choice ?? "");
       yield* step(
@@ -652,6 +676,8 @@ function linkRenewBin(): string {
   return process.env.STEWARD_LINK_RENEW_BIN || path.join(os.homedir(), ".local/bin/t3-link-renew");
 }
 
+const linkHelpers = makeAskOwner(T3, { Effect, Schema, runCommand: runIntentCommand }, { workflow: "link-renew-daily" });
+
 workflow(
   "link-renew-daily",
   {
@@ -662,6 +688,7 @@ workflow(
   },
   Effect.fn(function* () {
     const name = "link-renew-daily";
+    const linkOwner = ownerGetter(linkHelpers, name);
     const gate = yield* step(
       "check-approval",
       { returns: Schema.Struct({ enabled: Schema.Boolean }) },
@@ -717,7 +744,9 @@ workflow(
         return { failed, renewed, summary: `${renewed} renewed, ${notDue} not due, ${failed} failed` };
       }),
     );
-    return { outcome: done.failed > 0 ? "link-renew-failed" : done.renewed > 0 ? "link-renewed" : "link-not-due", summary: done.summary };
+    const linkResult = { outcome: done.failed > 0 ? "link-renew-failed" : done.renewed > 0 ? "link-renewed" : "link-not-due", summary: done.summary };
+    if (isNoticeOutcome(linkResult.outcome)) yield* linkHelpers.notifyRunEnd(yield* linkOwner(), linkResult);
+    return linkResult;
   }),
 );
 
@@ -739,6 +768,8 @@ interface Candidates {
   agentCheckErrors: number;
   workflowFailures: number;
   crashedRuns: number;
+  // Not sent to triage and not part of the candidate count (they are already in workflowFailures): a notice that could not be delivered, or a run with no Coordinator thread to tell. The `[info]` guard never silences these.
+  notifyFailures: number;
   traceErrors: number;
   // Plane work-item sync: a source (github, ticktick) whose newest attempt shows `consecutive_failures >= 2`, and a log that stopped being written.
   planeSyncFailures: number;
@@ -789,7 +820,7 @@ function isWorkflowFailureOutcome(outcome: string): boolean {
 // Runs a command without blocking the event loop. T3 runs these workflows on its own server's single Node event loop, and `t3 workflow list`
 // calls back into that same server over HTTP: a blocking execFileSync would deadlock it. Rejects on non-zero exit and on timeout.
 // The timeout is a plain setTimeout that kills the child, so a test that owns setTimeout decides when it fires.
-export function runCommand(bin: string, args: string[], opts: { timeout: number; input?: string }): Promise<string> {
+export function runText(bin: string, args: string[], opts: { timeout: number; input?: string }): Promise<string> {
   return new Promise((resolve, reject) => {
     let timedOut = false;
     const child = execFile(bin, args, { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
@@ -807,26 +838,73 @@ export function runCommand(bin: string, args: string[], opts: { timeout: number;
 }
 
 // Which T3 workflow runs are waiting on the owner. `--json` gives an array of runs; the plain-text form ("<id> <status> <name>") is kept for tests and old servers.
-// "paused" and "failed" count. "waiting" does not: a run waiting on an unanswered watchdog alert would otherwise raise a new alert every hour and the alerts would pile up.
-function parseRunList(text: string): string[] {
-  const rows: Array<{ id: string; status: string; name: string }> = [];
+// "failed" counts. "paused" counts too: T3 pauses a run whose step failed (a defect, a bad payload), so it needs a person. "waiting" does not: a run blocked on an ask shows as `waiting` with the ask's name as its
+// `detail` (read from `t3 workflow list --json`), and counting it would raise a new alert every hour while any card sat unanswered. A `paused` run whose `detail` names an ask this workflow's wrapper notified and nobody
+// has answered is the same expected wait, so it does not count either (`pending`, see pendingAsks); a paused run with any other detail is a crash and counts.
+interface RunRow {
+  id: string;
+  status: string;
+  name: string;
+  detail: string;
+}
+function parseRuns(text: string): RunRow[] {
+  const rows: RunRow[] = [];
   const trimmed = text.trim();
   if (trimmed.startsWith("[")) {
     const parsed = JSON.parse(trimmed);
     if (!Array.isArray(parsed)) throw new Error("`t3 workflow list --json` did not return an array");
     for (const run of parsed) {
       if (!run || typeof run !== "object") continue;
-      rows.push({ id: String(run.id ?? run.runId ?? ""), status: String(run.status ?? ""), name: String(run.workflow ?? run.name ?? "?") });
+      rows.push({ id: String(run.id ?? run.runId ?? ""), status: String(run.status ?? ""), name: String(run.workflow ?? run.name ?? "?"), detail: typeof run.detail === "string" ? run.detail : "" });
     }
   } else if (trimmed && trimmed.startsWith("{")) {
     throw new Error("`t3 workflow list --json` did not return an array");
   } else {
     for (const line of text.split("\n")) {
       const [id, status, name] = line.trim().split(/\s+/);
-      if (id) rows.push({ id, status: status ?? "", name: name ?? "?" });
+      if (id) rows.push({ id, status: status ?? "", name: name ?? "?", detail: "" });
     }
   }
-  return rows.filter((r) => r.id && (r.status === "paused" || r.status === "failed")).map((r) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`);
+  return rows;
+}
+
+// The asks a wrapper has opened and nobody has answered yet: `workflow|ask` -> how many. Read from the end of workflows.jsonl (an ask can wait longer than the scan window).
+const PENDING_TAIL_BYTES = 4 * 1024 * 1024;
+function pendingAsks(): Map<string, number> {
+  const pending = new Map<string, number>();
+  if (!fs.existsSync(LOG_PATH)) return pending;
+  const size = fs.statSync(LOG_PATH).size;
+  const fd = fs.openSync(LOG_PATH, "r");
+  let text = "";
+  try {
+    const start = Math.max(0, size - PENDING_TAIL_BYTES);
+    const buf = Buffer.alloc(size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    text = buf.toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+  for (const line of text.split("\n")) {
+    if (!line.includes('"ask-owner"')) continue;
+    try {
+      const row = JSON.parse(line);
+      const named = row["ask"]; // the ask's name, a field of the wrapper's rows (written as an index: the static ban on T3 `ask` refuses the bare word)
+      if (row.stage !== "ask-owner" || typeof named !== "string") continue;
+      const key = `${row.workflow}|${named}`;
+      if (row.outcome === "ask-notified") pending.set(key, (pending.get(key) ?? 0) + 1);
+      else if (row.outcome === "ask-answered") pending.set(key, Math.max(0, (pending.get(key) ?? 0) - 1));
+    } catch {
+      // a damaged line (or the first, cut one) is skipped
+    }
+  }
+  return pending;
+}
+
+function parseRunList(text: string, pending: Map<string, number> = new Map()): string[] {
+  return parseRuns(text)
+    .filter((r) => r.id && (r.status === "failed" || r.status === "paused"))
+    .filter((r) => !(r.status === "paused" && (pending.get(`${r.name}|${r.detail}`) ?? 0) > 0))
+    .map((r) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`);
 }
 
 // A JSONL row's time in ms, or NaN.
@@ -998,7 +1076,7 @@ function scanPlaneSync(file: string, now: number, alerted: Alerted, found: Candi
 // Every T3 environment link the local T3 holds, read from `t3 environment list --json`, with no config in between: a link within 5 days of `expiresAt` (or past it) counts once per (environment, expiresAt).
 // This is the independent check beside t3-link-renew: a link the renewal's config leaves out, or a renewal that quietly fails, still shows here. Runs on every host that runs the watchdog.
 async function scanLinkExpiry(p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, found: Candidates): Promise<void> {
-  const text = p.t3EnvListFile ? fs.readFileSync(p.t3EnvListFile, "utf8") : await runCommand(p.t3Bin, ["environment", "list", "--json"], { timeout: 15_000 });
+  const text = p.t3EnvListFile ? fs.readFileSync(p.t3EnvListFile, "utf8") : await runText(p.t3Bin, ["environment", "list", "--json"], { timeout: 15_000 });
   const rows = JSON.parse(text);
   if (!Array.isArray(rows)) throw new Error("`t3 environment list --json` did not return an array");
   const live: Record<string, string> = {};
@@ -1064,7 +1142,7 @@ function scanMissedWakes(now: number, alerted: Alerted, found: Candidates): void
 async function scanCandidates(now: number): Promise<Candidates> {
   const p = watchdogPaths();
   const cutoff = now - WATCHDOG_WINDOW_MS;
-  const found: Candidates = { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, details: [] };
+  const found: Candidates = { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, details: [] };
   const alerted = readAlerted(p.alertedPath);
   const alertedBefore = JSON.stringify(alerted);
   const crash = (what: string, err: unknown) => {
@@ -1087,14 +1165,22 @@ async function scanCandidates(now: number): Promise<Candidates> {
   // 2. failures the workflows logged themselves
   try {
     if (fs.existsSync(LOG_PATH)) {
+      // The watchdog's own notice rows are left out: a notice it could not send must not become next hour's alert, and that alert's notice another one, for ever.
+      const own = (row: Record<string, unknown>) => row.workflow === "watchdog-hourly" && row.stage === "ask-owner";
       const r = scanJsonl(
         LOG_PATH,
         cutoff,
-        (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome),
+        (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row),
         (row) => `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`,
       );
       found.workflowFailures = r.count;
       found.details.push(...r.details);
+      found.notifyFailures = scanJsonl(
+        LOG_PATH,
+        cutoff,
+        (row) => !own(row) && (row.outcome === "notify-thread-failed" || (row.stage === "ask-owner" && row.outcome === "notify-failed")),
+        () => "",
+      ).count;
     }
   } catch (err) {
     crash("cannot read workflows.jsonl", err);
@@ -1102,8 +1188,8 @@ async function scanCandidates(now: number): Promise<Candidates> {
 
   // 3. live T3 workflow runs: a paused or failed run is waiting for the owner. If the list itself cannot be had, that is a crash.
   try {
-    const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runCommand(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
-    for (const detail of parseRunList(text)) {
+    const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runText(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
+    for (const detail of parseRunList(text, pendingAsks())) {
       found.crashedRuns += 1;
       found.details.push(detail);
     }
@@ -1177,7 +1263,8 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
   const failed = (detail: string) => ({ ok: false, severity: "", summary: "", action: "", detail: detail.slice(0, 240) });
   try {
     const { triageBin } = watchdogPaths();
-    const out = await runCommand(triageBin, ["triage"], { input: JSON.stringify({ ...c, details: c.details.slice(0, MAX_DETAIL_LINES) }), timeout: 30_000 });
+    const { notifyFailures: _notifyFailures, ...forTriage } = c; // the triage helper takes the counts it knows and nothing else
+    const out = await runText(triageBin, ["triage"], { input: JSON.stringify({ ...forTriage, details: c.details.slice(0, MAX_DETAIL_LINES) }), timeout: 30_000 });
     const verdict = JSON.parse(out);
     if (!TRIAGE_SEVERITIES.includes(verdict?.severity) || !TRIAGE_ACTIONS.includes(verdict?.recommended_action) || typeof verdict?.summary !== "string" || !verdict.summary.trim()) {
       return failed("triage returned an unusable verdict");
@@ -1189,6 +1276,8 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
 }
 
 // Crash-aware hourly watchdog. Zero model calls when the deterministic scan finds nothing; the scan is always logged before anything can pause the run.
+const watchdogHelpers = makeAskOwner(T3, { Effect, Schema, runCommand: runIntentCommand }, { workflow: "watchdog-hourly" });
+export { runText as runCommand };
 workflow(
   "watchdog-hourly",
   {
@@ -1206,6 +1295,7 @@ workflow(
           errorsLastHour: Schema.Number,
           workflowFailures: Schema.Number,
           crashedRuns: Schema.Number,
+          notifyFailures: Schema.Number,
           traceErrors: Schema.Number,
           planeSyncFailures: Schema.Number,
           planeSyncStale: Schema.Number,
@@ -1218,7 +1308,7 @@ workflow(
       Effect.gen(function* () {
         if (!isScheduleEnabled("watchdog-hourly")) {
           appendWorkflowLog("watchdog-hourly", "skipped-disabled", `not enabled for host ${stewardHostname()}`);
-          return { enabled: false, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, candidateCount: 0, details: "" };
+          return { enabled: false, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, candidateCount: 0, details: "" };
         }
         const found = yield* Effect.promise(() => scanCandidates(Date.now()));
         const candidateCount = candidateCountOf(found);
@@ -1228,6 +1318,7 @@ workflow(
           agentCheckErrors: found.agentCheckErrors,
           workflowFailures: found.workflowFailures,
           crashedRuns: found.crashedRuns,
+          notifyFailures: found.notifyFailures,
           traceErrors: found.traceErrors,
           planeSyncFailures: found.planeSyncFailures,
           planeSyncStale: found.planeSyncStale,
@@ -1240,6 +1331,7 @@ workflow(
           errorsLastHour: found.agentCheckErrors,
           workflowFailures: found.workflowFailures,
           crashedRuns: found.crashedRuns,
+          notifyFailures: found.notifyFailures,
           traceErrors: found.traceErrors,
           planeSyncFailures: found.planeSyncFailures,
           planeSyncStale: found.planeSyncStale,
@@ -1271,6 +1363,7 @@ workflow(
       agentCheckErrors: check.errorsLastHour,
       workflowFailures: check.workflowFailures,
       crashedRuns: check.crashedRuns,
+      notifyFailures: check.notifyFailures,
       traceErrors: check.traceErrors,
       planeSyncFailures: check.planeSyncFailures,
       planeSyncStale: check.planeSyncStale,
@@ -1288,17 +1381,45 @@ workflow(
 
     // On a triage failure the alert keeps the deterministic summary: the candidates never shrink to "healthy".
     const deterministic = summarizeCandidates(found);
+
+    // An `[info]` stop is logged, not asked: the owner is not interrupted for what the triage called routine (a run that failed and was already told to the Coordinator, say). Four things are never quiet:
+    // a triage that failed (the guard needs its verdict), a paused or failed run (`crashedRuns`, the unreadable sources too), a notice that could not be delivered, and a run that had no thread to tell.
+    // `workflowFailures` is not one of them: a routine `*-failed` run end is most of what an info stop is made of.
+    if (triage.ok && triage.severity === "info" && check.crashedRuns === 0 && check.notifyFailures === 0) {
+      yield* step(
+        "log-info-stop",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendWorkflowLog("watchdog-hourly", "info-logged", `${triage.summary} | ${deterministic}`, {
+            candidateCount: check.candidateCount,
+            workflowFailures: check.workflowFailures,
+            crashedRuns: check.crashedRuns,
+            notifyFailures: check.notifyFailures,
+            triageSeverity: triage.severity,
+            triageAction: triage.action,
+          });
+          return { ok: true };
+        }),
+      );
+      return { outcome: "info-logged", errorsLastHour: check.errorsLastHour, candidateCount: check.candidateCount, triage: "ok" };
+    }
+
     const title = triage.ok
       ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ${triage.summary}`
       : `Watchdog (triage unavailable): ${deterministic}`;
-    const choiceOpt = yield* ask("watchdog-alert", {
-      title: title.slice(0, 280),
-      choices: [
-        { value: "ack", description: "Acknowledge" },
-        { value: "investigate", description: "Needs follow-up", requireReason: true },
-        { value: "disable-all", description: "Disable all checks (`agent-check mode all off`)" },
-      ],
-    });
+    const watchdogOwner = yield* ownerGetter(watchdogHelpers, "watchdog-hourly")();
+    const choiceOpt = yield* watchdogHelpers.askOwner(
+      "watchdog-alert",
+      {
+        title: title.slice(0, 280),
+        choices: [
+          { value: "ack", description: "Acknowledge" },
+          { value: "investigate", description: "Needs follow-up", requireReason: true },
+          { value: "disable-all", description: "Disable all checks (`agent-check mode all off`)" },
+        ],
+      },
+      watchdogOwner,
+    );
     const choice = Option.isSome(choiceOpt) ? choiceOpt.value.choice : "timeout";
     yield* step(
       "handle-watchdog-choice",
@@ -1312,7 +1433,7 @@ workflow(
           const failure = yield* Effect.promise(async () => {
             try {
               if (!fs.existsSync(agentCheckBin)) throw new Error(`${agentCheckBin} not found`);
-              await runCommand(agentCheckBin, ["mode", "all", "off"], { timeout: 5_000 });
+              await runText(agentCheckBin, ["mode", "all", "off"], { timeout: 5_000 });
               return "";
             } catch (err) {
               return String((err as Error).message ?? err).split("\n")[0] || "failed";
