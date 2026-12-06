@@ -949,6 +949,7 @@ class StatusWriteRealHook(unittest.TestCase):
             with self.subTest(profile=profile):
                 refused = self.run_hook(profile, "gh api -X POST repos/o/r/statuses/" + "a" * 40 + " -f state=success -f context=merge-gate/passed")
                 self.assertEqual(refused.returncode, 2, refused.stderr)
+                self.assertIn("refused in agent sessions", refused.stderr)
                 self.assertIn("merge-gate/passed", refused.stderr)
                 for allowed in ("gh api repos/o/r/commits/" + "a" * 40 + "/statuses", "ci-main-status dotfiles", "gh pr merge 5"):
                     self.assertNotIn("commit status", self.run_hook(profile, allowed).stderr, allowed)

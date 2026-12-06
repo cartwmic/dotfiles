@@ -38,7 +38,7 @@ WHY_PR_TEXT = "`%s` sets the title or body of a pull request without the check t
 WHY_PR_OR_ISSUE = ("`%s` sets the title or body of an issue or pull request without a check, and the hook cannot tell a PR number from an issue number. "
                   "For a pull request use `pr-open --edit N --body-file F [--title T]`. For an issue there is no checked route yet (follow-up: `issue-open --edit`, owed #4493).")
 WHY_ISSUE = "`%s` sets the title or body of an issue that nothing checked. There is no checked route to an issue's text yet (follow-up: `issue-open --edit`, owed #4493)."
-WHY_STATUS = ("`%s` writes a commit status. The merge gate's `merge-gate/passed` status is the proof that a pull request came through `change` and passed review, and only the gate workflow may write it: "
+WHY_STATUS = ("`%s` is refused in agent sessions: it writes a commit status. The merge gate's `merge-gate/passed` status is the proof that a pull request came through `change` and passed review, and only the gate workflow may write it: "
               "an agent that can post a status can forge that proof. A status read (`gh api repos/<o>/<r>/commits/<sha>/status`) is allowed.")
 WHY_UNLISTED = ("`%s` is not on the allow table in dot_local/share/agent-harness/hooks/gh_surface.py, so the hook cannot tell what it does to a pull request or issue and refuses it "
                 "(%s). Add a row there for it, then run the command again.")
