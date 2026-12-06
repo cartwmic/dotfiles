@@ -19,7 +19,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import * as timers from "node:timers/promises";
-import { agentCheckBin, isIntentRefusal, parseVerdict, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { agentCheckBin, isIntentRefusal, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 import { extractPlaneKeys, markDone, planeKeyOk, progress } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -235,7 +235,7 @@ export function classifyMerge(res: { code: number | null; stdout: string; stderr
 async function mergePr(prUrl: string, method: string, head: string): Promise<{ ok: boolean; kind: string; detail: string }> {
   const pr = parsePr(prUrl);
   if (!pr) return { ok: false, kind: "failed", detail: "pr url not understood" };
-  const attempts = Math.max(1, Math.floor(envMs("MERGE_GATE_MERGE_ATTEMPTS", 4)));
+  const attempts = Math.max(1, Math.floor(envMs("MERGE_GATE_MERGE_ATTEMPTS", 3)));
   const pause = envMs("MERGE_GATE_MERGE_RETRY_MS", 5_000);
   let last: { kind: string; detail: string } = { kind: "failed", detail: "no attempt" };
   for (let i = 1; i <= attempts; i++) {
@@ -243,14 +243,18 @@ async function mergePr(prUrl: string, method: string, head: string): Promise<{ o
     const got = classifyMerge(res);
     if (got.kind === "merged") return { ok: true, kind: "merged", detail: i > 1 ? `merged on attempt ${i}` : "merged" };
     last = got;
-    if (res.code === null) {
-      // timed out or could not run: the merge may have happened
+    // An error or a timeout may still have merged: the PR is read again, and counts as merged only on the head the record covers.
+    if (got.kind !== "head-moved") {
       const now = await readHead(prUrl);
-      if (now.ok && now.state === "MERGED") return { ok: true, kind: "merged", detail: "merged (confirmed by reading the PR)" };
+      if (now.ok && now.state === "MERGED" && now.head.toLowerCase() === head.toLowerCase()) return { ok: true, kind: "merged", detail: "merged (confirmed by reading the PR)" };
     }
     if (got.kind !== "base-moved") break;
-    if (i < attempts) await sleep(pause);
+    if (i < attempts) {
+      appendWorkflowLog({ action: "merge-retry", prUrl, attempt: i, of: attempts, detail: got.detail });
+      await sleep(pause);
+    }
   }
+  if (last.kind === "base-moved") return { ok: false, kind: "merge-race-exhausted", detail: `the base branch moved on every one of ${attempts} tries: ${last.detail}` };
   return { ok: false, kind: last.kind, detail: last.detail };
 }
 
@@ -703,7 +707,7 @@ workflow(
       }),
     );
     if (!merged.ok) {
-      return yield* blockWith(merged.kind === "head-moved" ? "head-moved" : "merge-failed", merged.detail);
+      return yield* blockWith(merged.kind === "head-moved" || merged.kind === "merge-race-exhausted" ? merged.kind : "merge-failed", merged.detail);
     }
 
     // After the merge, in steps of their own so a replay never merges twice and never moves the item twice. Moving the item to Done is retried once; a second failure is returned, never silent.

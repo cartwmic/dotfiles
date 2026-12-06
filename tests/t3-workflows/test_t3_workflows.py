@@ -311,6 +311,7 @@ if (a[0] === 'api') {
     const rec = { kind: 'status', id, sha: route.split('/').pop(), state: fields.state, context: fields.context, description: fields.description, target_url: fields.target_url };
     st.posts.push(rec); st.statuses.unshift({ id, context: rec.context, state: rec.state, creator: { login: 'gate' } });
     if (st.moveAfterPost && rec.state === 'success') st.pr.headRefOid = 'd'.repeat(40);
+    if (st.mergedAfterPost && rec.state === 'success') st.pr.state = 'MERGED';
     save();
     console.log(JSON.stringify({ id })); process.exit(0);
   }
@@ -326,6 +327,7 @@ if (a[0] === 'api') {
     }
     save();
     if (reply === 'false200') { console.log(JSON.stringify({ merged: false, message: 'not merged' })); process.exit(0); }
+    if (reply === 'error-merged') { st.pr.state = 'MERGED'; st.posts.push({ kind: 'merge', route, sha: fields.sha, merge_method: fields.merge_method, planeCalls: 0 }); save(); console.error('gh: connection reset'); process.exit(1); }
     console.log(JSON.stringify({ message: refuse[1], status: String(refuse[0]) })); console.error('gh: ' + refuse[1] + ' (HTTP ' + refuse[0] + ')'); process.exit(1);
   }
   if (post && /\\/issues\\/\\d+\\/comments$/.test(route)) {
@@ -617,6 +619,7 @@ function _runFakeGhInproc(a) {
       const rec = { kind: 'status', id, sha: route.split('/').pop(), state: fields.state, context: fields.context, description: fields.description, target_url: fields.target_url };
       st.posts.push(rec); st.statuses.unshift({ id, context: rec.context, state: rec.state, creator: { login: 'gate' } });
       if (st.moveAfterPost && rec.state === 'success') st.pr.headRefOid = 'd'.repeat(40);
+    if (st.mergedAfterPost && rec.state === 'success') st.pr.state = 'MERGED';
       save();
       return { code: 0, stdout: JSON.stringify({ id }) + '\n', stderr: '' };
     }
@@ -632,6 +635,7 @@ function _runFakeGhInproc(a) {
       }
       save();
       if (reply === 'false200') return { code: 0, stdout: JSON.stringify({ merged: false, message: 'not merged' }) + '\n', stderr: '' };
+      if (reply === 'error-merged') { st.pr.state = 'MERGED'; st.posts.push({ kind: 'merge', route, sha: fields.sha, merge_method: fields.merge_method, planeCalls: 0 }); save(); return { code: 1, stdout: '', stderr: 'gh: connection reset\n' }; }
       return { code: 1, stdout: JSON.stringify({ message: refuse[1], status: String(refuse[0]) }) + '\n', stderr: 'gh: ' + refuse[1] + ' (HTTP ' + refuse[0] + ')\n' };
     }
     if (post && /\/issues\/\d+\/comments$/.test(route)) {
@@ -1626,9 +1630,18 @@ same(mergeList(), ['merge'], 'and merged once');
 // a base that keeps moving ends as a block after the attempt limit, with a failure status and nothing merged
 resetGh(); setGh({ mergeReplies: ['base', 'base', 'base', 'base', 'base'] });
 const baseless = await gate();
-same([baseless.merged, baseless.outcome], [false, 'blocked: merge-failed'], 'a base that never settles blocks');
-same(ghState().mergeAttempts.length, 4, 'four attempts, then it stops');
-same(statusPosts().slice(-1).map((x) => [x.state, x.description.startsWith('merge-failed: base branch was modified')]), [['failure', true]], 'the failure status names the cause');
+same([baseless.merged, baseless.outcome], [false, 'blocked: merge-race-exhausted'], 'a base that never settles blocks with its own outcome');
+same(ghState().mergeAttempts.length, 3, 'three attempts, then it stops');
+same(logRows().filter((r) => r.workflow === 'merge-gate' && r.action === 'merge-retry').slice(-2).map((r) => [r.attempt, r.of]), [[1, 3], [2, 3]], 'each retry of the exhausted run is logged');
+same(statusPosts().slice(-1).map((x) => [x.state, x.description.startsWith('merge-race-exhausted')]), [['failure', true]], 'the failure status names the cause');
+// a replay: the PR is already MERGED on the record's head, so nothing is sent again
+resetGh(); setGh({ mergedAfterPost: true });
+same((await gate()).outcome, 'merged', 'a replay of merge-pr finds the PR merged on the reviewed head');
+same([ghState().mergeAttempts.length, mergeList()], [0, []], 'and sends no PUT');
+// the call errors but the PR was merged: read again on the right head, that is a success and nothing more is sent
+resetGh(); setGh({ mergeReplies: ['error-merged'] });
+same((await gate()).outcome, 'merged', 'an error followed by MERGED on the reviewed head counts as merged');
+same(ghState().mergeAttempts.length, 1, 'no second PUT');
 // the head moved under the pin: GitHub's own message ends the run at once, no retry
 resetGh(); setGh({ mergeReplies: ['head'] });
 const headless = await gate();
