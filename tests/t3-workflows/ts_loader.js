@@ -18,12 +18,20 @@ function strip(text) {
   return stripped.get(text);
 }
 
+function rewriteBindings(names) {
+  return names.replace(/\b(\w+)\s+as\s+(\w+)\b/g, '$1: $2');
+}
+
 function loadTs(filePath, globals = {}) {
   const js = strip(fs.readFileSync(filePath, 'utf8'))
-    .replace(/^import \{([^}]+)\} from "[^"]*\.local\/share\/agent-harness\/([\w\/-]+\.ts)";$/gm, (_m, names, rel) => `const {${names}} = __loadHarnessFile(${JSON.stringify(rel)});`)
+    .replace(/^import \{([^}]+)\} from "[^"]*\.local\/share\/agent-harness\/([\w\/-]+\.ts)";$/gm, (_m, names, rel) => `const {${rewriteBindings(names)}} = __loadHarnessFile(${JSON.stringify(rel)});`)
     .replace(/^import \* as (\w+) from "([^"]+)";$/gm, 'const $1 = require("$2");')
-    .replace(/^import \{([^}]+)\} from "([^"]+)";$/gm, 'const {$1} = require("$2");')
-    .replace(/^export function (\w+)/gm, 'const $1 = exports.$1 = function $1');
+    .replace(/^import \{([^}]+)\} from "([^"]+)";$/gm, (_m, names, mod) => `const {${rewriteBindings(names)}} = require("${mod}");`)
+    .replace(/^export function (\w+)/gm, 'const $1 = exports.$1 = function $1')
+    .replace(/^export \{([^}]+)\};$/gm, (_m, names) => names.split(',').map((s) => s.trim()).filter(Boolean).map((s) => {
+      const m = s.match(/^(\w+)\s+as\s+(\w+)$/);
+      return m ? `exports.${m[2]} = ${m[1]};` : `exports.${s} = ${s};`;
+    }).join(' '));
   const mod = { exports: {} };
   const sandbox = {
     require, module: mod, exports: mod.exports, process, console, Buffer, setTimeout, clearTimeout, Date, RegExp, JSON, Array, Object, String, Number, Boolean, Math,
