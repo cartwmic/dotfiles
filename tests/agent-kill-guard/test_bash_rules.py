@@ -871,6 +871,96 @@ class PublicComment(unittest.TestCase):
 
 
 @on_work
+class StatusWrite(unittest.TestCase):
+    """An agent's `gh api` call that writes a commit status is refused on both desktop profiles: `merge-gate/passed` is the proof the merge gate writes, and only the workflow may."""
+    REFUSED = ["gh api -X POST repos/cartwmic/x/statuses/0123abc -f state=success -f context=merge-gate/passed", "gh api --method POST repos/o/r/statuses/0123abc -f state=success",
+               "gh api -X post repos/o/r/statuses/0123abc -f state=success", "gh api repos/o/r/statuses/0123abc -f state=success", "gh api repos/o/r/statuses/0123abc -F state=success",
+               "gh api repos/o/r/statuses/0123abc --input /tmp/s.json", "gh api -X POST repositories/123/statuses/0123abc -f state=success",
+               "gh api -X POST https://api.github.com/repos/o/r/statuses/0123abc -f state=success", "gh api -X POST repos/o/r/statuses/0123abc/ -f state=success",
+               "gh api -XPOST repos/o/r/statuses/0123abc -f state=success", "gh api --method=POST repos/o/r/statuses/0123abc -f state=success",
+               "gh api -X POST repos/o/r/statuses/0123abc --a-flag-gh-adds-later -f state=success", "cd /tmp && gh api -X POST repos/o/r/statuses/0123abc -f state=success",
+               "sh -c 'gh api -X POST repos/o/r/statuses/0123abc -f state=success'", "GH_TOKEN=x gh api -X POST repos/o/r/statuses/0123abc -f state=success", "echo 1 | gh api repos/o/r/statuses/0123abc -f state=success",
+               "gh api -X POST repos/o/r/statuses/0123%61bc -f state=success", "gh api -X POST repos/o/r/./statuses/0123abc -f state=success",
+               "gh api -X POST repos/o/r/x/../statuses/0123abc -f state=success", "gh api -X POST repos/o/r/statuse%73/0123abc -f state=success"]
+    PASSES = ["gh api repos/o/r/statuses/0123abc", "gh api repos/o/r/commits/0123abc/statuses", "gh api repos/o/r/commits/0123abc/status --jq .state", "gh api -X GET repos/o/r/statuses/0123abc -f per_page=1",
+              "gh api -X POST repos/o/r/issues/5/comments -f body=hi", "gh api -X POST repos/o/r/check-runs -f name=x", "gh api user", "gh pr list", "gh pr view 5 --json statusCheckRollup",
+              "echo gh api -X POST repos/o/r/statuses/0123abc", "grep 'repos/o/r/statuses' notes.md", "ci-main-status dotfiles", "ci-main-status --merge-gate dotfiles"]
+    PROFILES = ("personal", "axon-work-computer")
+
+    def test_each_spelling_is_refused_on_both_desktop_profiles_and_the_message_names_the_gate(self):
+        for profile in self.PROFILES:
+            for text in self.REFUSED:
+                with self.subTest(profile=profile, text=text):
+                    message = check(text, profile=profile)
+                    self.assertIn("merge-gate/passed", message or "")
+                    self.assertIn("only the gate workflow may write it", message)
+
+    def test_reads_and_every_other_write_pass(self):
+        for profile in self.PROFILES:
+            for text in self.PASSES:
+                with self.subTest(profile=profile, text=text):
+                    self.assertIsNone(check(text, profile=profile))
+
+    def test_termux_and_no_profile_have_no_pr_gates(self):
+        for profile in ("termux", None):
+            self.assertIsNone(check("gh api -X POST repos/o/r/statuses/0123abc -f state=success", profile=profile))
+
+    def test_only_the_status_effect_is_acted_on_so_the_rest_of_the_surface_table_stays_off(self):
+        """gh_surface refuses a merge by `gh api` and a PR-text write too, but that table has no caller and this rule must not become one."""
+        for text in ("gh api -X PUT repos/o/r/pulls/5/merge -f merge_method=squash", "gh api -X POST repos/o/r/merges -f base=main -f head=t", "gh api -X POST repos/o/r/git/refs -f ref=refs/heads/x -f sha=y",
+                     "gh issue delete 5", "gh pr revert 5", "gh api -X PATCH repos/o/r/issues/5 -f state=closed"):
+            with self.subTest(text=text):
+                found = bash_rules.refusal(text, bash_rules.Context(**dict(ctx(profile="personal")._asdict(), platform="linux")))
+                self.assertNotEqual(found[0] if found else None, "status_write")
+
+    def test_the_refusal_writes_a_reason_for_the_guard_log_and_never_the_field_values(self):
+        found = bash_rules.refusal("gh api -X POST repos/o/r/statuses/0123abc -f state=success -f description=SECRETVALUE", bash_rules.Context(**dict(ctx(profile="personal")._asdict(), platform="linux")))
+        self.assertEqual(found[0], "status_write")
+        self.assertEqual(found[1].log, {"reason": "a commit status written by an agent"})
+        self.assertNotIn("SECRETVALUE", json.dumps(found[1].log) + found[2])
+
+
+class StatusWriteRealHook(unittest.TestCase):
+    """The real hook script on each profile's render, as the Bash tool's JSON payload reaches it. The merge gate's own `gh` (in the workflow) and `ci-main-status`'s receipts are not an agent command line, so they are never seen."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.hooks = {}
+        for profile in StatusWrite.PROFILES:
+            directory = Path(cls.tmp) / profile
+            shutil.copytree(hooks_render.hooks_dir(profile), directory)
+            (directory / "profile").write_text(profile + "\n")
+            cls.hooks[profile] = directory
+        cls.log = Path(cls.tmp) / "guard.jsonl"
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_hook(self, profile, command):
+        env = {k: v for k, v in os.environ.items() if k not in ("AGENT_HARNESS_CONTAINER", "AGENT_HARNESS_PROFILE")}
+        env.update(AGENT_HARNESS_GUARD_LOG=str(self.log))
+        payload = {"tool_name": "Bash", "cwd": self.tmp, "tool_input": {"command": command}}
+        return _run_hook_proc(self.hooks[profile] / "refuse_pattern_kill.py", input=json.dumps(payload), env=env)
+
+    def test_a_status_post_exits_2_on_both_profiles_and_a_read_exits_0(self):
+        for profile in StatusWrite.PROFILES:
+            with self.subTest(profile=profile):
+                refused = self.run_hook(profile, "gh api -X POST repos/o/r/statuses/" + "a" * 40 + " -f state=success -f context=merge-gate/passed")
+                self.assertEqual(refused.returncode, 2, refused.stderr)
+                self.assertIn("refused in agent sessions", refused.stderr)
+                self.assertIn("merge-gate/passed", refused.stderr)
+                for allowed in ("gh api repos/o/r/commits/" + "a" * 40 + "/statuses", "ci-main-status dotfiles", "gh pr merge 5"):
+                    self.assertNotIn("commit status", self.run_hook(profile, allowed).stderr, allowed)
+
+    def test_one_guard_log_line_for_the_refusal(self):
+        self.log.unlink(missing_ok=True)
+        self.run_hook("personal", "gh api repos/o/r/statuses/abc -f state=success")
+        lines = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual([l["rule"] for l in lines], ["status_write"])
+
+
 class IssueBodyRealHook(unittest.TestCase):
     """The real hook script, as the Bash tool's JSON payload reaches it, with the coordinator checkout named by AGENT_HARNESS_COORDINATOR_REPO."""
 
@@ -1899,7 +1989,7 @@ class DoorDelivery(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.hooks = Path(self.tmp) / "hooks"
         self.hooks.mkdir()
-        for name in ("refuse_pattern_kill.py", "bash_rules.py"):
+        for name in ("refuse_pattern_kill.py", "bash_rules.py", "gh_surface.py"):
             shutil.copy(HOOKS / name, self.hooks / name)
         self.state = Path(self.tmp) / "state"
         (self.state / "t3-hook").mkdir(parents=True)
@@ -2128,7 +2218,7 @@ class Hook(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp()
         cls.hooks = Path(cls.tmp) / "hooks"
         cls.hooks.mkdir()
-        for name in ("refuse_pattern_kill.py", "bash_rules.py"):
+        for name in ("refuse_pattern_kill.py", "bash_rules.py", "gh_surface.py"):
             shutil.copy(HOOKS / name, cls.hooks / name)
 
     @classmethod

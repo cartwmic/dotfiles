@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1232,6 +1233,73 @@ class UnvouchedArtifactTests(unittest.TestCase):
         env = {**self.env, "AGENT_CHECK_VOUCH_BIN": str(self.root / "nope")}
         r = self.stop(self.PLAN + "https://shartifacts.internal.cartwmic.com/view/%s" % good, env=env)
         self.assertEqual((r.returncode, self.last()), (0, "verify-error-let-through"), r.stderr)
+
+    def state_command(self, name, body):
+        script = self.root / name
+        script.write_text("#!/bin/sh\n%s\n" % body)
+        script.chmod(0o755)
+        return {**self.env, "AGENT_CHECK_VOUCH_STATE_CMD": str(script)}
+
+    def test_cli_the_state_command_answers_are_mapped_and_anything_else_fails_open(self):
+        plan = self.doc("plan.md", "# Plan\n")
+        r = self.stop(self.PLAN + str(plan), env=self.state_command("says-passed", "echo passed"))
+        self.assertEqual((r.returncode, self.last()), (0, "pass-vouched"), r.stderr)
+        r = self.stop(self.PLAN + str(plan), env=self.state_command("says-draft", "echo draft"), turn="t-draft")
+        self.assertEqual((r.returncode, self.last()), (0, "pass-vouched"), r.stderr)
+        r = self.stop(self.PLAN + str(plan), env=self.state_command("says-unvouched", "echo unvouched"), turn="t-unvouched")
+        self.assertEqual((r.returncode, self.last()), (2, "refused"), r.stderr)
+        for name, body in (("another-word", "echo maybe"), ("exits-nonzero", "echo passed; exit 3"), ("says-nothing", "true")):
+            r = self.stop(self.PLAN + str(plan), env=self.state_command(name, body), turn="t-" + name)
+            self.assertEqual((r.returncode, self.last()), (0, "verify-error-let-through"), name + r.stderr)
+
+    def test_cli_a_missing_state_command_is_unreadable_like_a_missing_vouch_on_the_work_profile(self):
+        plan = self.doc("plan.md", "# Plan\n")
+        env = {**self.env, "AGENT_CHECK_VOUCH_STATE_CMD": str(self.root / "no-such-command")}
+        r = self.stop(self.PLAN + str(plan), env=env)
+        self.assertEqual((r.returncode, self.last()), (0, "verify-error-let-through"), r.stderr)
+
+    def test_cli_the_adapter_hands_the_vouch_command_and_the_target_to_the_state_command(self):
+        record = self.root / "state-args.txt"
+        env = self.state_command("records-args", 'echo "$@" > %s; echo "$SHARTIFACT_VOUCH_BIN" >> %s; echo passed' % (record, record))
+        plan = self.doc("plan.md", "# Plan\n")
+        self.stop(self.PLAN + str(plan), env=env)
+        args, vouch_bin = record.read_text().splitlines()
+        self.assertTrue(args.startswith("state --path=%s --budget " % plan), args)
+        self.assertEqual(vouch_bin, str(self.vouch), "AGENT_CHECK_VOUCH_BIN reaches the state command as SHARTIFACT_VOUCH_BIN")
+        good = self.shartifacts.add("Migration plan", "x")
+        self.stop(self.PLAN + "https://shartifacts.internal.cartwmic.com/view/%s" % good, env=env, turn="t-art")
+        self.assertTrue(record.read_text().splitlines()[0].startswith("state --artifact=%s --budget " % good))
+
+    def test_the_child_gets_a_shorter_budget_than_the_adapter_waits_so_it_kills_a_slow_vouch_itself(self):
+        from unittest import mock
+        from agent_check.adapters import vouch
+
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, stdout="passed\n", stderr="")
+
+        with mock.patch.object(vouch.subprocess, "run", fake_run), mock.patch.dict(os.environ, {"AGENT_CHECK_VOUCH_BIN": str(self.vouch)}):
+            os.environ.pop("SHARTIFACT_VOUCH_BIN", None)
+            self.assertEqual(vouch.VouchCliVerifier().verify_path("/x/plan.md", 2.0), self.engine.VerifyResult.PASSED)
+            vouch.VouchCliVerifier().verify_artifact("abc", 0.1)
+            self.assertNotIn("SHARTIFACT_VOUCH_BIN", os.environ, "the environment is a copy: os.environ itself is never set")
+        (argv, kwargs), (argv2, kwargs2) = seen
+        self.assertEqual((kwargs["timeout"], argv[-1]), (2.0, "1.7"))
+        self.assertEqual((kwargs2["timeout"], argv2[-1]), (0.1, "0.05"), "a tiny budget keeps the floor and the child still gets something")
+        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["env"].get("SHARTIFACT_VOUCH_BIN"), str(self.vouch))
+
+    def test_agent_check_never_imports_the_hooks_it_asks_about(self):
+        # Design principles §7: components never import each other. The adapter runs the vouch rule's public command; no file of this package imports it, reaches into hooks/ or edits sys.path.
+        offenders = []
+        for source in sorted(PKG.rglob("*.py")):
+            for number, line in enumerate(source.read_text().splitlines(), 1):
+                code = line.split("#")[0]
+                if re.search(r"^\s*(import|from)\s+(shartifact_vouch|hooks)\b", code) or "sys.path" in code or "AGENT_CHECK_VOUCH_LIB" in code:
+                    offenders.append("%s:%d: %s" % (source.relative_to(PKG), number, line.strip()))
+        self.assertEqual(offenders, [])
 
     def test_cli_a_slow_classifier_and_slow_vouch_never_outlive_the_deadline(self):
         slow = self.root / "slowvouch"

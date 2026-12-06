@@ -1,4 +1,4 @@
-"""Fourteen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
+"""Fifteen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
 
   sleep-poll  (both profiles)  a `while` or `until` loop whose body runs `sleep`: use `run-and-wake -- <cmd>`. Not refused: anything under
               `run-and-wake`, `for` loops, `while read` loops (they walk items), a lone sleep. Skipped for Claude's Monitor tool.
@@ -53,6 +53,11 @@
               `gh issue create` as a child process the hook never sees. `gh issue edit|comment|close|view|list` pass. The rule refuses only where `src/claims/cli.ts` exists in
               the profile's coordinator checkout (the file `claims` runs), so a machine that has this hook before it has the coordinator pull is not left unable to file an issue.
               Not seen: a `gh api graphql` mutation, or an issue made through another tool.
+
+  status-write  (personal and work)  a `gh api` call that writes a commit status (`repos/<o>/<r>/statuses/<sha>`, any method but a read, the implicit POST of a `-f`/`-F`/`--input` included): the merge gate's
+              `merge-gate/passed` status is the proof that a pull request came through `change`, and only the `merge-gate` workflow, which runs `gh` itself and not through this hook, may write it. The rule
+              asks `gh_surface.surface` and refuses only on its STATUS effect, so no other verdict of that table switches on. Not seen: `curl`, a script file, a query built by shell expansion, a check-run
+              write, and the shared `gh` token (merge-gate.ts header).
 
   heavy       (agent host pod; Linux outside the pod)  a test, journey or stress run in the pod itself: `npm test` / `npm t` / `npm run test*` (and pnpm, yarn, bun,
               `yarn workspace <x> test`, `corepack pnpm test`), `vitest` (also `npx`, `bunx`, `pnpx`, `pnpm exec`, `npm exec`, `node .../vitest`),
@@ -141,6 +146,7 @@ import sys
 from collections import namedtuple
 
 from refuse_pattern_kill import ASSIGN, SHELLS, WRAPPERS, Scan, _base, _command_words, shell_script, unwrap
+import gh_surface
 
 HOMELAB = "kubernetes-admin@kubernetes"
 MERGE_PR = "~/git/coordinator/scripts/merge-pr.sh"
@@ -1201,6 +1207,22 @@ def issue_body_rule(walk, ctx):
     return None
 
 
+def status_write_rule(walk, ctx):
+    """A `gh api` call that writes a commit status. `gh_surface` reads the command; this rule acts on its STATUS effect alone, never on another verdict of the table."""
+    if ctx.profile not in GATE_PROFILES:
+        return None
+    for cmd in walk.cmds:
+        gh = gh_command(cmd.words[1:]) if _base(cmd.words[0]) == "gh" else None
+        if gh is None or gh.group != "api":
+            continue
+        surface = gh_surface.surface(gh)
+        if gh_surface.STATUS in surface.effects:
+            message = Matched(surface.reason, surface.route)
+            message.log = {"reason": "a commit status written by an agent"}
+            return message
+    return None
+
+
 def _api_title_message(record):
     """The refusal text for a `gh api` title write: PR_API_TITLE (or the issue-number form), and a line on `-F title=@file` when the title is read from a file."""
     message = PR_API_TITLE if record["kind"] == "pulls" else PR_API_ISSUE_TITLE
@@ -1989,7 +2011,7 @@ def apply_rule(walk, ctx):
     return None
 
 
-RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, merge_rule, pr_body_rule, issue_body_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, credential_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
+RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, credential_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
 
 
 def refusal(text, ctx):

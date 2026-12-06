@@ -166,6 +166,37 @@ ROWS = [
     ("O12", "pr-open --edit 5 --body-file " + F, "", gs.ALLOW),   # a child process the hook never sees gh in
     ("O13", "~/git/coordinator/scripts/merge-pr.sh 5", "", gs.ALLOW),
     ("O14", "gh event listen --repo o/r", "", gs.ALLOW),  # gh 2.105 `event`: prints a PR's events, sets no text, merges nothing
+    # a commit status is the merge gate's own proof (`merge-gate/passed`): an agent may read one and may not write one, by any spelling gh reads
+    ("ST1", "gh api -X POST repos/o/r/statuses/0123abc -f state=success -f context=merge-gate/passed", "status", gs.REFUSE),
+    ("ST2", "gh api --method POST repos/o/r/statuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST3", "gh api -X post repos/o/r/statuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST4", "gh api repos/o/r/statuses/0123abc -f state=success", "status", gs.REFUSE),  # a field makes the default method POST
+    ("ST5", "gh api repos/o/r/statuses/0123abc -F state=success", "status", gs.REFUSE),
+    ("ST6", "gh api repos/o/r/statuses/0123abc --input " + F, "status", gs.REFUSE),
+    ("ST7", "gh api -X POST repositories/123/statuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST8", "gh api -X POST https://api.github.com/repos/o/r/statuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST9", "gh api -X POST repos/o/r/statuses/0123abc/ -f state=success", "status", gs.REFUSE),
+    ("ST10", "gh api -XPOST repos/o/r/statuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST11", "gh api --method=POST repos/o/r/statuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST12", "gh api -X PUT 'repos/{owner}/{repo}/statuses/0123abc?x=1' -f state=success", "status", gs.REFUSE),
+    ("ST13", "gh api -X POST repos/o/r/statuses -f state=success", "status", gs.REFUSE),
+    ("ST14", "gh api -X POST https://ghe.example.com/api/v3/repos/o/r/statuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST15", "gh api -X DELETE repos/o/r/statuses/0123abc", "status", gs.REFUSE),
+    # a spelling the table cannot match, that GitHub decodes or normalises to the same route: still the status write
+    ("ST16", "gh api -X POST repos/o/r/statuses/0123%61bc -f state=success", "status", gs.REFUSE),
+    ("ST17", "gh api -X POST repos/o/r/./statuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST18", "gh api -X POST repos/o/r/x/../statuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST19", "gh api -X POST repos/o/r/statuse%73/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST20", "gh api repos/o/r/%73tatuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST21", "gh api -X POST repos/o/r%2Fstatuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST22", "gh api -X POST repos/o/r/statuse%2573/0123abc -f state=success", "status", gs.REFUSE),
+    ("ST23", "gh api -X POST repositories/1/./statuses/0123abc -f state=success", "status", gs.REFUSE),
+    ("O20", "gh api -X GET repos/o/r/statuses/0123%61bc", UNLISTED, gs.REFUSE),
+    ("O15", "gh api repos/o/r/commits/0123abc/statuses", "", gs.ALLOW),
+    ("O16", "gh api repos/o/r/statuses/0123abc", "", gs.ALLOW),
+    ("O17", "gh api repos/o/r/commits/0123abc/status --jq .state", "", gs.ALLOW),
+    ("O18", "gh api -X GET repos/o/r/statuses/0123abc -f per_page=1", "", gs.ALLOW),
+    ("O19", "gh api -X POST repos/o/r/check-runs -f name=x", "", gs.ALLOW),  # not claimed: check-run writes stay open (a follow-up, not part of this rule)
     # what gh may do that the table cannot read
     ("U1", "gh -x pr merge 5", UNLISTED, gs.REFUSE),
     ("U2", "gh pr -t T edit 5", UNLISTED, gs.REFUSE),
@@ -226,9 +257,9 @@ ROWS = [
 ]
 
 # The rows the hook let through before gh_surface (owed #4353): none may be ALLOW, and each is a row the allow-everything stub gets wrong.
-HOLES = {"I2", "I3", "I4", "I9", "IE1", "IE2", "IE3", "IE4", "IE5", "IE6", "IE7", "IE8", "IE9", "IE10", "IE11", "IE12", "IE13", "IE14", "IE15", "IE16", "IE17", "IE18", "U9a", "U9e", "U9g", "U9j", "U9k", "M5", "M6", "M7", "S5", "B5", "B8", "B9", "B10", "B11", "B15", "B16", "G1", "I8", "I12"}
+HOLES = {"I2", "I3", "I4", "I9", "IE1", "IE2", "IE3", "IE4", "IE5", "IE6", "IE7", "IE8", "IE9", "IE10", "IE11", "IE12", "IE13", "IE14", "IE15", "IE16", "IE17", "IE18", "U9a", "U9e", "U9g", "U9j", "U9k", "M5", "M6", "M7", "S5", "B5", "B8", "B9", "B10", "B11", "B15", "B16", "G1", "I8", "I12", "ST1", "ST2", "ST3", "ST4", "ST5", "ST6", "ST7", "ST8", "ST9", "ST10", "ST11", "ST12", "ST13", "ST14", "ST15"}
 # The rows that must stay allowed, whatever else changes: the sanctioned writers and the commands the review skills run.
-STAY_ALLOWED = {"P6", "P7", "P8", "S1", "S2", "S3", "S4", "S6", "B6", "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "I5", "I6", "IE21", "IE22", "IE23", "IE24", "IE25", "IE26", "IE27", "IE28", "O12", "O13", "O14"}
+STAY_ALLOWED = {"P6", "P7", "P8", "S1", "S2", "S3", "S4", "S6", "B6", "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "I5", "I6", "IE21", "IE22", "IE23", "IE24", "IE25", "IE26", "IE27", "IE28", "O12", "O13", "O14", "O15", "O16", "O17", "O18", "O19"}
 
 
 def classify(command, surface=gs.surface):
@@ -283,6 +314,32 @@ class Table(unittest.TestCase):
                 with self.subTest(row=row[0]):
                     self.assertIsNotNone(mismatch(row, stub))
         self.assertEqual(sum(mismatch(row, stub) is not None for row in ROWS) > len(HOLES), True, "the stub also fails the other rows that are not plain reads")
+
+
+class StatusWrites(unittest.TestCase):
+    """A status write is the STATUS effect and nothing else: the Bash rule refuses on that effect alone, so it never switches on the rest of the table."""
+
+    def test_a_status_write_has_only_the_status_effect_and_a_reason_that_names_the_gate(self):
+        s = gs.surface(bash_rules.gh_command("api -X POST repos/o/r/statuses/abc -f state=success".split()))
+        self.assertEqual((s.effects, s.verdict, s.listed), (frozenset({gs.STATUS}), gs.REFUSE, True))
+        self.assertIn("merge-gate/passed", s.reason)
+
+    def test_an_unreadable_status_command_still_carries_the_status_effect(self):
+        # An unknown flag may change the method, and two endpoints cannot both be read: the command is treated as the write it may be.
+        for command in ("gh api -X POST repos/o/r/statuses/abc --newflag x", "gh api -X GET repos/o/r/statuses/abc --newflag", "gh api repos/o/r/statuses/abc repos/o/r/issues"):
+            with self.subTest(command=command):
+                effects, verdict, listed = classify(command)
+                self.assertEqual((gs.STATUS in effects, verdict, listed), (True, gs.REFUSE, False))
+        for command in ("gh api -X POST repos/o/r/./statuses/abc --newflag x", "gh api repos/o/r/stat%75ses/abc repos/o/r/issues"):
+            with self.subTest(command=command):
+                self.assertIn(gs.STATUS, classify(command)[0], "an obfuscated status path is still a status write when the command cannot be read")
+        for command in ("gh api repos/o/r/pulls/5 --newflag x", "gh api repos/o/r/issues repos/o/r/pulls"):
+            with self.subTest(command=command):
+                self.assertNotIn(gs.STATUS, classify(command)[0], "an unlisted command that names no status carries no status effect")
+
+    def test_a_status_write_does_not_change_what_the_other_effects_say(self):
+        self.assertEqual(classify("gh api -X PUT repos/o/r/pulls/5/merge")[:2], (frozenset({gs.MERGE}), gs.REFUSE))
+        self.assertEqual(classify("gh api -X POST repos/o/r/issues/5/comments -f body=x")[:2], (frozenset({gs.COMMENT}), gs.ALLOW))
 
 
 class Spellings(unittest.TestCase):

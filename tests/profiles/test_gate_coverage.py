@@ -118,6 +118,7 @@ SAMPLES = {
     "`gh pr merge` only after both gates": "gh pr merge 12 -R acme/app",
     "PR body only from a checked body file": "gh pr create --title t --body 'x'",
     "`gh issue create` only through": "gh issue create --title t --body 'x'",
+    "a commit status written by an agent": "gh api -X POST repos/acme/app/statuses/0123abc -f state=success -f context=merge-gate/passed",
     "poll loops": "until test -f /tmp/x; do sleep 2; done",
     "unquoted heredoc": "cat <<EOF\n`date`\nEOF",
     "credential config": "cat ~/.netrc",
@@ -140,7 +141,7 @@ class WorkHookTest(Base):
         super().setUp()
         self.hooks = self.home / ".local/share/agent-harness/hooks"
         self.hooks.mkdir(parents=True)
-        for name in ("refuse_pattern_kill.py", "bash_rules.py"):
+        for name in ("refuse_pattern_kill.py", "bash_rules.py", "gh_surface.py"):
             shutil.copy(hooks_render.hooks_dir() / name, self.hooks / name)
         (self.hooks / "profile").write_text(self.render_file(".local/share/agent-harness/hooks/profile", work_data()))
         (self.hooks.parent / "coordinator-instance").write_text(self.render_file(".local/share/agent-harness/coordinator-instance", work_data()))
@@ -562,7 +563,7 @@ class HarnessWiringTest(Base):
         on_work = managed(WORK)
         for path in (".pi/agent/extensions/refuse-pattern-kill/index.ts", ".cursor/hooks/shell_guard.py",
                      ".local/share/agent-harness/hooks/refuse_pattern_kill.py", ".local/share/agent-harness/hooks/bash_rules.py",
-                     ".local/share/agent-harness/hooks/profile", ".local/share/agent-harness/coordinator-instance"):
+                     ".local/share/agent-harness/hooks/gh_surface.py", ".local/share/agent-harness/hooks/profile", ".local/share/agent-harness/coordinator-instance"):
             self.assertIn(path, on_work)
 
 

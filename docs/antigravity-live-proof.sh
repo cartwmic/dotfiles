@@ -28,7 +28,7 @@ class Proof(unittest.TestCase):
         hooks = a.home / ".local/share/agent-harness/hooks"
         hooks.mkdir(parents=True)
         shutil.copy(GUARD, hooks / "antigravity_guard.py")
-        for name in ("refuse_pattern_kill.py", "bash_rules.py"):
+        for name in ("refuse_pattern_kill.py", "bash_rules.py", "gh_surface.py"):
             shutil.copy(live / name, hooks / name)
         for command in ("pkill -f x", "while true; do sleep 5; done", "sleep 30; ls", "ls"):
             raw = json.dumps({"hookEventName": "PreToolUse", "toolCall": {"id": "t", "name": "run_command", "args": {"CommandLine": command}}, "cwd": "/tmp",

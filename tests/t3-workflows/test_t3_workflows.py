@@ -271,15 +271,20 @@ fs.mkdirSync(ghDir);
 const ghStatePath = path.join(tmpRoot, 'gh-state.json');
 const ghCallsPath = path.join(tmpRoot, 'gh-calls.jsonl');
 const HEAD = 'a'.repeat(40);
+// the gate fails closed on a PR with no check at all, so a PR that should merge has one clean check
+const CLEAN_CI = { name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' };
 const defaultGh = () => ({
-  pr: { title: 'Test PR', body: 'Plane: WORK-12\n', state: 'OPEN', mergeable: 'MERGEABLE', headRefOid: HEAD, statusCheckRollup: [], files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }, { path: 'README.md', additions: 2, deletions: 0 }] },
-  statuses: [], posts: [], nextId: 100, failPost: false, failComment: false, failView: false,
+  pr: { title: 'Test PR', body: 'Plane: WORK-12\n', state: 'OPEN', mergeable: 'MERGEABLE', headRefOid: HEAD, statusCheckRollup: [CLEAN_CI], files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }, { path: 'README.md', additions: 2, deletions: 0 }] },
+  statuses: [], posts: [], nextId: 100, failPost: false, failComment: false, failView: false, mergeReplies: [], mergeAttempts: [],
 });
 const ghState = () => JSON.parse(fs.readFileSync(ghStatePath, 'utf8'));
 // ids keep counting across a reset, as GitHub's do
 const resetGh = () => { const next = fs.existsSync(ghStatePath) ? ghState().nextId : 100; fs.writeFileSync(ghStatePath, JSON.stringify({ ...defaultGh(), nextId: next })); fs.writeFileSync(ghCallsPath, ''); };
 const setGh = (patch) => { const st = ghState(); for (const [k, v] of Object.entries(patch)) st[k] = (k === 'pr' && v && typeof v === 'object') ? { ...st.pr, ...v } : v; fs.writeFileSync(ghStatePath, JSON.stringify(st)); };
 const ghPosts = (kind) => ghState().posts.filter((x) => x.kind === kind);
+// What the stand-in gh merged: one entry per `gh api PUT .../pulls/N/merge` that GitHub would have accepted (the retries that were refused are in `mergeAttempts`)
+const mergeList = () => ghPosts('merge').map(() => 'merge');
+const clearMerges = () => { const st = ghState(); st.posts = st.posts.filter((x) => x.kind !== 'merge'); st.mergeAttempts = []; fs.writeFileSync(ghStatePath, JSON.stringify(st)); };
 fs.writeFileSync(path.join(ghDir, 'gh'), `#!${process.execPath}
 const fs = require('fs');
 const a = process.argv.slice(2);
@@ -304,8 +309,24 @@ if (a[0] === 'api') {
     const rec = { kind: 'status', id, sha: route.split('/').pop(), state: fields.state, context: fields.context, description: fields.description, target_url: fields.target_url };
     st.posts.push(rec); st.statuses.unshift({ id, context: rec.context, state: rec.state, creator: { login: 'gate' } });
     if (st.moveAfterPost && rec.state === 'success') st.pr.headRefOid = 'd'.repeat(40);
+    if (st.mergedAfterPost && rec.state === 'success') st.pr.state = 'MERGED';
     save();
     console.log(JSON.stringify({ id })); process.exit(0);
+  }
+  if (a.includes('-X') && a[a.indexOf('-X') + 1] === 'PUT' && /\\/pulls\\/\\d+\\/merge$/.test(route)) {
+    let reply = (st.mergeReplies || []).shift() || 'ok';
+    if (reply === 'ok' && fields.sha && fields.sha !== st.pr.headRefOid) reply = 'head';
+    st.mergeAttempts.push({ reply, sha: fields.sha, merge_method: fields.merge_method });
+    const refuse = { base: [405, 'Base branch was modified. Review and try the merge again.'], head: [409, 'Head branch was modified. Review and try the merge again.'], refuse: [405, 'Pull Request is not mergeable'] }[reply];
+    if (reply === 'ok') {
+      const planeFile = process.env.PLANE_CALLS_FILE;
+      st.posts.push({ kind: 'merge', route, sha: fields.sha, merge_method: fields.merge_method, planeCalls: planeFile && fs.existsSync(planeFile) ? fs.readFileSync(planeFile, 'utf8').trim().split('\\n').filter(Boolean).length : 0 });
+      save(); console.log(JSON.stringify({ sha: 'm'.repeat(40), merged: true, message: 'Pull Request successfully merged' })); process.exit(0);
+    }
+    save();
+    if (reply === 'false200') { console.log(JSON.stringify({ merged: false, message: 'not merged' })); process.exit(0); }
+    if (reply === 'error-merged') { st.pr.state = 'MERGED'; st.posts.push({ kind: 'merge', route, sha: fields.sha, merge_method: fields.merge_method, planeCalls: 0 }); save(); console.error('gh: connection reset'); process.exit(1); }
+    console.log(JSON.stringify({ message: refuse[1], status: String(refuse[0]) })); console.error('gh: ' + refuse[1] + ' (HTTP ' + refuse[0] + ')'); process.exit(1);
   }
   if (post && /\\/issues\\/\\d+\\/comments$/.test(route)) {
     if (st.failComment) process.exit(1);
@@ -319,11 +340,13 @@ process.exit(1);
 process.env.PATH = `${ghDir}:${process.env.PATH}`;
 process.env.GH_FAKE_STATE = ghStatePath;
 process.env.GH_FAKE_CALLS = ghCallsPath;
+process.env.PLANE_CALLS_FILE = planeCallsFile;
 resetGh();
 // merge-gate polls checks itself: tight intervals, no settle wait, a short ceiling
 process.env.MERGE_GATE_POLL_MS = '5';
 process.env.MERGE_GATE_SETTLE_MS = '0';
 process.env.MERGE_GATE_WAIT_MS = '300';
+process.env.MERGE_GATE_MERGE_RETRY_MS = '0';
 
 // `comment-sync` and `vouch` stand-ins for change and merge-gate. Each records its arguments (one call per line); the mode file says how it answers.
 // comment-sync: clean (exit 0), unread (lists one comment, exit 1), bad (exit 2), unreadable (exit 3), ackfail (check passes, ack exits 1); ack otherwise exits 0.
@@ -450,7 +473,8 @@ const Effect = {
   }),
 };
 const allCalls = [];
-const Schema = { Struct: (x) => x, String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => x, optionalKey: (x) => x, Array: (x) => [x] };
+// Literals and Array keep what they were given, so `returns` can really reject a reply (decodeReply below); Struct is its plain field map.
+const Schema = { Struct: (x) => x, String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), optionalKey: (x) => x, Array: (x) => ({ _arr: x }) };
 
 let inStep = false;
 const registered = [];
@@ -463,7 +487,7 @@ let seenAgents = new Set();
 // a reviewer's PASS; a dropped-asks check-in's PASS must also carry its ask rows (a PASS with no rows is not a pass)
 const passReply = (name) => (String(name).startsWith('checkin-') ? 'VERDICT: PASS\nASK 1 | explicit | done | src/a.ts:1' : 'VERDICT: PASS');
 // timeoutAsks: names of asks that nobody answers (the ask comes back as Option.none()); beforeAsk: a hook called with the ask's name before it is answered.
-const script = { reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null };
+const script = { repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null };
 let threadSeq = 0;
 
 const AGENT_OPTIONS = ['brief', 'returns', 'model', 'project', 'environment', 'thread', 'issue', 'timeout', 'quiet', 'title', 'workspace', 'runtimeMode', 'interactionMode'];
@@ -492,11 +516,59 @@ function checkAgent(name, opts) {
     }
   }
   if (opts.workspace !== undefined) {
+    // T3's exact union: { type: 'root' } | { type: 'existing_worktree', worktreePath, branch? } | { type: 'worktree', baseRef, branch?, startFromOrigin? }
     const ws = opts.workspace;
-    if (!ws || typeof ws !== 'object' || ws.type !== 'existing_worktree' || typeof ws.worktreePath !== 'string' || !ws.worktreePath.trim()) {
-      throw new Error(`agent(${name}) workspace must be { type: 'existing_worktree', worktreePath, branch? }, got ${JSON.stringify(ws)}`);
-    }
+    const bad = (m) => { throw new Error(`agent(${name}) workspace ${m}, got ${JSON.stringify(ws)}`); };
+    const only = (keys) => { for (const k of Object.keys(ws)) if (!keys.includes(k)) bad(`does not take \`${k}\` for type ${ws.type}`); };
+    const text = (v) => typeof v === 'string' && v.trim().length > 0;
+    if (!ws || typeof ws !== 'object') bad('must be an object');
+    else if (ws.type === 'root') only(['type']);
+    else if (ws.type === 'existing_worktree') { only(['type', 'worktreePath', 'branch']); if (!text(ws.worktreePath)) bad('needs a worktreePath'); if (ws.branch !== undefined && !text(ws.branch)) bad('branch must be text'); }
+    else if (ws.type === 'worktree') { only(['type', 'baseRef', 'branch', 'startFromOrigin']); if (!text(ws.baseRef)) bad('needs a baseRef'); if (ws.branch !== undefined && !text(ws.branch)) bad('branch must be text'); if (ws.startFromOrigin !== undefined && typeof ws.startFromOrigin !== 'boolean') bad('startFromOrigin must be a boolean'); }
+    else bad("must be { type: 'root' | 'existing_worktree' | 'worktree', ... }");
   }
+  if (opts.interactionMode !== undefined && !['default', 'plan'].includes(opts.interactionMode)) throw new Error(`agent(${name}) interactionMode must be default or plan, got ${JSON.stringify(opts.interactionMode)}`);
+}
+
+// `returns` is real: T3 decodes the agent's reply against the schema and, on a misfit, asks the agent again twice; after that agent() pauses the run and agent.try() gives `failed`.
+// decodeReply checks a value against the stand-in Schema (a type name, `_lits`, `_arr` or a field map) and throws what does not fit.
+function decodeReply(schema, v, where) {
+  const fail1 = (m) => { throw new Error(`${where}: ${m}`); };
+  if (schema === 'string') { if (typeof v !== 'string') fail1(`expected a string, got ${typeof v}`); return v; }
+  if (schema === 'boolean') { if (typeof v !== 'boolean') fail1('expected a boolean'); return v; }
+  if (schema === 'number') { if (typeof v !== 'number') fail1('expected a number'); return v; }
+  if (schema && schema._lits) { if (!schema._lits.includes(v)) fail1(`expected one of ${JSON.stringify(schema._lits)}, got ${JSON.stringify(v)}`); return v; }
+  if (schema && schema._arr) { if (!Array.isArray(v)) fail1('expected an array'); return v.map((x, i) => decodeReply(schema._arr, x, `${where}[${i}]`)); }
+  if (schema && typeof schema === 'object') {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) fail1(`expected an object, got ${Array.isArray(v) ? 'an array' : typeof v}`);
+    const out = {};
+    for (const k of Object.keys(schema)) out[k] = decodeReply(schema[k], v[k], `${where}.${k}`);
+    return out;
+  }
+  return v;
+}
+// A scripted TEXT reply is read the way a model would fill the form: its labelled VERDICT word, its `DEFER (KEY): text` lines, and (for a check-in) its `ask | kind | status | evidence` rows.
+// A text with no labelled verdict fills nothing, so it stays text and the decode rejects it: that is the misfit path. A scenario may also script the object itself.
+function textToStruct(returns, text) {
+  if (typeof text !== 'string') return text;
+  const flat = text.replace(/```[\s\S]*?```/g, ' ').replace(/[*_#>`]/g, ' ');
+  const found = [...flat.matchAll(/\bverdict\b\s*[:\-\u2013\u2014]?\s*(pass|needs\s+revision|fail|gaps)\b/gi)].map((m) => m[1].toLowerCase().replace(/\s+/g, ' '));
+  if (!found.length || !returns || typeof returns !== 'object' || !('verdict' in returns)) return text;
+  const allPass = found.every((w) => w === 'pass');
+  const rest = text.split('\n').filter((l) => !/^\s*DEFER \(/.test(l)).join('\n').replace(/\bverdict\b\s*[:\-\u2013\u2014]?\s*(pass|needs\s+revision|fail|gaps)\b/gi, '').trim();
+  if ('rows' in returns) {
+    const rows = [];
+    for (const line of text.split('\n')) {
+      const parts = line.split('|').map((c) => c.trim());
+      if (parts.length < 3) continue;
+      const st = parts[2].replace(/[*_`]/g, '').toLowerCase().replace(/\s+/g, ' ').replace('half wired', 'half-wired');
+      if (!['done', 'dropped', 'half-wired', 'deviated'].includes(st)) continue;
+      rows.push({ requirement: parts[0], kind: parts[1] === 'implicit' ? 'implicit' : 'explicit', status: st, evidence: parts[3] || '' });
+    }
+    return { verdict: allPass ? 'pass' : 'gaps', rows };
+  }
+  const deferrals = [...text.matchAll(/^\s*DEFER \(([^)]*)\):\s*(.*)$/gm)].map((m) => ({ key: m[1], text: m[2] }));
+  return { verdict: allPass ? 'pass' : 'fail', findings: allPass ? '' : rest.replace(/^[\s:.\-]+/, ''), deferrals };
 }
 
 // What the run gets back: a failed turn on a thread that is gone, a scripted failure, or the scripted reply on a thread (new or continued).
@@ -505,7 +577,33 @@ function runAgent(name, opts) {
   const gone = opts.thread && script.deadThreads.has(opts.thread.threadId);
   const why = gone ? `thread ${opts.thread.threadId} was not found` : script.fails(name, opts);
   if (why) return { outcome: 'failed', reason: why, ...(!gone && opts.thread ? { thread: { threadId: opts.thread.threadId } } : {}) };
-  return { outcome: 'done', value: script.reply(name, opts), thread: { threadId: opts.thread ? opts.thread.threadId : `thr-${++threadSeq}` } };
+  // A `worktree` workspace is made for real, in the scenario's repo, the way T3 makes one (a new branch from baseRef); an `existing_worktree` is the folder it names. The reply hook gets the folder as ctx.worktreePath.
+  let worktreePath = '';
+  const ws = opts.workspace;
+  if (ws && ws.type === 'worktree') {
+    if (!script.repo) return { outcome: 'failed', reason: 'mock: no repo for a worktree workspace' };
+    worktreePath = path.join(os.tmpdir(), `t3-mock-wt-${String(ws.branch || 'detached').replace(/[^A-Za-z0-9]+/g, '-')}-${++threadSeq}-${Date.now()}`);
+    try {
+      execFileSync('git', ['-C', script.repo, 'worktree', 'add', ...(ws.branch ? ['-b', ws.branch] : ['--detach']), worktreePath, ws.baseRef], { stdio: 'pipe' });
+    } catch (err) {
+      return { outcome: 'failed', reason: `worktree creation failed: ${String((err.stderr || err.message) || err).trim().slice(0, 160)}` };
+    }
+  } else if (ws && ws.type === 'existing_worktree') {
+    worktreePath = ws.worktreePath;
+  }
+  agentCalls[agentCalls.length - 1].worktreePath = worktreePath;
+  let value = script.reply(name, opts, { worktreePath });
+  // A scenario may make T3 lose a worktree it just made (script.loseWorktree(name) true): the branch stays, the folder and its `git worktree list` entry go.
+  if (ws && ws.type === 'worktree' && script.loseWorktree && script.loseWorktree(name)) execFileSync('git', ['-C', script.repo, 'worktree', 'remove', '--force', worktreePath], { stdio: 'pipe' });
+  if (opts.returns !== undefined) {
+    try {
+      value = decodeReply(opts.returns, textToStruct(opts.returns, value), 'reply');
+    } catch (err) {
+      agentCalls[agentCalls.length - 1].misfit = true;
+      return { outcome: 'failed', reason: `the reply did not match \`returns\` after 2 re-asks: ${err.message}` };
+    }
+  }
+  return { outcome: 'done', value, thread: { threadId: opts.thread ? opts.thread.threadId : `thr-${++threadSeq}` } };
 }
 
 const T3 = {
@@ -550,10 +648,8 @@ const T3 = {
       if (!inStep) throw new Error('pullRequests.read called outside step()');
       return { title: 'Test PR' };
     }),
-    act: () => mkYieldable(() => {
-      if (!inStep) throw new Error('pullRequests.act called outside step()');
-      return { ok: true };
-    }),
+    // merge-gate merges with one head-pinned `gh api PUT` (the stand-in gh records it); a workflow that goes back to pullRequests.act fails here
+    act: () => mkYieldable(() => { throw new Error('pullRequests.act is not how merge-gate merges: use gh api PUT .../pulls/N/merge'); }),
   },
 };
 // The workflows' own timers (the watchdog's 5 s and 30 s command timeouts) belong to the test, not to the clock. In `held` mode setTimeout only records the
@@ -596,8 +692,24 @@ function _runFakeGhInproc(a) {
       const rec = { kind: 'status', id, sha: route.split('/').pop(), state: fields.state, context: fields.context, description: fields.description, target_url: fields.target_url };
       st.posts.push(rec); st.statuses.unshift({ id, context: rec.context, state: rec.state, creator: { login: 'gate' } });
       if (st.moveAfterPost && rec.state === 'success') st.pr.headRefOid = 'd'.repeat(40);
+    if (st.mergedAfterPost && rec.state === 'success') st.pr.state = 'MERGED';
       save();
       return { code: 0, stdout: JSON.stringify({ id }) + '\n', stderr: '' };
+    }
+    if (a.includes('-X') && a[a.indexOf('-X') + 1] === 'PUT' && /\/pulls\/\d+\/merge$/.test(route)) {
+      let reply = (st.mergeReplies || []).shift() || 'ok';
+      if (reply === 'ok' && fields.sha && fields.sha !== st.pr.headRefOid) reply = 'head';
+      st.mergeAttempts.push({ reply, sha: fields.sha, merge_method: fields.merge_method });
+      const refuse = { base: [405, 'Base branch was modified. Review and try the merge again.'], head: [409, 'Head branch was modified. Review and try the merge again.'], refuse: [405, 'Pull Request is not mergeable'] }[reply];
+      if (reply === 'ok') {
+        st.posts.push({ kind: 'merge', route, sha: fields.sha, merge_method: fields.merge_method, planeCalls: fs.existsSync(planeCallsFile) ? fs.readFileSync(planeCallsFile, 'utf8').trim().split('\n').filter(Boolean).length : 0 });
+        save();
+        return { code: 0, stdout: JSON.stringify({ sha: 'm'.repeat(40), merged: true, message: 'Pull Request successfully merged' }) + '\n', stderr: '' };
+      }
+      save();
+      if (reply === 'false200') return { code: 0, stdout: JSON.stringify({ merged: false, message: 'not merged' }) + '\n', stderr: '' };
+      if (reply === 'error-merged') { st.pr.state = 'MERGED'; st.posts.push({ kind: 'merge', route, sha: fields.sha, merge_method: fields.merge_method, planeCalls: 0 }); save(); return { code: 1, stdout: '', stderr: 'gh: connection reset\n' }; }
+      return { code: 1, stdout: JSON.stringify({ message: refuse[1], status: String(refuse[0]) }) + '\n', stderr: 'gh: ' + refuse[1] + ' (HTTP ' + refuse[0] + ')\n' };
     }
     if (post && /\/issues\/\d+\/comments$/.test(route)) {
       if (st.failComment) return { code: 1, stdout: '', stderr: '' };
@@ -781,6 +893,7 @@ async function runAsync(name, payload) {
   seenSteps = new Set();
   seenAgents = new Set();
   const from = agentCalls.length;
+  if (payload && payload.projectPath) script.repo = payload.projectPath;
   const result = await runEffectSync(wf.body(payload));
   return { result, calls: agentCalls.slice(from) };
 }
@@ -921,7 +1034,7 @@ setBar(tmpRepo, 'shared'); // the bar comes from the repo's origin remote, not t
 const changeRun = await runAsync('change', { name: 'f1-test', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: customBranch, ownerIntent: sentinelIntent, planeItem: 'WORK-90' });
 const changeRes = changeRun.result;
 if (changeRes.outcome !== 'completed') fail(`change workflow failed under strict mock: ${JSON.stringify(changeRes)}`);
-if (!changeRes.worktreePath || !changeRes.worktreePath.includes('t3-change-f1-test-')) fail(`change workflow did not create isolated worktree: ${JSON.stringify(changeRes)}`);
+if (!changeRes.worktreePath || path.resolve(changeRes.worktreePath) === path.resolve(tmpRepo) || !fs.existsSync(changeRes.worktreePath)) fail(`change workflow did not get an isolated worktree from T3: ${JSON.stringify(changeRes)}`);
 if (changeRes.branch !== customBranch) fail(`change workflow ignored custom branch: got ${changeRes.branch}`);
 dropWorktree(tmpRepo, changeRes);
 if (!stepNames.includes('check-intent')) fail('change with an ownerIntent did not run the journaled check-intent step');
@@ -944,13 +1057,12 @@ seatModels.reviewers.forEach((r) => {
   if (!by(`diff-review-${r.name}`).opts.brief.includes(`Seat: Reviewer — ${r.label}`)) fail(`${r.name} brief does not name its seat from the config`);
 });
 const implCall = by('implement');
-if (!implCall.opts.workspace || implCall.opts.workspace.type !== 'existing_worktree' || implCall.opts.workspace.worktreePath !== changeRes.worktreePath || implCall.opts.workspace.branch !== customBranch) {
-  fail(`implement did not receive matching existing_worktree workspace: ${JSON.stringify(implCall.opts.workspace)}`);
-}
+same(implCall.opts.workspace, { type: 'worktree', baseRef: 'HEAD', branch: customBranch }, 'the first builder call asks T3 for a worktree on the run branch (this repo has no origin/main, so HEAD; no startFromOrigin: nothing is fetched)');
+same(implCall.worktreePath, changeRes.worktreePath, 'the worktree the run reports is the one T3 made for the builder');
 for (const mark of ['mark-explore-start', 'mark-intent-check-start', 'mark-approval-start', 'mark-implement-start', 'mark-review-start']) {
   if (!stepNames.includes(mark)) fail(`missing journaled start-timestamp step: ${mark}`);
 }
-for (const st of ['explore-and-intent', 'intent-check', 'intent-approval', 'prepare-worktree', 'implement', 'checkin', 'verify', 'diff-review']) {
+for (const st of ['explore-and-intent', 'intent-check', 'intent-approval', 'prepare-worktree', 'worktree-resolve', 'implement', 'checkin', 'verify', 'diff-review']) {
   if (!logRows().find((r) => r.workflow === 'change' && r.run === 'f1-test' && r.stage === st && typeof r.duration_ms === 'number')) fail(`change workflow did not log duration_ms for stage ${st}`);
 }
 
@@ -972,6 +1084,9 @@ if (mergeGateMod.checksAreClean([{ state: 'FAILURE' }]).ok !== false) fail('chec
 if (mergeGateMod.checksAreClean([{ state: 'PENDING' }]).ok !== false) fail('checksAreClean failed open on StatusContext PENDING!');
 if (mergeGateMod.checksAreClean([{ status: 'COMPLETED', conclusion: '' }]).ok !== false) fail('checksAreClean failed open on empty CheckRun conclusion!');
 if (mergeGateMod.checksAreClean([{ state: 'SUCCESS' }, { status: 'COMPLETED', conclusion: 'SUCCESS' }]).ok !== true) fail('checksAreClean rejected clean checks!');
+for (const [what, rollup] of [['a rollup that is not a list', null], ['an empty rollup', []], ['only the gate\'s own status', [{ context: 'merge-gate/passed', state: 'SUCCESS' }]], ['a missing rollup', undefined]]) {
+  if (mergeGateMod.checksAreClean(rollup).ok !== false) fail(`checksAreClean failed open on ${what}!`);
+}
 if (mergeGateMod.checksAreClean([{ state: 'SUCCESS' }, { context: 'merge-gate/passed', state: 'FAILURE' }, { name: 'merge-gate/passed', status: 'COMPLETED', conclusion: 'FAILURE' }]).ok !== true) fail('checksAreClean counted the gate\'s own status!');
 if (mergeGateMod.checksPending([{ context: 'merge-gate/passed', state: 'PENDING' }]) !== false || mergeGateMod.checksPending([{ context: 'ci', state: 'PENDING' }]) !== true) fail('checksPending must ignore only the gate\'s own status');
 
@@ -1109,9 +1224,9 @@ const names = (calls, prefix) => calls.filter((c) => c.name.startsWith(prefix)).
 const slicePair = [{ name: 'API', goal: 'build the api' }, { name: 'UI', goal: 'build the ui' }];
 // What a slice builder does: write a file in the worktree the agent was given (and commit it, unless told to leave it).
 function builds(files, { commit = true } = {}) {
-  script.reply = (name, opts) => {
+  script.reply = (name, opts, ctx) => {
     if (name.startsWith('implement-slice-')) {
-      const dir = opts.workspace.worktreePath;
+      const dir = ctx.worktreePath;
       const key = name.slice('implement-slice-'.length);
       for (const [file, text] of Object.entries(files[key] || {})) fs.writeFileSync(path.join(dir, file), text);
       if (commit) { gitIn(dir, 'add', '-A'); gitIn(dir, 'commit', '-m', `slice ${key}`); }
@@ -1120,7 +1235,7 @@ function builds(files, { commit = true } = {}) {
     return passReply(name);
   };
 }
-const sliceWorktrees = (calls) => calls.filter((c) => c.name.startsWith('implement-slice-')).map((c) => c.opts.workspace.worktreePath);
+const sliceWorktrees = (calls) => calls.filter((c) => c.name.startsWith('implement-slice-')).map((c) => c.worktreePath);
 
 // no slices, and one slice: the single builder in the run's worktree, as before
 for (const slices of [undefined, [], [slicePair[0]]]) {
@@ -1130,7 +1245,8 @@ for (const slices of [undefined, [], [slicePair[0]]]) {
   dropWorktree(repo, r.result);
   same(names(r.calls, 'implement'), ['implement'], `slices ${JSON.stringify(slices)}: one builder`);
   if (r.result.outcome !== 'completed') fail(`slices ${JSON.stringify(slices)}: ${JSON.stringify(r.result)}`);
-  same(r.calls.find((c) => c.name === 'implement').opts.workspace.worktreePath, r.result.worktreePath, 'the single builder works in the run worktree');
+  same(r.calls.find((c) => c.name === 'implement').worktreePath, r.result.worktreePath, 'the single builder works in the run worktree');
+  if (names(r.calls, 'prepare-run-branch').length) fail(`slices ${JSON.stringify(slices)}: the run branch comes from the one builder, no prepare call`);
 }
 
 // two slices that touch different files: built in their own worktrees, in parallel, merged into the run's branch before verify and review
@@ -1141,15 +1257,25 @@ same(names(ok.calls, 'implement'), ['implement-slice-1-api', 'implement-slice-2-
 if (ok.result.outcome !== 'completed') fail(`two clean slices: ${JSON.stringify(ok.result)}`);
 const dirs = sliceWorktrees(ok.calls);
 if (new Set(dirs).size !== 2 || dirs.includes(ok.result.worktreePath)) fail(`each slice needs its own worktree apart from the run's: ${JSON.stringify(dirs)}`);
-for (const d of dirs) if (fs.existsSync(d)) fail(`slice worktree ${d} was not cleaned up after the merge`);
+for (const d of dirs) if (!fs.existsSync(d)) fail(`slice worktree ${d} is T3's to clean, not the workflow's: it must still be there`);
+// the run branch exists before any slice starts: a builder call that changes nothing makes it, and each slice branches from it in a worktree T3 makes
+same(names(ok.calls, 'prepare-run-branch'), ['prepare-run-branch'], 'one run-branch call');
+const prep = ok.calls.find((c) => c.name === 'prepare-run-branch');
+same([prep.opts.workspace.type, prep.opts.workspace.baseRef, prep.opts.workspace.branch, prep.opts.workspace.startFromOrigin], ['worktree', 'HEAD', ok.result.branch, undefined], 'the run branch worktree');
+same(prep.opts.model, modelOf(seatModels.builder_small), 'the run branch is made by the cheap builder');
+for (const c of ok.calls.filter((x) => x.name.startsWith('implement-slice-'))) {
+  same([c.opts.workspace.type, c.opts.workspace.baseRef], ['worktree', ok.result.branch], `${c.name} branches from the run branch`);
+  if (!c.opts.workspace.branch.startsWith(`${ok.result.branch}-slice-`)) fail(`${c.name} slice branch: ${c.opts.workspace.branch}`);
+}
+same(ok.calls.map((c) => c.name).indexOf('prepare-run-branch') < ok.calls.map((c) => c.name).indexOf('implement-slice-1-api'), true, 'the run branch is made before the first slice');
 same(allCalls.slice(allBefore).map((c) => c.concurrency), ['unbounded', 'unbounded', 'unbounded'], 'intent reviewers, slice builders and diff reviewers each run together');
 same(allCalls.slice(allBefore).map((c) => c.n), [2, 2, 2], 'two of each');
 for (const f of ['api.txt', 'ui.txt']) if (!fs.existsSync(path.join(ok.result.worktreePath, f))) fail(`${f} did not reach the run's worktree`);
 if (gitIn(ok.result.worktreePath, 'log', '--merges', '--oneline').trim().split('\n').length !== 2) fail('each slice should come in by a --no-ff merge commit');
-const leftover = gitIn(repo, 'branch', '--list', '*-slice-*').trim();
-if (leftover) fail(`merged slice branches should be deleted, found: ${leftover}`);
+const kept = gitIn(repo, 'branch', '--list', '*-slice-*').trim().split('\n').filter(Boolean);
+if (kept.length !== 2) fail(`slice branches are never deleted by the workflow, found: ${JSON.stringify(kept)}`);
 const names2 = logRows().filter((r) => r.run === ok.result.name).map((r) => `${r.stage}:${r.outcome}`);
-for (const want of ['prepare-slices:created:2', 'merge-slices:merged', 'verify:passed']) if (!names2.includes(want)) fail(`log lacks ${want}: ${names2.join(', ')}`);
+for (const want of ['worktree-resolve:resolved', 'merge-slices:merged', 'verify:passed']) if (!names2.includes(want)) fail(`log lacks ${want}: ${names2.join(', ')}`);
 dropWorktree(repo, ok.result);
 
 // the way back: parallel false builds and reviews one after another and gets the same result
@@ -1172,7 +1298,7 @@ builds({ '1-api': { 'README.md': 'api version\n' }, '2-ui': { 'README.md': 'ui v
 const bad = await runAsync('change', changePayload(repo, { slices: slicePair, notifyThreadId: 'thread-x' }));
 if (bad.result.outcome !== 'slice-merge-conflict') fail(`conflicting slices: ${JSON.stringify(bad.result)}`);
 if (names(bad.calls, 'diff-review').length !== 0) fail('a conflicting merge must not reach review');
-for (const d of sliceWorktrees(bad.calls)) if (fs.existsSync(d)) fail(`slice worktree ${d} left behind after a conflict`);
+for (const d of sliceWorktrees(bad.calls)) if (!fs.existsSync(d)) fail(`slice worktree ${d} must be left to T3 after a conflict, with its work`);
 if (gitIn(bad.result.worktreePath, 'status', '--porcelain').trim()) fail('the run worktree is left mid-merge');
 if (!gitIn(repo, 'branch', '--list', '*-slice-*').includes('slice-')) fail('slice branches should be kept after a conflict so no work is lost');
 if (!bad.result.summary.includes('slice branches kept')) fail(`summary should name the kept branches: ${bad.result.summary}`);
@@ -1185,9 +1311,9 @@ dropWorktree(repo, bad.result);
 
 // three slices, the first two conflict and the third leaves a new file uncommitted: the third's work is committed on its kept branch, not lost with its worktree
 const slicesOf3 = [...slicePair, { name: 'Docs', goal: 'write the docs' }];
-script.reply = (name, opts) => {
+script.reply = (name, opts, ctx) => {
   if (name.startsWith('implement-slice-')) {
-    const dir = opts.workspace.worktreePath;
+    const dir = ctx.worktreePath;
     const key = name.slice('implement-slice-'.length);
     const mine = { '1-api': ['README.md', 'api version\n'], '2-ui': ['README.md', 'ui version\n'], '3-docs': ['DOCS.md', 'docs\n'] }[key];
     fs.writeFileSync(path.join(dir, mine[0]), mine[1]);
@@ -1198,12 +1324,25 @@ script.reply = (name, opts) => {
 };
 const bad3 = await runAsync('change', changePayload(repo, { slices: slicesOf3 }));
 if (bad3.result.outcome !== 'slice-merge-conflict') fail(`three slices, two conflicting: ${JSON.stringify(bad3.result)}`);
-for (const d of sliceWorktrees(bad3.calls)) if (fs.existsSync(d)) fail(`slice worktree ${d} left behind after a conflict`);
 const docsBranch = gitIn(repo, 'branch', '--list', '*-3-docs').trim().replace(/^[*+]?\s*/, '');
 if (!docsBranch) fail('the third slice branch should be kept');
 if (!gitIn(repo, 'ls-tree', '-r', '--name-only', docsBranch).split('\n').includes('DOCS.md')) fail('slice 3 DOCS.md was lost: it must be committed on its kept branch');
 if (gitIn(repo, 'status', '--porcelain', '--untracked-files=no').trim().includes('DOCS.md')) fail('DOCS.md should not be pending anywhere');
 dropWorktree(repo, bad3.result);
+
+// T3 loses a worktree: no entry in `git worktree list` for the branch. The run ends worktree-failed (one builder) or slice-worktree-failed (slices); nothing is verified or reviewed
+script.loseWorktree = (name) => name === 'implement';
+let lost = await runAsync('change', changePayload(repo, {}));
+same(lost.result.outcome, 'worktree-failed', 'a run worktree T3 does not list');
+if (lost.calls.some((c) => /^(checkin|diff-review|verify)/.test(c.name))) fail('a run with no worktree was reviewed');
+if (!logRows().some((x) => x.run === lost.result.name && x.stage === 'worktree-resolve' && x.outcome === 'missing')) fail('a missing worktree is not logged worktree-resolve:missing');
+script.loseWorktree = (name) => name === 'implement-slice-2-ui';
+builds({ '1-api': { 'api9.txt': 'api\n' }, '2-ui': { 'ui9.txt': 'ui\n' } });
+lost = await runAsync('change', changePayload(repo, { slices: slicePair }));
+same(lost.result.outcome, 'slice-worktree-failed', 'a slice worktree T3 does not list');
+if (lost.calls.some((c) => /^(checkin|diff-review|verify)/.test(c.name))) fail('a run with a lost slice worktree was reviewed');
+if (!logRows().some((x) => x.run === lost.result.name && x.stage === 'end' && x.outcome === 'slice-worktree-failed')) fail('no slice-worktree-failed end row');
+script.loseWorktree = null;
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -1269,8 +1408,6 @@ const leftovers = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('agent-
 same(leftovers.length, 0, 'the client removes its temp files');
 
 // merge-gate: the stand-in gh gives the PR's files and the verify read; the stand-in records merges. Every run carries the change record the gate now requires.
-const merges = [];
-T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push(action); return { ok: true }; });
 const intentFile = path.join(tmpRoot, 'owner-intent.txt');
 fs.writeFileSync(intentFile, INTENT);
 const PR = 'https://github.com/cartwmic/scratch/pull/7';
@@ -1279,7 +1416,7 @@ const gateRows = () => logRows().filter((r) => r.workflow === 'merge-gate' && r.
 const recordFor = (extra) => writeRecord(extra.intentFile && fs.existsSync(extra.intentFile) ? { intentFile: extra.intentFile, intentSha: sha256(fs.readFileSync(extra.intentFile, 'utf8')) } : extra.intentFile ? { intentFile: extra.intentFile, intentSha: 'f'.repeat(64) } : {});
 const gate = async (extra, mode = 'pass') => {
   setIntentMode(mode);
-  merges.length = 0;
+  clearMerges();
   asks.length = 0;
   const { bar, ...rest } = extra; // a scenario's way to say which repo: the bar comes from the PR's repo, never from the payload
   return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? SPR : PR, changeRecord: recordFor(rest), ...rest })).result;
@@ -1298,7 +1435,7 @@ for (const [mode, outcome] of Object.entries({ pass: 'passed', counted: 'warn', 
   const before = gateRows().length;
   same(await gate({ intentFile }, mode), { merged: true, outcome: 'merged', prUrl: PR }, `merge-gate with ${mode}`);
   same(gateRows().slice(before).map((r) => r.outcome), [outcome], `merge-gate logged ${mode}`);
-  same(merges, ['merge'], `${mode}: merged once`);
+  same(mergeList(), ['merge'], `${mode}: merged once`);
   ran.push(outcome);
 }
 same(intentCaptured('messages'), INTENT, 'merge-gate gave agent-check the intent file text');
@@ -1306,7 +1443,7 @@ same(intentCaptured('delivered'), 'src/a.ts | +3 -1\nREADME.md | +2 -0', 'merge-
 if (!intentCalls().pop().includes(`--turn-key merge-gate:${PR}`)) fail('merge-gate turn key is not scoped to the PR');
 const blockedBefore = gateRows().length;
 same(await gate({ intentFile }, 'refused'), { merged: false, outcome: 'intent-blocked', prUrl: PR }, 'a refusal stops the merge');
-same(merges, [], 'a refused PR was never merged');
+same(mergeList(), [], 'a refused PR was never merged');
 same(gateRows().slice(blockedBefore).map((r) => r.outcome), ['blocked'], 'the refusal is logged');
 // on a shared repo the check comes before the question to the owner, so a blocked PR is never offered for approval
 same(await gate({ intentFile, bar: 'shared' }, 'refused'), { merged: false, outcome: 'intent-blocked', prUrl: SPR }, 'a refusal on a shared repo');
@@ -1323,49 +1460,17 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
-VERDICTS = r"""
-runScenario(async () => {
-const client = loadTs(path.join(process.argv[6], 'intent-check.ts'), globals);
-const v = client.parseVerdict;
-// the two real replies from the v1 review: Opus buried its verdict mid-paragraph, Neon led with a provider preamble
-same(v('I used the review-plans skill. **Verdict: needs revision.** The plan is careful and close, but two problems would leave the lock easy to bypass.'), 'fail', 'opus reply');
-same(v('Requested model gemini-4-neon; the provider reported running gemini-4-neon-high.\n\n**VERDICT: NEEDS REVISION** — 2 P0 blockers and 5 P1 gaps'), 'fail', 'neon reply');
-// a verdict word that is not after the label must not count: "tests pass" is not a pass
-same(v('Tests pass and the checks look fine. Two P1s remain. VERDICT: NEEDS REVISION'), 'fail', 'pass earlier in the text');
-same(v('The plan fails to cover rollback.\nVERDICT: PASS'), 'pass', 'fail earlier in the text');
-for (const ok of ['VERDICT: PASS', 'verdict: pass', '**VERDICT: PASS**', '**Verdict:** pass', 'Verdict - PASS', 'Verdict — pass', '`VERDICT: PASS`', 'VERDICT: PASS\nVERDICT: PASS']) same(v(ok), 'pass', ok);
-for (const bad of ['VERDICT: FAIL', 'VERDICT: GAPS', 'Verdict: Needs   Revision', 'VERDICT: PASS\nand later\nVERDICT: FAIL', 'VERDICT: FAIL then VERDICT: PASS']) same(v(bad), 'fail', bad);
-for (const none of ['', 'PASS', 'looks good to me', 'VERDICT: PASSED', 'verdict is pass', undefined, null]) same(v(none), 'unknown', String(none));
-// the check-in reads rows too: a PASS with a gap row, or with no rows, is not a pass
-const c = client.parseCheckin;
-const row = (ask, status) => `${ask} | explicit | ${status} | src/a.ts:12`;
-same(c(`VERDICT: PASS\n${row('A1', 'done')}\n${row('A2', 'done')}`), { pass: true, rows: 2, gaps: 0 }, 'a clean pass');
-same(c(`VERDICT: PASS\n${row('A1', 'done')}\n${row('A2', 'dropped')}`), { pass: false, rows: 2, gaps: 1 }, 'PASS with a dropped row');
-same(c(`VERDICT: PASS\n${row('A1', '**half-wired**')}`).pass, false, 'PASS with a half-wired row');
-same(c(`**VERDICT: PASS**\n${row('A1', 'deviated')}`).pass, false, 'PASS with a deviated row');
-same(c('VERDICT: PASS\nall asks are covered'), { pass: false, rows: 0, gaps: 0 }, 'PASS with no rows');
-same(c(`VERDICT: GAPS\n${row('A1', 'done')}`).pass, false, 'GAPS');
-same(c(`${row('A1', 'done')}`).pass, false, 'rows with no verdict');
-// the runner takes a working folder
-const where = await client.runCommand('pwd', [], { timeout: 5000, cwd: os.tmpdir() });
-same(where.stdout.trim(), fs.realpathSync(os.tmpdir()), 'runCommand cwd');
-console.log(JSON.stringify({ ok: true }));
-});
-"""
-
 GATE_COMMON = r"""
 const PRX = 'https://github.com/cartwmic/scratch/pull/7';
 const PRXS = 'https://github.com/cartwmic/dotfiles/pull/7';
-const merges = [];
-T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push(action); return { ok: true }; });
-const gate = async (extra = {}, rec = {}, rest = {}) => { merges.length = 0; asks.length = 0; const { bar, ...ex } = extra; return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? PRXS : PRX, changeRecord: writeRecord(rec), ...ex, ...rest })).result; };
+const gate = async (extra = {}, rec = {}, rest = {}) => { clearMerges(); asks.length = 0; const { bar, ...ex } = extra; return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? PRXS : PRX, changeRecord: writeRecord(rec), ...ex, ...rest })).result; };
 const statusPosts = () => ghPosts('status');
 const lastStatus = () => statusPosts().slice(-1)[0];
 const blockedWith = async (what, outcome, extra = {}, rec = {}) => {
   const before = statusPosts().length;
   const out = await gate(extra, rec);
   same([out.merged, out.outcome], [false, outcome], what);
-  same(merges, [], `${what}: nothing merged`);
+  same(mergeList(), [], `${what}: nothing merged`);
   const posted = statusPosts().slice(before);
   same(posted.map((x) => [x.context, x.state]), [['merge-gate/passed', 'failure']], `${what}: one failure status on the one context`);
   if (posted[0].description.length > 140 || /[\n\r]/.test(posted[0].description)) fail(`${what}: status description breaks GitHub's limits: ${JSON.stringify(posted[0].description)}`);
@@ -1391,6 +1496,7 @@ same(v({ checkin: { state: 'signed-off', head: HEAD, reason: '  ' } }).ok, false
 same(v({ checkin: { state: 'signed-off', head: HEAD, reason: 'owner read it' } }).ok, true, 'sign-off with a reason');
 same(v({ checkin: { state: 'not-applicable', head: '' } }).ok, true, 'a run with no owner intent');
 same(v({ intentOverride: { reason: '' } }).ok, false, 'override with no reason');
+same(v({ closeoutOverride: { reason: ' ' } }).ok, false, 'closeout override with no reason');
 
 // no record at all: blocked on both bars, with a failure status on the PR head
 {
@@ -1492,13 +1598,13 @@ same(asks.length, 0, 'no owner question');
 
 // an unknown repo, a url that is not a github pull request, a bad bars file: nothing is posted to GitHub, nothing merges, and the end is told
 const stop = async (what, outcome, url, prep = () => {}, undo = () => {}, extra = {}) => {
-  resetGh(); merges.length = 0; asks.length = 0;
+  resetGh(); clearMerges(); asks.length = 0;
   prep();
   const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: url, changeRecord: writeRecord(), ...extra })).result;
   undo();
   same(out, { merged: false, outcome, prUrl: url }, what);
   same(posts(), 0, `${what}: nothing was written to GitHub (no status, no comment)`);
-  same(merges, [], `${what}: nothing merged`);
+  same(mergeList(), [], `${what}: nothing merged`);
   same(endNotices(url, outcome).length >= 1, true, `${what}: the end was told to the Coordinator thread`);
 };
 await stop('an unknown repo', 'bar-unknown', 'https://github.com/someone-else/thing/pull/3');
@@ -1514,12 +1620,12 @@ await stop('a project path of another repo', 'bar-unknown', PRX, () => {}, () =>
 // no Coordinator thread id: the run ends `notify-thread-failed` before anything is posted to GitHub or asked, and the watchdog counts that outcome as a failure
 const savedEnv = process.env.AGENT_COORDINATOR_THREAD_ID;
 delete process.env.AGENT_COORDINATOR_THREAD_ID;
-resetGh(); script.answer = () => 'merge'; merges.length = 0; asks.length = 0;
+resetGh(); script.answer = () => 'merge'; clearMerges(); asks.length = 0;
 const before = sends().length;
 const noThread = (await runAsync('merge-gate', { project: '/tmp', prUrl: PRXS, changeRecord: writeRecord() })).result;
 process.env.AGENT_COORDINATOR_THREAD_ID = savedEnv;
 same(noThread, { merged: false, outcome: 'notify-thread-failed', prUrl: PRXS }, 'no thread id ends the run');
-same([posts(), merges.length, asks.length, sends().length - before], [0, 0, 0, 0], 'nothing posted, merged, asked or sent');
+same([posts(), mergeList().length, asks.length, sends().length - before], [0, 0, 0, 0], 'nothing posted, merged, asked or sent');
 if (!logRows().some((r) => r.workflow === 'merge-gate' && r.prUrl === PRXS && r.outcome === 'notify-thread-failed')) fail('notify-thread-failed is not logged');
 
 // a notice that cannot be delivered never changes the outcome, and the failure is logged
@@ -1542,7 +1648,7 @@ const comments = ghPosts('comment');
 same(comments.length, 1, 'one summary comment');
 for (const want of ['opus: PASS', 'neon: PASS', HEAD, 'check-in']) if (!comments[0].body.toLowerCase().includes(want.toLowerCase())) fail(`the summary lacks ${want}: ${comments[0].body}`);
 same(comments[0].route, 'repos/cartwmic/scratch/issues/7/comments', 'the comment went to the PR');
-same(merges, ['merge'], 'merged once');
+same(mergeList(), ['merge'], 'merged once');
 // the gate acked its own comment, so the next comment-sync check does not call it unread
 if (!csCalls().includes(`ack --pr cartwmic/scratch#7 --ids issue:${comments[0].id}`)) fail(`the gate's own comment was not acked: ${JSON.stringify(csCalls())}`);
 const order = (fs.readFileSync(ghCallsPath, 'utf8').trim().split('\n')).map((l) => JSON.parse(l)).filter((a) => a[0] === 'api' && a.includes('POST')).map((a) => (a.find((x) => x.startsWith('repos/')).includes('/comments') ? 'comment' : 'status'));
@@ -1572,7 +1678,7 @@ resetGh();
 // a status or comment that cannot be posted fails closed
 setGh({ failPost: true });
 same((await gate()).outcome, 'blocked: status-not-posted', 'a status that cannot be posted blocks');
-same(merges, [], 'and nothing is merged');
+same(mergeList(), [], 'and nothing is merged');
 resetGh(); setGh({ failComment: true });
 same((await gate()).outcome, 'blocked: review-comment-failed', 'a summary comment that cannot be posted blocks');
 resetGh();
@@ -1580,7 +1686,7 @@ resetGh();
 setGh({ moveAfterPost: true });
 const moved = await gate();
 same([moved.merged, moved.outcome], [false, 'blocked: head-moved'], 'a push after the pass blocks the merge');
-same(merges, [], 'the moved head was not merged');
+same(mergeList(), [], 'the moved head was not merged');
 resetGh();
 // a PR that is no longer open gets no status; an unreadable PR gets none either, and neither merges
 setGh({ pr: { state: 'CLOSED' } });
@@ -1598,6 +1704,58 @@ same(statusPosts().length, 0, 'a hold posts no status');
 script.answer = () => 'merge';
 same((await gate({ bar: 'shared' })).outcome, 'merged', 'the owner merges');
 same(asks.map((a) => a.name), ['approve-merge'], 'the owner was asked once');
+resetGh();
+
+// the merge is one `gh api PUT .../pulls/N/merge` pinned to the head the record covers, never pullRequests.act
+resetGh();
+same(await gate(), { merged: true, outcome: 'merged', prUrl: PRX }, 'a clean PR merges through gh api PUT');
+same(ghPosts('merge').map((x) => [x.route, x.sha, x.merge_method]), [['repos/cartwmic/scratch/pulls/7/merge', HEAD, 'squash']], 'the merge URL is built from the PR URL and pinned to the record head');
+same(ghState().mergeAttempts.length, 1, 'one call when GitHub accepts it');
+resetGh();
+same((await gate({}, {}, { mergeMethod: 'rebase' })).outcome, 'merged', 'a rebase merge');
+same(ghPosts('merge').map((x) => x.merge_method), ['rebase'], 'the merge method is passed through');
+// "Base branch was modified" (another PR landed first) is retried, then the merge goes through
+resetGh(); setGh({ mergeReplies: ['base', 'base'] });
+same((await gate()).outcome, 'merged', 'a base that moved twice still merges');
+same(ghState().mergeAttempts.map((x) => x.reply), ['base', 'base', 'ok'], 'it tried three times');
+same(mergeList(), ['merge'], 'and merged once');
+// a base that keeps moving ends as a block after the attempt limit, with a failure status and nothing merged
+resetGh(); setGh({ mergeReplies: ['base', 'base', 'base', 'base', 'base'] });
+const baseless = await gate();
+same([baseless.merged, baseless.outcome], [false, 'blocked: merge-race-exhausted'], 'a base that never settles blocks with its own outcome');
+same(ghState().mergeAttempts.length, 3, 'three attempts, then it stops');
+same(logRows().filter((r) => r.workflow === 'merge-gate' && r.action === 'merge-retry').slice(-2).map((r) => [r.attempt, r.of]), [[1, 3], [2, 3]], 'each retry of the exhausted run is logged');
+same(statusPosts().slice(-1).map((x) => [x.state, x.description.startsWith('merge-race-exhausted')]), [['failure', true]], 'the failure status names the cause');
+// a replay: the PR is already MERGED on the record's head, so nothing is sent again
+resetGh(); setGh({ mergedAfterPost: true });
+same((await gate()).outcome, 'merged', 'a replay of merge-pr finds the PR merged on the reviewed head');
+same([ghState().mergeAttempts.length, mergeList()], [0, []], 'and sends no PUT');
+// the call errors but the PR was merged: read again on the right head, that is a success and nothing more is sent
+resetGh(); setGh({ mergeReplies: ['error-merged'] });
+same((await gate()).outcome, 'merged', 'an error followed by MERGED on the reviewed head counts as merged');
+same(ghState().mergeAttempts.length, 1, 'no second PUT');
+// the head moved under the pin: GitHub's own message ends the run at once, no retry
+resetGh(); setGh({ mergeReplies: ['head'] });
+const headless = await gate();
+same([headless.merged, headless.outcome], [false, 'blocked: head-moved'], 'GitHub refused the pinned head');
+same(ghState().mergeAttempts.length, 1, 'a moved head is not retried');
+// any other refusal is a block and is not retried
+resetGh(); setGh({ mergeReplies: ['refuse'] });
+same((await gate()).outcome, 'blocked: merge-failed', 'a PR GitHub will not merge');
+same(ghState().mergeAttempts.length, 1, 'an unmergeable PR is not retried');
+// HTTP 200 with merged:false is not a merge, and HTTP 200 with merged:true is
+resetGh(); setGh({ mergeReplies: ['false200'] });
+same((await gate()).outcome, 'blocked: merge-failed', 'a 200 that says merged:false is not trusted');
+same(mergeList(), [], 'and nothing was merged');
+// the classifier on its own: GitHub's text, stdout and stderr both read, a merged:true 200 trusted whatever the stderr says
+const okBody = JSON.stringify({ merged: true, message: 'Pull Request successfully merged' });
+same(mergeGateMod.classifyMerge({ code: 0, stdout: okBody, stderr: 'warning: Base branch was modified earlier' }).kind, 'merged', 'a 200 with merged:true wins over words on stderr');
+same(mergeGateMod.classifyMerge({ code: 1, stdout: '', stderr: 'gh: Base branch was modified. Review and try the merge again. (HTTP 405)' }).kind, 'base-moved', 'the message on stderr');
+same(mergeGateMod.classifyMerge({ code: 1, stdout: JSON.stringify({ message: 'Base branch was modified. Review and try the merge again.' }), stderr: '' }).kind, 'base-moved', 'the message in the body on stdout');
+same(mergeGateMod.classifyMerge({ code: 1, stdout: '', stderr: 'gh: Head branch was modified. Review and try the merge again. (HTTP 409)' }).kind, 'head-moved', 'a moved head');
+same(mergeGateMod.classifyMerge({ code: 1, stdout: '', stderr: 'gh: Pull Request is not mergeable (HTTP 405)' }).kind, 'failed', 'any other refusal');
+same(mergeGateMod.classifyMerge({ code: null, stdout: '', stderr: '' }).kind, 'failed', 'a call that could not run');
+same(mergeGateMod.classifyMerge({ code: 0, stdout: 'not json', stderr: '' }).kind, 'failed', 'a 200 that is not a merge answer');
 resetGh();
 
 // forged statuses: a merge-gate/* status on the head that the gate did not post is logged as foreign; the gate's own are not
@@ -1622,14 +1780,27 @@ setTimeout(() => setGh({ pr: { statusCheckRollup: [{ status: 'COMPLETED', conclu
 const t0 = Date.now();
 same((await gate()).outcome, 'merged', 'merged once the pending check finished');
 if (Date.now() - t0 < 100) fail('the gate did not wait for the pending check');
-// an empty list is not "no checks" right after a push: it counts as pending for the settle window, then the gate goes on
+// an empty list is not "no checks" right after a push: it counts as pending for the settle window; still empty after it, the gate fails closed and merges nothing
 resetGh();
+setGh({ pr: { statusCheckRollup: [] } });
 process.env.MERGE_GATE_SETTLE_MS = '300';
 const t1 = Date.now();
-same((await gate()).outcome, 'merged', 'an empty check list passes after the settle window');
-if (Date.now() - t1 < 250) fail(`an empty check list passed at once (${Date.now() - t1}ms): CI may not have registered yet`);
+same((await gate()).outcome, 'blocked: no-checks', 'an empty check list blocks after the settle window');
+if (Date.now() - t1 < 250) fail(`an empty check list was judged at once (${Date.now() - t1}ms): CI may not have registered yet`);
+same(mergeList(), [], 'a PR with no checks is never merged');
+same(ghPosts('status').slice(-1).map((x) => [x.state, x.description.startsWith('no-checks')]), [['failure', true]], 'the block posts a failure status that names no-checks');
+// only the gate's own status on the head is the same as no check at all
+resetGh();
+setGh({ pr: { statusCheckRollup: [{ context: 'merge-gate/passed', state: 'SUCCESS' }] } });
+same((await gate()).outcome, 'blocked: no-checks', 'the gate\'s own status is not a check');
+// a rollup gh did not give as a list is a failed read, not a pass
+resetGh();
+setGh({ pr: { statusCheckRollup: null } });
+same((await gate()).outcome, 'blocked: check list unreadable 3 times', 'an unreadable check list blocks');
+same(mergeList(), [], 'an unreadable check list is never merged');
 // checks that show up during the settle window are judged: here one fails
 resetGh();
+setGh({ pr: { statusCheckRollup: [] } });
 setTimeout(() => setGh({ pr: { statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'FAILURE', name: 'ci' }] } }), 100);
 same((await gate()).outcome, 'blocked: 1 failing/pending check(s)', 'a check that appeared in the settle window and failed');
 process.env.MERGE_GATE_SETTLE_MS = '0';
@@ -1656,18 +1827,18 @@ CHANGE_COMMON = r"""
 const repo = newRepo();
 const gitIn = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
 const names = (calls) => calls.map((c) => c.name);
-// Scripted replies by agent name: an exact name, or a prefix ending in `*`; a function gets (name, opts). Anything else answers as a passing reviewer.
+// Scripted replies by agent name: an exact name, or a prefix ending in `*`; a function gets (name, opts, ctx); ctx.worktreePath is the folder the agent works in. Anything else answers as a passing reviewer.
 function scripted(map) {
-  script.reply = (name, opts) => {
+  script.reply = (name, opts, ctx) => {
     for (const [k, v] of Object.entries(map)) {
-      if (name === k || (k.endsWith('*') && name.startsWith(k.slice(0, -1)))) return typeof v === 'function' ? v(name, opts) : v;
+      if (name === k || (k.endsWith('*') && name.startsWith(k.slice(0, -1)))) return typeof v === 'function' ? v(name, opts, ctx) : v;
     }
     return passReply(name);
   };
 }
 // What a builder does in the worktree it was given: write a file, and commit it unless told to leave it.
-const writes = (file, text = 'x\n', commit = true) => (name, opts) => {
-  const dir = opts.workspace.worktreePath;
+const writes = (file, text = 'x\n', commit = true) => (name, opts, ctx) => {
+  const dir = ctx.worktreePath;
   fs.writeFileSync(path.join(dir, file), text);
   if (commit) { gitIn(dir, 'add', '-A'); gitIn(dir, 'commit', '-m', `write ${file}`); }
   return `built ${file}`;
@@ -1701,7 +1872,7 @@ if (!brief.includes('PLAN-V2-REVISED') || brief.includes('PLAN-V1')) fail('the b
 if (!r.calls.find((c) => c.name === 'revise-plan-r1').opts.brief.includes(INTENT_TEXT)) fail('the revise brief lacks the Owner Intent');
 same(asks.length, 0, 'no question when the revise fixes it');
 const art = fs.readFileSync(artifactOf(p.name), 'utf8');
-for (const want of ['PLAN-V2-REVISED', 'needs revision', 'NEEDS REVISION', 'F'.repeat(2400), 'round 1', INTENT_TEXT === '' ? '' : sha256(INTENT_TEXT).slice(0, 12)]) if (!art.includes(want)) fail(`the artifact lacks ${want.slice(0, 40)}`);
+for (const want of ['PLAN-V2-REVISED', 'FAIL', 'the plan misses X', 'F'.repeat(2400), 'round 1', INTENT_TEXT === '' ? '' : sha256(INTENT_TEXT).slice(0, 12)]) if (!art.includes(want)) fail(`the artifact lacks ${want.slice(0, 40)}`);
 if (!logRows().some((x) => x.run === p.name && x.stage === 'intent-gate' && x.outcome === 'passed-after-revise')) fail('the gate outcome is not logged');
 
 // still failing after the revise: the owner is asked, naming the artifact; stop ends the run before a worktree exists
@@ -1778,7 +1949,7 @@ scripted({ 'intent-check-opus*': 'looks great to me, ship it', 'intent-check-neo
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
 same(r.result.outcome, 'intent-failed', 'no verdict, and a buried verdict');
-if (!asks[0].opts.title.includes('opus: no VERDICT line') || !asks[0].opts.title.includes('neon: did not pass')) fail(`blockers named wrongly: ${asks[0].opts.title}`);
+if (!asks[0].opts.title.includes('opus: reviewer failed') || !asks[0].opts.title.includes('neon: did not pass')) fail(`blockers named wrongly: ${asks[0].opts.title}`);
 
 // a run with no owner intent is still gated by its reviewers (no agent-check step, no check-in)
 reset();
@@ -1834,6 +2005,7 @@ let p = base();
 let r = await done(p);
 same(r.result.outcome, 'completed', 'a vouched intent file');
 for (const c of r.calls) if (!c.opts.brief.includes('VOUCHED-INTENT-TEXT')) fail(`${c.name} did not get the file's text as the owner intent`);
+for (const c of r.calls.filter((x) => /^(intent-check-|checkin-|diff-review-)/.test(x.name))) if (!c.opts.brief.includes(`Owner Intent (immutable, vouched at sign-off, sha256 ${sha256(TEXT)})`)) fail(`${c.name} does not carry the vouched label and digest`);
 same(vouchCalls().slice(before), [`verify ${intentFile}`, `verify ${intentFile}`, `verify ${intentFile}`], 'vouch verify ran at the start, after approval and before the record');
 let rec = recordOf(r.result);
 same([rec.intentFile, rec.intentSha], [intentFile, sha256(TEXT)], 'the record holds the file and its digest');
@@ -1940,7 +2112,7 @@ for (const rv of seatModels.reviewers) {
   const c = r.calls.find((x) => x.name === `checkin-c1-${rv.name}`);
   same(c.opts.model, modelOf(rv), `${rv.name} check-in runs on its reviewer model`);
   if (c.opts.thread || c.opts.brief.includes('Seat: Builder')) fail('the check-in must be a fresh reader, not the builder');
-  for (const want of [INTENT_TEXT, 'PROOF-SENTINEL', 'a.txt', 'Audit like this', 'every explicit ask', 'every implicit ask', 'VERDICT: PASS or VERDICT: GAPS']) if (!c.opts.brief.includes(want)) fail(`the ${rv.name} check-in brief lacks "${want}"`);
+  for (const want of [INTENT_TEXT, 'PROOF-SENTINEL', 'a.txt', 'Audit like this', 'every explicit ask', 'every implicit ask', 'structured result', 'verdict` (pass or gaps)']) if (!c.opts.brief.includes(want)) fail(`the ${rv.name} check-in brief lacks "${want}"`);
   if (/[$\/]auditing-obligations/.test(c.opts.brief) || /(^|\s)[$]\w/.test(c.opts.brief)) fail(`the ${rv.name} check-in brief carries a skill trigger`);
 }
 let rec = recordOf(r.result);
@@ -1951,6 +2123,14 @@ same([rec.checkin.state, rec.checkin.head, rec.fixRounds], ['passed', rec.head, 
 same(rec.reviews.map((x) => [x.name, x.verdict]), [['opus', 'pass'], ['neon', 'pass']], 'reviews in the record');
 same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate accepts the record');
 if (!logRows().some((x) => x.run === p.name && x.stage === 'checkin' && x.outcome === 'passed')) fail('the check-in is not logged');
+
+// a check-in that says PASS with no rows has checked nothing: it is a gap, the builder is sent to fix, and the next check-in (with rows) passes
+reset();
+scripted({ implement: writes('a.txt'), 'checkin-c1-opus': 'VERDICT: PASS', 'fix-gaps-f1': writes('z.txt') });
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a rowless check-in pass is repaired, then passes');
+if (!names(r.calls).includes('fix-gaps-f1')) fail('a check-in PASS with no rows was taken as a pass');
 
 // gaps then a fix, then a failed review and a second fix: the P0 case. Names never collide (the journal rejects a repeat) and the check-in runs again on every new head.
 // The first round of a loop fixes without asking anyone and without the churn judge.
@@ -1974,12 +2154,12 @@ rec = recordOf(r.result);
 same([rec.fixRounds, rec.checkin.state, rec.checkin.head === rec.head], [2, 'passed', true], 'the record after two fix rounds');
 for (const c of r.calls.filter((x) => x.name.startsWith('fix-'))) {
   same(c.opts.model, modelOf(seatModels.builder), `${c.name} is a builder`);
-  same(c.opts.workspace.worktreePath, r.result.worktreePath, `${c.name} works in the run's worktree`);
+  same([c.opts.workspace.type, c.opts.workspace.worktreePath], ['existing_worktree', r.result.worktreePath], `${c.name} works in the run's worktree`);
 }
 if (!r.calls.find((c) => c.name === 'fix-gaps-f1').opts.brief.includes('dropped | a.ts:1')) fail('the fix brief lacks the gap rows');
 
 // the old cap of two fix rounds is gone: while the judge says progress the review loop goes on; the first non-progress verdict asks the owner, and an abort ends it
-const fixWrites = (name, opts) => writes(`${name}.txt`)(name, opts);
+const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
 reset();
 scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL\nstill wrong', 'fix-review-*': fixWrites });
 script.answer = (n) => (n.startsWith('repair-stop') ? 'abort' : 'approve');
@@ -2118,6 +2298,21 @@ let p = { ...changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT }), b
 let r = await done(p);
 same(r.result.outcome, 'completed', 'a payload with a bar still decodes');
 same(barOf(r.calls), ['Bar: cartwmic/dotfiles = shared'], 'the briefs carry the repo slug and the bar from the data');
+// read-only where it can be: scouts and every reviewer are plan-mode; builders and fixers are not
+const modeOf = (c) => c.opts.interactionMode || 'none';
+for (const c of r.calls) {
+  const readOnly = /^(explore-and-intent|revise-plan-|intent-check-|checkin-|diff-review-|closeout-review-)/.test(c.name);
+  const writes = /^(implement|prepare-run-branch|fix-)/.test(c.name);
+  if (readOnly && modeOf(c) !== 'plan') fail(`${c.name} must be plan-mode, got ${modeOf(c)}`);
+  if (writes && modeOf(c) !== 'none') fail(`${c.name} must not be plan-mode, got ${modeOf(c)}`);
+}
+if (!r.calls.some((c) => c.name.startsWith('diff-review-') && modeOf(c) === 'plan')) fail('no plan-mode diff review was seen');
+// the four review artifacts each open with the bar, the principles file and the one Owner Intent
+for (const prefix of ['intent-check-', 'checkin-', 'diff-review-']) {
+  const seen = r.calls.filter((c) => c.name.startsWith(prefix));
+  if (!seen.length) fail(`no ${prefix} call`);
+  for (const c of seen) for (const want of ['design-principles.md', 'Bar: cartwmic/dotfiles = shared', `Owner Intent (owner-supplied, not vouched)\n${INTENT_TEXT}`]) if (!String(c.opts.brief).includes(want)) fail(`${c.name} brief lacks ${want}`);
+}
 same(asks.map((a) => a.name), ['approve-intent'], 'a shared repo needs the owner to approve the intent');
 if (!logRows().some((x) => x.run === p.name && x.stage === 'resolve-bar' && x.outcome === 'bar-resolved' && x.repo === 'cartwmic/dotfiles' && x.bar === 'shared')) fail('the resolved bar is not logged');
 if (!logRows().some((x) => x.run === p.name && x.stage === 'resolve-bar' && x.outcome === 'bar-payload-differs')) fail('a payload bar that differs from the data is not logged');
@@ -3478,7 +3673,8 @@ for (const mode of ['fail', 'lowered', 'answer']) {
   same(r.result.outcome, 'vouch-failed', `a closeout whose vouch is ${mode}`);
   if (calls().some((c) => c.includes('--sign-off'))) fail(`${mode}: an unvouched closeout reached the publisher`);
   if (fs.existsSync(recordFileFor(p.name))) fail(`${mode}: a record was written`);
-  same(rowOf(p.name, 'closeout-publish').outcome, 'vouch-failed', `${mode}: logged`);
+  same(rowOf(p.name, 'closeout-review').outcome, 'vouch-failed', `${mode}: logged`);
+  same(r.calls.filter((c) => c.name.startsWith('closeout-review')).length, 0, `${mode}: an unvouched closeout is refused before any reviewer is spent`);
 }
 process.env.CHANGE_VOUCH_BIN = vouchBinFake;
 // a failed closeout publish ends the run, with no draft fallback and no record
@@ -3519,6 +3715,39 @@ p = changePayload(repo, { ownerIntent: INTENT_TEXT, closeoutFile: 'rel-closeout.
 r = await done(p);
 same(r.result.outcome, 'completed', 'a relative closeout path');
 if (!vouchCalls().includes(`verify ${path.join(repo, 'rel-closeout.md')}`)) fail(`vouch saw a path not resolved against the repo: ${vouchCalls()}`);
+// the closeout review: every reviewer reads the vouched closeout against the principles, the Owner Intent and the Bar; a fail goes to the owner and never to a builder
+process.env.CHANGE_SHARTIFACT_BIN = pubSignOff();
+const closeoutReviewRun = async (answer, neonReply) => {
+  reset(); fs.rmSync(callsFile, { force: true }); fs.writeFileSync(csCallsFile, '');
+  script.reply = (name) => (name === 'closeout-review-neon' ? neonReply : passReply(name));
+  script.answer = (n) => (n === 'closeout-review-failed' ? answer : 'approve');
+  const q = changePayload(repo, { ownerIntent: INTENT_TEXT, closeoutFile: closeout });
+  return { q, res: await done(q) };
+};
+let cro = await closeoutReviewRun('continue', 'VERDICT: PASS');
+same(cro.res.result.outcome, 'completed', 'a closeout both reviewers pass');
+same(cro.res.calls.filter((c) => c.name.startsWith('closeout-review')).map((c) => [c.name, c.opts.interactionMode]), [['closeout-review-opus', 'plan'], ['closeout-review-neon', 'plan']], 'every reviewer reads the closeout, read-only');
+for (const c of cro.res.calls.filter((x) => x.name.startsWith('closeout-review'))) for (const want of ['design-principles.md', INTENT_TEXT, 'Bar: cartwmic/scratch = personal', '# Closeout']) if (!c.opts.brief.includes(want)) fail(`${c.name} brief lacks ${want}`);
+same(asks.map((a) => a.name), [], 'no question when the closeout passes');
+if (!logRows().some((x) => x.run === cro.q.name && x.stage === 'closeout-review' && x.outcome === 'passed' && typeof x.duration_ms === 'number')) fail('the closeout-review stage logs its duration_ms');
+// a reviewer that fails it: the owner is asked, and an abort ends the run before anything is published; no builder is ever called for a closeout
+cro = await closeoutReviewRun('abort', 'VERDICT: FAIL\nthe closeout says more than the diff did');
+same(cro.res.result.outcome, 'closeout-failed', 'a failed closeout review and the owner aborts');
+same(asks.map((a) => a.name), ['closeout-review-failed'], 'the owner is asked once');
+if (cro.res.calls.some((c) => /^(fix-|implement)/.test(c.name) && c.name !== 'implement')) fail('a closeout failure started a builder');
+if (calls().some((c) => c.includes('--sign-off'))) fail('a closeout that failed review was published');
+if (fs.existsSync(recordFileFor(cro.q.name))) fail('a record was written after an aborted closeout review');
+// a reviewer with no usable reply is a failed review too
+cro = await closeoutReviewRun('abort', 'looks fine to me');
+same(cro.res.result.outcome, 'closeout-failed', 'a closeout reviewer that gives no structured reply');
+if (!logRows().some((x) => x.run === cro.q.name && x.stage === 'reviewer-failed' && x.agent === 'closeout-review-neon')) fail('a reviewer that failed to reply is logged reviewer-failed');
+// the owner continues with a reason: published, the reason is in the log and the record
+cro = await closeoutReviewRun('continue', 'VERDICT: FAIL\nminor wording');
+same(cro.res.result.outcome, 'completed', 'the owner continues past a failed closeout review');
+if (!calls().some((c) => c.includes('--sign-off'))) fail('the closeout was not published after the owner continued');
+const ovRow = logRows().find((x) => x.run === cro.q.name && x.stage === 'closeout-review' && x.outcome === 'override');
+if (!ovRow || ovRow.reason !== 'a stated reason') fail(`the override row: ${JSON.stringify(ovRow)}`);
+same(recordOf(cro.res.result).closeoutOverride.reason, 'a stated reason', 'the change record holds the closeout override');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -3617,12 +3846,10 @@ if (ticks < 6) fail(`the event loop ran only ${ticks} ticks while plane-item ran
 }
 
 // merge-gate: the stand-in gh reads the PR as open and mergeable; the stand-in records merges and how many plane calls had happened when each ran
-const merges = [];
-T3.pullRequests.act = (_ref, action) => mkYieldable(() => { if (!inStep) throw new Error('pullRequests.act called outside step()'); merges.push([action, planeCalls().length]); return { ok: true }; });
 const PR = 'https://github.com/cartwmic/scratch/pull/9';
 const SPR = 'https://github.com/cartwmic/dotfiles/pull/9';
 const doneRows = () => logRows().filter((r) => r.workflow === 'merge-gate' && r.prUrl === PR && r.action === 'plane-done');
-const gate = async (extra) => { merges.length = 0; asks.length = 0; const { bar, ...ex } = extra || {}; return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? SPR : PR, changeRecord: writeRecord(), ...ex })).result; };
+const gate = async (extra) => { clearMerges(); asks.length = 0; const { bar, ...ex } = extra || {}; return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? SPR : PR, changeRecord: writeRecord(), ...ex })).result; };
 const DONE = 'transition|WORK-12|--state|Done';
 
 // no planeItem in the payload: the change record's key finishes the merge
@@ -3634,7 +3861,7 @@ same(planeCalls().slice(n), [DONE], 'the record\'s key moved to Done');
 n = planeCalls().length;
 same(await gate({ planeItem: ITEM }), { merged: true, outcome: 'merged', prUrl: PR }, 'merge with a planeItem');
 same(planeCalls().slice(n), [DONE], 'the item moved to Done');
-same(merges, [['merge', n]], 'the merge ran first: no plane call had happened when it did');
+same(ghPosts('merge').map((x) => ['merge', x.planeCalls]), [['merge', n]], 'the merge ran first: no plane call had happened when it did');
 same(doneRows().slice(1).map((r) => r.outcome), ['moved'], 'the move is logged');
 
 // Plane down after the merge: it is retried once, then the merge result says so (merged-plane-failed): never silent, never un-merged
@@ -3648,7 +3875,7 @@ for (const [what, apply, undo, calls] of [
   const out = await gate({ planeItem: ITEM });
   undo();
   same(out, { merged: true, outcome: 'merged-plane-failed', prUrl: PR }, `${what} is reported, not hidden`);
-  same(merges.length, 1, `${what}: the merge still happened once`);
+  same(mergeList().length, 1, `${what}: the merge still happened once`);
   same(doneRows().slice(rowsBefore).map((r) => r.outcome), ['retrying', 'failed'], `${what} is retried once and logged`);
   same(planeCalls().length - callsBefore, calls, `${what}: calls made`);
 }
@@ -3667,10 +3894,10 @@ setPlaneMode('ok');
 n = planeCalls().length;
 setGh({ pr: { statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'FAILURE', name: 'ci' }] } });
 same((await gate({ planeItem: ITEM })).merged, false, 'failing checks');
-setGh({ pr: { statusCheckRollup: [] } });
+setGh({ pr: { statusCheckRollup: [CLEAN_CI] } });
 script.answer = () => 'hold';
 same((await gate({ planeItem: ITEM, bar: 'shared' })).outcome, 'held:hold', 'the owner held the merge');
-same(merges, [], 'nothing was merged');
+same(mergeList(), [], 'nothing was merged');
 same(planeCalls().length, n, 'plane-item was not called when nothing merged');
 console.log(JSON.stringify({ ok: true }));
 });
@@ -3743,6 +3970,24 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_change_builds_slices_in_their_own_worktrees_merges_them_and_fails_closed_on_a_conflict(self):
         run_harness("slices", SLICES)
 
+    def test_change_reads_the_owner_intent_once_and_leaves_worktrees_to_t3(self):
+        source = workflow_source("change.ts")
+        # the Owner Intent is one const, assigned once, and never written again
+        self.assertEqual(len(re.findall(r"\bownerIntentText(: string)?\s*=[^=>]", source)), 1)
+        self.assertNotRegex(source, r"\bownerIntentText\s*(\+=|\.concat)")
+        self.assertRegex(source, r"const ownerIntentText: string = lock \? lock\.text\.trim\(\) : inlineIntent")
+        # no prose verdict parser, and no worktree made or removed by this file
+        self.assertNotIn("parseVerdict", source)
+        self.assertNotIn("parseCheckin", source)
+        code = "\n".join(line for line in source.splitlines() if not line.strip().startswith("//"))
+        self.assertNotRegex(code, r"worktree[\"', ]+(add|remove|prune)\b")
+        # a reply is read through a schema
+        self.assertIn("returns: ReviewReturns", source)
+        self.assertIn("returns: CheckinReturns", source)
+        self.assertRegex(source, r"workspace: \{ type: \"worktree\"")
+        # a requirement row is `requirement`, never the banned bare word
+        self.assertRegex(source, r"requirement: Schema\.String")
+
     def test_change_has_no_model_id_and_runs_reviewers_together_with_a_way_back(self):
         source = workflow_source("change.ts")
         self.assertIn('Effect.all(effects, { concurrency: "unbounded" })', source)
@@ -3752,9 +3997,6 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_agent_check_intent_is_wired_into_change_and_merge_gate_without_blocking_the_event_loop(self):
         run_harness("intent", INTENT, extra=(str(AGENT_CHECK_DIR),))
-
-    def test_verdict_parser_reads_only_labelled_verdicts_and_the_checkin_rows(self):
-        run_harness("verdicts", VERDICTS, extra=(str(AGENT_CHECK_DIR),))
 
     def test_merge_gate_blocks_without_a_good_change_record_vouched_intent_and_read_comments(self):
         run_harness("gate-record", GATE_RECORD)
@@ -3772,7 +4014,12 @@ class T3WorkflowsTests(unittest.TestCase):
         source = workflow_source("merge-gate.ts")
         self.assertNotIn("execFileSync", source)
         self.assertNotIn("pullRequests.wait(", source)
+        # the merge is one head-pinned `gh api PUT` whose answer is read by its text; the T3 `act` call cannot be told to retry "Base branch was modified"
+        self.assertNotIn("pullRequests.act", source)
+        self.assertIn('"PUT"', source)
+        self.assertIn("`sha=${head}`", source)
         header = source[: source.index("import * as fs")]
+        self.assertIn("status_write_rule", header)
         self.assertIn("TRUST BOUNDARY", header)
         self.assertIn("foreign-status", header)
         # one status context only: a second context (merge-gate/failed) could never be cleared once posted
@@ -3917,22 +4164,11 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertTrue(plane_sync_gate.is_enabled(text, "OMARCHY"))
         self.assertFalse(plane_sync_gate.is_enabled(text, "agent-host"))
 
-    def test_parse_verdict_checkin_and_intent_refusal_edge_cases(self):
+    def test_intent_refusal_edge_cases(self):
         script = r"""
 runScenario(async () => {
-const { isIntentRefusal, parseCheckin, parseVerdict } = await import('file://' + path.resolve(wfDir, '../..', 'dot_local/share/agent-harness/agent_check/intent-check.ts'));
+const { isIntentRefusal } = await import('file://' + path.resolve(wfDir, '../..', 'dot_local/share/agent-harness/agent_check/intent-check.ts'));
 const assertEq = (a, b, msg) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${msg}: got ${JSON.stringify(a)}, want ${JSON.stringify(b)}`); };
-
-// parseVerdict ignores fenced code blocks and mid-sentence inline code spans, while accepting standalone backtick lines
-assertEq(parseVerdict('VERDICT: PASS\n\nVerified `change.ts` handles `VERDICT: FAIL` and `VERDICT: NEEDS REVISION` correctly.'), 'pass', 'inline code quote does not flip PASS');
-assertEq(parseVerdict('VERDICT: PASS\n```ts\n// VERDICT: FAIL\n```'), 'pass', 'fenced code block does not flip PASS');
-assertEq(parseVerdict('`VERDICT: PASS`'), 'pass', 'standalone backtick verdict line');
-assertEq(parseVerdict('VERDICT: PASS\nVERDICT: FAIL'), 'fail', 'conflicting prose verdicts still fail');
-
-// parseCheckin reads only column 2 (status cell) and rejects header-only tables
-assertEq(parseCheckin('VERDICT: PASS\nMove Plane item to Done on merge | explicit | dropped | (missing)'), { pass: false, rows: 1, gaps: 1 }, 'Done in col 1 does not mask dropped in col 3');
-assertEq(parseCheckin('VERDICT: PASS\nAdd dropped-asks check-in | explicit | done | dot_t3/workflows/change.ts:960'), { pass: true, rows: 1, gaps: 0 }, 'dropped in col 1 does not false-fail done in col 3');
-assertEq(parseCheckin('VERDICT: PASS\n| ASK | explicit/implicit | done/dropped/half-wired/deviated | file:line |\n| --- | --- | --- | --- |'), { pass: false, rows: 0, gaps: 0 }, 'header-only table fails');
 
 // isIntentRefusal catches both blocked and once-mode let-through
 assertEq(isIntentRefusal({ outcome: 'blocked', detail: 'dropped' }), true, 'blocked is refusal');

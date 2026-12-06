@@ -45,7 +45,7 @@ class AntigravityGuard(unittest.TestCase):
         hooks = cls.home / ".local/share/agent-harness/hooks"
         hooks.mkdir(parents=True)
         shutil.copy(GUARD, hooks / "antigravity_guard.py")
-        for name in ("refuse_pattern_kill.py", "bash_rules.py"):
+        for name in ("refuse_pattern_kill.py", "bash_rules.py", "gh_surface.py"):
             shutil.copy(hooks_render.hooks_dir() / name, hooks / name)
         entry = json.loads(render_hooks())[NAME]
         cls.entry = entry

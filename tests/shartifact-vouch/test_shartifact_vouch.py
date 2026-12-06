@@ -418,6 +418,53 @@ class Publisher(Base):
         self.assertEqual(self.run_publish("--check", "bad id!").returncode, 3)
 
 
+class StateCommand(Base):
+    """`shartifact_vouch.py state`: the public command the `unvouched-artifact` Stop rule runs instead of importing this module (design principles §7). One word on stdout, exit 0."""
+
+    def state(self, *args, **env):
+        done = subprocess.run([sys.executable, "-I", str(HOOKS / "shartifact_vouch.py"), "state", *args], capture_output=True, text=True, timeout=60, env=self.env(**env))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def test_a_file_is_passed_unvouched_or_missing(self):
+        other = self.dir / "other.md"
+        other.write_text("never vouched\n")
+        self.assertEqual(self.state("--path", str(self.doc)), "passed")
+        self.assertEqual(self.state("--path", str(other)), "unvouched")
+        self.assertEqual(self.state("--path", str(self.dir / "nope.md")), "unvouched", "a hand-off that names a file that does not exist is not a vouched one")
+
+    def test_an_artifact_is_passed_draft_or_unvouched(self):
+        draft = self.server.add("[DRAFT] Plan", "x")
+        vouched = self.server.add("Phase 4 Closeout", self.marked())
+        no_marker = self.server.add("Phase 4 Closeout", "no marker")
+        file_kind = self.server.add("Phase 4 Closeout", self.marked(), kind="file")
+        self.assertEqual([self.state("--artifact", a) for a in (draft, vouched, no_marker, file_kind)], ["draft", "passed", "unvouched", "unvouched"])
+
+    def test_a_missing_vouch_binary_or_a_failed_fetch_is_unreadable_not_unvouched(self):
+        vouched = self.server.add("Phase 4 Closeout", self.marked())
+        gone = {"SHARTIFACT_VOUCH_BIN": str(self.dir / "no-such-vouch")}
+        self.assertEqual(self.state("--path", str(self.doc), **gone), "unreadable")
+        self.assertEqual(self.state("--artifact", vouched, **gone), "unreadable", "artifact_state would call this unvouched; the Stop rule needs it to fail open")
+        self.assertEqual(self.state("--artifact", "nope"), "unreadable")
+        self.assertEqual(self.state("--artifact", "bad id!"), "unreadable")
+
+    def test_the_fetch_and_the_check_share_one_budget(self):
+        vouched = self.server.add("Phase 4 Closeout", self.marked())
+        self.assertEqual(self.state("--artifact", vouched, "--budget", "5"), "passed")
+        self.assertEqual(self.state("--artifact", vouched, "--budget", "0.05"), "unreadable", "the fetch used the whole budget, so the check never ran")
+
+    def test_a_slow_vouch_is_killed_by_the_budget(self):
+        slow = self.dir / "slowvouch"
+        slow.write_text("#!/bin/sh\nsleep 30\n")
+        slow.chmod(0o755)
+        self.assertEqual(self.state("--path", str(self.doc), "--budget", "1", SHARTIFACT_VOUCH_BIN=str(slow)), "unreadable")
+
+    def test_the_command_needs_exactly_one_target(self):
+        for args in ((), ("--path", "a", "--artifact", "b")):
+            done = subprocess.run([sys.executable, "-I", str(HOOKS / "shartifact_vouch.py"), "state", *args], capture_output=True, text=True, timeout=60, env=self.env())
+            self.assertEqual(done.returncode, 2, args)
+
+
 class Rule(unittest.TestCase):
     """The pure parts of hooks/shartifact_vouch.py."""
 
