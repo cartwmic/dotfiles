@@ -452,16 +452,24 @@ def instrument(text, out):
     return "".join(lines), at, tracer.count("\n")
 
 
+def type_checking(test):
+    """Whether an `if` test is `TYPE_CHECKING` or `typing.TYPE_CHECKING`: its body is for type checkers and never runs."""
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING")
+
+
 def judged_lines(text, added):
     """{first line: (first, last)} of the leaf statements of `text` that start on a line in `added` (a set of line numbers)."""
     out = {}
     tree = ast.parse(text)
     on_error_path = {id(inner) for handler in ast.walk(tree) if isinstance(handler, ast.ExceptHandler) for inner in ast.walk(handler)}
+    on_error_path |= {id(inner) for guard in ast.walk(tree) if isinstance(guard, ast.If) and type_checking(guard.test) for stmt in guard.body for inner in ast.walk(stmt)}
     for node in ast.walk(tree):
         if not isinstance(node, ast.stmt) or isinstance(node, JUDGED_NOT) or node.lineno not in added:
             continue
         if isinstance(node, ast.Raise) or id(node) in on_error_path:
-            continue  # an error path: it runs when something fails, and tests rarely make it (measured: five of seven judged pull requests had one)
+            continue  # an error path: it runs when something fails, and tests rarely make it (measured: five of seven judged pull requests had one); and `if TYPE_CHECKING:` bodies, which never run
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            continue  # it runs first, above the tracer, so no line of it is ever recorded
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and (isinstance(node.value.value, str) or node.value.value is Ellipsis):
             continue
         out[node.lineno] = (node.lineno, node.end_lineno or node.lineno)
@@ -561,6 +569,10 @@ def reached_pass(head, merge_base, changed, new, found, strict):
                 except Hang as hang:
                     say("NOT CHECKED %s: %s ran longer than %d s" % (path, hang, TIMEOUT), "not_checked", path, "a test ran too long")
                     continue
+                except Exception as err:  # a script that cannot be copied or read: the pass is a note, so it never fails the job for one script
+                    why = "it could not be run under the recorder (%s: %s)" % (type(err).__name__, str(err)[:120])
+                    say("NOT CHECKED %s: %s" % (path, why), "not_checked", path, why)
+                    continue
                 if ran is None or failed or seen == 0:
                     why = failed if ran is None else "its tests fail in %s with the script recording its lines" % failed if failed else "no test ran a line of it (the full pass says whether a test depends on it)"
                     say("NOT CHECKED %s: %s" % (path, why), "not_checked", path, why)
@@ -579,7 +591,8 @@ def reached_pass(head, merge_base, changed, new, found, strict):
     code = 1 if STATS["fail"] else 0
     print("check-untested-hunks --reached: %d added statements judged, %d never run by a test of their script (%d scripts not checked)"
           % (COUNTED["judged"], COUNTED["unreached"], STATS["not_checked"]))
-    log_run("failed" if code else "ok", code, mode="reached", strict=strict, unreached=len(UNREACHED), unreached_paths=sorted(set(UNREACHED)))
+    log_run("failed" if code else "ok", code, mode="reached", strict=strict, judged=COUNTED["judged"], unreached_statements=COUNTED["unreached"], unreached=len(UNREACHED),
+            unreached_paths=sorted(set(UNREACHED)))
     return code
 
 

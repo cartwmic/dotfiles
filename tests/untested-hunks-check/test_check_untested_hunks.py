@@ -7,6 +7,8 @@ so it does not depend on how fast the machine is; the file runs in about half a 
     python3 -m unittest discover -s tests/untested-hunks-check
 """
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -813,6 +815,54 @@ class CheckUntestedHunks(unittest.TestCase):
         code, out = self.run_reached(base)
         self.assertEqual((code, "NOT CHECKED %s: a template" % GIZMO in out), (0, True), out)
 
+    def test_reached_an_added_future_import_is_not_judged(self):
+        text = "from __future__ import annotations\n\n\ndef find(env):\n    return 'ledger'\n"
+        tests = LOOKUP_HEADER + "    def test_default(self):\n        self.assertEqual(lookup.find({}), 'ledger')\n\n"
+        base = self.pr({LOOKUP: text, LOOKUP_TEST: tests}, first={LOOKUP: "def find(env):\n    return 'ledger'\n", LOOKUP_TEST: tests})
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 0, out)  # the import runs above the recorder, so no line of it is ever seen
+        self.assertNotIn("FAIL", out)
+
+    def test_reached_a_type_checking_body_is_not_judged(self):
+        text = "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    import os\n\n\ndef find(env):\n    return 'ledger'\n"
+        tests = LOOKUP_HEADER + "    def test_default(self):\n        self.assertEqual(lookup.find({}), 'ledger')\n\n"
+        base = self.pr({LOOKUP: text, LOOKUP_TEST: tests}, first={LOOKUP: "def find(env):\n    return 'ledger'\n", LOOKUP_TEST: tests})
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("FAIL", out)
+
+    def load_check(self):
+        """The check as a module, to change one function in this process: the test runs it with the repo as the working folder."""
+        import importlib.util
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        spec = importlib.util.spec_from_file_location("chk_in_process", str(SCRIPT))
+        chk = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(chk)
+        return chk
+
+    def test_reached_a_script_that_cannot_be_run_under_the_recorder_is_not_checked_not_failed(self):
+        base = self.lookup_pr(LOOKUP_TESTS)
+        chk = self.load_check()
+
+        def broken(*args):
+            raise OSError("no room for a copy")
+        chk.reach = broken
+        old = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, old)
+        self.addCleanup(os.environ.__setitem__, "XDG_STATE_HOME", os.environ.get("XDG_STATE_HOME", ""))
+        os.environ["XDG_STATE_HOME"] = str(self.state)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = chk.main(["check-untested-hunks.py", "--reached", base, "HEAD"])
+        self.assertEqual((code, "NOT CHECKED scripts/lookup.py: it could not be run under the recorder (OSError: no room for a copy)" in out.getvalue()), (0, True), out.getvalue())
+
+    def test_the_recorder_goes_below_a_last_line_with_no_newline(self):
+        chk = self.load_check()
+        for text in ('"""only a docstring"""', "from __future__ import annotations"):
+            made = chk.instrument(text, "/dev/null")[0]
+            compile(made, "made.py", "exec")  # one statement per line: the recorder's last line must end with a newline
+
     def test_reached_the_record_says_which_pass_wrote_it(self):
         base = self.lookup_pr(LOOKUP_TESTS)
         self.run_reached(base)
@@ -821,6 +871,7 @@ class CheckUntestedHunks(unittest.TestCase):
         self.run_reached(base, strict=False)
         note = self.log_lines()[1]
         self.assertEqual((note["mode"], note["outcome"], note["fail"], note["strict"], note["unreached"], note["unreached_paths"]), ("reached", "ok", 0, False, 1, [LOOKUP]))
+        self.assertEqual((note["judged"], note["unreached_statements"]), (2, 1))
         self.run_check(base)
         self.assertNotIn("mode", self.log_lines()[2])  # the full pass writes the record it always wrote
 
