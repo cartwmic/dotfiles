@@ -25,9 +25,6 @@ def stable(value):
     return value
 
 
-UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-
-
 def side_files(*roots):
     """Every file under `roots` (except the wrapper's own copy and the repositories) as {path: text}, a JSON-lines file with its clocks and ids removed."""
     found = {}
@@ -41,8 +38,6 @@ def side_files(*roots):
                     raw = json.dumps([stable(json.loads(line)) for line in raw.splitlines()], sort_keys=True)
                 elif name.endswith(".json"):
                     raw = json.dumps(stable(json.loads(raw)), sort_keys=True)
-                if name == "device-id" and os.path.basename(base) == "gh":      # a real gh on PATH (CI's /usr/bin/gh) writes its telemetry device id, a fresh UUID per home
-                    raw = UUID.sub("<uuid>", raw)
                 found[os.path.relpath(path, root) + "@" + os.path.basename(root)] = raw
     return found
 
@@ -64,7 +59,7 @@ class Parity(WrapperBase):
         ("a plain api read with the layers on", ["api", "repos/a/b/branches/main"], {}, "other", "layers"),
         ("an override with an ask", ["pr", "comment", "5", "--body", PLANTED], {"LEAK_GUARD_SKIP": "ask 3: test reason"}, "guarded", ""),
         ("an override with no ask", ["pr", "comment", "5", "--body", PLANTED], {"LEAK_GUARD_SKIP": "no ask"}, "guarded", ""),
-        ("no real gh on PATH", ["pr", "view", "5"], {"PATH": "__WBIN__:/usr/bin:/bin"}, "other", ""),
+        ("no real gh on PATH", ["pr", "view", "5"], {"PATH": "__WBIN__"}, "other", ""),
     )
 
     def run_both(self, args, env, cwd, stdin):
