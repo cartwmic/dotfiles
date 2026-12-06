@@ -17,7 +17,12 @@ from pathlib import Path
 os.environ.setdefault("AGENT_HARNESS_PROFILE", "axon-work-computer")  # these tests assert the work behaviour of the script, whatever profile this machine rendered
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import inproc  # noqa: E402
+import old_suite  # noqa: E402
+
 SCRIPT = REPO / "dot_local/bin/executable_ci-main-status"
+_THREADS_CONTRACT_RAN = False
 
 GH_FAKE = textwrap.dedent('''\
     #!/usr/bin/env python3
@@ -66,8 +71,14 @@ class Threads(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_threads(self, pages, *args):
+        global _THREADS_CONTRACT_RAN
         self.fixture.write_text(json.dumps({"pages": pages}))
-        r = subprocess.run([sys.executable, str(SCRIPT), "--threads", *(args or ("o/r", "5"))], capture_output=True, text=True, env=self.env, timeout=60)
+        cli_args = ("--threads", *(args or ("o/r", "5")))
+        if old_suite.OLD or not _THREADS_CONTRACT_RAN:
+            _THREADS_CONTRACT_RAN = True
+            r = subprocess.run([sys.executable, str(SCRIPT), *cli_args], capture_output=True, text=True, env=self.env, timeout=60)
+        else:
+            r = inproc.run_script(SCRIPT, *cli_args, env=self.env, isolated=False)
         return r.returncode, r.stdout + r.stderr
 
     def calls(self):

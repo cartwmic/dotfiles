@@ -16,8 +16,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import inproc  # noqa: E402
+import old_suite  # noqa: E402
+
 KEEPER = REPO / "dot_local/bin/executable_coordinatord-keeper"
 LINK_RENEW = REPO / "dot_local/bin/executable_t3-link-renew"
+_KEEPER_CONTRACT_RAN = False
 
 
 def free_port():
@@ -100,7 +105,11 @@ class KeeperTest(unittest.TestCase):
         return self.sup
 
     def keeper(self, *args):
-        return subprocess.run([sys.executable, str(KEEPER), *args], capture_output=True, text=True, env=self.env, timeout=60)
+        global _KEEPER_CONTRACT_RAN
+        if old_suite.OLD or not _KEEPER_CONTRACT_RAN:
+            _KEEPER_CONTRACT_RAN = True
+            return subprocess.run([sys.executable, str(KEEPER), *args], capture_output=True, text=True, env=self.env, timeout=60)
+        return inproc.run_script(KEEPER, *args, env=self.env, isolated=False)
 
     def renewed(self, *names, forced=True, action="renew", outcome="renewed", seconds_ago=60):
         rows = [{"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - seconds_ago)), "action": action, "link": n, "outcome": outcome, "forced": forced} for n in names]

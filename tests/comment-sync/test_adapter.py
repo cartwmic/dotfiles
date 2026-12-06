@@ -82,7 +82,7 @@ class CommentSyncGate(AdapterBase):
 
     def test_after_the_ack_the_merge_passes(self):
         self.run_adapter("cursor", cursor_shell(self.MERGE, self.work))
-        subprocess.run([str(self.bin), "ack", "--pr", PR], env=self.env(), check=True, capture_output=True)
+        self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
         self.assertEqual(self.run_adapter("cursor", cursor_shell(self.MERGE, self.work)).returncode, 1)
 
     def test_antigravity_run_command_is_denied_and_allowed_in_its_form(self):

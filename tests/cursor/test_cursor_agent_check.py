@@ -21,8 +21,13 @@ from pathlib import Path
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import inproc  # noqa: E402
+import old_suite  # noqa: E402
+
 RELAY = REPO / "dot_local/share/agent-harness/hooks/executable_cursor_agent_check.py"
 STORAGE_PKG = REPO / "dot_local/share/agent-harness"
+_RELAY_CONTRACT_RAN = False
 
 STUB = """#!/usr/bin/env python3
 import json, os, sys, time
@@ -78,9 +83,16 @@ class RelayTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def relay(self, event, payload=None, raw=None, **env):
+        global _RELAY_CONTRACT_RAN
         t0 = time.monotonic()
-        done = subprocess.run([sys.executable, "-I", str(RELAY), event], input=raw if raw is not None else json.dumps(payload), capture_output=True,
-                              text=True, timeout=60, env={**self.env, **env})
+        text_in = raw if raw is not None else json.dumps(payload)
+        run_env = {**self.env, **env}
+        if old_suite.OLD or not _RELAY_CONTRACT_RAN or threading.current_thread() is not threading.main_thread():
+            _RELAY_CONTRACT_RAN = True
+            done = subprocess.run([sys.executable, "-I", str(RELAY), event], input=text_in, capture_output=True,
+                                  text=True, timeout=60, env=run_env)
+        else:
+            done = inproc.run_script(RELAY, event, input=text_in, env=run_env)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.count("\n"), 1, "exactly one JSON line")
         return json.loads(done.stdout), time.monotonic() - t0

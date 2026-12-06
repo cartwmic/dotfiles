@@ -25,13 +25,29 @@ GATE = HOOKS / "comment_sync_gate.py"
 INJECT = HOOKS / "comment_sync_inject.py"
 COMMENT = {"id": 1, "user": {"login": "owner"}, "created_at": "2026-12-03T01:02:03Z", "body": SECRET}
 _HOOK_CONTRACT_RAN = False
+_INJECT_CONTRACT_RAN = False
 
 
 class HookBase(Base):
     def setUp(self):
         super().setUp()
         self.bin = self.dir / "comment-sync"  # the script has no executable bit in the source tree (chezmoi sets it): a wrapper stands in for the deployed one
-        self.bin.write_text('#!/bin/sh\nexec %s -I %s "$@"\n' % (sys.executable, SCRIPT))
+        if old_suite.OLD:
+            self.bin.write_text('#!/bin/sh\nexec %s -I %s "$@"\n' % (sys.executable, SCRIPT))
+        else:
+            # Python wrapper so inproc._children runs check/ack in-process while check-all (which calls os._exit) stays a real subprocess.
+            self.bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import runpy, subprocess, sys\n"
+                "SCRIPT = %r\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == 'check-all':\n"
+                "    r = subprocess.run([sys.executable, '-I', SCRIPT, *sys.argv[1:]], capture_output=True)\n"
+                "    sys.stdout.buffer.write(r.stdout)\n"
+                "    sys.stderr.buffer.write(r.stderr)\n"
+                "    raise SystemExit(r.returncode)\n"
+                "sys.argv = [SCRIPT, *sys.argv[1:]]\n"
+                "runpy.run_path(SCRIPT, run_name='__main__')\n" % str(SCRIPT)
+            )
         self.bin.chmod(0o755)
         self.guard_log = self.dir / "guard.jsonl"
         self.set_gh(issue=[COMMENT])
@@ -68,7 +84,7 @@ class Gate(HookBase):
 
     def test_after_the_comments_are_read_and_acked_the_merge_runs(self):
         self.assertEqual(self.gate("gh pr merge 7 -R octo/repo").returncode, 2)
-        subprocess.run([str(self.bin), "ack", "--pr", PR], env=self.env(), check=True, capture_output=True)
+        self.assertEqual(self.run_script("ack", "--pr", PR).returncode, 0)
         r = self.gate("gh pr merge 7 -R octo/repo")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([row["action"] for row in self.guard_rows()], ["deny", "allow"])
@@ -174,8 +190,13 @@ class Gate(HookBase):
 
 class Inject(HookBase):
     def inject(self, cwd=None, stdin=None, **env):
+        global _INJECT_CONTRACT_RAN
         payload = stdin if stdin is not None else json.dumps({"hook_event_name": "UserPromptSubmit", "cwd": str(cwd or self.work), "prompt": "go"})
-        return subprocess.run([sys.executable, "-I", str(INJECT)], input=payload, capture_output=True, text=True, timeout=60, env=self.hook_env(**env), cwd=self.work)
+        run_env = self.hook_env(**env)
+        if old_suite.OLD or not _INJECT_CONTRACT_RAN:
+            _INJECT_CONTRACT_RAN = True
+            return subprocess.run([sys.executable, "-I", str(INJECT)], input=payload, capture_output=True, text=True, timeout=60, env=run_env, cwd=self.work)
+        return inproc.run_script(INJECT, input=payload, env=run_env, cwd=self.work)
 
     def context(self, run):
         self.assertEqual(run.returncode, 0, run.stderr)

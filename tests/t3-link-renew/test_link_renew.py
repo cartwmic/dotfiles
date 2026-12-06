@@ -13,7 +13,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import inproc  # noqa: E402
+import old_suite  # noqa: E402
+
 SCRIPT = REPO / "dot_local/bin/executable_t3-link-renew"
+_RENEW_CONTRACT_RAN = False
 
 STUB = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -95,9 +100,13 @@ class Rig:
         return json.loads(self.state_file.read_text())
 
     def run(self, *args):
+        global _RENEW_CONTRACT_RAN
         env = {**os.environ, "STUB_STATE": str(self.state_file), "T3_LINK_RENEW_BIN": str(self.stub), "T3_LINK_RENEW_CONFIG": str(self.config),
                "T3_LINK_RENEW_LOG": str(self.log)}
-        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=env, timeout=60)
+        if old_suite.OLD or not _RENEW_CONTRACT_RAN:
+            _RENEW_CONTRACT_RAN = True
+            return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=env, timeout=60)
+        return inproc.run_script(SCRIPT, *args, env=env, isolated=False)
 
     def calls(self):
         return self.read_state()["calls"]

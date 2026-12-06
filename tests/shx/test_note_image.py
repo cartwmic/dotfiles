@@ -99,7 +99,7 @@ class Fixture(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.latest, self.comments, self.requests, self.matches = latest, comments, [], []
         self.spin = None  # n -> bool: whether the n-th request for the artifact's page (1-based) keeps its thread busy once loaded on its own, never painting again. The page spins the first time something asks it for an animation frame, which shx does only after it has recorded the step "waiting for fonts and two painted frames"; it asks for /spinning just before it starts to spin
-        threading.Thread(target=self.serve_forever, daemon=True).start()
+        threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     @property
     def base(self):

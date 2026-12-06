@@ -17,7 +17,12 @@ from pathlib import Path
 os.environ.setdefault("AGENT_HARNESS_PROFILE", "axon-work-computer")  # these tests assert the work behaviour of the script, whatever profile this machine rendered
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import inproc  # noqa: E402
+import old_suite  # noqa: E402
+
 SCRIPT = REPO / "dot_local/bin/executable_ci-main-status"
+_ANY_REPO_CONTRACT_RAN = False
 
 SHA = "a" * 40   # a default-branch tip
 HEAD = "b" * 40   # a PR head
@@ -150,8 +155,13 @@ class Fixture(unittest.TestCase):
         self.tmp.cleanup()
 
     def status(self, *args):
+        global _ANY_REPO_CONTRACT_RAN
         self.fixture_path.write_text(json.dumps({"repos": self.repos}))
-        r = subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=self.env, timeout=120)
+        if old_suite.OLD or not _ANY_REPO_CONTRACT_RAN:
+            _ANY_REPO_CONTRACT_RAN = True
+            r = subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=self.env, timeout=120)
+        else:
+            r = inproc.run_script(SCRIPT, *args, env=self.env, isolated=False)
         calls = self.log.read_text().splitlines() if self.log.exists() else []
         called = [c for c in calls if "/protection" in c]   # a classic /protection endpoint: never called
         self.assertEqual(called, [], "the gate called a classic /protection endpoint: " + ", ".join(called))

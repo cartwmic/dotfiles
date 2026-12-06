@@ -93,7 +93,7 @@ class SearchTest(unittest.TestCase):
         cls.server = HTTPServer(("127.0.0.1", 0), Handler)
         cls.server.requests = []
         cls.base = "http://127.0.0.1:%d" % cls.server.server_port
-        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     @classmethod
     def tearDownClass(cls):

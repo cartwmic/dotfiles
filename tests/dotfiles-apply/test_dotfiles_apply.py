@@ -16,9 +16,14 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402
+import old_suite  # noqa: E402
+
 SCRIPT = Path(os.environ.get("DOTFILES_APPLY_SCRIPT") or ROOT / "dot_local/bin/executable_dotfiles-apply")   # a red control runs these tests against another copy (the one before the curated route)
 UPDATE = ROOT / "dot_local/bin/executable_dotfiles-update"
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+_APPLY_CONTRACT_RAN = False
 
 GATE = """#!/bin/sh
 # Stub of `ci-main-status --tip dotfiles --contains SHA`: GATE_GREEN holds the one green main commit; GATE_REMOTE is the repository to ask git about.
@@ -54,6 +59,28 @@ exec "$CHEZMOI_REAL" "$@"
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("git"), "chezmoi and git needed")
 class DotfilesApply(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._seed = Path(tempfile.mkdtemp(prefix="dotfiles-apply-seed-"))
+        bare = cls._seed / "remote.git"
+        author = cls._seed / "author"
+        src = cls._seed / "src"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+        subprocess.run(["git", "clone", "-q", str(bare), str(author)], check=True, capture_output=True)
+        (author / "dot_a").write_text("one\n")
+        (author / "dot_b").write_text("one\n")
+        (author / "run_onchange_after_10_mark.sh").write_text("#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v1\n")
+        (author / "run_after_20_always.sh").write_text("#!/bin/sh\n: always\n")
+        subprocess.run(["git", "-C", str(author), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(author), *GIT[1:], "commit", "-qm", "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(author), "push", "-q", "origin", "HEAD:main"], check=True, capture_output=True)
+        cls._seed_base = subprocess.run(["git", "-C", str(author), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run(["git", "clone", "-q", str(bare), str(src)], check=True, capture_output=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._seed, ignore_errors=True)
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.home = self.tmp / "home"
@@ -72,14 +99,12 @@ class DotfilesApply(unittest.TestCase):
         self.install("ci-main-status", GATE)
         self.install("chezmoi", CHEZMOI_SHIM)
         self.install("dotfiles-update", '#!/bin/sh\nexec python3 "%s" "$@"\n' % UPDATE)  # git keeps dotfiles-update at mode 644: run it by its interpreter
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.bare)], check=True)
-        subprocess.run(["git", "clone", "-q", str(self.bare), str(self.author)], check=True, capture_output=True)
-        self.write("dot_a", "one\n")
-        self.write("dot_b", "one\n")
-        self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v1\n")
-        self.write("run_after_20_always.sh", "#!/bin/sh\n: always\n")
-        self.base = self.commit("init")
-        subprocess.run(["git", "clone", "-q", str(self.bare), str(self.src)], check=True, capture_output=True)
+        for name in ("remote.git", "author", "src"):
+            shutil.copytree(self._seed / name, self.tmp / name)
+        for repo in (self.author, self.src):
+            cfg = repo / ".git/config"
+            cfg.write_text(cfg.read_text().replace(str(self._seed), str(self.tmp)))
+        self.base = self._seed_base
         self.cfg = self.tmp / "chezmoi.yaml"
         self.config(profile="personal")
         self.env = dict(os.environ, HOME=str(self.home), PATH="%s:%s" % (self.bin, os.environ["PATH"]), CHEZMOI_REAL=shutil.which("chezmoi"),
@@ -122,7 +147,12 @@ class DotfilesApply(unittest.TestCase):
                               capture_output=True, text=True, env=self.env, timeout=120)
 
     def apply(self, *args, **env):
-        return subprocess.run([sys.executable, str(SCRIPT), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=dict(self.env, **env), timeout=180)
+        global _APPLY_CONTRACT_RAN
+        run_env = dict(self.env, **env)
+        if old_suite.OLD or not _APPLY_CONTRACT_RAN:
+            _APPLY_CONTRACT_RAN = True
+            return subprocess.run([sys.executable, str(SCRIPT), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=run_env, timeout=180)
+        return inproc.run_script(SCRIPT, *args, env=run_env, isolated=False)
 
     def read(self, name):
         return (self.home / name).read_text()

@@ -42,7 +42,7 @@ class FakeChrome:
         # TCPServer, not HTTPServer: HTTPServer.server_bind calls getfqdn(), which can stall for many seconds on CI runners.
         self.server = socketserver.TCPServer(("127.0.0.1", 0), H)
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     def close(self):
         self.server.shutdown()

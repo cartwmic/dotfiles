@@ -22,7 +22,7 @@ def hook_sees(binary, seat_file):
     """Run `claude -p` under seat_file with one more SessionStart hook; return what that hook wrote for $COORDINATOR_SEAT."""
     settings = json.loads(Path(seat_file).read_text())
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StandIn)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "seen"
