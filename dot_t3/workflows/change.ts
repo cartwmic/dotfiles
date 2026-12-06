@@ -1,5 +1,5 @@
 // Native T3 workflow: change lifecycle (M6, hardened in F1.0, seat models from seats/models.json in F1.2, locks added in Phase 3 slice 1a).
-// Order: Coordinator thread -> seat models -> the repo's bar -> vouch lock -> comment-sync -> explore -> intent gate (agent-check, every configured reviewer, a repair loop the churn judge governs, then the owner) -> readable intent artifact -> approval (shared) -> isolated worktree -> Plane -> implement
+// Order: Coordinator thread -> seat models -> the repo's bar -> vouch lock -> comment-sync -> Plane start (guard and claim) -> explore -> intent gate (agent-check, every configured reviewer, a repair loop the churn judge governs, then the owner) -> readable intent artifact -> approval (shared) -> isolated worktree -> implement
 //        -> loop { commit -> proof -> dropped-asks check-in by fresh readers -> verify -> dual diff review -> repair loop the churn judge governs } -> change record.
 // Models come from ~/.local/share/agent-harness/seats/models.json: no model id is written in this file. A missing or invalid file fails the run closed before any agent starts.
 // The bar comes from ~/.local/share/agent-harness/seats/bars.json by the repo's `origin` remote, never from the caller (a `bar` in the payload is ignored); an unknown repo ends the run `bar-unknown` before any agent starts.
@@ -10,7 +10,8 @@
 // Fail closed: `ownerIntentFile` must pass `vouch verify` at sign-off (a lowered pass is not one) before anything runs, again after the owner approves, and again before the record is written (`vouch-failed`, `intent-mismatch`);
 // `commentSync` targets (pr, shartifact) and every shartifact this run publishes must have no unread owner comment at the start and before the record (`comments-unread`, `comment-sync-failed`);
 // a payload that still carries `commentSync.planePage` ends the run (`bad-payload`): Plane Pages are retired, shartifacts is the only artifact surface;
-// a `planeItem` that cannot move to In Progress ends the run (`plane-failed`); `agent-check intent` refusing the plan ends it (`intent-blocked`); a reviewer that fails or gives no verdict on the plan gets revise rounds while the churn judge sees progress, then the owner is asked (`intent-failed`).
+// `planeItem` is required: a missing, Done or Cancelled item, one another run holds, or a Plane that cannot be read ends the run at the start (`plane-failed`, before any agent), and the item is claimed and moved to In Progress there
+// (workflow_clients/plane-lifecycle.ts; `planeReclaim: true` takes an item from a dead run); progress comments follow each stage, and a run that does not complete puts the item back to Todo with the reason; `agent-check intent` refusing the plan ends it (`intent-blocked`); a reviewer that fails or gives no verdict on the plan gets revise rounds while the churn judge sees progress, then the owner is asked (`intent-failed`).
 // The dropped-asks check-in runs after the build and before verify: fresh reviewers audit the diff against every ask in the owner intent; a gap is fixed at once the first time, then `agent-check churn` judges each round
 // against the one before (plan, gaps and review each keep their own rounds): progress goes on, churn or "cannot tell" stops and asks the owner (continue, sign-off with a reason for gaps, or abort); `checkin-failed` ends it.
 // There is no round cap: each loop has a wall-clock budget (CHANGE_REPAIR_BUDGET_MS, default 2 hours) so a judge that always says progress cannot run for ever. CHANGE_CHURN_BIN overrides the churn judge's binary.
@@ -18,6 +19,7 @@
 // Lock 3: when the caller names `closeoutFile`, it must pass `vouch verify` at sign-off after `vouch-recheck-final` (`vouch-failed`), is then published with `shartifact-publish --sign-off` (`shartifact-publish-failed` ends the
 // run: no draft fallback for a sign-off), watched with `comment-sync watch --shartifact`, and checked in `comment-sync-final`. The change record holds `closeoutFile`, `closeoutShartifactId` and `intentShartifactId`.
 // The intent review is published as a draft (`shartifact-publish --draft`) and watched; a failed publish keeps the local file and is logged `publish: failed:<reason>` on the `intent-artifact` stage row of workflows.jsonl.
+// Diff reviewers write a deferred finding as `DEFER (PROJ-N): text`; the key must be an open Plane item or the reviewer's pass becomes a fail (`check-review-deferrals`); a Plane that cannot be read ends the run `plane-failed`, never sends the builder to fix code.
 // CHANGE_VOUCH_BIN, CHANGE_COMMENT_SYNC_BIN, CHANGE_AGENT_CHECK_BIN, CHANGE_PLANE_ITEM_BIN and CHANGE_SHARTIFACT_BIN override the binaries.
 // CHANGE_SHARTIFACT_TIMEOUT_MS (default 60000) caps one publish.
 import * as fs from "node:fs";
@@ -31,8 +33,9 @@ import type { SeatModels } from "../../.local/share/agent-harness/seats/load-sea
 import { agentCheckBin, isIntentRefusal, parseCheckin, parseVerdict, runAgentCheckChurn, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import type { ChurnRoundInput } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { loadBars, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
-import { planeItemBin, transitionPlaneItem } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
-import { appendWorkflowRow, makeAskOwner } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
+import { checkDeferrals, endRun, progress, rollback, startRun } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
+import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step, agent } = T3;
@@ -95,6 +98,27 @@ function appendStageLog(runName: string, stage: string, outcome: string, duratio
   }
   if (extra) Object.assign(row, extra);
   appendWorkflowRow(row);
+}
+
+/** The Plane client for this run: `plane-item` through the async runner (CHANGE_PLANE_ITEM_BIN overrides the binary). */
+const planeClient = () => makePlaneClient(runCommand, planeItemBin(process.env.CHANGE_PLANE_ITEM_BIN));
+
+/** True when workflows.jsonl holds a `plane-run-end` row for this run id: the run is over, so an item that still names it as holder can be reclaimed. A run on another host or one that died without a row is not found. */
+function planeRunEnded(runId: string): boolean {
+  try {
+    for (const line of fs.readFileSync(workflowLogPath(), "utf8").split("\n")) {
+      if (!line.includes("plane-run-end")) continue;
+      try {
+        const row = JSON.parse(line) as Record<string, unknown>;
+        if (row.workflow === "change" && row.stage === "plane-run-end" && row.run_id === runId) return true;
+      } catch {
+        // a half-written line
+      }
+    }
+  } catch {
+    // no log yet
+  }
+  return false;
 }
 
 function slugify(name: string): string {
@@ -275,6 +299,7 @@ workflow(
         }),
       ),
       planeItem: Schema.optionalKey(Schema.String),
+      planeReclaim: Schema.optionalKey(Schema.Boolean), // true takes the item from a run that still holds it but is dead (see plane-lifecycle.ts, "Reclaim limits")
       branch: Schema.optionalKey(Schema.String),
       verifyCommand: Schema.optionalKey(Schema.String),
       notifyThreadId: Schema.optionalKey(Schema.String),
@@ -300,6 +325,7 @@ workflow(
     closeoutFile?: string;
     commentSync?: { pr?: string; shartifact?: string; planePage?: string };
     planeItem?: string;
+    planeReclaim?: boolean;
     branch?: string;
     verifyCommand?: string;
     notifyThreadId?: string;
@@ -311,10 +337,52 @@ workflow(
     // The Coordinator thread comes first, before any agent starts: every ask and the run's end are told to it. No thread id ends the run (`notify-thread-failed`, which the watchdog counts as a failure).
     const owner: OwnerCtx = { run: payload.name, threadId: "", threadSource: "none" };
     // Every way the run can end goes through here, so the notice is sent once and never skipped. A notice that cannot be delivered is logged and the real result is still returned.
+    // The Plane claim of this run, set by the `plane-start` step (a replay sets it again from the journaled result). Every way out passes `finish`, which closes the claim: a run that does not complete puts
+    // the item back to Todo when it moved it, and every claimed run posts its `ended` marker and writes the `plane-run-end` row that lets the next start reclaim it. Warn-and-continue: it never masks the outcome.
+    let planeClaim: { key: string; runId: string; owns: boolean } | null = null;
+    let planeClosed = false;
+    const closePlane = (result: ChangeResult) =>
+      Effect.gen(function* () {
+        const claim = planeClaim;
+        if (!claim || planeClosed) return;
+        planeClosed = true;
+        yield* step(
+          "plane-close",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            appendStageLog(payload.name, "plane-run-end", result.outcome, undefined, { item: claim.key, run_id: claim.runId });
+            const client = planeClient();
+            if (result.outcome !== "completed") {
+              const reason = `${result.outcome}${result.summary ? `: ${result.summary.replace(/\s+/g, " ").trim().slice(0, 160)}` : ""}`;
+              const back = yield* Effect.promise(() => rollback(client, { key: claim.key, runId: claim.runId, owns: claim.owns, reason }));
+              appendStageLog(payload.name, "plane-rollback", back.skipped ? "skipped" : back.ok ? "moved" : "plane-degraded", undefined, { item: claim.key, run_id: claim.runId, detail: back.detail, reason: result.outcome });
+            }
+            const ended = yield* Effect.promise(() => endRun(client, { key: claim.key, runId: claim.runId, outcome: result.outcome }));
+            if (!ended.ok) appendStageLog(payload.name, "plane-end", "plane-degraded", undefined, { item: claim.key, run_id: claim.runId, detail: "the ended marker was not posted" });
+            return { ok: true };
+          }),
+        );
+      });
     const finish = (result: ChangeResult) =>
       Effect.gen(function* () {
+        yield* closePlane(result);
         yield* notifyRunEnd(owner, result);
         return result;
+      });
+    // A progress comment on the item (warn-and-continue). `stage` is the journaled step's suffix, so the loop's stages carry the loop suffix. No claim, no comment.
+    const planeProgress = (stage: string, text: string, links: Array<{ label: string; url: string }> = []) =>
+      Effect.gen(function* () {
+        const claim = planeClaim;
+        if (!claim) return;
+        yield* step(
+          `plane-progress-${stage}`,
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const res = yield* Effect.promise(() => progress(planeClient(), { key: claim.key, runId: claim.runId, text, links }));
+            appendStageLog(payload.name, "plane-progress", res.ok ? "posted" : "plane-degraded", undefined, { item: claim.key, run_id: claim.runId, detail: stage });
+            return { ok: res.ok };
+          }),
+        );
       });
     const thread = yield* resolveThread(payload.notifyThreadId);
     owner.threadId = thread.threadId;
@@ -504,6 +572,34 @@ workflow(
       if (cs.code === 1) return yield* endWith("comments-unread", `Unread owner comments: read and ack them, then rerun.\n${cs.detail}`);
       if (cs.code !== 0) return yield* endWith("comment-sync-failed", `comment-sync could not check the comments: ${cs.detail}`);
     }
+
+    // The Plane start: the guard and the claim in one journaled step, before any agent or owner wait, so two runs cannot both pass it. A missing, closed or held item, or a Plane that cannot be read, ends
+    // the run here (`plane-failed`, nothing built). Everything after this can fail, and the claim is closed by `finish`.
+    const planeItem = payload.planeItem?.trim() ?? "";
+    const started = yield* step(
+      "plane-start",
+      { returns: Schema.Struct({ outcome: Schema.String, runId: Schema.String, owns: Schema.Boolean, reclaimed: Schema.Boolean, detail: Schema.String }) },
+      Effect.gen(function* () {
+        const t0 = Date.now();
+        const runId = `${slugify(payload.name)}-${crypto.randomBytes(4).toString("hex")}`;
+        const res = planeItem
+          ? yield* Effect.promise(() => startRun(planeClient(), { key: planeItem, runId, runName: payload.name, reclaim: payload.planeReclaim === true, runEnded: planeRunEnded }))
+          : { outcome: "missing", runId, owns: false, reclaimed: false, holders: [] as string[], markerPosted: false, detail: "the payload names no planeItem: `change` needs a live, open Plane work item (planeItem: \"PROJ-N\")" };
+        const outcome = res.outcome === "ok" ? (res.reclaimed ? "reclaimed" : "ok") : res.outcome;
+        appendStageLog(payload.name, "plane-guard", outcome, Date.now() - t0, { item: planeItem || null, run_id: runId, detail: res.detail.slice(0, 200), ...(res.holders.length ? { holders: res.holders } : {}) });
+        if (res.outcome === "held") appendStageLog(payload.name, "plane-held", "held", undefined, { item: planeItem, run_id: runId, holders: res.holders });
+        if (res.reclaimed) appendStageLog(payload.name, "plane-reclaim", payload.planeReclaim === true ? "forced" : "automatic", undefined, { item: planeItem, run_id: runId, old_run_ids: res.holders });
+        // A run that posted its marker and then failed owes a run-end row, so the next start does not find it as a holder that cannot be reclaimed.
+        if (res.outcome !== "ok" && res.markerPosted) appendStageLog(payload.name, "plane-run-end", `plane-failed:${res.outcome}`, undefined, { item: planeItem, run_id: runId });
+        return { outcome: res.outcome, runId, owns: res.owns, reclaimed: res.reclaimed, detail: res.detail };
+      }),
+    );
+    if (started.outcome !== "ok") {
+      return yield* endWith("plane-failed", `Plane work item ${planeItem || "(none given)"} cannot be used (${started.outcome}): ${started.detail}. Nothing was built.`);
+    }
+    planeClaim = { key: planeItem, runId: started.runId, owns: started.owns };
+    return yield* Effect.ensuring(
+      Effect.gen(function* () {
 
     const exploreMark = yield* markStageStart("mark-explore-start");
     const plan = yield* agent("explore-and-intent", {
@@ -799,6 +895,7 @@ workflow(
       }),
     );
     addShartifactId(artifact.id);
+    yield* planeProgress("intent-artifact", "intent review published", artifact.url ? [{ label: "Intent review", url: artifact.url }] : []);
     intentNotes.push(`Full plan and review findings: ${artifact.path}${artifact.url ? ` (on shartifacts, commentable inline: ${artifact.url})` : ""}`);
     const reviewLinks = artifact.url ? { links: [{ label: "Intent review", url: artifact.url }] } : {};
     const reviewWhere = artifact.url ? `${artifact.url} (local copy: ${artifact.path})` : artifact.path;
@@ -1009,26 +1106,8 @@ workflow(
       `Address these intent-check notes and run all verification checks:\n` +
       intentNotes.join("\n");
 
-    // The Plane work item moves to In Progress once the build is about to start, before either build path. The call is async. It fails closed: when the item cannot be moved
-    // the run ends as plane-failed before any builder starts, and the worktree is kept and reported.
-    const planeItem = payload.planeItem?.trim() ?? "";
-    if (planeItem) {
-      const moved = yield* step(
-        "plane-in-progress",
-        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
-        Effect.gen(function* () {
-          const t0 = Date.now();
-          const res = yield* Effect.promise(() =>
-            transitionPlaneItem(runCommand, { bin: planeItemBin(process.env.CHANGE_PLANE_ITEM_BIN), item: planeItem, state: "In Progress" }),
-          );
-          appendStageLog(payload.name, "plane-in-progress", res.ok ? "moved" : `failed:${res.detail}`, Date.now() - t0);
-          return { ok: res.ok, detail: res.detail };
-        }),
-      );
-      if (!moved.ok) {
-        return yield* endWith("plane-failed", `Plane item ${planeItem} could not be moved to In Progress (${moved.detail}); nothing was built. Worktree kept: ${workDir}`, workDir, wt.branch);
-      }
-    }
+    // The item was claimed and moved to In Progress at the start (`plane-start`); the build starting is a progress comment.
+    yield* planeProgress("build-started", `intent approved, building on branch ${wt.branch}`);
 
     let implSummary = "";
     if (!useSlices) {
@@ -1437,7 +1516,8 @@ workflow(
         ownerIntentBlock +
         `\nDiff stat in worktree ${workDir}:\n${verify.diffStat}\n\n` +
         `Inspect the git diff in ${workDir} against the goal, Owner Intent above, and design-principles.md. ` +
-        `Do not edit files. Begin your reply with VERDICT: PASS or VERDICT: FAIL.`;
+        `Do not edit files. A finding you defer instead of requiring a fix must be written as its own line, exactly \`DEFER (PROJ-N): what is deferred\`, where PROJ-N is an open Plane work item. ` +
+        `Begin your reply with VERDICT: PASS or VERDICT: FAIL.`;
 
       reviews = yield* runAll<{ name: string; verdict: string; text: string }>(
         payload,
@@ -1455,7 +1535,43 @@ workflow(
           }),
         ),
       );
+      // A deferred finding must name an open Plane work item (`DEFER (PROJ-N): text`). A reviewer's pass with a bad deferral becomes a fail, with the reason in its text, so the builder, the churn judge and the
+      // owner see why. A Plane that cannot be read is not a code problem: it ends the run `plane-failed` below instead of sending the builder to fix something.
+      const deferred = yield* step(
+        `check-review-deferrals${sfx}`,
+        { returns: Schema.Struct({ json: Schema.String }) },
+        Effect.gen(function* () {
+          const client = planeClient();
+          const checked: Array<{ name: string; verdict: string; text: string }> = [];
+          const unverified: string[] = [];
+          for (const r of reviews) {
+            const res = yield* Effect.promise(() => checkDeferrals(client, r.text));
+            const bad = res.invalid.filter((i) => i.reason !== "defer-unverified");
+            if (res.unverified) unverified.push(r.name);
+            if (res.valid.length || res.invalid.length) {
+              appendStageLog(payload.name, "review-deferrals", res.invalid.length ? "refused" : "ok", undefined, { reviewer: r.name, keys: [...new Set(res.valid.map((d) => d.key))], reasons: res.invalid.map((i) => i.reason) });
+            }
+            if (bad.length === 0) {
+              checked.push(r);
+              continue;
+            }
+            const why = bad.map((i) => `- ${i.line} (${i.reason})`).join("\n");
+            checked.push({ ...r, verdict: "fail", text: `${r.text}\n\nDeferral check failed: a deferred finding must be \`DEFER (PROJ-N): text\` with PROJ-N an open Plane work item.\n${why}` });
+          }
+          return { json: JSON.stringify({ reviews: checked, unverified }) };
+        }),
+      );
+      const deferChecked = JSON.parse(deferred.json) as { reviews: Array<{ name: string; verdict: string; text: string }>; unverified: string[] };
+      reviews = deferChecked.reviews;
       const allPassed = reviews.every((r) => r.verdict === "pass");
+      if (allPassed && deferChecked.unverified.length > 0) {
+        return yield* endWith(
+          "plane-failed",
+          `The diff review passed, but the deferred finding(s) of ${deferChecked.unverified.join(", ")} name a Plane key that could not be read (Plane unreachable): a deferral never passes on a key nobody checked. Rerun the review when Plane is back. Worktree kept: ${workDir}`,
+          workDir,
+          wt.branch,
+        );
+      }
       let willFix = false;
       if (!allPassed) {
         // This round for the judge: the findings, and what the last fix changed (the diff between the head the previous review saw and this head).
@@ -1498,6 +1614,10 @@ workflow(
           appendStageLog(payload.name, "diff-review", allPassed ? "completed" : willFix ? "review-failed:fixing" : "review-failed", Date.now() - reviewMark.startedAtMs, { fix_rounds: fixRounds });
           return { ok: true };
         }),
+      );
+      yield* planeProgress(
+        `diff-review${sfx}`,
+        `diff review round ${fixRounds + 1}: ${reviews.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ")}${allPassed ? "" : willFix ? " (fixing)" : " (stopped)"}`,
       );
       if (allPassed) {
         finalOutcome = "completed";
@@ -1550,6 +1670,7 @@ workflow(
         if (!closeout.ok) return yield* endWith(closeout.outcome, closeout.detail, workDir, wt.branch);
         closeoutShartifactId = closeout.id;
         addShartifactId(closeout.id);
+        yield* planeProgress("closeout", "closeout published", /^https?:\/\//.test(closeout.detail) ? [{ label: "Closeout", url: closeout.detail }] : []);
       }
       if (hasCommentTargets()) {
         const cs = yield* commentGate("comment-sync-final");
@@ -1596,6 +1717,7 @@ workflow(
       );
       if (!written.ok) return yield* endWith("record-failed", `The change record could not be written: ${written.detail}`, workDir, wt.branch);
       recordFile = written.path;
+      yield* planeProgress("completed", `completed: all reviewers passed on branch ${wt.branch} at ${head.slice(0, 12)}; change record ${recordFile}. The item stays In Progress until merge-gate merges the PR.`);
     }
 
     yield* step(
@@ -1613,5 +1735,12 @@ workflow(
       reviews.map((r) => `${r.name}: ${r.text.slice(0, 180)}`).join(" | ") +
       (recordFile ? ` | Change record: ${recordFile}` : "");
     return yield* finish({ name: payload.name, outcome: finalOutcome, worktreePath: workDir, branch: wt.branch, summary });
+      }),
+      Effect.gen(function* () {
+        if (planeClaim && !planeClosed) {
+          yield* closePlane({ name: payload.name, outcome: "cancelled", worktreePath: "", branch: "", summary: "run cancelled or aborted before completion" });
+        }
+      }),
+    );
   }),
 );

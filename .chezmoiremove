@@ -17,6 +17,11 @@
 .config/systemd/user/kelsey-intake.service
 .config/systemd/user/kelsey-intake.timer
 
+# Retired 2026-12-06: the mechanical workstream catch-up workflow (AGENT-31: the Plane lifecycle in workflow_clients/plane-lifecycle.ts now keeps each item's progress, so a run no longer
+# needs a separate catch-up). Source deletion alone leaves the deployed workflow live. Personal only. Its state file ~/.local/state/agent-ops/catchup-state.json is user state and is left alone.
+# Prune once every personal machine has applied.
+.t3/workflows/workstream-catchup.ts
+
 {{ end -}}
 
 # Retired 2026-11-27: the Pi notify-owner extension (the `notify_owner` tool). It rang the owner only for a Herdr pane, and nothing

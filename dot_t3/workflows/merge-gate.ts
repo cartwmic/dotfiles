@@ -9,14 +9,17 @@
 // logged as `foreign-status` in workflows.jsonl. Closing it needs a `gh_surface.py` row refusing status and check-run writes, and a GitHub App or token only the gate holds (follow-ups).
 // `agent-check intent` (MERGE_GATE_AGENT_CHECK_BIN overrides the binary) compares the PR's changed files with the owner's intent before the owner is asked. Only its refusal stops the merge ("intent-blocked").
 // MERGE_GATE_VOUCH_BIN and MERGE_GATE_COMMENT_SYNC_BIN override `vouch` and `comment-sync`. MERGE_GATE_POLL_MS, MERGE_GATE_SETTLE_MS and MERGE_GATE_WAIT_MS set the poll interval, how long an empty check list counts as pending, and the longest wait.
-// When the payload names a `planeItem` (PROJECT-SEQ), `plane-item transition` (MERGE_GATE_PLANE_ITEM_BIN overrides the binary) moves it to Done after a successful merge; it retries once, and a second failure returns `merged-plane-failed`, never silence.
+// Plane (workflow_clients/plane-lifecycle.ts): the gate needs one Plane key. It comes from the payload `planeItem`, the change record's `planeItem`, or the PR body's `Plane: PROJ-N` line; they must be valid and agree, and a body that says another key or `none` blocks
+// (`plane-key-mismatch`, `plane-key-malformed`, `plane-key-missing`) before anything merges. A refusal is also commented on the item (warn-and-continue). After a successful merge the item moves to Done (`plane-item transition`, MERGE_GATE_PLANE_ITEM_BIN overrides the binary);
+// it retries once, and a second failure returns `merged-plane-failed`, never silence. A comment with the PR link follows (warn-and-continue).
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import * as timers from "node:timers/promises";
 import { agentCheckBin, isIntentRefusal, parseVerdict, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { planeItemBin, transitionPlaneItem } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
+import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
+import { extractPlaneKeys, markDone, planeKeyOk, progress } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { loadBars, remoteOfPrUrl, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
@@ -317,6 +320,9 @@ workflow(
     const bar = barRes.bar as "personal" | "shared";
 
     // A definitive block: log it, post `merge-gate/passed` = failure on the PR's current head (when one can be read), return it. A timeout, a closed PR or a hold post nothing.
+    // A refusal also says why on the Plane item when the gate knows which one (warn-and-continue): the item stays In Progress while the PR is open, and the comment is how anyone looking at it learns the merge was refused.
+    let knownPlaneKey = planeKeyOk(payload.planeItem?.trim() ?? "") ? payload.planeItem!.trim().toUpperCase() : "";
+    const planeClient = () => makePlaneClient(runCommand, planeItemBin(process.env.MERGE_GATE_PLANE_ITEM_BIN));
     const blockWith = (key: string, detail: string, outcome?: string) =>
       Effect.gen(function* () {
         yield* step(
@@ -326,6 +332,10 @@ workflow(
             appendWorkflowLog({ action: "merge-gate", prUrl: payload.prUrl, bar, outcome: "blocked", detail: `${key}: ${detail}`.slice(0, 300) });
             const res = yield* Effect.promise(() => postGateStatus(payload.prUrl, "failure", `${key}: ${detail}`));
             appendWorkflowLog({ action: "status", prUrl: payload.prUrl, state: "failure", posted: res.posted, detail: res.detail });
+            if (knownPlaneKey) {
+              const said = yield* Effect.promise(() => progress(planeClient(), { key: knownPlaneKey, runId: "merge-gate", text: `merge-gate refused the merge (${key}): ${detail.replace(/\s+/g, " ").slice(0, 200)}`, links: [{ label: "Pull Request", url: payload.prUrl }] }));
+              if (!said.ok) appendWorkflowLog({ action: "plane-degraded", prUrl: payload.prUrl, item: knownPlaneKey, detail: "the refusal comment was not posted" });
+            }
             return { ok: true };
           }),
         );
@@ -365,29 +375,31 @@ workflow(
           title: Schema.String,
           detail: Schema.String,
           head: Schema.String,
+          body: Schema.String,
         }),
       },
       Effect.gen(function* () {
         const prRead = yield* pullRequests.read(prRef);
         const title = String(prRead?.title ?? payload.prUrl);
-        const res = yield* Effect.promise(() => runCommand("gh", ["pr", "view", payload.prUrl, "--json", "mergeable,state,statusCheckRollup,headRefOid"], { timeout: 30_000 }));
+        const res = yield* Effect.promise(() => runCommand("gh", ["pr", "view", payload.prUrl, "--json", "mergeable,state,statusCheckRollup,headRefOid,body"], { timeout: 30_000 }));
         try {
-          if (res.code !== 0) return { ok: false, title, detail: "gh pr view failed", head: "" };
+          if (res.code !== 0) return { ok: false, title, detail: "gh pr view failed", head: "", body: "" };
           const parsed = JSON.parse(res.stdout);
           const head = String(parsed.headRefOid ?? "");
+          const body = String(parsed.body ?? "");
           if (parsed.state !== "OPEN") {
-            return { ok: false, title, detail: `state=${parsed.state}`, head };
+            return { ok: false, title, detail: `state=${parsed.state}`, head, body };
           }
           if (parsed.mergeable !== "MERGEABLE") {
-            return { ok: false, title, detail: `mergeable=${parsed.mergeable}`, head };
+            return { ok: false, title, detail: `mergeable=${parsed.mergeable}`, head, body };
           }
           const chk = checksAreClean(parsed.statusCheckRollup);
           if (!chk.ok) {
-            return { ok: false, title, detail: chk.detail, head };
+            return { ok: false, title, detail: chk.detail, head, body };
           }
-          return { ok: true, title, detail: `mergeable; ${chk.detail}`, head };
+          return { ok: true, title, detail: `mergeable; ${chk.detail}`, head, body };
         } catch (err) {
-          return { ok: false, title, detail: String(err).slice(0, 200), head: "" };
+          return { ok: false, title, detail: String(err).slice(0, 200), head: "", body: "" };
         }
       }),
     );
@@ -436,6 +448,41 @@ workflow(
       return yield* blockWith("change-record", rec.reason);
     }
     const record = JSON.parse(rec.json) as Record<string, any>;
+
+    // The Plane work item this merge finishes. One rule for where the key comes from, so nothing merges unclaimed: payload `planeItem` and the change record's `planeItem` must agree (case does not matter);
+    // the PR body's `Plane:` lines must not contradict them; with neither, the body must name exactly one key. A malformed or contradicting line, `Plane: none` against a known item, or no key at all blocks.
+    // (A pin or release PR with `Plane: none` never reaches this gate: it has no change record, which `check-record` above refuses.)
+    const planeKeyRes = yield* step(
+      "resolve-plane-key",
+      { returns: Schema.Struct({ ok: Schema.Boolean, block: Schema.String, key: Schema.String, detail: Schema.String }) },
+      Effect.gen(function* () {
+        const no = (block: string, detail: string) => ({ ok: false, block, key: "", detail });
+        const fromPayload = payload.planeItem?.trim() ?? "";
+        const fromRecord = typeof record.planeItem === "string" ? record.planeItem.trim() : "";
+        for (const [where, k] of [["payload planeItem", fromPayload], ["change record planeItem", fromRecord]] as const) {
+          if (k && !planeKeyOk(k)) return no("plane-key-malformed", `${where} ${JSON.stringify(k.slice(0, 40))} is not a Plane key (PROJ-N)`);
+        }
+        if (fromPayload && fromRecord && fromPayload.toUpperCase() !== fromRecord.toUpperCase()) return no("plane-key-mismatch", `payload planeItem ${fromPayload} differs from the change record's ${fromRecord}`);
+        const parsed = extractPlaneKeys(prInfo.body);
+        if (parsed.malformed.length > 0) return no("plane-key-malformed", `the PR body has a \`Plane:\` line that is not \`Plane: PROJ-N\`: ${JSON.stringify(parsed.malformed[0])}`);
+        const working = (fromPayload || fromRecord).toUpperCase();
+        if (working) {
+          if (parsed.none || (parsed.keys.length > 0 && !parsed.keys.includes(working))) {
+            // Keep the working key so the refusal is commented on the item the change was run for.
+            return { ok: false, block: "plane-key-mismatch", key: working, detail: `the PR body's Plane line (${parsed.none ? "none" : parsed.keys.join(", ")}) does not name ${working}, the item this change was run for` };
+          }
+          return { ok: true, block: "", key: working, detail: "payload or record" };
+        }
+        if (parsed.keys.length === 0) return no("plane-key-missing", "no planeItem in the payload or the change record, and the PR body has no `Plane: PROJ-N` line");
+        if (parsed.keys.length > 1) return no("plane-key-malformed", `the PR body names several Plane items (${parsed.keys.join(", ")}) and the payload names none: say which one this merge finishes`);
+        return { ok: true, block: "", key: parsed.keys[0], detail: "pr body" };
+      }),
+    );
+    if (planeKeyRes.key) knownPlaneKey = planeKeyRes.key;
+    if (!planeKeyRes.ok) {
+      return yield* blockWith(planeKeyRes.block, planeKeyRes.detail);
+    }
+    const planeItem = planeKeyRes.key;
 
     // Owner comments: any unread comment on the PR (including ones that arrived after the change run) stops the merge. The gate's own earlier summary comments are acked first, so a rerun never blocks on them.
     const comments = yield* step(
@@ -606,37 +653,31 @@ workflow(
       return yield* blockWith("head-moved", merged.detail);
     }
 
-    // After the merge, in steps of their own so a replay never merges twice and never moves the item twice. A failure is retried once; a second failure is returned, never silent.
-    const planeItem = payload.planeItem?.trim() ?? "";
-    if (planeItem) {
-      const first = yield* step(
-        "plane-done",
+    // After the merge, in steps of their own so a replay never merges twice and never moves the item twice. Moving the item to Done is retried once; a second failure is returned, never silent.
+    // Once it has moved, the PR-link comment is warn-and-continue in a step of its own: a retry never repeats a transition that worked, and a missing comment never changes the outcome.
+    const moveToDone = (stepName: string, failure: string) =>
+      step(
+        stepName,
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
           const t0 = Date.now();
-          const res = yield* Effect.promise(() =>
-            transitionPlaneItem(runCommand, { bin: planeItemBin(process.env.MERGE_GATE_PLANE_ITEM_BIN), item: planeItem, state: "Done" }),
-          );
-          logPlaneDone(payload, bar, planeItem, res, res.ok ? "moved" : "retrying", t0);
+          const res = yield* Effect.promise(() => markDone(planeClient(), { key: planeItem }));
+          logPlaneDone(payload, bar, planeItem, res, res.ok ? "moved" : failure, t0);
           return { ok: res.ok };
         }),
       );
-      if (!first.ok) {
-        const second = yield* step(
-          "plane-done-retry",
-          { returns: Schema.Struct({ ok: Schema.Boolean }) },
-          Effect.gen(function* () {
-            const t0 = Date.now();
-            const res = yield* Effect.promise(() =>
-              transitionPlaneItem(runCommand, { bin: planeItemBin(process.env.MERGE_GATE_PLANE_ITEM_BIN), item: planeItem, state: "Done" }),
-            );
-            logPlaneDone(payload, bar, planeItem, res, res.ok ? "moved" : "failed", t0);
-            return { ok: res.ok };
-          }),
-        );
-        if (!second.ok) return yield* finish({ merged: true, outcome: "merged-plane-failed", prUrl: payload.prUrl });
-      }
-    }
+    let done = (yield* moveToDone("plane-done", "retrying")).ok;
+    if (!done) done = (yield* moveToDone("plane-done-retry", "failed")).ok;
+    if (!done) return yield* finish({ merged: true, outcome: "merged-plane-failed", prUrl: payload.prUrl });
+    yield* step(
+      "plane-done-comment",
+      { returns: Schema.Struct({ ok: Schema.Boolean }) },
+      Effect.gen(function* () {
+        const said = yield* Effect.promise(() => progress(planeClient(), { key: planeItem, runId: "merge-gate", text: "merged; this item is Done", links: [{ label: "Pull Request", url: payload.prUrl }] }));
+        if (!said.ok) appendWorkflowLog({ action: "plane-degraded", prUrl: payload.prUrl, item: planeItem, detail: "the PR-link comment was not posted" });
+        return { ok: said.ok };
+      }),
+    );
 
     return yield* finish({ merged: true, outcome: "merged", prUrl: payload.prUrl });
   }),
