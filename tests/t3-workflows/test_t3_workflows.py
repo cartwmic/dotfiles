@@ -2515,6 +2515,7 @@ const scoutModel = modelOf(seatModels.scout);
 const first = await runAsync('steward-x-list', {});
 same(first.calls.map((c) => c.name), ['run-steward'], 'first run agent calls');
 const c1 = first.calls[0].opts;
+same(c1.timeout, '10 minutes', 'the default turn timeout is unchanged');
 same(c1.model, scoutModel, 'steward runs on the scout seat model from seats/models.json');
 if (c1.thread !== undefined || !c1.project || c1.title !== 'steward-x-list') fail(`first run must start a new thread: ${JSON.stringify(c1)}`);
 if (!c1.brief.startsWith(`Seat: Scout — ${seatModels.scout.label}\n`)) fail(`brief does not open with the scout seat line: ${c1.brief.slice(0, 80)}`);
@@ -2532,9 +2533,10 @@ same(saved()['steward-x-list'], id1, 'the saved id is unchanged when the thread 
 same(savedRows('steward-x-list').length, 1, 'continuing a saved thread logs no thread-saved row');
 
 // another steward has its own thread
-await runAsync('steward-token-efficiency', {});
+const effRun = await runAsync('steward-token-efficiency', {});
 const idBudget = saved()['steward-token-efficiency'];
 if (!idBudget || idBudget === id1) fail(`each steward needs its own thread: ${JSON.stringify(saved())}`);
+same(effRun.calls[0].opts.timeout, '30 minutes', 'steward-token-efficiency gets a 30-minute turn, not the 10-minute default');
 same(saved()['steward-x-list'], id1, 'a second steward leaves the first one\'s thread alone');
 
 // the saved thread is gone: start a new one, save its id, keep going
