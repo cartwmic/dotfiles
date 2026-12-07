@@ -51,6 +51,10 @@ jobs:
       - name: Start build-and-test timer
         id: fast_timer_start
         run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+      # The profile tests need zsh. It installs in the background while checkout and the setup steps run; "Wait for the zsh install" below joins it before the tests.
+      - name: Start installing zsh in the background (the profile tests need it)
+        run: |
+          setsid nohup bash -c 'sudo apt-get install -y -qq zsh >"$RUNNER_TEMP/zsh-install.log" 2>&1; echo $? >"$RUNNER_TEMP/zsh-install.status"' >/dev/null 2>&1 </dev/null &
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -73,8 +77,6 @@ jobs:
           set -euo pipefail
           echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
           echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
-      - name: apt packages for the profile tests (zsh)
-        run: sudo apt-get install -y -qq zsh >/dev/null
       - name: "Test edits: fail when a commit removes text from an existing test and says nothing (scripts/check-test-edits.py)"
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -89,6 +91,24 @@ jobs:
         run: python3 scripts/check-refusal-log.py --base "$BASE_SHA"
       - name: "CI coverage: fail on a test file that neither CI runs nor scripts/ci-not-run.txt names (scripts/check-ci-coverage.py)"
         run: python3 scripts/check-ci-coverage.py
+      - name: Wait for the zsh install (started at the top of the job)
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 240); do
+            [ -s "$RUNNER_TEMP/zsh-install.status" ] && break
+            sleep 0.5
+          done
+          if [ ! -s "$RUNNER_TEMP/zsh-install.status" ]; then
+            echo "zsh install did not finish within 120 s" >&2
+            cat "$RUNNER_TEMP/zsh-install.log" >&2 || true
+            exit 1
+          fi
+          if [ "$(cat "$RUNNER_TEMP/zsh-install.status")" != "0" ]; then
+            echo "zsh install failed:" >&2
+            cat "$RUNNER_TEMP/zsh-install.log" >&2
+            exit 1
+          fi
+          command -v zsh
       # Every command runs even if an earlier one fails, and the step fails at the end naming each failed file, so one red does not hide another.
       # FAST_JOBS files run at a time; each file's output prints as one group when it finishes. FAST_JOBS: "1" is the way back to one at a time.
       - name: "Fast suites: agent-check, T3 workflows, vouch, seat rules, profile coverage, PR-check shim and Plane gate, Plane item, Bash rules"
