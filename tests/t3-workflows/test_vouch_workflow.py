@@ -87,7 +87,10 @@ const sc = JSON.parse(scenarioJson);
 const root = sc.sharedRoot || fs.mkdtempSync(path.join(os.tmpdir(), 'vouch-wf-'));
 if (!sc.sharedRoot) process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch {} });
 fs.mkdirSync(root, { recursive: true });
-if (sc.clock) { const realNow = Date.now.bind(Date); globalThis.__off = 0; Date.now = () => realNow() + globalThis.__off; }
+// The node worker is one process for the whole suite: a clock offset or a probe list from one scenario must not reach the next, so each scenario starts from the real Date.now.
+if (!globalThis.__realNow) globalThis.__realNow = Date.now.bind(Date);
+Date.now = globalThis.__realNow; globalThis.__off = 0; globalThis.__probes = [];
+if (sc.clock) { const realNow = globalThis.__realNow; Date.now = () => realNow() + globalThis.__off; }
 process.env.XDG_STATE_HOME = path.join(root, 'state'); process.env.HOME = path.join(root, 'home');
 process.env.VOUCH_LOG = path.join(root, 'state', 'vouch.jsonl'); process.env.VOUCH_BIN = sc.vouchBin;
 process.env.SEAT_MODELS_PATH = sc.seatModels;
