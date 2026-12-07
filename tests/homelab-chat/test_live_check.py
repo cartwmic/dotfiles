@@ -18,6 +18,7 @@ from pathlib import Path
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402
 from old_suite import pruned  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -162,7 +163,7 @@ class RunLogTest(unittest.TestCase):
     def run_check(self, *args, path=None):
         env = {k: v for k, v in os.environ.items() if k != "XDG_STATE_HOME"}
         env.update(HOME=str(self.home), PATH=path if path is not None else "%s:/usr/bin:/bin" % self.bin)
-        return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, timeout=60, env=env)
+        return inproc.run(SCRIPT, *args, timeout=60, env=env)
 
     def lines(self):
         return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []

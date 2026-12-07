@@ -7,11 +7,14 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import gitcopy  # noqa: E402
 TEMPLATE = ROOT / "run_onchange_after_46_install-leak-guard-hooks.sh.tmpl"
 DATA = '  leakGuard:\n    terms:\n      - "fooco"\n      - "bar.*baz"\n    context: |\n      Fooco is the pretend employer.\n      A work detail is anything naming it.\n'
 
@@ -23,8 +26,7 @@ class Installer(unittest.TestCase):
         self.home = self.tmp / "home"
         self.home.mkdir()
         self.src = self.tmp / "src"
-        self.src.mkdir()
-        subprocess.run(["git", "-C", str(self.src), "init", "-q"], check=True)
+        gitcopy.init_empty(self.src)
 
     def render(self, data, profile="axon-work-computer"):
         cfg = self.tmp / "chezmoi.yaml"

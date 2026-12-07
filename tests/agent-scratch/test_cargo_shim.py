@@ -9,11 +9,14 @@ shim has to come first even though ~/.cargo/env prepends ~/.cargo/bin.
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import gitcopy  # noqa: E402
 ZSHENV = ROOT / "dot_zshenv"
 ENV_FILE = ROOT / "dot_config/agent-scratch/workshop.env"
 SHIM = ROOT / "dot_local/share/agent-scratch/bin/executable_cargo"
@@ -48,8 +51,8 @@ class CargoShimTest(unittest.TestCase):
         self.ws = self.t / "ws"
         (self.ws / "macbook").mkdir(parents=True)
         self.repo = self.t / "my-repo"
-        (self.repo / "sub").mkdir(parents=True)
-        subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
+        gitcopy.init_empty(self.repo)
+        (self.repo / "sub").mkdir(parents=True, exist_ok=True)
 
     def zsh(self, script, cwd=None, **extra):
         env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "AGENT_WORKSHOP_ROOT": str(self.ws)}

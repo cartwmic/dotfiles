@@ -14,6 +14,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402
 import rule_tiers  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
@@ -105,7 +107,7 @@ class RuleTiers(unittest.TestCase):
             log = Path(tmp) / "log/rule-tiers.jsonl"
             env = dict(os.environ, RULE_TIERS_LOG=str(log))
             for _ in range(2):
-                done = subprocess.run([sys.executable, "-I", str(Path(rule_tiers.__file__)), "report", "--log"], capture_output=True, text=True, env=env, timeout=60)
+                done = inproc.run(Path(rule_tiers.__file__), "report", "--log", env=env, timeout=60)
                 self.assertEqual(done.returncode, 0, done.stderr)
             lines = [json.loads(line) for line in log.read_text().splitlines()]
             rows, _, sidecar = rule_tiers.records(REAL)
@@ -117,7 +119,7 @@ class RuleTiers(unittest.TestCase):
         self.assertNotIn("[tier:", (REAL / rule_tiers.BASE / "canonical/instructions/profile-work.md").read_text(encoding="utf-8"))
 
     def test_the_command_line_check_exits_0_when_whole(self):
-        done = subprocess.run([sys.executable, "-I", str(Path(rule_tiers.__file__)), "check"], capture_output=True, text=True, timeout=60)
+        done = inproc.run(Path(rule_tiers.__file__), "check", timeout=60)
         self.assertEqual((done.returncode, done.stdout.strip()), (0, "rule-tiers: every rule is labelled"))
 
 

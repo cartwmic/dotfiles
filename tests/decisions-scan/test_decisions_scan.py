@@ -9,11 +9,14 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import inproc  # noqa: E402
 SCRIPT = ROOT / "dot_local/bin/executable_decisions-scan"
 BRIEF = ROOT / "dot_local/share/agent-harness/reviewer-brief.md"
 
@@ -47,8 +50,7 @@ class DecisionsScan(unittest.TestCase):
 
     def run_scan(self, *extra, brief=BRIEF, profile="axon-work-computer"):
         env = dict(os.environ, AGENT_HARNESS_PROFILE=profile, DECISIONS_SCAN_JUDGE=str(self.dir / "judge"), JUDGE_DIR=str(self.dir), DECISIONS_SCAN_BRIEF=str(brief), XDG_STATE_HOME=str(self.dir / "state"))
-        argv = ["python3", str(SCRIPT), "--record", str(self.dir / "record"), "--diff", str(self.dir / "diff"), "--body", str(self.dir / "body"), "--issue", str(self.dir / "issue"), *extra]
-        return subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
+        return inproc.run(SCRIPT, "--record", str(self.dir / "record"), "--diff", str(self.dir / "diff"), "--body", str(self.dir / "body"), "--issue", str(self.dir / "issue"), *extra, timeout=60, env=env)
 
     def log_rows(self):
         path = self.dir / "state/decisions-scan/log.jsonl"
