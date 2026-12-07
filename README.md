@@ -858,10 +858,12 @@ Component READMEs cover setup and use:
 
 - [Termux and phone SSH](./termux/README.md)
 - [session-recap](./dot_local/share/session-recap/README.md)
+- [Profile coverage](./docs/profiles.md)
 - [QMD search](./docs/qmd.md)
 - [passage-review](./dot_local/share/passage-review/README.md) and its [Pi `/review` entry point](./dot_pi/private_agent/extensions/passage-review/README.md)
 - [Pi extensions](./dot_pi/private_agent/extensions/README.md.tmpl) (index for the other extension guides)
 - [Harness skills and MCP](./dot_local/share/agent-harness/README.md), [Pi patches](./dot_local/share/pi-patches/README.md), [Neovim](./dot_config/nvim/README.md), and [Zellij](./dot_config/zellij/README.md)
+- [docs/ index](./docs/README.md) (every doc in `docs/`, with a status column)
 
 ## Validation
 
