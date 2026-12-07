@@ -100,12 +100,12 @@ schedules:
     notes: "t3-link-renew: renews each T3 environment link within 10 days of its expiry, so no link lapses (replaces lead-renew). No model call."
   watchdog-hourly:
     kind: t3-workflow
-    schedule: "every 1 hour"
+    schedule: "every 10 minutes"
     enabled: true
     hosts: [omarchy, agent-host]
     approved_by: michael
-    approved_at: "2026-12-02"
-    notes: "Deterministic hourly check for stalled runs or repeated errors (no model call when healthy)."
+    approved_at: "2026-12-06"
+    notes: "Deterministic check for stalled runs or repeated errors every 10 minutes (no model call when healthy). Approved hourly on 2026-12-02; Michael changed it on 2026-12-06 (via Main a6ef7baf): 'every ten minutes for now'. The workflow keeps the name watchdog-hourly because the logs and this file read it."
   qmd-refresh:
     kind: systemd-timer
     schedule: "every 60 min"

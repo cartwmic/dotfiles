@@ -116,7 +116,7 @@ ALL_RULES: Dict[str, RuleSpec] = {
 }
 
 
-# `agent-check triage` (F1.3): the hourly watchdog hands over what its deterministic scan found, and the decision model says how bad it is.
+# `agent-check triage` (F1.3): the watchdog hands over what its deterministic scan found, and the decision model says how bad it is.
 # The decision model answers yes/no questions only, so severity and action come from a few of them. Triage is not a rule: it has no mode,
 # so `agent-check mode all off` never switches it off, and it fails closed (no verdict, non-zero exit) instead of letting anything through.
 TRIAGE_SEVERITIES: Tuple[str, ...] = ("info", "warn", "critical")
@@ -135,7 +135,7 @@ TRIAGE_Q_CHECKS = "Would switching off all agent checks stop the harm these watc
 
 @dataclass(frozen=True)
 class WatchdogCandidates:
-    """What the watchdog's deterministic scan found in the last hour."""
+    """What the watchdog's deterministic scan found in its latest scan (every 10 minutes; agent-check errors are counted over the last hour)."""
 
     agent_check_errors: int
     workflow_failures: int
@@ -203,7 +203,7 @@ def summarize_candidates(c: WatchdogCandidates) -> str:
         )
         if n
     ]
-    return (", ".join(parts) or "no signals") + " in the last hour"
+    return (", ".join(parts) or "no signals") + " in the latest watchdog scan"
 
 
 # `agent-check churn` (AGENT-30): after a plan, gap or review round, say whether the loop is making progress or going in circles. Hash and no-op
