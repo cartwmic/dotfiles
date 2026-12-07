@@ -102,7 +102,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/instructions-profile/` | The bar table's first-match lookup, over the rendered profiles. |
 | `tests/intent-review-check/` | Black-box test for dot_local/bin/executable_intent-review-check, the shim that runs the review-record merge rule. |
 | `tests/issue-open/` | `issue-open`: opens a GitHub issue whose body states its facts as claims. |
-| `tests/kgate/` | The `kgate` job runner (pod spec, archive, cache, cancel, receipts). CI runs this suite in its own pool. |
+| `tests/kgate/` | The `kgate` job runner (pod spec, archive, cache, cancel, receipts). CI runs this suite in the main `ci-par.py` pool (two shards); only `tests/kgate/timing-bound.txt` is held out until after the pool. |
 | `tests/kgate-split/` | Tests for dot_local/bin/executable_kgate-split. |
 | `tests/known-limits-check/` | Black-box tests for dot_local/share/agent-harness/bin/executable_known-limits-check. |
 | `tests/launchd-reload/` | The shared wait-then-bootstrap launchd helper. |

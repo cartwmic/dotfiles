@@ -29,7 +29,7 @@ and never counted.
 
 Test code: a file under a folder named tests, test, __tests__ or fake(s), or named test_*, test-*, *_test.*, *.test.*, *.spec.*, or one whose
 name has fake, harness or conftest in it. Skipped: git's own folder, node_modules, climb-holdout, .hill-climb and any folder named fixtures
-(sample data). Languages: Python (syntax tree; the code and the shell or Python inside its strings), shell, JavaScript and TypeScript,
+(sample data) and tests/live (manual live proofs that CI does not run). Languages: Python (syntax tree; the code and the shell or Python inside its strings), shell, JavaScript and TypeScript,
 PowerShell, C, Go and Rust (the last three: sleeps only). Files named on the command line are linted as test code wherever they are; a
 `.fixture` suffix is ignored when picking the language.
 
@@ -51,6 +51,7 @@ import sys
 KINDS = ("fixed-sleep", "deadline-wait", "quiet-deadline", "timeout-passes", "elapsed-assert")
 SKIP_DIRS = {".git", "node_modules", "climb-holdout", ".hill-climb", "fixtures", "__pycache__"}
 TEST_DIRS = {"tests", "test", "__tests__", "fake", "fakes"}
+MANUAL_PROOFS = "tests/live/"  # manual live proofs that CI does not run: not a test suite, so not linted
 TEST_NAME = re.compile(r"^(test[_-].*|.*_test\..*|.*\.(test|spec)\..*|.*(fake|harness).*|conftest\.py)$", re.I)
 LANGS = {"py": "py", "sh": "sh", "bash": "sh", "zsh": "sh", "mjs": "js", "cjs": "js", "js": "js", "ts": "js", "tsx": "js", "ps1": "ps",
          "c": "c", "go": "c", "rs": "c", "tmpl": None}
@@ -573,7 +574,7 @@ def main(argv):
     names = paths if explicit else tracked(base)
     jobs = []
     for rel in names:
-        if not explicit and SKIP_DIRS & set(rel.split("/")):
+        if not explicit and (SKIP_DIRS & set(rel.split("/")) or rel.startswith(MANUAL_PROOFS)):
             continue
         jobs.append((rel, rel if explicit else os.path.join(base, rel), explicit or is_test_path(rel), show_info, explicit))
     if len(jobs) > 64 and workers > 1:
