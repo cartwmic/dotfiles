@@ -27,7 +27,7 @@
 #   both quotas before they start, hold their pods for five minutes at most, and are cancelled as soon as their checks are done (and by a trap on any exit).
 #
 # It changes the cluster only through kgate jobs and reads it with kubectl (over the same ssh host kgate uses). It prints PASS or FAIL per check and
-# exits 1 if any failed. Syntax check only before the cluster is ready: `sh -n docs/kgate-docker-live-proof.sh`.
+# exits 1 if any failed. Syntax check only before the cluster is ready: `sh -n tests/live/kgate-docker-live-proof.sh`.
 #
 # Inputs (environment):
 #   KGATE_DOCKER_JOB_IMAGE    the kgate image variant `docker` (job container), pinned by digest (default: the one homelab#597 built, kgate image run 44986480504)

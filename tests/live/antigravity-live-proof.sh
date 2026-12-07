@@ -1,9 +1,9 @@
 #!/bin/sh
 # Live proof, by hand (not a test, so CI does not run it): the real apply step and the real hook adapter, over this checkout's real canonical files and the
 # deployed classifier, in a scratch HOME. It prints server names with the key names of each entry (never a value), the skill count and the guard's answers.
-#   sh docs/antigravity-live-proof.sh      (from the source checkout; needs the harness deployed, for its classifier)
+#   sh tests/live/antigravity-live-proof.sh      (from the source checkout; needs the harness deployed, for its classifier)
 set -eu
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 exec python3 -I -c 'import sys; sys.path.insert(0, "tests/antigravity"); exec(sys.stdin.read())' <<'PY'
 import json
 import os
