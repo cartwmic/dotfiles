@@ -883,6 +883,8 @@ source/live inspection and owner-approval procedure in
 [AGENTS.md](./AGENTS.md#workflow). Use `--force` only for an approved
 source-side choice in a specific conflict.
 
+Tests live in `tests/`; see [tests/README.md](./tests/README.md) for what each folder covers and how to run it.
+
 ## Manual Steps
 
 After `chezmoi apply`, complete the steps that apply to this host:

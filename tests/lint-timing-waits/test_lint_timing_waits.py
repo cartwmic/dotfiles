@@ -239,6 +239,15 @@ class Repo(unittest.TestCase):
         code, out, _ = self.lint()
         self.assertEqual((code, out), (0, "TIMING-WAITS 0\n"))
 
+    def test_manual_live_proofs_under_tests_live_are_not_linted_but_can_be_named(self):
+        proof = self.put("tests/live/proof.py", SLEEPING)
+        self.put("tests/live/sub/proof.py", SLEEPING)
+        self.put("tests/a/test_a.py", "x = 1\n")
+        code, out, _ = self.lint()
+        self.assertEqual((code, out), (0, "TIMING-WAITS 0\n"))
+        code, out, _ = run(str(proof))
+        self.assertEqual(code, 1)
+
     def test_a_file_without_an_extension_is_read_by_its_first_line(self):
         self.put("tests/a/fake-py", "#!/usr/bin/env python3\nimport time\n" + SLEEP + "(3)\n")
         self.put("tests/a/fake-node", "#!/usr/bin/env node\n" + JS_WAIT)
