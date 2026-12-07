@@ -189,15 +189,9 @@ class SettingsTest(unittest.TestCase):
         ps.chmod(0o755)
         r = c.run("-c", "import mac_backup; mac_backup.clean_ssh_dirs()", extra_env={"PATH": "%s:%s" % (c.tmp / "bin", os.environ["PATH"])})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIsNotNone(self._wait(mine), "the named user's master should have been stopped")
+        # the named user's master should have been stopped: wait raises TimeoutExpired if it was not
+        mine.wait(timeout=5)
         self.assertIsNone(other.poll(), "another user's master must be left alone")
-
-    @staticmethod
-    def _wait(p):
-        try:
-            return p.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            return None
 
 
 if __name__ == "__main__":
