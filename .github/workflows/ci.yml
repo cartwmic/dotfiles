@@ -90,9 +90,17 @@ jobs:
       - name: "CI coverage: fail on a test file that neither CI runs nor scripts/ci-not-run.txt names (scripts/check-ci-coverage.py)"
         run: python3 scripts/check-ci-coverage.py
       # Every command runs even if an earlier one fails, and the step fails at the end naming each failed file, so one red does not hide another.
+      # FAST_JOBS files run at a time; each file's output prints as one group when it finishes. FAST_JOBS: "1" is the way back to one at a time.
       - name: "Fast suites: agent-check, T3 workflows, vouch, seat rules, profile coverage, PR-check shim and Plane gate, Plane item, Bash rules"
+        env:
+          FAST_JOBS: "4"
         run: |
-          failed=""
+          out=$(mktemp -d)
+          run_one() {
+            log="$out/$(echo "$1" | tr / _).log"
+            { echo "::group::$1"; python3 -u "$1" 2>&1 || echo "$1" >> "$out/failed"; echo "::endgroup::"; } > "$log"
+            flock "$out/lock" cat "$log"
+          }
           for t in \
             tests/agent-check/test_agent_check.py \
             tests/agent-check/test_churn.py \
@@ -114,11 +122,11 @@ jobs:
             tests/comment-sync/test_settings.py \
             tests/shartifact-vouch/test_shartifact_vouch.py \
             tests/agent-kill-guard/test_bash_rules.py; do
-            echo "::group::$t"
-            python3 -u "$t" || failed="$failed $t"
-            echo "::endgroup::"
+            while [ "$(jobs -rp | wc -l)" -ge "$FAST_JOBS" ]; do wait -n; done
+            run_one "$t" &
           done
-          if [ -n "$failed" ]; then echo "FAILED:$failed" >&2; exit 1; fi
+          wait
+          if [ -s "$out/failed" ]; then echo "FAILED: $(sort "$out/failed" | tr '\n' ' ')" >&2; exit 1; fi
       - name: Record build-and-test elapsed seconds
         id: fast_timer_end
         if: ${{ !cancelled() }}
