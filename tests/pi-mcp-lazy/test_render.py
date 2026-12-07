@@ -120,6 +120,31 @@ class World:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
+class SeedRenderTests(unittest.TestCase):
+    """The shipped rea seed is a template: its key names the deploying home, so the apply-time check never calls it stale."""
+
+    def test_the_seed_key_is_the_rea_command_of_the_deploying_home(self):
+        home = "/Users/test"
+        rea = render_canonical()["mcpServers"]["rea"]
+        self.assertEqual(rea["command"], home + "/.local/share/mise/shims/rea")
+        tmpl = SEED / "rea.json.tmpl"
+        self.assertFalse((SEED / "rea.json").exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = Path(tmp) / "src"
+            empty.mkdir()
+            cfg = Path(tmp) / "chezmoi.yaml"
+            cfg.write_text("{}\n")
+            out = subprocess.run(["chezmoi", "--source", str(empty), "--config", str(cfg), "--config-format", "yaml", "execute-template",
+                                  "--override-data", json.dumps({"chezmoi": {"homeDir": home}})],
+                                 input=tmpl.read_text(), text=True, capture_output=True, timeout=120, check=True).stdout
+        head, _, rest = out.partition("\n")   # a saved copy is two lines: a header object, then the tool list
+        self.assertEqual(json.loads(head)["key"], json.dumps([rea["command"], *rea["args"]]))
+        tools = json.loads(rest)
+        self.assertIsInstance(tools, list)
+        self.assertTrue(tools)
+        self.assertNotIn("{{", out)
+
+
 class RenderTests(unittest.TestCase):
     def world(self, **k):
         w = World(**k)

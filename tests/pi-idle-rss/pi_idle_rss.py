@@ -375,6 +375,18 @@ def lazy_list_file(root: Path) -> Path:
     p.write_text("\n".join(lazy_list_names()) + "\n")
     return p
 LAZY_SEED = REPO_ROOT / "dot_local" / "share" / "pi-mcp-lazy" / "seed"
+
+
+def render_seed(dst: Path) -> Path:
+    """Copy the shipped seed dir into dst as chezmoi would deploy it: *.json as is, *.json.tmpl without the suffix and with the
+    home path filled in. The seed's key holds the owner's rea command, which the bench builds from REAL_HOME."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for src in sorted(LAZY_SEED.iterdir()):
+        if src.suffix == ".tmpl":
+            (dst / src.stem).write_text(src.read_text().replace("{{ .chezmoi.homeDir }}", str(REAL_HOME)))
+        else:
+            shutil.copy2(src, dst / src.name)
+    return dst
 APPLY_SRC = REPO_ROOT / "dot_local" / "user_scripts" / "executable_apply_harness_config.sh"
 LAZY_VARIANTS = {"full-lazy": "state", "full-lazy-nostate": "nostate", "full-lazy-failedrefresh": "failed"}
 # Process names (cmd_name) of the real MCP servers and their npm wrappers in the owner's configuration.
@@ -430,7 +442,7 @@ def lazy_render(store: "Store", kind: str, node_dir: Path) -> dict:
         "AGENT_HARNESS_CANONICAL_ROOT": str(canon), "AGENT_HARNESS_GENERATED_ROOT": str(root / "generated"),
         "AGENT_HARNESS_ADAPTERS_ROOT": str(root / "adapters"), "AGENT_HARNESS_EXTERNAL_ROOT": str(root / "external"),
         "AGENT_HARNESS_APPLY_CLAUDE_MCP": "0", "PI_MCP_LAZY_LIST": str(lazy_list_file(root)), "PI_MCP_LAZY_BIN": str(bindir / "pi-mcp-lazy"),
-        "PI_MCP_LAZY_SEED_DIR": str(LAZY_SEED), **mise_env(),
+        "PI_MCP_LAZY_SEED_DIR": str(render_seed(root / "seed")), **mise_env(),
     })
     r = subprocess.run(["sh", str(APPLY_SRC), "pi"], env=env, capture_output=True, text=True, timeout=900)
     kill_owned(marker_value, None)  # the refresh stops its servers; verify nothing is left
@@ -449,7 +461,7 @@ def install_lazy(v: dict, h: dict, store: "Store") -> None:
     (h["agent"] / "mcp.json").write_text(json.dumps(rendered["mcp"]))
     seed_dst = h["home"] / ".local" / "share" / "pi-mcp-lazy" / "seed"
     seed_dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(LAZY_SEED, seed_dst)
+    render_seed(seed_dst)
     if v["lazy"] == "state" and rendered["state"].exists():
         (h["home"] / ".local" / "state").mkdir(parents=True, exist_ok=True)
         shutil.copytree(rendered["state"], h["home"] / ".local" / "state" / "pi-mcp-lazy")
