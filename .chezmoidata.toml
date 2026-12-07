@@ -38,3 +38,10 @@ sha256Arm64 = "8567dc1b5756cac178cf6f688d8faf2382e340eefda14e14b7a91a1aef97e866"
 version = "0.1.14-nightly.20261128.5399"
 sha256X64 = "5ff7ddc49566140deab42ce6b4cc41d8a0d913abc8f249042cc8af2b31455a01"
 sha256Arm64 = "d90a19780a4602aceaf9a6f43b6451c475ca830b1736467562e9a37cdd141971"
+
+# The Coordinator thread the stewards on the agent host pod notify. `run_onchange_after_95_agent_host_coordinator_thread_id.sh.tmpl` writes it to
+# ~/.local/state/agent-ops/coordinator-thread-id, which `workflow_clients/ask-owner.ts` (`readThreadId`) reads, so a steward ask there reaches this thread
+# instead of ending `NOT NOTIFIED`. Only container mode with STEWARD_HOSTNAME=agent-host runs it (docs/container-mode.md). A replaced Coordinator thread is a one-line
+# edit here, in a PR; `notify-failed` rows in workflows.jsonl are the sign it went stale. Must match ^[A-Za-z0-9._:-]{1,200}$ (what ask-owner accepts), or the render fails.
+[agentHostCoordinator]
+threadId = "mcp:73124055-f673-4d34-b32d-76e7b74320f2"

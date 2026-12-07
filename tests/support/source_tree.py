@@ -36,6 +36,7 @@ EXTERNALS = ".chezmoiexternal.toml"
 # A `url = "....tar.gz"` line and the first `include = ["..."]` after it in the same table.
 ARCHIVE = re.compile(r'url = "(https://[^"\n]+\.tar\.gz)"\n(?:(?!\n\[)[^\n]*\n)*?\s*include = \["([^"\n]+)"\]')
 SHARED_ENV = "DOTFILES_TEST_SOURCE_DIR"
+MACHINE_ENV = ("STEWARD_HOSTNAME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME")
 _source = None
 
 
@@ -167,8 +168,11 @@ def no_op_dir():
 
 
 def chezmoi_env(home, **extra):
-    """The environment for a chezmoi subprocess: HOME set, no proxy exemptions, a proxy that refuses every connection, and an `op` that refuses."""
-    env = {k: v for k, v in os.environ.items() if k.upper() not in ("NO_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")}
+    """The environment for a chezmoi subprocess: HOME set, no proxy exemptions, a proxy that refuses every connection, and an `op` that refuses.
+    It also drops STEWARD_HOSTNAME and the XDG_{STATE,CONFIG,DATA,CACHE}_HOME folders of the machine that runs the tests (XDG_RUNTIME_DIR stays): a run script that writes
+    under `${XDG_STATE_HOME:-$HOME/.local/state}`, or a template that reads STEWARD_HOSTNAME, then sees the throwaway HOME and no host name, not the machine's. A test that wants
+    one passes it: `chezmoi_env(home, STEWARD_HOSTNAME="agent-host")`."""
+    env = {k: v for k, v in os.environ.items() if k.upper() not in ("NO_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY") + MACHINE_ENV}
     env.update(HOME=str(home), HTTPS_PROXY="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1", **extra)
     env["PATH"] = "%s%s%s" % (no_op_dir(), os.pathsep, env.get("PATH", ""))
     return env
