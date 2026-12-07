@@ -139,7 +139,6 @@ git commit -m "feat: route claude mcp through harness adapter"
 
 **Files:**
 - Modify: `dot_local/user_scripts/executable_apply_harness_config.sh`
-- Modify: `dot_vibe/config.toml`
 
 **Step 1: Write the failing test**
 
@@ -165,7 +164,7 @@ Run the adapter and confirm the expected Codex artifact exists and references ca
 **Step 5: Commit**
 
 ```bash
-git add dot_local/user_scripts/executable_apply_harness_config.sh dot_vibe/config.toml
+git add dot_local/user_scripts/executable_apply_harness_config.sh
 git commit -m "feat: add codex skills and mcp adapters"
 ```
 

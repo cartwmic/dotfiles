@@ -111,8 +111,6 @@ termux/**
 .local/share/agent-harness/**
 .pi
 .pi/**
-.vibe
-.vibe/**
 Library
 Library/**
 README.md
@@ -164,10 +162,8 @@ bin/**
 .local/bin/shartifact-publish
 .local/share/agent-harness/hooks/shartifact_vouch.py
 .local/share/agent-harness/hooks/shartifact_vouch_gate.py
-# One adapter that runs both gates (and the comment-sync inject) for Codex, Cursor, Antigravity, Vibe and Pi (docs/gate-coverage.md).
+# One adapter that runs both gates (and the comment-sync inject) for Codex, Cursor, Antigravity and Pi (docs/gate-coverage.md).
 .local/share/agent-harness/hooks/comment_sync_adapter.py
-# Vibe's hooks file holds the adapter's two hooks, so it is personal only (dot_vibe/modify_hooks.toml.tmpl).
-.vibe/hooks.toml
 {{- end }}
 
 {{- if ne .profile "personal" }}
