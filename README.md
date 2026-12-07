@@ -650,16 +650,45 @@ mise reads `.nvmrc`, `.node-version`, and `mise.toml` files automatically.
 ## Structure
 
 ```
-dot_config/
-  ├── mise/config.toml           # Tool versions & installation
-  ├── nvim/                      # Neovim configuration
-  ├── kitty/                     # Kitty terminal
-  ├── lazygit/                   # Lazygit TUI
-  └── zellij/                    # Zellij multiplexer (see dot_config/zellij/README.md for plugin/fork notes)
-run_once_after_00_install_mise.sh          # Installs mise first in post-apply phase
-run_onchange_after_10_mise_bootstrap.sh.tmpl # Installs tools after mise is available
-private_dot_zshrc.tmpl           # Zsh configuration
-dot_zsh_plugins.txt              # Antidote plugin list
+.chezmoitemplates/  Shared template partials (agent host, kit and instruction config) included by other templates
+.github/            CI workflows
+.texts/             Helper scripts that install steps copy into place; chezmoi never deploys them directly
+Library/            macOS only: LaunchAgents and Preferences
+bin/                Phone-only scripts (termux profile; ignored on desktops by the phone-only block in .chezmoiignore)
+docs/               Design notes, runbooks and live-proof scripts; never deployed
+dot_claude/         Claude Code config: instructions, agents, settings and worker-seat files
+dot_codex/          Codex config: instructions, hooks, config and guard rules
+dot_config/         ~/.config: mise, nvim, kitty, lazygit, zellij (see dot_config/zellij/README.md for plugin/fork notes), hypr and more
+dot_cursor/         Cursor config: hooks, rules and the hooks template
+dot_gemini/         Gemini config: instructions and hooks
+dot_local/          ~/.local: bin, share (agent-harness, instances and more) and user_scripts
+dot_pi/             Pi config: agent settings, extensions, bin scripts and instruction files
+dot_t3/             T3 Code settings and the change, merge-gate, stewards and vouch workflows
+dot_termux/         Phone terminal settings: properties, colors, font and boot script
+dot_vibe/           Vibe config and its hooks template
+private_dot_ssh/    ~/.ssh: config and authorized keys, managed by modify templates
+scripts/            Repo maintenance and CI helper scripts; never deployed
+termux/             Phone bootstrap and build tooling, and the phone README; never deployed
+tests/              Test suites, run by CI and by kgate; never deployed
+windows/            Files for the Windows laptop's agent-desktop install; never deployed
+utils.sh            Shell helpers, sourced by private_dot_zshrc.tmpl and .install-password-manager.sh
+private_dot_zshrc.tmpl  Zsh configuration
+dot_zsh_plugins.txt Antidote plugin list
+.chezmoiignore      What each profile does not deploy
+.chezmoiremove      Retired files that apply removes
+.chezmoidata.toml   Data shared by templates
+run_*               Post-apply scripts: install mise, bootstrap tools, apply harness config, install timers and services
+dot_zshenv          ~/.zshenv: PATH and agent-shell environment (not on Termux)
+dot_zprofile        ~/.zprofile: puts the op shim back first on PATH in login shells (not on Termux)
+dot_bash_profile    ~/.bash_profile: phone-only; Termux login shells (phone helpers on PATH)
+.chezmoiexternal.toml  Pinned external downloads chezmoi pulls on apply
+.install-password-manager.sh  Installs the 1Password CLI; the leading dot makes chezmoi skip it as a target
+example.chezmoi.yaml  Sample ~/.config/chezmoi config with the profile options; never deployed
+kgate.toml          kgate profile for the heavy test suites; never deployed
+AGENTS.md           Agent instructions for this repo; never deployed
+README.md           This file; never deployed
+.editorconfig       Editor settings for this repo
+.gitignore          Git ignore rules for this repo
 ```
 
 ## Platform Support
