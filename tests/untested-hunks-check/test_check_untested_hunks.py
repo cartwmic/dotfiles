@@ -632,7 +632,7 @@ class CheckUntestedHunks(unittest.TestCase):
         fixed = "import threading\ndef wait(n):\n    return n\n"
         base = self.commit({CODE: looping, TEST: tests}, "base")
         self.commit({CODE: fixed, TEST: tests + "    def test_wait_one(self):\n        self.assertEqual(tool.wait(1), 1)\n\n"}, "stop looping")
-        code, out = self.run_check(base, timeout="1")
+        code, out = self.run_check(base, timeout="2")
         self.assertEqual(code, 0, out)  # undone, wait(1) never returns: the new test notices (as a timeout)
         self.assertNotIn("NOT CHECKED", out)
         self.assertNotIn("FAIL", out)

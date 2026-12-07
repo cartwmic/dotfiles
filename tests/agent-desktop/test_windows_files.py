@@ -206,7 +206,7 @@ class NativeCodeTest(WindowsTestCase):
         m = re.search(r"\$script:NativeSource = @'\n(.*?)\n'@", src, re.S)
         cls._native_found = m is not None
         cls._native_rc = cls._client_rc = None
-        cls._native_out = cls._client_out = ""
+        cls._native_out = cls._client_out = cls._probe_raw = ""
         if not m:
             return
         with tempfile.TemporaryDirectory() as tmp:

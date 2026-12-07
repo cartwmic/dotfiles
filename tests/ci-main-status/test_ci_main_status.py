@@ -386,7 +386,6 @@ def _exec(code, name, argv, env, timeout, extra_globals=None):
 
 
 _STANDARD_FAKE_CACHE = {}
-_FIXTURE_JSON_CACHE = {}
 
 
 def _is_the_standard_fake(env):
@@ -405,22 +404,18 @@ def _is_the_standard_fake(env):
         return False
 
 
-def _cached_fixture(env):
+def _cached_fixture(env, cache):
     path = env.get("FAKE_GH_FIXTURE")
     if not path:
         return None
+    if path in cache:
+        return cache[path]
     try:
-        st = os.stat(path)
-        key = (path, st.st_mtime_ns, st.st_size)
-        hit = _FIXTURE_JSON_CACHE.get(key)
-        if hit is None:
-            with open(path) as f:
-                hit = json.load(f)
-            if len(_FIXTURE_JSON_CACHE) > 32:
-                _FIXTURE_JSON_CACHE.clear()
-            _FIXTURE_JSON_CACHE[key] = hit
+        with open(path) as f:
+            hit = json.load(f)
+        cache[path] = hit
         return hit
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
@@ -460,7 +455,7 @@ def _cached_git_read(real_run, argv, args, kw):
     return _GIT_ANSWERS[key]
 
 
-def _with_fake_gh_in_process(real_run):
+def _with_fake_gh_in_process(real_run, fixture_cache):
     def run_(argv, *args, **kw):
         if _IN_FAKE_GH[0] and isinstance(argv, list) and argv and argv[0] == "git":
             return _cached_git_read(real_run, argv, args, kw)
@@ -469,7 +464,7 @@ def _with_fake_gh_in_process(real_run):
         _IN_FAKE_GH[0] = True
         try:
             call_env = dict(kw.get("env") or os.environ)
-            cached = _cached_fixture(call_env)
+            cached = _cached_fixture(call_env, fixture_cache)
             extra = {"_CACHED_FIXTURE": cached} if cached is not None else None
             rc, out, err = _exec(_FAKE_GH_CODE, "fake-gh", ["gh", *argv[1:]], call_env, None, extra_globals=extra)
         finally:
@@ -484,7 +479,7 @@ def run_gate(script, args, env, timeout=120):
         return subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, env=env, timeout=timeout)
     with inproc._children():
         child_run = subprocess.run
-        subprocess.run = _with_fake_gh_in_process(child_run)
+        subprocess.run = _with_fake_gh_in_process(child_run, {})
         try:
             rc, out, err = _exec(_compiled(script), str(script), [str(script), *args], env, timeout)
         finally:
