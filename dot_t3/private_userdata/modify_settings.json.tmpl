@@ -321,16 +321,13 @@ nl='
 out=${res%%"$nl"*}
 log=${res#*"$nl"}
 log=${log%%"$nl"*}
-kv=$(printf %s "$log" | jq -c '.keys, .values' 2>/dev/null)
-changed=${kv%%"$nl"*}
-values=${kv#*"$nl"}
 # The post-condition that makes "one apply must not be able to wipe the file" true for every input, whatever the guards name:
 # delete the three allowed paths from both documents (an empty config object under an instance is deleted from both too, since
 # the merge creates one only to hold a compaction key) and require equality; require each allowed path to hold exactly the
 # expected value; and require the log to name only allowed keys. If it fails for any reason, print the input byte for byte and
 # log skipped - nothing reaches stderr. The input is spooled to a temp file (removed on exit) so those byte-for-byte fallbacks
 # print its exact bytes: reading it through a command substitution would drop NUL bytes.
-ok=$({ cat "$spool"; printf '\n%s\n' "$out"; } | jq -s --argjson log "$log" --argjson windows "$AUTO_COMPACT_WINDOWS" --arg idle "$IDLE_COMPACTION" '
+post=$({ cat "$spool"; printf '\n%s\n' "$out"; } | jq -s -r --argjson log "$log" --argjson windows "$AUTO_COMPACT_WINDOWS" --arg idle "$IDLE_COMPACTION" '
   def strip:
     delpaths([["idleCompaction"],
               ["providerInstances", "claudeAgent", "config", "autoCompactWindow"],
@@ -339,23 +336,29 @@ ok=$({ cat "$spool"; printf '\n%s\n' "$out"; } | jq -s --argjson log "$log" --ar
       then .providerInstances |= (to_entries | map(.value |= (if .config == {} then del(.config) else . end)) | from_entries)
       else . end;
   . as [$doc, $new]
-  | (($doc | strip) == ($new | strip))
-    and (if $idle == "" then ($new.idleCompaction? // null) == ($doc.idleCompaction? // null) else $new.idleCompaction == $idle end)
-    and ([ $windows | keys[] as $id
-           | if ($doc.providerInstances[$id]? | type) != "object" then (($new.providerInstances[$id]? // null) == null)
-             elif $windows[$id] == "" then (($new.providerInstances[$id].config.autoCompactWindow? // null) == null)
-             else $new.providerInstances[$id].config.autoCompactWindow == $windows[$id] end ]
-         | all)
-    and ($log.keys | all(. == "idleCompaction" or . == "claudeAgent.autoCompactWindow" or . == "coordinator.autoCompactWindow"))' 2>/dev/null) || ok=false
+  | ((($doc | strip) == ($new | strip))
+     and (if $idle == "" then ($new.idleCompaction? // null) == ($doc.idleCompaction? // null) else $new.idleCompaction == $idle end)
+     and ([ $windows | keys[] as $id
+            | if ($doc.providerInstances[$id]? | type) != "object" then (($new.providerInstances[$id]? // null) == null)
+              elif $windows[$id] == "" then (($new.providerInstances[$id].config.autoCompactWindow? // null) == null)
+              else $new.providerInstances[$id].config.autoCompactWindow == $windows[$id] end ]
+          | all)
+     and ($log.keys | all(. == "idleCompaction" or . == "claudeAgent.autoCompactWindow" or . == "coordinator.autoCompactWindow"))) as $ok
+  | ($ok | tostring), (if $doc == $new then "unchanged" else "changed" end), ($log.keys | tojson), ($log.values | tojson)' 2>/dev/null) || post="false${nl}changed${nl}[]${nl}{}"
+ok=${post%%"$nl"*}
+rest=${post#*"$nl"}
+sorted_in=${rest%%"$nl"*}
+rest=${rest#*"$nl"}
+changed=${rest%%"$nl"*}
+values=${rest#*"$nl"}
 if [ "$ok" != "true" ]; then
   log_apply skipped ',"reason":"the change would touch more than the three keys"'
   cat "$spool"
   exit 0
 fi
 # T3 writes the file in its own key order, so the bytes would differ on every apply with nothing to change. When the merged
-# result equals the input as data (jq -S sorts object keys; arrays keep their order), print the input as it is.
-sorted_in=$(jq -S . < "$spool" 2>/dev/null)
-sorted_out=$(printf %s "$out" | jq -S . 2>/dev/null)
+# result equals the input as data (jq object equality ignores key order; arrays keep their order), print the input as it is.
+sorted_out=unchanged
 if [ "$sorted_in" = "$sorted_out" ]; then
   log_apply unchanged ''
   cat "$spool"

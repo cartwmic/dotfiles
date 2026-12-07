@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 import test_t3_hub as base  # a module import, so the suite's own test classes are not collected a second time here
-from test_t3_hub import (FIXTURE, FIZZY, HELPER_MODEL, HELPER_SEATS, KEEP, REPO, SCOUT_DENY, SEATS, UNUSED_TOOLS, WORKER_ENV, fleet_env, run_script)
+from test_t3_hub import (FIXTURE, FIZZY, HELPER_MODEL, HELPER_SEATS, KEEP, REPO, SCOUT_DENY, SEATS, UNUSED_TOOLS, WORKER_ENV, run_script)
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
@@ -45,7 +45,7 @@ class ScoutSeatTest(unittest.TestCase):
         self.assertLess(names.index("seat-scout"), names.index("seat-computer"))
 
     def test_the_mcp_file_holds_no_server(self):
-        env = fleet_env("personal")
+        env = base.Env("personal")
         try:
             self.assertEqual(json.loads(env.render("dot_claude/fleet/mcp-scout.json.tmpl")), {"mcpServers": {}})
         finally:

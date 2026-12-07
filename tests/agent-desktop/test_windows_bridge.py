@@ -62,7 +62,9 @@ class BridgeBase(WindowsTestCase):
 
     exe_client = False   # True: the call goes through the compiled client (agent-desktop-client.cs) instead of agent-desktop.ps1
 
-    def call(self, *args, mode="answer", cwd=None, **extra):
+    def call(self, *args, mode="answer", cwd=None, worker=False, **extra):
+        if worker and cwd is None:
+            return self.call_many([list(args)], worker=True, **extra)[0]
         script = self.script
         if self.exe_client:
             extra["AD_CLIENT_DLL"] = str(wt.client_dll())
@@ -139,14 +141,14 @@ class RequestAnswerTest(BridgeBase):
                 self.assertTrue(any(l.endswith(" " + step) for l in self.box.log_lines()), (step, self.box.log_lines()[-3:]))
 
     def test_ui_with_arguments_is_accepted(self):
-        r = self.call("ui", "snapshot", "-i", "--compact", AGENT_DESKTOP_UI_BIN=str(self.box.ui_exe))
+        r = self.call("ui", "snapshot", "-i", "--compact", worker=True, AGENT_DESKTOP_UI_BIN=str(self.box.ui_exe))
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertTrue(any(l.endswith(" request ui sub=snapshot argc=3") for l in self.box.log_lines()), self.box.log_lines())
 
     def test_the_answer_is_printed_and_its_exit_code_is_passed_through(self):
         for code in (0, 3):
             with self.subTest(code=code):
-                r = self.call("move", "10", "-20", AD_STUB_EXIT=str(code), AD_STUB_STDOUT="5 6\n", AD_STUB_STDERR="warn\n")
+                r = self.call("move", "10", "-20", worker=True, AD_STUB_EXIT=str(code), AD_STUB_STDOUT="5 6\n", AD_STUB_STDERR="warn\n")
                 self.assertEqual(r.returncode, code, (r.stdout, r.stderr))
                 self.assertEqual(r.stdout, "5 6\n")
                 self.assertEqual(r.stderr, "warn\n")
@@ -154,7 +156,7 @@ class RequestAnswerTest(BridgeBase):
     def test_awkward_text_survives_the_request_and_the_answer(self):
         # the client writes and reads these files without ConvertTo-Json/ConvertFrom-Json (30 to 50 ms each on first use)
         awkward = 'q"uote back\\slash \\n tab\there\nline two \u00e9\u4e2d <>&\' \x01 end'
-        r = self.call("type", awkward, AD_STUB_STDOUT=awkward + "\n", AD_STUB_STDERR="err " + awkward)
+        r = self.call("type", awkward, worker=True, AD_STUB_STDOUT=awkward + "\n", AD_STUB_STDERR="err " + awkward)
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         req = json.loads((self.box.state / "seen-request.json").read_text())
         self.assertEqual(req["argv"], [awkward])
@@ -163,12 +165,12 @@ class RequestAnswerTest(BridgeBase):
 
     def test_a_large_answer_comes_back_whole(self):
         big = ("line of output with \"quotes\" and \\ slashes\n" * 2000)
-        r = self.call("windows", AD_STUB_STDOUT=big)
+        r = self.call("windows", worker=True, AD_STUB_STDOUT=big)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, big)
 
     def test_the_request_names_the_action_its_arguments_and_the_callers_folder(self):
-        self.call("shot", "out.png", "1,2 30x40", AD_STUB_STDOUT="out.png\n")
+        self.call("shot", "out.png", "1,2 30x40", worker=True, AD_STUB_STDOUT="out.png\n")
         req = json.loads((self.box.state / "seen-request.json").read_text())
         self.assertEqual(req["action"], "shot")
         self.assertEqual(req["argv"], ["out.png", "1,2 30x40"])
@@ -176,7 +178,7 @@ class RequestAnswerTest(BridgeBase):
         self.assertRegex(req["id"], r"^\d{8}T\d{6}Z-\d+$")
 
     def test_ui_arguments_and_the_callers_tool_path_travel_in_the_request(self):
-        self.call("ui", "snapshot", "-i", "two words", AGENT_DESKTOP_UI_BIN=str(self.box.ui_exe))
+        self.call("ui", "snapshot", "-i", "two words", worker=True, AGENT_DESKTOP_UI_BIN=str(self.box.ui_exe))
         req = json.loads((self.box.state / "seen-request.json").read_text())
         self.assertEqual(req["action"], "ui")
         self.assertEqual(req["argv"], ["snapshot", "-i", "two words"])
@@ -189,12 +191,12 @@ class RequestAnswerTest(BridgeBase):
         self.assertEqual(self.box.state_files(), [])
 
     def test_a_finished_call_leaves_only_the_log(self):
-        self.call("cursor", AD_STUB_STDOUT="1 2\n")
+        self.call("cursor", worker=True, AD_STUB_STDOUT="1 2\n")
         self.assertEqual(self.box.state_files(), ["agent-desktop.log"])
 
     def test_no_answer_in_time_exits_1_with_a_message_and_withdraws_the_request(self):
         started = time.monotonic()
-        r = self.call("cursor", mode="none", AGENT_DESKTOP_TIMEOUT="1")
+        r = self.call("cursor", mode="none", AGENT_DESKTOP_TIMEOUT="0.5")
         elapsed = time.monotonic() - started
         self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
         self.assertRegex(r.stderr, r"(?i)no answer")
@@ -213,7 +215,7 @@ class RequestAnswerTest(BridgeBase):
 
     def test_the_client_never_loads_the_scheduled_tasks_module(self):
         for mode in ("answer", "none", "absent"):
-            self.call("cursor", mode=mode, AGENT_DESKTOP_TIMEOUT="1", AD_STUB_STDOUT="1 2\n")
+            self.call("cursor", mode=mode, AGENT_DESKTOP_TIMEOUT="0.5", AD_STUB_STDOUT="1 2\n")
         self.assertEqual(self.module_calls(), [], "the module takes over a second to load on the G14; schtasks.exe takes 40 ms")
 
     def test_the_task_is_started_when_the_request_is_not_taken_and_not_otherwise(self):
@@ -222,7 +224,7 @@ class RequestAnswerTest(BridgeBase):
 
     def test_every_client_line_is_in_the_log_format_with_one_run_id_and_type_logs_only_its_length(self):
         secret = "hunter2-SECRET"
-        r = self.call("type", secret, AD_STUB_EXIT="0")
+        r = self.call("type", secret, worker=True, AD_STUB_EXIT="0")
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = self.box.log_lines()
         self.assertGreaterEqual(len(lines), 2, lines)
