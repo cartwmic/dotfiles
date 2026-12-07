@@ -182,6 +182,85 @@ function markStageStart(stepName: string) {
   );
 }
 
+// vouch-project-check:begin
+// The payload's `project` must be a T3 project id. A title or a path used to be refused only inside the round-1 reader step ("Project X was not found"), and the run paused.
+// So the payload schema asks the `t3` CLI at launch: the server encodes the payload before it makes any run, and a failure there prints "The payload does not fit workflow vouch: ..." with no run.
+// The check is async (runCommand never blocks the server's event loop, which the `t3` CLI itself needs to answer) and runs on encode only, so a replay never asks again.
+// It fails open: only a clear "No T3 Code project matches" answer refuses. Every call writes one `project-check` row to workflows.jsonl (outcome ok | refused | fail-open | skipped).
+// Env: VOUCH_SKIP_PROJECT_CHECK=1 turns the check off (the one-line way back; the server reads its own env, so it needs a server restart);
+//      VOUCH_T3_BIN (the t3 binary, for tests; else T3CODE_CLI_PATH, else ~/.local/bin/t3); VOUCH_PROJECT_CHECK_TIMEOUT_MS (default 10000).
+const PROJECT_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/;
+const PROJECT_NO_MATCH = "No T3 Code project matches";
+const PROJECT_MAX_STDOUT = 4 * 1024 * 1024; // runCommand's own stdout cap
+
+type ProjectVerdict = { verdict: "ok" } | { verdict: "refuse"; message: string } | { verdict: "open"; reason: string };
+
+function projectRefusalMessage(value: string): string {
+  return (
+    `project "${value.slice(0, 200)}" is not a T3 project id. The vouch workflow takes a T3 project id (a uuid or an "mcp:..." id), not a title or a path. ` +
+    `List the ids with the t3_project_list tool, then start vouch again.`
+  );
+}
+
+function logProjectCheck(outcome: string, value: string, reason: string, ms: number): void {
+  try {
+    appendWorkflowRow({ workflow: "vouch", stage: "project-check", outcome, project: value.slice(0, 200), reason, duration_ms: Math.max(0, Math.round(ms)) });
+  } catch {
+    // a log that cannot be written never changes the verdict
+  }
+}
+
+async function lookUpProject(value: string, t0: number): Promise<{ verdict: ProjectVerdict; outcome: string; reason: string }> {
+  const ok = { verdict: { verdict: "ok" } as ProjectVerdict, outcome: "ok", reason: "found" };
+  const open = (reason: string) => ({ verdict: { verdict: "open", reason } as ProjectVerdict, outcome: "fail-open", reason });
+  const timeout = Number(process.env.VOUCH_PROJECT_CHECK_TIMEOUT_MS) > 0 ? Number(process.env.VOUCH_PROJECT_CHECK_TIMEOUT_MS) : 10_000;
+  const bin = process.env.VOUCH_T3_BIN || process.env.T3CODE_CLI_PATH || path.join(os.homedir(), ".local/bin/t3");
+  // `--project=<value>` is one argv token, so a value is never read as a flag. cwd "/" because from inside a project folder the CLI accepts any id.
+  const res = await runCommand(bin, ["thread", "list", `--project=${value}`, "--json"], { timeout, cwd: "/" });
+  if (res.code === null) {
+    if (Buffer.byteLength(res.stdout, "utf8") >= PROJECT_MAX_STDOUT - 1024) return open("maxBuffer");
+    return open(Date.now() - t0 >= timeout - 50 ? "timeout" : "spawn-error");
+  }
+  if (res.code === 0) return res.stdout.trimStart().startsWith("[") ? ok : open("non-json-output");
+  if (res.code === 1 && res.stderr.includes(PROJECT_NO_MATCH)) {
+    return { verdict: { verdict: "refuse", message: projectRefusalMessage(value) }, outcome: "refused", reason: "no-match" };
+  }
+  return open(`exit-${res.code}`);
+}
+
+export function checkProjectId(value: string): Promise<ProjectVerdict> {
+  const t0 = Date.now();
+  const text = String(value);
+  const finish = (v: ProjectVerdict, outcome: string, reason: string) => {
+    logProjectCheck(outcome, text, reason, Date.now() - t0);
+    return v;
+  };
+  if (process.env.VOUCH_SKIP_PROJECT_CHECK === "1") return Promise.resolve(finish({ verdict: "ok" }, "skipped", "env"));
+  // A path (it has a "/") is refused even though the CLI takes one: the agent step takes only an id. A leading "-" or "." would read as a flag or a folder.
+  if (text.includes("/") || !PROJECT_ID_SHAPE.test(text)) {
+    return Promise.resolve(finish({ verdict: "refuse", message: projectRefusalMessage(text) }, "refused", "shape"));
+  }
+  return lookUpProject(text, t0).then(
+    (r) => finish(r.verdict, r.outcome, r.reason),
+    () => finish({ verdict: "open", reason: "lookup-threw" }, "fail-open", "lookup-threw"),
+  );
+}
+
+// A refusal as the server's encoder reports it: a one-value string schema whose filter always fails with the message.
+function projectRefusal(message: string, value: string) {
+  return Effect.mapError(Schema.encodeUnknownEffect(Schema.String.check(Schema.makeFilter(() => message)))(value), (e: any) => e.issue ?? e);
+}
+
+// Encode-only middleware: the server encodes the payload once, at `start`, before it makes a run row (a replay decodes, and never asks again).
+const projectIdEncode = (eff: any) =>
+  Effect.flatMap(eff, (opt: any) =>
+    Option.isSome(opt)
+      ? Effect.flatMap(Effect.promise(() => checkProjectId(opt.value)), (r: ProjectVerdict) => (r.verdict === "refuse" ? projectRefusal(r.message, opt.value) : Effect.succeed(opt)))
+      : Effect.succeed(opt),
+  );
+const ProjectId = Schema.middlewareEncoding(projectIdEncode)(Schema.String);
+// vouch-project-check:end
+
 workflow(
   "vouch",
   {
@@ -190,7 +269,7 @@ workflow(
       name: Schema.String,
       file: Schema.String,
       writer: Schema.String,
-      project: Schema.String,
+      project: ProjectId,
       projectPath: Schema.optionalKey(Schema.String),
       bar: Schema.Literals(["personal", "shared"]),
       notifyThreadId: Schema.optionalKey(Schema.String),

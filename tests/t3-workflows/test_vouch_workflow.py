@@ -108,11 +108,23 @@ const Effect = {
   gen: (genFn) => { const eff = { _kind: 'effect', genFn, args: [], [Symbol.iterator]: function* () { return yield () => run(eff); } }; return eff; },
   all: (effects, opts) => { allCalls.push({ n: effects.length, concurrency: opts && opts.concurrency }); return mkYieldable(() => effects.map((e) => run(e))); },
   // a promise-returning thunk is a yielded step the driver awaits (the run-end notice runs `t3 thread send` this way)
-  promise: (thunk) => mkYieldable(() => thunk()),
+  promise: (thunk) => Object.assign(mkYieldable(() => thunk()), { _eff: async () => ({ ok: await thunk() }) }),
+  // The encode middleware of the payload's `project` (vouch-project-check block) runs on these: an effect is { _eff: async () => ({ ok }) or ({ err }) }.
+  succeed: (v) => ({ _eff: async () => ({ ok: v }) }),
+  flatMap: (e, f) => ({ _eff: async () => { const r = await e._eff(); return r.err ? r : f(r.ok)._eff(); } }),
+  mapError: (e, f) => ({ _eff: async () => { const r = await e._eff(); return r.err ? { err: f(r.err) } : r; } }),
 };
 if (sc.noAll) delete Effect.all;
-const Schema = { Struct: (x) => x, String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => x, optionalKey: (x) => x };
-const Option = { some: (value) => ({ _tag: 'Some', value }), none: () => ({ _tag: 'None' }) };
+// `Schema.String` is a String object ('string' once printed) so `.check(filter)` exists, as in Effect; `check` and `makeFilter` keep the filter, and encoding with it fails with { issue: { message } }.
+const SchemaString = Object.assign(new String('string'), { check: (filter) => ({ _filter: filter }) });
+const Schema = {
+  Struct: (x) => x, String: SchemaString, Boolean: 'boolean', Number: 'number', Literals: (x) => x, optionalKey: (x) => x,
+  makeFilter: (fn) => fn,
+  encodeUnknownEffect: (schema) => (value) => ({ _eff: async () => ({ err: { issue: { message: schema._filter(value) } } }) }),
+  // curried and encode-only, as in Effect: the encode of the wrapped schema runs the function against an effect that holds Some(value)
+  middlewareEncoding: (fn) => (base) => ({ _mw: true, base, encode: (v) => fn({ _eff: async () => ({ ok: Option.some(v) }) })._eff() }),
+};
+const Option = { some: (value) => ({ _tag: 'Some', value }), none: () => ({ _tag: 'None' }), isSome: (o) => o._tag === 'Some' };
 // Synchronous until a yielded value is a promise; then it returns a promise that carries on from there, as T3's event loop does for an awaited command.
 function drive(it, first) {
   let next = first();
@@ -229,6 +241,20 @@ if (sc.vouchReqFifo && sc.vouchRespFifo) {
 }
 loadTs(wfPath, { T3, Effect, Schema, Option });
 const wf = registered.find((w) => w.name === 'vouch');
+
+// `projectChecks`: run the payload's `project` encode (the launch-time check) for each value with sc.projectEnv, and print what it said and what it logged. No run is made.
+if (sc.projectChecks) {
+  Object.assign(process.env, sc.projectEnv || {});
+  const results = [];
+  for (const v of sc.projectChecks) {
+    const r = await wf.opts.payload.project.encode(v);
+    results.push(r.err ? { accepted: false, message: r.err.message } : { accepted: true });
+  }
+  const logFile = path.join(root, 'state', 'agent-ops', 'workflows.jsonl');
+  const rows = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  console.log(JSON.stringify({ wired: wf.opts.payload.project._mw === true, base: String(wf.opts.payload.project.base), results, rows }));
+  process.exit(0);
+}
 
 const dir = path.join(root, 'work'); fs.mkdirSync(dir, { recursive: true });
 const file = path.join(dir, 'report.md'); fs.writeFileSync(file, sc.fileLines ? Array.from({ length: sc.fileLines }, (_, i) => `line ${i}\n`).join('') : 'the report\n');
@@ -836,6 +862,106 @@ class VouchFast(unittest.TestCase):
     def test_the_departure_from_checks_md_is_written_down_and_checks_md_itself_is_untouched(self):
         self.assertIn("DEVIATION from references/checks.md", WF.read_text(encoding="utf-8"))
         self.assertIn("the three read the whole repaired report again", CHECKS_MD.read_text(encoding="utf-8"))
+
+
+FAKE_T3 = r"""#!/bin/sh
+# a stand-in `t3`: records its folder and argv (one per line), then answers as FAKE_MODE says
+{ pwd; printf '%s\n' "$@"; echo ---; } >> "$FAKE_LOG"
+case "$FAKE_MODE" in
+  good) echo '[{"threadId":"t1"}]'; exit 0;;
+  nomatch) echo "No T3 Code project matches '$1'. Pass a project id or a path inside a project." >&2; exit 1;;
+  nonjson) echo "Usage: t3 thread list [options]"; exit 0;;
+  sleep) exec sleep 5;;
+  big) head -c 5000000 /dev/zero | tr '\0' a; exit 0;;
+  exit7) echo boom >&2; exit 7;;
+esac
+"""
+
+
+class VouchProjectCheck(unittest.TestCase):
+    """The payload's `project` is checked at launch (the encode of its schema): a bad one is refused before any run exists. dot_t3/workflows/vouch.ts, vouch-project-check block."""
+
+    def check(self, values, mode="good", timeout_ms=None, skip=False, bin_path=None, state_home=None):
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / "t3"
+            fake.write_text(FAKE_T3, encoding="utf-8")
+            fake.chmod(0o755)
+            log = Path(td) / "calls.log"
+            env = {"VOUCH_T3_BIN": bin_path or str(fake), "FAKE_LOG": str(log), "FAKE_MODE": mode}
+            if timeout_ms:
+                env["VOUCH_PROJECT_CHECK_TIMEOUT_MS"] = str(timeout_ms)
+            if skip:
+                env["VOUCH_SKIP_PROJECT_CHECK"] = "1"
+            if state_home:
+                env["XDG_STATE_HOME"] = state_home
+            out = run_scenario(scenario("pc", projectChecks=values, projectEnv=env))
+            out["calls"] = log.read_text(encoding="utf-8") if log.exists() else ""
+            out["checks"] = [r for r in out["rows"] if r["stage"] == "project-check"]
+            return out
+
+    def test_the_project_field_is_wired_to_the_launch_check_not_a_bare_string(self):
+        out = self.check(["730d83a2-1058-4a12-a481-611a938243bc"])
+        self.assertTrue(out["wired"])
+        self.assertEqual(out["base"], "string")
+
+    def test_a_good_id_is_accepted_and_asked_as_one_project_equals_token_from_the_root_folder(self):
+        for good in ("730d83a2-1058-4a12-a481-611a938243bc", "mcp:abc_1.2-3"):
+            out = self.check([good])
+            self.assertEqual(out["results"], [{"accepted": True}], good)
+            self.assertEqual([(r["outcome"], r["reason"], r["project"]) for r in out["checks"]], [("ok", "found", good)], good)
+            self.assertEqual(out["calls"].split("\n")[:5], ["/", "thread", "list", f"--project={good}", "--json"], good)  # cwd "/", the value is one token
+
+    def test_a_bad_id_is_refused_with_a_message_that_names_it_and_says_what_to_pass_and_how_to_list_ids(self):
+        out = self.check(["chezmoi"], mode="nomatch")
+        (res,) = out["results"]
+        self.assertFalse(res["accepted"])
+        msg = res["message"]
+        self.assertIn('project "chezmoi"', msg)
+        self.assertIn("T3 project id", msg)
+        self.assertIn("not a title or a path", msg)
+        self.assertIn("t3_project_list", msg)
+        self.assertEqual([(r["outcome"], r["reason"], r["project"]) for r in out["checks"]], [("refused", "no-match", "chezmoi")])
+
+    def test_a_path_a_flag_a_dot_or_an_odd_character_is_refused_without_asking_t3(self):
+        values = ["dotfiles/chezmoi", "/tmp", "--help", "-h", "--version", ".", "..", "", "a;b", "it's", "x" * 201]
+        out = self.check(values)
+        self.assertEqual([r["accepted"] for r in out["results"]], [False] * len(values))
+        self.assertEqual([r["reason"] for r in out["checks"]], ["shape"] * len(values))
+        self.assertTrue(all(r["outcome"] == "refused" for r in out["checks"]))
+        self.assertEqual(out["calls"], "")  # t3 was never run
+        self.assertIn('project "dotfiles/chezmoi"', out["results"][0]["message"])
+
+    def test_it_fails_open_when_t3_cannot_run_or_times_out_or_answers_oddly_and_says_why(self):
+        cases = [
+            ("missing binary", dict(bin_path="/nonexistent/t3"), "spawn-error"),
+            ("timeout", dict(mode="sleep", timeout_ms=200), "timeout"),
+            ("output over 4 MiB", dict(mode="big"), "maxBuffer"),
+            ("odd exit code", dict(mode="exit7"), "exit-7"),
+            ("exit 0 but not JSON", dict(mode="nonjson"), "non-json-output"),
+        ]
+        for what, kw, reason in cases:
+            out = self.check(["good-id-1"], **kw)
+            self.assertEqual(out["results"], [{"accepted": True}], what)
+            self.assertEqual([(r["outcome"], r["reason"], r["project"]) for r in out["checks"]], [("fail-open", reason, "good-id-1")], what)
+
+    def test_a_log_that_cannot_be_written_never_changes_the_verdict(self):
+        out = self.check(["good-id-1", "bad/id"], state_home="/dev/null/nope")
+        self.assertEqual([r["accepted"] for r in out["results"]], [True, False])
+        self.assertEqual(out["checks"], [])  # nothing could be written, and nothing threw
+
+    def test_skip_env_turns_the_check_off_and_logs_it(self):
+        out = self.check(["chezmoi", "dotfiles/chezmoi"], mode="nomatch", skip=True)
+        self.assertEqual([r["accepted"] for r in out["results"]], [True, True])
+        self.assertEqual([(r["outcome"], r["reason"]) for r in out["checks"]], [("skipped", "env")] * 2)
+        self.assertEqual(out["calls"], "")
+
+    def test_every_call_writes_exactly_one_row(self):
+        out = self.check(["good-id-1", "bad/id", "-h"], mode="good")
+        self.assertEqual([r["outcome"] for r in out["checks"]], ["ok", "refused", "refused"])
+        for r in out["checks"]:
+            self.assertEqual((r["workflow"], r["stage"]), ("vouch", "project-check"))
+            self.assertIsInstance(r["duration_ms"], int)
+            self.assertNotIn("run", r)  # no run exists at launch
 
 
 def tearDownModule():
