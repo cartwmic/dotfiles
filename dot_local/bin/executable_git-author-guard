@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Pre-push guard: refuse to push commits with a blank author/committer name
 # or a placeholder email (t@e.x, *@example.*, *.invalid, t@t).
+# Depends on `agent-refuse` (same bin dir) to log each refusal to guard.jsonl and exit 1.
 # Installed as a config-based hook (git >= 2.5x):
 #   git config hook.authorguard.event pre-push
 #   git config hook.authorguard.command ~/.local/bin/git-author-guard
