@@ -1,12 +1,12 @@
 {{- $_ := includeTemplate "require_data" (dict "data" . "path" "macBackup.nasHost") -}}
 {{- $_ := includeTemplate "require_data" (dict "data" . "path" "macBackup.nasUser") -}}
 {{- $_ := includeTemplate "require_data" (dict "data" . "path" "macBackup.nasRoot") -}}
-# Policy template for the backup to the NAS (docs/mac-backup.md). install.sh renders it to ~/.local/share/mac-backup/rustic.toml,
-# filling in the home folder and the host name (macbook on macOS, omarchy on Linux). Credentials never appear here:
+# Policy template for the backup to the NAS (docs/mac-backup.md). chezmoi renders it to ~/.local/share/mac-backup/rustic.toml
+# from this machine's local data (Linux only; the host name is fixed as omarchy). Credentials never appear here:
 # the repository password comes from RUSTIC_PASSWORD (1Password, read by mac_backup.py at run time)
 # and the NAS login is the key ~/.ssh/mac-backup.
 #
-# Use: rustic -P ~/.local/share/mac-backup/rustic <command>   (install.sh puts this file there)
+# Use: rustic -P ~/.local/share/mac-backup/rustic <command>   (chezmoi puts this file there)
 
 [repository]
 repository = "opendal:sftp"
@@ -61,7 +61,7 @@ sources = [
   "{{ .chezmoi.homeDir }}/.local/state/kgate",
   "{{ .chezmoi.homeDir }}/.local/state/run-and-wake",
   # Run folders outside git are listed by name; git work is found by mac_backup.py's git roots instead. Linux only:
-  # install.sh drops the lines marked linux-only on macOS. mac_backup.py leaves a marked folder that is missing out
+  # the lines marked linux-only are for the Linux host; chezmoi does not render this file on macOS. mac_backup.py leaves a marked folder that is missing out
   # of the snapshot and logs a skip-source line (state_profile), because rustic fails the whole snapshot on any missing source.
   "{{ .chezmoi.homeDir }}/tmp-home/lane-a15-run",  # linux-only
   "{{ .chezmoi.homeDir }}/tmp-home/limits-run",  # linux-only

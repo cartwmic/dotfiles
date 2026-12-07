@@ -40,6 +40,10 @@ class Case:
         r = self.run("-c", PRINT)
         return r, (json.loads(r.stdout) if r.returncode == 0 else None)
 
+    def log_records(self):
+        path = self.tmp / "state" / "log.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
     def close(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -49,6 +53,15 @@ class SettingsTest(unittest.TestCase):
         c = Case(*a, **kw)
         self.addCleanup(c.close)
         return c
+
+    def assert_refusal_logged(self, c, detail_part):
+        """Every config refusal leaves one failed/config record in STATE/log.jsonl, so the scheduled tick that hit it can be replayed."""
+        records = c.log_records()
+        self.assertEqual(len(records), 1, records)
+        rec = records[0]
+        self.assertEqual((rec["event"], rec["reason"]), ("failed", "config"))
+        self.assertTrue(rec["ts"] and rec["run"], rec)
+        self.assertIn(detail_part, rec["detail"])
 
     def test_settings_file_alone(self):
         r, v = self.case(SETTINGS).values()
@@ -70,15 +83,19 @@ class SettingsTest(unittest.TestCase):
     def test_a_missing_key_exits_non_zero_naming_it(self):
         for key, name in (("nasHost", "nasHost"), ("nasUser", "nasUser"), ("opItem", "opItem"), ("ntfyUrl", "ntfyUrl")):
             partial = {k: v for k, v in SETTINGS.items() if k != key}
-            r, _ = self.case(partial).values()
+            c = self.case(partial)
+            r, _ = c.values()
             self.assertNotEqual(r.returncode, 0, key)
             self.assertIn("mac_backup: %s is not set" % name, r.stderr, key)
             self.assertNotIn("Traceback", r.stderr, key)
+            self.assert_refusal_logged(c, "%s is not set" % name)
 
     def test_no_settings_at_all_names_the_first_key(self):
-        r, _ = self.case(None).values()
+        c = self.case(None)
+        r, _ = c.values()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("nasHost is not set", r.stderr)
+        self.assert_refusal_logged(c, "nasHost is not set")
 
     def test_an_unreadable_settings_file_is_named(self):
         c = self.case(None)
@@ -86,6 +103,37 @@ class SettingsTest(unittest.TestCase):
         r, _ = c.values()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("is not valid JSON", r.stderr)
+        self.assert_refusal_logged(c, "settings.json is not valid JSON")
+
+    def test_a_settings_file_that_is_not_an_object_is_refused_and_logged(self):
+        c = self.case(None)
+        (c.code / "settings.json").write_text("[1, 2]")
+        r, _ = c.values()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("must hold a JSON object", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assert_refusal_logged(c, "settings.json must hold a JSON object")
+
+    def test_darwin_git_roots_that_is_not_a_list_is_refused_and_logged(self):
+        c = self.case({**SETTINGS, "darwin": {"gitMain": "/sentinel/main", "gitRoots": "/sentinel/extra1"}}, os_name="Darwin")
+        r, _ = c.values()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("darwin.gitRoots must be a JSON list", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assert_refusal_logged(c, "darwin.gitRoots must be a JSON list")
+
+    def test_a_refusal_with_an_unwritable_state_still_exits_naming_the_key(self):
+        c = self.case(None)
+        r = c.run("-c", PRINT, extra_env={"MB_STATE": "/proc/mb-unwritable/state"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("nasHost is not set", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_a_successful_load_logs_no_refusal(self):
+        c = self.case(SETTINGS)
+        r, _ = c.values()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(c.log_records(), [])
 
     def test_linux_needs_no_darwin_keys_and_keeps_its_roots(self):
         r, v = self.case(SETTINGS).values()
@@ -110,12 +158,16 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(v["roots"][:3], ["/env/main", "/env/a", "/env/b"])
 
     def test_darwin_fails_naming_the_key_when_absent(self):
-        r, _ = self.case(SETTINGS, os_name="Darwin").values()
+        c = self.case(SETTINGS, os_name="Darwin")
+        r, _ = c.values()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("darwin.gitMain is not set", r.stderr)
-        r, _ = self.case({**SETTINGS, "darwin": {"gitMain": "/sentinel/main"}}, os_name="Darwin").values()
+        self.assert_refusal_logged(c, "darwin.gitMain is not set")
+        c = self.case({**SETTINGS, "darwin": {"gitMain": "/sentinel/main"}}, os_name="Darwin")
+        r, _ = c.values()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("darwin.gitRoots is not set", r.stderr)
+        self.assert_refusal_logged(c, "darwin.gitRoots is not set")
 
     def test_status_reads_only_the_state_file(self):
         c = self.case(SETTINGS)
