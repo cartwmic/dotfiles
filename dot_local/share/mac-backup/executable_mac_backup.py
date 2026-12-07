@@ -43,6 +43,37 @@ HERE = os.environ.get('MB_HOME') or os.path.dirname(os.path.realpath(__file__))
 STATE = os.environ.get('MB_STATE') or os.path.join(HOME, '.local/state/mac-backup')
 
 
+def now():
+    return float(os.environ.get('MB_NOW') or time.time())
+
+
+def state_path(name):
+    return os.path.join(STATE, name)
+
+
+# One id per run, shared with the child processes a run starts (they inherit it).
+RUN_ID = os.environ.get('MB_RUN_ID') or dt.datetime.fromtimestamp(now(), dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + str(os.getpid())
+os.environ['MB_RUN_ID'] = RUN_ID
+
+
+def log(event, **kv):
+    os.makedirs(STATE, exist_ok=True)
+    rec = {'ts': dt.datetime.fromtimestamp(now(), dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'run': RUN_ID, 'event': event, **kv}
+    with open(state_path('log.jsonl'), 'a') as f:
+        f.write(json.dumps(rec) + '\n')
+    print(event, ' '.join(f'{k}={v}' for k, v in kv.items()), flush=True)
+
+
+def _refuse(message):
+    """A config refusal: one failed record in STATE/log.jsonl (so the scheduled tick that hit it can be replayed), then stop.
+    The message names the key or file, never a value. A STATE that cannot be written never hides the refusal."""
+    try:
+        log('failed', reason='config', detail=message)
+    except OSError:
+        pass
+    raise SystemExit('mac_backup: ' + message)
+
+
 def _load_settings():
     """settings.json beside this script: this machine's own values (written by chezmoi from its local data; docs/mac-backup.md,
     "Local data keys"). An absent file is {}: every value can come from an MB_* variable instead."""
@@ -53,9 +84,9 @@ def _load_settings():
     except OSError:
         return {}
     except ValueError:
-        raise SystemExit('mac_backup: %s is not valid JSON' % path)
+        _refuse('%s is not valid JSON' % path)
     if not isinstance(data, dict):
-        raise SystemExit('mac_backup: %s must hold a JSON object' % path)
+        _refuse('%s must hold a JSON object' % path)
     return data
 
 
@@ -72,8 +103,8 @@ def setting(env, key):
     for part in key.split('.'):
         value = value.get(part) if isinstance(value, dict) else None
     if value is None or value == '':
-        raise SystemExit('mac_backup: %s is not set: set %s or add "%s" to %s (docs/mac-backup.md, Local data keys)'
-                         % (key, env, key, os.path.join(HERE, 'settings.json')))
+        _refuse('%s is not set: set %s or add "%s" to %s (docs/mac-backup.md, Local data keys)'
+                % (key, env, key, os.path.join(HERE, 'settings.json')))
     return value
 
 
@@ -127,7 +158,7 @@ if DARWIN:
     else:
         _extra = setting('MB_GIT_ROOTS', 'darwin.gitRoots')
         if not isinstance(_extra, list):
-            raise SystemExit('mac_backup: darwin.gitRoots must be a JSON list')
+            _refuse('darwin.gitRoots must be a JSON list')
     GIT_ROOTS = [GIT_MAIN] + _extra + [
                  os.path.join(HOME, '.local/share/chezmoi*'), os.path.join(HOME, '.local/share/coordinator-app'),
                  os.path.join(HOME, '.local/share/harpoon-zellij'), os.path.join(HOME, '.local/share/retro-playbook')]
@@ -136,27 +167,6 @@ else:
     # ~/tmp-home (scratch checkouts) is out for the same reason as ~/tmp on the Mac; to include one that exists nowhere
     # else, add its folder by name. Add other repos under ~/.local/share the way chezmoi is listed.
     GIT_ROOTS = [GIT_MAIN, os.path.join(HOME, 't3-worktrees'), os.path.join(HOME, '.local/share/chezmoi*')]
-
-
-def now():
-    return float(os.environ.get('MB_NOW') or time.time())
-
-
-def state_path(name):
-    return os.path.join(STATE, name)
-
-
-# One id per run, shared with the child processes a run starts (they inherit it).
-RUN_ID = os.environ.get('MB_RUN_ID') or dt.datetime.fromtimestamp(now(), dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + str(os.getpid())
-os.environ['MB_RUN_ID'] = RUN_ID
-
-
-def log(event, **kv):
-    os.makedirs(STATE, exist_ok=True)
-    rec = {'ts': dt.datetime.fromtimestamp(now(), dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'run': RUN_ID, 'event': event, **kv}
-    with open(state_path('log.jsonl'), 'a') as f:
-        f.write(json.dumps(rec) + '\n')
-    print(event, ' '.join(f'{k}={v}' for k, v in kv.items()), flush=True)
 
 
 def load_state():
