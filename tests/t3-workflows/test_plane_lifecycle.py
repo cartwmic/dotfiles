@@ -2,7 +2,7 @@
 """The Plane work-item lifecycle (workflow_clients/plane-lifecycle.ts, AGENT-31): the start guard and claim, progress, rollback, the merge-gate key rules and the DEFER check.
 
 Two layers. The library (`plane-lifecycle.ts`, which imports nothing) runs against an in-memory Plane stand-in whose calls can be interleaved, so a race is a real one. `change` and
-`merge-gate` run against the same strict stand-in for the T3 runtime as test_t3_workflows.py (its PRELUDE) with a stand-in `plane-item` command driven by a state file.
+`merge-gate` run against the same strict stand-in for the T3 runtime as the t3_workflows tests (harness_lib.py, its PRELUDE) with a stand-in `plane-item` command driven by a state file.
 
     python3 tests/t3-workflows/test_plane_lifecycle.py
 """
@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_t3_workflows import REPO, run_harness  # noqa: E402
+from harness_lib import REPO, run_harness  # noqa: E402
 
 DEFER_CASES = REPO / "tests/t3-workflows/defer_cases.json"
 
