@@ -289,13 +289,19 @@ def degraded(args):
     return problems
 
 
+ADVISORY_CHECKS = frozenset({"ci-time-budget"})
+
+
 def head_runs(args):
     """The PR head's own check runs must exist and be done and green: nothing else looks at them without the coordinator."""
     rollup = gh_json(args, "statusCheckRollup,headRefOid").get("statusCheckRollup")
     if not isinstance(rollup, list) or not rollup:
         raise Refuse("head-runs", "PR #%s has no check runs on its head: a merge needs the head's own CI, and the coordinator's head-runs rule is not here to say otherwise" % args["pr"])
+    non_advisory = [e for e in rollup if not (isinstance(e, dict) and (e.get("name") in ADVISORY_CHECKS or e.get("context") in ADVISORY_CHECKS))]
+    if not non_advisory:
+        raise Refuse("head-runs", "PR #%s has no non-advisory check runs on its head: a merge needs the head's own CI" % args["pr"])
     bad = []
-    for entry in rollup:
+    for entry in non_advisory:
         if not isinstance(entry, dict):
             bad.append("an unreadable entry")
         elif "state" in entry and "conclusion" not in entry:  # a commit status

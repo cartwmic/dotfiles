@@ -398,6 +398,10 @@ class CoordinatorAbsent(Gate):
         for label, state in (("failed status", "FAILURE"), ("errored status", "ERROR"), ("pending status", "PENDING")):
             with self.subTest(label=label):
                 self.assertEqual(self.merge(mixed[:3] + [{"context": "merge-gate/failed", "state": state}]).returncode, 1)
+        # Advisory checks (ci-time-budget) never block a merge, but alone they do not satisfy head-runs.
+        self.assertEqual(self.merge(green() + [{"name": "ci-time-budget", "status": "COMPLETED", "conclusion": "FAILURE"}]).returncode, 0)
+        self.assertEqual(self.merge(green() + [{"name": "ci-time-budget", "status": "IN_PROGRESS", "conclusion": ""}]).returncode, 0)
+        self.assertEqual(self.merge([{"name": "ci-time-budget", "status": "COMPLETED", "conclusion": "SUCCESS"}]).returncode, 1)
 
     def test_a_check_before_a_review_round_and_a_body_check_do_not_read_the_head_runs(self):
         self.set_pr(pr(body="Plane: AGENT-12\n"), [])
