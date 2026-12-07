@@ -1597,5 +1597,78 @@ class VouchScopedRepair(unittest.TestCase):
         self.assertIn("name: BETA", out["finalText"])  # scope never rewrote the file
 
 
+RECORDED_ROOT = Path(os.environ.get("VOUCH_RECORDED_ROOT") or os.path.expanduser("~" + (os.environ.get("USER") or "")) + "/.local/share/coordinator-workspace")
+
+
+class VouchRecordedRepair(unittest.TestCase):
+    """Proofs a, b and c on real recorded vouch rounds (kept outside the repo, which is public): the readers' reports and the file bytes as recorded, through the real entry point.
+    With VOUCH_RECORDED_REQUIRED=1 a missing round fails instead of skipping (kgate runs it that way with the two rounds copied there)."""
+
+    PR = ("dotfiles-gardening/vouch-out-pr/r5", "pr-triage.md", "5")
+    REQ = ("steward-architecture/vouch-out-req2/r2", "REQUIREMENTS.md", "2")
+
+    def recorded(self, which, checks, payload=None, edits=None, name="rec"):
+        rel, fname, rd = which
+        base = RECORDED_ROOT / rel
+        if not (base / fname).is_file():
+            if os.environ.get("VOUCH_RECORDED_REQUIRED") == "1":
+                self.fail(f"the recorded round {base} is required and is not here")
+            self.skipTest("the recorded vouch round is not on this machine")
+        doc = (base / fname).read_text(encoding="utf-8")
+        reports = {f"1:{c}": (base / "checks" / f"{c}-r{rd}.md").read_text(encoding="utf-8") for c in checks}
+        out = run_scenario(scenario(name, {"maxRounds": 2, **(payload or {})}, verdicts={f"1:{c}": "FAIL" for c in checks}, reports=reports, fileText=doc, fileName=fname, repairEdits={1: edits} if edits else {}))
+        return doc, out
+
+    def counts(self, out):
+        row = repair_row(out)
+        return {k: row[k] for k in ("mechanical_applied", "agent_items", "unapplied", "out_of_scope_reverted", "uncited", "conflict_skipped", "not_applied_no_anchor", "already_applied", "unscoped_checks")}
+
+    def test_a_the_recorded_pr_triage_precision_report_is_applied_by_code_on_line_59_and_no_repairer_starts(self):
+        doc, out = self.recorded(self.PR, ["precision"], {"level": "answer"}, name="rec-a")
+        evidence(out, "a-recorded", doc)
+        self.assertNotIn("repair-r1", [c["name"] for c in out["agentCalls"]])
+        self.assertEqual(diff_lines(doc, out["finalText"]), [59])
+        self.assertEqual(self.counts(out), {"mechanical_applied": 2, "agent_items": 0, "unapplied": 0, "out_of_scope_reverted": 0, "uncited": 0, "conflict_skipped": 0, "not_applied_no_anchor": 0, "already_applied": 0, "unscoped_checks": 0})
+        self.assertEqual([x["by"] for x in out["records"] if x["t"] == "content"], ["writer-w", "vouch-apply-rec-a-r1"])
+        line = out["finalText"].split("\n")[58]
+        self.assertIn("#1224", line)  # precision 1's change (B-6 gains #1224)
+        self.assertIn("open PRs", line)  # precision 2's change
+
+    def test_a_the_recorded_pr_triage_precision_and_facts_reports_apply_three_send_facts_two_and_skip_the_conflict_loser(self):
+        doc, out = self.recorded(self.PR, ["precision", "facts"], name="rec-a2")
+        evidence(out, "a2-recorded", doc)
+        self.assertEqual({k: v for k, v in self.counts(out).items() if k != "out_of_scope_reverted"}, {"mechanical_applied": 3, "agent_items": 1, "unapplied": 0, "uncited": 0, "conflict_skipped": 1, "not_applied_no_anchor": 0, "already_applied": 0, "unscoped_checks": 0})
+        brief = out["repairFiles"]["r1/REPAIR-BRIEF.md"]
+        sent = brief.split("## Sent to the repairer")[1].split("## Skipped")[0]
+        self.assertIn("facts item 2", sent)
+        self.assertNotIn("precision item 1", sent)
+        self.assertIn("precision item 1", brief.split("## Skipped, conflict")[1].split("##")[0])
+
+    def test_b_the_recorded_pr_triage_recall_report_reaches_the_repairer_with_its_words_and_code_applies_nothing(self):
+        doc, out = self.recorded(self.PR, ["recall"], name="rec-b")
+        evidence(out, "b-recorded", doc)
+        counts = self.counts(out)
+        self.assertEqual((counts["mechanical_applied"], counts["agent_items"], counts["conflict_skipped"], counts["not_applied_no_anchor"]), (0, 3, 0, 0))
+        self.assertEqual(out["repairFiles"]["r1/REPAIR-PRE-pr-triage.md"], doc)  # recall 1 carries a clean Change and code still left it alone
+        brief = brief_of(out, "repair-r1")
+        for n in (1, 2, 3):
+            self.assertIn(f"recall item {n}", brief)
+        self.assertIn("B-6 on #1237, #1128, #1449;", brief)  # the reader's own words, whole
+
+    def test_the_recorded_requirements_round_applies_nine_by_code_sends_seven_and_lists_five_recall_items_with_no_anchor(self):
+        doc, out = self.recorded(self.REQ, ["precision", "facts", "recall"], name="rec-r2")
+        self.assertEqual({k: v for k, v in self.counts(out).items() if k not in ("out_of_scope_reverted", "unapplied")}, {"mechanical_applied": 9, "agent_items": 7, "uncited": 0, "conflict_skipped": 0, "not_applied_no_anchor": 5, "already_applied": 0, "unscoped_checks": 0})
+        self.assertEqual(diff_lines(doc, out["finalText"]), [13, 56, 256, 261, 276, 280, 283, 288, 291, 292])
+        brief = out["repairFiles"]["r1/REPAIR-BRIEF.md"]
+        self.assertEqual(brief.count("not applied: no anchor"), 5)
+
+    def test_c_the_recorded_requirements_round_puts_back_an_edit_on_an_uncited_line(self):
+        doc, out = self.recorded(self.REQ, ["precision", "facts", "recall"], edits=[{"replace": [100, "TAMPERED"]}], name="rec-c")
+        evidence(out, "c-recorded", doc)
+        self.assertEqual(out["finalText"].split("\n")[99], doc.split("\n")[99])
+        self.assertNotIn("TAMPERED", out["finalText"])
+        self.assertEqual(repair_row(out)["out_of_scope_reverted"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
