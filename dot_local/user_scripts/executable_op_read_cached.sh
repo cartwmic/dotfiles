@@ -42,7 +42,8 @@
 # runs first and does as little as it can: no `op` lookup, no token read, no
 # hashing. The entry lives at $cache_dir/ref/<vault>/<item>/<field>.v (or
 # .../<item>/<section>/<field>.v), a path built from the reference with shell
-# expansion only, and the hit costs one `find` (the age check) and one `cat`. The
+# expansion only, and the hit costs one `find` (the age check) and one `cat`, plus the shell's own reads of /proc/uptime (the `read` builtin: no
+# process, so no fork) for the clock below. The
 # `.v` suffix keeps a field and a section of the same name apart; the one clash
 # left is a section literally named "<field>.v" next to a field "<field>".
 # References with an empty, absolute or `.` segment, or any `..`, are refused. Entries
@@ -91,14 +92,51 @@ record_event() {
 		"$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$escaped_ref" "${3:+$3,}" >> "$state_dir/op-read-cached.jsonl" 2>/dev/null || true
 }
 
+# The clock for the seconds a run has taken: whole seconds, read without starting a process, because a fresh hit is the hot path and
+# forks are what stall. Where there is a /proc (Linux, any shell) it is /proc/uptime, read with the `read` builtin. Where there is none
+# (macOS, whose /bin/sh is bash) it is bash's $SECONDS. Where there is neither (dash without /proc) $elapsed stays empty and the field
+# is null. Every number is checked to be digits before any arithmetic, so a bad reading can never abort the script under `set -eu`.
+up_s=''
+read_uptime() {
+	up_s=''
+	if [ -r /proc/uptime ]; then
+		read -r up_s _ 2>/dev/null </proc/uptime || up_s=''
+	fi
+	up_s=${up_s%%.*}
+	case $up_s in
+	'' | *[!0-9]*) up_s='' ;;
+	esac
+}
+
+# Sets $elapsed to the seconds since the script started, or to empty when no clock is available. No command substitution.
+elapsed_now() {
+	elapsed=''
+	if [ -n "$start_up" ]; then
+		read_uptime
+		if [ -n "$up_s" ]; then
+			elapsed=$((up_s - start_up))
+		fi
+	fi
+	if [ -z "$elapsed" ]; then
+		# shellcheck disable=SC3028 # $SECONDS is bash's, which is the sh on macOS, where there is no /proc; unset elsewhere
+		elapsed=${SECONDS:-}
+	fi
+	case $elapsed in
+	'' | *[!0-9]*) elapsed='' ;;
+	esac
+}
+
+read_uptime
+start_up=$up_s
+
 # Pi runs this through execSync with a hard 10 s timeout and throws away stderr, so a kill must leave its own record.
-# Every phase records a SIGTERM/INT/HUP from the caller with the phase it reached and how long the script ran
-# ($SECONDS: bash's counter, no subprocess on the hot path; dash has none, so the field is null there). A script the
-# system never schedules (seen 2026-11-18: 35-74 s whole-Mac stalls under memory pressure) cannot record anything; the
-# coordinator's load.log lag column shows those.
+# Every phase records a SIGTERM/INT/HUP from the caller with the phase it reached and how long the script ran (seconds from the
+# clock above; null when the shell has none). A script the system never schedules (seen 2026-11-18: 35-74 s whole-Mac stalls
+# under memory pressure) cannot record anything; the coordinator's load.log lag column shows those.
 phase=start
 on_kill() {
-	record_event caller-killed "${ref:-}" "$(printf '"phase":"%s","seconds":%s' "$phase" "${SECONDS:-null}")"
+	elapsed_now
+	record_event caller-killed "${ref:-}" "$(printf '"phase":"%s","seconds":%s' "$phase" "${elapsed:-null}")"
 	exit 143
 }
 trap on_kill TERM INT HUP
@@ -180,13 +218,15 @@ emit_cache() {
 	cat "$cache_file"
 }
 
-# A hit normally takes milliseconds; one that took seconds is the machine stalling, and pi's 10 s limit is near. Timed
-# with $SECONDS, which bash has (macOS /bin/sh, where these stalls were seen) and dash does not; under dash there is no
-# subprocess-free clock, so no slow-hit is recorded there (kills are, in every shell). The record is written in the
-# background, its output detached from the caller's pipe, so recording a stall never adds to the time the caller waits.
+# A hit normally takes milliseconds; one that took seconds is the machine stalling, and pi's 10 s limit is near. It is timed with the clock
+# above, so it is recorded on Linux in any shell (dash included) and on macOS; only a shell with no /proc and no $SECONDS records none
+# (kills are recorded in every shell, with a null time there). Whole seconds, so a stall of 2 to 3 s can read 3. The record command, its
+# argument expansion included, runs in a background child with its output detached from the caller's pipe, so recording a stall never
+# adds to the time the caller waits. A hit under 3 s starts nothing.
 note_slow_hit() {
-	if [ -n "${SECONDS:-}" ] && [ "$SECONDS" -ge 3 ]; then
-		record_event slow-hit "$ref" "$(printf '"seconds":%s' "$SECONDS")" </dev/null >/dev/null 2>&1 &
+	elapsed_now
+	if [ -n "$elapsed" ] && [ "$elapsed" -ge 3 ]; then
+		record_event slow-hit "$ref" "\"seconds\":$elapsed" </dev/null >/dev/null 2>&1 &
 	fi
 }
 
