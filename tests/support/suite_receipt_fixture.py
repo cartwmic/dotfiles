@@ -88,6 +88,9 @@ class Fixture:
         (self.bin / "kgate").write_text(FAKE_KGATE)
         (self.bin / "kgate").chmod(0o755)
         git(self.repo, "init", "-q", "-b", "main")
+        # No background maintenance: git starts it after a commit, and its maintenance.lock in .git/objects shows up in the test that lists the object store.
+        git(self.repo, "config", "maintenance.auto", "false")
+        git(self.repo, "config", "gc.auto", "0")
         (self.repo / ".gitignore").write_text("ignored.txt\n")
         (self.repo / "a.txt").write_text("a\n")
         (self.repo / "b.txt").write_text("b\n")

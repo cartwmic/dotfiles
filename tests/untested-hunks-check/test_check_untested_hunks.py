@@ -1,7 +1,7 @@
 """Black-box tests for scripts/check-untested-hunks.py (the check for a fix whose changed lines no test depends on, dotfiles#641).
 
 Each test builds a scratch git repo with a script and its unittest file, commits a change, and runs the real script over the pull request.
-The budget and SIGTERM tests use fake slow tests (SLOW_SECONDS) that outlast the budget. A budget test's fast path gets a 10 s budget,
+The budget and SIGTERM tests use fake slow tests (SLOW_SECONDS) that outlast the budget. A budget test's fast path gets a 25 s budget (10 s ran out on a loaded 4-CPU CI shard),
 so it does not depend on how fast the machine is; the file runs in about half a minute.
 
     python3 -m unittest discover -s tests/untested-hunks-check
@@ -632,7 +632,7 @@ class CheckUntestedHunks(unittest.TestCase):
         fixed = "import threading\ndef wait(n):\n    return n\n"
         base = self.commit({CODE: looping, TEST: tests}, "base")
         self.commit({CODE: fixed, TEST: tests + "    def test_wait_one(self):\n        self.assertEqual(tool.wait(1), 1)\n\n"}, "stop looping")
-        code, out = self.run_check(base, timeout="2")
+        code, out = self.run_check(base, timeout="8")  # 8 s, not 2: the first run of the tests, before anything is undone, must end inside it, and a loaded 4-CPU runner took over 2 s
         self.assertEqual(code, 0, out)  # undone, wait(1) never returns: the new test notices (as a timeout)
         self.assertNotIn("NOT CHECKED", out)
         self.assertNotIn("FAIL", out)
@@ -641,7 +641,7 @@ class CheckUntestedHunks(unittest.TestCase):
         base = self.commit({CODE: PACED_BASE, TEST: OWN_LOADS, ELSEWHERE: SLOW_WHEN_SLOW}, "base")
         self.commit({CODE: PACED_FIXED}, "fix")
         started = time.monotonic()
-        code, out = self.run_check(base, budget="10")
+        code, out = self.run_check(base, budget="25")
         self.assertLess(time.monotonic() - started, SLOW_SECONDS - 2, out)
         self.assertEqual(code, 1, out)  # the label hunk is a FAIL, printed before the budget ends
         self.assertIn("FAIL untested change: scripts/tool.py changes at line 2", out)
@@ -665,7 +665,7 @@ class CheckUntestedHunks(unittest.TestCase):
         base = self.commit({CODE: PACED_BASE, TEST: OWN_LOADS, ELSEWHERE: SLOW_WHEN_SLOW}, "base")
         self.commit({CODE: PACE_ONLY_FIXED, TEST: OWN_PACE_IS_FAST}, "fix")
         started = time.monotonic()
-        code, out = self.run_check(base, budget="10")
+        code, out = self.run_check(base, budget="25")
         self.assertLess(time.monotonic() - started, SLOW_SECONDS - 2, out)
         self.assertEqual(code, 0, out)  # the PACE hunk is caught by the own file, so the slow file never runs
         self.assertNotIn("NOT CHECKED", out)

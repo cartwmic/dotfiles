@@ -10,9 +10,33 @@
 # apt packages first. On another Linux host, install them yourself, then run this from the repo.
 #
 # Usage: scripts/ci-linux.sh   (from any directory; it cd's to the repo root). Exit 1 if any step fails.
+#
+# Shards. CI runs this script as CI_SHARD=K/N for K = 1..N (the `tests-shard` jobs of .github/workflows/ci.yml): ci-par deals the suites, so each shard runs about 1/N of
+# them (scripts/ci-par.py, CI_SHARD). The work outside ci-par (the node and bun tests, the timing-waits lint, the kgate timing tail) runs on shard N only; the other
+# shards print `not on this shard` for it. With CI_SHARD_OUT=DIR the run leaves report.json (ci-par's) and extras.txt (a `NAME: ran, exit N` line for each piece of the
+# extras, written after its wait) in DIR, which scripts/check-shards.py reads. CI_SHARD unset: one run does everything, as it always did.
 set -eu
 
 cd "$(dirname "$0")/.."
+echo "[ci-linux] nproc: $(nproc 2>/dev/null || echo unknown)  cpu: $(awk -F': *' '/^model name/ { print $2; exit }' /proc/cpuinfo 2>/dev/null || echo unknown)"
+shard_extras=1
+if [ -n "${CI_SHARD:-}" ]; then
+  [ "${CI_SHARD%/*}" = "${CI_SHARD#*/}" ] || shard_extras=0
+  echo "[ci-linux] shard: $CI_SHARD  extras (node and bun tests, lint, kgate timing tail): $([ "$shard_extras" = 1 ] && echo yes || echo no)"
+fi
+CI_SHARD_EXTRAS=$shard_extras
+export CI_SHARD_EXTRAS
+if [ -n "${CI_SHARD_OUT:-}" ]; then
+  mkdir -p "$CI_SHARD_OUT"
+  CI_SHARD_REPORT="$CI_SHARD_OUT/report.json"
+  export CI_SHARD_REPORT
+  : > "$CI_SHARD_OUT/extras.txt"
+  [ "$shard_extras" = 1 ] || echo "extras: not on this shard" > "$CI_SHARD_OUT/extras.txt"
+fi
+# receipt NAME: the piece of the extras NAME ran and ended with ci_wait's exit code. Called after the wait, so a piece that did not finish leaves none.
+receipt() {
+  [ -z "${CI_SHARD_OUT:-}" ] || echo "$1: ran, exit $ci_wait_rc" >> "$CI_SHARD_OUT/extras.txt"
+}
 export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${TMPDIR:-/tmp}/ci-pycache}"   # bytecode goes here, not into the checkout (kgate sets it already)
 
 # systemd-analyze --user needs XDG_RUNTIME_DIR, or it exits 1 ("Failed to initialize manager") before it reads the unit, and the
@@ -110,6 +134,7 @@ warm_pid=$!
 # end; ci_wait (after the pool) prints the FAIL line the merge gate reads when any of them fails.
 node_tests() {
   set -e
+  [ "${shard_extras:-1}" = 1 ] || { echo "node-and-bun-tests: not on this shard"; return 0; }   # CI_SHARD=K/N with K < N: shard N runs them
   if [ -n "$node_compile_cache" ] && mkdir -p "$node_compile_cache" 2>/dev/null; then NODE_COMPILE_CACHE=$node_compile_cache; export NODE_COMPILE_CACHE; fi
   if [ -n "$bun_dir" ]; then
     if [ -n "$bun_cache" ] && [ -x "$bun_cache/bun" ]; then
@@ -208,11 +233,6 @@ node_tests() {
   rm -f "$iso_log"
   [ "$node_rc" -eq 0 ]
 }
-node_log=$(mktemp "${TMPDIR:-/tmp}/ci-linux-node.XXXXXX")
-node_started=$(date +%s)
-node_tests >"$node_log" 2>&1 &
-node_pid=$!
-
 # kgate's tests share one script rendered through chezmoi (KGATE_SCRIPT): render it once, here, and share it, so each of the kgate shards
 # below does not render its own. It is a few tenths of a second of Python and chezmoi, beside the node tests starting.
 if [ -z "${KGATE_SCRIPT:-}" ]; then
@@ -229,6 +249,13 @@ if [ -z "${KGATE_SCRIPT:-}" ]; then
   kgate_script_dir=$(dirname "$KGATE_SCRIPT")
   trap 'rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir" "$pwsh_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
 fi
+# The node and bun tests start here, after the two waits above, not before them: on the shard that runs them (CI_SHARD=N/N) they used up the CPUs while the browser's files
+# were read and the kgate script rendered, and the pool began about 25 s later than on the other shards (run 47796149117: 37 s there against 12 s). They still run beside the
+# pool, as before. Off switch: move these four lines back above the `# kgate's tests share one script` comment.
+node_log=$(mktemp "${TMPDIR:-/tmp}/ci-linux-node.XXXXXX")
+node_started=$(date +%s)
+node_tests >"$node_log" 2>&1 &
+node_pid=$!
 . scripts/ci-wait.sh   # ci_wait: a run outside ci-par prints ci-par's FAIL line when it fails, so the merge gate sees it
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")
 echo "[ci-linux] per-suite logs: $logs"
@@ -246,7 +273,11 @@ status=0
 # It runs beside the pool (about a second) and ci_wait below reports its failure like a suite's.
 lint_log=$logs/lint-timing-waits.log
 lint_started=$(date +%s)
-python3 scripts/lint-timing-waits --baseline scripts/lint-timing-waits.baseline >"$lint_log" 2>&1 &
+lint_run() {
+  [ "${shard_extras:-1}" = 1 ] || { echo "lint-timing-waits: not on this shard"; return 0; }
+  python3 scripts/lint-timing-waits --baseline scripts/lint-timing-waits.baseline
+}
+lint_run >"$lint_log" 2>&1 &
 lint_pid=$!
 # ci-par starts the suites in list order: the slow ones go first, so a long one near the end cannot lengthen the job.
 # tests/pi-mcp-lazy and tests/kgate are in this pool and go first: their tests mostly wait (about 1 to 3 busy CPUs between them), so they overlap the CPU-bound
@@ -254,18 +285,23 @@ lint_pid=$!
 # wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every second test id to each, the
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
 python3 scripts/ci-par.py \
-  --split 2 tests/pi-mcp-lazy \
+  --split 4 tests/pi-mcp-lazy \
   --shards 2 tests/kgate --hold-file "$kgate_timing" \
   --split 4 tests/heavy-gate \
-  --split 2 tests/qmd \
-  tests/agent-desktop \
+  --split 4 tests/qmd \
+  --split 3 tests/agent-desktop \
+  --split 3 tests/agent-browser \
+  --split 3 tests/run-and-wake \
+  --split 5 tests/t3-workflows \
+  --split 3 tests/ci-par \
+  --split 3 tests/review-intent \
+  --split 3 tests/untested-hunks-check \
+  --split 2 tests/ci-main-status \
+  --split 3 tests/kgate-split \
+  --split 2 tests/running-a-design-trial \
   tests/release-skills \
-  tests/agent-browser \
-  tests/run-and-wake \
-  tests/t3-workflows \
   tests/session-keepalive \
   tests/comment-sync \
-  tests/kgate-split \
   tests/suite-receipt \
   dot_local/share/agent-alert/tests:test_doorbell.py \
   tests/dotfiles-apply \
@@ -286,16 +322,13 @@ python3 scripts/ci-par.py \
   tests/agent-scratch \
   tests/dotfiles-update \
   tests/pr-open \
-  tests/untested-hunks-check \
   dot_local/share/agent-alert/tests:test_core.py \
   tests/container-mode \
   tests/agent-events \
   tests/release-pins \
   tests/disposition-check \
-  tests/ci-main-status \
   tests/agent-kill-guard \
   tests/agent-check \
-  tests/ci-par \
   tests/lead-turn-end \
   tests/hill-climb \
   tests/support \
@@ -307,7 +340,6 @@ python3 scripts/ci-par.py \
   dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts \
   tests/t3-pin-check \
   tests/agent-kit \
-  tests/review-intent \
   tests/vouch \
   tests/ci-reuse \
   tests/instructions-profile \
@@ -331,7 +363,6 @@ python3 scripts/ci-par.py \
   tests/agent-kit-switch \
   tests/mcp-ticket-lookup \
   dot_local/share/agent-alert/tests:test_packaging.py \
-  tests/running-a-design-trial \
   tests/main-batch-run \
   tests/skill-scripts \
   tests/agent-host \
@@ -400,18 +431,21 @@ python3 scripts/ci-par.py \
 # tests/kgate/timing-bound.txt holds the kgate tests that wait on the clock with a deadline of a few seconds and fail under load. Today every line of it is a pruned test,
 # which is defined (and held out of the shards) only with CI_OLD_SUITE=1; with none held this block starts nothing. They run here, after the pool, each in a process of their
 # own and all at once, so nothing loads them. Each streams into its own log file, which stays on disk, so a hang or a cancel still leaves what each one printed.
-kgate_timing_ids=$(cat "$kgate_timing")
+kgate_timing_ids=; [ "${shard_extras:-1}" = 1 ] && kgate_timing_ids=$(cat "$kgate_timing") || :   # on shard N only (the others have none to run)
 started=$(date +%s)
 (cd tests/kgate && rc=0 && pids= && for id in $kgate_timing_ids; do python3 -m unittest -v "$id" >"$logs/kgate-timing.$id.log" 2>&1 & pids="$pids $!"; done \
   && for p in $pids; do wait "$p" || rc=1; done && for id in $kgate_timing_ids; do cat "$logs/kgate-timing.$id.log"; done && exit $rc) >"$logs/kgate.log" 2>&1 &
 kgate_pid=$!
 ci_wait tests/kgate "$kgate_pid" "$started"
+[ "$shard_extras" = 1 ] && receipt kgate-timing-tail || :
 # The node and bun tests ended long before (about half a minute in): their FAIL name has no folder, so a red from them is not named
 # to the merge gate as a suite and it refuses to judge it unrelated, as it did when a failure there stopped this script.
 ci_wait node-and-bun-tests "$node_pid" "$node_started"
+[ "$shard_extras" = 1 ] && receipt node-and-bun-tests || :
 cat "$node_log"
 rm -f "$node_log"
 ci_wait lint-timing-waits "$lint_pid" "$lint_started"
+[ "$shard_extras" = 1 ] && receipt lint-timing-waits || :
 cat "$lint_log"
 cat "$logs/kgate.log"
 exit "$status"

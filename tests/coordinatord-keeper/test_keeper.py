@@ -252,14 +252,19 @@ class KeeperTest(unittest.TestCase):
             "else: sys.exit(3)\n"))
         fake.chmod(0o755)
         env = {**self.env, "FAKE_T3_STATE": str(state), "T3_LINK_RENEW_BIN": str(fake), "T3_LINK_RENEW_CONFIG": str(self.cfg), "T3_LINK_RENEW_LOG": str(self.linklog)}
-        time.sleep(1 - time.time() % 1 + 0.01)   # start of a fresh second: the config's mtime is x.01, the renewal's logged second is x
-        self.cfg.write_text(self.cfg.read_text())
-        written = os.path.getmtime(self.cfg)
-        r = subprocess.run([sys.executable, str(LINK_RENEW), "--force"], capture_output=True, text=True, env=env, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        row = json.loads(self.linklog.read_text().splitlines()[-1])
-        self.assertEqual((row["outcome"], row["forced"], row["link"]), ("renewed", True, "link:env-a@local"))
-        logged = datetime.strptime(row["utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        # On a busy runner the renewal's start-up can take more than the rest of the second, which breaks the premise (written and logged in one second), so a try that
+        # missed it is made again, up to 8 times. The accepted row is checked after the loop as before.
+        for _ in range(8):
+            time.sleep(1 - time.time() % 1 + 0.01)   # start of a fresh second: the config's mtime is x.01, the renewal's logged second is x
+            self.cfg.write_text(self.cfg.read_text())
+            written = os.path.getmtime(self.cfg)
+            r = subprocess.run([sys.executable, str(LINK_RENEW), "--force"], capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            row = json.loads(self.linklog.read_text().splitlines()[-1])
+            self.assertEqual((row["outcome"], row["forced"], row["link"]), ("renewed", True, "link:env-a@local"))
+            logged = datetime.strptime(row["utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+            if int(logged) == int(written):
+                break
         self.assertLess(logged, written, "the premise: the logged whole second is earlier than the config's fractional mtime")
         self.assertEqual(int(logged), int(written), "and in the same wall-clock second")
         self.supervise()

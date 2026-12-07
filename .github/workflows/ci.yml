@@ -252,15 +252,33 @@ jobs:
 
   # New Linux suites go in scripts/ci-linux.sh (the ci-par.py list, or its timing-bound tail), not as new steps
   # here. Main's old inline steps are gone; the list in scripts/ci-linux.sh is the one source.
-  tests:
+  #
+  # The full suite runs as 4 shards of the same runner, one job each (CI_SHARD=K/4): scripts/ci-par.py deals the suites longest first from
+  # scripts/ci-shard-durations.json (refresh it with scripts/ci-shard-durations.py), the node and bun tests and the lints run on shard 4, and the job `tests`
+  # below fails the run if a shard lost or doubled a suite (scripts/check-shards.py). A shard ALWAYS ends green: it records the exit code of scripts/ci-linux.sh and its
+  # whole log in its artifact, and only `tests` goes red, with its step "Linux checks: ..." replaying the FAIL lines and `FAILED (...)` summaries, so `ci-main-status`
+  # (which reads only a red `tests` job whose failed steps start with "Linux checks") still names a failing suite. The way back: revert the commit that added the shards.
+  # The steps that run only on a pull request (the test-edit and untested-hunks checks, the tested-tree record) are not carried: this job never runs on a pull request.
+  tests-shard:
     runs-on: ubuntu-latest
     needs: plan
     if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false # a red shard must not cancel the others: `tests` needs every report
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
+      # The apt install takes about 12 s and nothing below needs it until the suites run, so it starts first, in the background (its own session, so it
+      # outlives this step), and the step "Wait for the apt packages" collects its exit code. Off switch: put the install back in one step before the suites.
+      - name: Start the apt packages installing in the background
+        run: |
+          mkdir -p "$RUNNER_TEMP/apt"
+          setsid nohup bash -c 'sudo apt-get install -y -qq zsh lsof rsync openssh-server bubblewrap >"$1/log" 2>&1; echo $? >"$1/rc"' _ "$RUNNER_TEMP/apt" >/dev/null 2>&1 &
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 0 # the two commit-walk steps below read every commit of the PR
+          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
@@ -285,8 +303,58 @@ jobs:
           scripts/ci-install-tool.sh chezmoi
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/chezmoi" --version
-      - name: apt packages for the Linux suites (zsh, lsof, rsync, openssh-server, bubblewrap)
-        run: sudo apt-get install -y -qq zsh lsof rsync openssh-server bubblewrap >/dev/null
+      - name: Wait for the apt packages started at the top of the job (zsh, lsof, rsync, openssh-server, bubblewrap)
+        run: |
+          for _ in $(seq 600); do [ -e "$RUNNER_TEMP/apt/rc" ] && break; sleep 0.2; done
+          cat "$RUNNER_TEMP/apt/log"
+          [ "$(cat "$RUNNER_TEMP/apt/rc" 2>/dev/null)" = 0 ] || { echo "the apt install did not finish OK (see its log above)"; exit 1; }
+      - name: "Shard ${{ matrix.shard }} of 4: scripts/ci-linux.sh (always ends green; its exit code and log go in the artifact)"
+        env:
+          CI_SHARD: ${{ matrix.shard }}/4
+          CI_SHARD_OUT: ${{ runner.temp }}/shard-out
+        # TMPDIR in RAM, as kgate-ci.toml's scratch_tmpfs does in kgate: a full run peaks at about 1.7 GiB of temp files, and on disk
+        # their many creates and deletes cost CPU. Off switch: use plain `scripts/ci-linux.sh` here (and drop scratch_tmpfs there).
+        run: |
+          mkdir -p /dev/shm/ci-tmp "$CI_SHARD_OUT"
+          set +e
+          TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh 2>&1 | tee "$CI_SHARD_OUT/log.txt"
+          rc=${PIPESTATUS[0]}
+          echo "$rc" > "$CI_SHARD_OUT/rc"
+          echo "shard $CI_SHARD: scripts/ci-linux.sh exited $rc (the job named tests fails the run on it)"
+          exit 0
+      - name: "Keep the shard's report, exit code and log (artifact shard-${{ matrix.shard }})"
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard-out
+          if-no-files-found: warn
+
+  # The one result of the full suite: the required check `tests` (branch protection and ci-main-status read this name). It waits for every shard, fails the run
+  # when a shard failed or lost or doubled a suite, and replays a failed shard's whole log so its FAIL lines are in THIS job's failed step, which is
+  # where `ci-main-status` reads them (a failed step whose name starts with "Linux checks").
+  tests:
+    runs-on: ubuntu-latest
+    needs: [plan, tests-shard]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}
+    # A job's own permissions replace the top-level block: contents to check out, actions to read the run's start time (the last step).
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }} # the pull-request-only steps below walk the PR's commits; a manual run needs none
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: shard-*
+          path: ${{ runner.temp }}/shard-in
+      - name: "Linux checks: every shard passed and ran its share, every suite exactly once (scripts/check-shards.py)"
+        run: python3 scripts/check-shards.py --shards 4 "$RUNNER_TEMP/shard-in"
       # A commit that cuts text from an existing test needs a `Test-edit:` line in its message (dotfiles#629 commit 236a1ce). Its own unit
       # suite is tests/test-edit-check, in scripts/ci-linux.sh. PRs only: it needs the PR's base, and main has none.
       - name: "Test edits: fail when a commit removes text from an existing test and says nothing (scripts/check-test-edits.py)"
@@ -295,28 +363,6 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/check-test-edits.py "$BASE_SHA" "$HEAD_SHA"
-      # Wall time of scripts/ci-linux.sh: this step, the "Linux checks" step and the stop step below. Only a push to main or a manual run gets here. Read the numbers with
-      # `gh run view <id> --log | grep -E 'Z full-suite wall time: [0-9]+ s$'` (a failed run ends in `(suite failed)` and is not matched).
-      - name: Start the full-suite timer
-        id: suite_start
-        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
-      - name: "Linux checks: scripts/ci-linux.sh (the node tests, then every Linux Python suite via scripts/ci-par.py)"
-        # TMPDIR in RAM, as kgate-ci.toml's scratch_tmpfs does in kgate: a full run peaks at about 1.7 GiB of temp files, and on disk
-        # their many creates and deletes cost CPU. Off switch: use plain `scripts/ci-linux.sh` here (and drop scratch_tmpfs there).
-        run: mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
-      # Only "Linux checks" runs between the two timers, so job.status here is the suite's result. A missing or non-numeric start writes no `seconds` and the step still exits 0.
-      - name: Stop the full-suite timer
-        id: suite_stop
-        if: ${{ !cancelled() && steps.suite_start.outcome == 'success' }}
-        env:
-          STARTED: ${{ steps.suite_start.outputs.started }}
-          JOB_STATUS: ${{ job.status }}
-        run: |
-          case "${STARTED:-}" in
-            ""|*[!0-9]*) ;;
-            *) echo "seconds=$(( $(date +%s) - STARTED ))" >> "$GITHUB_OUTPUT" ;;
-          esac
-          if [ "${JOB_STATUS:-}" = failure ]; then echo "failed=true" >> "$GITHUB_OUTPUT"; fi
       # A pull request that changes what a Python script does needs a test that notices each changed hunk (dotfiles#641: two fix
       # commits added tests, none for the loop rule they rewrote, and review round 2 found the regression there). It undoes each hunk
       # in a copy of HEAD and runs the tests that name the script. Its own unit suite is tests/untested-hunks-check. After the suites,
@@ -354,22 +400,22 @@ jobs:
           name: tested-tree-${{ steps.tested_tree.outputs.tree }}
           path: ${{ runner.temp }}/tested-tree
           retention-days: 30
-      # Last step, so its line is the one thing to grep. A red suite is marked, so the median skips it.
-      - name: Log the full-suite wall time
-        if: ${{ !cancelled() && steps.suite_stop.outcome == 'success' }}
+      # Last step, so its line is the one thing to grep (`gh run view <id> --log | grep -E 'Z full-suite wall time: [0-9]+ s$'`). It is the WHOLE run: from the run's start
+      # (run_started_at) to now, so it counts the shards, their queueing and set-up, not only scripts/ci-linux.sh. A red suite is marked `(suite failed)`, so a median skips it.
+      - name: Print the full-suite wall time
+        if: ${{ !cancelled() }}
         env:
-          SECONDS_TAKEN: ${{ steps.suite_stop.outputs.seconds }}
-          FAILED: ${{ steps.suite_stop.outputs.failed }}
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
         run: |
-          case "${SECONDS_TAKEN:-}" in
-            ""|*[!0-9]*) line="full-suite wall time: not measured" ;;
-            *)
-              line="full-suite wall time: ${SECONDS_TAKEN} s"
-              if [ "${FAILED:-}" = true ]; then line="$line (suite failed)"; fi
-              ;;
-          esac
-          echo "$line"
-          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" --jq .run_started_at || true)
+          if [ -n "$started" ]; then
+            line="full-suite wall time: $(( $(date +%s) - $(date -d "$started" +%s) )) s"
+            if [ "${JOB_STATUS:-}" = failure ]; then line="$line (suite failed)"; fi
+          else
+            line="full-suite wall time: not measured"
+          fi
+          echo "$line" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Its own job, so a pin problem never stops `tests` from running and reporting on its own merits.
   # Not in scripts/ci-linux.sh: it reads GitHub through gh, and kgate pods run ci-linux.sh with no gh login.

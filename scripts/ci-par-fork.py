@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run each test id of a directory in its own process, forked from one process that has already imported unittest and the test modules.
 
-usage: ci-par-fork.py DIR PATTERN PARTS JOBS NAME
+usage: ci-par-fork.py DIR PATTERN PARTS JOBS NAME [ONLY]
 
 The process finds the test ids itself (`unittest discover -s DIR -p PATTERN`, run from DIR), so the test modules are imported once, here, for the
 listing and for every child, not once to list and again to run. PARTS is 0 for one process per id, or N for N processes that each run every Nth id one
@@ -73,7 +73,10 @@ def main():
         return fail(f"could not list tests in {d} ({type(e).__name__}: {e})")
     if not listed:
         return fail(f"could not list tests in {d} (no test found)")
-    if parts:   # N processes that each run every Nth id: slow tests spread. A part with no id is left out (an empty part would discover the whole dir)
+    if parts and len(sys.argv) > 6:   # a shard's share: only the parts named (1-based, as in "part K of N"); their names always say N, the number asked for
+        only = [int(k) for k in sys.argv[6].split(",")]
+        groups = [(f"{name} [part {k} of {parts}]", ",".join(listed[k - 1::parts])) for k in only if listed[k - 1::parts]]
+    elif parts:   # N processes that each run every Nth id: slow tests spread. A part with no id is left out (an empty part would discover the whole dir)
         dealt = [listed[k::parts] for k in range(parts) if listed[k::parts]]
         groups = [(f"{name} [part {k + 1} of {len(dealt)}]", ",".join(part)) for k, part in enumerate(dealt)]
     else:

@@ -213,9 +213,44 @@ class Workflow(unittest.TestCase):
         self.assertIn("state/ci-reuse/log.jsonl", self.TEXT)
 
     def test_the_heavy_jobs_wait_for_plan_and_run_only_without_a_found_run(self):
+        # `tests-shard` (the four shards of the full suite) and `mise-tests` wait for plan; `tests` (the aggregator) waits for plan and the shards
         self.assertEqual(self.TEXT.count("needs: plan"), 2)
+        self.assertEqual(self.TEXT.count("needs: [plan, tests-shard]"), 1)
         # and never on a pull request, which gets only the fast job
-        self.assertEqual(self.TEXT.count("if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}"), 2)
+        self.assertEqual(self.TEXT.count("if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}"), 3)
+
+    def job(self, name):
+        """The text of job `name` in ci.yml: from its header to the comment block that opens the next job."""
+        i = self.TEXT.index(f"\n  {name}:\n")
+        ends = [x for x in (self.TEXT.find("\n  # ", i + 1), self.TEXT.find("\n  release-pins:\n", i + 1)) if x > 0]
+        return self.TEXT[i:min(ends)]
+
+    def test_the_full_suite_is_four_shards_that_never_cancel_each_other_and_always_end_green(self):
+        shard = self.job("tests-shard")
+        self.assertIn("fail-fast: false", shard)
+        self.assertIn("shard: [1, 2, 3, 4]", shard)
+        self.assertIn("CI_SHARD: ${{ matrix.shard }}/4", shard)
+        after = shard.split("scripts/ci-linux.sh 2>&1 | tee")[1]
+        self.assertIn("exit 0", after.split("- name:")[0], "the shard's step must end green: only the job named tests goes red")
+        self.assertIn("if: ${{ always() }}", after, "the report is kept even when a step failed")
+
+    def test_the_required_check_named_tests_is_the_aggregator_and_its_failing_step_is_a_linux_checks_step(self):
+        tests = self.job("tests")
+        self.assertIn("needs: [plan, tests-shard]", tests)
+        self.assertIn("!cancelled()", tests.split("steps:")[0])   # runs (and goes red) when a shard job failed
+        self.assertRegex(tests, r'- name: "Linux checks: [^"]*scripts/check-shards\.py\)"\n        run: python3 scripts/check-shards\.py --shards 4 ')
+        self.assertEqual(tests.count('- name: "Linux checks'), 1)   # ci-main-status reads a red `tests` whose failed steps all start so
+
+    def test_the_wall_time_line_is_printed_once_by_a_step_that_runs_after_a_failure_and_can_read_the_run(self):
+        tests = self.job("tests")
+        self.assertEqual(self.TEXT.count("full-suite wall time: $(("), 1)
+        step = tests[tests.index("Print the full-suite wall time"):]
+        self.assertIn("if: ${{ !cancelled() }}", step)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", step)
+        self.assertIn("GITHUB_STEP_SUMMARY", step)
+        perms = tests.split("steps:")[0]
+        self.assertIn("contents: read", perms)   # a job's own permissions replace the top-level block: checkout still needs this
+        self.assertIn("actions: read", perms)
 
 
 if __name__ == "__main__":

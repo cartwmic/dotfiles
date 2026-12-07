@@ -7,6 +7,7 @@ Same fake `gh` and real git as test_ci_main_status.py.
 import importlib.machinery
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,14 @@ OVER_LINE = "Merged-over: "
 MISE_FAILED = {"databaseId": 2, "name": "mise-tests", "conclusion": "failure", "steps": [{"name": "Mise task tests", "conclusion": "failure"}]}
 MISE_LOG = "mise-tests\tMise task tests\t2026-11-11T10:00:00Z not ok 3 - apply fails"
 CI_PAR = Path(__file__).resolve().parents[2] / "scripts" / "ci-par.py"
+
+
+def fail_line_pattern():
+    """ci-main-status's FAIL_LINE, the pattern the gate reads a failed suite's name with."""
+    loader = importlib.machinery.SourceFileLoader("ci_main_status_for_the_shard_test", str(SCRIPT))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module.FAIL_LINE
 
 
 class UnrelatedMerge(base.Fixture):
@@ -95,6 +104,49 @@ class UnrelatedMerge(base.Fixture):
         self.assertIn("no open pull request handles", err)
         self.assertIn("Unrelated pull request: it may merge while an open pull request carries `Handles:", out)   # the red's own output names the route
         self.assertEqual(self.hidden_log()[-1]["refused"][-1]["rule"], "unrelated")
+
+    # -- the full suite runs as shards (scripts/check-shards.py): a failing suite in ONE shard must still be named, and only the `tests` job is red
+    def sharded_world(self, shard_log, tests_conclusion="failure", failed_shard=None):
+        """The run's jobs and the log of its failed steps when shard 2 of 4 ended green (it always does) and the `tests` job replayed its log."""
+        shards = [{"databaseId": 10 + k, "name": f"tests-shard ({k})", "conclusion": "failure" if k == failed_shard else "success", "steps": []} for k in range(1, 5)]
+        tests = {"databaseId": 9, "name": "tests", "conclusion": tests_conclusion,
+                 "steps": [{"name": "Linux checks: every shard passed and ran its share, every suite exactly once (scripts/check-shards.py)", "conclusion": "failure"},
+                           {"name": "Print the full-suite wall time", "conclusion": "success"}]}
+        self.jobs = {"2": shards + [tests], "5": PASS_JOBS}
+        self.logs = {"2": "\n".join("tests\tLinux checks: every shard passed\t2026-12-07T10:00:00Z " + line for line in shard_log.splitlines())}
+
+    def replayed(self, shard_log):
+        """What scripts/check-shards.py prints for a run where shard 2 failed with `shard_log`, as the log of the failed `tests` step."""
+        spec = importlib.util.spec_from_file_location("check_shards_for_the_gate", Path(__file__).resolve().parents[2] / "scripts" / "check-shards.py")
+        cs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cs)
+        units = [{"key": k, "kind": "suite", "parent": k, "spec": k, "part": 0, "parts": 0} for k in ("tests/profiles", "tests/other")]
+        ok = ({"assigned": ["tests/other"], "ran": ["tests/other"], "extras": True, "wall": 4.0}, 0, "TIMING-WAITS 1\n", "node-and-bun-tests: ran, exit 0\nlint-timing-waits: ran, exit 0\nkgate-timing-tail: ran, exit 0\n")
+        bad = ({"assigned": ["tests/profiles"], "ran": ["tests/profiles"], "extras": False, "wall": 9.0}, 1, shard_log, "extras: not on this shard\n")
+        problems, lines = cs.check(units, {1: bad, 2: ok}, 2)
+        self.assertTrue(problems)
+        return "\n".join(lines + ["check-shards: " + p for p in problems])
+
+    def test_a_failing_suite_in_one_shard_is_still_named_and_the_red_may_be_called_unrelated(self):
+        out = self.replayed("FAIL tests/profiles (exit 1, 3.0s)\nFAILED (failures=1)\n")
+        self.sharded_world(out)
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 0, out + err)
+        line = [l for l in out.splitlines() if "merge-gate:" in l]
+        self.assertEqual(len(line), 1, out)
+        self.assertIn("tests/profiles", line[0])
+
+    def test_the_replay_has_as_many_fail_lines_as_failed_summaries_so_the_gate_trusts_it(self):
+        out = self.replayed("FAIL tests/profiles (exit 1, 3.0s)\nFAILED (failures=1)\nFAIL tests/profiles [part 2 of 3] (exit 1, 1.0s)\nFAILED (errors=1)\n")
+        fail_line = fail_line_pattern()
+        self.assertEqual(len(fail_line.findall(out)), 2, out)
+        self.assertEqual(len(re.findall(r"FAILED \(", out)), 2, out)
+
+    def test_a_shard_job_that_itself_failed_is_not_named_so_the_red_is_not_called_unrelated(self):
+        out = self.replayed("FAIL tests/profiles (exit 1, 3.0s)\nFAILED (failures=1)\n")
+        self.sharded_world(out, failed_shard=2)   # the shard's own setup broke: two red jobs, and the gate cannot name the whole failure
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 1, out)
 
     # -- the route's other facts
     def test_a_handles_line_with_no_backing_issue_does_not_count_as_handled(self):
