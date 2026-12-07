@@ -84,21 +84,37 @@ const crypto = require('node:crypto');
 const [wfPath, scenarioJson, tsLoaderPath] = process.argv.slice(1);
 const { loadTs } = require(tsLoaderPath);
 const sc = JSON.parse(scenarioJson);
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vouch-wf-'));
-process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch {} });
+const root = sc.sharedRoot || fs.mkdtempSync(path.join(os.tmpdir(), 'vouch-wf-'));
+if (!sc.sharedRoot) process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch {} });
+fs.mkdirSync(root, { recursive: true });
+// The node worker is one process for the whole suite: a clock offset or a probe list from one scenario must not reach the next, so each scenario starts from the real Date.now.
+if (!globalThis.__realNow) globalThis.__realNow = Date.now.bind(Date);
+Date.now = globalThis.__realNow; globalThis.__off = 0; globalThis.__probes = [];
+if (sc.clock) { const realNow = globalThis.__realNow; Date.now = () => realNow() + globalThis.__off; }
 process.env.XDG_STATE_HOME = path.join(root, 'state'); process.env.HOME = path.join(root, 'home');
 process.env.VOUCH_LOG = path.join(root, 'state', 'vouch.jsonl'); process.env.VOUCH_BIN = sc.vouchBin;
 process.env.SEAT_MODELS_PATH = sc.seatModels;
 fs.mkdirSync(process.env.HOME, { recursive: true });
 // `t3 thread send <id> -` as the run-end notice calls it: a recorder (ASK_OWNER_T3_BIN), so no run ever messages a real thread. It appends { args, stdin } to t3-sends.jsonl and exits 0 (or 1 when sc.sendFails).
 const t3SendLog = path.join(root, 't3-sends.jsonl');
+const sendsBefore = fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).length : 0;
 fs.mkdirSync(path.join(root, 't3-bin'), { recursive: true });
 fs.writeFileSync(path.join(root, 't3-bin', 't3'), `#!${process.execPath}
 const fs = require('fs'); let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => { fs.appendFileSync(${JSON.stringify(t3SendLog)}, JSON.stringify({ args: process.argv.slice(2), stdin: inp }) + '\\n'); process.exit(${sc.sendFails ? 1 : 0}); });
 `, { mode: 0o755 });
+// sc.liveNotice (only the opt-in live test sets it): the recorder also forwards the message to the REAL t3 with the real environment, and the notice goes to the real Coordinator thread id.
+if (sc.liveNotice) {
+  fs.writeFileSync(path.join(root, 't3-bin', 't3'), `#!${process.execPath}
+const fs = require('fs'); let inp = '';
+process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
+  const r = require('node:child_process').spawnSync(${JSON.stringify(sc.liveNotice.t3)}, process.argv.slice(2), { input: inp, encoding: 'utf8', env: ${JSON.stringify(sc.liveNotice.env)} });
+  fs.appendFileSync(${JSON.stringify(t3SendLog)}, JSON.stringify({ args: process.argv.slice(2), stdin: inp, realExit: r.status, realStdout: r.stdout, realStderr: r.stderr }) + '\\n'); process.exit(r.status === null ? 1 : r.status);
+});
+`, { mode: 0o755 });
+}
 process.env.ASK_OWNER_T3_BIN = path.join(root, 't3-bin', 't3');
-if (sc.noThread) delete process.env.AGENT_COORDINATOR_THREAD_ID; else process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+if (sc.noThread) delete process.env.AGENT_COORDINATOR_THREAD_ID; else process.env.AGENT_COORDINATOR_THREAD_ID = sc.liveNotice ? sc.liveNotice.threadId : 'coord-thread';
 
 const mkYieldable = (thunk) => ({ _kind: 'yieldable', [Symbol.iterator]: function* () { return yield thunk; } });
 const allCalls = []; const agentCalls = []; const stepNames = []; const diffs = {};
@@ -157,7 +173,13 @@ function behave(name, opts) {
       if (what === 'MISSING') continue;
       const hash = what === 'WRONG-SHA' ? '0'.repeat(64) : sha(file);
       const who = what === 'WRITER-NAME' ? sc.payload.writer : reader;
-      if (sc.writeReports || sc.driftReport) { const rm = new RegExp(`Report: (\\S+${check}-r${round}\\.md)`).exec(brief); if (rm) fs.writeFileSync(rm[1], `Repairs\n1. fix it\n${sc.driftReport ? '\n## Drift (not repairs)\n- moved later\n' : ''}`); }
+      // a FAIL check lists one untagged repair; a PASS check lists none (the severity gate fails a PASS that lists an untagged item)
+      if (sc.writeReports || sc.driftReport || (sc.reports && sc.reports[`${round}:${check}`] !== undefined)) {
+        const rm = new RegExp(`Report: (\\S+${check}-r${round}\\.md)`).exec(brief);
+        const custom = sc.reports && sc.reports[`${round}:${check}`];
+        if (rm && custom !== undefined) fs.writeFileSync(rm[1], custom);
+        else if (rm) fs.writeFileSync(rm[1], `${what === 'PASS' ? 'Repairs: none\n' : 'Repairs\n1. fix it\n'}${sc.driftReport ? '\n## Drift (not repairs)\n- moved later\n' : ''}`);
+      }
       fs.writeFileSync(out, `check: ${check}\nfile-sha256: ${hash}\nreader: ${who}\nverdict: ${what === 'FAIL' ? 'FAIL' : 'PASS'}\n\nreason\n`);
     }
   } else if (name.startsWith('repair-')) {
@@ -188,7 +210,9 @@ const T3 = {
       for (const e of opts.model.options) if (!(e && typeof e.id === 'string' && e.id && (typeof e.value === 'boolean' || (typeof e.value === 'string' && e.value)))) throw new Error(`agent(${name}) bad option ${JSON.stringify(e)}`);
     }
     agentCalls.push({ name, opts });
-    return mkYieldable(() => { behave(name, opts); return { value: 'VERDICT: PASS', thread: { id: 't-' + name } }; });
+    if (sc.throwAt === name) return mkYieldable(() => { throw new Error('agent step threw: ' + name); });
+    if (sc.clock) globalThis.__off += (sc.clock.agentMs || 0);
+    return mkYieldable(() => { behave(name, opts); if (sc.probeLock) { const lp = globalThis.__lockFor(); (globalThis.__probes = globalThis.__probes || []).push({ name, ageMs: fs.existsSync(lp) ? Date.now() - JSON.parse(fs.readFileSync(lp, 'utf8')).heartbeat : null }); } if (sc.stealLockAt === name) globalThis.__writeLock('other-run', 0); if (sc.ownLockAt && sc.ownLockAt.at === name) { if (sc.ownLockAt.ageMs === null) fs.rmSync(globalThis.__lockFor(), { force: true }); else globalThis.__writeLock(sc.runId, sc.ownLockAt.ageMs); } return { value: 'VERDICT: PASS', thread: { id: 't-' + name } }; });
   },
 };
 const cp = require('node:child_process');
@@ -257,14 +281,14 @@ if (sc.projectChecks) {
 }
 
 const dir = path.join(root, 'work'); fs.mkdirSync(dir, { recursive: true });
-const file = path.join(dir, 'report.md'); fs.writeFileSync(file, sc.fileLines ? Array.from({ length: sc.fileLines }, (_, i) => `line ${i}\n`).join('') : 'the report\n');
+const file = path.join(dir, 'report.md'); if (!(sc.sharedRoot && fs.existsSync(file))) fs.writeFileSync(file, sc.fileLines ? Array.from({ length: sc.fileLines }, (_, i) => `line ${i}\n`).join('') : 'the report\n');
 for (const [rel, body] of Object.entries(sc.ctxFiles || {})) { const f = path.join(root, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, typeof body === 'string' ? body : 'x'.repeat(body.repeat)); }
 const vouchCmd = (...a) => cp.spawnSync(sc.vouchBin, a, { encoding: 'utf8' });
 // bytes already on record at a lighter level, as a caller who vouched an earlier answer would leave them
 if (sc.seed === 'answer') vouchCmd('add', file, '--by', 'seed', '--level', 'answer');
 if (sc.seed === 'lowered') { vouchCmd('add', file, '--by', 'seed', '--level', 'sign-off'); vouchCmd('lower', file, 'read-only', '--by', 'seed', '--reason', 'seeded'); }
 if (sc.seedStaleVerdicts) {
-  const staleDir = path.join(dir, 'vouch-out', 'r1');
+  const staleDir = path.join(sc.seedStaleDir ? sc.seedStaleDir.split('{ROOT}').join(root) : path.join(dir, 'vouch-out'), 'r1');
   fs.mkdirSync(path.join(staleDir, 'checks'), { recursive: true });
   for (const c of ['recall', 'precision', 'facts']) {
     fs.writeFileSync(path.join(staleDir, `VERDICT-${c}-report.md.md`), `check: ${c}\nfile-sha256: ${sha(file)}\nreader: stale-prior-reader-${c}\nverdict: PASS\n\nstale\n`);
@@ -273,22 +297,43 @@ if (sc.seedStaleVerdicts) {
 }
 const payload = { name: sc.name, file, project: '/p', bar: 'shared', verdictScript: sc.verdictScript, ...sc.payload };
 if (payload.contextPaths) payload.contextPaths = payload.contextPaths.split('{ROOT}').join(root);
-const result = await run(wf.body(payload));
-const sends = fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
-const rows = fs.readFileSync(path.join(root, 'state', 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+if (payload.outDir) payload.outDir = payload.outDir.split('{ROOT}').join(root);
+const stateAgentOps = path.join(root, 'state', 'agent-ops');
+const lockFor = (f) => path.join(stateAgentOps, 'vouch-locks', crypto.createHash('sha256').update(fs.realpathSync(f)).digest('hex').slice(0, 16) + '.json');
+const nowMs = () => Date.now();
+const writeLock = (holder, ageMs, outDir) => { const lp = lockFor(file); fs.mkdirSync(path.dirname(lp), { recursive: true }); fs.writeFileSync(lp, JSON.stringify({ holder, run: holder, file: fs.realpathSync(file), outDir: outDir || '', started: nowMs() - ageMs, heartbeat: nowMs() - ageMs })); };
+globalThis.__writeLock = writeLock; globalThis.__lockFor = () => lockFor(file);
+if (sc.seedLock) writeLock(sc.seedLock.holder, sc.seedLock.ageMs || 0, sc.seedLock.outDir);
+if (sc.seedFolderLock) { fs.mkdirSync(sc.seedFolderLock.dir.split('{ROOT}').join(root), { recursive: true }); fs.writeFileSync(path.join(sc.seedFolderLock.dir.split('{ROOT}').join(root), '.vouch-run.lock'), JSON.stringify({ holder: sc.seedFolderLock.holder, run: sc.seedFolderLock.holder, file: '/other', outDir: sc.seedFolderLock.dir, started: nowMs(), heartbeat: nowMs() })); }
+if (sc.onEndOnly) {
+  let threw = null; try { await run(wf.opts.onEnd(payload, { id: sc.onEndOnly.id, outcome: sc.onEndOnly.outcome })); } catch (e) { threw = String(e && e.message); }
+  const lp = lockFor(file);
+  console.log(JSON.stringify({ threw, lockExists: fs.existsSync(lp), lock: fs.existsSync(lp) ? JSON.parse(fs.readFileSync(lp, 'utf8')) : null }));
+  process.exit(0);
+}
+let result = null; let threw = null;
+try { result = await run(sc.runId ? wf.body(payload, { id: sc.runId }) : wf.body(payload)); } catch (e) { threw = String(e && e.message); }
+const sends = (fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []).slice(sendsBefore);
+const rows = fs.readFileSync(path.join(root, 'state', 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((r) => !sc.sharedRoot || r.run === sc.name);
+const lineagePath = path.join(stateAgentOps, 'vouch-lineage.jsonl');
+const lineage = fs.existsSync(lineagePath) ? fs.readFileSync(lineagePath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+const lockPath = lockFor(file);
+const lockNow = fs.existsSync(lockPath) ? JSON.parse(fs.readFileSync(lockPath, 'utf8')) : null;
+const folders = fs.readdirSync(dir).filter((n) => n.startsWith('vouch-out'));
 const recPath = path.join(dir, '.vouch', 'records.jsonl');
 const records = fs.existsSync(recPath) ? fs.readFileSync(recPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
 const verify = require('node:child_process').spawnSync(sc.vouchBin, ['verify', file], { encoding: 'utf8' });
-const ctxDir = path.join(dir, 'vouch-out', 'context');
+const ctxDir = path.join(dir, (result && result.outDir ? path.basename(result.outDir) : 'vouch-out'), 'context');
 const context = fs.existsSync(ctxDir) ? Object.fromEntries(fs.readdirSync(ctxDir).map((n) => [n, fs.readFileSync(path.join(ctxDir, n), 'utf8').split(root).join('<ROOT>')])) : {};
-console.log(JSON.stringify({ payloadSchema: wf.opts.payload, diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, sends, finalVerify: verify.status, finalSha: sha(file) }));
+console.log(JSON.stringify({ probes: globalThis.__probes || [], threw, lineage, lockNow, folders, workDir: dir, onEndWired: typeof wf.opts.onEnd, payloadSchema: wf.opts.payload, diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, sends, finalVerify: verify.status, finalSha: sha(file) }));
 """
 
 
-def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False, seat_models=None, **more):
+def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False, seat_models=None, default_folder=False, **more):
+    """Most scenarios pass an explicit outDir ({ROOT}/work/vouch-out) so their assertions name one folder; `default_folder=True` leaves outDir out (the new per-launch folder)."""
     return {
         **{('lowerDuringRead' if k == 'lower_during_read' else k): v for k, v in more.items()},
-        "name": name, "payload": {"writer": "writer-w", **(payload or {})}, "verdicts": verdicts or {}, "repairLines": repair_lines or {},
+        "name": name, "payload": {"writer": "writer-w", **({} if default_folder else {"outDir": "{ROOT}/work/vouch-out"}), **(payload or {})}, "verdicts": verdicts or {}, "repairLines": repair_lines or {},
         "noAll": no_all, "vouchBin": str(VOUCH), "verdictScript": str(VERDICT), "seatModels": seat_models or str(MODELS),
     }
 
@@ -489,12 +534,17 @@ class VouchWorkflow(unittest.TestCase):
         self.assertIn("record-r2", out["stepNames"])
         self.assertIn("mark-r2-recall-start", out["stepNames"])
 
-    def test_stale_verdict_files_in_reused_out_dir_are_cleared_before_readers_run(self):
-        # Prior run left passing VERDICT-*.md for the exact same bytes; if Run 2 readers write nothing, it MUST NOT reuse them.
+    def test_an_explicit_out_dir_holding_stale_verdicts_is_refused_and_a_default_folder_is_new(self):
+        # A prior run left passing VERDICT-*.md for the exact same bytes in the folder the caller names: refused, so no reader can ever meet them (the old code deleted them instead).
         out = run_scenario(scenario("s14-stale", verdicts={"*": "MISSING"}, seedStaleVerdicts=True))
         res = out["result"]
-        self.assertEqual((res["outcome"], res["passed"]), ("no-verdicts", False))
-        self.assertNotEqual(out["finalVerify"], 0)
+        self.assertEqual((res["outcome"], res["passed"]), ("refused-outdir-used", False))
+        self.assertEqual(out["agentCalls"], [])
+        self.assertIsNone(out["lockNow"])  # a refused launch leaves no lock behind
+        # no outDir: the folder is new for the launch (vouch-out-<run name>-<UTC stamp>), so nothing stale can be in it
+        out = run_scenario(scenario("s14-new", {}, verdicts={"*": "MISSING"}, default_folder=True))
+        self.assertEqual(out["result"]["outcome"], "no-verdicts")
+        self.assertRegex(out["folders"][0], r"^vouch-out-s14-new-\d{8}T\d{6}Z$")
 
     @pruned
     def test_round_three_falls_back_to_full_read_on_binary_diff(self):
@@ -536,10 +586,10 @@ class VouchFast(unittest.TestCase):
     """`fast` (payload, default true): the slow-model-call fixes of Phase 4 step 1.1a. `fast: false` is the way back."""
 
     def test_fast_false_writes_the_briefs_main_wrote_before_fast_existed(self):
-        out = run_scenario(scenario("golden", {**EXTRA, "fast": False}, verdicts=FAIL_R1_R2, repair_lines={1: 2, 2: 2}))
+        out = run_scenario(scenario("golden", {**EXTRA, "fast": False, "gate": "all"}, verdicts=FAIL_R1_R2, repair_lines={1: 2, 2: 2}))
         for name in ("read-r1-recall", "repair-r1", "read-r2-facts", "read-r3-all"):
             self.assertEqual(normalise(brief_of(out, name)), normalise(GOLDEN[name]), name)
-        out = run_scenario(scenario("golden3", {**EXTRA, "fast": False}, verdicts=FAIL_R1_R2, repair_lines={1: 1, 2: 12}))
+        out = run_scenario(scenario("golden3", {**EXTRA, "fast": False, "gate": "all"}, verdicts=FAIL_R1_R2, repair_lines={1: 1, 2: 12}))
         self.assertEqual(normalise(brief_of(out, "read-r3-recall")), normalise(GOLDEN["3:read-r3-recall"]))
         self.assertNotIn("build-context-r1", out["stepNames"])
         self.assertEqual(out["context"], {})
@@ -595,7 +645,7 @@ class VouchFast(unittest.TestCase):
         self.assertIn("repair r2 line 0", out["diffs"]["read-r3-all"])
 
     def test_a_diff_round_audits_the_diff_and_the_failed_repair_list_and_a_full_round_keeps_the_original_meaning(self):
-        out = run_scenario(scenario("f6", {**EXTRA}, verdicts={"1:recall": "FAIL"}, repair_lines={1: 12}, writeReports=True))
+        out = run_scenario(scenario("f6", {**EXTRA, "gate": "all"}, verdicts={"1:recall": "FAIL"}, repair_lines={1: 12}, writeReports=True))
         full = brief_of(out, "read-r1-precision")
         self.assertIn("Take a sample you did not choose", brief_of(out, "read-r1-recall"))
         self.assertNotIn("Do not re-sample", full)
@@ -659,7 +709,7 @@ class VouchFast(unittest.TestCase):
             self.assertIn("report.md.numbered", c["brief"])
 
     def test_the_repairer_is_told_only_the_failed_and_the_lacking_checks_and_still_runs_on_the_builder_seat(self):
-        out = run_scenario(scenario("f10", verdicts={"1:recall": "FAIL"}, writeReports=True))
+        out = run_scenario(scenario("f10", {"gate": "all"}, verdicts={"1:recall": "FAIL"}, writeReports=True))
         brief = brief_of(out, "repair-r1")
         self.assertIn("/vouch-out/r1/checks/recall-r1.md", brief)
         self.assertNotIn("precision-r1.md", brief)
@@ -671,7 +721,7 @@ class VouchFast(unittest.TestCase):
         # a check whose reader wrote no verdict is lacking (and not run), and one that failed the verdict script's rules is failed
         out = run_scenario(scenario("f10b", {"maxRounds": 1}, verdicts={"1:recall": "WRONG-SHA", "1:facts": "MISSING"}, writeReports=True))
         self.assertEqual(out["result"]["outcome"], "max-rounds")
-        out = run_scenario(scenario("f10c", verdicts={"1:recall": "WRONG-SHA", "1:facts": "MISSING"}, writeReports=True))
+        out = run_scenario(scenario("f10c", {"gate": "all"}, verdicts={"1:recall": "WRONG-SHA", "1:facts": "MISSING"}, writeReports=True))
         brief = brief_of(out, "repair-r1")
         self.assertIn("- recall failed: apply", brief)
         self.assertIn("- facts has no verdict and no report: nothing to apply for it", brief)
@@ -681,7 +731,7 @@ class VouchFast(unittest.TestCase):
 
     def test_a_failure_parsed_from_the_run_words_not_its_exit_code_is_what_names_a_failed_check(self):
         # `vouch run` exits 0 for a FAIL verdict: the repair brief must still call the check failed
-        out = run_scenario(scenario("f11", verdicts={"1:precision": "FAIL"}, writeReports=True))
+        out = run_scenario(scenario("f11", {"gate": "all"}, verdicts={"1:precision": "FAIL"}, writeReports=True))
         failed = [x for x in out["records"] if x["t"] == "check" and x["check"] == "precision" and not x["passed"]]
         self.assertEqual([x["exit"] for x in failed], [1])  # the check is recorded as failed
         self.assertIn("- precision failed: apply", brief_of(out, "repair-r1"))
@@ -704,7 +754,7 @@ class VouchFast(unittest.TestCase):
         self.assertEqual((out["result"]["outcome"], out["result"]["passed"]), ("no-verdicts", False))
 
     def test_the_repair_brief_ends_with_the_surgical_rule_only_when_fast_is_on(self):
-        out = run_scenario(scenario("f20", {**EXTRA}, verdicts={"1:recall": "FAIL"}, writeReports=True))
+        out = run_scenario(scenario("f20", {**EXTRA, "gate": "all"}, verdicts={"1:recall": "FAIL"}, writeReports=True))
         brief = brief_of(out, "repair-r1")
         self.assertIn("Surgical repair (this run is fast): change only the words each repair names.", brief)
         self.assertIn("Add no new claim, number, name, PR, time or live-state fact", brief)
@@ -967,6 +1017,315 @@ class VouchProjectCheck(unittest.TestCase):
 def tearDownModule():
     _stop_helper()
     node_worker.close()
+
+
+TAGGED_MATERIAL = 'Repairs\n1. [MATERIAL] Line 1: Change "the report" to "the fixed report"\n2. [TRIVIAL] Line 5: wording only\n'
+TRIVIAL_ONLY = "Repairs\n1. [TRIVIAL] Line 9: tense\n"
+NO_REPAIRS = "Repairs: none\n"
+ALWAYS_MATERIAL = {f"{r}:{c}": "Repairs\n1. [MATERIAL] Line 1: fix it\n" for r in (1, 2) for c in ("recall", "precision", "facts")}
+
+
+def check_records(out, check):
+    return [x for x in out["records"] if x.get("t") == "check" and x.get("check") == check]
+
+
+class VouchConverges(unittest.TestCase):
+    """Step 1 of the vouch convergence fix: severity gate, code-built repair brief, lineage across launches, a lock per file, a folder per launch."""
+
+    def shared_root(self):
+        root = tempfile.mkdtemp(prefix="vouch-shared-")
+        self.addCleanup(shutil.rmtree, root, True)
+        return root
+
+    def launch(self, root, name, payload=None, **kw):
+        kw.setdefault("verdicts", {"*": "FAIL"})
+        kw.setdefault("reports", ALWAYS_MATERIAL)
+        return run_scenario(scenario(name, {"maxRounds": 2, **(payload or {})}, default_folder=True, sharedRoot=root, **kw))
+
+    # ---- proof a: tags parsed, MATERIAL fails, trivial-only passes with residuals on the record, untagged fails
+    def test_a_material_item_fails_a_trivial_only_round_passes_and_the_residuals_reach_the_record(self):
+        reports = {"1:recall": TAGGED_MATERIAL, "2:recall": TRIVIAL_ONLY}
+        out = run_scenario(scenario("va1", verdicts={"1:recall": "FAIL", "2:recall": "FAIL"}, writeReports=True, reports=reports, repair_lines={1: 1}))
+        res = out["result"]
+        self.assertEqual((res["outcome"], res["passed"], res["rounds"]), ("passed", True, 2), out["rows"])
+        brief = brief_of(out, "repair-r1")
+        self.assertIn("recall item 1", brief)
+        self.assertIn("the fixed report", brief)
+        self.assertNotIn("wording only", brief)  # the trivial item is not in the repairer's brief
+        self.assertIn("REPAIR-BRIEF.md", brief_of(out, "read-r2-all"))  # a diff reader confirms only what the repairer was told to apply
+        self.assertIn("/vouch-out/r1/REPAIR-BRIEF.md", brief)  # written in a journaled step; its path is what the repairer is told
+        self.assertIn("prepare-repair-r1", out["stepNames"])
+        rec = check_records(out, "recall")[-1]
+        self.assertTrue(rec["passed"])
+        self.assertIn("residual: L9", rec["out"])
+        self.assertIn("prior r1 recall L5", rec["out"])  # the round-1 trivial item reaches the passing round's record
+        rounds = [r for r in out["rows"] if r["stage"] == "round"]
+        self.assertEqual((rounds[0]["material"], rounds[0]["trivial"], rounds[0]["gate"]), (1, 1, "severity"))
+        end = next(r for r in out["rows"] if r["stage"] == "end")
+        self.assertEqual(len(end["residuals"]), 2)
+        self.assertEqual(end["lineage_rounds"], 2)
+        self.assertTrue(any("trivial finding(s) left unfixed" in x["stdin"] for x in out["sends"]))
+        self.assertEqual([r["conflicts"] for r in rounds], [0, 0])  # the conflict count is on the round row, so a count stuck at zero is visible
+
+    def test_the_recorded_ci_speed_and_pr_triage_reports_through_the_workflow(self):
+        # Proof a on the real recorded reports (kept outside the repo, which is public): one report from each set goes through the real vouch entry point.
+        home = Path(os.path.expanduser("~" + (os.environ.get("USER") or "")))  # HOME is a scratch folder in the suites: ~user is the real home
+        work = home / ".local/share/coordinator-workspace"
+        picks = []
+        for rel in ("ci-speed-investigation/vouch-out/r1/checks", "dotfiles-gardening/vouch-out-pr/r2/checks"):
+            for report in sorted((work / rel).glob("*-r*.md")):
+                items = json.loads(subprocess.run(["python3", str(VERDICT), "--items", str(report)], capture_output=True, text=True).stdout)["checks"].get(report.name.split("-")[0], {}).get("items", [])
+                if items:
+                    picks.append((report, items))
+                    break
+        if not picks:
+            self.skipTest("the recorded vouch reports are not on this machine")
+        self.assertEqual(len(picks), 2, "both the recorded ci-speed and the PR-triage reports must be found, not one")
+        for report, items in picks:
+            check = report.name.split("-")[0]
+            text = report.read_text(errors="replace")
+            by_text = {i["text"].split("\n")[0]: i for i in items}
+
+            def tagged(tag_of):
+                out = []
+                for line in text.splitlines():
+                    m = re.match(r"^(\s{0,3}\d+[.)]\s)(.*)$", line)
+                    if m and m.group(2).strip() in by_text:
+                        tag = tag_of(by_text[m.group(2).strip()])
+                        line = f"{m.group(1)}{tag} {m.group(2)}" if tag else line
+                    out.append(line)
+                return "\n".join(out) + "\n"
+
+            def go(name, body):
+                return run_scenario(scenario(name, {"maxRounds": 1}, verdicts={f"1:{check}": "FAIL"}, reports={f"1:{check}": body}))
+
+            with self.subTest(report=str(report)):
+                untagged = go(f"vr-u-{report.parent.parent.parent.name[:6]}", text)
+                self.assertEqual(untagged["result"]["outcome"], "max-rounds")  # untagged items fail the check
+                trivial = go(f"vr-t-{report.parent.parent.parent.name[:6]}", tagged(lambda i: "[TRIVIAL]"))
+                self.assertEqual((trivial["result"]["outcome"], trivial["result"]["passed"]), ("passed", True), trivial["rows"])
+                end = next(r for r in trivial["rows"] if r["stage"] == "end")
+                self.assertEqual(len(end["residuals"]), len(items))  # a trivial-only round passes with every item on the record
+                self.assertIn("residual:", check_records(trivial, check)[-1]["out"])
+                material = go(f"vr-m-{report.parent.parent.parent.name[:6]}", tagged(lambda i: "[MATERIAL]" if i["index"] == 1 else "[TRIVIAL]"))
+                self.assertEqual(material["result"]["outcome"], "max-rounds")  # one material item fails it
+
+    def test_a_full_read_round_drops_the_residuals_carried_from_earlier_rounds(self):
+        # repair_lines 61 is over the 60-line limit: round 2 reads the whole file, which lists every item again, so no PRIOR-RESIDUALS file is written for it.
+        reports = {"1:recall": TAGGED_MATERIAL, "2:recall": TRIVIAL_ONLY}
+        out = run_scenario(scenario("va1-full", verdicts={"1:recall": "FAIL", "2:recall": "FAIL"}, writeReports=True, reports=reports, repair_lines={1: 61}))
+        res = out["result"]
+        self.assertEqual((res["outcome"], res["rounds"]), ("passed", 2), out["rows"])
+        self.assertIn("mark-r2-recall-start", out["stepNames"])  # a full read has a reader per check, not the one diff reader
+        rec = check_records(out, "recall")[-1]
+        self.assertIn("residual: L9", rec["out"])
+        self.assertNotIn("prior r1 recall", rec["out"])  # the diff round above (va1) does carry it
+        end = next(r for r in out["rows"] if r["stage"] == "end")
+        self.assertEqual(len(end["residuals"]), 1)
+
+    def test_an_untagged_item_fails_and_gate_all_is_the_way_back(self):
+        out = run_scenario(scenario("va2", {"maxRounds": 1}, verdicts={"1:recall": "FAIL"}, reports={"1:recall": "Repairs\n1. fix it\n"}))
+        self.assertEqual(out["result"]["outcome"], "max-rounds")
+        self.assertFalse(check_records(out, "recall")[-1]["passed"])
+        out = run_scenario(scenario("va3", {"maxRounds": 1, "gate": "all"}, verdicts={"1:recall": "FAIL"}, reports={"1:recall": TRIVIAL_ONLY}))
+        self.assertEqual(out["result"]["outcome"], "max-rounds")  # gate all: any FAIL fails, whatever the tags say
+        out = run_scenario(scenario("va4", {"maxRounds": 1}, verdicts={"1:recall": "FAIL"}, reports={"1:recall": TRIVIAL_ONLY}))
+        self.assertEqual(out["result"]["outcome"], "passed")  # the default is the severity gate
+
+    def test_a_conflict_between_two_checks_is_named_with_the_smaller_change_and_a_trivial_on_a_material_line_is_applied(self):
+        reports = {
+            "1:recall": 'Repairs\n1. [MATERIAL] Line 4: Change "total is 5" to "total is 6"\n2. [TRIVIAL] Line 4: tense\n',
+            "1:facts": 'Repairs\n1. [MATERIAL] Line 4: Change "total is 5" to "total is 5 (of 6 rows)"\n',
+        }
+        out = run_scenario(scenario("va5", {"maxRounds": 2}, verdicts={"1:recall": "FAIL", "1:facts": "FAIL"}, reports=reports))
+        brief = brief_of(out, "repair-r1")
+        self.assertIn("give different text; apply recall item 1 (the smaller change) only", brief)
+        self.assertIn("[apply: shares a line with a MATERIAL item]", brief)
+        self.assertEqual(next(r for r in out["rows"] if r["stage"] == "round")["conflicts"], 1)
+
+    def test_fallback_lines_for_a_failed_check_with_no_report_or_no_parseable_item(self):
+        out = run_scenario(scenario("va6", {"maxRounds": 2}, verdicts={"1:recall": "FAIL", "1:precision": "FAIL"}, reports={"1:precision": "the reader wrote prose only\n"}))
+        brief = brief_of(out, "repair-r1")
+        self.assertIn("- recall failed and its reader left no report: read", brief)
+        self.assertIn("- precision failed but its report has no parseable Repairs items", brief)
+
+    def test_the_reader_brief_asks_for_tags_and_the_change_form_and_gate_all_keeps_the_old_words(self):
+        out = run_scenario(scenario("va7"))
+        b = brief_of(out, "read-r1-recall")
+        self.assertIn("[MATERIAL] or [TRIVIAL]", b)
+        self.assertIn('Change "old" to "new"', b.replace('\\"', '"'))
+        self.assertIn("An item with no tag counts as MATERIAL", b)
+        old = run_scenario(scenario("va8", {"gate": "all"}))
+        self.assertIn("PASS means the file can go to the owner", brief_of(old, "read-r1-recall"))
+        self.assertIn("gate", out["payloadSchema"])
+        self.assertIn("resetLineage", out["payloadSchema"])
+
+    # ---- proof b: the lineage, a non-converging stop that tells the coordinator, a refused next launch, resetLineage
+    def test_the_same_file_relaunched_past_twice_max_rounds_stops_non_converging_and_is_refused_until_reset(self):
+        root = self.shared_root()
+        one = self.launch(root, "vb1")
+        self.assertEqual((one["result"]["outcome"], one["result"]["rounds"]), ("max-rounds", 2))
+        two = self.launch(root, "vb2")
+        self.assertEqual(two["result"]["outcome"], "non-converging")
+        self.assertEqual(next(r for r in two["rows"] if r["stage"] == "end")["lineage_rounds"], 4)
+        notice = [x["stdin"] for x in two["sends"]]
+        self.assertTrue(any("non-converging after 4 rounds over 2 launches; a person must decide; relaunch needs resetLineage with a reason" in n for n in notice), notice)
+        self.assertTrue(any("L1 (4)" in n for n in notice))  # the cell raised in every round
+        rows = [r for r in two["lineage"] if r["t"] == "round"]
+        self.assertEqual(rows[0]["repeated_cells"], [])  # one round so far: nothing repeats yet
+        self.assertEqual(rows[-1]["repeated_cells"], [1])  # the lineage row itself names the cell raised in 2 or more rounds
+        self.assertEqual(two["sends"][0]["args"][:3], ["thread", "send", "coord-thread"])
+        self.assertTrue(two["result"]["summary"].startswith("non-converging"))  # action first: the 300-char slice never cuts it
+        before = len(two["lineage"])
+        three = self.launch(root, "vb3", {"maxRounds": 8})  # a higher maxRounds cannot raise the limit
+        self.assertEqual(three["result"]["outcome"], "refused-non-converging")
+        self.assertEqual(three["agentCalls"], [])
+        self.assertEqual(len(three["lineage"]), before)  # a refused launch writes no row, no folder, no lock
+        self.assertEqual(len(three["folders"]), 2)
+        self.assertIsNone(three["lockNow"])
+        self.assertTrue(any("non-converging" in x["stdin"] for x in three["sends"]))  # the refusal is told to the coordinator too
+        blank = self.launch(root, "vb4", {"resetLineage": "   "})
+        self.assertEqual(blank["result"]["outcome"], "refused-non-converging")
+        four = self.launch(root, "vb5", {"resetLineage": "Michael read the file and wants one more go"})
+        self.assertEqual(four["result"]["outcome"], "max-rounds")  # it ran again, from zero
+        self.assertEqual([r["t"] for r in four["lineage"] if r["t"] == "reset"], ["reset"])
+        self.assertEqual(len(four["folders"]), 3)
+
+    def test_the_limit_is_fixed_by_the_first_launch_so_a_later_higher_maxrounds_stop_still_blocks_the_next_launch(self):
+        root = self.shared_root()
+        a = self.launch(root, "vl1", {"maxRounds": 2})
+        self.assertEqual((a["result"]["outcome"], a["result"]["rounds"]), ("max-rounds", 2))
+        b = self.launch(root, "vl2", {"maxRounds": 4})  # stops at lineage 4 = 2 x the first launch's 2
+        self.assertEqual(b["result"]["outcome"], "non-converging")
+        c = self.launch(root, "vl3", {"maxRounds": 4})  # its own rows say 4, but the limit stays 4: refused
+        self.assertEqual(c["result"]["outcome"], "refused-non-converging")
+        self.assertEqual(c["agentCalls"], [])
+
+    @unittest.skipUnless(os.environ.get("VOUCH_LIVE_NOTICE"), "opt-in: sends ONE real notice to the real Coordinator thread (VOUCH_LIVE_NOTICE=1)")
+    def test_live_a_non_converging_stop_sends_a_real_notice_to_the_coordinator_thread(self):
+        """Proof b's last link, run by hand before merge: the same two-launch scenario, but `t3 thread send` goes to the real t3 and the real Coordinator thread id."""
+        thread = Path(os.path.expanduser("~/.local/state/agent-ops/coordinator-thread-id")).read_text().strip()
+        live = {"t3": os.path.expanduser("~/.local/bin/t3"), "threadId": thread, "env": dict(os.environ)}
+        root = self.shared_root()
+        self.launch(root, "vb-live1", liveNotice=live)
+        two = self.launch(root, "vb-live2", liveNotice=live)
+        self.assertEqual(two["result"]["outcome"], "non-converging")
+        sent = [x for x in two["sends"] if "non-converging" in x["stdin"]]
+        self.assertTrue(sent, two["sends"])
+        self.assertEqual(sent[0]["args"][:3], ["thread", "send", thread])
+        self.assertEqual(sent[0]["realExit"], 0, sent[0])
+        print("LIVE NOTICE SENT:", json.dumps(sent[0]))
+
+    def test_a_pass_ends_the_lineage_and_a_round_with_no_verdict_adds_none(self):
+        root = self.shared_root()
+        self.launch(root, "vb6", {"maxRounds": 1})
+        none = self.launch(root, "vb7", {"maxRounds": 1}, verdicts={"*": "MISSING"})
+        self.assertEqual(none["result"]["outcome"], "no-verdicts")
+        self.assertEqual(len([r for r in none["lineage"] if r["t"] == "round"]), 1)  # the no-verdicts round wrote no row
+        ok = self.launch(root, "vb8", {"maxRounds": 1}, verdicts={"*": "PASS"}, reports={})
+        self.assertEqual(ok["result"]["outcome"], "passed")
+        self.assertEqual([r["outcome"] for r in ok["lineage"] if r["t"] == "round"], ["not-passed", "pass"])
+
+    # ---- proof c: two launches on one file, through the real entry point
+    def test_a_second_launch_on_a_file_a_live_run_holds_is_refused_even_under_another_name(self):
+        root = self.shared_root()
+        one = self.launch(root, "vc1", throwAt="repair-r1")  # the run dies mid-round: its lock, written by a real launch, is still there
+        self.assertIn("agent step threw", one["threw"])
+        self.assertIsNotNone(one["lockNow"])
+        folders = one["folders"]
+        for name in ("vc1", "vc2"):  # the same name and another
+            two = self.launch(root, name)
+            self.assertEqual(two["result"]["outcome"], "refused-file-held", name)
+            self.assertEqual(two["agentCalls"], [])
+            self.assertEqual(two["folders"], folders)  # no new folder
+            self.assertIn("remove it if that run is dead", two["result"]["summary"])
+        self.assertEqual(one["lineage"][0]["t"], "round")  # the crashed run's round 1 is on the lineage
+
+    def test_a_lock_older_than_the_ttl_is_taken_over_and_the_dead_run_is_logged_abandoned(self):
+        root = self.shared_root()
+        out = self.launch(root, "vc3", {"maxRounds": 1}, seedLock={"holder": "dead-run", "ageMs": 46 * 60_000})
+        self.assertEqual(out["result"]["outcome"], "max-rounds")
+        self.assertEqual([r["outcome"] for r in out["lineage"] if r["t"] == "end" and r["holder"] == "dead-run"], ["abandoned"])
+        fresh = self.launch(root, "vc4", {"maxRounds": 1}, seedLock={"holder": "live-run", "ageMs": 5 * 60_000})
+        self.assertEqual(fresh["result"]["outcome"], "refused-file-held")
+
+    def test_a_finished_run_releases_its_lock_so_the_next_launch_goes_ahead_into_a_new_folder(self):
+        root = self.shared_root()
+        one = self.launch(root, "vc5", {"maxRounds": 1}, verdicts={"*": "PASS"}, reports={})
+        self.assertEqual(one["result"]["outcome"], "passed")
+        self.assertIsNone(one["lockNow"])
+        two = self.launch(root, "vc6", {"maxRounds": 1}, verdicts={"*": "PASS"}, reports={})
+        self.assertEqual(two["result"]["outcome"], "passed")
+        self.assertEqual(len(two["folders"]), 2)
+        self.assertNotEqual(one["result"]["outDir"], two["result"]["outDir"])
+
+    def test_an_explicit_folder_held_by_a_live_run_on_another_file_is_refused(self):
+        root = self.shared_root()
+        out = self.launch(root, "vc7", {"outDir": "{ROOT}/shared-out"}, seedFolderLock={"dir": "{ROOT}/shared-out", "holder": "other"})
+        self.assertEqual(out["result"]["outcome"], "refused-outdir-held")
+        self.assertEqual(out["agentCalls"], [])
+
+    def test_a_run_that_lost_its_lock_stops_before_the_repair_agent_and_leaves_the_file_alone(self):
+        root = self.shared_root()
+        out = self.launch(root, "vc8", stealLockAt="read-r1-facts")
+        self.assertEqual(out["result"]["outcome"], "lock-lost")
+        self.assertNotIn("repair-r1", [c["name"] for c in out["agentCalls"]])
+        self.assertEqual(out["lockNow"]["holder"], "other-run")  # a refresh never takes another run's lock
+        self.assertEqual(Path(out["workDir"], "report.md").read_text(), "the report\n")
+        self.assertTrue(any("lock" in x["stdin"] for x in out["sends"]))
+
+    def test_a_lock_lost_before_a_round_starts_counts_only_the_rounds_that_ran(self):
+        root = self.shared_root()
+        out = self.launch(root, "vc8b", stealLockAt="repair-r1")  # the lock goes after round 1's repair: the check at the top of round 2 stops the run
+        self.assertEqual(out["result"]["outcome"], "lock-lost")
+        end = next(r for r in out["rows"] if r["stage"] == "end")
+        self.assertEqual((end["rounds"], end["lineage_rounds"]), (1, 1))  # round 2 never ran
+        late = self.launch(self.shared_root(), "vc8c", stealLockAt="read-r1-facts")  # lost after round 1's readers: round 1 did run
+        self.assertEqual(next(r for r in late["rows"] if r["stage"] == "end")["rounds"], 1)
+
+    def test_serial_readers_refresh_the_lock_after_every_agent_step_so_three_slow_readers_stay_inside_the_ttl(self):
+        root = self.shared_root()
+        # each agent step takes 20 minutes on the clock: three serial readers are 60 minutes, past the 45-minute TTL unless the heartbeat moves after every reader
+        out = self.launch(root, "vc13", {"parallel": False, "maxRounds": 1}, runId="run-13", clock={"agentMs": 20 * 60_000}, probeLock=True, verdicts={"*": "PASS"}, reports={})
+        self.assertEqual(out["result"]["outcome"], "passed")
+        reads = [p for p in out["probes"] if p["name"].startswith("read-r1")]
+        self.assertEqual(len(reads), 3)
+        self.assertTrue(all(p["ageMs"] is not None and p["ageMs"] < 45 * 60_000 for p in reads), reads)
+        self.assertLess(reads[-1]["ageMs"], 25 * 60_000)  # the third reader starts about one step after the last refresh
+
+    def test_a_resumed_run_takes_its_own_missing_or_stale_lock_back_and_goes_on(self):
+        root = self.shared_root()
+        for i, age in enumerate((None, 50 * 60_000)):  # the lock file is gone, or aged out while the run was paused; same holder id
+            out = self.launch(self.shared_root(), f"vc14-{i}", runId="run-14", ownLockAt={"at": "read-r1-facts", "ageMs": age})
+            self.assertNotEqual(out["result"]["outcome"], "lock-lost", age)
+            self.assertIn("repair-r1", [c["name"] for c in out["agentCalls"]])  # it reached the repair step: the lock was held again
+            self.assertIn("repair r1", Path(out["workDir"], "report.md").read_text())  # the repair ran and wrote
+        # a lock another holder took in the meantime is still not ours
+        other = self.launch(self.shared_root(), "vc14-x", runId="run-14", stealLockAt="read-r1-facts")
+        self.assertEqual(other["result"]["outcome"], "lock-lost")
+
+    def test_a_cancel_releases_the_lock_of_its_own_run_only(self):
+        root = self.shared_root()
+        gone = run_scenario(scenario("vc10", {}, default_folder=True, sharedRoot=root, seedLock={"holder": "run-9", "ageMs": 60_000}, onEndOnly={"id": "run-9", "outcome": "cancelled"}))
+        self.assertFalse(gone["lockExists"])
+        other = run_scenario(scenario("vc11", {}, default_folder=True, sharedRoot=root, seedLock={"holder": "run-x", "ageMs": 60_000}, onEndOnly={"id": "run-9", "outcome": "cancelled"}))
+        self.assertTrue(other["lockExists"])  # another run's lock is not ours to release
+        done = run_scenario(scenario("vc12", {}, default_folder=True, sharedRoot=root, seedLock={"holder": "run-9", "ageMs": 60_000}, onEndOnly={"id": "run-9", "outcome": "completed"}))
+        self.assertTrue(done["lockExists"])  # only a cancel releases
+        self.assertIsNone(done["threw"])
+
+    def test_bench_runs_are_tagged_and_other_writers_are_not(self):
+        out = run_scenario(scenario("vb9", {"writer": "bench-writer", "maxRounds": 1}, verdicts={"*": "FAIL"}))
+        self.assertTrue(all(r.get("bench") is True for r in out["rows"] if r["stage"] in ("start", "round", "end")))
+        self.assertTrue(all(r.get("bench") is True for r in out["lineage"]))
+        out = run_scenario(scenario("vb10", {"maxRounds": 1}, verdicts={"*": "FAIL"}))
+        self.assertTrue(all("bench" not in r for r in out["rows"]))
+
+    def test_no_pid_is_read_anywhere(self):
+        for f in (WF, REPO / "dot_local/share/agent-harness/workflow_clients/vouch-lineage.ts"):
+            text = f.read_text()
+            self.assertNotIn("process.pid", text)
+            self.assertNotIn("kill(", text)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@
 //  - from round 3 a reader reads only the change since the last fully read version (references/checks.md of the auditing skill already says so);
 //    a change of `oneReaderMaxLines` lines or fewer is read by one reader who makes all three checks, a bigger one by three. Which path a round
 //    took is logged. A diff-only round still records all three checks, each against the final bytes;
-//  - `fast` (payload, default true; `fast: false` is the one-line way back to the schedule and prompts above and below, byte for byte) changes the slow part, the model calls
+//  - `fast` (payload, default true; `fast: false` with `gate: "all"` is the one-line way back to the schedule and prompts above and below, byte for byte) changes the slow part, the model calls
 //    (Phase 4 step 1.1a: readers were 8.5 min median, 10 of 10 runs ended at max-rounds). With fast on:
 //      * round 1 is exhaustive: one complete repair list in one pass, and a post-snapshot change of live state is drift, not a repair (the file's `Live state read at:` line is the snapshot);
 //      * round 2 reads a diff too (against round 1's copy, so later rounds stay cumulative), and a diff round audits the diff, the failed checks' repair list and the totals the diff touches, not the whole file again;
@@ -18,6 +18,12 @@
 //    Never weakened by `fast`: `vouch run` is called for every check against the final bytes, and the pass is `vouch verify` exit 0 with the words of a pass at the level asked.
 //  - every shell step (`vouch add|run|verify`, the diff, the copies) runs in code. An agent never records a verdict and never says "pass":
 //    the pass is `vouch verify` exit 0, and nothing else returns passed:true.
+//  - severity gate (payload `gate`, default "severity"; `gate: "all"` is the per-run way back to "any repair item fails the check", and with `fast: false` to the old briefs byte for byte): each reader tags every repair item
+//    [MATERIAL] or [TRIVIAL]. A check fails only on a MATERIAL or an untagged item; TRIVIAL items are listed as residuals on the sign-off record and in the end row. The repairer's brief is built by code from the
+//    parsed MATERIAL items (a TRIVIAL item only when a MATERIAL one touches its line). check_verdict.py reads the tags (repair_items.py is the one parser).
+//  - lineage (workflow_clients/vouch-lineage.ts): rounds are counted per real file path across launches, in agent-ops/vouch-lineage.jsonl. At 2 x maxRounds with MATERIAL items still open the run ends `non-converging`
+//    and tells the Coordinator; the next launch on that file is refused until the payload's `resetLineage` gives a reason. Every launch takes a lock on the file (and a default folder `vouch-out-<run name>-<UTC stamp>`), so two
+//    launches on one file are refused while the first is live (heartbeat, no pid).
 // Readers are fresh Haiku builder-seat agents (`builder_small`, because the scout seat denies Write/Edit and readers write verdict files), and the repairer is a builder-seat agent; both models come from seats/models.json
 // (no model id is written here). The file's writer and its repairer are never readers.
 import * as fs from "node:fs";
@@ -28,7 +34,8 @@ import { execFileSync } from "node:child_process";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { SeatModel, SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, makeAskOwner } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendLineage, claimLocks, fileLockPath, folderLockPath, lineageState, nonConvergingText, peekLock, readLineage, releaseLocks, touchLocks } from "../../.local/share/agent-harness/workflow_clients/vouch-lineage.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step, agent } = T3;
@@ -81,6 +88,68 @@ const SURGICAL_REPAIR =
   "and do not re-read live state to improve the file. A file's `Live state read at:` line stays as it is, and an event after that time is drift: leave it out. " +
   "When a repair says a claim does not stand and gives no replacement words, delete or soften that claim; do not write a new one. " +
   "Do not rewrite, reorder or tidy anything a repair does not name: keep the diff as small as the repairs allow. If two repairs conflict, apply the earlier one and say so in your reply.";
+// With the severity gate the brief names its own conflicts (the smaller change wins), so the sentence above is replaced.
+const SURGICAL_REPAIR_SEVERITY = SURGICAL_REPAIR.replace("apply the earlier one and say so in your reply.", "apply the one the brief names (the smaller change) and say so in your reply.");
+
+// Added to every reader brief when the severity gate is on (instead of the sentence that says what PASS means): the reader tags, the code reads the tags.
+const SEVERITY_RULE =
+  "Tag every item of your Repairs list [MATERIAL] or [TRIVIAL], right after its number. MATERIAL: fixing it changes a number, fact or action the owner relies on, or points the owner at the wrong thing. " +
+  "TRIVIAL: wording, a line cite, tense, provenance or a derived count. Begin each item with `Line N` of the owner's file. Write each text change as `Change \"old\" to \"new\"`. " +
+  "Write `Repairs: none` when there is nothing to repair. An item with no tag counts as MATERIAL. Write `verdict: PASS` only when no item of your list is MATERIAL: the workflow reads your tags, not the verdict word. " +
+  "Do not pass a file to be kind.";
+
+type ParsedItem = { index: number; text: string; severity: string; lines: number[]; change: { old: string; new: string } | null; colocated?: boolean };
+type ParsedReports = {
+  checks: Record<string, { section: boolean; empty: boolean; items: ParsedItem[] }>;
+  material: number; trivial: number; untagged: number; cells: number[];
+  conflicts: { line: number; a: { check: string; index: number }; b: { check: string; index: number }; smaller: string }[];
+};
+
+// The round's reports parsed by check_verdict.py `--items` (the one parser). null when no report can be read.
+function parseReports(verdictScript: string, reports: string[]): ParsedReports | null {
+  const here = reports.filter((f) => fs.existsSync(f));
+  if (!here.length) return null;
+  const r = sh("python3", ["-I", verdictScript, "--items", ...here]);
+  if (r.code !== 0) return null;
+  try {
+    return JSON.parse(r.out.trim().split("\n").pop() || "") as ParsedReports;
+  } catch {
+    return null;
+  }
+}
+
+const oneLine = (t: string, n = 700) => { const f = t.split(/\s+/).join(" "); return f.length > n ? f.slice(0, n - 1) + "\u2026" : f; };
+const linesLabel = (i: ParsedItem) => i.lines.map((n) => `L${n}`).join(",") || "-";
+
+// The repairer's brief, built from the parsed items: MATERIAL and untagged items of the failed or lacking checks, a TRIVIAL item only when a MATERIAL one cites its line, conflicts named with the smaller change,
+// and a fallback line for a failed check with no report or no parseable item. Everything else TRIVIAL is left out on purpose.
+function buildRepairBrief(parsed: ParsedReports | null, failed: string[], lacking: string[], reportOf: (c: string) => string, verdictOf: (c: string) => string): string {
+  const out: string[] = [];
+  const checks = [...failed, ...lacking];
+  for (const c of checks) {
+    const got = parsed?.checks[c];
+    if (!got) {
+      out.push(failed.includes(c) ? `- ${c} failed and its reader left no report: read ${verdictOf(c)} and fix what it says` : `- ${c} has no verdict and no report: nothing to apply for it`);
+    } else if (!got.items.length && failed.includes(c)) {
+      out.push(`- ${c} failed but its report has no parseable Repairs items: read ${reportOf(c)} and apply what it says`);
+    }
+  }
+  for (const [c, got] of Object.entries(parsed?.checks || {})) {
+    for (const it of got.items) {
+      const hard = it.severity !== "trivial";
+      if (hard && !checks.includes(c)) continue;
+      if (!hard && !it.colocated) continue;
+      const label = !hard ? ` [apply: shares a line with a MATERIAL item]` : it.severity === "untagged" ? ` [untagged: treated as MATERIAL]` : "";
+      out.push(`- ${c} item ${it.index}${label} (${reportOf(c)}): ${oneLine(it.text)}`);
+    }
+  }
+  for (const k of parsed?.conflicts || []) {
+    const pick = k.smaller === "a" ? k.a : k.b;
+    const skip = k.smaller === "a" ? k.b : k.a;
+    out.push(`- Line ${k.line}: ${k.a.check} item ${k.a.index} and ${k.b.check} item ${k.b.index} give different text; apply ${pick.check} item ${pick.index} (the smaller change) only, skip ${skip.check} item ${skip.index}, and say so in your reply`);
+  }
+  return out.join("\n");
+}
 
 // The seat's own effort, from its `effort` option; null when it has none (logged as null; `fast: false` still runs, only a lowered fast reader needs it).
 function seatEffort(seat: SeatModel): string | null {
@@ -137,8 +206,8 @@ function defaultVerdictScript(): string {
   );
 }
 
-function appendLog(runName: string, stage: string, outcome: string, durationMs?: number, extra?: Record<string, unknown>): void {
-  const row: Record<string, unknown> = { workflow: "vouch", run: runName, stage, outcome };
+function writeLog(bench: boolean, runName: string, stage: string, outcome: string, durationMs?: number, extra?: Record<string, unknown>): void {
+  const row: Record<string, unknown> = { workflow: "vouch", run: runName, stage, outcome, ...(bench ? { bench: true } : {}) };
   if (typeof durationMs === "number") {
     row.duration_ms = Math.max(0, Math.round(durationMs));
   }
@@ -147,6 +216,10 @@ function appendLog(runName: string, stage: string, outcome: string, durationMs?:
 
 function slugify(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "run";
+}
+
+function utcStamp(): string {
+  return new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
 }
 
 function sh(cmd: string, args: string[]): { code: number; out: string } {
@@ -283,16 +356,33 @@ workflow(
       fast: Schema.optionalKey(Schema.Boolean),
       readerEffort: Schema.optionalKey(Schema.Literals(["low", "medium", "high", "xhigh"])),
       verdictScript: Schema.optionalKey(Schema.String),
+      gate: Schema.optionalKey(Schema.Literals(["severity", "all"])),
+      resetLineage: Schema.optionalKey(Schema.String),
     }),
     returns: Schema.Struct({
       name: Schema.String,
       file: Schema.String,
+      outDir: Schema.String,
       outcome: Schema.String,
       passed: Schema.Boolean,
       rounds: Schema.Number,
       verifyExit: Schema.Number,
       summary: Schema.String,
     }),
+    // A cancelled run releases its locks (T3 calls this only for a real cancel; a throw ages the lock out after LOCK_TTL_MS). No run context here: no step, agent or ask. It never rejects.
+    onEnd: (payload: { file: string; outDir?: string }, end: { id: string; outcome: string }) =>
+      Effect.gen(function* () {
+        if (end.outcome !== "cancelled") return;
+        yield* Effect.promise(async () => {
+          try {
+            const real = fs.realpathSync(path.resolve(payload.file));
+            const stateDir = path.dirname(workflowLogPath());
+            releaseLocks([fileLockPath(stateDir, real), ...(payload.outDir ? [folderLockPath(path.resolve(payload.outDir))] : [])], String(end.id));
+          } catch {
+            // a lock that cannot be released ages out
+          }
+        });
+      }),
   },
   Effect.fn(function* (payload: {
     name: string;
@@ -312,7 +402,9 @@ workflow(
     fast?: boolean;
     readerEffort?: "low" | "medium" | "high" | "xhigh";
     verdictScript?: string;
-  }) {
+    gate?: "severity" | "all";
+    resetLineage?: string;
+  }, run?: { id: string }) {
     const level = payload.level || "sign-off";
     const fast = payload.fast !== false; // `fast: false` is the way back to the schedule and the prompts that checks.md describes
     const effort = payload.readerEffort ?? FAST_READER_EFFORT; // used only when fast is on; `fast: false` ignores `readerEffort`
@@ -322,7 +414,18 @@ workflow(
     const oneReaderMaxLines = Math.max(0, Math.min(10, payload.oneReaderMaxLines ?? 10)); // "a handful of lines" (checks.md), about 10: a caller may tighten it, never loosen it
     const file = path.resolve(payload.file);
     const base = path.basename(file);
-    const outDir = path.resolve(payload.outDir || path.join(path.dirname(file), "vouch-out"));
+    const gate = payload.gate ?? "severity"; // `gate: "all"` is the per-run way back to the old rule
+    const severityOn = gate !== "all";
+    const bench = payload.writer.trim().toLowerCase().startsWith("bench-"); // rows of the bench's runs carry bench: true, and the measures leave them out
+    const appendLog = (runName: string, stage: string, outcome: string, durationMs?: number, extra?: Record<string, unknown>) => writeLog(bench, runName, stage, outcome, durationMs, extra);
+    const stateDir = path.dirname(workflowLogPath());
+    let outDir = ""; // set from `vouch-start`'s return: a default folder is new for every launch
+    let realFile = file;
+    let holder = "";
+    let lockPaths: string[] = [];
+    let lineageBase = 0;
+    let lineageLimit = 2 * maxRounds;
+    const touch = () => { try { const now = Date.now(); return touchLocks(lockPaths, { holder, run: payload.name, file: realFile, outDir, started: now, heartbeat: now }).held; } catch { return false; } };
     const verdictScript = payload.verdictScript || defaultVerdictScript();
     const checksForLevel = LEVEL_CHECKS[level] || LEVEL_CHECKS["sign-off"];
     const contextBlock = payload.contextPaths?.trim() ? `\nContext and evidence to open yourself (one path per line):\n${payload.contextPaths.trim()}\n` : "";
@@ -339,13 +442,22 @@ workflow(
     // The seat models are read here, in the same journaled step; a missing or invalid seats/models.json refuses the run before anything is recorded.
     const start = yield* step(
       "vouch-start",
-      { returns: Schema.Struct({ ok: Schema.Boolean, outcome: Schema.String, detail: Schema.String, seatsJson: Schema.String }) },
+      {
+        returns: Schema.Struct({
+          ok: Schema.Boolean, outcome: Schema.String, detail: Schema.String, seatsJson: Schema.String,
+          outDir: Schema.String, realFile: Schema.String, holder: Schema.String, lockPathsJson: Schema.String, lineageBase: Schema.Number, lineageLimit: Schema.Number,
+        }),
+      },
       Effect.gen(function* () {
         const t0 = Date.now();
+        let claimed: string[] = [];
+        let lineageSeen = 0;
+        let startHolder = "";
         const fail = (outcome: string, detail: string) => {
-          appendLog(payload.name, "start", outcome, Date.now() - t0, { level, file: base, fast, reader_effort: loggedEffort });
-          appendLog(payload.name, "end", outcome, Date.now() - runStart.startedAtMs, { rounds: 0, verify_exit: -1, passed: false, level, file: base, fast, reader_effort: loggedEffort });
-          return { ok: false, outcome, detail, seatsJson: "" };
+          releaseLocks(claimed, startHolder);
+          appendLog(payload.name, "start", outcome, Date.now() - t0, { level, file: base, fast, reader_effort: loggedEffort, gate });
+          appendLog(payload.name, "end", outcome, Date.now() - runStart.startedAtMs, { rounds: 0, verify_exit: -1, passed: false, level, file: base, fast, reader_effort: loggedEffort, gate, residuals: [], lineage_rounds: lineageSeen });
+          return { ok: false, outcome, detail, seatsJson: "", outDir: "", realFile: file, holder: "", lockPathsJson: "[]", lineageBase: 0, lineageLimit: 0 };
         };
         let seatsJson = "";
         try {
@@ -364,21 +476,67 @@ workflow(
           return fail("refused-writer-is-reader", `the writer ${writer} has the name of a reader or repairer this workflow makes`);
         }
         if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return fail("refused-no-file", `not a file: ${file}`);
-        fs.mkdirSync(outDir, { recursive: true });
+        // Lineage and locks come before any side effect: a refused launch leaves no folder, lock, record or lineage row.
+        const real = fs.realpathSync(file);
+        const stamp = utcStamp();
+        startHolder = run?.id ? String(run.id) : `name:${payload.name}:${stamp}:${crypto.randomBytes(3).toString("hex")}`;
+        const reason = (payload.resetLineage ?? "").trim();
+        const state = lineageState(readLineage(stateDir), real, maxRounds);
+        lineageSeen = state.rounds;
+        if (state.blocked && !reason) return fail("refused-non-converging", nonConvergingText(state.rounds, state.launches, state.repeated));
+        const explicit = payload.outDir ? path.resolve(payload.outDir) : "";
+        let folder = explicit;
+        if (!folder) {
+          const stem = path.join(path.dirname(file), `vouch-out-${slug}-${stamp}`);
+          folder = stem;
+          for (let n = 2; fs.existsSync(folder); n += 1) folder = `${stem}-${n}`;
+        }
+        const filePath = fileLockPath(stateDir, real);
+        const wanted = [filePath, ...(explicit ? [folderLockPath(folder)] : [])];
+        for (const lp of wanted) {
+          const seen = peekLock(lp, Date.now());
+          if (seen.state === "live" && seen.lock && seen.lock.holder !== startHolder) {
+            return fail(lp === filePath ? "refused-file-held" : "refused-outdir-held", `run ${seen.lock.run} (${seen.lock.holder}) holds ${lp === filePath ? "this file" : "this folder"} for about ${seen.minutesLeft} more minute(s); lock ${lp} (remove it if that run is dead)`);
+          }
+        }
+        if (explicit && fs.existsSync(folder) && fs.readdirSync(folder).some((d) => /^r\d+$/.test(d) && fs.existsSync(path.join(folder, d)) && fs.readdirSync(path.join(folder, d)).some((f) => f.startsWith("VERDICT-")))) {
+          return fail("refused-outdir-used", `${folder} already holds verdict files of an earlier run: omit outDir (a new folder is made) or give a new one`);
+        }
+        const nowMs = Date.now();
+        const got = claimLocks(wanted, { holder: startHolder, run: payload.name, file: real, outDir: folder, started: nowMs, heartbeat: nowMs });
+        if (!got.ok) return fail(got.heldPath === filePath ? "refused-file-held" : "refused-outdir-held", `run ${got.held?.run ?? "?"} holds ${got.heldPath}`);
+        claimed = wanted;
+        for (const dead of got.stale) {
+          if (dead.holder && dead.file === real) appendLineage(stateDir, { t: "end", file: real, run: dead.run, holder: dead.holder, outcome: "abandoned", ...(bench ? { bench: true } : {}) });
+        }
+        fs.mkdirSync(folder, { recursive: true });
         const added = sh(vouchBin(), ["add", file, "--by", writer, "--level", level]);
         if (added.code !== 0) return fail("add-failed", added.out.slice(0, 300));
         // `vouch add` records a level once: bytes already recorded at a lighter level (or lowered) stay there, and would pass there.
         if (!added.out.includes(` at level ${level} (`)) {
           return fail("refused-level-mismatch", `these bytes are already recorded at another level than ${level}: ${added.out.trim().slice(0, 200)}`);
         }
-        appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds, fast, reader_effort: loggedEffort });
-        return { ok: true, outcome: "recorded", detail: added.out.trim().slice(0, 200), seatsJson };
+        let base0 = state.rounds;
+        let limit = state.limit;
+        if (reason) {
+          appendLineage(stateDir, { t: "reset", file: real, run: payload.name, holder: startHolder, reason: reason.slice(0, 300), ...(bench ? { bench: true } : {}) });
+          base0 = 0;
+          limit = 2 * maxRounds;
+        }
+        appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds, fast, reader_effort: loggedEffort, gate, out_dir: folder, lineage_base: base0, ...(reason ? { lineage_reset: reason.slice(0, 300) } : {}) });
+        return { ok: true, outcome: "recorded", detail: added.out.trim().slice(0, 200), seatsJson, outDir: folder, realFile: real, holder: startHolder, lockPathsJson: JSON.stringify(wanted), lineageBase: base0, lineageLimit: limit };
       }),
     );
     if (!start.ok) {
       yield* notifyRunEnd(owner, { outcome: start.outcome, summary: `${base}: ${start.detail}` });
-      return { name: payload.name, file, outcome: start.outcome, passed: false, rounds: 0, verifyExit: -1, summary: start.detail };
+      return { name: payload.name, file, outDir: "", outcome: start.outcome, passed: false, rounds: 0, verifyExit: -1, summary: start.detail };
     }
+    outDir = start.outDir;
+    realFile = start.realFile;
+    holder = start.holder;
+    lockPaths = JSON.parse(start.lockPathsJson) as string[];
+    lineageBase = start.lineageBase;
+    lineageLimit = start.lineageLimit;
     const seats = JSON.parse(start.seatsJson) as SeatModels;
     const readerSeat = fast ? fastReaderSeat(seats.builder_small, effort) : seats.builder_small;
     const readerEffort = seatEffort(readerSeat); // what the readers run at; logged on every row
@@ -447,9 +605,20 @@ workflow(
     let finalVerify = -1;
     let outcome = "max-rounds";
     let lastNote = "";
+    let carried: { check: string; round: number; lines: string; text: string }[] = []; // TRIVIAL items no repair applied, as last reported, per check; rebuilt from step returns only
+    let lineageRounds = lineageBase;
+    let roundNotRun = false;
     while (round <= maxRounds) {
       const rd = round;
       const roundMark = yield* markStageStart(`mark-r${rd}-start`);
+      // A run that lost its lock (a pause longer than the TTL while another launch took the file) stops here, before it can touch the owner's file.
+      const lockStep = yield* step(`lock-r${rd}`, { returns: Schema.Struct({ held: Schema.Boolean }) }, Effect.gen(function* () { return { held: touch() }; }));
+      if (!lockStep.held) {
+        outcome = "lock-lost";
+        roundNotRun = true; // round rd never ran: the end row counts the rounds before it
+        lastNote = `another run took the lock on ${base}: this run stopped before it could change the file`;
+        break;
+      }
 
       // 2. Archive this version in OUT/rN/ and decide who reads what.
       const prep = yield* step(
@@ -468,11 +637,6 @@ workflow(
         Effect.gen(function* () {
           const roundDir = path.join(outDir, `r${rd}`);
           fs.mkdirSync(path.join(roundDir, "checks"), { recursive: true });
-          // Clear any stale verdict or report files from a prior run in a reused outDir so readers must produce fresh files.
-          for (const c of checksForLevel) {
-            fs.rmSync(path.join(roundDir, `VERDICT-${c}-${base}.md`), { force: true });
-            fs.rmSync(path.join(roundDir, "checks", `${c}-r${rd}.md`), { force: true });
-          }
           fs.copyFileSync(file, path.join(roundDir, base));
           const sha = sha256(file);
           let readPath = "full";
@@ -508,6 +672,14 @@ workflow(
             readPath === "diff-one" && checksForLevel.length > 1 && fullChecks.length === 0
               ? [{ tag: "all", name: readerName(slug, rd, "all"), checks: checksForLevel, full: false }]
               : checksForLevel.map((c) => ({ tag: c, name: readerName(slug, rd, c), checks: [c], full: readPath === "full" || fullChecks.includes(c) }));
+          // Residuals of earlier rounds go on the record only for a check that reads a diff now: a full read lists every item again, so its carried ones are dropped.
+          if (severityOn) {
+            for (const c of checksForLevel) {
+              const full = readers.find((r) => r.checks.includes(c))?.full;
+              const mine = carried.filter((x) => x.check === c);
+              if (!full && mine.length) fs.writeFileSync(path.join(roundDir, `PRIOR-RESIDUALS-${c}.txt`), mine.map((x) => `r${x.round} ${x.check} ${x.lines}: ${x.text}`).join("\n") + "\n", "utf8");
+            }
+          }
           return { sha, path: readPath, roundDir, diffPath, changed, numberedPath, readersJson: JSON.stringify(readers) };
         }),
       );
@@ -515,6 +687,7 @@ workflow(
       // State lives outside the steps, set from what they returned, so a replay that skips a step body still has it.
       if (prep.path === "full") fullBase = path.join(prep.roundDir, base);
       lastSha = prep.sha;
+      const fullThisRound = (c: string) => prep.path === "full" || !!readers.find((r) => r.checks.includes(c))?.full;
 
       // 3. The readers: fresh Haiku builder-seat agents (`builder_small`), in parallel when `parallel` is not false.
       const readEffect = (r: { tag: string; name: string; checks: string[]; full: boolean }) =>
@@ -562,8 +735,12 @@ workflow(
               `\nRules: change nothing except your own report and verdict files above. Run \`sha256sum ${file}\` before you start and again at the end; if they differ, stop and say so. ` +
               `Each verdict file starts with exactly these four lines and nothing above them:\n` +
               `check: <the check name>\nfile-sha256: <the sha256sum of ${file} as you read it>\nreader: ${r.name}\nverdict: PASS or FAIL\n` +
-              `then one paragraph of reason. PASS means the file can go to the owner as it is for this check: no repair would change a count, a verdict, a fact or what the owner would do. ` +
-              `A FAIL with a clear repair list is a good result; do not pass a file to be kind. You do not record anything: the workflow does, and the file passes only when \`vouch verify\` does.`,
+              `then one paragraph of reason. ` +
+              (severityOn
+                ? `${SEVERITY_RULE} `
+                : `PASS means the file can go to the owner as it is for this check: no repair would change a count, a verdict, a fact or what the owner would do. ` +
+                  `A FAIL with a clear repair list is a good result; do not pass a file to be kind. `) +
+              `You do not record anything: the workflow does, and the file passes only when \`vouch verify\` does.`,
             timeout: "20 minutes",
           });
           const done = yield* step(
@@ -572,6 +749,7 @@ workflow(
             Effect.gen(function* () {
               const ms = Date.now() - t0.startedAtMs;
               appendLog(payload.name, "reader", "done", ms, { round: rd, reader: r.name, checks: r.checks, path: prep.path });
+              touch(); // best effort: three serial readers still leave at most one agent step between refreshes
               return { ms };
             }),
           );
@@ -625,6 +803,12 @@ workflow(
               const ran = sh(vouchBin(), [
                 "run", c, file, "--by", r.name, "--",
                 "python3", "-I", verdictScript, c, "{file}", verdictFile, "--writer", payload.writer.trim(),
+                ...(severityOn
+                  ? [
+                      "--report", path.join(prep.roundDir, "checks", `${c}-r${rd}.md`), "--gate", "severity",
+                      ...(fs.existsSync(path.join(prep.roundDir, `PRIOR-RESIDUALS-${c}.txt`)) ? ["--prior-residuals", path.join(prep.roundDir, `PRIOR-RESIDUALS-${c}.txt`)] : []),
+                    ]
+                  : []),
               ]);
               const said = new RegExp(`: ${c} (passed|failed) \\(command exited (\\d+)`).exec(ran.out);
               if (ran.code !== 0 || !said || said[1] !== "passed") failedRun.push(c);
@@ -640,11 +824,48 @@ workflow(
         }),
       );
 
-      yield* step(
+      const failedNow = JSON.parse(rec.failedJson) as string[];
+      const lackingNow = JSON.parse(rec.lackingJson) as string[];
+      const logged = yield* step(
         `log-r${rd}-round`,
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        {
+          returns: Schema.Struct({
+            ok: Schema.Boolean, material: Schema.Number, trivial: Schema.Number, open: Schema.Number, conflicts: Schema.Number,
+            repeatedJson: Schema.String, unappliedJson: Schema.String, launches: Schema.Number, lineageNow: Schema.Number,
+          }),
+        },
         Effect.gen(function* () {
           const wall = Date.now() - roundMark.startedAtMs;
+          const parsed = parseReports(verdictScript, checksForLevel.map((c) => path.join(prep.roundDir, "checks", `${c}-r${rd}.md`)));
+          const material = parsed?.material ?? 0;
+          const trivial = parsed?.trivial ?? 0;
+          // open = what still blocks a pass: material and untagged items of failed checks, a failed check whose report gave no item, a lacking check. gate "all": every item.
+          let open = 0;
+          if (!rec.atLevel) {
+            for (const c of failedNow) {
+              const its = parsed?.checks[c]?.items || [];
+              const n = severityOn ? its.filter((i) => i.severity !== "trivial").length : its.length;
+              open += Math.max(n, 1);
+            }
+            open += lackingNow.length;
+          }
+          const unapplied = (parsed ? Object.entries(parsed.checks) : []).flatMap(([c, v]) => v.items.filter((i) => i.severity === "trivial" && !i.colocated).map((i) => ({ check: c, round: rd, lines: linesLabel(i), text: oneLine(i.text, 160) })));
+          const decided = rec.verdicts > 0 && !(rec.verifyExit === 0 && !rec.atLevel);
+          let repeated: { cell: number; n: number }[] = [];
+          let launches = 1;
+          if (decided) {
+            const lineageRow = {
+              t: "round", file: realFile, run: payload.name, holder, round: rd, lineage_round: lineageBase + rd, max_rounds: maxRounds, outcome: rec.atLevel ? "pass" : "not-passed",
+              material, trivial, open, cells: parsed?.cells ?? [], conflicts: parsed?.conflicts.length ?? 0, ...(bench ? { bench: true } : {}),
+            };
+            // The cells raised in 2 or more rounds, counting this row, go on the row itself so the log shows churn without a recount.
+            const withThis = lineageState([...readLineage(stateDir), lineageRow], realFile, maxRounds);
+            appendLineage(stateDir, { ...lineageRow, repeated_cells: withThis.repeated.map((x) => x.cell) });
+            const st = lineageState(readLineage(stateDir), realFile, maxRounds);
+            repeated = st.repeated;
+            launches = Math.max(1, st.launches);
+          }
+          touch();
           let driftNoted = 0; // headings "Drift (not repairs)" in this round's reports: drift is never silently dropped
           for (const c of checksForLevel) {
             try {
@@ -661,6 +882,11 @@ workflow(
             fast,
             reader_effort: readerEffort,
             drift_noted: driftNoted,
+            gate,
+            material,
+            trivial,
+            repeated_cells: repeated.map((x) => x.cell),
+            conflicts: parsed?.conflicts.length ?? 0,
             readers: readers.length,
             parallel: wantParallel,
             summed_reader_ms: summed,
@@ -671,12 +897,19 @@ workflow(
             at_level: rec.atLevel,
             verdicts: rec.verdicts,
           });
-          return { ok: true };
+          return { ok: true, material, trivial, open, conflicts: parsed?.conflicts.length ?? 0, repeatedJson: JSON.stringify(repeated), unappliedJson: JSON.stringify(unapplied), launches, lineageNow: lineageBase + rd };
         }),
       );
+      if (severityOn) {
+        const unapplied = JSON.parse(logged.unappliedJson) as typeof carried;
+        const kept = carried.filter((x) => !fullThisRound(x.check));
+        const seen = new Set(kept.map((x) => x.text));
+        carried = [...kept, ...unapplied.filter((x) => !seen.has(x.text))].slice(0, 50);
+      }
 
       finalVerify = rec.verifyExit;
       lastNote = rec.detail;
+      if (rec.verdicts > 0 && !(rec.verifyExit === 0 && !rec.atLevel)) lineageRounds = lineageBase + rd; // a round that reached a verdict decision counts
       if (rec.verdicts === 0) {
         outcome = "no-verdicts";
         break;
@@ -687,6 +920,11 @@ workflow(
       }
       if (rec.atLevel) {
         outcome = "passed";
+        break;
+      }
+      if (lineageRounds >= lineageLimit && logged.open > 0) {
+        outcome = "non-converging";
+        lastNote = nonConvergingText(lineageRounds, logged.launches, JSON.parse(logged.repeatedJson));
         break;
       }
       if (rd >= maxRounds) {
@@ -700,6 +938,25 @@ workflow(
       const failedChecks = JSON.parse(rec.failedJson) as string[];
       const lackingChecks = JSON.parse(rec.lackingJson) as string[];
       const reportOf = (c: string) => path.join(prep.roundDir, "checks", `${c}-r${rd}.md`);
+      // severity gate: the brief is built by code from the parsed items, in a journaled step (it also checks the lock before the repair agent can rewrite the file)
+      const built = yield* step(
+        `prepare-repair-r${rd}`,
+        { returns: Schema.Struct({ held: Schema.Boolean, text: Schema.String, path: Schema.String }) },
+        Effect.gen(function* () {
+          const held = touch();
+          if (!severityOn) return { held, text: "", path: "" };
+          const parsed = parseReports(verdictScript, checksForLevel.map((c) => reportOf(c)));
+          const text = buildRepairBrief(parsed, failedChecks, lackingChecks, reportOf, (c) => path.join(prep.roundDir, `VERDICT-${c}-${base}.md`));
+          const bp = path.join(prep.roundDir, "REPAIR-BRIEF.md");
+          fs.writeFileSync(bp, text + "\n", "utf8");
+          return { held, text, path: bp };
+        }),
+      );
+      if (!built.held) {
+        outcome = "lock-lost";
+        lastNote = `another run took the lock on ${base}: this run stopped before the repair, so the file is as the readers saw it`;
+        break;
+      }
       const listed = (fast ? [...failedChecks, ...lackingChecks] : []).map((c) =>
         failedChecks.includes(c)
           ? fs.existsSync(reportOf(c))
@@ -709,9 +966,11 @@ workflow(
             ? `- ${c} has no verdict: apply the "Repairs" list of ${reportOf(c)}`
             : `- ${c} has no verdict and no report: nothing to apply for it`,
       );
-      prevReports = fast ? [...failedChecks, ...lackingChecks].map(reportOf).filter((f) => fs.existsSync(f)) : [];
+      prevReports = severityOn ? [built.path] : fast ? [...failedChecks, ...lackingChecks].map(reportOf).filter((f) => fs.existsSync(f)) : [];
       prevLacking = fast ? lackingChecks : [];
-      const repairInput = fast && listed.length
+      const repairInput = severityOn
+        ? `File: ${file}\nThe repairs to apply, built from the readers' reports (the full brief is ${built.path}). Apply these and nothing else: an item a report lists but this brief leaves out was judged trivial and stays unfixed on purpose.\n${built.text}\nWhere it stands: ${rec.detail}\n\n`
+        : fast && listed.length
         ? `File: ${file}\nOnly these checks need a repair (each report ends with a numbered "Repairs" list, most serious first); the other checks passed and need nothing:\n${listed.join("\n")}\nWhere it stands: ${rec.detail}\n\n`
         : `File: ${file}\nRound ${rd} reports (each ends with a numbered "Repairs" list, most serious first): ${path.join(prep.roundDir, "checks")}\n` +
           `Verdict files for the round: ${prep.roundDir}\nWhere it stands: ${rec.detail}\n\n`;
@@ -725,7 +984,7 @@ workflow(
           repairInput +
           `Apply the repairs of every check that failed or is lacking, to ${file} in place, and nothing else. Name which finding each change fixes in your reply. ` +
           `Do not write verdict files or run vouch: the workflow records the new bytes and fresh readers check them.` +
-          (fast ? `\n\n${SURGICAL_REPAIR}` : "") +
+          (fast ? `\n\n${severityOn ? SURGICAL_REPAIR_SEVERITY : SURGICAL_REPAIR}` : "") +
           contextBlock,
         timeout: "20 minutes",
       });
@@ -741,6 +1000,7 @@ workflow(
           const added = sh(vouchBin(), ["add", file, "--by", repairName, "--level", level]);
           const atLevel = added.code === 0 && added.out.includes(` at level ${level} (`);
           appendLog(payload.name, "repair", atLevel ? "recorded" : "add-failed", Date.now() - repairMark.startedAtMs, { round: rd, record_ms: Date.now() - t0 });
+          touch();
           return { changed: atLevel, detail: added.out.trim().slice(0, 200) };
         }),
       );
@@ -752,7 +1012,7 @@ workflow(
       round += 1;
     }
 
-    const rounds = Math.min(round, maxRounds);
+    const rounds = roundNotRun ? round - 1 : Math.min(round, maxRounds);
     const passed = outcome === "passed" && finalVerify === 0; // the only way to true: `vouch verify` exited 0 with the words of a pass at the level asked for
     yield* step(
       `finish-r${rounds}`,
@@ -760,18 +1020,25 @@ workflow(
       Effect.gen(function* () {
         // `fp` is the file's sha256 as it stands now, cut to 12 hex digits as vouch.jsonl cuts it: the key that joins this row to the `verify` row of the same bytes.
         const fp = fs.existsSync(file) ? sha256(file).slice(0, 12) : undefined;
-        appendLog(payload.name, "end", outcome, Date.now() - runStart.startedAtMs, { rounds, verify_exit: finalVerify, passed, level, file: base, fast, reader_effort: readerEffort, ...(fp ? { fp } : {}) });
+        appendLog(payload.name, "end", outcome, Date.now() - runStart.startedAtMs, {
+          rounds, verify_exit: finalVerify, passed, level, file: base, fast, reader_effort: readerEffort, gate, out_dir: outDir,
+          residuals: carried.map((x) => `r${x.round} ${x.check} ${x.lines}: ${x.text}`), lineage_rounds: lineageRounds, ...(fp ? { fp } : {}),
+        });
+        appendLineage(stateDir, { t: "end", file: realFile, run: payload.name, holder, outcome, lineage_rounds: lineageRounds, ...(bench ? { bench: true } : {}) });
+        releaseLocks(lockPaths, holder);
         return { ok: true };
       }),
     );
+    const residualNote = carried.length ? `; ${carried.length} trivial finding(s) left unfixed, as reported, listed on the sign-off record` : "";
     const result = {
       name: payload.name,
       file,
+      outDir,
       outcome: passed ? "passed" : outcome === "passed" ? "verify-not-zero" : outcome,
       passed,
       rounds,
       verifyExit: finalVerify,
-      summary: passed ? `vouch verify passed at level ${level} in ${rounds} round(s)` : lastNote.slice(0, 300),
+      summary: passed ? `vouch verify passed at level ${level} in ${rounds} round(s)${residualNote}` : lastNote.slice(0, 300),
     };
     yield* notifyRunEnd(owner, { outcome: result.outcome, summary: `${base}: ${result.summary}` });
     return result;
