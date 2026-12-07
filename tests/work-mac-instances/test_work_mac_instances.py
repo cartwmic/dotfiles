@@ -285,6 +285,8 @@ class SeedTests(WorkMacTestCase):
         # fleet_seat also reads .chezmoiexternal.toml, which the source does not carry (chezmoi would fetch its archives on an apply), so a full render stops there; it must never stop at seats.json.
         r = self.render('{{ includeTemplate "fleet_seat" (dict "seat" "builder" "ctx" .) }}')
         self.assertNotIn("seats.json", r.stderr)
+        # and it did get past: either the render finished, or it stopped at the next file it reads, not before
+        self.assertTrue(r.returncode == 0 or ".chezmoiexternal.toml" in r.stderr, f"stopped somewhere else (exit {r.returncode}): {r.stderr}")
 
 
 class UsageTests(WorkMacTestCase):

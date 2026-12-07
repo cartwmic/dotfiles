@@ -465,7 +465,8 @@ const Effect = {
   gen: (genFn) => { const eff = { _kind: 'effect', genFn, args: [], [Symbol.iterator]: function* () { return yield () => runEffectSync(eff); } }; return eff; },
   // Effect.all: the stand-in runs the effects one after another, in order, and records how it was asked (a scenario reads allCalls to see the concurrency a workflow requested).
   all: (effects, opts) => { allCalls.push({ n: effects.length, concurrency: opts && opts.concurrency }); return mkYieldable(() => effects.map((e) => runEffectSync(e))); },
-  // Effect.ensuring: runs finalizer whether self succeeds, throws synchronously, or rejects asynchronously.
+  // Effect.ensuring: runs finalizer whether self succeeds, throws synchronously, or rejects asynchronously. A suspend (below) is an interrupt of the fiber, so it runs the finalizer too, as T3's runtime does:
+  // a workflow that cleans up in `ensuring` therefore cleans up on every suspend, and the scenarios that suspend a run catch it.
   ensuring: (self, finalizer) => mkYieldable(() => {
     let out;
     try {
@@ -620,6 +621,16 @@ function runAgent(name, opts) {
   return { outcome: 'done', value, thread: { threadId: opts.thread ? opts.thread.threadId : `thr-${++threadSeq}` } };
 }
 
+// T3 suspends a run on `agent` and `ask` by interrupting its fiber (`instance.suspended = true; fiber.interruptUnsafe(...)`), so a scenario sets `script.suspendAt(name)` true and the run stops there with this
+// error: nothing after it runs, `Effect.ensuring` finalizers do, and `onEnd` does not (only a cancel calls it).
+class Suspended extends Error {
+  constructor(name) { super(`run suspended at ${name}`); this.suspended = true; }
+}
+const suspendsAt = (name) => typeof script.suspendAt === 'function' && script.suspendAt(name);
+// While T3 runs a workflow's `onEnd` (the reserved "onEnd" step on a cancel) there is no run context: step, agent and ask are refused, as they are there.
+let inOnEnd = false;
+const noRunContext = (what) => { if (inOnEnd) throw new Error(`${what} was called inside onEnd, which has no run context`); };
+
 const T3 = {
   workflow: (name, opts, body) => {
     if (typeof body !== 'function') throw new Error(`${name}: workflow body must be Effect.fn`);
@@ -628,9 +639,11 @@ const T3 = {
   step: (name, _opts, eff) => {
     if (typeof eff === 'function') throw new Error(`step(${name}) received a function (Effect.fn) instead of an Effect (Effect.gen)`);
     if (!eff || eff._kind !== 'effect') throw new Error(`step(${name}) did not receive an Effect`);
+    if (name === 'onEnd') throw new Error('"onEnd" is the name of the workflow\'s cleanup step. Name this step something else.');
     if (seenSteps.has(name)) throw new Error(`step name used twice in one run (the journal is keyed by name): ${name}`);
     seenSteps.add(name);
     return mkYieldable(() => {
+      noRunContext(`step(${name})`);
       stepNames.push(name);
       inStep = true;
       try {
@@ -646,14 +659,16 @@ const T3 = {
     (name, opts) => {
       checkAgent(name, opts);
       return mkYieldable(() => {
+        noRunContext(`agent(${name})`);
+        if (suspendsAt(name)) throw new Suspended(name);
         const r = runAgent(name, opts);
         if (r.outcome === 'failed') throw new Error(`run paused: agent ${name} failed: ${r.reason}`);
         return { value: r.value, thread: r.thread };
       });
     },
-    { try: (name, opts) => { checkAgent(name, opts); return mkYieldable(() => runAgent(name, opts)); } },
+    { try: (name, opts) => { checkAgent(name, opts); return mkYieldable(() => { noRunContext(`agent.try(${name})`); if (suspendsAt(name)) throw new Suspended(name); return runAgent(name, opts); }); } },
   ),
-  ask: (_name, _opts) => mkYieldable(() => { asks.push({ name: _name, opts: _opts }); if (script.beforeAsk) script.beforeAsk(_name); if (script.timeoutAsks.has(_name)) return Option.none(); const a = script.answer(_name); return Option.some(a && typeof a === 'object' ? a : { choice: a, reason: script.reason(_name) }); }),
+  ask: (_name, _opts) => mkYieldable(() => { noRunContext(`ask(${_name})`); if (suspendsAt(_name)) throw new Suspended(_name); asks.push({ name: _name, opts: _opts }); if (script.beforeAsk) script.beforeAsk(_name); if (script.timeoutAsks.has(_name)) return Option.none(); const a = script.answer(_name); return Option.some(a && typeof a === 'object' ? a : { choice: a, reason: script.reason(_name) }); }),
   daily: (t, o) => (o === undefined ? { kind: 'daily', t } : { kind: 'daily', t, o }),
   every: (i) => ({ kind: 'every', i }),
   pullRequests: {
@@ -911,6 +926,28 @@ async function runAsync(name, payload) {
   if (payload && payload.projectPath) script.repo = payload.projectPath;
   const result = await runEffectSync(wf.body(payload));
   return { result, calls: agentCalls.slice(from) };
+}
+// A run of a workflow that suspends where `script.suspendAt` says: the run stops there (no result, no finalizer-free cleanup), the way T3 leaves a run waiting on an agent or an ask.
+async function runUntilSuspended(name, payload) {
+  const out = { suspended: false };
+  try {
+    out.result = (await runAsync(name, payload)).result;
+  } catch (e) {
+    if (!e || e.suspended !== true) throw e;
+    out.suspended = true;
+  }
+  return out;
+}
+// What T3 does when a run is cancelled: it calls the workflow's `onEnd(payload, { id, outcome: "cancelled" })` once. Another outcome is what T3 passes when a run ends on its own.
+async function endOfRun(name, payload, outcome = 'cancelled') {
+  const wf = registered.find((w) => w.name === name);
+  if (!wf || typeof wf.opts.onEnd !== 'function') throw new Error(`${name} workflow registered no onEnd`);
+  inOnEnd = true;
+  try {
+    return await runEffectSync(wf.opts.onEnd(payload, { id: 'run-' + Math.random().toString(36).slice(2, 8), outcome, reason: outcome === 'cancelled' ? 'cancelled by the owner' : undefined }));
+  } finally {
+    inOnEnd = false;
+  }
 }
 // the promise goes on `globalThis` so node_worker.js, which runs this script in a process that has more to do, can wait for the scenario to end
 const runScenario = (body) => { globalThis.__scenarioDone = body().catch((e) => { console.error(e && e.stack || e); process.exit(1); }); };
@@ -3870,27 +3907,77 @@ const r3 = await pending3;
 process.env.CHANGE_PLANE_ITEM_BIN = planeBin;
 same(r3.result.outcome, 'plane-failed', 'a plane-item that answers nothing');
 
-// change: an unexpected abort/cancel after plane-start rolls the item back to Todo and posts the ended marker
+// change: a run that suspends on an agent or an ask is NOT ended. T3 suspends by interrupting the fiber, which runs `Effect.ensuring` finalizers, so cleanup there fires on every suspend (it once put
+// an item back to Todo 247 ms after plane-guard, when explore-and-intent suspended). The cleanup is `onEnd`, which T3 calls only for a real cancel.
 {
-  const pCancel = changePayload(repo, { name: 'pl-cancel', planeItem: 'WORK-94' });
-  const sentBeforeCancel = sends().length;
-  script.reply = (name) => { if (name === 'explore-and-intent') throw new Error('cancelled by test'); return passReply(name); };
-  let threw = false;
-  try {
-    await runAsync('change', pCancel);
-  } catch (e) {
-    threw = String(e).includes('cancelled by test');
-  } finally {
-    script.reply = passReply;
-  }
-  if (!threw) fail('cancel test expected explore-and-intent throw to abort the run');
-  same(planeItemOf('WORK-94').state, 'Todo', 'cancelled run rolls Plane item back to Todo');
-  const cancelNotices = sends().slice(sentBeforeCancel).filter((n) => n.stdin.includes('[change · pl-cancel] ended:'));
+  const claimFile = (p) => path.join(tmpState, 'agent-ops', 'plane-claims', `${p.name}-${p.planeItem.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.json`);
+  const endNotices = (name, from) => sends().slice(from).filter((n) => n.stdin.includes(`[change · ${name}] ended:`));
+  const planeRowsOf = (name) => logRows().filter((x) => x.run === name && x.workflow === 'change' && ['plane-run-end', 'plane-rollback', 'plane-end'].includes(x.stage));
+  const suspendedAt = async (what, extra) => {
+    const p = changePayload(repo, extra);
+    const sentBefore = sends().length;
+    const stepsBefore = stepNames.length;
+    script.suspendAt = (n) => n === what;
+    let out;
+    try {
+      out = await runUntilSuspended('change', p);
+    } finally {
+      script.suspendAt = null;
+    }
+    same(out.suspended, true, `the run suspends at ${what}`);
+    return { p, sentBefore, stepsBefore };
+  };
+  // (a) suspended on an agent: the item stays In Progress, nothing says the run ended, the claim is still on file for onEnd
+  const sa = await suspendedAt('explore-and-intent', { name: 'pl-suspend-agent', planeItem: 'WORK-94' });
+  same(planeItemOf('WORK-94').state, 'In Progress', 'a run suspended on an agent keeps its item In Progress');
+  same(stepNames.slice(sa.stepsBefore).filter((n) => n === 'plane-close' || n === 'notify-run-end'), [], 'a suspend closes no claim and notifies no end');
+  same(endNotices(sa.p.name, sa.sentBefore).length, 0, 'a suspend tells the Coordinator nothing about an end');
+  if (planeTexts('WORK-94').some((t) => /event=ended/.test(t))) fail(`a suspended run posted its ended marker: ${JSON.stringify(planeTexts('WORK-94'))}`);
+  same(planeRowsOf(sa.p.name), [], 'a suspend writes no plane-run-end or rollback row');
+  if (!fs.existsSync(claimFile(sa.p))) fail('the claim file for onEnd was not written by plane-start');
+  // a run that fails `held` on the same name must not wipe the live run's claim file
+  const held2 = await runAsync('change', { ...sa.p, name: sa.p.name });
+  if (!fs.existsSync(claimFile(sa.p))) fail(`a second start that failed held removed the live claim file (outcome ${held2.result.outcome})`);
+
+  // (b) true cancellation: onEnd is called once, outside any run context, and does the whole cleanup
+  const sentBeforeEnd = sends().length;
+  await endOfRun('change', sa.p);
+  same(planeItemOf('WORK-94').state, 'Todo', 'a cancelled run rolls its Plane item back to Todo');
+  if (!planeTexts('WORK-94').some((t) => /event=ended outcome=cancelled/.test(t))) fail(`a cancelled run did not post its ended marker: ${JSON.stringify(planeTexts('WORK-94'))}`);
+  same(planeRowsOf(sa.p.name).map((x) => [x.stage, x.outcome]), [['plane-run-end', 'cancelled'], ['plane-rollback', 'moved']], 'a cancel writes plane-run-end and the rollback row');
+  const cancelNotices = endNotices(sa.p.name, sentBeforeEnd);
   same(cancelNotices.length, 1, 'a cancelled run tells the Coordinator thread exactly once');
   same(cancelNotices[0].args, ['thread', 'send', 'coord-thread', '-'], 'the cancel notice goes to the Coordinator thread');
   if (!cancelNotices[0].stdin.includes('ended: cancelled.')) fail(`the cancel notice does not say cancelled: ${cancelNotices[0].stdin}`);
-  const cancelTexts = planeTexts('WORK-94');
-  if (!cancelTexts.some((t) => /event=ended outcome=cancelled/.test(t))) fail(`cancelled run did not post ended marker: ${JSON.stringify(cancelTexts)}`);
+  if (fs.existsSync(claimFile(sa.p))) fail('the claim file is still there after the cancel closed the claim');
+  if (stepNames.slice(sa.stepsBefore).includes('onEnd')) fail('onEnd must not run a journaled step of its own');
+  // a second onEnd finds no claim: Plane is not touched again (the notice is T3's to send once: it runs onEnd once)
+  const callsBefore2 = planeCalls().length;
+  await endOfRun('change', sa.p);
+  same(planeCalls().length, callsBefore2, 'an onEnd with no claim on file touches Plane no more');
+
+  // (c) the ends T3 reports on its own (completed, stopped, skipped) are not cancels: onEnd does nothing
+  const sc = await suspendedAt('explore-and-intent', { name: 'pl-suspend-noop', planeItem: 'WORK-95' });
+  const sentBeforeNoop = sends().length;
+  for (const outcome of ['completed', 'stopped', 'skipped']) await endOfRun('change', sc.p, outcome);
+  same([planeItemOf('WORK-95').state, endNotices(sc.p.name, sentBeforeNoop).length], ['In Progress', 0], 'onEnd only acts on a cancel');
+  await endOfRun('change', sc.p);
+
+  // (d) suspended on an ask (the shared bar asks the owner to approve the intent): the same, nothing ended
+  const sd = await suspendedAt('approve-intent', { name: 'pl-suspend-ask', planeItem: 'WORK-96', bar: 'shared', ownerIntent: 'Owner Intent: do the thing.' });
+  same(planeItemOf('WORK-96').state, 'In Progress', 'a run suspended on an ask keeps its item In Progress');
+  same(stepNames.slice(sd.stepsBefore).filter((n) => n === 'plane-close' || n === 'notify-run-end'), [], 'a suspend on an ask closes no claim and notifies no end');
+  same(endNotices(sd.p.name, sd.sentBefore).length, 0, 'a suspend on an ask tells the Coordinator nothing about an end');
+  await endOfRun('change', sd.p);
+  same([planeItemOf('WORK-96').state, endNotices(sd.p.name, sd.sentBefore).length], ['Todo', 1], 'a cancel while suspended on an ask rolls back and notifies once');
+
+  // (e) a run that ends on its own closes its claim itself (plane-close) and removes the claim file, so a later onEnd has nothing to close
+  const pe = changePayload(repo, { name: 'pl-ends', planeItem: 'WORK-97' });
+  script.reply = (name) => (name === 'explore-and-intent' ? 'VERDICT: FAIL\nno' : passReply(name));
+  const re = await runAsync('change', pe);
+  script.reply = passReply;
+  dropWorktree(repo, re.result);
+  if (fs.existsSync(claimFile(pe))) fail(`the claim file outlived plane-close (${re.result.outcome})`);
 }
 
 // merge-gate: the stand-in gh reads the PR as open and mergeable; the stand-in records merges and how many plane calls had happened when each ran

@@ -77,6 +77,30 @@ export function sendToThread(run: OwnerRunner, threadId: string, message: string
   })();
 }
 
+/**
+ * The run-end notice, as a plain promise with no T3 step in it: the body of `notifyRunEnd`'s journaled step, and the one a workflow's `onEnd` calls directly (T3 runs `onEnd` as its own reserved step,
+ * outside the run's context, so `T3.step` cannot be called there). Writes the same rows either way (`run-end-notified`, `notify-failed`, `notify-skipped`, with `runOutcome`). Never throws or rejects.
+ */
+export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }): Promise<{ ok: boolean }> {
+  return (async () => {
+    const row = (outcome: string, extra: Record<string, unknown>) => {
+      try {
+        appendWorkflowRow({ workflow, run: ctx.run, stage: "ask-owner", outcome, ...extra });
+      } catch {
+        // a log that cannot be written never changes the notice
+      }
+    };
+    if (!ctx.threadId) {
+      row("notify-skipped", { detail: "no Coordinator thread id", runOutcome: result.outcome });
+      return { ok: false };
+    }
+    const res = await sendToThread(run, ctx.threadId, runEndNoticeText(workflow, ctx.run, result));
+    if (res.ok) row("run-end-notified", { runOutcome: result.outcome, threadId: ctx.threadId, threadIdSource: ctx.threadSource });
+    else row("notify-failed", { detail: res.detail, runOutcome: result.outcome });
+    return { ok: res.ok };
+  })();
+}
+
 function choicesText(choices: unknown): string {
   if (!Array.isArray(choices) || choices.length === 0) return "";
   return choices.map((c: any) => `${c?.value}${c?.description ? ` — ${String(c.description).slice(0, 160)}` : ""}`).join("; ");
@@ -172,14 +196,7 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
       "notify-run-end",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        if (!ctx.threadId) {
-          row(ctx, "notify-skipped", { detail: "no Coordinator thread id", runOutcome: result.outcome });
-          return { ok: false };
-        }
-        const res = yield* Effect.promise(() => sendToThread(runCommand, ctx.threadId, runEndNoticeText(cfg.workflow, ctx.run, result)));
-        if (res.ok) row(ctx, "run-end-notified", { runOutcome: result.outcome, threadId: ctx.threadId, threadIdSource: ctx.threadSource });
-        else row(ctx, "notify-failed", { detail: res.detail, runOutcome: result.outcome });
-        return { ok: res.ok };
+        return yield* Effect.promise(() => sendRunEndNotice(runCommand, cfg.workflow, ctx, result));
       }),
     );
 

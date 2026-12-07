@@ -24,6 +24,8 @@
 // run: no draft fallback for a sign-off), watched with `comment-sync watch --shartifact`, and checked in `comment-sync-final`. The change record holds `closeoutFile`, `closeoutShartifactId` and `intentShartifactId`.
 // The intent review is published as a draft (`shartifact-publish --draft`) and watched; a failed publish keeps the local file and is logged `publish: failed:<reason>` on the `intent-artifact` stage row of workflows.jsonl.
 // Diff reviewers write a deferred finding as `DEFER (PROJ-N): text`; the key must be an open Plane item or the reviewer's pass becomes a fail (`check-review-deferrals`); a Plane that cannot be read ends the run `plane-failed`, never sends the builder to fix code.
+// A run that is cancelled is closed by `onEnd`, never by `Effect.ensuring`: suspending on `agent` or `ask` interrupts the fiber and would run a finalizer on every suspend. `plane-start` writes the claim to
+// agent-ops/plane-claims/<name>-<item>.json and `plane-close` removes it, so `onEnd` (a fresh call with only the payload, no run context, no steps) can roll the item back, post `ended` and tell the Coordinator once.
 // CHANGE_VOUCH_BIN, CHANGE_COMMENT_SYNC_BIN, CHANGE_AGENT_CHECK_BIN, CHANGE_PLANE_ITEM_BIN and CHANGE_SHARTIFACT_BIN override the binaries.
 // CHANGE_SHARTIFACT_TIMEOUT_MS (default 60000) caps one publish.
 import * as fs from "node:fs";
@@ -39,7 +41,7 @@ import type { ChurnRoundInput } from "../../.local/share/agent-harness/agent_che
 import { loadBars, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 import { checkDeferrals, endRun, progress, rollback, startRun } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
-import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, makeAskOwner, readThreadId, sendRunEndNotice, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step, agent } = T3;
@@ -183,6 +185,80 @@ async function commitDiff(dir: string, from: string, to: string): Promise<{ diff
 
 function changeRecordPath(name: string): string {
   return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops", "change-records", `${slugify(name)}.json`);
+}
+
+/** The Plane claim of a run, as `onEnd` needs it: T3 runs `onEnd` in a fresh call with only the payload (a run cancelled while suspended on an `agent` or `ask` has no closure left), so `plane-start` writes the claim here and `plane-close` removes it. */
+interface PlaneClaim {
+  key: string;
+  runId: string;
+  owns: boolean;
+}
+function planeClaimPath(name: string, item: string): string {
+  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops", "plane-claims", `${slugify(name)}-${slugify(item)}.json`);
+}
+function writePlaneClaim(name: string, claim: PlaneClaim): void {
+  try {
+    const file = planeClaimPath(name, claim.key);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(claim), "utf8");
+  } catch (err) {
+    appendStageLog(name, "plane-claim-file", "write-failed", undefined, { item: claim.key, run_id: claim.runId, detail: String(err).slice(0, 120) });
+  }
+}
+function readPlaneClaim(name: string, item: string): PlaneClaim | null {
+  try {
+    const c = JSON.parse(fs.readFileSync(planeClaimPath(name, item), "utf8")) as Partial<PlaneClaim>;
+    return typeof c.key === "string" && typeof c.runId === "string" && typeof c.owns === "boolean" ? { key: c.key, runId: c.runId, owns: c.owns } : null;
+  } catch {
+    return null;
+  }
+}
+function removePlaneClaim(name: string, item: string): void {
+  try {
+    fs.rmSync(planeClaimPath(name, item), { force: true });
+  } catch {
+    // a claim file that cannot be removed is skipped by the next start, which overwrites it
+  }
+}
+
+/**
+ * Closes a Plane claim with no T3 step in it: the `plane-run-end` row, the rollback to Todo when the run did not complete and moved the item, the `ended` marker, then the claim file goes.
+ * `plane-close` calls it inside its journaled step, and `onEnd` calls it directly when a run is cancelled. Warn-and-continue: it never throws and never masks the outcome.
+ */
+async function closePlaneClaim(name: string, claim: PlaneClaim, result: { outcome: string; summary?: string }): Promise<void> {
+  try {
+    appendStageLog(name, "plane-run-end", result.outcome, undefined, { item: claim.key, run_id: claim.runId });
+    const client = planeClient();
+    if (result.outcome !== "completed") {
+      const reason = `${result.outcome}${result.summary ? `: ${result.summary.replace(/\s+/g, " ").trim().slice(0, 160)}` : ""}`;
+      const back = await rollback(client, { key: claim.key, runId: claim.runId, owns: claim.owns, reason });
+      appendStageLog(name, "plane-rollback", back.skipped ? "skipped" : back.ok ? "moved" : "plane-degraded", undefined, { item: claim.key, run_id: claim.runId, detail: back.detail, reason: result.outcome });
+    }
+    const ended = await endRun(client, { key: claim.key, runId: claim.runId, outcome: result.outcome });
+    if (!ended.ok) appendStageLog(name, "plane-end", "plane-degraded", undefined, { item: claim.key, run_id: claim.runId, detail: "the ended marker was not posted" });
+  } catch (err) {
+    appendStageLog(name, "plane-close", "failed", undefined, { item: claim.key, run_id: claim.runId, detail: String(err).slice(0, 120) });
+  } finally {
+    removePlaneClaim(name, claim.key);
+  }
+}
+
+/**
+ * A cancelled run (T3's `onEnd` with outcome "cancelled"). Suspending on `agent` or `ask` interrupts the fiber, so an `Effect.ensuring` here would fire on every suspend; `onEnd` fires only on a real cancel.
+ * T3 runs it as its own reserved "onEnd" step outside the run's context: no `T3.step`, no `agent`, no `ask`. It reads the claim from its file, closes it (skipped when `plane-close` already did), then tells the Coordinator once.
+ * It never throws: T3 retries a failed `onEnd`, which would send the notice twice.
+ */
+async function endCancelled(payload: { name: string; planeItem?: string; notifyThreadId?: string }, reason?: string): Promise<void> {
+  const cancelled: ChangeResult = { name: payload.name, outcome: "cancelled", worktreePath: "", branch: "", summary: `run cancelled before completion${reason ? `: ${reason}` : ""}` };
+  try {
+    const item = payload.planeItem?.trim() ?? "";
+    const claim = item ? readPlaneClaim(payload.name, item) : null;
+    if (claim) await closePlaneClaim(payload.name, claim, cancelled);
+    const thread = readThreadId(payload.notifyThreadId);
+    await sendRunEndNotice(runCommand, "change", { run: payload.name, threadId: thread.threadId, threadSource: thread.source }, cancelled);
+  } catch (err) {
+    appendStageLog(payload.name, "end", "cancel-cleanup-failed", undefined, { detail: String(err).slice(0, 160) });
+  }
 }
 
 /** A pass is exit 0 AND the words of a pass at sign-off: `vouch lower FILE read-only` is exit 0 too ("let out at a lowered level"), and is not a sign-off. */
@@ -367,6 +443,12 @@ workflow(
       branch: Schema.String,
       summary: Schema.String,
     }),
+    // T3 calls this when the run ends (completed, stopped, skipped) and when it is cancelled; only a cancel needs work, because every other end already went through `finish`.
+    onEnd: (payload: { name: string; planeItem?: string; notifyThreadId?: string }, end: { id: string; outcome: string; reason?: string }) =>
+      Effect.gen(function* () {
+        if (end.outcome !== "cancelled") return;
+        yield* Effect.promise(() => endCancelled(payload, end.reason));
+      }),
   },
   Effect.fn(function* (payload: {
     name: string;
@@ -394,8 +476,6 @@ workflow(
     // the item back to Todo when it moved it, and every claimed run posts its `ended` marker and writes the `plane-run-end` row that lets the next start reclaim it. Warn-and-continue: it never masks the outcome.
     let planeClaim: { key: string; runId: string; owns: boolean } | null = null;
     let planeClosed = false;
-    // Set once the end notice has been sent (or attempted), so the cancel cleanup below never sends a second one.
-    let notifiedEnd = false;
     const closePlane = (result: ChangeResult) =>
       Effect.gen(function* () {
         const claim = planeClaim;
@@ -405,15 +485,7 @@ workflow(
           "plane-close",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendStageLog(payload.name, "plane-run-end", result.outcome, undefined, { item: claim.key, run_id: claim.runId });
-            const client = planeClient();
-            if (result.outcome !== "completed") {
-              const reason = `${result.outcome}${result.summary ? `: ${result.summary.replace(/\s+/g, " ").trim().slice(0, 160)}` : ""}`;
-              const back = yield* Effect.promise(() => rollback(client, { key: claim.key, runId: claim.runId, owns: claim.owns, reason }));
-              appendStageLog(payload.name, "plane-rollback", back.skipped ? "skipped" : back.ok ? "moved" : "plane-degraded", undefined, { item: claim.key, run_id: claim.runId, detail: back.detail, reason: result.outcome });
-            }
-            const ended = yield* Effect.promise(() => endRun(client, { key: claim.key, runId: claim.runId, outcome: result.outcome }));
-            if (!ended.ok) appendStageLog(payload.name, "plane-end", "plane-degraded", undefined, { item: claim.key, run_id: claim.runId, detail: "the ended marker was not posted" });
+            yield* Effect.promise(() => closePlaneClaim(payload.name, claim, result));
             return { ok: true };
           }),
         );
@@ -421,7 +493,6 @@ workflow(
     const finish = (result: ChangeResult) =>
       Effect.gen(function* () {
         yield* closePlane(result);
-        notifiedEnd = true;
         yield* notifyRunEnd(owner, result);
         return result;
       });
@@ -683,6 +754,8 @@ workflow(
         if (res.reclaimed) appendStageLog(payload.name, "plane-reclaim", payload.planeReclaim === true ? "forced" : "automatic", undefined, { item: planeItem, run_id: runId, old_run_ids: res.holders });
         // A run that posted its marker and then failed owes a run-end row, so the next start does not find it as a holder that cannot be reclaimed.
         if (res.outcome !== "ok" && res.markerPosted) appendStageLog(payload.name, "plane-run-end", `plane-failed:${res.outcome}`, undefined, { item: planeItem, run_id: runId });
+        // The claim goes to a file for `onEnd`, only once the claim holds: a run that fails `held` must never overwrite the file of the live run that holds the item.
+        if (res.outcome === "ok" && planeItem) writePlaneClaim(payload.name, { key: planeItem, runId, owns: res.owns });
         return { outcome: res.outcome, runId, owns: res.owns, reclaimed: res.reclaimed, detail: res.detail };
       }),
     );
@@ -690,8 +763,8 @@ workflow(
       return yield* endWith("plane-failed", `Plane work item ${planeItem || "(none given)"} cannot be used (${started.outcome}): ${started.detail}. Nothing was built.`);
     }
     planeClaim = { key: planeItem, runId: started.runId, owns: started.owns };
-    return yield* Effect.ensuring(
-      Effect.gen(function* () {
+    // The body is one Effect.gen with no finalizer: suspending on `agent` or `ask` interrupts the fiber, and a finalizer would run on every suspend. A real cancel is handled by `onEnd` (see `endCancelled`).
+    return yield* Effect.gen(function* () {
 
     const exploreMark = yield* markStageStart("mark-explore-start");
     const plan = yield* agent("explore-and-intent", {
@@ -1903,15 +1976,6 @@ workflow(
       reviews.map((r) => `${r.name}: ${r.text.slice(0, 180)}`).join(" | ") +
       (recordFile ? ` | Change record: ${recordFile}` : "");
     return yield* finish({ name: payload.name, outcome: finalOutcome, worktreePath: workDir, branch: wt.branch, summary });
-      }),
-      Effect.gen(function* () {
-        // A cancel or abort that never reached `finish`: close the Plane claim, then tell the Coordinator once. `notifiedEnd` is set by `finish`, so every normal end skips this.
-        if (notifiedEnd) return;
-        const cancelled: ChangeResult = { name: payload.name, outcome: "cancelled", worktreePath: "", branch: "", summary: "run cancelled or aborted before completion" };
-        if (planeClaim && !planeClosed) yield* closePlane(cancelled);
-        notifiedEnd = true;
-        yield* notifyRunEnd(owner, cancelled);
-      }),
-    );
+      });
   }),
 );
