@@ -657,17 +657,30 @@ mise reads `.nvmrc`, `.node-version`, and `mise.toml` files automatically.
 ## Structure
 
 ```
-dot_config/
-  ├── mise/config.toml           # Tool versions & installation
-  ├── nvim/                      # Neovim configuration
-  ├── kitty/                     # Kitty terminal
-  ├── lazygit/                   # Lazygit TUI
-  └── zellij/                    # Zellij multiplexer (see dot_config/zellij/README.md for plugin/fork notes)
-run_once_after_00_install_mise.sh          # Installs mise first in post-apply phase
-run_onchange_after_10_mise_bootstrap.sh.tmpl # Installs tools after mise is available
-private_dot_zshrc.tmpl           # Zsh configuration
-dot_zsh_plugins.txt              # Antidote plugin list
+.chezmoitemplates/   # Shared template fragments (not deployed)
+.github/             # CI workflows (not deployed)
+.texts/              # Helper scripts that run scripts copy into place (not deployed as-is)
+Library/             # macOS files (LaunchAgents, Preferences); deployed on macOS only
+bin/                 # Phone-only scripts (deployed on the termux profile only)
+docs/                # Repo docs (not deployed)
+dot_claude/          # Claude Code config, agents and fleet seat files
+dot_codex/           # Codex config, rules and hooks
+dot_config/          # ~/.config: mise, nvim, kitty, lazygit, zellij, agent-harness and more
+dot_cursor/          # Cursor config
+dot_gemini/          # Gemini config
+dot_local/           # ~/.local: bin scripts and share (agent-harness, instances, tools)
+dot_pi/              # Pi agent config and extensions
+dot_t3/              # T3 Code workflows and settings (~/.t3)
+dot_termux/          # The phone's ~/.termux
+private_dot_ssh/     # ~/.ssh
+scripts/             # CI and repo maintenance scripts (not deployed)
+termux/              # Termux setup docs and helpers (not deployed)
+tests/               # Test suites (not deployed)
+windows/             # Windows install script and files for the G14 (not deployed)
+utils.sh             # Shell helpers (is_wsl and others) sourced by the zsh config; not deployed on termux
 ```
+
+Top-level `dot_*` and `private_dot_*` files and folders land in the home folder as dotfiles; `private_dot_zshrc.tmpl` is the zsh config and `dot_zsh_plugins.txt` the Antidote plugin list. The `run_*` scripts are chezmoi's install and apply hooks: `run_once_after_00_install_mise.sh` installs mise first, and `run_onchange_after_10_mise_bootstrap.sh.tmpl` installs the tools once mise is there. Tool versions are in `dot_config/mise/config.toml`; for the Zellij plugin and fork notes see `dot_config/zellij/README.md`.
 
 ## Platform Support
 
