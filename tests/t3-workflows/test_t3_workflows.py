@@ -61,6 +61,7 @@ LINK_RENEW = {"link-renew-daily": {"kind": "daily", "t": "05:15"}}
 EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *LINK_RENEW, "watchdog-hourly")
 EXPECTED_SYSTEMD_TIMERS = ("qmd-refresh", "plane-sync")   # approved schedules that are systemd user timers, not T3 workflows (no model runs)
 EXPECTED_K8S_CRONJOBS = ("seedbox-sweeper", "syncthing-watch")   # approved schedules that are CronJobs in the homelab cluster (cartwmic-homelab-v2 k8s/seedbox-watch; no model runs)
+EXPECTED_T3_TASKS = ("t3-task-f18e801b-d996-479e-8e1a-2f562e43135e", "t3-task-98d593db-9b83-48a4-b639-9b2b1d2ba989")   # approved one-off reminder tasks on omarchy's T3 (kind t3-task; no code runs)
 REMOVED_STEWARDS = ("steward-email", "steward-backups", "steward-security", "steward-dotfiles-hygiene", "steward-alert", "steward-budget", "steward-homelab")
 SEAT_NAMES = ("coordinator", "lead", "planner", "builder", "builder_small", "scout")
 
@@ -1086,7 +1087,7 @@ runScenario(async () => {
 const approvalsRaw = fs.readFileSync(approvalsPath, 'utf8');
 const scheduled = JSON.parse(process.argv[6]);
 // where each approved schedule runs: the stewards and the link renewal on the pod, the watchdog on both machines, the systemd timers (no systemd in the pod) on omarchy, the two CronJobs in the homelab cluster
-const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : ['qmd-refresh', 'plane-sync'].includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch'].includes(n) ? ['homelab-cluster'] : ['agent-host']);
+const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : ['qmd-refresh', 'plane-sync'].includes(n) || n.startsWith('t3-task-') ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch'].includes(n) ? ['homelab-cluster'] : ['agent-host']);
 for (const name of scheduled) {
   const host = hostsOf(name)[0];
   if (!stewardsMod.isScheduleEnabledInText(approvalsRaw, name, host)) fail(`isScheduleEnabledInText returned false for enabled entry: ${name}`);
@@ -4630,7 +4631,7 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_workflows_satisfy_t3_runtime_contract_and_js_schedule_parser(self):
         for name in EXPECTED_FILES:
             self.assertTrue((WF_DIR / name).is_file(), f"missing workflow file: {name}")
-        data = run_harness("contract", CONTRACT, extra=(json.dumps((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS)), json.dumps(REMOVED_STEWARDS)))
+        data = run_harness("contract", CONTRACT, extra=(json.dumps((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS)), json.dumps(REMOVED_STEWARDS)))
         for name in (*EXPECTED_SCHEDULED, "merge-gate", "change", "vouch"):
             self.assertIn(name, data["workflows"])
         for name in REMOVED_STEWARDS:
@@ -4805,7 +4806,7 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_approvals_list_exactly_the_stewards_and_the_watchdog_all_enabled(self):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
-        self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS)))
+        self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS)))
         self.assertEqual(text.count("    enabled: true\n"), len(names))
         self.assertIsNone(re.search(r"^\s+enabled: false", text, re.M))
         self.assertEqual(text.count("    kind: t3-workflow\n"), len(EXPECTED_SCHEDULED))
@@ -4814,6 +4815,13 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertEqual(text.count("    kind: k8s-cronjob\n"), len(EXPECTED_K8S_CRONJOBS))
         for name in EXPECTED_K8S_CRONJOBS:
             self.assertRegex(text, r"  %s:\n    kind: k8s-cronjob\n" % name)
+        self.assertEqual(text.count("    kind: t3-task\n"), len(EXPECTED_T3_TASKS))
+        for name in EXPECTED_T3_TASKS:
+            entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
+            self.assertIn("    kind: t3-task\n", entry, name)
+            self.assertIn('    task_id: "scheduled-task:%s"\n' % name[len("t3-task-"):], entry, name)
+            self.assertIn("    hosts: [omarchy]\n", entry, name)
+            self.assertIn('    approved_by: "michael (approved via Main, 2026-12-06)"\n    approved_at: "2026-12-06"\n', entry, name)
         self.assertRegex(text, r"  qmd-refresh:\n    kind: systemd-timer\n")
         self.assertRegex(text, r"  plane-sync:\n    kind: systemd-user-timer\n")
         # four original schedules (x-list, retro, board-grooming, the watchdog) were approved on 2026-12-02 and token-efficiency a day later;

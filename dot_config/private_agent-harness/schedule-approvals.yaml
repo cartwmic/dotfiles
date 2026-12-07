@@ -7,6 +7,7 @@
 # The rows with approved_at 2026-12-04 and "Phase 4 Intent" are the sub-schedules of the legacy x-list, token-efficiency, retro and board leads, ported to the pod under the Phase 4 Intent
 # (shartifacts ca78dc4c37b773e42e416476) Michael approved, with link-renew-daily, which replaces the coordinator's lead-renew.
 # The qmd-refresh timer's ExecCondition (qmd_refresh_check.py enabled) reads its `enabled:` and `hosts:` here: `enabled: false` skips every run at once, no apply.
+# Kind `t3-task` is a one-off reminder task on a machine's own T3 (not a workflow, no code runs); its `task_id` field holds the exact T3 id, which has a colon and so cannot be the row key.
 # `plane-sync` is a systemd user timer, not a T3 workflow: no model runs (docs/plane-sync.md). Its `plane-sync all --scheduled` reads this row on every start.
 version: 1
 schedules:
@@ -138,3 +139,21 @@ schedules:
     approved_by: "michael (Syncthing plan, cartwmic-homelab-v2 issue #881)"
     approved_at: "2026-12-06"
     notes: "Read-only watch CronJob in namespace seedbox-watch (cartwmic-homelab-v2 k8s/seedbox-watch): Syncthing link down over 1h, folder errors and missing .stfolder on both sides, completed downloads unimported over 7 days; posts to Alertmanager. Changes nothing. No model call."
+  t3-task-f18e801b-d996-479e-8e1a-2f562e43135e:
+    kind: t3-task
+    task_id: "scheduled-task:f18e801b-d996-479e-8e1a-2f562e43135e"
+    schedule: "once 2026-12-09T17:00Z"
+    enabled: true
+    hosts: [omarchy]
+    approved_by: "michael (approved via Main, 2026-12-06)"
+    approved_at: "2026-12-06"
+    notes: "One-off reminder for Michael on omarchy's T3 (Reassess shartifacts vs Plane Pages (1-week check-in)); it runs no code. Approval: \"Michael approved via Main, 2026-12-06\"."
+  t3-task-98d593db-9b83-48a4-b639-9b2b1d2ba989:
+    kind: t3-task
+    task_id: "scheduled-task:98d593db-9b83-48a4-b639-9b2b1d2ba989"
+    schedule: "once 2026-12-20T17:00Z"
+    enabled: true
+    hosts: [omarchy]
+    approved_by: "michael (approved via Main, 2026-12-06)"
+    approved_at: "2026-12-06"
+    notes: "One-off reminder for Michael on omarchy's T3 (Seedbox sweeper: 2-week dry-run review); it runs no code. Approval: \"Michael approved via Main, 2026-12-06\"."
