@@ -84,14 +84,17 @@ const crypto = require('node:crypto');
 const [wfPath, scenarioJson, tsLoaderPath] = process.argv.slice(1);
 const { loadTs } = require(tsLoaderPath);
 const sc = JSON.parse(scenarioJson);
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vouch-wf-'));
-process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch {} });
+const root = sc.sharedRoot || fs.mkdtempSync(path.join(os.tmpdir(), 'vouch-wf-'));
+if (!sc.sharedRoot) process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch {} });
+fs.mkdirSync(root, { recursive: true });
+if (sc.clock) { const realNow = Date.now.bind(Date); globalThis.__off = 0; Date.now = () => realNow() + globalThis.__off; }
 process.env.XDG_STATE_HOME = path.join(root, 'state'); process.env.HOME = path.join(root, 'home');
 process.env.VOUCH_LOG = path.join(root, 'state', 'vouch.jsonl'); process.env.VOUCH_BIN = sc.vouchBin;
 process.env.SEAT_MODELS_PATH = sc.seatModels;
 fs.mkdirSync(process.env.HOME, { recursive: true });
 // `t3 thread send <id> -` as the run-end notice calls it: a recorder (ASK_OWNER_T3_BIN), so no run ever messages a real thread. It appends { args, stdin } to t3-sends.jsonl and exits 0 (or 1 when sc.sendFails).
 const t3SendLog = path.join(root, 't3-sends.jsonl');
+const sendsBefore = fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).length : 0;
 fs.mkdirSync(path.join(root, 't3-bin'), { recursive: true });
 fs.writeFileSync(path.join(root, 't3-bin', 't3'), `#!${process.execPath}
 const fs = require('fs'); let inp = '';
@@ -157,7 +160,13 @@ function behave(name, opts) {
       if (what === 'MISSING') continue;
       const hash = what === 'WRONG-SHA' ? '0'.repeat(64) : sha(file);
       const who = what === 'WRITER-NAME' ? sc.payload.writer : reader;
-      if (sc.writeReports || sc.driftReport) { const rm = new RegExp(`Report: (\\S+${check}-r${round}\\.md)`).exec(brief); if (rm) fs.writeFileSync(rm[1], `Repairs\n1. fix it\n${sc.driftReport ? '\n## Drift (not repairs)\n- moved later\n' : ''}`); }
+      // a FAIL check lists one untagged repair; a PASS check lists none (the severity gate fails a PASS that lists an untagged item)
+      if (sc.writeReports || sc.driftReport || (sc.reports && sc.reports[`${round}:${check}`] !== undefined)) {
+        const rm = new RegExp(`Report: (\\S+${check}-r${round}\\.md)`).exec(brief);
+        const custom = sc.reports && sc.reports[`${round}:${check}`];
+        if (rm && custom !== undefined) fs.writeFileSync(rm[1], custom);
+        else if (rm) fs.writeFileSync(rm[1], `${what === 'PASS' ? 'Repairs: none\n' : 'Repairs\n1. fix it\n'}${sc.driftReport ? '\n## Drift (not repairs)\n- moved later\n' : ''}`);
+      }
       fs.writeFileSync(out, `check: ${check}\nfile-sha256: ${hash}\nreader: ${who}\nverdict: ${what === 'FAIL' ? 'FAIL' : 'PASS'}\n\nreason\n`);
     }
   } else if (name.startsWith('repair-')) {
@@ -188,6 +197,8 @@ const T3 = {
       for (const e of opts.model.options) if (!(e && typeof e.id === 'string' && e.id && (typeof e.value === 'boolean' || (typeof e.value === 'string' && e.value)))) throw new Error(`agent(${name}) bad option ${JSON.stringify(e)}`);
     }
     agentCalls.push({ name, opts });
+    if (sc.throwAt === name) return mkYieldable(() => { throw new Error('agent step threw: ' + name); });
+    if (sc.clock) globalThis.__off += (sc.clock.agentMs || 0);
     return mkYieldable(() => { behave(name, opts); return { value: 'VERDICT: PASS', thread: { id: 't-' + name } }; });
   },
 };
@@ -257,14 +268,14 @@ if (sc.projectChecks) {
 }
 
 const dir = path.join(root, 'work'); fs.mkdirSync(dir, { recursive: true });
-const file = path.join(dir, 'report.md'); fs.writeFileSync(file, sc.fileLines ? Array.from({ length: sc.fileLines }, (_, i) => `line ${i}\n`).join('') : 'the report\n');
+const file = path.join(dir, 'report.md'); if (!(sc.sharedRoot && fs.existsSync(file))) fs.writeFileSync(file, sc.fileLines ? Array.from({ length: sc.fileLines }, (_, i) => `line ${i}\n`).join('') : 'the report\n');
 for (const [rel, body] of Object.entries(sc.ctxFiles || {})) { const f = path.join(root, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, typeof body === 'string' ? body : 'x'.repeat(body.repeat)); }
 const vouchCmd = (...a) => cp.spawnSync(sc.vouchBin, a, { encoding: 'utf8' });
 // bytes already on record at a lighter level, as a caller who vouched an earlier answer would leave them
 if (sc.seed === 'answer') vouchCmd('add', file, '--by', 'seed', '--level', 'answer');
 if (sc.seed === 'lowered') { vouchCmd('add', file, '--by', 'seed', '--level', 'sign-off'); vouchCmd('lower', file, 'read-only', '--by', 'seed', '--reason', 'seeded'); }
 if (sc.seedStaleVerdicts) {
-  const staleDir = path.join(dir, 'vouch-out', 'r1');
+  const staleDir = path.join(sc.seedStaleDir ? sc.seedStaleDir.split('{ROOT}').join(root) : path.join(dir, 'vouch-out'), 'r1');
   fs.mkdirSync(path.join(staleDir, 'checks'), { recursive: true });
   for (const c of ['recall', 'precision', 'facts']) {
     fs.writeFileSync(path.join(staleDir, `VERDICT-${c}-report.md.md`), `check: ${c}\nfile-sha256: ${sha(file)}\nreader: stale-prior-reader-${c}\nverdict: PASS\n\nstale\n`);
@@ -273,22 +284,43 @@ if (sc.seedStaleVerdicts) {
 }
 const payload = { name: sc.name, file, project: '/p', bar: 'shared', verdictScript: sc.verdictScript, ...sc.payload };
 if (payload.contextPaths) payload.contextPaths = payload.contextPaths.split('{ROOT}').join(root);
-const result = await run(wf.body(payload));
-const sends = fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
-const rows = fs.readFileSync(path.join(root, 'state', 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+if (payload.outDir) payload.outDir = payload.outDir.split('{ROOT}').join(root);
+const stateAgentOps = path.join(root, 'state', 'agent-ops');
+const lockFor = (f) => path.join(stateAgentOps, 'vouch-locks', crypto.createHash('sha256').update(fs.realpathSync(f)).digest('hex').slice(0, 16) + '.json');
+const nowMs = () => Date.now();
+const writeLock = (holder, ageMs, outDir) => { const lp = lockFor(file); fs.mkdirSync(path.dirname(lp), { recursive: true }); fs.writeFileSync(lp, JSON.stringify({ holder, run: holder, file: fs.realpathSync(file), outDir: outDir || '', started: nowMs() - ageMs, heartbeat: nowMs() - ageMs })); };
+globalThis.__writeLock = writeLock; globalThis.__lockFor = () => lockFor(file);
+if (sc.seedLock) writeLock(sc.seedLock.holder, sc.seedLock.ageMs || 0, sc.seedLock.outDir);
+if (sc.seedFolderLock) { fs.mkdirSync(sc.seedFolderLock.dir.split('{ROOT}').join(root), { recursive: true }); fs.writeFileSync(path.join(sc.seedFolderLock.dir.split('{ROOT}').join(root), '.vouch-run.lock'), JSON.stringify({ holder: sc.seedFolderLock.holder, run: sc.seedFolderLock.holder, file: '/other', outDir: sc.seedFolderLock.dir, started: nowMs(), heartbeat: nowMs() })); }
+if (sc.onEndOnly) {
+  let threw = null; try { await run(wf.opts.onEnd(payload, { id: sc.onEndOnly.id, outcome: sc.onEndOnly.outcome })); } catch (e) { threw = String(e && e.message); }
+  const lp = lockFor(file);
+  console.log(JSON.stringify({ threw, lockExists: fs.existsSync(lp), lock: fs.existsSync(lp) ? JSON.parse(fs.readFileSync(lp, 'utf8')) : null }));
+  process.exit(0);
+}
+let result = null; let threw = null;
+try { result = await run(sc.runId ? wf.body(payload, { id: sc.runId }) : wf.body(payload)); } catch (e) { threw = String(e && e.message); }
+const sends = (fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []).slice(sendsBefore);
+const rows = fs.readFileSync(path.join(root, 'state', 'agent-ops', 'workflows.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((r) => !sc.sharedRoot || r.run === sc.name);
+const lineagePath = path.join(stateAgentOps, 'vouch-lineage.jsonl');
+const lineage = fs.existsSync(lineagePath) ? fs.readFileSync(lineagePath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+const lockPath = lockFor(file);
+const lockNow = fs.existsSync(lockPath) ? JSON.parse(fs.readFileSync(lockPath, 'utf8')) : null;
+const folders = fs.readdirSync(dir).filter((n) => n.startsWith('vouch-out'));
 const recPath = path.join(dir, '.vouch', 'records.jsonl');
 const records = fs.existsSync(recPath) ? fs.readFileSync(recPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
 const verify = require('node:child_process').spawnSync(sc.vouchBin, ['verify', file], { encoding: 'utf8' });
-const ctxDir = path.join(dir, 'vouch-out', 'context');
+const ctxDir = path.join(dir, (result && result.outDir ? path.basename(result.outDir) : 'vouch-out'), 'context');
 const context = fs.existsSync(ctxDir) ? Object.fromEntries(fs.readdirSync(ctxDir).map((n) => [n, fs.readFileSync(path.join(ctxDir, n), 'utf8').split(root).join('<ROOT>')])) : {};
-console.log(JSON.stringify({ payloadSchema: wf.opts.payload, diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, sends, finalVerify: verify.status, finalSha: sha(file) }));
+console.log(JSON.stringify({ threw, lineage, lockNow, folders, workDir: dir, onEndWired: typeof wf.opts.onEnd, payloadSchema: wf.opts.payload, diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, sends, finalVerify: verify.status, finalSha: sha(file) }));
 """
 
 
-def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False, seat_models=None, **more):
+def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False, seat_models=None, default_folder=False, **more):
+    """Most scenarios pass an explicit outDir ({ROOT}/work/vouch-out) so their assertions name one folder; `default_folder=True` leaves outDir out (the new per-launch folder)."""
     return {
         **{('lowerDuringRead' if k == 'lower_during_read' else k): v for k, v in more.items()},
-        "name": name, "payload": {"writer": "writer-w", **(payload or {})}, "verdicts": verdicts or {}, "repairLines": repair_lines or {},
+        "name": name, "payload": {"writer": "writer-w", **({} if default_folder else {"outDir": "{ROOT}/work/vouch-out"}), **(payload or {})}, "verdicts": verdicts or {}, "repairLines": repair_lines or {},
         "noAll": no_all, "vouchBin": str(VOUCH), "verdictScript": str(VERDICT), "seatModels": seat_models or str(MODELS),
     }
 
