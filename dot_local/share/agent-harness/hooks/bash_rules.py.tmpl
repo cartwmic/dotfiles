@@ -1357,7 +1357,7 @@ def _shartifacts_posted_files(cmd, gh):
             if input_file is not None:
                 files.append(input_file)
             files += [v.partition("=")[2][1:] for n, v, _ in gh.argv.flags
-                      if n in ("field", "raw-field") and v is not None and v.partition("=")[2].startswith("@")]
+                      if n == "field" and v is not None and v.partition("=")[2].startswith("@")]  # only -F/--field reads a file; -f/--raw-field posts the literal text
     else:
         body_file = normalise([(_base(cmd.words[0]), "")], cmd.words[1:]).value("body-file")
         if body_file is not None:
