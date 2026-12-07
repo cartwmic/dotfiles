@@ -151,6 +151,8 @@ class WatchdogCandidates:
     stalled_threads: int = 0
     orphan_subagents: int = 0
     steward_faults: int = 0
+    # Added with the workflow churn check (a vouch target that keeps ending without converging). Optional in the input: absent means 0.
+    churn_alerts: int = 0
 
 
 @dataclass(frozen=True)
@@ -170,7 +172,7 @@ def parse_candidates(obj: object) -> WatchdogCandidates:
         if not isinstance(val, int) or isinstance(val, bool) or val < 0:
             raise ValueError(f"triage: {key} must be a non-negative integer")
         counts[key] = val
-    for key in ("planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes", "stalledThreads", "orphanSubagents", "stewardFaults"):
+    for key in ("planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes", "stalledThreads", "orphanSubagents", "stewardFaults", "churnAlerts"):
         val = obj.get(key, 0)
         if not isinstance(val, int) or isinstance(val, bool) or val < 0:
             raise ValueError(f"triage: {key} must be a non-negative integer")
@@ -191,6 +193,7 @@ def parse_candidates(obj: object) -> WatchdogCandidates:
         stalled_threads=counts["stalledThreads"],
         orphan_subagents=counts["orphanSubagents"],
         steward_faults=counts["stewardFaults"],
+        churn_alerts=counts["churnAlerts"],
     )
 
 
@@ -210,6 +213,7 @@ def summarize_candidates(c: WatchdogCandidates) -> str:
             (c.stalled_threads, "stalled T3 threads (or unreadable T3 state)"),
             (c.orphan_subagents, "orphaned subagents"),
             (c.steward_faults, "Kubernetes steward faults"),
+            (c.churn_alerts, "churning workflow targets"),
         )
         if n
     ]

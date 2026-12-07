@@ -554,13 +554,28 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertIn("orphaned subagents: 1", sent)
         self.assertIn("Kubernetes steward faults: 3", sent)
 
+    def test_triage_reads_churning_workflow_target_candidates_and_names_them(self):
+        # A scan that found only churning vouch targets must not read as "no signals in the latest watchdog scan".
+        extra = {"agentCheckErrors": 0, "churnAlerts": 2}
+        _StubHandler.requests_seen = []
+        res = self._triage(["churn: vouch dotfiles-gardening-report (report.md): 3 max-rounds ends (3 followed by a relaunch), 17 not-passed rounds, churning for 4.8 h"], extra)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        summary = json.loads(res.stdout)["summary"]
+        self.assertIn("2 churning workflow targets", summary)
+        self.assertNotIn("no signals", summary)
+        sent = _StubHandler.requests_seen[0]["state"]["text"]
+        self.assertIn("churning workflow targets: 2", sent)
+        self.assertIn("dotfiles-gardening-report (report.md)", sent)
+
     def test_triage_still_takes_an_older_watchdogs_input_without_the_new_counts(self):
         res = self._triage(["x"], {"agentCheckErrors": 5})
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(json.loads(res.stdout)["summary"].split(" in the latest watchdog scan")[0], "5 agent-check errors")
+        summary = json.loads(res.stdout)["summary"]
+        self.assertEqual(summary.split(" in the latest watchdog scan")[0], "5 agent-check errors")
+        self.assertNotIn("churning", summary)
 
     def test_triage_refuses_a_bad_new_count(self):
-        for key in ("planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes"):
+        for key in ("planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes", "churnAlerts"):
             for bad in (-1, True, "2"):
                 res = self._triage([], {key: bad})
                 self.assertEqual(res.returncode, 2, (key, bad))
