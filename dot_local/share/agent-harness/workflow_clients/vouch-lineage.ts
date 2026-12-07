@@ -11,7 +11,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 
-export const LOCK_TTL_MS = 45 * 60_000;
+const LOCK_TTL_MS = 45 * 60_000;
+export function lockTtlMs(): number {
+  return LOCK_TTL_MS;
+}
 export type LineageRow = Record<string, any>;
 export type LockInfo = { holder: string; run: string; file: string; outDir: string; started: number; heartbeat: number };
 
