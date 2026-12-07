@@ -42,21 +42,29 @@ export function isGateCheck(c: unknown): boolean {
   return String(x.context ?? x.name ?? "").startsWith("merge-gate/");
 }
 
+/** Advisory checks reported for visibility that must never block merges (neither in branch protection nor in the merge gate). */
+const ADVISORY_CHECKS = new Set(["ci-time-budget"]);
+
+export function isAdvisoryCheck(c: unknown): boolean {
+  const x = (c ?? {}) as Record<string, unknown>;
+  return ADVISORY_CHECKS.has(String(x.context ?? x.name ?? ""));
+}
+
 function isPending(c: Record<string, unknown>): boolean {
   if ("state" in c && c.state !== undefined) return ["PENDING", "EXPECTED"].includes(String(c.state).toUpperCase());
   return String(c.status ?? "").toUpperCase() !== "COMPLETED";
 }
 
-/** True when any check other than the gate's own is still running. */
+/** True when any non-advisory check other than the gate's own is still running. */
 export function checksPending(rollup: unknown): boolean {
   if (!Array.isArray(rollup)) return false;
-  return rollup.filter((c) => !isGateCheck(c)).some((c: Record<string, unknown>) => !c || typeof c !== "object" || isPending(c));
+  return rollup.filter((c) => !isGateCheck(c) && !isAdvisoryCheck(c)).some((c: Record<string, unknown>) => !c || typeof c !== "object" || isPending(c));
 }
 
-/** Fails closed: an unreadable rollup, or one with no check but the gate's own, is not clean. A repo with no CI cannot pass the gate by having nothing to run. */
+/** Fails closed: an unreadable rollup, or one with no check but the gate's own or advisory checks, is not clean. A repo with no CI cannot pass the gate by having nothing to run. */
 export function checksAreClean(rollup: unknown): { ok: boolean; detail: string } {
   if (!Array.isArray(rollup)) return { ok: false, detail: "check list unreadable" };
-  const others = rollup.filter((c) => !isGateCheck(c));
+  const others = rollup.filter((c) => !isGateCheck(c) && !isAdvisoryCheck(c));
   if (others.length === 0) return { ok: false, detail: "no-checks" };
   const bad = others.filter((c: Record<string, unknown>) => {
     if (!c || typeof c !== "object") return true;

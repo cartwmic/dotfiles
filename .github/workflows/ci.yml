@@ -126,10 +126,12 @@ jobs:
           STARTED: ${{ steps.fast_timer_start.outputs.started }}
         run: |
           set -euo pipefail
-          now=$(date +%s)
-          elapsed=$((now - STARTED))
-          echo "elapsed_s=$elapsed" >> "$GITHUB_OUTPUT"
-          echo "fast build-and-test elapsed: ${elapsed}s"
+          if [ -n "${STARTED:-}" ]; then
+            now=$(date +%s)
+            elapsed=$((now - STARTED))
+            echo "elapsed_s=$elapsed" >> "$GITHUB_OUTPUT"
+            echo "fast build-and-test elapsed: ${elapsed}s"
+          fi
 
   # Non-blocking 2-minute CI time budget check for pull requests: fails (goes red) when `fast` exceeds 120 s so regressions are visible
   # without blocking merges (not a required branch-protection check; required checks remain `fast` and `merge-gate/passed`).
