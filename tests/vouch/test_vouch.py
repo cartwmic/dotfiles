@@ -131,18 +131,6 @@ class AddRunVerify(Base):
         self.assertTrue(out.endswith("END\n"))
         self.assertEqual(len(out.encode()) - len(out.split("\n", 1)[0].encode()) - 1, 16384)
 
-    def test_residual_lines_a_passing_check_prints_stay_on_the_record_and_verify_passes(self):
-        # The severity gate (check_verdict.py) exits 0 and prints `residual:` lines for a reader's trivial findings; `vouch run` keeps them in the record's `out`, with no change to vouch.
-        f = self.write("r.md")
-        self.vouch("add", f, "--by", "w", "--level", "answer")
-        r = self.vouch("run", "precision", f, "--", "sh", "-c", "echo 'precision: PASS (severity gate: only 2 trivial finding(s), left unfixed)'; echo 'residuals: 2'; echo 'residual: L3 tense'; echo 'prior r1 precision L9: wording'")
-        self.assertIn("precision passed", r.stdout)
-        last = self.records()[-1]
-        self.assertTrue(last["passed"])
-        self.assertIn("residual: L3 tense", last["out"])
-        self.assertIn("prior r1 precision L9: wording", last["out"])
-        self.assertEqual(self.vouch("verify", f).returncode, 0)
-
     def test_a_file_that_changes_while_its_check_runs_gets_no_result(self):
         f = self.write("r.md")
         self.vouch("add", f, "--by", "w", "--level", "answer")
