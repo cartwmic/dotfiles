@@ -26,8 +26,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getModels } from "@mariozechner/pi-ai";
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { getModels } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const AGENT_DIR = path.join(os.homedir(), ".pi", "agent");
 const MODELS_JSON = path.join(AGENT_DIR, "models.json");

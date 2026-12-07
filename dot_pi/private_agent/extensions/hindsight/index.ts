@@ -25,7 +25,7 @@
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { type MemoryItemInput, recall, retain } from "./client.ts";
 import { type HindsightConfig, loadConfig, loadEnabled, saveEnabled } from "./config.ts";
 import {
