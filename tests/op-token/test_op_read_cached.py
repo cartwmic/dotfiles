@@ -17,6 +17,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+# The shell the script runs under; the default is the machine's `sh`. OP_READ_CACHED_SH names another (dash, or bash linked as `sh`).
+SH = os.environ.get("OP_READ_CACHED_SH", "sh")
 SCRIPT = ROOT / "dot_local/user_scripts/executable_op_read_cached.sh"
 REF = "op://developer/item/password"
 TOKEN = "ops_fake-token-for-tests-only"  # a stand-in service-account token; never a real one
@@ -65,7 +67,7 @@ class OpReadCached(unittest.TestCase):
         if token_env is not None:
             env["OP_SERVICE_ACCOUNT_TOKEN"] = token_env
         env.update(extra_env or {})
-        return subprocess.run(["sh", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=60)
+        return subprocess.run([SH, str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=60)
 
     def cache_entry(self):
         """The one cached value file, wherever the layout puts it."""
@@ -292,7 +294,7 @@ class OpReadCached(unittest.TestCase):
 
     def test_a_hung_op_with_nothing_cached_is_75_and_still_logged_as_a_timeout(self):
         self.slow_tool("op")
-        done = subprocess.run(["sh", str(SCRIPT), REF], env={"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "OP_READ_CACHE_DIR": str(self.tmp / "cache"),
+        done = subprocess.run([SH, str(SCRIPT), REF], env={"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "OP_READ_CACHE_DIR": str(self.tmp / "cache"),
                               "XDG_STATE_HOME": str(self.tmp / "state"), "FAKE_CALLS": str(self.calls), "OP_SERVICE_ACCOUNT_TOKEN": TOKEN, "OP_READ_TIMEOUT_SECONDS": "1"},
                               capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, 75, done.stderr)
@@ -303,7 +305,7 @@ class OpReadCached(unittest.TestCase):
         """The watchdog's kill (137) is judged before stderr: an op that printed a missing-field line and then hung is still unavailable."""
         (self.bin / "op").write_text("#!/bin/sh\necho \"item 'a/b' does not have a field 'c'\" >&2\nexec sleep 30\n")
         (self.bin / "op").chmod(0o755)
-        done = subprocess.run(["sh", str(SCRIPT), REF], env={"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "OP_READ_CACHE_DIR": str(self.tmp / "cache"),
+        done = subprocess.run([SH, str(SCRIPT), REF], env={"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "OP_READ_CACHE_DIR": str(self.tmp / "cache"),
                               "XDG_STATE_HOME": str(self.tmp / "state"), "OP_SERVICE_ACCOUNT_TOKEN": TOKEN, "OP_READ_TIMEOUT_SECONDS": "1"},
                               capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, 75, done.stderr)
@@ -325,7 +327,7 @@ class OpReadCached(unittest.TestCase):
                "OP_SERVICE_ACCOUNT_TOKEN": TOKEN}
         if shutil.which("op", path="/usr/bin:/bin"):
             self.skipTest("a real op is in /usr/bin")
-        done = subprocess.run(["sh", str(SCRIPT), REF], env=env, capture_output=True, text=True, timeout=30)
+        done = subprocess.run([SH, str(SCRIPT), REF], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, 75, done.stderr)
         self.assertIn("1Password CLI (op) not found on PATH", done.stderr)
 
@@ -376,7 +378,7 @@ class OpReadCached(unittest.TestCase):
         env = {"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "OP_READ_CACHE_DIR": str(self.tmp / "cache"),
                "XDG_STATE_HOME": str(self.tmp / "state"), "FAKE_CALLS": str(self.calls), "OP_SERVICE_ACCOUNT_TOKEN": TOKEN,
                "OP_READ_TIMEOUT_SECONDS": "300"}
-        proc = subprocess.Popen(["sh", str(SCRIPT), REF], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        proc = subprocess.Popen([SH, str(SCRIPT), REF], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         self.addCleanup(lambda: (proc.poll() is None and proc.kill(), self.end_session(proc)))
         pid_file = Path(str(self.calls) + ".pid")
         deadline = time.monotonic() + 60
@@ -397,7 +399,7 @@ class OpReadCached(unittest.TestCase):
         (self.bin / "find").write_text('#!/bin/sh\n: > "$FAKE_CALLS.find"\nsleep %s\nexec /usr/bin/find "$@"\n' % seconds)
         (self.bin / "find").chmod(0o755)
 
-    @unittest.skipUnless(subprocess.run(["sh", "-c", 'echo "${SECONDS:-none}"'], capture_output=True, text=True).stdout.strip() != "none",
+    @unittest.skipUnless(subprocess.run([SH, "-c", 'echo "${SECONDS:-none}"'], capture_output=True, text=True).stdout.strip() != "none",
                          "this sh has no $SECONDS (dash): slow hits are not timed there, by design")
     def test_a_hit_that_takes_seconds_is_recorded_as_slow(self):
         self.assertEqual(self.run_script(REF, token_env=TOKEN).returncode, 0)  # a miss: caches the value
@@ -416,7 +418,7 @@ class OpReadCached(unittest.TestCase):
         self.stalled_find(2)
         env = {"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "OP_READ_CACHE_DIR": str(self.tmp / "cache"),
                "XDG_STATE_HOME": str(self.tmp / "state"), "FAKE_CALLS": str(self.calls)}
-        proc = subprocess.Popen(["sh", str(SCRIPT), REF], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.Popen([SH, str(SCRIPT), REF], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         marker = Path(str(self.calls) + ".find")
         deadline = time.monotonic() + 10
         while not marker.exists() and time.monotonic() < deadline:
@@ -460,7 +462,7 @@ class CallerKillInEveryGap(unittest.TestCase):
         env = {"PATH": "%s:/usr/bin:/bin" % bindir, "HOME": str(tmp / "home"), "OP_READ_CACHE_DIR": str(tmp / "cache"),
                "XDG_STATE_HOME": str(tmp / "state"), "FAKE_CALLS": str(calls), "OP_SERVICE_ACCOUNT_TOKEN": TOKEN,
                "KILL_GAP_IN": str(gate_in), "KILL_GAP_GO": str(gate_go), "OP_READ_TIMEOUT_SECONDS": "300"}
-        proc = subprocess.Popen(["sh", str(copy), REF], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        proc = subprocess.Popen([SH, str(copy), REF], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         def end():
             try:
                 os.killpg(proc.pid, signal.SIGKILL)   # the script and anything it left holding the pipe
@@ -537,7 +539,7 @@ class WatchdogChildNotYetRunning(unittest.TestCase):
                "OP_READ_TIMEOUT_SECONDS": "300", "LD_PRELOAD": str(self.lib), "FORK_STALL_ARM": str(tmp / "arm"), "FORK_STALL_IN": str(tmp / "in"),
                "FORK_STALL_GO": str(self.go)}
         # its own session: the cleanup can end whatever the script left, however the test ended
-        proc = subprocess.Popen(["sh", str(copy), REF], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        proc = subprocess.Popen([SH, str(copy), REF], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         self.addCleanup(self.end, proc)
         stalled = tmp / "in"
         def held():
