@@ -41,13 +41,9 @@ class CheckVerdictTest(unittest.TestCase):
         self.assertEqual(support.run("check_verdict.py", "taste", "a", "b", "--writer", "w").returncode, 2)
 
 
-WORKSPACE = Path(os.path.expanduser("~")).parent  # HOME is the scratch folder in tests; the recorded files live under the real home
-REAL_HOME = Path(os.environ.get("REAL_HOME") or "/home/" + (os.environ.get("USER") or "x"))
-
-
 def recorded(rel):
     """A recorded report under ~/.local/share/coordinator-workspace (never copied into the repo, which is public); None when absent."""
-    p = Path(os.path.expanduser("~" + (os.environ.get("USER") or ""))) / ".local/share/coordinator-workspace" / rel
+    p = Path(os.path.expanduser("~" + (os.environ.get("USER") or ""))) / ".local/share/coordinator-workspace" / rel  # HOME is a scratch folder here: ~user is the real home
     return p if p.exists() else None
 
 
