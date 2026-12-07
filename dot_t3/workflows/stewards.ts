@@ -1,4 +1,4 @@
-// Native T3 workflows: 4 standing stewards (x-list, token-efficiency, retro, board-grooming), each on its own durable T3 thread, + 1 crash-aware hourly watchdog (M4, F1.2, F1.3).
+// Native T3 workflows: 4 standing stewards (x-list, token-efficiency, retro, board-grooming), each on its own durable T3 thread, + 1 crash-aware watchdog (every 10 minutes) (M4, F1.2, F1.3).
 // The scout model comes from seats/models.json. Every workflow checks ~/.config/agent-harness/schedule-approvals.yaml inside a journaled step (one-line kill switch).
 // An entry may add `hosts: [name, ...]`: it then runs only on a machine whose hostname (STEWARD_HOSTNAME overrides it) is listed; without `hosts:` it runs on any personal host.
 // An entry runs only when it also names who approved it and when (`approved_by`, `approved_at: YYYY-MM-DD`); the watchdog alerts on an enabled entry that does not.
@@ -15,7 +15,7 @@ import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients
 const { workflow, step, agent, daily, every } = T3;
 
 // Every steward asks the owner through `askOwner` (workflow_clients/ask-owner.ts): a notice to the Coordinator thread first, then the card. A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
-// The thread id is resolved the first time it is needed (an ask or a failed end), never on a routine run, so a healthy hourly run sends nothing. With no thread id the run still goes on: the notice is
+// The thread id is resolved the first time it is needed (an ask or a failed end), never on a routine run, so a healthy scan sends nothing. With no thread id the run still goes on: the notice is
 // logged `notify-skipped` and the card says NOT NOTIFIED.
 type OwnerHelpers = ReturnType<typeof makeAskOwner>;
 function ownerGetter(helpers: OwnerHelpers, run: string) {
@@ -770,7 +770,7 @@ workflow(
     if (!gate.enabled) return { outcome: "skipped-disabled", summary: "Disabled in schedule-approvals.yaml" };
 
     // Runs t3-link-renew (no model): it renews each link within 10 days of its expiry and prints one JSON object. Every link gets its own row: `link-renewed:<link>`, `link-not-due`, or `link-renew-failed`
-    // (which matches the watchdog's failure rule, so an alert follows within the hour). A missing script, a hang or output that is not JSON is one `link-renew-failed` row.
+    // (which matches the watchdog's failure rule, so an alert follows within one scan). A missing script, a hang or output that is not JSON is one `link-renew-failed` row.
     const done = yield* step(
       "renew-links",
       { returns: Schema.Struct({ failed: Schema.Number, renewed: Schema.Number, summary: Schema.String }) },
@@ -822,10 +822,15 @@ workflow(
 
 // ---- watchdog-hourly: crash-aware, deterministic scan first, cheap semantic triage only when something fired (F1.3) ----
 
-// One hour, plus two minutes of overlap: the hourly trigger drifts by seconds, and a failure logged in the gap between two scans must not be missed.
-const WATCHDOG_WINDOW_MS = 3_600_000 + 120_000;
+// The scan runs every ten minutes (the workflow keeps its old name, `watchdog-hourly`, because the logs and the approvals file read it). The window is one period plus two
+// minutes of overlap: the trigger drifts by seconds, and a failure logged in the gap between two scans must not be missed. The overlap means a row can be seen by two scans, so the row-based sources
+// (workflow failures, trace crashes) remember the rows they counted (`alerted.rows`) and count each row once.
+const WATCHDOG_PERIOD_MS = 600_000;
+const WATCHDOG_WINDOW_MS = WATCHDOG_PERIOD_MS + 120_000;
+// Agent-check errors are a rate (5 or more), not single events, so they keep the old one-hour window: a 12-minute window would raise the bar five times. One episode is one alert (`alerted.agentCheck`).
+const AGENT_CHECK_WINDOW_MS = 3_600_000 + 120_000;
 const AGENT_CHECK_ERROR_THRESHOLD = 5;
-const MAX_TRACE_FILES = 20; // server.trace.ndjson plus rotated siblings .1 ... .20; T3 rotates every 10-13 minutes, so the 62-minute window spans several files
+const MAX_TRACE_FILES = 20; // server.trace.ndjson plus rotated siblings .1 ... .20; T3 rotates every 10-13 minutes, so the 12-minute window spans one or two files
 // Only a real defect counts as a server crash: routine failures (a missing workspace, git, favicon, a signed-out forge) do not.
 // T3's spans carry `exit.cause` as a stack-trace string; an Effect cause object is searched as JSON.
 const TRACE_DEFECT_MARKER = /"_tag"\s*:\s*"Die"|\bDefect\b|UnhandledPromiseRejection|uncaughtException|\bFatal\b|^(?:TypeError|ReferenceError|RangeError):/m;
@@ -910,13 +915,14 @@ export function runText(bin: string, args: string[], opts: { timeout: number; in
 
 // Which T3 workflow runs are waiting on the owner. `--json` gives an array of runs; the plain-text form ("<id> <status> <name>") is kept for tests and old servers.
 // "failed" counts. "paused" counts too: T3 pauses a run whose step failed (a defect, a bad payload), so it needs a person. "waiting" does not: a run blocked on an ask shows as `waiting` with the ask's name as its
-// `detail` (read from `t3 workflow list --json`), and counting it would raise a new alert every hour while any card sat unanswered. A `paused` run whose `detail` names an ask this workflow's wrapper notified and nobody
+// `detail` (read from `t3 workflow list --json`), and counting it would raise a new alert on every scan while any card sat unanswered. A `paused` run whose `detail` names an ask this workflow's wrapper notified and nobody
 // has answered is the same expected wait, so it does not count either (`pending`, see pendingAsks); a paused run with any other detail is a crash and counts.
 interface RunRow {
   id: string;
   status: string;
   name: string;
   detail: string;
+  pauses: string; // T3's count of pauses of this run: a run that resumes and pauses again has a higher one
 }
 function parseRuns(text: string): RunRow[] {
   const rows: RunRow[] = [];
@@ -926,14 +932,14 @@ function parseRuns(text: string): RunRow[] {
     if (!Array.isArray(parsed)) throw new Error("`t3 workflow list --json` did not return an array");
     for (const run of parsed) {
       if (!run || typeof run !== "object") continue;
-      rows.push({ id: String(run.id ?? run.runId ?? ""), status: String(run.status ?? ""), name: String(run.workflow ?? run.name ?? "?"), detail: typeof run.detail === "string" ? run.detail : "" });
+      rows.push({ id: String(run.id ?? run.runId ?? ""), status: String(run.status ?? ""), name: String(run.workflow ?? run.name ?? "?"), detail: typeof run.detail === "string" ? run.detail : "", pauses: String(run.pauses ?? "") });
     }
   } else if (trimmed && trimmed.startsWith("{")) {
     throw new Error("`t3 workflow list --json` did not return an array");
   } else {
     for (const line of text.split("\n")) {
       const [id, status, name] = line.trim().split(/\s+/);
-      if (id) rows.push({ id, status: status ?? "", name: name ?? "?", detail: "" });
+      if (id) rows.push({ id, status: status ?? "", name: name ?? "?", detail: "", pauses: "" });
     }
   }
   return rows;
@@ -971,11 +977,36 @@ function pendingAsks(): Map<string, number> {
   return pending;
 }
 
-function parseRunList(text: string, pending: Map<string, number> = new Map()): string[] {
+function stuckRuns(text: string, pending: Map<string, number> = new Map()): RunRow[] {
   return parseRuns(text)
     .filter((r) => r.id && (r.status === "failed" || r.status === "paused"))
-    .filter((r) => !(r.status === "paused" && (pending.get(`${r.name}|${r.detail}`) ?? 0) > 0))
-    .map((r) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`);
+    .filter((r) => !(r.status === "paused" && (pending.get(`${r.name}|${r.detail}`) ?? 0) > 0));
+}
+const describeRun = (r: RunRow) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`;
+
+// One alert per stuck run: a run already alerted at its current status is not counted again. Its id stays in `alerted.runs` while the run is listed as paused or failed, and is dropped when the run
+// leaves the list (resumed, cancelled, finished) or its status, pause count or failure detail changes (it resumed and paused again between two scans), so the next stuck state alerts again.
+function newStuckRuns(rows: RunRow[], alerted: Alerted): string[] {
+  const live = new Set(rows.map((r) => r.id));
+  for (const id of Object.keys(alerted.runs)) if (!live.has(id)) delete alerted.runs[id];
+  const fresh: string[] = [];
+  for (const r of rows) {
+    const state = `${r.status}|${r.pauses}|${r.detail}`;
+    if (alerted.runs[r.id] === state) continue;
+    alerted.runs[r.id] = state;
+    fresh.push(describeRun(r));
+  }
+  return fresh;
+}
+
+// Counts each log row once across overlapping scans. `key` identifies a row; the keys of rows older than the cutoff are dropped.
+function firstSight(alerted: Alerted, key: string, at: number): boolean {
+  if (alerted.rows[key] !== undefined) return false;
+  alerted.rows[key] = String(at);
+  return true;
+}
+function pruneRows(alerted: Alerted, cutoff: number): void {
+  for (const [key, at] of Object.entries(alerted.rows)) if (!(Number(at) >= cutoff)) delete alerted.rows[key];
 }
 
 // A JSONL row's time in ms, or NaN.
@@ -983,7 +1014,8 @@ function rowTime(row: Record<string, unknown>): number {
   return Date.parse(String(row.utc ?? ""));
 }
 
-function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string): { count: number; details: string[] } {
+// With `once`, a row already counted by an earlier scan (its key is in `alerted.rows`) is skipped, so the overlap between two scans does not count it twice.
+function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string }): { count: number; details: string[] } {
   let count = 0;
   const details: string[] = [];
   for (const line of readLines(file)) {
@@ -995,6 +1027,7 @@ function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<strin
     }
     if (!row || typeof row !== "object") continue;
     if (rowTime(row) >= cutoff && isCandidate(row)) {
+      if (once && !firstSight(once.alerted, `${once.prefix}|${row.utc}|${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${row.detail ?? ""}`, rowTime(row))) continue;
       count += 1;
       details.push(describe(row));
     }
@@ -1037,10 +1070,11 @@ function isTraceCrash(row: unknown): boolean {
   return TRACE_DEFECT_MARKER.test(typeof cause === "string" ? cause : JSON.stringify(cause));
 }
 
-// What the watchdog already alerted on, so one fault raises one alert and not one an hour. Keys: `plane` (source -> the `ts` of the row that showed the streak), `planeStale` (the newest `ts` of a stale log),
+// What the watchdog already alerted on, so one fault raises one alert and not one a scan. Keys: `plane` (source -> the `ts` of the row that showed the streak), `planeStale` (the newest `ts` of a stale log),
 // `wake` (workflow -> its last row's utc, or "never"), `link` (environment id -> the expiresAt alerted), `seen` (workflow -> when the watchdog first saw it approved with no row, the start of its grace),
-// `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at).
-// A fault that clears removes its key, so the next one alerts again. The scan row is still logged every hour.
+// `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at), `runs` (T3 run id -> the `status|pauses|detail` it was alerted at: a run that stays paused or failed is one
+// alert, not one per scan), `rows` (a counted log row's key -> its time in ms: a row inside the overlap of two scans is counted once), `agentCheck` ("active" while an agent-check error episode, 5 or more in an hour, is alerted).
+// A fault that clears removes its key, so the next one alerts again. The scan row is still logged on every scan.
 interface Alerted {
   plane: Record<string, string>;
   planeStale: string;
@@ -1048,10 +1082,13 @@ interface Alerted {
   link: Record<string, string>;
   seen: Record<string, string>;
   approval: Record<string, string>;
+  runs: Record<string, string>;
+  rows: Record<string, string>;
+  agentCheck: string;
 }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {} };
+  const empty: Alerted = { plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "" };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -1060,7 +1097,7 @@ function readAlerted(file: string): Alerted {
       if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, x] of Object.entries(v)) if (typeof x === "string") out[k] = x;
       return out;
     };
-    return { plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval) };
+    return { plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "" };
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -1262,10 +1299,21 @@ async function scanCandidates(now: number): Promise<Candidates> {
   // 1. agent-check errors
   try {
     if (fs.existsSync(p.agentCheckLog)) {
-      const r = scanJsonl(p.agentCheckLog, cutoff, (row) => row.outcome === "error" || row.outcome === "error-let-through", (row) => `agent-check ${row.action ?? "?"} ${row.rule ?? ""} ${row.outcome}`.replace(/\s+/g, " ").trim());
-      found.agentCheckErrors = r.count;
-      // Below the threshold they are noise: counted and logged, not shown.
-      if (r.count >= AGENT_CHECK_ERROR_THRESHOLD) found.details.push(`${r.count} agent-check errors, e.g. ${r.details[0]}`);
+      const r = scanJsonl(p.agentCheckLog, now - AGENT_CHECK_WINDOW_MS, (row) => row.outcome === "error" || row.outcome === "error-let-through", (row) => `agent-check ${row.action ?? "?"} ${row.rule ?? ""} ${row.outcome}`.replace(/\s+/g, " ").trim());
+      // Below the threshold they are noise: counted and logged, not shown. At or above it, the first scan of an episode alerts; the scans after it, while the count stays at or above the threshold,
+      // report 0 (the episode is already alerted); the key clears when the count falls back under it.
+      if (r.count >= AGENT_CHECK_ERROR_THRESHOLD && alerted.agentCheck !== "") {
+        found.agentCheckErrors = 0;
+      } else {
+        found.agentCheckErrors = r.count;
+        if (r.count >= AGENT_CHECK_ERROR_THRESHOLD) {
+          alerted.agentCheck = "active";
+          found.details.push(`${r.count} agent-check errors, e.g. ${r.details[0]}`);
+        }
+      }
+      if (r.count < AGENT_CHECK_ERROR_THRESHOLD) alerted.agentCheck = "";
+    } else {
+      alerted.agentCheck = ""; // no log, no episode: a missing or rotated-away file must not leave the flag set
     }
   } catch (err) {
     crash("cannot read agent-check.jsonl", err);
@@ -1274,13 +1322,14 @@ async function scanCandidates(now: number): Promise<Candidates> {
   // 2. failures the workflows logged themselves
   try {
     if (fs.existsSync(LOG_PATH)) {
-      // The watchdog's own notice rows are left out: a notice it could not send must not become next hour's alert, and that alert's notice another one, for ever.
+      // The watchdog's own notice rows are left out: a notice it could not send must not become the next scan's alert, and that alert's notice another one, for ever.
       const own = (row: Record<string, unknown>) => row.workflow === "watchdog-hourly" && row.stage === "ask-owner";
       const r = scanJsonl(
         LOG_PATH,
         cutoff,
         (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row),
         (row) => `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`,
+        { alerted, prefix: "failure" },
       );
       found.workflowFailures = r.count;
       found.details.push(...r.details);
@@ -1289,6 +1338,7 @@ async function scanCandidates(now: number): Promise<Candidates> {
         cutoff,
         (row) => !own(row) && (row.outcome === "notify-thread-failed" || (row.stage === "ask-owner" && row.outcome === "notify-failed")),
         () => "",
+        { alerted, prefix: "notify" },
       ).count;
     }
   } catch (err) {
@@ -1298,7 +1348,7 @@ async function scanCandidates(now: number): Promise<Candidates> {
   // 3. live T3 workflow runs: a paused or failed run is waiting for the owner. If the list itself cannot be had, that is a crash.
   try {
     const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runText(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
-    for (const detail of parseRunList(text, pendingAsks())) {
+    for (const detail of newStuckRuns(stuckRuns(text, pendingAsks()), alerted)) {
       found.crashedRuns += 1;
       found.details.push(detail);
     }
@@ -1317,6 +1367,7 @@ async function scanCandidates(now: number): Promise<Candidates> {
           continue; // a half-written or foreign line has no time, so it cannot be placed in the window
         }
         if (!isTraceCrash(row) || !(traceTime(row) >= cutoff)) continue;
+        if (!firstSight(alerted, `trace|${traceTime(row)}|${String((row as Record<string, unknown>).name ?? "")}|${String((row as Record<string, unknown>).spanId ?? "")}`, traceTime(row))) continue;
         found.traceErrors += 1;
         if (found.traceErrors === 1) found.details.push(`server trace: ${String((row as Record<string, unknown>).name ?? "?")}`);
       }
@@ -1346,6 +1397,7 @@ async function scanCandidates(now: number): Promise<Candidates> {
     crash("cannot check the scheduled wakes", err);
   }
 
+  pruneRows(alerted, cutoff);
   if (JSON.stringify(alerted) !== alertedBefore) {
     const problem = writeAlerted(p.alertedPath, alerted);
     if (problem) found.details.push(`could not save ${path.basename(p.alertedPath)} (alerts may repeat): ${problem}`);
@@ -1355,7 +1407,7 @@ async function scanCandidates(now: number): Promise<Candidates> {
 
 function summarizeCandidates(c: Candidates): string {
   const parts = [
-    c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? `${c.agentCheckErrors} agent-check errors` : "",
+    c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? `${c.agentCheckErrors} agent-check errors in the last hour` : "",
     c.workflowFailures ? `${c.workflowFailures} workflow failures` : "",
     c.crashedRuns ? `${c.crashedRuns} paused or crashed runs` : "",
     c.traceErrors ? `${c.traceErrors} server trace errors` : "",
@@ -1365,7 +1417,7 @@ function summarizeCandidates(c: Candidates): string {
     c.missedWakes ? `${c.missedWakes} missed scheduled wakes` : "",
     c.incompleteApprovals ? `${c.incompleteApprovals} schedule approvals missing approved_by or approved_at` : "",
   ].filter(Boolean);
-  return `${parts.join(", ")} in the last hour`;
+  return `${parts.join(", ")} in the latest watchdog scan`;
 }
 
 // Asks the triage helper (a small decision-model call) what the signals mean. Any failure is a result, never a throw, and never reads as healthy.
@@ -1385,7 +1437,7 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
   }
 }
 
-// Crash-aware hourly watchdog. Zero model calls when the deterministic scan finds nothing; the scan is always logged before anything can pause the run.
+// Crash-aware watchdog (every 10 minutes). Zero model calls when the deterministic scan finds nothing; the scan is always logged before anything can pause the run.
 const watchdogHelpers = makeAskOwner(T3, { Effect, Schema, runCommand: runIntentCommand }, { workflow: "watchdog-hourly" });
 export { runText as runCommand };
 workflow(
@@ -1394,7 +1446,7 @@ workflow(
     version: 1,
     payload: Schema.Struct({}),
     returns: Schema.Struct({ outcome: Schema.String, errorsLastHour: Schema.Number, candidateCount: Schema.Number, triage: Schema.String }),
-    triggers: [every("1 hour")],
+    triggers: [every("10 minutes")],
   },
   Effect.fn(function* () {
     const check = yield* step(
@@ -1504,8 +1556,8 @@ workflow(
 
     // An `[info]` stop that suggests `ack` is logged, not asked: the owner is not interrupted for what the triage called routine (a run that failed and was already told to the Coordinator, say).
     // Three things are never quiet: a triage that failed (the guard needs its verdict), an info verdict that suggests more than an ack, and a notice that could not be delivered or a run that had no thread to tell.
-    // `workflowFailures` and `crashedRuns` are not guards: a routine `*-failed` run end is most of what an info stop is made of, and old paused runs keep `crashedRuns` above zero every hour, so
-    // gating on it opened an `[info, suggests ack]` card each hour. The count is still logged on the row. A paused run the triage calls worse than info is not an info stop, so it still asks.
+    // `workflowFailures` and `crashedRuns` are not guards: a routine `*-failed` run end is most of what an info stop is made of, and old paused runs kept `crashedRuns` above zero on every scan, so
+    // gating on it opened an `[info, suggests ack]` card on every scan. The count is still logged on the row. A paused run the triage calls worse than info is not an info stop, so it still asks.
     if (triage.ok && triage.severity === "info" && triage.action === "ack" && check.notifyFailures === 0) {
       yield* step(
         "log-info-stop",

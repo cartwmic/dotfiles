@@ -141,7 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_claim.add_argument("--turn-key", default="", help="Refuse-once turn key (default: hash of claim + evidence).")
     p_claim.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds.")
 
-    p_triage = sub.add_parser("triage", help="Triage the hourly watchdog's candidates (JSON on stdin) into severity and action; prints JSON.")
+    p_triage = sub.add_parser("triage", help="Triage the watchdog's candidates (JSON on stdin) into severity and action; prints JSON.")
     p_triage.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
     p_triage.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds per question.")
 
