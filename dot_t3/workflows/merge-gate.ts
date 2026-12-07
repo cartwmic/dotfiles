@@ -9,7 +9,7 @@
 // `merge-gate/*` status on the head that is not in that log is logged as `foreign-status` in workflows.jsonl. Closing it fully needs a GitHub App or a token only the gate holds (a follow-up).
 // The merge is one `gh api PUT repos/O/R/pulls/N/merge` pinned to the head the record covers (`sha=`), so a push since the pass is refused by GitHub itself. "Base branch was modified" (another PR landed first) is retried; the answer is classified by GitHub's own message text
 // over stdout and stderr, and an HTTP 200 with `merged: true` is trusted. A failure that leaves the PR merged anyway (a timeout) is found by re-reading the PR.
-// `agent-check intent` (MERGE_GATE_AGENT_CHECK_BIN overrides the binary) compares the PR's changed files with the owner's intent before the owner is asked. Only its refusal stops the merge ("intent-blocked").
+// `agent-check intent` (MERGE_GATE_AGENT_CHECK_BIN overrides the binary) compares the PR's changed files with the owner's intent before the owner is asked. Only its refusal stops the merge ("plan-blocked").
 // MERGE_GATE_VOUCH_BIN and MERGE_GATE_COMMENT_SYNC_BIN override `vouch` and `comment-sync`. MERGE_GATE_POLL_MS, MERGE_GATE_SETTLE_MS and MERGE_GATE_WAIT_MS set the poll interval, how long an empty check list counts as pending, and the longest wait.
 // Plane (workflow_clients/plane-lifecycle.ts): the gate needs one Plane key. It comes from the payload `planeItem`, the change record's `planeItem`, or the PR body's `Plane: PROJ-N` line; they must be valid and agree, and a body that says another key or `none` blocks
 // (`plane-key-mismatch`, `plane-key-malformed`, `plane-key-missing`) before anything merges. A refusal is also commented on the item (warn-and-continue). After a successful merge the item moves to Done (`plane-item transition`, MERGE_GATE_PLANE_ITEM_BIN overrides the binary);
@@ -583,7 +583,7 @@ workflow(
     if (gateIntentFile) {
       const intentFile = gateIntentFile;
       const intent = yield* step(
-        "check-intent",
+        "check-plan",
         { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String }) },
         Effect.gen(function* () {
           if (!fs.existsSync(intentFile)) return { outcome: "missing", detail: "intent file does not exist" };
@@ -605,7 +605,7 @@ workflow(
               return { outcome: "error" as const, detail: "diff stat or intent file unreadable" };
             }
           });
-          appendWorkflowLog({ action: "check-intent", prUrl: payload.prUrl, bar, outcome: res.outcome, detail: res.detail, duration_ms: Date.now() - t0 });
+          appendWorkflowLog({ action: "check-plan", prUrl: payload.prUrl, bar, outcome: res.outcome, detail: res.detail, duration_ms: Date.now() - t0 });
           return { outcome: res.outcome, detail: res.detail };
         }),
       );
@@ -613,7 +613,7 @@ workflow(
         return yield* blockWith("intent-file-missing", intent.detail);
       }
       if (isIntentRefusal(intent)) {
-        return yield* blockWith("intent-blocked", `agent-check refused (${intent.outcome}: ${intent.detail})`, "intent-blocked");
+        return yield* blockWith("plan-blocked", `agent-check refused (${intent.outcome}: ${intent.detail})`, "plan-blocked");
       }
     }
 

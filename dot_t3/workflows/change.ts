@@ -11,18 +11,18 @@
 // Worktrees are T3's: the builder's `agent()` carries `workspace: { type: "worktree", baseRef, branch }` and this file runs no `git worktree add|remove|prune`. With `slices` of two or more, each slice builder gets its own T3 worktree
 // branched from the run branch, and a journaled step merges them back into it, failing closed on a conflict (outcome `slice-merge-conflict`); with none or one, a single builder works in the run's worktree.
 // The closeout is reviewed by every reviewer after it is vouched and before it is published; a fail asks the owner (continue with a reason, or abort `closeout-failed`).
-// Fail closed: `ownerIntentFile` must pass `vouch verify` at sign-off (a lowered pass is not one) before anything runs, again after the owner approves, and again before the record is written (`vouch-failed`, `intent-mismatch`);
+// Fail closed: `ownerIntentFile` must pass `vouch verify` at sign-off (a lowered pass is not one) before anything runs, again after the owner approves, and again before the record is written (`vouch-failed`, `plan-mismatch`);
 // `commentSync` targets (pr, shartifact) and every shartifact this run publishes must have no unread owner comment at the start and before the record (`comments-unread`, `comment-sync-failed`);
 // a payload that still carries `commentSync.planePage` ends the run (`bad-payload`): Plane Pages are retired, shartifacts is the only artifact surface;
 // `planeItem` is required: a missing, Done or Cancelled item, one another run holds, or a Plane that cannot be read ends the run at the start (`plane-failed`, before any agent), and the item is claimed and moved to In Progress there
-// (workflow_clients/plane-lifecycle.ts; `planeReclaim: true` takes an item from a dead run); progress comments follow each stage, and a run that does not complete puts the item back to Todo with the reason; `agent-check intent` refusing the plan ends it (`intent-blocked`); a reviewer that fails or gives no verdict on the plan gets revise rounds while the churn judge sees progress, then the owner is asked (`intent-failed`).
+// (workflow_clients/plane-lifecycle.ts; `planeReclaim: true` takes an item from a dead run); progress comments follow each stage, and a run that does not complete puts the item back to Todo with the reason; `agent-check intent` refusing the plan ends it (`plan-blocked`); a reviewer that fails or gives no verdict on the plan gets revise rounds while the churn judge sees progress, then the owner is asked (`plan-failed`).
 // The dropped-asks check-in runs after the build and before verify: fresh reviewers audit the diff against every ask in the owner intent; a gap is fixed at once the first time, then `agent-check churn` judges each round
 // against the one before (plan, gaps and review each keep their own rounds): progress goes on, churn or "cannot tell" stops and asks the owner (continue, sign-off with a reason for gaps, or abort); `checkin-failed` ends it.
 // There is no round cap: each loop has a wall-clock budget (CHANGE_REPAIR_BUDGET_MS, default 2 hours) so a judge that always says progress cannot run for ever. CHANGE_CHURN_BIN overrides the churn judge's binary.
 // Only a run that completes writes a change record to $XDG_STATE_HOME/agent-ops/change-records/<slug>.json, which `merge-gate` requires.
 // Lock 3: when the caller names `closeoutFile`, it must pass `vouch verify` at sign-off after `vouch-recheck-final` (`vouch-failed`), is then published with `shartifact-publish --sign-off` (`shartifact-publish-failed` ends the
 // run: no draft fallback for a sign-off), watched with `comment-sync watch --shartifact`, and checked in `comment-sync-final`. The change record holds `closeoutFile`, `closeoutShartifactId` and `intentShartifactId`.
-// The intent review is published as a draft (`shartifact-publish --draft`) and watched; a failed publish keeps the local file and is logged `publish: failed:<reason>` on the `intent-artifact` stage row of workflows.jsonl.
+// The intent review is published as a draft (`shartifact-publish --draft`) and watched; a failed publish keeps the local file and is logged `publish: failed:<reason>` on the `plan-artifact` stage row of workflows.jsonl.
 // Diff reviewers write a deferred finding as `DEFER (PROJ-N): text`; the key must be an open Plane item or the reviewer's pass becomes a fail (`check-review-deferrals`); a Plane that cannot be read ends the run `plane-failed`, never sends the builder to fix code.
 // A run that is cancelled is closed by `onEnd`, never by `Effect.ensuring`: suspending on `agent` or `ask` interrupts the fiber and would run a finalizer on every suspend. the run writes a state file keyed by T3's run id,
 // agent-ops/change-runs/<run id>.json: `{claim: null}` once the Coordinator thread resolves, the claim once `plane-start` holds it, `claim: null` after `plane-close`, removed by `finish`. `onEnd` (a fresh call with the run id, no run context, no steps) does nothing for a run with no file (a historical run, a repeat call), and otherwise rolls the item back (unless Plane shows the run was reclaimed or already ended), posts `ended` and tells the Coordinator once.
@@ -712,7 +712,7 @@ workflow(
               return no("vouch-failed", `owner intent file unreadable: ${vouchFile}`);
             }
             if (!(await verifyVouchSignOff(vouchFile))) return no("vouch-failed", `${vouchFile} does not pass vouch verify at level sign-off`);
-            if (inlineIntent && inlineIntent !== text.trim()) return no("intent-mismatch", "payload ownerIntent differs from ownerIntentFile: the vouched bytes are not what the agents would see");
+            if (inlineIntent && inlineIntent !== text.trim()) return no("plan-mismatch", "payload ownerIntent differs from ownerIntentFile: the vouched bytes are not what the agents would see");
             appendStageLog(payload.name, "vouch-lock", "passed", Date.now() - t0);
             return { ok: true, outcome: "passed", detail: "vouched", text, sha: sha256Text(text) };
           });
@@ -824,7 +824,7 @@ workflow(
     return yield* Effect.gen(function* () {
 
     const exploreMark = yield* markStageStart("mark-explore-start");
-    const plan = yield* agent("explore-and-intent", {
+    const plan = yield* agent("explore-and-plan", {
       project: payload.project,
       model: modelOf(seats.planner),
       title: `Explore: ${payload.name}`,
@@ -841,7 +841,7 @@ workflow(
       "log-explore",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        appendStageLog(payload.name, "explore-and-intent", "completed", Date.now() - exploreMark.startedAtMs);
+        appendStageLog(payload.name, "explore-and-plan", "completed", Date.now() - exploreMark.startedAtMs);
         return { ok: true };
       }),
     );
@@ -864,7 +864,7 @@ workflow(
     const intentReviewers = (suffix: string, forPlan: string) =>
       runAll<IntentReply>(
         payload,
-        seats.reviewers.map((r) => reviewOne(`intent-check-${r.name}${suffix}`, r, `Intent check (${r.name}): ${payload.name}`, intentCheckPrompt(forPlan), "10 minutes")),
+        seats.reviewers.map((r) => reviewOne(`plan-check-${r.name}${suffix}`, r, `Intent check (${r.name}): ${payload.name}`, intentCheckPrompt(forPlan), "10 minutes")),
       );
     // What stops the plan: agent-check flagging a drop, or any reviewer that did not pass it (a fail, or a reviewer that gave no usable structured reply).
     const blockersOf = (agentCheck: string, replies: IntentReply[]) => [
@@ -875,7 +875,7 @@ workflow(
     let agentCheckOutcome = "not-run";
     if (ownerIntentText) {
       const agentCheck = yield* step(
-        "check-intent",
+        "check-plan",
         { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String }) },
         Effect.gen(function* () {
           const t0 = Date.now();
@@ -888,13 +888,13 @@ workflow(
               turnKey: `change:${payload.name}:${Date.now()}`,
             }),
           );
-          appendStageLog(payload.name, "check-intent", res.outcome, Date.now() - t0);
+          appendStageLog(payload.name, "check-plan", res.outcome, Date.now() - t0);
           return { outcome: res.outcome, detail: res.detail };
         }),
       );
       agentCheckOutcome = agentCheck.outcome;
       if (isIntentRefusal(agentCheck)) {
-        return yield* endWith("intent-blocked", `agent-check intent refused the plan (${agentCheck.outcome}: ${agentCheck.detail}): it dropped part of the Owner Intent.`);
+        return yield* endWith("plan-blocked", `agent-check intent refused the plan (${agentCheck.outcome}: ${agentCheck.detail}): it dropped part of the Owner Intent.`);
       }
       if (agentCheck.outcome === "warn") {
         intentNotes.push(`agent-check intent: warn (${agentCheck.detail}): the plan may have dropped part of the Owner Intent`);
@@ -904,14 +904,14 @@ workflow(
     }
 
     // Fresh-context intent check by every configured reviewer, against Owner Intent verbatim.
-    const intentCheckMark = yield* markStageStart("mark-intent-check-start");
+    const intentCheckMark = yield* markStageStart("mark-plan-check-start");
     const firstReplies = yield* intentReviewers("", planText);
     intentRounds.push({ label: "round 0", agentCheck: agentCheckOutcome, replies: firstReplies });
     yield* step(
-      "log-intent-check",
+      "log-plan-check",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        appendStageLog(payload.name, "intent-check", "completed", Date.now() - intentCheckMark.startedAtMs);
+        appendStageLog(payload.name, "plan-check", "completed", Date.now() - intentCheckMark.startedAtMs);
         return { ok: true };
       }),
     );
@@ -990,7 +990,7 @@ workflow(
         const verdict = yield* judgeRepair("plan", `r${n}`, planRounds);
         if (verdict.verdict !== "progress") {
           planStop = `${verdict.verdict}: ${verdict.summary}`;
-          yield* logRepairStop("plan", `r${n}`, verdict.verdict, "intent-blockers", n - 1);
+          yield* logRepairStop("plan", `r${n}`, verdict.verdict, "plan-blockers", n - 1);
           break;
         }
         if (!(yield* mayRepairMore("plan", `r${n}`, n - 1))) {
@@ -1019,7 +1019,7 @@ workflow(
       let check = "not-run";
       if (ownerIntentText) {
         const again = yield* step(
-          `check-intent-r${n}`,
+          `check-plan-r${n}`,
           { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String }) },
           Effect.gen(function* () {
             const t0 = Date.now();
@@ -1032,13 +1032,13 @@ workflow(
                 turnKey: `change:${payload.name}:r${n}:${Date.now()}`,
               }),
             );
-            appendStageLog(payload.name, `check-intent-r${n}`, res.outcome, Date.now() - t0);
+            appendStageLog(payload.name, `check-plan-r${n}`, res.outcome, Date.now() - t0);
             return { outcome: res.outcome, detail: res.detail };
           }),
         );
         check = again.outcome;
         if (isIntentRefusal(again)) {
-          return yield* endWith("intent-blocked", `agent-check intent refused the revised plan (${again.outcome}: ${again.detail}).`);
+          return yield* endWith("plan-blocked", `agent-check intent refused the revised plan (${again.outcome}: ${again.detail}).`);
         }
         if (again.outcome === "error") intentNotes.push(`agent-check intent (revised plan): error (${again.detail}): the check could not run; it was let through and logged`);
       }
@@ -1063,7 +1063,7 @@ workflow(
 
     // The readable artifact: the plan and every finding, in full, at an absolute path the owner can open. The approval and the blocker question both name it.
     const artifact = yield* step(
-      "write-intent-artifact",
+      "write-plan-artifact",
       { returns: Schema.Struct({ path: Schema.String, url: Schema.String, id: Schema.String }) },
       Effect.gen(function* () {
         const file = path.join(os.tmpdir(), `t3-change-${slugify(payload.name)}-intent.md`);
@@ -1095,7 +1095,7 @@ workflow(
         // Machine-written for each run and never vouched, so it is a draft: the publisher adds `[DRAFT]` to the title and checks nothing. A failure keeps the local file.
         const page = yield* Effect.promise(() => publishShartifact(["--title", `Intent review: ${payload.name}`, "--draft", file]));
         const watch = page.id ? yield* Effect.promise(() => watchShartifact(page.id, repoPath)) : "";
-        appendStageLog(payload.name, "intent-artifact", "written", Date.now() - t0, {
+        appendStageLog(payload.name, "plan-artifact", "written", Date.now() - t0, {
           path: file,
           publish: page.status === "published" ? "published" : `failed:${page.status}`,
           ...(watch ? { watch } : {}),
@@ -1106,7 +1106,7 @@ workflow(
       }),
     );
     addShartifactId(artifact.id);
-    yield* planeProgress("intent-artifact", "intent review published", artifact.url ? [{ label: "Intent review", url: artifact.url }] : []);
+    yield* planeProgress("plan-artifact", "intent review published", artifact.url ? [{ label: "Intent review", url: artifact.url }] : []);
     intentNotes.push(`Full plan and review findings: ${artifact.path}${artifact.url ? ` (on shartifacts, commentable inline: ${artifact.url})` : ""}`);
     const reviewLinks = artifact.url ? { links: [{ label: "Intent review", url: artifact.url }] } : {};
     const reviewWhere = artifact.url ? `${artifact.url} (local copy: ${artifact.path})` : artifact.path;
@@ -1114,7 +1114,7 @@ workflow(
 
     if (blockers.length > 0) {
       const blockOpt = yield* askOwner(
-        "intent-blockers",
+        "plan-blockers",
         {
           title:
             `The plan for "${payload.name}" still has ${blockers.length} blocker(s) after ${planRounds.length - 1} revise round(s)${planStop ? ` (the repair loop stopped: ${planStop})` : ""}: ${blockers.join("; ")}. ` +
@@ -1131,32 +1131,32 @@ workflow(
       const blockReason = Option.isSome(blockOpt) ? String(blockOpt.value.reason ?? blockOpt.value.note ?? "").trim() : "";
       if (blockChoice !== "override" || !blockReason) {
         yield* step(
-          "log-intent-gate-failed",
+          "log-plan-gate-failed",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendStageLog(payload.name, "intent-gate", `failed:${blockChoice}`);
+            appendStageLog(payload.name, "plan-gate", `failed:${blockChoice}`);
             return { ok: true };
           }),
         );
-        return yield* endWith("intent-failed", `The intent gate did not pass (${blockers.join("; ")}) and the owner did not override. Findings: ${artifact.path}`);
+        return yield* endWith("plan-failed", `The intent gate did not pass (${blockers.join("; ")}) and the owner did not override. Findings: ${artifact.path}`);
       }
       intentOverride = { reason: blockReason };
       yield* step(
-        "log-intent-override",
+        "log-plan-override",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
           fs.appendFileSync(artifact.path, `\n## Owner override\n\nBlockers: ${blockers.join("; ")}\nReason: ${blockReason}\n`, "utf8");
-          appendStageLog(payload.name, "intent-gate", "override", undefined, { blockers: blockers.length, reason: blockReason.slice(0, 200) });
+          appendStageLog(payload.name, "plan-gate", "override", undefined, { blockers: blockers.length, reason: blockReason.slice(0, 200) });
           return { ok: true };
         }),
       );
       intentNotes.push(`The owner overrode the intent gate (${blockers.join("; ")}): ${blockReason}`);
     } else {
       yield* step(
-        "log-intent-gate",
+        "log-plan-gate",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendStageLog(payload.name, "intent-gate", intentRounds.length > 1 ? "passed-after-revise" : "passed");
+          appendStageLog(payload.name, "plan-gate", intentRounds.length > 1 ? "passed-after-revise" : "passed");
           return { ok: true };
         }),
       );
@@ -1165,7 +1165,7 @@ workflow(
     if (bar === "shared") {
       const approvalMark = yield* markStageStart("mark-approval-start");
       const approvalOpt = yield* askOwner(
-        "approve-intent",
+        "approve-plan",
         {
           title:
             `Approve shared-bar intent for "${payload.name}"? Read the plan and reviewer findings first: ${reviewWhere} — ` +
@@ -1184,7 +1184,7 @@ workflow(
           "log-rejected",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendStageLog(payload.name, "intent-approval", `rejected:${choice}`, Date.now() - approvalMark.startedAtMs);
+            appendStageLog(payload.name, "plan-approval", `rejected:${choice}`, Date.now() - approvalMark.startedAtMs);
             appendStageLog(payload.name, "end", `rejected:${choice}`);
             return { ok: true };
           }),
@@ -1201,7 +1201,7 @@ workflow(
         "log-approved",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendStageLog(payload.name, "intent-approval", "approved", Date.now() - approvalMark.startedAtMs);
+          appendStageLog(payload.name, "plan-approval", "approved", Date.now() - approvalMark.startedAtMs);
           return { ok: true };
         }),
       );
