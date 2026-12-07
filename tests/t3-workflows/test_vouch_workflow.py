@@ -1054,6 +1054,49 @@ class VouchConverges(unittest.TestCase):
         self.assertTrue(any("trivial finding(s) left unfixed" in x["stdin"] for x in out["sends"]))
         self.assertEqual([r["conflicts"] for r in rounds], [0, 0])  # the conflict count is on the round row, so a count stuck at zero is visible
 
+    def test_the_recorded_ci_speed_and_pr_triage_reports_through_the_workflow(self):
+        # Proof a on the real recorded reports (kept outside the repo, which is public): one report from each set goes through the real vouch entry point.
+        home = Path(os.path.expanduser("~" + (os.environ.get("USER") or "")))  # HOME is a scratch folder in the suites: ~user is the real home
+        work = home / ".local/share/coordinator-workspace"
+        picks = []
+        for rel in ("ci-speed-investigation/vouch-out/r1/checks", "dotfiles-gardening/vouch-out-pr/r2/checks"):
+            for report in sorted((work / rel).glob("*-r*.md")):
+                items = json.loads(subprocess.run(["python3", str(VERDICT), "--items", str(report)], capture_output=True, text=True).stdout)["checks"].get(report.name.split("-")[0], {}).get("items", [])
+                if items:
+                    picks.append((report, items))
+                    break
+        if not picks:
+            self.skipTest("the recorded vouch reports are not on this machine")
+        self.assertEqual(len(picks), 2, "both the recorded ci-speed and the PR-triage reports must be found, not one")
+        for report, items in picks:
+            check = report.name.split("-")[0]
+            text = report.read_text(errors="replace")
+            by_text = {i["text"].split("\n")[0]: i for i in items}
+
+            def tagged(tag_of):
+                out = []
+                for line in text.splitlines():
+                    m = re.match(r"^(\s{0,3}\d+[.)]\s)(.*)$", line)
+                    if m and m.group(2).strip() in by_text:
+                        tag = tag_of(by_text[m.group(2).strip()])
+                        line = f"{m.group(1)}{tag} {m.group(2)}" if tag else line
+                    out.append(line)
+                return "\n".join(out) + "\n"
+
+            def go(name, body):
+                return run_scenario(scenario(name, {"maxRounds": 1}, verdicts={f"1:{check}": "FAIL"}, reports={f"1:{check}": body}))
+
+            with self.subTest(report=str(report)):
+                untagged = go(f"vr-u-{report.parent.parent.parent.name[:6]}", text)
+                self.assertEqual(untagged["result"]["outcome"], "max-rounds")  # untagged items fail the check
+                trivial = go(f"vr-t-{report.parent.parent.parent.name[:6]}", tagged(lambda i: "[TRIVIAL]"))
+                self.assertEqual((trivial["result"]["outcome"], trivial["result"]["passed"]), ("passed", True), trivial["rows"])
+                end = next(r for r in trivial["rows"] if r["stage"] == "end")
+                self.assertEqual(len(end["residuals"]), len(items))  # a trivial-only round passes with every item on the record
+                self.assertIn("residual:", check_records(trivial, check)[-1]["out"])
+                material = go(f"vr-m-{report.parent.parent.parent.name[:6]}", tagged(lambda i: "[MATERIAL]" if i["index"] == 1 else "[TRIVIAL]"))
+                self.assertEqual(material["result"]["outcome"], "max-rounds")  # one material item fails it
+
     def test_a_full_read_round_drops_the_residuals_carried_from_earlier_rounds(self):
         # repair_lines 61 is over the 60-line limit: round 2 reads the whole file, which lists every item again, so no PRIOR-RESIDUALS file is written for it.
         reports = {"1:recall": TAGGED_MATERIAL, "2:recall": TRIVIAL_ONLY}
@@ -1115,6 +1158,9 @@ class VouchConverges(unittest.TestCase):
         notice = [x["stdin"] for x in two["sends"]]
         self.assertTrue(any("non-converging after 4 rounds over 2 launches; a person must decide; relaunch needs resetLineage with a reason" in n for n in notice), notice)
         self.assertTrue(any("L1 (4)" in n for n in notice))  # the cell raised in every round
+        rows = [r for r in two["lineage"] if r["t"] == "round"]
+        self.assertEqual(rows[0]["repeated_cells"], [])  # one round so far: nothing repeats yet
+        self.assertEqual(rows[-1]["repeated_cells"], [1])  # the lineage row itself names the cell raised in 2 or more rounds
         self.assertEqual(two["sends"][0]["args"][:3], ["thread", "send", "coord-thread"])
         self.assertTrue(two["result"]["summary"].startswith("non-converging"))  # action first: the 300-char slice never cuts it
         before = len(two["lineage"])
@@ -1189,6 +1235,15 @@ class VouchConverges(unittest.TestCase):
         self.assertEqual(out["lockNow"]["holder"], "other-run")  # a refresh never takes another run's lock
         self.assertEqual(Path(out["workDir"], "report.md").read_text(), "the report\n")
         self.assertTrue(any("lock" in x["stdin"] for x in out["sends"]))
+
+    def test_a_lock_lost_before_a_round_starts_counts_only_the_rounds_that_ran(self):
+        root = self.shared_root()
+        out = self.launch(root, "vc8b", stealLockAt="repair-r1")  # the lock goes after round 1's repair: the check at the top of round 2 stops the run
+        self.assertEqual(out["result"]["outcome"], "lock-lost")
+        end = next(r for r in out["rows"] if r["stage"] == "end")
+        self.assertEqual((end["rounds"], end["lineage_rounds"]), (1, 1))  # round 2 never ran
+        late = self.launch(self.shared_root(), "vc8c", stealLockAt="read-r1-facts")  # lost after round 1's readers: round 1 did run
+        self.assertEqual(next(r for r in late["rows"] if r["stage"] == "end")["rounds"], 1)
 
     def test_a_cancel_releases_the_lock_of_its_own_run_only(self):
         root = self.shared_root()

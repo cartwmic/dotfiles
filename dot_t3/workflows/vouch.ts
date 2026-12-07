@@ -607,6 +607,7 @@ workflow(
     let lastNote = "";
     let carried: { check: string; round: number; lines: string; text: string }[] = []; // TRIVIAL items no repair applied, as last reported, per check; rebuilt from step returns only
     let lineageRounds = lineageBase;
+    let roundNotRun = false;
     while (round <= maxRounds) {
       const rd = round;
       const roundMark = yield* markStageStart(`mark-r${rd}-start`);
@@ -614,6 +615,7 @@ workflow(
       const lockStep = yield* step(`lock-r${rd}`, { returns: Schema.Struct({ held: Schema.Boolean }) }, Effect.gen(function* () { return { held: touch() }; }));
       if (!lockStep.held) {
         outcome = "lock-lost";
+        roundNotRun = true; // round rd never ran: the end row counts the rounds before it
         lastNote = `another run took the lock on ${base}: this run stopped before it could change the file`;
         break;
       }
@@ -852,10 +854,13 @@ workflow(
           let repeated: { cell: number; n: number }[] = [];
           let launches = 1;
           if (decided) {
-            appendLineage(stateDir, {
+            const lineageRow = {
               t: "round", file: realFile, run: payload.name, holder, round: rd, lineage_round: lineageBase + rd, max_rounds: maxRounds, outcome: rec.atLevel ? "pass" : "not-passed",
               material, trivial, open, cells: parsed?.cells ?? [], conflicts: parsed?.conflicts.length ?? 0, ...(bench ? { bench: true } : {}),
-            });
+            };
+            // The cells raised in 2 or more rounds, counting this row, go on the row itself so the log shows churn without a recount.
+            const withThis = lineageState([...readLineage(stateDir), lineageRow], realFile, maxRounds);
+            appendLineage(stateDir, { ...lineageRow, repeated_cells: withThis.repeated.map((x) => x.cell) });
             const st = lineageState(readLineage(stateDir), realFile, maxRounds);
             repeated = st.repeated;
             launches = Math.max(1, st.launches);
@@ -1007,7 +1012,7 @@ workflow(
       round += 1;
     }
 
-    const rounds = Math.min(round, maxRounds);
+    const rounds = roundNotRun ? round - 1 : Math.min(round, maxRounds);
     const passed = outcome === "passed" && finalVerify === 0; // the only way to true: `vouch verify` exited 0 with the words of a pass at the level asked for
     yield* step(
       `finish-r${rounds}`,
