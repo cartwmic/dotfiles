@@ -29,6 +29,34 @@ const ao = aoMod.makeAskOwner(T3, { Effect, Schema, runCommand }, { workflow: 'p
 const ctx = { run: 'r1', threadId: 'coord-thread', threadSource: 'env' };
 const probe = async (gen) => { seenSteps = new Set(); seenAgents = new Set(); return await runEffectSync(Effect.gen(gen)); };
 const wrapperRows = () => logRows().filter((r) => r.stage === 'ask-owner');
+// A t3 stand-in that answers per thread id: `rules[id] = stderr line` exits 1 with that line on stderr, an id with no rule exits 0. Every call is logged to its own file.
+const fakeT3 = (rules) => {
+  const dir = fs.mkdtempSync(path.join(tmpRoot, 'fake-t3-'));
+  const log = path.join(dir, 'calls.jsonl');
+  const bin = path.join(dir, 't3');
+  fs.writeFileSync(bin, `#!${process.execPath}
+const fs = require('fs');
+const rules = ${JSON.stringify(rules)};
+let inp = '';
+process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
+  const id = process.argv[4];
+  fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ id, stdin: inp }) + '\\n');
+  if (Object.prototype.hasOwnProperty.call(rules, id)) { process.stderr.write(rules[id] + '\\nsecond line\\n'); process.exit(1); }
+  process.exit(0);
+});
+`, { mode: 0o755 });
+  const calls = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+  return { bin, calls };
+};
+const withT3 = async (rules, fn) => {
+  const keep = process.env.ASK_OWNER_T3_BIN;
+  const f = fakeT3(rules);
+  process.env.ASK_OWNER_T3_BIN = f.bin;
+  try { return await fn(f.calls); } finally { process.env.ASK_OWNER_T3_BIN = keep; }
+};
+const BARE = '73124055-f673-4d34-b32d-76e7b74320f2';
+const FULL = 'mcp:' + BARE;
+const notFound = (id, sug) => `Thread ${id} was not found. Did you mean \`${sug}\`?`;
 const resetAll = () => { setSendMode('ok'); asks.length = 0; script.beforeAsk = null; script.timeoutAsks = new Set(); script.answer = () => 'approve'; fs.rmSync(path.join(tmpState, 'agent-ops'), { recursive: true, force: true }); fs.writeFileSync(t3SendLog, ''); };
 """
 
@@ -147,6 +175,83 @@ same(wrapperRows().map((r) => r.outcome), ['notify-failed'], 'rows after a lost 
 resetAll();
 await probe(function* () { yield* ao.notifyRunEnd({ run: 'r3', threadId: '', threadSource: 'none' }, { outcome: 'completed', summary: '' }); });
 same([sends().length, wrapperRows().map((r) => r.outcome)], [0, ['notify-skipped']], 'no thread: skipped, logged');
+""")
+
+    def test_a_good_id_is_sent_once_with_no_retry_fields(self):
+        scenario("ask-retry-good", r"""
+resetAll();
+await withT3({}, async (calls) => {
+  const res = await aoMod.sendToThread(runCommand, FULL, 'hello');
+  same(res, { ok: true, detail: '' }, 'result');
+  same(calls().map((c) => c.id), [FULL], 'sent once, as given');
+});
+""")
+
+    def test_a_bare_id_that_t3_rejects_with_a_suggestion_is_retried_once_and_the_row_shows_it(self):
+        scenario("ask-retry-ok", r"""
+resetAll();
+await withT3({ [BARE]: notFound(BARE, FULL) }, async (calls) => {
+  const res = await aoMod.sendToThread(runCommand, BARE, 'hello');
+  same(res, { ok: true, detail: '', threadIdUsed: FULL, retriedFrom: BARE }, 'result');
+  same(calls().map((c) => [c.id, c.stdin]), [[BARE, 'hello'], [FULL, 'hello']], 'the id as given first, then the suggestion, same message');
+  // a run-end notice and an ask notice both log the retry
+  resetAll();
+  await aoMod.sendRunEndNotice(runCommand, 'probe', { run: 'r1', threadId: BARE, threadSource: 'payload' }, { outcome: 'max-rounds', summary: 's' });
+  let rows = wrapperRows();
+  same(rows.map((r) => r.outcome), ['run-end-notified'], 'run-end rows');
+  same([rows[0].threadId, rows[0].threadIdUsed, rows[0].retriedFrom], [BARE, FULL, BARE], 'run-end-notified carries the retry');
+  resetAll();
+  await probe(function* () { return yield* ao.askOwner('approve-x', { title: 'Approve X?', choices: [] }, { run: 'r1', threadId: BARE, threadSource: 'payload' }); });
+  rows = wrapperRows();
+  same(rows.map((r) => r.outcome), ['ask-notified', 'ask-answered'], 'ask rows');
+  same([rows[0].notified, rows[0].threadIdUsed, rows[0].retriedFrom], [true, FULL, BARE], 'ask-notified carries the retry');
+  same(asks[0].opts.title, 'Approve X?', 'the card is not marked NOT NOTIFIED');
+});
+""")
+
+    def test_a_failing_retry_reports_both_failures_bounded_and_never_retries_twice(self):
+        scenario("ask-retry-fails", r"""
+resetAll();
+await withT3({ [BARE]: notFound(BARE, FULL), [FULL]: 'Thread is archived. Did you mean `mcp:other-thread`? ' + 'x'.repeat(400) }, async (calls) => {
+  const res = await aoMod.sendToThread(runCommand, BARE, 'hello');
+  same(res.ok, false, 'not ok');
+  same([res.threadIdUsed, res.retriedFrom], [FULL, BARE], 'the retry is named');
+  if (!res.detail.includes(`Did you mean \`${FULL}\``)) fail(`the first failure lost its suggestion: ${res.detail}`);
+  if (!res.detail.includes('retry with') || !res.detail.includes('archived')) fail(`the retry failure is missing: ${res.detail}`);
+  if (res.detail.length > 300) fail(`detail is ${res.detail.length} characters`);
+  same(calls().map((c) => c.id), [BARE, FULL], 'one retry, no second retry even though the retry also suggested an id');
+  resetAll();
+  await aoMod.sendRunEndNotice(runCommand, 'probe', { run: 'r1', threadId: BARE, threadSource: 'payload' }, { outcome: 'max-rounds' });
+  const rows = wrapperRows();
+  same(rows.map((r) => r.outcome), ['notify-failed'], 'rows');
+  same([rows[0].threadIdUsed, rows[0].retriedFrom], [FULL, BARE], 'notify-failed carries the retry');
+  if (!rows[0].detail.includes(FULL)) fail('the log row keeps the suggestion');
+});
+""")
+
+    def test_no_suggestion_an_equal_suggestion_or_a_non_thread_like_one_means_no_retry(self):
+        scenario("ask-retry-none", r"""
+resetAll();
+const cases = {
+  'no suggestion': `Thread ${BARE} is busy`,
+  'the same id': notFound(BARE, BARE),
+  'a non-thread-like suggestion': notFound(BARE, 'run the setup wizard'),
+  'an empty suggestion': 'Did you mean ``?',
+};
+for (const [what, line] of Object.entries(cases)) {
+  await withT3({ [BARE]: line }, async (calls) => {
+    const res = await aoMod.sendToThread(runCommand, BARE, 'hello');
+    same([res.ok, res.threadIdUsed, res.retriedFrom], [false, undefined, undefined], `${what}: failed, no retry fields`);
+    if (!res.detail.startsWith('t3 exit 1: ')) fail(`${what}: ${res.detail}`);
+    same(calls().map((c) => c.id), [BARE], `${what}: sent once`);
+  });
+}
+// a missing binary never throws and never retries
+const saved = process.env.ASK_OWNER_T3_BIN;
+process.env.ASK_OWNER_T3_BIN = path.join(tmpRoot, 'no-such-t3');
+const gone = await aoMod.sendToThread(runCommand, BARE, 'hello');
+process.env.ASK_OWNER_T3_BIN = saved;
+same([gone.ok, gone.detail], [false, 'could not run t3 (missing binary or timeout)'], 'missing binary');
 """)
 
     def test_thread_id_comes_from_the_payload_then_the_env_then_the_file(self):
