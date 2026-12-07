@@ -190,7 +190,7 @@ class SourceTreeTest(unittest.TestCase):
     def test_env_drops_proxy_exemptions_and_keeps_the_rest(self):
         with unittest.mock.patch.dict(os.environ, {"NO_PROXY": "github.com", "HTTPS_PROXY": "http://elsewhere", "KEEP_ME": "1"}):
             env = source_tree.chezmoi_env("/h")
-        self.assertNotIn("NO_PROXY", env)
+        self.assertFalse("NO_PROXY" in env)   # by key: a failure must not print the whole environment, tokens included
         self.assertEqual((env["HOME"], env["HTTPS_PROXY"], env["KEEP_ME"]), ("/h", "http://127.0.0.1:1", "1"))
 
     def test_env_drops_the_machines_host_name_and_xdg_folders_unless_the_caller_passes_them(self):   # a test apply must not write into the real state dir, or read the machine's STEWARD_HOSTNAME
@@ -200,7 +200,7 @@ class SourceTreeTest(unittest.TestCase):
             env = source_tree.chezmoi_env("/h")
             passed = source_tree.chezmoi_env("/h", STEWARD_HOSTNAME="omarchy", XDG_STATE_HOME="/own/state")
         for name in ("STEWARD_HOSTNAME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
-            self.assertNotIn(name, env)
+            self.assertFalse(name in env, name)   # by key: a failing assertNotIn on the dict would print the whole environment, tokens included
         self.assertEqual(env["XDG_RUNTIME_DIR"], "/run/user/1")
         self.assertEqual((passed["STEWARD_HOSTNAME"], passed["XDG_STATE_HOME"]), ("omarchy", "/own/state"))
 
