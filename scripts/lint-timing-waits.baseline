@@ -101,7 +101,7 @@
 2 tests/system-one/gate-journey.mjs
 1 tests/t3-workflows/node_worker.py
 2 tests/t3-workflows/test_node_worker.py
-3 tests/t3-workflows/test_t3_workflows.py
+3 tests/t3-workflows/test_t3_workflows_gate_and_watchdog.py
 3 tests/terminal-review-recording/action-overlays.py
 2 tests/terminal-review-recording/proof.py
 8 tests/untested-hunks-check/test_check_untested_hunks.py
