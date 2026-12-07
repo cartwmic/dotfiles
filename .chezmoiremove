@@ -25,6 +25,12 @@
 # (it read checkouts the work Mac does not keep). Prune once the personal machines have applied.
 .local/user_scripts/stack_map.py
 
+# Retired 2026-12-06: Mistral Vibe (the owner no longer uses it, decision #5239). Its hooks file held only the two comment-sync hooks that
+# dot_vibe/modify_hooks.toml.tmpl wrote, and Vibe has no runtime now, so source deletion alone would leave a file calling a harness the adapter
+# no longer serves. Personal only: the work profile never had it. ~/.vibe/config.toml is left alone (it holds live-only keys). Prune once every
+# personal machine has applied.
+.vibe/hooks.toml
+
 {{ end -}}
 
 # Retired 2026-11-27: the Pi notify-owner extension (the `notify_owner` tool). It rang the owner only for a Herdr pane, and nothing

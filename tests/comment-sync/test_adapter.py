@@ -1,4 +1,4 @@
-"""The one adapter (hooks/comment_sync_adapter.py) that puts the comment-sync gate, the shartifacts vouch gate and the comment-sync inject on Cursor, Antigravity, Vibe, Pi and Codex.
+"""The one adapter (hooks/comment_sync_adapter.py) that puts the comment-sync gate, the shartifacts vouch gate and the comment-sync inject on Cursor, Antigravity, Pi and Codex.
 
 Each test starts the real adapter as a child process and feeds it the JSON that harness sends, then reads the answer in that harness's own form. The adapter runs the real gate scripts
 beside it (the personal hooks render), which call a real comment-sync over a stand-in `gh` and a fake vouch over a fake shartifacts server: no network.
@@ -94,10 +94,10 @@ class CommentSyncGate(AdapterBase):
         other = self.run_adapter("antigravity", {"toolCall": {"name": "view_file", "args": {}}, "cwd": str(self.work)})
         self.assertEqual(json.loads(other.stdout), {"decision": "allow"})
 
-    def test_vibe_group_dot_leaf_names_are_read_by_the_leaf(self):
-        for name in ("file_system.bash", "bash"):
-            r = self.run_adapter("vibe", {"tool_name": name, "tool_input": {"command": self.MERGE}, "cwd": str(self.work)})
-            self.assertEqual(json.loads(r.stdout)["decision"], "deny", name)
+    def test_the_adapter_rejects_the_retired_vibe_harness(self):
+        r = self.run_adapter("vibe", {"tool_name": "bash", "tool_input": {"command": self.MERGE}, "cwd": str(self.work)})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("invalid choice", r.stderr)
 
     def test_pi_and_codex_get_exit_2_and_the_reason_on_stderr(self):
         for harness in ("pi", "codex"):
@@ -207,8 +207,6 @@ class Inject(AdapterBase):
         cursor = json.loads(self.run_adapter("cursor", payload, event="inject").stdout)
         self.assertTrue(cursor["continue"])
         self.assertIn("comment-sync ack", cursor["additional_context"])
-        vibe = json.loads(self.run_adapter("vibe", payload, event="inject").stdout)
-        self.assertIn("pr:" + PR, vibe["hook_specific_output"]["additional_context"])
         for harness in ("pi", "codex"):
             out = json.loads(self.run_adapter(harness, payload, event="inject").stdout)
             self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
@@ -222,7 +220,7 @@ class Inject(AdapterBase):
 
     def test_a_clean_target_prints_nothing(self):
         self.set_gh()
-        for harness in ("cursor", "vibe", "pi", "codex"):
+        for harness in ("cursor", "pi", "codex"):
             r = self.run_adapter(harness, {"cwd": str(self.work)}, event="inject")
             self.assertEqual((r.returncode, r.stdout), (0, ""), harness)
 
