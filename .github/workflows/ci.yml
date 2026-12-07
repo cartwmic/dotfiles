@@ -142,7 +142,7 @@ jobs:
       - name: "CI time budget: fail when fast build-and-test exceeds 120s (non-blocking)"
         env:
           ELAPSED_S: ${{ needs.fast.outputs.elapsed_s }}
-          BUDGET_S: "1"
+          BUDGET_S: "120"
         run: |
           set -euo pipefail
           case "$ELAPSED_S" in
