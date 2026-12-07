@@ -477,7 +477,7 @@ workflow(
         // Lineage and locks come before any side effect: a refused launch leaves no folder, lock, record or lineage row.
         const real = fs.realpathSync(file);
         const stamp = utcStamp();
-        startHolder = run?.id ? String(run.id) : `name:${payload.name}:${stamp}`;
+        startHolder = run?.id ? String(run.id) : `name:${payload.name}:${stamp}:${crypto.randomBytes(3).toString("hex")}`;
         const reason = (payload.resetLineage ?? "").trim();
         const state = lineageState(readLineage(stateDir), real, maxRounds);
         lineageSeen = state.rounds;
