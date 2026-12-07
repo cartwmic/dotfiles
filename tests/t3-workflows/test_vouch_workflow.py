@@ -1325,7 +1325,7 @@ class VouchConverges(unittest.TestCase):
             out = self.launch(self.shared_root(), f"vc14-{i}", runId="run-14", ownLockAt={"at": "read-r1-facts", "ageMs": age})
             self.assertNotEqual(out["result"]["outcome"], "lock-lost", age)
             self.assertIn("repair-r1", [c["name"] for c in out["agentCalls"]])  # it reached the repair step: the lock was held again
-            self.assertIn("repair r1", Path(out["workDir"], "report.md").read_text())  # the repair ran and wrote
+            self.assertIn("edit r1", Path(out["workDir"], "report.md").read_text())  # the repair ran and wrote
         # a lock another holder took in the meantime is still not ours
         other = self.launch(self.shared_root(), "vc14-x", runId="run-14", stealLockAt="read-r1-facts")
         self.assertEqual(other["result"]["outcome"], "lock-lost")
