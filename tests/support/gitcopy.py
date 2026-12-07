@@ -10,8 +10,12 @@ import atexit
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import old_suite  # noqa: E402
 
 _EMPTY_GIT = None
 
@@ -21,7 +25,7 @@ def init_empty(dst):
     otherwise caches one empty seed per process and copies it via `copytree`."""
     global _EMPTY_GIT
     dst = Path(dst)
-    if os.environ.get("CI_OLD_SUITE") == "1":
+    if old_suite.OLD:
         dst.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "init", "-q", str(dst)], check=True)
         return

@@ -20,6 +20,8 @@ _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
+_sys.path.insert(0, str(ROOT / "tests/support"))
+import gitcopy  # noqa: E402
 SCRIPT = ROOT / "dot_local/bin/executable_issue-open"
 
 FAKE_GH = r'''#!/bin/sh
@@ -71,8 +73,7 @@ class IssueOpen(unittest.TestCase):
         self.body = self.dir / "body.md"
         self.body.write_text("The count is {{claim:aaaaaaaaaaaaaaaa}}.\n")
         self.repo = self.dir / "work"
-        self.repo.mkdir()
-        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        gitcopy.init_empty(self.repo)
         subprocess.run(["git", "-C", str(self.repo), "remote", "add", "origin", "https://github.com/cartwmic/scratch.git"], check=True)
 
     def run_it(self, *args, stdin=None, cwd=None, env_extra=None):

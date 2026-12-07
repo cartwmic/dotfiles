@@ -19,6 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import inproc  # noqa: E402
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 SCRIPT = ROOT / "dot_local/bin/executable_kill-mine"
 SLEEPER = "import sys,time; print('up', flush=True); time.sleep(600)"
@@ -198,7 +199,7 @@ class ReplayOfRefusedCommands(Sessions):
     def test_the_refusal_names_kill_mine_before_the_pid_advice(self):
         for command, _ in REAL:
             with self.subTest(command=command):
-                run = subprocess.run([sys.executable, str(HOOK), "--command", command], capture_output=True, text=True, timeout=30)
+                run = inproc.run(HOOK, "--command", command, timeout=30)
                 self.assertEqual(run.returncode, 2)
                 self.assertIn("refused in agent sessions", run.stderr)
                 self.assertLess(run.stderr.index("kill-mine"), run.stderr.index("exact PID"))

@@ -293,12 +293,12 @@ class TestChanged(unittest.TestCase):
         mod = load_module()
         suites, apart = mod.ci_commands((REPO / "scripts/ci-linux.sh").read_text())
         self.assertIn("tests/leak-guard", suites)
-        self.assertEqual(suites["tests/heavy-gate"], "--per-test tests/heavy-gate")
+        self.assertEqual(suites["tests/heavy-gate"], "--split 2 tests/heavy-gate")
         self.assertEqual(suites["dot_local/share/session-recap"], "dot_local/share/session-recap:test_*.py")
         self.assertEqual(apart["tests/kgate"], "tests that ci-linux.sh deals to shards")
         self.assertEqual(suites["tests/qmd"], "--split 2 tests/qmd")
         self.assertFalse([f for f in suites if f.startswith("-") or f.isdigit()], "a flag or its number read as a folder")
-        self.assertEqual(suites["tests/pi-mcp-lazy"], "--split 4 tests/pi-mcp-lazy")   # in the pool, with the others
+        self.assertEqual(suites["tests/pi-mcp-lazy"], "--split 2 tests/pi-mcp-lazy")   # in the pool, with the others
         self.assertEqual(apart["dot_pi/private_agent/extensions/axon-playbook"], "node or bun tests")
         self.assertEqual(apart["tests/pi-patches"], "node or bun tests")
         self.assertEqual(set(suites) & set(apart), set())

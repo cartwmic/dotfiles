@@ -16,6 +16,9 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import gitcopy  # noqa: E402
+import inproc  # noqa: E402
 SCRIPT = REPO / "dot_local/bin/executable_seat-context"
 
 
@@ -134,7 +137,7 @@ class HomeAndLogTest(unittest.TestCase):
         self.assertEqual(parsed["skills"], ["alpha", "beta"])
 
     def run_cli(self, *args, log):
-        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, timeout=60, env={**os.environ, "SEAT_CONTEXT_LOG": str(log)})
+        return inproc.run(SCRIPT, *args, timeout=60, env={**os.environ, "SEAT_CONTEXT_LOG": str(log)})
 
     def test_a_failed_run_leaves_one_log_line_with_its_arguments_exit_code_and_reason(self):
         log = self.tmp / "state/log.jsonl"
@@ -172,14 +175,14 @@ class BinaryTest(unittest.TestCase):
         (self.home / ".claude/CLAUDE.md").write_text("user instructions " * 5)
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
-        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        gitcopy.init_empty(self.repo)
         (self.repo / "AGENTS.md").write_text("repo agents instructions.\n" * 20)
 
     def run_tool(self, settings, folder=None, extra=()):
         seat_file = self.tmp / "seat.json"
         seat_file.write_text(json.dumps(settings))
-        r = subprocess.run([sys.executable, str(SCRIPT), "--seat-file", str(seat_file), "--folder", str(folder or self.repo), "--home", str(self.home),
-                            "--binary", str(self.binary), "--json", *extra], capture_output=True, text=True, timeout=300, env={**os.environ, "CLAUDE_BINARY": str(self.binary), "SEAT_CONTEXT_LOG": str(self.tmp / "log.jsonl")})
+        r = inproc.run(SCRIPT, "--seat-file", str(seat_file), "--folder", str(folder or self.repo), "--home", str(self.home),
+                       "--binary", str(self.binary), "--json", *extra, timeout=300, env={**os.environ, "CLAUDE_BINARY": str(self.binary), "SEAT_CONTEXT_LOG": str(self.tmp / "log.jsonl")})
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
 
