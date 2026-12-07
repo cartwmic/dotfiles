@@ -168,7 +168,7 @@ twin of the launchd agent above. It uses the same chezmoi data (`qmd.refresh.ena
 | Piece | Does |
 |---|---|
 | `dot_config/systemd/user/qmd-refresh.timer.tmpl` | `OnActiveSec` and `OnUnitInactiveSec` = interval (so runs never pile up), `RandomizedDelaySec=120`; no `OnBootSec`, no `Persistent`, so loading or booting does not start a heavy job |
-| `dot_config/systemd/user/qmd-refresh.service.tmpl` | `Type=oneshot`, `TimeoutStartSec=infinity` (heavy-gate may wait up to an hour), `SuccessExitStatus=75` (a skip is not a failure), no `Nice=` (qmd-refresh does its own), `CPUQuota=200%` and `CPUSchedulingPolicy=idle` (so the embed cannot starve etcd on a homelab node); `ExecCondition` first, then two `ExecStart` lines |
+| `dot_config/systemd/user/qmd-refresh.service.tmpl` | `Type=oneshot`, `TimeoutStartSec` = the interval in seconds plus 4 h (heavy-gate may wait up to an interval, then the job has 4 h; not `infinity`, because an embed once spun for 50 h; at the limit systemd stops the job and the next tick resumes it), `SuccessExitStatus=75` (a skip is not a failure), no `Nice=` (qmd-refresh does its own), `CPUQuota=200%` and `CPUSchedulingPolicy=idle` (so the embed cannot starve etcd on a homelab node); `ExecCondition` first, then two `ExecStart` lines |
 | `dot_local/user_scripts/executable_qmd_refresh_check.py` | `enabled` (the `ExecCondition`) and `collections` (the second `ExecStart`) |
 | `run_onchange_after_93_qmd_refresh_systemd.sh.tmpl` | daemon-reload, enable, restart, is-active (or, when off, disable, remove both units, reload) |
 

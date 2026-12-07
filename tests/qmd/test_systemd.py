@@ -59,10 +59,19 @@ class UnitTest(unittest.TestCase):
                 self.assertIn("OnActiveSec=%dmin\n" % minutes, t)
                 self.assertIn("OnUnitInactiveSec=%dmin\n" % minutes, t)
 
+    def test_start_timeout_is_the_wait_plus_a_four_hour_run_budget(self):
+        for minutes in (60, 45):
+            with self.subTest(minutes=minutes):
+                data = "qmd:\n  refresh:\n    intervalMinutes: %d" % minutes
+                lines = self.service(data).splitlines()
+                self.assertIn("TimeoutStartSec=%d" % (minutes * 60 + 4 * 3600), lines)
+                self.assertNotIn("TimeoutStartSec=infinity", lines)
+
     def test_service_shape(self):
         lines = [l for l in self.service().splitlines() if l and not l.startswith("#")]
         self.assertIn("Type=oneshot", lines)
-        self.assertIn("TimeoutStartSec=infinity", lines)      # heavy-gate may wait up to an hour
+        # heavy-gate may wait up to the interval (3600 s) and the job gets 4 h more; infinity let a stuck embed run for 50 h.
+        self.assertIn("TimeoutStartSec=%d" % (3600 + 4 * 3600), lines)
         self.assertIn("SuccessExitStatus=75", lines)          # a skip is not a failure
         self.assertFalse([l for l in lines if l.startswith("Nice=")], "qmd-refresh already niceness-adjusts its job")
         starts = [l for l in lines if l.startswith("ExecStart=")]
