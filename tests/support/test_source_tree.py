@@ -193,6 +193,17 @@ class SourceTreeTest(unittest.TestCase):
         self.assertNotIn("NO_PROXY", env)
         self.assertEqual((env["HOME"], env["HTTPS_PROXY"], env["KEEP_ME"]), ("/h", "http://127.0.0.1:1", "1"))
 
+    def test_env_drops_the_machines_host_name_and_xdg_folders_unless_the_caller_passes_them(self):   # a test apply must not write into the real state dir, or read the machine's STEWARD_HOSTNAME
+        host = {"STEWARD_HOSTNAME": "agent-host", "XDG_STATE_HOME": "/real/state", "XDG_CONFIG_HOME": "/real/config", "XDG_DATA_HOME": "/real/data",
+                "XDG_CACHE_HOME": "/real/cache", "XDG_RUNTIME_DIR": "/run/user/1"}
+        with unittest.mock.patch.dict(os.environ, host):
+            env = source_tree.chezmoi_env("/h")
+            passed = source_tree.chezmoi_env("/h", STEWARD_HOSTNAME="omarchy", XDG_STATE_HOME="/own/state")
+        for name in ("STEWARD_HOSTNAME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+            self.assertNotIn(name, env)
+        self.assertEqual(env["XDG_RUNTIME_DIR"], "/run/user/1")
+        self.assertEqual((passed["STEWARD_HOSTNAME"], passed["XDG_STATE_HOME"]), ("omarchy", "/own/state"))
+
 
 def tree_of(root):
     """Every path under `root` with what it holds: a link's target, a file's bytes (a large file's size and time), or None for a folder."""
