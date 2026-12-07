@@ -66,7 +66,7 @@ neovim = "latest"  # Editor
 lazygit = "latest" # Git TUI
 gh = "latest"      # GitHub CLI; also git credential helper (gh auth login is a manual post-provision step)
 ripgrep = "latest" # Fast grep alternative
-# Matches the chezmoi installer in .github/workflows/ci.yml; tests/mise/test_chezmoi_pin.py fails if they differ.
+# Matches the chezmoi pin in scripts/ci-tool-pins.txt (read by the installer CI runs, scripts/ci-install-tool.sh); tests/mise/test_chezmoi_pin.py fails if they differ.
 chezmoi = "2.71.1"
 
 # Durable workflow engine and matching reference providers. Keep versions paired.
