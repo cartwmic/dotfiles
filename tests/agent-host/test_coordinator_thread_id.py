@@ -60,25 +60,27 @@ class Box:
         body.update(data if data is not None else (PERSONAL if profile == "personal" else {}))
         self.config.write_text(json.dumps({"data": body}))
 
-    def env(self, steward=None):
+    def env(self, steward=None, path_prefix=None):
         extra = {"STEWARD_HOSTNAME": steward} if steward else {}
         env = source_tree.chezmoi_env(self.home, **extra)
         # The state dir the script and the reader will use sits inside the throwaway home, never the machine's.
         assert "XDG_STATE_HOME" not in env and env["HOME"] == str(self.home)
+        if path_prefix:   # in front of chezmoi_env's no-op dir, so a stand-in command here wins the lookup
+            env["PATH"] = f"{path_prefix}{os.pathsep}{env['PATH']}"
         return env
 
-    def run(self, *args, steward=None, stdin=None):
+    def run(self, *args, steward=None, stdin=None, path_prefix=None):
         return subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(self.config), "--config-format", "yaml", "--destination", str(self.home),
                                "--persistent-state", str(self.state), *[str(a) for a in args]],
-                              input=stdin, capture_output=True, text=True, env=self.env(steward), timeout=180)
+                              input=stdin, capture_output=True, text=True, env=self.env(steward, path_prefix), timeout=180)
 
     def managed(self, steward=None):
         r = self.run("managed", steward=steward)
         assert r.returncode == 0, r.stderr
         return set(r.stdout.split())
 
-    def apply_script(self, steward="agent-host"):
-        return self.run("apply", "--include=scripts", self.home / SCRIPT, steward=steward)
+    def apply_script(self, steward="agent-host", path_prefix=None):
+        return self.run("apply", "--include=scripts", self.home / SCRIPT, steward=steward, path_prefix=path_prefix)
 
     def repair(self, steward="agent-host"):
         """The one-command repair docs/container-mode.md gives: render the script and run it."""
@@ -163,6 +165,22 @@ class Write(unittest.TestCase):
         self.assertIn("agent-ops", r.stderr)
         self.assertEqual(r.stderr.count("mkdir"), 1, r.stderr)
         (box.home / ".local/state/agent-ops").unlink()   # fixed: the next apply runs it, because the failed run was not recorded
+        self.assertEqual(box.apply_script().returncode, 0)
+        self.assertEqual(box.file.read_text(), DUMMY + "\n")
+
+    def test_a_write_failure_names_the_path_whatever_mkdir_prints(self):   # the CI runner's mkdir says only "mkdir: Already exists"
+        box = Box(self)
+        fakebin = box.tmp / "fakebin"
+        fakebin.mkdir()
+        (fakebin / "mkdir").write_text("#!/bin/sh\necho 'mkdir: Already exists' >&2\nexit 1\n")
+        (fakebin / "mkdir").chmod(0o755)
+        (box.home / ".local/state").mkdir(parents=True)
+        (box.home / ".local/state/agent-ops").write_text("a file where the folder should be")
+        r = box.apply_script(path_prefix=fakebin)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("agent-ops", r.stderr)
+        self.assertEqual(r.stderr.count("mkdir"), 1, r.stderr)
+        (box.home / ".local/state/agent-ops").unlink()   # the real mkdir now: the failed run was not recorded, so this one runs
         self.assertEqual(box.apply_script().returncode, 0)
         self.assertEqual(box.file.read_text(), DUMMY + "\n")
 

@@ -8,10 +8,11 @@ The id is data (.chezmoidata.toml, agentHostCoordinator.threadId). A bad value f
 # Rerun key (chezmoi reruns this when its text changes): {{ $id }}
 set -eu
 umask 022
+die() { printf 'coordinator-thread-id: cannot %s\n' "$1" >&2; exit 1; }   # names the path itself: mkdir, printf and mv word their errors differently
 dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-ops"
-mkdir -p "$dir"
+mkdir -p "$dir" || die "create $dir"
 tmp="$dir/.coordinator-thread-id.tmp.$$"
 trap 'rm -f "$tmp"' EXIT
-printf '%s\n' '{{ $id }}' > "$tmp"
-chmod 0644 "$tmp"
-mv -f "$tmp" "$dir/coordinator-thread-id"
+printf '%s\n' '{{ $id }}' > "$tmp" || die "write $tmp"
+chmod 0644 "$tmp" || die "set mode on $tmp"
+mv -f "$tmp" "$dir/coordinator-thread-id" || die "replace $dir/coordinator-thread-id"
