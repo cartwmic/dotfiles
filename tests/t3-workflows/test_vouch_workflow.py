@@ -1573,6 +1573,7 @@ class VouchScopedRepair(unittest.TestCase):
         body = {
             "plan-exit": "import sys\nsys.exit(3)\n",
             "plan-garbage": "print('not json')\n",
+            "plan-edits-then-garbage": f"import subprocess, sys\nif sys.argv[1] == 'plan':\n    subprocess.call([sys.executable, '-I', {str(real)!r}, *sys.argv[1:]], stdout=subprocess.DEVNULL)\n    print('not json')\n    sys.exit(0)\nsys.exit(subprocess.call([sys.executable, '-I', {str(real)!r}, *sys.argv[1:]]))\n",
             "scope-exit": f"import subprocess, sys\nif sys.argv[1] == 'scope':\n    sys.exit(3)\nsys.exit(subprocess.call([sys.executable, '-I', {str(real)!r}, *sys.argv[1:]]))\n",
         }[mode]
         (Path(td) / "repair_scope.py").write_text(body)
@@ -1588,6 +1589,14 @@ class VouchScopedRepair(unittest.TestCase):
             self.assertIn("reason", row)
             self.assertEqual(out["finalText"], DOC, mode)  # the file is as it stood before the repairer
             self.assertIn("precision", out["result"]["summary"], mode)
+
+    def test_a_failed_plan_or_scope_after_code_changed_the_file_puts_back_the_bytes_the_readers_read(self):
+        report = 'Repairs\n1. Line 2: Change "5 rows" to "6 rows".\n'
+        for mode, stage in (("plan-edits-then-garbage", "plan-failed"), ("scope-exit", "scope-failed")):
+            out = scoped_run(f"sg-{mode}", report, verdict_script=self.broken_scripts(mode))
+            self.assertEqual(out["result"]["outcome"], "repair-failed", mode)
+            self.assertEqual(repair_row(out)["outcome"], stage, mode)
+            self.assertEqual(out["finalText"], DOC, mode)  # code's own edit is undone too: nothing unrecorded stays in the file
 
     def test_a_lock_lost_before_scope_runs_no_scope_and_leaves_the_file_to_the_new_holder(self):
         out = scoped_run("sl", 'Repairs\n1. Line 4: tidy the page row\n', edits=[{"replace": [3, "name: BETA"]}], stealLockAt="repair-r1")

@@ -991,6 +991,7 @@ workflow(
       const planPath = path.join(prep.roundDir, "REPAIR-PLAN.json");
       const resultPath = path.join(prep.roundDir, "REPAIR-RESULT.md");
       const preCopy = path.join(prep.roundDir, `REPAIR-PRE-${base}`);
+      const readCopy = path.join(prep.roundDir, base); // the archived as-read copy: the restore point when plan or scope fails
       const planNames = [...failedChecks, ...lackingChecks].join(", ");
       const repairCounts = (plan: RepairPlan | null, res: ScopeOut | null) => ({
         mechanical_applied: plan?.mechanical_applied.length ?? 0, agent_items: plan?.agent_items.length ?? 0, unapplied: res?.unapplied.length ?? 0, out_of_scope_reverted: res?.out_of_scope_reverted ?? 0,
@@ -1019,7 +1020,7 @@ workflow(
           }
           if (!plan) {
             const why = planned.code !== 0 ? `repair_scope.py plan exited ${planned.code}: ${planned.out.trim().split("\n").pop()?.slice(0, 200) ?? ""}` : "repair_scope.py plan printed no readable plan";
-            if (fs.existsSync(preCopy)) fs.copyFileSync(preCopy, file); // whatever `plan` did to the file is undone
+            if (fs.existsSync(readCopy)) fs.copyFileSync(readCopy, file); // whatever `plan` did to the file is undone: back to the bytes the readers read, not the half-built result
             appendLog(payload.name, "repair", "plan-failed", Date.now() - repairMark.startedAtMs, { round: rd, reason: why, checks: [...failedChecks, ...lackingChecks], ...repairCounts(null, null) });
             return { held, ok: false, detail: why, text: "", path: "", planJson: "" };
           }
@@ -1080,9 +1081,9 @@ workflow(
           const t0 = Date.now();
           let res: ScopeOut | null = null;
           const scopeFailed = (why: string) => {
-            if (fs.existsSync(preCopy)) fs.copyFileSync(preCopy, file);
+            if (fs.existsSync(readCopy)) fs.copyFileSync(readCopy, file); // the code's own edits are not recorded either, so the file goes back to what the readers read
             appendLog(payload.name, "repair", "scope-failed", Date.now() - repairMark.startedAtMs, { round: rd, reason: why, ...repairCounts(plan, null) });
-            return { changed: false, detail: `not recorded: ${why}; the file is as it stood before the repairer (${planNames})`, held: true, unappliedJson: "[]", resultPath: "" };
+            return { changed: false, detail: `not recorded: ${why}; the file is as the readers read it (${planNames})`, held: true, unappliedJson: "[]", resultPath: "" };
           };
           if (scoped && plan) {
             if (!touch()) { // the lock is checked before `scope` can rewrite the file
