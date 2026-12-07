@@ -576,7 +576,7 @@ let seenAgents = new Set();
 // a reviewer's PASS; a dropped-asks check-in's PASS must also carry its ask rows (a PASS with no rows is not a pass)
 const passReply = (name) => (String(name).startsWith('checkin-') ? 'VERDICT: PASS\nASK 1 | explicit | done | src/a.ts:1' : 'VERDICT: PASS');
 // timeoutAsks: names of asks that nobody answers (the ask comes back as Option.none()); beforeAsk: a hook called with the ask's name before it is answered.
-const script = { repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null };
+const script = { repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false };
 let threadSeq = 0;
 
 const AGENT_OPTIONS = ['brief', 'returns', 'model', 'project', 'environment', 'thread', 'issue', 'timeout', 'quiet', 'title', 'workspace', 'runtimeMode', 'interactionMode'];
@@ -665,7 +665,9 @@ function runAgent(name, opts) {
   agentCalls.push({ name, opts });
   const gone = opts.thread && script.deadThreads.has(opts.thread.threadId);
   const why = gone ? `thread ${opts.thread.threadId} was not found` : script.fails(name, opts);
-  if (why) return { outcome: 'failed', reason: why, ...(!gone && opts.thread ? { thread: { threadId: opts.thread.threadId } } : {}) };
+  // A turn that fails on a NEW thread still has a thread when `script.failsWithThread(name, opts)` is true: T3 made the thread, then the turn failed (a timeout is such a turn; R1 on real T3 returned `thread: { threadId }` with the reason text below).
+  const newThreadMade = !gone && !opts.thread && script.failsWithThread(name, opts);
+  if (why) return { outcome: 'failed', reason: why, ...(!gone && opts.thread ? { thread: { threadId: opts.thread.threadId } } : {}), ...(newThreadMade ? { thread: { threadId: `thr-${++threadSeq}` } } : {}) };
   // A `worktree` workspace is made for real, in the scenario's repo, the way T3 makes one (a new branch from baseRef); an `existing_worktree` is the folder it names. The reply hook gets the folder as ctx.worktreePath.
   let worktreePath = '';
   const ws = opts.workspace;
@@ -2518,6 +2520,8 @@ if (c1.thread !== undefined || !c1.project || c1.title !== 'steward-x-list') fai
 if (!c1.brief.startsWith(`Seat: Scout — ${seatModels.scout.label}\n`)) fail(`brief does not open with the scout seat line: ${c1.brief.slice(0, 80)}`);
 const id1 = saved()['steward-x-list'];
 if (!id1) fail(`first run did not save the thread id: ${JSON.stringify(saved())}`);
+const savedRows = (key) => logRows().filter((r) => r.outcome === 'thread-saved' && r.threadKey === key);
+same(savedRows('steward-x-list').map((r) => r.threadId), [id1], 'the first run logs one thread-saved row with the saved id');
 
 // second run: continues that thread, with thread only
 const second = (await runAsync('steward-x-list', {}));
@@ -2525,6 +2529,7 @@ const c2 = second.calls[0].opts;
 same(Object.keys(c2).sort(), ['brief', 'thread', 'timeout'], 'second run options (thread only)');
 same(c2.thread, { threadId: id1 }, 'second run continues the saved thread');
 same(saved()['steward-x-list'], id1, 'the saved id is unchanged when the thread is continued');
+same(savedRows('steward-x-list').length, 1, 'continuing a saved thread logs no thread-saved row');
 
 // another steward has its own thread
 await runAsync('steward-token-efficiency', {});
@@ -2541,6 +2546,7 @@ const id2 = saved()['steward-x-list'];
 if (!id2 || id2 === id1) fail(`recovery did not save the new thread id: ${JSON.stringify(saved())}`);
 if (!['healthy', 'flagged'].includes(recovered.result.outcome)) fail(`recovery run outcome: ${JSON.stringify(recovered.result)}`);
 if (!logRows().some((r) => r.workflow === 'steward-x-list' && r.outcome === 'thread-reuse-failed')) fail('lost thread not logged');
+same(savedRows('steward-x-list').map((r) => r.threadId), [id1, id2], 'recovery logs one thread-saved row with the new id');
 const after = (await runAsync('steward-x-list', {}));
 same(after.calls[0].opts.thread, { threadId: id2 }, 'the run after recovery continues the new thread');
 
@@ -2551,7 +2557,8 @@ script.fails = () => null;
 same(timedOut.calls.map((c) => c.name), ['run-steward'], 'timeout on live thread must not start a new thread');
 if (timedOut.result.outcome !== 'failed') fail(`timeout outcome must be failed: ${JSON.stringify(timedOut.result)}`);
 same(saved()['steward-x-list'], id2, 'timeout on live thread must keep the saved thread id');
-if (!logRows().some((r) => r.workflow === 'steward-x-list' && r.outcome === 'turn-failed')) fail('live-thread turn failure not logged');
+const liveFail = logRows().filter((r) => r.workflow === 'steward-x-list' && r.outcome === 'turn-failed');
+same(liveFail.map((r) => [r.threadKey, r.threadId]), [['steward-x-list', id2]], 'the turn-failed row names the key and the thread, so a stuck key can be told from a fixed one');
 
 // non-array options in models.json are rejected by loadSeatModels()
 const badModels = path.join(path.dirname(threadsFile), 'bad-options-models.json');
@@ -2633,10 +2640,12 @@ const notADir = path.join(tmpRoot, 'not-a-dir');
 fs.writeFileSync(notADir, 'x');
 process.env.STEWARD_THREADS_PATH = path.join(notADir, 'steward-threads.json');
 const rowsBeforeWrite = corruptRows().length;
+const savedRowsBeforeWrite = logRows().filter((r) => r.outcome === 'thread-saved').length;
 const noWrite = await runAsync('steward-board-grooming', {});
 process.env.STEWARD_THREADS_PATH = threadsFile;
 if (!['healthy', 'flagged'].includes(noWrite.result.outcome)) fail(`an unwritable thread file must not stop the run: ${JSON.stringify(noWrite.result)}`);
 if (!corruptRows().slice(rowsBeforeWrite).some((r) => /could not write the thread file/.test(r.detail))) fail('the failed write was not logged');
+same(logRows().filter((r) => r.outcome === 'thread-saved').length, savedRowsBeforeWrite, 'a save that failed writes no thread-saved row');
 clearAside();
 
 // a stored reply that is not HEALTHY/NONE is flagged
@@ -4026,8 +4035,8 @@ const timedOut = (await runAsync('steward-x-list', {}));
 same(timedOut.result.outcome, 'flag-timeout', 'an unanswered flag finishes the run');
 same(asks.map((a) => a.name), ['steward-flag'], 'one flag question');
 same(asks[0].opts.timeout, '4 hours', 'the flag question must time out');
-same(seenAtAsk, ['flagged'], 'the flagged row is written before the question is asked');
-same(rowsOf('steward-x-list'), ['flagged', 'flag-timeout'], 'log rows of a timed-out flag');
+same(seenAtAsk, ['thread-saved', 'flagged'], 'the thread is saved, then the flagged row is written, both before the question is asked');
+same(rowsOf('steward-x-list'), ['thread-saved', 'flagged', 'flag-timeout'], 'log rows of a timed-out flag');
 if (!timedOut.result.summary.includes('unreachable')) fail(`the summary keeps the finding: ${JSON.stringify(timedOut.result)}`);
 
 // answered: the outcome stays `flagged` and the answer is logged
@@ -4037,7 +4046,7 @@ asks.length = 0;
 script.answer = () => ({ choice: 'investigate', reason: 'look at it today' });
 const answered = (await runAsync('steward-x-list', {}));
 same(answered.result.outcome, 'flagged', 'an answered flag');
-same(rowsOf('steward-x-list').slice(2), ['flagged', 'flag-answered:investigate'], 'log rows of an answered flag');
+same(rowsOf('steward-x-list').slice(3), ['flagged', 'flag-answered:investigate'], 'log rows of an answered flag (the thread was saved on the first run; this run continues it and saves nothing)');
 
 // healthy: no question at all
 asks.length = 0;
@@ -4080,6 +4089,125 @@ await runAsync('steward-x-list', {});
 process.env.AGENT_COORDINATOR_THREAD_ID = savedThread;
 same(sends().length, noThreadBefore, 'nothing is sent with no thread id');
 if (!asks[0].opts.title.startsWith('NOT NOTIFIED')) fail(`the card must say it was not notified: ${asks[0].opts.title}`);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# S1 (D1): a steward's thread id is saved as soon as the thread exists, even when its first turn fails. One scenario per case, so each case fails alone; `process.argv[6]` names the case.
+STEWARD_FIRST_TURN = r"""
+runScenario(async () => {
+const which = process.argv[6];
+const K = 'steward-board-grooming'; // no weekday, interval or precheck: always runs, so the run always reaches the agent
+const threadsFile = process.env.STEWARD_THREADS_PATH;
+const saved = () => (fs.existsSync(threadsFile) ? JSON.parse(fs.readFileSync(threadsFile, 'utf8')) : {});
+const rowsOf = (outcome, key) => logRows().filter((r) => r.outcome === outcome && r.threadKey === key);
+const failedNotices = (from) => sends().slice(from).filter((x) => x.stdin.includes('ended: failed'));
+const REASON = "the agent's turn was stopped: it was not done after 5s"; // the text real T3 gave R1
+const failFirst = (withThread) => { script.fails = (n) => (n === 'run-steward' || n === 'run-steward-new-thread' ? REASON : null); script.failsWithThread = () => withThread; };
+const heal = () => { script.fails = () => null; script.failsWithThread = () => false; };
+const cases = {
+  // a failed first turn on a new thread still saves the thread; the next run continues it and starts no second thread
+  async failedFirstTurnThenReuse() {
+    failFirst(true);
+    const before = sends().length;
+    const run1 = await runAsync(K, {});
+    heal();
+    same(run1.result.outcome, 'failed', 'a failed first turn ends the run failed');
+    same(run1.calls.map((c) => c.name), ['run-steward'], 'one turn, no second thread');
+    const id = saved()[K];
+    if (!id) fail(`the thread of a failed first turn was not saved: ${JSON.stringify(saved())}`);
+    same(rowsOf('thread-saved', K).map((r) => r.threadId), [id], 'exactly one thread-saved row, with the saved id');
+    same(rowsOf('turn-failed', K).map((r) => r.threadId), [id], 'one turn-failed row, naming the key and the thread');
+    same(failedNotices(before).length, 1, 'one failure notice for the run');
+    const run2 = await runAsync(K, {});
+    same(run2.calls.map((c) => c.name), ['run-steward'], 'the next run asks the saved thread');
+    same(Object.keys(run2.calls[0].opts).sort(), ['brief', 'thread', 'timeout'], 'the next run continues the thread (thread only)');
+    same(run2.calls[0].opts.thread, { threadId: id }, 'the next run continues the thread the failed turn left');
+    same(saved()[K], id, 'the saved id is unchanged');
+    same(rowsOf('thread-saved', K).length, 1, 'continuing logs no second thread-saved row');
+    if (!['healthy', 'flagged'].includes(run2.result.outcome)) fail(`the run after the failure: ${JSON.stringify(run2.result)}`);
+  },
+  // a failed turn with no thread attached (the thread was never made): nothing to save, no thread-saved row
+  async failedFirstTurnWithNoThread() {
+    failFirst(false);
+    const before = sends().length;
+    const run1 = await runAsync(K, {});
+    heal();
+    same(run1.result.outcome, 'failed', 'a failed first turn with no thread ends the run failed');
+    same(saved(), {}, 'nothing is saved when no thread exists');
+    same(rowsOf('thread-saved', K).length, 0, 'no thread-saved row');
+    const failedRows = rowsOf('turn-failed', K);
+    same(failedRows.length, 1, 'one turn-failed row, with the key');
+    if ('threadId' in failedRows[0]) fail(`the row names no thread: ${JSON.stringify(failedRows[0])}`);
+    same(failedNotices(before).length, 1, 'one failure notice for the run');
+  },
+  // the saved thread is gone and the new thread's turn fails: the new id is saved
+  async lostThreadThenNewThreadTurnFails() {
+    fs.writeFileSync(threadsFile, JSON.stringify({ [K]: 'T-dead' }));
+    script.deadThreads.add('T-dead');
+    failFirst(true);
+    const before = sends().length;
+    const run1 = await runAsync(K, {});
+    heal();
+    same(run1.calls.map((c) => c.name), ['run-steward', 'run-steward-new-thread'], 'the saved thread is tried, then a new one');
+    same(run1.result.outcome, 'failed', 'the new thread\'s turn failed');
+    const id = saved()[K];
+    if (!id || id === 'T-dead') fail(`the new thread was not saved: ${JSON.stringify(saved())}`);
+    same(rowsOf('thread-saved', K).map((r) => r.threadId), [id], 'one thread-saved row, with the new id');
+    same(rowsOf('turn-failed', K).map((r) => r.threadId), [id], 'one turn-failed row, with the new id');
+    same(failedNotices(before).length, 1, 'one failure notice for the run');
+  },
+  // a save that does not happen leaves no thread-saved row
+  async saveFailsWritesNoRow() {
+    const notADir = path.join(tmpRoot, 'not-a-dir');
+    fs.writeFileSync(notADir, 'x');
+    process.env.STEWARD_THREADS_PATH = path.join(notADir, 'steward-threads.json');
+    let run1;
+    try { run1 = await runAsync(K, {}); } finally { process.env.STEWARD_THREADS_PATH = threadsFile; }
+    same(run1.calls.map((c) => c.name), ['run-steward'], 'the turn ran');
+    same(rowsOf('thread-saved', K).length, 0, 'the save failed, so no thread-saved row');
+  },
+  // steward-x-list-audit shares the thread (and key) of steward-x-list: the row carries the key, not the workflow name. Sundays only, so the weekday is fixed here.
+  async sharedKeyRowCarriesTheKey() {
+    fs.rmSync(threadsFile, { force: true });
+    const realGetDay = Date.prototype.getDay;
+    Date.prototype.getDay = function () { return 0; };
+    let run1;
+    try { run1 = await runAsync('steward-x-list-audit', {}); } finally { Date.prototype.getDay = realGetDay; }
+    same(run1.calls.map((c) => c.name), ['run-steward'], 'the audit ran its turn (it is not skipped on a Sunday)');
+    const id = saved()['steward-x-list'];
+    if (!id) fail(`the shared key got no thread: ${JSON.stringify(saved())}`);
+    const rows = rowsOf('thread-saved', 'steward-x-list');
+    same(rows.map((r) => [r.workflow, r.threadId]), [['steward-x-list-audit', id]], 'the row names the shared key and the audit workflow');
+  },
+  // every row of a run is written inside a journaled step: a resumed run (T3 replays the body, but does not re-run a finished step) then writes no second row.
+  // The stand-in has no replay, so this reads where each row is written, the way test_ask_owner.py does for askOwner.
+  async everyRowIsWrittenInsideItsStep() {
+    const writes = [];
+    const real = fs.appendFileSync;
+    fs.appendFileSync = function (file, data, ...rest) {
+      if (String(file).endsWith('workflows.jsonl')) for (const line of String(data).trim().split('\n')) writes.push({ outcome: JSON.parse(line).outcome, inStep, step: stepNames[stepNames.length - 1] });
+      return real.call(fs, file, data, ...rest);
+    };
+    try {
+      script.reply = () => 'the list is unreachable since 03:00'; // a flag: the run goes on to the owner ask after the save
+      await runAsync(K, {});
+      script.reply = () => 'HEALTHY';
+      failFirst(true);
+      await runAsync('steward-retro', {});
+      heal();
+    } finally {
+      fs.appendFileSync = real;
+    }
+    const outside = writes.filter((w) => !w.inStep);
+    same(outside, [], 'a row written outside a journaled step');
+    same(writes.filter((w) => w.outcome === 'thread-saved').map((w) => w.step), ['save-steward-thread', 'save-steward-thread'], 'thread-saved is written inside save-steward-thread, once per new thread');
+    same(writes.filter((w) => w.outcome === 'turn-failed').map((w) => w.step), ['log-first-turn-failed'], 'turn-failed is written inside its own step');
+    same(writes.filter((w) => w.outcome === 'flagged').length, 1, 'the flagged run reached the owner ask');
+  },
+};
+if (!cases[which]) fail(`no case ${which}`);
+await cases[which]();
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -4766,6 +4894,12 @@ class T3WorkflowsTests(unittest.TestCase):
         for name, trigger in EXPECTED_STEWARDS.items():
             self.assertEqual(data["triggers"][name], [trigger], name)
         self.assertEqual(data["triggers"]["watchdog-hourly"], [{"kind": "every", "i": "10 minutes"}])
+
+    def test_a_steward_saves_its_thread_when_the_thread_exists_even_if_the_first_turn_fails(self):
+        # One harness run per case, so a case fails alone. The first two cases are the failed-turn-then-reuse path, the rest the edges of the new save.
+        for case in ("failedFirstTurnThenReuse", "failedFirstTurnWithNoThread", "lostThreadThenNewThreadTurnFails", "saveFailsWritesNoRow", "sharedKeyRowCarriesTheKey", "everyRowIsWrittenInsideItsStep"):
+            with self.subTest(case=case):
+                run_harness("steward-first-turn", STEWARD_FIRST_TURN, extra=(case,))
 
     def test_prechecks_thread_families_weekday_gates_and_link_renewal_run_without_a_silent_skip(self):
         run_harness("prechecks", PRECHECKS)
