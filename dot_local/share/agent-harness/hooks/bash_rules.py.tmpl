@@ -1300,7 +1300,7 @@ def public_comment_rule(walk, ctx):
 # --- shartifacts-link: the internal shartifacts host in pull request or issue text (work profile only) ---
 SHARTIFACTS_HOST = re.compile(r"(?<![\w-])shartifacts\.internal\.cartwmic\.com", re.I)
 SHARTIFACTS_API_ENDPOINT = re.compile(
-    r"(?:https://[^/]+/(?:api/v3/)?|/)?repos/[^/]+/[^/]+/(?P<kind>pulls|issues)(?:/\d+(?:/(?P<sub>comments(?:/\d+/replies)?|reviews))?/?)?")
+    r"(?:https://[^/]+/(?:api/v3/)?|/)?repos/[^/]+/[^/]+/(?P<kind>pulls|issues)(?:/\d+)?(?:/(?P<sub>comments(?:/\d+(?:/replies)?)?|reviews(?:/\d+(?:/events)?)?))?/?")
 SHARTIFACTS_TEXT_VERBS = {("pr", "create"), ("pr", "edit"), ("pr", "comment"), ("pr", "review"),
                           ("issue", "create"), ("issue", "edit"), ("issue", "comment")}
 SHARTIFACTS_LINK = (

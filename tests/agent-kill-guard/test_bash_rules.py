@@ -2736,6 +2736,10 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
             ("gh api -X POST repos/acme/app/pulls/5/reviews -f body='see %s'" % self.LINK, {}),
             ("gh api repos/acme/app/pulls/5/comments/9/replies -F body=@%s" % body, {}),
             ("gh api repos/acme/app/issues/5/comments --input %s" % body, {}),
+            ("gh api -X PATCH repos/acme/app/issues/comments/12 -f body='see %s'" % self.LINK, {}),  # edits an existing issue comment
+            ("gh api -X PATCH repos/acme/app/pulls/comments/7 -f body='see %s'" % self.LINK, {}),  # edits an existing review comment
+            ("gh api -X PUT repos/acme/app/pulls/5/reviews/9 -f body='see %s'" % self.LINK, {}),  # edits an existing review
+            ("gh api -X POST repos/acme/app/pulls/5/reviews/9/events -f body='see %s'" % self.LINK, {}),  # adds a pending review comment
             ("pr-open --title t --body-file %s" % body, {}),
             ("issue-open --title t --body-file %s" % body, {}),
         ]
@@ -2750,6 +2754,10 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
             ("gh issue comment 5 --body 'see %s'" % self.LINK, self.PRIVATE),
             ("gh api repos/acme/app/issues/5/comments -f body='see %s'" % self.LINK, {}),
             ("gh api repos/acme/app/pulls/5/comments/9/replies -F body=@%s" % body, {}),
+            ("gh api -X PATCH repos/acme/app/issues/comments/12 -f body='see %s'" % self.LINK, {}),
+            ("gh api -X PATCH repos/acme/app/pulls/comments/7 -f body='see %s'" % self.LINK, {}),
+            ("gh api -X PUT repos/acme/app/pulls/5/reviews/9 -f body='see %s'" % self.LINK, {}),
+            ("gh api -X POST repos/acme/app/pulls/5/reviews/9/events -f body='see %s'" % self.LINK, {}),
             ("pr-open --title t --body-file %s" % body, {}),
             ("issue-open --title t --body-file %s" % body, {}),
         ]
@@ -2766,6 +2774,10 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
             ("gh issue edit 5 --body-file %s" % body, {}),
             ("gh api repos/acme/app/issues/5/comments -f body=hi", {}),
             ("gh api repos/acme/app/pulls/5/comments -f body=hi", {}),
+            ("gh api -X PATCH repos/acme/app/issues/comments/12 -f body='the comment now reads differently'", {}),  # an edit without the host
+            ("gh api -X PATCH repos/acme/app/pulls/comments/7 -f body='the comment now reads differently'", {}),
+            ("gh api -X PUT repos/acme/app/pulls/5/reviews/9 -f body='the review now reads differently'", {}),
+            ("gh api -X POST repos/acme/app/pulls/5/reviews/9/events -f body='the comment now reads differently'", {}),
             ("pr-open --title t --body-file %s" % body, {}),
             ("issue-open --title t --body-file %s" % body, {}),
             ("gh pr list", {}),
