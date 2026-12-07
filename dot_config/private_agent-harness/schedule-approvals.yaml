@@ -122,6 +122,22 @@ schedules:
     approved_by: michael
     approved_at: "2026-12-03"
     notes: "Deterministic GitHub and TickTick mirror into Plane (plane-sync.timer; no model call, read-only upstream; docs/plane-sync.md)."
+  pve-pool01-replicate:
+    kind: systemd-timer
+    schedule: "daily 04:15 PST"
+    enabled: true
+    hosts: [pve]
+    approved_by: michael
+    approved_at: "2026-12-04"
+    notes: "Deterministic nightly ZFS send/recv replication of pool-01 -> pve2:tank/pool-01-replica over 10G SFP+ (10.19.2.1 -> 10.19.2.2). No model call."
+  homelab-steward-renovate:
+    kind: k8s-cronjob
+    schedule: "0 5 * * 1 (Mondays 05:00 UTC)"
+    enabled: true
+    hosts: [homelab-cluster]
+    approved_by: michael
+    approved_at: "2026-12-04"
+    notes: "Mechanical weekly Renovate CronJob in namespace homelab-steward running renovate/renovate against renovate.json. No model call."
   seedbox-sweeper:
     kind: k8s-cronjob
     schedule: "17 4 * * * (daily 04:17 America/Los_Angeles)"
