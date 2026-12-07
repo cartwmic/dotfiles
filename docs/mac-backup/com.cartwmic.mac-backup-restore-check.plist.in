@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.cartwmic.mac-backup-restore-check</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/python3</string><string>@HOME@/.local/share/mac-backup/mac_backup.py</string><string>restore-check</string>
+  </array>
+  <!-- 04:00 on the 1st of each month; launchd runs a missed one when the Mac wakes. -->
+  <key>StartCalendarInterval</key><dict><key>Day</key><integer>1</integer><key>Hour</key><integer>4</integer><key>Minute</key><integer>0</integer></dict>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>@HOME@/.local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StandardOutPath</key><string>@HOME@/.local/state/mac-backup/launchd.log</string>
+  <key>StandardErrorPath</key><string>@HOME@/.local/state/mac-backup/launchd.log</string>
+</dict></plist>

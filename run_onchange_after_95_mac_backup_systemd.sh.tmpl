@@ -1,0 +1,40 @@
+{{- if eq (includeTemplate "mac_backup_config" .) "true" -}}
+#!/bin/sh
+# Load or reload the NAS backup timers (mac-backup.timer hourly, mac-backup-restore-check.timer monthly) when their units or the setting change. Linux only, and only while
+# chezmoi data macBackup.enabled is true (docs/mac-backup.md); a disabled render of this file is empty. Same shape as the session-cost loader
+# (run_onchange_after_86_session_cost_systemd.sh.tmpl). Turning the setting off stops chezmoi managing the stack and leaves the timers as they are: the way back is in docs/mac-backup.md.
+# backup service: {{ include "dot_config/systemd/user/mac-backup.service" | sha256sum }}
+# backup timer: {{ include "dot_config/systemd/user/mac-backup.timer" | sha256sum }}
+# restore-check service: {{ include "dot_config/systemd/user/mac-backup-restore-check.service" | sha256sum }}
+# restore-check timer: {{ include "dot_config/systemd/user/mac-backup-restore-check.timer" | sha256sum }}
+# setting: {{ includeTemplate "mac_backup_config" . }}
+#
+# Fails (and so fails the apply) when systemd does not end up with both timers active: chezmoi records a run_onchange script only when it succeeds,
+# so the next apply tries again. A host with no systemd user manager (a container, WSL without systemd) has nothing to load into: a notice and a clean exit.
+set -eu
+log() { printf '[mac_backup_systemd] %s: %s\n' "$1" "$2"; }
+
+[ "$(uname -s)" = Linux ] || exit 0
+if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+  log INFO "no systemd user manager here; the mac-backup timers are not loaded"
+  exit 0
+fi
+dir="$HOME/.config/systemd/user"
+for u in mac-backup.service mac-backup.timer mac-backup-restore-check.service mac-backup-restore-check.timer; do
+  if [ ! -f "$dir/$u" ]; then
+    log ERROR "$dir/$u is not installed; apply the mac-backup units too, then apply again"
+    exit 1
+  fi
+done
+if [ ! -f "$HOME/.ssh/mac-backup" ]; then
+  log ERROR "$HOME/.ssh/mac-backup (the NAS login key) is missing; put it there, then apply again"
+  exit 1
+fi
+systemctl --user daemon-reload
+for t in mac-backup.timer mac-backup-restore-check.timer; do
+  systemctl --user enable "$t" >/dev/null 2>&1 || { log ERROR "could not enable $t"; exit 1; }
+  systemctl --user restart "$t" || { log ERROR "could not start $t; see: journalctl --user -u $t"; exit 1; }
+  systemctl --user is-active --quiet "$t" || { log ERROR "$t is not active after the restart"; exit 1; }
+done
+log INFO "loaded mac-backup.timer (hourly) and mac-backup-restore-check.timer (monthly); journalctl --user -u mac-backup"
+{{- end }}

@@ -1,0 +1,10 @@
+# 04:00 on the 1st of each month; Persistent runs a missed one when the box is back.
+[Unit]
+Description=Monthly restore check of the NAS backup
+
+[Timer]
+OnCalendar=*-*-01 04:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

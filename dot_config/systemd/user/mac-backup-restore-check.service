@@ -1,0 +1,11 @@
+# systemd user unit: the Linux counterpart of com.cartwmic.mac-backup-restore-check.plist.in (docs/mac-backup.md).
+[Unit]
+Description=Monthly restore check of the NAS backup (rustic)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/mac-backup/mac_backup.py restore-check
+Nice=10
+IOSchedulingClass=idle
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus

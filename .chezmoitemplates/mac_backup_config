@@ -1,0 +1,18 @@
+{{- /* mac_backup_config: "true" or "false": whether the NAS backup stack (~/.local/share/mac-backup, its four systemd user units and the load script) is installed.
+Local chezmoi data macBackup.enabled (true or false). Default: false. The backup needs values that exist only in this machine's local data (docs/mac-backup.md, "Local data keys"),
+so a default-on gate would fail a full apply on every other personal Linux host. `true` anywhere but the personal profile on Linux, outside container mode, fails the render, and so does
+any value but true or false, so a typo applies nothing. Used by .chezmoiignore, the stack's templates and the load script. */ -}}
+{{- $set := printf "%v" (dig "macBackup" "enabled" "" .) -}}
+{{- $on := false -}}
+{{- if ne $set "" -}}
+{{-   if not (has $set (list "true" "false")) -}}
+{{-     fail (printf "macBackup.enabled must be true or false, got %q" $set) -}}
+{{-   end -}}
+{{-   if eq $set "true" -}}
+{{-     if not (and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") (not (includeTemplate "container" . | fromJson).enabled)) -}}
+{{-       fail "macBackup.enabled can only be true on the personal profile on Linux outside container mode: the backup runs from this host's systemd user timers" -}}
+{{-     end -}}
+{{-     $on = true -}}
+{{-   end -}}
+{{- end -}}
+{{- $on -}}

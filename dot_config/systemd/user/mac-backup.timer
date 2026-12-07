@@ -1,0 +1,12 @@
+# Hourly tick, and one shortly after boot or login (launchd's RunAtLoad). A box that was off or an NAS that was down gets
+# its backup on the first tick after both are back; Persistent covers a tick missed while the box was off.
+[Unit]
+Description=Hourly tick for the NAS backup
+
+[Timer]
+OnCalendar=hourly
+OnStartupSec=2min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

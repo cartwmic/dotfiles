@@ -1,0 +1,47 @@
+#!/usr/bin/perl
+# run-step CMD ARGS...: run one step in its own process group. No execution
+# deadline: a step may run as long as it makes progress.
+# - SIGTERM/SIGINT/SIGHUP to run-step are forwarded to the whole group. If the
+#   group is still alive after a termination grace period (RUN_STEP_GRACE seconds,
+#   default 10) it is killed with SIGKILL. The grace period only starts once a stop
+#   has been requested; it is not a limit on how long the step may run.
+# - If the main process exits and leaves other processes in its group (for
+#   example a warm-up "sleep"), they are terminated, then killed, reported, and the
+#   step fails (exit 70) even if the main process exited 0.
+# - Exit status: the command's; 128+signal if it or run-step was signalled; 70 for
+#   leftover processes.
+use strict; use warnings; use POSIX qw(:sys_wait_h setpgid);
+my $grace = $ENV{RUN_STEP_GRACE} // 10;
+my $pid = fork() // die "run-step: fork: $!";
+if ($pid == 0) { setpgid(0, 0); exec { $ARGV[0] } @ARGV or die "run-step: exec $ARGV[0]: $!"; }
+setpgid($pid, $pid);
+my $got = 0;
+$SIG{ALRM} = sub {
+  print STDERR "run-step: group $pid still running $grace s after stop request; sending SIGKILL\n";
+  kill 'KILL', -$pid;
+};
+for my $s (qw(TERM INT HUP)) {
+  $SIG{$s} = sub {
+    return if $got;
+    $got = { TERM => 15, INT => 2, HUP => 1 }->{$s};
+    kill 'TERM', -$pid; alarm $grace;
+  };
+}
+my $w;
+do { $w = waitpid($pid, 0) } while ($w == -1 && $!{EINTR});
+my $st = $?;
+my $leftover = 0;
+if (kill 0, -$pid) {
+  my @left = grep { /\S/ } split /\n/, `ps -o pid=,command= -g $pid 2>/dev/null`;
+  $leftover = scalar(@left) || 1;
+  print STDERR "run-step: $leftover leftover process(es) in group $pid after the step exited; terminating\n";
+  kill 'TERM', -$pid;
+  for (1 .. 10 * $grace) { last unless kill 0, -$pid; select(undef, undef, undef, 0.1); }
+  kill 'KILL', -$pid if kill 0, -$pid;
+}
+alarm 0;
+exit(128 + $got) if $got;
+exit(128 + ($st & 127)) if $st & 127;
+exit($st >> 8) if $st >> 8;
+exit(70) if $leftover;
+exit(0);
