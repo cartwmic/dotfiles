@@ -1146,7 +1146,9 @@ for (const [what, rollup] of [['a rollup that is not a list', null], ['an empty 
   if (mergeGateMod.checksAreClean(rollup).ok !== false) fail(`checksAreClean failed open on ${what}!`);
 }
 if (mergeGateMod.checksAreClean([{ state: 'SUCCESS' }, { context: 'merge-gate/passed', state: 'FAILURE' }, { name: 'merge-gate/passed', status: 'COMPLETED', conclusion: 'FAILURE' }]).ok !== true) fail('checksAreClean counted the gate\'s own status!');
-if (mergeGateMod.checksPending([{ context: 'merge-gate/passed', state: 'PENDING' }]) !== false || mergeGateMod.checksPending([{ context: 'ci', state: 'PENDING' }]) !== true) fail('checksPending must ignore only the gate\'s own status');
+if (mergeGateMod.checksAreClean([{ name: 'fast', status: 'COMPLETED', conclusion: 'SUCCESS' }, { name: 'ci-time-budget', status: 'COMPLETED', conclusion: 'FAILURE' }]).ok !== true) fail('checksAreClean blocked on advisory ci-time-budget FAILURE!');
+if (mergeGateMod.checksAreClean([{ name: 'ci-time-budget', status: 'COMPLETED', conclusion: 'SUCCESS' }]).ok !== false) fail('checksAreClean failed open when only advisory ci-time-budget was present!');
+if (mergeGateMod.checksPending([{ context: 'merge-gate/passed', state: 'PENDING' }]) !== false || mergeGateMod.checksPending([{ name: 'ci-time-budget', status: 'IN_PROGRESS' }]) !== false || mergeGateMod.checksPending([{ context: 'ci', state: 'PENDING' }]) !== true) fail('checksPending must ignore only gate and advisory checks');
 
 console.log(JSON.stringify({ ok: true, workflows: registered.map((w) => w.name), triggers: Object.fromEntries(registered.map((w) => [w.name, w.opts.triggers])) }));
 });

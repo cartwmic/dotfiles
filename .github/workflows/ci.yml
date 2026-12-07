@@ -45,7 +45,12 @@ jobs:
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      elapsed_s: ${{ steps.fast_timer_end.outputs.elapsed_s }}
     steps:
+      - name: Start build-and-test timer
+        id: fast_timer_start
+        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -114,6 +119,51 @@ jobs:
             echo "::endgroup::"
           done
           if [ -n "$failed" ]; then echo "FAILED:$failed" >&2; exit 1; fi
+      - name: Record build-and-test elapsed seconds
+        id: fast_timer_end
+        if: ${{ !cancelled() }}
+        env:
+          STARTED: ${{ steps.fast_timer_start.outputs.started }}
+        run: |
+          set -euo pipefail
+          if [ -n "${STARTED:-}" ]; then
+            now=$(date +%s)
+            elapsed=$((now - STARTED))
+            echo "elapsed_s=$elapsed" >> "$GITHUB_OUTPUT"
+            echo "fast build-and-test elapsed: ${elapsed}s"
+          fi
+
+  # Non-blocking 2-minute CI time budget check for pull requests: fails (goes red) when `fast` exceeds 120 s so regressions are visible
+  # without blocking merges (not a required branch-protection check; required checks remain `fast` and `merge-gate/passed`).
+  ci-time-budget:
+    if: ${{ github.event_name == 'pull_request' }}
+    needs: fast
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: "CI time budget: fail when fast build-and-test exceeds 120s (non-blocking)"
+        env:
+          ELAPSED_S: ${{ needs.fast.outputs.elapsed_s }}
+          BUDGET_S: "120"
+        run: |
+          set -euo pipefail
+          case "$ELAPSED_S" in
+            ""|*[!0-9]*)
+              echo "ci-time-budget: ERROR — invalid elapsed_s='$ELAPSED_S'" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$ELAPSED_S" -gt "$BUDGET_S" ]; then
+            over=$((ELAPSED_S - BUDGET_S))
+            msg="ci-time-budget: FAIL — fast build-and-test took ${ELAPSED_S}s (budget ${BUDGET_S}s, over by ${over}s)"
+            echo "$msg" >&2
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          headroom=$((BUDGET_S - ELAPSED_S))
+          msg="ci-time-budget: OK — fast build-and-test took ${ELAPSED_S}s (budget ${BUDGET_S}s, ${headroom}s headroom)"
+          echo "$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
 
   # The browse-only guard is the check that keeps agents on Browse, and it is wired into five harnesses through the T3 hook and profile templates, so a pull request runs its own suites
   # in full, beside `fast` (about eight minutes, mostly the replay of ~950 real shell commands in tests/browse-only). A change to the hook templates once broke five tests in
