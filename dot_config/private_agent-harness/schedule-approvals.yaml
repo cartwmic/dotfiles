@@ -122,3 +122,19 @@ schedules:
     approved_by: michael
     approved_at: "2026-12-03"
     notes: "Deterministic GitHub and TickTick mirror into Plane (plane-sync.timer; no model call, read-only upstream; docs/plane-sync.md)."
+  seedbox-sweeper:
+    kind: k8s-cronjob
+    schedule: "17 4 * * * (daily 04:17 America/Los_Angeles)"
+    enabled: true
+    hosts: [homelab-cluster]
+    approved_by: "michael (Syncthing plan, cartwmic-homelab-v2 issue #881)"
+    approved_at: "2026-12-06"
+    notes: "Daily leftover sweeper CronJob in namespace seedbox-watch (cartwmic-homelab-v2 k8s/seedbox-watch): deletes seedbox files older than 30 days that no qBittorrent torrent owns; never touches .st* paths; refuses on an empty or unreadable torrent list. Ships in dry-run (SWEEP_APPLY=false); every run is logged. No model call."
+  syncthing-watch:
+    kind: k8s-cronjob
+    schedule: "*/10 * * * * (every 10 minutes)"
+    enabled: true
+    hosts: [homelab-cluster]
+    approved_by: "michael (Syncthing plan, cartwmic-homelab-v2 issue #881)"
+    approved_at: "2026-12-06"
+    notes: "Read-only watch CronJob in namespace seedbox-watch (cartwmic-homelab-v2 k8s/seedbox-watch): Syncthing link down over 1h, folder errors and missing .stfolder on both sides, completed downloads unimported over 7 days; posts to Alertmanager. Changes nothing. No model call."
