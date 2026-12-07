@@ -1,13 +1,14 @@
-# Approved recurring schedules for personal hosts. Four kinds: `t3-workflow` (~/.t3/workflows/), `systemd-user-timer` (a user timer under ~/.config/systemd/user/), `systemd-timer` (a system timer on another host, e.g. pve) and `k8s-cronjob` (a CronJob in the homelab cluster).
+# Approved recurring schedules for personal hosts. Five kinds: `t3-workflow` (~/.t3/workflows/), `systemd-user-timer` (a user timer under ~/.config/systemd/user/), `systemd-timer` (a system timer on another host, e.g. pve), `k8s-cronjob` (a CronJob in the homelab cluster), and `t3-task` (a scheduled task in a steward pod's own T3; a model runs).
 # Set `enabled: false` on any entry to pause it immediately without editing workflow code. A durable pause is this file in the repo, then `dotfiles-apply`: every pod start re-applies it.
 # `hosts:` pins an entry to the machines it may run on (hostname, or STEWARD_HOSTNAME), so two personal hosts never run one steward twice.
 # The stewards and the link renewal run on the agent-host pod ([agent-host]; the pod sets STEWARD_HOSTNAME=agent-host). watchdog-hourly runs on both machines, because the plane-sync log and each
 # machine's own T3 links are read where they are written. The user timers (qmd-refresh, plane-sync, mac-backup, mac-backup-restore-check, agent-events, session-cost) need systemd, which the pod has not, so they stay on omarchy.
-# Michael approved the stewards on 2026-12-02 (token-efficiency on 2026-12-03); each runs on its own durable T3 thread. The alert, budget and homelab stewards were dropped.
+# Michael approved the stewards on 2026-12-02 (token-efficiency on 2026-12-03); each runs on its own durable T3 thread. The alert steward folded into homelab-steward; the budget and homelab stewards run as their own pods (the budget steward's two scheduled tasks are the rows budget-steward-daily-pass and budget-steward-weekly-report; decision page: shartifacts 131bfdb42214f76340a3cc3e).
 # The rows with approved_at 2026-12-04 and "Phase 4 Intent" are the sub-schedules of the legacy x-list, token-efficiency, retro and board leads, ported to the pod under the Phase 4 Intent
 # (shartifacts ca78dc4c37b773e42e416476) Michael approved, with link-renew-daily, which replaces the coordinator's lead-renew.
 # The qmd-refresh timer's ExecCondition (qmd_refresh_check.py enabled) reads its `enabled:` and `hosts:` here: `enabled: false` skips every run at once, no apply.
 # `plane-sync` is a systemd user timer, not a T3 workflow: no model runs (docs/plane-sync.md). Its `plane-sync all --scheduled` reads this row on every start.
+# `t3-task` rows are a record: nothing reads `enabled:` for them. To pause one, pause the task in the budget-steward pod's own T3. They are not run by this repo's workflows.
 version: 1
 schedules:
   steward-x-list:
@@ -186,3 +187,19 @@ schedules:
     approved_by: "michael (Syncthing plan, cartwmic-homelab-v2 issue #881)"
     approved_at: "2026-12-06"
     notes: "Read-only watch CronJob in namespace seedbox-watch (cartwmic-homelab-v2 k8s/seedbox-watch): Syncthing link down over 1h, folder errors and missing .stfolder on both sides, completed downloads unimported over 7 days; posts to Alertmanager. Changes nothing. No model call."
+  budget-steward-daily-pass:
+    kind: t3-task
+    schedule: "daily 06:00 (America/Los_Angeles)"
+    enabled: true
+    hosts: [budget-steward]
+    approved_by: "michael (decision 2026-12-07: keep them)"
+    approved_at: "2026-12-07"
+    notes: "The budget steward's daily pass, a scheduled task in the budget-steward pod's own T3 (a model runs): the lead runs the bank sync, the findings checks, the Amazon split steps and `steward categorize` (which writes a category and a #steward-review tag to every uncategorized Actual Budget row), then posts a short summary and any pairs list; nothing is merged before Michael replies. Michael's household budget digest, not agent spend. Source: budget-steward README, Daily pass."
+  budget-steward-weekly-report:
+    kind: t3-task
+    schedule: "Mondays 06:30 (America/Los_Angeles)"
+    enabled: true
+    hosts: [budget-steward]
+    approved_by: "michael (decision 2026-12-07: keep them)"
+    approved_at: "2026-12-07"
+    notes: "The budget steward's weekly report, a scheduled task in the budget-steward pod's own T3 (a model runs): the lead runs `steward begin weekly` then `steward weekly-report`, which posts the report for the seven days ending yesterday, the findings part when there is something to say, and the delivery failures since the last report. Michael's household budget digest, not agent spend. Source: budget-steward README, Weekly report."

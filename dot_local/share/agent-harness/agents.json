@@ -263,14 +263,14 @@
         {
           "trigger": "keeper:steward/daily",
           "schedule": "cron 0 6 * * * America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+          "approval_row": "budget-steward-daily-pass",
+          "note": "approved 2026-12-07 (Michael: keep them); row in schedule-approvals.yaml"
         },
         {
           "trigger": "keeper:steward/weekly",
           "schedule": "cron 30 6 * * 1 America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+          "approval_row": "budget-steward-weekly-report",
+          "note": "approved 2026-12-07 (Michael: keep them); row in schedule-approvals.yaml"
         }
       ],
       "lead_types": [
@@ -378,6 +378,26 @@
       "kind": "approval-row",
       "id": "plane-sync",
       "reason": "Systemd user timer; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
+      "id": "mac-backup",
+      "reason": "Systemd user timer; hourly tick of the NAS backup; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
+      "id": "mac-backup-restore-check",
+      "reason": "Systemd user timer; monthly restore check of the NAS backup; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
+      "id": "agent-events",
+      "reason": "Systemd user timer; agent-events exporter every 2 minutes; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
+      "id": "session-cost",
+      "reason": "Systemd user timer; daily session-cost snapshot; the row says no model call."
     },
     {
       "kind": "approval-row",
