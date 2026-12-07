@@ -263,6 +263,12 @@ inside one of these source subtrees loads this file and its local guide:
 - [passage-review](./dot_local/share/passage-review/AGENTS.md) — snapshot, note, export, and phone-local invariants.
 - [passage-review Pi adapter](./dot_pi/private_agent/extensions/passage-review/AGENTS.md) — `/review` TUI entry and process handoff.
 
+Also tracked, and not named above, so that every tracked instruction file is named here:
+
+- [dot_claude/CLAUDE.md.tmpl](./dot_claude/CLAUDE.md.tmpl) — one-line template that renders `~/.claude/CLAUDE.md` (Claude's user-level instructions) from the shared `claude_instructions` template.
+- [dot_claude/fleet/worker/CLAUDE.md.tmpl](./dot_claude/fleet/worker/CLAUDE.md.tmpl) — the same text minus the hindsight memory guide; renders `~/.claude/fleet/worker/CLAUDE.md` for fleet workers.
+- [canonical/instructions/AGENTS.md](./dot_local/share/agent-harness/canonical/instructions/AGENTS.md) — the shared user-level instruction text that every harness gets (deployed under `~/.local/share/agent-harness/canonical/instructions/`).
+
 For phone config, bootstrap, or SSH/jump changes, load
 [termux/README.md](./termux/README.md); its phone procedure remains subordinate
 to this guide's apply, secrets, and approval rules.

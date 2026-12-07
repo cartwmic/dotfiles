@@ -34,6 +34,13 @@ Pi-global agent instructions are in [dot_pi/private_agent/literal_AGENTS.md.tmpl
 
 ## Quick Start
 
+The `profile` in your chezmoi config picks what gets deployed. `personal` is the
+full desktop and agent stack; `axon-work-computer` is the work laptop subset. See
+[docs/profiles.md](./docs/profiles.md) for what each profile gets. Prerequisites:
+
+- **personal**: on macOS, Homebrew; `GH_TOKEN` exported for the first apply; and on a desktop, an authenticated 1Password CLI (`op`) that can read the RustDesk item (below).
+- **axon-work-computer**: on macOS, Homebrew; `GH_TOKEN` exported for the first apply. The RustDesk item below is for a personal desktop only. The work profile reads 1Password through a service-account token, not the desktop app (see [docs/profiles.md](./docs/profiles.md)).
+
 On macOS, install [Homebrew](https://brew.sh/) first; the mise install script
 stops if `brew` is missing. On a `personal` desktop, prepare an authenticated
 1Password CLI (`op`) that can read `op://developer/RustDesk/password` before
@@ -851,10 +858,12 @@ Component READMEs cover setup and use:
 
 - [Termux and phone SSH](./termux/README.md)
 - [session-recap](./dot_local/share/session-recap/README.md)
+- [Profile coverage](./docs/profiles.md)
 - [QMD search](./docs/qmd.md)
 - [passage-review](./dot_local/share/passage-review/README.md) and its [Pi `/review` entry point](./dot_pi/private_agent/extensions/passage-review/README.md)
 - [Pi extensions](./dot_pi/private_agent/extensions/README.md.tmpl) (index for the other extension guides)
 - [Harness skills and MCP](./dot_local/share/agent-harness/README.md), [Pi patches](./dot_local/share/pi-patches/README.md), [Neovim](./dot_config/nvim/README.md), and [Zellij](./dot_config/zellij/README.md)
+- [docs/ index](./docs/README.md) (every doc in `docs/`, with a status column)
 
 ## Validation
 
