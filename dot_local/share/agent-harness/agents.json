@@ -381,6 +381,26 @@
     },
     {
       "kind": "approval-row",
+      "id": "mac-backup",
+      "reason": "Systemd user timer; hourly tick of the NAS backup; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
+      "id": "mac-backup-restore-check",
+      "reason": "Systemd user timer; monthly restore check of the NAS backup; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
+      "id": "agent-events",
+      "reason": "Systemd user timer; agent-events exporter every 2 minutes; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
+      "id": "session-cost",
+      "reason": "Systemd user timer; daily session-cost snapshot; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
       "id": "pve-pool01-replicate",
       "reason": "Systemd timer for ZFS replication; the row says no model call."
     },
