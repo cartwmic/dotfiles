@@ -304,7 +304,7 @@
         "coordinator:leads/alert-steward.json link_url",
         "coordinator:leads/alert-steward.json namespace"
       ],
-      "note": "The alert steward is folded in here (owner's instruction): it is listed only as homelab-steward. `replaces` names the old alert-steward agent paths this row covers; `related_old_names` names the old name in separate things (the arc-alert-steward CI runner set for the cartwmic/alert-steward repo, a proxy key name). Those paths stay live and are only recorded (R-55). Its old weekly keeper job (0 7 * * 1) is named here, not as a trigger, because the job store was not read. Opus is configured: a recorded exception.",
+      "note": "The alert steward is folded in here (owner's instruction): it is listed only as homelab-steward. `replaces` names the old alert-steward agent paths this row covers; `related_old_names` names the old name in separate things (the arc-alert-steward CI runner set for the cartwmic/alert-steward repo, a proxy key name). Those paths stay live and are only recorded (R-55). Its old weekly keeper job (0 7 * * 1) is named here, not as a trigger, because the job store was not read. Opus is configured here, which the seat table does not list for this seat; no exception record was found.",
       "related_old_names": [
         "k8s/arc-runners/kustomization.yaml releaseName",
         "k8s/arc-runners/kustomization.yaml githubConfigUrl",
@@ -326,7 +326,7 @@
           "note": "event-driven, no schedule."
         }
       ],
-      "note": "Opus is configured: a recorded exception. Retired by S8 if the D2 cutover passes."
+      "note": "Opus is configured here, which the seat table does not list for this seat; no exception record was found. Retired by S8 if the D2 cutover passes."
     },
     {
       "name": "media-steward",

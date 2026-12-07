@@ -11,7 +11,9 @@ git archives of origin/main of the real repos and prints only repo names, short 
 """
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import importlib.util
 import json
 import os
@@ -67,8 +69,33 @@ class Case(unittest.TestCase):
         for flag, val in (("k8s-dir", k8s), ("leads-dir", leads), ("threads-file", threads)):
             if val is not None:
                 argv += [f"--{flag}", str(val)]
-        r = subprocess.run(argv, capture_output=True, text=True)
-        return r.returncode, r.stdout + r.stderr
+        return self.run_cli(argv[3:])
+
+    def run_cli(self, args, real=False):
+        """(exit code, output). In process by default (fast); real=True spawns the script as a person or CI would. The log goes to a scratch state folder either way."""
+        state = self.tmp / "state"
+        if real:
+            r = subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, env={**os.environ, "XDG_STATE_HOME": str(state)})
+            return r.returncode, r.stdout + r.stderr
+        out, err = io.StringIO(), io.StringIO()
+        old = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_STATE_HOME"] = str(state)
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    code = checker.main(list(args))
+                except SystemExit as stop:
+                    code = stop.code
+        finally:
+            if old is None:
+                os.environ.pop("XDG_STATE_HOME", None)
+            else:
+                os.environ["XDG_STATE_HOME"] = old
+        return code, out.getvalue() + err.getvalue()
+
+    def log_lines(self):
+        f = self.tmp / "state/check-agents-register/log.jsonl"
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.is_file() else []
 
     def fails(self, needle, **kw):
         code, out = self.cli(**kw)
@@ -87,8 +114,10 @@ class TestClean(Case):
         print("mode:", out.strip())
 
     def test_default_cli_with_no_arguments_passes(self):
-        r = subprocess.run([sys.executable, "-I", str(SCRIPT)], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        code, out = self.run_cli([], real=True)
+        self.assertEqual(code, 0, out)
+        (rec,) = self.log_lines()
+        self.assertEqual((rec["outcome"], rec["exit"], rec["mode"]), ("ok", 0, "pinned"))
 
     APPROVALS_SAMPLE = 'version: 1\nschedules:\n  # a comment\n  one-row:\n    kind: t3-workflow\n    schedule: "daily 06:00"\n  two_row:\n    kind: systemd\n    enabled: true\nother:\n  not-a-row:\n'
     STEWARDS_SAMPLE = (
@@ -122,8 +151,8 @@ class TestClean(Case):
         self.bad_input(approvals="version: 1\nschedules:\n")
 
     def test_missing_register_is_bad_input(self):
-        r = subprocess.run([sys.executable, "-I", str(SCRIPT), "--register", str(self.tmp / "nope.json")], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 2)
+        code, _ = self.run_cli(["--register", str(self.tmp / "nope.json")])
+        self.assertEqual(code, 2)
 
     def test_measure_every_steward_is_in_the_register(self):
         """Derived from the real stewards.ts, schedule-approvals.yaml and pinned trees, so adding or retiring a steward needs no edit here."""
@@ -349,6 +378,50 @@ class TestCoverage(Case):
     def test_a_keeper_trigger_on_the_wrong_lead_type(self):
         self.agent("lead-board")["triggers"].append({"trigger": "keeper:retro/daily", "schedule": "x", "approval_row": "none", "note": "x"})
         self.fails("lead type retro is not in the row's lead_types")
+
+
+class TestRunLog(Case):
+    """Every run leaves one JSON line that survives the terminal (design principle 14)."""
+
+    def test_a_clean_run_logs_ok(self):
+        code, out = self.cli()
+        (rec,) = self.log_lines()
+        self.assertEqual(code, 0, out)
+        self.assertEqual((rec["outcome"], rec["exit"], rec["mode"], rec["agents"], rec["problem_count"]), ("ok", 0, "pinned", len(self.reg["agents"]), 0))
+        self.assertRegex(rec["ts"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertIsInstance(rec["duration_ms"], int)
+
+    def test_a_failing_run_logs_the_problems(self):
+        self.agent("lead-retro")["triggers"].pop()
+        code, out = self.cli()
+        (rec,) = self.log_lines()
+        self.assertEqual((code, rec["outcome"], rec["exit"]), (1, "failed", 1))
+        self.assertTrue(any("intent-replay-weekly" in x for x in rec["problems"]))
+        self.assertEqual(rec["problem_count"], len(rec["problems"]))
+
+    def test_bad_input_logs_refused_with_the_reason(self):
+        code, _ = self.run_cli(["--register", str(self.tmp / "nope.json")], real=True)
+        (rec,) = self.log_lines()
+        self.assertEqual((code, rec["outcome"], rec["exit"]), (2, "refused", 2))
+        self.assertIn("agents.json: cannot read", rec["reason"])
+
+    def test_a_usage_error_logs_refused(self):
+        code, _ = self.run_cli(["--no-such-flag"], real=True)
+        (rec,) = self.log_lines()
+        self.assertEqual((code, rec["outcome"], rec["reason"]), (2, "refused", "usage"))
+
+    def test_runs_append_one_line_each(self):
+        self.cli()
+        self.cli()
+        self.assertEqual(len(self.log_lines()), 2)
+
+    def test_an_unwritable_log_never_changes_the_exit_code(self):
+        blocker = self.tmp / "state"
+        blocker.write_text("a file where the folder should be")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = checker.main([])
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
 
 
 class TestThreadsFile(Case):

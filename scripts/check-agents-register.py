@@ -17,12 +17,17 @@ agent path: homelab-steward's `replaces` must list its label. A `related` pin is
 
 A field of the wrong type is a shape problem (exit 1), never a crash.
 
-It reads and never writes. Exit 0 clean, 1 problems (one line each, naming the row and field), 2 bad input (a missing or unreadable file, or a source that parses to nothing).
+It never changes a source. Every run appends one JSON line (UTC time, outcome ok|failed|refused|error, exit code, mode, counts, the problems or the reason) to
+${XDG_STATE_HOME:-~/.local/state}/check-agents-register/log.jsonl; a log that cannot be written never changes the exit code.
+Exit 0 clean, 1 problems (one line each, naming the row and field), 2 bad input (a missing or unreadable file, a source that parses to nothing, or a usage error).
 """
 import argparse
+import datetime
 import json
+import os
 import re
 import sys
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -220,7 +225,7 @@ def shape(reg, ctx):
             p.append(f"agents[{n}].host: must be agent-host or own-pod:<namespace> (got {host!r})")
         seat = a.get("seat")
         if seat == "none":
-            if not a.get("note"):
+            if not _str(a.get("note")):
                 p.append(f"agents[{n}].seat: none needs a row note")
         elif _str(seat) and seat not in ctx["seats"]:
             p.append(f"agents[{n}].seat: {seat!r} is not a key of seats.json")
@@ -252,7 +257,7 @@ def shape(reg, ctx):
                 if tr in trigs:
                     p.append(f"agents[{n}].triggers[{tn}].trigger: duplicate of {trigs[tr]}")
                 trigs[tr] = n
-            if (t.get("schedule") == "none" or t.get("approval_row") == "none") and not t.get("note"):
+            if (t.get("schedule") == "none" or t.get("approval_row") == "none") and not _str(t.get("note")):
                 p.append(f"agents[{n}].triggers[{tn}].note: needed when schedule or approval_row is none")
             ar = _str(t.get("approval_row"))
             if ar and ar != "none":
@@ -437,14 +442,16 @@ def live_alert(ctx, repo, root, prefix):
 def build_ctx(args):
     ts = read_text(args.stewards_ts, "stewards.ts")
     pinned = read_json(args.pinned, "pinned-sources.json")
+    if not isinstance(pinned, dict):
+        raise InputError("pinned-sources.json: not an object")
     ctx = {
         "steward_specs": parse_stewards(ts),
         "k8s_specs": parse_k8s_stewards(ts),
         "approvals": parse_approvals(read_text(args.approvals, "schedule-approvals.yaml")),
-        "pins": pinned.get("alert_steward_pins", []),
+        "pins": [x for x in pinned.get("alert_steward_pins", []) if isinstance(x, dict)] if isinstance(pinned.get("alert_steward_pins", []), list) else [],
     }
     seats = read_json(args.seats, "seats.json")
-    if not isinstance(seats.get("seats"), dict) or not seats["seats"]:
+    if not isinstance(seats, dict) or not isinstance(seats.get("seats"), dict) or not seats["seats"]:
         raise InputError("seats.json: no `seats` object")
     ctx["seats"] = set(seats["seats"])
     ctx["k8s_dirs"] = tree_k8s_dirs(args.k8s_dir) if args.k8s_dir else list(pinned.get("k8s_steward_dirs", []))
@@ -454,40 +461,76 @@ def build_ctx(args):
     return ctx
 
 
+def log_path():
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(state, "check-agents-register", "log.jsonl")
+
+
+def log_run(started, outcome, code, **extra):
+    """Append one JSON line for this run (design principle 14). A log that cannot be written never changes the exit code."""
+    record = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "check-agents-register.py", "action": "check",
+              "outcome": outcome, "exit": code, "duration_ms": round((time.monotonic() - started) * 1000), **extra}
+    try:
+        path = log_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, sort_keys=True) + "\n")
+    except Exception:
+        pass  # the log is a record, not a dependency of the verdict
+
+
+def run(args):
+    """(exit code, log fields). Prints the verdict."""
+    reg = read_json(args.register, "agents.json")
+    if not isinstance(reg, dict):
+        raise InputError("agents.json: not an object")
+    ctx = build_ctx(args)
+    problems = shape(reg, ctx) + coverage(reg, ctx) + alert_steward(reg, ctx)
+    mode = "live" if (args.k8s_dir or args.leads_dir) else "pinned"
+    if args.k8s_dir:
+        problems += live_alert(ctx, "homelab", Path(args.k8s_dir), "k8s")
+    if args.leads_dir:
+        problems += live_alert(ctx, "coordinator", Path(args.leads_dir), "leads")
+    if args.threads_file:
+        tj = read_json(args.threads_file, "steward-threads.json")
+        if not isinstance(tj, dict):
+            raise InputError("steward-threads.json: not an object")
+        problems += threads(reg, sorted(tj))
+    fields = {"mode": mode, "agents": len(_agents(reg)), "threads_file": bool(args.threads_file), "problem_count": len(problems)}
+    if problems:
+        for line in problems:
+            print(line)
+        print(f"{len(problems)} problem(s)")
+        return 1, {**fields, "problems": problems[:50]}
+    print(f"ok: {len(reg['agents'])} agents; k8s dirs {'live' if args.k8s_dir else 'pinned'}, lead types {'live' if args.leads_dir else 'pinned'}, threads file {'checked' if args.threads_file else 'not given'} ({mode} mode)")
+    return 0, fields
+
+
 def main(argv=None):
+    started = time.monotonic()
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     for k, v in DEFAULTS.items():
         ap.add_argument("--" + k.replace("_", "-"), default=str(v))
     ap.add_argument("--k8s-dir", help="an extracted homelab repo's k8s folder (never a working tree)")
     ap.add_argument("--leads-dir", help="an extracted coordinator repo's leads folder (never a working tree)")
     ap.add_argument("--threads-file", help="steward-threads.json: every key must be some row's thread: brain")
-    args = ap.parse_args(argv)
     try:
-        reg = read_json(args.register, "agents.json")
-        if not isinstance(reg, dict):
-            raise InputError("agents.json: not an object")
-        ctx = build_ctx(args)
-        problems = shape(reg, ctx) + coverage(reg, ctx) + alert_steward(reg, ctx)
-        if args.k8s_dir:
-            problems += live_alert(ctx, "homelab", Path(args.k8s_dir), "k8s")
-        if args.leads_dir:
-            problems += live_alert(ctx, "coordinator", Path(args.leads_dir), "leads")
-        if args.threads_file:
-            tj = read_json(args.threads_file, "steward-threads.json")
-            if not isinstance(tj, dict):
-                raise InputError("steward-threads.json: not an object")
-            problems += threads(reg, sorted(tj))
+        args = ap.parse_args(argv)
+    except SystemExit as stop:  # a usage error (exit 2) or --help (exit 0): both leave a record
+        code = stop.code if isinstance(stop.code, int) else 2
+        log_run(started, "ok" if code == 0 else "refused", code, **({"reason": "help"} if code == 0 else {"reason": "usage"}))
+        raise
+    try:
+        code, fields = run(args)
     except InputError as e:
         print(f"check-agents-register: {e}", file=sys.stderr)
+        log_run(started, "refused", 2, reason=str(e))
         return 2
-    if problems:
-        for line in problems:
-            print(line)
-        print(f"{len(problems)} problem(s)")
-        return 1
-    mode = "live" if (args.k8s_dir or args.leads_dir) else "pinned"
-    print(f"ok: {len(reg['agents'])} agents; k8s dirs {'live' if args.k8s_dir else 'pinned'}, lead types {'live' if args.leads_dir else 'pinned'}, threads file {'checked' if args.threads_file else 'not given'} ({mode} mode)")
-    return 0
+    except Exception as e:  # a bug here must not be silent in the log
+        log_run(started, "error", 1, reason=type(e).__name__)
+        raise
+    log_run(started, "failed" if code else "ok", code, **fields)
+    return code
 
 
 if __name__ == "__main__":
