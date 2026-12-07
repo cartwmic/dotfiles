@@ -18,8 +18,7 @@ if needed and starts LazyVim plus this overlay:
 [`lazyvim.json`](./lazyvim.json) enables LazyVim extras (blink.cmp is the
 completion engine; extras include DAP, Prettier, mini-snippets/surround,
 yanky, dial, and language packs for Docker, Go, JSON, Markdown, Rust,
-Terraform, TOML, TypeScript, and YAML). [`lua/plugins/example.lua`](./lua/plugins/example.lua)
-is the stock starter example and returns an empty spec.
+Terraform, TOML, TypeScript, and YAML).
 
 Pinned plugin commits are in [`lazy-lock.json`](./lazy-lock.json) (committed).
 Refresh the lockfile from `:Lazy` inside Neovim, then commit with the
@@ -70,8 +69,7 @@ hook and currently adds none.
 
 ### Local plugin specs
 
-Files under [`lua/plugins/`](./lua/plugins/). [`example.lua`](./lua/plugins/example.lua)
-returns empty; [`diagram.lua`](./lua/plugins/diagram.lua) is loaded as a spec
+Files under [`lua/plugins/`](./lua/plugins/). [`diagram.lua`](./lua/plugins/diagram.lua) is loaded as a spec
 but turned off by [`disabled.lua.tmpl`](./lua/plugins/disabled.lua.tmpl).
 
 | Spec | Role |
