@@ -1072,7 +1072,7 @@ function isTraceCrash(row: unknown): boolean {
 
 // What the watchdog already alerted on, so one fault raises one alert and not one a scan. Keys: `plane` (source -> the `ts` of the row that showed the streak), `planeStale` (the newest `ts` of a stale log),
 // `wake` (workflow -> its last row's utc, or "never"), `link` (environment id -> the expiresAt alerted), `seen` (workflow -> when the watchdog first saw it approved with no row, the start of its grace),
-// `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at), `runs` (T3 run id -> the status it was alerted at: a run that stays paused or failed is one
+// `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at), `runs` (T3 run id -> the `status|pauses|detail` it was alerted at: a run that stays paused or failed is one
 // alert, not one per scan), `rows` (a counted log row's key -> its time in ms: a row inside the overlap of two scans is counted once), `agentCheck` ("active" while an agent-check error episode, 5 or more in an hour, is alerted).
 // A fault that clears removes its key, so the next one alerts again. The scan row is still logged on every scan.
 interface Alerted {
@@ -1312,6 +1312,8 @@ async function scanCandidates(now: number): Promise<Candidates> {
         }
       }
       if (r.count < AGENT_CHECK_ERROR_THRESHOLD) alerted.agentCheck = "";
+    } else {
+      alerted.agentCheck = ""; // no log, no episode: a missing or rotated-away file must not leave the flag set
     }
   } catch (err) {
     crash("cannot read agent-check.jsonl", err);
@@ -1405,7 +1407,7 @@ async function scanCandidates(now: number): Promise<Candidates> {
 
 function summarizeCandidates(c: Candidates): string {
   const parts = [
-    c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? `${c.agentCheckErrors} agent-check errors` : "",
+    c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? `${c.agentCheckErrors} agent-check errors in the last hour` : "",
     c.workflowFailures ? `${c.workflowFailures} workflow failures` : "",
     c.crashedRuns ? `${c.crashedRuns} paused or crashed runs` : "",
     c.traceErrors ? `${c.traceErrors} server trace errors` : "",
@@ -1415,7 +1417,7 @@ function summarizeCandidates(c: Candidates): string {
     c.missedWakes ? `${c.missedWakes} missed scheduled wakes` : "",
     c.incompleteApprovals ? `${c.incompleteApprovals} schedule approvals missing approved_by or approved_at` : "",
   ].filter(Boolean);
-  return `${parts.join(", ")} in the last ${WATCHDOG_WINDOW_MS / 60_000} minutes`;
+  return `${parts.join(", ")} in the latest watchdog scan`;
 }
 
 // Asks the triage helper (a small decision-model call) what the signals mean. Any failure is a result, never a throw, and never reads as healthy.

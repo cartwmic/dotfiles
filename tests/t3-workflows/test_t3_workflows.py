@@ -3045,6 +3045,20 @@ same((await runAsync(WD, {})).result.outcome, 'healthy', 'the failed run on the 
 fs.writeFileSync(t3ListFile, '[]');
 await runAsync(WD, {});
 same(Object.keys(JSON.parse(fs.readFileSync(path.join(opsDir, 'watchdog-alerted.json'), 'utf8')).runs ?? {}), [], 'alerted.runs forgets runs that left the list');
+// a counted log row is forgotten once it is older than the window, and a trace crash seen by two overlapping scans is one alert
+reset();
+fs.writeFileSync(path.join(opsDir, 'watchdog-alerted.json'), JSON.stringify({ rows: { 'failure|old-row': String(Date.now() - HOUR), 'failure|new-row': String(Date.now() - 60_000) } }));
+await runAsync(WD, {});
+same(Object.keys(JSON.parse(fs.readFileSync(path.join(opsDir, 'watchdog-alerted.json'), 'utf8')).rows ?? {}).sort(), ['failure|new-row'], 'alerted.rows forgets a row older than the window');
+reset();
+fs.writeFileSync(tracePath, span(defectFailure, 5 * 60_000));
+neverHealthy('a trace crash inside the window', await runAsync(WD, {}));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same trace crash on the next scan');
+// an episode flag left from an earlier spike is cleared when the agent-check log is gone
+reset();
+fs.writeFileSync(path.join(opsDir, 'watchdog-alerted.json'), JSON.stringify({ agentCheck: 'active' }));
+await runAsync(WD, {});
+same(JSON.parse(fs.readFileSync(path.join(opsDir, 'watchdog-alerted.json'), 'utf8')).agentCheck, '', 'the agent-check episode flag with no log');
 // a log row is counted once even when two scans both see it (the window overlaps the last scan by two minutes), and a row older than the window is not counted
 reset();
 writeJsonl(wfLog, [{ utc: iso(11 * 60_000), workflow: 'change', outcome: 'turn-failed' }, { utc: iso(30 * 60_000), workflow: 'change', outcome: 'turn-failed' }]);
@@ -3203,10 +3217,16 @@ for (const [what, body] of Object.entries({
   const r = await runAsync(WD, {});
   neverHealthy(`triage ${what}`, r);
   same(r.result.triage, 'failed', `triage ${what}: triage result`);
-  if (!asks[0].opts.title.includes('1 workflow failures in the last 12 minutes') || !asks[0].opts.title.includes('triage unavailable')) fail(`triage ${what}: the question lost the deterministic summary: ${asks[0].opts.title}`);
+  if (!asks[0].opts.title.includes('1 workflow failures in the latest watchdog scan') || !asks[0].opts.title.includes('triage unavailable')) fail(`triage ${what}: the question lost the deterministic summary: ${asks[0].opts.title}`);
   const done = wdRows().find((row) => row.outcome === 'alerted:ack');
   if (!done || done.triageOk !== false || !done.triageError) fail(`triage ${what}: alert row: ${JSON.stringify(done)}`);
 }
+// the fallback summary does not claim a window it did not use: agent-check errors are counted over an hour, the other signals over the latest scan
+reset();
+process.env.WATCHDOG_TRIAGE_BIN = '/nonexistent/triage';
+writeJsonl(acLog, [...Array(5)].map((_, i) => ({ utc: iso(40 * 60_000 + i), outcome: 'error' })));
+await runAsync(WD, {});
+if (!asks[0].opts.title.includes('5 agent-check errors in the last hour') || /last 12 minutes/.test(asks[0].opts.title)) fail(`the fallback summary misstates the agent-check window: ${asks[0].opts.title}`);
 
 // 8. disable-all runs `agent-check mode all off`; if that fails the alert is still logged and says so
 reset();
