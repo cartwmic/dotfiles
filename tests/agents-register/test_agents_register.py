@@ -418,10 +418,11 @@ class TestRunLog(Case):
     def test_an_unwritable_log_never_changes_the_exit_code(self):
         blocker = self.tmp / "state"
         blocker.write_text("a file where the folder should be")
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = checker.main([])
-        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        # run_cli points XDG_STATE_HOME at self.tmp/"state", which is the blocker file, so the log folder cannot be made.
+        # It also keeps this test's record out of the real state log.
+        code, out = self.run_cli([])
+        self.assertEqual(code, 0, out)
+        self.assertTrue(blocker.is_file())
 
 
 class TestThreadsFile(Case):
