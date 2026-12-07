@@ -20,19 +20,22 @@ from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 
-# The fake real gh: `api rate_limit` answers from FAKE_RATE (a JSON `resources`), FAKE_RATE_FAIL=1 exits 1, FAKE_RATE_SLEEP delays; everything else is FAKE_GH.
+# The fake real gh: `api rate_limit` answers from FAKE_RATE (a JSON `resources`), FAKE_RATE_FAIL=1 exits 1; everything else is FAKE_GH.
+# Kept free of `sleep` so tests/support/inproc.py can run it in process; the timeout test installs FAKE_RATE_GH_PROCESS.
 FAKE_RATE_GH = FAKE_GH.replace('d = os.environ["FAKE"]\n', '''d = os.environ["FAKE"]
 if sys.argv[1:3] == ["api", "rate_limit"]:
     with open(os.path.join(d, "rate-calls.jsonl"), "a") as f:
         f.write(json.dumps({"argv": sys.argv[1:], "token": os.environ.get("GH_TOKEN")}) + "\\n")
-    if os.environ.get("FAKE_RATE_SLEEP"):
-        import time
-        time.sleep(float(os.environ["FAKE_RATE_SLEEP"]))
     if os.environ.get("FAKE_RATE_FAIL"):
         sys.stderr.write("dial tcp: connection refused\\n")
         sys.exit(1)
     print(json.dumps({"resources": json.loads(os.environ["FAKE_RATE"])}))
     sys.exit(0)
+''', 1)
+FAKE_RATE_GH_PROCESS = FAKE_RATE_GH.replace('    if os.environ.get("FAKE_RATE_FAIL"):\n', '''    if os.environ.get("FAKE_RATE_SLEEP"):
+        import time
+        time.sleep(float(os.environ["FAKE_RATE_SLEEP"]))
+    if os.environ.get("FAKE_RATE_FAIL"):
 ''', 1)
 
 
@@ -197,6 +200,7 @@ class Guard(WrapperBase):
     @pruned
     def test_a_slow_rate_read_is_cut_off_at_3_seconds_and_the_call_goes_through(self):
         # The rate read hangs for 300 s; the call goes through once the read is cut off, long before this 60 s guard.
+        (self.realbin / "gh").write_text(FAKE_RATE_GH_PROCESS)
         done = self.run_gh("run", "list", env={"FAKE_RATE_SLEEP": "300"}, timeout=60)
         self.assertEqual((done.returncode, done.stdout), (0, "real gh out\n"), done.stderr)
         # The 3 s is the read's own timeout: what the guard asks subprocess.run for, not how long this machine took.

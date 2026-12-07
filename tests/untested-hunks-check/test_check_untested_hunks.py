@@ -461,8 +461,7 @@ class CheckUntestedHunks(unittest.TestCase):
         base = self.pr({CODE: TOOL_FIXED, TEST: TESTS_FOR_LABEL})
         summary = Path(self._tmp.name) / "summary.md"
         summary.write_text("earlier step\n")
-        done = subprocess.run([sys.executable, str(SCRIPT), base, "HEAD"], cwd=self.repo, capture_output=True, text=True,
-                              env=self.env(GITHUB_STEP_SUMMARY=str(summary)))
+        done = inproc.run(SCRIPT, base, "HEAD", cwd=self.repo, env=self.env(GITHUB_STEP_SUMMARY=str(summary)), isolated=False)
         self.assertEqual(done.returncode, 1, done.stdout)
         text = summary.read_text()
         self.assertTrue(text.startswith("earlier step\n"), text)  # appended, not replaced
@@ -471,8 +470,8 @@ class CheckUntestedHunks(unittest.TestCase):
 
     def test_a_step_summary_that_cannot_be_written_does_not_change_the_verdict(self):
         base = self.pr({CODE: TOOL_FIXED, TEST: TESTS_FOR_LABEL})
-        done = subprocess.run([sys.executable, str(SCRIPT), base, "HEAD"], cwd=self.repo, capture_output=True, text=True,
-                              env=self.env(GITHUB_STEP_SUMMARY=str(Path(self._tmp.name) / "no" / "such" / "dir" / "summary.md")))
+        done = inproc.run(SCRIPT, base, "HEAD", cwd=self.repo,
+                          env=self.env(GITHUB_STEP_SUMMARY=str(Path(self._tmp.name) / "no" / "such" / "dir" / "summary.md")), isolated=False)
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertNotIn("Traceback", done.stderr)
 
@@ -485,7 +484,7 @@ class CheckUntestedHunks(unittest.TestCase):
         self.assertIn("path: ${{ runner.temp }}/state/check-untested-hunks/log.jsonl", step)
 
     def test_a_call_with_the_wrong_arguments_logs_refused(self):
-        done = subprocess.run([sys.executable, str(SCRIPT)], cwd=self.repo, capture_output=True, text=True, env=self.env())
+        done = inproc.run(SCRIPT, cwd=self.repo, env=self.env(), isolated=False)
         self.assertEqual(done.returncode, 2, done.stderr)
         (line,) = self.log_lines()
         self.assertEqual((line["outcome"], line["reason"]), ("refused", "usage"))
@@ -621,19 +620,19 @@ class CheckUntestedHunks(unittest.TestCase):
     def test_a_hang_before_anything_is_undone_is_not_checked(self):
         hangs = HEADER + "    def test_it(self):\n        import time\n        time.sleep(60)\n\n"
         base = self.pr({CODE: TOOL_FIXED}, first={CODE: TOOL, TEST: hangs})
-        code, out = self.run_check(base, timeout="2")
+        code, out = self.run_check(base, timeout="1")
         self.assertEqual(code, 0, out)
         self.assertIn("NOT CHECKED scripts/tool.py: ", out)
-        self.assertIn("ran longer than 2 s before anything was undone", out)
+        self.assertIn("ran longer than 1 s before anything was undone", out)
         self.assertEqual(self.log_lines()[-1]["not_checked"], 1)
 
     def test_a_hang_that_undoing_a_hunk_brings_back_counts_as_caught(self):
-        looping = "def wait(n):\n    while n:\n        pass\n    return n\n"
+        looping = "import threading\ndef wait(n):\n    if n:\n        threading.Event().wait()\n    return n\n"
         tests = HEADER + "    def test_wait(self):\n        self.assertEqual(tool.wait(0), 0)\n\n"
-        fixed = "def wait(n):\n    return n\n"
+        fixed = "import threading\ndef wait(n):\n    return n\n"
         base = self.commit({CODE: looping, TEST: tests}, "base")
         self.commit({CODE: fixed, TEST: tests + "    def test_wait_one(self):\n        self.assertEqual(tool.wait(1), 1)\n\n"}, "stop looping")
-        code, out = self.run_check(base, timeout="3")
+        code, out = self.run_check(base, timeout="1")
         self.assertEqual(code, 0, out)  # undone, wait(1) never returns: the new test notices (as a timeout)
         self.assertNotIn("NOT CHECKED", out)
         self.assertNotIn("FAIL", out)

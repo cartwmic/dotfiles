@@ -290,6 +290,7 @@ def code_hunks(merge_base, head):
         if shape(after[path], path) != shape("", path):
             out.append((path, ([], lines, 1, len(lines))))
             new.add(path)
+    after_shape = {}
     for path, removed, added, start, count in hunks(patch):
         if not path or is_test_file(path):
             continue
@@ -299,8 +300,10 @@ def code_hunks(merge_base, head):
             continue  # the file is gone at HEAD
         if not is_python(path, after[path]):
             continue
+        if path not in after_shape:
+            after_shape[path] = shape(after[path], path)
         hunk = (removed, added, start, count)
-        if differs(shape(undo(after[path], *hunk), path), shape(after[path], path)):
+        if differs(shape(undo(after[path], *hunk), path), after_shape[path]):
             out.append((path, hunk))
     return out, new
 

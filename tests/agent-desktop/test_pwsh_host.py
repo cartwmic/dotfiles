@@ -102,7 +102,7 @@ class PwshHostContractTest(unittest.TestCase):
         (self.d / "slow.ps1").write_text('Write-Output "started"\n[Console]::Out.Flush()\nStart-Sleep -Seconds 30\n')
         first = wt.PwshHost.get()
         with self.assertRaises(subprocess.TimeoutExpired):
-            wt.Sandbox.run(types_box(self), self.d / "slow.ps1", env=self.base, cwd=self.d, timeout=2)
+            wt.Sandbox.run(types_box(self), self.d / "slow.ps1", env=self.base, cwd=self.d, timeout=0.5)
         r = wt.Sandbox.run(types_box(self), self.d / "c.ps1", "after", env=dict(self.base, FOO="1"), cwd=self.d)
         self.assertEqual((r.returncode, r.stdout), (0, "c after\n"))
         self.assertIsNot(wt.PwshHost.get(), first)

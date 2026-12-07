@@ -293,7 +293,7 @@ class TestChanged(unittest.TestCase):
         mod = load_module()
         suites, apart = mod.ci_commands((REPO / "scripts/ci-linux.sh").read_text())
         self.assertIn("tests/leak-guard", suites)
-        self.assertEqual(suites["tests/heavy-gate"], "--split 2 tests/heavy-gate")
+        self.assertEqual(suites["tests/heavy-gate"], "--split 4 tests/heavy-gate")
         self.assertEqual(suites["dot_local/share/session-recap"], "dot_local/share/session-recap:test_*.py")
         self.assertEqual(apart["tests/kgate"], "tests that ci-linux.sh deals to shards")
         self.assertEqual(suites["tests/qmd"], "--split 2 tests/qmd")

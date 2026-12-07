@@ -45,7 +45,7 @@ class ScoutSeatTest(unittest.TestCase):
         self.assertLess(names.index("seat-scout"), names.index("seat-computer"))
 
     def test_the_mcp_file_holds_no_server(self):
-        env = fleet_env("personal")
+        env = base.Env("personal")
         try:
             self.assertEqual(json.loads(env.render("dot_claude/fleet/mcp-scout.json.tmpl")), {"mcpServers": {}})
         finally:

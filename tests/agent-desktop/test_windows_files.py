@@ -199,34 +199,54 @@ class FilesTest(WindowsTestCase):
 class NativeCodeTest(WindowsTestCase):
     """The C# block in agent-desktop.ps1 is only compiled on Windows, so compile it here: syntax, C# 5 (the 5.1 compiler), struct size."""
 
-    def test_the_native_block_compiles_as_csharp_5_and_the_input_struct_has_the_size_user32_wants(self):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
         src = (WINDOWS / "agent-desktop.ps1").read_text()
         m = re.search(r"\$script:NativeSource = @'\n(.*?)\n'@", src, re.S)
-        self.assertIsNotNone(m, "agent-desktop.ps1 must hold the native block as a here-string")
+        cls._native_found = m is not None
+        cls._native_rc = cls._client_rc = None
+        cls._native_out = cls._client_out = ""
+        if not m:
+            return
         with tempfile.TemporaryDirectory() as tmp:
             code = Path(tmp) / "native.cs"
             code.write_text(m.group(1))
             probe = Path(tmp) / "probe.ps1"
-            probe.write_text("""param([string]$Code)
-Add-Type -TypeDefinition ([IO.File]::ReadAllText($Code)) -CompilerOptions '-langversion:5'
-[Runtime.InteropServices.Marshal]::SizeOf((New-Object 'AdNative+INPUT'))
+            probe.write_text("""param([string]$NativeCode, [string]$ClientCode)
+try {
+    Add-Type -TypeDefinition ([IO.File]::ReadAllText($NativeCode)) -CompilerOptions '-langversion:5'
+    Write-Output ("NATIVE:0:" + [Runtime.InteropServices.Marshal]::SizeOf((New-Object 'AdNative+INPUT')))
+} catch {
+    Write-Output ("NATIVE:1:" + $_.Exception.Message)
+}
+try {
+    Add-Type -TypeDefinition ([IO.File]::ReadAllText($ClientCode)) -CompilerOptions '-langversion:5'
+    Write-Output ("CLIENT:0:" + [AgentDesktopClient].GetMethod('Run').Name)
+} catch {
+    Write-Output ("CLIENT:1:" + $_.Exception.Message)
+}
 """)
-            r = subprocess.run([pwsh(), "-NoProfile", "-File", str(probe), str(code)], capture_output=True, text=True, timeout=120)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.strip(), "40", "INPUT must be 40 bytes on 64-bit Windows, or SendInput rejects every event")
+            r = subprocess.run([pwsh(), "-NoProfile", "-File", str(probe), str(code), str(WINDOWS / "agent-desktop-client.cs")],
+                               capture_output=True, text=True, timeout=120)
+            cls._probe_raw = r.stdout + r.stderr
+            for line in r.stdout.splitlines():
+                if line.startswith("NATIVE:"):
+                    _, rc, out = line.split(":", 2)
+                    cls._native_rc, cls._native_out = int(rc), out.strip()
+                elif line.startswith("CLIENT:"):
+                    _, rc, out = line.split(":", 2)
+                    cls._client_rc, cls._client_out = int(rc), out.strip()
 
+    def test_the_native_block_compiles_as_csharp_5_and_the_input_struct_has_the_size_user32_wants(self):
+        self.assertTrue(self._native_found, "agent-desktop.ps1 must hold the native block as a here-string")
+        self.assertEqual(self._native_rc, 0, self._probe_raw)
+        self.assertEqual(self._native_out, "40", "INPUT must be 40 bytes on 64-bit Windows, or SendInput rejects every event")
 
     def test_the_compiled_client_compiles_as_csharp_5(self):
         """csc.exe on the G14 is C# 5. Roslyn here is told to accept C# 5 only, so a newer form in the client fails this test."""
-        with tempfile.TemporaryDirectory() as tmp:
-            probe = Path(tmp) / "probe.ps1"
-            probe.write_text("""param([string]$Code)
-Add-Type -TypeDefinition ([IO.File]::ReadAllText($Code)) -CompilerOptions '-langversion:5'
-[AgentDesktopClient].GetMethod('Run').Name
-""")
-            r = subprocess.run([pwsh(), "-NoProfile", "-File", str(probe), str(WINDOWS / "agent-desktop-client.cs")], capture_output=True, text=True, timeout=120)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.strip(), "Run")
+        self.assertEqual(self._client_rc, 0, self._probe_raw)
+        self.assertEqual(self._client_out, "Run")
 
 
 class InstallTest(WindowsTestCase):

@@ -257,15 +257,15 @@ class LogFile(WrapperBase):
         self.assertEqual((r["event"], r["action"], r["rc"], r["urgent"], r["budget"], r["budget_left"]), ("exit", "refused", 75, "no", "refused", 212))
 
     def test_the_log_rotates_at_the_limit_and_keeps_one_old_file(self):
-        for _ in range(30):
-            self.assertEqual(self.gh("pr", "view", "5", cwd=self.other_cwd, env={"GH_WRAPPER_LOG_MAX": "2000"}).returncode, 0)
+        for _ in range(10):
+            self.assertEqual(self.gh("pr", "view", "5", cwd=self.other_cwd, env={"GH_WRAPPER_LOG_MAX": "600"}).returncode, 0)
         old = self.state / "calls.jsonl.1"
         self.assertTrue(old.exists())
         self.assertFalse((self.state / "calls.jsonl.2").exists())
         kept = lines(old) + lines(self.log)
         self.assertTrue(kept and all(r["class"] == "pr view" for r in kept))
         longest = max(len(l) for l in self.log.read_text().splitlines())
-        self.assertLess(self.log.stat().st_size, 2000 + longest + 1)
+        self.assertLess(self.log.stat().st_size, 600 + longest + 1)
 
     @pruned
     def test_a_log_that_cannot_be_written_never_changes_the_call(self):

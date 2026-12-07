@@ -256,7 +256,7 @@ lint_pid=$!
 python3 scripts/ci-par.py \
   --split 2 tests/pi-mcp-lazy \
   --shards 2 tests/kgate --hold-file "$kgate_timing" \
-  --split 2 tests/heavy-gate \
+  --split 4 tests/heavy-gate \
   --split 2 tests/qmd \
   tests/agent-desktop \
   tests/release-skills \

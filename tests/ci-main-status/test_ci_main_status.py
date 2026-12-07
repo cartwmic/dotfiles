@@ -25,6 +25,10 @@ import unittest
 import warnings
 import zlib
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[1] / "support"))
+import gitcopy  # noqa: E402
+import inproc  # noqa: E402
+from old_suite import OLD  # noqa: E402
 os.environ.setdefault("AGENT_HARNESS_PROFILE", "axon-work-computer")  # these tests assert the work behaviour of the script, whatever profile this machine rendered
 
 REPO = Path(__file__).resolve().parents[2]
@@ -32,7 +36,7 @@ SCRIPT = REPO / "dot_local/bin/executable_ci-main-status"
 GH_FAKE = textwrap.dedent('''\
     #!/usr/bin/env python3
     import datetime, json, os, subprocess, sys
-    fixture = json.load(open(os.environ["FAKE_GH_FIXTURE"]))
+    fixture = globals().get("_CACHED_FIXTURE") or json.load(open(os.environ["FAKE_GH_FIXTURE"]))
     args = sys.argv[1:]
     with open(os.environ["FAKE_GH_LOG"], "a") as log:
         log.write(" ".join(args) + "\\n")
@@ -358,14 +362,17 @@ def _process_state(argv, env, timeout):
         sys.argv, sys.stdin = saved[1], saved[2]
 
 
-def _exec(code, name, argv, env, timeout):
+def _exec(code, name, argv, env, timeout, extra_globals=None):
     """Run compiled `code` as `python argv[0] argv[1:]` would, in this process: (exit code, stdout, stderr)."""
     out, err = io.StringIO(), io.StringIO()
     rc = 0
+    ns = {"__name__": "__main__", "__file__": argv[0]}
+    if extra_globals:
+        ns.update(extra_globals)
     with _process_state(argv, env, timeout), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), warnings.catch_warnings():
         warnings.simplefilter("ignore")   # a fresh Python prints none of the test runner's warnings (the fake gh leaves its fixture file to be closed by the collector)
         try:
-            exec(code, {"__name__": "__main__", "__file__": argv[0]})
+            exec(code, ns)
         except SystemExit as e:
             rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
             if isinstance(e.code, str):
@@ -378,12 +385,43 @@ def _exec(code, name, argv, env, timeout):
     return rc, out.getvalue(), err.getvalue()
 
 
+_STANDARD_FAKE_CACHE = {}
+_FIXTURE_JSON_CACHE = {}
+
+
 def _is_the_standard_fake(env):
     found = shutil.which("gh", path=(env or os.environ).get("PATH"))
+    if found is None:
+        return False
     try:
-        return found is not None and Path(found).read_text() == GH_FAKE
+        st = os.stat(found)
+        key = (found, st.st_mtime_ns, st.st_size)
+        hit = _STANDARD_FAKE_CACHE.get(key)
+        if hit is None:
+            hit = Path(found).read_text() == GH_FAKE
+            _STANDARD_FAKE_CACHE[key] = hit
+        return hit
     except OSError:
         return False
+
+
+def _cached_fixture(env):
+    path = env.get("FAKE_GH_FIXTURE")
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size)
+        hit = _FIXTURE_JSON_CACHE.get(key)
+        if hit is None:
+            with open(path) as f:
+                hit = json.load(f)
+            if len(_FIXTURE_JSON_CACHE) > 32:
+                _FIXTURE_JSON_CACHE.clear()
+            _FIXTURE_JSON_CACHE[key] = hit
+        return hit
+    except OSError:
+        return None
 
 
 _GIT_ANSWERS = {}
@@ -430,7 +468,10 @@ def _with_fake_gh_in_process(real_run):
             return real_run(argv, *args, **kw)
         _IN_FAKE_GH[0] = True
         try:
-            rc, out, err = _exec(_FAKE_GH_CODE, "fake-gh", ["gh", *argv[1:]], dict(kw.get("env") or os.environ), None)
+            call_env = dict(kw.get("env") or os.environ)
+            cached = _cached_fixture(call_env)
+            extra = {"_CACHED_FIXTURE": cached} if cached is not None else None
+            rc, out, err = _exec(_FAKE_GH_CODE, "fake-gh", ["gh", *argv[1:]], call_env, None, extra_globals=extra)
         finally:
             _IN_FAKE_GH[0] = False
         return subprocess.CompletedProcess(argv, rc, out, err)
@@ -441,12 +482,13 @@ def run_gate(script, args, env, timeout=120):
     """The script run with `args` under `env`, as `python SCRIPT ARGS` would: a CompletedProcess with returncode, stdout and stderr."""
     if REAL_STARTS:
         return subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, env=env, timeout=timeout)
-    real_run = subprocess.run
-    subprocess.run = _with_fake_gh_in_process(real_run)
-    try:
-        rc, out, err = _exec(_compiled(script), str(script), [str(script), *args], env, timeout)
-    finally:
-        subprocess.run = real_run
+    with inproc._children():
+        child_run = subprocess.run
+        subprocess.run = _with_fake_gh_in_process(child_run)
+        try:
+            rc, out, err = _exec(_compiled(script), str(script), [str(script), *args], env, timeout)
+        finally:
+            subprocess.run = child_run
     return subprocess.CompletedProcess([str(script), *args], rc, out, err)
 
 
@@ -521,7 +563,7 @@ class Fixture(unittest.TestCase):
         t = Path(self.tmp.name)
         self.src = t / "src"
         template, shas = template_repo()
-        shutil.copytree(template, self.src, symlinks=True)
+        gitcopy.copytree(template, self.src)
         self.c1, self.c2, self.s1, self.m, self.c3 = (shas[k] for k in ("c1", "c2", "s1", "m", "c3"))
         self.runs = {}
         self.failing = []
@@ -1305,6 +1347,27 @@ def pull_request_jobs():
     return full_suite_jobs(floor="skipped", unit_step="skipped")
 
 
+_RED_MAIN_FIX_TEMPLATE = None
+
+
+def _red_main_fix_template():
+    """Template repo with the `fix` branch already committed once per process."""
+    global _RED_MAIN_FIX_TEMPLATE
+    if _RED_MAIN_FIX_TEMPLATE is None:
+        base, shas = template_repo()
+        holder = tempfile.mkdtemp(prefix="ci-main-status-fix-template-")
+        atexit.register(shutil.rmtree, holder, True)
+        repo = Path(holder) / "src"
+        gitcopy.copytree(base, repo)
+        git(repo, "switch", "-q", "-c", "fix", shas["c3"])
+        (repo / "f.txt").write_text("fix\n")
+        git(repo, "add", "f.txt")
+        head = commit(repo, "the fix")
+        git(repo, "switch", "-q", "main")
+        _RED_MAIN_FIX_TEMPLATE = (repo, head)
+    return _RED_MAIN_FIX_TEMPLATE
+
+
 class RedMainFix(Fixture):
     """--merge-gate REPO --pr N: a red main passes when PR N's own full-suite run on its head tree passed.
 
@@ -1315,11 +1378,16 @@ class RedMainFix(Fixture):
 
     def setUp(self):
         super().setUp()
-        git(self.src, "switch", "-q", "-c", "fix", self.c3)
-        (self.src / "f.txt").write_text("fix\n")
-        git(self.src, "add", "f.txt")
-        self.head = commit(self.src, "the fix")
-        git(self.src, "switch", "-q", "main")
+        if OLD:
+            git(self.src, "switch", "-q", "-c", "fix", self.c3)
+            (self.src / "f.txt").write_text("fix\n")
+            git(self.src, "add", "f.txt")
+            self.head = commit(self.src, "the fix")
+            git(self.src, "switch", "-q", "main")
+        else:
+            tpl, self.head = _red_main_fix_template()
+            shutil.rmtree(self.src)
+            gitcopy.copytree(tpl, self.src)
         self.world()
 
     def world(self, *head_runs, jobs_of=None):
@@ -3605,7 +3673,7 @@ class CommitWrittenByHand(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         dest = Path(tmp.name) / "src"
-        shutil.copytree(template_repo()[0], dest, symlinks=True)
+        gitcopy.copytree(template_repo()[0], dest)
         return dest
 
     def test_the_hash_is_the_one_git_gives_for_each_kind_of_message(self):

@@ -14,7 +14,7 @@ _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 
 FAKE_PI = r'''#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, sys
 fake = os.environ["FAKE"]
 json.dump(sys.argv[1:], open(os.path.join(fake, "pi-args.json"), "w"))
 open(os.path.join(fake, "pi-stdin.txt"), "w").write(sys.stdin.read())
@@ -30,9 +30,12 @@ elif mode == "garbage":
     print("looks fine to me")
 elif mode == "exit1":
     sys.stderr.write("Error: no provider credential.\n"); sys.exit(1)
-elif mode == "sleep":
-    time.sleep(30)
+elif mode == "hang":
+    sys.exit("fake pi: FAKE_PI=hang needs FAKE_PI_PROCESS")
 '''
+FAKE_PI_PROCESS = FAKE_PI.replace('import json, os, sys\n', 'import json, os, sys, time\n', 1).replace(
+    '    sys.exit("fake pi: FAKE_PI=hang needs FAKE_PI_PROCESS")\n',
+    '    time.sleep(30)\n', 1)
 
 
 class PiBase(Base):
@@ -184,7 +187,9 @@ class PiFailureBlocks(PiBase):
         self.assertIn("the pi fallback's answer was not the JSON object asked for", done.stderr)
 
     def test_a_pi_timeout_blocks(self):
-        done = self.guard("text", self.body(), env={"FAKE_CLAUDE": "spend429", "FAKE_PI": "sleep", "LEAK_GUARD_TIMEOUT_S": "1"})
+        (self.bin / "pi").write_text(FAKE_PI_PROCESS)
+        (self.bin / "pi").chmod(0o755)
+        done = self.guard("text", self.body(), env={"FAKE_CLAUDE": "spend429", "FAKE_PI": "hang", "LEAK_GUARD_TIMEOUT_S": "1"})
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("pi fallback gave no answer in 1 s (timed out)", done.stderr)
 

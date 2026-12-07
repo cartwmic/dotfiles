@@ -1185,10 +1185,12 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
   hub:
     enabled: false
 """)
-                r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml",
+                tpl = (Path(source) / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text()
+                src = source_slice.source_for(tpl) if Path(source) == REPO else source
+                r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml",
                                     "--destination", str(home), "execute-template", "--override-data",
                                     json.dumps({"chezmoi": {"os": os_name}})],
-                                   input=(Path(source) / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text(),
+                                   input=tpl,
                                    capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home)))
                 assert r.returncode == 0, r.stderr
             cls._renders[key] = r.stdout
@@ -1755,17 +1757,13 @@ class WorkerInstructionsTest(unittest.TestCase):
     def test_the_skill_holds_the_guide_as_written(self):
         guide = self.GUIDE.read_text()
         for profile in ("personal", "axon-work-computer"):
-            env = fleet_env(profile)
-            try:
-                skill = env.chezmoi("cat", str(env.home / ".claude/fleet/worker/.claude/skills/hindsight-memory/SKILL.md"))
-                front, body = skill.split("---\n", 2)[1:]
-                self.assertEqual(body.lstrip("\n"), guide, profile)
-                meta = dict(l.split(": ", 1) for l in front.strip().splitlines())
-                self.assertEqual(meta["name"], "hindsight-memory")
-                for tool in ("recall", "reflect", "retain", "sync_retain"):
-                    self.assertIn(tool, meta["description"])
-            finally:
-                env.close()
+            skill = fleet_chezmoi(profile, "cat", "~/.claude/fleet/worker/.claude/skills/hindsight-memory/SKILL.md")
+            front, body = skill.split("---\n", 2)[1:]
+            self.assertEqual(body.lstrip("\n"), guide, profile)
+            meta = dict(l.split(": ", 1) for l in front.strip().splitlines())
+            self.assertEqual(meta["name"], "hindsight-memory")
+            for tool in ("recall", "reflect", "retain", "sync_retain"):
+                self.assertIn(tool, meta["description"])
 
     def test_the_skill_is_not_a_canonical_skill(self):
         """A canonical skill is linked into Codex, Pi, ~/.agents and the default Claude instance; this one is only for the worker seats."""

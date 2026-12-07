@@ -97,13 +97,10 @@ FAKE_CLAUDE_PROCESS = FAKE_CLAUDE.replace('''elif mode == "hang":
 ''')
 
 FAKE_CHECKER = r'''#!/usr/bin/env python3
-import json, os, sys, time
-# The fake approval checker: approves every ask unless FAKE_CHECKER says "refuse"; "slow" lingers before answering, to hold two
-# concurrent skips in flight at once. Records the ask ids it was given.
+import json, os, sys
+# The fake approval checker: approves every ask unless FAKE_CHECKER says "refuse". Records the ask ids it was given.
 fake = os.environ["FAKE"]
 json.dump(sys.argv[1:], open(os.path.join(fake, "checker-args.json"), "w"))
-if os.environ.get("FAKE_CHECKER") == "slow":
-    time.sleep(0.5)
 if os.environ.get("FAKE_CHECKER") == "refuse":
     sys.stderr.write("the checker says no\n")
     sys.exit(1)

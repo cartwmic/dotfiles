@@ -365,7 +365,19 @@ while [ "$i" -lt "$WAIT" ]; do
     exit 0
   fi
   i=$((i + 1))
-  sleep 1
+  if [ "$i" -eq 1 ]; then
+    # Most launches answer within ~100 ms; poll quickly during the first second before settling to 1 s ticks.
+    sub=0
+    while [ "$sub" -lt 20 ]; do
+      sleep 0.05
+      if up; then
+        continue 2
+      fi
+      sub=$((sub + 1))
+    done
+  else
+    sleep 1
+  fi
 done
 
 finish_open
