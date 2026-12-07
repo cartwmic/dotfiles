@@ -11,9 +11,6 @@ H and what each one sends and wants (observed or inferred is recorded in docs/ga
                 no opinion is exit 1 with no output (the adapter never answers allow, as cursor/hooks/browse_only_guard.py). beforeSubmitPrompt inject: {"additional_context": ...}.
   antigravity   PreToolUse. toolCall {name: run_command, args: {CommandLine}}, cwd; deny is {"decision":"deny","reason":...}, otherwise {"decision":"allow"}. agy has no hook for an MCP call and no
                 documented way to add context, so the MCP part of both hooks and the inject do not exist there (a documented gap).
-  vibe          pre_tool. tool_name `<group>.<tool>`; only the leaf after the last dot is read (`bash`, `write_file`, `search_replace`, `create_artifact`, ...); tool_input, cwd;
-                deny is {"decision":"deny","reason":...} and exit 0.
-                pre_agent inject: {"hook_specific_output": {"additional_context": ...}}.
   pi, codex     the extension (Pi) or the frozen command (Codex) already sends the Claude shape; deny is exit 2 and the reason on stderr. inject prints the Claude-shaped hookSpecificOutput as it is.
 
 A tool this adapter does not decide (another tool, garbage input, a missing gate script) is passed, with no output where the harness wants none. The comment-sync gate fails open here, as the other
@@ -73,19 +70,6 @@ def claude_shaped(harness, data):
         if isinstance(call, dict) and call.get("name") == "run_command" and isinstance(command, str) and command.strip():
             return {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd}
         return None
-    if harness == "vibe":
-        name = data.get("tool_name")
-        if not isinstance(name, str):
-            return None
-        leaf = name.split(".")[-1]
-        tool_input = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
-        if leaf in ("bash", "process_start"):  # process_start is how Vibe starts a background command
-            return {"tool_name": "Bash", "tool_input": tool_input, "cwd": cwd}
-        if leaf in SERVER_OF:
-            return {"tool_name": "mcp__%s__%s" % (SERVER_OF[leaf], leaf), "tool_input": tool_input, "cwd": cwd}
-        if leaf in ("write_file", "search_replace"):
-            return {"tool_name": "Write", "tool_input": {"file_path": tool_input.get("path") or tool_input.get("file_path")}, "cwd": cwd}
-        return None
     return None
 
 
@@ -127,7 +111,7 @@ def answer_gate(harness, refusal):
     """(stdout text, exit code) in the harness's own form."""
     if harness == "cursor":
         return (json.dumps({"permission": "deny", "user_message": refusal, "agent_message": refusal}), 0) if refusal else ("", 1)
-    if harness in ("antigravity", "vibe"):
+    if harness == "antigravity":
         return json.dumps({"decision": "deny", "reason": refusal} if refusal else {"decision": "allow"}), 0
     if refusal:  # pi and codex: exit 2 with the reason on stderr
         sys.stderr.write(refusal + "\n")
@@ -175,14 +159,12 @@ def inject(harness, raw):
         return "", 0
     if harness == "cursor":
         return json.dumps({"continue": True, "additional_context": context}), 0
-    if harness == "vibe":
-        return json.dumps({"hook_specific_output": {"additional_context": context}}), 0
     return done.stdout.strip(), 0  # pi, codex: the Claude shape as it is
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="comment_sync_adapter.py")
-    parser.add_argument("--harness", required=True, choices=("cursor", "antigravity", "vibe", "pi", "codex"))
+    parser.add_argument("--harness", required=True, choices=("cursor", "antigravity", "pi", "codex"))
     parser.add_argument("--event", choices=("gate", "inject"), default="gate")
     args = parser.parse_args(argv)
     try:
@@ -190,7 +172,7 @@ def main(argv=None):
         text, code = (inject if args.event == "inject" else gate)(args.harness, raw)
     except Exception as exc:  # fails open: a fault in this file lets the call run
         log_failure(args.harness, "adapter crashed (%s)" % type(exc).__name__)
-        text, code = ("{\"decision\": \"allow\"}", 0) if args.harness in ("antigravity", "vibe") and args.event == "gate" else ("", 1 if args.harness == "cursor" and args.event == "gate" else 0)
+        text, code = ("{\"decision\": \"allow\"}", 0) if args.harness == "antigravity" and args.event == "gate" else ("", 1 if args.harness == "cursor" and args.event == "gate" else 0)
     if text:
         print(text)
     return code
