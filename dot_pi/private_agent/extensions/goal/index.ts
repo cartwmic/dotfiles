@@ -26,8 +26,8 @@ import { appendFileSync, existsSync, readFileSync, renameSync, statSync } from "
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
-import { complete, type Tool } from "@mariozechner/pi-ai";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { complete, type Tool } from "@earendil-works/pi-ai";
 import { Type } from "@sinclair/typebox";
 import { AUTO_COMPACT_WILL_RESUME_EVENT } from "../auto-compact/events.ts";
 import {

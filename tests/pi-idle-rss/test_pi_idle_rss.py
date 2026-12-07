@@ -514,6 +514,30 @@ class ExtensionGroupTests(unittest.TestCase):
 
 
 
+class RenderSeed(unittest.TestCase):
+    def test_the_templated_rea_seed_is_rendered_for_the_real_home(self):
+        with tempfile.TemporaryDirectory() as t:
+            mod = load(real_home=t)
+            try:
+                out = mod.render_seed(Path(t) / "seed")
+                self.assertTrue((out / "rea.json").is_file())
+                self.assertFalse((out / "rea.json.tmpl").exists())
+                text = (out / "rea.json").read_text()
+                self.assertIn(f"{t}/.local/share/mise/shims/rea", json.loads(text.partition("\n")[0])["key"])
+                self.assertNotIn("{{", text)
+            finally:
+                load()
+
+    def test_a_plain_json_seed_passes_through_unchanged(self):
+        with tempfile.TemporaryDirectory() as t:
+            src, seed = Path(t) / "src", Path(t) / "seed"
+            src.mkdir()
+            (src / "x.json").write_text('{"a": "{{ .chezmoi.homeDir }}"}\n')
+            with mock.patch.object(m, "LAZY_SEED", src):
+                m.render_seed(seed)
+            self.assertEqual((seed / "x.json").read_text(), '{"a": "{{ .chezmoi.homeDir }}"}\n')
+
+
 class LazyVariantTests(unittest.TestCase):
     def test_lazy_variants_parse(self):
         self.assertEqual(m.parse_variant("full-lazy")["lazy"], "state")

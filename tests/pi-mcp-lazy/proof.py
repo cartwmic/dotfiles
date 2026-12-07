@@ -713,7 +713,7 @@ def real_calls(root, port):
         shutil.copytree(rendered["state"], home / ".local" / "state" / "pi-mcp-lazy")
         seed = home / ".local" / "share" / "pi-mcp-lazy" / "seed"
         seed.parent.mkdir(parents=True)
-        shutil.copytree(tool.LAZY_SEED, seed)
+        tool.render_seed(seed)
         (home / ".npm").mkdir()
         for name, link in (("npx", "_npx"), ("cacache", "_cacache")):
             if (store_root / name).exists():

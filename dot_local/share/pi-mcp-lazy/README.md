@@ -71,8 +71,10 @@ credentials.
 - Ask whether serving would show Pi any tools: `pi-mcp-lazy --check NAME -- COMMAND [ARGS...]` (exit 0 if the state copy, else
   the seed, holds at least one tool; starts nothing). The apply uses it after each refresh.
 - Regenerate the seeds from the real servers (do this when preparing a change that bumps a server):
-  `mkdir -p dot_local/share/pi-mcp-lazy/seed && PI_MCP_LAZY_STATE_DIR=dot_local/share/pi-mcp-lazy/seed pi-mcp-lazy --refresh rea -- ~/.local/share/mise/shims/rea mcp`. The seed's `key` holds the command line it was saved with, so it
-  names the path of the machine that saved it; on another home a seed is still served, with the stale note, until the apply-time refresh writes a state copy.
+  `scratch=$(mktemp -d) && PI_MCP_LAZY_STATE_DIR=$scratch pi-mcp-lazy --refresh rea -- ~/.local/share/mise/shims/rea mcp`, then store
+  `$scratch/rea.json` as `dot_local/share/pi-mcp-lazy/seed/rea.json.tmpl` with the home path in line 1 (the `key`) replaced by
+  `{{ .chezmoi.homeDir }}`. The seed is a template so its `key` (the command line it was saved with) names the home it is deployed to,
+  and the apply-time check does not call it stale.
 - Environment: `PI_MCP_LAZY_STATE_DIR`, `PI_MCP_LAZY_SEED_DIR`, `PI_MCP_LAZY_GRACE` (seconds between SIGTERM and SIGKILL,
   default 1.0), `PI_MCP_LAZY_START_TIMEOUT` (default 120).
 
