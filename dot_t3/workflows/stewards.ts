@@ -637,6 +637,9 @@ for (const spec of STEWARDS) {
       // - If the turn failed on a live thread (`reused.thread` is attached, e.g. turn timeout or transient provider error),
       //   keep the saved threadId, log `turn-failed`, and stop without spawning a second thread.
       // - Only when the thread itself could not be started (`!reused.thread`, e.g. deleted thread) fall back to `run-steward-new-thread`.
+      // - A new thread is saved as soon as it exists, whether or not its first turn worked (`agent.try` hands the thread back on a failed turn), so a failed first turn never leaves
+      //   no saved thread and a fresh one on the next run. `thread-saved` is logged inside the journaled save step, once per new thread (a resumed run does not re-run a finished step).
+      //   It is not a failure outcome (`isWorkflowFailureOutcome`) and not in `COMPLETED_OUTCOME`, so the watchdog and `completedWithin` ignore it.
       let res: { value?: unknown; thread?: { threadId?: string } } | undefined;
       if (loaded.threadId) {
         const reused = yield* agent.try("run-steward", { thread: { threadId: loaded.threadId }, brief, timeout: turnTimeout });
@@ -648,7 +651,7 @@ for (const spec of STEWARDS) {
             "log-turn-failed",
             { returns: Schema.Struct({ ok: Schema.Boolean }) },
             Effect.gen(function* () {
-              appendWorkflowLog(spec.name, "turn-failed", reason, runExtra);
+              appendWorkflowLog(spec.name, "turn-failed", reason, { ...runExtra, threadKey: spec.threadKey, threadId: loaded.threadId });
               return { ok: true };
             }),
           );
@@ -664,19 +667,35 @@ for (const spec of STEWARDS) {
           );
         }
       }
+      let freshRes: { outcome: string; reason?: unknown; value?: unknown; thread?: { threadId?: string } } | undefined;
       if (!res) {
-        res = yield* agent(loaded.threadId ? "run-steward-new-thread" : "run-steward", fresh);
+        freshRes = yield* agent.try(loaded.threadId ? "run-steward-new-thread" : "run-steward", fresh);
+        if (freshRes.outcome === "done") res = freshRes;
       }
 
-      const threadId = String(res?.thread?.threadId ?? "");
+      const threadId = String((res ?? freshRes)?.thread?.threadId ?? "");
       yield* step(
         "save-steward-thread",
         { returns: Schema.Struct({ saved: Schema.Boolean }) },
         Effect.gen(function* () {
           if (!threadId || threadId === loaded.threadId) return { saved: false };
-          return { saved: saveStewardThread(spec.threadKey, threadId) };
+          const saved = saveStewardThread(spec.threadKey, threadId);
+          if (saved) appendWorkflowLog(spec.name, "thread-saved", `key=${spec.threadKey} thread=${threadId}`, { ...runExtra, threadKey: spec.threadKey, threadId });
+          return { saved };
         }),
       );
+      if (!res && freshRes) {
+        const reason = String(freshRes.reason ?? "turn failed");
+        yield* step(
+          "log-first-turn-failed",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            appendWorkflowLog(spec.name, "turn-failed", reason, { ...runExtra, threadKey: spec.threadKey, ...(threadId ? { threadId } : {}) });
+            return { ok: true };
+          }),
+        );
+        return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+      }
 
       const reply = String(res?.value ?? "").trim();
       const needsAttention = reply.length > 0 && !isHealthyReply(reply);
