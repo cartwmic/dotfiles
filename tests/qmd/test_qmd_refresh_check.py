@@ -49,7 +49,7 @@ class EnabledTest(Base):
     def approvals(self, enabled="true", hosts="[omarchy]"):
         p = self.root / "approvals.yaml"
         p.write_text("version: 1\nschedules:\n  other:\n    enabled: false\n    hosts: [elsewhere]\n"
-                     "  qmd-refresh:\n    kind: systemd-timer\n    enabled: %s\n    hosts: %s\n    approved_by: michael\n    approved_at: \"2026-12-03\"\n" % (enabled, hosts))
+                     "  qmd-refresh:\n    kind: systemd-user-timer\n    enabled: %s\n    hosts: %s\n    approved_by: michael\n    approved_at: \"2026-12-03\"\n" % (enabled, hosts))
         return str(p)
 
     def check(self, path, host="omarchy"):
