@@ -347,6 +347,7 @@ const STEWARDS: StewardSpec[] = [
     threadKey: "steward-token-efficiency",
     trigger: daily("08:00"),
     period: DAILY,
+    timeout: "30 minutes",
     project: SCRATCH_PROJECT,
     // The `burn-daily` run (burn-check.ts --always) wakes the steward with the reading every morning. The reading is added to the brief when it can be had; without it the steward still runs from session-cost.
     precheck: { kind: "steward-check", script: "burn-check.ts", args: ["--always"], schedule: "burn-daily", optional: true, timeoutMs: 300_000 },
