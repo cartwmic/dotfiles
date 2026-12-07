@@ -878,14 +878,18 @@ interface Candidates {
   stalledThreads: number;
   orphanSubagents: number;
   stewardFaults: number;
-  // Written on every scan row, never sent to triage: one line each for the thread counts and the four stewards' readiness.
+  // Churn (see churnTargets): `churnAlerts` is the vouch targets that started to churn on this scan (they count and go to triage); `churnTargets` is every target churning now, new or not (the scan row's measure).
+  churnAlerts: number;
+  churnTargets: number;
+  // Written on every scan row, never sent to triage: one line each for the thread counts, the four stewards' readiness and the churn check.
   threadsInfo: string;
   stewardsInfo: string;
+  churnInfo: string;
   details: string[];
 }
 
 function emptyCandidates(): Candidates {
-  return { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", details: [] };
+  return { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, orphanSubagents: 0, stewardFaults: 0, churnAlerts: 0, churnTargets: 0, threadsInfo: "", stewardsInfo: "", churnInfo: "", details: [] };
 }
 
 const PLANE_SYNC_SOURCES = ["github", "ticktick"];
@@ -916,7 +920,7 @@ function watchdogPaths() {
 
 // The number that decides between "healthy" and an alert. It is the only place that decides it.
 function candidateCountOf(c: Candidates): number {
-  return (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.workflowFailures + c.crashedRuns + c.traceErrors + c.planeSyncFailures + c.planeSyncStale + c.linksExpiring + c.missedWakes + c.incompleteApprovals + c.stalledThreads + c.orphanSubagents + c.stewardFaults;
+  return (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.workflowFailures + c.crashedRuns + c.traceErrors + c.planeSyncFailures + c.planeSyncStale + c.linksExpiring + c.missedWakes + c.incompleteApprovals + c.stalledThreads + c.orphanSubagents + c.stewardFaults + c.churnAlerts;
 }
 
 function readLines(file: string): string[] {
@@ -1043,14 +1047,22 @@ function firstSight(alerted: Alerted, key: string, at: number): boolean {
 function pruneRows(alerted: Alerted, cutoff: number): void {
   for (const [key, at] of Object.entries(alerted.rows)) if (!(Number(at) >= cutoff)) delete alerted.rows[key];
 }
+// A repeated failure (the same workflow, stage, outcome and detail, whatever the time or run) is one alert, not one per retry. Its key is remembered until it has gone unseen for FAILURE_REARM_MS: every sighting
+// refreshes it, so a failure retried every 30 minutes never alerts again, while one that stopped and came back 2 hours later does. (Clearing it by scan would alert on every vouch run: the window is 12 minutes.)
+const FAILURE_REARM_MS = 2 * 3_600_000;
+function pruneFailures(alerted: Alerted, now: number): void {
+  for (const [key, at] of Object.entries(alerted.failures)) if (!(Number(at) >= now - FAILURE_REARM_MS)) delete alerted.failures[key];
+}
 
 // A JSONL row's time in ms, or NaN.
 function rowTime(row: Record<string, unknown>): number {
   return Date.parse(String(row.utc ?? ""));
 }
 
+// What makes two failure rows the same failure: workflow, stage, outcome and detail, with no time and no run. A row with no detail therefore matches every run of that workflow with the same stage and outcome.
+const failureKey = (row: Record<string, unknown>): string => `${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${row.detail ?? ""}`;
 // With `once`, a row already counted by an earlier scan (its key is in `alerted.rows`) is skipped, so the overlap between two scans does not count it twice.
-function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string }): { count: number; details: string[] } {
+function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string; repeatKey?: (row: Record<string, unknown>) => string }): { count: number; details: string[] } {
   let count = 0;
   const details: string[] = [];
   for (const line of readLines(file)) {
@@ -1063,6 +1075,12 @@ function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<strin
     if (!row || typeof row !== "object") continue;
     if (rowTime(row) >= cutoff && isCandidate(row)) {
       if (once && !firstSight(once.alerted, `${once.prefix}|${row.utc}|${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${row.detail ?? ""}`, rowTime(row))) continue;
+      if (once?.repeatKey) {
+        const key = `${once.prefix}|${once.repeatKey(row)}`;
+        const seen = once.alerted.failures[key];
+        once.alerted.failures[key] = String(seen === undefined ? rowTime(row) : Math.max(Number(seen) || 0, rowTime(row)));
+        if (seen !== undefined) continue; // the same failure as one already alerted: refreshed, not counted
+      }
       count += 1;
       details.push(describe(row));
     }
@@ -1110,7 +1128,7 @@ function isTraceCrash(row: unknown): boolean {
 // `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at), `runs` (T3 run id -> the `status|pauses|detail` it was alerted at: a run that stays paused or failed is one
 // alert, not one per scan), `rows` (a counted log row's key -> its time in ms: a row inside the overlap of two scans is counted once), `agentCheck` ("active" while an agent-check error episode, 5 or more in an hour, is alerted),
 // `threads` (`<thread id>|<run id>` of a stalled thread, or "unavailable" while T3's state cannot be read -> the detail alerted), `orphans` (subagent id -> detail), `stewards` (`<steward>|<fault>`, or "cluster" while the cluster
-// cannot be read -> the detail alerted).
+// cannot be read -> the detail alerted), `failures` (a repeated workflow failure's key -> when it was last seen, in ms), `churn` (`vouch|<run>|<file>` of a churning target -> the detail alerted).
 // A fault that clears removes its key, so the next one alerts again. The scan row is still logged on every scan.
 interface Alerted {
   plane: Record<string, string>;
@@ -1125,10 +1143,12 @@ interface Alerted {
   threads: Record<string, string>;
   orphans: Record<string, string>;
   stewards: Record<string, string>;
+  churn: Record<string, string>;
+  failures: Record<string, string>;
 }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, orphans: {}, stewards: {} };
+  const empty: Alerted = { plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, orphans: {}, stewards: {}, churn: {}, failures: {} };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -1137,7 +1157,7 @@ function readAlerted(file: string): Alerted {
       if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, x] of Object.entries(v)) if (typeof x === "string") out[k] = x;
       return out;
     };
-    return { plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), orphans: map(raw.orphans), stewards: map(raw.stewards) };
+    return { plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), orphans: map(raw.orphans), stewards: map(raw.stewards), churn: map(raw.churn), failures: map(raw.failures) };
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -1343,10 +1363,16 @@ function watchdogEnvFile(): Record<string, string> {
 }
 const watchdogSetting = (name: string): string => (process.env[name] ?? "").trim() !== "" ? String(process.env[name]).trim() : (watchdogEnvFile()[name] ?? "");
 // Off only when the process env or the file says exactly 0: the two are read together, so setting either one is enough.
-const watchdogCheckOff = (name: "STEWARD_WATCHDOG_THREADS" | "STEWARD_WATCHDOG_K8S"): boolean => (process.env[name] ?? "").trim() === "0" || (watchdogEnvFile()[name] ?? "").trim() === "0";
+const watchdogCheckOff = (name: "STEWARD_WATCHDOG_THREADS" | "STEWARD_WATCHDOG_K8S" | "STEWARD_WATCHDOG_CHURN"): boolean => (process.env[name] ?? "").trim() === "0" || (watchdogEnvFile()[name] ?? "").trim() === "0";
+// A whole-number setting from the env or watchdog.env, read at every scan. Unset, empty, not a whole number or out of range (`min` is at least 1) falls back to the default.
+function watchdogInt(name: string, dflt: number, min: number, max: number): number {
+  const raw = watchdogSetting(name);
+  if (raw === "") return dflt;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= min && n <= max ? n : dflt;
+}
 function stallMinutes(): number {
-  const n = Number(watchdogSetting("WATCHDOG_STALL_MINUTES"));
-  return Number.isInteger(n) && n >= 1 && n <= 10_080 ? n : 30;
+  return watchdogInt("WATCHDOG_STALL_MINUTES", 30, 1, 10_080);
 }
 
 function findOnPath(name: string): string {
@@ -1571,6 +1597,69 @@ async function scanStewards(opBin: string, kubectlBin: string, alerted: Alerted,
   }
 }
 
+// ---- Churn: the same vouch target keeps ending without converging (model-free, from workflows.jsonl only) ----
+// A target is a vouch `run` (a re-run with a -N key suffix writes the same `run`) and its `file`. Looking only at the rows of the last CHURN_WINDOW_HOURS and only since the target's latest passed `end`, it is churning when it has
+// CHURN_NOT_PASSED or more `round` rows that did not pass, or CHURN_MAXROUNDS_RELAUNCH or more `max-rounds` ends that were followed by a later `start` (a relaunch). A max-rounds end with no later start is a run that ended and has
+// not been retried: not churn. Each limit can be changed with an env var (or watchdog.env) read at every scan; `STEWARD_WATCHDOG_CHURN=0` turns the check off.
+const CHURN_WINDOW_HOURS = 6;
+const CHURN_NOT_PASSED = 6;
+const CHURN_MAXROUNDS_RELAUNCH = 1;
+interface ChurnLimits { windowHours: number; notPassed: number; relaunches: number }
+const churnLimits = (): ChurnLimits => ({
+  windowHours: watchdogInt("WATCHDOG_CHURN_WINDOW_HOURS", CHURN_WINDOW_HOURS, 1, 720),
+  notPassed: watchdogInt("WATCHDOG_CHURN_NOT_PASSED", CHURN_NOT_PASSED, 1, 100_000),
+  relaunches: watchdogInt("WATCHDOG_CHURN_MAX_ROUNDS", CHURN_MAXROUNDS_RELAUNCH, 1, 100_000),
+});
+interface Churn { detail: string; runName: string; file: string; maxRounds: number; followed: number; notPassed: number; firstAt: number }
+
+// Pure: the churning targets in `rows` (file order), keyed `vouch|<run>|<file>`. A row with no usable time, or that is not a vouch row of a named run, is skipped.
+function churnTargets(rows: Record<string, unknown>[], now: number, limits: ChurnLimits): Map<string, Churn> {
+  const cutoff = now - limits.windowHours * 3_600_000;
+  const files = new Map<string, string>(); // each run's latest file, from every row: only start and end rows carry it, and the key must stay stable when they age out
+  const state = new Map<string, { notPassed: number; maxRounds: number; pending: number; followed: number; firstAt: number }>();
+  for (const row of rows) {
+    if (row.workflow !== "vouch" || typeof row.run !== "string" || row.run === "") continue;
+    if (typeof row.file === "string" && row.file !== "") files.set(row.run, row.file);
+    const at = rowTime(row);
+    if (!(at >= cutoff)) continue;
+    const st = state.get(row.run) ?? { notPassed: 0, maxRounds: 0, pending: 0, followed: 0, firstAt: Number.NaN };
+    state.set(row.run, st);
+    const first = () => { if (!(st.firstAt <= at)) st.firstAt = at; };
+    if (row.stage === "end" && row.passed === true) {
+      Object.assign(st, { notPassed: 0, maxRounds: 0, pending: 0, followed: 0, firstAt: Number.NaN }); // converged: only later rows count
+    } else if (row.stage === "round" && row.outcome === "not-passed") {
+      st.notPassed += 1;
+      first();
+    } else if (row.stage === "end" && row.outcome === "max-rounds") {
+      st.maxRounds += 1;
+      st.pending += 1;
+      first();
+    } else if (row.stage === "start") {
+      st.followed += st.pending; // a refused start is still a relaunch attempt
+      st.pending = 0;
+    }
+  }
+  const out = new Map<string, Churn>();
+  for (const [run, st] of state) {
+    if (st.notPassed < limits.notPassed && st.followed < limits.relaunches) continue;
+    const file = files.get(run) ?? "?";
+    const hours = (Math.max(0, now - st.firstAt) / 3_600_000).toFixed(1);
+    out.set(`vouch|${run}|${file}`, { detail: `churn: vouch ${run} (${file}): ${st.maxRounds} max-rounds ends (${st.followed} followed by a relaunch), ${st.notPassed} not-passed rounds, churning for ${hours} h`, runName: run, file, maxRounds: st.maxRounds, followed: st.followed, notPassed: st.notPassed, firstAt: st.firstAt });
+  }
+  return out;
+}
+
+// Reads the log once (never a model, sqlite, kubectl or the network) and raises each new churning target once. A missing log is no fault and clears what was remembered. An unreadable log throws before anything is
+// raised or cleared, so a failed read never forgets a key.
+function scanChurn(alerted: Alerted, found: Candidates, now: number): void {
+  const current = fs.existsSync(LOG_PATH) ? churnTargets(readTailRows(LOG_PATH, PENDING_TAIL_BYTES), now, churnLimits()) : new Map<string, Churn>();
+  const fresh = raiseFaults(alerted.churn, new Map([...current].map(([k, v]) => [k, v.detail])));
+  found.churnTargets = current.size;
+  found.churnAlerts = fresh.length;
+  found.details.push(...fresh);
+  found.churnInfo = current.size === 0 ? "ok" : `${current.size} churning (${fresh.length} new): ${[...current.values()].map((c) => `${c.runName}|${c.file}`).join(", ")}`;
+}
+
 // Scans the sources. Nothing throws: a source that cannot be read is itself a crash of the watchdog's own check, so it counts as one (fail closed).
 async function scanCandidates(now: number): Promise<Candidates> {
   const p = watchdogPaths();
@@ -1578,6 +1667,7 @@ async function scanCandidates(now: number): Promise<Candidates> {
   const found = emptyCandidates();
   const alerted = readAlerted(p.alertedPath);
   const alertedBefore = JSON.stringify(alerted);
+  pruneFailures(alerted, now); // before the scans, outside every file check: a key with no log is pruned too, and a pruned key is not refreshed by the row that re-arms it
   const crash = (what: string, err: unknown) => {
     found.crashedRuns += 1;
     found.details.push(`${what}: ${String((err as Error).message ?? err).split("\n")[0]}`);
@@ -1606,7 +1696,10 @@ async function scanCandidates(now: number): Promise<Candidates> {
     crash("cannot read agent-check.jsonl", err);
   }
 
-  // 2. failures the workflows logged themselves
+  // 2. failures the workflows logged themselves, then vouch targets that keep ending without converging (churn).
+  // `off` is set first, so an unreadable log can never turn it into `unavailable`.
+  const churnOff = watchdogCheckOff("STEWARD_WATCHDOG_CHURN");
+  if (churnOff) found.churnInfo = "off";
   try {
     if (fs.existsSync(LOG_PATH)) {
       // The watchdog's own notice rows are left out: a notice it could not send must not become the next scan's alert, and that alert's notice another one, for ever.
@@ -1616,7 +1709,7 @@ async function scanCandidates(now: number): Promise<Candidates> {
         cutoff,
         (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row),
         (row) => `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`,
-        { alerted, prefix: "failure" },
+        { alerted, prefix: "failure", repeatKey: failureKey },
       );
       found.workflowFailures = r.count;
       found.details.push(...r.details);
@@ -1625,11 +1718,13 @@ async function scanCandidates(now: number): Promise<Candidates> {
         cutoff,
         (row) => !own(row) && (row.outcome === "notify-thread-failed" || (row.stage === "ask-owner" && row.outcome === "notify-failed")),
         () => "",
-        { alerted, prefix: "notify" },
+        { alerted, prefix: "notify", repeatKey: failureKey },
       ).count;
     }
+    if (!churnOff) scanChurn(alerted, found, now); // after the block above, never inside it: a missing log is handled by scanChurn itself (no fault, keys cleared)
   } catch (err) {
     crash("cannot read workflows.jsonl", err);
+    if (found.churnInfo === "") found.churnInfo = "unavailable";
   }
 
   // 3. live T3 workflow runs: a paused or failed run is waiting for the owner. If the list itself cannot be had, that is a crash.
@@ -1734,6 +1829,7 @@ function summarizeCandidates(c: Candidates): string {
     c.stalledThreads ? `${c.stalledThreads} stalled T3 threads (or unreadable T3 state)` : "",
     c.orphanSubagents ? `${c.orphanSubagents} orphaned subagents` : "",
     c.stewardFaults ? `${c.stewardFaults} Kubernetes steward faults` : "",
+    c.churnAlerts ? `${c.churnAlerts} churning workflow targets` : "",
   ].filter(Boolean);
   return `${parts.join(", ")} in the latest watchdog scan`;
 }
@@ -1743,7 +1839,7 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
   const failed = (detail: string) => ({ ok: false, severity: "", summary: "", action: "", detail: detail.slice(0, 240) });
   try {
     const { triageBin } = watchdogPaths();
-    const { notifyFailures: _notifyFailures, threadsInfo: _threadsInfo, stewardsInfo: _stewardsInfo, ...forTriage } = c; // the triage helper takes the counts it knows and nothing else (the readiness lines are for the scan row)
+    const { notifyFailures: _notifyFailures, threadsInfo: _threadsInfo, stewardsInfo: _stewardsInfo, churnTargets: _churnTargets, churnInfo: _churnInfo, ...forTriage } = c; // the triage helper takes the counts it knows and nothing else (the readiness lines and the standing churn count are for the scan row)
     const out = await runText(triageBin, ["triage"], { input: JSON.stringify({ ...forTriage, details: c.details.slice(0, MAX_DETAIL_LINES) }), timeout: 30_000 });
     const verdict = JSON.parse(out);
     if (!TRIAGE_SEVERITIES.includes(verdict?.severity) || !TRIAGE_ACTIONS.includes(verdict?.recommended_action) || typeof verdict?.summary !== "string" || !verdict.summary.trim()) {
@@ -1757,7 +1853,7 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
 
 // Crash-aware watchdog (every 10 minutes). Zero model calls when the deterministic scan finds nothing; the scan is always logged before anything can pause the run.
 const watchdogHelpers = makeAskOwner(T3, { Effect, Schema, runCommand: runIntentCommand }, { workflow: "watchdog-hourly" });
-export { runText as runCommand };
+export { runText as runCommand, scanCandidates };
 workflow(
   "watchdog-hourly",
   {
@@ -1788,6 +1884,7 @@ workflow(
           stalledThreads: Schema.optionalKey(Schema.Number),
           orphanSubagents: Schema.optionalKey(Schema.Number),
           stewardFaults: Schema.optionalKey(Schema.Number),
+          churnAlerts: Schema.optionalKey(Schema.Number),
           proof: Schema.optionalKey(Schema.Boolean),
         }),
       },
@@ -1826,8 +1923,11 @@ workflow(
           stalledThreads: found.stalledThreads,
           orphanSubagents: found.orphanSubagents,
           stewardFaults: found.stewardFaults,
+          churnTargets: found.churnTargets,
+          churnAlerts: found.churnAlerts,
           threads: found.threadsInfo,
           stewards: found.stewardsInfo,
+          churn: found.churnInfo || "ok",
           candidateCount,
         });
         return {
@@ -1845,6 +1945,7 @@ workflow(
           stalledThreads: found.stalledThreads,
           orphanSubagents: found.orphanSubagents,
           stewardFaults: found.stewardFaults,
+          churnAlerts: found.churnAlerts,
           candidateCount,
           details: found.details.join("\n"),
         };
@@ -1884,8 +1985,11 @@ workflow(
       stalledThreads: check.stalledThreads ?? 0,
       orphanSubagents: check.orphanSubagents ?? 0,
       stewardFaults: check.stewardFaults ?? 0,
+      churnAlerts: check.churnAlerts ?? 0,
+      churnTargets: 0,
       threadsInfo: "",
       stewardsInfo: "",
+      churnInfo: "",
       details: check.details ? check.details.split("\n") : [],
     };
     const triage = yield* step(
@@ -1900,10 +2004,11 @@ workflow(
     const deterministic = summarizeCandidates(found);
 
     // An `[info]` stop that suggests `ack` is logged, not asked: the owner is not interrupted for what the triage called routine (a run that failed and was already told to the Coordinator, say).
-    // Three things are never quiet: a triage that failed (the guard needs its verdict), an info verdict that suggests more than an ack, and a notice that could not be delivered or a run that had no thread to tell.
+    // Four things are never quiet: a triage that failed (the guard needs its verdict), an info verdict that suggests more than an ack, a notice that could not be delivered or a run that had no thread to tell,
+    // and a churning workflow target (the scan has already remembered it, so a quiet log here would lose the alert for good).
     // `workflowFailures` and `crashedRuns` are not guards: a routine `*-failed` run end is most of what an info stop is made of, and old paused runs kept `crashedRuns` above zero on every scan, so
     // gating on it opened an `[info, suggests ack]` card on every scan. The count is still logged on the row. A paused run the triage calls worse than info is not an info stop, so it still asks.
-    if (triage.ok && triage.severity === "info" && triage.action === "ack" && check.notifyFailures === 0) {
+    if (triage.ok && triage.severity === "info" && triage.action === "ack" && check.notifyFailures === 0 && (check.churnAlerts ?? 0) === 0) {
       yield* step(
         "log-info-stop",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },

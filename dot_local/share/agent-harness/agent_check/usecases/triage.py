@@ -30,6 +30,7 @@ def _signals_text(c: WatchdogCandidates) -> str:
         f"stalled T3 threads (or unreadable T3 state): {c.stalled_threads}",
         f"orphaned subagents: {c.orphan_subagents}",
         f"Kubernetes steward faults: {c.steward_faults}",
+        f"churning workflow targets: {c.churn_alerts}",
     ]
     if c.details:
         lines += ["", "DETAILS:", *(f"- {d}" for d in c.details)]
