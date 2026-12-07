@@ -11,8 +11,11 @@ Description=qmd-refresh (qmd update and embed, then a collection-count check)
 [Service]
 Type=oneshot
 WorkingDirectory=%h
-# heavy-gate may wait up to one interval for a quiet machine ({{ $secs }} s); the default start timeout would kill that wait. qmd-refresh bounds its own run.
-TimeoutStartSec=infinity
+# heavy-gate may wait up to one interval for a quiet machine ({{ $secs }} s), so the start timeout is that wait plus a 4 h run budget ({{ add $secs 14400 }} s).
+# Not infinity: qmd-refresh runs `qmd embed --timeout 0` (no cap of qmd's own), and on omarchy on 2026-12-05 one embed stopped writing vectors
+# 2 minutes after it started and spun at 261% CPU for about 50 h until a person stopped it. At the limit systemd stops the job (qmd-refresh handles
+# TERM) and the unit fails; the next tick resumes the embed, which only re-embeds changed documents.
+TimeoutStartSec={{ add $secs 14400 }}
 # qmd, node and python3 must be found from here (the mise shims, then the user's bin directories); a user service has no shell PATH.
 Environment=PATH={{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=QMD_REFRESH_LOG_DIR=%h/.local/state/qmd-refresh
