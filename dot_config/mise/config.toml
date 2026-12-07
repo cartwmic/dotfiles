@@ -186,9 +186,6 @@ run = '''
 if uv tool list 2>/dev/null | grep -q '^vectorcode '; then
   uv tool uninstall vectorcode
 fi
-if ! command -v vibe >/dev/null 2>&1; then
-  uv tool install mistral-vibe
-fi
 '''
 
 [tasks."install-nvim-python-host"]
@@ -1067,7 +1064,6 @@ verbose = false
 #   - jq → jq (mise includes this)
 #
 # ✅ AI/Productivity:
-#   - mistral-vibe → task (uv tool install)
 #   - claude → task (custom installer)
 #   - claude-code-acp → npm:@zed-industries/claude-code-acp
 #
