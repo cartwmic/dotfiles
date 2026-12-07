@@ -2,7 +2,7 @@
 
 `collect.py` scans the transcripts in a multiprocessing Pool. Each worker is a new interpreter that imports the module, and a pool sized by the CPUs
 (39 on a 40-CPU machine) starts all of them even for a handful of files, which two chunks of work never reach. The pool is now as big as the chunks
-of files to hand out, up to the same CPU count as before. These tests hold the size, and that main() uses it.
+of files to hand out, up to the worker count (4 unless --workers says otherwise). These tests hold the size, and that main() uses it.
 Run: python3 -m unittest discover -s tests/session-cost
 """
 import os
@@ -40,21 +40,21 @@ class SerialPool:
 
 
 class PoolSize(unittest.TestCase):
-    def sizes(self, cpus, counts):
-        with mock.patch.object(os, "cpu_count", return_value=cpus):
-            return [collect.pool_size(n) for n in counts]
+    def sizes(self, counts, workers=None):
+        return [collect.pool_size(n, workers) for n in counts]
 
     def test_a_pool_has_a_worker_per_chunk_of_files_and_no_more(self):
-        self.assertEqual(self.sizes(40, [0, 1, 4, 5, 8, 9, 12, 13]), [1, 1, 1, 2, 2, 3, 3, 4])
+        self.assertEqual(self.sizes([0, 1, 4, 5, 8, 9, 12, 13]), [1, 1, 1, 2, 2, 3, 3, 4])
 
-    def test_a_big_set_of_files_gets_the_workers_it_got_before(self):
-        self.assertEqual(self.sizes(40, [1000]), [39])   # one fewer than the CPUs
-        self.assertEqual(self.sizes(2, [1000]), [2])     # at least two
-        self.assertEqual(self.sizes(1, [1000]), [2])
-        self.assertEqual(self.sizes(None, [1000]), [3])  # CPU count unknown: 4 - 1
+    def test_a_big_set_of_files_gets_the_default_four_whatever_the_cpu_count(self):
+        for cpus in (1, 2, 40, 48, None):
+            with mock.patch.object(os, "cpu_count", return_value=cpus):
+                self.assertEqual(self.sizes([1000]), [4])
 
-    def test_the_cpu_cap_still_holds_below_the_chunk_count(self):
-        self.assertEqual(self.sizes(4, [40]), [3])
+    def test_the_requested_count_caps_the_pool(self):
+        self.assertEqual(self.sizes([1000], 8), [8])
+        self.assertEqual(self.sizes([1000], 1), [1])
+        self.assertEqual(self.sizes([40], 16), [10])
 
     def test_main_scans_with_a_pool_of_that_size_and_hands_files_out_in_that_chunk(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -67,7 +67,7 @@ class PoolSize(unittest.TestCase):
                 collect.main(str(out))
             files = len(sc.FILES)
             self.assertEqual(SerialPool.sizes, [collect.pool_size(files)])
-            self.assertEqual(SerialPool.sizes, [-(-files // 4)])   # 5 files: 2 workers, not 39
+            self.assertEqual(SerialPool.sizes, [-(-files // 4)])   # 5 files: 2 workers, not 4
             self.assertEqual(SerialPool.chunksizes, [collect.CHUNK])
             self.assertTrue((out / "usage.sqlite").exists())
 

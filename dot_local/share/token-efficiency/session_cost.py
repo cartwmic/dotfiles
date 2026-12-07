@@ -4,7 +4,7 @@
   session-cost                      last 7 days next to the 7 days before
   session-cost --days 3             windows of 3 days
   session-cost --since ISO --until ISO    one window, e.g. the published baseline
-  session-cost --refresh            run collect.py first (about 10 seconds) so the last hour is in
+  session-cost --refresh [--workers N]   run collect.py first (4 scanner processes unless N says otherwise) so the last hour is in
   session-cost --snapshot [DIR]     write today's snapshot (JSON) to DIR and say where; the daily timer does this
   session-cost workstreams --since DATE [--until DATE]
                                     list-price spend per coordinator workstream (collects first; see workstreams.py)
@@ -197,15 +197,6 @@ def when(text):
     return iso(parse_ts(text if 'T' in text else text + 'T00:00:00Z'))
 
 
-def log_action(state_dir, record):
-    """One JSON line per run in state_dir/log.jsonl: what ran, over which window, how it ended. A failure to write it is ignored."""
-    try:
-        with open(os.path.join(state_dir, 'log.jsonl'), 'a') as fh:
-            fh.write(json.dumps(record) + '\n')
-    except OSError:
-        pass
-
-
 def workstreams_main(argv):
     import uuid  # with workstreams (about 20 ms of import CPU), only this subcommand needs them
     import workstreams
@@ -216,13 +207,14 @@ def workstreams_main(argv):
     ap.add_argument('--t3-db', default=T3_DB, help='T3 database, opened read-only (default %s)' % T3_DB)
     ap.add_argument('--ledger', default=default_ledger(), help='coordinator ledger, opened read-only (default: $COORDINATOR_STATE_DIR/ledger.sqlite when set, else none: every session is then "no workstream")')
     ap.add_argument('--no-collect', action='store_true', help='use the usage database as it is; by default collect.py runs first')
+    collect.add_workers_argument(ap)
     a = ap.parse_args(argv)
     state_dir = os.path.dirname(os.path.abspath(a.db))
     run_id, started, outcome, rep, error = uuid.uuid4().hex[:12], time.time(), 'failed', None, None
     try:
         if not a.no_collect:
             with contextlib.redirect_stdout(sys.stderr):   # collect prints its own counts; keep stdout for the report
-                collect.main(state_dir)
+                collect.main(state_dir, a.workers)
         for label, path in (('usage database', a.db), ('T3 database', a.t3_db), ('ledger', a.ledger)):
             if path is not None and not os.path.exists(path):
                 sys.exit('session-cost workstreams: %s not found at %s' % (label, path))
@@ -243,7 +235,7 @@ def workstreams_main(argv):
         if rep:
             record.update(since=rep['since'], until=rep['until'], sessions=rep['sessions'], requests=rep['total']['requests'],
                           list_usd=round(rep['total']['usd'], 2), unmapped_share=round(workstreams.unmapped_share(rep), 4))
-        log_action(state_dir, record)
+        collect.log_action(state_dir, record)
 
 
 def main(argv=None):
@@ -257,13 +249,14 @@ def main(argv=None):
     ap.add_argument('--until', default=None)
     ap.add_argument('--db', default=os.path.join(collect.STATE_DIR, 'usage.sqlite'))
     ap.add_argument('--refresh', action='store_true', help='run collect.py first')
+    collect.add_workers_argument(ap)
     ap.add_argument('--snapshot', nargs='?', const=SNAPSHOT_DIR, default=None, metavar='DIR',
                     help='write today\'s snapshot JSON to DIR (default %s) instead of printing the table' % SNAPSHOT_DIR)
     a = ap.parse_args(argv)
     if a.until and not a.since:
         ap.error('--until needs --since')
     if a.refresh:
-        collect.main(os.path.dirname(os.path.abspath(a.db)))
+        collect.main(os.path.dirname(os.path.abspath(a.db)), a.workers)
     if not os.path.exists(a.db):
         sys.exit('session-cost: no usage database at %s. Run collect.py (the daily timer does), or pass --refresh.' % a.db)
     now = parse_ts(a.now) if a.now else datetime.now(timezone.utc)

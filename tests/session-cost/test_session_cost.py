@@ -205,7 +205,7 @@ class SessionCostTest(unittest.TestCase):
         write_logs(home)
         for _ in range(2):
             self.assertEqual(run([sys.executable, str(SHARE / "collect.py")], home).returncode, 0)
-        self.assertEqual(sorted(p.name for p in (home / ".local/state/token-efficiency").iterdir()), ["usage.sqlite"])
+        self.assertEqual(sorted(p.name for p in (home / ".local/state/token-efficiency").iterdir()), ["log.jsonl", "usage.sqlite"])
 
     def test_command_runs_from_path_with_default_database(self):
         r = run(["sh", str(COMMAND), "--now", NOW], self.home)
