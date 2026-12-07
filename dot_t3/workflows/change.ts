@@ -24,8 +24,8 @@
 // run: no draft fallback for a sign-off), watched with `comment-sync watch --shartifact`, and checked in `comment-sync-final`. The change record holds `closeoutFile`, `closeoutShartifactId` and `intentShartifactId`.
 // The intent review is published as a draft (`shartifact-publish --draft`) and watched; a failed publish keeps the local file and is logged `publish: failed:<reason>` on the `intent-artifact` stage row of workflows.jsonl.
 // Diff reviewers write a deferred finding as `DEFER (PROJ-N): text`; the key must be an open Plane item or the reviewer's pass becomes a fail (`check-review-deferrals`); a Plane that cannot be read ends the run `plane-failed`, never sends the builder to fix code.
-// A run that is cancelled is closed by `onEnd`, never by `Effect.ensuring`: suspending on `agent` or `ask` interrupts the fiber and would run a finalizer on every suspend. `plane-start` writes the claim to
-// agent-ops/plane-claims/<name>-<item>.json and `plane-close` removes it, so `onEnd` (a fresh call with only the payload, no run context, no steps) can roll the item back, post `ended` and tell the Coordinator once.
+// A run that is cancelled is closed by `onEnd`, never by `Effect.ensuring`: suspending on `agent` or `ask` interrupts the fiber and would run a finalizer on every suspend. the run writes a state file keyed by T3's run id,
+// agent-ops/change-runs/<run id>.json: `{claim: null}` once the Coordinator thread resolves, the claim once `plane-start` holds it, `claim: null` after `plane-close`, removed by `finish`. `onEnd` (a fresh call with the run id, no run context, no steps) does nothing for a run with no file (a historical run, a repeat call), and otherwise rolls the item back (unless Plane shows the run was reclaimed or already ended), posts `ended` and tells the Coordinator once.
 // CHANGE_VOUCH_BIN, CHANGE_COMMENT_SYNC_BIN, CHANGE_AGENT_CHECK_BIN, CHANGE_PLANE_ITEM_BIN and CHANGE_SHARTIFACT_BIN override the binaries.
 // CHANGE_SHARTIFACT_TIMEOUT_MS (default 60000) caps one publish.
 import * as fs from "node:fs";
@@ -40,7 +40,7 @@ import { agentCheckBin, isIntentRefusal, runAgentCheckChurn, runAgentCheckIntent
 import type { ChurnRoundInput } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { loadBars, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
-import { checkDeferrals, endRun, progress, rollback, startRun } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
+import { checkDeferrals, endRun, progress, rollback, startRun, unmatchedStarts } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendRunEndNotice, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
@@ -187,77 +187,125 @@ function changeRecordPath(name: string): string {
   return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops", "change-records", `${slugify(name)}.json`);
 }
 
-/** The Plane claim of a run, as `onEnd` needs it: T3 runs `onEnd` in a fresh call with only the payload (a run cancelled while suspended on an `agent` or `ask` has no closure left), so `plane-start` writes the claim here and `plane-close` removes it. */
+/** A log write that can never throw: a log file that cannot be written must not make `onEnd` reject, because T3 retries a rejected `onEnd` (END_TRIES) and the notice would go out again. */
+function safeLog(runName: string, stage: string, outcome: string, durationMs?: number, extra?: Record<string, unknown>): void {
+  try {
+    appendStageLog(runName, stage, outcome, durationMs, extra);
+  } catch {
+    // nowhere left to say it
+  }
+}
+
+/** The Plane claim of a run, as `onEnd` needs it. */
 interface PlaneClaim {
   key: string;
   runId: string;
   owns: boolean;
 }
-function planeClaimPath(name: string, item: string): string {
-  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops", "plane-claims", `${slugify(name)}-${slugify(item)}.json`);
+/**
+ * The per-run state file, keyed by T3's run id (`run.id` in the body, `end.id` in `onEnd`): T3 runs `onEnd` in a fresh call with no closure, so everything it needs is here. The id, never the run name or the item,
+ * is the key: two runs with one name, or one that reclaims an item from another, cannot touch each other's file, and a run id with no file (a historical run, a call after `finish`) is a no-op for `onEnd`.
+ */
+interface RunState {
+  claim: PlaneClaim | null;
 }
-function writePlaneClaim(name: string, claim: PlaneClaim): void {
+function runStatePath(t3RunId: string): string {
+  const safe = t3RunId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);
+  const name = safe === t3RunId ? safe : `${safe}-${crypto.createHash("sha256").update(t3RunId).digest("hex").slice(0, 8)}`;
+  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops", "change-runs", `${name}.json`);
+}
+function writeRunState(t3RunId: string | undefined, state: RunState, runName: string): void {
+  if (!t3RunId) return;
   try {
-    const file = planeClaimPath(name, claim.key);
+    const file = runStatePath(t3RunId);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(claim), "utf8");
+    fs.writeFileSync(file, JSON.stringify(state), "utf8");
   } catch (err) {
-    appendStageLog(name, "plane-claim-file", "write-failed", undefined, { item: claim.key, run_id: claim.runId, detail: String(err).slice(0, 120) });
+    safeLog(runName, "run-state-file", "write-failed", undefined, { run_id: t3RunId, detail: String(err).slice(0, 120) });
   }
 }
-function readPlaneClaim(name: string, item: string): PlaneClaim | null {
+/** Writes `{claim: null}` only when no file is there: a replayed body must not wipe the claim a first pass wrote. */
+function ensureRunState(t3RunId: string | undefined, runName: string): void {
+  if (!t3RunId || fs.existsSync(runStatePath(t3RunId))) return;
+  writeRunState(t3RunId, { claim: null }, runName);
+}
+/** null when there is no file (an unknown run); a file that is there but unreadable counts as `{claim: null}`, so it still gets removed. */
+function readRunState(t3RunId: string): RunState | null {
+  let text: string;
   try {
-    const c = JSON.parse(fs.readFileSync(planeClaimPath(name, item), "utf8")) as Partial<PlaneClaim>;
-    return typeof c.key === "string" && typeof c.runId === "string" && typeof c.owns === "boolean" ? { key: c.key, runId: c.runId, owns: c.owns } : null;
+    text = fs.readFileSync(runStatePath(t3RunId), "utf8");
   } catch {
     return null;
   }
-}
-function removePlaneClaim(name: string, item: string): void {
   try {
-    fs.rmSync(planeClaimPath(name, item), { force: true });
+    const c = (JSON.parse(text) as { claim?: Partial<PlaneClaim> | null }).claim;
+    return c && typeof c.key === "string" && typeof c.runId === "string" && typeof c.owns === "boolean" ? { claim: { key: c.key, runId: c.runId, owns: c.owns } } : { claim: null };
   } catch {
-    // a claim file that cannot be removed is skipped by the next start, which overwrites it
+    return { claim: null };
+  }
+}
+function removeRunState(t3RunId: string | undefined): void {
+  if (!t3RunId) return;
+  try {
+    fs.rmSync(runStatePath(t3RunId), { force: true });
+  } catch {
+    // a file that cannot be removed stays; it holds no claim after plane-close, and a second cancel would only send the notice again
   }
 }
 
 /**
- * Closes a Plane claim with no T3 step in it: the `plane-run-end` row, the rollback to Todo when the run did not complete and moved the item, the `ended` marker, then the claim file goes.
- * `plane-close` calls it inside its journaled step, and `onEnd` calls it directly when a run is cancelled. Warn-and-continue: it never throws and never masks the outcome.
+ * Closes a Plane claim with no T3 step in it: the `plane-run-end` row, the rollback to Todo when the run did not complete and moved the item, the `ended` marker.
+ * `plane-close` calls it inside its journaled step, and `onEnd` calls it directly when a run is cancelled (`checkReclaimed`). Warn-and-continue: it never throws and never masks the outcome.
+ * `checkReclaimed`: a cancel arrives long after the run last looked at Plane, and another run may have reclaimed the item since. When Plane shows this run's `started` marker already matched by an `ended`
+ * (the reclaimer posts it), or the item closed, the item is not ours any more: no rollback and no `ended` marker, which would take it from the live run.
  */
-async function closePlaneClaim(name: string, claim: PlaneClaim, result: { outcome: string; summary?: string }): Promise<void> {
+async function closePlaneClaim(name: string, claim: PlaneClaim, result: { outcome: string; summary?: string }, checkReclaimed = false): Promise<void> {
   try {
-    appendStageLog(name, "plane-run-end", result.outcome, undefined, { item: claim.key, run_id: claim.runId });
+    safeLog(name, "plane-run-end", result.outcome, undefined, { item: claim.key, run_id: claim.runId });
     const client = planeClient();
+    if (checkReclaimed) {
+      const read = await client.show(claim.key);
+      if (read.status === "ok" && (!unmatchedStarts(read.item.comments).some((h) => h.runId === claim.runId) || ["completed", "cancelled"].includes(read.item.group))) {
+        safeLog(name, "plane-rollback", "skipped", undefined, { item: claim.key, run_id: claim.runId, detail: "reclaimed or already ended", reason: result.outcome });
+        return;
+      }
+    }
     if (result.outcome !== "completed") {
       const reason = `${result.outcome}${result.summary ? `: ${result.summary.replace(/\s+/g, " ").trim().slice(0, 160)}` : ""}`;
       const back = await rollback(client, { key: claim.key, runId: claim.runId, owns: claim.owns, reason });
-      appendStageLog(name, "plane-rollback", back.skipped ? "skipped" : back.ok ? "moved" : "plane-degraded", undefined, { item: claim.key, run_id: claim.runId, detail: back.detail, reason: result.outcome });
+      safeLog(name, "plane-rollback", back.skipped ? "skipped" : back.ok ? "moved" : "plane-degraded", undefined, { item: claim.key, run_id: claim.runId, detail: back.detail, reason: result.outcome });
     }
     const ended = await endRun(client, { key: claim.key, runId: claim.runId, outcome: result.outcome });
-    if (!ended.ok) appendStageLog(name, "plane-end", "plane-degraded", undefined, { item: claim.key, run_id: claim.runId, detail: "the ended marker was not posted" });
+    if (!ended.ok) safeLog(name, "plane-end", "plane-degraded", undefined, { item: claim.key, run_id: claim.runId, detail: "the ended marker was not posted" });
   } catch (err) {
-    appendStageLog(name, "plane-close", "failed", undefined, { item: claim.key, run_id: claim.runId, detail: String(err).slice(0, 120) });
-  } finally {
-    removePlaneClaim(name, claim.key);
+    safeLog(name, "plane-close", "failed", undefined, { item: claim.key, run_id: claim.runId, detail: String(err).slice(0, 120) });
   }
 }
 
 /**
  * A cancelled run (T3's `onEnd` with outcome "cancelled"). Suspending on `agent` or `ask` interrupts the fiber, so an `Effect.ensuring` here would fire on every suspend; `onEnd` fires only on a real cancel.
- * T3 runs it as its own reserved "onEnd" step outside the run's context: no `T3.step`, no `agent`, no `ask`. It reads the claim from its file, closes it (skipped when `plane-close` already did), then tells the Coordinator once.
- * It never throws: T3 retries a failed `onEnd`, which would send the notice twice.
+ * T3 runs it as its own reserved "onEnd" step outside the run's context: no `T3.step`, no `agent`, no `ask`. It reads this run's state file by `end.id`; with no file it returns at once (0 notices, 0 Plane calls,
+ * 0 log rows: T3's sweep also calls it for every historical cancelled run, and a repeat call after `finish` or a first cancel lands here). Otherwise it closes the claim, tells the Coordinator once and removes the file.
+ * It never rejects: T3 retries a rejected `onEnd`, which would send the notice twice.
  */
-async function endCancelled(payload: { name: string; planeItem?: string; notifyThreadId?: string }, reason?: string): Promise<void> {
-  const cancelled: ChangeResult = { name: payload.name, outcome: "cancelled", worktreePath: "", branch: "", summary: `run cancelled before completion${reason ? `: ${reason}` : ""}` };
+async function endCancelled(payload: { name: string; planeItem?: string; notifyThreadId?: string }, end: { id?: string; outcome?: string; reason?: string }): Promise<void> {
+  if (end.outcome !== "cancelled" || !end.id) return;
+  const t3RunId = end.id;
   try {
-    const item = payload.planeItem?.trim() ?? "";
-    const claim = item ? readPlaneClaim(payload.name, item) : null;
-    if (claim) await closePlaneClaim(payload.name, claim, cancelled);
-    const thread = readThreadId(payload.notifyThreadId);
-    await sendRunEndNotice(runCommand, "change", { run: payload.name, threadId: thread.threadId, threadSource: thread.source }, cancelled);
-  } catch (err) {
-    appendStageLog(payload.name, "end", "cancel-cleanup-failed", undefined, { detail: String(err).slice(0, 160) });
+    const state = readRunState(t3RunId);
+    if (!state) return;
+    const cancelled: ChangeResult = { name: payload.name, outcome: "cancelled", worktreePath: "", branch: "", summary: `run cancelled before completion${end.reason ? `: ${end.reason}` : ""}` };
+    try {
+      if (state.claim) await closePlaneClaim(payload.name, state.claim, cancelled, true);
+      const thread = readThreadId(payload.notifyThreadId);
+      await sendRunEndNotice(runCommand, "change", { run: payload.name, threadId: thread.threadId, threadSource: thread.source }, cancelled);
+    } catch (err) {
+      safeLog(payload.name, "end", "cancel-cleanup-failed", undefined, { detail: String(err).slice(0, 160) });
+    } finally {
+      removeRunState(t3RunId);
+    }
+  } catch {
+    // never reject
   }
 }
 
@@ -447,7 +495,7 @@ workflow(
     onEnd: (payload: { name: string; planeItem?: string; notifyThreadId?: string }, end: { id: string; outcome: string; reason?: string }) =>
       Effect.gen(function* () {
         if (end.outcome !== "cancelled") return;
-        yield* Effect.promise(() => endCancelled(payload, end.reason));
+        yield* Effect.promise(() => endCancelled(payload, end));
       }),
   },
   Effect.fn(function* (payload: {
@@ -466,8 +514,10 @@ workflow(
     notifyThreadId?: string;
     parallel?: boolean;
     slices?: SliceSpec[];
-  }) {
+  }, run?: { id: string }) {
     const repoPath = payload.projectPath || payload.project;
+    // T3's id for this run (the same `end.id` `onEnd` gets): the key of the run's state file. Absent (an engine that passes none), there is no file and `onEnd` has nothing to act on.
+    const t3RunId = run?.id ? String(run.id) : undefined;
 
     // The Coordinator thread comes first, before any agent starts: every ask and the run's end are told to it. No thread id ends the run (`notify-thread-failed`, which the watchdog counts as a failure).
     const owner: OwnerCtx = { run: payload.name, threadId: "", threadSource: "none" };
@@ -489,11 +539,14 @@ workflow(
             return { ok: true };
           }),
         );
+        // outside the step, so a replay that skips the journaled step still clears it
+        writeRunState(t3RunId, { claim: null }, payload.name);
       });
     const finish = (result: ChangeResult) =>
       Effect.gen(function* () {
         yield* closePlane(result);
         yield* notifyRunEnd(owner, result);
+        removeRunState(t3RunId);
         return result;
       });
     // A progress comment on the item (warn-and-continue). `stage` is the journaled step's suffix, so the loop's stages carry the loop suffix. No claim, no comment.
@@ -514,6 +567,8 @@ workflow(
     const thread = yield* resolveThread(payload.notifyThreadId);
     owner.threadId = thread.threadId;
     owner.threadSource = thread.source;
+    // From here a cancel has something to close (the notice at least): the state file says so. A cancel before this point, or for a run with no file, is a no-op in `onEnd`.
+    if (thread.ok) ensureRunState(t3RunId, payload.name);
     if (!thread.ok) {
       yield* step(
         "log-end-notify-thread-failed",
@@ -755,7 +810,7 @@ workflow(
         // A run that posted its marker and then failed owes a run-end row, so the next start does not find it as a holder that cannot be reclaimed.
         if (res.outcome !== "ok" && res.markerPosted) appendStageLog(payload.name, "plane-run-end", `plane-failed:${res.outcome}`, undefined, { item: planeItem, run_id: runId });
         // The claim goes to a file for `onEnd`, only once the claim holds: a run that fails `held` must never overwrite the file of the live run that holds the item.
-        if (res.outcome === "ok" && planeItem) writePlaneClaim(payload.name, { key: planeItem, runId, owns: res.owns });
+        if (res.outcome === "ok" && planeItem) writeRunState(t3RunId, { claim: { key: planeItem, runId, owns: res.owns } }, payload.name);
         return { outcome: res.outcome, runId, owns: res.owns, reclaimed: res.reclaimed, detail: res.detail };
       }),
     );
@@ -763,6 +818,8 @@ workflow(
       return yield* endWith("plane-failed", `Plane work item ${planeItem || "(none given)"} cannot be used (${started.outcome}): ${started.detail}. Nothing was built.`);
     }
     planeClaim = { key: planeItem, runId: started.runId, owns: started.owns };
+    // again outside the step: a replay takes the journaled result and never re-runs the step body that wrote it
+    writeRunState(t3RunId, { claim: planeClaim }, payload.name);
     // The body is one Effect.gen with no finalizer: suspending on `agent` or `ask` interrupts the fiber, and a finalizer would run on every suspend. A real cancel is handled by `onEnd` (see `endCancelled`).
     return yield* Effect.gen(function* () {
 

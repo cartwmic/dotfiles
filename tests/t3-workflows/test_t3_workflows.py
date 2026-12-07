@@ -644,6 +644,8 @@ const T3 = {
     seenSteps.add(name);
     return mkYieldable(() => {
       noRunContext(`step(${name})`);
+      // `script.suspendStepAt` stops the run just BEFORE a step runs: it stands for a cancel that lands there (nothing in `change` suspends before plane-start; a real suspend is on agent or ask)
+      if (typeof script.suspendStepAt === 'function' && script.suspendStepAt(name)) throw new Suspended(name);
       stepNames.push(name);
       inStep = true;
       try {
@@ -917,21 +919,23 @@ function run(name, payload) {
 }
 
 // The same, for a workflow that awaits a command: the result is the awaited value.
-async function runAsync(name, payload) {
+// Every run gets a T3 run id and the body receives it as its second argument (`{ id }`), as T3 does; it is returned so a scenario can hand the same id to `endOfRun`.
+let runIdSeq = 0;
+async function runAsync(name, payload, runId = `t3run-${++runIdSeq}`) {
   const wf = registered.find((w) => w.name === name);
   if (!wf) throw new Error(`${name} workflow not registered`);
   seenSteps = new Set();
   seenAgents = new Set();
   const from = agentCalls.length;
   if (payload && payload.projectPath) script.repo = payload.projectPath;
-  const result = await runEffectSync(wf.body(payload));
-  return { result, calls: agentCalls.slice(from) };
+  const result = await runEffectSync(wf.body(payload, { id: runId }));
+  return { result, calls: agentCalls.slice(from), runId };
 }
 // A run of a workflow that suspends where `script.suspendAt` says: the run stops there (no result, no finalizer-free cleanup), the way T3 leaves a run waiting on an agent or an ask.
 async function runUntilSuspended(name, payload) {
-  const out = { suspended: false };
+  const out = { suspended: false, runId: `t3run-${++runIdSeq}` };
   try {
-    out.result = (await runAsync(name, payload)).result;
+    out.result = (await runAsync(name, payload, out.runId)).result;
   } catch (e) {
     if (!e || e.suspended !== true) throw e;
     out.suspended = true;
@@ -939,12 +943,13 @@ async function runUntilSuspended(name, payload) {
   return out;
 }
 // What T3 does when a run is cancelled: it calls the workflow's `onEnd(payload, { id, outcome: "cancelled" })` once. Another outcome is what T3 passes when a run ends on its own.
-async function endOfRun(name, payload, outcome = 'cancelled') {
+// `runId` is the id the run was started with (`runAsync` and `runUntilSuspended` return it); none is an id T3 knows from some other run.
+async function endOfRun(name, payload, outcome = 'cancelled', runId = 'unknown-' + Math.random().toString(36).slice(2, 8)) {
   const wf = registered.find((w) => w.name === name);
   if (!wf || typeof wf.opts.onEnd !== 'function') throw new Error(`${name} workflow registered no onEnd`);
   inOnEnd = true;
   try {
-    return await runEffectSync(wf.opts.onEnd(payload, { id: 'run-' + Math.random().toString(36).slice(2, 8), outcome, reason: outcome === 'cancelled' ? 'cancelled by the owner' : undefined }));
+    return await runEffectSync(wf.opts.onEnd(payload, { id: runId, outcome, reason: outcome === 'cancelled' ? 'cancelled by the owner' : undefined }));
   } finally {
     inOnEnd = false;
   }
@@ -3910,22 +3915,25 @@ same(r3.result.outcome, 'plane-failed', 'a plane-item that answers nothing');
 // change: a run that suspends on an agent or an ask is NOT ended. T3 suspends by interrupting the fiber, which runs `Effect.ensuring` finalizers, so cleanup there fires on every suspend (it once put
 // an item back to Todo 247 ms after plane-guard, when explore-and-intent suspended). The cleanup is `onEnd`, which T3 calls only for a real cancel.
 {
-  const claimFile = (p) => path.join(tmpState, 'agent-ops', 'plane-claims', `${p.name}-${p.planeItem.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.json`);
+  // the state file is keyed by T3's run id (change-runs/<run id>.json)
+  const claimFile = (runId) => path.join(tmpState, 'agent-ops', 'change-runs', `${runId}.json`);
+  const stateOf = (runId) => (fs.existsSync(claimFile(runId)) ? JSON.parse(fs.readFileSync(claimFile(runId), 'utf8')) : null);
   const endNotices = (name, from) => sends().slice(from).filter((n) => n.stdin.includes(`[change · ${name}] ended:`));
   const planeRowsOf = (name) => logRows().filter((x) => x.run === name && x.workflow === 'change' && ['plane-run-end', 'plane-rollback', 'plane-end'].includes(x.stage));
-  const suspendedAt = async (what, extra) => {
+  const suspendedAt = async (what, extra, { step = false } = {}) => {
     const p = changePayload(repo, extra);
     const sentBefore = sends().length;
     const stepsBefore = stepNames.length;
-    script.suspendAt = (n) => n === what;
+    if (step) script.suspendStepAt = (n) => n === what; else script.suspendAt = (n) => n === what;
     let out;
     try {
       out = await runUntilSuspended('change', p);
     } finally {
       script.suspendAt = null;
+      script.suspendStepAt = null;
     }
     same(out.suspended, true, `the run suspends at ${what}`);
-    return { p, sentBefore, stepsBefore };
+    return { p, sentBefore, stepsBefore, runId: out.runId };
   };
   // (a) suspended on an agent: the item stays In Progress, nothing says the run ended, the claim is still on file for onEnd
   const sa = await suspendedAt('explore-and-intent', { name: 'pl-suspend-agent', planeItem: 'WORK-94' });
@@ -3934,14 +3942,16 @@ same(r3.result.outcome, 'plane-failed', 'a plane-item that answers nothing');
   same(endNotices(sa.p.name, sa.sentBefore).length, 0, 'a suspend tells the Coordinator nothing about an end');
   if (planeTexts('WORK-94').some((t) => /event=ended/.test(t))) fail(`a suspended run posted its ended marker: ${JSON.stringify(planeTexts('WORK-94'))}`);
   same(planeRowsOf(sa.p.name), [], 'a suspend writes no plane-run-end or rollback row');
-  if (!fs.existsSync(claimFile(sa.p))) fail('the claim file for onEnd was not written by plane-start');
-  // a run that fails `held` on the same name must not wipe the live run's claim file
+  if (stateOf(sa.runId)?.claim?.key !== 'WORK-94') fail(`the run state file for onEnd does not hold the claim after plane-start: ${JSON.stringify(stateOf(sa.runId))}`);
+  // a run that fails `held` on the same name must not touch the live run's state file (its own file is another id's, and it removes that one at its end)
   const held2 = await runAsync('change', { ...sa.p, name: sa.p.name });
-  if (!fs.existsSync(claimFile(sa.p))) fail(`a second start that failed held removed the live claim file (outcome ${held2.result.outcome})`);
+  same(held2.result.outcome, 'plane-failed', 'a second run on the same held item fails held');
+  if (stateOf(sa.runId)?.claim?.key !== 'WORK-94') fail(`a second start that failed held changed the live run's state file: ${JSON.stringify(stateOf(sa.runId))}`);
+  if (stateOf(held2.runId) !== null) fail('a run that ended on its own left its state file behind');
 
   // (b) true cancellation: onEnd is called once, outside any run context, and does the whole cleanup
   const sentBeforeEnd = sends().length;
-  await endOfRun('change', sa.p);
+  await endOfRun('change', sa.p, 'cancelled', sa.runId);
   same(planeItemOf('WORK-94').state, 'Todo', 'a cancelled run rolls its Plane item back to Todo');
   if (!planeTexts('WORK-94').some((t) => /event=ended outcome=cancelled/.test(t))) fail(`a cancelled run did not post its ended marker: ${JSON.stringify(planeTexts('WORK-94'))}`);
   same(planeRowsOf(sa.p.name).map((x) => [x.stage, x.outcome]), [['plane-run-end', 'cancelled'], ['plane-rollback', 'moved']], 'a cancel writes plane-run-end and the rollback row');
@@ -3949,26 +3959,30 @@ same(r3.result.outcome, 'plane-failed', 'a plane-item that answers nothing');
   same(cancelNotices.length, 1, 'a cancelled run tells the Coordinator thread exactly once');
   same(cancelNotices[0].args, ['thread', 'send', 'coord-thread', '-'], 'the cancel notice goes to the Coordinator thread');
   if (!cancelNotices[0].stdin.includes('ended: cancelled.')) fail(`the cancel notice does not say cancelled: ${cancelNotices[0].stdin}`);
-  if (fs.existsSync(claimFile(sa.p))) fail('the claim file is still there after the cancel closed the claim');
+  if (stateOf(sa.runId) !== null) fail('the state file is still there after the cancel closed the claim');
   if (stepNames.slice(sa.stepsBefore).includes('onEnd')) fail('onEnd must not run a journaled step of its own');
   // a second onEnd finds no claim: Plane is not touched again (the notice is T3's to send once: it runs onEnd once)
   const callsBefore2 = planeCalls().length;
-  await endOfRun('change', sa.p);
-  same(planeCalls().length, callsBefore2, 'an onEnd with no claim on file touches Plane no more');
+  const allBefore2 = planeAll().length;
+  const rowsBefore2 = logRows().length;
+  const sentBefore2 = sends().length;
+  await endOfRun('change', sa.p, 'cancelled', sa.runId);
+  same([planeCalls().length, planeAll().length, logRows().length, sends().length], [callsBefore2, allBefore2, rowsBefore2, sentBefore2], 'a repeat onEnd finds no state file: no Plane call, no log row, no notice');
 
   // (c) the ends T3 reports on its own (completed, stopped, skipped) are not cancels: onEnd does nothing
   const sc = await suspendedAt('explore-and-intent', { name: 'pl-suspend-noop', planeItem: 'WORK-95' });
   const sentBeforeNoop = sends().length;
-  for (const outcome of ['completed', 'stopped', 'skipped']) await endOfRun('change', sc.p, outcome);
+  for (const outcome of ['completed', 'stopped', 'skipped']) await endOfRun('change', sc.p, outcome, sc.runId);
   same([planeItemOf('WORK-95').state, endNotices(sc.p.name, sentBeforeNoop).length], ['In Progress', 0], 'onEnd only acts on a cancel');
-  await endOfRun('change', sc.p);
+  if (stateOf(sc.runId)?.claim?.key !== 'WORK-95') fail('a non-cancel end touched the run state file');
+  await endOfRun('change', sc.p, 'cancelled', sc.runId);
 
   // (d) suspended on an ask (the shared bar asks the owner to approve the intent): the same, nothing ended
   const sd = await suspendedAt('approve-intent', { name: 'pl-suspend-ask', planeItem: 'WORK-96', bar: 'shared', ownerIntent: 'Owner Intent: do the thing.' });
   same(planeItemOf('WORK-96').state, 'In Progress', 'a run suspended on an ask keeps its item In Progress');
   same(stepNames.slice(sd.stepsBefore).filter((n) => n === 'plane-close' || n === 'notify-run-end'), [], 'a suspend on an ask closes no claim and notifies no end');
   same(endNotices(sd.p.name, sd.sentBefore).length, 0, 'a suspend on an ask tells the Coordinator nothing about an end');
-  await endOfRun('change', sd.p);
+  await endOfRun('change', sd.p, 'cancelled', sd.runId);
   same([planeItemOf('WORK-96').state, endNotices(sd.p.name, sd.sentBefore).length], ['Todo', 1], 'a cancel while suspended on an ask rolls back and notifies once');
 
   // (e) a run that ends on its own closes its claim itself (plane-close) and removes the claim file, so a later onEnd has nothing to close
@@ -3977,7 +3991,52 @@ same(r3.result.outcome, 'plane-failed', 'a plane-item that answers nothing');
   const re = await runAsync('change', pe);
   script.reply = passReply;
   dropWorktree(repo, re.result);
-  if (fs.existsSync(claimFile(pe))) fail(`the claim file outlived plane-close (${re.result.outcome})`);
+  if (stateOf(re.runId) !== null) fail(`the state file outlived finish (${re.result.outcome})`);
+  // an onEnd for it finds no state file: nothing at all happens
+  const quiet = { calls: planeAll().length, rows: logRows().length, sent: sends().length };
+  await endOfRun('change', pe, 'cancelled', re.runId);
+  same({ calls: planeAll().length, rows: logRows().length, sent: sends().length }, quiet, 'an onEnd after the run finished is a silent no-op');
+
+  // (f) an end id T3 knows from some other run (the 22 historical cancelled runs T3's sweep calls onEnd for): no state file, so 0 notices, 0 Plane calls, 0 log rows
+  const unknownBefore = { calls: planeAll().length, writes: planeCalls().length, rows: logRows().length, sent: sends().length };
+  await endOfRun('change', changePayload(repo, { name: 'pl-historical', planeItem: 'WORK-94', notifyThreadId: 'thread-hist' }));
+  same({ calls: planeAll().length, writes: planeCalls().length, rows: logRows().length, sent: sends().length }, unknownBefore, 'an onEnd for an unknown run id is a silent no-op');
+
+  // (g) a second run with the same name and item, cancelled before plane-start, leaves the live run's claim alone
+  const live = await suspendedAt('explore-and-intent', { name: 'pl-same-name', planeItem: 'WORK-98' });
+  const second = await suspendedAt('plane-start', { name: 'pl-same-name', planeItem: 'WORK-98' }, { step: true });
+  same(stateOf(second.runId), { claim: null }, 'a run stopped before plane-start has a state file with no claim');
+  const beforeG = { texts: planeTexts('WORK-98'), calls: planeCalls().length };
+  await endOfRun('change', second.p, 'cancelled', second.runId);
+  same({ texts: planeTexts('WORK-98'), calls: planeCalls().length }, beforeG, 'cancelling the second run touched nothing on the item');
+  same(planeItemOf('WORK-98').state, 'In Progress', 'the live run keeps its item In Progress');
+  if (stateOf(live.runId)?.claim?.key !== 'WORK-98') fail(`the live run's state file was changed: ${JSON.stringify(stateOf(live.runId))}`);
+  if (stateOf(second.runId) !== null) fail('the cancelled second run left its state file');
+  same(endNotices('pl-same-name', second.sentBefore).length, 1, 'the second run, cancelled, tells the Coordinator once');
+  // the live run is still cancellable and rolls back
+  await endOfRun('change', live.p, 'cancelled', live.runId);
+  same(planeItemOf('WORK-98').state, 'Todo', 'the live run, cancelled later, rolls its item back');
+
+  // (h) run A holds the item, run B reclaims it (planeReclaim, same name), then A is cancelled: A must not roll the item back or post `ended` for B
+  const ra = await suspendedAt('explore-and-intent', { name: 'pl-reclaim', planeItem: 'WORK-99' });
+  const rb = await suspendedAt('explore-and-intent', { name: 'pl-reclaim', planeItem: 'WORK-99', planeReclaim: true });
+  same(planeItemOf('WORK-99').state, 'In Progress', 'run B holds the reclaimed item In Progress');
+  const bClaim = stateOf(rb.runId);
+  if (!bClaim?.claim || bClaim.claim.key !== 'WORK-99') fail(`run B has no claim on file: ${JSON.stringify(bClaim)}`);
+  const aClaimRunId = stateOf(ra.runId).claim.runId;
+  const beforeH = { texts: planeTexts('WORK-99'), moves: planeCalls().filter((c) => c.startsWith('transition|WORK-99')).length, sent: sends().length };
+  await endOfRun('change', ra.p, 'cancelled', ra.runId);
+  same(planeItemOf('WORK-99').state, 'In Progress', 'cancelling the reclaimed run A leaves the item In Progress');
+  same(planeTexts('WORK-99'), beforeH.texts, 'cancelling the reclaimed run A posts nothing on the item (no rollback comment, no ended marker)');
+  same(planeCalls().filter((c) => c.startsWith('transition|WORK-99')).length, beforeH.moves, 'cancelling the reclaimed run A moves nothing');
+  same(planeRowsOf(ra.p.name).filter((x) => x.run_id === aClaimRunId).map((x) => [x.stage, x.outcome]), [['plane-run-end', 'cancelled'], ['plane-rollback', 'skipped']], 'run A logs that its rollback was skipped');
+  same(endNotices(ra.p.name, beforeH.sent).length, 1, 'run A still tells the Coordinator it was cancelled, once');
+  if (stateOf(ra.runId) !== null) fail('run A left its state file');
+  same(stateOf(rb.runId), bClaim, "run B's state file is intact");
+  // B is still a working run: cancelled, it rolls back
+  await endOfRun('change', rb.p, 'cancelled', rb.runId);
+  same(planeItemOf('WORK-99').state, 'Todo', 'run B, cancelled later, rolls the item back');
+  if (!planeTexts('WORK-99').some((t) => new RegExp(`id=${stateOf(rb.runId)?.claim?.runId ?? bClaim.claim.runId} event=ended outcome=cancelled`).test(t))) fail(`run B did not post its own ended marker: ${JSON.stringify(planeTexts('WORK-99'))}`);
 }
 
 // merge-gate: the stand-in gh reads the PR as open and mergeable; the stand-in records merges and how many plane calls had happened when each ran
