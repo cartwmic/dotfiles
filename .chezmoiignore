@@ -664,6 +664,9 @@ Library/Preferences/pnpm/**
 76_git_credential_linux.sh
 # The git author identity (personal Linux). macOS keeps its own setup; the work profile has no Linux machine and its identity is not in this source.
 77_git_identity_linux.sh
+# The pre-push author guard and the script that wires it into git (personal Linux). macOS keeps its own setup; the work profile has no Linux machine; the agent pod leaves it out too (container block below).
+.local/bin/git-author-guard
+82_git_author_guard_linux.sh
 # /tmp on the root disk (masks systemd's tmp.mount; personal Linux). The work profile is a Mac with no systemd, so it has no tmp.mount.
 87_tmp_on_disk_linux.sh
 # SSH unlock for the encrypted disk (Apple Silicon Omarchy box; personal Linux): the staged mkinitcpio hook and its files, the image check, and the script that installs them. The work profile is a Mac with no mkinitcpio, so it has none of it.
@@ -713,6 +716,7 @@ Library/Preferences/pnpm/**
 .local/bin/heavy-gate-watchdog
 .local/bin/ntfy-zellij-notify.sh
 .local/bin/le-verify-clean
+.local/bin/git-author-guard
 .local/share/initramfs-ssh-unlock
 .local/share/initramfs-ssh-unlock/**
 # (mistakes-report stays: steward-retro-mistakes-report runs it on the pod, Mondays 07:30.)
