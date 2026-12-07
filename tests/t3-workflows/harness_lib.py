@@ -53,6 +53,7 @@ EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-r
 EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that are system timers on another host (kind systemd-timer)
 EXPECTED_SYSTEMD_TIMERS = (*EXPECTED_USER_TIMERS, *EXPECTED_SYSTEM_TIMERS)
 EXPECTED_K8S_CRONJOBS = ("seedbox-sweeper", "syncthing-watch", "homelab-steward-renovate")   # approved schedules that are CronJobs in the homelab cluster (cartwmic-homelab-v2 k8s/seedbox-watch; no model runs)
+EXPECTED_T3_TASKS = ("budget-steward-daily-pass", "budget-steward-weekly-report")   # approved scheduled tasks that run in the budget-steward pod's own T3 (kind t3-task; a model runs; not workflow files here)
 REMOVED_STEWARDS = ("steward-email", "steward-backups", "steward-security", "steward-dotfiles-hygiene", "steward-alert", "steward-budget", "steward-homelab")
 SEAT_NAMES = ("coordinator", "lead", "planner", "builder", "builder_small", "scout")
 

@@ -263,14 +263,14 @@
         {
           "trigger": "keeper:steward/daily",
           "schedule": "cron 0 6 * * * America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+          "approval_row": "budget-steward-daily-pass",
+          "note": "approved 2026-12-07 (Michael: keep them); row in schedule-approvals.yaml"
         },
         {
           "trigger": "keeper:steward/weekly",
           "schedule": "cron 30 6 * * 1 America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+          "approval_row": "budget-steward-weekly-report",
+          "note": "approved 2026-12-07 (Michael: keep them); row in schedule-approvals.yaml"
         }
       ],
       "lead_types": [
