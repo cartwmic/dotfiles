@@ -63,18 +63,59 @@ export function t3Bin(): string {
   return process.env.ASK_OWNER_T3_BIN || process.env.T3CODE_CLI_PATH || path.join(os.homedir(), ".local/bin/t3");
 }
 
-/** Sends `message` to `threadId` (`t3 thread send <id> -`, message on stdin). Never throws or rejects. */
-export function sendToThread(run: OwnerRunner, threadId: string, message: string): Promise<{ ok: boolean; detail: string }> {
+const THREAD_ID_SHAPE = /^[A-Za-z0-9._:-]{1,200}$/;
+
+/** One send attempt: `t3 thread send <id> -`, message on stdin. `detail` is the first stderr line (cut to `max`) when it failed. */
+async function sendOnce(run: OwnerRunner, threadId: string, message: string, max: number): Promise<{ ok: boolean; detail: string; firstLine: string }> {
+  const res = await run(t3Bin(), ["thread", "send", threadId, "-"], { timeout: 30_000, input: message });
+  if (res.code === null) return { ok: false, detail: "could not run t3 (missing binary or timeout)", firstLine: "" };
+  if (res.code !== 0) {
+    const firstLine = String(res.stderr).trim().split("\n")[0] ?? "";
+    return { ok: false, detail: `t3 exit ${res.code}: ${firstLine.slice(0, max)}`, firstLine };
+  }
+  return { ok: true, detail: "", firstLine: "" };
+}
+
+/** The id t3 suggests in its error (`Did you mean \`mcp:<id>\`?`), or "" when there is none, it equals `threadId`, or it does not look like a thread id. */
+function suggestedThreadId(firstLine: string, threadId: string): string {
+  const m = /Did you mean `([^`]+)`\?/.exec(firstLine);
+  const suggestion = m ? m[1].trim() : "";
+  return THREAD_ID_SHAPE.test(suggestion) && suggestion !== threadId ? suggestion : "";
+}
+
+/**
+ * Sends `message` to `threadId` (`t3 thread send <id> -`, message on stdin). Never throws or rejects.
+ * A bare id can be a real thread, so the id is tried as given first. If t3 fails and its first stderr line suggests another id (`Did you mean \`mcp:<id>\`?`), the send is retried ONCE with that id.
+ * `threadIdUsed` and `retriedFrom` are set only when a retry was made; a failed retry keeps both failures in `detail` (bounded to about 300 characters).
+ */
+export function sendToThread(
+  run: OwnerRunner,
+  threadId: string,
+  message: string,
+): Promise<{ ok: boolean; detail: string; threadIdUsed?: string; retriedFrom?: string }> {
   return (async () => {
     try {
-      const res = await run(t3Bin(), ["thread", "send", threadId, "-"], { timeout: 30_000, input: message });
-      if (res.code === null) return { ok: false, detail: "could not run t3 (missing binary or timeout)" };
-      if (res.code !== 0) return { ok: false, detail: `t3 exit ${res.code}: ${String(res.stderr).trim().split("\n")[0]?.slice(0, 120) ?? ""}` };
-      return { ok: true, detail: "" };
+      const first = await sendOnce(run, threadId, message, 160);
+      if (first.ok) return { ok: true, detail: "" };
+      const suggestion = suggestedThreadId(first.firstLine, threadId);
+      if (!suggestion) return { ok: false, detail: first.detail.slice(0, 300) };
+      const retried = { threadIdUsed: suggestion, retriedFrom: threadId };
+      try {
+        const second = await sendOnce(run, suggestion, message, 100);
+        if (second.ok) return { ok: true, detail: "", ...retried };
+        return { ok: false, detail: `${first.detail}; retry with ${suggestion} failed: ${second.detail}`.slice(0, 300), ...retried };
+      } catch (err) {
+        return { ok: false, detail: `${first.detail}; retry with ${suggestion} failed: ${String((err as Error)?.message ?? err)}`.slice(0, 300), ...retried };
+      }
     } catch (err) {
       return { ok: false, detail: String((err as Error)?.message ?? err).slice(0, 160) };
     }
   })();
+}
+
+/** The row fields that show a retried send: the id actually used and the id asked for. Empty when no retry was made. */
+function retryFields(res: { threadIdUsed?: string; retriedFrom?: string }): Record<string, unknown> {
+  return res.threadIdUsed ? { threadIdUsed: res.threadIdUsed, retriedFrom: res.retriedFrom } : {};
 }
 
 /**
@@ -95,8 +136,8 @@ export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerC
       return { ok: false };
     }
     const res = await sendToThread(run, ctx.threadId, runEndNoticeText(workflow, ctx.run, result));
-    if (res.ok) row("run-end-notified", { runOutcome: result.outcome, threadId: ctx.threadId, threadIdSource: ctx.threadSource });
-    else row("notify-failed", { detail: res.detail, runOutcome: result.outcome });
+    if (res.ok) row("run-end-notified", { runOutcome: result.outcome, threadId: ctx.threadId, threadIdSource: ctx.threadSource, ...retryFields(res) });
+    else row("notify-failed", { detail: res.detail, runOutcome: result.outcome, ...retryFields(res) });
     return { ok: res.ok };
   })();
 }
@@ -162,18 +203,20 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
           const startedAtMs = Date.now();
           let notified = false;
           let reason = "";
+          let retried: Record<string, unknown> = {};
           if (!ctx.threadId) {
             reason = "no Coordinator thread id";
             row(ctx, "notify-skipped", { ask: name, detail: reason });
           } else {
             const res = yield* Effect.promise(() => sendToThread(runCommand, ctx.threadId, askNoticeText(cfg.workflow, ctx.run, name, opts)));
             notified = res.ok;
+            retried = retryFields(res);
             if (!res.ok) {
               reason = `the notice to the Coordinator thread failed (${res.detail})`;
-              row(ctx, "notify-failed", { ask: name, detail: res.detail });
+              row(ctx, "notify-failed", { ask: name, detail: res.detail, ...retried });
             }
           }
-          row(ctx, "ask-notified", { ask: name, notified, threadId: ctx.threadId, threadIdSource: ctx.threadSource });
+          row(ctx, "ask-notified", { ask: name, notified, threadId: ctx.threadId, threadIdSource: ctx.threadSource, ...retried });
           return { notified, startedAtMs, reason };
         }),
       );
