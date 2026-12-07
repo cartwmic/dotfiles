@@ -3431,9 +3431,11 @@ fs.copyFileSync(approvalsPath, cfgApprovalsFile);
 reset();
 fs.rmSync(alertedFile, { force: true });
 
-// 12. An `[info]` stop is logged, not asked. Four things are never quiet: a failed triage, a paused or failed run that is not an expected wait, a notice that could not be delivered, and a run with no thread to tell.
+// 12. An `[info]` stop that suggests `ack` is logged, not asked. Never quiet: a failed triage, an info verdict that suggests more than an ack, a notice that could not be delivered, and a run with no thread to tell.
+// Paused or failed runs do not make it loud: old paused runs keep `crashedRuns` above zero every hour, so gating on it opened an `[info, suggests ack]` card each hour (audit residual O46/O58).
 // A routine `*-failed` run end is not one of them: it is most of what an info stop is made of.
-const setSeverity = (sev) => fs.writeFileSync(verdictFile, JSON.stringify({ ...okVerdict, severity: sev }));
+// An info verdict suggests `ack` unless a test says otherwise; the other severities keep the default `investigate`.
+const setSeverity = (sev, action = sev === 'info' ? 'ack' : 'investigate') => fs.writeFileSync(verdictFile, JSON.stringify({ ...okVerdict, severity: sev, recommended_action: action }));
 const routine = () => [
   { utc: iso(1000), workflow: 'change', run: 'r1', stage: 'end', outcome: 'review-failed' },
   { utc: iso(2000), workflow: 'change', run: 'r2', stage: 'end', outcome: 'worktree-failed' },
@@ -3470,27 +3472,36 @@ const infoStop = async (what, rows, prep = () => {}) => {
     neverHealthy(`severity ${sev}`, await runAsync(WD, {}));
   }
 }
-// (c) a paused or failed run that is not an expected wait still asks, even when the triage said info
+// (c) a paused or failed run no longer forces a card when the triage said info and suggested ack: the stop is logged with crashedRuns on the row, nothing is asked
 {
   const { r } = await infoStop('crashed run', routine(), () => pausedList('Missing key\n  at ["value"]["x"]'));
-  neverHealthy('info + a paused run with a defect', r);
-  same(scans().slice(-1)[0].crashedRuns, 1, 'info + paused defect: crashedRuns');
+  same([r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 1], 'info + paused defect: logged, crashedRuns still counted');
+  same(asks.map((a) => a.name), [], 'info + paused defect: no card');
+  const row = wdRows().find((x) => x.outcome === 'info-logged');
+  if (!row || row.crashedRuns !== 1 || row.triageAction !== 'ack') fail(`info-logged row must keep crashedRuns for observability: ${JSON.stringify(row)}`);
   const f = await infoStop('failed run', routine(), () => pausedList('', 'failed'));
-  neverHealthy('info + a failed run', f.r);
+  same([f.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['info-logged', 1, 0], 'info + a failed run: logged, no card');
+  // an info verdict that suggests more than an ack still asks, crashed runs or not
+  reset(); setSeverity('info', 'investigate'); writeJsonl(wfLog, routine()); pausedList('Missing key');
+  neverHealthy('info + investigate', await runAsync(WD, {}));
+  same(asks.map((a) => a.name), ['watchdog-alert'], 'info + investigate still asks');
+  // a worse severity with a paused run still asks
+  reset(); setSeverity('warn'); writeJsonl(wfLog, routine()); pausedList('Missing key');
+  neverHealthy('warn + a paused run', await runAsync(WD, {}));
 }
-// (d) a run paused on an ask the wrapper notified and nobody has answered is an expected wait: it is not a crash, so the info stop is logged
+// (d) a run paused on an ask the wrapper notified and nobody has answered is an expected wait: it is not a crash (crashedRuns 0), and the info stop is logged
 {
   const asked = { utc: iso(5000), workflow: 'change', run: 'r9', stage: 'ask-owner', outcome: 'ask-notified', ask: 'approve-intent', notified: true };
   const { r } = await infoStop('paused on an ask', [...routine(), asked], () => pausedList('approve-intent'));
   same([r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'info + a run paused on an unanswered ask: logged, not alerted');
   same(asks.map((a) => a.name), [], 'info + a run paused on an unanswered ask: no card');
-  // answered: the same paused run is no expected wait any more
+  // answered: the same paused run is no expected wait any more, so it is counted as a crash; the info stop is still only logged (the count stays on the row for the owner to read)
   const answered = { ...asked, utc: iso(4000), outcome: 'ask-answered', choice: 'approve' };
   const b = await infoStop('paused after the ask was answered', [...routine(), asked, answered], () => pausedList('approve-intent'));
-  neverHealthy('paused after the ask was answered', b.r);
+  same([b.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['info-logged', 1, 0], 'paused after the ask was answered: counted as a crash, logged, no card');
   // another ask's name does not excuse it
   const c = await infoStop('paused on another ask', [...routine(), asked], () => pausedList('approve-merge'));
-  neverHealthy('paused on a different ask than the one notified', c.r);
+  same([c.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['info-logged', 1, 0], 'paused on a different ask than the one notified: counted as a crash, logged, no card');
   // a run `waiting` on an ask was never counted
   const w = await infoStop('waiting', routine(), () => pausedList('approve-intent', 'waiting'));
   same([w.r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'a waiting run is not a crash');
@@ -3862,6 +3873,7 @@ same(r3.result.outcome, 'plane-failed', 'a plane-item that answers nothing');
 // change: an unexpected abort/cancel after plane-start rolls the item back to Todo and posts the ended marker
 {
   const pCancel = changePayload(repo, { name: 'pl-cancel', planeItem: 'WORK-94' });
+  const sentBeforeCancel = sends().length;
   script.reply = (name) => { if (name === 'explore-and-intent') throw new Error('cancelled by test'); return passReply(name); };
   let threw = false;
   try {
@@ -3873,6 +3885,10 @@ same(r3.result.outcome, 'plane-failed', 'a plane-item that answers nothing');
   }
   if (!threw) fail('cancel test expected explore-and-intent throw to abort the run');
   same(planeItemOf('WORK-94').state, 'Todo', 'cancelled run rolls Plane item back to Todo');
+  const cancelNotices = sends().slice(sentBeforeCancel).filter((n) => n.stdin.includes('[change · pl-cancel] ended:'));
+  same(cancelNotices.length, 1, 'a cancelled run tells the Coordinator thread exactly once');
+  same(cancelNotices[0].args, ['thread', 'send', 'coord-thread', '-'], 'the cancel notice goes to the Coordinator thread');
+  if (!cancelNotices[0].stdin.includes('ended: cancelled.')) fail(`the cancel notice does not say cancelled: ${cancelNotices[0].stdin}`);
   const cancelTexts = planeTexts('WORK-94');
   if (!cancelTexts.some((t) => /event=ended outcome=cancelled/.test(t))) fail(`cancelled run did not post ended marker: ${JSON.stringify(cancelTexts)}`);
 }

@@ -394,6 +394,8 @@ workflow(
     // the item back to Todo when it moved it, and every claimed run posts its `ended` marker and writes the `plane-run-end` row that lets the next start reclaim it. Warn-and-continue: it never masks the outcome.
     let planeClaim: { key: string; runId: string; owns: boolean } | null = null;
     let planeClosed = false;
+    // Set once the end notice has been sent (or attempted), so the cancel cleanup below never sends a second one.
+    let notifiedEnd = false;
     const closePlane = (result: ChangeResult) =>
       Effect.gen(function* () {
         const claim = planeClaim;
@@ -419,6 +421,7 @@ workflow(
     const finish = (result: ChangeResult) =>
       Effect.gen(function* () {
         yield* closePlane(result);
+        notifiedEnd = true;
         yield* notifyRunEnd(owner, result);
         return result;
       });
@@ -1902,9 +1905,12 @@ workflow(
     return yield* finish({ name: payload.name, outcome: finalOutcome, worktreePath: workDir, branch: wt.branch, summary });
       }),
       Effect.gen(function* () {
-        if (planeClaim && !planeClosed) {
-          yield* closePlane({ name: payload.name, outcome: "cancelled", worktreePath: "", branch: "", summary: "run cancelled or aborted before completion" });
-        }
+        // A cancel or abort that never reached `finish`: close the Plane claim, then tell the Coordinator once. `notifiedEnd` is set by `finish`, so every normal end skips this.
+        if (notifiedEnd) return;
+        const cancelled: ChangeResult = { name: payload.name, outcome: "cancelled", worktreePath: "", branch: "", summary: "run cancelled or aborted before completion" };
+        if (planeClaim && !planeClosed) yield* closePlane(cancelled);
+        notifiedEnd = true;
+        yield* notifyRunEnd(owner, cancelled);
       }),
     );
   }),
