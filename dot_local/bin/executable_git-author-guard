@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Pre-push guard: refuse to push commits with a blank author/committer name
+# or a placeholder email (t@e.x, *@example.*, *.invalid, t@t).
+# Installed as a config-based hook (git >= 2.5x):
+#   git config hook.authorguard.event pre-push
+#   git config hook.authorguard.command ~/.local/bin/git-author-guard
+# Why: on 2026-11-16 a session ran `git config user.email t@e.x` inside a
+# worktree of ~/git/storycraft. Plain `git config` in a worktree writes the
+# shared .git/config, so every StoryCraft worktree committed as "t <t@e.x>".
+set -euo pipefail
+
+bad_email_re='^(t@e\.x|t@t|.*@example\.(com|org|net)|.*\.invalid)$'
+fail=0
+
+check_ident() { # $1 label, $2 name, $3 email, $4 where
+  if [[ -z "${2// /}" || "$2" == "t" ]]; then
+    echo "git-author-guard: $4: $1 name is blank or a placeholder ('$2')" >&2; fail=1
+  fi
+  if [[ "$3" =~ $bad_email_re ]]; then
+    echo "git-author-guard: $4: $1 email is a placeholder ($3)" >&2; fail=1
+  fi
+}
+
+zero=0000000000000000000000000000000000000000
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [[ -z "${local_sha:-}" || "$local_sha" == "$zero" ]] && continue
+  # Only commits the remote does not have yet; old commits already pushed are not re-judged.
+  while IFS=$'\x1f' read -r sha an ae cn ce; do
+    check_ident author "$an" "$ae" "commit ${sha:0:8}"
+    check_ident committer "$cn" "$ce" "commit ${sha:0:8}"
+  done < <(git rev-list --format=$'%H\x1f%an\x1f%ae\x1f%cn\x1f%ce' --no-commit-header "$local_sha" --not --remotes)
+done
+
+if (( fail )); then
+  cat >&2 <<'EOF'
+git-author-guard: push refused. Fix the identity, then amend or recommit the
+new commits (they are not on the remote yet, so no force push is needed):
+  git config --unset user.email; git config --unset user.name   # drop a repo-level override
+  git commit --amend --reset-author --no-edit                   # for the last commit
+Never run plain `git config user.*` in a shared repo or worktree; use `git -c user.name=... -c user.email=...` for test commits.
+EOF
+  PATH="${0%/*}:$PATH" exec agent-refuse git-author-guard placeholder-author 1 "push refused: a new commit has a blank or placeholder author or committer"
+fi
