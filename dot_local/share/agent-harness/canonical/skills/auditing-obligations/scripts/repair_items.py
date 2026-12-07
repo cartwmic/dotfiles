@@ -8,6 +8,7 @@ Stdlib only. The reader tags each item [MATERIAL] or [TRIVIAL]; an item with nei
 An item is {"index", "text", "severity" (material|trivial|untagged), "lines" [int], "change" ({"old","new"} or None)}.
 """
 import difflib
+import os
 import re
 
 HEADING = re.compile(r"^\s{0,3}(#{1,6}\s*)?\**Repairs\**\s*(\([^)]*\))?\s*(:\**\s*(.*))?$", re.I)
@@ -168,3 +169,91 @@ def one_line(text, limit=160):
 
 def lines_label(item):
     return ",".join(f"L{n}" for n in item["lines"]) or "-"
+
+
+# --- exact changes and own-file cites, for repair_scope.py (the code that applies a reader's `Change "old" to "new"` itself) ---
+# Nothing above this line is edited: `_item`, `parse_report`, `find_conflicts` and `summarize` decide what the severity gate and the old repair brief read, so `repair: "agent"` is unchanged.
+_OPEN = "\"“`"
+_CLOSERS = {'"': '"”', "“": '"”', "`": "`"}
+_OWN = {'"': '"“”', "“": '"“”', "`": "`"}
+_CHANGE_AT = re.compile(r"\bchange\b\s+([\"“`])", re.I)
+_AFTER_NEW = " \t\r\n.,;:)]*"
+_NOT_OURS = {"evidence", "source", "sources", "context", "reference", "brief", "diff", "log", "pr", "issue", "thread", "spec", "doc", "document"}
+_LABEL = re.compile(r"\b(?:Evidence|Source)s?:", re.I)
+_FILELIKE = re.compile(r"\S+\.[A-Za-z0-9]{1,8}")
+_OF = re.compile(r"\s*(?:of|in)\s+[`\"'(]*(\S+)", re.I)
+
+
+def parse_changes(text):
+    """Every `Change "old" to "new"` clause of an item, in order: [{"old", "new", "clean", "start"}].
+    `change` is matched in any case. Delimiters are matched (`"` or `“` closes with `"` or `”`; a backtick closes with a backtick). `old` runs to the first closing delimiter followed
+    by `to` and an opening delimiter; `new` runs to the first closing delimiter followed by white space, the end or one of `. , ; : ) ] *`, and may be empty.
+    `clean` is False when `old` or `new` holds its own delimiter, when the rest of the sentence after `new` holds another one (a mis-closed "`a`, `b`"), or when the clause does not close."""
+    out = []
+    pos = 0
+    while True:
+        m = _CHANGE_AT.search(text, pos)
+        if not m:
+            return out
+        start = m.start()
+        o_open = m.group(1)
+        old_from = m.end()
+        pair = re.compile("[" + re.escape(_CLOSERS[o_open]) + r"]\s+to\s+([\"“`])", re.I)
+        t = pair.search(text, old_from)
+        if not t:
+            out.append({"old": text[old_from:].split("\n")[0], "new": "", "clean": False, "start": start})
+            pos = old_from
+            continue
+        old = text[old_from : t.start()]
+        n_open = t.group(1)
+        new_from = t.end()
+        closers = _CLOSERS[n_open]
+        end = None
+        for k in range(new_from, len(text)):
+            if text[k] in closers and (k + 1 >= len(text) or text[k + 1] in _AFTER_NEW):
+                end = k
+                break
+        if end is None:
+            out.append({"old": old, "new": text[new_from:], "clean": False, "start": start})
+            pos = new_from
+            continue
+        new = text[new_from:end]
+        clean = not any(c in old for c in _OWN[o_open]) and not any(c in new for c in _OWN[n_open])
+        tail = text[end + 1 :]
+        tail = re.split(r"\n|\.\s|\bchange\b\s+[\"“`]", tail, maxsplit=1, flags=re.I)[0]
+        if any(c in tail for c in _OWN[n_open]):
+            clean = False
+        out.append({"old": old, "new": new, "clean": clean, "start": start})
+        pos = end + 1
+
+
+def file_lines(text, own_names):
+    """The line cites of an item that name a line of the file being vouched: `_cites` minus the cites of another document.
+    Dropped: a cite whose word before it is evidence, source, context, reference, brief, diff, log, PR, issue, thread, spec, doc or document; a cite followed by `of|in <file name>` where the name
+    is not one of `own_names`; a cite after an `Evidence:` or `Source:` label on its own physical line (the text before the label is kept). Kept: `report line N`, `page line N`, and `line N of <own name>`."""
+    own = {os.path.basename(n) for n in own_names}
+    lines = []
+    row_start = 0
+    for m in CITE.finditer(text):
+        row_start = text.rfind("\n", 0, m.start()) + 1
+        before = text[: m.start()].split()
+        prev = before[-1] if before else ""
+        word = re.sub(r"[^a-z]", "", prev.lower())
+        if prev and (FILEISH.fullmatch(prev) or "/" in prev) and os.path.basename(prev.strip("`'\"(),:;")) not in own:
+            continue
+        if word in _NOT_OURS:
+            continue
+        of = _OF.match(text, m.end())
+        if of:
+            token = of.group(1).strip("`'\"),.;:")
+            if _FILELIKE.fullmatch(token) and os.path.basename(token) not in own:
+                continue
+        if _LABEL.search(text[row_start : m.start()]):
+            continue
+        for s in SPAN.finditer(m.group(1)):
+            a = int(s.group(1))
+            b = int(s.group(2)) if s.group(2) else a
+            if b < a or b - a >= MAX_RANGE:
+                b = a if b < a else a + MAX_RANGE - 1
+            lines.extend(range(a, b + 1))
+    return sorted(set(lines))
