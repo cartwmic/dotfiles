@@ -396,11 +396,11 @@ chezmoi state delete-bucket --bucket=scriptState
 `rm -rf` alone is not enough — stale `scriptState` entries can skip provision
 scripts from the old `run_once_` era.
 
-## Deprecated: `sync.sh` / ADB push
+## Retired: the old sync script / ADB push
 
-`./termux/sync.sh` now refuses to push and prints the chezmoi bootstrap
-reminder. Do not use ADB to overwrite phone config — edit sources under
-`dot_termux/`, `bin/`, `private_dot_ssh/` and apply on the phone.
+The old push script was removed (see git history). Do not use ADB to overwrite
+phone config — edit sources under `dot_termux/`, `bin/`, `private_dot_ssh/` and
+apply on the phone. For a new phone, use the bootstrap above.
 
 ## Pulling live phone drift back into the repo
 
