@@ -1357,6 +1357,7 @@ function raiseFaults(map: Record<string, string>, current: Map<string, string>):
 
 // The queries read T3's own database read-only (never written). An open run is one with no `completed_at` and a status that is not final; an open ask is a pending runtime request.
 // They are the scout's queries, validated against this host's real state: a thread waiting on a live child run, or on a running subagent with no child thread that was touched inside the window, is not stalled;
+// a thread blocked on a live thread wait (an open link request, or a command or tool call T3 touched inside the window) is not stalled; a hung call that T3 keeps touching counts as live (a known gap, shown by age in the scan row);
 // only a subagent that is still "running" counts as an orphan (the 151 "idle" ones are old debris, and a parent with no open run would otherwise flag provider_native children that finished quietly).
 // Rule C scans the whole subagents table (no index on status): about 4 seconds on this host's 18 GB database.
 const OPEN_RUN_SQL = "r.completed_at IS NULL AND r.status IN ('queued','preparing','starting','running','waiting')";
@@ -1370,6 +1371,8 @@ WHERE ${OPEN_RUN_SQL}
   AND t.archived_at IS NULL AND t.deleted_at IS NULL
   AND t.updated_at < ${quietSince(mins)}
   AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests q WHERE q.thread_id = t.thread_id AND q.status = 'pending')
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items i WHERE i.thread_id = t.thread_id AND i.type = 'link_request' AND i.status = 'waiting')
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items i WHERE i.thread_id = t.thread_id AND i.type IN ('command_execution','dynamic_tool') AND i.status IN ('pending','running','waiting') AND i.updated_at >= ${quietSince(mins)})
   AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s
                   LEFT JOIN orchestration_v2_projection_runs cr ON cr.thread_id = s.child_thread_id AND cr.completed_at IS NULL AND cr.status IN ('queued','preparing','starting','running','waiting')
                   WHERE s.thread_id = t.thread_id AND s.status = 'running'
@@ -1378,6 +1381,7 @@ ORDER BY t.updated_at;`;
 const ORPHAN_SUBAGENTS_SQL = (mins: number) => `SELECT s.subagent_id, s.origin, s.thread_id AS parent_thread_id, s.child_thread_id, ${ageMin("s.updated_at")} AS age_min
 FROM orchestration_v2_projection_subagents s
 WHERE s.status = 'running'
+  AND s.thread_id NOT LIKE 'workflow:%'
   AND s.updated_at < ${quietSince(mins)}
   AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = s.thread_id AND ${OPEN_RUN_SQL})
 ORDER BY s.updated_at;`;
@@ -1432,8 +1436,8 @@ async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, 
 
 // Check (b): the four Kubernetes Discord stewards, read with the view-only kubeconfig. The kubeconfig is fetched at tick time into a 0600 file in a private folder, deleted afterwards, and never logged
 // (a failure is logged by its exit code only). Where kubectl or op is absent the check is skipped quietly: the op shim that stands in on a host without 1Password exits 127, which also counts as absent.
-interface StewardSpec { name: string; namespace: string; kind: "deployment" | "statefulset"; workload: string }
-const K8S_STEWARDS: StewardSpec[] = [
+interface K8sStewardSpec { name: string; namespace: string; kind: "deployment" | "statefulset"; workload: string }
+const K8S_STEWARDS: K8sStewardSpec[] = [
   { name: "media-steward", namespace: "media-steward", kind: "statefulset", workload: "media-steward-bridge" },
   { name: "homelab-steward", namespace: "homelab-steward", kind: "deployment", workload: "homelab-steward" },
   { name: "budget-steward", namespace: "budget-steward", kind: "deployment", workload: "budget-steward" },
@@ -1449,7 +1453,7 @@ const K8S_STORM_WINDOW_MS = 30 * 60_000;
 interface StewardState { line: string; faults: Map<string, string>; rolling: boolean; unread: boolean }
 
 // One steward's state from `kubectl get <workload>,pods -o json` for its namespace. The pods are the ones the workload's own selector picks, so a backup Job's pod in the same namespace is left out.
-function stewardState(spec: StewardSpec, json: unknown, now: number): StewardState {
+function stewardState(spec: K8sStewardSpec, json: unknown, now: number): StewardState {
   const faults = new Map<string, string>();
   const items = Array.isArray((json as { items?: unknown })?.items) ? ((json as { items: Record<string, any>[] }).items) : [];
   const wl = items.find((i) => String(i.kind ?? "").toLowerCase() === spec.kind && i.metadata?.name === spec.workload);

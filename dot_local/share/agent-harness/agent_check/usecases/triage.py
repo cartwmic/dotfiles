@@ -27,6 +27,9 @@ def _signals_text(c: WatchdogCandidates) -> str:
         f"stale plane-sync logs: {c.plane_sync_stale}",
         f"T3 links within 5 days of expiry: {c.links_expiring}",
         f"missed scheduled wakes: {c.missed_wakes}",
+        f"stalled T3 threads (or unreadable T3 state): {c.stalled_threads}",
+        f"orphaned subagents: {c.orphan_subagents}",
+        f"Kubernetes steward faults: {c.steward_faults}",
     ]
     if c.details:
         lines += ["", "DETAILS:", *(f"- {d}" for d in c.details)]

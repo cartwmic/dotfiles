@@ -140,10 +140,11 @@ CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, ti
 CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, completed_at TEXT);
 CREATE TABLE orchestration_v2_projection_runtime_requests (runtime_request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL);
 CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, child_thread_id TEXT, origin TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL);
 `;
 const sqlq = (v) => (v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`);
 const minsAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
-// rows: threads {id, title, ago, archived, deleted}, runs {id, thread, status, done}, requests {thread, status}, subagents {id, thread, child, origin, status, ago}
+// rows: threads {id, title, ago, archived, deleted}, runs {id, thread, status, done}, requests {thread, status}, subagents {id, thread, child, origin, status, ago}, items {thread, type, status, ago}
 function makeT3Db(file, rows = {}) {
   fs.rmSync(file, { force: true });
   const sql = [T3_SCHEMA];
@@ -151,6 +152,7 @@ function makeT3Db(file, rows = {}) {
   for (const r of rows.runs || []) sql.push(`INSERT INTO orchestration_v2_projection_runs VALUES (${sqlq(r.id)}, ${sqlq(r.thread)}, ${sqlq(r.status || 'running')}, ${sqlq(r.done ? minsAgo(1) : null)});`);
   for (const [i, q] of (rows.requests || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('rq${i}', ${sqlq(q.thread)}, ${sqlq(q.status)});`);
   for (const a of rows.subagents || []) sql.push(`INSERT INTO orchestration_v2_projection_subagents VALUES (${sqlq(a.id)}, ${sqlq(a.thread)}, ${sqlq(a.child ?? null)}, ${sqlq(a.origin || 'app_owned')}, ${sqlq(a.status)}, ${sqlq(minsAgo(a.ago ?? 1))});`);
+  for (const [i, it] of (rows.items || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti${i}', ${sqlq(it.thread)}, ${sqlq(it.type)}, ${sqlq(it.status)}, ${sqlq(minsAgo(it.ago ?? 1))});`);
   execFileSync('sqlite3', [file], { input: sql.join('\n') });
 }
 // What a healthy host holds: a workflow thread open for days (never judged), a chat thread updated a minute ago, and an old idle subagent.
@@ -3808,6 +3810,12 @@ fresh12();
   await verdict('a thread whose running child run is over', stuck({ threads: [{ id: 'child-dead', ago: 60 }], runs: [{ id: 'r-child', thread: 'child-dead', status: 'completed', done: true }], subagents: [{ id: 'sa-1', thread: 'chat-stuck', child: 'child-dead', status: 'running', ago: 40 }] }), true);
   await verdict('a running subagent with no child thread, touched a minute ago', stuck({ subagents: [{ id: 'sa-1', thread: 'chat-stuck', child: null, status: 'running', ago: 1 }] }), false);
   await verdict('a running subagent with no child thread, silent for 40 minutes', stuck({ subagents: [{ id: 'sa-1', thread: 'chat-stuck', child: null, status: 'running', ago: 40 }] }), true);
+  await verdict('a thread blocked on an open link request (a live thread wait)', stuck({ items: [{ thread: 'chat-stuck', type: 'link_request', status: 'waiting', ago: 40 }] }), false);
+  await verdict('a thread whose link request was answered', stuck({ items: [{ thread: 'chat-stuck', type: 'link_request', status: 'completed', ago: 40 }] }), true);
+  await verdict('a thread with a tool call T3 touched a minute ago', stuck({ items: [{ thread: 'chat-stuck', type: 'dynamic_tool', status: 'running', ago: 1 }] }), false);
+  await verdict('a thread with a command T3 touched a minute ago', stuck({ items: [{ thread: 'chat-stuck', type: 'command_execution', status: 'running', ago: 1 }] }), false);
+  await verdict('a thread whose tool call has been silent for 40 minutes', stuck({ items: [{ thread: 'chat-stuck', type: 'dynamic_tool', status: 'running', ago: 40 }] }), true);
+  await verdict('a thread whose recent tool call is done', stuck({ items: [{ thread: 'chat-stuck', type: 'dynamic_tool', status: 'completed', ago: 1 }] }), true);
   await verdict('an archived thread', (() => { const r = stuck(); r.threads.find((t) => t.id === 'chat-stuck').archived = true; return r; })(), false);
   await verdict('a deleted thread', (() => { const r = stuck(); r.threads.find((t) => t.id === 'chat-stuck').deleted = true; return r; })(), false);
   await verdict('a workflow thread silent for days is never judged', (() => { const r = healthyDbRows(); r.threads.find((t) => t.id === 'workflow:old').ago = 5 * 24 * 60; return r; })(), false);
@@ -3833,9 +3841,10 @@ fresh12();
   rows.subagents.push({ id: 'sa-orphan', thread: 'chat-parent', child: 'gone', origin: 'provider_native', status: 'running', ago: 45 });
   rows.subagents.push({ id: 'sa-recent', thread: 'chat-parent', child: 'gone2', status: 'running', ago: 5 });
   rows.subagents.push({ id: 'sa-live-parent', thread: 'chat-live', child: 'x', status: 'running', ago: 45 });
+  rows.subagents.push({ id: 'sa-workflow', thread: 'workflow:done', child: 'gone3', status: 'running', ago: 45 });
   makeT3Db(t3DbFile, rows);
   oneAlert('an orphaned subagent', await runAsync(WD, {}), 'orphaned subagent sa-orphan (provider_native) still running 4');
-  same([newestScan().orphanSubagents, newestScan().stalledThreads], [1, 0], 'only the orphan counts (the idle one, the recent one and the one with a running parent do not)');
+  same([newestScan().orphanSubagents, newestScan().stalledThreads], [1, 0], 'only the orphan counts (the idle one, the recent one, the one with a running parent and the one under a workflow thread do not)');
   same(Object.keys(alertedNow().orphans), ['sa-orphan'], 'the orphan is remembered');
   await stillQuiet('the same orphan does not alert twice');
   rows.subagents.find((a) => a.id === 'sa-orphan').status = 'completed';
