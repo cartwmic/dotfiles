@@ -4,7 +4,7 @@
 //  - from round 3 a reader reads only the change since the last fully read version (references/checks.md of the auditing skill already says so);
 //    a change of `oneReaderMaxLines` lines or fewer is read by one reader who makes all three checks, a bigger one by three. Which path a round
 //    took is logged. A diff-only round still records all three checks, each against the final bytes;
-//  - `fast` (payload, default true; `fast: false` is the one-line way back to the schedule and prompts above and below, byte for byte) changes the slow part, the model calls
+//  - `fast` (payload, default true; `fast: false` with `gate: "all"` is the one-line way back to the schedule and prompts above and below, byte for byte) changes the slow part, the model calls
 //    (Phase 4 step 1.1a: readers were 8.5 min median, 10 of 10 runs ended at max-rounds). With fast on:
 //      * round 1 is exhaustive: one complete repair list in one pass, and a post-snapshot change of live state is drift, not a repair (the file's `Live state read at:` line is the snapshot);
 //      * round 2 reads a diff too (against round 1's copy, so later rounds stay cumulative), and a diff round audits the diff, the failed checks' repair list and the totals the diff touches, not the whole file again;
@@ -88,6 +88,8 @@ const SURGICAL_REPAIR =
   "and do not re-read live state to improve the file. A file's `Live state read at:` line stays as it is, and an event after that time is drift: leave it out. " +
   "When a repair says a claim does not stand and gives no replacement words, delete or soften that claim; do not write a new one. " +
   "Do not rewrite, reorder or tidy anything a repair does not name: keep the diff as small as the repairs allow. If two repairs conflict, apply the earlier one and say so in your reply.";
+// With the severity gate the brief names its own conflicts (the smaller change wins), so the sentence above is replaced.
+const SURGICAL_REPAIR_SEVERITY = SURGICAL_REPAIR.replace("apply the earlier one and say so in your reply.", "apply the one the brief names (the smaller change) and say so in your reply.");
 
 // Added to every reader brief when the severity gate is on (instead of the sentence that says what PASS means): the reader tags, the code reads the tags.
 const SEVERITY_RULE =
@@ -977,7 +979,7 @@ workflow(
           repairInput +
           `Apply the repairs of every check that failed or is lacking, to ${file} in place, and nothing else. Name which finding each change fixes in your reply. ` +
           `Do not write verdict files or run vouch: the workflow records the new bytes and fresh readers check them.` +
-          (fast ? `\n\n${SURGICAL_REPAIR}` : "") +
+          (fast ? `\n\n${severityOn ? SURGICAL_REPAIR_SEVERITY : SURGICAL_REPAIR}` : "") +
           contextBlock,
         timeout: "20 minutes",
       });

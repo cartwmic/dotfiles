@@ -125,9 +125,12 @@ class SeverityGateTest(unittest.TestCase):
 
     def test_the_recorded_ci_speed_and_pr_triage_reports(self):
         # Proof a on the real recorded files (they stay outside the repo): untagged items fail, tagged copies behave by their tags.
-        found = [p for rel in ("ci-speed-investigation/vouch-out/r1/checks", "ci-speed-investigation/vouch-out2/r1/checks", "vouch-out-pr/r2/checks") for p in [recorded(rel)] if p]
+        ci_speed = [recorded(rel) for rel in ("ci-speed-investigation/vouch-out/r1/checks", "ci-speed-investigation/vouch-out2/r1/checks")]
+        triage = recorded("dotfiles-gardening/vouch-out-pr/r2/checks")
+        found = [p for p in ci_speed + [triage] if p]
         if not found:
             self.skipTest("the recorded vouch reports are not on this machine")
+        self.assertTrue(any(ci_speed) and triage, "both the recorded ci-speed and PR-triage reports must be found, not one")
         for folder in found:
             for report in sorted(folder.glob("*-r*.md")):
                 check = report.name.split("-")[0]
