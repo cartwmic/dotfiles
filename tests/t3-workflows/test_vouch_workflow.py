@@ -521,12 +521,17 @@ class VouchWorkflow(unittest.TestCase):
         self.assertIn("record-r2", out["stepNames"])
         self.assertIn("mark-r2-recall-start", out["stepNames"])
 
-    def test_stale_verdict_files_in_reused_out_dir_are_cleared_before_readers_run(self):
-        # Prior run left passing VERDICT-*.md for the exact same bytes; if Run 2 readers write nothing, it MUST NOT reuse them.
+    def test_an_explicit_out_dir_holding_stale_verdicts_is_refused_and_a_default_folder_is_new(self):
+        # A prior run left passing VERDICT-*.md for the exact same bytes in the folder the caller names: refused, so no reader can ever meet them (the old code deleted them instead).
         out = run_scenario(scenario("s14-stale", verdicts={"*": "MISSING"}, seedStaleVerdicts=True))
         res = out["result"]
-        self.assertEqual((res["outcome"], res["passed"]), ("no-verdicts", False))
-        self.assertNotEqual(out["finalVerify"], 0)
+        self.assertEqual((res["outcome"], res["passed"]), ("refused-outdir-used", False))
+        self.assertEqual(out["agentCalls"], [])
+        self.assertIsNone(out["lockNow"])  # a refused launch leaves no lock behind
+        # no outDir: the folder is new for the launch (vouch-out-<run name>-<UTC stamp>), so nothing stale can be in it
+        out = run_scenario(scenario("s14-new", {}, verdicts={"*": "MISSING"}, default_folder=True))
+        self.assertEqual(out["result"]["outcome"], "no-verdicts")
+        self.assertRegex(out["folders"][0], r"^vouch-out-s14-new-\d{8}T\d{6}Z$")
 
     @pruned
     def test_round_three_falls_back_to_full_read_on_binary_diff(self):
@@ -568,10 +573,10 @@ class VouchFast(unittest.TestCase):
     """`fast` (payload, default true): the slow-model-call fixes of Phase 4 step 1.1a. `fast: false` is the way back."""
 
     def test_fast_false_writes_the_briefs_main_wrote_before_fast_existed(self):
-        out = run_scenario(scenario("golden", {**EXTRA, "fast": False}, verdicts=FAIL_R1_R2, repair_lines={1: 2, 2: 2}))
+        out = run_scenario(scenario("golden", {**EXTRA, "fast": False, "gate": "all"}, verdicts=FAIL_R1_R2, repair_lines={1: 2, 2: 2}))
         for name in ("read-r1-recall", "repair-r1", "read-r2-facts", "read-r3-all"):
             self.assertEqual(normalise(brief_of(out, name)), normalise(GOLDEN[name]), name)
-        out = run_scenario(scenario("golden3", {**EXTRA, "fast": False}, verdicts=FAIL_R1_R2, repair_lines={1: 1, 2: 12}))
+        out = run_scenario(scenario("golden3", {**EXTRA, "fast": False, "gate": "all"}, verdicts=FAIL_R1_R2, repair_lines={1: 1, 2: 12}))
         self.assertEqual(normalise(brief_of(out, "read-r3-recall")), normalise(GOLDEN["3:read-r3-recall"]))
         self.assertNotIn("build-context-r1", out["stepNames"])
         self.assertEqual(out["context"], {})
@@ -627,7 +632,7 @@ class VouchFast(unittest.TestCase):
         self.assertIn("repair r2 line 0", out["diffs"]["read-r3-all"])
 
     def test_a_diff_round_audits_the_diff_and_the_failed_repair_list_and_a_full_round_keeps_the_original_meaning(self):
-        out = run_scenario(scenario("f6", {**EXTRA}, verdicts={"1:recall": "FAIL"}, repair_lines={1: 12}, writeReports=True))
+        out = run_scenario(scenario("f6", {**EXTRA, "gate": "all"}, verdicts={"1:recall": "FAIL"}, repair_lines={1: 12}, writeReports=True))
         full = brief_of(out, "read-r1-precision")
         self.assertIn("Take a sample you did not choose", brief_of(out, "read-r1-recall"))
         self.assertNotIn("Do not re-sample", full)
@@ -691,7 +696,7 @@ class VouchFast(unittest.TestCase):
             self.assertIn("report.md.numbered", c["brief"])
 
     def test_the_repairer_is_told_only_the_failed_and_the_lacking_checks_and_still_runs_on_the_builder_seat(self):
-        out = run_scenario(scenario("f10", verdicts={"1:recall": "FAIL"}, writeReports=True))
+        out = run_scenario(scenario("f10", {"gate": "all"}, verdicts={"1:recall": "FAIL"}, writeReports=True))
         brief = brief_of(out, "repair-r1")
         self.assertIn("/vouch-out/r1/checks/recall-r1.md", brief)
         self.assertNotIn("precision-r1.md", brief)
@@ -703,7 +708,7 @@ class VouchFast(unittest.TestCase):
         # a check whose reader wrote no verdict is lacking (and not run), and one that failed the verdict script's rules is failed
         out = run_scenario(scenario("f10b", {"maxRounds": 1}, verdicts={"1:recall": "WRONG-SHA", "1:facts": "MISSING"}, writeReports=True))
         self.assertEqual(out["result"]["outcome"], "max-rounds")
-        out = run_scenario(scenario("f10c", verdicts={"1:recall": "WRONG-SHA", "1:facts": "MISSING"}, writeReports=True))
+        out = run_scenario(scenario("f10c", {"gate": "all"}, verdicts={"1:recall": "WRONG-SHA", "1:facts": "MISSING"}, writeReports=True))
         brief = brief_of(out, "repair-r1")
         self.assertIn("- recall failed: apply", brief)
         self.assertIn("- facts has no verdict and no report: nothing to apply for it", brief)
@@ -713,7 +718,7 @@ class VouchFast(unittest.TestCase):
 
     def test_a_failure_parsed_from_the_run_words_not_its_exit_code_is_what_names_a_failed_check(self):
         # `vouch run` exits 0 for a FAIL verdict: the repair brief must still call the check failed
-        out = run_scenario(scenario("f11", verdicts={"1:precision": "FAIL"}, writeReports=True))
+        out = run_scenario(scenario("f11", {"gate": "all"}, verdicts={"1:precision": "FAIL"}, writeReports=True))
         failed = [x for x in out["records"] if x["t"] == "check" and x["check"] == "precision" and not x["passed"]]
         self.assertEqual([x["exit"] for x in failed], [1])  # the check is recorded as failed
         self.assertIn("- precision failed: apply", brief_of(out, "repair-r1"))
@@ -736,7 +741,7 @@ class VouchFast(unittest.TestCase):
         self.assertEqual((out["result"]["outcome"], out["result"]["passed"]), ("no-verdicts", False))
 
     def test_the_repair_brief_ends_with_the_surgical_rule_only_when_fast_is_on(self):
-        out = run_scenario(scenario("f20", {**EXTRA}, verdicts={"1:recall": "FAIL"}, writeReports=True))
+        out = run_scenario(scenario("f20", {**EXTRA, "gate": "all"}, verdicts={"1:recall": "FAIL"}, writeReports=True))
         brief = brief_of(out, "repair-r1")
         self.assertIn("Surgical repair (this run is fast): change only the words each repair names.", brief)
         self.assertIn("Add no new claim, number, name, PR, time or live-state fact", brief)
