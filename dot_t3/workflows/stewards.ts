@@ -1502,10 +1502,11 @@ workflow(
     // On a triage failure the alert keeps the deterministic summary: the candidates never shrink to "healthy".
     const deterministic = summarizeCandidates(found);
 
-    // An `[info]` stop is logged, not asked: the owner is not interrupted for what the triage called routine (a run that failed and was already told to the Coordinator, say). Four things are never quiet:
-    // a triage that failed (the guard needs its verdict), a paused or failed run (`crashedRuns`, the unreadable sources too), a notice that could not be delivered, and a run that had no thread to tell.
-    // `workflowFailures` is not one of them: a routine `*-failed` run end is most of what an info stop is made of.
-    if (triage.ok && triage.severity === "info" && check.crashedRuns === 0 && check.notifyFailures === 0) {
+    // An `[info]` stop that suggests `ack` is logged, not asked: the owner is not interrupted for what the triage called routine (a run that failed and was already told to the Coordinator, say).
+    // Three things are never quiet: a triage that failed (the guard needs its verdict), an info verdict that suggests more than an ack, and a notice that could not be delivered or a run that had no thread to tell.
+    // `workflowFailures` and `crashedRuns` are not guards: a routine `*-failed` run end is most of what an info stop is made of, and old paused runs keep `crashedRuns` above zero every hour, so
+    // gating on it opened an `[info, suggests ack]` card each hour. The count is still logged on the row. A paused run the triage calls worse than info is not an info stop, so it still asks.
+    if (triage.ok && triage.severity === "info" && triage.action === "ack" && check.notifyFailures === 0) {
       yield* step(
         "log-info-stop",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },

@@ -2,7 +2,6 @@
 files. This is what lets the other tests run the wrapper in the test process. GH_WRAPPER_REAL_STARTS=1 makes every other test use real starts too."""
 import json
 import os
-import re
 import shutil
 import signal
 import unittest

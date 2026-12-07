@@ -3,6 +3,7 @@ Nothing here touches the real home, a real chezmoi state, launchd, 1Password or 
 WORK_MAC_SCRIPT=/path overrides the script under test (mutate.py uses it); DOTFILES_SRC is a checkout that has the work coordinator instance."""
 import atexit
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -76,6 +77,9 @@ def prototype():
     shutil.copytree(DOTFILES / ".texts", seed / ".texts")
     (seed / "dot_local/user_scripts").mkdir(parents=True)
     shutil.copy(DOTFILES / "dot_local/user_scripts/executable_instances_reconcile.sh", seed / "dot_local/user_scripts/")
+    # The seat policy the seat templates (.chezmoitemplates/fleet_seat, pi_settings_desired) `include` by this source path: without it they fail to render on work-mac.
+    (seed / "dot_local/share/agent-harness/seats").mkdir(parents=True)
+    shutil.copy(DOTFILES / "dot_local/share/agent-harness/seats/seats.json", seed / "dot_local/share/agent-harness/seats/")
     shutil.copy(DOTFILES / "run_after_75_instances_reconcile.sh.tmpl", seed)
     shutil.copy(DOTFILES / ".chezmoiignore", seed)
     (seed / "dot_decoy").write_text("decoy\n")  # a file that a full apply would create; the script must never apply it
@@ -258,6 +262,31 @@ class WorkMacTestCase(unittest.TestCase):
 
     def non_print_calls(self):
         return [c for c in self.calls() if not c.startswith("print ")]
+
+
+class SeedTests(WorkMacTestCase):
+    def render(self, template):
+        cfg = self.base / "render-config.json"
+        cfg.write_text("{}")
+        data = {"profile": "axon-work-computer", "workGitHost": "h", "workGlmBaseUrl": "http://x", "workGlmKeyRef": "op://x", "workGlmModelId": "m",
+                "workAwsProfile": "p", "workDevportalMcpUrlRef": "op://y"}
+        return subprocess.run([REAL_CHEZMOI, "execute-template", "--source", str(self.source), "--config", str(cfg), "--override-data", json.dumps(data), template],
+                              capture_output=True, text=True, env=dict(os.environ, HOME=str(self.home)))
+
+    def test_the_seat_policy_is_in_the_source_and_the_pi_settings_template_renders_from_it(self):
+        seats = self.source / "dot_local/share/agent-harness/seats/seats.json"
+        self.assertTrue(seats.is_file(), "seats.json is missing from the work-mac source")
+        self.assertEqual(seats.read_bytes(), (DOTFILES / "dot_local/share/agent-harness/seats/seats.json").read_bytes())
+        r = self.render('{{ includeTemplate "pi_settings_desired" . }}')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("defaultModel", json.loads(r.stdout), "pi_settings_desired did not render the seat policy's model")
+
+    def test_the_seat_template_gets_past_the_seat_policy(self):
+        # fleet_seat also reads .chezmoiexternal.toml, which the source does not carry (chezmoi would fetch its archives on an apply), so a full render stops there; it must never stop at seats.json.
+        r = self.render('{{ includeTemplate "fleet_seat" (dict "seat" "builder" "ctx" .) }}')
+        self.assertNotIn("seats.json", r.stderr)
+        # and it did get past: either the render finished, or it stopped at the next file it reads, not before
+        self.assertTrue(r.returncode == 0 or ".chezmoiexternal.toml" in r.stderr, f"stopped somewhere else (exit {r.returncode}): {r.stderr}")
 
 
 class UsageTests(WorkMacTestCase):
