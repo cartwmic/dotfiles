@@ -8,20 +8,23 @@ name: CI
 # Every test file (test_*.py, *_test.py, *.test.ts/mjs/js, *.spec.*) is run by this workflow or scripts/ci-linux.sh, or named with its reason in
 # scripts/ci-not-run.txt; tests/ci-coverage (scripts/check-ci-coverage.py) fails on one that is neither.
 #
-# A manual run runs `tests`, `release-pins` and `mise-tests`; job `plan` (reuse of a pull_request run on a push to main) only ever answered a push, so it asks nothing now.
+# A push to main and a manual run both run `tests`, `release-pins` and `mise-tests`. Job `plan` (reuse of a pull_request run on a push to main) asks on a push and nothing on a manual run.
 # The macOS job has no path filter: a path list goes stale.
 # `~/.local/bin/ci-main-status` (source: dot_local/bin/executable_ci-main-status) reads the main runs.
 
-# FAST ON EVERY PULL REQUEST, FULL SUITE BY HAND. A pull request runs job `fast` and job `guard` (the browse-only, profiles and T3 hook suites, about eight minutes, in parallel). `fast` (about two minutes: the test-edit and refusal-baseline checks, the CI-coverage check, and the
-# agent-check, T3 workflow, vouch, seat-rule, profile and PR-check-shim suites). Nothing runs on a push to main, and the whole suite stays off pull requests: it is slow, so it
-# stays off until the test inefficiencies are fixed, and each pull request carries its own curated checks (its Proven claims) as well. To run the whole suite by hand:
+# FAST ON EVERY PULL REQUEST, FULL SUITE ON EVERY PUSH TO MAIN AND BY HAND. A pull request runs job `fast` and job `guard` (the browse-only, profiles and T3 hook suites, about eight minutes, in parallel). `fast` (about two minutes: the test-edit and refusal-baseline checks, the CI-coverage check, and the
+# agent-check, T3 workflow, vouch, seat-rule, profile and PR-check-shim suites). The whole suite runs on every push to main, and it stays off pull requests: it is slow, so it
+# stays off them until the median full-suite wall time is under 2 minutes, and each pull request carries its own curated checks (its Proven claims) as well. Every run of `tests` writes
+# `full-suite wall time: <seconds> s` to its log and run summary (steps "Start the full-suite timer" to "Log the full-suite wall time"), so that median can be read. To run the whole suite by hand:
 #   gh workflow run ci.yml --ref <branch>        (a person or an agent)
-# Every other job below is skipped on a pull request (`github.event_name != 'pull_request'`), and every `github.event_name == 'pull_request'` or `'push'` condition inside them is
-# dead on a manual run: the PR-only steps (test edits, refusal baseline, untested hunks) and job `plan` are skipped, and the suite runs in full.
-# The way back from the fast job: delete the `pull_request:` trigger below (job `fast` then never runs). The way back to the full suite on every pull request: delete the
-# `github.event_name != 'pull_request'` conditions and the `fast` job, and revert the change that made this file manual only.
+# Every other job below is skipped on a pull request (`github.event_name != 'pull_request'`). On a push to main the suite runs in full and job `plan` may skip it by reuse; the PR-only steps
+# (test edits, refusal baseline, untested hunks, tested-tree record) are skipped. On a manual run every `github.event_name == 'pull_request'` or `'push'` condition inside the jobs is dead too, and `plan` is skipped.
+# The way back from the full suite on every push to main: delete the `push:` trigger below (the file is then manual plus pull request again). The way back from the fast job: delete the `pull_request:` trigger below
+# (job `fast` then never runs). The way back to the full suite on every pull request: delete the `github.event_name != 'pull_request'` conditions and the `fast` job.
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -282,10 +285,28 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/check-test-edits.py "$BASE_SHA" "$HEAD_SHA"
+      # Wall time of scripts/ci-linux.sh: this step, the "Linux checks" step and the stop step below. Only a push to main or a manual run gets here. Read the numbers with
+      # `gh run view <id> --log | grep -E 'Z full-suite wall time: [0-9]+ s$'` (a failed run ends in `(suite failed)` and is not matched).
+      - name: Start the full-suite timer
+        id: suite_start
+        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
       - name: "Linux checks: scripts/ci-linux.sh (the node tests, then every Linux Python suite via scripts/ci-par.py)"
         # TMPDIR in RAM, as kgate-ci.toml's scratch_tmpfs does in kgate: a full run peaks at about 1.7 GiB of temp files, and on disk
         # their many creates and deletes cost CPU. Off switch: use plain `scripts/ci-linux.sh` here (and drop scratch_tmpfs there).
         run: mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
+      # Only "Linux checks" runs between the two timers, so job.status here is the suite's result. A missing or non-numeric start writes no `seconds` and the step still exits 0.
+      - name: Stop the full-suite timer
+        id: suite_stop
+        if: ${{ !cancelled() && steps.suite_start.outcome == 'success' }}
+        env:
+          STARTED: ${{ steps.suite_start.outputs.started }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          case "${STARTED:-}" in
+            ""|*[!0-9]*) ;;
+            *) echo "seconds=$(( $(date +%s) - STARTED ))" >> "$GITHUB_OUTPUT" ;;
+          esac
+          if [ "${JOB_STATUS:-}" = failure ]; then echo "failed=true" >> "$GITHUB_OUTPUT"; fi
       # A pull request that changes what a Python script does needs a test that notices each changed hunk (dotfiles#641: two fix
       # commits added tests, none for the loop rule they rewrote, and review round 2 found the regression there). It undoes each hunk
       # in a copy of HEAD and runs the tests that name the script. Its own unit suite is tests/untested-hunks-check. After the suites,
@@ -323,6 +344,22 @@ jobs:
           name: tested-tree-${{ steps.tested_tree.outputs.tree }}
           path: ${{ runner.temp }}/tested-tree
           retention-days: 30
+      # Last step, so its line is the one thing to grep. A red suite is marked, so the median skips it.
+      - name: Log the full-suite wall time
+        if: ${{ !cancelled() && steps.suite_stop.outcome == 'success' }}
+        env:
+          SECONDS_TAKEN: ${{ steps.suite_stop.outputs.seconds }}
+          FAILED: ${{ steps.suite_stop.outputs.failed }}
+        run: |
+          case "${SECONDS_TAKEN:-}" in
+            ""|*[!0-9]*) line="full-suite wall time: not measured" ;;
+            *)
+              line="full-suite wall time: ${SECONDS_TAKEN} s"
+              if [ "${FAILED:-}" = true ]; then line="$line (suite failed)"; fi
+              ;;
+          esac
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
 
   # Its own job, so a pin problem never stops `tests` from running and reporting on its own merits.
   # Not in scripts/ci-linux.sh: it reads GitHub through gh, and kgate pods run ci-linux.sh with no gh login.
