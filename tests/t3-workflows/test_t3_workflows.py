@@ -3025,6 +3025,26 @@ fs.writeFileSync(t3ListFile, '[]');
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'both runs left the list');
 fs.writeFileSync(t3ListFile, stuck('aa11bb22'));
 alertsNow('the first run paused again after it left the list', await runAsync(WD, {}));
+// a run that resumes and pauses again between two scans is a new fault: T3 counts its pauses, and the count is part of what the watchdog remembers
+reset();
+const pausedTimes = (n) => JSON.stringify([{ runId: 'ee55ff66ffffffffffffffff', workflow: 'vouch', version: 1, title: 'x', status: 'paused', pauses: n }]);
+fs.writeFileSync(t3ListFile, pausedTimes(1));
+neverHealthy('a run paused once', await runAsync(WD, {}));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same pause on the next scan');
+fs.writeFileSync(t3ListFile, pausedTimes(2));
+alertsNow('the run resumed and paused again (pause count 2)', await runAsync(WD, {}));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the second pause on the next scan');
+// ...and so is a new failure detail, or a paused run that goes on to fail
+const withDetail = (status, detail) => JSON.stringify([{ runId: 'ee55ff66ffffffffffffffff', workflow: 'vouch', version: 1, title: 'x', status, pauses: 2, detail }]);
+fs.writeFileSync(t3ListFile, withDetail('paused', 'step-a failed'));
+alertsNow('the same pause with a different failure', await runAsync(WD, {}));
+fs.writeFileSync(t3ListFile, withDetail('failed', 'step-a failed'));
+alertsNow('a paused run that then failed', await runAsync(WD, {}));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the failed run on the next scan');
+// the memory is bounded: an id that leaves the list, and a log row older than the window, are forgotten
+fs.writeFileSync(t3ListFile, '[]');
+await runAsync(WD, {});
+same(Object.keys(JSON.parse(fs.readFileSync(path.join(opsDir, 'watchdog-alerted.json'), 'utf8')).runs ?? {}), [], 'alerted.runs forgets runs that left the list');
 // a log row is counted once even when two scans both see it (the window overlaps the last scan by two minutes), and a row older than the window is not counted
 reset();
 writeJsonl(wfLog, [{ utc: iso(11 * 60_000), workflow: 'change', outcome: 'turn-failed' }, { utc: iso(30 * 60_000), workflow: 'change', outcome: 'turn-failed' }]);
@@ -3111,6 +3131,18 @@ writeJsonl(acLog, [...Array(3)].map(() => ({ utc: iso(1000), outcome: 'error' })
 const spike = await runAsync(WD, {});
 neverHealthy('agent-check error spike', spike);
 same(spike.result.errorsLastHour, 5, 'agent-check errors counted');
+// ...but one spike is one alert: the next scans, while it lasts, do not ask again. It also counts rows from the last hour, not the last 12 minutes, so a slow trickle of errors still adds up to 5.
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same agent-check spike on the next scan');
+same(asks.length, 1, 'one agent-check spike over two scans: questions asked');
+// the episode ends when the count falls under 5; a new spike alerts again
+writeJsonl(acLog, [{ utc: iso(1000), outcome: 'error' }]);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the spike is over');
+writeJsonl(acLog, [...Array(5)].map(() => ({ utc: iso(1000), outcome: 'error' })));
+alertsNow('a new agent-check spike', await runAsync(WD, {}));
+// errors 40 minutes old (outside the 12-minute window, inside the hour) still make a spike
+reset();
+writeJsonl(acLog, [...Array(5)].map((_, i) => ({ utc: iso(40 * 60_000 + i), outcome: 'error' })));
+neverHealthy('five agent-check errors spread over the last hour', await runAsync(WD, {}));
 
 // 6. The server trace: only a defect that ended a span with a Failure, inside the window, counts. T3 rotates the trace every 10-13 minutes,
 // so the rotated files (.1, .2, ...) written inside the window are read too.

@@ -18,7 +18,7 @@ from agent_check.usecases.engine import ClassifierPort, LogPort, scrub_secrets
 
 def _signals_text(c: WatchdogCandidates) -> str:
     lines = [
-        "WATCHDOG SIGNALS (last hour):",
+        "WATCHDOG SIGNALS (latest scan, run every 10 minutes; agent-check errors are counted over the last hour):",
         f"agent-check errors: {c.agent_check_errors}",
         f"workflow failures: {c.workflow_failures}",
         f"paused or crashed runs: {c.crashed_runs}",

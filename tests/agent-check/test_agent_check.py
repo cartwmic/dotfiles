@@ -497,7 +497,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             out = json.loads(res.stdout)
             self.assertEqual(sorted(out), ["recommended_action", "severity", "summary"])
             self.assertEqual((out["severity"], out["recommended_action"]), (severity, action), details)
-            self.assertEqual(out["summary"], f"5 agent-check errors, 2 workflow failures, 1 paused or crashed runs in the last hour (triage: {severity})")
+            self.assertEqual(out["summary"], f"5 agent-check errors, 2 workflow failures, 1 paused or crashed runs in the latest watchdog scan (triage: {severity})")
             self.assertEqual(len(_StubHandler.requests_seen), asked, details)
             self.assertTrue(all(r["model"] == "liquid/d1.3-ultra" for r in _StubHandler.requests_seen))
             row = self._action_logs()[-1]
@@ -523,7 +523,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertNotIn("sk-or-v1-test-secret-value-12345", raw)
 
     def test_triage_reads_plane_sync_link_expiry_and_missed_wake_candidates_and_names_them(self):
-        # A watchdog scan that found only these signals must not read as "no signals in the last hour".
+        # A watchdog scan that found only these signals must not read as "no signals in the latest watchdog scan".
         extra = {"agentCheckErrors": 0, "planeSyncFailures": 1, "planeSyncStale": 1, "linksExpiring": 2, "missedWakes": 3}
         _StubHandler.requests_seen = []
         res = self._triage(["plane-sync github failed twice in a row"], extra)
@@ -533,6 +533,8 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertIn(text, summary)
         self.assertNotIn("no signals", summary)
         sent = _StubHandler.requests_seen[0]["state"]["text"]
+        self.assertNotIn("(last hour)", sent.splitlines()[0] if sent.startswith("WATCHDOG") else sent)
+        self.assertIn("latest scan", sent)
         self.assertIn("plane-sync sources failing twice in a row: 1", sent)
         self.assertIn("plane-sync github failed twice in a row", sent)
         self.assertIn("missed scheduled wakes: 3", sent)
@@ -540,7 +542,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
     def test_triage_still_takes_an_older_watchdogs_input_without_the_new_counts(self):
         res = self._triage(["x"], {"agentCheckErrors": 5})
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(json.loads(res.stdout)["summary"].split(" in the last hour")[0], "5 agent-check errors")
+        self.assertEqual(json.loads(res.stdout)["summary"].split(" in the latest watchdog scan")[0], "5 agent-check errors")
 
     def test_triage_refuses_a_bad_new_count(self):
         for key in ("planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes"):

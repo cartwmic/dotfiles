@@ -82,7 +82,7 @@ A sign-off document must not reach the owner unvouched, on a publish (the `shart
 - Kill switch: `agent-check mode claim-check off`. In `once` mode the refuse-once key defaults to a hash of claim + evidence, so a different claim still refuses.
 
 ## Watchdog triage (`agent-check triage`)
-`agent-check triage [--model M] [--timeout S]` reads the hourly watchdog's candidate summary as JSON on stdin and prints one JSON object on stdout:
+`agent-check triage [--model M] [--timeout S]` reads the watchdog's candidate summary as JSON on stdin and prints one JSON object on stdout:
 `{"severity": "info"|"warn"|"critical", "summary": "<text>", "recommended_action": "ack"|"investigate"|"disable-all"|"upgrade-model"}`.
 - Input: `{"agentCheckErrors": n, "workflowFailures": n, "crashedRuns": n, "traceErrors": n, "details": ["..."]}`; the four counts are non-negative integers; `planeSyncFailures`, `planeSyncStale`, `linksExpiring` and `missedWakes` are optional non-negative integers (absent means 0; the watchdog sends them, and `details` names the source, link or workflow); `details` is a list of strings. Anything else exits `2` as `invalid-arg`.
 - The decision model answers yes/no questions only, so the verdict comes from up to three of them (is it critical, is it a real problem, is the decision model the cause, would switching the checks off stop the harm). `summary` is built from the counts alone, never written by the model. Secrets in `details` are scrubbed before they are sent.
