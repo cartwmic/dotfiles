@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """askOwner: the one way a workflow asks the owner, and the one writer of workflows.jsonl (workflow_clients/ask-owner.ts).
 
-The wrapper runs against the same strict stand-in for the T3 runtime as test_t3_workflows.py (its PRELUDE), with `t3 thread send` replaced by a recorder
+The wrapper runs against the same strict stand-in for the T3 runtime as the t3_workflows tests (harness_lib.py, its PRELUDE), with `t3 thread send` replaced by a recorder
 (ASK_OWNER_T3_BIN), so no run ever messages a real thread. Also here: the mutation tests of the static ban on a bare `ask` (ask_ban.py).
 
     python3 tests/t3-workflows/test_ask_owner.py
@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ask_ban  # noqa: E402
-from test_t3_workflows import REPO, run_harness  # noqa: E402
+from harness_lib import REPO, run_harness  # noqa: E402
 
 ASK_OWNER = REPO / "dot_local/share/agent-harness/workflow_clients/ask-owner.ts"
 
