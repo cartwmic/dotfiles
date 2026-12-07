@@ -251,7 +251,7 @@ lint_pid=$!
 # ci-par starts the suites in list order: the slow ones go first, so a long one near the end cannot lengthen the job.
 # tests/pi-mcp-lazy and tests/kgate are in this pool and go first: their tests mostly wait (about 1 to 3 busy CPUs between them), so they overlap the CPU-bound
 # suites and the run does not end with a tail of a few of them alone. pi-mcp-lazy's lifecycle tests move the stand-in's idle clock themselves and
-# wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every third test id to each, the
+# wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every second test id to each, the
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
 python3 scripts/ci-par.py \
   --split 2 tests/pi-mcp-lazy \

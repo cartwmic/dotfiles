@@ -31,7 +31,7 @@ import unittest   # with unittest.main and the loader and runner: what `-m unitt
 
 
 def _preimport_stdlib():
-    """Pre-import stdlib modules shared across the 135 CI suites before forking, skipped for tiny test runs."""
+    """Pre-import common stdlib modules before forking on multi-suite CI runs, skipped for tiny test runs."""
     import argparse  # noqa: F401
     import contextlib  # noqa: F401
     import csv  # noqa: F401
