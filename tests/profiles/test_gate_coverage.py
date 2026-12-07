@@ -120,6 +120,7 @@ SAMPLES = {
     "`gh pr merge` only after both gates": "gh pr merge 12 -R acme/app",
     "PR body only from a checked body file": "gh pr create --title t --body 'x'",
     "`gh issue create` only through": "gh issue create --title t --body 'x'",
+    "shartifacts.internal.cartwmic.com in pull request or issue text": "gh api repos/acme/app/issues/5/comments -f body='see https://shartifacts.internal.cartwmic.com/a/1'",
     "a commit status written by an agent": "gh api -X POST repos/acme/app/statuses/0123abc -f state=success -f context=merge-gate/passed",
     "poll loops": "until test -f /tmp/x; do sleep 2; done",
     "unquoted heredoc": "cat <<EOF\n`date`\nEOF",

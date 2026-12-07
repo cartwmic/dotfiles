@@ -2703,5 +2703,120 @@ class CheckMustGuard(unittest.TestCase):
         self.assertIsNotNone(self.merge("%s && sh -c '! %s && %s'" % (self.GATE, self.BODY, self.MERGE)))
 
 
+class ShartifactsLinkRuleTest(unittest.TestCase):
+    """The `shartifacts-link` rule (work profile only): no link to shartifacts.internal.cartwmic.com in a pull request or issue title, body or comment, because its readers cannot open the host."""
+
+    LINK = "https://shartifacts.internal.cartwmic.com/a/1234"
+    PRIVATE = {"origins": {"/work": "https://github.com/cartwmic/dotfiles.git"}, "visibility": lambda repo: "private"}  # the public-comment rule allows a private repository, so the shartifacts rule is the one that answers
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def work(self, text, **kw):
+        kw.setdefault("profile", "axon-work-computer")
+        return check(text, **kw)
+
+    def body_file(self, text):
+        path = Path(self.tmp) / "body.md"
+        path.write_text(text)
+        return str(path)
+
+    def test_shartifacts_work_refuses(self):
+        body = self.body_file("notes\nsee %s\n" % self.LINK)
+        cases = [
+            ("gh pr create --title t --body 'see %s'" % self.LINK, {}),
+            ("gh pr edit 5 --title 'notes at shartifacts.internal.cartwmic.com today'", {}),
+            ("gh issue edit 5 --body 'see %s'" % self.LINK, {}),
+            ("gh issue edit 5 --body 'see HTTPS://SHARTIFACTS.INTERNAL.CARTWMIC.COM/a/1'", {}),  # any letter case
+            ("gh issue edit 5 --body-file - <<EOF\nsee %s\nEOF" % self.LINK, {}),  # a heredoc is in the command text
+            ("gh issue comment 5 --body 'see %s'" % self.LINK, self.PRIVATE),
+            ("gh pr review 5 --comment --body 'see %s'" % self.LINK, self.PRIVATE),
+            ("gh api repos/acme/app/issues/5/comments -f body='see %s'" % self.LINK, {}),
+            ("gh api -X POST repos/acme/app/pulls/5/reviews -f body='see %s'" % self.LINK, {}),
+            ("gh api repos/acme/app/pulls/5/comments/9/replies -F body=@%s" % body, {}),
+            ("gh api repos/acme/app/issues/5/comments --input %s" % body, {}),
+            ("pr-open --title t --body-file %s" % body, {}),
+            ("issue-open --title t --body-file %s" % body, {}),
+        ]
+        for text, kw in cases:
+            with self.subTest(text=text):
+                self.assertIsNotNone(self.work(text, **kw))
+
+    def test_shartifacts_personal_allows(self):
+        body = self.body_file("notes\nsee %s\n" % self.LINK)
+        cases = [
+            ("gh issue edit 5 --body 'see %s'" % self.LINK, {}),
+            ("gh issue comment 5 --body 'see %s'" % self.LINK, self.PRIVATE),
+            ("gh api repos/acme/app/issues/5/comments -f body='see %s'" % self.LINK, {}),
+            ("gh api repos/acme/app/pulls/5/comments/9/replies -F body=@%s" % body, {}),
+            ("pr-open --title t --body-file %s" % body, {}),
+            ("issue-open --title t --body-file %s" % body, {}),
+        ]
+        for text, kw in cases:
+            with self.subTest(text=text):
+                self.assertIsNone(self.work(text, profile="personal", **kw))
+
+    def test_shartifacts_work_allows_without_host(self):
+        body = self.body_file("notes from the sprint review\n")
+        cases = [
+            ("gh issue edit 5 --body 'see the shartifacts page for the result'", {}),  # the word without the host
+            ("gh issue comment 5 --body 'the shartifacts page has it'", self.PRIVATE),
+            ("gh api repos/acme/app/issues/5/comments -f body='the hindsight-api.internal.cartwmic.com endpoint answered'", {}),  # another internal host
+            ("gh issue edit 5 --body-file %s" % body, {}),
+            ("gh api repos/acme/app/issues/5/comments -f body=hi", {}),
+            ("gh api repos/acme/app/pulls/5/comments -f body=hi", {}),
+            ("pr-open --title t --body-file %s" % body, {}),
+            ("issue-open --title t --body-file %s" % body, {}),
+            ("gh pr list", {}),
+        ]
+        for text, kw in cases:
+            with self.subTest(text=text):
+                self.assertIsNone(self.work(text, **kw))
+
+    def test_shartifacts_unreadable_comment_refused(self):
+        missing = str(Path(self.tmp) / "missing.md")
+        for text in ["gh issue comment 5 --body-file -",
+                     "gh issue comment 5 --body-file %s" % missing,
+                     "gh pr review 5 --comment --body-file %s" % missing,
+                     "gh api repos/acme/app/issues/5/comments --input -",
+                     "gh api repos/acme/app/pulls/5/comments -F body=@%s" % missing]:
+            with self.subTest(text=text):
+                message = self.work(text, **self.PRIVATE)
+                self.assertIsNotNone(message)
+                self.assertIn("cannot read the text it would post", message)
+                self.assertIn("cannot open", message)
+
+    def test_shartifacts_message(self):
+        text = "gh issue comment 5 --body 'see %s'" % self.LINK
+        message = self.work(text, **self.PRIVATE)
+        self.assertEqual(message, bash_rules.SHARTIFACTS_LINK)
+        self.assertIn("`shartifacts-link`", message)
+        self.assertIn("refused in agent sessions", message)
+        self.assertIn("cannot open an internal host", message)
+        self.assertIn("Describe the result in words or paste the content", message)
+        self.assertNotIn(self.LINK, message)  # the refusal never repeats the body
+        found = bash_rules.refusal(text, bash_rules.Context(**dict(ctx(profile="axon-work-computer", **self.PRIVATE)._asdict(), platform="linux")))
+        self.assertEqual(found[0], "shartifacts_link")
+        self.assertEqual(found[1].log, {"reason": "the internal shartifacts host in pull request or issue text"})
+        self.assertNotIn(self.LINK, json.dumps(found[1].log))  # nor the log line
+
+    def test_shartifacts_entry_point(self):
+        hooks = Path(self.tmp) / "hooks"
+        hooks.mkdir()
+        for name in ("refuse_pattern_kill.py", "bash_rules.py", "gh_surface.py"):
+            shutil.copy(HOOKS / name, hooks / name)
+        command = "gh api repos/acme/app/issues/5/comments -f body='see %s'" % self.LINK
+        payload = json.dumps({"tool_name": "Bash", "cwd": str(self.tmp), "tool_input": {"command": command}})
+        env = {k: v for k, v in os.environ.items() if k != "AGENT_HARNESS_PROFILE"}
+        (hooks / "profile").write_text("axon-work-computer\n")
+        run = _run_hook_proc(hooks / "refuse_pattern_kill.py", input=payload, env=env)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("shartifacts-link", run.stderr)
+        (hooks / "profile").write_text("personal\n")
+        run = _run_hook_proc(hooks / "refuse_pattern_kill.py", input=payload, env=env)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

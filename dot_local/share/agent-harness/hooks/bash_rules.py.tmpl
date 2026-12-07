@@ -1,4 +1,4 @@
-"""Fifteen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
+"""Sixteen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
 
   sleep-poll  (both profiles)  a `while` or `until` loop whose body runs `sleep`: use `run-and-wake -- <cmd>`. Not refused: anything under
               `run-and-wake`, `for` loops, `while read` loops (they walk items), a lone sleep. Skipped for Claude's Monitor tool.
@@ -95,6 +95,13 @@
               docs/deploy.md), fetch, worktree add/remove/prune, every read-only git. The place is the command's directory
               (the session's, a `cd` or `pushd`, each `-C`) or a `--git-dir`, `--work-tree`, GIT_DIR, GIT_WORK_TREE; `~`, `$HOME` and `${HOME}`
               are the Context's HOME. The refusal names `git worktree add ~/tmp-home/<name> origin/main`.
+  shartifacts-link  (work only)  a command that would put the host shartifacts.internal.cartwmic.com, in any letter case, in a pull request or issue title, body or comment:
+              `gh pr create|edit|comment|review`, `gh issue create|edit|comment`, a `gh api` POST, PATCH or PUT on the pull request and issue endpoints (comments, reviews and
+              replies included), `pr-open` and `issue-open`. The whole command text (a heredoc included) and the contents of every file the command names (`--body-file`,
+              `-F body=@file`, `--input`) are scanned. Readers of a pull request cannot open an internal host: describe the result in words or paste the content. A comment or
+              review whose text the hook cannot read (`--body-file -`, a file that does not exist) is refused too, unless a `public-text-check --file comment=F` earlier in the
+              same and-list already covers the file. The rule is in both renders and returns at run time unless the profile is `axon-work-computer` (as the kube rule does).
+              Not refused: a body file that does not exist yet on a create or edit (the body rule's mktemp form), a `gh api graphql` mutation, text built at run time.
   credential  (both profiles)  a command that reads credential config raw, or hides its secrets with a line regex. Credential config is a path
               list (below), not content sniffing: RustDesk's config directory and RustDesk*.toml, rclone.conf, .env and .env.* (not
               .env.example), .netrc, .git-credentials, .pgpass, .npmrc, .pypirc, .aws/credentials, .docker/config.json, gh's hosts.yml,
@@ -582,6 +589,8 @@ FLAG_ROWS = {
     ("pr", "merge"): "admin,A:author-email=,auto,b:body=,F:body-file=,d:delete-branch,disable-auto,match-head-commit=,m:merge,r:rebase,s:squash,t:subject=,h:help,R:repo=",
     ("api", ""): "allow-escape-sequences,cache=,F:field=,H:header=,hostname=,i:include,input=,q:jq=,X:method=,paginate,p:preview=,f:raw-field=,silent,slurp,t:template=,verbose,h:help",
     ("pr-body-check", ""): "body-file=,claims-out=,commits-file=,diff-file=,files-file=,head=,pr=,repo=,base=,skip-intent-review,title=,owner-approved=",  # a node script: long flags only (node parseArgs)
+    ("pr-open", ""): "title=,body-file=,base=,repo=,head=,draft,edit=,h:help",  # dot_local/bin/executable_pr-open: long flags only (its own case statement)
+    ("issue-open", ""): "R:repo=,title=,body-file=,label=,assignee=,milestone=,project=,dry-run,h:help",  # dot_local/bin/executable_issue-open: the same
     ("git", ""): "C:=,c:=,git-dir=,work-tree=,namespace=,super-prefix=,config-env=,exec-path?,html-path,man-path,info-path,p:paginate,P:no-pager,no-replace-objects,bare,"
                  "literal-pathspecs,glob-pathspecs,noglob-pathspecs,icase-pathspecs,no-optional-locks,no-lazy-fetch,list-cmds=,v:version,h:help",
     ("git", "merge"): "n:,stat,summary,log?,squash,commit,e:edit,cleanup=,ff,ff-only,rerere-autoupdate,verify-signatures,s:strategy=,X:strategy-option=,m:message=,F:file=,"
@@ -1286,6 +1295,111 @@ def public_comment_rule(walk, ctx):
         message.log = {"reason": "the comment check is written before the comment but the comment does not run on its success" if body_file is not None and (PUBLIC_FILE + body_file + "\0" + (repo or "").lower()) in cmd.seen else "the comment check is missing, or is not in its real form", "command": "gh " + command}
         return message
     return None
+
+
+# --- shartifacts-link: the internal shartifacts host in pull request or issue text (work profile only) ---
+SHARTIFACTS_HOST = re.compile(r"(?<![\w-])shartifacts\.internal\.cartwmic\.com", re.I)
+SHARTIFACTS_API_ENDPOINT = re.compile(
+    r"(?:https://[^/]+/(?:api/v3/)?|/)?repos/[^/]+/[^/]+/(?P<kind>pulls|issues)(?:/\d+(?:/(?P<sub>comments(?:/\d+/replies)?|reviews))?/?)?")
+SHARTIFACTS_TEXT_VERBS = {("pr", "create"), ("pr", "edit"), ("pr", "comment"), ("pr", "review"),
+                          ("issue", "create"), ("issue", "edit"), ("issue", "comment")}
+SHARTIFACTS_LINK = (
+    "A link to shartifacts.internal.cartwmic.com in pull request or issue text is refused in agent sessions on the work profile (the `shartifacts-link` rule): "
+    "this command would put that internal host in a pull request or issue title, body or comment, and readers of the pull request cannot open an internal host; the link shows the host too. "
+    "Describe the result in words or paste the content instead of linking it."
+)
+SHARTIFACTS_LINK_UNREADABLE = (
+    "This command is refused in agent sessions on the work profile (the `shartifacts-link` rule): the hook cannot read the text it would post (%s), so it cannot check it for a link to "
+    "shartifacts.internal.cartwmic.com, which readers of the pull request cannot open. Write the text to a file the hook can read, or describe the result in words or paste the content."
+)
+SHARTIFACTS_STDIN = "standard input, `-`"
+SHARTIFACTS_MISSING = "no file named %s exists on this machine yet"
+
+
+def _shartifacts_api_write(gh):
+    """True for a `gh api` call that writes: POST, PATCH or PUT, or the implicit POST of a field or an input file."""
+    method = gh.argv.value("method")
+    if method is None:
+        method = "POST" if gh.argv.value("input") is not None or any(n in ("field", "raw-field") and v is not None for n, v, _ in gh.argv.flags) else "GET"
+    return method.upper() in ("POST", "PATCH", "PUT")
+
+
+def _shartifacts_covered(cmd):
+    """(the command's fixed name for the log, its GhCommand or None, whether it posts a comment or review) for a command the rule reads, else None."""
+    name = _base(cmd.words[0])
+    if name == "gh":
+        gh = gh_command(cmd.words[1:])
+        if gh is None:
+            return None
+        if gh.group == "api":
+            endpoint = gh.operands[0] if gh.operands else None
+            found = SHARTIFACTS_API_ENDPOINT.fullmatch(endpoint) if endpoint else None
+            if not found or not _shartifacts_api_write(gh):
+                return None
+            return "gh api", gh, found.group("sub") is not None
+        if (gh.group, gh.verb) in SHARTIFACTS_TEXT_VERBS:
+            return "gh %s %s" % (gh.group, gh.verb), gh, (gh.group, gh.verb) in COMMENT_VERBS
+        return None
+    if name in ("pr-open", "issue-open"):
+        return name, None, False
+    return None
+
+
+def _shartifacts_posted_files(cmd, gh):
+    """The files whose contents the command would post as pull request or issue text: the body file of a gh verb or of pr-open/issue-open, an api input file, and an api field read from a file. `-` (standard input) stays as it is."""
+    files = []
+    if gh is not None:
+        body_file = gh.argv.value("body-file")
+        if body_file is not None:
+            files.append(body_file)
+        if gh.group == "api":
+            input_file = gh.argv.value("input")
+            if input_file is not None:
+                files.append(input_file)
+            files += [v.partition("=")[2][1:] for n, v, _ in gh.argv.flags
+                      if n in ("field", "raw-field") and v is not None and v.partition("=")[2].startswith("@")]
+    else:
+        body_file = normalise([(_base(cmd.words[0]), "")], cmd.words[1:]).value("body-file")
+        if body_file is not None:
+            files.append(body_file)
+    return files
+
+
+def _shartifacts_refusal(message, name, reason):
+    """The refusal with the reason the guard log writes beside the rule name; the log never holds a body or a title."""
+    refusal = Matched(message, name)
+    refusal.log = {"reason": reason}
+    return refusal
+
+
+def shartifacts_link_rule(walk, ctx):
+    """Work profile only: no link to the internal shartifacts host in a pull request or issue title, body or comment, because its readers cannot open the host. The whole command text and the contents of every file the command names are scanned; a comment or review whose text cannot be read is refused too, unless a public-text-check of that file stands earlier in the same and-list."""
+    if ctx.profile != "axon-work-computer":
+        return None
+    for cmd in walk.cmds:
+        covered = _shartifacts_covered(cmd)
+        if covered is None:
+            continue
+        name, gh, comment = covered
+        if SHARTIFACTS_HOST.search(walk.text):
+            return _shartifacts_refusal(SHARTIFACTS_LINK, name, "the internal shartifacts host in pull request or issue text")
+        for path in _shartifacts_posted_files(cmd, gh):
+            if path == "-":
+                if comment:  # a create or edit from stdin is the body rule's refusal, not this one's
+                    return _shartifacts_refusal(SHARTIFACTS_LINK_UNREADABLE % SHARTIFACTS_STDIN, name, "the text to post cannot be read")
+                continue
+            text = read_file(os.path.join(cmd.cwd or "", os.path.expanduser(path)))
+            if text is not None:
+                if SHARTIFACTS_HOST.search(text):
+                    return _shartifacts_refusal(SHARTIFACTS_LINK, name, "the internal shartifacts host in pull request or issue text")
+                continue
+            if any(entry.startswith(PUBLIC_FILE + path + "\0") for entry in cmd.gated):
+                continue  # public-text-check read this file earlier in the same and-list
+            if comment:
+                return _shartifacts_refusal(SHARTIFACTS_LINK_UNREADABLE % (SHARTIFACTS_MISSING % path), name, "the text to post cannot be read")
+            continue  # a file that does not exist yet on a create or edit (the body rule's mktemp form): the limits say the hook cannot read it
+    return None
+# --- shartifacts-link: end ---
 
 
 def _docker_spelling(words):
@@ -2011,7 +2125,7 @@ def apply_rule(walk, ctx):
     return None
 
 
-RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, credential_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
+RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, shartifacts_link_rule, credential_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
 
 
 def refusal(text, ctx):
