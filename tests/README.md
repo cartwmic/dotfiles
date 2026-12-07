@@ -47,7 +47,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | --- | --- |
 | `tests/agent-browser/` | The `agent-browse-setup` script and the agent-chrome service. |
 | `tests/agent-check/` | Black-box and conformance tests for agent-check (M1/M2). |
-| `tests/agent-desktop/` | The Windows bridge `agent-desktop`. Needs PowerShell 7.7 or newer. |
+| `tests/agent-desktop/` | `agent-desktop` on every computer: the Linux command, the macOS script, install step and kitty relay, the Windows (G14) bridge and files, the shared bad-call contract, the doc and the live-run record check. Needs PowerShell 7.7 or newer. |
 | `tests/agent-docker/` | Black-box tests for the agent docker config (docs/agent-docker.md). |
 | `tests/agent-events/` | The always-on agent-events exporter's chezmoi setting. |
 | `tests/agent-host/` | The `agentHost.disableTimers` and `agentHost.removeCoordinatorHook` settings. |
@@ -57,8 +57,8 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/agent-kit-switch/` | The agent-kit wrappers, their lib and the settings file: managed on the personal profile only. |
 | `tests/agent-scratch/` | Black-box tests for agent scratch on the Workshop SSD (docs/agent-scratch.md). |
 | `tests/anthropic-stall-retry/` | Manual journey (`stall_retry.py`) for the anthropic-stall-retry Pi extension, against a scripted local backend. |
-| `tests/antigravity/` | The Antigravity Stop hook that runs `agent-check stop` (dot_gemini/config/modify_hooks.json.tmpl names it, antigravity_agent_check.py is the adapter). |
-| `tests/auditing-obligations/` | The auditing-obligations skill's input adapters. |
+| `tests/antigravity/` | Antigravity (agy) on the personal profile: the gate and pin, the T3 bridge, the launch shim and its T3 PATH order, the hooks.json guards (Shell guard, comment-sync adapter, `agent-check stop`), and MCP, skill and instruction parity. |
+| `tests/auditing-obligations/` | The auditing-obligations skill: its input adapters, the session-record cutter and readers, the register merge and shard scripts, and the coverage and verdict checks. |
 | `tests/auto-compact-steer/` | The auto-compact continuation rule. |
 | `tests/axon-playbook/` | Sync wiring for the private Axon agents playbook (work profile only). |
 | `tests/bash-default-timeout/` | Manual proof (`proof.py`) that the bash-default-timeout Pi extension stops a bash call that sets no timeout. |
@@ -66,7 +66,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/chromium-wrapper/` | The managed ~/.local/bin/chromium wrapper (Pi launch_browser finds it on PATH). |
 | `tests/ci-coverage/` | `scripts/check-ci-coverage.py`: a test file CI neither runs nor names in `scripts/ci-not-run.txt` fails. |
 | `tests/ci-install-tool/` | `scripts/ci-install-tool.sh`, the CI tool installer. |
-| `tests/ci-main-status/` | The hidden-red rule of ci-main-status, against a fake `gh` and real git. |
+| `tests/ci-main-status/` | `ci-main-status` and its merge gate, against a fake `gh` and real git: the hidden-red rule, soft main, the curated and unrelated-merge answers, the kgate receipts for agent-kit, the personal profile, repo-table call sites and the `FAIL <suite>` lines of `ci-linux`. |
 | `tests/ci-main-status-any-repo/` | ci-main-status's required-checks gate for any GitHub repo, against a fake `gh`. |
 | `tests/ci-main-status-gitea/` | ci-main-status for a Gitea repo, against a fake Gitea API and a real git repo. |
 | `tests/ci-main-status-threads/` | `ci-main-status --threads`, against a fake `gh` that answers the review-threads query from a fixture. |
@@ -81,13 +81,13 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/coordinator-helper-gate/` | Render dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl for both desktop profiles with the real chezmoi. |
 | `tests/coordinator-pull-main/` | The daily pull of the work coordinator checkout. |
 | `tests/coordinatord-keeper/` | `coordinatord-keeper`: parks and unparks the coordinatord container on the agent host pod. |
-| `tests/cursor/` | `apply_harness_config.sh cursor`: writes every canonical MCP server (except those in `cursor-exclude.txt`) into Cursor's MCP file in Cursor's own form, on both profiles. |
+| `tests/cursor/` | Cursor as a harness: `apply_harness_config.sh cursor` (MCP file, except `cursor-exclude.txt`, and skills, on both profiles), parity with the canonical files, the Shell guard, the comment-sync adapter hooks, the agent-check relay and `cursor-mcp-login`. |
 | `tests/decisions-scan/` | Black-box test for dot_local/bin/executable_decisions-scan with a scripted judge (DECISIONS_SCAN_JUDGE), so no model runs. |
-| `tests/deriving-readable-docs/` | The deriving-readable-docs skill's `assemble.py` and `slice.py`. |
+| `tests/deriving-readable-docs/` | The deriving-readable-docs skill's scripts (`assemble.py`, `slice.py`, `lint_main.py`, `check_citations.py`, `score.py`, `surfaces.py` and the rest), its SKILL.md and the logs they leave. |
 | `tests/design-principles/` | Nothing outside design-principles.md may hard-code how many principles there are. |
 | `tests/designing-the-smallest-version/` | design_matrix.py checks, classifies and renders an Axiomatic Design matrix, run through its real CLI. |
 | `tests/disposition-check/` | Black-box test for dot_local/share/agent-harness/bin/executable_disposition-check. |
-| `tests/distilling-requirements/` | The distilling-requirements skill's `check_truth.py`. |
+| `tests/distilling-requirements/` | The distilling-requirements skill's scripts (`check_truth.py`, `check_shape.py`, `surface_coverage.py`, `history_signals.py`), its output-shape rules, the owner rows and the run log. |
 | `tests/dotfiles-apply/` | `dotfiles-apply`: puts dotfiles on a machine only from a commit the CI gate has approved. |
 | `tests/dotfiles-update/` | `dotfiles-update`: updates a machine from the source with no TTY and a stated policy for local edits. |
 | `tests/git-credential/` | The `git-credential-gitea-op` credential helper for the Gitea server. |
@@ -108,7 +108,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/launchd-reload/` | The shared wait-then-bootstrap launchd helper. |
 | `tests/le-verify-clean/` | Black-box tests for dot_local/bin/executable_le-verify-clean. |
 | `tests/lead-turn-end/` | Where the lead's turn-end Stop hook is registered, and which sessions the script skips. |
-| `tests/leak-guard/` | The gh wrapper's budget guard (scripts/gh-wrapper-lib/gh_budget.py). |
+| `tests/leak-guard/` | `leak-guard` and the `gh` wrapper, as processes with a fake `claude` and a fake `gh`: the two layers and the Pi fallback, hidden terms, repo context, the installers, and the wrapper's budget, classification, policy, rewrites, log and PATH order. |
 | `tests/learnings-monitor/` | Proofs for the learnings-monitor Pi extension: core, profile render, UI and source preview. |
 | `tests/lint-timing-waits/` | `scripts/lint-timing-waits`: finds waits in test code that depend on the clock. |
 | `tests/live/` | Manual live proofs (shell scripts) that need a real cluster, a work Mac or a deployed harness; not a test suite. |
@@ -117,7 +117,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/main-batch-run/` | `main-batch-run`: starts a whole-suite CI run on main by hand and records its result. |
 | `tests/mcp-pins/` | MCP servers start from a pinned mise install, never through `npx` or `npm exec`. |
 | `tests/mcp-ticket-lookup/` | Black-box tests for dot_local/share/agent-harness/bin/executable_mcp-ticket-lookup. |
-| `tests/mise/` | The PATH an agent harness keeps from `zsh -ilc` names shims, not versioned install folders, and keeps the op shim and the gh wrapper first. |
+| `tests/mise/` | The mise bootstrap and install tasks: the PATH an agent harness keeps from `zsh -ilc`, the chezmoi pin, the mise floor, the GitHub token, the install tasks (Rust, kubectl, Chrome, Pi, RustDesk, Spotify, uv tools) and the retired research install. |
 | `tests/mistakes-report/` | The mistakes-report's chezmoi gate (data mistakesReport.enabled, default on only on personal Linux) and the script that retires its old timer. |
 | `tests/native-mcp/` | Manual proof (`proof.py`) of the native MCP migration through a real Pi, with scripted model and MCP traffic. |
 | `tests/no-ai-slop/` | Behavioural runner (`run.py`) for the no-ai-slop skill: runs each case through `pi -p` and checks the output with fixed patterns. |
@@ -134,15 +134,15 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/pi-settings-modify/` | dot_pi/private_agent/modify_private_settings.json.tmpl merges the Pi settings this repository wants into the live ~/.pi/agent/settings.json and keeps everything Pi writes. |
 | `tests/pi-settings-render/` | Render dot_pi/private_agent/private_models.json.tmpl with the real chezmoi and a stand-in op. |
 | `tests/plane-page/` | The `plane` MCP server reaches every personal harness and no work, termux or container one. |
-| `tests/plane-sync/` | plane_sync_gate reads schedule-approvals.yaml by the same rule as the steward reader (scheduleApproval in dot_t3/workflows/stewards.ts). |
+| `tests/plane-sync/` | `plane-sync`, against fake Plane, `gh` and TickTick: the engine and its runs, the TickTick adapter, personal-only isolation, read-only upstream, the log probe, the timer gate and the `schedule-approvals.yaml` reader. |
 | `tests/pnpm-store/` | pnpm's store directory on the Workshop volume. |
 | `tests/pr-body-check/` | The Plane key gate in `pr-body-check` (personal profile only) and the run without a coordinator checkout. |
 | `tests/pr-open/` | Black-box test for dot_local/bin/executable_pr-open. |
-| `tests/pr-record/` | The descriptions the three release-bump scripts write carry no agent bookkeeping, so they pass the coordinator's pr-body-check. |
+| `tests/pr-record/` | The release-bump descriptions carry no agent bookkeeping, `pr-record` fills the PR record, and the reviewer brief reaches both desktop profiles. |
 | `tests/pr-redact/` | Black-box test for dot_local/bin/executable_pr-redact. |
-| `tests/profiles/` | Every path that lands on one desktop profile only has a row in docs/profiles.md, and every row is still one-profile. |
+| `tests/profiles/` | Profile gating: every one-profile path has a row in docs/profiles.md and docs/gate-coverage.md, no Python bytecode is managed, the personal profile is decoupled from the coordinator, and the Cursor, formal-verification, shared-text and Windows rows hold. |
 | `tests/public-text-check/` | Black-box test for dot_local/bin/executable_public-text-check. |
-| `tests/qmd/` | The daily `qmd cleanup` inside qmd-refresh (docs/qmd.md "Daily cleanup"). |
+| `tests/qmd/` | QMD: install and collections, `qmd-export`, `qmd-refresh` and its daily cleanup, the approval and collection-count check, and the macOS schedule and Linux timer. |
 | `tests/recap-proof/` | Drive proof.py's public scenario against a scripted external chezmoi. |
 | `tests/refusal-log/` | Black-box test for dot_local/bin/executable_agent-refuse, the one way a dotfiles shell command refuses. |
 | `tests/release-pins/` | `scripts/check-release-pins.py` and `agent_kit_bump.py`, the release-pin check and the bump that satisfies it. |
@@ -151,16 +151,16 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/review-intent/` | Black-box test for dot_local/bin/executable_review-intent against a scripted ledger. |
 | `tests/reviewing-prs/` | The reviewing-prs skill. |
 | `tests/run-and-wake/` | Black-box tests for dot_local/bin/executable_run-and-wake. |
-| `tests/running-a-design-trial/` | The running-a-design-trial skill's `check_design.py`. |
-| `tests/rustdesk/` | Client-only RustDesk on the work Mac. |
+| `tests/running-a-design-trial/` | The running-a-design-trial skill's scripts: `check_design.py`, `log_trial.py`, `pick_skills.py` and `shoot.py`, and its SKILL.md. |
+| `tests/rustdesk/` | RustDesk: the client-only setup on the work Mac and `configure_rustdesk.sh` on Linux with a systemd service. |
 | `tests/schedules-check/` | The retired schedules-check timer. |
 | `tests/seat-context/` | `seat-context`: what Claude Code loads for a seat in a folder. |
 | `tests/seat-policy/` | Conformance suite for the seat policy file `seats.json`. |
 | `tests/seed-op-connect-token/` | Seeding the Connect token (dot_local/user_scripts/executable_seed_op_connect_token.sh). |
-| `tests/session-cost/` | The `sessionCost.enabled` gate. |
+| `tests/session-cost/` | `session-cost`: the `sessionCost.enabled` gate, the collector and command end to end, the worker and pool sizes, and `session-cost workstreams`. |
 | `tests/session-keepalive/` | Black-box tests for dot_local/bin/executable_session-keepalive. |
 | `tests/shartifact-vouch/` | The shartifacts vouch gate (lock 3). |
-| `tests/shx/` | How an agent reaches shartifacts, as chezmoi renders it for both desktop profiles. |
+| `tests/shx/` | How an agent reaches shartifacts: the MCP entry, picture command and skill as chezmoi renders them for both profiles, the thread header, `shx-note-image`, `shx-waiting` and the core dependency gate. |
 | `tests/skill-scripts/` | Tests across every canonical skill's scripts/ folder (dot_local/share/agent-harness/canonical/skills/*/scripts). |
 | `tests/spotlight-workshop/` | The Spotlight-off step for the Workshop volume, against a fake `mdutil`. |
 | `tests/ssh-probe/` | The phone `Match ... exec` reachability probe in the SSH config. |
@@ -172,8 +172,8 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/support/` | Shared test helpers (`source_tree.py`, `gitcopy.py`, ...) and their own tests. |
 | `tests/sync-harness-skills/` | apply_harness_config.sh links canonical skills first, and a canonical skill wins a name collision with an external one. |
 | `tests/system-one/` | Source-only proofs for the System One extension and its profile gate. |
-| `tests/t3-hook/` | `dot_cursor/modify_hooks.json.tmpl`: installs the coordinator's Cursor T3 hooks on both desktop profiles and keeps unrelated hooks. |
-| `tests/t3-hub/` | What the installed Claude Code lists to the model under each seat file. |
+| `tests/t3-hook/` | The coordinator's T3 hook on both desktop profiles: the Claude Code settings entries (`dot_claude/modify_settings.json.tmpl`) and the Cursor hooks (`dot_cursor/modify_hooks.json.tmpl`). |
+| `tests/t3-hub/` | T3 and Claude Code seats: the hub provider instances, token-saving settings, what the installed Claude Code lists to the model under each seat file, the seat env, the cache and Fizzy Grove binary checks and the homelab chat seat's standing check. |
 | `tests/t3-link-renew/` | `t3-link-renew`: renews the T3 environment links before they expire. |
 | `tests/t3-pin/` | `install_t3.sh` in pinned mode (container mode). |
 | `tests/t3-pin-check/` | `t3_pin_check.py`. |
@@ -185,7 +185,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/triaging-automated-review/` | The triaging-automated-review skill. |
 | `tests/untested-hunks-check/` | `scripts/check-untested-hunks.py`: the check for a fix whose changed lines no test depends on. |
 | `tests/video-rename/` | Black-box tests for `video-rename --search` (dot_local/bin/executable_video-rename). |
-| `tests/vouch/` | The audit process locks are written into the personal seat playbooks and stay personal-only. |
+| `tests/vouch/` | The `vouch` command and `vouch-bench`, and the audit locks in the personal seat playbooks (personal-only). |
 | `tests/warm-chromium/` | scripts/warm-chromium.sh reads Chromium's binary and the data files beside it, and nothing when there is no Chromium. |
 | `tests/web-search/` | Manual proof (`proof.py`) that the personal and work web-search settings work through a real Pi, offline. |
 | `tests/work-mac-instances/` | `docs/work-mac/work-mac-instances.sh`. CI runs this suite in the macOS job only. |
