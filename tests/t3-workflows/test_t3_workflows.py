@@ -4418,6 +4418,7 @@ const cases = {
     } finally {
       fs.appendFileSync = real;
     }
+    if (writes.length < 8) fail(`expected at least 8 log row writes, saw ${writes.length}: ${JSON.stringify(writes.map((w) => w.outcome))}`);
     const outside = writes.filter((w) => !w.inStep);
     same(outside, [], 'a row written outside a journaled step');
     same(writes.filter((w) => w.outcome === 'thread-saved').map((w) => w.step), ['save-steward-thread', 'save-steward-thread'], 'thread-saved is written inside save-steward-thread, once per new thread');
