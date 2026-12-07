@@ -103,8 +103,18 @@ fs.writeFileSync(path.join(root, 't3-bin', 't3'), `#!${process.execPath}
 const fs = require('fs'); let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => { fs.appendFileSync(${JSON.stringify(t3SendLog)}, JSON.stringify({ args: process.argv.slice(2), stdin: inp }) + '\\n'); process.exit(${sc.sendFails ? 1 : 0}); });
 `, { mode: 0o755 });
+// sc.liveNotice (only the opt-in live test sets it): the recorder also forwards the message to the REAL t3 with the real environment, and the notice goes to the real Coordinator thread id.
+if (sc.liveNotice) {
+  fs.writeFileSync(path.join(root, 't3-bin', 't3'), `#!${process.execPath}
+const fs = require('fs'); let inp = '';
+process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
+  const r = require('node:child_process').spawnSync(${JSON.stringify(sc.liveNotice.t3)}, process.argv.slice(2), { input: inp, encoding: 'utf8', env: ${JSON.stringify(sc.liveNotice.env)} });
+  fs.appendFileSync(${JSON.stringify(t3SendLog)}, JSON.stringify({ args: process.argv.slice(2), stdin: inp, realExit: r.status, realStdout: r.stdout, realStderr: r.stderr }) + '\\n'); process.exit(r.status === null ? 1 : r.status);
+});
+`, { mode: 0o755 });
+}
 process.env.ASK_OWNER_T3_BIN = path.join(root, 't3-bin', 't3');
-if (sc.noThread) delete process.env.AGENT_COORDINATOR_THREAD_ID; else process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+if (sc.noThread) delete process.env.AGENT_COORDINATOR_THREAD_ID; else process.env.AGENT_COORDINATOR_THREAD_ID = sc.liveNotice ? sc.liveNotice.threadId : 'coord-thread';
 
 const mkYieldable = (thunk) => ({ _kind: 'yieldable', [Symbol.iterator]: function* () { return yield thunk; } });
 const allCalls = []; const agentCalls = []; const stepNames = []; const diffs = {};
@@ -1180,6 +1190,21 @@ class VouchConverges(unittest.TestCase):
         self.assertEqual(four["result"]["outcome"], "max-rounds")  # it ran again, from zero
         self.assertEqual([r["t"] for r in four["lineage"] if r["t"] == "reset"], ["reset"])
         self.assertEqual(len(four["folders"]), 3)
+
+    @unittest.skipUnless(os.environ.get("VOUCH_LIVE_NOTICE"), "opt-in: sends ONE real notice to the real Coordinator thread (VOUCH_LIVE_NOTICE=1)")
+    def test_live_a_non_converging_stop_sends_a_real_notice_to_the_coordinator_thread(self):
+        """Proof b's last link, run by hand before merge: the same two-launch scenario, but `t3 thread send` goes to the real t3 and the real Coordinator thread id."""
+        thread = Path(os.path.expanduser("~/.local/state/agent-ops/coordinator-thread-id")).read_text().strip()
+        live = {"t3": os.path.expanduser("~/.local/bin/t3"), "threadId": thread, "env": dict(os.environ)}
+        root = self.shared_root()
+        self.launch(root, "vb-live1", liveNotice=live)
+        two = self.launch(root, "vb-live2", liveNotice=live)
+        self.assertEqual(two["result"]["outcome"], "non-converging")
+        sent = [x for x in two["sends"] if "non-converging" in x["stdin"]]
+        self.assertTrue(sent, two["sends"])
+        self.assertEqual(sent[0]["args"][:3], ["thread", "send", thread])
+        self.assertEqual(sent[0]["realExit"], 0, sent[0])
+        print("LIVE NOTICE SENT:", json.dumps(sent[0]))
 
     def test_a_pass_ends_the_lineage_and_a_round_with_no_verdict_adds_none(self):
         root = self.shared_root()
