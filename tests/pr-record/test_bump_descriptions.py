@@ -33,7 +33,7 @@ def load(name, file):
     return module
 
 
-_spec = importlib.util.spec_from_file_location("bump_pr_body", ROOT / "scripts/bump_pr_body.py")
+_spec = importlib.util.spec_from_file_location("bump_pr_body", ROOT / "tests/support/bump_pr_body.py")
 _check = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_check)
 BODY_PROBLEMS = _check.problems

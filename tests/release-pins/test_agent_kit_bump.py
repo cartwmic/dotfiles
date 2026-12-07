@@ -33,7 +33,7 @@ LAST_PRINCIPLE = (int(PRINCIPLE_HEADINGS[-1][0]), PRINCIPLE_HEADINGS[-1][1])
 
 
 def _load_body_check():
-    spec = importlib.util.spec_from_file_location("bump_pr_body", ROOT / "scripts/bump_pr_body.py")
+    spec = importlib.util.spec_from_file_location("bump_pr_body", ROOT / "tests/support/bump_pr_body.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
