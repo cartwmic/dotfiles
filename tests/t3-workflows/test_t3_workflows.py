@@ -133,6 +133,77 @@ fs.writeFileSync(t3EnvListFile, '[]');
 process.env.WATCHDOG_T3_ENV_LIST_FILE = t3EnvListFile;
 process.env.PLANE_SYNC_LOG = path.join(tmpState, 'agent-ops', 'plane-sync.jsonl');
 
+// The watchdog's thread and steward checks read T3's own sqlite database (through the real sqlite3 program), and the Kubernetes stewards (through kubectl and op).
+// Every scenario gets a healthy scratch database and healthy stand-ins for kubectl and op; the scenarios of section 12 change them. No run touches ~/.t3, 1Password or a cluster.
+const T3_SCHEMA = `
+CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, updated_at TEXT NOT NULL, archived_at TEXT, deleted_at TEXT);
+CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, completed_at TEXT);
+CREATE TABLE orchestration_v2_projection_runtime_requests (runtime_request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL);
+CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, child_thread_id TEXT, origin TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL);
+`;
+const sqlq = (v) => (v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`);
+const minsAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
+// rows: threads {id, title, ago, archived, deleted}, runs {id, thread, status, done}, requests {thread, status}, subagents {id, thread, child, origin, status, ago}
+function makeT3Db(file, rows = {}) {
+  fs.rmSync(file, { force: true });
+  const sql = [T3_SCHEMA];
+  for (const t of rows.threads || []) sql.push(`INSERT INTO orchestration_v2_projection_threads VALUES (${sqlq(t.id)}, ${sqlq(t.title || t.id)}, ${sqlq(minsAgo(t.ago ?? 1))}, ${sqlq(t.archived ? minsAgo(5) : null)}, ${sqlq(t.deleted ? minsAgo(5) : null)});`);
+  for (const r of rows.runs || []) sql.push(`INSERT INTO orchestration_v2_projection_runs VALUES (${sqlq(r.id)}, ${sqlq(r.thread)}, ${sqlq(r.status || 'running')}, ${sqlq(r.done ? minsAgo(1) : null)});`);
+  for (const [i, q] of (rows.requests || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('rq${i}', ${sqlq(q.thread)}, ${sqlq(q.status)});`);
+  for (const a of rows.subagents || []) sql.push(`INSERT INTO orchestration_v2_projection_subagents VALUES (${sqlq(a.id)}, ${sqlq(a.thread)}, ${sqlq(a.child ?? null)}, ${sqlq(a.origin || 'app_owned')}, ${sqlq(a.status)}, ${sqlq(minsAgo(a.ago ?? 1))});`);
+  execFileSync('sqlite3', [file], { input: sql.join('\n') });
+}
+// What a healthy host holds: a workflow thread open for days (never judged), a chat thread updated a minute ago, and an old idle subagent.
+const healthyDbRows = () => ({
+  threads: [{ id: 'workflow:old', ago: 3 * 24 * 60 }, { id: 'chat-live', ago: 1 }, { id: 'chat-done', ago: 600 }],
+  runs: [{ id: 'r-wf', thread: 'workflow:old' }, { id: 'r-live', thread: 'chat-live' }, { id: 'r-done', thread: 'chat-done', status: 'completed', done: true }],
+  subagents: [{ id: 'sa-idle', thread: 'chat-done', child: 'chat-done-child', origin: 'provider_native', status: 'idle', ago: 5000 }],
+});
+const t3DbFile = path.join(tmpRoot, 'statev2.sqlite');
+// A host without the sqlite3 program fails the watchdog scenarios that read the database (the thread check then reports `unavailable`), not every scenario of this file.
+try { makeT3Db(t3DbFile, healthyDbRows()); } catch (e) { console.error(`no scratch T3 database: ${e.message}`); }
+process.env.WATCHDOG_T3_DB = t3DbFile;
+
+const K8S_STEWARDS_UNDER_TEST = [['media-steward', 'StatefulSet', 'media-steward-bridge'], ['homelab-steward', 'Deployment', 'homelab-steward'], ['budget-steward', 'Deployment', 'budget-steward'], ['spotify-steward', 'Deployment', 'agent-pod']];
+const k8sDir = path.join(tmpRoot, 'k8s');
+fs.mkdirSync(k8sDir, { recursive: true });
+const k8sCalls = path.join(tmpRoot, 'kubectl-calls.log');
+const opCalls = path.join(tmpRoot, 'op-calls.log');
+const opMode = path.join(tmpRoot, 'op-mode');
+const KUBECONFIG_SENTINEL = 'KUBECONFIG-SECRET-SENTINEL-9f3a';
+// `kubectl --kubeconfig F -n NS get KIND,pods -o json`: answers from k8s/NS.json, fails when k8s/NS.fail exists, and records the namespace, the kubeconfig's file mode and whether it holds the secret.
+function k8sDoc(kind, name, o = {}) {
+  const { desired = 1, ready = 1, ageMin = 600, podReady = true, phase = 'Running', restarts = 0, lastTerminatedMinAgo = null, waiting = null, noWorkload = false, jobPod = false } = o;
+  const items = [];
+  if (!noWorkload) items.push({ kind, metadata: { name }, spec: { replicas: desired, selector: { matchLabels: { app: name } } }, status: { readyReplicas: ready } });
+  items.push({
+    kind: 'Pod', metadata: { name: `${name}-0`, labels: { app: name }, creationTimestamp: minsAgo(ageMin) },
+    status: { phase, conditions: [{ type: 'Ready', status: podReady ? 'True' : 'False' }], containerStatuses: [{ name: 'main', ready: podReady, restartCount: restarts, state: waiting ? { waiting: { reason: waiting } } : { running: {} }, lastState: lastTerminatedMinAgo === null ? {} : { terminated: { finishedAt: minsAgo(lastTerminatedMinAgo) } } }] },
+  });
+  if (jobPod) items.push({ kind: 'Pod', metadata: { name: `${name}-backup-1`, labels: { 'job-name': 'backup' }, creationTimestamp: minsAgo(900) }, status: { phase: 'Succeeded', conditions: [{ type: 'Ready', status: 'False' }], containerStatuses: [{ name: 'b', ready: false, restartCount: 0 }] } });
+  return { items };
+}
+const setK8s = (i, o = {}) => { const [ns, kind, name] = K8S_STEWARDS_UNDER_TEST[i]; fs.rmSync(path.join(k8sDir, `${ns}.fail`), { force: true }); fs.writeFileSync(path.join(k8sDir, `${ns}.json`), JSON.stringify(k8sDoc(kind, name, { jobPod: ns === 'budget-steward', ...o }))); };
+const healthyK8s = () => { K8S_STEWARDS_UNDER_TEST.forEach((_, i) => setK8s(i)); fs.writeFileSync(opMode, 'ok'); };
+const failK8s = (i) => fs.writeFileSync(path.join(k8sDir, `${K8S_STEWARDS_UNDER_TEST[i][0]}.fail`), '1');
+healthyK8s();
+process.env.WATCHDOG_KUBECTL_BIN = fakeBin('kubectl', [
+  `ns=""; kc=""`,
+  `while [ $# -gt 0 ]; do case "$1" in -n) ns="$2"; shift;; --kubeconfig) kc="$2"; shift;; esac; shift; done`,
+  `mode=$(stat -c %a "$kc" 2>/dev/null || stat -f %Lp "$kc")`,
+  `echo "$ns $mode $kc $(grep -c '${KUBECONFIG_SENTINEL}' "$kc")" >> '${k8sCalls}'`,
+  `[ -e '${k8sDir}'/$ns.fail ] && { echo "connection refused" >&2; exit 1; }`,
+  `cat '${k8sDir}'/$ns.json`,
+].join('\n'));
+process.env.WATCHDOG_OP_BIN = fakeBin('op', [
+  `echo "$@" >> '${opCalls}'`,
+  `case "$(cat '${opMode}')" in`,
+  `  ok) echo '${KUBECONFIG_SENTINEL}';;`,
+  `  fail) echo '${KUBECONFIG_SENTINEL} could not sign in' >&2; exit 1;;`,
+  `  shim) echo "op is not installed" >&2; exit 127;;`,
+  `esac`,
+].join('\n'));
+
 // The stewards' model-free prechecks. Nothing here reaches the real steward-checks folder, the limits hub or the mistakes report: STEWARD_CHECKS_DIR holds a stand-in script
 // (run by the real node with --experimental-strip-types, as in production) that log their arguments and stdin and print what the mode file says; `exit:N` makes one fail.
 const checksDir = path.join(tmpRoot, 'steward-checks');
@@ -3650,6 +3721,282 @@ const infoStop = async (what, rows, prep = () => {}) => {
   const sent = sends().slice(before).filter((x) => x.stdin.includes('"watchdog-alert"'));
   same(sent.length, 1, 'the alert was told to the Coordinator thread once');
   if (!sent[0].stdin.includes('TRIAGE-SUMMARY-SENTINEL')) fail(`the notice lacks the card's title: ${sent[0].stdin}`);
+}
+
+// 12. T3's own state and the Kubernetes stewards. Every row below is a scan of the real watchdog against a scratch sqlite database (read by the real sqlite3 program) and a stand-in kubectl and op.
+process.env.STEWARD_HOSTNAME = 'agent-host';
+fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
+const envFile = path.join(tmpCfg, 'agent-harness', 'watchdog.env');
+const fresh12 = () => {
+  reset();
+  fs.rmSync(envFile, { force: true });
+  for (const k of ['STEWARD_WATCHDOG_THREADS', 'STEWARD_WATCHDOG_K8S', 'WATCHDOG_STALL_MINUTES']) delete process.env[k];
+  process.env.WATCHDOG_T3_DB = t3DbFile;
+  process.env.WATCHDOG_SQLITE_BIN = 'sqlite3';
+  makeT3Db(t3DbFile, healthyDbRows());
+  healthyK8s();
+  fs.rmSync(k8sCalls, { force: true });
+  fs.rmSync(opCalls, { force: true });
+};
+const alertedNow = () => JSON.parse(fs.readFileSync(alertedFile, 'utf8'));
+const newestScan = () => scans().pop();
+// Like neverHealthy, but a scenario here scans many times, so an earlier healthy row is not this scan's.
+const alerted12 = (what, r) => {
+  if (!String(r.result.outcome).startsWith('alerted:') || r.result.candidateCount <= 0) fail(`${what}: expected an alert, got ${JSON.stringify(r.result)}`);
+  if (r.calls.length !== 0) fail(`${what}: the watchdog started an agent: ${JSON.stringify(r.calls.map((c) => c.name))}`);
+};
+const oneAlert = (what, r, expectDetail) => {
+  alerted12(what, r);
+  same(r.result.candidateCount, 1, `${what}: one fault is one alert`);
+  if (expectDetail && !newestScan().detail.includes(expectDetail)) fail(`${what}: the scan detail lacks ${JSON.stringify(expectDetail)}: ${newestScan().detail}`);
+};
+const stillQuiet = async (what) => { const r = await runAsync(WD, {}); same([r.result.outcome, r.result.triage, r.result.candidateCount], ['healthy', 'skipped', 0], what); };
+
+// 12a. A healthy host: no model call, no question, and the scan row names both checks and all four stewards.
+fresh12();
+{
+  const r = await runAsync(WD, {});
+  same([r.result.outcome, r.result.triage, r.result.candidateCount], ['healthy', 'skipped', 0], 'a healthy tick with both new checks on');
+  same(calls(triageCalls), [], 'a healthy tick makes no model call');
+  same(asks.map((a) => a.name), [], 'a healthy tick asks nothing');
+  const row = newestScan();
+  if (!/^ok: 1 active non-workflow runs, oldest silent \d+ min; 0 stalled, 0 orphaned \(limit 30 min\)$/.test(row.threads)) fail(`threads info: ${row.threads}`);
+  for (const [name] of K8S_STEWARDS_UNDER_TEST) if (!row.stewards.includes(`${name}=1/1 ok`)) fail(`stewards info lacks ${name}: ${row.stewards}`);
+  same([row.stalledThreads, row.orphanSubagents, row.stewardFaults, row.outcome], [0, 0, 0, 'quiet'], 'healthy scan counts');
+  const kube = calls(k8sCalls);
+  same(kube.map((l) => l.split(' ')[0]).sort(), ['budget-steward', 'homelab-steward', 'media-steward', 'spotify-steward'], 'kubectl was asked about the four namespaces');
+  for (const l of kube) { const [, mode, file, secret] = l.split(' '); same([mode, secret], ['600', '1'], `the kubeconfig is 0600 and holds the secret while kubectl reads it (${l})`); if (fs.existsSync(file) || fs.existsSync(path.dirname(file))) fail(`the kubeconfig was left behind: ${file}`); }
+  same(calls(opCalls), ['read op://developer/homelab-bot/kubeconfig', 'read op://developer/homelab-bot/kubeconfig'].slice(0, 1), 'op was asked for the view-only kubeconfig once');
+  for (const f of [wfLog, alertedFile]) if (fs.existsSync(f) && fs.readFileSync(f, 'utf8').includes(KUBECONFIG_SENTINEL)) fail(`the kubeconfig reached ${f}`);
+}
+
+// 12b. A stalled thread: alerted once, remembered, cleared when its run ends, alerted again on the next stall. The triage input carries the count and not the readiness lines.
+fresh12();
+{
+  const rows = healthyDbRows();
+  rows.threads.push({ id: 'chat-stuck', title: 'Stuck thread', ago: 45 });
+  rows.runs.push({ id: 'r-stuck', thread: 'chat-stuck', status: 'waiting' });
+  makeT3Db(t3DbFile, rows);
+  oneAlert('a stalled thread', await runAsync(WD, {}), 'stalled thread chat-stuck "Stuck thread": run waiting with no update for 4');
+  const sent = JSON.parse(fs.readFileSync(triageInput, 'utf8'));
+  same([sent.stalledThreads, sent.orphanSubagents, sent.stewardFaults], [1, 0, 0], 'the thread count reaches triage');
+  if ('threadsInfo' in sent || 'stewardsInfo' in sent || JSON.stringify(sent).includes('homelab-steward=')) fail(`triage got the readiness bulk: ${JSON.stringify(sent)}`);
+  same(Object.keys(alertedNow().threads), ['chat-stuck|r-stuck'], 'the stalled thread is remembered');
+  await stillQuiet('the same stalled thread does not alert twice');
+  same(newestScan().stalledThreads, 0, 'the repeat scan counts no new fault');
+  if (!/1 stalled, 0 orphaned/.test(newestScan().threads)) fail(`the repeat scan still reports the stall: ${newestScan().threads}`);
+  rows.runs.find((r) => r.id === 'r-stuck').done = true;
+  makeT3Db(t3DbFile, rows);
+  await stillQuiet('a stalled thread whose run ended');
+  same(alertedNow().threads, {}, 'the cleared stall is forgotten');
+  rows.runs.push({ id: 'r-stuck-2', thread: 'chat-stuck' });
+  makeT3Db(t3DbFile, rows);
+  oneAlert('the thread stalls again', await runAsync(WD, {}));
+}
+// what explains a wait is not a stall; what does not is
+{
+  const stuck = (extra = {}) => { const rows = healthyDbRows(); rows.threads.push({ id: 'chat-stuck', ago: 45 }); rows.runs.push({ id: 'r-stuck', thread: 'chat-stuck' }); for (const [k, v] of Object.entries(extra)) rows[k] = [...(rows[k] || []), ...v]; return rows; };
+  const verdict = async (what, rows, flagged) => {
+    fresh12();
+    makeT3Db(t3DbFile, rows);
+    if (flagged) oneAlert(what, await runAsync(WD, {})); else await stillQuiet(what);
+  };
+  await verdict('a quiet thread inside the limit', (() => { const r = stuck(); r.threads.find((t) => t.id === 'chat-stuck').ago = 10; return r; })(), false);
+  await verdict('a thread with an open ask', stuck({ requests: [{ thread: 'chat-stuck', status: 'pending' }] }), false);
+  await verdict('a thread whose ask was answered', stuck({ requests: [{ thread: 'chat-stuck', status: 'resolved' }] }), true);
+  await verdict('a thread waiting on a live child', stuck({ threads: [{ id: 'child-live', ago: 1 }], runs: [{ id: 'r-child', thread: 'child-live' }], subagents: [{ id: 'sa-1', thread: 'chat-stuck', child: 'child-live', status: 'running', ago: 40 }] }), false);
+  await verdict('a thread whose running child run is over', stuck({ threads: [{ id: 'child-dead', ago: 60 }], runs: [{ id: 'r-child', thread: 'child-dead', status: 'completed', done: true }], subagents: [{ id: 'sa-1', thread: 'chat-stuck', child: 'child-dead', status: 'running', ago: 40 }] }), true);
+  await verdict('a running subagent with no child thread, touched a minute ago', stuck({ subagents: [{ id: 'sa-1', thread: 'chat-stuck', child: null, status: 'running', ago: 1 }] }), false);
+  await verdict('a running subagent with no child thread, silent for 40 minutes', stuck({ subagents: [{ id: 'sa-1', thread: 'chat-stuck', child: null, status: 'running', ago: 40 }] }), true);
+  await verdict('an archived thread', (() => { const r = stuck(); r.threads.find((t) => t.id === 'chat-stuck').archived = true; return r; })(), false);
+  await verdict('a deleted thread', (() => { const r = stuck(); r.threads.find((t) => t.id === 'chat-stuck').deleted = true; return r; })(), false);
+  await verdict('a workflow thread silent for days is never judged', (() => { const r = healthyDbRows(); r.threads.find((t) => t.id === 'workflow:old').ago = 5 * 24 * 60; return r; })(), false);
+  await verdict('a thread whose run is queued', (() => { const r = stuck(); r.runs.find((x) => x.id === 'r-stuck').status = 'queued'; return r; })(), true);
+  await verdict('a thread whose run is final', (() => { const r = stuck(); r.runs.find((x) => x.id === 'r-stuck').status = 'failed'; r.runs.find((x) => x.id === 'r-stuck').done = true; return r; })(), false);
+  // the limit is changed by the env, or by the file, and a thread 10 minutes quiet then counts
+  fresh12();
+  const tenMinutes = stuck(); tenMinutes.threads.find((t) => t.id === 'chat-stuck').ago = 10; makeT3Db(t3DbFile, tenMinutes);
+  process.env.WATCHDOG_STALL_MINUTES = '5';
+  oneAlert('the limit lowered by the env', await runAsync(WD, {}));
+  fresh12(); makeT3Db(t3DbFile, tenMinutes);
+  fs.writeFileSync(envFile, '# the limit\nWATCHDOG_STALL_MINUTES=5\n');
+  oneAlert('the limit lowered by watchdog.env', await runAsync(WD, {}));
+  if (!/limit 5 min/.test(newestScan().threads)) fail(`the row does not show the limit: ${newestScan().threads}`);
+}
+
+// 12c. An orphaned subagent: still "running", quiet, and its parent has no open run. Idle debris and a parent that is still running are not.
+fresh12();
+{
+  const rows = healthyDbRows();
+  rows.threads.push({ id: 'chat-parent', ago: 90 });
+  rows.runs.push({ id: 'r-parent', thread: 'chat-parent', status: 'completed', done: true });
+  rows.subagents.push({ id: 'sa-orphan', thread: 'chat-parent', child: 'gone', origin: 'provider_native', status: 'running', ago: 45 });
+  rows.subagents.push({ id: 'sa-recent', thread: 'chat-parent', child: 'gone2', status: 'running', ago: 5 });
+  rows.subagents.push({ id: 'sa-live-parent', thread: 'chat-live', child: 'x', status: 'running', ago: 45 });
+  makeT3Db(t3DbFile, rows);
+  oneAlert('an orphaned subagent', await runAsync(WD, {}), 'orphaned subagent sa-orphan (provider_native) still running 4');
+  same([newestScan().orphanSubagents, newestScan().stalledThreads], [1, 0], 'only the orphan counts (the idle one, the recent one and the one with a running parent do not)');
+  same(Object.keys(alertedNow().orphans), ['sa-orphan'], 'the orphan is remembered');
+  await stillQuiet('the same orphan does not alert twice');
+  rows.subagents.find((a) => a.id === 'sa-orphan').status = 'completed';
+  makeT3Db(t3DbFile, rows);
+  await stillQuiet('an orphan that finished');
+  same(alertedNow().orphans, {}, 'the cleared orphan is forgotten');
+}
+
+// 12d. State that cannot be read is one alert, not a quiet skip, and it clears after a good read.
+fresh12();
+{
+  process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'no-such.sqlite');
+  oneAlert('a missing database', await runAsync(WD, {}), 'T3 thread check cannot read its state: no database at');
+  same(Object.keys(alertedNow().threads), ['unavailable'], 'the unreadable state is remembered');
+  await stillQuiet('the same missing database does not alert twice');
+  if (!newestScan().threads.startsWith('unavailable')) fail(`the repeat scan hides it: ${newestScan().threads}`);
+  process.env.WATCHDOG_T3_DB = t3DbFile;
+  await stillQuiet('the database came back');
+  same(alertedNow().threads, {}, 'a good read re-arms the unavailable alert');
+  process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'no-such.sqlite');
+  oneAlert('the database goes away again', await runAsync(WD, {}));
+  process.env.WATCHDOG_T3_DB = t3DbFile;
+  process.env.WATCHDOG_SQLITE_BIN = '/nonexistent/sqlite3';
+  fs.rmSync(alertedFile, { force: true });
+  oneAlert('a missing sqlite3', await runAsync(WD, {}), 'no sqlite3');
+  process.env.WATCHDOG_SQLITE_BIN = 'sqlite3';
+  fs.writeFileSync(t3DbFile, 'this is not a database');
+  fs.rmSync(alertedFile, { force: true });
+  oneAlert('a database sqlite3 cannot read', await runAsync(WD, {}), 'sqlite3 exited');
+}
+
+// 12e. The way back: STEWARD_WATCHDOG_THREADS=0 and STEWARD_WATCHDOG_K8S=0, from the process env or from watchdog.env, read at every scan.
+fresh12();
+{
+  const rows = healthyDbRows();
+  rows.threads.push({ id: 'chat-stuck', ago: 45 }); rows.runs.push({ id: 'r-stuck', thread: 'chat-stuck' });
+  makeT3Db(t3DbFile, rows);
+  setK8s(1, { ready: 0, desired: 1 });
+  process.env.STEWARD_WATCHDOG_THREADS = '0';
+  process.env.STEWARD_WATCHDOG_K8S = '0';
+  await stillQuiet('both checks off by the env');
+  same([newestScan().threads, newestScan().stewards], ['off', 'off'], 'the row says both are off');
+  same(calls(opCalls), [], 'a check that is off does not call op');
+  delete process.env.STEWARD_WATCHDOG_THREADS; delete process.env.STEWARD_WATCHDOG_K8S;
+  fs.writeFileSync(envFile, 'STEWARD_WATCHDOG_THREADS=0\nexport STEWARD_WATCHDOG_K8S="0"  # off for now\n');
+  await stillQuiet('both checks off by the file');
+  same([newestScan().threads, newestScan().stewards], ['off', 'off'], 'the row says the file switched both off');
+  fs.writeFileSync(envFile, 'STEWARD_WATCHDOG_THREADS=0\n');
+  const onlyK8s = await runAsync(WD, {});
+  oneAlert('only the thread check off by the file: the steward check runs', onlyK8s, 'homelab-steward');
+  same(newestScan().threads, 'off', 'the thread check stays off');
+  fs.writeFileSync(envFile, 'STEWARD_WATCHDOG_K8S=1\nSTEWARD_WATCHDOG_THREADS=yes\n');
+  oneAlert('a value other than 0 leaves the checks on', await runAsync(WD, {}), 'stalled thread chat-stuck');
+  fs.rmSync(envFile, { force: true });
+  // either source at 0 is enough: the env says 0 while the file says 1
+  fs.writeFileSync(envFile, 'STEWARD_WATCHDOG_THREADS=1\n');
+  process.env.STEWARD_WATCHDOG_THREADS = '0';
+  await stillQuiet('the env at 0 wins over a file at 1');
+  same(newestScan().threads, 'off', 'the env at 0 switched the thread check off');
+}
+
+// 12f. The four stewards: each fault is one alert, remembered, and cleared (so it can alert again) when it goes.
+const k8sFault = async (what, i, opts, expectDetail, n = 1) => {
+  fresh12();
+  setK8s(i, opts);
+  alerted12(what, await runAsync(WD, {}));
+  if (!newestScan().detail.includes(expectDetail)) fail(`${what}: the scan detail lacks ${JSON.stringify(expectDetail)}: ${newestScan().detail}`);
+  same(newestScan().stewardFaults, n, `${what}: steward faults`);
+  const keys = Object.keys(alertedNow().stewards);
+  same(keys.length, n, `${what}: keys remembered ${JSON.stringify(keys)}`);
+  await stillQuiet(`${what}: the same fault does not alert twice`);
+};
+{
+  await k8sFault('media-steward with no ready replica', 0, { ready: 0 }, 'media-steward: 0 of 1 replicas ready');
+  await k8sFault('homelab-steward below its replicas', 1, { desired: 2, ready: 1 }, 'homelab-steward: 1 of 2 replicas ready');
+  await k8sFault('budget-steward with a pod that is not ready', 2, { podReady: false, ready: 1 }, 'budget-steward: budget-steward-0 is Running, not Ready');
+  await k8sFault('spotify-steward with a pending pod', 3, { phase: 'Pending', podReady: false, ready: 0 }, 'spotify-steward: agent-pod-0 is Pending', 2);
+  await k8sFault('a restart storm', 1, { restarts: 4, lastTerminatedMinAgo: 6 }, 'homelab-steward: restart storm');
+  await k8sFault('a crash loop', 2, { restarts: 1, waiting: 'CrashLoopBackOff' }, 'budget-steward: restart storm');
+  await k8sFault('a workload that is gone', 3, { noWorkload: true }, 'spotify-steward: deployment agent-pod is not in namespace spotify-steward');
+  fresh12();
+  // old restarts are not a storm; a pod that has been up for a minute is a rollout, not a fault
+  setK8s(0, { restarts: 9, lastTerminatedMinAgo: 3 * 60 });
+  setK8s(1, { ready: 0, podReady: false, ageMin: 1 });
+  setK8s(2, { restarts: 2, lastTerminatedMinAgo: 2 });
+  await stillQuiet('old restarts, a rollout in progress and two restarts are all healthy');
+  if (!newestScan().stewards.includes('homelab-steward=0/1 rolling-out')) fail(`the rollout is not shown: ${newestScan().stewards}`);
+  // a fault clears and alerts again; a fault in two stewards is two alerts
+  fresh12();
+  setK8s(0, { ready: 0, podReady: false }); setK8s(3, { desired: 2, ready: 1 });
+  alerted12('two stewards fault', await runAsync(WD, {}));
+  same(newestScan().stewardFaults, 3, 'media-steward zero-ready and its pod, and spotify-steward short: three faults');
+  healthyK8s();
+  await stillQuiet('the stewards recover');
+  same(alertedNow().stewards, {}, 'recovered stewards are forgotten');
+  setK8s(0, { ready: 0, podReady: false });
+  alerted12('a recovered steward faults again', await runAsync(WD, {}));
+}
+
+// 12g. A cluster that cannot be read is one alert; a host without kubectl or op is skipped quietly; nothing of the kubeconfig is logged.
+fresh12();
+{
+  failK8s(2);
+  oneAlert('kubectl cannot reach one namespace', await runAsync(WD, {}), 'cannot read the Kubernetes stewards: kubectl failed for budget-steward');
+  if (!newestScan().stewards.includes('budget-steward=unknown') || !newestScan().stewards.includes('media-steward=1/1 ok')) fail(`readiness of all four is not in the row: ${newestScan().stewards}`);
+  same(Object.keys(alertedNow().stewards), ['cluster'], 'the unreadable cluster is remembered');
+  await stillQuiet('the same unreadable cluster does not alert twice');
+  setK8s(2);
+  await stillQuiet('the cluster came back');
+  same(alertedNow().stewards, {}, 'a good read clears the cluster alert');
+  fs.writeFileSync(opMode, 'fail');
+  oneAlert('op cannot fetch the kubeconfig', await runAsync(WD, {}), 'op read exited 1');
+  if (!newestScan().stewards.includes('homelab-steward=unknown')) fail(`all four are not in the row: ${newestScan().stewards}`);
+  for (const f of [wfLog, alertedFile, triageInput]) if (fs.existsSync(f) && fs.readFileSync(f, 'utf8').includes(KUBECONFIG_SENTINEL)) fail(`op's output reached ${f}`);
+  fs.writeFileSync(opMode, 'ok');
+  await stillQuiet('op works again');
+  // absent: quiet
+  fs.writeFileSync(opMode, 'shim');
+  fs.rmSync(alertedFile, { force: true });
+  await stillQuiet('the op shim that exits 127');
+  same(newestScan().stewards, 'skipped: no op on this host', 'the shim is a quiet skip');
+  fs.writeFileSync(opMode, 'ok');
+  const goodOp = process.env.WATCHDOG_OP_BIN;
+  process.env.WATCHDOG_OP_BIN = '/nonexistent/op';
+  await stillQuiet('no op');
+  same(newestScan().stewards, 'skipped: no op on this host', 'no op is a quiet skip');
+  process.env.WATCHDOG_OP_BIN = goodOp;
+  const goodKubectl = process.env.WATCHDOG_KUBECTL_BIN;
+  process.env.WATCHDOG_KUBECTL_BIN = '/nonexistent/kubectl';
+  await stillQuiet('no kubectl');
+  same(newestScan().stewards, 'skipped: no kubectl on this host', 'no kubectl is a quiet skip');
+  process.env.WATCHDOG_KUBECTL_BIN = goodKubectl;
+  same(calls(opCalls).length >= 2, true, 'op was called in the healthy scans');
+}
+
+// 12h. A manual proof run: the thread check only, against a scratch database and its own dedupe file under the temp folder; the real alerted file and triage stay untouched.
+fresh12();
+{
+  const proofDb = path.join(tmpRoot, 'proof.sqlite');
+  const proofAlerted = path.join(tmpRoot, 'proof-alerted.json');
+  fs.rmSync(proofAlerted, { force: true });
+  const rows = healthyDbRows();
+  rows.threads.push({ id: 'chat-stuck', title: 'Proof stall', ago: 45 }); rows.runs.push({ id: 'r-stuck', thread: 'chat-stuck' });
+  rows.threads.push({ id: 'chat-parent', ago: 90 }); rows.runs.push({ id: 'r-parent', thread: 'chat-parent', status: 'completed', done: true });
+  rows.subagents.push({ id: 'sa-orphan', thread: 'chat-parent', status: 'running', ago: 45 });
+  makeT3Db(proofDb, rows);
+  const before = fs.existsSync(alertedFile);
+  const first = await runAsync(WD, { proof: { t3Db: proofDb, alertedPath: proofAlerted } });
+  same([first.result.outcome, first.result.candidateCount, first.result.triage], ['proof', 2, 'skipped'], 'a proof run finds the stall and the orphan');
+  same(calls(triageCalls), [], 'a proof run never calls triage');
+  same(asks.map((a) => a.name), [], 'a proof run asks nothing');
+  same(fs.existsSync(alertedFile), before, 'a proof run leaves the real alerted file alone');
+  same(Object.keys(JSON.parse(fs.readFileSync(proofAlerted, 'utf8')).threads), ['chat-stuck|r-stuck'], 'the proof dedupe file holds the stall');
+  const proofRow = logRows().filter((r) => r.action === 'watchdog-scan-proof').pop();
+  same([proofRow.stalledThreads, proofRow.orphanSubagents], [1, 1], 'the proof row counts both');
+  const second = await runAsync(WD, { proof: { t3Db: proofDb, alertedPath: proofAlerted } });
+  same([second.result.outcome, second.result.candidateCount], ['proof', 0], 'the proof dedupe: the same faults do not count twice');
+  const refused = await runAsync(WD, { proof: { t3Db: proofDb, alertedPath: '/var/tmp-not-here/proof.json' } });
+  same(refused.result.candidateCount, 0, 'a proof path outside the temp folder is refused');
+  if (!logRows().filter((r) => r.action === 'watchdog-scan-proof').pop().threads.startsWith('refused')) fail('the refusal is not in the row');
+  same(fs.existsSync('/var/tmp-not-here'), false, 'nothing was written outside the temp folder');
 }
 
 console.log(JSON.stringify({ ok: true }));
