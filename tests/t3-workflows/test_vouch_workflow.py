@@ -174,11 +174,14 @@ function behave(name, opts) {
       const hash = what === 'WRONG-SHA' ? '0'.repeat(64) : sha(file);
       const who = what === 'WRITER-NAME' ? sc.payload.writer : reader;
       // a FAIL check lists one untagged repair; a PASS check lists none (the severity gate fails a PASS that lists an untagged item)
-      if (sc.writeReports || sc.driftReport || (sc.reports && sc.reports[`${round}:${check}`] !== undefined)) {
+      // On the scoped default a failed check always has a report that cites line 1 (a check with no report is `unscoped` and gets no repairer); `reports[key] = null` opts one check out.
+      const scopedDefault = sc.payload.gate !== 'all' && sc.payload.repair !== 'agent' && !sc.noDefaultReports;
+      const custom = sc.reports && sc.reports[`${round}:${check}`];
+      if (sc.writeReports || sc.driftReport || custom !== undefined || (scopedDefault && what !== 'PASS')) {
         const rm = new RegExp(`Report: (\\S+${check}-r${round}\\.md)`).exec(brief);
-        const custom = sc.reports && sc.reports[`${round}:${check}`];
-        if (rm && custom !== undefined) fs.writeFileSync(rm[1], custom);
-        else if (rm) fs.writeFileSync(rm[1], `${what === 'PASS' ? 'Repairs: none\n' : 'Repairs\n1. fix it\n'}${sc.driftReport ? '\n## Drift (not repairs)\n- moved later\n' : ''}`);
+        if (rm && custom === null) { /* no report for this check */ }
+        else if (rm && custom !== undefined) fs.writeFileSync(rm[1], custom);
+        else if (rm) fs.writeFileSync(rm[1], `${what === 'PASS' ? 'Repairs: none\n' : scopedDefault ? 'Repairs\n1. Line 1: fix it\n' : 'Repairs\n1. fix it\n'}${sc.driftReport ? '\n## Drift (not repairs)\n- moved later\n' : ''}`);
       }
       fs.writeFileSync(out, `check: ${check}\nfile-sha256: ${hash}\nreader: ${who}\nverdict: ${what === 'FAIL' ? 'FAIL' : 'PASS'}\n\nreason\n`);
     }
@@ -189,6 +192,23 @@ function behave(name, opts) {
     if (sc.breakBaseInRound === round) fs.rmSync(path.join(path.dirname(file), 'vouch-out', 'r1', 'report.md'), { force: true }); // `diff` then exits 2
     if (sc.writeBinaryInRound === round) {
       fs.writeFileSync(file, Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe, round]));
+    } else if (sc.repairEdits && sc.repairEdits[round]) {
+      // scripted edits of the scoped tests: [{ replace: [n, text] }, { insertAfter: [n, text] }, { append: text }, { delete: n }], line numbers of the file as the repairer opened it
+      const rows = fs.readFileSync(file, 'utf8').split('\n');
+      const out = rows.map((r) => [r]);
+      for (const e of sc.repairEdits[round]) {
+        if (e.replace) out[e.replace[0] - 1] = [e.replace[1]];
+        else if (e.delete) out[e.delete - 1] = [];
+        else if (e.insertAfter) out[e.insertAfter[0] - 1].push(e.insertAfter[1]);
+        else if (e.append !== undefined) out.splice(out.length - (rows[rows.length - 1] === '' ? 1 : 0), 0, [e.append]);
+      }
+      fs.writeFileSync(file, out.flat().join('\n'));
+    } else if (sc.payload.repair !== 'agent' && sc.payload.gate !== 'all') {
+      // scoped default: the repairer edits next to the line the default report cites (line 1), so its work survives the scope check
+      const rows = fs.readFileSync(file, 'utf8').split('\n');
+      const add = Array.from({ length: lines }, (_, i) => `repair r${round} line ${i}`);
+      rows.splice(1, 0, ...add);
+      if (lines) fs.writeFileSync(file, rows.join('\n'));
     } else {
       for (let i = 0; i < lines; i++) fs.appendFileSync(file, `repair r${round} line ${i}\n`);
     }
@@ -281,7 +301,7 @@ if (sc.projectChecks) {
 }
 
 const dir = path.join(root, 'work'); fs.mkdirSync(dir, { recursive: true });
-const file = path.join(dir, 'report.md'); if (!(sc.sharedRoot && fs.existsSync(file))) fs.writeFileSync(file, sc.fileLines ? Array.from({ length: sc.fileLines }, (_, i) => `line ${i}\n`).join('') : 'the report\n');
+const file = path.join(dir, sc.fileName || 'report.md'); if (!(sc.sharedRoot && fs.existsSync(file))) fs.writeFileSync(file, sc.fileText !== undefined ? sc.fileText : sc.fileLines ? Array.from({ length: sc.fileLines }, (_, i) => `line ${i}\n`).join('') : 'the report\n');
 for (const [rel, body] of Object.entries(sc.ctxFiles || {})) { const f = path.join(root, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, typeof body === 'string' ? body : 'x'.repeat(body.repeat)); }
 const vouchCmd = (...a) => cp.spawnSync(sc.vouchBin, a, { encoding: 'utf8' });
 // bytes already on record at a lighter level, as a caller who vouched an earlier answer would leave them
@@ -329,11 +349,11 @@ console.log(JSON.stringify({ probes: globalThis.__probes || [], threw, lineage, 
 """
 
 
-def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False, seat_models=None, default_folder=False, **more):
+def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False, seat_models=None, default_folder=False, repair=None, **more):
     """Most scenarios pass an explicit outDir ({ROOT}/work/vouch-out) so their assertions name one folder; `default_folder=True` leaves outDir out (the new per-launch folder)."""
     return {
         **{('lowerDuringRead' if k == 'lower_during_read' else k): v for k, v in more.items()},
-        "name": name, "payload": {"writer": "writer-w", **({} if default_folder else {"outDir": "{ROOT}/work/vouch-out"}), **(payload or {})}, "verdicts": verdicts or {}, "repairLines": repair_lines or {},
+        "name": name, "payload": {"writer": "writer-w", **({} if default_folder else {"outDir": "{ROOT}/work/vouch-out"}), **({"repair": repair} if repair else {}), **(payload or {})}, "verdicts": verdicts or {}, "repairLines": repair_lines or {},
         "noAll": no_all, "vouchBin": str(VOUCH), "verdictScript": str(VERDICT), "seatModels": seat_models or str(MODELS),
     }
 

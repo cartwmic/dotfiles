@@ -21,6 +21,9 @@
 //  - severity gate (payload `gate`, default "severity"; `gate: "all"` is the per-run way back to "any repair item fails the check", and with `fast: false` to the old briefs byte for byte): each reader tags every repair item
 //    [MATERIAL] or [TRIVIAL]. A check fails only on a MATERIAL or an untagged item; TRIVIAL items are listed as residuals on the sign-off record and in the end row. The repairer's brief is built by code from the
 //    parsed MATERIAL items (a TRIVIAL item only when a MATERIAL one touches its line). check_verdict.py reads the tags (repair_items.py is the one parser).
+//  - scoped repair (payload `repair`, default scoped with the severity gate; `repair: "agent"` or `gate: "all"` is the per-run way back to the repairer applying every item): repair_scope.py `plan` applies each clean
+//    `Change "old" to "new"` of a precision or facts item itself, on its cited line, before any agent runs; the repairer gets only a recall item and what code cannot apply, and no agent starts when there is none.
+//    After it, `scope` puts back every change on a line no repairer item cites. The `repair` row counts mechanical_applied, agent_items, unapplied and out_of_scope_reverted.
 //  - lineage (workflow_clients/vouch-lineage.ts): rounds are counted per real file path across launches, in agent-ops/vouch-lineage.jsonl. At 2 x maxRounds with MATERIAL items still open the run ends `non-converging`
 //    and tells the Coordinator; the next launch on that file is refused until the payload's `resetLineage` gives a reason. Every launch takes a lock on the file (and a default folder `vouch-out-<run name>-<UTC stamp>`), so two
 //    launches on one file are refused while the first is live (heartbeat, no pid).
@@ -90,6 +93,46 @@ const SURGICAL_REPAIR =
   "Do not rewrite, reorder or tidy anything a repair does not name: keep the diff as small as the repairs allow. If two repairs conflict, apply the earlier one and say so in your reply.";
 // With the severity gate the brief names its own conflicts (the smaller change wins), so the sentence above is replaced.
 const SURGICAL_REPAIR_SEVERITY = SURGICAL_REPAIR.replace("apply the earlier one and say so in your reply.", "apply the one the brief names (the smaller change) and say so in your reply.");
+// Scoped repair (the default with the severity gate): the repairer gets only the items code could not apply, and `repair_scope.py scope` puts back anything it changes on a line no item cites.
+const SCOPED_REPAIR =
+  "Scoped repair. Rules, in order: (1) edit only the lines each item cites (a recall item with an anchor: only next to that anchor); (2) add no claim, number, name, time or live-state fact that the item does not give; " +
+  "(3) a recall item may add its missing fact only as the item says, from the source it cites: use the reader's words and cite that source in the form the file already uses; " +
+  "(4) where a claim cannot be fixed from the cited source, replace the claim with the same words plus \"(not checked as of <the Live state read at value given above>)\", or delete it when no Live state value is given; (5) touch nothing else. " +
+  "Code has already applied the items listed under \"Applied by code\": do not redo or change them. Anything you change on a line no item cites is put back.";
+type PlanKey = { check: string; index: number };
+type PlanItem = PlanKey & { severity?: string; cites: number[]; text: string; sources?: string[]; report?: string; anchor?: { heading_line: number; last_line: number }; why?: string };
+type RepairPlan = {
+  mechanical_applied: PlanKey[]; agent_items: PlanItem[]; allowed_lines: number[]; insert_anchors: number[]; conflict_skipped: PlanKey[]; uncited: (PlanKey & { text: string })[];
+  not_applied_no_anchor: (PlanKey & { text: string })[]; already_applied: PlanKey[]; unscoped_checks: string[]; live_state: string; pre: string;
+  checked: (PlanKey & { by: string; cites: number[]; clauses: { old: string; new: string }[] })[];
+};
+type ScopeOut = { reverted: { kind: string; pre_line: number; lines: number }[]; out_of_scope_reverted: number; unapplied: PlanKey[]; unchecked: PlanKey[] };
+const keyLabel = (k: PlanKey) => `${k.check} item ${k.index}`;
+
+// The scoped repairer's brief (REPAIR-BRIEF.md), built from repair_scope.py's plan: what code applied, what is sent, and what was left out on purpose, so a diff reader never marks a dropped item as unapplied.
+function buildScopedBrief(plan: RepairPlan, reportOf: (c: string) => string): string {
+  const out: string[] = [];
+  out.push("## Applied by code (confirm each is in the file)");
+  const done = plan.checked.filter((c) => c.by === "code");
+  out.push(...(done.length ? done.map((c) => `- ${keyLabel(c)} (L${c.cites.join(",L")}): ${c.clauses.map((x) => `Change "${x.old}" to "${x.new}"`).join("; ")}`) : ["- none"]));
+  out.push("", "## Sent to the repairer");
+  if (!plan.agent_items.length) out.push("- none");
+  for (const it of plan.agent_items) {
+    out.push(`- ${keyLabel(it)}${it.severity === "untagged" ? " [untagged: treated as MATERIAL]" : it.severity === "trivial" ? " [apply: shares a line with a MATERIAL item]" : ""} (${it.report || reportOf(it.check)})`);
+    out.push(`  Cites: ${it.cites.length ? it.cites.map((n) => `L${n}`).join(",") : it.anchor ? `no line; anchor heading at line ${it.anchor.heading_line}, insert only after line ${it.anchor.heading_line} or line ${it.anchor.last_line}` : "-"}`);
+    out.push(`  Reader's words: ${it.text}`);
+    if (it.sources?.length) out.push(`  Cited source: ${it.sources.join(" | ")}`);
+    if (plan.live_state) out.push(`  Live state read at: ${plan.live_state}`);
+  }
+  out.push("", "## Skipped, conflict: not to be applied (the smaller change wins)");
+  out.push(...(plan.conflict_skipped.length ? plan.conflict_skipped.map((k) => `- ${keyLabel(k)}`) : ["- none"]));
+  out.push("", "## Not applied: no cite, no anchor, or no parseable items");
+  const none = [...plan.uncited.map((k) => `- ${keyLabel(k)}: no cite: ${oneLine(k.text, 300)}`), ...plan.not_applied_no_anchor.map((k) => `- ${keyLabel(k)}: not applied: no anchor: ${oneLine(k.text, 300)}`), ...plan.unscoped_checks.map((c) => `- ${c} failed but left no report or no parseable Repairs items (${reportOf(c)})`)];
+  out.push(...(none.length ? none : ["- none"]));
+  out.push("", "## Already applied");
+  out.push(...(plan.already_applied.length ? plan.already_applied.map((k) => `- ${keyLabel(k)}`) : ["- none"]));
+  return out.join("\n");
+}
 
 // Added to every reader brief when the severity gate is on (instead of the sentence that says what PASS means): the reader tags, the code reads the tags.
 const SEVERITY_RULE =
@@ -357,6 +400,7 @@ workflow(
       readerEffort: Schema.optionalKey(Schema.Literals(["low", "medium", "high", "xhigh"])),
       verdictScript: Schema.optionalKey(Schema.String),
       gate: Schema.optionalKey(Schema.Literals(["severity", "all"])),
+      repair: Schema.optionalKey(Schema.Literals(["scoped", "agent"])),
       resetLineage: Schema.optionalKey(Schema.String),
     }),
     returns: Schema.Struct({
@@ -403,6 +447,7 @@ workflow(
     readerEffort?: "low" | "medium" | "high" | "xhigh";
     verdictScript?: string;
     gate?: "severity" | "all";
+    repair?: "scoped" | "agent";
     resetLineage?: string;
   }, run?: { id: string }) {
     const level = payload.level || "sign-off";
@@ -416,6 +461,7 @@ workflow(
     const base = path.basename(file);
     const gate = payload.gate ?? "severity"; // `gate: "all"` is the per-run way back to the old rule
     const severityOn = gate !== "all";
+    const scoped = severityOn && payload.repair !== "agent"; // `repair: "agent"` and `gate: "all"` are the way back: every item goes to the repairer, nothing is applied or put back by code
     const bench = payload.writer.trim().toLowerCase().startsWith("bench-"); // rows of the bench's runs carry bench: true, and the measures leave them out
     const appendLog = (runName: string, stage: string, outcome: string, durationMs?: number, extra?: Record<string, unknown>) => writeLog(bench, runName, stage, outcome, durationMs, extra);
     const stateDir = path.dirname(workflowLogPath());
@@ -427,6 +473,7 @@ workflow(
     let lineageLimit = 2 * maxRounds;
     const touch = () => { try { const now = Date.now(); return touchLocks(lockPaths, { holder, run: payload.name, file: realFile, outDir, started: now, heartbeat: now }).held; } catch { return false; } };
     const verdictScript = payload.verdictScript || defaultVerdictScript();
+    const scopeScript = path.join(path.dirname(verdictScript), "repair_scope.py");
     const checksForLevel = LEVEL_CHECKS[level] || LEVEL_CHECKS["sign-off"];
     const contextBlock = payload.contextPaths?.trim() ? `\nContext and evidence to open yourself (one path per line):\n${payload.contextPaths.trim()}\n` : "";
     const instructionBlock = payload.instructions?.trim() ? `\nWhat the owner asked for, and what the file must do:\n${payload.instructions.trim()}\n` : "";
@@ -455,7 +502,7 @@ workflow(
         let startHolder = "";
         const fail = (outcome: string, detail: string) => {
           releaseLocks(claimed, startHolder);
-          appendLog(payload.name, "start", outcome, Date.now() - t0, { level, file: base, fast, reader_effort: loggedEffort, gate });
+          appendLog(payload.name, "start", outcome, Date.now() - t0, { level, file: base, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped" } : {}) });
           appendLog(payload.name, "end", outcome, Date.now() - runStart.startedAtMs, { rounds: 0, verify_exit: -1, passed: false, level, file: base, fast, reader_effort: loggedEffort, gate, residuals: [], lineage_rounds: lineageSeen });
           return { ok: false, outcome, detail, seatsJson: "", outDir: "", realFile: file, holder: "", lockPathsJson: "[]", lineageBase: 0, lineageLimit: 0 };
         };
@@ -523,7 +570,7 @@ workflow(
           base0 = 0;
           limit = 2 * maxRounds;
         }
-        appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds, fast, reader_effort: loggedEffort, gate, out_dir: folder, lineage_base: base0, ...(reason ? { lineage_reset: reason.slice(0, 300) } : {}) });
+        appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped" } : {}), out_dir: folder, lineage_base: base0, ...(reason ? { lineage_reset: reason.slice(0, 300) } : {}) });
         return { ok: true, outcome: "recorded", detail: added.out.trim().slice(0, 200), seatsJson, outDir: folder, realFile: real, holder: startHolder, lockPathsJson: JSON.stringify(wanted), lineageBase: base0, lineageLimit: limit };
       }),
     );
@@ -600,6 +647,7 @@ workflow(
     let round = 1;
     let fullBase = ""; // the last version every reader of its round read whole
     let prevReports: string[] = []; // the reports of the checks that failed or lacked a verdict in the round before, for a diff round to confirm applied
+    let prevRepair: { unapplied: number; result: string } | null = null; // the last scoped repair's unapplied count and result path, set from the step's return so a replay keeps it
     let prevLacking: string[] = []; // the checks that wrote no verdict in the round before: nobody read the file for them, so a diff round gives each a full read
     let lastSha = "";
     let finalVerify = -1;
@@ -896,6 +944,7 @@ workflow(
             verify_exit: rec.verifyExit,
             at_level: rec.atLevel,
             verdicts: rec.verdicts,
+            ...(prevRepair ? { prev_repair_unapplied: prevRepair.unapplied, prev_repair_result: prevRepair.result } : {}),
           });
           return { ok: true, material, trivial, open, conflicts: parsed?.conflicts.length ?? 0, repeatedJson: JSON.stringify(repeated), unappliedJson: JSON.stringify(unapplied), launches, lineageNow: lineageBase + rd };
         }),
@@ -939,17 +988,45 @@ workflow(
       const lackingChecks = JSON.parse(rec.lackingJson) as string[];
       const reportOf = (c: string) => path.join(prep.roundDir, "checks", `${c}-r${rd}.md`);
       // severity gate: the brief is built by code from the parsed items, in a journaled step (it also checks the lock before the repair agent can rewrite the file)
+      const planPath = path.join(prep.roundDir, "REPAIR-PLAN.json");
+      const resultPath = path.join(prep.roundDir, "REPAIR-RESULT.md");
+      const preCopy = path.join(prep.roundDir, `REPAIR-PRE-${base}`);
+      const planNames = [...failedChecks, ...lackingChecks].join(", ");
+      const repairCounts = (plan: RepairPlan | null, res: ScopeOut | null) => ({
+        mechanical_applied: plan?.mechanical_applied.length ?? 0, agent_items: plan?.agent_items.length ?? 0, unapplied: res?.unapplied.length ?? 0, out_of_scope_reverted: res?.out_of_scope_reverted ?? 0,
+        uncited: plan?.uncited.length ?? 0, conflict_skipped: plan?.conflict_skipped.length ?? 0, not_applied_no_anchor: plan?.not_applied_no_anchor.length ?? 0, already_applied: plan?.already_applied.length ?? 0,
+        unscoped_checks: plan?.unscoped_checks.length ?? 0, repair_mode: "scoped",
+      });
       const built = yield* step(
         `prepare-repair-r${rd}`,
-        { returns: Schema.Struct({ held: Schema.Boolean, text: Schema.String, path: Schema.String }) },
+        { returns: Schema.Struct({ held: Schema.Boolean, ok: Schema.Boolean, detail: Schema.String, text: Schema.String, path: Schema.String, planJson: Schema.String }) },
         Effect.gen(function* () {
           const held = touch();
-          if (!severityOn) return { held, text: "", path: "" };
-          const parsed = parseReports(verdictScript, checksForLevel.map((c) => reportOf(c)));
-          const text = buildRepairBrief(parsed, failedChecks, lackingChecks, reportOf, (c) => path.join(prep.roundDir, `VERDICT-${c}-${base}.md`));
+          if (!severityOn) return { held, ok: true, detail: "", text: "", path: "", planJson: "" };
+          if (scoped && !held) return { held, ok: true, detail: "", text: "", path: "", planJson: "" }; // the lock is checked before `plan` can rewrite the file
+          if (!scoped) {
+            const parsed = parseReports(verdictScript, checksForLevel.map((c) => reportOf(c)));
+            const text = buildRepairBrief(parsed, failedChecks, lackingChecks, reportOf, (c) => path.join(prep.roundDir, `VERDICT-${c}-${base}.md`));
+            const bp = path.join(prep.roundDir, "REPAIR-BRIEF.md");
+            fs.writeFileSync(bp, text + "\n", "utf8");
+            return { held, ok: true, detail: "", text, path: bp, planJson: "" };
+          }
+          const planned = sh("python3", ["-I", scopeScript, "plan", "--file", file, "--source", path.join(prep.roundDir, base), "--reports", ...checksForLevel.map((c) => reportOf(c)),
+            "--failed", failedChecks.join(","), "--lacking", lackingChecks.join(","), "--pre", preCopy, "--out", planPath]);
+          let plan: RepairPlan | null = null;
+          if (planned.code === 0) {
+            try { plan = JSON.parse(planned.out.trim().split("\n").pop() || "") as RepairPlan; } catch { plan = null; }
+          }
+          if (!plan) {
+            const why = planned.code !== 0 ? `repair_scope.py plan exited ${planned.code}: ${planned.out.trim().split("\n").pop()?.slice(0, 200) ?? ""}` : "repair_scope.py plan printed no readable plan";
+            if (fs.existsSync(preCopy)) fs.copyFileSync(preCopy, file); // whatever `plan` did to the file is undone
+            appendLog(payload.name, "repair", "plan-failed", Date.now() - repairMark.startedAtMs, { round: rd, reason: why, checks: [...failedChecks, ...lackingChecks], ...repairCounts(null, null) });
+            return { held, ok: false, detail: why, text: "", path: "", planJson: "" };
+          }
           const bp = path.join(prep.roundDir, "REPAIR-BRIEF.md");
+          const text = buildScopedBrief(plan, reportOf);
           fs.writeFileSync(bp, text + "\n", "utf8");
-          return { held, text, path: bp };
+          return { held, ok: true, detail: "", text, path: bp, planJson: JSON.stringify(plan) };
         }),
       );
       if (!built.held) {
@@ -957,6 +1034,12 @@ workflow(
         lastNote = `another run took the lock on ${base}: this run stopped before the repair, so the file is as the readers saw it`;
         break;
       }
+      if (!built.ok) {
+        outcome = "repair-failed";
+        lastNote = `not repaired: ${built.detail}; no repair was scoped for ${planNames}`;
+        break;
+      }
+      const plan = built.planJson ? (JSON.parse(built.planJson) as RepairPlan) : null;
       const listed = (fast ? [...failedChecks, ...lackingChecks] : []).map((c) =>
         failedChecks.includes(c)
           ? fs.existsSync(reportOf(c))
@@ -966,15 +1049,17 @@ workflow(
             ? `- ${c} has no verdict: apply the "Repairs" list of ${reportOf(c)}`
             : `- ${c} has no verdict and no report: nothing to apply for it`,
       );
-      prevReports = severityOn ? [built.path] : fast ? [...failedChecks, ...lackingChecks].map(reportOf).filter((f) => fs.existsSync(f)) : [];
+      prevReports = scoped ? [] : severityOn ? [built.path] : fast ? [...failedChecks, ...lackingChecks].map(reportOf).filter((f) => fs.existsSync(f)) : [];
       prevLacking = fast ? lackingChecks : [];
-      const repairInput = severityOn
+      const repairInput = scoped
+        ? `File: ${file}\nThe repairs to apply, built from the readers' reports and the plan code made (the full brief is ${built.path}). Apply only the items listed under "Sent to the repairer" and nothing else: an item in any other section was applied by code, judged trivial, skipped on purpose or has nothing to apply.\n${built.text}\nWhere it stands: ${rec.detail}\n\n`
+        : severityOn
         ? `File: ${file}\nThe repairs to apply, built from the readers' reports (the full brief is ${built.path}). Apply these and nothing else: an item a report lists but this brief leaves out was judged trivial and stays unfixed on purpose.\n${built.text}\nWhere it stands: ${rec.detail}\n\n`
         : fast && listed.length
         ? `File: ${file}\nOnly these checks need a repair (each report ends with a numbered "Repairs" list, most serious first); the other checks passed and need nothing:\n${listed.join("\n")}\nWhere it stands: ${rec.detail}\n\n`
         : `File: ${file}\nRound ${rd} reports (each ends with a numbered "Repairs" list, most serious first): ${path.join(prep.roundDir, "checks")}\n` +
           `Verdict files for the round: ${prep.roundDir}\nWhere it stands: ${rec.detail}\n\n`;
-      yield* agent(`repair-r${rd}`, {
+      if (!scoped || (plan?.agent_items.length ?? 0) > 0) yield* agent(`repair-r${rd}`, {
         project: payload.project,
         model: modelOf(seats.builder),
         title: `Vouch repair r${rd}: ${payload.name}`,
@@ -982,28 +1067,58 @@ workflow(
           `Seat: Builder — ${seats.builder.label}\nBar: ${payload.project} = ${payload.bar}\n\n` +
           `You repair a file that did not pass its vouch checks. Your name is: ${repairName}. You are not its writer and not a reader.\n` +
           repairInput +
-          `Apply the repairs of every check that failed or is lacking, to ${file} in place, and nothing else. Name which finding each change fixes in your reply. ` +
+          (scoped ? `Apply only the items listed above, to ${file} in place, and nothing else. Name which finding each change fixes in your reply. ` : `Apply the repairs of every check that failed or is lacking, to ${file} in place, and nothing else. Name which finding each change fixes in your reply. `) +
           `Do not write verdict files or run vouch: the workflow records the new bytes and fresh readers check them.` +
-          (fast ? `\n\n${severityOn ? SURGICAL_REPAIR_SEVERITY : SURGICAL_REPAIR}` : "") +
+          (scoped ? `\n\n${SCOPED_REPAIR}` : fast ? `\n\n${severityOn ? SURGICAL_REPAIR_SEVERITY : SURGICAL_REPAIR}` : "") +
           contextBlock,
         timeout: "20 minutes",
       });
       const repaired = yield* step(
         `after-repair-r${rd}`,
-        { returns: Schema.Struct({ changed: Schema.Boolean, detail: Schema.String }) },
+        { returns: Schema.Struct({ changed: Schema.Boolean, detail: Schema.String, held: Schema.Boolean, unappliedJson: Schema.String, resultPath: Schema.String }) },
         Effect.gen(function* () {
           const t0 = Date.now();
-          if (sha256(file) === lastSha) {
-            appendLog(payload.name, "repair", "no-change", Date.now() - repairMark.startedAtMs, { round: rd });
-            return { changed: false, detail: "the repair left the bytes as they were" };
+          let res: ScopeOut | null = null;
+          const scopeFailed = (why: string) => {
+            if (fs.existsSync(preCopy)) fs.copyFileSync(preCopy, file);
+            appendLog(payload.name, "repair", "scope-failed", Date.now() - repairMark.startedAtMs, { round: rd, reason: why, ...repairCounts(plan, null) });
+            return { changed: false, detail: `not recorded: ${why}; the file is as it stood before the repairer (${planNames})`, held: true, unappliedJson: "[]", resultPath: "" };
+          };
+          if (scoped && plan) {
+            if (!touch()) { // the lock is checked before `scope` can rewrite the file
+              appendLog(payload.name, "repair", "lock-lost", Date.now() - repairMark.startedAtMs, { round: rd, ...repairCounts(plan, null) });
+              return { changed: false, detail: "", held: false, unappliedJson: "[]", resultPath: "" };
+            }
+            const scopedRun = sh("python3", ["-I", scopeScript, "scope", "--file", file, "--pre", preCopy, "--plan", planPath, "--result", resultPath]);
+            if (scopedRun.code !== 0) return scopeFailed(`repair_scope.py scope exited ${scopedRun.code}: ${scopedRun.out.trim().split("\n").pop()?.slice(0, 200) ?? ""}`);
+            try { res = JSON.parse(scopedRun.out.trim().split("\n").pop() || "") as ScopeOut; } catch { return scopeFailed("repair_scope.py scope printed no readable result"); }
           }
-          const added = sh(vouchBin(), ["add", file, "--by", repairName, "--level", level]);
+          const extra = scoped && plan ? repairCounts(plan, res) : {};
+          if (sha256(file) === lastSha) {
+            appendLog(payload.name, "repair", "no-change", Date.now() - repairMark.startedAtMs, { round: rd, ...extra });
+            const why = scoped && plan
+              ? `the repair left the bytes as they were (applied by code ${plan.mechanical_applied.length}, sent ${plan.agent_items.length}, put back ${res?.out_of_scope_reverted ?? 0}; no cite ${plan.uncited.length}, no anchor ${plan.not_applied_no_anchor.length}, skipped conflict ${plan.conflict_skipped.length}${plan.unscoped_checks.length ? `; no scope for ${plan.unscoped_checks.join(", ")}` : ""})`
+              : "the repair left the bytes as they were";
+            return { changed: false, detail: why, held: true, unappliedJson: "[]", resultPath: scoped && plan ? resultPath : "" };
+          }
+          // The repairer is credited only when its edits survived the scope check; code alone changed the file otherwise.
+          const by = scoped && plan && (plan.agent_items.length === 0 || sha256(file) === sha256(preCopy)) ? `vouch-apply-${slug}-r${rd}` : repairName;
+          const added = sh(vouchBin(), ["add", file, "--by", by, "--level", level]);
           const atLevel = added.code === 0 && added.out.includes(` at level ${level} (`);
-          appendLog(payload.name, "repair", atLevel ? "recorded" : "add-failed", Date.now() - repairMark.startedAtMs, { round: rd, record_ms: Date.now() - t0 });
+          appendLog(payload.name, "repair", atLevel ? "recorded" : "add-failed", Date.now() - repairMark.startedAtMs, { round: rd, record_ms: Date.now() - t0, ...extra });
           touch();
-          return { changed: atLevel, detail: added.out.trim().slice(0, 200) };
+          return { changed: atLevel, detail: added.out.trim().slice(0, 200), held: true, unappliedJson: JSON.stringify(res?.unapplied ?? []), resultPath: scoped && plan ? resultPath : "" };
         }),
       );
+      if (!repaired.held) {
+        outcome = "lock-lost";
+        lastNote = `another run took the lock on ${base}: this run stopped before it changed the file again`;
+        break;
+      }
+      if (scoped && plan) {
+        prevReports = [built.path, repaired.resultPath].filter((f) => f && fs.existsSync(f));
+        prevRepair = { unapplied: (JSON.parse(repaired.unappliedJson) as PlanKey[]).length, result: repaired.resultPath };
+      }
       if (!repaired.changed) {
         outcome = "repair-failed";
         lastNote = repaired.detail;
