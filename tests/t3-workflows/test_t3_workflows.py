@@ -3009,6 +3009,28 @@ const viaBin = await runAsync(WD, {});
 neverHealthy('t3 list via binary', viaBin);
 same(scans()[0].crashedRuns, 1, 't3 list via binary: crashedRuns (paused counts, waiting does not)');
 if (!scans()[0].detail.includes('vouch') || scans()[0].detail.includes('watchdog-hourly')) fail(`t3 list via binary: wrong runs named: ${scans()[0].detail}`);
+// Every ten minutes, one fault is one alert. A run that stays paused is alerted on once, not on every scan; it alerts again after it leaves the list, and a second paused run alerts on its own.
+reset();
+const stuck = (...ids) => JSON.stringify(ids.map((id) => ({ runId: id + 'ffffffffffffffffffffffff', workflow: 'vouch', version: 1, title: 'x', status: 'paused' })));
+fs.writeFileSync(t3ListFile, stuck('aa11bb22'));
+neverHealthy('a run paused for the first time', await runAsync(WD, {}));
+const alertsNow = (what, r) => { if (!String(r.result.outcome).startsWith('alerted:') || r.result.candidateCount <= 0) fail(`${what}: expected an alert, got ${JSON.stringify(r.result)}`); };
+for (let again = 1; again <= 3; again++) same((await runAsync(WD, {})).result.outcome, 'healthy', `the same run still paused, scan ${again + 1}`);
+same(asks.length, 1, 'one paused run over four scans: questions asked');
+same(scans().map((s) => s.crashedRuns), [1, 0, 0, 0], 'one paused run over four scans: crashedRuns per scan');
+fs.writeFileSync(t3ListFile, stuck('aa11bb22', 'cc33dd44'));
+alertsNow('a second run paused', await runAsync(WD, {}));
+if (!scans().slice(-1)[0].detail.includes('cc33dd44') || scans().slice(-1)[0].detail.includes('aa11bb22')) fail(`the second alert names only the new run: ${scans().slice(-1)[0].detail}`);
+fs.writeFileSync(t3ListFile, '[]');
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'both runs left the list');
+fs.writeFileSync(t3ListFile, stuck('aa11bb22'));
+alertsNow('the first run paused again after it left the list', await runAsync(WD, {}));
+// a log row is counted once even when two scans both see it (the window overlaps the last scan by two minutes), and a row older than the window is not counted
+reset();
+writeJsonl(wfLog, [{ utc: iso(11 * 60_000), workflow: 'change', outcome: 'turn-failed' }, { utc: iso(30 * 60_000), workflow: 'change', outcome: 'turn-failed' }]);
+neverHealthy('a failure row inside the window', await runAsync(WD, {}));
+same(scans()[0].workflowFailures, 1, 'only the row inside the window counts');
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same failure row on the next scan');
 // a JSON list file works like the binary; so does the plain text one
 reset();
 fs.writeFileSync(t3ListFile, jsonList(['paused', 'change']));
@@ -3117,7 +3139,7 @@ same((await runAsync(WD, {})).result.outcome, 'healthy', 'routine Failure spans 
 // a defect in a rotated file inside the window fires; one in a rotated file older than the window does not
 reset();
 fs.writeFileSync(tracePath, span(okExit, 500));
-fs.writeFileSync(tracePath + '.1', span(okExit, 20 * 60_000) + span(defectFailure, 12 * 60_000));
+fs.writeFileSync(tracePath + '.1', span(okExit, 20 * 60_000) + span(defectFailure, 8 * 60_000));
 fs.writeFileSync(tracePath + '.2', span(okExit, 40 * 60_000));
 const rotated = await runAsync(WD, {});
 neverHealthy('trace defect in a rotated file', rotated);
@@ -3149,7 +3171,7 @@ for (const [what, body] of Object.entries({
   const r = await runAsync(WD, {});
   neverHealthy(`triage ${what}`, r);
   same(r.result.triage, 'failed', `triage ${what}: triage result`);
-  if (!asks[0].opts.title.includes('1 workflow failures in the last hour') || !asks[0].opts.title.includes('triage unavailable')) fail(`triage ${what}: the question lost the deterministic summary: ${asks[0].opts.title}`);
+  if (!asks[0].opts.title.includes('1 workflow failures in the last 12 minutes') || !asks[0].opts.title.includes('triage unavailable')) fail(`triage ${what}: the question lost the deterministic summary: ${asks[0].opts.title}`);
   const done = wdRows().find((row) => row.outcome === 'alerted:ack');
   if (!done || done.triageOk !== false || !done.triageError) fail(`triage ${what}: alert row: ${JSON.stringify(done)}`);
 }
@@ -4335,7 +4357,7 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertEqual(data["names"], sorted((*EXPECTED_STEWARDS, *LINK_RENEW, "watchdog-hourly")))
         for name, trigger in EXPECTED_STEWARDS.items():
             self.assertEqual(data["triggers"][name], [trigger], name)
-        self.assertEqual(data["triggers"]["watchdog-hourly"], [{"kind": "every", "i": "1 hour"}])
+        self.assertEqual(data["triggers"]["watchdog-hourly"], [{"kind": "every", "i": "10 minutes"}])
 
     def test_prechecks_thread_families_weekday_gates_and_link_renewal_run_without_a_silent_skip(self):
         run_harness("prechecks", PRECHECKS)
@@ -4388,7 +4410,9 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertRegex(text, r"  plane-sync:\n    kind: systemd-user-timer\n")
         # four original schedules (x-list, retro, board-grooming, the watchdog) were approved on 2026-12-02 and token-efficiency a day later;
         # the other eight rows came with the Phase 4 Intent (the cutover of the shared stewards to the pod, the link renewal)
-        self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), 4)
+        self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), 3)
+        # the watchdog was approved hourly on 2026-12-02 and Michael changed it to every 10 minutes on 2026-12-06
+        self.assertIn('    schedule: "every 10 minutes"\n    enabled: true\n    hosts: [omarchy, agent-host]\n    approved_by: michael\n    approved_at: "2026-12-06"\n', re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
         self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 5)
         # the shared stewards and the link renewal run on the pod only (one host runs each steward once); the watchdog on both personal machines
         for name in (*EXPECTED_STEWARDS, *LINK_RENEW):

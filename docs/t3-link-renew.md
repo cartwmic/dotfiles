@@ -18,7 +18,7 @@ renewed, how to park coordinatord, and what to watch.
 | `steward-board-grooming` | daily 07:00 | pod | board hygiene |
 | `steward-board-gaps` | every third day (fires daily 07:20) | pod | review gaps |
 | `link-renew-daily` | daily 05:15 | pod | `t3-link-renew --json`: renews every link within 10 days of expiry. No model |
-| `watchdog-hourly` | hourly | omarchy and pod | scans for failures (see below) |
+| `watchdog-hourly` | every 10 minutes (the name is from when it ran hourly) | omarchy and pod | scans for failures (see below) |
 
 Stewards that share a family share one T3 thread (`steward-retro` family; `steward-board-grooming` family; `steward-x-list` family), so two turns never
 run on one thread at once. Every other steward has its own.
@@ -60,7 +60,7 @@ Not covered by the config, on purpose: the work Mac's link (the "AM" link). Pair
 
 ## What the watchdog now alerts on
 
-All three run inside the hourly scan (`scanCandidates` in `stewards.ts`), count once per fault, and clear when it clears. State is in `~/.local/state/agent-ops/watchdog-alerted.json`.
+All three run inside the 10-minute scan (`scanCandidates` in `stewards.ts`), count once per fault, and clear when it clears. State is in `~/.local/state/agent-ops/watchdog-alerted.json`.
 
 - Plane sync: a source (`github`, `ticktick`) whose newest real attempt in `~/.local/state/agent-ops/plane-sync.jsonl` shows `consecutive_failures >= 2` (read directly; no copy), or a log
   whose newest row is older than 6 hours. Only on a host that runs the `plane-sync` timer (its approval row, today `omarchy`).
