@@ -345,26 +345,28 @@ const records = fs.existsSync(recPath) ? fs.readFileSync(recPath, 'utf8').trim()
 const verify = require('node:child_process').spawnSync(sc.vouchBin, ['verify', file], { encoding: 'utf8' });
 const ctxDir = path.join(dir, (result && result.outDir ? path.basename(result.outDir) : 'vouch-out'), 'context');
 const context = fs.existsSync(ctxDir) ? Object.fromEntries(fs.readdirSync(ctxDir).map((n) => [n, fs.readFileSync(path.join(ctxDir, n), 'utf8').split(root).join('<ROOT>')])) : {};
-console.log(JSON.stringify({ probes: globalThis.__probes || [], threw, lineage, lockNow, folders, workDir: dir, onEndWired: typeof wf.opts.onEnd, payloadSchema: wf.opts.payload, diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, sends, finalVerify: verify.status, finalSha: sha(file) }));
+const repairFiles = {};
+if (result && result.outDir && fs.existsSync(result.outDir)) for (const r of fs.readdirSync(result.outDir).filter((n) => /^r\d+$/.test(n))) for (const n of fs.readdirSync(path.join(result.outDir, r)).filter((n) => n.startsWith('REPAIR-'))) repairFiles[`${r}/${n}`] = fs.readFileSync(path.join(result.outDir, r, n), 'utf8');
+console.log(JSON.stringify({ finalText: fs.readFileSync(file, 'utf8'), repairFiles, probes: globalThis.__probes || [], threw, lineage, lockNow, folders, workDir: dir, onEndWired: typeof wf.opts.onEnd, payloadSchema: wf.opts.payload, diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, sends, finalVerify: verify.status, finalSha: sha(file) }));
 """
 
 
-def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False, seat_models=None, default_folder=False, repair=None, **more):
+def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False, seat_models=None, default_folder=False, repair=None, verdict_script=None, **more):
     """Most scenarios pass an explicit outDir ({ROOT}/work/vouch-out) so their assertions name one folder; `default_folder=True` leaves outDir out (the new per-launch folder)."""
     return {
         **{('lowerDuringRead' if k == 'lower_during_read' else k): v for k, v in more.items()},
         "name": name, "payload": {"writer": "writer-w", **({} if default_folder else {"outDir": "{ROOT}/work/vouch-out"}), **({"repair": repair} if repair else {}), **(payload or {})}, "verdicts": verdicts or {}, "repairLines": repair_lines or {},
-        "noAll": no_all, "vouchBin": str(VOUCH), "verdictScript": str(VERDICT), "seatModels": seat_models or str(MODELS),
+        "noAll": no_all, "vouchBin": str(VOUCH), "verdictScript": verdict_script or str(VERDICT), "seatModels": seat_models or str(MODELS),
     }
 
 
-def run_scenario(sc):
+def run_scenario(sc, wf=None):
     use_helper = (not old_suite.OLD) and _HELPER_STATE["contract_ran"]
     _HELPER_STATE["contract_ran"] = True
     if use_helper:
         req, resp = _ensure_helper()
         sc = {**sc, "vouchReqFifo": req, "vouchRespFifo": resp}
-    r = node_worker.run_node(HARNESS, [str(WF), json.dumps(sc), str(TS_LOADER)], 240)
+    r = node_worker.run_node(HARNESS, [str(wf or WF), json.dumps(sc), str(TS_LOADER)], 240)
     if r.returncode != 0:
         raise AssertionError(f"harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
     return json.loads(r.stdout.strip().splitlines()[-1])
@@ -637,7 +639,7 @@ class VouchFast(unittest.TestCase):
         self.assertEqual(paths(out), ["full", "diff-three"])
 
     def test_a_diff_that_cannot_be_made_or_is_too_big_falls_back_to_a_full_read(self):
-        out = run_scenario(scenario("f3-bin", verdicts={"1:recall": "FAIL"}, writeBinaryInRound=1))
+        out = run_scenario(scenario("f3-bin", verdicts={"1:recall": "FAIL"}, writeBinaryInRound=1, repair="agent"))  # repair="agent": a repairer that rewrites the whole file as binary is the old free-editing path (scope would put it back)
         self.assertEqual(paths(out), ["full", "full"])
         out = run_scenario(scenario("f3-err", verdicts={"1:recall": "FAIL"}, breakBaseInRound=1))  # `diff` exits 2: there is no base to diff against
         self.assertEqual(paths(out), ["full", "full"])
@@ -1060,6 +1062,8 @@ class VouchConverges(unittest.TestCase):
     def launch(self, root, name, payload=None, **kw):
         kw.setdefault("verdicts", {"*": "FAIL"})
         kw.setdefault("reports", ALWAYS_MATERIAL)
+        # the repairer edits line 1, the line every ALWAYS_MATERIAL item cites, so each launch's repair stays in scope and the run stays on the default path
+        kw.setdefault("repairEdits", {r: [{"replace": [1, f"{name} edit r{r}"]}] for r in (1, 2)})
         return run_scenario(scenario(name, {"maxRounds": 2, **(payload or {})}, default_folder=True, sharedRoot=root, **kw))
 
     # ---- proof a: tags parsed, MATERIAL fails, trivial-only passes with residuals on the record, untagged fails
@@ -1157,14 +1161,16 @@ class VouchConverges(unittest.TestCase):
             "1:recall": 'Repairs\n1. [MATERIAL] Line 4: Change "total is 5" to "total is 6"\n2. [TRIVIAL] Line 4: tense\n',
             "1:facts": 'Repairs\n1. [MATERIAL] Line 4: Change "total is 5" to "total is 5 (of 6 rows)"\n',
         }
-        out = run_scenario(scenario("va5", {"maxRounds": 2}, verdicts={"1:recall": "FAIL", "1:facts": "FAIL"}, reports=reports))
+        # repair="agent": this test pins the OLD repairer brief's prose; the scoped equivalents are in VouchScopedRepair (conflict loser listed, trivial item applied)
+        out = run_scenario(scenario("va5", {"maxRounds": 2}, verdicts={"1:recall": "FAIL", "1:facts": "FAIL"}, reports=reports, repair="agent"))
         brief = brief_of(out, "repair-r1")
         self.assertIn("give different text; apply recall item 1 (the smaller change) only", brief)
         self.assertIn("[apply: shares a line with a MATERIAL item]", brief)
         self.assertEqual(next(r for r in out["rows"] if r["stage"] == "round")["conflicts"], 1)
 
     def test_fallback_lines_for_a_failed_check_with_no_report_or_no_parseable_item(self):
-        out = run_scenario(scenario("va6", {"maxRounds": 2}, verdicts={"1:recall": "FAIL", "1:precision": "FAIL"}, reports={"1:precision": "the reader wrote prose only\n"}))
+        # repair="agent": the old fallback prose; the scoped equivalent (an unscoped check is listed and sent to nobody) is in VouchScopedRepair
+        out = run_scenario(scenario("va6", {"maxRounds": 2}, verdicts={"1:recall": "FAIL", "1:precision": "FAIL"}, reports={"1:precision": "the reader wrote prose only\n"}, repair="agent"))
         brief = brief_of(out, "repair-r1")
         self.assertIn("- recall failed and its reader left no report: read", brief)
         self.assertIn("- precision failed but its report has no parseable Repairs items", brief)
@@ -1346,6 +1352,249 @@ class VouchConverges(unittest.TestCase):
             text = f.read_text()
             self.assertNotIn("process.pid", text)
             self.assertNotIn("kill(", text)
+
+
+DOC = "# Rows\nThe table has 5 rows.\nname: alpha\nthe page lists A and B.\nlast line\n"
+SECTIONED = "# Rows\nThe table has 5 rows.\n\n## Waits list\n\nrow one\nrow two\n\n## End\n\nlast line\n"
+OLD_WORKFLOW_COMMIT = "7ae58aba"  # PR #1502 as merged: the behaviour `repair: "agent"` must keep
+
+
+def evidence(out, proof, before):
+    """With VOUCH_EVIDENCE_DIR set, the proof's outside evidence is written under <dir>/<proof>/: the file diff, the repair row, REPAIR-BRIEF.md, REPAIR-RESULT.md and the repairer's brief."""
+    root = os.environ.get("VOUCH_EVIDENCE_DIR")
+    if not root:
+        return
+    import difflib
+    dest = Path(root) / proof
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "file.diff").write_text("".join(difflib.unified_diff(before.splitlines(True), out["finalText"].splitlines(True), "before", "after")))
+    (dest / "repair-row.json").write_text(json.dumps([r for r in out["rows"] if r["stage"] == "repair"], indent=1))
+    for name, body in out["repairFiles"].items():
+        (dest / name.replace("/", "-")).write_text(body)
+    for c in out["agentCalls"]:
+        if c["name"].startswith("repair-"):
+            (dest / f"{c['name']}-brief.txt").write_text(c["brief"])
+
+
+def scoped_run(name, report, check="precision", edits=None, doc=DOC, payload=None, reports=None, **kw):
+    """One failed check with the reader's report; round 2 passes. The file is `doc`; the scripted repairer makes `edits` (see the harness)."""
+    return run_scenario(scenario(name, {"maxRounds": 2, **(payload or {})}, verdicts={f"1:{check}": "FAIL"}, reports=reports or {f"1:{check}": report}, fileText=doc, repairEdits={1: edits} if edits else {}, **kw))
+
+
+def repair_row(out):
+    return next(r for r in out["rows"] if r["stage"] == "repair")
+
+
+def diff_lines(before, after):
+    b, a = before.split("\n"), after.split("\n")
+    return [i + 1 for i in range(max(len(a), len(b))) if (a[i] if i < len(a) else None) != (b[i] if i < len(b) else None)]
+
+
+class VouchScopedRepair(unittest.TestCase):
+    """The repairer edits only what a reader flagged: code applies exact changes, the repairer gets the rest, and out-of-scope edits are put back.
+    Real entry point (the workflow), real check_verdict.py, repair_scope.py and `vouch`; only the agents are scripted."""
+
+    # ---- proof a
+    def test_a_precision_item_with_an_exact_change_is_applied_by_code_on_its_line_and_no_repairer_starts(self):
+        out = scoped_run("sa", 'Repairs\n1. [MATERIAL] Line 2: Change "5 rows" to "6 rows" (the table has 6).\n')
+        evidence(out, "a", DOC)
+        self.assertNotIn("repair-r1", [c["name"] for c in out["agentCalls"]])
+        self.assertEqual(out["finalText"], DOC.replace("5 rows", "6 rows"))
+        self.assertEqual(diff_lines(DOC, out["finalText"]), [2])  # the bytes change on that line only
+        self.assertEqual([x["by"] for x in out["records"] if x["t"] == "content"], ["writer-w", "vouch-apply-sa-r1"])  # code made the change: no repairer is credited
+        row = repair_row(out)
+        self.assertEqual((row["outcome"], row["mechanical_applied"], row["agent_items"], row["unapplied"], row["out_of_scope_reverted"], row["repair_mode"]), ("recorded", 1, 0, 0, 0, "scoped"))
+        self.assertEqual((out["result"]["outcome"], out["result"]["rounds"]), ("passed", 2))
+        self.assertIn("Applied by code", out["repairFiles"]["r1/REPAIR-BRIEF.md"])
+        r2 = next(r for r in out["rows"] if r["stage"] == "round" and r["round"] == 2)
+        self.assertEqual(r2["prev_repair_unapplied"], 0)
+        self.assertTrue(r2["prev_repair_result"].endswith("r1/REPAIR-RESULT.md"))
+
+    # ---- proof b
+    def test_b_a_recall_item_reaches_the_repairer_with_its_words_and_cited_source_and_code_does_not_apply_it(self):
+        words = '[MATERIAL] Line 4: add the missing owner. Evidence: src/owner.py:12. Change "name: alpha" to "name: alpha (owner: kit)"'
+        doc = "Live state read at: 2026-12-07 09:00 PST (the snapshot)\n" + DOC
+        out = scoped_run("sb", f"Repairs\n1. {words}\n", check="recall", doc=doc, edits=[{"replace": [4, "name: alpha (owner: kit)"]}])
+        evidence(out, "b", doc)
+        brief = brief_of(out, "repair-r1")
+        self.assertIn(words, brief)  # the reader's exact words
+        self.assertIn("src/owner.py:12", brief)  # the source it cited
+        self.assertIn("Live state read at: 2026-12-07 09:00 PST", brief)
+        self.assertNotIn("(the snapshot)", brief)
+        pre = out["repairFiles"]["r1/REPAIR-PRE-report.md"]
+        self.assertEqual(pre, doc)  # code left the file as it was, even though the item carries a clean Change
+        row = repair_row(out)
+        self.assertEqual((row["mechanical_applied"], row["agent_items"], row["unapplied"], row["out_of_scope_reverted"]), (0, 1, 0, 0))
+        self.assertIn("name: alpha (owner: kit)", out["finalText"])
+        self.assertEqual([x["by"] for x in out["records"] if x["t"] == "content"], ["writer-w", "vouch-repair-sb-r1"])
+
+    def test_b_a_recall_item_with_no_line_and_no_heading_is_listed_not_applied_no_anchor_and_counted(self):
+        out = scoped_run("sb2", "Repairs\n1. [MATERIAL] Add the missing row F-24.\n", check="recall")
+        self.assertNotIn("repair-r1", [c["name"] for c in out["agentCalls"]])
+        row = repair_row(out)
+        self.assertEqual((row["outcome"], row["not_applied_no_anchor"], row["agent_items"]), ("no-change", 1, 0))
+        self.assertIn("not applied: no anchor", out["repairFiles"]["r1/REPAIR-BRIEF.md"])
+        self.assertEqual(out["result"]["outcome"], "repair-failed")
+        self.assertIn("no anchor 1", out["result"]["summary"])
+
+    def test_b_a_recall_item_that_names_a_heading_is_sent_and_an_insert_after_its_section_survives_but_one_elsewhere_does_not(self):
+        report = "Repairs\n1. [MATERIAL] Under Waits list: add the missing row. Evidence: src/rows.py:3\n"
+        out = scoped_run("sb3", report, check="recall", doc=SECTIONED, edits=[{"insertAfter": [7, "row three"]}, {"insertAfter": [10, "elsewhere"]}])
+        self.assertIn("src/rows.py:3", brief_of(out, "repair-r1"))
+        self.assertIn("row three", out["finalText"])
+        self.assertNotIn("elsewhere", out["finalText"])
+        self.assertEqual(repair_row(out)["out_of_scope_reverted"], 1)
+
+    # ---- proof c
+    def test_c_a_repairer_that_edits_an_uncited_line_has_it_put_back_and_the_count_is_logged(self):
+        report = 'Repairs\n1. Line 2: Change "5 rows" to "6 rows"\n2. Line 4: tidy the page row\n'
+        edits = [{"replace": [4, "the page lists A, B and C."]}, {"replace": [3, "name: BETA"]}, {"replace": [2, "The table has 7 rows."]}, {"append": "an appended claim"}]
+        out = scoped_run("sc", report, edits=edits)
+        evidence(out, "c", DOC)
+        self.assertEqual(out["finalText"], "# Rows\nThe table has 6 rows.\nname: alpha\nthe page lists A, B and C.\nlast line\n")
+        row = repair_row(out)
+        self.assertEqual((row["out_of_scope_reverted"], row["mechanical_applied"], row["agent_items"]), (3, 1, 1))  # line 3, the line code changed (line 2), and the appended line
+        self.assertIn("insert at line 5", out["repairFiles"]["r1/REPAIR-RESULT.md"])
+
+    def test_c_an_insert_next_to_a_cited_line_is_kept_and_an_insert_only_edit_elsewhere_is_put_back_and_counted(self):
+        out = scoped_run("sc2", "Repairs\n1. Line 4: tidy the page row\n", edits=[{"replace": [4, "the page lists A and B (checked)."]}, {"insertAfter": [4, "an added row"]}, {"insertAfter": [2, "a stray row"]}])
+        self.assertIn("an added row", out["finalText"])
+        self.assertIn("(checked)", out["finalText"])
+        self.assertNotIn("a stray row", out["finalText"])
+        row = repair_row(out)
+        self.assertEqual(row["out_of_scope_reverted"], 1)
+        self.assertIn("insert at line 2", out["repairFiles"]["r1/REPAIR-RESULT.md"])  # the anchor and the count are in the result
+
+    # ---- proof d
+    def old_workflow(self):
+        got = subprocess.run(["git", "show", f"{OLD_WORKFLOW_COMMIT}:dot_t3/workflows/vouch.ts"], cwd=REPO, capture_output=True, text=True)
+        if got.returncode != 0:
+            return None
+        td = tempfile.mkdtemp(prefix="vouch-old-")
+        self.addCleanup(shutil.rmtree, td, True)
+        path = Path(td) / "vouch.ts"
+        path.write_text(got.stdout)
+        return path
+
+    def test_d_repair_agent_and_gate_all_take_the_old_path_and_the_old_workflow_writes_the_same_briefs_and_rows(self):
+        report = 'Repairs\n1. [MATERIAL] Line 2: Change "5 rows" to "6 rows"\n2. [TRIVIAL] Line 2: tense\n'
+        old = self.old_workflow()
+        for tag, payload in (("agent", {"repair": "agent"}), ("all", {"gate": "all"})):
+            out = scoped_run(f"sd-{tag}", report, payload=payload)
+            evidence(out, f"d-{tag}", DOC)
+            brief = brief_of(out, "repair-r1")
+            self.assertIn("Apply the repairs of every check that failed or is lacking", brief)
+            self.assertNotIn("Scoped repair", brief)
+            self.assertEqual(out["repairFiles"].get("r1/REPAIR-PLAN.json"), None)  # no plan, no scope
+            self.assertEqual(out["finalText"], DOC + "repair r1 line 0\n")  # the free-editing repairer: its append stays
+            row = repair_row(out)
+            self.assertTrue(set(row) <= {"utc", "workflow", "run", "stage", "outcome", "duration_ms", "round", "record_ms"}, row)
+            self.assertNotIn("repair_mode", next(r for r in out["rows"] if r["stage"] == "start"))
+            if old is None:
+                continue
+            was = scoped_run(f"sd-{tag}", report, payload=payload) if False else run_scenario(scenario(f"sd-{tag}", {"maxRounds": 2, **payload}, verdicts={"1:precision": "FAIL"}, reports={"1:precision": report}, fileText=DOC), wf=old)
+            self.assertEqual(normalise(brief_of(was, "repair-r1")), normalise(brief), tag)
+            self.assertEqual([(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms"})) for r in out["rows"]], [(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms"})) for r in was["rows"]], tag)
+            self.assertEqual(out["finalText"], was["finalText"])
+
+    # ---- rules
+    def test_two_items_on_one_line_apply_in_order_and_a_later_item_whose_old_is_gone_goes_to_the_repairer(self):
+        report = 'Repairs\n1. Line 2: Change "5 rows" to "6 rows"\n2. Line 2: Change "5 rows" to "7 rows"\n'
+        out = scoped_run("sr1", report, edits=[{"replace": [2, "The table has 7 rows."]}])
+        brief = brief_of(out, "repair-r1")
+        self.assertIn('Reader\'s words: Line 2: Change "5 rows" to "7 rows"', brief)
+        self.assertNotIn("Reader's words: Line 2: Change \"5 rows\" to \"6 rows\"", brief)
+        self.assertEqual(repair_row(out)["mechanical_applied"], 1)
+        self.assertEqual(out["finalText"].splitlines()[1], "The table has 7 rows.")  # the repairer may re-edit a line only because an agent item cites it
+
+    def test_an_ambiguous_old_a_non_clean_change_and_a_multi_clause_item_with_one_bad_clause_all_go_to_the_repairer_unapplied(self):
+        report = 'Repairs\n1. Line 4: Change "a" to "b"\n2. Line 3: Change `x` to `y`, `z`.\n3. Line 2: Change "5 rows" to "6 rows" and change "nowhere" to "x".\n'
+        out = scoped_run("sr2", report)
+        row = repair_row(out)
+        self.assertEqual((row["mechanical_applied"], row["agent_items"]), (0, 3))
+        self.assertEqual(out["repairFiles"]["r1/REPAIR-PRE-report.md"], DOC)
+
+    def test_a_trivial_item_is_applied_only_when_it_shares_a_line_with_a_material_item(self):
+        report = 'Repairs\n1. [MATERIAL] Line 2: Change "5 rows" to "6 rows"\n2. [TRIVIAL] Line 2: Change "table" to "page table"\n3. [TRIVIAL] Line 4: Change "A" to "C"\n'
+        out = scoped_run("sr3", report)
+        self.assertEqual(repair_row(out)["mechanical_applied"], 2)
+        self.assertEqual(out["finalText"].splitlines()[1:4], ["The page table has 6 rows.", "name: alpha", "the page lists A and B."])
+
+    def test_the_smaller_conflicting_change_wins_and_the_loser_is_listed_and_reaches_nobody(self):
+        reports = {"1:precision": 'Repairs\n1. Line 2: Change "The table has 5 rows." to "The table has 6 rows."\n', "1:facts": 'Repairs\n1. Line 2: Change "The table has 5 rows." to "The table lists 5 rows, of which 6 are open."\n'}
+        out = run_scenario(scenario("sr4", {"maxRounds": 2}, verdicts={"1:precision": "FAIL", "1:facts": "FAIL"}, reports=reports, fileText=DOC))
+        self.assertEqual(out["finalText"].splitlines()[1], "The table has 6 rows.")
+        row = repair_row(out)
+        self.assertEqual((row["mechanical_applied"], row["conflict_skipped"], row["agent_items"]), (1, 1, 0))
+        self.assertIn("facts item 1", out["repairFiles"]["r1/REPAIR-BRIEF.md"].split("## Skipped, conflict")[1].split("##")[0])
+        self.assertEqual(next(r for r in out["rows"] if r["stage"] == "round")["conflicts"], 1)
+
+    def test_a_cite_less_item_uses_the_one_line_that_holds_its_old_and_an_item_with_no_line_at_all_is_counted_not_sent(self):
+        report = 'Repairs\n1. Change "5 rows" to "6 rows"\n2. fix the tone\n3. Evidence line 4: Change "nowhere" to "x"\n'
+        out = scoped_run("sr5", report)
+        row = repair_row(out)
+        self.assertEqual((row["mechanical_applied"], row["uncited"], row["agent_items"]), (1, 2, 0))
+        self.assertEqual(out["finalText"], DOC.replace("5 rows", "6 rows"))
+
+    def test_the_items_of_a_passing_check_are_not_applied_and_mark_no_line_hot(self):
+        reports = {"1:precision": 'Repairs\n1. [MATERIAL] Line 2: Change "5 rows" to "6 rows"\n', "1:facts": 'Repairs\n1. [TRIVIAL] Line 2: Change "table" to "page table"\n'}
+        out = run_scenario(scenario("sr6", {"maxRounds": 2}, verdicts={"1:precision": "FAIL", "1:facts": "PASS"}, reports=reports, fileText=DOC))
+        self.assertEqual(out["finalText"].splitlines()[1], "The table has 6 rows.")  # facts passed: its trivial item shares the line but is not applied
+        self.assertEqual(repair_row(out)["mechanical_applied"], 1)
+
+    def test_an_agent_that_ignores_an_item_gives_unapplied_one_and_the_next_round_notes_it(self):
+        out = scoped_run("sr7", 'Repairs\n1. Line 4: Change "A and B" to "A and C"\n', check="recall", edits=[{"replace": [3, "name: BETA"]}, {"insertAfter": [4, "an extra row"]}])
+        row = repair_row(out)
+        self.assertEqual((row["unapplied"], row["out_of_scope_reverted"]), (1, 1))
+        r2 = next(r for r in out["rows"] if r["stage"] == "round" and r["round"] == 2)
+        self.assertEqual(r2["prev_repair_unapplied"], 1)
+        self.assertIn("recall item 1", out["repairFiles"]["r1/REPAIR-RESULT.md"])
+        self.assertIn("REPAIR-RESULT.md", brief_of(out, "read-r2-all"))  # a diff reader is pointed at it
+
+    def test_a_full_read_round_two_shows_no_repair_path_to_the_readers_but_the_round_row_has_it(self):
+        out = scoped_run("sr8", 'Repairs\n1. Line 2: Change "5 rows" to "6 rows"\n', payload={"fast": False})
+        self.assertNotIn("REPAIR-", brief_of(out, "read-r2-recall"))
+        self.assertTrue(next(r for r in out["rows"] if r["stage"] == "round" and r["round"] == 2)["prev_repair_result"].endswith("r1/REPAIR-RESULT.md"))
+
+    def test_a_failed_check_with_no_report_is_unscoped_nobody_is_sent_and_the_run_says_which_check(self):
+        out = run_scenario(scenario("sr9", {"maxRounds": 2}, verdicts={"1:precision": "FAIL"}, reports={"1:precision": None}, fileText=DOC))
+        self.assertNotIn("repair-r1", [c["name"] for c in out["agentCalls"]])
+        row = repair_row(out)
+        self.assertEqual((row["outcome"], row["unscoped_checks"]), ("no-change", 1))
+        self.assertEqual(out["result"]["outcome"], "repair-failed")
+        self.assertIn("no scope for precision", out["result"]["summary"])
+        self.assertIn("## Not applied", out["repairFiles"]["r1/REPAIR-BRIEF.md"])
+
+    def broken_scripts(self, mode):
+        td = tempfile.mkdtemp(prefix="vouch-scripts-")
+        self.addCleanup(shutil.rmtree, td, True)
+        shutil.copytree(VERDICT.parent, td, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+        real = VERDICT.parent / "repair_scope.py"
+        body = {
+            "plan-exit": "import sys\nsys.exit(3)\n",
+            "plan-garbage": "print('not json')\n",
+            "scope-exit": f"import subprocess, sys\nif sys.argv[1] == 'scope':\n    sys.exit(3)\nsys.exit(subprocess.call([sys.executable, '-I', {str(real)!r}, *sys.argv[1:]]))\n",
+        }[mode]
+        (Path(td) / "repair_scope.py").write_text(body)
+        return str(Path(td) / "check_verdict.py")
+
+    def test_a_plan_or_scope_that_fails_for_any_reason_leaves_a_repair_row_restores_the_file_and_ends_repair_failed(self):
+        report = 'Repairs\n1. Line 4: tidy the page row\n'
+        for mode, stage in (("plan-exit", "plan-failed"), ("plan-garbage", "plan-failed"), ("scope-exit", "scope-failed")):
+            out = scoped_run(f"sf-{mode}", report, edits=[{"replace": [4, "the page lists A and B (edited)."]}], verdict_script=self.broken_scripts(mode))
+            self.assertEqual(out["result"]["outcome"], "repair-failed", mode)
+            row = repair_row(out)
+            self.assertEqual(row["outcome"], stage, mode)
+            self.assertIn("reason", row)
+            self.assertEqual(out["finalText"], DOC, mode)  # the file is as it stood before the repairer
+            self.assertIn("precision", out["result"]["summary"], mode)
+
+    def test_a_lock_lost_before_scope_runs_no_scope_and_leaves_the_file_to_the_new_holder(self):
+        out = scoped_run("sl", 'Repairs\n1. Line 4: tidy the page row\n', edits=[{"replace": [3, "name: BETA"]}], stealLockAt="repair-r1")
+        self.assertEqual(out["result"]["outcome"], "lock-lost")
+        self.assertNotIn("r1/REPAIR-RESULT.md", out["repairFiles"])
+        self.assertEqual(repair_row(out)["outcome"], "lock-lost")
+        self.assertIn("name: BETA", out["finalText"])  # scope never rewrote the file
 
 
 if __name__ == "__main__":
