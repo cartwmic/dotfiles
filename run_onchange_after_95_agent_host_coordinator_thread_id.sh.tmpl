@@ -1,0 +1,17 @@
+{{- /* The Coordinator thread id the agent host pod's stewards notify, written where ask-owner.ts reads it (docs/container-mode.md). Kept only in container mode with STEWARD_HOSTNAME=agent-host (.chezmoiignore).
+The id is data (.chezmoidata.toml, agentHostCoordinator.threadId). A bad value fails the render, so nothing is written from it. */ -}}
+{{- $id := .agentHostCoordinator.threadId | toString -}}
+{{- if not (regexMatch "^[A-Za-z0-9._:-]{1,200}$" $id) -}}
+{{-   fail (printf "agentHostCoordinator.threadId must match ^[A-Za-z0-9._:-]{1,200}$, got %q" $id) -}}
+{{- end -}}
+#!/bin/sh
+# Rerun key (chezmoi reruns this when its text changes): {{ $id }}
+set -eu
+umask 022
+dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-ops"
+mkdir -p "$dir"
+tmp="$dir/.coordinator-thread-id.tmp.$$"
+trap 'rm -f "$tmp"' EXIT
+printf '%s\n' '{{ $id }}' > "$tmp"
+chmod 0644 "$tmp"
+mv -f "$tmp" "$dir/coordinator-thread-id"
