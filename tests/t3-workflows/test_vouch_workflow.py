@@ -1054,6 +1054,19 @@ class VouchConverges(unittest.TestCase):
         self.assertTrue(any("trivial finding(s) left unfixed" in x["stdin"] for x in out["sends"]))
         self.assertEqual([r["conflicts"] for r in rounds], [0, 0])  # the conflict count is on the round row, so a count stuck at zero is visible
 
+    def test_a_full_read_round_drops_the_residuals_carried_from_earlier_rounds(self):
+        # repair_lines 61 is over the 60-line limit: round 2 reads the whole file, which lists every item again, so no PRIOR-RESIDUALS file is written for it.
+        reports = {"1:recall": TAGGED_MATERIAL, "2:recall": TRIVIAL_ONLY}
+        out = run_scenario(scenario("va1-full", verdicts={"1:recall": "FAIL", "2:recall": "FAIL"}, writeReports=True, reports=reports, repair_lines={1: 61}))
+        res = out["result"]
+        self.assertEqual((res["outcome"], res["rounds"]), ("passed", 2), out["rows"])
+        self.assertIn("mark-r2-recall-start", out["stepNames"])  # a full read has a reader per check, not the one diff reader
+        rec = check_records(out, "recall")[-1]
+        self.assertIn("residual: L9", rec["out"])
+        self.assertNotIn("prior r1 recall", rec["out"])  # the diff round above (va1) does carry it
+        end = next(r for r in out["rows"] if r["stage"] == "end")
+        self.assertEqual(len(end["residuals"]), 1)
+
     def test_an_untagged_item_fails_and_gate_all_is_the_way_back(self):
         out = run_scenario(scenario("va2", {"maxRounds": 1}, verdicts={"1:recall": "FAIL"}, reports={"1:recall": "Repairs\n1. fix it\n"}))
         self.assertEqual(out["result"]["outcome"], "max-rounds")

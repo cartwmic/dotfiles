@@ -105,6 +105,19 @@ class SeverityGateTest(unittest.TestCase):
         self.assertLess(len(r.stdout.encode()), 16000)
         self.assertIn("\u2026and 60 more", r.stdout)
 
+    def test_a_pass_whose_report_file_is_missing_still_prints_the_prior_residuals(self):
+        d = Path(tempfile.mkdtemp(dir=support.SCRATCH))
+        (d / "F.md").write_bytes(b"the file\n")
+        (d / "V.md").write_text(f"check: recall\nfile-sha256: {hashlib.sha256(b'the file' + bytes([10])).hexdigest()}\nreader: reader-1\nverdict: PASS\n\nreason\n")
+        (d / "PRIOR.txt").write_text("r1 recall L9: old wording\n")
+        args = ["recall", d / "F.md", d / "V.md", "--writer", "w", "--report", d / "never-written.md", "--gate", "severity", "--prior-residuals", d / "PRIOR.txt"]
+        r = support.run("check_verdict.py", *args)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("recall: PASS by reader-1", r.stdout)
+        self.assertIn("prior r1 recall L9: old wording", r.stdout)
+        (d / "V.md").write_text(f"check: recall\nfile-sha256: {hashlib.sha256(b'the file' + bytes([10])).hexdigest()}\nreader: reader-1\nverdict: FAIL\n\nreason\n")
+        self.assertEqual(support.run("check_verdict.py", *args).returncode, 1)  # a FAIL with no report still fails
+
     def test_items_mode_parses_tags_cites_and_conflicts(self):
         d = Path(tempfile.mkdtemp(dir=support.SCRATCH))
         (d / "recall-r1.md").write_text('## Repairs (most serious first)\n1. [MATERIAL] Line 12: Change "total is 5" to "total is 6" (ci-par.py line 69, tests-full.log line 1384; 37\u201351 s)\n2. [TRIVIAL] Lines 12 and 20: tense\n3. plain\n   continues here\n\n## Drift (not repairs)\n1. [MATERIAL] Line 99: not a repair\n')
