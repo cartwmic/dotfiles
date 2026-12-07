@@ -1,0 +1,403 @@
+{
+  "version": 1,
+  "note": "One row per durable agent (a thread or a pod): host, brain, triggers with schedule and approval row, seat, owner repo. Checked by scripts/check-agents-register.py against stewards.ts, schedule-approvals.yaml, seats.json, the coordinator lead types and the homelab k8s steward directories (pinned copies in tests/agents-register/pinned-sources.json; AGENTS_REGISTER_LIVE=1 checks the real repos). keeper:<type>/<schedule id> is the lead-type-file identity, not the live job id (ids are lead-<ledger id>-<schedule id>). The register records; it changes no schedule or approval row.",
+  "agents": [
+    {
+      "name": "steward-x-list",
+      "host": "agent-host",
+      "brain": "thread:steward-x-list",
+      "seat": "scout",
+      "owner_repo": "cartwmic/dotfiles",
+      "triggers": [
+        {
+          "trigger": "workflow:steward-x-list",
+          "schedule": "daily 06:00",
+          "approval_row": "steward-x-list"
+        },
+        {
+          "trigger": "workflow:steward-x-list-audit",
+          "schedule": "daily 12:00",
+          "approval_row": "steward-x-list-audit"
+        }
+      ]
+    },
+    {
+      "name": "steward-token-efficiency",
+      "host": "agent-host",
+      "brain": "thread:steward-token-efficiency",
+      "seat": "scout",
+      "owner_repo": "cartwmic/dotfiles",
+      "triggers": [
+        {
+          "trigger": "workflow:steward-token-efficiency",
+          "schedule": "daily 08:00",
+          "approval_row": "steward-token-efficiency"
+        }
+      ]
+    },
+    {
+      "name": "steward-token-burn-rate",
+      "host": "agent-host",
+      "brain": "thread:steward-token-burn-rate",
+      "seat": "scout",
+      "owner_repo": "cartwmic/dotfiles",
+      "triggers": [
+        {
+          "trigger": "workflow:steward-token-burn-rate",
+          "schedule": "every 30 minutes",
+          "approval_row": "steward-token-burn-rate"
+        }
+      ]
+    },
+    {
+      "name": "steward-retro",
+      "host": "agent-host",
+      "brain": "thread:steward-retro",
+      "seat": "scout",
+      "owner_repo": "cartwmic/dotfiles",
+      "triggers": [
+        {
+          "trigger": "workflow:steward-retro",
+          "schedule": "daily 17:30",
+          "approval_row": "steward-retro"
+        }
+      ]
+    },
+    {
+      "name": "steward-retro-mistakes-report",
+      "host": "agent-host",
+      "brain": "thread:steward-retro-mistakes-report",
+      "seat": "none",
+      "owner_repo": "cartwmic/dotfiles",
+      "triggers": [
+        {
+          "trigger": "workflow:steward-retro-mistakes-report",
+          "schedule": "daily 07:30",
+          "approval_row": "steward-retro-mistakes-report"
+        }
+      ],
+      "note": "Seat none: its precheck (mistakes-report) is model-free and never wakes a model, so no seat is read."
+    },
+    {
+      "name": "steward-retro-lead",
+      "host": "agent-host",
+      "brain": "thread:steward-retro-lead",
+      "seat": "lead",
+      "owner_repo": "cartwmic/dotfiles",
+      "triggers": [
+        {
+          "trigger": "workflow:steward-retro-token-audit",
+          "schedule": "daily 07:00",
+          "approval_row": "steward-retro-token-audit"
+        },
+        {
+          "trigger": "workflow:steward-retro-intent-replay",
+          "schedule": "daily 08:00",
+          "approval_row": "steward-retro-intent-replay"
+        }
+      ]
+    },
+    {
+      "name": "steward-board-grooming",
+      "host": "agent-host",
+      "brain": "thread:steward-board-grooming",
+      "seat": "scout",
+      "owner_repo": "cartwmic/dotfiles",
+      "triggers": [
+        {
+          "trigger": "workflow:steward-board-grooming",
+          "schedule": "daily 07:00",
+          "approval_row": "steward-board-grooming"
+        },
+        {
+          "trigger": "workflow:steward-board-gaps",
+          "schedule": "daily 07:20",
+          "approval_row": "steward-board-gaps"
+        }
+      ]
+    },
+    {
+      "name": "lead-board",
+      "host": "agent-host",
+      "brain": "thread:lead-board",
+      "seat": "lead",
+      "owner_repo": "cartwmic/coordinator",
+      "triggers": [
+        {
+          "trigger": "keeper:board/daily",
+          "schedule": "cron 0 7 * * * America/Los_Angeles",
+          "approval_row": "none",
+          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+        }
+      ],
+      "lead_types": [
+        "board"
+      ],
+      "note": "Suspected overlap (F-7) with the workflow rows; unchanged, so the later check can flag it."
+    },
+    {
+      "name": "lead-retro",
+      "host": "agent-host",
+      "brain": "thread:lead-retro",
+      "seat": "lead",
+      "owner_repo": "cartwmic/coordinator",
+      "triggers": [
+        {
+          "trigger": "keeper:retro/daily",
+          "schedule": "cron 30 17 * * * America/Los_Angeles",
+          "approval_row": "none",
+          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+        },
+        {
+          "trigger": "keeper:retro/mistakes-weekly",
+          "schedule": "cron 30 7 * * 1 America/Los_Angeles",
+          "approval_row": "none",
+          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+        },
+        {
+          "trigger": "keeper:retro/token-audit-weekly",
+          "schedule": "cron 0 7 * * 1 America/Los_Angeles",
+          "approval_row": "none",
+          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+        },
+        {
+          "trigger": "keeper:retro/intent-replay-weekly",
+          "schedule": "cron 0 8 * * 1 America/Los_Angeles",
+          "approval_row": "none",
+          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+        }
+      ],
+      "lead_types": [
+        "retro"
+      ],
+      "note": "Suspected overlap (F-7) with the workflow rows; unchanged, so the later check can flag it."
+    },
+    {
+      "name": "lead-x-list",
+      "host": "agent-host",
+      "brain": "thread:lead-x-list",
+      "seat": "lead",
+      "owner_repo": "cartwmic/coordinator",
+      "triggers": [
+        {
+          "trigger": "keeper:x-list/daily",
+          "schedule": "cron 0 6 * * * America/Los_Angeles",
+          "approval_row": "none",
+          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+        },
+        {
+          "trigger": "keeper:x-list/audit",
+          "schedule": "cron 0 12 * * 0 America/Los_Angeles",
+          "approval_row": "none",
+          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+        }
+      ],
+      "lead_types": [
+        "x-list"
+      ],
+      "note": "Suspected overlap (F-7) with the workflow rows; unchanged, so the later check can flag it."
+    },
+    {
+      "name": "lead-token-efficiency",
+      "host": "agent-host",
+      "brain": "thread:lead-token-efficiency",
+      "seat": "lead",
+      "owner_repo": "cartwmic/coordinator",
+      "triggers": [
+        {
+          "trigger": "keeper:token-efficiency/burn-rate",
+          "schedule": "cron */30 * * * * America/Los_Angeles",
+          "approval_row": "none",
+          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+        },
+        {
+          "trigger": "keeper:token-efficiency/burn-daily",
+          "schedule": "cron 0 8 * * * America/Los_Angeles",
+          "approval_row": "none",
+          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+        },
+        {
+          "trigger": "keeper:token-efficiency/lead-upgrade",
+          "schedule": "cron 0 * * * * America/Los_Angeles",
+          "approval_row": "none",
+          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+        }
+      ],
+      "lead_types": [
+        "token-efficiency"
+      ],
+      "note": "Suspected overlap (F-7) with the workflow rows; unchanged, so the later check can flag it."
+    },
+    {
+      "name": "lead-homelab",
+      "host": "agent-host",
+      "brain": "thread:lead-homelab",
+      "seat": "lead",
+      "owner_repo": "cartwmic/coordinator",
+      "triggers": [
+        {
+          "trigger": "keeper:homelab/none",
+          "schedule": "none",
+          "approval_row": "none",
+          "note": "Woken by messages only: the type file has no schedules."
+        }
+      ],
+      "lead_types": [
+        "homelab"
+      ],
+      "note": "The homelab lead on agent-host, not the homelab-steward pod."
+    },
+    {
+      "name": "budget-steward",
+      "host": "own-pod:budget-steward",
+      "brain": "pod:budget-steward",
+      "seat": "lead",
+      "owner_repo": "cartwmic/budget-steward",
+      "triggers": [
+        {
+          "trigger": "shim:budget-steward",
+          "schedule": "event: Discord messages",
+          "approval_row": "none",
+          "note": "event-driven, no schedule; its own forwarder container (CHAT_HOST=forwarder), not steward-shim."
+        },
+        {
+          "trigger": "keeper:steward/daily",
+          "schedule": "cron 0 6 * * * America/Los_Angeles",
+          "approval_row": "none",
+          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+        },
+        {
+          "trigger": "keeper:steward/weekly",
+          "schedule": "cron 30 6 * * 1 America/Los_Angeles",
+          "approval_row": "none",
+          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
+        }
+      ],
+      "lead_types": [
+        "steward"
+      ],
+      "note": "Model as configured now: steward-hub/claude-sonnet-5-5 (type file). Decision 15 (as approved on the decision page) is the recommendation; S4 aligns the pod to it."
+    },
+    {
+      "name": "homelab-steward",
+      "host": "own-pod:homelab-steward",
+      "brain": "pod:homelab-steward",
+      "seat": "lead",
+      "owner_repo": "cartwmic/cartwmic-homelab-v2",
+      "triggers": [
+        {
+          "trigger": "shim:homelab-steward",
+          "schedule": "event: Alertmanager alerts and #alerts messages",
+          "approval_row": "none",
+          "note": "event-driven, no schedule."
+        }
+      ],
+      "replaces": [
+        "k8s/homelab-steward/configmap.yaml STATE_DIR",
+        "k8s/homelab-steward/configmap.yaml T3_PROJECT_DIR",
+        "k8s/homelab-steward/configmap.yaml THREAD_TITLE",
+        "k8s/homelab-steward/pod.patch.yaml mkdir",
+        "k8s/homelab-steward/brief.md createdBy",
+        "k8s/homelab-steward/brief.md message-tag",
+        "coordinator:leads/alert-steward.json",
+        "coordinator:leads/alert-steward.md",
+        "coordinator:leads/alert-steward.json link_url",
+        "coordinator:leads/alert-steward.json namespace"
+      ],
+      "note": "The alert steward is folded in here (owner's instruction): it is listed only as homelab-steward. `replaces` names the old alert-steward agent paths this row covers; `related_old_names` names the old name in separate things (the arc-alert-steward CI runner set for the cartwmic/alert-steward repo, a proxy key name). Those paths stay live and are only recorded (R-55). Its old weekly keeper job (0 7 * * 1) is named here, not as a trigger, because the job store was not read. Opus is configured: a recorded exception.",
+      "related_old_names": [
+        "k8s/arc-runners/kustomization.yaml releaseName",
+        "k8s/arc-runners/kustomization.yaml githubConfigUrl",
+        "k8s/arc-runners/kustomization.yaml runnerScaleSetName",
+        "k8s/cliproxyapi/make-config.sh key-field"
+      ]
+    },
+    {
+      "name": "spotify-steward",
+      "host": "own-pod:spotify-steward",
+      "brain": "pod:spotify-steward",
+      "seat": "lead",
+      "owner_repo": "cartwmic/cartwmic-homelab-v2",
+      "triggers": [
+        {
+          "trigger": "shim:spotify-steward",
+          "schedule": "event: #music messages",
+          "approval_row": "none",
+          "note": "event-driven, no schedule."
+        }
+      ],
+      "note": "Opus is configured: a recorded exception. Retired by S8 if the D2 cutover passes."
+    },
+    {
+      "name": "media-steward",
+      "host": "agent-host",
+      "brain": "thread:homelab-chat",
+      "seat": "homelab-chat",
+      "owner_repo": "cartwmic/cartwmic-homelab-v2",
+      "triggers": [
+        {
+          "trigger": "bridge:media-steward",
+          "schedule": "event: #homelab messages",
+          "approval_row": "none",
+          "note": "event-driven, no schedule."
+        }
+      ],
+      "replaces": [
+        "coordinator:leads/homelab-chat.json"
+      ],
+      "note": "A Discord bridge (StatefulSet media-steward-bridge) to one durable thread on the restricted homelab-chat seat. HomelabChat in coordinatord is parked, so there is no keeper row."
+    }
+  ],
+  "not_agents": [
+    {
+      "kind": "k8s-dir",
+      "id": "steward-shim",
+      "reason": "Shared trigger code mounted by the homelab and spotify pods; no brain of its own."
+    },
+    {
+      "kind": "lead-type",
+      "id": "coordinator",
+      "reason": "The Coordinator itself, not a steward."
+    },
+    {
+      "kind": "approval-row",
+      "id": "link-renew-daily",
+      "reason": "Deterministic T3 link renewal; no model call, no durable thread of its own."
+    },
+    {
+      "kind": "approval-row",
+      "id": "watchdog-hourly",
+      "reason": "Runs a triage model only when it finds candidates; no durable thread or pod of its own."
+    },
+    {
+      "kind": "approval-row",
+      "id": "qmd-refresh",
+      "reason": "Systemd timer; the row says not a model call."
+    },
+    {
+      "kind": "approval-row",
+      "id": "plane-sync",
+      "reason": "Systemd user timer; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
+      "id": "pve-pool01-replicate",
+      "reason": "Systemd timer for ZFS replication; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
+      "id": "homelab-steward-renovate",
+      "reason": "Mechanical Renovate CronJob in the homelab-steward namespace; the row says no model call, and it is not a brain."
+    },
+    {
+      "kind": "approval-row",
+      "id": "seedbox-sweeper",
+      "reason": "CronJob; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
+      "id": "syncthing-watch",
+      "reason": "Read-only watch CronJob; the row says no model call."
+    }
+  ]
+}
