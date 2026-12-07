@@ -199,7 +199,7 @@ const T3 = {
     agentCalls.push({ name, opts });
     if (sc.throwAt === name) return mkYieldable(() => { throw new Error('agent step threw: ' + name); });
     if (sc.clock) globalThis.__off += (sc.clock.agentMs || 0);
-    return mkYieldable(() => { behave(name, opts); if (sc.stealLockAt === name) globalThis.__writeLock('other-run', 0); return { value: 'VERDICT: PASS', thread: { id: 't-' + name } }; });
+    return mkYieldable(() => { behave(name, opts); if (sc.probeLock) { const lp = globalThis.__lockFor(); (globalThis.__probes = globalThis.__probes || []).push({ name, ageMs: fs.existsSync(lp) ? Date.now() - JSON.parse(fs.readFileSync(lp, 'utf8')).heartbeat : null }); } if (sc.stealLockAt === name) globalThis.__writeLock('other-run', 0); if (sc.ownLockAt && sc.ownLockAt.at === name) { if (sc.ownLockAt.ageMs === null) fs.rmSync(globalThis.__lockFor(), { force: true }); else globalThis.__writeLock(sc.runId, sc.ownLockAt.ageMs); } return { value: 'VERDICT: PASS', thread: { id: 't-' + name } }; });
   },
 };
 const cp = require('node:child_process');
@@ -312,7 +312,7 @@ const records = fs.existsSync(recPath) ? fs.readFileSync(recPath, 'utf8').trim()
 const verify = require('node:child_process').spawnSync(sc.vouchBin, ['verify', file], { encoding: 'utf8' });
 const ctxDir = path.join(dir, (result && result.outDir ? path.basename(result.outDir) : 'vouch-out'), 'context');
 const context = fs.existsSync(ctxDir) ? Object.fromEntries(fs.readdirSync(ctxDir).map((n) => [n, fs.readFileSync(path.join(ctxDir, n), 'utf8').split(root).join('<ROOT>')])) : {};
-console.log(JSON.stringify({ threw, lineage, lockNow, folders, workDir: dir, onEndWired: typeof wf.opts.onEnd, payloadSchema: wf.opts.payload, diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, sends, finalVerify: verify.status, finalSha: sha(file) }));
+console.log(JSON.stringify({ probes: globalThis.__probes || [], threw, lineage, lockNow, folders, workDir: dir, onEndWired: typeof wf.opts.onEnd, payloadSchema: wf.opts.payload, diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, sends, finalVerify: verify.status, finalSha: sha(file) }));
 """
 
 
@@ -1244,6 +1244,27 @@ class VouchConverges(unittest.TestCase):
         self.assertEqual((end["rounds"], end["lineage_rounds"]), (1, 1))  # round 2 never ran
         late = self.launch(self.shared_root(), "vc8c", stealLockAt="read-r1-facts")  # lost after round 1's readers: round 1 did run
         self.assertEqual(next(r for r in late["rows"] if r["stage"] == "end")["rounds"], 1)
+
+    def test_serial_readers_refresh_the_lock_after_every_agent_step_so_three_slow_readers_stay_inside_the_ttl(self):
+        root = self.shared_root()
+        # each agent step takes 20 minutes on the clock: three serial readers are 60 minutes, past the 45-minute TTL unless the heartbeat moves after every reader
+        out = self.launch(root, "vc13", {"parallel": False, "maxRounds": 1}, runId="run-13", clock={"agentMs": 20 * 60_000}, probeLock=True, verdicts={"*": "PASS"}, reports={})
+        self.assertEqual(out["result"]["outcome"], "passed")
+        reads = [p for p in out["probes"] if p["name"].startswith("read-r1")]
+        self.assertEqual(len(reads), 3)
+        self.assertTrue(all(p["ageMs"] is not None and p["ageMs"] < 45 * 60_000 for p in reads), reads)
+        self.assertLess(reads[-1]["ageMs"], 25 * 60_000)  # the third reader starts about one step after the last refresh
+
+    def test_a_resumed_run_takes_its_own_missing_or_stale_lock_back_and_goes_on(self):
+        root = self.shared_root()
+        for i, age in enumerate((None, 50 * 60_000)):  # the lock file is gone, or aged out while the run was paused; same holder id
+            out = self.launch(self.shared_root(), f"vc14-{i}", runId="run-14", ownLockAt={"at": "read-r1-facts", "ageMs": age})
+            self.assertNotEqual(out["result"]["outcome"], "lock-lost", age)
+            self.assertIn("repair-r1", [c["name"] for c in out["agentCalls"]])  # it reached the repair step: the lock was held again
+            self.assertIn("repair r1", Path(out["workDir"], "report.md").read_text())  # the repair ran and wrote
+        # a lock another holder took in the meantime is still not ours
+        other = self.launch(self.shared_root(), "vc14-x", runId="run-14", stealLockAt="read-r1-facts")
+        self.assertEqual(other["result"]["outcome"], "lock-lost")
 
     def test_a_cancel_releases_the_lock_of_its_own_run_only(self):
         root = self.shared_root()
