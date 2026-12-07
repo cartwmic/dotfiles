@@ -1,10 +1,13 @@
 """The pre-push author guard and run_onchange_after_82_git_author_guard_linux.sh, which wires it into git. Everything runs in a private HOME with the real git.
 
-Config hooks (hook.<name>.event / .command) need a recent git. The probe test fails, with a plain message, on a git that does not run them or does not pass the
-pre-push lines on stdin; it is never skipped, so a git that cannot run the guard is seen as red.
+Config hooks (hook.<name>.event / .command) need git 2.54 or newer. On an older git (the kgate pod and ubuntu-latest ship 2.43) the Probe and RealPush tests are
+skipped with that reason, because no push there can run the guard. On git 2.54 or newer the Probe test fails, with a plain message, if this git does not run
+config hooks or does not pass the pre-push lines on stdin; it is never skipped there, so a git that cannot run the guard is seen as red. The Refusal, WireScript
+and Deployment tests run on every host.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -19,6 +22,17 @@ ZERO = "0" * 40
 PLACEHOLDER_EMAIL = "t@e.x"
 REAL_EMAIL = "real@users.noreply.github.com"
 COMMAND = "~/.local/bin/git-author-guard"
+MIN_GIT = (2, 54)
+
+
+def git_version():
+    out = subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=60).stdout
+    m = re.search(r"(\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+GIT_HAS_CONFIG_HOOKS = git_version() >= MIN_GIT
+NEEDS_CONFIG_HOOKS = unittest.skipUnless(GIT_HAS_CONFIG_HOOKS, "this git is older than 2.54 and does not run config hooks (hook.<name>.event)")
 
 
 class Scratch(unittest.TestCase):
@@ -88,6 +102,7 @@ class Scratch(unittest.TestCase):
         return self.git("--git-dir", str(bare), "rev-parse", "--verify", "-q", "refs/heads/main").returncode == 0
 
 
+@NEEDS_CONFIG_HOOKS
 class Probe(Scratch):
     def test_this_git_runs_config_hooks_and_passes_the_pre_push_lines_on_stdin(self):
         marker = self.home / "marker"
@@ -219,6 +234,7 @@ class WireScript(Scratch):
         self.assertIn("git is not installed", r.stdout)
 
 
+@NEEDS_CONFIG_HOOKS
 class RealPush(Scratch):
     """A real `git push` to a local bare repo, with the hook configured by running script 82, not by hand."""
 
