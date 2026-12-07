@@ -539,6 +539,21 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertIn("plane-sync github failed twice in a row", sent)
         self.assertIn("missed scheduled wakes: 3", sent)
 
+    def test_triage_reads_stalled_thread_orphan_and_steward_candidates_and_names_them(self):
+        # A scan that found only the new thread and Kubernetes checks must not read as "no signals in the latest watchdog scan".
+        extra = {"agentCheckErrors": 0, "stalledThreads": 2, "orphanSubagents": 1, "stewardFaults": 3}
+        _StubHandler.requests_seen = []
+        res = self._triage(["stalled thread chat-x"], extra)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        summary = json.loads(res.stdout)["summary"]
+        for text in ("2 stalled T3 threads (or unreadable T3 state)", "1 orphaned subagents", "3 Kubernetes steward faults"):
+            self.assertIn(text, summary)
+        self.assertNotIn("no signals", summary)
+        sent = _StubHandler.requests_seen[0]["state"]["text"]
+        self.assertIn("stalled T3 threads (or unreadable T3 state): 2", sent)
+        self.assertIn("orphaned subagents: 1", sent)
+        self.assertIn("Kubernetes steward faults: 3", sent)
+
     def test_triage_still_takes_an_older_watchdogs_input_without_the_new_counts(self):
         res = self._triage(["x"], {"agentCheckErrors": 5})
         self.assertEqual(res.returncode, 0, res.stderr)

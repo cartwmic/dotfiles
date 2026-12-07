@@ -147,6 +147,10 @@ class WatchdogCandidates:
     plane_sync_stale: int = 0
     links_expiring: int = 0
     missed_wakes: int = 0
+    # Added with the stalled-thread, orphaned-subagent and Kubernetes-steward checks. Optional in the input: absent means 0.
+    stalled_threads: int = 0
+    orphan_subagents: int = 0
+    steward_faults: int = 0
 
 
 @dataclass(frozen=True)
@@ -166,7 +170,7 @@ def parse_candidates(obj: object) -> WatchdogCandidates:
         if not isinstance(val, int) or isinstance(val, bool) or val < 0:
             raise ValueError(f"triage: {key} must be a non-negative integer")
         counts[key] = val
-    for key in ("planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes"):
+    for key in ("planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes", "stalledThreads", "orphanSubagents", "stewardFaults"):
         val = obj.get(key, 0)
         if not isinstance(val, int) or isinstance(val, bool) or val < 0:
             raise ValueError(f"triage: {key} must be a non-negative integer")
@@ -184,6 +188,9 @@ def parse_candidates(obj: object) -> WatchdogCandidates:
         plane_sync_stale=counts["planeSyncStale"],
         links_expiring=counts["linksExpiring"],
         missed_wakes=counts["missedWakes"],
+        stalled_threads=counts["stalledThreads"],
+        orphan_subagents=counts["orphanSubagents"],
+        steward_faults=counts["stewardFaults"],
     )
 
 
@@ -200,6 +207,9 @@ def summarize_candidates(c: WatchdogCandidates) -> str:
             (c.plane_sync_stale, "stale plane-sync logs"),
             (c.links_expiring, "T3 links within 5 days of expiry"),
             (c.missed_wakes, "missed scheduled wakes"),
+            (c.stalled_threads, "stalled T3 threads (or unreadable T3 state)"),
+            (c.orphan_subagents, "orphaned subagents"),
+            (c.steward_faults, "Kubernetes steward faults"),
         )
         if n
     ]
