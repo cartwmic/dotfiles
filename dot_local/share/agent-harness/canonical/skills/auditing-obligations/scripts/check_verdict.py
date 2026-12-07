@@ -89,7 +89,7 @@ def severity_decision(a, head, now, stats):
     first = f"{a.check}: PASS by {head['reader']} on {now[:12]} ({a.verdict_file})"
     if text is None:
         if verdict == "PASS":
-            return 0, [first]
+            return 0, [first] + residual_lines([], a.prior_residuals)[1:]
         stats["why"] = "no report to read tags from"
         return 1, [f"{a.check}: not passed: the reader's verdict is 'FAIL' and there is no report to read tags from ({a.report})"]
     parsed = repair_items.parse_report(text)
