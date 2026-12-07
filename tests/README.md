@@ -1,0 +1,195 @@
+# tests/
+
+Every folder here holds the tests or proofs for one script, template, skill or setting of this repository. The table below names each folder and what it
+covers. A folder holds one of three things:
+
+- **Unittest suites** (`test_*.py`). CI finds them with `python3 -m unittest discover -s tests/<name>`.
+- **Node and Bun tests** (`*.test.mjs`, `*.test.ts`), run with the runner `scripts/ci-linux.sh` names for them.
+- **Manual proofs** (`proof.py` and the like). They start a real Pi, a real chezmoi or a browser, and are run by hand.
+
+`tests/live/` holds manual live proofs that CI does not run; they are not a test suite.
+
+A test file CI cannot run is named, with the reason, in `scripts/ci-not-run.txt`. The suite `tests/ci-coverage` fails on a test file that is neither run nor named there.
+
+## How to run
+
+Heavy suites go through kgate (the homelab cluster runner, `docs/kgate.md`), not bare on a laptop. Each command below is the form the repo uses.
+
+Everything CI's `tests` job runs, in the sized form `docs/kgate.md` gives:
+
+```sh
+run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/ci-linux.sh
+```
+
+The suites a change can affect (`scripts/test-changed --list` prints the choice and runs nothing):
+
+```sh
+run-and-wake -- kgate -- scripts/test-changed
+```
+
+One suite:
+
+```sh
+run-and-wake -- kgate -- python3 -m unittest discover -s tests/profiles
+```
+
+On the personal Mac, `tests/heavy-gate` and `tests/workstream-rank` also go through kgate (profile `kgate.toml`; see `AGENTS.md`):
+
+```sh
+run-and-wake -- kgate -- sh -c 'python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank'
+```
+
+A Pi extension's own tests run from its folder with `node --test`; its README says how.
+
+## Folders
+
+| Folder | What it covers |
+| --- | --- |
+| `tests/agent-browser/` | The `agent-browse-setup` script and the agent-chrome service. |
+| `tests/agent-check/` | Black-box and conformance tests for agent-check (M1/M2). |
+| `tests/agent-desktop/` | The Windows bridge `agent-desktop`. Needs PowerShell 7.7 or newer. |
+| `tests/agent-docker/` | Black-box tests for the agent docker config (docs/agent-docker.md). |
+| `tests/agent-events/` | The always-on agent-events exporter's chezmoi setting. |
+| `tests/agent-host/` | The `agentHost.disableTimers` and `agentHost.removeCoordinatorHook` settings. |
+| `tests/agent-kill-guard/` | The bash-engine rules in `bash_rules.py` that refuse `pkill`, sleep-poll loops and the other guarded commands. |
+| `tests/agent-kit/` | The pinned agent-kit install. |
+| `tests/agent-kit-bump/` | `agent_kit_bump.py`, the agent-kit version bump script. |
+| `tests/agent-kit-switch/` | The agent-kit wrappers, their lib and the settings file: managed on the personal profile only. |
+| `tests/agent-scratch/` | Black-box tests for agent scratch on the Workshop SSD (docs/agent-scratch.md). |
+| `tests/anthropic-stall-retry/` | Manual journey (`stall_retry.py`) for the anthropic-stall-retry Pi extension, against a scripted local backend. |
+| `tests/antigravity/` | The Antigravity Stop hook that runs `agent-check stop` (dot_gemini/config/modify_hooks.json.tmpl names it, antigravity_agent_check.py is the adapter). |
+| `tests/auditing-obligations/` | The auditing-obligations skill's input adapters. |
+| `tests/auto-compact-steer/` | The auto-compact continuation rule. |
+| `tests/axon-playbook/` | Sync wiring for the private Axon agents playbook (work profile only). |
+| `tests/bash-default-timeout/` | Manual proof (`proof.py`) that the bash-default-timeout Pi extension stops a bash call that sets no timeout. |
+| `tests/browse-only/` | Every harness wiring replays the shared cases.json through its own rendered config. |
+| `tests/chromium-wrapper/` | The managed ~/.local/bin/chromium wrapper (Pi launch_browser finds it on PATH). |
+| `tests/ci-coverage/` | `scripts/check-ci-coverage.py`: a test file CI neither runs nor names in `scripts/ci-not-run.txt` fails. |
+| `tests/ci-install-tool/` | `scripts/ci-install-tool.sh`, the CI tool installer. |
+| `tests/ci-main-status/` | The hidden-red rule of ci-main-status, against a fake `gh` and real git. |
+| `tests/ci-main-status-any-repo/` | ci-main-status's required-checks gate for any GitHub repo, against a fake `gh`. |
+| `tests/ci-main-status-gitea/` | ci-main-status for a Gitea repo, against a fake Gitea API and a real git repo. |
+| `tests/ci-main-status-threads/` | `ci-main-status --threads`, against a fake `gh` that answers the review-threads query from a fixture. |
+| `tests/ci-par/` | `scripts/ci-par.py` (the parallel suite runner), `scripts/test-changed` and the CI helper scripts. |
+| `tests/ci-reuse/` | `scripts/ci-reuse.py`: whether this tree was already tested, so a merge runs the full suite once. |
+| `tests/claude-compat/` | Manual proofs that the Pi Claude-compat extension loads and observes a session. |
+| `tests/codex-merge/` | apply_harness_config.sh codex keeps what the Codex app wrote inside the harness markers. |
+| `tests/comment-sync/` | The one adapter (`hooks/comment_sync_adapter.py`) that puts the comment-sync gate, the shartifacts vouch gate and the comment-sync inject on Cursor, Antigravity, Pi and Codex. |
+| `tests/computer-use-seat/` | The Computer use seat's T3 instance (`seat-computer`), its seat file and its MCP file. |
+| `tests/config-show/` | `config-show`: parses each config format and masks every value; nothing from the file leaks into an error. |
+| `tests/container-mode/` | Container mode (the agent host pod): which paths and tools are in the pod. |
+| `tests/coordinator-helper-gate/` | Render dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl for both desktop profiles with the real chezmoi. |
+| `tests/coordinator-pull-main/` | The daily pull of the work coordinator checkout. |
+| `tests/coordinatord-keeper/` | `coordinatord-keeper`: parks and unparks the coordinatord container on the agent host pod. |
+| `tests/cursor/` | `apply_harness_config.sh cursor`: writes every canonical MCP server (except those in `cursor-exclude.txt`) into Cursor's MCP file in Cursor's own form, on both profiles. |
+| `tests/decisions-scan/` | Black-box test for dot_local/bin/executable_decisions-scan with a scripted judge (DECISIONS_SCAN_JUDGE), so no model runs. |
+| `tests/deriving-readable-docs/` | The deriving-readable-docs skill's `assemble.py` and `slice.py`. |
+| `tests/design-principles/` | Nothing outside design-principles.md may hard-code how many principles there are. |
+| `tests/designing-the-smallest-version/` | design_matrix.py checks, classifies and renders an Axiomatic Design matrix, run through its real CLI. |
+| `tests/disposition-check/` | Black-box test for dot_local/share/agent-harness/bin/executable_disposition-check. |
+| `tests/distilling-requirements/` | The distilling-requirements skill's `check_truth.py`. |
+| `tests/dotfiles-apply/` | `dotfiles-apply`: puts dotfiles on a machine only from a commit the CI gate has approved. |
+| `tests/dotfiles-update/` | `dotfiles-update`: updates a machine from the source with no TTY and a stated policy for local edits. |
+| `tests/git-credential/` | The `git-credential-gitea-op` credential helper for the Gitea server. |
+| `tests/golden-effects/` | Golden effect logs (`work-mac.jsonl`, `work-mode.jsonl`) that `scripts/golden-effects.py` compares against; no test files. |
+| `tests/heavy-gate/` | Black-box tests for dot_local/bin/executable_heavy-gate. |
+| `tests/hill-climb/` | The hill-climb skill's scripts and their performance guards. |
+| `tests/homelab-chat/` | The homelab-chat PreToolUse hook (dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py), run as a process the way Claude Code runs it. |
+| `tests/hub/` | The CLIProxy hub as the default of Claude Code, Codex and the T3 `codex` instance, behind one switch (hub.enabled). |
+| `tests/hypr-screen-share/` | The modify_ script for ~/.config/hypr/hyprland.lua keeps one 1Password no_screen_share=false block and nothing else of its own. |
+| `tests/initramfs-ssh-unlock/` | The `ssh_unlock_check_image.sh` initramfs check. |
+| `tests/instances/` | Instance LaunchAgent units, the opt-in flag and the reconcile script, with golden files for the rendered units. |
+| `tests/instructions-profile/` | The bar table's first-match lookup, over the rendered profiles. |
+| `tests/intent-review-check/` | Black-box test for dot_local/bin/executable_intent-review-check, the shim that runs the review-record merge rule. |
+| `tests/issue-open/` | `issue-open`: opens a GitHub issue whose body states its facts as claims. |
+| `tests/kgate/` | The `kgate` job runner (pod spec, archive, cache, cancel, receipts). CI runs this suite in its own pool. |
+| `tests/kgate-split/` | Tests for dot_local/bin/executable_kgate-split. |
+| `tests/known-limits-check/` | Black-box tests for dot_local/share/agent-harness/bin/executable_known-limits-check. |
+| `tests/launchd-reload/` | The shared wait-then-bootstrap launchd helper. |
+| `tests/le-verify-clean/` | Black-box tests for dot_local/bin/executable_le-verify-clean. |
+| `tests/lead-turn-end/` | Where the lead's turn-end Stop hook is registered, and which sessions the script skips. |
+| `tests/leak-guard/` | The gh wrapper's budget guard (scripts/gh-wrapper-lib/gh_budget.py). |
+| `tests/learnings-monitor/` | Proofs for the learnings-monitor Pi extension: core, profile render, UI and source preview. |
+| `tests/lint-timing-waits/` | `scripts/lint-timing-waits`: finds waits in test code that depend on the clock. |
+| `tests/live/` | Manual live proofs (shell scripts) that need a real cluster, a work Mac or a deployed harness; not a test suite. |
+| `tests/log-probe/` | Black-box test for dot_local/share/agent-harness/bin/executable_log-probe. |
+| `tests/loop-engine-bump/` | loop_engine_bump.py (dot_local/user_scripts/executable_loop_engine_bump.py). |
+| `tests/main-batch-run/` | `main-batch-run`: starts a whole-suite CI run on main by hand and records its result. |
+| `tests/mcp-pins/` | MCP servers start from a pinned mise install, never through `npx` or `npm exec`. |
+| `tests/mcp-ticket-lookup/` | Black-box tests for dot_local/share/agent-harness/bin/executable_mcp-ticket-lookup. |
+| `tests/mise/` | The PATH an agent harness keeps from `zsh -ilc` names shims, not versioned install folders, and keeps the op shim and the gh wrapper first. |
+| `tests/mistakes-report/` | The mistakes-report's chezmoi gate (data mistakesReport.enabled, default on only on personal Linux) and the script that retires its old timer. |
+| `tests/native-mcp/` | Manual proof (`proof.py`) of the native MCP migration through a real Pi, with scripted model and MCP traffic. |
+| `tests/no-ai-slop/` | Behavioural runner (`run.py`) for the no-ai-slop skill: runs each case through `pi -p` and checks the output with fixed patterns. |
+| `tests/node-no-leak/` | `scripts/node-test-leak-guard.mjs`, which fails a node test that leaves state changed. |
+| `tests/omarchy-remote-unlock/` | scripts/omarchy-remote-unlock.sh against throwaway local sshd servers with a fake password agent. |
+| `tests/op-install/` | The password manager install step, as chezmoi runs it. |
+| `tests/op-token/` | `resolve_secret` in `apply_harness_config.sh`. |
+| `tests/pi-agents-render/` | Render dot_pi/private_agent/literal_AGENTS.md.tmpl for both desktop profiles with the real chezmoi. |
+| `tests/pi-idle-rss/` | `pi_idle_rss.py`: idle memory use of disposable interactive Pi sessions. |
+| `tests/pi-lead/` | The T3 pi-lead wrapper (dot_local/user_scripts/executable_pi_lead.sh), run with a stub `pi` on PATH in a scratch HOME. |
+| `tests/pi-mcp-lazy/` | Lazy start of MCP servers in Pi, with a fake idle clock. |
+| `tests/pi-op-shim/` | Black-box tests for .texts/op-shim-connect, the personal-profile op shim Pi's shells see (dot_pi/private_agent/bin/executable_op.tmpl picks it). |
+| `tests/pi-patches/` | The Pi patch scripts: select, apply, refresh and verify, and the version-specific patches. |
+| `tests/pi-settings-modify/` | dot_pi/private_agent/modify_private_settings.json.tmpl merges the Pi settings this repository wants into the live ~/.pi/agent/settings.json and keeps everything Pi writes. |
+| `tests/pi-settings-render/` | Render dot_pi/private_agent/private_models.json.tmpl with the real chezmoi and a stand-in op. |
+| `tests/plane-page/` | The `plane` MCP server reaches every personal harness and no work, termux or container one. |
+| `tests/plane-sync/` | plane_sync_gate reads schedule-approvals.yaml by the same rule as the steward reader (scheduleApproval in dot_t3/workflows/stewards.ts). |
+| `tests/pnpm-store/` | pnpm's store directory on the Workshop volume. |
+| `tests/pr-body-check/` | The Plane key gate in `pr-body-check` (personal profile only) and the run without a coordinator checkout. |
+| `tests/pr-open/` | Black-box test for dot_local/bin/executable_pr-open. |
+| `tests/pr-record/` | The descriptions the three release-bump scripts write carry no agent bookkeeping, so they pass the coordinator's pr-body-check. |
+| `tests/pr-redact/` | Black-box test for dot_local/bin/executable_pr-redact. |
+| `tests/profiles/` | Every path that lands on one desktop profile only has a row in docs/profiles.md, and every row is still one-profile. |
+| `tests/public-text-check/` | Black-box test for dot_local/bin/executable_public-text-check. |
+| `tests/qmd/` | The daily `qmd cleanup` inside qmd-refresh (docs/qmd.md "Daily cleanup"). |
+| `tests/recap-proof/` | Drive proof.py's public scenario against a scripted external chezmoi. |
+| `tests/refusal-log/` | Black-box test for dot_local/bin/executable_agent-refuse, the one way a dotfiles shell command refuses. |
+| `tests/release-pins/` | `scripts/check-release-pins.py` and `agent_kit_bump.py`, the release-pin check and the bump that satisfies it. |
+| `tests/release-skills/` | Black-box tests for dot_local/user_scripts/executable_import_release_skills.py. |
+| `tests/repo-settings-check/` | repo-settings-check, run as a person runs it, against a scripted `gh` that answers like GitHub does for a repository whose settings are all as expected. |
+| `tests/review-intent/` | Black-box test for dot_local/bin/executable_review-intent against a scripted ledger. |
+| `tests/reviewing-prs/` | The reviewing-prs skill. |
+| `tests/run-and-wake/` | Black-box tests for dot_local/bin/executable_run-and-wake. |
+| `tests/running-a-design-trial/` | The running-a-design-trial skill's `check_design.py`. |
+| `tests/rustdesk/` | Client-only RustDesk on the work Mac. |
+| `tests/schedules-check/` | The retired schedules-check timer. |
+| `tests/seat-context/` | `seat-context`: what Claude Code loads for a seat in a folder. |
+| `tests/seat-policy/` | Conformance suite for the seat policy file `seats.json`. |
+| `tests/seed-op-connect-token/` | Seeding the Connect token (dot_local/user_scripts/executable_seed_op_connect_token.sh). |
+| `tests/session-cost/` | The `sessionCost.enabled` gate. |
+| `tests/session-keepalive/` | Black-box tests for dot_local/bin/executable_session-keepalive. |
+| `tests/shartifact-vouch/` | The shartifacts vouch gate (lock 3). |
+| `tests/shx/` | How an agent reaches shartifacts, as chezmoi renders it for both desktop profiles. |
+| `tests/skill-scripts/` | Tests across every canonical skill's scripts/ folder (dot_local/share/agent-harness/canonical/skills/*/scripts). |
+| `tests/spotlight-workshop/` | The Spotlight-off step for the Workshop volume, against a fake `mdutil`. |
+| `tests/ssh-probe/` | The phone `Match ... exec` reachability probe in the SSH config. |
+| `tests/standing-reminder/` | The standing-reminder Pi extension (behaviour is in its README). |
+| `tests/steward-checks/` | TypeScript tests for the steward burn-rate and burn-check scripts. |
+| `tests/steward-checks-audit/` | The audit-1116 scripts under dot_local/share/steward-checks/audit-1116 run, on a fixture home, and print what they should. |
+| `tests/stop-running-jobs/` | The builder seat's Stop hook (dot_local/share/agent-harness/hooks/stop_running_jobs.py) and its place in the seat file. |
+| `tests/suite-receipt/` | `suite-receipt`, which skips a suite that already passed for the same tree. |
+| `tests/support/` | Shared test helpers (`source_tree.py`, `gitcopy.py`, ...) and their own tests. |
+| `tests/sync-harness-skills/` | apply_harness_config.sh links canonical skills first, and a canonical skill wins a name collision with an external one. |
+| `tests/system-one/` | Source-only proofs for the System One extension and its profile gate. |
+| `tests/t3-hook/` | `dot_cursor/modify_hooks.json.tmpl`: installs the coordinator's Cursor T3 hooks on both desktop profiles and keeps unrelated hooks. |
+| `tests/t3-hub/` | What the installed Claude Code lists to the model under each seat file. |
+| `tests/t3-link-renew/` | `t3-link-renew`: renews the T3 environment links before they expire. |
+| `tests/t3-pin/` | `install_t3.sh` in pinned mode (container mode). |
+| `tests/t3-pin-check/` | `t3_pin_check.py`. |
+| `tests/t3-service/` | The Linux T3 service unit script. |
+| `tests/t3-workflows/` | The T3 workflows (`dot_t3/workflows`): askOwner, change, stewards. |
+| `tests/terminal-review-recording/` | Outside-in CLI proof (`proof.py`) of `terminal-review-record`. |
+| `tests/test-edit-check/` | `scripts/check-test-edits.py`: the check for a test edited so that it passes. |
+| `tests/tmp-on-disk/` | The Linux step that masks `tmp.mount` once, and not again. |
+| `tests/triaging-automated-review/` | The triaging-automated-review skill. |
+| `tests/untested-hunks-check/` | `scripts/check-untested-hunks.py`: the check for a fix whose changed lines no test depends on. |
+| `tests/video-rename/` | Black-box tests for `video-rename --search` (dot_local/bin/executable_video-rename). |
+| `tests/vouch/` | The audit process locks are written into the personal seat playbooks and stay personal-only. |
+| `tests/warm-chromium/` | scripts/warm-chromium.sh reads Chromium's binary and the data files beside it, and nothing when there is no Chromium. |
+| `tests/web-search/` | Manual proof (`proof.py`) that the personal and work web-search settings work through a real Pi, offline. |
+| `tests/work-mac-instances/` | `docs/work-mac/work-mac-instances.sh`. CI runs this suite in the macOS job only. |
+| `tests/workshop-enabled/` | The `workshop.enabled` gate. |
+| `tests/workstream-rank/` | The workstream-rank scripts; `mutate.py` runs the suite against a broken copy. |
+| `tests/worktree-reap/` | Black-box tests for dot_local/bin/executable_git-worktree-reap. |
+| `tests/zshenv-op-token/` | Black-box tests for the 1Password token export in dot_zshenv. |
