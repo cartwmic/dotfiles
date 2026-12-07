@@ -232,7 +232,7 @@ const T3 = {
     agentCalls.push({ name, opts });
     if (sc.throwAt === name) return mkYieldable(() => { throw new Error('agent step threw: ' + name); });
     if (sc.clock) globalThis.__off += (sc.clock.agentMs || 0);
-    return mkYieldable(() => { behave(name, opts); if (sc.probeLock) { const lp = globalThis.__lockFor(); (globalThis.__probes = globalThis.__probes || []).push({ name, ageMs: fs.existsSync(lp) ? Date.now() - JSON.parse(fs.readFileSync(lp, 'utf8')).heartbeat : null }); } if (sc.stealLockAt === name) globalThis.__writeLock('other-run', 0); if (sc.ownLockAt && sc.ownLockAt.at === name) { if (sc.ownLockAt.ageMs === null) fs.rmSync(globalThis.__lockFor(), { force: true }); else globalThis.__writeLock(sc.runId, sc.ownLockAt.ageMs); } return { value: 'VERDICT: PASS', thread: { id: 't-' + name } }; });
+    return mkYieldable(() => { behave(name, opts); if (sc.probeLock) { const lp = globalThis.__lockFor(); (globalThis.__probes = globalThis.__probes || []).push({ name, ageMs: fs.existsSync(lp) ? Date.now() - JSON.parse(fs.readFileSync(lp, 'utf8')).heartbeat : null }); } if (sc.stealLockAt === name) globalThis.__writeLock('other-run', 0); if (sc.foreignEditAt === name) fs.appendFileSync(/File to check: (\S+)/.exec(String(opts.brief))[1], 'OWNER EDIT\n'); if (sc.ownLockAt && sc.ownLockAt.at === name) { if (sc.ownLockAt.ageMs === null) fs.rmSync(globalThis.__lockFor(), { force: true }); else globalThis.__writeLock(sc.runId, sc.ownLockAt.ageMs); } return { value: 'VERDICT: PASS', thread: { id: 't-' + name } }; });
   },
 };
 const cp = require('node:child_process');
@@ -1597,6 +1597,14 @@ class VouchScopedRepair(unittest.TestCase):
             self.assertEqual(out["result"]["outcome"], "repair-failed", mode)
             self.assertEqual(repair_row(out)["outcome"], stage, mode)
             self.assertEqual(out["finalText"], DOC, mode)  # code's own edit is undone too: nothing unrecorded stays in the file
+
+    def test_a_failed_plan_leaves_someone_elses_edit_to_the_file_alone(self):
+        report = 'Repairs\n1. Line 2: Change "5 rows" to "6 rows".\n'
+        out = scoped_run("sh-foreign", report, foreignEditAt="read-r1-facts")  # someone adds a line after the readers read the file: `plan` refuses, and the line is not ours to undo
+        self.assertEqual(out["result"]["outcome"], "repair-failed")
+        self.assertEqual(repair_row(out)["outcome"], "plan-failed")
+        self.assertEqual(out["finalText"], DOC + "OWNER EDIT\n")  # the owner's line is still there and code's edit was not applied on top of it
+        self.assertIn("changed since", repair_row(out)["reason"])
 
     def test_a_lock_lost_before_scope_runs_no_scope_and_leaves_the_file_to_the_new_holder(self):
         out = scoped_run("sl", 'Repairs\n1. Line 4: tidy the page row\n', edits=[{"replace": [3, "name: BETA"]}], stealLockAt="repair-r1")

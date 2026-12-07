@@ -1012,6 +1012,7 @@ workflow(
             fs.writeFileSync(bp, text + "\n", "utf8");
             return { held, ok: true, detail: "", text, path: bp, planJson: "" };
           }
+          const beforePlan = fs.readFileSync(file); // `plan` refuses a file someone else edited since the readers read it; that edit is theirs and must survive a failed plan
           const planned = sh("python3", ["-I", scopeScript, "plan", "--file", file, "--source", path.join(prep.roundDir, base), "--reports", ...checksForLevel.map((c) => reportOf(c)),
             "--failed", failedChecks.join(","), "--lacking", lackingChecks.join(","), "--pre", preCopy, "--out", planPath]);
           let plan: RepairPlan | null = null;
@@ -1020,7 +1021,11 @@ workflow(
           }
           if (!plan) {
             const why = planned.code !== 0 ? `repair_scope.py plan exited ${planned.code}: ${planned.out.trim().split("\n").pop()?.slice(0, 200) ?? ""}` : "repair_scope.py plan printed no readable plan";
-            if (fs.existsSync(readCopy)) fs.copyFileSync(readCopy, file); // whatever `plan` did to the file is undone: back to the bytes the readers read, not the half-built result
+            // whatever `plan` did to the file is undone. When the file was this run's own bytes (as read, or the result an earlier try computed) it goes back to the bytes the readers read, not the half-built result;
+            // when it held someone else's edit, only a change `plan` itself made is undone and that edit stays.
+            const own = (f: string) => fs.existsSync(f) && sha256(f) === crypto.createHash("sha256").update(beforePlan).digest("hex");
+            if (own(readCopy) || own(preCopy)) { if (fs.existsSync(readCopy)) fs.copyFileSync(readCopy, file); }
+            else if (!fs.readFileSync(file).equals(beforePlan)) fs.writeFileSync(file, beforePlan);
             appendLog(payload.name, "repair", "plan-failed", Date.now() - repairMark.startedAtMs, { round: rd, reason: why, checks: [...failedChecks, ...lackingChecks], ...repairCounts(null, null) });
             return { held, ok: false, detail: why, text: "", path: "", planJson: "" };
           }
