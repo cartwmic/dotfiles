@@ -7,6 +7,7 @@ Run: python3 -m unittest discover -s tests/op-token -v
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -20,6 +21,9 @@ ROOT = Path(__file__).resolve().parents[2]
 # The shell the script runs under; the default is the machine's `sh`. OP_READ_CACHED_SH names another (dash, or bash linked as `sh`).
 SH = os.environ.get("OP_READ_CACHED_SH", "sh")
 SCRIPT = ROOT / "dot_local/user_scripts/executable_op_read_cached.sh"
+# The script times itself from /proc/uptime (Linux, any shell) or, without a /proc, from bash's $SECONDS (macOS /bin/sh). CLOCK: this host has one.
+SH_HAS_SECONDS = subprocess.run([SH, "-c", 'echo "${SECONDS:-none}"'], capture_output=True, text=True).stdout.strip() != "none"
+CLOCK = Path("/proc/uptime").exists() or SH_HAS_SECONDS
 REF = "op://developer/item/password"
 TOKEN = "ops_fake-token-for-tests-only"  # a stand-in service-account token; never a real one
 NO_TOKEN = "1Password service account token not set; refusing to use the desktop app (playbook 78819cbd)"
@@ -57,7 +61,7 @@ class OpReadCached(unittest.TestCase):
         (self.bin / "op").write_text(FAKE_OP)
         (self.bin / "op").chmod(0o755)
 
-    def run_script(self, *args, token_env=None, token_file=None, extra_env=None):
+    def run_script(self, *args, token_env=None, token_file=None, extra_env=None, script=None):
         """token_env: the OP_SERVICE_ACCOUNT_TOKEN value to set (None: unset). token_file: the token file's text, if any."""
         if token_file is not None:
             (self.home / ".config/agent-harness").mkdir(parents=True, exist_ok=True)
@@ -67,7 +71,7 @@ class OpReadCached(unittest.TestCase):
         if token_env is not None:
             env["OP_SERVICE_ACCOUNT_TOKEN"] = token_env
         env.update(extra_env or {})
-        return subprocess.run([SH, str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=60)
+        return subprocess.run([SH, str(script or SCRIPT), *args], env=env, capture_output=True, text=True, timeout=60)
 
     def cache_entry(self):
         """The one cached value file, wherever the layout puts it."""
@@ -159,12 +163,12 @@ class OpReadCached(unittest.TestCase):
     def test_a_fresh_hit_reads_the_file_without_op_hashing_or_the_token(self):
         self.assertEqual(self.run_script(REF, token_env=TOKEN).returncode, 0)  # a miss: caches the value
         self.calls.unlink()
-        for name in ("op", "shasum", "sha256sum"):
+        for name in ("op", "shasum", "sha256sum", "ps"):
             self.slow_tool(name)  # each hangs 30 s: a hit that touched one would blow the bound below
         done = self.run_script(REF, token_env="", token_file="unreadable-on-purpose")
         self.assertEqual((done.returncode, done.stdout), (0, "secret-value"), done.stderr)
         # Each stand-in logs its call before it hangs, so a hit that touched one is seen here, whatever the machine's speed.
-        self.assertEqual(self.op_calls(), [], "a hit ran none of op, shasum or sha256sum")
+        self.assertEqual(self.op_calls(), [], "a hit ran none of op, shasum, sha256sum or ps")
 
     def test_the_cache_path_is_built_from_the_reference(self):
         self.assertEqual(self.run_script(REF, token_env=TOKEN).returncode, 0)
@@ -399,8 +403,7 @@ class OpReadCached(unittest.TestCase):
         (self.bin / "find").write_text('#!/bin/sh\n: > "$FAKE_CALLS.find"\nsleep %s\nexec /usr/bin/find "$@"\n' % seconds)
         (self.bin / "find").chmod(0o755)
 
-    @unittest.skipUnless(subprocess.run([SH, "-c", 'echo "${SECONDS:-none}"'], capture_output=True, text=True).stdout.strip() != "none",
-                         "this sh has no $SECONDS (dash): slow hits are not timed there, by design")
+    @unittest.skipUnless(CLOCK, "this sh has neither /proc/uptime nor $SECONDS: slow hits are not timed there, by design")
     def test_a_hit_that_takes_seconds_is_recorded_as_slow(self):
         self.assertEqual(self.run_script(REF, token_env=TOKEN).returncode, 0)  # a miss: caches the value
         self.stalled_find(3.2)
@@ -429,6 +432,88 @@ class OpReadCached(unittest.TestCase):
         record = json.loads([l for l in self.records() if '"event":"caller-killed"' in l][0])
         self.assertEqual(record["phase"], "hit", record)
         self.assertEqual(record["ref"], REF, record)
+        if CLOCK:
+            self.assertIsInstance(record["seconds"], int, record)
+            self.assertGreaterEqual(record["seconds"], 0, record)
+        else:
+            self.assertIsNone(record["seconds"], record)
+
+    def script_copy(self, hide_proc, hide_seconds):
+        """A copy of the script in which the named clock cannot be found: /proc/uptime points at a missing file, and the shell's $SECONDS is a
+        name nothing sets. Each edit must change the copy, so a rename in the script cannot turn these tests into runs of the real thing."""
+        src = SCRIPT.read_text()
+        if hide_proc:
+            self.assertIn("/proc/uptime", src)
+            src = src.replace("/proc/uptime", "/nonexistent/uptime")
+        if hide_seconds:
+            hidden = re.sub(r"(?<![A-Z_])SECONDS\b", "NO_CLOCK_FOR_TEST", src)
+            self.assertNotEqual(hidden, src, "the script reads $SECONDS")
+            src = hidden
+        copy = self.tmp / "op_read_cached.sh"
+        copy.write_text(src)
+        return copy
+
+    def await_marker(self, marker):
+        # safety-deadline: a stalled `find` stand-in must have started; only a failure waits this long
+        deadline = time.monotonic() + 30
+        while not marker.exists():
+            if time.monotonic() > deadline:
+                self.fail("the stalled find never started: %s" % marker)
+            time.sleep(0.05)
+
+    def await_record(self, event):
+        # safety-deadline: the record is written in the background after the value is returned; only a failure waits this long
+        deadline = time.monotonic() + 30
+        while True:
+            found = [json.loads(l) for l in self.records() if '"event":"%s"' % event in l]
+            if found:
+                return found[0]
+            if time.monotonic() > deadline:
+                self.fail("no %s record was written" % event)
+            time.sleep(0.05)
+
+    def kill_a_stalled_hit(self, script):
+        """SIGTERM a hit of `script` that a stalled `find` holds; returns (exit code, stdout, the caller-killed record)."""
+        self.stalled_find(2)
+        env = {"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "OP_READ_CACHE_DIR": str(self.tmp / "cache"),
+               "XDG_STATE_HOME": str(self.tmp / "state"), "FAKE_CALLS": str(self.calls)}
+        marker = Path(str(self.calls) + ".find")
+        marker.unlink(missing_ok=True)  # an earlier stalled hit in the same test left its mark: this wait is for the kill's own
+        proc = subprocess.Popen([SH, str(script), REF], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        self.await_marker(marker)
+        proc.terminate()
+        out, _ = proc.communicate(timeout=15)
+        return proc.returncode, out, self.await_record("caller-killed")
+
+    def test_with_neither_clock_a_hit_and_a_kill_still_work_under_set_eu(self):
+        """No /proc/uptime and no $SECONDS, in any shell: the script runs under `set -eu`, so an empty or unset clock reaching arithmetic or a bare
+        expansion would abort it. A hit, a hit slow enough to reach the slow-hit check, and a kill must all behave; the kill's time is null."""
+        copy = self.script_copy(hide_proc=True, hide_seconds=True)
+        self.assertEqual(self.run_script(REF, token_env=TOKEN, script=copy).returncode, 0)  # a miss: caches the value
+        done = self.run_script(REF, token_env="", script=copy)
+        self.assertEqual((done.returncode, done.stdout), (0, "secret-value"), done.stderr)
+        self.stalled_find(3.2)  # the slow hit reaches note_slow_hit with no clock
+        done = self.run_script(REF, token_env="", script=copy)
+        self.assertEqual((done.returncode, done.stdout), (0, "secret-value"), done.stderr)
+        code, out, record = self.kill_a_stalled_hit(copy)
+        self.assertEqual((code, out), (143, b""))
+        self.assertEqual(record["phase"], "hit", record)
+        self.assertIsNone(record["seconds"], record)
+
+    @unittest.skipUnless(SH_HAS_SECONDS, "needs a sh with $SECONDS (bash): the macOS /bin/sh, run here as bash invoked as sh")
+    def test_without_proc_uptime_the_clock_falls_back_to_seconds(self):
+        """macOS has no /proc, and its sh is bash: hide /proc/uptime and the time comes from $SECONDS, for a kill and for a slow hit."""
+        copy = self.script_copy(hide_proc=True, hide_seconds=False)
+        self.assertEqual(self.run_script(REF, token_env=TOKEN, script=copy).returncode, 0)  # a miss: caches the value
+        code, out, record = self.kill_a_stalled_hit(copy)
+        self.assertEqual((code, out), (143, b""))
+        self.assertIsInstance(record["seconds"], int, record)
+        self.assertGreaterEqual(record["seconds"], 0, record)
+        self.stalled_find(3.2)
+        done = self.run_script(REF, token_env="", script=copy)
+        self.assertEqual((done.returncode, done.stdout), (0, "secret-value"), done.stderr)
+        self.assertGreaterEqual(self.await_record("slow-hit")["seconds"], 3)
 
 
 # The gaps between a `&` and the `x_pid=$!` after it, and before `wait`, where a caller's SIGTERM can land. Each test runs a copy of the
