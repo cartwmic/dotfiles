@@ -59,8 +59,8 @@ EXPECTED_STEWARDS = {
 }
 LINK_RENEW = {"link-renew-daily": {"kind": "daily", "t": "05:15"}}
 EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *LINK_RENEW, "watchdog-hourly")
-EXPECTED_SYSTEMD_TIMERS = ("qmd-refresh", "plane-sync")   # approved schedules that are systemd user timers, not T3 workflows (no model runs)
-EXPECTED_K8S_CRONJOBS = ("seedbox-sweeper", "syncthing-watch")   # approved schedules that are CronJobs in the homelab cluster (cartwmic-homelab-v2 k8s/seedbox-watch; no model runs)
+EXPECTED_SYSTEMD_TIMERS = ("qmd-refresh", "plane-sync", "pve-pool01-replicate")   # approved schedules that are systemd user timers, not T3 workflows (no model runs)
+EXPECTED_K8S_CRONJOBS = ("seedbox-sweeper", "syncthing-watch", "homelab-steward-renovate")   # approved schedules that are CronJobs in the homelab cluster (cartwmic-homelab-v2 k8s/seedbox-watch; no model runs)
 REMOVED_STEWARDS = ("steward-email", "steward-backups", "steward-security", "steward-dotfiles-hygiene", "steward-alert", "steward-budget", "steward-homelab")
 SEAT_NAMES = ("coordinator", "lead", "planner", "builder", "builder_small", "scout")
 
@@ -1086,7 +1086,7 @@ runScenario(async () => {
 const approvalsRaw = fs.readFileSync(approvalsPath, 'utf8');
 const scheduled = JSON.parse(process.argv[6]);
 // where each approved schedule runs: the stewards and the link renewal on the pod, the watchdog on both machines, the systemd timers (no systemd in the pod) on omarchy, the two CronJobs in the homelab cluster
-const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : ['qmd-refresh', 'plane-sync'].includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch'].includes(n) ? ['homelab-cluster'] : ['agent-host']);
+const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : ['qmd-refresh', 'plane-sync'].includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : ['agent-host']);
 for (const name of scheduled) {
   const host = hostsOf(name)[0];
   if (!stewardsMod.isScheduleEnabledInText(approvalsRaw, name, host)) fail(`isScheduleEnabledInText returned false for enabled entry: ${name}`);
@@ -4809,12 +4809,13 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertEqual(text.count("    enabled: true\n"), len(names))
         self.assertIsNone(re.search(r"^\s+enabled: false", text, re.M))
         self.assertEqual(text.count("    kind: t3-workflow\n"), len(EXPECTED_SCHEDULED))
-        self.assertEqual(text.count("    kind: systemd-timer\n"), 1)
+        self.assertEqual(text.count("    kind: systemd-timer\n"), 2)
         self.assertEqual(text.count("    kind: systemd-user-timer\n"), 1)
         self.assertEqual(text.count("    kind: k8s-cronjob\n"), len(EXPECTED_K8S_CRONJOBS))
         for name in EXPECTED_K8S_CRONJOBS:
             self.assertRegex(text, r"  %s:\n    kind: k8s-cronjob\n" % name)
         self.assertRegex(text, r"  qmd-refresh:\n    kind: systemd-timer\n")
+        self.assertRegex(text, r"  pve-pool01-replicate:\n    kind: systemd-timer\n")
         self.assertRegex(text, r"  plane-sync:\n    kind: systemd-user-timer\n")
         # four original schedules (x-list, retro, board-grooming, the watchdog) were approved on 2026-12-02 and token-efficiency a day later;
         # the other eight rows came with the Phase 4 Intent (the cutover of the shared stewards to the pod, the link renewal)
