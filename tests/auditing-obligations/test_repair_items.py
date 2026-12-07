@@ -71,6 +71,9 @@ class FileLines(unittest.TestCase):
         self.assertEqual(ri.file_lines("see PR line 5, log line 6, brief line 7", OWN), [])
         self.assertEqual(ri.file_lines("line 12 of ci.yml says", OWN), [])
         self.assertEqual(ri.file_lines("ci-par.py line 69", OWN), [])
+        self.assertEqual(ri.file_lines("`kgate-run1.out` line 3 shows it", OWN), [])  # a name wrapped in backticks or quotes is a name too
+        self.assertEqual(ri.file_lines("(`ci-par.py` line 69) and 'kgate-run2.out' line 30", OWN), [])
+        self.assertEqual(ri.file_lines("`pr-triage.md` line 59 is wrong", OWN), [59])
 
     def test_a_cite_of_the_owners_own_file_by_name_is_kept(self):
         self.assertEqual(ri.file_lines("Line 276 of pr-triage.md.numbered says", OWN), [276])

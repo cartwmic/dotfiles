@@ -239,7 +239,8 @@ def file_lines(text, own_names):
         before = text[: m.start()].split()
         prev = before[-1] if before else ""
         word = re.sub(r"[^a-z]", "", prev.lower())
-        if prev and (FILEISH.fullmatch(prev) or "/" in prev) and os.path.basename(prev.strip("`'\"(),:;")) not in own:
+        bare = prev.strip("`'\"(),:;")
+        if bare and (FILEISH.fullmatch(bare) or "/" in bare) and os.path.basename(bare) not in own:
             continue
         if word in _NOT_OURS:
             continue

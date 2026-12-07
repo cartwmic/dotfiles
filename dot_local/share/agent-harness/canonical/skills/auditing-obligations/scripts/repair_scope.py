@@ -155,7 +155,7 @@ def build_plan(a):
     own = {os.path.basename(a.file), os.path.basename(a.file) + ".numbered"}
     failed, lacking = names(a.failed), names(a.lacking)
     live = failed + [c for c in lacking if c not in failed]
-    by_check, report_of, have_report = {}, {}, set()
+    by_check, report_of = {}, {}
     for path in a.reports:
         m = REPORT.match(os.path.basename(path))
         if not m or m.group(1) not in live:
@@ -166,7 +166,6 @@ def build_plan(a):
         except OSError:
             continue
         check = m.group(1)
-        have_report.add(check)
         by_check[check] = repair_items.parse_report(text)["items"]
         report_of[check] = path
     unscoped = [c for c in failed if not by_check.get(c)]

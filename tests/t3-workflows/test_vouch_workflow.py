@@ -1492,7 +1492,7 @@ class VouchScopedRepair(unittest.TestCase):
             self.assertNotIn("repair_mode", next(r for r in out["rows"] if r["stage"] == "start"))
             if old is None:
                 continue
-            was = scoped_run(f"sd-{tag}", report, payload=payload) if False else run_scenario(scenario(f"sd-{tag}", {"maxRounds": 2, **payload}, verdicts={"1:precision": "FAIL"}, reports={"1:precision": report}, fileText=DOC), wf=old)
+            was = run_scenario(scenario(f"sd-{tag}", {"maxRounds": 2, **payload}, verdicts={"1:precision": "FAIL"}, reports={"1:precision": report}, fileText=DOC), wf=old)
             self.assertEqual(normalise(brief_of(was, "repair-r1")), normalise(brief), tag)
             self.assertEqual([(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms"})) for r in out["rows"]], [(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms"})) for r in was["rows"]], tag)
             self.assertEqual(out["finalText"], was["finalText"])
