@@ -92,6 +92,7 @@ class ContainerHome(Scratch):
     def test_desktop_systemd_launchd_and_unused_tool_files_are_left_out(self):
         for left in LEFT_OUT:
             self.assertFalse([p for p in self.managed if p == left or p.startswith(left + "/")], left)
+        self.assertNotIn(".local/bin/git-author-guard", self.managed)   # the pre-push author guard is personal Linux only; script 82 is not in the pod's nine
 
     def test_session_cost_command_and_code_are_in_the_pod_but_not_its_timer(self):   # `session-cost workstreams` collects and reports by hand; the pod has no systemd
         self.assertLessEqual({".local/bin/session-cost", ".local/share/token-efficiency/session_cost.py", ".local/share/token-efficiency/workstreams.py",

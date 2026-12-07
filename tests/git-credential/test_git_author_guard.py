@@ -1,0 +1,282 @@
+"""The pre-push author guard and run_onchange_after_82_git_author_guard_linux.sh, which wires it into git. Everything runs in a private HOME with the real git.
+
+Config hooks (hook.<name>.event / .command) need a recent git. The probe test fails, with a plain message, on a git that does not run them or does not pass the
+pre-push lines on stdin; it is never skipped, so a git that cannot run the guard is seen as red.
+"""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "run_onchange_after_82_git_author_guard_linux.sh"
+GUARD = ROOT / "dot_local/bin/executable_git-author-guard"
+REFUSE = ROOT / "dot_local/bin/executable_agent-refuse"
+ZERO = "0" * 40
+PLACEHOLDER_EMAIL = "t@e.x"
+REAL_EMAIL = "real@users.noreply.github.com"
+COMMAND = "~/.local/bin/git-author-guard"
+
+
+class Scratch(unittest.TestCase):
+    """A scratch HOME with the tracked guard and agent-refuse in ~/.local/bin, and a git that reads nothing outside it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "home"
+        self.bin = self.home / ".local/bin"
+        self.bin.mkdir(parents=True)
+        for src, name in ((GUARD, "git-author-guard"), (REFUSE, "agent-refuse")):
+            shutil.copy(src, self.bin / name)
+            (self.bin / name).chmod(0o755)
+        self.guard_log = self.home / "guard.jsonl"
+        self.env = {
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "HOME": str(self.home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "XDG_CONFIG_HOME": str(self.home / ".config"),
+            "XDG_STATE_HOME": str(self.home / ".local/state"),
+            "AGENT_HARNESS_GUARD_LOG": str(self.guard_log),
+        }
+
+    def git(self, *args, cwd=None, env=None):
+        return subprocess.run(["git", *args], cwd=cwd, env=env or self.env, capture_output=True, text=True, timeout=60)
+
+    def run_script(self, env=None):
+        return subprocess.run(["/bin/sh", str(SCRIPT)], env=env or self.env, capture_output=True, text=True, timeout=60)
+
+    def identity_env(self, name, email):
+        return {**self.env, "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
+
+    def work_repo(self, name, ident_name, ident_email):
+        """A work repo with one commit made by the given identity (through the environment, never `git config user.*`)."""
+        repo = self.home / name
+        self.assertEqual(self.git("init", "-q", "-b", "main", str(repo)).returncode, 0)
+        c = self.git("commit", "-q", "--allow-empty", "-m", "x", cwd=repo, env=self.identity_env(ident_name, ident_email))
+        self.assertEqual(c.returncode, 0, c.stderr)
+        return repo
+
+    def bare_repo(self, name):
+        bare = self.home / name
+        self.assertEqual(self.git("init", "-q", "--bare", "-b", "main", str(bare)).returncode, 0)
+        return bare
+
+    def head(self, repo):
+        return self.git("rev-parse", "HEAD", cwd=repo).stdout.strip()
+
+    def run_guard(self, repo, sha, env=None):
+        stdin = f"refs/heads/main {sha} refs/heads/main {ZERO}\n"
+        return subprocess.run([str(self.bin / "git-author-guard")], cwd=repo, env=env or self.env, input=stdin, capture_output=True, text=True, timeout=60)
+
+    def log_rows(self):
+        if not self.guard_log.exists():
+            return []
+        return [json.loads(line) for line in self.guard_log.read_text().splitlines() if line.strip()]
+
+    def config_values(self, key):
+        r = self.git("config", "--global", "--get-all", key)
+        return r.stdout.split("\n")[:-1] if r.returncode == 0 else []
+
+    def push(self, repo, bare):
+        return self.git("push", "-q", str(bare), "main", cwd=repo)
+
+    def bare_has_main(self, bare):
+        return self.git("--git-dir", str(bare), "rev-parse", "--verify", "-q", "refs/heads/main").returncode == 0
+
+
+class Probe(Scratch):
+    def test_this_git_runs_config_hooks_and_passes_the_pre_push_lines_on_stdin(self):
+        marker = self.home / "marker"
+        self.git("config", "--global", "hook.probe.event", "pre-push")
+        # git appends the remote name and url to a hook command, so the command ends with `true` to swallow them.
+        self.git("config", "--global", "hook.probe.command", f"cat > {marker}; true")
+        repo = self.work_repo("work", "Real Person", REAL_EMAIL)
+        self.push(repo, self.bare_repo("remote.git"))
+        self.assertTrue(marker.exists() and "refs/heads/main" in marker.read_text(),
+                        "this git does not run config hooks, or does not pass the pre-push lines on stdin")
+
+
+class Refusal(Scratch):
+    def test_a_commit_authored_by_a_placeholder_is_refused_with_exit_1_and_the_message(self):
+        repo = self.work_repo("work", "t", PLACEHOLDER_EMAIL)
+        sha = self.head(repo)
+        r = self.run_guard(repo, sha)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn(f"git-author-guard: commit {sha[:8]}: author name is blank or a placeholder ('t')", r.stderr)
+        self.assertIn(f"author email is a placeholder ({PLACEHOLDER_EMAIL})", r.stderr)
+        self.assertIn("push refused", r.stderr)
+        rows = self.log_rows()
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual((rows[0]["action"], rows[0]["tool"], rows[0]["exit"]), ("refuse", "git-author-guard", 1))
+
+    def test_the_refusal_is_still_exit_1_and_logged_when_the_bin_folder_is_not_on_path(self):
+        repo = self.work_repo("work", "t", PLACEHOLDER_EMAIL)
+        env = {**self.env, "PATH": "/usr/bin:/bin"}
+        r = self.run_guard(repo, self.head(repo), env=env)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("push refused", r.stderr)
+        self.assertEqual(len(self.log_rows()), 1)
+
+    def test_a_missing_agent_refuse_still_refuses_and_still_explains(self):
+        repo = self.work_repo("work", "t", PLACEHOLDER_EMAIL)
+        (self.bin / "agent-refuse").unlink()
+        env = {**self.env, "PATH": "/usr/bin:/bin"}
+        r = self.run_guard(repo, self.head(repo), env=env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("author name is blank or a placeholder", r.stderr)
+        self.assertIn("git-author-guard: push refused", r.stderr)
+
+    def test_a_blank_committer_name_is_refused(self):
+        # git itself refuses to make such a commit, so the commit object is written by hand.
+        repo = self.work_repo("work", "Real Person", REAL_EMAIL)
+        tree = self.git("rev-parse", "HEAD^{tree}", cwd=repo).stdout.strip()
+        raw = (f"tree {tree}\nauthor Real Person <{REAL_EMAIL}> 0 +0000\ncommitter  <{REAL_EMAIL}> 0 +0000\n\nz\n")
+        made = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"], cwd=repo, env=self.env, input=raw, capture_output=True, text=True)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        r = self.run_guard(repo, made.stdout.strip())
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("committer name is blank", r.stderr)
+
+    def test_a_real_identity_passes_with_no_output_and_no_log_row(self):
+        repo = self.work_repo("work", "Real Person", REAL_EMAIL)
+        r = self.run_guard(repo, self.head(repo))
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertEqual(self.log_rows(), [])
+
+
+class WireScript(Scratch):
+    def test_two_runs_leave_exactly_one_event_and_one_command(self):
+        first = self.run_script()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("set hook.authorguard.event", first.stdout)
+        self.assertIn("set hook.authorguard.command", first.stdout)
+        self.assertEqual(self.config_values("hook.authorguard.event"), ["pre-push"])
+        self.assertEqual(self.config_values("hook.authorguard.command"), [COMMAND])
+        config = self.home / ".config/git/config"
+        before = (config if config.exists() else self.home / ".gitconfig").read_bytes()
+        second = self.run_script()
+        self.assertEqual((second.returncode, second.stdout + second.stderr), (0, ""))
+        self.assertEqual(self.config_values("hook.authorguard.event"), ["pre-push"])
+        self.assertEqual(self.config_values("hook.authorguard.command"), [COMMAND])
+        self.assertEqual((config if config.exists() else self.home / ".gitconfig").read_bytes(), before)
+
+    def test_it_records_one_line_per_key_set_and_none_on_the_second_run(self):
+        record = self.home / ".local/state/agent-harness/git-author-guard-linux.jsonl"
+        self.run_script()
+        self.assertEqual(len(record.read_text().splitlines()), 2)
+        self.run_script()
+        self.assertEqual(len(record.read_text().splitlines()), 2)
+        keys = {json.loads(line)["key"] for line in record.read_text().splitlines()}
+        self.assertEqual(keys, {"hook.authorguard.event", "hook.authorguard.command"})
+
+    def test_other_settings_are_untouched_and_a_wrong_command_is_replaced_not_duplicated(self):
+        self.git("config", "--global", "alias.st", "status")
+        self.git("config", "--global", "hook.other.event", "pre-commit")
+        self.git("config", "--global", "hook.other.command", "true")
+        self.git("config", "--global", "hook.authorguard.command", "/somewhere/else")
+        self.run_script()
+        self.assertEqual(self.config_values("alias.st"), ["status"])
+        self.assertEqual(self.config_values("hook.other.event"), ["pre-commit"])
+        self.assertEqual(self.config_values("hook.other.command"), ["true"])
+        self.assertEqual(self.config_values("hook.authorguard.command"), [COMMAND])
+        self.assertEqual(self.config_values("hook.authorguard.event"), ["pre-push"])
+
+    def test_it_updates_the_config_git_already_uses_and_does_not_create_gitconfig(self):
+        config = self.home / ".config/git/config"
+        config.parent.mkdir(parents=True)
+        config.write_text("[alias]\n\tst = status\n")
+        self.run_script()
+        self.assertFalse((self.home / ".gitconfig").exists())
+        self.assertIn("pre-push", config.read_text())
+        self.assertEqual(self.config_values("hook.authorguard.event"), ["pre-push"])
+
+    def test_a_later_empty_entry_that_clears_the_hook_is_repaired(self):
+        config = self.home / ".config/git/config"
+        config.parent.mkdir(parents=True)
+        config.write_text(f"[hook \"authorguard\"]\n\tevent = pre-push\n\tevent =\n\tcommand = {COMMAND}\n\tcommand =\n")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.config_values("hook.authorguard.event"), ["pre-push"])
+        self.assertEqual(self.config_values("hook.authorguard.command"), [COMMAND])
+        third = self.run_script()
+        self.assertEqual(third.stdout + third.stderr, "")
+        self.assertEqual(self.config_values("hook.authorguard.event"), ["pre-push"])
+
+    def test_no_git_is_a_notice_and_exit_0(self):
+        empty = self.home / "empty"
+        empty.mkdir()
+        sh_dir = empty
+        for tool in ("uname", "sh", "date", "mkdir", "tr", "sed", "dirname"):
+            found = shutil.which(tool)
+            if found:
+                (sh_dir / tool).symlink_to(found)
+        r = self.run_script(env={**self.env, "PATH": str(sh_dir)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("git is not installed", r.stdout)
+
+
+class RealPush(Scratch):
+    """A real `git push` to a local bare repo, with the hook configured by running script 82, not by hand."""
+
+    def wire(self):
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_push_with_a_placeholder_author_is_blocked(self):
+        self.wire()
+        repo = self.work_repo("work", "t", PLACEHOLDER_EMAIL)
+        bare = self.bare_repo("remote.git")
+        r = self.push(repo, bare)
+        self.assertNotEqual(r.returncode, 0, "the push must be refused, but it was accepted")
+        self.assertIn("git-author-guard", r.stderr)
+        self.assertIn("push refused", r.stderr)
+        self.assertFalse(self.bare_has_main(bare))
+
+    def test_a_push_with_a_real_identity_is_allowed(self):
+        self.wire()
+        repo = self.work_repo("work", "Real Person", REAL_EMAIL)
+        bare = self.bare_repo("remote.git")
+        r = self.push(repo, bare)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.bare_has_main(bare))
+
+    def test_with_no_hook_configured_the_placeholder_push_goes_through(self):
+        repo = self.work_repo("work", "t", PLACEHOLDER_EMAIL)
+        bare = self.bare_repo("remote.git")
+        r = self.push(repo, bare)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.bare_has_main(bare))
+
+
+def ignored(profile, chezmoi_os):
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / "chezmoi.yaml"
+        cfg.write_text("{}\n")
+        r = subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(cfg), "execute-template", "--override-data",
+                            json.dumps({"profile": profile, "chezmoi": {"os": chezmoi_os}})],
+                           input=(ROOT / ".chezmoiignore").read_text(), capture_output=True, text=True, timeout=120, env={**os.environ, "HOME": tmp})
+    assert r.returncode == 0, r.stderr
+    return {line.strip() for line in r.stdout.splitlines() if line.strip() and not line.startswith("#")}
+
+
+@unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is not installed")
+class Deployment(unittest.TestCase):
+    NAMES = ("82_git_author_guard_linux.sh", ".local/bin/git-author-guard")
+
+    def test_only_personal_linux_gets_the_script_and_the_guard(self):
+        personal = ignored("personal", "linux")
+        for name in self.NAMES:
+            self.assertNotIn(name, personal)
+        for profile, chezmoi_os in (("personal", "darwin"), ("axon-work-computer", "darwin"), ("axon-work-computer", "linux"), ("termux", "android")):
+            got = ignored(profile, chezmoi_os)
+            for name in self.NAMES:
+                with self.subTest(name, profile=profile, os=chezmoi_os):
+                    self.assertIn(name, got)
+
+
+if __name__ == "__main__":
+    unittest.main()
