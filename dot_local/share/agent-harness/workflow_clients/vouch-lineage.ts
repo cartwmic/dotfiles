@@ -56,7 +56,8 @@ export function appendLineage(stateDir: string, row: LineageRow): boolean {
 
 export type LineageState = { rounds: number; launches: number; limit: number; open: number; blocked: boolean; repeated: { cell: number; n: number }[] };
 
-// `thisMaxRounds` sets the limit only when the lineage has no rounds yet: a higher maxRounds on a relaunch cannot raise the limit.
+// The limit is 2 x the maxRounds of the span's FIRST round row (`thisMaxRounds` when there is none yet): a later launch with a higher or lower maxRounds cannot move it, so the
+// run that stops at the limit and the launch after it agree on one number.
 export function lineageState(rows: LineageRow[], realFile: string, thisMaxRounds: number): LineageState {
   const mine = rows.filter((r) => r.file === realFile);
   let start = 0;
@@ -64,8 +65,8 @@ export function lineageState(rows: LineageRow[], realFile: string, thisMaxRounds
     if (r.t === "reset" || (r.t === "round" && r.outcome === "pass")) start = i + 1;
   });
   const span = mine.slice(start).filter((r) => r.t === "round");
-  const seen = span.reduce((m, r) => Math.max(m, Number(r.max_rounds) || 0), 0);
-  const limit = 2 * (span.length > 0 ? seen : thisMaxRounds);
+  const first = span.length > 0 ? Number(span[0].max_rounds) || 0 : 0;
+  const limit = 2 * (first || thisMaxRounds);
   const open = span.length ? Number(span[span.length - 1].open) || 0 : 0;
   const rounds = span.length;
   const perCell = new Map<number, Set<number>>();

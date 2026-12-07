@@ -425,7 +425,7 @@ workflow(
     let lockPaths: string[] = [];
     let lineageBase = 0;
     let lineageLimit = 2 * maxRounds;
-    const touch = () => { try { const now = Date.now(); return touchLocks(lockPaths, { holder, run: payload.name, file: realFile, outDir, started: now, heartbeat: now }).held; } catch { return true; } };
+    const touch = () => { try { const now = Date.now(); return touchLocks(lockPaths, { holder, run: payload.name, file: realFile, outDir, started: now, heartbeat: now }).held; } catch { return false; } };
     const verdictScript = payload.verdictScript || defaultVerdictScript();
     const checksForLevel = LEVEL_CHECKS[level] || LEVEL_CHECKS["sign-off"];
     const contextBlock = payload.contextPaths?.trim() ? `\nContext and evidence to open yourself (one path per line):\n${payload.contextPaths.trim()}\n` : "";

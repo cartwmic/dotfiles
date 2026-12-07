@@ -1191,6 +1191,16 @@ class VouchConverges(unittest.TestCase):
         self.assertEqual([r["t"] for r in four["lineage"] if r["t"] == "reset"], ["reset"])
         self.assertEqual(len(four["folders"]), 3)
 
+    def test_the_limit_is_fixed_by_the_first_launch_so_a_later_higher_maxrounds_stop_still_blocks_the_next_launch(self):
+        root = self.shared_root()
+        a = self.launch(root, "vl1", {"maxRounds": 2})
+        self.assertEqual((a["result"]["outcome"], a["result"]["rounds"]), ("max-rounds", 2))
+        b = self.launch(root, "vl2", {"maxRounds": 4})  # stops at lineage 4 = 2 x the first launch's 2
+        self.assertEqual(b["result"]["outcome"], "non-converging")
+        c = self.launch(root, "vl3", {"maxRounds": 4})  # its own rows say 4, but the limit stays 4: refused
+        self.assertEqual(c["result"]["outcome"], "refused-non-converging")
+        self.assertEqual(c["agentCalls"], [])
+
     @unittest.skipUnless(os.environ.get("VOUCH_LIVE_NOTICE"), "opt-in: sends ONE real notice to the real Coordinator thread (VOUCH_LIVE_NOTICE=1)")
     def test_live_a_non_converging_stop_sends_a_real_notice_to_the_coordinator_thread(self):
         """Proof b's last link, run by hand before merge: the same two-launch scenario, but `t3 thread send` goes to the real t3 and the real Coordinator thread id."""

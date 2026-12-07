@@ -13,8 +13,9 @@ import re
 HEADING = re.compile(r"^\s{0,3}(#{1,6}\s*)?\**Repairs\**\s*(\([^)]*\))?\s*(:\**\s*(.*))?$", re.I)
 ITEM = re.compile(r"^\s{0,3}\d+[.)]\s")
 MD_HEADING = re.compile(r"^\s{0,3}#{1,6}\s")
-# Plain-text labels that end the section (what the real reports use after their list). An item's own words never cut a section: a cut would fail open.
-LABEL = re.compile(r"^\s{0,3}\**(Non-blocking notes?|Drift|Not repairs|Notes?|Observations?|Summary|Verdict)\**\s*($|[(:])", re.I)
+# Plain-text labels that end the section (what the real reports use after their list). A label cuts only at column 0: an indented "Note:" is an item's own words, and a cut there
+# would drop the items after it (fail open). Past a cut, an item tagged [MATERIAL] still counts (see parse_report).
+LABEL = re.compile(r"^\**(Non-blocking notes?|Drift|Not repairs|Notes?|Observations?|Summary|Verdict)\**\s*($|[(:])", re.I)
 TAG = re.compile(r"\[(MATERIAL|TRIVIAL)\]", re.I)
 CITE = re.compile(r"\blines?\s+(\d+(?:\s*[-–—]\s*\d+)?(?:\s*(?:,|and|&)\s*\d+(?:\s*[-–—]\s*\d+)?)*)", re.I)
 SPAN = re.compile(r"(\d+)(?:\s*[-–—]\s*(\d+))?")
@@ -76,8 +77,12 @@ def parse_report(text):
         return {"section": True, "empty": True, "items": []}
     raw = []
     first = True
-    for row in rows[start + 1 :]:
-        if MD_HEADING.match(row) or (not ITEM.match(row) and LABEL.match(row)):
+    cut = None
+    for j, row in enumerate(rows[start + 1 :], start + 1):
+        if MD_HEADING.match(row):
+            break
+        if not ITEM.match(row) and LABEL.match(row):
+            cut = j
             break
         if first and row.strip():
             first = False
@@ -87,6 +92,17 @@ def parse_report(text):
             raw.append(ITEM.sub("", row, count=1))
         elif raw and row.strip():
             raw[-1] += "\n" + row
+    if cut is not None:
+        # Fail closed: a numbered item after the label that the reader tagged [MATERIAL] is a repair, not a note.
+        tail = []
+        for row in rows[cut + 1 :]:
+            if MD_HEADING.match(row):
+                break
+            if ITEM.match(row):
+                tail.append(ITEM.sub("", row, count=1))
+            elif tail and row.strip():
+                tail[-1] += "\n" + row
+        raw.extend(t for t in tail if _severity(t) == "material")
     return {"section": True, "empty": False, "items": [_item(n + 1, t) for n, t in enumerate(raw)]}
 
 

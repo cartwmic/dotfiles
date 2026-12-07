@@ -118,6 +118,14 @@ class SeverityGateTest(unittest.TestCase):
         (d / "V.md").write_text(f"check: recall\nfile-sha256: {hashlib.sha256(b'the file' + bytes([10])).hexdigest()}\nreader: reader-1\nverdict: FAIL\n\nreason\n")
         self.assertEqual(support.run("check_verdict.py", *args).returncode, 1)  # a FAIL with no report still fails
 
+    def test_an_indented_note_under_an_item_does_not_drop_the_material_item_after_it(self):
+        r = self.run_gate('## Repairs\n1. [TRIVIAL] Line 4: Change "a" to "b".\n   Note: this is only wording.\n2. [MATERIAL] Line 9: the count 12 is wrong; it is 14.\n')
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        r = self.run_gate('Repairs\n1. [TRIVIAL] Line 4: tense\nNotes:\n2. [MATERIAL] Line 9: the count 12 is wrong; it is 14.\n')  # a real label, then a tagged item
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        r = self.run_gate('Repairs\n1. [TRIVIAL] Line 4: tense\nNotes:\n1. [TRIVIAL] Line 9: more tense\n')  # trivial after a label stays a note
+        self.assertEqual(r.returncode, 0, r.stdout)
+
     def test_items_mode_parses_tags_cites_and_conflicts(self):
         d = Path(tempfile.mkdtemp(dir=support.SCRATCH))
         (d / "recall-r1.md").write_text('## Repairs (most serious first)\n1. [MATERIAL] Line 12: Change "total is 5" to "total is 6" (ci-par.py line 69, tests-full.log line 1384; 37\u201351 s)\n2. [TRIVIAL] Lines 12 and 20: tense\n3. plain\n   continues here\n\n## Drift (not repairs)\n1. [MATERIAL] Line 99: not a repair\n')
