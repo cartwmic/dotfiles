@@ -324,6 +324,7 @@ python3 scripts/ci-par.py \
   tests/session-cost \
   tests/mac-backup \
   tests/steward-checks-audit \
+  tests/agents-register \
   tests/designing-the-smallest-version \
   tests/t3-hook \
   tests/distilling-requirements \

@@ -1,0 +1,145 @@
+{
+  "note": "Pinned copies of the facts agents.json is checked against, so CI (which has no sibling repos) can run. AGENTS_REGISTER_LIVE=1 re-checks that every pin's needle is still in the real file and every k8s directory and lead type below against a git archive of origin/main of both repos. Re-pin this file when it fails.",
+  "source_commits_note": "Informational: the origin/main commits this file was last pinned from. The live run reports when they differ; it does not fail.",
+  "source_commits": {
+    "homelab": "f5e71bff14ad7a30f0945a9bc8c6ef7865aecd11",
+    "coordinator": "c71e9640a6fc97e8c9ba1dbc4723a8ad3d526323"
+  },
+  "k8s_steward_dirs": [
+    "budget-steward",
+    "homelab-steward",
+    "media-steward",
+    "spotify-steward",
+    "steward-shim"
+  ],
+  "lead_types": {
+    "alert-steward": [
+      "weekly"
+    ],
+    "board": [
+      "daily"
+    ],
+    "coordinator": [],
+    "homelab-chat": [],
+    "homelab": [],
+    "retro": [
+      "daily",
+      "mistakes-weekly",
+      "token-audit-weekly",
+      "intent-replay-weekly"
+    ],
+    "steward": [
+      "daily",
+      "weekly"
+    ],
+    "token-efficiency": [
+      "burn-rate",
+      "burn-daily",
+      "lead-upgrade"
+    ],
+    "x-list": [
+      "daily",
+      "audit"
+    ]
+  },
+  "alert_steward_pins": [
+    {
+      "label": "k8s/homelab-steward/configmap.yaml STATE_DIR",
+      "role": "replaces",
+      "repo": "homelab",
+      "file": "k8s/homelab-steward/configmap.yaml",
+      "needle": "STATE_DIR: \"/home/agent/.local/share/alert-steward\""
+    },
+    {
+      "label": "k8s/homelab-steward/configmap.yaml T3_PROJECT_DIR",
+      "role": "replaces",
+      "repo": "homelab",
+      "file": "k8s/homelab-steward/configmap.yaml",
+      "needle": "T3_PROJECT_DIR: \"/home/agent/alert-steward\""
+    },
+    {
+      "label": "k8s/homelab-steward/configmap.yaml THREAD_TITLE",
+      "role": "replaces",
+      "repo": "homelab",
+      "file": "k8s/homelab-steward/configmap.yaml",
+      "needle": "THREAD_TITLE: \"Alert steward\""
+    },
+    {
+      "label": "k8s/homelab-steward/pod.patch.yaml mkdir",
+      "role": "replaces",
+      "repo": "homelab",
+      "file": "k8s/homelab-steward/pod.patch.yaml",
+      "needle": "\"mkdir\", \"-p\", \"/home/agent/alert-steward\""
+    },
+    {
+      "label": "k8s/homelab-steward/brief.md createdBy",
+      "role": "replaces",
+      "repo": "homelab",
+      "file": "k8s/homelab-steward/brief.md",
+      "needle": "\"createdBy\":\"alert-steward\""
+    },
+    {
+      "label": "k8s/homelab-steward/brief.md message-tag",
+      "role": "replaces",
+      "repo": "homelab",
+      "file": "k8s/homelab-steward/brief.md",
+      "needle": "[alert-steward]"
+    },
+    {
+      "label": "k8s/arc-runners/kustomization.yaml releaseName",
+      "role": "related",
+      "repo": "homelab",
+      "file": "k8s/arc-runners/kustomization.yaml",
+      "needle": "releaseName: arc-alert-steward"
+    },
+    {
+      "label": "k8s/arc-runners/kustomization.yaml githubConfigUrl",
+      "role": "related",
+      "repo": "homelab",
+      "file": "k8s/arc-runners/kustomization.yaml",
+      "needle": "githubConfigUrl: https://github.com/cartwmic/alert-steward"
+    },
+    {
+      "label": "k8s/arc-runners/kustomization.yaml runnerScaleSetName",
+      "role": "related",
+      "repo": "homelab",
+      "file": "k8s/arc-runners/kustomization.yaml",
+      "needle": "runnerScaleSetName: arc-alert-steward"
+    },
+    {
+      "label": "k8s/cliproxyapi/make-config.sh key-field",
+      "role": "related",
+      "repo": "homelab",
+      "file": "k8s/cliproxyapi/make-config.sh",
+      "needle": "steward alert-steward; do"
+    },
+    {
+      "label": "coordinator:leads/alert-steward.json",
+      "role": "replaces",
+      "repo": "coordinator",
+      "file": "leads/alert-steward.json",
+      "needle": "\"type\": \"alert-steward\""
+    },
+    {
+      "label": "coordinator:leads/alert-steward.md",
+      "role": "replaces",
+      "repo": "coordinator",
+      "file": "leads/alert-steward.md",
+      "needle": "# Alert steward"
+    },
+    {
+      "label": "coordinator:leads/alert-steward.json link_url",
+      "role": "replaces",
+      "repo": "coordinator",
+      "file": "leads/alert-steward.json",
+      "needle": "https://alert-steward-t3."
+    },
+    {
+      "label": "coordinator:leads/alert-steward.json namespace",
+      "role": "replaces",
+      "repo": "coordinator",
+      "file": "leads/alert-steward.json",
+      "needle": "\"-n\", \"alert-steward\""
+    }
+  ]
+}
