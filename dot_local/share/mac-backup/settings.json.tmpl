@@ -1,0 +1,8 @@
+{{- /* settings.json: this machine's values for mac_backup.py (docs/mac-backup.md, "Local data keys"), from chezmoi data macBackup.*. nasRoot is not here: only rustic.toml uses it. */ -}}
+{{- range $k := list "nasHost" "nasUser" "opItem" "ntfyUrl" -}}
+{{-   $_ := includeTemplate "require_data" (dict "data" $ "path" (printf "macBackup.%s" $k)) -}}
+{{- end -}}
+{{- $m := .macBackup -}}
+{{- $out := dict "nasHost" $m.nasHost "nasUser" $m.nasUser "opItem" $m.opItem "ntfyUrl" $m.ntfyUrl -}}
+{{- if hasKey $m "darwin" -}}{{- $_ := set $out "darwin" $m.darwin -}}{{- end -}}
+{{ $out | toPrettyJson }}

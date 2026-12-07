@@ -1,0 +1,14 @@
+{{- $_ := includeTemplate "require_data" (dict "data" . "path" "macBackup.nasHost") -}}
+{{- $_ := includeTemplate "require_data" (dict "data" . "path" "macBackup.nasUser") -}}
+# ssh options for rustic's SFTP backend (rustic.toml config_file). The 1Password agent is switched
+# off for the NAS so a background run never waits on it; the key is a file with no passphrase.
+Host {{ .macBackup.nasHost }}
+    User {{ .macBackup.nasUser }}
+    IdentityFile {{ .chezmoi.homeDir }}/.ssh/mac-backup
+    IdentitiesOnly yes
+    IdentityAgent none
+    BatchMode yes
+    ConnectTimeout 15
+    ServerAliveInterval 30
+    ServerAliveCountMax 6
+    UserKnownHostsFile {{ .chezmoi.homeDir }}/.ssh/known_hosts

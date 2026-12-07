@@ -1,0 +1,80 @@
+{{- $_ := includeTemplate "require_data" (dict "data" . "path" "macBackup.nasHost") -}}
+{{- $_ := includeTemplate "require_data" (dict "data" . "path" "macBackup.nasUser") -}}
+{{- $_ := includeTemplate "require_data" (dict "data" . "path" "macBackup.nasRoot") -}}
+# Policy template for the backup to the NAS (docs/mac-backup.md). chezmoi renders it to ~/.local/share/mac-backup/rustic.toml
+# from this machine's local data (Linux only; the host name is fixed as omarchy). Credentials never appear here:
+# the repository password comes from RUSTIC_PASSWORD (1Password, read by mac_backup.py at run time)
+# and the NAS login is the key ~/.ssh/mac-backup.
+#
+# Use: rustic -P ~/.local/share/mac-backup/rustic <command>   (chezmoi puts this file there)
+
+[repository]
+repository = "opendal:sftp"
+
+[repository.options]
+endpoint = "ssh://{{ .macBackup.nasHost }}"
+root = "{{ .macBackup.nasRoot }}"
+user = "{{ .macBackup.nasUser }}"
+key = "{{ .chezmoi.homeDir }}/.ssh/mac-backup"
+# ssh_config turns off the 1Password agent for this host so a background run never waits on it.
+config_file = "{{ .chezmoi.homeDir }}/.local/share/mac-backup/ssh_config"
+known_hosts_strategy = "Add"
+
+[backup]
+host = "omarchy"
+# Two groups of snapshots per host: "state" (this file) and "git" (mac_backup.py, the git roots).
+# Grouping by host and tags keeps retention and the parent lookup per host and group even when the set of
+# worktree folders changes, and keeps one host's retention from forgetting another host's last snapshots
+# (the Mac and the Omarchy box share this repository).
+group-by = "host,tags"
+globs = [
+  # SQLite files are backed up as consistent copies in the staging folder, never live.
+  "!{{ .chezmoi.homeDir }}/.local/share/coordinator/*.sqlite*",
+  "!{{ .chezmoi.homeDir }}/.local/share/coordinator/backups",
+  "!{{ .chezmoi.homeDir }}/.local/share/agent-traces/pi/events.sqlite*",
+  "!{{ .chezmoi.homeDir }}/.local/share/loop-engine/loop.db*",
+  # Retro's live SQLite files (staged by sqlite-backup.py), its socket and its heartbeat, rewritten every few seconds
+  "!{{ .chezmoi.homeDir }}/.local/share/retro/*.sqlite*",
+  "!{{ .chezmoi.homeDir }}/.local/share/retro/inbox.sock",
+  "!{{ .chezmoi.homeDir }}/.local/share/retro/session-heartbeat.json",
+]
+
+[[backup.snapshots]]
+sources = [
+  "{{ .chezmoi.homeDir }}/.local/state/mac-backup/sqlite",
+  # The same staging, on the T3 data mount, once ~/.t3 is a mount of its own (scripts/omarchy-ssd): a snapshot and a reflink work
+  # inside one file system, so T3's database is staged there. Linux only; missing until then.
+  "{{ .chezmoi.homeDir }}/.t3/.mac-backup/sqlite",  # linux-only
+  "{{ .chezmoi.homeDir }}/.local/share/coordinator",
+  # briefs, intents and handoffs of the coordinator (never backed up before 2026-11-11)
+  "{{ .chezmoi.homeDir }}/.local/share/coordinator-workspace",
+  "{{ .chezmoi.homeDir }}/.local/share/board",
+  "{{ .chezmoi.homeDir }}/.local/share/agent-traces",
+  "{{ .chezmoi.homeDir }}/.pi/agent/sessions",
+  "{{ .chezmoi.homeDir }}/.pi/agent/missions",
+  "{{ .chezmoi.homeDir }}/.pi/agent/state",
+  "{{ .chezmoi.homeDir }}/.claude/projects",
+  "{{ .chezmoi.homeDir }}/.codex/sessions",
+  "{{ .chezmoi.homeDir }}/.t3/userdata/attachments",
+  "{{ .chezmoi.homeDir }}/.t3/userdata/secrets",
+  # job logs and result folders of the cluster gates (kgate, run-and-wake): the evidence of a run (coordinator, 2026-11-11)
+  "{{ .chezmoi.homeDir }}/.local/state/kgate",
+  "{{ .chezmoi.homeDir }}/.local/state/run-and-wake",
+  # Run folders outside git are listed by name; git work is found by mac_backup.py's git roots instead. Linux only:
+  # the lines marked linux-only are for the Linux host; chezmoi does not render this file on macOS. mac_backup.py leaves a marked folder that is missing out
+  # of the snapshot and logs a skip-source line (state_profile), because rustic fails the whole snapshot on any missing source.
+  "{{ .chezmoi.homeDir }}/tmp-home/lane-a15-run",  # linux-only
+  "{{ .chezmoi.homeDir }}/tmp-home/limits-run",  # linux-only
+  # Retro's state (config, pane-bin, session-process; SQLite via sqlite-backup.py). Linux only: the Mac never had it.
+  "{{ .chezmoi.homeDir }}/.local/share/retro",  # linux-only
+]
+tags = ["state"]
+
+[forget]
+# mac_backup.py passes --filter-host to `forget`: a [forget] filter option is accepted here but ignored, and a
+# [snapshot-filter] section would hide the other host's snapshots from restore as well.
+group-by = "host,tags"
+keep-daily = 7
+keep-monthly = 12
+keep-yearly = 3
+prune = true

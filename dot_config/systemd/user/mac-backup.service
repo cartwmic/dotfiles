@@ -1,0 +1,13 @@
+# systemd user unit: the Linux counterpart of com.cartwmic.mac-backup.plist.in (docs/mac-backup.md).
+# mac_backup.py run backs up only when today's 03:00 run has not succeeded, so the hourly timer is safe to tick often.
+[Unit]
+Description=Backup to the NAS (rustic)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/mac-backup/mac_backup.py run
+Nice=10
+IOSchedulingClass=idle
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# so notify-send reaches the desktop session's bus
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.cartwmic.mac-backup</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/python3</string><string>@HOME@/.local/share/mac-backup/mac_backup.py</string><string>run</string>
+  </array>
+  <!-- Hourly tick; the script runs a backup only when today's 03:00 run has not succeeded. A Mac that slept
+       or an NAS that was down gets its backup on the first tick after both are back. -->
+  <key>StartInterval</key><integer>3600</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>@HOME@/.local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StandardOutPath</key><string>@HOME@/.local/state/mac-backup/launchd.log</string>
+  <key>StandardErrorPath</key><string>@HOME@/.local/state/mac-backup/launchd.log</string>
+</dict></plist>

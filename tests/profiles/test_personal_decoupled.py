@@ -32,6 +32,9 @@ COORDINATOR_PATHS = re.compile(r"git/coordinator|share/coordinator|\.local/state
 
 # Source files that still name a coordinator path, each with why (other work owns them, or the work profile needs them).
 ALLOWLIST = {
+    # the NAS backup backs up the coordinator's state and workspace folders; it runs no coordinator code
+    "dot_local/share/mac-backup/executable_mac_backup.py": "backs up the coordinator's state and workspace folders as data; runs no coordinator code",
+    "dot_local/share/mac-backup/executable_rustic.toml.tmpl": "lists the coordinator's state and workspace folders as backup sources; runs no coordinator code",
     # the work profile's own text, gated on the profile at run time or by the template
     "dot_local/share/agent-harness/hooks/bash_rules.py.tmpl": "work-profile rules and refusal text; the personal profile skips them at run time (tests/agent-kill-guard)",
     "dot_local/bin/executable_ci-main-status": "work profile ledger and journal; the personal journal and owner log under ~/.local/state/coordinator-ci stay",

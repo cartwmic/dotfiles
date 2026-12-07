@@ -369,6 +369,15 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 94_plane_sync_systemd.sh
 {{- end }}
 
+{{- if ne (includeTemplate "mac_backup_config" .) "true" }}
+# NAS backup (docs/mac-backup.md): the scripts, the config templates, the four systemd user units and the load script. Opt-in: chezmoi data macBackup.enabled, default false, and
+# `true` only works on the personal profile on Linux outside container mode. Disabled (every other profile, container mode, and personal without the key): none of it is managed.
+.local/share/mac-backup
+.local/share/mac-backup/**
+.config/systemd/user/mac-backup*
+95_mac_backup_systemd.sh
+{{- end }}
+
 {{- if or (ne .profile "personal") (ne .chezmoi.os "darwin") }}
 # Coordinator LaunchAgent unit (cartwmic/coordinator): personal macOS.
 # They are inert copies; only the reconcile script puts a unit in ~/Library/LaunchAgents, and only for an opted-in instance.

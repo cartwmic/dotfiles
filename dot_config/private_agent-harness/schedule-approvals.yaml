@@ -1,8 +1,8 @@
-# Approved recurring schedules for personal hosts. Two kinds: `t3-workflow` (~/.t3/workflows/) and `systemd-timer` (a user timer under ~/.config/systemd/user/).
+# Approved recurring schedules for personal hosts. Four kinds: `t3-workflow` (~/.t3/workflows/), `systemd-user-timer` (a user timer under ~/.config/systemd/user/), `systemd-timer` (a system timer on another host, e.g. pve) and `k8s-cronjob` (a CronJob in the homelab cluster).
 # Set `enabled: false` on any entry to pause it immediately without editing workflow code. A durable pause is this file in the repo, then `dotfiles-apply`: every pod start re-applies it.
 # `hosts:` pins an entry to the machines it may run on (hostname, or STEWARD_HOSTNAME), so two personal hosts never run one steward twice.
 # The stewards and the link renewal run on the agent-host pod ([agent-host]; the pod sets STEWARD_HOSTNAME=agent-host). watchdog-hourly runs on both machines, because the plane-sync log and each
-# machine's own T3 links are read where they are written. The qmd-refresh and plane-sync timers need systemd, which the pod has not, so they stay on omarchy.
+# machine's own T3 links are read where they are written. The user timers (qmd-refresh, plane-sync, mac-backup, mac-backup-restore-check, agent-events, session-cost) need systemd, which the pod has not, so they stay on omarchy.
 # Michael approved the stewards on 2026-12-02 (token-efficiency on 2026-12-03); each runs on its own durable T3 thread. The alert, budget and homelab stewards were dropped.
 # The rows with approved_at 2026-12-04 and "Phase 4 Intent" are the sub-schedules of the legacy x-list, token-efficiency, retro and board leads, ported to the pod under the Phase 4 Intent
 # (shartifacts ca78dc4c37b773e42e416476) Michael approved, with link-renew-daily, which replaces the coordinator's lead-renew.
@@ -107,7 +107,7 @@ schedules:
     approved_at: "2026-12-06"
     notes: "Deterministic check for stalled runs or repeated errors every 10 minutes (no model call when healthy). Approved hourly on 2026-12-02; Michael changed it on 2026-12-06 (via Main a6ef7baf): 'every ten minutes for now'. The workflow keeps the name watchdog-hourly because the logs and this file read it."
   qmd-refresh:
-    kind: systemd-timer
+    kind: systemd-user-timer
     schedule: "every 60 min"
     enabled: true
     hosts: [omarchy]
@@ -122,6 +122,38 @@ schedules:
     approved_by: michael
     approved_at: "2026-12-03"
     notes: "Deterministic GitHub and TickTick mirror into Plane (plane-sync.timer; no model call, read-only upstream; docs/plane-sync.md)."
+  mac-backup:
+    kind: systemd-user-timer
+    schedule: "hourly, and 2 minutes after boot"
+    enabled: true
+    hosts: [omarchy]
+    approved_by: michael
+    approved_at: "2026-12-06"
+    notes: "Hourly tick of the NAS backup (mac-backup.timer; `mac_backup.py run` backs up only when today's 03:00 run has not succeeded; no model call; docs/mac-backup.md). Michael approved on 2026-12-06 (ask 11, answer a)."
+  mac-backup-restore-check:
+    kind: systemd-user-timer
+    schedule: "monthly, 1st at 04:00"
+    enabled: true
+    hosts: [omarchy]
+    approved_by: michael
+    approved_at: "2026-12-06"
+    notes: "Monthly restore check of the NAS backup (mac-backup-restore-check.timer; restores a random sample and compares it with the live files; no model call; docs/mac-backup.md). Michael approved on 2026-12-06 (ask 11, answer a)."
+  agent-events:
+    kind: systemd-user-timer
+    schedule: "every 2 minutes"
+    enabled: true
+    hosts: [omarchy]
+    approved_by: michael
+    approved_at: "2026-12-06"
+    notes: "agent-events exporter (agent-events.timer; starts 5 seconds after load, then every 2 minutes; no model call). Michael approved on 2026-12-06 (ask 11, answer a)."
+  session-cost:
+    kind: systemd-user-timer
+    schedule: "daily 08:00 UTC"
+    enabled: true
+    hosts: [omarchy]
+    approved_by: michael
+    approved_at: "2026-12-06"
+    notes: "Daily session-cost snapshot (session-cost.timer; list-price cost per agent seat from the Claude Code logs; no model call). Michael approved on 2026-12-06 (ask 11, answer a)."
   pve-pool01-replicate:
     kind: systemd-timer
     schedule: "daily 04:15 PST"
