@@ -1,6 +1,6 @@
 # Seat: Planner
 
-**Model:** Sonnet 5.5 high (via Claude Code). [tier: actual=4 should=3 id=S-PLANNER-01]
+**Model:** Gemini 4 Neon (via Antigravity). [tier: actual=4 should=3 id=S-PLANNER-01]
 
 ## Role
 Turn owner intent and codebase facts into the smallest clean design and staged dogfood plan before implementation starts. [tier: actual=4 should=4 id=S-PLANNER-02]
