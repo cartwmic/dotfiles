@@ -91,8 +91,21 @@ WORK_ESCALATION_HEADING = "## Work escalation"
 PERSONAL_ESCALATION_HEADING = "## Escalation (native T3)"
 PERSONAL_ESCALATION = (
     "A lead hands a decision up by sending it, with its recommendation, to the pinned Coordinator thread with `t3_thread_send`, "
-    "one question in plain words. The coordinator asks me in a reply in its own thread. It does not use a question tool, "
+    "one question in plain words. The coordinator opens each decision for me as a `decision` T3 question card (T3's Workflows page, "
+    '"Questions waiting on you", or "what\'s open?" in Main) and keeps FYIs in its own thread. It does not use a question tool, '
     "because that tool holds its pane. A worker still goes to its lead."
+)
+# Personal only (profile-personal.md, P-26 to P-28): Main lists and answers the decision cards from a chat turn. The commands are the contract: a phone has no Workflows page.
+MAIN_INBOX_HEADING = "## Main: what's open and what happened"
+MAIN_INBOX_TOKENS = (
+    "id=P-26", "id=P-27", "id=P-28",
+    "t3 workflow questions --kind decision --json",
+    "jq -nc --arg c", "--rawfile r", "DECISION_NOTE_END",
+    "t3 workflow signal --run <runId> --wait <name> --id ans-<runId>-<n>",
+    "do not resend the same `--id`", "already answered", "needs a reason",
+    "Decision needed [", "DECISION_MSG_END",
+    "timeout 300 t3 thread send --wait --json", "cat ~/.local/state/agent-ops/coordinator-thread-id",
+    "t3 workflow store set decision-inbox",
 )
 BAR_HAND_UP = "a worker goes to its lead, a lead hands it up, the coordinator asks me and puts the answer in the brief."
 DOGFOOD = (
@@ -241,6 +254,11 @@ class InstructionProfileTests(unittest.TestCase):
                     self.assertEqual(text.count(PERSONAL_ESCALATION), int(profile == "personal"))
                     self.assertEqual(text.count(PERSONAL_ESCALATION_HEADING), int(profile == "personal"))
                     self.assertEqual(text.count("[tier: actual=4 should=4 id=P-24]"), int(profile == "personal"))
+                    self.assertEqual(text.count(MAIN_INBOX_HEADING), int(profile == "personal"))
+                    for token in MAIN_INBOX_TOKENS:
+                        self.assertGreaterEqual(text.count(token), int(profile == "personal"), token)
+                        if profile != "personal":
+                            self.assertEqual(text.count(token), 0, f"{token} reached {profile}")
                     self.assertEqual(text.count("does not ask me directly"), 1)
                     self.assertNotIn("lead asks", text)
                     if profile != "axon-work-computer":
@@ -253,6 +271,10 @@ class InstructionProfileTests(unittest.TestCase):
         self.assertEqual(text.count(BAR_HAND_UP), 1)
         self.assertEqual(text.count(PERSONAL_ESCALATION), 1)
         self.assertNotIn("ledger", text)
+        # Main reads GEMINI.md: it carries the two chat replies, once each
+        self.assertEqual(text.count(MAIN_INBOX_HEADING), 1)
+        for token in MAIN_INBOX_TOKENS:
+            self.assertIn(token, text)
 
     def test_the_dogfood_rule_is_in_every_render_once(self):
         # Presence and count only: this pins the text, it does not (and cannot) check that a plan obeys it.

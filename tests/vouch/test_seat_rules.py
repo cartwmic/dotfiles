@@ -70,6 +70,16 @@ class SeatRules(unittest.TestCase):
         for path in (".local/share/vouch\n", ".local/share/vouch/**", ".local/bin/vouch\n", ".t3/workflows\n", ".t3/workflows/**"):
             self.assertIn(path, block + "\n", f"{path.strip()} must be in the personal-only ignore block")
 
+    def test_the_coordinator_opens_decisions_as_cards_and_keeps_the_way_back(self):
+        # S-COORDINATOR-16 (the decision inbox): the switch is read first, a key is unique, a flagged answer is not acted on, urgent is one message.
+        self.need("coordinator", (
+            "id=S-COORDINATOR-16", "t3 workflow store list --json", "do not start", "<short-name>-<yyyymmdd>-<n>", "already ended",
+            "DECISION_INPUT_END", "t3 workflow start decision --key", "URGENT:", "REASON MISSING", "NOT A LISTED CHOICE",
+            "coordinator ask open", "t3 workflow signal --run <run id>",
+        ))
+        for seat in ("lead", "planner", "builder", "scout", "reviewer", "computer"):
+            self.assertNotIn("id=S-COORDINATOR-16", rules(seat))
+
 
 REAL = rule_tiers.REPO
 
