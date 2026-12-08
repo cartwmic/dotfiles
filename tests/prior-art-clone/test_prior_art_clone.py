@@ -26,8 +26,34 @@ STUB_DU = """#!/bin/sh
 awk '{print $19}' /proc/self/stat > "$STUB_DIR/du_nice"
 command -v ionice >/dev/null 2>&1 && ionice -p $$ > "$STUB_DIR/du_ionice"
 sleep "${STUB_DU_SLEEP:-0}"
+# STUB_DU_HANG_ON=N: the Nth read tells the test through a fifo that it has started, then never ends.
+n=$(cat "$STUB_DIR/du_calls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STUB_DIR/du_calls"
+if [ "$n" = "${STUB_DU_HANG_ON:-0}" ]; then echo hung > "$STUB_DIR/hung.fifo"; exec tail -f /dev/null; fi
 exec du "$@"
 """
+
+# Sends SIGTERM to itself at every step of a run's end that a signal could cut short: the first time signals are set to be ignored (an older shape of the
+# cleanup), every time signals are blocked, and every size read, all only after CMD has said it is done by creating $STUB_DIR/arm.
+SIGNALS_THROUGHOUT_THE_END = (
+    "real_sig, real_mask, real_bytes = signal.signal, signal.pthread_sigmask, mod.SizeWatch.bytes\n"
+    "sent = []\n"
+    "def armed():\n"
+    "    return os.path.exists(os.environ['STUB_DIR'] + '/arm')\n"
+    "def sig(n, h):\n"
+    "    if h == signal.SIG_IGN and armed() and not sent:\n"
+    "        sent.append(1)\n"
+    "        os.kill(os.getpid(), signal.SIGTERM)\n"
+    "    return real_sig(n, h)\n"
+    "def mask(how, s):\n"
+    "    if how == signal.SIG_BLOCK and armed():\n"
+    "        os.kill(os.getpid(), signal.SIGTERM)\n"
+    "    return real_mask(how, s)\n"
+    "def read(self):\n"
+    "    if armed():\n"
+    "        os.kill(os.getpid(), signal.SIGTERM)\n"
+    "    return real_bytes(self)\n"
+    "signal.signal, signal.pthread_sigmask, mod.SizeWatch.bytes = sig, mask, read\n"
+)
 
 DU_PROBE = """#!/bin/sh
 # Once CMD has left a background process (its pid is in bgpid), records that process's state at each read: a letter while it lives, gone when it is not there.
@@ -407,19 +433,34 @@ class PriorArtClone(Harness):
         (rec,) = self.records()
         self.assertEqual((rec["outcome"], rec["capped"], rec["cleaned"], rec["exit"]), ("capped", True, True, 3))
 
-    def test_a_signal_just_before_the_cleanup_ignores_signals_does_not_stop_the_delete_or_the_log(self):
-        patch = ("real = signal.signal\nsent = []\n"
-                 "def sig(n, h):\n"
-                 "    if h == signal.SIG_IGN and not sent:\n"
-                 "        sent.append(1)\n"
-                 "        os.kill(os.getpid(), signal.SIGTERM)\n"
-                 "    return real(n, h)\n"
-                 "signal.signal = sig\n")
-        done = self.run_patched(patch, ["file:///x/one", "--", "true"])
+    def test_signals_at_every_step_of_the_end_do_not_stop_the_delete_or_the_log(self):
+        done = self.run_patched(SIGNALS_THROUGHOUT_THE_END, ["file:///x/one", "--", "sh", "-c", 'touch "$STUB_DIR/arm"'])
         self.assertEqual(done.returncode, 128 + signal.SIGTERM, done.stderr)
         self.assertEqual(self.folders(), [])
         (rec,) = self.records()
         self.assertEqual((rec["outcome"], rec["cleaned"]), ("interrupted", True))
+
+    def test_a_signal_ends_a_size_read_that_never_returns_and_the_folder_is_still_deleted(self):
+        fifo = self.stub / "hung.fifo"
+        os.mkfifo(fifo)
+        # Reads: after the clone, after CMD, and the last one before the delete, which is the one that hangs.
+        proc = self.start(["file:///x/one", "--", "true"], PRIOR_ART_DU=str(self.du), PRIOR_ART_POLL_SECONDS="60", STUB_DU_HANG_ON="3")
+        self.addCleanup(proc.kill)
+        with open(fifo) as started:
+            started.read()  # blocks until the third read has started
+        proc.send_signal(signal.SIGTERM)
+        _out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 128 + signal.SIGTERM, err)
+        self.assertEqual(self.folders(), [])
+        (rec,) = self.records()
+        self.assertEqual((rec["outcome"], rec["cleaned"]), ("interrupted", True))
+
+    def test_a_command_that_deletes_its_own_folder_is_not_called_a_refusal(self):
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "sh", "-c", 'rm -rf "$PRIOR_ART_DIR"'])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("refused", err)
+        (rec,) = self.records()
+        self.assertEqual((rec["outcome"], rec["cleaned"]), ("ok", True))
 
     def test_a_folder_name_that_is_not_utf8_does_not_stop_the_delete_or_the_log(self):
         odd = self.root / os.fsdecode(b"t\xff")
@@ -604,19 +645,24 @@ class RedControls(Harness):
         self.mutant("    except OSError:\n        sys.stderr = open(os.devnull", "    except ZeroDivisionError:\n        sys.stderr = open(os.devnull")
         self.assertNotEqual(self.run_capped_with_stderr_closed(), 3)
 
-    def test_without_the_guard_around_the_cleanup_a_signal_there_ends_in_a_traceback_and_no_log(self):
-        self.mutant('            except Interrupted as exc:\n                code, outcome = exc.code, "interrupted"\n    finally:',
-                    "            except ZeroDivisionError:\n                pass\n    finally:")
-        patch = ("real = signal.signal\nsent = []\n"
-                 "def sig(n, h):\n"
-                 "    if h == signal.SIG_IGN and not sent:\n"
-                 "        sent.append(1)\n"
-                 "        os.kill(os.getpid(), signal.SIGTERM)\n"
-                 "    return real(n, h)\n"
-                 "signal.signal = sig\n")
-        done = self.run_patched(patch, ["file:///x/one", "--", "true"])
+    def test_without_the_closing_flag_a_second_signal_skips_the_delete(self):
+        self.mutant("        if not closing:\n            raise Interrupted(128 + signum)", "        if True:\n            raise Interrupted(128 + signum)")
+        done = self.run_patched(SIGNALS_THROUGHOUT_THE_END, ["file:///x/one", "--", "sh", "-c", 'touch "$STUB_DIR/arm"'])
+        self.assertNotEqual(done.returncode, 128 + signal.SIGTERM)
+        self.assertEqual(len(self.folders()), 1)
+
+    def test_without_the_guard_around_the_last_read_a_signal_there_ends_in_a_traceback_and_no_log(self):
+        self.mutant('        except Interrupted as exc:\n            code, outcome = exc.code, "interrupted"\n    finally:',
+                    "        except ZeroDivisionError:\n            pass\n    finally:")
+        done = self.run_patched(SIGNALS_THROUGHOUT_THE_END, ["file:///x/one", "--", "sh", "-c", 'touch "$STUB_DIR/arm"'])
         self.assertNotEqual(done.returncode, 128 + signal.SIGTERM)
         self.assertEqual(self.records(), [])
+
+    def test_without_the_gone_folder_check_a_command_that_deletes_its_folder_is_called_a_refusal(self):
+        self.mutant("    if not os.path.lexists(folder):  # CMD removed it itself", "    if False:  # CMD removed it itself")
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "sh", "-c", 'rm -rf "$PRIOR_ART_DIR"'])
+        self.assertEqual(code, 2)
+        self.assertIn("refused", err)
 
     def test_without_bytes_a_folder_name_that_is_not_utf8_breaks_the_size_read(self):
         self.mutant("stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout", "capture_output=True, text=True).stdout")

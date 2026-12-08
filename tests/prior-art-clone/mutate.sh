@@ -63,11 +63,22 @@ run "no du error handling" "except OSError:  # no du to run" "except ZeroDivisio
 run "no guard on a stderr nobody reads" "    except OSError:
         sys.stderr = open(os.devnull" "    except ZeroDivisionError:
         sys.stderr = open(os.devnull"
-run "no guard around the cleanup before the delete" '            except Interrupted as exc:
-                code, outcome = exc.code, "interrupted"
-    finally:' '            except ZeroDivisionError:
-                pass
+run "no closing flag" "        if not closing:
+            raise Interrupted(128 + signum)" "        if True:
+            raise Interrupted(128 + signum)"
+run "no guard around the last read" '        except Interrupted as exc:
+            code, outcome = exc.code, "interrupted"
+    finally:' '        except ZeroDivisionError:
+            pass
     finally:'
+run "signals do nothing during the last read" "            if folder is not None:
+                record[\"capped\"] = outcome == \"capped\"" "            closing.append(True)
+            if folder is not None:
+                record[\"capped\"] = outcome == \"capped\""
+run "no handler for Ctrl-C" "    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, on_signal)" "    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, on_signal)"
+run "a folder the command deleted is called a refusal" "    if not os.path.lexists(folder):  # CMD removed it itself" "    if False:  # CMD removed it itself"
 run "du output read as text" "stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout" "capture_output=True, text=True).stdout"
 run "no delete after a failed permission reset" "        pass
     try:
