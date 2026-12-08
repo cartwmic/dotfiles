@@ -30,6 +30,8 @@ MATCHER = "^mcp__t3-code__(t3_thread_send|t3_thread_send_attachments|delegate_ta
 ASK = "^AskUserQuestion$"
 GUARD = '[ -n "$T3CODE_THREAD_ID" ] || exit 0; '
 MARK = "src/t3-hook/hook.ts"
+# The words that start the hook (.chezmoitemplates/node_hook_launcher): Node's compile cache under the XDG cache folder, then node and its flags.
+LAUNCH = 'NODE_COMPILE_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/node-compile-cache" node --experimental-strip-types --disable-warning=ExperimentalWarning'
 STATE = {PERSONAL: "$HOME/.local/share/coordinator", WORK: "$HOME/.local/share/coordinator-work"}
 
 # The entries the hook prints (src/t3-hook/settings-entries.ts): the shape of each hook checkout the fixtures stand for.
@@ -97,8 +99,7 @@ def sq(text):
 
 def base(repo, profile):
     """The hook command without any args, the fail-closed part or the guard."""
-    return 'COORDINATOR_STATE_DIR="%s" node --experimental-strip-types --disable-warning=ExperimentalWarning %s' % (
-        STATE[profile], sq(repo + "/src/t3-hook/hook.ts"))
+    return 'COORDINATOR_STATE_DIR="%s" %s %s' % (STATE[profile], LAUNCH, sq(repo + "/src/t3-hook/hook.ts"))
 
 
 def command_for(repo, profile, entry):
@@ -404,15 +405,14 @@ class T3HookSettingsTest(unittest.TestCase):
 
     def test_print_settings_h2c1_commands_are_the_exact_contract_strings(self):
         s = self.modify("new", "{}")
-        self.assertIn(("PreToolUse", MATCHER, "COORDINATOR_STATE_DIR=\"$HOME/.local/share/coordinator\" node --experimental-strip-types "
-                       "--disable-warning=ExperimentalWarning '%s/src/t3-hook/hook.ts' || exit 2" % NEW), t3(s))
-        self.assertIn(("PreToolUse", ASK, "COORDINATOR_STATE_DIR=\"$HOME/.local/share/coordinator\" node --experimental-strip-types "
-                       "--disable-warning=ExperimentalWarning '%s/src/t3-hook/hook.ts'" % NEW), t3(s))
+        self.assertIn(("PreToolUse", MATCHER, "COORDINATOR_STATE_DIR=\"$HOME/.local/share/coordinator\" " + LAUNCH
+                       + " '%s/src/t3-hook/hook.ts' || exit 2" % NEW), t3(s))
+        self.assertIn(("PreToolUse", ASK, "COORDINATOR_STATE_DIR=\"$HOME/.local/share/coordinator\" " + LAUNCH
+                       + " '%s/src/t3-hook/hook.ts'" % NEW), t3(s))
         self.assertIn(("SessionStart", None, "[ -n \"$T3CODE_THREAD_ID\" ] || exit 0; COORDINATOR_STATE_DIR=\"$HOME/.local/share/coordinator\" "
-                       "node --experimental-strip-types --disable-warning=ExperimentalWarning '%s/src/t3-hook/hook.ts' || exit 2" % NEW), t3(s))
+                       + LAUNCH + " '%s/src/t3-hook/hook.ts' || exit 2" % NEW), t3(s))
         self.assertIn(("SessionStart", None, "[ -n \"$T3CODE_THREAD_ID\" ] || exit 0; COORDINATOR_STATE_DIR=\"$HOME/.local/share/coordinator\" "
-                       "node --experimental-strip-types --disable-warning=ExperimentalWarning '%s/src/t3-hook/hook.ts' --part rules --page 2 "
-                       "--of 3 || exit 2" % NEW), t3(s))
+                       + LAUNCH + " '%s/src/t3-hook/hook.ts' --part rules --page 2 --of 3 || exit 2" % NEW), t3(s))
         w = self.modify("work_new", "{}")
         self.assertTrue(all(c.startswith(GUARD + 'COORDINATOR_STATE_DIR="$HOME/.local/share/coordinator-work" ')
                             for e, _, c in t3(w) if e == "SessionStart"))
