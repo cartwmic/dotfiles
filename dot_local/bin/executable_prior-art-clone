@@ -25,7 +25,7 @@ capped, cleaned, walks and walk_seconds (how many size reads, and the time they 
 usage, tmp-under-home, unsafe-folder). A log that cannot be written never changes the exit status.
 
 Known limits: SIGKILL cannot be caught and leaves the folder, which the coordinator's tmp reaper then collects; runs started in parallel each get their own cap,
-so several can together pass the disk.
+so several can together pass the disk; a process that starts its own session escapes the group kill and may still write.
 
 Environment (also for tests): PRIOR_ART_GIT and PRIOR_ART_DU name the git and du commands (default git and du).
 Exit status: CMD's own (128 + N when a signal N killed it); 1 a clone failed; 2 usage, a $TMPDIR under the home folder, or a folder it refused to delete; 3 the cap stopped the run; 130 Ctrl-C; 143 SIGTERM; 129 SIGHUP.
@@ -58,7 +58,11 @@ class Interrupted(BaseException):
 
 
 def say(text):
-    print(f"prior-art-clone: {text}", file=sys.stderr, flush=True)
+    """One line on stderr. A reader that has gone away (`... | head -n 1`) must not stop the run, least of all the delete, so it is never an error."""
+    try:
+        print(f"prior-art-clone: {text}", file=sys.stderr, flush=True)
+    except OSError:
+        sys.stderr = open(os.devnull, "w")  # also stops the exit-time flush from failing the same way
 
 
 class SizeWatch:
@@ -72,8 +76,8 @@ class SizeWatch:
 
     def read(self, prefix):
         """The folder size in KiB, or None when the command printed none. du exits 1 with a partial total when a file vanished while it read; the total is still printed."""
-        try:
-            out = subprocess.run([*prefix, self.du, "-sk", self.folder], capture_output=True, text=True).stdout
+        try:  # bytes, not text: the printed path may not be UTF-8
+            out = subprocess.run([*prefix, self.du, "-sk", self.folder], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
         except OSError:  # no du to run
             return None
         try:
@@ -149,6 +153,9 @@ def remove_folder(folder, base, made):
         return not os.path.lexists(folder), False
     try:
         unlock(folder)
+    except OSError:  # a directory it cannot open may still be removable: try the delete anyway
+        pass
+    try:
         shutil.rmtree(folder)
     except OSError as exc:
         say(f"could not delete {folder}: {exc}")
@@ -197,6 +204,12 @@ def run_capped(argv, watch, cap_bytes, **popen_args):
     finally:
         if proc is not None:
             kill_group(proc)  # a run that did not end by itself (capped, interrupted): stop it and anything it started before the delete
+
+
+def start_failure(exc, name):
+    """Say that a command could not be started and return the shell's code for it: 127 not found, 126 not executable."""
+    say(f"cannot run {exc.filename or name}: {exc.strerror.lower() if exc.strerror else 'failed'}")
+    return 127 if isinstance(exc, FileNotFoundError) else 126
 
 
 def split_args(argv):
@@ -251,54 +264,69 @@ def main(argv):
         signal.signal(sig, on_signal)
     folder, watch, made = None, None, None
     code, outcome = 0, "ok"
-    try:
-        held = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
-        signal.pthread_sigmask(signal.SIG_BLOCK, held)
+    held = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+    try:  # the outer try exists for its finally: the delete is the last thing that runs, whatever the steps before it did
         try:
-            folder = tempfile.mkdtemp(prefix=PREFIX, dir=base)
-            here = os.lstat(folder)
-            made = (here.st_dev, here.st_ino)
+            signal.pthread_sigmask(signal.SIG_BLOCK, held)
+            try:
+                folder = tempfile.mkdtemp(prefix=PREFIX, dir=base)
+                here = os.lstat(folder)
+                made = (here.st_dev, here.st_ino)
+            finally:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, held)  # a signal that came in meanwhile is delivered here, inside the try
+            say(f"folder {folder} (deleted when this ends; cap {cap_mib:g} MiB)")
+            watch = SizeWatch(folder, poll)
+            taken = set()
+            for url in urls:
+                dest = os.path.join(folder, clone_name(url, taken))
+                try:
+                    code, capped = run_capped([git, "clone", "--quiet", "--depth", "1", "--single-branch", "--no-tags", "--", url, dest], watch, cap_bytes)
+                except OSError as exc:  # git missing or not executable
+                    code, outcome = start_failure(exc, git), "clone-failed"
+                    break
+                if capped:
+                    outcome = "capped"
+                    break
+                if code != 0:
+                    say(f"could not clone {strip_userinfo(url)} (git exit {code})")
+                    code, outcome = 1, "clone-failed"
+                    break
+            if outcome == "ok":
+                env = dict(os.environ, PRIOR_ART_DIR=folder)
+                try:
+                    code, capped = run_capped(cmd, watch, cap_bytes, cwd=folder, env=env)
+                except OSError as exc:  # CMD missing or not executable
+                    code, outcome = start_failure(exc, cmd[0]), "cmd-failed"
+                else:
+                    if capped:
+                        outcome = "capped"
+                    elif code != 0:
+                        outcome = "cmd-failed"
+        except KeyboardInterrupt:
+            code, outcome = 130, "interrupted"
+        except Interrupted as exc:
+            code, outcome = exc.code, "interrupted"
         finally:
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, held)  # a signal that came in meanwhile is delivered here, inside the try
-        say(f"folder {folder} (deleted when this ends; cap {cap_mib:g} MiB)")
-        watch = SizeWatch(folder, poll)
-        taken = set()
-        for url in urls:
-            dest = os.path.join(folder, clone_name(url, taken))
-            code, capped = run_capped([git, "clone", "--quiet", "--depth", "1", "--single-branch", "--no-tags", "--", url, dest], watch, cap_bytes)
-            if capped:
-                outcome = "capped"
-                break
-            if code != 0:
-                say(f"could not clone {strip_userinfo(url)} (git exit {code})")
-                code, outcome = 1, "clone-failed"
-                break
-        if outcome == "ok":
-            env = dict(os.environ, PRIOR_ART_DIR=folder)
-            code, capped = run_capped(cmd, watch, cap_bytes, cwd=folder, env=env)
-            if capped:
-                outcome = "capped"
-            elif code != 0:
-                outcome = "cmd-failed"
-    except OSError as exc:  # CMD or git missing (127) or not executable (126), the shell's codes
-        say(f"cannot run {exc.filename or cmd[0]}: {exc.strerror.lower() if exc.strerror else 'failed'}")
-        code, outcome = (127 if isinstance(exc, FileNotFoundError) else 126), "cmd-failed"
-    except KeyboardInterrupt:
-        code, outcome = 130, "interrupted"
-    except Interrupted as exc:
-        code, outcome = exc.code, "interrupted"
+            try:
+                # A second Ctrl-C or SIGTERM must not cut the rest short.
+                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                    signal.signal(sig, signal.SIG_IGN)
+                if folder is not None:
+                    record["capped"] = outcome == "capped"
+                    if record["capped"]:
+                        code = 3
+                    watch = watch or SizeWatch(folder, poll)
+                    record["bytes"] = watch.bytes()  # the last read, after everything has stopped
+                    record.update(walks=watch.walks, walk_seconds=round(watch.seconds, 3), size_unreadable=watch.unreadable)
+                    if record["capped"]:
+                        say(f"stopped: the folder passed the {cap_mib:g} MiB limit, so nothing more was added (raise it with PRIOR_ART_CAP_MIB)")
+            except KeyboardInterrupt:  # a signal that landed before the handlers were ignored changes nothing here: the delete below still runs
+                code, outcome = 130, "interrupted"
+            except Interrupted as exc:
+                code, outcome = exc.code, "interrupted"
     finally:
-        # A second Ctrl-C or SIGTERM must not leave the delete half done.
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            signal.signal(sig, signal.SIG_IGN)
+        signal.pthread_sigmask(signal.SIG_BLOCK, held)
         if folder is not None:
-            watch = watch or SizeWatch(folder, poll)
-            record["bytes"] = watch.bytes()  # the last read, after everything has stopped
-            record.update(walks=watch.walks, walk_seconds=round(watch.seconds, 3), size_unreadable=watch.unreadable)
-            record["capped"] = outcome == "capped"
-            if record["capped"]:
-                say(f"stopped: the folder passed the {cap_mib:g} MiB limit, so nothing more was added (raise it with PRIOR_ART_CAP_MIB)")
-                code = 3
             cleaned, safe = remove_folder(folder, base, made)
             record["cleaned"] = cleaned
             if not safe:

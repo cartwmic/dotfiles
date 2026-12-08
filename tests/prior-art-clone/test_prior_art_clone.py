@@ -135,6 +135,25 @@ class Harness(unittest.TestCase):
                               env=dict(self.env, STUB_MIB="0", PRIOR_ART_CAP_MIB="1"), text=True, capture_output=True, timeout=60)
         return done.stdout.split()
 
+    def run_capped_with_stderr_closed(self):
+        """A capped run whose stderr has no reader at all: every line the command says fails with a broken pipe."""
+        reader, writer = os.pipe()
+        os.close(reader)
+        self.addCleanup(os.close, writer)
+        return subprocess.run([sys.executable, str(self.script), "file:///x/one", "--", "true"], env=dict(self.env, STUB_MIB="3", PRIOR_ART_CAP_MIB="1"),
+                              stderr=writer, timeout=60).returncode
+
+    def run_patched(self, patch, args, **env):
+        """Runs the real main() after `patch` (Python source; `mod` is the loaded command, `os`, `signal` and `sys` are imported) has changed something it uses.
+        Returns the finished process, with its output as bytes."""
+        driver = (
+            "import importlib.machinery, importlib.util, os, signal, sys\n"
+            "loader = importlib.machinery.SourceFileLoader('pac', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('pac', loader))\n"
+            "loader.exec_module(mod)\n" + patch + "\nsys.exit(mod.main(sys.argv[2:]))\n"
+        )
+        return subprocess.run([sys.executable, "-c", driver, str(self.script), *args], env=dict(self.env, **env), capture_output=True, timeout=60)
+
     def signal_during_mkdtemp(self):
         """Runs the real main() with tempfile.mkdtemp wrapped to send SIGTERM to itself right after it has made the folder, the gap the handlers must cover."""
         driver = (
@@ -380,7 +399,52 @@ class PriorArtClone(Harness):
         events = self.signal_during_kill_group()
         self.assertEqual(events[len(events) - events[::-1].index("killpg")], "wait:sh")  # the wait for CMD after the stop of its group was not skipped
 
+    # --- the last steps before the delete cannot stop it
+
+    def test_a_stderr_nobody_reads_does_not_stop_the_delete_the_log_or_the_exit_status(self):
+        self.assertEqual(self.run_capped_with_stderr_closed(), 3)
+        self.assertEqual(self.folders(), [])
+        (rec,) = self.records()
+        self.assertEqual((rec["outcome"], rec["capped"], rec["cleaned"], rec["exit"]), ("capped", True, True, 3))
+
+    def test_a_signal_just_before_the_cleanup_ignores_signals_does_not_stop_the_delete_or_the_log(self):
+        patch = ("real = signal.signal\nsent = []\n"
+                 "def sig(n, h):\n"
+                 "    if h == signal.SIG_IGN and not sent:\n"
+                 "        sent.append(1)\n"
+                 "        os.kill(os.getpid(), signal.SIGTERM)\n"
+                 "    return real(n, h)\n"
+                 "signal.signal = sig\n")
+        done = self.run_patched(patch, ["file:///x/one", "--", "true"])
+        self.assertEqual(done.returncode, 128 + signal.SIGTERM, done.stderr)
+        self.assertEqual(self.folders(), [])
+        (rec,) = self.records()
+        self.assertEqual((rec["outcome"], rec["cleaned"]), ("interrupted", True))
+
+    def test_a_folder_name_that_is_not_utf8_does_not_stop_the_delete_or_the_log(self):
+        odd = self.root / os.fsdecode(b"t\xff")
+        odd.mkdir()
+        done = self.run_patched("", ["file:///x/one", "--", "true"], TMPDIR=str(odd), STUB_MIB="0")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(list(odd.iterdir()), [])
+        (rec,) = self.records()
+        self.assertEqual((rec["outcome"], rec["size_unreadable"]), ("ok", False))
+
+    def test_a_folder_whose_permissions_cannot_be_reset_is_still_deleted(self):
+        done = self.run_patched("def chmod(*a, **k):\n    raise PermissionError(1, 'no')\nos.chmod = chmod\n", ["file:///x/one", "--", "true"], STUB_MIB="0")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.folders(), [])
+        (rec,) = self.records()
+        self.assertTrue(rec["cleaned"])
+
     # --- a run that cannot start
+
+    def test_a_git_that_is_not_there_is_a_failed_clone(self):
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "true"], PRIOR_ART_GIT=str(self.root / "no-such-git"))
+        self.assertEqual(code, 127)
+        self.assertEqual(len([l for l in err.splitlines() if "cannot run" in l]), 1)
+        self.assertEqual(self.records()[-1]["outcome"], "clone-failed")
+        self.assertEqual(self.folders(), [])
 
     def test_a_command_that_is_not_there_or_not_executable_is_refused_in_one_line_and_logged(self):
         plain = self.root / "plain-file"
@@ -535,6 +599,36 @@ class RedControls(Harness):
         (fake / "nice").chmod(0o755)
         code, _out, _err = self.run_to_end(["file:///x/one", "--", "true"], PATH=f"{fake}:{os.environ['PATH']}", PRIOR_ART_CAP_MIB="1", STUB_MIB="3")
         self.assertEqual(code, 0)
+
+    def test_without_the_say_guard_a_stderr_nobody_reads_changes_the_exit_status(self):
+        self.mutant("    except OSError:\n        sys.stderr = open(os.devnull", "    except ZeroDivisionError:\n        sys.stderr = open(os.devnull")
+        self.assertNotEqual(self.run_capped_with_stderr_closed(), 3)
+
+    def test_without_the_guard_around_the_cleanup_a_signal_there_ends_in_a_traceback_and_no_log(self):
+        self.mutant('            except Interrupted as exc:\n                code, outcome = exc.code, "interrupted"\n    finally:',
+                    "            except ZeroDivisionError:\n                pass\n    finally:")
+        patch = ("real = signal.signal\nsent = []\n"
+                 "def sig(n, h):\n"
+                 "    if h == signal.SIG_IGN and not sent:\n"
+                 "        sent.append(1)\n"
+                 "        os.kill(os.getpid(), signal.SIGTERM)\n"
+                 "    return real(n, h)\n"
+                 "signal.signal = sig\n")
+        done = self.run_patched(patch, ["file:///x/one", "--", "true"])
+        self.assertNotEqual(done.returncode, 128 + signal.SIGTERM)
+        self.assertEqual(self.records(), [])
+
+    def test_without_bytes_a_folder_name_that_is_not_utf8_breaks_the_size_read(self):
+        self.mutant("stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout", "capture_output=True, text=True).stdout")
+        odd = self.root / os.fsdecode(b"t\xff")
+        odd.mkdir()
+        done = self.run_patched("", ["file:///x/one", "--", "true"], TMPDIR=str(odd), STUB_MIB="0")
+        self.assertNotEqual(done.returncode, 0)
+
+    def test_without_the_separate_delete_step_a_failed_permission_reset_leaves_the_folder(self):
+        self.mutant("        pass\n    try:\n        shutil.rmtree(folder)", "        return not os.path.lexists(folder), True\n    try:\n        shutil.rmtree(folder)")
+        self.run_patched("def chmod(*a, **k):\n    raise PermissionError(1, 'no')\nos.chmod = chmod\n", ["file:///x/one", "--", "true"], STUB_MIB="0")
+        self.assertEqual(len(self.folders()), 1)
 
     def test_without_the_inode_check_a_swapped_folder_is_deleted(self):
         self.mutant("and (now.st_dev, now.st_ino) == made", "")
