@@ -1210,6 +1210,23 @@ function neverHealthy(what, r) {
   if (r.calls.length !== 0) fail(`${what}: the watchdog started an agent: ${JSON.stringify(r.calls.map((c) => c.name))}`);
 }
 
+// contract (the stewards test sets REAL_PLANE_LOG, made by the real plane-sync CLI): the log is read the way the sync wrote it (`ts`, `command`, `parts.<source>`).
+// That run is only this contract: every other scenario below is the same one the gate-and-watchdog test runs without it, so it is not run twice.
+if (process.env.REAL_PLANE_LOG) {
+  const planeLog = path.join(opsDir, 'plane-sync.jsonl');
+  reset();
+  process.env.STEWARD_HOSTNAME = 'omarchy';
+  fs.mkdirSync(opsDir, { recursive: true });
+  fs.copyFileSync(process.env.REAL_PLANE_LOG, planeLog);
+  const real = await runAsync(WD, {});
+  neverHealthy('plane-sync log written by the real CLI', real);
+  same([scans()[0].planeSyncFailures, scans()[0].planeSyncStale], [1, 0], 'real plane-sync rows: github counted once, ticktick not');
+  if (!scans()[0].detail.includes('plane-sync github failed 2 times') || scans()[0].detail.includes('ticktick')) fail(`real plane-sync detail: ${scans()[0].detail}`);
+  fs.rmSync(planeLog, { force: true });
+  console.log(JSON.stringify({ ok: true }));
+  return;
+}
+
 // 1. A quiet hour: the scan is logged, no model is called, no question is asked, and the outcome is healthy.
 reset();
 writeJsonl(acLog, [1, 2, 3, 4].map(() => ({ utc: iso(60_000), action: 'stop', outcome: 'error-let-through' })));
@@ -1669,18 +1686,7 @@ process.env.STEWARD_HOSTNAME = 'omarchy';
 writeJsonl(planeLog, [planeAll(3 * HOUR, part('failed', 9), part('failed', 9)), ...[...Array(8000)].map((_, n) => planeAll(2 * HOUR - n, part('ok', 0), part('ok', 0)))]);
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'old failures far back in a big log do not count');
 fs.rmSync(planeLog, { force: true });
-// contract: a log written by the real plane-sync CLI (REAL_PLANE_LOG, made by the test) is read the way the sync wrote it (`ts`, `command`, `parts.<source>`)
-if (process.env.REAL_PLANE_LOG) {
-  reset();
-  process.env.STEWARD_HOSTNAME = 'omarchy';
-  fs.copyFileSync(process.env.REAL_PLANE_LOG, planeLog);
-  const real = await runAsync(WD, {});
-  neverHealthy('plane-sync log written by the real CLI', real);
-  same([scans()[0].planeSyncFailures, scans()[0].planeSyncStale], [1, 0], 'real plane-sync rows: github counted once, ticktick not');
-  if (!scans()[0].detail.includes('plane-sync github failed 2 times') || scans()[0].detail.includes('ticktick')) fail(`real plane-sync detail: ${scans()[0].detail}`);
-  fs.rmSync(planeLog, { force: true });
-}
-
+// the real-plane-sync-log contract runs first, in its own run of this scenario (REAL_PLANE_LOG, see the top of the scenarios)
 // 10. T3 links: any `t3 environment list` link within 5 days of expiry alerts, whatever any link config says (there is none here).
 const envList = (...rows) => fs.writeFileSync(t3EnvListFile, JSON.stringify(rows.map(([environmentId, msAhead, label]) => ({ environmentId, label: label ?? environmentId, expiresAt: new Date(Date.now() + msAhead).toISOString() }))));
 const DAY = 24 * HOUR;
