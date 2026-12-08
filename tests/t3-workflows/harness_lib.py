@@ -242,7 +242,8 @@ const intentMode = path.join(tmpRoot, 'intent-mode');
 const intentCapture = path.join(tmpRoot, 'intent-capture');
 fs.mkdirSync(intentCapture);
 fs.writeFileSync(intentMode, 'pass');
-const setIntentMode = (mode) => fs.writeFileSync(intentMode, mode);
+// `refused-then-pass` refuses the first call (as `refused` does) and passes every later one: a plan refused once and then fixed by a revise. `refused-then-error` refuses the first call and then exits 1 (the check could not run). The counter is reset whenever the mode is set.
+const setIntentMode = (mode) => { fs.rmSync(path.join(intentCapture, 'n'), { force: true }); fs.writeFileSync(intentMode, mode); };
 const intentCalls = () => (fs.existsSync(path.join(intentCapture, 'calls.log')) ? fs.readFileSync(path.join(intentCapture, 'calls.log'), 'utf8').trim().split('\n') : []);
 const intentCaptured = (name) => fs.readFileSync(path.join(intentCapture, name), 'utf8');
 const intentBin = fakeBin('agent-check-intent', [
@@ -250,7 +251,9 @@ const intentBin = fakeBin('agent-check-intent', [
   `while [ $# -gt 0 ]; do case "$1" in --messages) cp "$2" '${intentCapture}/messages';; --diff-stat) cp "$2" '${intentCapture}/delivered';; --asks) cp "$2" '${intentCapture}/asks';; esac; shift; done`,
   `mode=$(cat '${intentMode}')`,
   `case "$mode" in`,
-  `  refused) echo "agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with \`agent-check mode intent-preservation off\`" >&2; exit 2;;`,
+  `  refused) echo "agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off" >&2; exit 2;;`,
+  `  refused-then-pass) n=$(cat '${intentCapture}/n' 2>/dev/null || echo 0); echo $((n+1)) > '${intentCapture}/n'; if [ "$n" = 0 ]; then echo "agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off" >&2; exit 2; fi; echo "intent-preservation: pass"; exit 0;;`,
+  `  refused-then-error) n=$(cat '${intentCapture}/n' 2>/dev/null || echo 0); echo $((n+1)) > '${intentCapture}/n'; if [ "$n" = 0 ]; then echo "agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off" >&2; exit 2; fi; exit 1;;`,
   `  invalid) echo "agent-check: unapproved model" >&2; exit 2;;`,
   `  exit1) exit 1;;`,
   `  garbage) echo "hello"; exit 0;;`,
@@ -873,6 +876,20 @@ function _wrappedExecFile(bin, args, opts, cb) {
         }
         const mode = fs.readFileSync(intentMode, 'utf8').trim();
         if (mode === 'refused') return { code: 2, stdout: '', stderr: 'agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with `agent-check mode intent-preservation off`\n' };
+        if (mode === 'refused-then-pass') {
+          const nFile = path.join(intentCapture, 'n');
+          const seen = fs.existsSync(nFile) ? Number(fs.readFileSync(nFile, 'utf8')) : 0;
+          fs.writeFileSync(nFile, String(seen + 1));
+          if (seen === 0) return { code: 2, stdout: '', stderr: 'agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off\n' };
+          return { code: 0, stdout: 'intent-preservation: pass\n', stderr: '' };
+        }
+        if (mode === 'refused-then-error') {
+          const nFile = path.join(intentCapture, 'n');
+          const seen = fs.existsSync(nFile) ? Number(fs.readFileSync(nFile, 'utf8')) : 0;
+          fs.writeFileSync(nFile, String(seen + 1));
+          if (seen === 0) return { code: 2, stdout: '', stderr: 'agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off\n' };
+          return { code: 1, stdout: '', stderr: '' };
+        }
         if (mode === 'invalid') return { code: 2, stdout: '', stderr: 'agent-check: unapproved model\n' };
         if (mode === 'exit1') return { code: 1, stdout: '', stderr: '' };
         if (mode === 'garbage') return { code: 0, stdout: 'hello\n', stderr: '' };

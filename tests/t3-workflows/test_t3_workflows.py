@@ -446,17 +446,21 @@ const INTENT = 'OWNER-INTENT-SENTINEL-F1-4';
 const checkRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === 'check-plan');
 
 // change: every way `agent-check intent` can answer maps to one of passed, warn, blocked, error, and the outcome is logged. It now blocks:
-// a refusal (blocked, or a repeat refusal `let-through`) ends the run as plan-blocked before any reviewer or builder starts; `counted` (a flagged drop in shadow mode) gets one auto-revise and,
-// when it is flagged again, goes to the owner (an unanswered or declined question ends the run as plan-failed). Only `error` (could not run, unreadable answer) is let through, logged and noted for the builder.
+// a refusal (blocked, or a repeat refusal `let-through`) is a plan blocker, not the end of the run: the reviewers run, the planner revises once, the refusal (this fake check refuses every call) stands,
+// the stub churn judge says churn, and the owner is asked (the default answer is not an override, so the run ends plan-failed); `counted` (a flagged drop in shadow mode) goes the same way.
+// Only `error` (could not run, unreadable answer) is let through, logged and noted for the builder.
+const REFUSAL = 'agent-check intent refused the plan: it may have dropped part of the Owner Intent';
+const churnCallsFile = path.join(tmpRoot, 'churn-bin', 'churn-calls.jsonl');
 const expected = {
   pass: ['passed', 'completed'], 'skipped-off': ['passed', 'completed'],
-  counted: ['warn', 'plan-failed'], 'let-through': ['warn', 'plan-blocked'], refused: ['blocked', 'plan-blocked'],
+  counted: ['warn', 'plan-failed'], 'let-through': ['warn', 'plan-failed'], refused: ['blocked', 'plan-failed'],
   'error-let-through': ['error', 'completed'], invalid: ['error', 'completed'], exit1: ['error', 'completed'], garbage: ['error', 'completed'],
 };
 for (const [mode, [outcome, ends]] of Object.entries(expected)) {
   setIntentMode(mode);
   const payload = changePayload(repo, { ownerIntent: INTENT });
   asks.length = 0;
+  fs.writeFileSync(churnCallsFile, '');
   const r = await runAsync('change', payload);
   dropWorktree(repo, r.result);
   same(r.result.outcome, ends, `${mode}: how the run ends`);
@@ -467,11 +471,22 @@ for (const [mode, [outcome, ends]] of Object.entries(expected)) {
     const noted = built.opts.brief.includes('agent-check intent:');
     if (noted !== (outcome === 'error')) fail(`${mode} (${outcome}): builder note present=${noted}`);
   } else if (built) fail(`${mode}: the builder started although the run ended as ${ends}`);
-  if (ends === 'plan-blocked' && r.calls.some((c) => c.name.startsWith('plan-check-'))) fail(`${mode}: reviewers ran after a refusal`);
-  if (mode === 'counted') {
-    same(r.calls.map((c) => c.name), ['explore-and-plan', 'plan-check-opus', 'plan-check-neon', 'revise-plan-r1', 'plan-check-opus-r1', 'plan-check-neon-r1'], 'counted: one auto-revise, then the same checks again');
-    same(asks.map((a) => a.name), ['plan-blockers'], 'counted: flagged twice, so the owner is asked');
+  if (mode === 'counted' || mode === 'let-through' || mode === 'refused') {
+    // the fake check answers `${mode}` on every call and the reviewers pass, so the only blocker is agent-check's own: one revise round, the same checks again, then the stub judge says churn
+    same(r.calls.map((c) => c.name), ['explore-and-plan', 'plan-check-opus', 'plan-check-neon', 'revise-plan-r1', 'plan-check-opus-r1', 'plan-check-neon-r1'], `${mode}: reviewers run, one auto-revise, then the same checks again`);
+    same(asks.map((a) => a.name), ['plan-blockers'], `${mode}: flagged twice, so the owner is asked`);
     if (logRows().filter((x) => x.run === payload.name && x.stage === 'check-plan-r1').length !== 1) fail('the second look is logged');
+    const title = asks[0].opts.title;
+    const refusal = mode !== 'counted';
+    // a refusal is one blocker with its own text; a `let-through` refusal also has outcome warn and must not be counted a second time as a flagged drop
+    if (title.includes(REFUSAL) !== refusal) fail(`${mode}: the question ${refusal ? 'lacks' : 'has'} the refusal text: ${title}`);
+    if (title.includes('flagged a possible drop') === refusal) fail(`${mode}: the question has the wrong plain-warn text: ${title}`);
+    if (!title.includes('1 blocker(s)')) fail(`${mode}: not exactly one blocker: ${title}`);
+    const sent = fs.readFileSync(churnCallsFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(JSON.parse(l).input));
+    same(sent.map((c) => c.rounds.map((x) => x.round)), [[0, 1]], `${mode}: the churn judge got rounds 0 and 1`);
+    for (const rd of sent[0].rounds) same(rd.findings.length, 1, `${mode}: round ${rd.round} reaches the churn judge as exactly one finding: ${JSON.stringify(rd.findings)}`);
+    if (!sent[0].rounds[0].findings[0].includes(refusal ? 'refused the plan' : 'flagged a possible drop')) fail(`${mode}: the churn finding is wrong: ${sent[0].rounds[0].findings[0]}`);
+    if (refusal && !r.calls.find((c) => c.name === 'revise-plan-r1').opts.brief.includes(REFUSAL)) fail(`${mode}: the planner is not told of the refusal`);
   }
 }
 // no ownerIntent, or only blanks: the check is not run and no step is journaled for it
@@ -664,11 +679,100 @@ r = await done(p);
 same(r.result.outcome, 'plan-failed', 'reviewers gate a run with no owner intent');
 if (stepNames.includes('check-plan') && logRows().some((x) => x.run === p.name && x.stage === 'check-plan')) fail('agent-check ran without an owner intent');
 
-// agent-check itself: a refusal ends the run at once; an error is let through, logged, and told to the builder
+// agent-check itself: a refusal is a plan blocker, not the end of the run. Fakes in each case: the fake check (`setIntentMode`) refuses every call (`refused`), prints `let-through` (a repeat refusal) on every
+// call, or refuses the first call and passes the rest (`refused-then-pass`); the reviewers pass unless a case scripts them; the stub churn judge says churn unless a case queues otherwise; the owner answers as the case says.
+const REFUSAL = 'agent-check intent refused the plan: it may have dropped part of the Owner Intent';
+const gateRows = (name) => logRows().filter((x) => x.run === name && x.stage === 'plan-gate');
+const REVIEWED = ['explore-and-plan', 'plan-check-opus', 'plan-check-neon', 'revise-plan-r1', 'plan-check-opus-r1', 'plan-check-neon-r1'];
+const churnSent = () => churnInputs().map((c) => c.input.rounds.map((x) => x.findings));
+for (const mode of ['refused', 'let-through']) {
+  // 1+2. fake check: `${mode}` on every call; reviewers pass; churn says churn; the owner answers stop
+  reset();
+  setIntentMode(mode);
+  script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+  p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+  r = await done(p);
+  same(r.result.outcome, 'plan-failed', `${mode}: stop ends the run plan-failed`);
+  same(names(r.calls), REVIEWED, `${mode}: the reviewers ran and the planner revised before the owner was asked; no builder`);
+  same(asks.map((a) => a.name), ['plan-blockers'], `${mode}: one question`);
+  if (!asks[0].opts.title.includes(REFUSAL) || !asks[0].opts.title.includes('1 blocker(s)') || asks[0].opts.title.includes('flagged a possible drop')) fail(`${mode}: the question must carry the refusal once: ${asks[0].opts.title}`);
+  same(gateRows(p.name).map((x) => [x.outcome, x.blockers, x.refused, x.refusedEarlier]), [['failed:stop', 1, true, true]], `${mode}: the failed row says a refusal stood at the gate`);
+  const finding = 'agent-check: intent refused the plan, it may have dropped part of the Owner Intent';
+  same(churnSent(), [[[finding], [finding]]], `${mode}: the churn judge got the refusal as one finding in each round`);
+}
+// 3. fake check refuses every call; the owner overrides with a reason: the run goes on and the reason is logged
 reset();
 setIntentMode('refused');
-r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
-same([r.result.outcome, names(r.calls)], ['plan-blocked', ['explore-and-plan']], 'a refusal needs no reviewer');
+script.answer = (n) => (n === 'plan-blockers' ? { choice: 'override', reason: 'the plan keeps the intent; the check is wrong' } : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a refusal the owner overrides with a reason');
+same(gateRows(p.name).map((x) => [x.outcome, x.blockers, x.refused, x.refusedEarlier, x.reason]), [['override', 1, true, true, 'the plan keeps the intent; the check is wrong']], 'the override row names the refusal and the reason');
+same(recordOf(r.result).intentOverride, { reason: 'the plan keeps the intent; the check is wrong' }, 'the record carries the override reason');
+for (const want of ['owner overrode the intent gate', 'agent-check intent: refused (blocked:']) if (!r.calls.find((c) => c.name === 'implement').opts.brief.includes(want)) fail(`the builder is not told: ${want}`);
+same(logRows().filter((x) => x.run === p.name && x.stage === 'check-plan').map((x) => x.outcome), ['blocked'], 'the check-plan row keeps the outcome word blocked');
+// 4. no usable reason, or no answer, is not an override
+for (const answer of [{ choice: 'override', reason: '  ' }, 'override']) {
+  reset();
+  setIntentMode('refused');
+  script.answer = (n) => (n === 'plan-blockers' ? answer : 'approve');
+  script.reason = () => '';
+  p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+  r = await done(p);
+  same(r.result.outcome, 'plan-failed', `a refusal and an override with no reason: ${JSON.stringify(answer)}`);
+  same(gateRows(p.name).map((x) => [x.outcome, x.refused]), [['failed:override', true]], 'logged as failed with the refusal standing');
+}
+// 5. the shared bar: refusal, override, then approve-plan still asks and names the agent-check outcome and the override
+reset();
+setIntentMode('refused');
+script.answer = (n) => (n === 'plan-blockers' ? { choice: 'override', reason: 'owner accepts' } : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a shared-bar run with an overridden refusal');
+same(asks.map((a) => a.name), ['plan-blockers', 'approve-plan'], 'the blocker question, then the unchanged approval');
+for (const want of ['agent-check intent: blocked', 'blockers: 1 (you overrode them)']) if (!asks[1].opts.title.includes(want)) fail(`approve-plan lacks "${want}": ${asks[1].opts.title}`);
+// 6. the fake check refuses the first call and passes the next: the revise clears the refusal, so no question, no stale refusal note, and the gate row says it was cleared
+reset();
+setIntentMode('refused-then-pass');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a refusal that the revised plan clears');
+same(names(r.calls).slice(0, 6), REVIEWED, 'the reviewers ran, then the planner revised');
+same(asks.length, 0, 'no question once the revise clears the refusal');
+same(logRows().filter((x) => x.run === p.name && /^check-plan/.test(x.stage)).map((x) => [x.stage, x.outcome]), [['check-plan', 'blocked'], ['check-plan-r1', 'passed']], 'both checks are logged');
+same(gateRows(p.name).map((x) => [x.outcome, x.refused, x.refusedEarlier]), [['passed-after-revise', false, true]], 'the gate row says the refusal was cleared');
+if (!r.calls.find((c) => c.name === 'revise-plan-r1').opts.brief.includes(REFUSAL)) fail('the planner is not told of the refusal');
+{
+  const b = r.calls.find((c) => c.name === 'implement').opts.brief;
+  if (b.includes('agent-check intent: refused (')) fail('the builder brief still says the plan was refused');
+  if (!b.includes('agent-check intent: refused an earlier plan')) fail('the builder brief does not say the refusal was cleared');
+}
+// 7. refusal cleared in round 1, but a reviewer still fails the revised plan and the owner overrides: that override is not an override of a refusal
+reset();
+setIntentMode('refused-then-pass');
+scripted({ 'plan-check-neon*': 'VERDICT: FAIL\nstill wrong' });
+script.answer = (n) => (n === 'plan-blockers' ? { choice: 'override', reason: 'reviewer is wrong' } : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a cleared refusal and a reviewer blocker the owner overrides');
+same(gateRows(p.name).map((x) => [x.outcome, x.blockers, x.refused, x.refusedEarlier]), [['override', 1, false, true]], 'the override row does not claim a standing refusal');
+if (asks[0].opts.title.includes(REFUSAL)) fail('the question still names the cleared refusal');
+// 8. refused, then the revise-round check could not run (error, let through): the builder note must not say the revised plan passed the check
+reset();
+setIntentMode('refused-then-error');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a refusal, then an agent-check error in the revise round, is let through');
+same(logRows().filter((x) => x.run === p.name && /^check-plan/.test(x.stage)).map((x) => [x.stage, x.outcome]), [['check-plan', 'blocked'], ['check-plan-r1', 'error']], 'the refusal, then the error');
+same(gateRows(p.name).map((x) => [x.outcome, x.refused, x.refusedEarlier]), [['passed-after-revise', false, true]], 'the gate row: refusal not standing, but one happened earlier');
+{
+  const b = r.calls.find((c) => c.name === 'implement').opts.brief;
+  if (b.includes('then passed the check')) fail('the builder brief claims the revised plan passed a check that errored');
+  if (!b.includes('then ended as error, not passed')) fail('the builder brief does not say how the revised plan check ended');
+  if (!b.includes('could not run')) fail('the builder is not told agent-check could not run');
+}
+// 9. error-let-through on a plain run (nothing left over from the cases above)
+reset();
 setIntentMode('error-let-through');
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
