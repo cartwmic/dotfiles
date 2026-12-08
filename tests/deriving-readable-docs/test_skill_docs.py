@@ -274,9 +274,11 @@ class GapSectionTest(unittest.TestCase):
     def test_the_register_rule_stays_in_the_skill(self):
         self.assertIn("The guide may link to a register, never copies it.", SKILL)
 
-    def test_every_writer_states_exact_values_with_the_line_and_chooses_from_candidates(self):
+    def test_every_writer_states_exact_values_with_the_line_and_chooses_from_files_and_candidates(self):
         self.assertRegex(DRAFTING, r"(?i)State each limit, default, timeout, retry count and size exactly as the cited line sets it, and cite that line")
-        self.assertRegex(DRAFTING, r"A brief with a `Candidates:` list: choose from that list")
+        stage0 = DRAFTING.split("## Stage 0", 1)[1].split("## Stage 1", 1)[0]
+        self.assertRegex(stage0, r"Choose from the brief's `Files:` and, when it has one, its `Candidates:` list")
+        self.assertRegex(stage0, r"skip a behaviour an existing appendix line already says")
         self.assertIn("Common to every writer", DRAFTING)
 
 
