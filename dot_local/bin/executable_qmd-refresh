@@ -1,11 +1,12 @@
 #!/bin/sh
-# qmd-refresh — bring the QMD index up to date: `qmd-export`, `qmd update`, then `qmd embed`, as ONE heavy-gate job.
+# qmd-refresh — bring the QMD index up to date: `qmd-export`, `qmd update`, then (only when embed is on) `qmd embed`, as ONE heavy-gate job.
 #
 #   qmd-refresh [--wait SECONDS] [--no-embed] [--no-export] [--no-cleanup] [--reembed] [--dry-run]
 #   qmd-refresh status
 #
 # Run on a schedule by the launchd agent local.qmd-refresh (macOS, personal and work; every 60 minutes unless chezmoi data
-# qmd.refresh says otherwise; it calls qmd-refresh-scheduled, which logs to ~/Library/Logs/qmd-refresh), and by hand by the owner
+# qmd.refresh says otherwise; it calls qmd-refresh-scheduled, which logs to ~/Library/Logs/qmd-refresh) and the systemd user timer
+# qmd-refresh.timer (Linux, same wrapper, logs to ~/.local/state/qmd-refresh), and by hand by the owner
 # or an agent the owner asked. The schedule adds no gate, nice or lock of its own: the ones below are the only ones. See docs/qmd.md.
 #
 # Why this wrapper and not bare `qmd embed`:
@@ -17,7 +18,11 @@
 #    wrapper whose job lives on still holds the lock. A second refresh exits 75 while it is held.
 #  - qmd's own 30-minute embed cap (tobi/qmd#673) is switched off with --timeout 0; resuming is safe anyway (only changed
 #    documents are re-embedded).
-#  - update always runs; embed runs only for the pinned embedding model (QMD_EMBED_MODEL unset, index.yml names no other),
+#  - embed is a switch: embed=on|off in ~/.config/qmd/refresh.conf (chezmoi data qmd.refresh.embed, default false; ask #1452 chose
+#    keyword-only search). Off, or no file: export and `qmd update` only. No `qmd embed`, no model check, no `qmd cleanup` (cleanup
+#    deletes vectors no active document uses; with nothing re-embedding them each day it would slowly empty the vector store, which is
+#    S4, Michael's call), and --reembed is refused. The embed code, the models and the vectors stay as they are.
+#  - update always runs; embed (when on) runs only for the pinned embedding model (QMD_EMBED_MODEL unset, index.yml names no other),
 #    and only if its file is already on disk (checked after the gate wait, just before embedding). qmd has no offline
 #    switch and downloads a missing model by itself, so this is the guard. Otherwise only update runs; keyword search
 #    (`qmd search`) still works and the script says to run `qmd pull`.
@@ -36,12 +41,13 @@
 #    no active document left but has inactive ones (an unmounted or empty disk: update deactivates its documents and cleanup would
 #    drop their vectors), or the index cannot be read; the folders come from the index's store_collections, which is what update used. A failed cleanup does not fail the refresh; the next
 #    run tries again. Off: chezmoi data qmd.refresh.cleanup: false (renders cleanup=off into ~/.config/qmd/refresh.conf), or
-#    --no-cleanup for one run.
+#    --no-cleanup for one run. It also needs embed=on in that file: while embed is off (or there is no file) cleanup is off too.
+#    --no-embed alone does not stop it (the file says whether embed is on).
 #  - TERM, INT or HUP stop the whole job (TERM, then KILL after QMD_REFRESH_GRACE seconds, default 10) and wait for it before
 #    exiting (the wrapper waits because heavy-gate runs its job in the foreground and a shell defers a signal until that job ends).
 #    The job is its own process group, so the signal reaches every process of it, also one whose parent has already exited.
 #
-# Exit: 0 ok (also when embedding was skipped for the missing model) · 2 usage · 75 another refresh is running (reported
+# Exit: 0 ok (also when embedding was skipped for the missing model) · 2 usage, a bad refresh.conf, or --reembed while embed is off · 75 another refresh is running (reported
 # out of band, never guessed from a status) · 127 qmd, heavy-gate or perl not found · 143 stopped by a signal ·
 # otherwise the job's or heavy-gate's own status, unchanged (75 from heavy-gate means it gave up waiting).
 set -eu
@@ -58,20 +64,23 @@ grace=${QMD_REFRESH_GRACE:-10}
 
 log() { printf '%s: %s %s\n' "$prog" "$(date +%H:%M:%S)" "$*" >&2; }
 die() { code=$1; shift; printf '%s: %s\n' "$prog" "$*" >&2; exit "$code"; }
+# refuse RULE CODE MESSAGE...: say it and log it to guard.jsonl (agent-refuse prints "qmd-refresh: " itself, so MESSAGE has no prefix).
+refuse() { PATH="${0%/*}:$PATH" exec agent-refuse "$prog" "$@"; }
 
 usage() {
     cat <<'EOF'
 usage: qmd-refresh [--wait SECONDS] [--no-embed] [--no-export] [--no-cleanup] [--reembed] [--dry-run]
        qmd-refresh status
 
-Runs `qmd-export` (Pi, Claude Code and Codex sessions and recaps -> markdown), `qmd update`, then `qmd embed` (one process at a time, low memory flags, no 30-minute cap) as a single
+Runs `qmd-export` (Pi, Claude Code and Codex sessions and recaps -> markdown) and `qmd update`, then `qmd embed` (one process at a time, low memory flags, no 30-minute cap) when
+embed=on in ~/.config/qmd/refresh.conf (chezmoi data qmd.refresh.embed, default false: no file or embed=off means export and update only), as a single
 heavy-gate job. --wait is how long heavy-gate may wait for a quiet Mac (default 7200). --no-embed stops after update, --no-export skips qmd-export.
---reembed runs `qmd embed -f`: clears every vector and embeds everything again (long). Needed once for an index made before the
+--reembed runs `qmd embed -f`: clears every vector and embeds everything again (long). Needs embed=on (refused otherwise). Needed once for an index made before the
 QMD_EMBED_CONTEXT_SIZE=506 setting; the wrapper tells you when. It is never done on its own.
-At most once per 24 h the job ends with `qmd cleanup` (drops vectors no current document uses, then vacuums); --no-cleanup skips it,
+At most once per 24 h, and only with embed=on, the job ends with `qmd cleanup` (drops vectors no current document uses, then vacuums); --no-cleanup skips it,
 and cleanup=off in ~/.config/qmd/refresh.conf (chezmoi data qmd.refresh.cleanup: false) turns it off.
 --dry-run prints the command and runs nothing. status prints when the last refresh finished and whether one is running.
-Models are not downloaded here: run `qmd pull` once (about 2.1 GB). Without the embedding model only update runs.
+Models are not downloaded here: run `qmd pull` once (about 2.1 GB) before turning embed on. Without the embedding model only update runs.
 EOF
 }
 
@@ -104,19 +113,31 @@ embed_ctx=506                       # QMD_EMBED_CONTEXT_SIZE for the embed step;
 ectx=$state/embed-context           # "506" = every vector was made with it · "reembed <UTC start>" = a full re-embed was started
 index=${INDEX_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/qmd/index.sqlite}
 cfgdir=${QMD_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/qmd}
-conf=$cfgdir/refresh.conf           # cleanup=on|off, rendered by chezmoi from qmd.refresh.cleanup; missing means on
+conf=$cfgdir/refresh.conf           # cleanup=on|off, then embed=on|off, rendered by chezmoi from qmd.refresh.cleanup and qmd.refresh.embed
 cstamp=$state/last-cleanup          # "<epoch seconds> <UTC time>" of the last successful qmd cleanup
-# Missing file: on. A file that exists must hold exactly one line besides comments and blanks, cleanup=on or cleanup=off;
-# anything else (unreadable, empty, two lines, "cleanup=", "cleanup =off") stops here, before anything runs.
+# Missing file: cleanup would be on, embed is off (keyword-only), and so cleanup is off too. A file that exists must hold exactly two
+# lines besides comments and blanks, in this order, cleanup=on|off then embed=on|off; anything else (unreadable, empty, one line,
+# "embed=", "embed =on", a repeat) stops here, before anything runs.
+nl='
+'
 cleanup_set=
+embed_set=
 if [ -e "$conf" ]; then
     lines=$(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$conf" 2>/dev/null || true)
     case $lines in
-        cleanup=on|cleanup=off) cleanup_set=${lines#cleanup=} ;;
-        *) die 2 "$conf: expected one line, cleanup=on or cleanup=off (chezmoi data qmd.refresh.cleanup), got '$(printf '%s' "$lines" | tr '\n' ' ')'" ;;
+        "cleanup=on${nl}embed=on"|"cleanup=on${nl}embed=off"|"cleanup=off${nl}embed=on"|"cleanup=off${nl}embed=off")
+            cleanup_set=${lines%%"$nl"*}; cleanup_set=${cleanup_set#cleanup=}
+            embed_set=${lines#*"$nl"}; embed_set=${embed_set#embed=} ;;
+        *) refuse bad-refresh-conf 2 "$conf: expected two lines, cleanup=on or cleanup=off, then embed=on or embed=off (chezmoi data qmd.refresh.cleanup and qmd.refresh.embed), got '$(printf '%s' "$lines" | tr '\n' ' ')'" ;;
     esac
 fi
 [ "$cleanup_set" != off ] || cleanup=0
+# Embed off (the file says so, or there is none): nothing embeds, so nothing may clean up the vectors an update leaves behind.
+if [ "$embed_set" != on ]; then
+    [ "$reembed" = 0 ] || refuse reembed-needs-embed 2 "--reembed needs embed=on in $conf (chezmoi data qmd.refresh.embed: true); embed is off, so nothing was changed"
+    embed=0
+    cleanup=0
+fi
 
 # flock from perl (macOS and Linux both ship it; heavy-gate needs it too). Held by someone else: write $QMD_REFRESH_RUN/busy.
 # The lock is on an open file description with close-on-exec cleared, so exec'd children inherit it.
@@ -131,7 +152,11 @@ if [ "$mode" = status ]; then
         rc=0; perl -e 'use Fcntl qw(:flock); open(my $f, ">>", shift) or exit 2; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' "$lockfile" || rc=$?
         [ "$rc" -ne 1 ] || echo "running now (the lock is held)"
     fi
+    if [ "$embed_set" = on ]; then echo "embed: on ($conf)"
+    elif [ -e "$conf" ]; then echo "embed: off ($conf)"
+    else echo "embed: off (default; no $conf)"; fi
     if [ "$cleanup_set" = off ]; then echo "cleanup: off ($conf)"
+    elif [ "$embed_set" != on ]; then echo "cleanup: off while embed is off"
     elif [ -f "$cstamp" ]; then echo "cleanup: last $(cut -d' ' -f2 "$cstamp") (at most once per 24 h)"
     else echo "cleanup: not run yet (the next refresh runs it)"; fi
     ec=$(cat "$ectx" 2>/dev/null || true)
@@ -140,6 +165,7 @@ if [ "$mode" = status ]; then
         reembed\ *) echo "vectors: a full re-embed was started and is not confirmed; run qmd-refresh to finish it (qmd-refresh --reembed if the NOTE stays)" ;;
         *) if [ -e "$index" ]; then nv=$(sqlite3 -init /dev/null -batch -noheader -list "$index" "select count(*) from content_vectors" 2>/dev/null || echo unknown); else nv=0; fi
            if [ "$nv" = 0 ]; then echo "vectors: none yet"
+           elif [ "$embed_set" != on ]; then echo "vectors: left as they are (embed is off; $nv vectors, not updated)"
            else echo "vectors: may predate QMD_EMBED_CONTEXT_SIZE=$embed_ctx (long chunks embedded wrongly, tobi/qmd#897); run qmd-refresh --reembed once"; fi ;;
     esac
     exit 0
@@ -255,8 +281,10 @@ if [ "$dry" = 1 ]; then
     echo "nice -n 10 $gate --wait $wait_s -- sh -c '<export, update, embed if the model exists, daily cleanup>' sh $qmd $which $model <rundir> $exporter $embed_ctx $ectx $force $index $cflag $cstamp"
     [ "$exporter" = none ] || echo "export: $exporter"
     echo "update: $qmd update"
+    [ "$embed_set" = on ] || echo "embed: off (embed=on is not in $conf; chezmoi data qmd.refresh.embed)"
     [ "$embed" = 1 ] && echo "embed:  QMD_EMBED_CONTEXT_SIZE=$embed_ctx QMD_EMBED_PARALLELISM=1 $qmd embed$([ "$force" = 1 ] && echo ' -f') --timeout 0 --max-docs-per-batch 50 --max-batch-mb 8 (only if $model exists)"
     if [ "$cleanup" = 1 ]; then echo "cleanup: $qmd cleanup (at most once per 24 h, last: $(cut -d' ' -f2 "$cstamp" 2>/dev/null || echo never); not while a collection folder is missing or emptied)"
+    elif [ "$embed_set" != on ]; then echo "cleanup: off while embed is off"
     else echo "cleanup: off"; fi
     exit 0
 fi

@@ -6,7 +6,7 @@
 # Scheduled QMD refresh on Linux: one plain qmd-refresh, then a check that no collection is empty. Started by qmd-refresh.timer every {{ $min }} minutes.
 # Output goes to the journal: journalctl --user -u qmd-refresh. Personal Linux only (.chezmoiignore). Interval and on/off: chezmoi data qmd.refresh.
 [Unit]
-Description=qmd-refresh (qmd update and embed, then a collection-count check)
+Description=qmd-refresh (session export and qmd update, embed off, then a collection-count check)
 
 [Service]
 Type=oneshot

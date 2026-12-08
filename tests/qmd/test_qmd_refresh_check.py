@@ -108,13 +108,13 @@ class EnabledTest(Base):
         r = self.run_check("enabled", SCHEDULE_APPROVALS_FILE=path)
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_the_shipped_row_is_paused_on_every_host(self):
-        # paused on Michael's word (2026-12-07); the fixture tests above cover the enabled and host-not-listed answers
-        self.assertEqual(self.check(str(SHIPPED), host="omarchy").returncode, 1)
-        self.assertEqual(self.outcome(), "disabled")
+    def test_the_shipped_row_is_enabled_on_omarchy_only(self):
+        # turned back on as keyword-only (ask #1452, QMD Slim part A); it was paused on Michael's word from 2026-12-07
+        self.assertEqual(self.check(str(SHIPPED), host="omarchy").returncode, 0)
+        self.assertEqual(self.outcome(), "enabled")
         (self.logs / "qmd-refresh-check.jsonl").unlink()
         self.assertEqual(self.check(str(SHIPPED), host="somewhere-else").returncode, 1)
-        self.assertEqual(self.outcome(), "disabled")
+        self.assertEqual(self.outcome(), "host-not-listed")
 
 
 def load_check():
@@ -188,6 +188,30 @@ class CollectionsTest(Base):
         r = self.check(QMD_LIST % (2, block("a", 4) + block("notes", 0)), QMD_COLLECTIONS_ALLOW_EMPTY="notes, other")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.one_line()["outcome"], "pass")
+
+    def test_excluded_collections_are_counted_not_lost(self):
+        # Real `qmd collection list` output (qmd 2.8.3, scratch index, captured 2026-12-08): includeByDefault: false makes qmd print " [excluded]"
+        # after the collection, and a regex that stopped at the closing parenthesis dropped those three, so the check said "unparseable".
+        real = (
+            "Collections (4):\n\n"
+            "notes (qmd://notes/)\n  Pattern:  */*.md\n  Files:    40\n  Updated:  16d ago\n\n"
+            "sessions (qmd://sessions/) [excluded]\n  Pattern:  **/*.md\n  Files:    900\n  Updated:  0s ago\n\n"
+            "claude-sessions (qmd://claude-sessions/) [excluded]\n  Pattern:  **/*.md\n  Files:    2400\n  Updated:  0s ago\n\n"
+            "recaps (qmd://recaps/)\n  Pattern:  **/*.md\n  Files:    12\n  Updated:  1h ago\n"
+        )
+        r = self.check(real)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("collection=sessions files=900", r.stdout)
+        self.assertIn("collection=claude-sessions files=2400", r.stdout)
+        row = self.one_line()
+        self.assertEqual((row["outcome"], row["total"], row["empty"]), ("pass", 4, []))
+        self.assertEqual(row["counts"], {"notes": 40, "sessions": 900, "claude-sessions": 2400, "recaps": 12})
+
+    def test_an_excluded_empty_collection_still_fails(self):
+        r = self.check(QMD_LIST % (2, block("a", 4) + "sessions (qmd://sessions/) [excluded]\n  Pattern:  **/*.md\n  Files:    0\n  Updated:  0s ago\n\n"))
+        self.assertEqual(r.returncode, 1)
+        row = self.one_line()
+        self.assertEqual((row["outcome"], row["empty"], row["total"]), ("empty", ["sessions"], 2))
 
     def test_unparseable_output_fails(self):
         r = self.check("something else entirely")

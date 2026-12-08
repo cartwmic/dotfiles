@@ -7,6 +7,7 @@ delete the embedding model first (cache eviction while waiting). QMD_REFRESH_SCR
 The real gate is exercised by hand (PR body), not here.
 """
 import fcntl
+import json
 import os
 import sqlite3
 import signal
@@ -22,6 +23,7 @@ from old_suite import pruned  # noqa: E402
 import procscan  # noqa: E402  (finds and signals processes from /proc, with no pkill or ps to start: tests/support/procscan.py)
 
 SCRIPT = Path(os.environ.get("QMD_REFRESH_SCRIPT") or Path(__file__).resolve().parents[2] / "dot_local/bin/executable_qmd-refresh")
+AGENT_REFUSE = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_agent-refuse"
 MODEL = "hf_ggml-org_embeddinggemma-300M-Q8_0.gguf"
 
 FAKE_QMD = r"""#!/bin/sh
@@ -78,8 +80,16 @@ def until(cond, secs=10):
     return cond()
 
 
+DEFAULT = object()
+
+
 class Env:
-    def __init__(self, model=True, cleanup=False):
+    def __init__(self, model=True, cleanup=False, embed=True, conf=DEFAULT):
+        """The refresh.conf these tests start with. cleanup=False (the default) writes cleanup=off, and embed=True (the default) writes embed=on:
+        the refresh-step tests need embed on, because no file or embed=off means update only. cleanup=True writes no file at all (the
+        missing-file case: embed off, so no cleanup either); test_cleanup writes its own. conf: the exact text of the file, or None for no file."""
+        if conf is DEFAULT:
+            conf = None if cleanup else "cleanup=off\nembed=%s\n" % ("on" if embed else "off")
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.fake, self.bin, self.home = (self.root / n for n in ("fake", "bin", "home"))
@@ -88,7 +98,8 @@ class Env:
         (self.bin / "qmd").write_text(FAKE_QMD)
         (self.bin / "qmd-export").write_text(FAKE_EXPORT)
         (self.bin / "heavy-gate").write_text(FAKE_GATE)
-        for f in (self.bin / "qmd", self.bin / "heavy-gate", self.bin / "qmd-export"):
+        (self.bin / "agent-refuse").write_text(AGENT_REFUSE.read_text())   # the real one: qmd-refresh refuses through it
+        for f in (self.bin / "qmd", self.bin / "heavy-gate", self.bin / "qmd-export", self.bin / "agent-refuse"):
             f.chmod(0o755)
         self.cache = self.root / "cache"
         self.state = self.root / "state"
@@ -96,11 +107,11 @@ class Env:
         if model:
             self.model.parent.mkdir(parents=True)
             self.model.write_text("x")
-        if not cleanup:   # these tests pin the refresh steps; the daily qmd cleanup (on when the file is missing) is test_cleanup's
+        if conf is not None:
             (self.root / "config" / "qmd").mkdir(parents=True)
-            (self.root / "config" / "qmd" / "refresh.conf").write_text("cleanup=off\n")
+            (self.root / "config" / "qmd" / "refresh.conf").write_text(conf)
         self.env = dict(os.environ, HOME=str(self.home), FAKE=str(self.fake), FAKE_DB=str(self.cache / "qmd" / "index.sqlite"), XDG_CACHE_HOME=str(self.cache),
-                        XDG_STATE_HOME=str(self.state), XDG_CONFIG_HOME=str(self.root / "config"),
+                        XDG_STATE_HOME=str(self.state), XDG_CONFIG_HOME=str(self.root / "config"), AGENT_HARNESS_GUARD_LOG=str(self.root / "guard.jsonl"),
                         PATH="%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin, QMD_REFRESH_GRACE="1")
         for k in ("QMD_BIN", "QMD_EMBED_PARALLELISM", "QMD_EMBED_MODEL", "QMD_CONFIG_DIR"):
             self.env.pop(k, None)
@@ -158,6 +169,13 @@ class Env:
         db.executemany("insert into content_vectors values (?, 0, '2020-01-01T00:00:00.000Z')", [("h%d" % i,) for i in range(vectors)])
         db.commit()
         db.close()
+
+    def rows_in_index(self):
+        db = sqlite3.connect(str(self.index))
+        try:
+            return db.execute("select count(*) from content_vectors").fetchone()[0]
+        finally:
+            db.close()
 
     @property
     def stamp(self):
@@ -410,6 +428,67 @@ class EmbedContextTest(Base):
         self.assertIn("embed -f --timeout 0", self.e.out)
         self.assertEqual(self.e.calls, [])
         self.assertFalse(self.e.state.exists())
+
+
+class EmbedSwitchTest(Base):
+    """embed=on|off in refresh.conf (docs/qmd.md "Embedding switch"): off, or no file, means export and update only."""
+
+    def test_embed_off_runs_export_and_update_only_and_never_checks_the_model(self):
+        e = self.make(model=False, embed=False)
+        self.assertEqual(e.run(), 0, e.err)
+        self.assertEqual(e.qmd_calls, ["qmd update | par=unset"])
+        self.assertEqual([c.split(" ")[0] for c in e.calls], ["heavy-gate", "export", "qmd"])
+        self.assertTrue(any(" sh %s noembed " % (e.bin / "qmd") in c + " " for c in e.calls))
+        self.assertRegex(e.stamp.read_text(), r"ok: update\n$")
+        self.assertIn("done: update", e.err)
+        self.assertNotIn("embedding model", e.err, "no model message: the model is not looked at")
+        self.assertFalse(e.ectx.exists())
+
+    def test_embed_off_with_the_model_on_disk_still_does_not_embed(self):
+        e = self.make(embed=False)
+        e.make_index(3)
+        self.assertEqual(e.run(), 0, e.err)
+        self.assertEqual(e.qmd_calls, ["qmd update | par=unset"])
+        e.run("status")
+        self.assertIn("embed: off", e.out)
+        self.assertIn("left as they are", e.out)
+        self.assertNotIn("run qmd-refresh --reembed", e.out, "no advice to embed while embed is off")
+
+    def test_no_file_means_embed_off(self):
+        e = self.make(cleanup=True)
+        self.assertEqual(e.run(), 0, e.err)
+        self.assertEqual(e.qmd_calls, ["qmd update | par=unset"])
+
+    def test_embed_on_runs_embed_and_no_embed_still_skips_it(self):
+        e = self.make(embed=True)
+        self.assertEqual(e.run(), 0, e.err)
+        self.assertEqual(len(e.qmd_calls), 2)
+        e.run("status")
+        self.assertIn("embed: on", e.out)
+        e2 = self.make(embed=True)
+        self.assertEqual(e2.run("--no-embed"), 0, e2.err)
+        self.assertEqual(e2.qmd_calls, ["qmd update | par=unset"])
+
+    def test_reembed_is_refused_whenever_embed_is_off_and_logged(self):
+        for label, kw in (("embed=off", dict(embed=False)), ("no file", dict(cleanup=True))):
+            e = self.make(**kw)
+            e.make_index(3)
+            self.assertEqual(e.run("--reembed"), 2, label)
+            self.assertEqual(e.calls, [], label)
+            self.assertIn("--reembed needs embed=on", e.err, label)
+            self.assertEqual(e.err.count("qmd-refresh: "), 1, label)
+            self.assertFalse(e.state.exists(), "nothing started: " + label)
+            self.assertEqual(e.rows_in_index(), 3, "the vectors are untouched: " + label)
+            records = [json.loads(l) for l in (e.root / "guard.jsonl").read_text().splitlines()]
+            self.assertEqual([(r["rule"], r["tool"], r["exit"]) for r in records], [("reembed-needs-embed", "qmd-refresh", 2)], label)
+
+    def test_the_dry_run_says_embed_is_off(self):
+        e = self.make(embed=False)
+        self.assertEqual(e.run("--dry-run"), 0)
+        self.assertEqual(e.calls, [])
+        self.assertIn("embed: off (embed=on is not in", e.out)
+        self.assertNotIn("QMD_EMBED_CONTEXT_SIZE=506 QMD_EMBED_PARALLELISM", e.out)
+        self.assertIn("noembed", e.out)
 
 
 class ExportStepTest(Base):

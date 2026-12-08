@@ -30,6 +30,7 @@ data:
   # qmd:
   #   refresh: {enabled: true, intervalMinutes: 60}   # 15 to 1440; enabled: false removes the agent
   #   (add cleanup: false to stop the daily `qmd cleanup` that qmd-refresh runs at most once per 24 h; docs/qmd.md "Daily cleanup")
+  #   (add embed: true to make qmd-refresh embed again, which also brings the daily cleanup back; default false = keyword-only search; docs/qmd.md "Embedding switch")
   # session-keepalive (macOS; docs/session-keepalive.md). A general keepalive for VPNs and other sessions: a list
   # of checks, each with a probe, an optional refresh action and a mode. The block's presence turns the feature on;
   # leave it out (or remove it) and the agent is not deployed, or unloaded and removed on the next apply. The values

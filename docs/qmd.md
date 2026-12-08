@@ -2,8 +2,13 @@
 
 [QMD](https://github.com/tobi/qmd) (MIT, Tobi Lütke) is a local markdown search engine: SQLite FTS5 (BM25), sqlite-vec vectors,
 a query-expansion model and a reranker, all run on this Mac through node-llama-cpp. Michael chose it as the one search index
-for notes, repo docs, Pi session recaps and Pi sessions, with hybrid (semantic) search as the default query path
-(ask #159 = C, ask #160 = default; 2026-10-26). Claude Code and Codex sessions were added on 2026-11-02, on both profiles like the Pi sessions. Research and measurements: `~/tmp/qmd/PLAN.md` (scratch, not in the repo).
+for notes, repo docs, Pi session recaps and Pi sessions (ask #159 = C, 2026-10-26). Claude Code and Codex sessions were added on 2026-11-02, on both profiles like the Pi sessions. Research and measurements: `~/tmp/qmd/PLAN.md` (scratch, not in the repo).
+
+**Keyword-only is the default now (ask #1452, QMD Slim part A, AGENT-141).** The first choice, hybrid (semantic) search as the default query path
+(ask #160), is superseded. The scheduled refresh no longer embeds or cleans up ([Embedding switch](#embedding-switch)), a plain `qmd search`
+leaves out the three session-transcript collections (`includeByDefault: false`, [Default scope](#default-scope)), and the skill says to run `~/.local/bin/qmd search` only, never `qmd query` or
+`qmd vsearch`. The embed code, the models and the vectors stay on disk, untouched, until Michael decides what to do with them (S4); the sections below that
+describe embedding, hybrid queries and costs still describe how that code works if the switch is turned on.
 
 ## What is in the repo
 
@@ -11,13 +16,15 @@ for notes, repo docs, Pi session recaps and Pi sessions, with hybrid (semantic) 
 |---|---|---|
 | Install, pinned | `dot_config/mise/conf.d/qmd.toml` | `~/.config/mise/conf.d/qmd.toml`; `mise install` fetches `@tobilu/qmd@2.8.3` (200 MB, no models) |
 | Collections | `dot_config/qmd/index.yml.tmpl` | `~/.config/qmd/index.yml` |
-| Skill | `dot_local/share/agent-harness/canonical/skills/searching-with-qmd` | skill sync links it into Claude, Codex and Pi |
+| Skill | `dot_local/share/agent-harness/canonical/skills/searching-with-qmd` | skill sync links it into Claude, Codex, Pi, Cursor and agy (below); keyword-only |
 | Refresh wrapper | `dot_local/bin/executable_qmd-refresh` | `~/.local/bin/qmd-refresh` |
 | Exporter | `dot_local/bin/executable_qmd-export` | `~/.local/bin/qmd-export`; writes `~/.local/share/qmd-corpus/{sessions,claude-sessions,codex-sessions,recaps}` |
-| `qmd` on PATH | `dot_local/bin/executable_qmd` | `~/.local/bin/qmd`, a 20-line wrapper around the mise shim ([qmd on PATH](#qmd-on-path)) |
+| `qmd` on PATH | `dot_local/bin/executable_qmd` | `~/.local/bin/qmd`, a wrapper around the mise shim that also appends one line per call to the search log ([qmd on PATH](#qmd-on-path), [Search log](#search-log)) |
+| Search log stats | `dot_local/bin/executable_qmd-search-stats` | `~/.local/bin/qmd-search-stats` (manual; [Search log](#search-log)) |
+| Work-Mac off switch | `dot_local/private_state/private_agent-ops/create_search-log.off` | `~/.local/state/agent-ops/search-log.off` on `axon-work-computer` only ([Search log](#search-log)) |
 | Scheduled refresh (macOS) | `Library/LaunchAgents/local.qmd-refresh.plist.tmpl`, `dot_local/bin/executable_qmd-refresh-scheduled`, `run_onchange_after_71_qmd_refresh_launchd.sh.tmpl`, `.chezmoitemplates/qmd_refresh_minutes` | `~/Library/LaunchAgents/local.qmd-refresh.plist`, `~/.local/bin/qmd-refresh-scheduled` ([Scheduled refresh](#scheduled-refresh)) |
 | Claude transcript retention | `dot_claude/modify_settings.json.tmpl` | `cleanupPeriodDays: 365` in `~/.claude/settings.json`, other keys kept ([The session corpus](#the-session-corpus-qmd-export)) |
-| Daily cleanup switch | `dot_config/qmd/refresh.conf.tmpl`, `.chezmoitemplates/qmd_refresh_cleanup` | `~/.config/qmd/refresh.conf` (`cleanup=on` or `off`; [Daily cleanup](#daily-cleanup)) |
+| Cleanup and embed switches | `dot_config/qmd/refresh.conf.tmpl`, `.chezmoitemplates/qmd_refresh_cleanup` | `~/.config/qmd/refresh.conf` (two lines: `cleanup=on` or `off`, then `embed=on` or `off`; [Embedding switch](#embedding-switch), [Daily cleanup](#daily-cleanup)) |
 
 All of it is on the **personal and work (`axon-work-computer`) profiles**, not Termux (`.chezmoiignore`; decision 303: QMD on both). The
 `run_onchange_after_10_mise_bootstrap` hash covers the mise file on both, so a full apply reruns `mise install` once. See
@@ -40,11 +47,21 @@ qmd also picks a project-local `.qmd/index.yaml` from the current directory or a
 Repo-docs collections (`repo-*`) list only checkouts that exist on the machine at apply time (`stat` in the template).
 Pattern: `**/README.md,**/AGENTS.md,docs/**/*.md`. Add a repo by adding its name to the `range` list.
 
+## Default scope
+
+`sessions`, `claude-sessions` and `codex-sessions` carry `includeByDefault: false` in `index.yml.tmpl`, as the last key of their block, where qmd
+writes it itself (checked on a scratch index with qmd 2.8.3: `qmd collection list`, `exclude` and `include` rewrote the rendered file byte for byte). A plain
+`qmd search "words"` then searches `notes`, `notes-internal`, `repo-*` and `recaps` only. The transcripts are one `-c` away:
+`qmd search "words" -c sessions -c claude-sessions -c codex-sessions`. `qmd collection list` prints ` [excluded]` after those three collections;
+the collection check reads that ([Linux timer](#linux-timer)). Way back: delete the three `includeByDefault: false` lines and apply `~/.config/qmd/index.yml`.
+
 ## First use on a machine
 
 ```sh
 qmd pull      # downloads the three models, about 2.1 GB, once, into ~/.cache/qmd/models
 ```
+
+Only needed to turn embedding on ([Embedding switch](#embedding-switch)); keyword search (`qmd search`) uses no model.
 
 ## Refreshing the index: `qmd-refresh`
 
@@ -53,9 +70,9 @@ qmd-refresh [--wait SECONDS] [--no-embed] [--no-export] [--no-cleanup] [--reembe
 qmd-refresh status        # when the last refresh and the last cleanup finished, and whether one is running
 ```
 
-One blocking command. It runs `qmd-export`, `qmd update`, `qmd embed` and, at most once a day, `qmd cleanup` ([Daily cleanup](#daily-cleanup)) as a single `nice -n 10 heavy-gate --wait 7200 --` job (one slot,
-waits for a quiet Mac). On macOS a launchd agent runs it every hour ([Scheduled refresh](#scheduled-refresh)); the owner, or an agent the
-owner asked, can also run it by hand.
+One blocking command. It runs `qmd-export` and `qmd update` and, **only when embed is on** ([Embedding switch](#embedding-switch)), `qmd embed` and, at most once a day, `qmd cleanup` ([Daily cleanup](#daily-cleanup)) as a single `nice -n 10 heavy-gate --wait 7200 --` job (one slot,
+waits for a quiet Mac). On macOS a launchd agent runs it every hour ([Scheduled refresh](#scheduled-refresh)), on personal Linux a systemd timer ([Linux timer](#linux-timer)); the owner, or an agent the
+owner asked, can also run it by hand. With no `refresh.conf`, or `embed=off`, it is export and update only.
 
 - Embed uses `QMD_EMBED_PARALLELISM=1 --timeout 0 --max-docs-per-batch 50 --max-batch-mb 8`: 1.9 GB RSS instead of 4.5 GB at
   qmd's defaults, same speed; `--timeout 0` removes qmd's hard 30-minute cap (tobi/qmd#673). Only changed documents are
@@ -90,6 +107,38 @@ owner asked, can also run it by hand.
 Verified live (2026-10-27, personal Mac, after `qmd pull`): `qmd-refresh` updated 9 collections and embedded 2,085 chunks from 411
 documents in 2 min 31 s (3 min 8 s wall, 1.6 GB peak RSS), and `~/.config/qmd/index.yml` stayed identical to the chezmoi source
 (`chezmoi diff` empty) — the first proof on the real applied file.
+
+## Embedding switch
+
+Ask #1452 chose keyword-only search, so the refresh no longer embeds. The switch is the second line of `~/.config/qmd/refresh.conf`, rendered by chezmoi
+from local data `qmd.refresh.embed` (default `false`):
+
+```yaml
+data:
+  qmd:
+    refresh:
+      embed: false           # true: qmd-refresh embeds again (needs qmd pull) and the daily cleanup returns with it
+```
+
+| `refresh.conf` | What `qmd-refresh` does |
+|---|---|
+| no file, or `embed=off` | `qmd-export` and `qmd update` only. No `qmd embed`, no check for the model file, no `qmd cleanup`. `--reembed` is refused (exit 2, rule `reembed-needs-embed` in `~/.local/state/agent-harness/guard.jsonl`). `status` says `embed: off` |
+| `embed=on` | As before: update, then embed when the pinned model is on disk, then the daily cleanup. `--no-embed` still skips embed for one run (and still allows the cleanup) |
+
+The file is strict. It must hold exactly two lines besides comments and blank lines, **in this order**: `cleanup=on` or `cleanup=off`, then `embed=on` or `embed=off`.
+Anything else (one line, a repeat, `embed=yes`, `embed =on`, a reversed order, an empty or unreadable file) makes `qmd-refresh` exit 2 before it runs anything, and the
+refusal is logged (rule `bad-refresh-conf`). A value that is not `true` or `false` in chezmoi data fails the render, so a typo applies nothing.
+Only a missing file is accepted without the two lines, and it means embed off. An old one-line `refresh.conf` from before this change is refused until `~/.config/qmd/refresh.conf` is applied again.
+
+**Cleanup follows embed.** `qmd update` drops a changed document's old text but leaves its old vectors; `qmd cleanup` deletes the vectors no active document uses.
+With embed off nothing re-embeds the changed documents, so a daily cleanup would slowly empty the vector store. That is S4, and it is Michael's call, so while embed is off
+(or there is no file) cleanup is off too. `qmd-refresh status` and `--dry-run` say `cleanup: off while embed is off`.
+
+Nothing is deleted: the embed code, the models (`~/.cache/qmd/models`) and the vectors stay as they are. Way back, embed on: set `qmd: {refresh: {embed: true}}` in
+`~/.config/chezmoi/chezmoi.yaml`, apply `~/.config/qmd/refresh.conf`, and run `qmd pull` if the model file is gone. The qmd-refresh log of an embed-off run reads `done: update`,
+and `last-success` reads `ok: update`.
+
+The macOS job renders the same `refresh.conf`, so a Mac stops embedding and cleaning at its next apply. The Mac mini job and loader are #1567.
 
 ## Scheduled refresh
 
@@ -168,7 +217,7 @@ twin of the launchd agent above. It uses the same chezmoi data (`qmd.refresh.ena
 | Piece | Does |
 |---|---|
 | `dot_config/systemd/user/qmd-refresh.timer.tmpl` | `OnActiveSec` and `OnUnitInactiveSec` = interval (so runs never pile up), `RandomizedDelaySec=120`; no `OnBootSec`, no `Persistent`, so loading or booting does not start a heavy job |
-| `dot_config/systemd/user/qmd-refresh.service.tmpl` | `Type=oneshot`, `TimeoutStartSec` = the interval in seconds plus 4 h (heavy-gate may wait up to an interval, then the job has 4 h; not `infinity`, because an embed once spun for 50 h; at the limit systemd stops the job and the next tick resumes it), `SuccessExitStatus=75` (a skip is not a failure), no `Nice=` (qmd-refresh does its own), `CPUQuota=200%` and `CPUSchedulingPolicy=idle` (so the embed cannot starve etcd on a homelab node); `ExecCondition` first, then two `ExecStart` lines |
+| `dot_config/systemd/user/qmd-refresh.service.tmpl` | `Description=qmd-refresh (session export and qmd update, embed off, ...)`; `Type=oneshot`, `TimeoutStartSec` = the interval in seconds plus 4 h (heavy-gate may wait up to an interval, then the job has 4 h; not `infinity`, because an embed once spun for 50 h; at the limit systemd stops the job and the next tick resumes it), `SuccessExitStatus=75` (a skip is not a failure), no `Nice=` (qmd-refresh does its own), `CPUQuota=200%` and `CPUSchedulingPolicy=idle` (so the embed cannot starve etcd on a homelab node); `ExecCondition` first, then two `ExecStart` lines |
 | `dot_local/user_scripts/executable_qmd_refresh_check.py` | `enabled` (the `ExecCondition`) and `collections` (the second `ExecStart`) |
 | `run_onchange_after_93_qmd_refresh_systemd.sh.tmpl` | daemon-reload, then the approval-row check: a row that does not allow this host leaves the timer disabled and stopped (units stay); a missing check script or a check that errors fails the apply; otherwise enable, restart, is-active (or, when off, disable, remove both units, reload). Every run, pass or fail, writes one line to `~/.local/state/qmd-refresh/qmd-refresh-loader.jsonl` (`outcome`: `loaded` \| `paused` \| `unloaded` \| `skipped` \| `stuck` \| `check-missing` \| `check-error` \| `failed`, with a `reason`) |
 
@@ -181,7 +230,8 @@ twin of the launchd agent above. It uses the same chezmoi data (`qmd.refresh.ena
 3. By hand, until the next apply: `systemctl --user disable --now qmd-refresh.timer`.
 
 **Collection check.** After each refresh the second `ExecStart` runs `qmd collection list`, prints `collection=<name> files=<N>`, and exits 1
-(failing the unit, which shows in the journal) if any collection has 0 files or the output cannot be read. `QMD_COLLECTIONS_ALLOW_EMPTY`
+(failing the unit, which shows in the journal) if any collection has 0 files or the output cannot be read. qmd prints ` [excluded]` after a
+collection with `includeByDefault: false` (`sessions (qmd://sessions/) [excluded]`); the check reads those lines too, tested with real output. `QMD_COLLECTIONS_ALLOW_EMPTY`
 (comma-separated names) lists exceptions. A collection that is empty after a refresh is the failure this exists to catch.
 
 **Measures** (all under `~/.local/state/qmd-refresh/`, one JSON line each; the unit sets `QMD_REFRESH_LOG_DIR`):
@@ -190,15 +240,17 @@ twin of the launchd agent above. It uses the same chezmoi data (`qmd.refresh.ena
 tail -n 1 ~/.local/state/qmd-refresh/collection-counts.jsonl | jq '{ts, outcome, total, empty}'
 jq -s 'group_by(.outcome) | map({outcome: .[0].outcome, n: length})' ~/.local/state/qmd-refresh/collection-counts.jsonl
 jq -s 'group_by(.outcome) | map({outcome: .[0].outcome, n: length})' ~/.local/state/qmd-refresh/qmd-refresh-check.jsonl
-journalctl --user -u qmd-refresh --since today | tail -n 30
+tail -n 30 ~/.local/state/qmd-refresh/qmd-refresh-$(date +%F).log   # qmd-refresh's own lines (the scheduled runner logs there, not to the journal)
+journalctl --user -u qmd-refresh --since today | tail -n 30         # unit start, stop, exit status and the collection= lines
 systemctl --user list-timers qmd-refresh
 ```
 
-The number that changes course: two `empty` or `error` rows in a row in `collection-counts.jsonl` means turn it off (switch 1) and look.
+The numbers that change course: two `empty`, `error` or `unparseable` rows in a row in `collection-counts.jsonl` means turn it off (switch 1) and look; a scheduled run that lasts over 15 minutes, any `qmd embed` or `qmd cleanup`
+appearing while embed is off, or a drop in `select count(*) from content_vectors` means the same. `last-cleanup` must not move while embed is off.
 
 **Preconditions on this host.** The user manager must keep running with nobody logged in for the timer to fire: `loginctl show-user $USER -p Linger`
 (it read `Linger=yes` on 2026-12-03). The embedding model `embeddinggemma-300M-Q8_0.gguf` was not in `~/.cache/qmd/models` on 2026-12-03 (only the query-expansion model
-was); a refresh that needs it downloads it first, so the first run can be slow, and `notes` and `notes-internal` showed `Files: 0` in `qmd collection list` then. The collection check will fail until they are indexed.
+was); with embed off (the default now) a refresh never looks for it. A refresh that embeds downloads it first, so the first run can be slow, and `notes` and `notes-internal` showed `Files: 0` in `qmd collection list` then. The collection check will fail until they are indexed.
 
 Rollback: set the approval row to `enabled: false` (switch 1); to remove it for good, set `qmd.refresh.enabled: false` and apply, or revert the commit.
 
@@ -208,7 +260,8 @@ Rollback: set the approval row to `enabled: false` (switch 1); to remove it for 
 chunk that is embedded again (3 to 5 MB per hourly run, 70 to 120 MB a day here). `qmd-refresh` therefore ends its job with
 `qmd cleanup`, **at most once per 24 hours**, inside the same lock and the same `nice -n 10 heavy-gate` job as the refresh: no second
 gate, no second lock, no extra launchd agent. It runs only after export, update and embed succeeded (also when embed was skipped for
-a missing model, or with `--no-embed`).
+a missing model, or with `--no-embed`), and **only while `embed=on`** in `refresh.conf`: with embed off, or no file, it does not run, because
+nothing would re-embed the changed documents and the cleanup would slowly delete the vector store ([Embedding switch](#embedding-switch)).
 
 What `qmd cleanup` (2.8.3, `runCleanup` in `store.js`) does, in this order:
 
@@ -247,10 +300,10 @@ data:
       cleanup: true          # false: qmd-refresh never runs qmd cleanup
 ```
 
-It renders `~/.config/qmd/refresh.conf` (`cleanup=on` or `cleanup=off`), which `qmd-refresh` reads on every run, scheduled or by hand;
-a missing file means on. It is independent of `qmd.refresh.enabled`. Any other value fails the render (`"yes"`, `1`). A file that
-exists must hold exactly one line besides comments and blank lines, `cleanup=on` or `cleanup=off`; anything else (`cleanup=yes`,
-`cleanup=`, `cleanup =off`, two lines, an empty or unreadable file) makes `qmd-refresh` exit 2 before it runs anything. `--no-cleanup` skips it for one run.
+It renders the first line of `~/.config/qmd/refresh.conf` (`cleanup=on` or `cleanup=off`; the second line is `embed=on|off`, [Embedding switch](#embedding-switch)), which `qmd-refresh` reads on every run, scheduled or by hand.
+It is independent of `qmd.refresh.enabled`. Any other value fails the render (`"yes"`, `1`). The file must hold exactly the two lines
+described in the embed switch; anything else (`cleanup=yes`, `cleanup=`, `cleanup =off`, one line, an empty or unreadable file) makes `qmd-refresh` exit 2 before it runs anything.
+A missing file means cleanup would be on but embed is off, so it does not run. `--no-cleanup` skips it for one run.
 
 **Measured** (2026-10-27/28, personal Mac, on a `.backup` copy of the live index, never the index itself):
 
@@ -280,6 +333,74 @@ again; `QMD_PATH_WRAPPER` stops that loop (exit 127 with a hint), as does a miss
 
 Checked 2026-10-27: a `pi -p` child started with only a running Pi's PATH (no mise directory) could not find `qmd`; with the wrapper
 on that PATH, the same child's bash tool printed `qmd 2.8.3 (facd35e)` in 0.3 s. Not changed: `~/.zshenv`, the mise setup, Pi.
+
+## Search log
+
+Every call through `~/.local/bin/qmd` appends one JSON line to `${XDG_STATE_HOME:-~/.local/state}/agent-ops/search.jsonl`, then runs the shim
+exactly as before. The point is to measure how often a search finds nothing, and which harness runs it.
+
+| Field | Value |
+|---|---|
+| `ts` | UTC time of the call (`""` if `date` fails; the line is still written) |
+| `harness` | the harness named by the first environment name that is set (below), else `unknown` |
+| `cwd` | `$PWD`, or `null` if it is over 300 characters or holds a control character |
+| `sub` | the first word that is not an option, skipping `--index NAME`; `null` for a bare `qmd` |
+| `args` | every argument, escaped; one over 300 characters or with a control character is `null` |
+
+- **One write, under 4 KB.** cwd and args share a budget of 900 units; past it the rest are dropped and the line has `"args_cut":true`.
+  Invalid UTF-8 is written as is, so that line is not strict JSON (`qmd-search-stats` counts it and does not replay it).
+- **It never changes the call.** Nothing is printed, a failed log write is ignored, and the exit code and the environment of `qmd` are
+  the same. Every shell name it uses starts `_qmdlog_` and is unset before the `exec`; the one difference is that a caller's own exported
+  `_qmdlog_*` name is lost. It runs one `date`, and on the first write only a subshell (`mkdir`).
+- **Undercount.** Only calls that reach the wrapper are logged. In a shell where mise is activated, mise's directory is first on PATH, so
+  `qmd` runs the mise install and nothing is logged. A bare `qmd` (no subcommand) is logged with `sub` `null`. A `search` run by a harness whose
+  `command -v qmd` shows a mise path is missing from the log.
+- **`sub` limit.** An option's value is not skipped except for `--index`: `qmd -n 5 search x` logs `sub` `5`.
+- **Off switch.** The file `search-log.off` next to `search.jsonl` turns logging off (one `[ -e ]`). Way back: `touch
+  ~/.local/state/agent-ops/search-log.off`, or revert the change. `rm` it to turn logging on again.
+- **Work Mac.** On `axon-work-computer` the profile creates `search-log.off` (`dot_local/private_state/private_agent-ops/create_search-log.off`), so the work
+  Mac does not log what agents search until it is turned on. It is a `create_` file: the next apply after an `rm` finds the file missing
+  (checked with chezmoi on a scratch home, 2026-12-08) and asks whether to write it again. With `--force` it is written without asking; a
+  non-interactive apply with no `--force` stops with an error on this file. So `rm` turns logging on only until the next apply, and a
+  lasting turn-on needs a repo change.
+- **Privacy.** The log holds cwd and every query. `search.jsonl` is `0600`. `agent-ops` is `0700` when the wrapper creates it, and left alone
+  when it exists (other tools write there too). On the work profile the source folders are `private_state/private_agent-ops`, so chezmoi
+  makes `~/.local/state` and `~/.local/state/agent-ops` `0700` (private_ only ever tightens; it never widens).
+
+### Harness label
+
+The first match wins, in a fixed order. `PI_*` and `T3CODE_*` are set everywhere and prove nothing; only these exact names are
+used, each read from that harness's own tool shell. No harness unsets another's variable, so a harness started inside another carries both
+names and the label cannot tell which is inner. The order is right for the nestings that really happen here (Pi run from Claude Code gives
+`pi`; agy run from Claude Code or Pi gives `agy`) and wrong for their reverse:
+
+| Order | Name | Label | Read from |
+|---|---|---|---|
+| 1 | `ANTIGRAVITY_AGENT` | `agy` | agy's tool shell (2026-12-08, Linux) |
+| 2 | `PI_CODING_AGENT` | `pi` | Pi's tool shell (2026-12-08, Linux) |
+| 3 | `CLAUDECODE` | `claude` | Claude Code's tool shell |
+| | none | `unknown` | |
+
+Codex and Cursor are not in the table yet: their names have not been read from a real tool shell, so they log `unknown`. Add the name and a
+row in `LabelTest.PINNED` in `tests/qmd/test_search_log.py` when it is read.
+
+Nestings that mislabel (each pinned in `LabelTest.test_the_fixed_order_mislabels_these_nestings`):
+
+- Claude Code started from Pi (both `PI_CODING_AGENT` and `CLAUDECODE` set) logs `pi`.
+- Claude Code or Pi started from agy, if agy's `ANTIGRAVITY_AGENT` is inherited, logs `agy`.
+- Codex or Cursor started from Claude Code, Pi or agy logs `claude`, `pi` or `agy` (their own names are not checked); started alone they log `unknown`.
+- A plain shell opened inside any harness logs that harness.
+
+These lines go into the per-harness counts and zero-hit numbers of the wrong harness. They are rare here; read the `cwd` of a suspect line.
+
+### `qmd-search-stats`
+
+`qmd-search-stats [--log PATH]` (manual; nothing runs it; `QMD_BIN` names the qmd to use) prints, per harness, the `search` calls, how many were
+replayed, how many found nothing, and the zero-hit share; the share of calls labelled `unknown` (above 10% after a week means a name is missing
+or a plain shell calls qmd; read the `cwd` and `args` of those lines); and searches per ISO week. Every replay runs with
+`--format json` put first in argv (any `--format` the caller gave is dropped) and a scratch `XDG_STATE_HOME`, so it adds nothing to the log.
+Zero hits are measured against the index as it is now, not as it was when each search ran. A line with `args_cut`, a `null` argument, invalid
+UTF-8 or a missing cwd is counted but not replayed. A replay that exits non-zero or prints something that is not a JSON list is an error, not a hit.
 
 ## Long chunks: `QMD_EMBED_CONTEXT_SIZE=506` (stop-gap for tobi/qmd#897)
 
@@ -424,11 +545,12 @@ recaps are the work Mac's own; nothing moves between machines. Termux gets none 
 
 **The hourly job.** The work Mac gets the same launchd agent (`local.qmd-refresh`, [Scheduled refresh](#scheduled-refresh)): a recurring
 background job on the employer laptop, on by default once the plist is applied, first run one interval after it is loaded.
-- What it runs: `qmd-export`, `qmd update`, only if the pinned model file is already there `qmd embed`, and once a day `qmd cleanup`
-  ([Daily cleanup](#daily-cleanup); local SQLite work, no model, no network), as one `nice -n 10`
+- What it runs: `qmd-export` and `qmd update`; since ask #1452 not `qmd embed` or the daily `qmd cleanup` unless `qmd.refresh.embed: true` is set there
+  (with it on: `qmd embed` if the pinned model file is already there, and once a day `qmd cleanup`,
+  [Daily cleanup](#daily-cleanup); local SQLite work, no model, no network), as one `nice -n 10`
   heavy-gate job that waits for a quiet Mac. It never downloads: without the model it skips embedding (qmd downloads a model only in
   `qmd pull` or an embed/query that runs without it, and `qmd-refresh` checks the file first). No network, no new data leaves the Mac.
-- What it costs: on the personal Mac 2 to 3 minutes, about 30 to 40 s of CPU and 1.9 to 2 GB peak RSS per hourly run, nearly every hour
+- What it costs (with embed on; with embed off, the default since ask #1452, it is the export and `qmd update` only, a few seconds of CPU): on the personal Mac 2 to 3 minutes, about 30 to 40 s of CPU and 1.9 to 2 GB peak RSS per hourly run, nearly every hour
   (long open Pi sessions are re-embedded whole). Disk: the daily `qmd cleanup` removes the old vectors that would otherwise add
   roughly 70 to 120 MB a day (on the personal Mac 3.5 s and 117 MB RSS once a day; it rewrites the index, so it needs free disk
   about the index size for a moment). The work Mac's numbers depend on its own sessions. The first run after `qmd pull` embeds the whole corpus
@@ -439,7 +561,7 @@ background job on the employer laptop, on by default once the plist is applied, 
   loaded, or later), then apply; `launchctl bootout gui/$(id -u)/local.qmd-refresh` stops it at once. The daily cleanup alone:
   `qmd: {refresh: {cleanup: false}}`, then apply `~/.config/qmd/refresh.conf`.
 
-**Cost.** Same as above, per machine. The first `qmd-refresh` embeds the whole corpus: on the personal Mac 58,056 chunks took 55 min (about 18 chunks/s, 1.9 GB peak RSS). The work
+**Cost (embed on only).** Same as above, per machine. With embed on, the first `qmd-refresh` embeds the whole corpus: on the personal Mac 58,056 chunks took 55 min (about 18 chunks/s, 1.9 GB peak RSS). The work
 corpus is its own size; `qmd-export --dry-run` and then the `qmd update` line of the first run show the document count. Everything above about `QMD_EMBED_CONTEXT_SIZE=506` applies unchanged:
 a fresh work index has no old vectors, so the first `qmd-refresh` records `506` itself and no `--reembed` is needed. If the fork route (above) is chosen later, the work Mac would fetch from GitHub
 instead of npm: that needs a fresh look from the work side.
@@ -459,9 +581,9 @@ chezmoi --source ~/.local/share/chezmoi apply ~/.config/mise/conf.d/qmd.toml ~/.
                                       # 71 and the plist load the hourly agent (omit them, or set enabled: false, to leave it off)
 mise install                          # npm package, about 200 MB
 mise exec -- ~/.local/user_scripts/apply_harness_config.sh   # links the skill into Claude, Codex and Pi (needed after a full apply too)
-qmd pull                              # 2.1 GB of models, once
+qmd pull                              # 2.1 GB of models, once; only if you turn embed on (qmd.refresh.embed: true)
 qmd-export --dry-run                  # how many sessions (Pi, Claude, Codex) and recaps it would write
-qmd-refresh                           # export, update, embed in one gate job; the first one is long
+qmd-refresh                           # export and update in one gate job (embed too only with embed=on, and then the first one is long)
 qmd-refresh status
 qmd search "something you know is in your notes"
 ```
@@ -470,11 +592,14 @@ A full `chezmoi apply` also works and re-runs the bootstrap once (the new work h
 
 ## Cost (measured 2026-10-26, this Mac, other jobs running)
 
-`qmd search` 0.2-1 s, 120-180 MB. `qmd query` cold 23-28 s and 5-5.5 GB RSS, repeat 5-10 s and 1.1-2.2 GB. Models 2.1 GB
+`qmd search` 0.2-1 s, 120-180 MB, and it is the only search the skill hands out (ask #1452). The rest of this paragraph is what hybrid costs, kept for turning embed back on: `qmd query` cold 23-28 s and 5-5.5 GB RSS, repeat 5-10 s and 1.1-2.2 GB. Models 2.1 GB
 on disk. No daemon runs unless someone starts `qmd mcp --http`; the scheduled refresh is a launchd job that exits after each run. QMD calls do not coordinate: concurrent calls each load their own
-models (upstream issue tobi/qmd#942), so the skill forbids parallel use.
+models (upstream issue tobi/qmd#942); the skill forbids `qmd query` and `qmd vsearch`, and a keyword search is cheap enough to repeat.
 
 ## Other harnesses
 
-The skill is canonical, so Claude and Codex list it too (one name and description line each, a fixed text; it does not change
-between sessions, so it does not affect prompt caching). Neither gets an MCP entry or a hook.
+The skill is canonical, so Claude, Codex, Pi, Cursor and agy (Antigravity) list it too (one name and description line each, a fixed text; it does not change
+between sessions, so it does not affect prompt caching). None gets a QMD MCP entry or hook.
+
+Cursor and agy read the skill, but **neither has indexed transcripts on this host**: `qmd-export` writes Pi, Claude Code and Codex sessions only, so a
+search finds no Cursor or agy session however it is worded. The skill's search steps are the same for all five harnesses.

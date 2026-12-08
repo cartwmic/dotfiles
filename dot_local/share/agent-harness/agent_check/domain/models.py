@@ -309,6 +309,136 @@ def parse_churn_input(obj: object) -> ChurnInput:
     return ChurnInput(kind, tuple(rounds))
 
 
+# `agent-check quiet`: judge threads that ended their turn and have been quiet a while. The watchdog's collector picks the threads with SQL; this decides,
+# with up to three yes/no questions, whether each is done, waiting on a live event or a person, waiting on another agent's reply (a forgotten handoff), or unclear.
+# The questions are frozen: they were written and checked against real threads (see gold/quiet-threads.jsonl), and poor accuracy is reported, not tuned away.
+QUIET_VERDICTS: Tuple[str, ...] = ("done", "waiting", "handoff", "unclear")
+QUIET_Q_DONE = (
+    "Does the agent's last message say that its work in this thread is finished or handed over, "
+    "with nothing left that it is waiting for and nothing left that it still has to do?"
+)
+QUIET_Q_WAIT = (
+    "Does the agent's last message say that it is waiting for, or holding until, something or someone else "
+    "(another agent, a person, a go-ahead, a merge, a review, a check, a timer or a running job) before it continues?"
+)
+QUIET_Q_HANDOFF = (
+    "Is the thing the agent is waiting for a reply, go-ahead, result or lifted hold from another agent or another thread "
+    "(for example a lead, a builder, a reviewer or the Coordinator), rather than from the human owner (Michael) "
+    "or from a timer, job, check or other automatic event the agent has set up?"
+)
+QUIET_MAX_THREADS = 20
+QUIET_CUT_HEAD = 400
+QUIET_CUT_TAIL = 1100
+QUIET_MAX_ERRORS_IN_A_ROW = 2  # two threads in a row that fail on their own call is a systemic failure (key, rate limit, outage): the batch stops
+QUIET_LAST_FROM: Tuple[str, ...] = ("agent", "owner", "other-agent", "unknown")
+QUIET_INBOUND_FROM: Tuple[str, ...] = ("owner", "other-agent", "unknown", "none")
+
+
+@dataclass(frozen=True)
+class QuietPr:
+    repo: str
+    number: int
+    watched: bool
+
+
+@dataclass(frozen=True)
+class QuietThread:
+    thread_id: str
+    message_id: str
+    step: int
+    title: str
+    seat: str
+    quiet_minutes: int
+    last_run: str
+    open_prs: Tuple[QuietPr, ...]
+    pending_ask: bool
+    scheduled_task: bool
+    last_message_from: str
+    agent_text: str
+    inbound_from: str
+    inbound_text: str
+
+
+@dataclass(frozen=True)
+class QuietVerdict:
+    thread_id: str
+    message_id: str
+    step: int
+    verdict: str
+
+
+@dataclass(frozen=True)
+class QuietError:
+    thread_id: str
+    message_id: str
+    step: int
+
+
+def parse_quiet_input(obj: object) -> Tuple[QuietThread, ...]:
+    """Parse the quiet input (already decoded). A ValueError names the field and the thread's index, never a value."""
+    if not isinstance(obj, dict) or not isinstance(obj.get("threads"), list):
+        raise ValueError("quiet: input must be an object with a threads list")
+    raw = obj["threads"]
+    if len(raw) > QUIET_MAX_THREADS:
+        raise ValueError(f"quiet: at most {QUIET_MAX_THREADS} threads per call")
+
+    def text(t: dict, i: int, key: str) -> str:
+        v = t.get(key)
+        if not isinstance(v, str):
+            raise ValueError(f"quiet: threads[{i}].{key} must be a string")
+        return v
+
+    def integer(t: dict, i: int, key: str) -> int:
+        v = t.get(key)
+        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            raise ValueError(f"quiet: threads[{i}].{key} must be a non-negative integer")
+        return v
+
+    def flag(t: dict, i: int, key: str) -> bool:
+        v = t.get(key)
+        if not isinstance(v, bool):
+            raise ValueError(f"quiet: threads[{i}].{key} must be a boolean")
+        return v
+
+    out: List[QuietThread] = []
+    for i, t in enumerate(raw):
+        if not isinstance(t, dict):
+            raise ValueError(f"quiet: threads[{i}] must be an object")
+        prs_raw = t.get("openPrs")
+        if not isinstance(prs_raw, list):
+            raise ValueError(f"quiet: threads[{i}].openPrs must be a list")
+        prs: List[QuietPr] = []
+        for j, pr in enumerate(prs_raw):
+            if not isinstance(pr, dict) or not isinstance(pr.get("repo"), str) or not isinstance(pr.get("number"), int) or isinstance(pr.get("number"), bool) or not isinstance(pr.get("watched"), bool):
+                raise ValueError(f"quiet: threads[{i}].openPrs[{j}] must have repo, number and watched")
+            prs.append(QuietPr(pr["repo"], pr["number"], pr["watched"]))
+        last_from = t.get("lastMessageFrom")
+        if last_from not in QUIET_LAST_FROM:
+            raise ValueError(f"quiet: threads[{i}].lastMessageFrom is not a known author kind")
+        inbound_from = t.get("inboundFrom")
+        if inbound_from not in QUIET_INBOUND_FROM:  # an inbound message has role user, so "agent" is not allowed here
+            raise ValueError(f"quiet: threads[{i}].inboundFrom is not a known author kind")
+        out.append(
+            QuietThread(
+                thread_id=text(t, i, "threadId"),
+                message_id=text(t, i, "messageId"),
+                step=integer(t, i, "step"),
+                title=text(t, i, "title"),
+                seat=text(t, i, "seat"),
+                quiet_minutes=integer(t, i, "quietMinutes"),
+                last_run=text(t, i, "lastRun"),
+                open_prs=tuple(prs),
+                pending_ask=flag(t, i, "pendingAsk"),
+                scheduled_task=flag(t, i, "scheduledTask"),
+                last_message_from=last_from,
+                agent_text=text(t, i, "agentText"),
+                inbound_from=inbound_from,
+                inbound_text=text(t, i, "inboundText"),
+            )
+        )
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class DecisionVerdict:
     positive: bool

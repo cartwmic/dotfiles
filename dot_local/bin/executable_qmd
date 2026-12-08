@@ -18,4 +18,79 @@ if [ ! -x "$shim" ]; then
     echo "qmd: $shim not found (run mise install; see docs/qmd.md)" >&2
     exit 127
 fi
+# Search log (docs/qmd.md, "Search log"): one JSON line per call in ${XDG_STATE_HOME:-~/.local/state}/agent-ops/search.jsonl.
+# It never prints, never changes the exit code and never touches the caller's environment: every name starts _qmdlog_ and is unset
+# below. One write, under 4 KB. A `search-log.off` file next to search.jsonl turns it off.
+_qmdlog_esc() {
+    _qmdlog_v=$1
+    _qmdlog_r=
+    while :; do
+        case $_qmdlog_v in *'\'*) ;; *) break ;; esac
+        _qmdlog_r=$_qmdlog_r${_qmdlog_v%%'\'*}'\\'
+        _qmdlog_v=${_qmdlog_v#*'\'}
+    done
+    _qmdlog_v=$_qmdlog_r$_qmdlog_v
+    _qmdlog_r=
+    while :; do
+        case $_qmdlog_v in *'"'*) ;; *) break ;; esac
+        _qmdlog_r=$_qmdlog_r${_qmdlog_v%%'"'*}'\"'
+        _qmdlog_v=${_qmdlog_v#*'"'}
+    done
+    _qmdlog_r=$_qmdlog_r$_qmdlog_v
+}
+_qmdlog_d=${XDG_STATE_HOME:-$HOME/.local/state}/agent-ops
+if [ ! -e "$_qmdlog_d/search-log.off" ]; then
+    # A fixed order: a harness started inside another carries both names, and nothing says which is inner (docs/qmd.md, "Harness label"). PI_* and T3CODE_* are set everywhere and prove nothing; a name is added here only after it is read
+    # from that harness's own tool shell (docs/qmd.md, "Search log").
+    if [ -n "${ANTIGRAVITY_AGENT:-}" ]; then _qmdlog_h=agy
+    elif [ -n "${PI_CODING_AGENT:-}" ]; then _qmdlog_h=pi
+    elif [ -n "${CLAUDECODE:-}" ]; then _qmdlog_h=claude
+    else _qmdlog_h=unknown; fi
+    _qmdlog_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || _qmdlog_ts=
+    # A budget of 900 units (bytes in dash, characters in bash) over cwd and args keeps the line under 4 KB at 4 bytes a character.
+    _qmdlog_n=0
+    _qmdlog_cwd=null
+    case ${PWD:-} in
+        '' | *[[:cntrl:]]*) ;;
+        *) if [ "${#PWD}" -le 300 ]; then _qmdlog_esc "$PWD"; _qmdlog_cwd=\"$_qmdlog_r\"; _qmdlog_n=${#_qmdlog_r}; fi ;;
+    esac
+    # sub: the first word that is not an option, skipping `--index NAME`; null for a bare `qmd`.
+    _qmdlog_sub=null
+    _qmdlog_skip=
+    for _qmdlog_a in "$@"; do
+        if [ -n "$_qmdlog_skip" ]; then _qmdlog_skip=; continue; fi
+        case $_qmdlog_a in
+            --index) _qmdlog_skip=1 ;;
+            -*) ;;
+            *[[:cntrl:]]*) break ;;
+            *) if [ "${#_qmdlog_a}" -le 40 ]; then _qmdlog_esc "$_qmdlog_a"; _qmdlog_sub=\"$_qmdlog_r\"; fi; break ;;
+        esac
+    done
+    # args: each element is escaped, or null when it is over 300 characters or holds a control character; cut at the budget.
+    _qmdlog_args=
+    _qmdlog_sep=
+    _qmdlog_cut=
+    for _qmdlog_a in "$@"; do
+        _qmdlog_e=null
+        _qmdlog_c=5
+        case $_qmdlog_a in
+            *[[:cntrl:]]*) ;;
+            *) if [ "${#_qmdlog_a}" -le 300 ]; then _qmdlog_esc "$_qmdlog_a"; _qmdlog_e=\"$_qmdlog_r\"; _qmdlog_c=$((${#_qmdlog_r} + 3)); fi ;;
+        esac
+        if [ $((_qmdlog_n + _qmdlog_c)) -gt 900 ]; then _qmdlog_cut=',"args_cut":true'; break; fi
+        _qmdlog_n=$((_qmdlog_n + _qmdlog_c))
+        _qmdlog_args=$_qmdlog_args$_qmdlog_sep$_qmdlog_e
+        _qmdlog_sep=,
+    done
+    _qmdlog_f=$_qmdlog_d/search.jsonl
+    # First write only: the missing parent gets the caller's umask, a new agent-ops 0700 and a new search.jsonl 0600.
+    if [ ! -e "$_qmdlog_f" ]; then
+        { ( mkdir -p "${_qmdlog_d%/*}"; umask 077; mkdir "$_qmdlog_d"; : >> "$_qmdlog_f" ); } 2>/dev/null || :
+    fi
+    _qmdlog_l="{\"ts\":\"$_qmdlog_ts\",\"harness\":\"$_qmdlog_h\",\"cwd\":$_qmdlog_cwd,\"sub\":$_qmdlog_sub,\"args\":[$_qmdlog_args]$_qmdlog_cut}"
+    { printf '%s\n' "$_qmdlog_l" >> "$_qmdlog_f"; } 2>/dev/null || :
+fi
+unset -f _qmdlog_esc 2>/dev/null || :
+unset _qmdlog_r _qmdlog_v _qmdlog_d _qmdlog_h _qmdlog_ts _qmdlog_n _qmdlog_cwd _qmdlog_sub _qmdlog_skip _qmdlog_a _qmdlog_args _qmdlog_sep _qmdlog_cut _qmdlog_e _qmdlog_c _qmdlog_f _qmdlog_l 2>/dev/null || :
+
 QMD_PATH_WRAPPER=1 exec "$shim" "$@"
