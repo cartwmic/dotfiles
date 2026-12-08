@@ -30,17 +30,25 @@ const ctx = { run: 'r1', threadId: 'coord-thread', threadSource: 'env' };
 const probe = async (gen) => { seenSteps = new Set(); seenAgents = new Set(); return await runEffectSync(Effect.gen(gen)); };
 const wrapperRows = () => logRows().filter((r) => r.stage === 'ask-owner');
 // A t3 stand-in that answers per thread id: `rules[id] = stderr line` exits 1 with that line on stderr, an id with no rule exits 0. Every call is logged to its own file.
-const fakeT3 = (rules) => {
+// `relay` scripts the reply to a `--wait` send: { code, stdout, stderr }; `__NONCE__` in stdout is replaced by the NONCE line of the message on stdin.
+const fakeT3 = (rules, relay) => {
   const dir = fs.mkdtempSync(path.join(tmpRoot, 'fake-t3-'));
   const log = path.join(dir, 'calls.jsonl');
   const bin = path.join(dir, 't3');
   fs.writeFileSync(bin, `#!${process.execPath}
 const fs = require('fs');
 const rules = ${JSON.stringify(rules)};
+const relay = ${JSON.stringify(relay || null)};
 let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   const id = process.argv[4];
-  fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ id, stdin: inp }) + '\\n');
+  fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ id, stdin: inp, argv: process.argv.slice(2) }) + '\\n');
+  if (relay && process.argv.includes('--wait')) {
+    const nonce = (/^NONCE: (.*)$/m.exec(inp) || [])[1] || '';
+    if (relay.stderr) process.stderr.write(relay.stderr);
+    process.stdout.write(String(relay.stdout || '').split('__NONCE__').join(nonce));
+    process.exit(relay.code || 0);
+  }
   if (Object.prototype.hasOwnProperty.call(rules, id)) { process.stderr.write(rules[id] + '\\nsecond line\\n'); process.exit(1); }
   process.exit(0);
 });
@@ -48,15 +56,26 @@ process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   const calls = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
   return { bin, calls };
 };
-const withT3 = async (rules, fn) => {
+const withT3 = async (rules, fn, relay) => {
   const keep = process.env.ASK_OWNER_T3_BIN;
-  const f = fakeT3(rules);
+  const f = fakeT3(rules, relay);
   process.env.ASK_OWNER_T3_BIN = f.bin;
   try { return await fn(f.calls); } finally { process.env.ASK_OWNER_T3_BIN = keep; }
 };
 const BARE = '73124055-f673-4d34-b32d-76e7b74320f2';
 const FULL = 'mcp:' + BARE;
 const notFound = (id, sug) => `Thread ${id} was not found. Did you mean \`${sug}\`?`;
+const RELAY = 'relay-thread';
+const ENV = 'env-dummy';
+const stateOps = () => path.join(tmpState, 'agent-ops');
+// The relay file (lines given) and the Coordinator thread id file; `null` skips a file.
+const setRelay = (lines, coord = 'coord-thread') => {
+  fs.mkdirSync(stateOps(), { recursive: true });
+  if (lines !== null) fs.writeFileSync(path.join(stateOps(), 'coordinator-relay-thread-id'), lines);
+  if (coord !== null) fs.writeFileSync(path.join(stateOps(), 'coordinator-thread-id'), coord + '\n');
+};
+const GOOD_RELAY = `${RELAY}\n${ENV}\n`;
+const relayedReply = { code: 0, stdout: JSON.stringify({ output: { status: 'relayed', error: '', nonce: '__NONCE__' } }) };
 const resetAll = () => { setSendMode('ok'); asks.length = 0; script.beforeAsk = null; script.timeoutAsks = new Set(); script.answer = () => 'approve'; fs.rmSync(path.join(tmpState, 'agent-ops'), { recursive: true, force: true }); fs.writeFileSync(t3SendLog, ''); };
 """
 
@@ -182,7 +201,7 @@ same([sends().length, wrapperRows().map((r) => r.outcome)], [0, ['notify-skipped
 resetAll();
 await withT3({}, async (calls) => {
   const res = await aoMod.sendToThread(runCommand, FULL, 'hello');
-  same(res, { ok: true, detail: '' }, 'result');
+  same(res, { ok: true, detail: '', route: 'direct' }, 'result');
   same(calls().map((c) => c.id), [FULL], 'sent once, as given');
 });
 """)
@@ -192,7 +211,7 @@ await withT3({}, async (calls) => {
 resetAll();
 await withT3({ [BARE]: notFound(BARE, FULL) }, async (calls) => {
   const res = await aoMod.sendToThread(runCommand, BARE, 'hello');
-  same(res, { ok: true, detail: '', threadIdUsed: FULL, retriedFrom: BARE }, 'result');
+  same(res, { ok: true, detail: '', route: 'direct', threadIdUsed: FULL, retriedFrom: BARE }, 'result');
   same(calls().map((c) => [c.id, c.stdin]), [[BARE, 'hello'], [FULL, 'hello']], 'the id as given first, then the suggestion, same message');
   // a run-end notice and an ask notice both log the retry
   resetAll();
@@ -297,6 +316,187 @@ process.env.ASK_OWNER_T3_BIN = keep.a;
             self.assertTrue(module.startswith("node:"), f"ask-owner.ts imports {module}: inject it into makeAskOwner instead")
         exports = re.findall(r"^export (\w+)", text, re.M)
         self.assertEqual(sorted(set(exports) - {"function", "interface"}), [], "only `export function` and `export interface`: ts_loader.js rewrites no other export")
+
+
+class RelayRoute(unittest.TestCase):
+    """The pod's relay: with `agent-ops/coordinator-relay-thread-id` present a notice for the Coordinator goes to the relay thread, and counts as delivered only on a structured `relayed` reply that echoes the nonce."""
+
+    def test_the_relay_send_builds_the_argv_and_the_message_and_a_relayed_reply_is_ok(self):
+        scenario("relay-ok", r"""
+resetAll();
+setRelay(GOOD_RELAY);
+const body = 'line one\n----- BODY -----\nline  three  \n';
+await withT3({}, async (calls) => {
+  const res = await aoMod.sendToThread(runCommand, 'coord-thread', body);
+  same(res, { ok: true, detail: '', route: 'relay' }, 'result');
+  const c = calls();
+  same(c.length, 1, 'one call');
+  const schema = path.join(stateOps(), 'relay-reply.schema.json');
+  same(c[0].argv, ['thread', 'send', '--wait', '--json', '--output-schema', schema, RELAY, '-'], 'argv');
+  const lines = c[0].stdin.split('\n');
+  same(lines[0], `RELAY-TO-COORDINATOR env=${ENV} thread=coord-thread`, 'first line');
+  if (!/^NONCE: \S+$/.test(lines[1])) fail(`nonce line: ${lines[1]}`);
+  if (!lines[2].startsWith('INSTRUCTION: ') || !lines[2].includes('t3_thread_send') || !lines[2].includes('threadId=coord-thread') || !lines[2].includes(`environmentId=${ENV}`)) fail(`instruction: ${lines[2]}`);
+  same(lines[3], '----- BODY -----', 'delimiter');
+  same(lines.slice(4).join('\n'), body, 'the body is byte for byte, even when it holds the delimiter');
+  const parsed = JSON.parse(fs.readFileSync(schema, 'utf8'));
+  same([parsed.type, parsed.required, parsed.additionalProperties], ['object', ['status', 'error', 'nonce'], false], 'schema file');
+}, relayedReply);
+""")
+
+    def test_rows_of_a_relayed_notice_say_route_relay(self):
+        scenario("relay-rows", r"""
+resetAll();
+setRelay(GOOD_RELAY);
+await withT3({}, async () => {
+  await probe(function* () { return yield* ao.askOwner('approve-x', { title: 'Approve X?', choices: [] }, ctx); });
+  let rows = wrapperRows();
+  same(rows.map((r) => r.outcome), ['ask-notified', 'ask-answered'], 'ask rows');
+  same([rows[0].notified, rows[0].route], [true, 'relay'], 'ask-notified');
+  same(asks[0].opts.title, 'Approve X?', 'card untouched');
+  resetAll();
+  setRelay(GOOD_RELAY);
+  await aoMod.sendRunEndNotice(runCommand, 'probe', ctx, { outcome: 'completed', summary: 's' });
+  rows = wrapperRows();
+  same([rows[0].outcome, rows[0].route], ['run-end-notified', 'relay'], 'run-end row');
+}, relayedReply);
+""")
+
+    def test_any_other_reply_is_not_ok_is_one_call_and_names_the_route(self):
+        scenario("relay-not-ok", r"""
+const cases = {
+  'status failed with an error': [{ code: 0, stdout: JSON.stringify({ output: { status: 'failed', error: 'Thread not found\nsecond line', nonce: '__NONCE__' } }) }, 'relay reply: Thread not found'],
+  'status failed without an error': [{ code: 0, stdout: JSON.stringify({ output: { status: 'failed', error: '', nonce: '__NONCE__' } }) }, 'relay reply: status failed'],
+  'a nonce of another notice': [{ code: 0, stdout: JSON.stringify({ output: { status: 'relayed', error: '', nonce: 'someone-else' } }) }, 'relay nonce mismatch'],
+  'the reply is not JSON': [{ code: 0, stdout: 'relayed\n' }, 'relay reply not JSON'],
+  'no output key': [{ code: 0, stdout: JSON.stringify({ status: 'relayed' }) }, 'relay reply not JSON'],
+  'an output that is a bare string': [{ code: 0, stdout: JSON.stringify({ output: 'relayed' }) }, 'relay reply not JSON'],
+  'empty stdout, exit 0': [{ code: 0, stdout: '' }, 'relay reply empty'],
+  'exit 1': [{ code: 1, stdout: '', stderr: 'run failed\nmore' }, 'relay t3 exit 1: run failed'],
+  'exit 2 with empty stderr uses the stdout line': [{ code: 2, stdout: 'waiting for an answer\nx', stderr: '' }, 'relay t3 exit 2: waiting for an answer'],
+  'exit 2 with nothing': [{ code: 2, stdout: '', stderr: '' }, 'relay t3 exit 2: (no output)'],
+};
+for (const [what, [reply, detail]] of Object.entries(cases)) {
+  resetAll();
+  setRelay(GOOD_RELAY);
+  await withT3({}, async (calls) => {
+    const res = await aoMod.sendToThread(runCommand, 'coord-thread', 'hello');
+    same([res.ok, res.route, res.detail], [false, 'relay', detail], what);
+    same(calls().length, 1, `${what}: no retry`);
+    await aoMod.sendRunEndNotice(runCommand, 'probe', ctx, { outcome: 'completed' });
+    const row = wrapperRows().pop();
+    same([row.outcome, row.route, row.detail], ['notify-failed', 'relay', detail], `${what}: row`);
+  }, reply);
+}
+// the notice failing leaves the card marked
+resetAll();
+setRelay(GOOD_RELAY);
+await withT3({}, async () => {
+  await probe(function* () { return yield* ao.askOwner('approve-x', { title: 'Approve X?', choices: [] }, ctx); });
+  if (!asks[0].opts.title.startsWith('NOT NOTIFIED: the notice to the Coordinator thread failed')) fail(`card: ${asks[0].opts.title}`);
+  same(wrapperRows().map((r) => [r.outcome, r.route]), [['notify-failed', 'relay'], ['ask-notified', 'relay'], ['ask-answered', undefined]], 'rows');
+}, { code: 0, stdout: 'not json' });
+""")
+
+    def test_the_detail_is_bounded_and_a_missing_binary_or_a_throwing_runner_still_says_relay(self):
+        scenario("relay-detail", r"""
+resetAll();
+setRelay(GOOD_RELAY);
+await withT3({}, async () => {
+  const res = await aoMod.sendToThread(runCommand, 'coord-thread', 'hello');
+  same(res.detail, 'relay reply: ' + 'e'.repeat(80), 'the error is cut to 80 characters');
+}, { code: 0, stdout: JSON.stringify({ output: { status: 'failed', error: 'e'.repeat(500), nonce: '__NONCE__' } }) });
+const saved = process.env.ASK_OWNER_T3_BIN;
+process.env.ASK_OWNER_T3_BIN = path.join(tmpRoot, 'no-such-t3');
+const gone = await aoMod.sendToThread(runCommand, 'coord-thread', 'hello');
+process.env.ASK_OWNER_T3_BIN = saved;
+same([gone.ok, gone.route, gone.detail], [false, 'relay', 'could not run t3 (missing binary or timeout)'], 'missing binary');
+const boom = async () => { throw new Error('runner exploded'); };
+const thrown = await aoMod.sendToThread(boom, 'coord-thread', 'hello');
+same([thrown.ok, thrown.route, thrown.detail], [false, 'relay', 'runner exploded'], 'a throwing runner');
+await aoMod.sendRunEndNotice(boom, 'probe', ctx, { outcome: 'completed' });
+same(wrapperRows().pop().route, 'relay', 'the row on the catch path');
+""")
+
+    def test_the_timeouts_are_180_seconds_on_the_relay_and_30_on_the_direct_route(self):
+        scenario("relay-timeouts", r"""
+resetAll();
+const seen = [];
+const spy = async (bin, args, opts) => {
+  seen.push(opts.timeout);
+  const nonce = (/^NONCE: (.*)$/m.exec(opts.input || '') || [])[1] || '';
+  return { code: 0, stdout: JSON.stringify({ output: { status: 'relayed', error: '', nonce } }), stderr: '' };
+};
+setRelay(GOOD_RELAY);
+same((await aoMod.sendToThread(spy, 'coord-thread', 'hi')).route, 'relay', 'relay route');
+setRelay(null, 'coord-thread');
+fs.rmSync(path.join(stateOps(), 'coordinator-relay-thread-id'));
+same((await aoMod.sendToThread(spy, 'coord-thread', 'hi')).route, 'direct', 'direct route');
+same(seen, [180000, 30000], 'timeouts');
+""")
+
+    def test_without_a_valid_relay_file_or_for_another_target_the_send_is_direct(self):
+        scenario("relay-direct", r"""
+const bad = {
+  'no relay file': null,
+  'one line': 'relay-thread\n',
+  'three lines': 'relay-thread\nenv-dummy\nextra\n',
+  'a blank second line': 'relay-thread\n\n',
+  'an empty file': '',
+  'a bad shape': 'relay thread\nenv-dummy\n',
+};
+for (const [what, lines] of Object.entries(bad)) {
+  resetAll();
+  setRelay(lines);
+  await withT3({}, async (calls) => {
+    const res = await aoMod.sendToThread(runCommand, 'coord-thread', 'hello');
+    same([res.ok, res.route], [true, 'direct'], what);
+    same(calls().map((c) => c.argv), [['thread', 'send', 'coord-thread', '-']], `${what}: argv`);
+  });
+}
+// a valid relay, but the target is not the Coordinator's thread
+resetAll();
+setRelay(GOOD_RELAY);
+await withT3({}, async (calls) => {
+  const res = await aoMod.sendToThread(runCommand, 'lead-thread', 'hello');
+  same([res.ok, res.route], [true, 'direct'], 'another target');
+  same(calls().map((c) => c.argv), [['thread', 'send', 'lead-thread', '-']], 'another target argv');
+});
+// the Coordinator id file missing, or only "mcp:"
+for (const [what, coord] of Object.entries({ 'no coordinator file': null, 'mcp: only': 'mcp:' })) {
+  resetAll();
+  setRelay(GOOD_RELAY, coord);
+  const target = coord === null ? 'coord-thread' : 'mcp:';
+  await withT3({}, async (calls) => {
+    const res = await aoMod.sendToThread(runCommand, target, 'hello');
+    same(res.route, 'direct', what);
+  });
+}
+""")
+
+    def test_a_bare_id_and_its_mcp_form_both_match_the_coordinator_file(self):
+        scenario("relay-mcp-forms", r"""
+for (const [fileId, target] of [['mcp:' + BARE, BARE], [BARE, 'mcp:' + BARE], ['mcp:' + BARE, 'mcp:' + BARE]]) {
+  resetAll();
+  setRelay(GOOD_RELAY, fileId);
+  await withT3({}, async (calls) => {
+    const res = await aoMod.sendToThread(runCommand, target, 'hello');
+    same([res.ok, res.route], [true, 'relay'], `${fileId} vs ${target}`);
+    same(calls()[0].stdin.split('\n')[0], `RELAY-TO-COORDINATOR env=${ENV} thread=${fileId}`, 'thread= carries the id as the coordinator file holds it');
+  }, relayedReply);
+}
+""")
+
+    def test_direct_rows_carry_route_direct(self):
+        scenario("direct-rows", r"""
+resetAll();
+await probe(function* () { return yield* ao.askOwner('approve-x', { title: 'Approve X?', choices: [] }, ctx); });
+same(wrapperRows()[0].route, 'direct', 'ask-notified');
+resetAll();
+setSendMode('fail');
+await aoMod.sendRunEndNotice(runCommand, 'probe', ctx, { outcome: 'completed' });
+same(wrapperRows()[0].route, 'direct', 'notify-failed');
+""")
 
 
 class AskBan(unittest.TestCase):
