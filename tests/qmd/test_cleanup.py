@@ -3,6 +3,7 @@
 Behaviour: the real qmd-refresh runs against the fake qmd and heavy-gate of test_refresh (scratch dirs only, no real qmd or index).
 Static: the switch (chezmoi data qmd.refresh.cleanup) renders from the real source with a throwaway config and HOME.
 """
+import json
 import os
 import sqlite3
 import time
@@ -20,8 +21,14 @@ DAY = 86400
 
 
 class CleanupTest(Base):
+    ON = "cleanup=on\nembed=on\n"
+
+    def make_on(self, **kw):
+        """An Env with the file the embed-and-cleanup tests need: cleanup on and embed on. (No file means embed off, and so no cleanup.)"""
+        return self.make(cleanup=True, conf=self.ON, **kw)
+
     def setUp(self):
-        self.e = self.make(cleanup=True)   # no refresh.conf: the default, on
+        self.e = self.make_on()
         self.notes = self.e.root / "notes"
         self.notes.mkdir()
         self.index_with(self.e, [("notes", self.notes, 1)])
@@ -94,7 +101,7 @@ class CleanupTest(Base):
             self.assertEqual(len(self.cleanups), n + 1, repr(text))
 
     def test_off_in_refresh_conf(self):
-        self.conf("# comment\ncleanup=off\n")
+        self.conf("# comment\ncleanup=off\nembed=on\n")
         self.assertEqual(self.e.run(), 0, self.e.err)
         self.assertEqual(self.cleanups, [])
         self.assertFalse(self.cstamp.exists())
@@ -103,24 +110,71 @@ class CleanupTest(Base):
         self.assertEqual(self.e.run("--dry-run"), 0)
         self.assertIn("cleanup: off", self.e.out)
 
-    def test_on_in_refresh_conf_and_a_missing_file_mean_on(self):
-        self.conf("cleanup=on\n")
+    def test_on_in_refresh_conf_cleans(self):
+        self.conf("cleanup=on\nembed=on\n")
         self.assertEqual(self.e.run(), 0, self.e.err)
         self.assertEqual(len(self.cleanups), 1)
 
+    def assert_update_only(self, e, text):
+        """e ran with no embed and no cleanup: update only, the stamp says so, no stamp for a cleanup, and no refusal."""
+        self.assertEqual(e.run(), 0, e.err)
+        self.assertEqual([c.split(" |")[0] for c in e.qmd_calls], ["qmd update"], text)
+        self.assertRegex(e.stamp.read_text(), r"ok: update\n$", text)
+        self.assertFalse((e.state / "qmd-refresh" / "last-cleanup").exists(), text)
+
+    def test_a_missing_file_means_embed_off_and_so_no_cleanup(self):
+        # Cleanup deletes vectors no active document uses; with embed off nothing re-embeds the changed ones, so it would slowly
+        # empty the vector store (S4, Michael's call). The index is fully set up and a cleanup is due: it still does not run.
+        e = self.make(cleanup=True)   # no refresh.conf
+        self.assertFalse((e.root / "config" / "qmd" / "refresh.conf").exists())
+        self.index_with(e, [("notes", self.notes, 1)])
+        self.assert_update_only(e, "no file")
+        self.assertEqual(e.run("status"), 0)
+        self.assertIn("embed: off (default", e.out)
+        self.assertIn("cleanup: off while embed is off", e.out)
+        self.assertEqual(e.run("--dry-run"), 0)
+        self.assertIn("cleanup: off while embed is off", e.out)
+        self.assertNotIn("embed:  QMD_EMBED", e.out)
+
+    def test_embed_off_in_the_file_means_no_cleanup_even_when_one_is_due(self):
+        for text in ("cleanup=on\nembed=off\n", "# c\ncleanup=on\n\nembed=off\n"):
+            e = self.make(cleanup=True, conf=text)
+            self.index_with(e, [("notes", self.notes, 1)])
+            self.assert_update_only(e, text)
+            self.assertNotIn("cleanup", e.err)
+            self.assertEqual(e.run("status"), 0)
+            self.assertIn("embed: off (", e.out)
+            self.assertIn("cleanup: off while embed is off", e.out)
+
+    def test_embed_off_ignores_the_embedding_model_check(self):
+        e = self.make(model=False, cleanup=True, conf="cleanup=on\nembed=off\n")
+        self.index_with(e, [("notes", self.notes, 1)])
+        self.assert_update_only(e, "no model")
+        self.assertNotIn("embedding model", e.err)
+        self.assertEqual([c for c in e.calls if "noembed" in c + " "], [c for c in e.calls if c.startswith("heavy-gate")])
+
     def test_a_bad_refresh_conf_runs_nothing(self):
         # Fail closed: an existing file must say exactly cleanup=on or cleanup=off, once. Only a missing file means on.
-        for text in ("cleanup=yes\n", "cleanup=false\n", "cleanup=On\n", "cleanup= off\n", "cleanup=off \n", "cleanup=\n",
-                     "cleanup =off\n", " cleanup=off\n", "cleanup=off\ncleanup=on\n", "cleanup=yes\ncleanup=off\n",
-                     "cleanup=off\nother=1\n", "", "# only a comment\n\n", "cleanup=off\r\n"):
+        # Fail closed: an existing file must say exactly cleanup=on|off then embed=on|off, once each, in that order. Only a missing file is fine.
+        bad = ("cleanup=yes\nembed=on\n", "cleanup=false\nembed=on\n", "cleanup=On\nembed=on\n", "cleanup= off\nembed=on\n", "cleanup=off \nembed=on\n",
+                     "cleanup=\nembed=on\n", "cleanup =off\nembed=on\n", " cleanup=off\nembed=on\n", "cleanup=off\ncleanup=on\nembed=on\n",
+                     "cleanup=off\nembed=on\nembed=off\n", "cleanup=off\nother=1\n", "cleanup=off\nembed=on\nother=1\n",
+                     "cleanup=off\n", "cleanup=on\n", "embed=on\n", "embed=on\ncleanup=off\n", "cleanup=off\nembed=yes\n",
+                     "cleanup=off\nembed=true\n", "cleanup=off\nembed=On\n", "cleanup=off\nembed= on\n", "cleanup=off\nembed=\n",
+                     "cleanup=off\nembed =on\n", "cleanup=off\nembed=on \n", "", "# only a comment\n\n", "cleanup=off\r\nembed=on\r\n")
+        for text in bad:
             self.conf(text)
             self.assertEqual(self.e.run(), 2, repr(text))
-            self.assertIn("expected one line, cleanup=on or cleanup=off", self.e.err, repr(text))
+            self.assertIn("expected two lines, cleanup=on or cleanup=off, then embed=on or embed=off", self.e.err, repr(text))
+            self.assertEqual(self.e.err.count("qmd-refresh: "), 1, "one prefix, from agent-refuse: " + repr(text))
             self.assertEqual(self.e.run("status"), 2, repr(text))
         self.assertEqual(self.e.calls, [])
+        records = [json.loads(l) for l in (self.e.root / "guard.jsonl").read_text().splitlines()]
+        self.assertEqual({(r["rule"], r["tool"], r["exit"]) for r in records}, {("bad-refresh-conf", "qmd-refresh", 2)})
+        self.assertEqual(len(records), 2 * len(bad), "one record per refusal")
 
     def test_an_unreadable_refresh_conf_runs_nothing(self):
-        self.conf("cleanup=on\n")
+        self.conf("cleanup=on\nembed=on\n")
         f = self.e.root / "config" / "qmd" / "refresh.conf"
         f.chmod(0)
         self.addCleanup(f.chmod, 0o644)
@@ -130,13 +184,20 @@ class CleanupTest(Base):
         self.assertEqual(self.e.calls, [])
 
     def test_the_rendered_file_is_read(self):
-        for want, data in (("off", "qmd: {refresh: {cleanup: false}}"), ("on", "")):
+        for want, data in (("off", "qmd: {refresh: {cleanup: false, embed: true}}"), ("on", "qmd: {refresh: {embed: true}}")):
             r, _ = render(CONF, data=data)
             self.conf(r.stdout)
             n = len(self.cleanups)
             self.stamp_age(DAY + 1)
             self.assertEqual(self.e.run(), 0, self.e.err)
             self.assertEqual(len(self.cleanups), n + (want == "on"), want)
+        r, _ = render(CONF)   # the default render: cleanup on, embed off, which the script reads as update only
+        self.conf(r.stdout)
+        self.stamp_age(DAY + 1)
+        n = len(self.cleanups)
+        self.assertEqual(self.e.run(), 0, self.e.err)
+        self.assertEqual(len(self.cleanups), n, "the default render has embed off, so no cleanup")
+        self.assertNotIn("embed", [c.split(" ")[1] for c in self.e.qmd_calls[-1:]], "and no embed")
 
     def test_no_cleanup_flag_skips_it_for_one_run(self):
         self.assertEqual(self.e.run("--no-cleanup"), 0)
@@ -203,7 +264,7 @@ class CleanupTest(Base):
 
     def test_an_index_it_cannot_read_holds_the_cleanup(self):
         for setup in ("no index", "no collection table", "no collections"):
-            e = self.make(cleanup=True)
+            e = self.make_on()
             if setup == "no collection table":
                 self.index_with(e, [], schema=False)
             elif setup == "no collections":
@@ -215,12 +276,12 @@ class CleanupTest(Base):
             self.assertFalse(e.index.exists() if setup == "no index" else False, "the check must not create an index")
 
     def test_runs_without_the_embedding_model_or_with_no_embed(self):
-        e = self.make(model=False, cleanup=True)
+        e = self.make_on(model=False)
         self.index_with(e, [("notes", self.notes, 1)])
         self.assertEqual(e.run(), 0, e.err)
         self.assertEqual([c.split(" |")[0] for c in e.qmd_calls], ["qmd update", "qmd cleanup"])
         self.assertIn("update (embed skipped: model not on disk) + cleanup", e.stamp.read_text())
-        e2 = self.make(cleanup=True)
+        e2 = self.make_on()
         self.index_with(e2, [("notes", self.notes, 1)])
         self.assertEqual(e2.run("--no-embed"), 0, e2.err)
         self.assertEqual([c.split(" |")[0] for c in e2.qmd_calls], ["qmd update", "qmd cleanup"])
@@ -271,6 +332,22 @@ class SwitchTest(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, v)
             self.assertIn("qmd.refresh.cleanup must be true or false", r.stderr, v)
 
+    def test_embed_defaults_to_off_and_true_renders_on(self):
+        def lines(data=""):   # the two assignments, comments and blanks dropped, in file order: the order qmd-refresh requires
+            return [l for l in render(CONF, data=data)[0].stdout.splitlines() if l.strip() and not l.startswith("#")]
+
+        self.assertEqual(lines(), ["cleanup=on", "embed=off"])
+        self.assertEqual(lines("qmd: {refresh: {embed: false}}"), lines())
+        self.assertEqual(lines("qmd: {refresh: {embed: true}}"), ["cleanup=on", "embed=on"])
+        self.assertEqual(lines("qmd: {refresh: {cleanup: false, embed: true}}"), ["cleanup=off", "embed=on"])
+        self.assertEqual(lines("qmd: {refresh: {enabled: false}}"), ["cleanup=on", "embed=off"], "independent of the schedule")
+
+    def test_a_bad_embed_value_fails_the_render(self):
+        for v in ('"yes"', "1", "on", '"true "'):
+            r, _ = render(CONF, data="qmd: {refresh: {embed: %s}}" % v, check=False)
+            self.assertNotEqual(r.returncode, 0, v)
+            self.assertIn("qmd.refresh.embed must be true or false", r.stderr, v)
+
     def test_lands_where_qmd_refresh_reads_it_on_personal_and_work_only(self):
         for profile, want in (("personal", True), ("axon-work-computer", True), ("termux", False)):
             c = Chezmoi(profile)
@@ -288,6 +365,9 @@ class DocTest(unittest.TestCase):
         self.assertIn("qmd.refresh.cleanup", t)
         self.assertIn("--no-cleanup", t)
         self.assertIn("refresh.conf", t)
+        self.assertIn("qmd.refresh.embed", t)
+        self.assertIn("embed=on", t)
+        self.assertIn("#1452", t)
 
 
 if __name__ == "__main__":

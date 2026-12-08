@@ -125,7 +125,7 @@ def cmd_enabled():
     return 0 if outcome == "enabled" else 1
 
 
-COLLECTION = re.compile(r"^(\S+) \(qmd://[^)]*\)\s*$")
+COLLECTION = re.compile(r"^(\S+) \(qmd://[^)]*\)(?: \[excluded\])?\s*$")   # qmd prints " [excluded]" after a collection with includeByDefault: false
 FILES = re.compile(r"^\s+Files:\s+(\d+)\b")
 
 

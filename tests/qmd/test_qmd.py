@@ -163,9 +163,12 @@ class IndexTemplateTest(unittest.TestCase):
 
     def test_masks_and_contexts(self):
         # Parse each collection block; a wrong mask would silently index nothing (or everything).
-        blocks = re.findall(r"^  ([a-z0-9-]+):\n    path: (.*)\n    pattern: (.*)\n    context:\n      /: (.*)$",
+        # includeByDefault: false (ask #1452) sits last in a block, where qmd itself writes it (checked against a scratch qmd 2.8.3: it round-trips byte for byte).
+        blocks = re.findall(r"^  ([a-z0-9-]+):\n    path: (.*)\n    pattern: (.*)\n    context:\n      /: (.*)(\n    includeByDefault: false)?$",
                             self.out.split("\nmodels:")[0], re.M)
         by = {b[0]: b for b in blocks}
+        self.assertEqual([b[0] for b in blocks if b[4]], ["sessions", "claude-sessions", "codex-sessions"], "only the session transcripts are left out of a plain search")
+        self.assertEqual(self.out.count("includeByDefault"), 3)
         self.assertEqual(len(blocks), len(re.findall(r"^    path: ", self.out, re.M)), "every block parsed")
         self.assertEqual(by["notes"][2], '"*/*.md"')
         self.assertEqual(by["notes-internal"][2], '"*/*.md"')
@@ -174,7 +177,7 @@ class IndexTemplateTest(unittest.TestCase):
         self.assertEqual(by["claude-sessions"][2], '"**/*.md"')
         self.assertEqual(by["codex-sessions"][2], '"**/*.md"')
         self.assertEqual(by["repo-dotfiles"][2], '"**/README.md,**/AGENTS.md,docs/**/*.md"')
-        for name, _path, pattern, ctx in blocks:
+        for name, _path, pattern, ctx, _excluded in blocks:
             if name.startswith("repo-"):
                 self.assertEqual(pattern, '"**/README.md,**/AGENTS.md,docs/**/*.md"', name)
             self.assertTrue(ctx.strip(), name)
@@ -261,14 +264,23 @@ class SkillTest(unittest.TestCase):
         # No dates, versions or counts that would go stale.
         self.assertNotRegex(self.text, r"2\d{3}-\d\d-\d\d(?!/<)")
 
-    def test_it_warns_about_hybrid_and_names_the_cheap_path(self):
+    def test_it_is_keyword_only_and_names_the_full_path_and_the_fallback(self):
+        # ask #1452: keyword-only. Run by full path; reword; then add the three transcript collections; never query or vsearch.
         t = self.text
-        self.assertIn('qmd query "', t)
-        self.assertIn("5-28 s", t)
-        self.assertIn("1-5 GB", t)
-        self.assertRegex(t, r"(?i)never run it in parallel, in a loop")
-        self.assertIn('qmd search "', t)
-        self.assertRegex(t, r"0\.2-1 s")
+        self.assertIn('~/.local/bin/qmd search "', t)
+        self.assertRegex(t, r"(?i)reword")
+        self.assertIn("-c sessions -c claude-sessions -c codex-sessions", t)
+        self.assertLess(t.index("Reword"), t.index("-c sessions -c claude-sessions -c codex-sessions"))
+        self.assertRegex(t, r"Never run `qmd query` or `qmd vsearch`")
+        self.assertNotRegex(t, r"(?i)semantic search\)|keyword plus semantic|the default:|5-28 s")
+        self.assertNotIn('qmd query "', t)
+        self.assertNotIn('qmd vsearch "', t)
+
+    def test_the_description_says_keyword_only_and_not_semantic(self):
+        desc = re.match(r"---\nname: .+\ndescription: (.+)\n---\n", self.text).group(1)
+        self.assertRegex(desc, r"(?i)keyword")
+        self.assertRegex(desc, r"(?i)no semantic search")
+        self.assertNotRegex(desc, r"(?i)keyword plus semantic")
 
     def test_it_does_not_hand_out_heavy_or_unbuilt_commands(self):
         t = self.text

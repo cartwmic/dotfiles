@@ -41,8 +41,8 @@ class ShippedFileTest(unittest.TestCase):
         text = SHIPPED.read_text()
         names = re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", text, re.M)
         self.assertGreaterEqual(len(names), 14)
-        # qmd-refresh is paused on Michael's word (2026-12-07): the gate says disabled, and the row still names who approved it and when
-        PAUSED = {"qmd-refresh"}
+        # no row is paused (qmd-refresh was, 2026-12-07, until ask #1452 turned it back on as keyword-only); every row names who approved it and when
+        PAUSED = set()
         self.assertLessEqual(PAUSED, set(names))
         for name in names:
             with self.subTest(entry=name):
