@@ -15,7 +15,7 @@ PY
 }
 echo "=== UNMUTATED"; python3 -m unittest discover -s tests/prior-art-clone 2>&1 | grep -E '^Ran|^OK|^FAILED'
 run "no delete" "cleaned, safe = remove_folder(folder, base)" "cleaned, safe = False, True"
-run "no cap" "if folder_bytes(folder) > cap_bytes:" "if False:"
+run "no cap" "if watch.bytes() > cap_bytes:" "if False:"
 run "no signal handler" "signal.signal(sig, on_signal)" "pass"
 run "no final read" 'if outcome in ("ok", "cmd-failed") and record["bytes"] > cap_bytes:' "if False:"
 run "no nice" "if shutil.which(tool[0]) for word in tool" "if False for word in tool"

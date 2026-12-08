@@ -331,10 +331,11 @@ class RedControls(Harness):
         self.assertGreaterEqual(self.records()[0]["walks"], 5)
 
     def test_without_the_cap_a_run_is_not_stopped(self):
-        self.mutant("if folder_bytes(folder) > cap_bytes:", "if False:")
-        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", "dd if=/dev/zero of=big bs=1048576 count=3 2>/dev/null; sleep 1"],
-                                           PRIOR_ART_CAP_MIB="1", STUB_MIB="0")
-        self.assertEqual(code, 0)
+        self.mutant("if watch.bytes() > cap_bytes:", "if False:")
+        started = time.monotonic()
+        self.run_to_end(["file:///x/one", "--", "sh", "-c", "dd if=/dev/zero of=big bs=1048576 count=3 2>/dev/null; sleep 1"],
+                        PRIOR_ART_CAP_MIB="1", STUB_MIB="0")
+        self.assertGreaterEqual(time.monotonic() - started, 0.9)  # the run was not stopped: it went on for the whole second (the final read still reports it)
 
     def test_without_the_home_check_the_run_goes_ahead_in_the_home_folder(self):
         self.mutant('if home != Path("/") and Path(base).resolve().is_relative_to(home):', "if False:")
