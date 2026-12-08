@@ -140,11 +140,18 @@ class CiParTest(unittest.TestCase):
     def test_hold_until_holds_one_suite_for_its_done_file_and_fails_it_with_the_log(self):
         log = self.root / "warm.log"
         log.write_text("warm-up said: no disk\n")
+        probe = "import os, unittest\nclass T(unittest.TestCase):\n    def test_hold_is_not_seen(self):\n        self.assertNotIn('CI_PAR_HOLD_UNTIL', os.environ)\n"
+        for d in ("probe_pool", "probe_each"):   # a suite of the pool and a per-test dir: neither, nor anything they start, may see the variable
+            (self.root / d).mkdir(exist_ok=True)
+            (self.root / d / "test_probe.py").write_text(probe)
         for code, want_rc in (("0", 0), ("2", 1)):
             done = self.root / f"warm-{code}.rc"
             done.write_text(code + "\n")   # already finished: the suite starts at once (or fails at once)
             env = dict(os.environ, CI_PAR_HOLD_UNTIL=f"good={done}:{log}")
-            r = subprocess.run([sys.executable, str(RUNNER), "good", "many"], cwd=self.root, capture_output=True, text=True, timeout=120, env=env)
+            r = subprocess.run([sys.executable, str(RUNNER), "--per-test", "probe_each", "good", "probe_pool", "many"], cwd=self.root, capture_output=True, text=True, timeout=120, env=env)
+            self.assertIn("probe_each: 1 ran, 0 skipped", r.stdout, r.stdout)   # both probes ran (and so passed: no FAIL line for them)
+            self.assertIn("probe_pool: 1 ran, 0 skipped", r.stdout, r.stdout)
+            self.assertNotRegex(r.stdout, r"(?m)^FAIL .*(probe|hold_is_not_seen)")
             self.assertIn("FAIL many", r.stdout)   # an ordinary failing suite is not hidden by the hold
             self.assertEqual("FAIL good" in r.stdout, bool(want_rc), r.stdout)
             if want_rc:

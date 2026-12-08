@@ -247,8 +247,8 @@ class CiParSuitesTest(unittest.TestCase):
         """`held` is listed first and held until DONE exists; `other` makes DONE with `code` in it, then ends. Returns ({suite: result}, ran marker path)."""
         done, log, ran = self.root / "warm.rc", self.root / "warm.log", self.root / "held-ran"
         log.write_text("warm-up log line\n")
-        self.suite("held", f"import unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        open({str(ran)!r}, 'w').close()\n")
-        self.suite("other", f"import unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        open({str(done)!r}, 'w').write('{code}\\n')\n")
+        self.suite("held", f"import os, unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        self.assertTrue(os.path.exists({str(done)!r}), 'ran before its done-file existed')\n        self.assertNotIn('CI_PAR_HOLD_UNTIL', os.environ)\n        open({str(ran)!r}, 'w').close()\n")
+        self.suite("other", f"import os, unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        self.assertNotIn('CI_PAR_HOLD_UNTIL', os.environ)\n        with open({str(done)!r}, 'w') as f:\n            f.write('{code}\\n')\n")
         env = dict(os.environ, CI_PAR_HOLD_UNTIL=f"held={done}:{log}")
         return self.run_suites("held", "other", jobs=1, env=env), ran
 

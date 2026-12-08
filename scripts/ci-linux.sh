@@ -103,14 +103,13 @@ node_compile_cache=
 [ -n "$sdk_cache" ] && node_compile_cache="$(dirname "$sdk_cache")/node-compile-cache-node$(node --version)"
 
 # A fresh runner's disk is cold: read Chromium's files while the node tests and the pool start, so the shx tests do not wait on it (dotfiles#702).
-# The pool does not wait for it: only tests/shx needs it, and ci-par-suites.py holds that one suite back until the done-file exists (CI_PAR_HOLD_UNTIL, below),
+# The pool does not wait for it: only tests/shx needs it, and ci-par-suites.py holds that one suite back until the done-file exists (CI_PAR_HOLD_UNTIL, set around the ci-par command below),
 # then fails it with this log when the warm-up failed. The done-file is written whole (a rename), so the pool never reads half a code.
 warm_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-warm.XXXXXX")
 warm_rc=$warm_dir/rc
 warm_log=$warm_dir/log
 ( rc=0; scripts/warm-chromium.sh >"$warm_log" 2>&1 || rc=$?; echo "$rc" >"$warm_rc.part"; mv "$warm_rc.part" "$warm_rc" ) &
-CI_PAR_HOLD_UNTIL="tests/shx=$warm_rc:$warm_log"
-export CI_PAR_HOLD_UNTIL
+ci_par_hold="tests/shx=$warm_rc:$warm_log"
 
 # The node and bun tests, with the Pi SDK and bun installs they need, run in the background beside the Python pool below: on their own they keep
 # about one of the runner's cores busy for half a minute, so the pool no longer waits for them. Their output goes to a log printed once they
@@ -270,6 +269,7 @@ lint_pid=$!
 # suites and the run does not end with a tail of a few of them alone. pi-mcp-lazy's lifecycle tests move the stand-in's idle clock themselves and
 # wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every second test id to each, the
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
+export CI_PAR_HOLD_UNTIL="${ci_par_hold:-}"   # set only around the pool: the node tests and lint started above, and the kgate tail after it, do not see it
 python3 scripts/ci-par.py \
   --split 2 tests/pi-mcp-lazy \
   --shards 2 tests/kgate --hold-file "$kgate_timing" \
@@ -413,13 +413,14 @@ python3 scripts/ci-par.py \
   tests/omarchy-remote-unlock \
   tests/reading-review \
   tests/reviewing-prs || status=1
+unset CI_PAR_HOLD_UNTIL
 
 # tests/kgate/timing-bound.txt holds the kgate tests that wait on the clock with a deadline of a few seconds and fail under load. Today every line of it is a pruned test,
 # which is defined (and held out of the shards) only with CI_OLD_SUITE=1; with none held this block starts nothing. They run here, after the pool, each in a process of their
 # own and all at once, so nothing loads them. Each streams into its own log file, which stays on disk, so a hang or a cancel still leaves what each one printed.
 kgate_timing_ids=$(cat "$kgate_timing")
 started=$(date +%s)
-(cd tests/kgate && rc=0 && pids= && for id in $kgate_timing_ids; do python3 -m unittest -v "$id" >"$logs/kgate-timing.$id.log" 2>&1 & pids="$pids $!"; done \
+(cd tests/kgate && rc=0 && pids= && for id in $kgate_timing_ids; do python3 ../../scripts/unittest-ids.py -v "$id" >"$logs/kgate-timing.$id.log" 2>&1 & pids="$pids $!"; done \
   && for p in $pids; do wait "$p" || rc=1; done && for id in $kgate_timing_ids; do cat "$logs/kgate-timing.$id.log"; done && exit $rc) >"$logs/kgate.log" 2>&1 &
 kgate_pid=$!
 ci_wait tests/kgate "$kgate_pid" "$started"
