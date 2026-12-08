@@ -4,7 +4,7 @@ It runs as a person runs it (`hook-compile-cache-bench.py bench|volume`) against
 session records. Nothing here measures speed (a stub is too small for that): the checks are that each arm starts the hook the way its name says, that a hook that
 answers differently from call to call stops the bench, and that the count of runs follows the record's timestamp and leaves helper sessions' prompts out.
 
-    python3 -m unittest discover -s tests/t3-hook -p 'test_compile_cache_bench.py' -v
+    python3 tests/t3-hook/test_compile_cache_bench.py
 """
 import datetime
 import json
