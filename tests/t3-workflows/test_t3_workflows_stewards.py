@@ -99,6 +99,7 @@ same(leftovers, [], 'temp files left beside steward-threads.json');
 fs.writeFileSync(threadsFile, '{not json');
 const healed = (await runAsync('steward-board-grooming', {}));
 if (healed.calls[0].opts.thread !== undefined || !saved()['steward-board-grooming']) fail('a damaged steward-threads.json must lead to a new thread and a rewritten file');
+same(healed.calls[0].opts.timeout, '10 minutes', 'a steward with no timeout of its own keeps the 10-minute default');
 
 // a damaged thread file is set aside, not dropped: one copy named by the hash of its bytes, the new thread saved to a clean file
 const threadsDir = path.dirname(threadsFile);
@@ -204,8 +205,9 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
       if (!/Edit no repo or file, open no PR/.test(brief)) fail(`${st} must still forbid repo edits and PRs: ${brief}`);
     } else if (!/read-only/i.test(brief) && !/change nothing/i.test(brief)) fail(`${st} brief must say it is read-only: ${brief}`);
     // The scout loads no X tool or browser: the brief must name the x-list tool and keep the blocking commands out of reach.
-    if (st === 'steward-x-list' && !(/x-chrome ensure/.test(brief) && /main\.ts scan/.test(brief) && /\$\(date \+%F\)/.test(brief) && /never run `pass`, `phrase-block`/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and the read-only scan, and forbid pass and phrase-block: ${brief}`);
-    if (st === 'steward-x-list-audit' && !(/x-chrome ensure/.test(brief) && /main\.ts audit-read/.test(brief) && /never run `pass`, `phrase-block`/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and audit-read: ${brief}`);
+    if (st === 'steward-x-list' && !(/x-chrome ensure/.test(brief) && /main\.ts scan/.test(brief) && /\$\(date \+%F\)/.test(brief) && /never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and the read-only scan, and forbid pass and phrase-block: ${brief}`);
+    if (st === 'steward-x-list-audit' && !(/x-chrome ensure/.test(brief) && /main\.ts audit-read/.test(brief) && /never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and audit-read: ${brief}`);
+    if (st === 'steward-x-list-audit' && r.calls[0].opts.timeout !== '30 minutes') fail(`${st} needs a 30-minute turn for 40 profile reads: ${r.calls[0].opts.timeout}`);
     if (st === 'steward-retro-token-audit' && !/audit-1116/.test(brief)) fail(`${st} must rerun the audit-1116 scripts: ${brief}`);
     if (st === 'steward-retro-token-audit' && (!/~\/\.local\/share\/steward-checks\/audit-1116\//.test(brief) || /coordinator-workspace/.test(brief))) fail(`${st} must run the audit scripts from steward-checks, not the coordinator workspace: ${brief}`);
     if (st === 'steward-retro-token-audit' && !/before/.test(brief)) fail(`${st} must say what "before" is: ${brief}`);
