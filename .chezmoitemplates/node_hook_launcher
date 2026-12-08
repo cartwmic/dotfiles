@@ -1,0 +1,11 @@
+{{- /* node_hook_launcher: the words that start the coordinator's Node hook (hook.ts), as the shell reads them. The Claude and Cursor hook installs put them in front of the hook path
+and their render-time probes run through them (dot_claude/modify_settings.json.tmpl, dot_cursor/modify_hooks.json.tmpl), so there is one place to change how the hook starts. Call it with the root context.
+On the personal profile the words start with NODE_COMPILE_CACHE, Node's own compile cache (Node 22.1 or later; the hook already needs 22.6 for --experimental-strip-types). Each call starts a fresh node,
+which recompiles hook.ts and everything it imports; with the cache it reads the compiled code from disk. The folder is under the XDG cache location on the home volume, never /tmp, so it survives a pod roll
+and does not fill the pod's temp disk. Node creates the folder when it is missing and goes on without the cache when it cannot write there, with no output and the same exit code. Node keeps one entry per
+source file and replaces it when the file changes, so the folder does not grow with use. The $ words are expanded by the shell that runs the hook, not here.
+Every other profile (axon-work-computer) gets the plain node words, as before: applying on the work Mac needs Michael's confirmation, so nothing there changes, and rendering there creates no cache folder.
+scripts/hook-compile-cache-bench.py reads this file with its template actions removed, which leaves the personal words: keep the shell text free of double braces. */ -}}
+{{- if eq .profile "personal" -}}
+NODE_COMPILE_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/node-compile-cache" {{ end -}}
+node --experimental-strip-types --disable-warning=ExperimentalWarning
