@@ -75,7 +75,7 @@ class SeatRules(unittest.TestCase):
         self.need("coordinator", (
             "id=S-COORDINATOR-16", "t3 workflow store list --json", "do not start", "<short-name>-<yyyymmdd>-<n>", "already ended",
             "DECISION_INPUT_END", "t3 workflow start decision --key", "URGENT:", "REASON MISSING", "NOT A LISTED CHOICE",
-            "coordinator ask open", "t3 workflow signal --run <run id>",
+            "coordinator ask open", "t3 workflow signal --run <run id>", "--rawfile r",
         ))
         for seat in ("lead", "planner", "builder", "scout", "reviewer", "computer"):
             self.assertNotIn("id=S-COORDINATOR-16", rules(seat))
