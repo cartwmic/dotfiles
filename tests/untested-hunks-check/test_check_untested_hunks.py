@@ -907,12 +907,23 @@ class CheckUntestedHunks(unittest.TestCase):
         self.run_check(base)
         self.assertNotIn("mode", self.log_lines()[2])  # the full pass writes the record it always wrote
 
-    def test_reached_the_ci_runs_it_on_a_pull_request_in_job_fast(self):
+    def test_reached_the_ci_runs_it_on_a_pull_request_in_its_own_job_beside_fast(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        fast = ci.split("\n  fast:\n")[1].split("\n  guard:\n")[0]
-        self.assertIn("scripts/check-untested-hunks.py --reached", fast)
-        self.assertIn("pull_request", ci.split("\njobs:\n")[0])  # the job is the PR job: nothing above makes `fast` skip a pull request
-        self.assertRegex(ci.split("\n  fast:\n")[1].split("steps:")[0], r"if: \$\{\{ github\.event_name == 'pull_request' \}\}")
+        order = [ci.index(f"\n  {job}:\n") for job in ("fast", "reached-lines", "ci-time-budget")]
+        self.assertEqual(order, sorted(order))  # a job in the wrong place would make a slice below read the wrong text
+        fast = ci.split("\n  fast:\n")[1].split("\n  reached-lines:\n")[0]
+        job = ci.split("\n  reached-lines:\n")[1].split("\n  ci-time-budget:\n")[0]
+        self.assertNotIn("--reached", fast)  # `fast` is the job `ci-time-budget` times: the 129 s step made it 204 s (dotfiles#1561)
+        self.assertNotIn("check-reached-lines-log", fast)
+        self.assertIn("scripts/check-untested-hunks.py --reached", job)
+        self.assertIn("name: check-reached-lines-log", job)
+        self.assertIn("fetch-depth: 0", job)
+        self.assertIn("pull_request", ci.split("\njobs:\n")[0])  # the job is the PR job: nothing above makes it skip a pull request
+        head = job.split("steps:")[0]
+        self.assertRegex(head, r"if: \$\{\{ github\.event_name == 'pull_request' \}\}")
+        self.assertIn("continue-on-error: true", head)  # a note, never a block
+        self.assertNotIn("needs:", head)  # it runs beside `fast`, not after it
+        self.assertRegex(ci.split("\n  ci-time-budget:\n")[1].split("\n  guard:\n")[0], r"needs: fast\n")  # the budget job still measures `fast` only
 
 
 if __name__ == "__main__":

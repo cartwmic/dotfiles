@@ -46,7 +46,7 @@ export function isGateCheck(c: unknown): boolean {
 }
 
 /** Advisory checks reported for visibility that must never block merges (neither in branch protection nor in the merge gate). */
-const ADVISORY_CHECKS = new Set(["ci-time-budget"]);
+const ADVISORY_CHECKS = new Set(["ci-time-budget", "reached-lines"]);
 
 export function isAdvisoryCheck(c: unknown): boolean {
   const x = (c ?? {}) as Record<string, unknown>;
@@ -327,7 +327,7 @@ async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed"
     } else {
       failures = 0;
       if (parsed.state !== "OPEN") return { state: "closed", detail: `state=${parsed.state}` };
-      const others = parsed.statusCheckRollup.filter((c: unknown) => !isGateCheck(c));
+      const others = parsed.statusCheckRollup.filter((c: unknown) => !isGateCheck(c) && !isAdvisoryCheck(c));
       const settling = others.length === 0 && Date.now() - t0 < settle;
       if (others.length === 0 && !settling) return { state: "no-checks", detail: "no-checks" };
       if (!checksPending(parsed.statusCheckRollup) && !settling) return { state: "ready", detail: `${others.length} check(s)` };

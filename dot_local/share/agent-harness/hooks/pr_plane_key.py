@@ -289,7 +289,7 @@ def degraded(args):
     return problems
 
 
-ADVISORY_CHECKS = frozenset({"ci-time-budget"})
+ADVISORY_CHECKS = frozenset({"ci-time-budget", "reached-lines"})
 
 
 def head_runs(args):

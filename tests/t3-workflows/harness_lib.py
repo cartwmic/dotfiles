@@ -392,6 +392,8 @@ if (a[0] === 'pr' && a[1] === 'view') {
   if (st.failView) process.exit(1);
   const out = {};
   for (const k of a[a.indexOf('--json') + 1].split(',')) if (k in st.pr) out[k] = st.pr[k];
+  // a test can queue the check lists successive reads return (rollupQueue), instead of waiting on a timer to change them
+  if ('statusCheckRollup' in out && (st.rollupQueue || []).length) { out.statusCheckRollup = st.rollupQueue.shift(); save(); }
   console.log(JSON.stringify(out)); process.exit(0);
 }
 if (a[0] === 'api') {
@@ -799,6 +801,8 @@ function _runFakeGhInproc(a) {
     if (st.failView) return { code: 1, stdout: '', stderr: '' };
     const out = {};
     for (const k of a[a.indexOf('--json') + 1].split(',')) if (k in st.pr) out[k] = st.pr[k];
+    // same queue as the spawned stand-in above: keep the two in step
+    if ('statusCheckRollup' in out && (st.rollupQueue || []).length) { out.statusCheckRollup = st.rollupQueue.shift(); save(); }
     return { code: 0, stdout: JSON.stringify(out) + '\n', stderr: '' };
   }
   if (a[0] === 'api') {
