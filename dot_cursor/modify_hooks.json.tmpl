@@ -2,7 +2,7 @@
 # Install or update the coordinator's Cursor T3 hooks and the Shell guard in ~/.cursor/hooks.json (both desktop profiles: personal and axon-work-computer). The coordinator's hooks are off on the personal desktop by default (.chezmoitemplates/coordinator_hook_off); the Shell guard is not.
 # Reads the hook entries from <repo>/src/t3-hook/hook.ts --print-cursor-hooks-json at apply time, strips any prior t3-hook/t3-coordinator
 # entries, preserves unrelated user/team hooks, and leaves existing entries untouched if the checkout does not support --print-cursor-hooks-json yet.
-# Each hook command starts node with the words of .chezmoitemplates/node_hook_launcher (Node's compile cache under the XDG cache folder, then the node flags), the same words the Claude install uses.
+# Each hook command starts node with the words of .chezmoitemplates/node_hook_launcher (the node flags, and on the personal profile Node's compile cache under the XDG cache folder in front), the same words the Claude install uses.
 # The Shell guard (a preToolUse entry running ~/.cursor/hooks/shell_guard.py, which runs the shared pkill/bash-rules classifier) does not depend on the coordinator:
 # it is stripped by its script path and added once at the end in every mode, so a re-apply never duplicates it. The browse-only guard
 # (~/.cursor/hooks/browse_only_guard.py, which runs the shared browse_only_hook.py) is handled the same way, one entry whose matcher
