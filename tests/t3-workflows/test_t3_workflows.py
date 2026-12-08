@@ -31,8 +31,8 @@ const userTimers = JSON.parse(process.argv[8]);
 const t3Tasks = JSON.parse(process.argv[9]);
 const reminders = JSON.parse(process.argv[10]);
 const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : reminders.includes(n) ? ['omarchy'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
-// rows paused on Michael's word: none (qmd-refresh was paused 2026-12-07 and turned back on as keyword-only, ask #1452)
-const paused = [];
+// rows paused on Michael's word: steward-obligations (paused by hand 2026-12-08 until the settle fix is live; remove on 2026-12-10)
+const paused = ['steward-obligations'];
 for (const name of paused) if (!scheduled.includes(name)) fail(`paused row not in the schedule list: ${name}`);
 for (const name of scheduled) {
   const host = hostsOf(name)[0];

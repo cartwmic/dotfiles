@@ -41,8 +41,8 @@ class ShippedFileTest(unittest.TestCase):
         text = SHIPPED.read_text()
         names = re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", text, re.M)
         self.assertGreaterEqual(len(names), 14)
-        # no row is paused (qmd-refresh was, 2026-12-07, until ask #1452 turned it back on as keyword-only); every row names who approved it and when
-        PAUSED = set()
+        # only steward-obligations is paused (by hand 2026-12-08, until the settle fix is live; remove on 2026-12-10); every row names who approved it and when
+        PAUSED = {"steward-obligations"}
         self.assertLessEqual(PAUSED, set(names))
         for name in names:
             with self.subTest(entry=name):

@@ -95,7 +95,7 @@ schedules:
   steward-obligations:
     kind: t3-workflow
     schedule: "daily 04:00"
-    enabled: true
+    enabled: false
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-08"
