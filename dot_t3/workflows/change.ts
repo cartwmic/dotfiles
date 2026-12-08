@@ -15,7 +15,7 @@
 // `commentSync` targets (pr, shartifact) and every shartifact this run publishes must have no unread owner comment at the start and before the record (`comments-unread`, `comment-sync-failed`);
 // a payload that still carries `commentSync.planePage` ends the run (`bad-payload`): Plane Pages are retired, shartifacts is the only artifact surface;
 // `planeItem` is required: a missing, Done or Cancelled item, one another run holds, or a Plane that cannot be read ends the run at the start (`plane-failed`, before any agent), and the item is claimed and moved to In Progress there
-// (workflow_clients/plane-lifecycle.ts; `planeReclaim: true` takes an item from a dead run); progress comments follow each stage, and a run that does not complete puts the item back to Todo with the reason; `agent-check intent` refusing the plan ends it (`plan-blocked`); a reviewer that fails or gives no verdict on the plan gets revise rounds while the churn judge sees progress, then the owner is asked (`plan-failed`).
+// (workflow_clients/plane-lifecycle.ts; `planeReclaim: true` takes an item from a dead run); progress comments follow each stage, and a run that does not complete puts the item back to Todo with the reason; `agent-check intent` refusing the plan is a plan blocker like a failing reviewer (the owner overrides it with a written reason or stops the run); a reviewer that fails or gives no verdict on the plan gets revise rounds while the churn judge sees progress, then the owner is asked (`plan-failed`).
 // The dropped-asks check-in runs after the build and before verify: fresh reviewers audit the diff against every ask in the owner intent; a gap is fixed at once the first time, then `agent-check churn` judges each round
 // against the one before (plan, gaps and review each keep their own rounds): progress goes on, churn or "cannot tell" stops and asks the owner (continue, sign-off with a reason for gaps, or abort); `checkin-failed` ends it.
 // There is no round cap: each loop has a wall-clock budget (CHANGE_REPAIR_BUDGET_MS, default 2 hours) so a judge that always says progress cannot run for ever. CHANGE_CHURN_BIN overrides the churn judge's binary.
@@ -847,8 +847,12 @@ workflow(
     );
 
     // The intent gate. `agent-check intent` (one cheap decision-model call, only when there is an owner intent) and every configured reviewer judge the plan against the Owner Intent.
-    // `blocked` (or a repeat refusal) ends the run. A reviewer that does not say PASS, or `agent-check` in `count` mode flagging a drop, gets ONE auto-revise by the planner and a second look;
-    // blockers that remain are put to the owner (override with a reason, or stop). The one fail-open left is `agent-check` itself erroring (a timeout, no binary): it is logged and noted, because it times out often.
+    // A refusal (`blocked`, or a repeat refusal `let-through`) is a plan blocker, as is a reviewer that does not say PASS or `agent-check` in `count` mode flagging a drop. Blockers get auto-revise rounds by the planner
+    // (each with a second look) while the churn judge sees progress; blockers that remain are put to the owner (override with a written reason, or stop). Nothing ends the run before the reviewers have looked.
+    // The one fail-open left is `agent-check` itself erroring (a timeout, no binary): it is logged and noted, because it times out often.
+    // The measure for the refusal (retune or retire `intent-preservation` when 3 or more of the last 10 refusals are overridden as wrong): take the `plan-gate` rows of `change` in workflows.jsonl with `refusedEarlier: true`
+    // (the run was refused at least once), the last 10 by time; those with outcome `override` and `refused: true` (a refusal still standing at the gate) are the ones the owner overruled.
+    // `refused: false` with `refusedEarlier: true` is a refusal a revise round cleared; it counts in the 10, not as overridden.
     let planText = String(plan?.value ?? "").trim();
     const intentNotes: string[] = [];
     type IntentReply = Reviewed;
@@ -867,12 +871,17 @@ workflow(
         seats.reviewers.map((r) => reviewOne(`plan-check-${r.name}${suffix}`, r, `Intent check (${r.name}): ${payload.name}`, intentCheckPrompt(forPlan), "10 minutes")),
       );
     // What stops the plan: agent-check flagging a drop, or any reviewer that did not pass it (a fail, or a reviewer that gave no usable structured reply).
-    const blockersOf = (agentCheck: string, replies: IntentReply[]) => [
-      ...(agentCheck === "warn" ? ["agent-check intent flagged a possible drop of the Owner Intent"] : []),
+    // A refusal (`refused`) is a blocker of its own; its outcome is `blocked`, or `warn` for a repeat refusal, which is why `warn` is only counted when it is not a refusal.
+    const REFUSAL_BLOCKER = "agent-check intent refused the plan: it may have dropped part of the Owner Intent";
+    const blockersOf = (agentCheck: string, refused: boolean, replies: IntentReply[]) => [
+      ...(refused ? [REFUSAL_BLOCKER] : agentCheck === "warn" ? ["agent-check intent flagged a possible drop of the Owner Intent"] : []),
       ...replies.filter((r) => r.verdict !== "pass").map((r) => `${r.name}: ${r.failed ? "reviewer failed (no usable structured reply)" : "did not pass the plan"}`),
     ];
 
     let agentCheckOutcome = "not-run";
+    let agentCheckRefused = false; // the latest agent-check call refused the plan
+    let refusedEarlier = false; // some agent-check call, in this round or an earlier one, refused the plan
+    let refusalDetail = "";
     if (ownerIntentText) {
       const agentCheck = yield* step(
         "check-plan",
@@ -894,9 +903,11 @@ workflow(
       );
       agentCheckOutcome = agentCheck.outcome;
       if (isIntentRefusal(agentCheck)) {
-        return yield* endWith("plan-blocked", `agent-check intent refused the plan (${agentCheck.outcome}: ${agentCheck.detail}): it dropped part of the Owner Intent.`);
-      }
-      if (agentCheck.outcome === "warn") {
+        // Not the end of the run: a refusal is a blocker. The reviewers look next and the owner can overrule it with a written reason.
+        agentCheckRefused = true;
+        refusedEarlier = true;
+        refusalDetail = `${agentCheck.outcome}: ${agentCheck.detail}`;
+      } else if (agentCheck.outcome === "warn") {
         intentNotes.push(`agent-check intent: warn (${agentCheck.detail}): the plan may have dropped part of the Owner Intent`);
       } else if (agentCheck.outcome === "error") {
         intentNotes.push(`agent-check intent: error (${agentCheck.detail}): the check could not run; it was let through and logged`);
@@ -972,17 +983,18 @@ workflow(
         yield* startRepairClock(kind, `-${tag}`);
         return true;
       });
-    const planFindings = (check: string, replies: IntentReply[]) => [
-      ...(check === "warn" ? ["agent-check: intent flagged a possible drop of the Owner Intent"] : []),
+    // What the churn judge sees of a round. A refusal is one finding; a `let-through` refusal has outcome `warn` too and must not count twice.
+    const planFindings = (check: string, refused: boolean, replies: IntentReply[]) => [
+      ...(refused ? ["agent-check: intent refused the plan, it may have dropped part of the Owner Intent"] : check === "warn" ? ["agent-check: intent flagged a possible drop of the Owner Intent"] : []),
       ...findingLines(replies),
     ];
 
     // The plan stage offers override or stop, not `continue`, when the loop stops: a plan the judge calls churn or "cannot tell" needs the owner's intent or a new plan, not another identical revise round; the owner can stop and re-run.
     // The plan loop. Round 0 is the first review. Each round: revise, agent-check intent, every reviewer. From the second round on (the first revise has run) the churn judge compares the latest round with the ones before.
-    let blockers = blockersOf(agentCheckOutcome, firstReplies);
+    let blockers = blockersOf(agentCheckOutcome, agentCheckRefused, firstReplies);
     let lastReplies = firstReplies;
     let planStop = "";
-    const planRounds: ChurnRoundInput[] = [{ round: 0, findings: planFindings(agentCheckOutcome, firstReplies), diff: "", diffStat: "" }];
+    const planRounds: ChurnRoundInput[] = [{ round: 0, findings: planFindings(agentCheckOutcome, agentCheckRefused, firstReplies), diff: "", diffStat: "" }];
     if (blockers.length > 0) yield* startRepairClock("plan", "");
     while (blockers.length > 0) {
       const n = planRounds.length;
@@ -1017,6 +1029,7 @@ workflow(
       if (revisedText) planText = revisedText;
       gateHistory.push(`Revise round ${n} ran because: ${blockers.join("; ")}`);
       let check = "not-run";
+      let checkRefused = false;
       if (ownerIntentText) {
         const again = yield* step(
           `check-plan-r${n}`,
@@ -1038,15 +1051,18 @@ workflow(
         );
         check = again.outcome;
         if (isIntentRefusal(again)) {
-          return yield* endWith("plan-blocked", `agent-check intent refused the revised plan (${again.outcome}: ${again.detail}).`);
+          checkRefused = true;
+          refusedEarlier = true;
+          refusalDetail = `${again.outcome}: ${again.detail}`;
         }
         if (again.outcome === "error") intentNotes.push(`agent-check intent (revised plan): error (${again.detail}): the check could not run; it was let through and logged`);
       }
       const replies = yield* intentReviewers(`-r${n}`, planText);
       intentRounds.push({ label: `round ${n} (revised plan)`, agentCheck: check, replies });
       agentCheckOutcome = check;
+      agentCheckRefused = checkRefused;
       lastReplies = replies;
-      blockers = blockersOf(check, replies);
+      blockers = blockersOf(check, checkRefused, replies);
       const delta = yield* step(
         `plan-diff-r${n}`,
         { returns: Schema.Struct({ diff: Schema.String, diffStat: Schema.String }) },
@@ -1055,10 +1071,19 @@ workflow(
           return { diff: d.diff.slice(0, 40_000), diffStat: d.diffStat.slice(0, 2_000) };
         }),
       );
-      planRounds.push({ round: n, findings: planFindings(check, replies), diff: delta.diff, diffStat: delta.diffStat });
+      planRounds.push({ round: n, findings: planFindings(check, checkRefused, replies), diff: delta.diff, diffStat: delta.diffStat });
     }
     if (planStop) gateHistory.push(`The repair loop stopped (${planStop}) with ${blockers.length} blocker(s) left`);
     const lastRound = intentRounds[intentRounds.length - 1];
+    // One refusal note, written once the loop is over so it is never stale: it says the plan was refused only when the last check still refused it.
+    if (agentCheckRefused) intentNotes.push(`agent-check intent: refused (${refusalDetail}): the plan may have dropped part of the Owner Intent`);
+    else if (refusedEarlier) {
+      intentNotes.push(
+        agentCheckOutcome === "passed"
+          ? `agent-check intent: refused an earlier plan (${refusalDetail}); a revised plan then passed the check`
+          : `agent-check intent: refused an earlier plan (${refusalDetail}); the revised plan's check then ended as ${agentCheckOutcome}, not passed`,
+      );
+    }
     intentNotes.push(...lastRound.replies.map((r) => `${r.name}: ${r.text.slice(0, 1500)}`));
 
     // The readable artifact: the plan and every finding, in full, at an absolute path the owner can open. The approval and the blocker question both name it.
@@ -1134,7 +1159,7 @@ workflow(
           "log-plan-gate-failed",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendStageLog(payload.name, "plan-gate", `failed:${blockChoice}`);
+            appendStageLog(payload.name, "plan-gate", `failed:${blockChoice}`, undefined, { blockers: blockers.length, refused: agentCheckRefused, refusedEarlier });
             return { ok: true };
           }),
         );
@@ -1146,7 +1171,7 @@ workflow(
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
           fs.appendFileSync(artifact.path, `\n## Owner override\n\nBlockers: ${blockers.join("; ")}\nReason: ${blockReason}\n`, "utf8");
-          appendStageLog(payload.name, "plan-gate", "override", undefined, { blockers: blockers.length, reason: blockReason.slice(0, 200) });
+          appendStageLog(payload.name, "plan-gate", "override", undefined, { blockers: blockers.length, refused: agentCheckRefused, refusedEarlier, reason: blockReason.slice(0, 200) });
           return { ok: true };
         }),
       );
@@ -1156,7 +1181,7 @@ workflow(
         "log-plan-gate",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendStageLog(payload.name, "plan-gate", intentRounds.length > 1 ? "passed-after-revise" : "passed");
+          appendStageLog(payload.name, "plan-gate", intentRounds.length > 1 ? "passed-after-revise" : "passed", undefined, { refused: agentCheckRefused, refusedEarlier });
           return { ok: true };
         }),
       );
