@@ -43,5 +43,12 @@ sha256Arm64 = "d90a19780a4602aceaf9a6f43b6451c475ca830b1736467562e9a37cdd141971"
 # ~/.local/state/agent-ops/coordinator-thread-id, which `workflow_clients/ask-owner.ts` (`readThreadId`) reads, so a steward ask there reaches this thread
 # instead of ending `NOT NOTIFIED`. Only container mode with STEWARD_HOSTNAME=agent-host runs it (docs/container-mode.md). A replaced Coordinator thread is a one-line
 # edit here, in a PR; `notify-failed` rows in workflows.jsonl are the sign it went stale. Must match ^[A-Za-z0-9._:-]{1,200}$ (what ask-owner accepts), or the render fails.
+#
+# The Coordinator lives in another T3 environment (omarchy), which `t3 thread send` on the pod cannot reach, so notices go through a pod-local relay thread whose agent calls the
+# t3-code MCP tool `t3_thread_send` with `environmentId`. `relayThreadId` is that thread ("" = no relay: sends are direct, as before; this is the undo: set "" and apply, the file goes
+# away). `environmentId` is the Coordinator's T3 environment. With a relay id set, the script also writes ~/.local/state/agent-ops/coordinator-relay-thread-id (two lines: relay id,
+# environment id). Both must match ^[A-Za-z0-9._:-]{1,200}$ (environmentId is checked even when relayThreadId is empty). See docs/container-mode.md.
 [agentHostCoordinator]
 threadId = "mcp:73124055-f673-4d34-b32d-76e7b74320f2"
+relayThreadId = ""
+environmentId = "3a092d17-5b57-48c1-9a89-c3334a253ca7"

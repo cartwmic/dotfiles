@@ -1,18 +1,40 @@
 {{- /* The Coordinator thread id the agent host pod's stewards notify, written where ask-owner.ts reads it (docs/container-mode.md). Kept only in container mode with STEWARD_HOSTNAME=agent-host (.chezmoiignore).
-The id is data (.chezmoidata.toml, agentHostCoordinator.threadId). A bad value fails the render, so nothing is written from it. */ -}}
+The id is data (.chezmoidata.toml, agentHostCoordinator.threadId). A bad value fails the render, so nothing is written from it.
+Also data: agentHostCoordinator.relayThreadId ("" = none) and agentHostCoordinator.environmentId. With a relay id, the script writes coordinator-relay-thread-id (relay id, then environment id); with "" it removes that file, so sends are direct again.
+`dig` reads the two relay keys because a config's `data` replaces the whole agentHostCoordinator map. */ -}}
+{{- $shape := "^[A-Za-z0-9._:-]{1,200}$" -}}
 {{- $id := .agentHostCoordinator.threadId | toString -}}
-{{- if not (regexMatch "^[A-Za-z0-9._:-]{1,200}$" $id) -}}
-{{-   fail (printf "agentHostCoordinator.threadId must match ^[A-Za-z0-9._:-]{1,200}$, got %q" $id) -}}
+{{- $relay := .agentHostCoordinator | dig "relayThreadId" "" | toString -}}
+{{- $env := .agentHostCoordinator | dig "environmentId" "" | toString -}}
+{{- if not (regexMatch $shape $id) -}}
+{{-   fail (printf "agentHostCoordinator.threadId must match %s, got %q" $shape $id) -}}
+{{- end -}}
+{{- if and (ne $env "") (not (regexMatch $shape $env)) -}}
+{{-   fail (printf "agentHostCoordinator.environmentId must match %s (or be empty), got %q" $shape $env) -}}
+{{- end -}}
+{{- if and (ne $relay "") (not (regexMatch $shape $relay)) -}}
+{{-   fail (printf "agentHostCoordinator.relayThreadId must match %s (or be empty), got %q" $shape $relay) -}}
+{{- end -}}
+{{- if and (ne $relay "") (eq $env "") -}}
+{{-   fail "agentHostCoordinator.relayThreadId is set but agentHostCoordinator.environmentId is empty" -}}
 {{- end -}}
 #!/bin/sh
-# Rerun key (chezmoi reruns this when its text changes): {{ $id }}
+# Rerun key (chezmoi reruns this when its text changes): {{ $id }} relay={{ $relay }} env={{ $env }}
 set -eu
 umask 022
 die() { printf 'coordinator-thread-id: cannot %s\n' "$1" >&2; exit 1; }   # names the path itself: mkdir, printf and mv word their errors differently
 dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-ops"
 mkdir -p "$dir" || die "create $dir"
 tmp="$dir/.coordinator-thread-id.tmp.$$"
-trap 'rm -f "$tmp"' EXIT
+rtmp="$dir/.coordinator-relay-thread-id.tmp.$$"   # both set before the trap, so the trap never sees an unset name under set -u
+trap 'rm -f "$tmp" "$rtmp"' EXIT
 printf '%s\n' '{{ $id }}' > "$tmp" || die "write $tmp"
 chmod 0644 "$tmp" || die "set mode on $tmp"
 mv -f "$tmp" "$dir/coordinator-thread-id" || die "replace $dir/coordinator-thread-id"
+{{- if ne $relay "" }}
+printf '%s\n%s\n' '{{ $relay }}' '{{ $env }}' > "$rtmp" || die "write $rtmp"
+chmod 0644 "$rtmp" || die "set mode on $rtmp"
+mv -f "$rtmp" "$dir/coordinator-relay-thread-id" || die "replace $dir/coordinator-relay-thread-id"
+{{- else }}
+rm -f "$dir/coordinator-relay-thread-id" || die "remove $dir/coordinator-relay-thread-id"
+{{- end }}
