@@ -355,6 +355,24 @@ class PriorArtClone(Harness):
         self.assertFalse(folder.exists())
         self.assertFalse(alive(cmd_pid))
 
+    def test_a_signal_while_the_command_is_being_started_still_stops_it(self):
+        """The race that failed main CI once: the signal lands after the command exists but before the run holds it. Here it is sent the moment the start
+        returns, so the run must still stop the command (not leave it holding the caller's pipes) and delete the folder."""
+        patch = ("import subprocess\n"
+                 "real = subprocess.Popen._execute_child\n"
+                 "def start(self, args, *a, **k):\n"
+                 "    real(self, args, *a, **k)\n"
+                 "    if args[0] == 'sh':\n"
+                 "        open(os.environ['STUB_DIR'] + '/cmdpid', 'w').write(str(self.pid))\n"
+                 "        os.kill(os.getpid(), signal.SIGTERM)\n"
+                 "subprocess.Popen._execute_child = start\n")
+        done = self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", "exec tail -f /dev/null >/dev/null 2>&1"], STUB_MIB="0")
+        pid = int((self.stub / "cmdpid").read_text())
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.assertEqual(done.returncode, 143)
+        self.assertFalse(alive(pid))
+        self.assertEqual(self.folders(), [])
+
     def test_sighup_deletes_the_folder(self):
         code, folder, _pid = self.interrupted(signal.SIGHUP)
         self.assertEqual(code, 129)
