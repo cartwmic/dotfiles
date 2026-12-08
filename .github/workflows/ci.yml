@@ -348,7 +348,14 @@ jobs:
         if: ${{ steps.reuse.outputs.run == '' }}
         # TMPDIR in RAM, as kgate-ci.toml's scratch_tmpfs does in kgate: a full run peaks at about 1.7 GiB of temp files, and on disk
         # their many creates and deletes cost CPU. Off switch: use plain `scripts/ci-linux.sh` here (and drop scratch_tmpfs there).
+        env:
+          CI_IDS_DIR: ${{ runner.temp }}/test-ids # every unittest process and the node and bun runners record the ids they ran here (scripts/ci_ids.py); the next step checks them
         run: mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
+      # Fails on an omitted or doubled id, a missing junit file and a skip that scripts/ci-expected-skips.txt does not list for linux. Only after the suites passed (`success()`),
+      # so a failing suite is never joined by a second red step, and not named "Linux checks": ci-main-status would read an unexpected skip as a one-suite failure.
+      - name: "Test ids: every Linux test ran once, and every skip is expected (scripts/check-test-ids.py)"
+        if: ${{ success() && steps.reuse.outputs.run == '' }}
+        run: python3 scripts/check-test-ids.py --platform linux "$RUNNER_TEMP/test-ids"
       - name: "Profile: per-command CPU and start counts (lastcomm)"
         if: ${{ always() && steps.reuse.outputs.run == '' && inputs.profile == true }}
         run: |
@@ -543,9 +550,11 @@ jobs:
           echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
           echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
       # The pool is CPU-bound if the runner has few cores; this prints how many (hw.ncpu) so the plan reads cores from the log, not from a guess.
-      - name: Bytecode to the runner's temp folder (PYTHONPYCACHEPREFIX)
+      - name: Bytecode to the runner's temp folder (PYTHONPYCACHEPREFIX), and the folder the test ids are recorded in (CI_IDS_DIR)
         if: ${{ steps.reuse.outputs.run == '' }}
-        run: echo "PYTHONPYCACHEPREFIX=$RUNNER_TEMP/ci-pycache" >> "$GITHUB_ENV"
+        run: |
+          echo "PYTHONPYCACHEPREFIX=$RUNNER_TEMP/ci-pycache" >> "$GITHUB_ENV"
+          echo "CI_IDS_DIR=$RUNNER_TEMP/test-ids" >> "$GITHUB_ENV"
       - name: macOS cores (printed for the CI-time measures)
         if: ${{ steps.reuse.outputs.run == '' }}
         run: echo "macos hw.ncpu=$(sysctl -n hw.ncpu) mem=$(sysctl -n hw.memsize)"
@@ -570,48 +579,48 @@ jobs:
           GOLDEN_EFFECTS_DIR: ${{ runner.temp }}/golden-effects
         run: |
           scripts/mise-tests-par.py <<'EOF'
-          python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -v
-          python3 -m unittest discover -s tests/agent-browser -p test_login_fill.py -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DataTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k EnableTests -v
-          python3 -m unittest discover -s tests/instances -v
-          python3 -m unittest discover -s tests/agent-events -v
-          python3 -m unittest discover -s tests/work-mac-instances -k PreflightTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DryRunTests -k UsageTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k ApplyAndCompareTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k SeedTests -v
-          python3 -m unittest discover -s tests/agent-browser -p test_browse_setup_helper.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_launcher.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -v
-          python3 -m unittest discover -s tests/agent-browser -p test_focus_handback.py -v
-          python3 -m unittest discover -s tests/hub -v
-          python3 -m unittest discover -s tests/profiles -v
-          python3 -m unittest discover -s tests/agent-scratch -v
-          python3 -m unittest discover -s tests/mise -v
-          python3 -m unittest discover -s tests/agent-browser -p test_download.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_homelab_chat_standing.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k SettingsScriptTest -k LinuxSettingsTest -v
-          python3 -m unittest discover -s tests/agent-browser -p test_render.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_skill.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_focus.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_login_unit.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_token_cuts.py -v
-          python3 -m unittest discover -s tests/launchd-reload -v
-          python3 -m unittest discover -s tests/agent-browser -p test_front_sampler.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_claude_registration.py -v
-          python3 -m unittest discover -s tests/agent-docker -v
-          python3 -m unittest discover -s tests/agent-browser -p test_setup.py -v
-          python3 -m unittest discover -s tests/pnpm-store -v
-          python3 -m unittest discover -s tests/agent-browser -p test_wrapper.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_launch_forms.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_bundled_skills_binary.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_seat_env_binary.py -v
-          python3 -m unittest discover -s tests/spotlight-workshop -v
-          python3 -m unittest discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k SafetyTests -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_login_fill.py -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k DataTests -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k EnableTests -v
+          python3 scripts/unittest-ids.py discover -s tests/instances -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-events -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k PreflightTests -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k DryRunTests -k UsageTests -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k ApplyAndCompareTests -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k SeedTests -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_browse_setup_helper.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_launcher.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_focus_handback.py -v
+          python3 scripts/unittest-ids.py discover -s tests/hub -v
+          python3 scripts/unittest-ids.py discover -s tests/profiles -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-scratch -v
+          python3 scripts/unittest-ids.py discover -s tests/mise -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_download.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_homelab_chat_standing.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k SettingsScriptTest -k LinuxSettingsTest -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_render.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_skill.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_focus.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_login_unit.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_token_cuts.py -v
+          python3 scripts/unittest-ids.py discover -s tests/launchd-reload -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_front_sampler.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_claude_registration.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-docker -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_setup.py -v
+          python3 scripts/unittest-ids.py discover -s tests/pnpm-store -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_wrapper.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_launch_forms.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_bundled_skills_binary.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_seat_env_binary.py -v
+          python3 scripts/unittest-ids.py discover -s tests/spotlight-workshop -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
           EOF
       # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
       # download the golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,
@@ -629,7 +638,13 @@ jobs:
       # while other suites run fails it. Alone it passed 9 runs of 9; inside the pool it failed in 1 to 3 runs of 3.
       - name: macOS focus test, alone (agent-browser no-focus-steal)
         if: ${{ !cancelled() && steps.reuse.outputs.run == '' }}
-        run: python3 -m unittest discover -s tests/agent-browser -p test_no_focus_steal.py -v
+        run: python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_no_focus_steal.py -v
+      # Every macOS test process (the pool's lines and the focus test above) recorded its ids in one folder; this fails on an omitted or doubled id and on a skip that
+      # scripts/ci-expected-skips.txt does not list for macos. Only after every suite passed (`success()`), so a failing suite is never joined by a second red step. Not named
+      # "Linux checks": ci-main-status names failing suites from steps with that prefix only, and it must not read an unexpected skip as a one-suite failure.
+      - name: "Test ids: every macOS test ran once, and every skip is expected (scripts/check-test-ids.py)"
+        if: ${{ success() && steps.reuse.outputs.run == '' }}
+        run: python3 scripts/check-test-ids.py --platform macos "$CI_IDS_DIR"
       # Last step: the suite ran and every step before it passed. Job `full-suite-time` reads it; a reused or a failed run leaves it unset.
       - name: "Mark that this job ran its suite to green"
         id: ran

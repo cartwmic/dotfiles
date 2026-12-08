@@ -84,10 +84,10 @@ class CheckTest(unittest.TestCase):
         for name in ("node-isolated.xml", "node-shared.xml", "bun.xml"):
             (self.dir / name).write_text(JUNIT % "")
         self.assertEqual(check(self.dir, platform="linux")[0], 0)
-        (self.dir / "bun.xml").write_text(JUNIT % '<testcase name="b"><skipped/></testcase>')
+        (self.dir / "bun.xml").write_text(JUNIT % '<testcase name="b" classname="c" file="/x/f.test.ts"><skipped/></testcase>')
         rc, out = check(self.dir, platform="linux")
         self.assertEqual(rc, 1)
-        self.assertIn("linux node::bun::b skipped", out)
+        self.assertIn("linux node::bun::f.test.ts::c::b skipped", out)
         (self.dir / "bun.xml").write_text("<testsuites/>")
         self.assertIn("holds no testcase", check(self.dir, platform="linux")[1])
 

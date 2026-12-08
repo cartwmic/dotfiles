@@ -250,7 +250,7 @@ def main():
                 for k in range(n):
                     part = ids[k::n]
                     if part:   # no ids would make unittest discover everything in DIR
-                        submit(f"{d} [part {k + 1} of {n}]", [sys.executable, "-m", "unittest", "-v", *part], d, "suite", d)
+                        submit(f"{d} [part {k + 1} of {n}]", [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "unittest-ids.py"), "-v", *part], d, "suite", d)
         for fut in cf.as_completed(pending):
             rc, out, secs, pool_cpu = fut.result()
             name, group, kind = pending[fut]

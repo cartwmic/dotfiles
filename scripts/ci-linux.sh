@@ -151,7 +151,17 @@ node_tests() {
   # Every test file is run here or named, with the reason it cannot run, in scripts/ci-not-run.txt: tests/ci-coverage fails on one that is neither.
   # A Pi extension is TypeScript: node 22.6 or newer runs it by stripping the types (CI's setup-node step gives it).
   # The extensions that import bun:test, run by bun.
-  bun test \
+  # With CI_IDS_DIR set (CI), each runner also writes a junit file there, which scripts/check-test-ids.py reads for the test names; the spec output stays on stdout.
+  # An unquoted expansion on purpose: each is a few plain words (the folder is a runner path with no spaces). Unset, no flag is added.
+  bun_junit=; node_junit_iso=; node_junit_shared=
+  if [ -n "${CI_IDS_DIR:-}" ]; then
+    mkdir -p "$CI_IDS_DIR"
+    bun_junit="--reporter=junit --reporter-outfile=$CI_IDS_DIR/bun.xml"
+    node_junit_iso="--test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=$CI_IDS_DIR/node-isolated.xml"
+    node_junit_shared="--test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=$CI_IDS_DIR/node-shared.xml"
+  fi
+  # shellcheck disable=SC2086
+  bun test $bun_junit \
     dot_pi/private_agent/extensions/auto-compact/index.test.ts \
     dot_pi/private_agent/extensions/goal/helpers.test.ts
   # Two node runners at once. The first gives each test file its own process: the Pi patch tests (each starts the patch scripts it tests, and btw_pi_160 has
@@ -159,7 +169,8 @@ node_tests() {
   # every other extension test file in one process, which saves a node start and the test runner's start per file (about half the CPU of the node tests).
   # scripts/node-test-leak-guard.mjs fails the test after one that leaves the environment, a global, a timer or the like changed, in any order of files.
   iso_log=$(mktemp "${TMPDIR:-/tmp}/ci-linux-node-isolated.XXXXXX")
-  node --experimental-strip-types --disable-warning=ExperimentalWarning --test \
+  # shellcheck disable=SC2086
+  node --experimental-strip-types --disable-warning=ExperimentalWarning --test $node_junit_iso \
     tests/pi-patches/pi_select.test.mjs \
     tests/pi-patches/apply_no_pi.test.mjs \
     tests/pi-patches/patch_failure_chain.test.mjs \
@@ -174,7 +185,7 @@ node_tests() {
     dot_pi/private_agent/extensions/anthropic-stall-retry/index.test.ts >"$iso_log" 2>&1 &
   iso_pid=$!
   node_rc=0
-  node --experimental-strip-types --disable-warning=ExperimentalWarning --test-isolation=none --import ./scripts/node-test-leak-guard.mjs --test \
+  node --experimental-strip-types --disable-warning=ExperimentalWarning --test-isolation=none --import ./scripts/node-test-leak-guard.mjs --test $node_junit_shared \
     dot_pi/private_agent/extensions/agent-check/index.test.ts \
     dot_pi/private_agent/extensions/axon-playbook/index.test.ts \
     dot_pi/private_agent/extensions/comment-sync/index.test.ts \

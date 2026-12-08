@@ -93,7 +93,8 @@ class SourceTreeTest(unittest.TestCase):
         job = text[text.index("\n  mise-tests:\n"):]  # the last job in the file
         self.assertIn('echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"', job)
         guard_at = job.index('echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"')
-        self.assertLess(guard_at, job.index("python3 -m unittest"), "the guard must be on PATH before the first suite starts")
+        first_suite = min(job.index(s) for s in ("python3 -m unittest", "scripts/unittest-ids.py") if s in job)  # a pool line is either form
+        self.assertLess(guard_at, first_suite, "the guard must be on PATH before the first suite starts")
         self.assertLess(job.index("scripts/ci-install-tool.sh chezmoi"), guard_at, "chezmoi is installed first, so the guard's PATH entry comes before it")
 
     def test_the_offline_chezmoi_linked_into_a_folder_of_its_own_still_finds_the_real_one_and_still_refuses(self):

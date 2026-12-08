@@ -29,6 +29,11 @@ import tempfile  # importing caches nothing; leaks() below checks tempfile.tempd
 import time
 import unittest   # with unittest.main and the loader and runner: what `-m unittest` imports before it runs, paid here once
 
+_here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _here)
+import ci_ids  # noqa: E402  (records test ids when CI_IDS_DIR is set)
+sys.path.remove(_here)   # the one just inserted: sys.path is left as it was
+
 
 def _preimport_stdlib():
     """Pre-import common stdlib modules before forking on multi-suite CI runs, skipped for tiny test runs."""
@@ -126,9 +131,10 @@ def child_argv(spec):
     return [sys.executable + " -m unittest", "discover", "-s", suite, "-v"] + (["-p", pattern] if pattern else [])
 
 
-def run_suite(spec, out_path, resultclass=None):
+def run_suite(spec, out_path, resultclass=None, ids_dir=None):
     """In the child: send stdout and stderr to out_path, run the suite as `python3 -m unittest discover` would, and exit with its status.
-    resultclass, if given, is the TextTestResult subclass the runner uses (the climb check records each test id's outcome with it)."""
+    resultclass, if given, is the TextTestResult subclass the runner uses (the climb check records each test id's outcome with it).
+    ids_dir, if given, is where this suite's discovered and run ids go (scripts/ci_ids.py; scripts/check-test-ids.py reads them)."""
     fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.dup2(fd, 1)
     os.dup2(fd, 2)
@@ -143,9 +149,15 @@ def run_suite(spec, out_path, resultclass=None):
         else:
             sys.path[0:1] = [START_CWD]   # `-m` puts the working directory first, where this script's folder was
             sys.argv = child_argv(spec)
+            records = None
+            if ids_dir and resultclass is None:
+                resultclass, records = ci_ids.make_recorder()
+            os.environ.pop(ci_ids.ENV, None)   # after leaks(): no test code, and no process it starts, may write into the real ids folder
             runner = type("Runner", (unittest.TextTestRunner,), {"resultclass": resultclass}) if resultclass else None   # a class: unittest.main passes it -v
-            prog = unittest.main(module=None, argv=sys.argv, testRunner=runner, exit=False)
+            prog = (ci_ids.Program if records is not None else unittest.TestProgram)(module=None, argv=sys.argv, testRunner=runner, exit=False)
             rc = 0 if prog.result.wasSuccessful() else 1
+            if records is not None:
+                ci_ids.write(ids_dir, spec.partition(":")[0], sys.argv, prog.discovered, records)
     except SystemExit as e:   # unittest's own exit (an argument error): its code, as the new process would exit
         rc = e.code if isinstance(e.code, int) else 1
     except BaseException as e:   # anything else is a failure, as a crash of `python3 -m unittest` would be
@@ -169,6 +181,7 @@ def main():
     running = {}   # pid -> (index, started)
     pidfds = {}   # pid -> a descriptor that becomes readable when the child exits: the wait sleeps on them, and wakes every TICK to look at the CPU use
     done = {}
+    ids_dir = os.environ.get(ci_ids.ENV) or None   # read, not taken: each child removes it after leaks() has compared its environment with START_ENV
     admission = Admission(jobs)
     can_watch = hasattr(os, "pidfd_open")
     while pending or running:
@@ -179,7 +192,7 @@ def main():
             if pid == 0:
                 for fd in pidfds.values():   # the other children's descriptors are not this suite's
                     os.close(fd)
-                run_suite(spec, os.path.join(outdir, str(i)))
+                run_suite(spec, os.path.join(outdir, str(i)), ids_dir=ids_dir)
             running[pid] = (i, time.monotonic())
             if can_watch:
                 pidfds[pid] = os.pidfd_open(pid)

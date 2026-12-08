@@ -136,6 +136,15 @@ class CoverTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("alone after the pool is missing", r.stdout)
 
+    def test_the_ids_recording_form_of_the_command_is_read_like_the_stock_one(self):
+        """The workflow's lines are `python3 scripts/unittest-ids.py discover ...` (unittest's arguments, ids recorded): the pool and the alone step are read the same."""
+        ids = lambda c: c.replace("python3 -m unittest", "python3 scripts/unittest-ids.py")
+        r = self.cover([ids(c) for c in self.POOL], alone=ids(self.ALONE))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.cover([ids(c) for c in self.POOL if "BetaTest" not in c], alone=ids(self.ALONE))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("NOT RUN by any pool command: tests/mise test_m.BetaTest.test_b", r.stdout)
+
     def test_a_missing_alone_step_fails(self):
         r = self.cover(self.POOL, alone="        run: echo nothing\n")
         self.assertEqual(r.returncode, 1, r.stdout)
