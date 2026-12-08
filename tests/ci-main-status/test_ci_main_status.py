@@ -254,6 +254,10 @@ GIT_ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.
 
 
 def git(path, *args):
+    if len(args) == 2 and args[0] == "rev-parse" and re.fullmatch(r"[0-9a-f]{40}\^\{tree\}", args[1]):   # a commit's tree is in its file: no git start (see _read_from_objects)
+        found = _loose_commit(Path(path) / ".git", args[1][:40])
+        if found is not None:
+            return found[0]
     return subprocess.run(["git", "-C", str(path), "-c", "commit.gpgsign=false", *args],
                           capture_output=True, text=True, check=True, env=GIT_ENV).stdout.strip()
 
@@ -438,6 +442,96 @@ def _repo_state(path):
     return repr(parts)
 
 
+_COMMITS = {}   # a commit's hash -> (tree, parents, (committer time, offset), message): an object never changes, so it is read once whichever repository holds it
+_HASH = re.compile(r"[0-9a-f]{40}")
+
+
+def _loose_commit(git_dir, sha):
+    """The parts of a loose commit object that the fake gh asks git about, read from its file; None when the object is not a plain loose commit in this
+    repository (packed, missing, another kind, a header this does not know): git answers then. A commit written by `commit` has exactly these headers."""
+    known = _COMMITS.get(sha)
+    if known is None:
+        try:
+            raw = zlib.decompress((Path(git_dir) / "objects" / sha[:2] / sha[2:]).read_bytes())
+        except (OSError, zlib.error):
+            return None
+        kind, _, rest = raw.partition(b"\0")
+        if not kind.startswith(b"commit "):
+            return None
+        head, _, body = rest.partition(b"\n\n")
+        tree, parents, when = None, [], None
+        for line in head.split(b"\n"):
+            name, _, value = line.partition(b" ")
+            if name == b"tree":
+                tree = value.decode()
+            elif name == b"parent":
+                parents.append(value.decode())
+            elif name == b"committer":
+                stamp, offset = value.rsplit(b" ", 2)[1:]
+                when = (int(stamp), offset.decode())
+            elif name != b"author":
+                return None
+        if tree is None or when is None:
+            return None
+        known = _COMMITS[sha] = (tree, parents, when, body.decode("utf-8"))
+    return known
+
+
+def _reachable(git_dir, ancestor, tip):
+    """True when `ancestor` is `tip` or one of its ancestors; None when a commit on the way is not a loose one (git answers then)."""
+    seen, todo = set(), [tip]
+    while todo:
+        sha = todo.pop()
+        if sha == ancestor:
+            return True
+        if sha in seen:
+            continue
+        seen.add(sha)
+        found = _loose_commit(git_dir, sha)
+        if found is None:
+            return None
+        todo.extend(found[1])
+    return False
+
+
+def _read_from_objects(argv):
+    """(exit code, stdout) for the read-only questions the fake gh puts to git about a commit, answered from the loose objects with no git start; None for any other
+    question. `git -C PATH log -1 --format=%B|%cI SHA`, `rev-list --parents -n 1 SHA`, `rev-parse SHA^{tree}` and `merge-base --is-ancestor A B`.
+    CommitWrittenByHand holds each answer to what git says."""
+    git_dir, ask = Path(argv[2]) / ".git", argv[3:]
+    if len(ask) == 4 and ask[:2] == ["log", "-1"] and ask[2] in ("--format=%B", "--format=%cI") and _HASH.fullmatch(ask[3]):
+        found = _loose_commit(git_dir, ask[3])
+        if found is None:
+            return None
+        if ask[2] == "--format=%B":
+            return 0, found[3] + "\n"
+        stamp, offset = found[2]
+        minutes = (1 if offset[0] == "+" else -1) * (int(offset[1:3]) * 60 + int(offset[3:5]))
+        return 0, datetime.datetime.fromtimestamp(stamp, datetime.timezone(datetime.timedelta(minutes=minutes))).isoformat() + "\n"
+    if len(ask) == 5 and ask[:4] == ["rev-list", "--parents", "-n", "1"] and _HASH.fullmatch(ask[4]):
+        found = _loose_commit(git_dir, ask[4])
+        return None if found is None else (0, " ".join([ask[4], *found[1]]) + "\n")
+    if len(ask) == 2 and ask[0] == "rev-parse" and re.fullmatch(r"[0-9a-f]{40}\^\{tree\}", ask[1]):
+        found = _loose_commit(git_dir, ask[1][:40])
+        return None if found is None else (0, found[0] + "\n")
+    if len(ask) == 4 and ask[:2] == ["merge-base", "--is-ancestor"] and _HASH.fullmatch(ask[2]) and _HASH.fullmatch(ask[3]):
+        reached = _reachable(git_dir, ask[2], ask[3])
+        return None if reached is None else (0 if reached else 1, "")
+    return None
+
+
+def _from_objects_or_git(real_run, argv, args, kw):
+    """What `real_run(argv, ...)` returns for a question `_read_from_objects` can answer, else what git says."""
+    answered = _read_from_objects(argv) if not args and set(kw) <= {"capture_output", "text", "check"} else None
+    if answered is None:
+        return real_run(argv, *args, **kw)
+    code, out = answered
+    done = subprocess.CompletedProcess(argv, code, *(((out if kw.get("text") else out.encode()), "" if kw.get("text") else b"") if kw.get("capture_output") else (None, None)))
+    if kw.get("check"):
+        done.check_returncode()
+    return done
+
+
 def _cached_git_read(real_run, argv, args, kw):
     """The fake gh asks git the same questions of a repository again and again (a commit's message, its parents, its tree), and every test's repository starts as a
     copy of the same one. A read-only `git -C PATH ...` is run once for each question, each state of the repository's refs and each state of the objects it
@@ -451,7 +545,7 @@ def _cached_git_read(real_run, argv, args, kw):
     names_only_hashes = all(re.fullmatch(r"[0-9a-f]{40}(\^\{tree\})?", a) for a in argv[4:] if not a.startswith("-") and not a.isdigit())
     key = (tuple(argv[3:]), None if names_only_hashes else _repo_state(argv[2]), kw.get("capture_output"), kw.get("text"), kw.get("check"))   # a question about hashes alone does not depend on the refs
     if key not in _GIT_ANSWERS:
-        _GIT_ANSWERS[key] = real_run(argv, *args, **kw)
+        _GIT_ANSWERS[key] = _from_objects_or_git(real_run, argv, args, kw)
     return _GIT_ANSWERS[key]
 
 
@@ -3685,6 +3779,25 @@ class CommitWrittenByHand(unittest.TestCase):
         self.assertEqual(git(src, "rev-list", "--first-parent", "-n", "5", "main").split(), made[::-1])
         self.assertEqual(git(src, "log", "-1", "--format=%B").strip(), f"work 4\n\nHandles: {'b' * 40}")
         subprocess.run(["git", "-C", str(src), "fsck", "--strict"], check=True, capture_output=True)
+        self.answers_read_from_the_objects_are_git_s()   # and what the fake gh asks of such commits, read from their files, is what git prints
+
+    def answers_read_from_the_objects_are_git_s(self):
+        """`_read_from_objects` answers the fake gh's questions with no git start; each answer must be what git prints, for hand-written commits (each kind of message and a zone either side of UTC), and git's own commits (the template's merge)."""
+        src = self.copy_of_the_template()
+        made = [commit(src, msg) for msg in self.MESSAGES] + [commit(src, "zone", when) for when in ("2026-11-05T13:45:10+05:30", "2026-11-05T13:45:10-07:00")]
+        asked = 0
+        for sha in [*made, *template_repo()[1].values()]:
+            for question in (["log", "-1", "--format=%B", sha], ["log", "-1", "--format=%cI", sha], ["rev-list", "--parents", "-n", "1", sha], ["rev-parse", sha + "^{tree}"]):
+                real = subprocess.run(["git", "-C", str(src), *question], capture_output=True, text=True)
+                self.assertEqual(_read_from_objects(["git", "-C", str(src), *question]), (real.returncode, real.stdout), question)
+                asked += 1
+        for ancestor, tip in ((made[0], made[-1]), (made[-1], made[0]), (made[3], made[3]), (template_repo()[1]["c1"], made[-1]), (template_repo()[1]["s1"], template_repo()[1]["m"]),
+                              (template_repo()[1]["s1"], template_repo()[1]["c2"]), (made[0], template_repo()[1]["c3"])):
+            real = subprocess.run(["git", "-C", str(src), "merge-base", "--is-ancestor", ancestor, tip], capture_output=True, text=True)
+            self.assertEqual(_read_from_objects(["git", "-C", str(src), "merge-base", "--is-ancestor", ancestor, tip]), (real.returncode, real.stdout), (ancestor, tip))
+            asked += 1
+        self.assertGreater(asked, 50)
+        self.assertIsNone(_read_from_objects(["git", "-C", str(src), "log", "-1", "--format=%B", "0" * 40]))   # an object it cannot read is git's to answer
 
     def test_a_commit_on_a_side_branch_moves_only_that_branch(self):
         src = self.copy_of_the_template()
