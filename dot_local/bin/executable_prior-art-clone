@@ -208,6 +208,8 @@ def run_capped(argv, watch, cap_bytes, **popen_args):
                 return code, watch.bytes() > cap_bytes  # it may have written the lot between two reads
             except subprocess.TimeoutExpired:
                 if watch.bytes() > cap_bytes:
+                    kill_group(proc)  # stopped here, not in the finally: a signal landing as the stop begins then raises inside the try, and the finally still stops the group
+                    proc = None
                     return None, True
     finally:
         if proc is not None:
