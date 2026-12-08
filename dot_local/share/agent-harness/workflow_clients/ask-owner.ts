@@ -125,7 +125,7 @@ export function readRelay(): { relayThreadId: string; environmentId: string; coo
   }
 }
 
-/** The message the relay thread receives. Self-contained, so a compacted relay thread cannot lose the instruction; the notice body follows the first BODY line byte for byte. */
+/** The message the relay thread receives. It carries the instruction, but the relay thread only accepts it when it was created with the standing first prompt (docs/container-mode.md); the notice body follows the first BODY line byte for byte. */
 function relayMessage(environmentId: string, threadId: string, nonce: string, body: string): string {
   return [
     `RELAY-TO-COORDINATOR env=${environmentId} thread=${threadId}`,
@@ -161,14 +161,18 @@ function firstLineOf(text: string, max: number): string {
   return String(text).trim().split("\n")[0].slice(0, max);
 }
 
-/** The agent's structured reply from `t3 thread send --wait --json`: the `output` field, an object or a JSON string of one. Null when it is neither. */
-function relayReply(stdout: string): { status?: unknown; error?: unknown; nonce?: unknown } | null {
+/**
+ * The agent's structured reply from `t3 thread send --wait --json`: the `output` field, an object or a JSON string of one. Null when it is neither.
+ * "no-output" when stdout is a plain JSON object whose `output` is missing or null (the relay never called t3_submit_output).
+ */
+function relayReply(stdout: string): { status?: unknown; error?: unknown; nonce?: unknown } | "no-output" | null {
   let parsed: any;
   try {
     parsed = JSON.parse(stdout.trim());
   } catch {
     return null;
   }
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && (parsed.output === undefined || parsed.output === null)) return "no-output";
   let out = parsed?.output;
   if (typeof out === "string") {
     try {
@@ -194,6 +198,7 @@ async function sendViaRelay(run: OwnerRunner, relay: { relayThreadId: string; en
   }
   if (String(res.stdout).trim() === "") return fail("relay reply empty");
   const reply = relayReply(String(res.stdout));
+  if (reply === "no-output") return fail("relay reply: no output (relay thread missing the standing instruction?)");
   if (!reply) return fail("relay reply not JSON");
   if (reply.nonce !== nonce) return fail("relay nonce mismatch");
   if (reply.status !== "relayed") return fail(`relay reply: ${firstLineOf(String(reply.error ?? ""), RELAY_DETAIL_MAX) || `status ${String(reply.status).slice(0, 20)}`}`);
