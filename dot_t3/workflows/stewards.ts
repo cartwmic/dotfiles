@@ -140,8 +140,10 @@ function approvalSkipDetail(reason: ApprovalReason): string {
 }
 
 // The one writer of workflows.jsonl. `extra` adds fields to the row and may name a different `action` (the watchdog logs its scans as "watchdog-scan").
-function appendWorkflowLog(name: string, outcome: string, detail = "", extra: Record<string, unknown> = {}): void {
-  appendWorkflowRow({ workflow: name, action: "scheduled-run", outcome, detail: detail.slice(0, 240), ...extra });
+// `detailMax` cuts the detail; the watchdog's scan rows pass SCAN_DETAIL_MAX so the full thread and subagent ids in their lines are not cut.
+const SCAN_DETAIL_MAX = 4000;
+function appendWorkflowLog(name: string, outcome: string, detail = "", extra: Record<string, unknown> = {}, detailMax = 240): void {
+  appendWorkflowRow({ workflow: name, action: "scheduled-run", outcome, detail: detail.slice(0, detailMax), ...extra });
 }
 
 // A schedule's period, for the watchdog's missed-wake rule (scanMissedWakes). `dailyMs` is one day for a `daily(...)` trigger; `everyMs` is set for an `every(...)` one.
@@ -1447,13 +1449,17 @@ WHERE ${OPEN_RUN_SQL}
                   WHERE s.thread_id = t.thread_id AND s.status = 'running'
                     AND (cr.run_id IS NOT NULL OR (s.child_thread_id IS NULL AND s.updated_at >= ${quietSince(mins)})))
 ORDER BY t.updated_at;`;
-const ORPHAN_SUBAGENTS_SQL = (mins: number) => `SELECT s.subagent_id, s.origin, s.thread_id AS parent_thread_id, s.child_thread_id, ${ageMin("s.updated_at")} AS age_min
+// An orphan's age and quiet cutoff run from the later of the subagent row's update and its child thread's update: the subagent row does not move while the child works.
+// With no child thread row, the subagent row's own time stands.
+const ORPHAN_LAST_TOUCH = "MAX(s.updated_at, COALESCE(ct.updated_at, s.updated_at))";
+const ORPHAN_SUBAGENTS_SQL = (mins: number) => `SELECT s.subagent_id, s.origin, s.thread_id AS parent_thread_id, s.child_thread_id, ${ageMin(ORPHAN_LAST_TOUCH)} AS age_min
 FROM orchestration_v2_projection_subagents s
+LEFT JOIN orchestration_v2_projection_threads ct ON ct.thread_id = s.child_thread_id
 WHERE s.status = 'running'
   AND s.thread_id NOT LIKE 'workflow:%'
-  AND s.updated_at < ${quietSince(mins)}
+  AND ${ORPHAN_LAST_TOUCH} < ${quietSince(mins)}
   AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = s.thread_id AND ${OPEN_RUN_SQL})
-ORDER BY s.updated_at;`;
+ORDER BY ${ORPHAN_LAST_TOUCH};`;
 const ACTIVE_THREADS_SQL = `SELECT COUNT(*) AS active, COALESCE(MAX(${ageMin("t.updated_at")}), 0) AS oldest_min
 FROM orchestration_v2_projection_runs r
 JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
@@ -1489,9 +1495,8 @@ async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, 
     const stalled = await sqliteRows(bin, dbPath, STALLED_THREADS_SQL(mins));
     const orphans = await sqliteRows(bin, dbPath, ORPHAN_SUBAGENTS_SQL(mins));
     const active = (await sqliteRows(bin, dbPath, ACTIVE_THREADS_SQL))[0] ?? {};
-    const short = (v: unknown) => String(v ?? "").slice(0, 12);
-    const stalledNow = new Map<string, string>(stalled.map((r) => [`${r.thread_id}|${r.run_id}`, `stalled thread ${short(r.thread_id)} "${String(r.title ?? "")}": run ${r.run_status} with no update for ${r.age_min} min, no ask and no live child`]));
-    const orphansNow = new Map<string, string>(orphans.map((r) => [String(r.subagent_id), `orphaned subagent ${short(r.subagent_id)} (${r.origin}) still running ${r.age_min} min after its last update; parent thread ${short(r.parent_thread_id)} has no open run`]));
+    const stalledNow = new Map<string, string>(stalled.map((r) => [`${r.thread_id}|${r.run_id}`, `stalled thread ${String(r.thread_id)} "${String(r.title ?? "")}": run ${r.run_status} with no update for ${r.age_min} min, no ask and no live child`]));
+    const orphansNow = new Map<string, string>(orphans.map((r) => [String(r.subagent_id), `orphaned subagent ${String(r.subagent_id)} (${r.origin}) still running ${r.age_min} min after its last update; parent thread ${String(r.parent_thread_id)} has no open run`]));
     const stalledFresh = raiseFaults(alerted.threads, stalledNow); // `unavailable` is not in `stalledNow`, so a good read re-arms it
     const orphanFresh = raiseFaults(alerted.orphans, orphansNow);
     found.stalledThreads += stalledFresh.length;
@@ -2264,7 +2269,7 @@ workflow(
         if (payload?.proof) {
           const proofFound = yield* Effect.promise(() => scanThreadsProof(payload.proof!));
           const proofCount = candidateCountOf(proofFound);
-          appendWorkflowLog("watchdog-hourly", "proof", proofFound.details.join("; "), { action: "watchdog-scan-proof", threads: proofFound.threadsInfo, stalledThreads: proofFound.stalledThreads, orphanSubagents: proofFound.orphanSubagents, quiet: proofFound.quietInfo, quietThreads: proofFound.quietThreads, quietToJudge: proofFound.quietToJudge, candidateCount: proofCount });
+          appendWorkflowLog("watchdog-hourly", "proof", proofFound.details.join("; "), { action: "watchdog-scan-proof", threads: proofFound.threadsInfo, stalledThreads: proofFound.stalledThreads, orphanSubagents: proofFound.orphanSubagents, quiet: proofFound.quietInfo, quietThreads: proofFound.quietThreads, quietToJudge: proofFound.quietToJudge, candidateCount: proofCount  }, SCAN_DETAIL_MAX);
           return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), stalledThreads: proofFound.stalledThreads, orphanSubagents: proofFound.orphanSubagents, stewardFaults: 0, quietItems: proofFound.quietItems, proof: true };
         }
         const found = yield* Effect.promise(() => scanCandidates(Date.now()));
@@ -2294,7 +2299,7 @@ workflow(
           quietThreads: found.quietThreads,
           quietToJudge: found.quietToJudge,
           candidateCount,
-        });
+        }, SCAN_DETAIL_MAX);
         return {
           enabled: true,
           errorsLastHour: found.agentCheckErrors,
