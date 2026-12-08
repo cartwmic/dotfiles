@@ -482,7 +482,7 @@ class T(unittest.TestCase):
             self.assertIn(f"t-claude A coordinator thread: read from T3 export, not the record ({why})", (Path(info["out"]) / "NOT-READ.txt").read_text())
             self.assertIn("--intent", (Path(info["out"]) / "ADAPT-ARGS.txt").read_text())
             self.assertTrue(Path(rows["t-claude"]["adapted"]).exists())
-        slow = support.fake_executable(Path(support.SCRATCH) / "cut-slow", "sleep 5\n")
+        slow = support.fake_executable(Path(support.SCRATCH) / "cut-slow", "exec tail -f /dev/null\n")
         info = w.inputs(0, env={"STANDING_CUT_BIN": str(slow), "STANDING_CUT_SECONDS": "0.3"})
         self.assertIn("timeout", (Path(info["out"]) / "NOT-READ.txt").read_text())
         w.chat(0)
