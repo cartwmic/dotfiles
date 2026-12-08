@@ -296,7 +296,7 @@ class Relay(unittest.TestCase):
         r = box.run("execute-template", stdin=TEMPLATE.read_text(), steward="agent-host")
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_a_config_that_sets_only_the_thread_id_still_renders_with_no_relay(self):   # a config that leaves keys out still renders; `dig` keeps it working
+    def test_a_config_that_sets_only_the_thread_id_still_renders_and_the_relay_file_follows_the_repo_data(self):   # a config that leaves keys out still renders; `dig` keeps it working
         box = Box(self)
         box.config.write_text(json.dumps({"data": {"profile": "personal", "container": {"enabled": True}, **PERSONAL, "agentHostCoordinator": {"threadId": DUMMY}}}))
         self.assertEqual(box.apply_script().returncode, 0)
