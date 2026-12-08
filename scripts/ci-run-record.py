@@ -32,6 +32,8 @@ def jobs_record(api):
     for j in api.get("jobs", []):
         out[j["name"]] = {"conclusion": j.get("conclusion"), "queued": secs(j.get("created_at"), j.get("started_at")),
                           "secs": secs(j.get("started_at"), j.get("completed_at")),
+                          # a job cancelled with no step and no runner never ran: an infra stall, not a suite result (plan owner decision 1)
+                          "no_runner": j.get("conclusion") == "cancelled" and not j.get("steps") and not j.get("runner_name"),
                           "steps": {s["name"]: secs(s.get("started_at"), s.get("completed_at")) for s in j.get("steps", [])}}
     return out
 
@@ -90,14 +92,28 @@ def gh(*args):
     return subprocess.run(["gh", *args], capture_output=True, text=True, check=True).stdout
 
 
+def run_log(run_id, repo, api_jobs):
+    """The run's log text, one job at a time: `gh run view --log` refuses the whole run when one job (a cancelled one that never got a runner)
+    has no log. A job whose log cannot be read is left out, never made up."""
+    parts = []
+    for j in api_jobs.get("jobs", []):
+        if not j.get("steps"):
+            continue
+        try:
+            parts.append(gh("api", "--allow-escape-sequences", f"repos/{repo}/actions/jobs/{j['id']}/logs"))
+        except subprocess.CalledProcessError:
+            continue
+    return "\n".join(parts)
+
+
 def main(argv):
     if not argv or not argv[0].isdigit():
         print(__doc__.split("\n")[0] + "\n" + "usage: ci-run-record.py RUN_ID [--repo OWNER/NAME] [--append]", file=sys.stderr)
         return 2
     run_id = argv[0]
     repo = argv[argv.index("--repo") + 1] if "--repo" in argv else "cartwmic/dotfiles"
-    rec = build(run_id, json.loads(gh("api", f"repos/{repo}/actions/runs/{run_id}")),
-                json.loads(gh("api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")), gh("run", "view", run_id, "--repo", repo, "--log"))
+    api_jobs = json.loads(gh("api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"))
+    rec = build(run_id, json.loads(gh("api", f"repos/{repo}/actions/runs/{run_id}")), api_jobs, run_log(run_id, repo, api_jobs))
     line = json.dumps(rec, sort_keys=True)
     print(line)
     if "--append" in argv:
