@@ -66,10 +66,8 @@ def template_repo():
 class Fixture(F.Fixture):
     """The shared fixture with a copy of the template repo (hard-linked objects), and `run` and `helper` answered in this process after the first real start."""
 
-    def __init__(self):
-        super().__init__()
-        shutil.rmtree(self.repo)
-        gitcopy.copytree(template_repo(), self.repo)
+    def make_repo(self):
+        gitcopy.copytree(template_repo(), self.repo, dirs_exist_ok=True)
 
     def call(self, args, cwd, env):
         """The helper with `args`: the first call a started process, the later ones in this process with the handlers it installs undone after."""
