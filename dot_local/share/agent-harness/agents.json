@@ -117,6 +117,20 @@
       ]
     },
     {
+      "name": "steward-obligations",
+      "host": "omarchy",
+      "brain": "thread:steward-obligations",
+      "seat": "lead",
+      "owner_repo": "cartwmic/dotfiles",
+      "triggers": [
+        {
+          "trigger": "workflow:steward-obligations",
+          "schedule": "daily 04:00",
+          "approval_row": "steward-obligations"
+        }
+      ]
+    },
+    {
       "name": "lead-board",
       "host": "agent-host",
       "brain": "thread:lead-board",

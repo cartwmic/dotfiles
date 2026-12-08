@@ -212,9 +212,9 @@ def shape(reg, ctx):
                 p.append(f"agents[{n}].brain: must start thread: or pod: (got {brain!r})")
             elif not _str(brain.split(":", 1)[1] if ":" in brain else ""):
                 p.append(f"agents[{n}].brain: {brain!r} has nothing after {kind}:")
-        if host == "agent-host":
+        if host in ("agent-host", "omarchy"):
             if brain and not brain.startswith("thread:"):
-                p.append(f"agents[{n}].host: agent-host needs a thread: brain")
+                p.append(f"agents[{n}].host: {host} needs a thread: brain")
         elif host.startswith("own-pod:"):
             ns = host[len("own-pod:"):]
             if not ns.strip():
@@ -222,7 +222,7 @@ def shape(reg, ctx):
             elif brain != "pod:" + ns:
                 p.append(f"agents[{n}].host: {host} needs brain pod:{ns}")
         elif host:
-            p.append(f"agents[{n}].host: must be agent-host or own-pod:<namespace> (got {host!r})")
+            p.append(f"agents[{n}].host: must be agent-host, omarchy or own-pod:<namespace> (got {host!r})")
         seat = a.get("seat")
         if seat == "none":
             if not _str(a.get("note")):

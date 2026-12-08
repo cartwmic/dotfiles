@@ -49,7 +49,9 @@ EXPECTED_STEWARDS = {
     "steward-board-gaps": {"kind": "daily", "t": "07:20"},
 }
 LINK_RENEW = {"link-renew-daily": {"kind": "daily", "t": "05:15"}}
-EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *LINK_RENEW, "watchdog-hourly")
+# stewards pinned to omarchy (the T3 database and the session records are there), not to agent-host: they have their own scenario under STEWARD_HOSTNAME=omarchy
+OMARCHY_STEWARDS = {"steward-obligations": {"kind": "daily", "t": "04:00"}}
+EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly")
 EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "session-cost")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
 EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that are system timers on another host (kind systemd-timer)
 EXPECTED_SYSTEMD_TIMERS = (*EXPECTED_USER_TIMERS, *EXPECTED_SYSTEM_TIMERS)
@@ -243,6 +245,31 @@ const checkInput = (script) => JSON.parse(fs.readFileSync(checkIn(script), 'utf8
 setCheck('burn-check.ts', { wake: true, text: 'BURN-TEXT-SENTINEL', result: { key: 'burn-gap:2026-12-09T00:00:00.000Z' } });
 process.env.STEWARD_CHECKS_DIR = checksDir;
 process.env.STEWARD_NODE_BIN = process.execPath;
+// A skill's script, as a steward's `skill-script` precheck and its ack step run it: STEWARD_SKILLS_DIR holds a stand-in standing.py (run by the real python3 -I, as in production) that logs its
+// arguments and, for `inputs`, prints what the mode file says (`exit:N` makes it fail). `ack` exits as the ack-mode file says: `ok`, or `fail`.
+const skillsDir = path.join(tmpRoot, 'skills');
+const standingScripts = path.join(skillsDir, 'auditing-obligations', 'scripts');
+fs.mkdirSync(standingScripts, { recursive: true });
+const standingLog = path.join(tmpRoot, 'standing-calls.log');
+const standingMode = path.join(tmpRoot, 'standing.mode');
+const standingAck = path.join(tmpRoot, 'standing-ack.mode');
+fs.writeFileSync(path.join(standingScripts, 'standing.py'), `import sys
+open(${JSON.stringify(standingLog)}, 'a').write(' '.join(sys.argv[1:]) + '\\n')
+if sys.argv[1] == 'ack':
+    sys.exit(0 if open(${JSON.stringify(standingAck)}).read() == 'ok' else 7)
+mode = open(${JSON.stringify(standingMode)}).read()
+if mode.startswith('exit:'):
+    sys.stderr.write('stand-in standing.py failed\\n')
+    sys.exit(int(mode[5:]))
+print('a line that is not the last')
+print(mode)
+`);
+const setStanding = (out) => fs.writeFileSync(standingMode, typeof out === 'string' ? out : JSON.stringify(out));
+const setStandingAck = (m) => fs.writeFileSync(standingAck, m);
+const standingCalls = () => (fs.existsSync(standingLog) ? fs.readFileSync(standingLog, 'utf8').trim().split('\n').filter(Boolean) : []);
+setStanding({ wake: false, text: 'nothing new' });
+setStandingAck('ok');
+process.env.STEWARD_SKILLS_DIR = skillsDir;
 const mistakesMode = path.join(tmpRoot, 'mistakes.mode');
 fs.writeFileSync(mistakesMode, 'url');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('mistakes-report', `m=$(cat '${mistakesMode}')\ncase "$m" in url) echo "building"; echo "https://shartifacts.example/a/mistakes-1";; nourl) echo "done";; fail) echo "report broke" >&2; exit 1;; esac`);
@@ -1857,9 +1884,15 @@ same((await runAsync(WD, {})).result.outcome, 'healthy', 'a disabled schedule is
 fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 reset();
 process.env.STEWARD_HOSTNAME = 'omarchy';
+// ...the pod's stewards are not expected on omarchy; the one steward pinned to omarchy is, and a missed wake of it alerts there and nowhere else
+writeJsonl(wfLog, [{ utc: iso(1000), workflow: WD, action: 'scheduled-run', outcome: 'precheck-quiet' }, { utc: iso(1000), workflow: 'steward-obligations', action: 'scheduled-run', outcome: 'precheck-quiet' }]);
+seenLongAgo([...everyWake.filter((n) => n !== WD), 'steward-obligations'], 40 * HOUR);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the pod stewards are not expected to wake on omarchy');
+reset();
 writeJsonl(wfLog, [{ utc: iso(1000), workflow: WD, action: 'scheduled-run', outcome: 'precheck-quiet' }]);
-seenLongAgo(everyWake.filter((n) => n !== WD), 40 * HOUR);
-same((await runAsync(WD, {})).result.outcome, 'healthy', 'the stewards are not expected to wake on omarchy');
+seenLongAgo(['steward-obligations'], 27 * HOUR);
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'steward-obligations silent for 27 hours on omarchy');
+if (!scans().pop().detail.includes('missed wake: steward-obligations')) fail('the omarchy steward miss must be named');
 process.env.STEWARD_HOSTNAME = 'agent-host';
 // a damaged state file is the same as none: no crash, the worst case is one repeated alert
 reset();

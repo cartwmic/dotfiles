@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 import suite_receipt_fixture as SRF  # noqa: E402
 import node_worker  # noqa: E402
-from harness_lib import AGENT_CHECK_DIR, CHANGE_COMMON, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_SYSTEMD_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LIFECYCLE, PLANE_CLIENT, REMOVED_STEWARDS, SKILLS_DIR, WF_DIR, run_harness, workflow_source  # noqa: E402
+from harness_lib import AGENT_CHECK_DIR, CHANGE_COMMON, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_SYSTEMD_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LIFECYCLE, OMARCHY_STEWARDS, PLANE_CLIENT, REMOVED_STEWARDS, SKILLS_DIR, WF_DIR, run_harness, workflow_source  # noqa: E402
 
 
 CONTRACT = r"""
@@ -1800,7 +1800,7 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_workflows_satisfy_t3_runtime_contract_and_js_schedule_parser(self):
         for name in EXPECTED_FILES:
             self.assertTrue((WF_DIR / name).is_file(), f"missing workflow file: {name}")
-        data = run_harness("contract", CONTRACT, extra=(json.dumps((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS)), json.dumps(REMOVED_STEWARDS), json.dumps(EXPECTED_USER_TIMERS), json.dumps(EXPECTED_T3_TASKS), json.dumps(list(EXPECTED_T3_REMINDERS))))
+        data = run_harness("contract", CONTRACT, extra=(json.dumps((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS)), json.dumps(REMOVED_STEWARDS), json.dumps(EXPECTED_USER_TIMERS), json.dumps(EXPECTED_T3_TASKS), json.dumps([*EXPECTED_T3_REMINDERS, *OMARCHY_STEWARDS])))
         for name in (*EXPECTED_SCHEDULED, "merge-gate", "change", "vouch", "decision"):
             self.assertIn(name, data["workflows"])
         for name in REMOVED_STEWARDS:
