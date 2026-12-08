@@ -50,7 +50,9 @@ run "no group kill" "os.killpg(proc.pid, signal.SIGKILL)" "proc.kill()"
 run "no group kill before the final read" "                kill_group(proc)  # anything CMD left running in the background stops before the size is read, so it cannot write during the read or after
                 proc = None
 " ""
-run "no signal mask in the group kill" "    before = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)" "    before = signal.pthread_sigmask(signal.SIG_BLOCK, set())"
+run "no signal mask in the group kill" "
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)" "
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, set())"
 run "no signal hold across the start of the command" "        before = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)" "        before = signal.pthread_sigmask(signal.SIG_BLOCK, set())"
 run "no plain read when nice or ionice fails" "if kib is None and self.prefix:" "if False:"
 run "no overflow check" "except (ValueError, OverflowError):" "except ValueError:"

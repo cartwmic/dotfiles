@@ -767,7 +767,7 @@ class RedControls(Harness):
         self.assertNotIn((self.stub / "du_sees").read_text().split()[0], ("gone", "Z"))
 
     def test_without_the_signal_mask_in_the_group_kill_a_signal_skips_the_wait(self):
-        self.mutant("    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})", "    before = signal.pthread_sigmask(signal.SIG_BLOCK, set())")
+        self.mutant("\n    before = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)", "\n    before = signal.pthread_sigmask(signal.SIG_BLOCK, set())")
         events = self.signal_during_kill_group()
         self.assertNotEqual(events[len(events) - events[::-1].index("killpg"):][:1], ["wait:sh"])
 
