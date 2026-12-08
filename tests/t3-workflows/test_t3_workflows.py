@@ -182,6 +182,8 @@ if (mergeGateMod.checksAreClean([{ state: 'SUCCESS' }, { context: 'merge-gate/pa
 if (mergeGateMod.checksAreClean([{ name: 'fast', status: 'COMPLETED', conclusion: 'SUCCESS' }, { name: 'ci-time-budget', status: 'COMPLETED', conclusion: 'FAILURE' }]).ok !== true) fail('checksAreClean blocked on advisory ci-time-budget FAILURE!');
 if (mergeGateMod.checksAreClean([{ name: 'ci-time-budget', status: 'COMPLETED', conclusion: 'SUCCESS' }]).ok !== false) fail('checksAreClean failed open when only advisory ci-time-budget was present!');
 if (mergeGateMod.checksPending([{ context: 'merge-gate/passed', state: 'PENDING' }]) !== false || mergeGateMod.checksPending([{ name: 'ci-time-budget', status: 'IN_PROGRESS' }]) !== false || mergeGateMod.checksPending([{ context: 'ci', state: 'PENDING' }]) !== true) fail('checksPending must ignore only gate and advisory checks');
+if (mergeGateMod.checksAreClean([{ name: 'fast', status: 'COMPLETED', conclusion: 'SUCCESS' }, { name: 'reached-lines', status: 'COMPLETED', conclusion: 'FAILURE' }]).ok !== true) fail('checksAreClean blocked on advisory reached-lines FAILURE!');
+if (mergeGateMod.checksPending([{ name: 'reached-lines', status: 'IN_PROGRESS' }]) !== false) fail('checksPending waited on advisory reached-lines!');
 
 console.log(JSON.stringify({ ok: true, workflows: registered.map((w) => w.name), triggers: Object.fromEntries(registered.map((w) => [w.name, w.opts.triggers])) }));
 });

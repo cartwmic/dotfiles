@@ -403,6 +403,10 @@ class CoordinatorAbsent(Gate):
         self.assertEqual(self.merge(green() + [{"name": "ci-time-budget", "status": "COMPLETED", "conclusion": "FAILURE"}]).returncode, 0)
         self.assertEqual(self.merge(green() + [{"name": "ci-time-budget", "status": "IN_PROGRESS", "conclusion": ""}]).returncode, 0)
         self.assertEqual(self.merge([{"name": "ci-time-budget", "status": "COMPLETED", "conclusion": "SUCCESS"}]).returncode, 1)
+        # reached-lines (the PR-only note job beside `fast`) is advisory too.
+        self.assertEqual(self.merge(green() + [{"name": "reached-lines", "status": "COMPLETED", "conclusion": "FAILURE"}]).returncode, 0)
+        self.assertEqual(self.merge(green() + [{"name": "reached-lines", "status": "IN_PROGRESS", "conclusion": ""}]).returncode, 0)
+        self.assertEqual(self.merge([{"name": "reached-lines", "status": "COMPLETED", "conclusion": "SUCCESS"}]).returncode, 1)
 
     def test_a_check_before_a_review_round_and_a_body_check_do_not_read_the_head_runs(self):
         self.set_pr(pr(body="Plane: AGENT-12\n"), [])

@@ -361,6 +361,14 @@ resetGh();
 setGh({ pr: { statusCheckRollup: [] } });
 setTimeout(() => setGh({ pr: { statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'FAILURE', name: 'ci' }] } }), 100);
 same((await gate()).outcome, 'blocked: 1 failing/pending check(s)', 'a check that appeared in the settle window and failed');
+// an advisory check (reached-lines has no `needs:`, so it can register before `fast`) does not end the settle window: the gate keeps waiting for the required checks, then merges
+// (successive reads come from a queue, so there is no clock wait; the 5 s window is never reached)
+process.env.MERGE_GATE_SETTLE_MS = '5000';
+resetGh();
+const advisoryOnly = [{ status: 'IN_PROGRESS', name: 'reached-lines' }];
+setGh({ rollupQueue: [advisoryOnly, advisoryOnly, [...advisoryOnly, { status: 'COMPLETED', conclusion: 'SUCCESS', name: 'fast' }]] });
+same((await gate()).outcome, 'merged', 'an advisory check alone does not end the settle window early');
+same(mergeList(), ['merge'], 'the PR merged once, after fast reported');
 process.env.MERGE_GATE_SETTLE_MS = '0';
 // the gate's own status never counts as pending, so a first run, where branch protection waits on merge-gate/passed, is not stuck
 resetGh();

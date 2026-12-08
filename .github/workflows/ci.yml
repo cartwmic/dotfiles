@@ -12,7 +12,7 @@ name: CI
 # The macOS job has no path filter: a path list goes stale.
 # `~/.local/bin/ci-main-status` (source: dot_local/bin/executable_ci-main-status) reads the main runs.
 
-# FAST ON EVERY PULL REQUEST, FULL SUITE ON EVERY PUSH TO MAIN AND BY HAND. A pull request runs job `fast` and job `guard` (the browse-only, profiles and T3 hook suites, about eight minutes, in parallel). `fast` (about two minutes: the test-edit and refusal-baseline checks, the CI-coverage check, and the
+# FAST ON EVERY PULL REQUEST, FULL SUITE ON EVERY PUSH TO MAIN AND BY HAND. A pull request runs job `fast`, job `guard` (the browse-only, profiles and T3 hook suites, about eight minutes) and job `reached-lines` (a note that never blocks a merge; see its comment), in parallel. `fast` (about two minutes: the test-edit and refusal-baseline checks, the CI-coverage check, and the
 # agent-check, T3 workflow, vouch, seat-rule, profile and PR-check-shim suites). The whole suite runs on every push to main, and it stays off pull requests: it is slow, so it
 # stays off them until the median full-suite wall time is under 2 minutes, and each pull request carries its own curated checks (its Proven claims) as well. Every run of `tests` writes
 # `full-suite wall time: <seconds> s` to its log and run summary (steps "Start the full-suite timer" to "Log the full-suite wall time"), so that median can be read. To run the whole suite by hand:
@@ -20,7 +20,7 @@ name: CI
 # Every other job below is skipped on a pull request (`github.event_name != 'pull_request'`). On a push to main the suite runs in full and job `plan` may skip it by reuse; the PR-only steps
 # (test edits, refusal baseline, untested hunks, tested-tree record) are skipped. On a manual run every `github.event_name == 'pull_request'` or `'push'` condition inside the jobs is dead too, and `plan` is skipped.
 # The way back from the full suite on every push to main: delete the `push:` trigger below (the file is then manual plus pull request again). The way back from the fast job: delete the `pull_request:` trigger below
-# (job `fast` then never runs). The way back to the full suite on every pull request: delete the `github.event_name != 'pull_request'` conditions and the `fast` job.
+# (job `fast` then never runs). The way back from job `reached-lines`: delete the job (the `Reached lines` note then runs nowhere). The way back to the full suite on every pull request: delete the `github.event_name != 'pull_request'` conditions and the `fast` job.
 on:
   workflow_dispatch:
   push:
@@ -92,25 +92,6 @@ jobs:
         run: python3 scripts/check-refusal-log.py --base "$BASE_SHA"
       - name: "CI coverage: fail on a test file that neither CI runs nor scripts/ci-not-run.txt names (scripts/check-ci-coverage.py)"
         run: python3 scripts/check-ci-coverage.py
-      # A fix that adds a branch its tests never reach passes every test with the branch deleted (dotfiles#1405 round 2). The full "untested hunks" step in `tests` below
-      # is skipped on every pull request, so this is the part of it a pull request gets: one run of the tests that name each changed script, on a copy that records which
-      # lines ran, and a note (a warning on the changed line, and the run's summary) for each added statement none of them ran. It does not fail the job: on 16 past
-      # pull requests a failing version stopped about half of those it could judge. A builder or a reviewer of a fix round runs it with --strict, which fails. The way back: delete these two steps.
-      - name: "Reached lines: note each added statement no test of its script runs (scripts/check-untested-hunks.py --reached)"
-        timeout-minutes: 10
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          XDG_STATE_HOME: ${{ runner.temp }}/state
-          UNTESTED_HUNKS_BUDGET: "540" # the check stops itself with a verdict before the step's 10 minutes
-        run: python3 -u scripts/check-untested-hunks.py --reached "$BASE_SHA" "$HEAD_SHA"
-      - name: "Reached lines: save the record (log.jsonl) as a workflow artifact"
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: check-reached-lines-log
-          path: ${{ runner.temp }}/state/check-untested-hunks/log.jsonl
-          if-no-files-found: warn
       # Every command runs even if an earlier one fails, and the step fails at the end naming each failed file, so one red does not hide another.
       # FAST_JOBS files run at a time; each file's output prints as one group when it finishes. FAST_JOBS: "1" is the way back to one at a time.
       - name: "Fast suites: agent-check, T3 workflows, vouch, seat rules, profile coverage, PR-check shim and Plane gate, Plane item, Bash rules"
@@ -165,6 +146,59 @@ jobs:
             echo "elapsed_s=$elapsed" >> "$GITHUB_OUTPUT"
             echo "fast build-and-test elapsed: ${elapsed}s"
           fi
+
+  # A fix that adds a branch its tests never reach passes every test with the branch deleted (dotfiles#1405 round 2). The full "untested hunks" step in `tests` below
+  # is skipped on every pull request, so this is the part of it a pull request gets: one run of the tests that name each changed script, on a copy that records which
+  # lines ran, and a note (a warning on the changed line, and the run's summary) for each added statement none of them ran. It does not fail the job: on 16 past
+  # pull requests a failing version stopped about half of those it could judge. A builder or a reviewer of a fix round runs it with --strict, which fails.
+  # It has its own job, beside `fast`, because one run took 129 s and made `fast` 204 s, over the 120 s budget `ci-time-budget` checks (dotfiles#1561). It is not a required check
+  # (required checks remain `fast` and `merge-gate/passed`): `continue-on-error` keeps the run green, and the name is in ADVISORY_CHECKS in dot_t3/workflows/merge-gate.ts and
+  # dot_local/share/agent-harness/hooks/pr_plane_key.py, so a failed or slow `reached-lines` check never blocks a merge. The way back: delete this job.
+  reached-lines:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the step below reads every commit of the PR
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24" # the T3 workflow tests run the TypeScript workflows (node 22.6+ strips the types)
+      - name: Install chezmoi (the profile tests render with it)
+        run: |
+          set -euo pipefail
+          scripts/ci-install-tool.sh chezmoi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/chezmoi" --version
+      # As in `tests` (scripts/ci-linux.sh): chezmoi refuses every connection, so a test that renders the real source tree never waits on GitHub (dotfiles#827).
+      - name: Make chezmoi refuse every connection
+        run: |
+          set -euo pipefail
+          echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
+          echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
+      - name: apt packages for the profile tests (zsh)
+        run: sudo apt-get install -y -qq zsh >/dev/null
+      - name: "Reached lines: note each added statement no test of its script runs (scripts/check-untested-hunks.py --reached)"
+        timeout-minutes: 10
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          XDG_STATE_HOME: ${{ runner.temp }}/state
+          UNTESTED_HUNKS_BUDGET: "540" # the check stops itself with a verdict before the step's 10 minutes
+        run: python3 -u scripts/check-untested-hunks.py --reached "$BASE_SHA" "$HEAD_SHA"
+      - name: "Reached lines: save the record (log.jsonl) as a workflow artifact"
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: check-reached-lines-log
+          path: ${{ runner.temp }}/state/check-untested-hunks/log.jsonl
+          if-no-files-found: warn
 
   # Non-blocking 2-minute CI time budget check for pull requests: fails (goes red) when `fast` exceeds 120 s so regressions are visible
   # without blocking merges (not a required branch-protection check; required checks remain `fast` and `merge-gate/passed`).
