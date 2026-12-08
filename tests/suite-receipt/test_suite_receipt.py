@@ -158,6 +158,11 @@ class Hit(Base):
         self.assertEqual((self.f.repo / ".git/index").read_bytes(), index)
         self.assertEqual(sorted(p.name for p in (self.f.repo / ".git/objects").rglob("*")), objects)
 
+    def test_the_fixture_repo_turns_git_background_maintenance_off(self):
+        """Git's auto gc / maintenance can write objects/maintenance.lock between the two object listings above; the fixture switches both off."""
+        self.assertEqual(F.git(self.f.repo, "config", "--get", "gc.auto").strip(), "0")
+        self.assertEqual(F.git(self.f.repo, "config", "--get", "maintenance.auto").strip(), "false")
+
 
 class Invalidation(Base):
     def assertMisses(self, change):

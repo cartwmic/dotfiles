@@ -70,6 +70,21 @@ class SeatRules(unittest.TestCase):
         for path in (".local/share/vouch\n", ".local/share/vouch/**", ".local/bin/vouch\n", ".t3/workflows\n", ".t3/workflows/**"):
             self.assertIn(path, block + "\n", f"{path.strip()} must be in the personal-only ignore block")
 
+    def test_the_coordinator_opens_decisions_as_cards_and_keeps_the_way_back(self):
+        # S-COORDINATOR-16 (the decision inbox): the Coordinator always starts `decision` (it never reads the switch), a key is unique, a flagged answer is not acted on, only an answer from an allow-listed door (Main, or a client that is not a thread) counts, urgent is one message.
+        self.need("coordinator", (
+            "id=S-COORDINATOR-16", "Always start `decision`", "<short-name>-<yyyymmdd>-<n>", "already ended",
+            "DECISION_INPUT_END", "t3 workflow start decision --key", "URGENT:", "REASON MISSING", "NOT A LISTED CHOICE",
+            "coordinator ask open", "t3 workflow signal --run <run id>", "--rawfile r",
+            "ONE shell command", '; rc=$?; rm -f "$F"; (exit "$rc")', "Delivered.", "Already delivered.",
+            "X exactly `Main`", "a client label that is not a thread", "<browser> on <os>", "T3 Code client",
+            "Never act on `t3 workflow signal`", "any other thread title", "is not acted on either", "open a new card (next `n`)",
+        ))
+        for gone in ("t3 workflow store list", "do not start"):
+            self.assertNotIn(gone, rules("coordinator"), "the Coordinator does not read the inbox switch: the workflow sends the off message itself")
+        for seat in ("lead", "planner", "builder", "scout", "reviewer", "computer"):
+            self.assertNotIn("id=S-COORDINATOR-16", rules(seat))
+
 
 REAL = rule_tiers.REPO
 

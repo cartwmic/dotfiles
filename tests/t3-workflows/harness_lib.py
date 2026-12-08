@@ -32,6 +32,7 @@ EXPECTED_FILES = (
     "stewards.ts",
     "change.ts",
     "vouch.ts",
+    "decision.ts",
 )
 
 # name -> the trigger it registers (daily(time, options) as the stand-in prints it)
@@ -148,13 +149,21 @@ const minsAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
 function makeT3Db(file, rows = {}) {
   fs.rmSync(file, { force: true });
   const sql = [T3_SCHEMA];
+  const threadIds = new Set((rows.threads || []).map((t) => t.id));
   for (const t of rows.threads || []) sql.push(`INSERT INTO orchestration_v2_projection_threads (thread_id, title, updated_at, archived_at, deleted_at, payload_json, provider_instance_id) VALUES (${sqlq(t.id)}, ${sqlq(t.title || t.id)}, ${sqlq(minsAgo(t.ago ?? 1))}, ${sqlq(t.archived ? minsAgo(5) : null)}, ${sqlq(t.deleted ? minsAgo(5) : null)}, ${sqlq(JSON.stringify(t.payload || {}))}, ${sqlq(t.seat ?? null)});`);
   for (const [i, r] of (rows.runs || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_runs VALUES (${sqlq(r.id)}, ${sqlq(r.thread)}, ${sqlq(r.status || 'running')}, ${sqlq(r.done ? minsAgo(1) : null)}, ${r.ordinal ?? i}, NULL);`);
   // messages {id, thread, role, at (ms since epoch), createdBy, text, streaming, extra (payload fields)}; tasks {thread, enabled}
   for (const m of rows.messages || []) sql.push(`INSERT INTO orchestration_v2_projection_messages VALUES (${sqlq(m.id)}, ${sqlq(m.thread)}, NULL, NULL, ${sqlq(m.role || 'assistant')}, ${m.streaming ? 1 : 0}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(JSON.stringify({ createdBy: m.createdBy ?? 'agent', text: m.text ?? 'a message', ...(m.extra || {}) }))});`);
   for (const [i, k] of (rows.tasks || []).entries()) sql.push(`INSERT INTO scheduled_tasks VALUES ('task${i}', ${sqlq(k.thread)}, ${k.enabled === false ? 0 : 1});`);
   for (const [i, q] of (rows.requests || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('rq${i}', ${sqlq(q.thread)}, ${sqlq(q.status)});`);
-  for (const a of rows.subagents || []) sql.push(`INSERT INTO orchestration_v2_projection_subagents VALUES (${sqlq(a.id)}, ${sqlq(a.thread)}, ${sqlq(a.child ?? null)}, ${sqlq(a.origin || 'app_owned')}, ${sqlq(a.status)}, ${sqlq(minsAgo(a.ago ?? 1))});`);
+  // subagents may carry childAgo: the child thread's own update time (minutes ago), written as a thread row unless one with that id is already there.
+  for (const a of rows.subagents || []) {
+    sql.push(`INSERT INTO orchestration_v2_projection_subagents VALUES (${sqlq(a.id)}, ${sqlq(a.thread)}, ${sqlq(a.child ?? null)}, ${sqlq(a.origin || 'app_owned')}, ${sqlq(a.status)}, ${sqlq(minsAgo(a.ago ?? 1))});`);
+    if (a.childAgo !== undefined && a.child && !threadIds.has(a.child)) {
+      threadIds.add(a.child);
+      sql.push(`INSERT INTO orchestration_v2_projection_threads (thread_id, title, updated_at, payload_json) VALUES (${sqlq(a.child)}, ${sqlq(a.child)}, ${sqlq(minsAgo(a.childAgo))}, '{}');`);
+    }
+  }
   for (const [i, it] of (rows.items || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti${i}', ${sqlq(it.thread)}, ${sqlq(it.type)}, ${sqlq(it.status)}, ${sqlq(minsAgo(it.ago ?? 1))});`);
   execFileSync('sqlite3', [file], { input: sql.join('\n') });
 }
@@ -590,7 +599,7 @@ const Effect = {
 };
 const allCalls = [];
 // Literals and Array keep what they were given, so `returns` can really reject a reply (decodeReply below); Struct is its plain field map.
-const Schema = { Struct: (x) => x, String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), optionalKey: (x) => ({ _opt: x }), Array: (x) => ({ _arr: x }), middlewareEncoding: () => (s) => s };
+const Schema = { Struct: (x) => x, Unknown: 'unknown', String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), optionalKey: (x) => ({ _opt: x }), Array: (x) => ({ _arr: x }), middlewareEncoding: () => (s) => s };
 
 let inStep = false;
 const registered = [];
@@ -606,7 +615,7 @@ const passReply = (name) => (String(name).startsWith('checkin-') ? 'VERDICT: PAS
 // timeoutAsks: names of asks that nobody answers (the ask comes back as Option.none()); beforeAsk: a hook called with the ask's name before it is answered.
 // `script.journal` holds the value each step of the current run returned, by name. A run started with `script.replayJournal` set to an earlier run's journal skips the body of every step that is in it and
 // takes the journaled value, as T3 does when it resumes a run it suspended on an agent or an ask (a replay never re-runs a step body). This models that rule; it is not T3's own runtime.
-const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false,
+const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false, store: new Map(), openCards: [], threadTitles: {}, answeredBy: () => (script.threadTitles[process.env.T3CODE_THREAD_ID] ?? 'Decision inbox: test'), hasRawAnswer: false, rawAnswer: undefined,
   // `agentOutcomes` holds what each agent of the current run returned, by name. A scenario copies it after a run and sets `agentReplay` to the copy for the next one: an agent named in it then returns that
   // recorded outcome (no worktree made, its options not compared, its row marked `replayed`), as T3 does for an agent that already finished when it replays the body. Off (null) unless a scenario sets it:
   // this encodes what real T3 showed in the probe for #1578 (a finished agent is not run again, and its changed options are not refused); it is not T3's own runtime.
@@ -746,12 +755,28 @@ class Suspended extends Error {
 const suspendsAt = (name) => typeof script.suspendAt === 'function' && script.suspendAt(name);
 // While T3 runs a workflow's `onEnd` (the reserved "onEnd" step on a cancel) there is no run context: step, agent and ask are refused, as they are there.
 let inOnEnd = false;
+// The workflow and the run id that are executing now (the stand-in `ask` checks `kind` against the workflow's `asks` and records an open card against the run).
+let curWorkflow = '';
+let curRunId = '';
 const noRunContext = (what) => { if (inOnEnd) throw new Error(`${what} was called inside onEnd, which has no run context`); };
 
 const T3 = {
   workflow: (name, opts, body) => {
     if (typeof body !== 'function') throw new Error(`${name}: workflow body must be Effect.fn`);
+    // the loader's own check: `asks` is { <kind>: "<non-empty label>" }
+    if (opts && opts.asks !== undefined) {
+      for (const [kind, label] of Object.entries(opts.asks)) if (typeof label !== 'string' || label.trim() === '') throw new Error(`${name}: asks.${kind} must be a non-empty string label`);
+    }
     registered.push({ name, opts, body });
+  },
+  // T3's key-value store: a journaled step reads it (`yield* T3.store.entry(key, schema).get` is an Option). Outside a step it throws, as the real one does.
+  store: {
+    entry: (key, _schema) => ({
+      get: mkYieldable(() => {
+        if (!inStep) throw new Error(`T3.store.entry(${key}).get was called outside a step`);
+        return script.store.has(key) ? Option.some(script.store.get(key)) : Option.none();
+      }),
+    }),
   },
   step: (name, _opts, eff) => {
     stepReturns[name] = _opts && _opts.returns; // the schema the code registered for this step, so a test can decode an old journal against it
@@ -790,7 +815,29 @@ const T3 = {
     },
     { try: (name, opts) => { checkAgent(name, opts); return mkYieldable(() => { noRunContext(`agent.try(${name})`); if (suspendsAt(name)) throw new Suspended(name); return runAgent(name, opts); }); } },
   ),
-  ask: (_name, _opts) => mkYieldable(() => { noRunContext(`ask(${_name})`); if (suspendsAt(_name)) throw new Suspended(_name); asks.push({ name: _name, opts: _opts }); if (script.beforeAsk) script.beforeAsk(_name); if (script.timeoutAsks.has(_name)) return Option.none(); const a = script.answer(_name); return Option.some(a && typeof a === 'object' ? a : { choice: a, reason: script.reason(_name) }); }),
+  ask: (_name, _opts) => mkYieldable(() => {
+    noRunContext(`ask(${_name})`);
+    // T3 throws (the run pauses, no card opens) on a link that is not `{ label, url }` with a non-blank label and an http or https url; a stand-in must not see a workflow-only option either
+    if (_opts && _opts.links !== undefined) {
+      const okLink = (l) => { if (!l || typeof l.label !== 'string' || l.label.trim() === '' || typeof l.url !== 'string') return false; try { return ['http:', 'https:'].includes(new URL(l.url).protocol); } catch { return false; } };
+      if (!Array.isArray(_opts.links) || !_opts.links.every(okLink)) throw new Error(`ask(${JSON.stringify(_name)})'s links are \`{ label, url }\`, each with an http or https url.`);
+    }
+    if (_opts && _opts.notify !== undefined) throw new Error(`ask(${_name}): unknown option notify (a workflow-only option: the wrapper must strip it)`);
+    // the loader's own check: `kind` must be a key of the running workflow's `asks`
+    const wf = curWorkflow ? registered.find((w) => w.name === curWorkflow) : null;
+    if (wf && _opts && _opts.kind !== undefined && !(wf.opts.asks && Object.prototype.hasOwnProperty.call(wf.opts.asks, _opts.kind))) throw new Error(`ask(${_name}): kind ${JSON.stringify(_opts.kind)} is not a key of the workflow's asks`);
+    if (suspendsAt(_name)) { script.openCards.push({ name: _name, opts: _opts, run: curRunId, askedAt: new Date().toISOString() }); throw new Suspended(_name); }
+    asks.push({ name: _name, opts: _opts });
+    if (script.beforeAsk) script.beforeAsk(_name);
+    if (script.timeoutAsks.has(_name)) return Option.none();
+    // T3 stamps who answered on the answer value: `answeredBy` is the TITLE of the signalling thread (script.threadTitles[env T3CODE_THREAD_ID], else 'Decision inbox: test') and `answeredAt` is the time.
+    // Neither is caller-controlled: whatever a scripted or signalled answer says for them is dropped, as real T3 does.
+    const stamp = (o) => ({ ...o, answeredBy: script.answeredBy(_name), answeredAt: new Date().toISOString() });
+    // The stand-in delivers whatever a scenario scripts, including a bare string, null or array. Whether real T3 refuses those at signal time is an assumption, not probed; what was probed (T3 0.1.16) is a bad choice, a missing required reason and a non-JSON value.
+    if (script.hasRawAnswer) { const raw = script.rawAnswer; return Option.some(raw && typeof raw === 'object' && !Array.isArray(raw) ? stamp(raw) : raw); }
+    const a = script.answer(_name);
+    return Option.some(stamp(a && typeof a === 'object' ? a : { choice: a, reason: script.reason(_name) }));
+  }),
   daily: (t, o) => (o === undefined ? { kind: 'daily', t } : { kind: 'daily', t, o }),
   every: (i) => ({ kind: 'every', i }),
   pullRequests: {
@@ -1109,6 +1156,7 @@ const stewardsMod = loadTs(path.join(wfDir, 'stewards.ts'), globals);
 const mergeGateMod = loadTs(path.join(wfDir, 'merge-gate.ts'), globals);
 loadTs(path.join(wfDir, 'change.ts'), globals);
 loadTs(path.join(wfDir, 'vouch.ts'), globals);
+loadTs(path.join(wfDir, 'decision.ts'), globals);
 
 // One run of a registered workflow: a fresh journal (names unique within the run), the agent calls it made returned beside the result.
 function run(name, payload) {
@@ -1117,8 +1165,11 @@ function run(name, payload) {
   seenSteps = new Set();
   seenAgents = new Set();
   const from = agentCalls.length;
-  const result = runEffectSync(wf.body(payload));
-  return { result, calls: agentCalls.slice(from) };
+  curWorkflow = name;
+  try {
+    const result = runEffectSync(wf.body(payload));
+    return { result, calls: agentCalls.slice(from) };
+  } finally { curWorkflow = ''; }
 }
 
 // The same, for a workflow that awaits a command: the result is the awaited value.
@@ -1133,8 +1184,12 @@ async function runAsync(name, payload, runId = `t3run-${++runIdSeq}`) {
   seenAgents = new Set();
   const from = agentCalls.length;
   if (payload && payload.projectPath) script.repo = payload.projectPath;
-  const result = await runEffectSync(wf.body(payload, { id: runId }));
-  return { result, calls: agentCalls.slice(from), runId };
+  curWorkflow = name;
+  curRunId = runId;
+  try {
+    const result = await runEffectSync(wf.body(payload, { id: runId }));
+    return { result, calls: agentCalls.slice(from), runId };
+  } finally { curWorkflow = ''; curRunId = ''; }
 }
 // A run of a workflow that suspends where `script.suspendAt` says: the run stops there (no result, no finalizer-free cleanup), the way T3 leaves a run waiting on an agent or an ask.
 async function runUntilSuspended(name, payload) {
@@ -2107,14 +2162,16 @@ fresh12();
 fresh12();
 {
   const rows = healthyDbRows();
-  rows.threads.push({ id: 'chat-stuck', title: 'Stuck thread', ago: 45 });
-  rows.runs.push({ id: 'r-stuck', thread: 'chat-stuck', status: 'waiting' });
+  const stuckId = `chat-stuck-${'a1b2c3d4-'.repeat(20)}`; // a real thread id is ~130 characters: the scan line carries all of it
+  rows.threads.push({ id: stuckId, title: 'Stuck thread', ago: 45 });
+  rows.runs.push({ id: 'r-stuck', thread: stuckId, status: 'waiting' });
   makeT3Db(t3DbFile, rows);
-  oneAlert('a stalled thread', await runAsync(WD, {}), 'stalled thread chat-stuck "Stuck thread": run waiting with no update for 4');
+  oneAlert('a stalled thread', await runAsync(WD, {}), `stalled thread ${stuckId} "Stuck thread": run waiting with no update for 4`);
+  if (newestScan().detail.length <= 240) fail(`the scan detail is not longer than the old 240-character cut: ${newestScan().detail.length}`);
   const sent = JSON.parse(fs.readFileSync(triageInput, 'utf8'));
   same([sent.stalledThreads, sent.orphanSubagents, sent.stewardFaults], [1, 0, 0], 'the thread count reaches triage');
   if ('threadsInfo' in sent || 'stewardsInfo' in sent || JSON.stringify(sent).includes('homelab-steward=')) fail(`triage got the readiness bulk: ${JSON.stringify(sent)}`);
-  same(Object.keys(alertedNow().threads), ['chat-stuck|r-stuck'], 'the stalled thread is remembered');
+  same(Object.keys(alertedNow().threads), [`${stuckId}|r-stuck`], 'the stalled thread is remembered');
   await stillQuiet('the same stalled thread does not alert twice');
   same(newestScan().stalledThreads, 0, 'the repeat scan counts no new fault');
   if (!/1 stalled, 0 orphaned/.test(newestScan().threads)) fail(`the repeat scan still reports the stall: ${newestScan().threads}`);
@@ -2122,7 +2179,7 @@ fresh12();
   makeT3Db(t3DbFile, rows);
   await stillQuiet('a stalled thread whose run ended');
   same(alertedNow().threads, {}, 'the cleared stall is forgotten');
-  rows.runs.push({ id: 'r-stuck-2', thread: 'chat-stuck' });
+  rows.runs.push({ id: 'r-stuck-2', thread: stuckId });
   makeT3Db(t3DbFile, rows);
   oneAlert('the thread stalls again', await runAsync(WD, {}));
 }
@@ -2164,24 +2221,44 @@ fresh12();
 }
 
 // 12c. An orphaned subagent: still "running", quiet, and its parent has no open run. Idle debris and a parent that is still running are not.
+// Its age runs from the later of the subagent row's update and its child thread's update (a child that is still working is not an orphan).
 fresh12();
 {
   const rows = healthyDbRows();
-  rows.threads.push({ id: 'chat-parent', ago: 90 });
-  rows.runs.push({ id: 'r-parent', thread: 'chat-parent', status: 'completed', done: true });
-  rows.subagents.push({ id: 'sa-orphan', thread: 'chat-parent', child: 'gone', origin: 'provider_native', status: 'running', ago: 45 });
-  rows.subagents.push({ id: 'sa-recent', thread: 'chat-parent', child: 'gone2', status: 'running', ago: 5 });
+  const parentId = `chat-parent-${'p9q8r7s6-'.repeat(13)}`; // real ids are ~130 characters: the scan line carries all of each
+  const orphanId = `node:delegated-task:${'f0e1d2c3-'.repeat(12)}`;
+  rows.threads.push({ id: parentId, ago: 90 });
+  rows.runs.push({ id: 'r-parent', thread: parentId, status: 'completed', done: true });
+  rows.subagents.push({ id: orphanId, thread: parentId, child: 'gone', origin: 'provider_native', status: 'running', ago: 45 });
+  rows.subagents.push({ id: 'sa-recent', thread: parentId, child: 'gone2', status: 'running', ago: 5 });
   rows.subagents.push({ id: 'sa-live-parent', thread: 'chat-live', child: 'x', status: 'running', ago: 45 });
   rows.subagents.push({ id: 'sa-workflow', thread: 'workflow:done', child: 'gone3', status: 'running', ago: 45 });
+  // a child thread that updated 2 minutes ago is still working: not an orphan, however old the subagent row is
+  rows.subagents.push({ id: 'sa-busy-child', thread: parentId, child: 'child-busy', status: 'running', ago: 300, childAgo: 2 });
   makeT3Db(t3DbFile, rows);
-  oneAlert('an orphaned subagent', await runAsync(WD, {}), 'orphaned subagent sa-orphan (provider_native) still running 4');
-  same([newestScan().orphanSubagents, newestScan().stalledThreads], [1, 0], 'only the orphan counts (the idle one, the recent one, the one with a running parent and the one under a workflow thread do not)');
-  same(Object.keys(alertedNow().orphans), ['sa-orphan'], 'the orphan is remembered');
+  oneAlert('an orphaned subagent', await runAsync(WD, {}), `orphaned subagent ${orphanId} (provider_native) still running 4`);
+  if (!newestScan().detail.includes(`parent thread ${parentId} has no open run`)) fail(`the orphan line cuts the parent thread id: ${newestScan().detail}`);
+  if (newestScan().detail.length <= 240) fail(`the scan detail is not longer than the old 240-character cut: ${newestScan().detail.length}`);
+  same([newestScan().orphanSubagents, newestScan().stalledThreads], [1, 0], 'only the orphan counts (the idle one, the recent one, the busy-child one, the one with a running parent and the one under a workflow thread do not)');
+  same(Object.keys(alertedNow().orphans), [orphanId], 'the orphan is remembered');
   await stillQuiet('the same orphan does not alert twice');
-  rows.subagents.find((a) => a.id === 'sa-orphan').status = 'completed';
+  rows.subagents.find((a) => a.id === orphanId).status = 'completed';
   makeT3Db(t3DbFile, rows);
   await stillQuiet('an orphan that finished');
   same(alertedNow().orphans, {}, 'the cleared orphan is forgotten');
+}
+// the age comes from the child thread, and from the later of the two times
+for (const [what, ago, childAgo, expectAge] of [['aged from the child thread, not the subagent row', 90, 45, '4'], ['the later of the two times wins (subagent row newer)', 45, 60, '4'], ['no child thread row: aged from the subagent row', 90, undefined, '9']]) {
+  fresh12();
+  const rows = healthyDbRows();
+  rows.threads.push({ id: 'chat-parent', ago: 120 });
+  rows.runs.push({ id: 'r-parent', thread: 'chat-parent', status: 'completed', done: true });
+  rows.subagents.push({ id: 'sa-aged', thread: 'chat-parent', child: 'child-aged', status: 'running', ago, childAgo });
+  makeT3Db(t3DbFile, rows);
+  oneAlert(`orphan ${what}`, await runAsync(WD, {}), `orphaned subagent sa-aged (app_owned) still running ${expectAge}`);
+  const m = /still running (\d+) min/.exec(newestScan().detail);
+  const want = Math.min(ago, childAgo ?? ago);
+  if (!m || Math.abs(Number(m[1]) - want) > 1) fail(`orphan ${what}: expected about ${want} min, got ${m && m[1]}`);
 }
 
 // 12d. State that cannot be read is one alert, not a quiet skip, and it clears after a good read.

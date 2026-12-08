@@ -92,6 +92,9 @@ class Fixture:
     def make_repo(self):
         """The scratch git repo, in the empty folder self.repo: two tracked files and one ignored name."""
         git(self.repo, "init", "-q", "-b", "main")
+        # Git's own background maintenance (auto gc) can write objects/maintenance.lock mid-test and change the object listing.
+        git(self.repo, "config", "gc.auto", "0")
+        git(self.repo, "config", "maintenance.auto", "false")
         (self.repo / ".gitignore").write_text("ignored.txt\n")
         (self.repo / "a.txt").write_text("a\n")
         (self.repo / "b.txt").write_text("b\n")
