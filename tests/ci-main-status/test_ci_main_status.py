@@ -614,6 +614,24 @@ def template_repo():
     return _TEMPLATE["path"], _TEMPLATE["shas"]
 
 
+_WORLDS = {}
+
+
+def world_of(cls):
+    """(folder, attributes) of the repository a test class starts from when it needs more than the template: `cls.starting_repo(src)` run once per process on a copy
+    of the template, returning the attributes (the commits it made) each test gets. (None, {}) for a class that needs only the template."""
+    if cls not in _WORLDS:
+        if cls.starting_repo.__func__ is Fixture.starting_repo.__func__:
+            _WORLDS[cls] = (None, {})
+        else:
+            root = Path(tempfile.mkdtemp(prefix="ci-main-status-world-"))
+            atexit.register(shutil.rmtree, root, True)
+            built = root / "src"
+            gitcopy.copytree(template_repo()[0], built)
+            _WORLDS[cls] = (built, cls.starting_repo(built) or {})
+    return _WORLDS[cls]
+
+
 REPOS_GITHUB = {"dotfiles": "cartwmic/dotfiles", "loop-engine": "cartwmic/loop-engine", "agent-kit": "cartwmic/agent-kit",
                 "alert-steward": "cartwmic/alert-steward", "retro": "cartwmic/retro"}
 
@@ -645,13 +663,21 @@ def run(run_id, sha, conclusion=None, status="completed", event="push", age=0, a
 
 
 class Fixture(unittest.TestCase):
+    @classmethod
+    def starting_repo(cls, src):
+        """More git setup than the template, for a class whose every test starts from the same repository: made once per process (see world_of), returns {attribute: value}."""
+        return None
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         t = Path(self.tmp.name)
         self.src = t / "src"
         template, shas = template_repo()
-        gitcopy.copytree(template, self.src)
+        built, made = world_of(type(self))
+        gitcopy.copytree(built or template, self.src)
         self.c1, self.c2, self.s1, self.m, self.c3 = (shas[k] for k in ("c1", "c2", "s1", "m", "c3"))
+        for name, value in made.items():
+            setattr(self, name, value)
         self.runs = {}
         self.failing = []
         self.attempts = {}                           # run id -> {attempt number -> attempts API row}
@@ -1213,13 +1239,17 @@ class PinFixException(Fixture):
     The shape is the 2026-11-15 case: main's tip failed only the release-pins step, and the bump PR's own run passed it.
     """
 
+    @classmethod
+    def starting_repo(cls, src):
+        git(src, "switch", "-q", "-c", "fix", template_repo()[1]["c3"])   # a real head, so the general rule the gate falls back to can read it
+        (src / "pins.txt").write_text("pins\n")
+        git(src, "add", "pins.txt")
+        head = commit(src, "the pin fix")
+        git(src, "switch", "-q", "main")
+        return {"head": head}
+
     def setUp(self):
         super().setUp()
-        git(self.src, "switch", "-q", "-c", "fix", self.c3)   # a real head, so the general rule the gate falls back to can read it
-        (self.src / "pins.txt").write_text("pins\n")
-        git(self.src, "add", "pins.txt")
-        self.head = commit(self.src, "the pin fix")
-        git(self.src, "switch", "-q", "main")
         self.set_world()
 
     def set_world(self, red_steps=None, red_extra_jobs=(), files=KIT_FILES, own_run=None, own_steps=None):
@@ -2414,19 +2444,18 @@ class CoordinatorJournal(Fixture):
 class JournalTreeAndFlake(Fixture):
     """Journal lines with "tree", and the flake verdict. c4 and c5 share a tree; c6 has another."""
 
-    def setUp(self):
-        super().setUp()
-        (self.src / "f").write_text("one")
-        git(self.src, "add", "f")
-        self.c4 = commit(self.src, "c4 adds f")
-        self.c5 = commit(self.src, "c5 same tree as c4")
-        (self.src / "g").write_text("two")
-        git(self.src, "add", "g")
-        self.c6 = commit(self.src, "c6 adds g")
-        self.tree4 = git(self.src, "rev-parse", self.c4 + "^{tree}")
-        self.tree6 = git(self.src, "rev-parse", self.c6 + "^{tree}")
-        self.assertEqual(self.tree4, git(self.src, "rev-parse", self.c5 + "^{tree}"))
-        self.assertNotEqual(self.tree4, self.tree6)
+    @classmethod
+    def starting_repo(cls, src):
+        (src / "f").write_text("one")
+        git(src, "add", "f")
+        c4 = commit(src, "c4 adds f")
+        c5 = commit(src, "c5 same tree as c4")
+        (src / "g").write_text("two")
+        git(src, "add", "g")
+        c6 = commit(src, "c6 adds g")
+        tree4, tree6 = (git(src, "rev-parse", c + "^{tree}") for c in (c4, c6))
+        assert tree4 == git(src, "rev-parse", c5 + "^{tree}") and tree4 != tree6   # c4 and c5 share a tree, c6 has another
+        return {"c4": c4, "c5": c5, "c6": c6, "tree4": tree4, "tree6": tree6}
 
     def rows(self, *rows):
         self.journal.write_text("".join(json.dumps(r) + "\n" for r in rows))
