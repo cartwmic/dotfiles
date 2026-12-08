@@ -159,7 +159,7 @@ that command print a number. Use the strongest form that fits:
 3. **A clock:** only when no count fits. Use `--runs` and `--paired`.
 4. **A judge:** `scripts/judge.py` with a rubric, when only taste can tell. Always
    pass `--panel claude`. The script's default panel is also `claude` and it
-   exits unless the claude CLI is installed. No OpenAI models are in use here.
+   exits unless the claude CLI is installed.
 
 Examples, not a closed list. Recipes are in `references/checks.md`:
 

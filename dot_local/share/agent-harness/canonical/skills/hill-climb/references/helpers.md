@@ -9,8 +9,6 @@ helper's model from the house seat table:
 | Planner | Sonnet 5.5 high | Proposing next ideas from the profile and the log |
 | Reviewer | Opus 5.5 medium | The blocker review and the final review |
 
-No OpenAI models.
-
 - **Only you write in the climb tree.** `try` resets it, so a helper that
   edits it loses its work. A helper may read, or draft a fix in its own
   worktree and return a patch. You apply the patch and run `try`.
