@@ -517,6 +517,13 @@ same(waited.outcome, 'passed', 'a slow agent-check that passes');
 const leftovers = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('agent-check-intent-'));
 same(leftovers.length, 0, 'the client removes its temp files');
 
+// the client reads a plan refusal's second line: the index goes in `detail`, the quoted text in `quote`; a refusal without it is just `refused`, and nothing else carries the text
+const refusal1 = 'agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off';
+same(client.classifyIntentResult({ code: 2, stdout: '', stderr: `${refusal1}\nrefused requirement 7/18 (0.97) "Keep the "quoted" part, 100% of it"\n` }), { outcome: 'blocked', detail: 'requirement 7 of 18 (0.97)', quote: 'Keep the "quoted" part, 100% of it' }, 'a named refusal');
+same(client.classifyIntentResult({ code: 2, stdout: '', stderr: `${refusal1}\n` }), { outcome: 'blocked', detail: 'refused' }, 'an unnamed refusal');
+same(client.classifyIntentResult({ code: 2, stdout: '', stderr: 'agent-check: unapproved model\nrefused requirement 7/18 (0.97) "x"\n' }), { outcome: 'error', detail: 'invalid-arg' }, 'a line that is not a refusal');
+same(client.classifyIntentResult({ code: 0, stdout: 'intent-preservation: pass\n', stderr: '' }), { outcome: 'passed', detail: 'pass' }, 'a pass has no quote');
+
 // merge-gate: the stand-in gh gives the PR's files and the verify read; the stand-in records merges. Every run carries the change record the gate now requires.
 const intentFile = path.join(tmpRoot, 'owner-intent.txt');
 fs.writeFileSync(intentFile, INTENT);
@@ -551,6 +558,9 @@ for (const [mode, outcome] of Object.entries({ pass: 'passed', counted: 'warn', 
 same(intentCaptured('messages'), INTENT, 'merge-gate gave agent-check the intent file text');
 same(intentCaptured('delivered'), 'src/a.ts | +3 -1\nREADME.md | +2 -0', 'merge-gate gave agent-check the PR files');
 if (!intentCalls().pop().includes(`--turn-key merge-gate:${PR}`)) fail('merge-gate turn key is not scoped to the PR');
+// merge-gate stays on the delivered check: none of its calls passes --kind, and none of change's calls so far lacks it
+if (intentCalls().filter((l) => l.includes('--turn-key merge-gate:')).some((l) => l.includes('--kind'))) fail('merge-gate passed --kind to agent-check intent');
+if (intentCalls().filter((l) => l.includes('--turn-key change:')).some((l) => !l.includes('--kind plan'))) fail('a change check did not pass --kind plan');
 const blockedBefore = gateRows().length;
 same(await gate({ intentFile }, 'refused'), { merged: false, outcome: 'plan-blocked', prUrl: PR }, 'a refusal stops the merge');
 same(mergeList(), [], 'a refused PR was never merged');
@@ -782,6 +792,84 @@ if (!r.calls.find((c) => c.name === 'implement').opts.brief.includes('could not 
 // each attempt gets its own turn key, so a rerun under the same name never reuses a refuse-once pass
 const keys = intentCalls().filter((l) => l.includes('--turn-key change:')).map((l) => l.match(/--turn-key (\S+)/)[1]);
 if (new Set(keys).size !== keys.length) fail(`turn keys repeat: ${JSON.stringify(keys)}`);
+
+// A plan refusal that names a requirement (`agent-check intent --kind plan`): the fake check prints the second line `refused requirement 7/18 (0.97) "<text>"`. The index and the quoted text go into the
+// `plan-blockers` ask and nowhere else: not workflows.jsonl (ask-owner rows included), not the planner's revise brief, not any other brief, not the readable artifact.
+const NAMED = 'requirement 7 of 18 (0.97)';
+const quoteNowhereElse = (r, p, what) => {
+  if (JSON.stringify(logRows()).includes(NAMED_QUOTE)) fail(`${what}: the quote reached workflows.jsonl`);
+  for (const c of r.calls) if (JSON.stringify(c.opts).includes(NAMED_QUOTE)) fail(`${what}: the quote reached the brief of ${c.name}`);
+  if (fs.readFileSync(artifactOf(p.name), 'utf8').includes(NAMED_QUOTE)) fail(`${what}: the quote reached the readable artifact`);
+};
+// (a) named on every call, the owner stops: the ask shows the index and the quote after the static refusal blocker; both checks asked for a plan
+reset();
+setIntentMode('refused-named');
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'plan-failed', 'a named refusal that the owner stops');
+{
+  const title = asks[0].opts.title;
+  if (!title.includes(REFUSAL) || !title.includes('1 blocker(s)')) fail(`the ask lost the refusal blocker: ${title}`);
+  if (!title.includes(`agent-check named ${NAMED}: "${NAMED_QUOTE}". Read `)) fail(`the ask does not name the requirement and quote it: ${title}`);
+  quoteNowhereElse(r, p, 'a named refusal');
+  const mine = intentCalls().filter((l) => l.includes(`--turn-key change:${p.name}:`));
+  same(mine.length, 2, 'the plan was checked twice (round 0 and round 1)');
+  if (!mine.every((l) => l.includes('--kind plan'))) fail(`change did not pass --kind plan on every check: ${JSON.stringify(mine)}`);
+  same(logRows().filter((x) => x.run === p.name && /^check-plan/.test(x.stage)).map((x) => [x.stage, x.outcome]), [['check-plan', 'blocked'], ['check-plan-r1', 'blocked']], 'both checks are logged as blocked');
+}
+// (b) a refusal with no name (naming failed, or an older check): the ask shows nothing about agent-check's own words
+reset();
+setIntentMode('refused');
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+if (asks[0].opts.title.includes('agent-check named')) fail(`an unnamed refusal is shown as named: ${asks[0].opts.title}`);
+// (c) named in round 0, passes in round 1, a reviewer still blocks: the latest check did not refuse, so the ask says nothing of it
+reset();
+setIntentMode('refused-named-then-pass');
+scripted({ 'plan-check-neon*': 'VERDICT: FAIL\nstill wrong' });
+script.answer = (n) => (n === 'plan-blockers' ? { choice: 'override', reason: 'reviewer is wrong' } : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+if (asks[0].opts.title.includes('agent-check named') || asks[0].opts.title.includes(NAMED_QUOTE)) fail(`a cleared refusal is still named in the ask: ${asks[0].opts.title}`);
+quoteNowhereElse(r, p, 'a cleared named refusal');
+// (d) named in round 0, refused without a name in round 1: the round 0 quote is stale and must not be shown
+reset();
+setIntentMode('refused-named-then-refused');
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+if (!asks[0].opts.title.includes(REFUSAL)) fail('the second refusal is not a blocker');
+if (asks[0].opts.title.includes('agent-check named') || asks[0].opts.title.includes(NAMED_QUOTE)) fail(`a stale quote from round 0 is shown: ${asks[0].opts.title}`);
+// (e) REPLAY. T3 suspends the run on every reviewer agent and resumes it by replaying the journal: a step that is in it returns its journaled value and its body does not run again.
+// The quote must therefore travel in the step's returned value. The run is suspended at the first reviewer of round 1; the second run replays the journal with the fake check now answering `pass`,
+// so a check that ran again would clear the refusal. The title must still name the requirement, and the fake check must not be called again by the replayed steps.
+reset();
+setIntentMode('refused-named');
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+script.suspendAt = (n) => n === 'plan-check-opus-r1';
+let first;
+try { first = await runUntilSuspended('change', p); } finally { script.suspendAt = null; }
+same(first.suspended, true, 'the run suspends at the first reviewer of round 1');
+const journal = script.journal;
+if (!journal['check-plan-r1'] || journal['check-plan-r1'].quote !== NAMED_QUOTE || journal['check-plan-r1'].detail !== NAMED) fail(`the journaled check does not carry the quote: ${JSON.stringify(journal['check-plan-r1'])}`);
+for (const [what, edit, wantQuote] of [['the journal as it is', (j) => j, true], ['a journal from before the quote existed', (j) => { delete j['check-plan-r1'].quote; return j; }, false]]) {
+  setIntentMode('pass');
+  asks.length = 0;
+  const callsBefore = intentCalls().length;
+  script.replayJournal = edit(JSON.parse(JSON.stringify(journal)));
+  let again;
+  try { again = await runAsync('change', p, first.runId); } finally { script.replayJournal = null; }
+  dropWorktree(repo, again.result);
+  same(intentCalls().length, callsBefore, `${what}: a replayed check does not call agent-check again`);
+  same(asks.map((a) => a.name), ['plan-blockers'], `${what}: the replayed run reaches the blocker question`);
+  const title = asks[0].opts.title;
+  if (!title.includes(`agent-check named ${NAMED}`)) fail(`${what}: the replayed ask lost the index: ${title}`);
+  if (title.includes(NAMED_QUOTE) !== wantQuote) fail(`${what}: the replayed ask quote present=${title.includes(NAMED_QUOTE)}, want ${wantQuote}: ${title}`);
+  if (JSON.stringify(logRows()).includes(NAMED_QUOTE)) fail(`${what}: the quote reached workflows.jsonl`);
+}
 
 // the shared bar: the approve-plan prompt carries the absolute path of the readable plan and the verdicts, and the file holds the plan
 reset();

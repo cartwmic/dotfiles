@@ -11,9 +11,9 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from agent_check.domain.models import DecisionVerdict, validate_model
+from agent_check.domain.models import DecisionVerdict, ManyVerdict, validate_model
 
 
 DEFAULT_API_BASE = "https://openrouter.ai/api/v1/systemone"
@@ -25,6 +25,8 @@ DEFAULT_DEADLINE_S = 20.0
 # No retry unless this much of the deadline is left, and no attempt at all when less than the floor is.
 RETRY_MIN_REMAINING_S = 0.5
 ATTEMPT_MIN_REMAINING_S = 0.05
+# drex-max caps one request at 16 questions; the naming batches use the same size.
+MAX_MANY_QUESTIONS = 16
 DEFAULT_OP_REF = "op://developer/OpenRouter key - eval-system-one/credential"
 INPUT_USD_PER_M = {
     "liquid/d1.3-ultra": 0.042,
@@ -101,7 +103,8 @@ class OpenRouterDecisionAdapter:
         self.api_base = (api_base or os.environ.get("OPENROUTER_API_BASE") or DEFAULT_API_BASE).rstrip("/")
         self.timeout_s = timeout_s
 
-    def classify(self, model: str, question: str, text: str, timeout_s: Optional[float] = None) -> DecisionVerdict:
+    def _post(self, model: str, questions: Dict[str, str], text: str, timeout_s: Optional[float]) -> Tuple[dict, int, int, float]:
+        """One System One request with the given questions (key -> instructions). Returns the answers, input and output tokens, and the cost in USD."""
         validate_model(model)
         if not self.api_key:
             raise RuntimeError("missing OPENROUTER_API_KEY")
@@ -111,14 +114,15 @@ class OpenRouterDecisionAdapter:
                 "model": model,
                 "state": {"text": text},
                 "questions": {
-                    "q1": {
+                    key: {
                         "type": "noul",
-                        "instructions": question,
+                        "instructions": instructions,
                         "criteria": {
                             "true": "yes, the condition holds",
                             "false": "no, the condition does not hold",
                         },
                     }
+                    for key, instructions in questions.items()
                 },
             }
         ).encode("utf-8")
@@ -154,7 +158,11 @@ class OpenRouterDecisionAdapter:
 
         # OpenRouter TypeSafe System One schema: {answers: {q1: {type: "noul", noul: 0.95}}}
         answers = data.get("answers") if isinstance(data, dict) else None
-        if isinstance(answers, dict) and isinstance(answers.get("q1"), dict):
+        return (answers if isinstance(answers, dict) else {}), in_tok, out_tok, cost_usd
+
+    def classify(self, model: str, question: str, text: str, timeout_s: Optional[float] = None) -> DecisionVerdict:
+        answers, in_tok, out_tok, cost_usd = self._post(model, {"q1": question}, text, timeout_s)
+        if isinstance(answers.get("q1"), dict):
             ans = answers["q1"]
             if isinstance(ans.get("noul"), (int, float)):
                 prob = float(ans["noul"])
@@ -168,6 +176,20 @@ class OpenRouterDecisionAdapter:
                 )
 
         raise RuntimeError("unrecognized System One response shape (expected answers.q1.noul)")
+
+    def classify_many(self, model: str, questions: Sequence[str], text: str, timeout_s: Optional[float] = None) -> ManyVerdict:
+        """One request carrying 1 to MAX_MANY_QUESTIONS yes/no questions about the same text; the probabilities come back in the order asked."""
+        if not 1 <= len(questions) <= MAX_MANY_QUESTIONS:
+            raise ValueError(f"classify_many takes 1 to {MAX_MANY_QUESTIONS} questions (got {len(questions)})")
+        keyed = {f"q{i + 1}": q for i, q in enumerate(questions)}
+        answers, in_tok, out_tok, cost_usd = self._post(model, keyed, text, timeout_s)
+        scores: List[float] = []
+        for key in keyed:
+            ans = answers.get(key)
+            if not (isinstance(ans, dict) and isinstance(ans.get("noul"), (int, float)) and not isinstance(ans.get("noul"), bool)):
+                raise RuntimeError(f"unrecognized System One response shape (expected answers.{key}.noul)")
+            scores.append(float(ans["noul"]))
+        return ManyVerdict(tuple(scores), model, in_tok, out_tok, cost_usd)
 
 
 class RetryingClassifier:

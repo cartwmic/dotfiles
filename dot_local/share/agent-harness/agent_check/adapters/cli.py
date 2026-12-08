@@ -27,6 +27,7 @@ from agent_check.domain.models import (
     CHURN_JUDGE,
     CheckMode,
     DEFAULT_MODEL,
+    INTENT_KINDS,
     TOGGLEABLE_JUDGES,
     parse_candidates,
     parse_churn_input,
@@ -132,7 +133,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_intent.add_argument("--diff-stat", type=Path, required=True, help="Delivered git diff --stat file.")
     p_intent.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
     p_intent.add_argument("--turn-key", default="intent", help="Refuse-once turn key.")
-    p_intent.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds.")
+    p_intent.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds for each call (the check, then up to 3 naming calls on a plan refusal).")
+    p_intent.add_argument("--kind", choices=INTENT_KINDS, default="delivered", help="What the third file holds: a delivered diff stat (default) or a PLAN. A plan is judged by a plan question, refused only above 0.5, and a refusal names the top requirement.")
 
     p_claim = sub.add_parser("claim-check", help="Check that cited evidence actually supports a claim.")
     p_claim.add_argument("--claim-file", type=Path, required=True, help="File holding the claim text.")
@@ -155,6 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
     p_bench.add_argument("--promote", action="store_true", help="Promote rule to 'once' if eligible.")
     p_bench.add_argument("--timeout", type=float, default=STOP_TIMEOUT_S, help=f"HTTP timeout seconds for one attempt (default {STOP_TIMEOUT_S:g}); one transient failure is retried.")
+    p_bench.add_argument("--kind", choices=INTENT_KINDS, default="delivered", help="plan: bench intent-preservation with the plan question and the strict > 0.5 line (the gold rows are plan-shaped).")
     p_bench.add_argument("--deadline", type=float, default=DEFAULT_DEADLINE_S, help=f"Wall-clock seconds for each question, retries included (default {DEFAULT_DEADLINE_S:g}).")
     return p
 
@@ -304,6 +307,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 now_utc=_utc_now,
                 now_ms=_ms_now,
                 new_id=_new_id,
+                kind=args.kind,
             )
             if outcome.exit_code != 0:
                 print(outcome.message, file=sys.stderr)
@@ -373,6 +377,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 now_ms=_ms_now,
                 new_id=_new_id,
                 session=session,
+                kind=args.kind,
             )
             status = "ELIGIBLE" if res.eligible else "NOT_ELIGIBLE"
             print(

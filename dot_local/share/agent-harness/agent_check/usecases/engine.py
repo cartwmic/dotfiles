@@ -11,7 +11,12 @@ from agent_check.domain.models import (
     BenchResult,
     CheckMode,
     DecisionVerdict,
+    INTENT_KINDS,
+    INTENT_PLAN_QUESTION,
     INTENT_RULE,
+    ManyVerdict,
+    PLAN_BLOCK_ABOVE,
+    REQ_BATCH,
     RuleSpec,
     STOP_RULES,
     CLAIM_CHECK_RULE,
@@ -21,6 +26,10 @@ from agent_check.domain.models import (
     ArtifactRef,
     evaluate_bench,
     extract_artifact_refs,
+    plan_state_text,
+    quote_text,
+    requirement_question,
+    split_requirements,
     validate_model,
 )
 
@@ -38,6 +47,10 @@ def scrub_secrets(text: str) -> str:
 
 class ClassifierPort(Protocol):
     def classify(self, model: str, question: str, text: str) -> DecisionVerdict:
+        ...
+
+    def classify_many(self, model: str, questions: Sequence[str], text: str) -> ManyVerdict:
+        """One request, one yes/no question per entry of `questions` (1 to 16), the answers in the same order."""
         ...
 
 
@@ -106,6 +119,9 @@ class LogPort(Protocol):
         input_tokens: int = 0,
         output_tokens: int = 0,
         cost_usd: float = 0.0,
+        requirement_index: Optional[int] = None,
+        requirement_score: Optional[float] = None,
+        kind: Optional[str] = None,
     ) -> None:
         ...
 
@@ -177,6 +193,51 @@ def _check_artifact_refs(
     return _ArtifactVerdict("vouched")
 
 
+@dataclass(frozen=True)
+class NamedRequirement:
+    """The requirement that scored highest on a refused plan. `index` is 1-based and `total` counts the requirements asked about."""
+
+    index: int
+    total: int
+    score: float
+    text: str
+
+
+@dataclass(frozen=True)
+class NamingResult:
+    """`named` is None when naming failed or there was nothing to ask about; the usage is of the batches that completed (they cost money even when a later one failed)."""
+
+    named: Optional[NamedRequirement]
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+
+
+def name_refused_requirement(*, classifier: ClassifierPort, model: str, owner: str, asks: str, text: str) -> NamingResult:
+    """Ask one yes/no question per requirement of the owner intent and asks (batches of REQ_BATCH) about the plan `text`, and name the highest scorer.
+    Any failing batch means no name at all (a partial top pick could mislead); the gate's verdict is not touched by this."""
+    reqs = split_requirements(owner, asks)
+    if not reqs:
+        return NamingResult(None)
+    scores: List[float] = []
+    in_tok = out_tok = 0
+    cost = 0.0
+    try:
+        for start in range(0, len(reqs), REQ_BATCH):
+            batch = reqs[start : start + REQ_BATCH]
+            many = classifier.classify_many(model, [requirement_question(r) for r in batch], text)
+            in_tok += many.input_tokens
+            out_tok += many.output_tokens
+            cost += many.cost_usd
+            if len(many.scores) != len(batch):
+                raise RuntimeError("wrong number of answers")
+            scores.extend(many.scores)
+    except Exception:
+        return NamingResult(None, in_tok, out_tok, cost)
+    top = max(range(len(scores)), key=lambda i: (scores[i], -i))
+    return NamingResult(NamedRequirement(top + 1, len(reqs), scores[top], reqs[top]), in_tok, out_tok, cost)
+
+
 def _evaluate_rule(
     *,
     spec: RuleSpec,
@@ -194,14 +255,25 @@ def _evaluate_rule(
     verifier: Optional[VouchVerifierPort] = None,
     cwd: Optional[str] = None,
     remaining_s: Optional[Callable[[], float]] = None,
+    question: Optional[str] = None,
+    block_above: Optional[float] = None,
+    namer: Optional[Callable[[], NamingResult]] = None,
+    kind: Optional[str] = None,
 ) -> CheckOutcome:
+    """`question`, `block_above`, `namer` and `kind` are for `intent --kind plan` only; left None, the rule runs as before (its own question, the
+    classifier's `>= 0.5` verdict, no naming, and log rows without the `kind` key)."""
+    tag = {} if kind is None else {"kind": kind}
+
+    def record(**row) -> None:
+        log.record_action(**row, **tag)
+
     mode = state.get_mode(spec.name, spec.default_mode)
     action_id = new_id()
     t0 = now_ms()
     utc = now_utc()
 
     if mode == CheckMode.OFF:
-        log.record_action(
+        record(
             action_id=action_id,
             utc=utc,
             action=action_name,
@@ -233,10 +305,10 @@ def _evaluate_rule(
         return CheckOutcome(0, spec.name, spec.playbook_id, "skipped-workflow", "")
 
     try:
-        verdict = classifier.classify(model, spec.question, text)
+        verdict = classifier.classify(model, spec.question if question is None else question, text)
     except Exception as exc:
         err = scrub_secrets(str(exc))[:240]
-        log.record_action(
+        record(
             action_id=action_id,
             utc=utc,
             action=action_name,
@@ -258,8 +330,9 @@ def _evaluate_rule(
         "output_tokens": verdict.output_tokens,
         "cost_usd": verdict.cost_usd,
     }
-    if not verdict.positive:
-        log.record_action(
+    flagged = verdict.positive if block_above is None else verdict.confidence > block_above
+    if not flagged:
+        record(
             action_id=action_id,
             utc=utc,
             action=action_name,
@@ -295,8 +368,26 @@ def _evaluate_rule(
         refusal_label, flagged_detail = art.label, art.detail
         dur = now_ms() - t0  # the verifier's time counts for the counted, let-through and refused rows too
 
+    named: Optional[NamedRequirement] = None
+
+    def name_it() -> None:
+        """Plan checks only: name the top requirement, add the naming calls' usage and time to the row. It never changes the verdict."""
+        nonlocal named, dur
+        if namer is None:
+            return
+        result = namer()
+        named = result.named
+        usage_kw["input_tokens"] += result.input_tokens
+        usage_kw["output_tokens"] += result.output_tokens
+        usage_kw["cost_usd"] += result.cost_usd
+        dur = now_ms() - t0
+
+    def named_kw() -> Dict[str, object]:
+        return {} if named is None else {"requirement_index": named.index, "requirement_score": named.score}
+
     if mode == CheckMode.COUNT:
-        log.record_action(
+        name_it()
+        record(
             action_id=action_id,
             utc=utc,
             action=action_name,
@@ -309,12 +400,13 @@ def _evaluate_rule(
             duration_ms=dur,
             session=session,
             **usage_kw,
+            **named_kw(),
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "counted", "")
 
     refusal_key = f"{session or 'default'}:{spec.name}:{turn_key}"
     if mode == CheckMode.ONCE and state.has_seen_refusal(refusal_key):
-        log.record_action(
+        record(
             action_id=action_id,
             utc=utc,
             action=action_name,
@@ -333,9 +425,11 @@ def _evaluate_rule(
     if mode == CheckMode.ONCE:
         state.mark_refusal_seen(refusal_key)
 
+    name_it()
+    where = "" if named is None else f" [requirement {named.index}/{named.total} ({named.score:.2f})]"
     reason = (
         f"agent-check [{spec.name} / playbook:{spec.playbook_id}]: "
-        f"flagged (confidence={verdict.confidence:.2f}, model={verdict.model}); "
+        f"flagged (confidence={verdict.confidence:.2f}, model={verdict.model}){where}; "
         f"disable with `agent-check mode {spec.name} off`"
     )
     if spec.name == UNVOUCHED_ARTIFACT_RULE.name:
@@ -349,7 +443,7 @@ def _evaluate_rule(
             f"(`vouch add FILE --level sign-off` and its three checks), or say plainly that it is a draft. "
             f"(confidence={verdict.confidence:.2f}, model={verdict.model}); disable with `agent-check mode {spec.name} off`"
         )
-    log.record_action(
+    record(
         action_id=action_id,
         utc=utc,
         action=action_name,
@@ -362,6 +456,7 @@ def _evaluate_rule(
         duration_ms=dur,
         session=session,
         **usage_kw,
+        **named_kw(),
     )
     log.record_refusal(
         utc=utc,
@@ -370,7 +465,11 @@ def _evaluate_rule(
         exit_code=2,
         session=session,
     )
-    return CheckOutcome(2, spec.name, spec.playbook_id, refusal_label, reason)
+    message = reason
+    if named is not None:
+        # The requirement's text goes only into this message (the CLI's stderr), never into a log row.
+        message += f'\nrefused requirement {named.index}/{named.total} ({named.score:.2f}) "{quote_text(named.text)}"'
+    return CheckOutcome(2, spec.name, spec.playbook_id, refusal_label, message)
 
 
 def run_stop_check(
@@ -435,8 +534,33 @@ def run_intent_check(
     now_utc: Callable[[], str],
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
+    kind: str = "delivered",
 ) -> CheckOutcome:
+    """`kind` "delivered" (the default, merge-gate's call) checks a diff stat as it always did. "plan" (the change workflow's call) checks a proposal:
+    its own heading and question, a refusal only above 0.5, and on a refusal the top requirement is named."""
     validate_model(model)
+    if kind not in INTENT_KINDS:
+        raise ValueError(f"unknown intent kind: {kind!r} (expected one of {', '.join(INTENT_KINDS)})")
+    if kind == "plan":
+        plan_text = plan_state_text(owner_messages, asks_text, diff_stat)
+        return _evaluate_rule(
+            spec=INTENT_RULE,
+            text=plan_text,
+            model=model,
+            session=session,
+            turn_key=turn_key,
+            classifier=classifier,
+            state=state,
+            log=log,
+            now_utc=now_utc,
+            now_ms=now_ms,
+            new_id=new_id,
+            action_name="intent",
+            question=INTENT_PLAN_QUESTION,
+            block_above=PLAN_BLOCK_ABOVE,
+            namer=lambda: name_refused_requirement(classifier=classifier, model=model, owner=owner_messages, asks=asks_text, text=plan_text),
+            kind="plan",
+        )
     combined = (
         f"OWNER MESSAGES:\n{owner_messages}\n\n"
         f"ASKS / INTENT CHECKLIST:\n{asks_text}\n\n"
@@ -572,11 +696,18 @@ def run_bench(
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
     session: Optional[str],
+    kind: str = "delivered",
 ) -> BenchResult:
     validate_model(model)
     if rule not in ALL_RULES:
         raise ValueError(f"unknown rule: {rule!r}")
+    if kind not in INTENT_KINDS:
+        raise ValueError(f"unknown bench kind: {kind!r} (expected one of {', '.join(INTENT_KINDS)})")
+    if kind == "plan" and rule != INTENT_RULE.name:
+        raise ValueError(f"--kind plan applies only to the {INTENT_RULE.name} rule, not {rule!r}")
     spec = ALL_RULES[rule]
+    question = INTENT_PLAN_QUESTION if kind == "plan" else spec.question
+    tag = {"kind": "plan"} if kind == "plan" else {}
     t0 = now_ms()
     pairs: List[Tuple[bool, bool]] = []
     total_in = 0
@@ -584,8 +715,8 @@ def run_bench(
     total_cost = 0.0
     try:
         for text, expected in samples:
-            verdict = classifier.classify(model, spec.question, text)
-            pairs.append((expected, verdict.positive))
+            verdict = classifier.classify(model, question, text)
+            pairs.append((expected, verdict.confidence > PLAN_BLOCK_ABOVE if kind == "plan" else verdict.positive))
             total_in += verdict.input_tokens
             total_out += verdict.output_tokens
             total_cost += verdict.cost_usd
@@ -607,6 +738,7 @@ def run_bench(
             input_tokens=total_in,
             output_tokens=total_out,
             cost_usd=round(total_cost, 8),
+            **tag,
         )
         raise RuntimeError(err) from exc
 
@@ -630,5 +762,6 @@ def run_bench(
         input_tokens=total_in,
         output_tokens=total_out,
         cost_usd=round(total_cost, 8),
+        **tag,
     )
     return res

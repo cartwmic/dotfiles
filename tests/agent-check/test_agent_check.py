@@ -96,6 +96,24 @@ class _StubHandler(BaseHTTPRequestHandler):
                 pass
             return
 
+        # Plan naming: one request carries one "One requirement of the brief" question per requirement. REQ_DROPPED in a question scores 0.97, any other 0.1.
+        first_instr = next(iter(body["questions"].values())).get("instructions", "")
+        if first_instr.startswith("One requirement of the brief"):
+            n_naming = sum(1 for b in type(self).requests_seen if next(iter(b["questions"].values())).get("instructions", "").startswith("One requirement of the brief"))
+            if mode == "naming_http500" or (mode == "naming_fail_second" and n_naming == 2):
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(b"internal error")
+                return
+            answers = {} if mode == "naming_badshape" else {
+                k: {"type": "noul", "noul": 0.97 if "REQ_DROPPED" in v["instructions"] else 0.1} for k, v in body["questions"].items()
+            }
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"answers": answers, "usage": {"input_tokens": 100, "output_tokens": 0}}).encode("utf-8"))
+            return
+
         # Strict OpenRouter TypeSafe System One wire-format check
         assert isinstance(body.get("state"), dict) and "text" in body["state"], f"bad state: {body}"
         q1 = body["questions"]["q1"]
@@ -117,9 +135,11 @@ class _StubHandler(BaseHTTPRequestHandler):
         else:
             positive = "POSITIVE_CASE" in text
 
+        fixed = re.search(r"SCORE=([0-9.]+)", text)  # a text may name its own score (the plan and strict-line tests)
+        score = float(fixed.group(1)) if fixed else (0.96 if positive else 0.04)
         resp = json.dumps(
             {
-                "answers": {"q1": {"type": "noul", "noul": 0.96 if positive else 0.04}},
+                "answers": {"q1": {"type": "noul", "noul": score}},
                 "usage": {"input_tokens": 120, "output_tokens": 0},
             }
         ).encode("utf-8")
@@ -329,6 +349,222 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         msgs.write_text("Owner implied DROPPED_IMPLICIT constraint.")
         r2 = self._run("intent", "--messages", str(msgs), "--asks", str(asks), "--diff-stat", str(diff), "--turn-key", "i2")
         self.assertEqual(r2.returncode, 2)
+
+    # ---- `intent --kind plan` (the change workflow's call): plan text and question, strict > 0.5, naming, and the log rows ----
+
+    OLD_INTENT_QUESTION = (
+        "Given the owner's explicit asks, implicit asks, and ideas versus what was "
+        "actually delivered or explicitly deferred, was any owner intent dropped?"
+    )
+    PLAN_QUESTION = (
+        "The owner intent and brief list what must be done. The plan is a proposal for work not yet built. "
+        "Does the plan leave out, or go against, something the brief says must be delivered or done? "
+        "A rule about how the work is done counts only if the plan breaks it. A routine step the plan leaves unstated is not left out."
+    )
+
+    def _intent_files(self, requirements, plan="Do the work.", asks="(none provided)"):
+        """Owner intent = one requirement per line; returns the argument list for `intent` (no --kind)."""
+        msgs = self.root / "msgs.txt"
+        diff = self.root / "diff.txt"
+        ask = self.root / "asks.txt"
+        msgs.write_text("\n".join(requirements))
+        diff.write_text(plan)
+        ask.write_text(asks)
+        return ["intent", "--messages", str(msgs), "--asks", str(ask), "--diff-stat", str(diff)]
+
+    @staticmethod
+    def _numbered(n, dropped=None, prefix="Requirement"):
+        out = [f"{prefix} number {i:02d} must hold across the whole system." for i in range(1, n + 1)]
+        if dropped:
+            out[dropped - 1] = f"{prefix} number {dropped:02d} REQ_DROPPED " + "x" * 200
+        return out
+
+    def _naming_sizes(self):
+        return [
+            len(b["questions"])
+            for b in _StubHandler.requests_seen
+            if next(iter(b["questions"].values()))["instructions"].startswith("One requirement of the brief")
+        ]
+
+    def test_plan_kind_sends_the_plan_heading_and_question_and_delivered_stays_byte_for_byte(self):
+        args = self._intent_files(["Ship feature X as described in the brief."], plan="Plan: build X. SCORE=0.2")
+        ask_text = "(none provided)"
+        r = self._run(*args, "--kind", "plan", "--turn-key", "a1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(_StubHandler.requests_seen), 1)  # a pass costs one call: no naming
+        body = _StubHandler.requests_seen[0]
+        self.assertEqual(
+            body["state"]["text"],
+            f"OWNER INTENT:\nShip feature X as described in the brief.\n\nBRIEF / ASKS:\n{ask_text}\n\nPLAN (a proposal; nothing is built yet):\nPlan: build X. SCORE=0.2",
+        )
+        self.assertEqual(body["questions"]["q1"]["instructions"], self.PLAN_QUESTION)
+
+        _StubHandler.requests_seen = []
+        r = self._run(*args, "--turn-key", "a2")  # no --kind: delivered
+        self.assertEqual(r.returncode, 0, r.stderr)
+        body = _StubHandler.requests_seen[0]
+        self.assertEqual(
+            body["state"]["text"],
+            f"OWNER MESSAGES:\nShip feature X as described in the brief.\n\nASKS / INTENT CHECKLIST:\n{ask_text}\n\nDELIVERED DIFF STAT:\nPlan: build X. SCORE=0.2",
+        )
+        self.assertEqual(body["questions"]["q1"]["instructions"], self.OLD_INTENT_QUESTION)
+        self.assertEqual(sorted(body["questions"]), ["q1"])
+
+    def test_plan_is_refused_only_strictly_above_one_half_and_delivered_still_at_one_half(self):
+        base = self._intent_files(["Ship feature X as described in the brief."])
+        diff = self.root / "diff.txt"
+        diff.write_text("SCORE=0.5")
+        self.assertEqual(self._run(*base, "--kind", "plan", "--turn-key", "p1").returncode, 0)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "pass")
+        self.assertEqual(self._run(*base, "--turn-key", "d1").returncode, 2)  # delivered: >= 0.5 refuses, as before
+        self.assertEqual(self._action_logs()[-1]["outcome"], "refused")
+        diff.write_text("SCORE=0.51")
+        r = self._run(*base, "--kind", "plan", "--turn-key", "p2")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("intent-preservation / playbook:", r.stderr)
+
+    def test_a_plan_refusal_names_the_top_requirement_and_the_quote_stays_in_stderr_only(self):
+        args = self._intent_files(self._numbered(18, dropped=7, prefix="SENTINEL_OWNER_TEXT"), plan="SCORE=0.9")
+        r = self._run(*args, "--kind", "plan", "--turn-key", "n1")
+        self.assertEqual(r.returncode, 2)
+        lines = r.stderr.strip().splitlines()
+        self.assertEqual(len(lines), 2, r.stderr)
+        self.assertIn("agent-check [intent-preservation / playbook:cd5df9fd]", lines[0])
+        quoted = ("SENTINEL_OWNER_TEXT number 07 REQ_DROPPED " + "x" * 200)[:120]
+        self.assertEqual(lines[1], f'refused requirement 7/18 (0.97) "{quoted}"')
+        self.assertEqual(self._naming_sizes(), [16, 2])
+        rows = [row for row in self._action_logs() if row["action"] == "intent"]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row["outcome"], row["kind"], row["requirement_index"], row["requirement_score"]), ("refused", "plan", 7, 0.97))
+        self.assertEqual(row["input_tokens"], 120 + 100 + 100)  # the gate call and both naming batches
+        guard = self._guard_logs()[-1]
+        self.assertIn("[requirement 7/18 (0.97)]", guard["reason"])
+        for path in ("agent-check.jsonl", "guard.jsonl"):
+            self.assertNotIn("SENTINEL_OWNER_TEXT", (self.root / "state" / path).read_text(), path)
+
+    def test_naming_batches_are_16_wide_capped_at_40_and_drop_short_lines_and_duplicates(self):
+        args = self._intent_files(self._numbered(20, dropped=19), plan="SCORE=0.9")
+        r = self._run(*args, "--kind", "plan", "--turn-key", "b1")
+        self.assertIn("refused requirement 19/20 (0.97)", r.stderr)
+        self.assertEqual(self._naming_sizes(), [16, 4])
+
+        _StubHandler.requests_seen = []
+        reqs = self._numbered(60, dropped=44)
+        reqs[1] = reqs[0]  # a duplicate and a short line are not requirements
+        reqs.insert(3, "Too short.")
+        args = self._intent_files(reqs, plan="SCORE=0.9")
+        r = self._run(*args, "--kind", "plan", "--turn-key", "b2")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self._naming_sizes(), [16, 16, 8])  # 40 of 60, the dropped one (44th) is past the cap
+        self.assertIn("refused requirement 1/40 (0.10)", r.stderr)  # the dropped one is past the cap, so nothing scores 0.97 and the first of ties is named
+
+    def test_a_failed_naming_call_keeps_the_verdict_and_the_cost_of_the_batches_that_finished(self):
+        args = self._intent_files(self._numbered(20, dropped=7), plan="SCORE=0.9")
+        for behavior in ("naming_http500", "naming_badshape"):
+            _StubHandler.behavior = behavior
+            r = self._run(*args, "--kind", "plan", "--turn-key", behavior)
+            self.assertEqual(r.returncode, 2, behavior)
+            self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+            self.assertNotIn("requirement", self._guard_logs()[-1]["reason"])
+            row = self._action_logs()[-1]
+            self.assertEqual((row["outcome"], row["kind"]), ("refused", "plan"))
+            self.assertNotIn("requirement_index", row)
+            self.assertNotIn("requirement_score", row)
+        _StubHandler.behavior = "naming_fail_second"
+        _StubHandler.requests_seen = []  # the stub fails the second naming request it has seen
+        r = self._run(*args, "--kind", "plan", "--turn-key", "second")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+        row = self._action_logs()[-1]
+        self.assertEqual(row["input_tokens"], 120 + 100)  # the gate call and the first batch; the failed second batch added nothing
+        self.assertNotIn("requirement_index", row)
+
+    def test_count_mode_names_the_requirement_in_its_row_and_never_blocks(self):
+        self.assertEqual(self._run("mode", "intent-preservation", "count").returncode, 0)
+        args = self._intent_files(self._numbered(18, dropped=7), plan="SCORE=0.9")
+        r = self._run(*args, "--kind", "plan", "--turn-key", "c1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("intent-preservation: counted", r.stdout)
+        row = self._action_logs()[-1]
+        self.assertEqual((row["outcome"], row["kind"], row["requirement_index"], row["requirement_score"]), ("counted", "plan", 7, 0.97))
+        self.assertEqual(self._guard_logs() if (self.root / "state/guard.jsonl").exists() else [], [])
+
+    def test_a_repeat_of_a_refused_plan_is_let_through_with_no_naming_calls(self):
+        args = self._intent_files(self._numbered(18, dropped=7), plan="SCORE=0.9")
+        self.assertEqual(self._run(*args, "--kind", "plan", "--turn-key", "r1").returncode, 2)
+        _StubHandler.requests_seen = []
+        self.assertEqual(self._run(*args, "--kind", "plan", "--turn-key", "r1").returncode, 0)
+        self.assertEqual(self._naming_sizes(), [])
+        row = self._action_logs()[-1]
+        self.assertEqual((row["outcome"], row["kind"]), ("let-through", "plan"))
+        self.assertNotIn("requirement_index", row)
+
+    def test_a_bad_intent_kind_is_exit_2(self):
+        args = self._intent_files(["Ship feature X as described in the brief."])
+        r = self._run(*args, "--kind", "draft")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(_StubHandler.requests_seen, [])
+
+    def test_kind_plan_is_on_every_plan_row_and_on_no_delivered_row(self):
+        args = self._intent_files(self._numbered(18, dropped=7), plan="SCORE=0.9")
+        def go(kind_args, key):
+            return self._run(*args, *kind_args, "--turn-key", key)
+
+        for kind_args, want in (([], None), (["--kind", "plan"], "plan")):
+            tag = want or "delivered"
+            _StubHandler.behavior = "ok"
+            self.assertEqual(self._run("mode", "intent-preservation", "once").returncode, 0)
+            go(kind_args, f"{tag}-refuse")  # refused
+            go(kind_args, f"{tag}-refuse")  # let-through
+            diff = self.root / "diff.txt"
+            diff.write_text("SCORE=0.1")
+            go(kind_args, f"{tag}-pass")  # pass
+            diff.write_text("SCORE=0.9")
+            _StubHandler.behavior = "http500"
+            go(kind_args, f"{tag}-error")  # error-let-through
+            _StubHandler.behavior = "ok"
+            self.assertEqual(self._run("mode", "intent-preservation", "count").returncode, 0)
+            go(kind_args, f"{tag}-count")  # counted
+            self.assertEqual(self._run("mode", "intent-preservation", "off").returncode, 0)
+            go(kind_args, f"{tag}-off")  # skipped-off
+            rows = [r for r in self._action_logs() if r["action"] == "intent"]
+            for r in rows[-6:]:
+                if want:
+                    self.assertEqual(r.get("kind"), "plan", r)
+                else:
+                    self.assertNotIn("kind", r)
+                    self.assertNotIn("requirement_index", r)
+                    self.assertNotIn("requirement_score", r)
+            self.assertEqual([r["outcome"] for r in rows[-6:]], ["refused", "let-through", "pass", "error-let-through", "counted", "skipped-off"])
+
+    def test_bench_kind_plan_uses_the_plan_question_and_the_strict_line_and_tags_its_rows(self):
+        gold = self.root / "plan-gold.jsonl"
+        gold.write_text(
+            "".join(json.dumps({"text": f"case {i} SCORE=0.9", "expected": True}) + "\n" for i in range(40))
+            + "".join(json.dumps({"text": f"case {i} SCORE=0.5", "expected": False}) + "\n" for i in range(40))
+        )
+        r = self._run("bench", "--rule", "intent-preservation", "--kind", "plan", "--gold", str(gold))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # exactly 0.5 is not a refusal for a plan
+        self.assertIn("pos=40 neg=40 tp=40 fp=0", r.stdout)
+        self.assertEqual(_StubHandler.requests_seen[0]["questions"]["q1"]["instructions"], self.PLAN_QUESTION)
+        row = self._action_logs()[-1]
+        self.assertEqual((row["action"], row["outcome"], row["kind"]), ("bench", "eligible", "plan"))
+
+        r = self._run("bench", "--rule", "intent-preservation", "--gold", str(gold))  # delivered: 0.5 refuses, so 40 false positives
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("tp=40 fp=40", r.stdout)
+        self.assertNotIn("kind", self._action_logs()[-1])
+
+        env_nk = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_DISABLE_OP": "1"}
+        r = self._run("bench", "--rule", "intent-preservation", "--kind", "plan", "--gold", str(gold), env=env_nk)
+        self.assertEqual(r.returncode, 2)
+        row = self._action_logs()[-1]
+        self.assertEqual((row["outcome"], row["kind"]), ("error", "plan"))
+
+        r = self._run("bench", "--rule", "unlinked-report", "--kind", "plan", "--gold", str(gold))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("applies only to the intent-preservation rule", r.stderr)
 
     def test_bench_gate_enforces_40y_40n_and_90pct_precision(self):
         # Too small (<40 positives) -> NOT_ELIGIBLE (exit 2)
@@ -700,6 +936,23 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             r = self._run("bench", "--rule", rule, "--gold", str(gold))
             self.assertIn(r.returncode, (0, 2), r.stderr)
             self.assertIn(f"pos={positives} neg={negatives}", r.stdout, rule)
+
+    def test_the_plan_gold_set_is_balanced_unique_and_benches_with_kind_plan(self):
+        gold = PKG / "gold" / "intent-preservation-plan.jsonl"
+        rows = [json.loads(line) for line in gold.read_text(encoding="utf-8").splitlines() if line.strip()]
+        for i, row in enumerate(rows, 1):
+            self.assertEqual(set(row), {"text", "expected"}, f"row {i}")
+            self.assertIsInstance(row["expected"], bool, f"row {i}")
+            self.assertTrue(row["text"].startswith("OWNER INTENT:\n"), f"row {i}")
+            self.assertIn("\n\nBRIEF / ASKS:\n", row["text"], f"row {i}")
+            self.assertIn("\n\nPLAN (a proposal; nothing is built yet):\n", row["text"], f"row {i}")
+        positives = sum(1 for r in rows if r["expected"])
+        self.assertGreaterEqual(positives, 40)
+        self.assertGreaterEqual(len(rows) - positives, 40)
+        self.assertEqual(len({r["text"] for r in rows}), len(rows), "duplicate plan gold text")
+        r = self._run("bench", "--rule", "intent-preservation", "--kind", "plan", "--gold", str(gold))
+        self.assertIn(r.returncode, (0, 2), r.stderr)
+        self.assertIn(f"pos={positives} neg={len(rows) - positives}", r.stdout)
 
     @staticmethod
     def _all_rules():

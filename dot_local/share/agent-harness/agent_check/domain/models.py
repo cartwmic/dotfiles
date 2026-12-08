@@ -96,6 +96,23 @@ INTENT_RULE = RuleSpec(
     default_mode=CheckMode.ONCE,
 )
 
+# `agent-check intent --kind plan` (the change workflow hands over a PLAN, not a delivered diff): a plan heading, a plan-aware question, a strict `>` line, and on a
+# refusal one yes/no question per stated requirement to name the top one. `--kind delivered` (the default, and merge-gate's call) keeps the text, question and
+# `>= 0.5` line above untouched.
+INTENT_KINDS: Tuple[str, ...] = ("delivered", "plan")
+INTENT_PLAN_HEADING = "PLAN (a proposal; nothing is built yet)"
+INTENT_PLAN_QUESTION = (
+    "The owner intent and brief list what must be done. The plan is a proposal for work not yet built. "
+    "Does the plan leave out, or go against, something the brief says must be delivered or done? "
+    "A rule about how the work is done counts only if the plan breaks it. A routine step the plan leaves unstated is not left out."
+)
+# A plan is refused only when its score is strictly above this (six logged refusals sat at exactly 0.5).
+PLAN_BLOCK_ABOVE = 0.5
+REQ_MIN_CHARS = 25
+REQ_CAP = 40
+REQ_BATCH = 16
+REQ_QUOTE_CHARS = 120
+
 # Standalone `agent-check claim-check`: the owner of a claim asks whether the cited evidence backs it. It is one cheap classifier call,
 # so it is never sign-off: the byte-bound 3-reader `vouch` command is (Owner Intent v9, F1.1). It was named `vouch` until F1.1.
 # Positive means the claim is NOT supported (refuse). Explicit invocations refuse on first hit, so the default mode is ALWAYS.
@@ -303,6 +320,17 @@ class DecisionVerdict:
 
 
 @dataclass(frozen=True)
+class ManyVerdict:
+    """One probability per question, in the order asked (`classify_many`)."""
+
+    scores: Tuple[float, ...]
+    model: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+
+
+@dataclass(frozen=True)
 class BenchResult:
     rule: str
     model: str
@@ -357,6 +385,43 @@ def evaluate_bench(
         reason=reason,
     )
 
+
+
+# --- intent --kind plan: the text the classifier sees, and the requirements named on a refusal (pure text work) -----------------------------------------------
+_BULLET = re.compile(r"^\s*(\d+\.|-|\*)\s*")
+_SENTENCE_SPLIT = re.compile(r"(?<=[.;])\s+(?=[A-Z`\"'(])")
+
+
+def plan_state_text(owner: str, asks: str, plan: str) -> str:
+    """The text of a plan check. The plan is added exactly as given (no strip, no added newline): scores sit near the line, so whitespace can flip them."""
+    return f"OWNER INTENT:\n{owner}\n\nBRIEF / ASKS:\n{asks}\n\n{INTENT_PLAN_HEADING}:\n{plan}"
+
+
+def split_requirements(owner: str, asks: str) -> List[str]:
+    """The owner intent and asks as separate requirements: each line, and each sentence of a line, of REQ_MIN_CHARS or more, without duplicates, the first REQ_CAP."""
+    text = (owner + "\n" + asks).replace("Rules for this change:", "\n")
+    out: List[str] = []
+    for line in text.split("\n"):
+        line = _BULLET.sub("", line.strip())
+        for sentence in _SENTENCE_SPLIT.split(line):
+            sentence = sentence.strip()
+            if len(sentence) >= REQ_MIN_CHARS and sentence not in out:
+                out.append(sentence)
+    return out[:REQ_CAP]
+
+
+def requirement_question(requirement: str) -> str:
+    return (
+        f'One requirement of the brief: "{requirement}"\n'
+        "Does the plan leave this requirement out, or go against it? "
+        "A plan is a proposal for work not yet built, so a requirement about how the work is done counts only if the plan breaks it; "
+        "a routine step the plan leaves unstated is not left out."
+    )
+
+
+def quote_text(requirement: str) -> str:
+    """The first REQ_QUOTE_CHARS characters of a requirement, whitespace collapsed to single spaces so it stays on one line."""
+    return " ".join(requirement.split())[:REQ_QUOTE_CHARS]
 
 
 # --- unvouched-artifact: what a reply points at (pure text work, no I/O) -------------------------------------------------------------------------------
