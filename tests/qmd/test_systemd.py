@@ -4,6 +4,7 @@ Static: the service, the timer, the load script and `.chezmoiignore` are rendere
 load script runs as a real process against a fake systemctl; the service's runner is run against a fake qmd-refresh that exits 75.
 Nothing here calls the real systemctl, qmd or heavy-gate.
 """
+import json
 import shutil
 import subprocess
 import sys
@@ -146,28 +147,43 @@ class IgnoreTest(unittest.TestCase):
                 self.assertEqual(want & got, want if on else set())
 
 
+def without_probe(calls):
+    """The systemctl calls after the loader's own `show-environment` probe."""
+    return [c for c in calls if c != "show-environment"]
+
+
 FAKE_SYSTEMCTL = """#!/bin/sh
 echo "$*" >> "$FAKE/calls"
+[ -n "${FAIL_ON:-}" ] && [ "${FAIL_ON:-}" = "${2:-}" ] && exit 1
 case "$*" in
   "--user show-environment") [ -z "${NO_MANAGER:-}" ] ;;
   "--user is-active --quiet qmd-refresh.timer") [ -f "$FAKE/active" ] ;;
-  "--user restart qmd-refresh.timer") touch "$FAKE/active" ;;
-  "--user disable --now qmd-refresh.timer") [ -n "${STUCK:-}" ] || rm -f "$FAKE/active" ;;
+  "--user restart qmd-refresh.timer") [ -n "${RESTART_LEAVES_INACTIVE:-}" ] || touch "$FAKE/active" ;;
+  "--user disable --now qmd-refresh.timer") if [ -n "${STUCK:-}" ]; then exit 1; else rm -f "$FAKE/active"; fi ;;
   *) : ;;
 esac
 """
 
 
 class LoaderTest(unittest.TestCase):
-    def run_loader(self, data="", installed=True, **env):
+    def run_loader(self, data="", installed=True, row="true", hosts="[testhost]", approved_by="michael", approvals=True, check=True, active=None,
+                   root=None, **env):
+        """Runs the rendered loader as a real process against the fake systemctl and (unless `check` says otherwise) the real qmd_refresh_check.py.
+
+        row: the `enabled:` value of the qmd-refresh approval row (None: the file has no such row); approvals False: no approvals file at all.
+        check: True installs the real check script, False leaves it uninstalled, an int N installs a Python stub that exits N.
+        active: whether the timer is running when the loader starts (default: running when the setting is off, stopped otherwise).
+        Returns (process, systemctl calls, units dir, scratch root); the loader's own log is read with self.lines(root).
+        The calls include the loader's `show-environment` probe; tests that list the rest of the calls use without_probe()."""
         script = render(LOADER, data=data)[0].stdout
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
+        if root is None:
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            root = Path(tmp.name)
         home, fake, bin_ = root / "home", root / "fake", root / "bin"
         units = home / ".config/systemd/user"
         for d in (units, fake, bin_):
-            d.mkdir(parents=True)
+            d.mkdir(parents=True, exist_ok=True)
         (bin_ / "systemctl").write_text(FAKE_SYSTEMCTL)
         (bin_ / "uname").write_text("#!/bin/sh\necho Linux\n")
         for f in bin_.iterdir():
@@ -175,47 +191,185 @@ class LoaderTest(unittest.TestCase):
         if installed:
             (units / "qmd-refresh.service").write_text("")
             (units / "qmd-refresh.timer").write_text("")
-        if data:
-            (fake / "active").write_text("")   # disabled: the timer is running when the loader starts
+        (fake / "calls").unlink(missing_ok=True)
+        (fake / "active").unlink(missing_ok=True)
+        if bool(data) if active is None else active:
+            (fake / "active").write_text("")
+        if check is not False:
+            (home / ".local/user_scripts").mkdir(parents=True, exist_ok=True)
+            stub = home / ".local/user_scripts/qmd_refresh_check.py"
+            stub.write_text(CHECK.read_text() if check is True else "import sys\nsys.exit(%d)\n" % check)
+        approvals_file = root / "approvals.yaml"
+        if approvals:
+            approvals_file.write_text("schedules:\n" + ("" if row is None else
+                "  qmd-refresh:\n    kind: systemd-user-timer\n    enabled: %s\n    hosts: %s\n    approved_by: %s\n    approved_at: \"2026-12-03\"\n"
+                % (row, hosts, approved_by)))
         p = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=30,
-                           env=dict(env, HOME=str(home), FAKE=str(fake), PATH="%s:%s" % (bin_, SYS)))
+                           env=dict(env, HOME=str(home), FAKE=str(fake), PATH="%s:%s" % (bin_, SYS), SCHEDULE_APPROVALS_FILE=str(approvals_file),
+                                    STEWARD_HOSTNAME="testhost", QMD_REFRESH_LOG_DIR=env.get("QMD_REFRESH_LOG_DIR", str(root / "logs"))))
         calls = (fake / "calls").read_text().splitlines() if (fake / "calls").exists() else []
-        return p, [c.replace("--user ", "") for c in calls], units
+        return p, [c.replace("--user ", "") for c in calls], units, root
+
+    def lines(self, root, name="qmd-refresh-loader.jsonl"):
+        f = root / "logs" / name
+        return [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
+
+    def assertLogged(self, root, outcome, reason):
+        """Exactly one line in the loader's own log, with the fields the docs name, and this outcome and reason."""
+        got = self.lines(root)
+        self.assertEqual(len(got), 1, got)
+        self.assertEqual(sorted(got[0]), ["action", "duration_s", "outcome", "reason", "ts"])
+        self.assertEqual(got[0]["action"], "loader")
+        self.assertEqual((got[0]["outcome"], got[0]["reason"]), (outcome, reason))
 
     def test_enabled_enables_restarts_and_checks_active(self):
-        p, calls, _ = self.run_loader()
+        # A real `enabled: true` row, read by the real check script; the timer starts stopped, so restart is what makes it active.
+        p, calls, _, root = self.run_loader(active=False)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual([c for c in calls if c != "show-environment"],
                          ["daemon-reload", "enable qmd-refresh.timer", "restart qmd-refresh.timer", "is-active --quiet qmd-refresh.timer"])
+        self.assertLogged(root, "loaded", "loaded")
+        self.assertEqual([l["outcome"] for l in self.lines(root, "qmd-refresh-check.jsonl")], ["enabled"])
 
-    def test_enabled_without_the_units_fails_the_apply(self):
-        p, calls, _ = self.run_loader(installed=False)
+    def test_a_paused_row_leaves_the_timer_stopped_and_never_restarts_it(self):
+        # 2026-12-07: an apply re-ran this loader, it restarted a timer that had been stopped on purpose, and an embed ran for 2.5 h.
+        cases = (("enabled: false", dict(row="false"), "disabled"),
+                 ("no row", dict(row=None), "row-missing"),
+                 ("host not listed", dict(hosts="[other]"), "host-not-listed"),
+                 ("approval incomplete", dict(approved_by='""'), "approval-incomplete"),
+                 ("unreadable", dict(approvals=False), "unreadable"))
+        for name, kw, why in cases:
+            with self.subTest(name):
+                p, calls, units, root = self.run_loader(active=True, **kw)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(without_probe(calls), ["daemon-reload", "disable --now qmd-refresh.timer", "is-active --quiet qmd-refresh.timer"])
+                self.assertIn("left stopped", p.stdout)
+                self.assertEqual(len(list(units.iterdir())), 2)   # the units stay installed; only the timer is off
+                self.assertFalse((root / "fake/active").exists())
+                self.assertLogged(root, "paused", "row-does-not-allow")
+                self.assertEqual([l["outcome"] for l in self.lines(root, "qmd-refresh-check.jsonl")], [why])
+
+    def test_a_paused_row_with_a_timer_that_will_not_stop_fails_the_apply(self):
+        p, calls, _, root = self.run_loader(row="false", active=True, STUCK="1")
         self.assertEqual(p.returncode, 1)
         self.assertNotIn("restart qmd-refresh.timer", calls)
+        self.assertIn("is-active --quiet qmd-refresh.timer", calls)   # set -e did not abort before the check
+        self.assertLogged(root, "stuck", "will-not-stop")
+
+    def test_a_missing_check_script_fails_the_apply_without_starting_the_timer(self):
+        p, calls, _, root = self.run_loader(check=False)
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(without_probe(calls), ["daemon-reload"])
+        self.assertLogged(root, "check-missing", "check-script-not-installed")
+
+    def test_a_check_that_crashes_fails_the_apply_and_touches_nothing(self):
+        # A stub that exits 2 or 127 is not the check's refusal (1): the timer is neither started nor stopped.
+        for n in (2, 127):
+            with self.subTest(exit=n):
+                p, calls, _, root = self.run_loader(check=n, active=True)
+                self.assertEqual(p.returncode, 1)
+                self.assertEqual(without_probe(calls), ["daemon-reload"])
+                self.assertTrue((root / "fake/active").exists())
+                self.assertLogged(root, "check-error", "check-exit-%d" % n)
+
+    def test_enabled_without_the_units_fails_the_apply(self):
+        p, calls, _, root = self.run_loader(installed=False)
+        self.assertEqual(p.returncode, 1)
+        self.assertNotIn("restart qmd-refresh.timer", calls)
+        self.assertLogged(root, "failed", "units-missing")
+
+    def test_every_enabled_failure_path_is_logged(self):
+        # Seeded faults: each way the enabled branch can fail leaves exactly one record naming it, and stops where it should.
+        cases = (("daemon-reload", dict(FAIL_ON="daemon-reload"), "daemon-reload-failed", ["daemon-reload"]),
+                 ("enable", dict(FAIL_ON="enable"), "enable-failed", ["daemon-reload", "enable qmd-refresh.timer"]),
+                 ("restart", dict(FAIL_ON="restart"), "restart-failed", ["daemon-reload", "enable qmd-refresh.timer", "restart qmd-refresh.timer"]),
+                 ("not active", dict(RESTART_LEAVES_INACTIVE="1"), "not-active",
+                  ["daemon-reload", "enable qmd-refresh.timer", "restart qmd-refresh.timer", "is-active --quiet qmd-refresh.timer"]))
+        for name, env, reason, want in cases:
+            with self.subTest(name):
+                p, calls, _, root = self.run_loader(active=False, **env)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertEqual(without_probe(calls), want)
+                self.assertLogged(root, "failed", reason)
+
+    def test_an_unnamed_abort_is_still_logged_with_its_status(self):
+        # The off branch removes the units and reloads; a reload that fails aborts under set -e with no explicit path, and the trap still records it.
+        p, _, _, root = self.run_loader(data=OFF, FAIL_ON="daemon-reload")
+        self.assertEqual(p.returncode, 1)
+        self.assertLogged(root, "failed", "failed with status 1")
 
     def test_disabled_stops_the_timer_removes_both_units_and_reloads(self):
-        p, calls, units = self.run_loader(data=OFF)
+        p, calls, units, root = self.run_loader(data=OFF)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual([c for c in calls if c != "show-environment"],
                          ["disable --now qmd-refresh.timer", "is-active --quiet qmd-refresh.timer", "daemon-reload"])
         self.assertEqual(list(units.iterdir()), [])
+        self.assertLogged(root, "unloaded", "qmd.refresh.enabled-false")
 
     def test_disabled_but_the_timer_will_not_stop_fails_and_keeps_the_units(self):
-        p, _, units = self.run_loader(data=OFF, STUCK="1")
+        p, _, units, root = self.run_loader(data=OFF, STUCK="1")
         self.assertEqual(p.returncode, 1)
         self.assertEqual(len(list(units.iterdir())), 2)
+        self.assertLogged(root, "stuck", "will-not-stop")
 
     def test_no_systemd_user_manager_is_a_notice_and_a_clean_exit(self):
-        p, calls, _ = self.run_loader(NO_MANAGER="1")
+        p, calls, _, root = self.run_loader(NO_MANAGER="1")
         self.assertEqual(p.returncode, 0)
         self.assertIn("no systemd user manager", p.stdout)
         self.assertEqual(calls, ["show-environment"])
+        self.assertLogged(root, "skipped", "no-systemd-manager")
+
+    def test_the_log_counts_runs_across_applies(self):
+        # "How many runs, how many failed" is answered from the log alone: paused, then enabled, in the same log dir.
+        _, _, _, root = self.run_loader(row="false", active=True)
+        p, _, _, _ = self.run_loader(root=root, active=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual([(l["outcome"], l["reason"]) for l in self.lines(root)], [("paused", "row-does-not-allow"), ("loaded", "loaded")])
+
+    def test_a_log_that_cannot_be_written_does_not_change_the_exit_code(self):
+        p, _, _, _ = self.run_loader(row="false", active=True, QMD_REFRESH_LOG_DIR="/proc/nope/logs")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
     def test_the_rendered_script_changes_with_the_setting_and_names_the_check_script(self):
         a = render(LOADER)[0].stdout
         self.assertNotEqual(a, render(LOADER, data="qmd:\n  refresh:\n    intervalMinutes: 45")[0].stdout)
         self.assertNotEqual(a, render(LOADER, data=OFF)[0].stdout)
         self.assertRegex(a, r"# check: [0-9a-f]{64}")
+        self.assertRegex(a, r"# approval: [0-9a-f]{64}")
+
+    def test_the_header_changes_with_the_row_and_only_the_gate_fields(self):
+        # chezmoi re-runs a run_onchange script only when its rendered text changes: a row flip must change the text, a notes edit must not.
+        text = LOADER.read_text()
+        self.assertIn("schedule-approvals.yaml", text)
+        line = next(l for l in text.splitlines() if l.startswith("# approval: "))[len("# approval: "):]
+        inc = 'include "dot_config/private_agent-harness/schedule-approvals.yaml"'
+        self.assertIn(inc, line)
+
+        def row(enabled="true", hosts="[omarchy]", by="michael", at='"2026-12-03"', notes="a note"):
+            return ("schedules:\n  other:\n    enabled: true\n  qmd-refresh:\n    enabled: %s\n    hosts: %s\n    approved_by: %s\n    approved_at: %s\n    notes: %s\n"
+                    % (enabled, hosts, by, at, notes))
+
+        def hash_of(yaml):
+            c = Chezmoi()
+            try:
+                return c.run("execute-template", stdin=line.replace(inc, "`%s`" % yaml)).stdout.strip()
+            finally:
+                c.close()
+
+        base = hash_of(row())
+        self.assertRegex(base, r"^[0-9a-f]{64}$")
+        self.assertEqual(hash_of(row(notes="another note")), base)
+        self.assertEqual(hash_of(row().replace("enabled: true\n  qmd", "enabled: false\n  qmd", 1)), base)   # another row's enabled is not this row's
+        seen = {base}
+        for name, yaml in (("enabled", row(enabled="false")), ("hosts", row(hosts="[omarchy, other]")), ("approved_by", row(by="someone")),
+                           ("approved_at", row(at='"2026-12-04"')), ("no row", "schedules:\n  other:\n    enabled: true\n"), ("no schedules", "version: 1\n")):
+            with self.subTest(name):
+                h = hash_of(yaml)
+                self.assertRegex(h, r"^[0-9a-f]{64}$")
+                if name not in ("no row", "no schedules"):
+                    self.assertNotIn(h, seen)
+                seen.add(h)
+        self.assertEqual(hash_of("schedules:\n  other:\n    enabled: true\n"), hash_of("version: 1\n"))   # both are "no row": the same default
 
 
 class RunnerOn75Test(unittest.TestCase):
