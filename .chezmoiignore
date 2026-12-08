@@ -449,6 +449,7 @@ Library/**
 .local/bin/qmd-refresh-scheduled
 .local/bin/qmd
 .local/bin/qmd-search-stats
+.local/bin/qmd-search-check
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -745,6 +746,7 @@ Library/Preferences/pnpm/**
 .local/bin/qmd-refresh
 .local/bin/qmd-refresh-scheduled
 .local/bin/qmd-search-stats
+.local/bin/qmd-search-check
 .local/share/agentsview
 .local/share/agentsview/**
 {{- if not (dig "sshHosts" "kgate" "" .) }}
