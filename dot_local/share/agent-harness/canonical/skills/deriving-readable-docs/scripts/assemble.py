@@ -21,15 +21,15 @@ read it as claims or count it as words.
 --clean also writes the guide without tags and printed markers, next to -o as GUIDE.clean.md.
 --index prints every appendix line as `A4.3f9a | sentences` (the id the line carries, citations taken out with the space before a stop or comma) and writes nothing: it is what the front writer tags from.
 --uncited writes no guide and needs no part1.md (alone: with -o, --clean or --index it is a usage error). It reads the section drafts A3.md, A4.md and on (not GUIDE.md, not the printed
-          A1, A2 and A-last), surfaces.json, and scout.resolved and not-read.txt when present, and prints, for the gap writer's brief, two blocks and nothing else:
-            1. the files no draft cites a line in, repo-relative, one a line, docs (.md .mdx .rst .txt) first and then code, each sorted: paste it under `Files:`. Candidates are the
+          A1, A2 and A-last), surfaces.json, and scout.resolved and not-read.txt when present, and prints two blocks and nothing else:
+            1. the files no draft cites a line in, repo-relative, one a line, docs (.md .mdx .rst .txt) first and then code, each sorted: the gap writer's brief takes it under `Files:`. Candidates are the
                repo's tracked files. Left out: binary, over 800 KB, empty, lockfiles, generated files (*.min.js, *.map, *_pb2.py, *.pb.go, *.generated.*, or @generated, `Code generated`
                or DO NOT EDIT in the first 5 lines), snapshot docs (a line in the first 10 that starts `Snapshot of ... Not maintained`), docs/snapshots/, and what not-read.txt names (a
                folder name matches by whole path part). A test or fixture file (surfaces.py's TEST) is counted but not printed; a doc by extension counts as one only under a
                fixtures, testdata or __snapshots__ folder.
-            2. the surfaces no draft covers: kinds command, flag, route, event, env and found scout names, as `kind | name | path:line` (`scout | name | path:line`), from a file that passes
+            2. the surfaces no draft covers: kinds command, flag, route, event, env and found scout names, as `kind | name | path:line` (`scout | name | path:line`), for the lead to read (the brief does not use them), from a file that passes
                every rule above. A surface is covered when its name (first word, at least 3 characters) is a whole token of the draft text with citations taken out, or its line sits in a
-               cited range. Paste it under `Candidates:`.
+               cited range.
           Block 2 follows block 1 after one blank line; with block 1 empty the output starts with that blank line; with both empty it is empty. A file counts as cited when any draft
           cites any line of it. Log: action `assemble-uncited` with candidate_files, cited_files, uncited_files, uncited_doc_files, uncited_code_files, uncited_test_files, surfaces,
           uncited_surfaces and draft_sections.

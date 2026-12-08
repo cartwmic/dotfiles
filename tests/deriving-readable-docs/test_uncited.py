@@ -1,4 +1,4 @@
-"""assemble.py --uncited, run as the skill runs it: the files no section draft cites a line in, and the surfaces no draft covers, for the gap writer's brief.
+"""assemble.py --uncited, run as the skill runs it: the files no section draft cites a line in (the gap writer's `Files:`), and the surfaces no draft covers (for the lead to read).
 Run: python3 -I tests/deriving-readable-docs/test_uncited.py"""
 import atexit
 import json
@@ -208,12 +208,12 @@ class UncitedTest(unittest.TestCase):
         self.assertIn("CONTRACT.md", files)
         self.assertNotIn("docs/untracked.md", files)
 
-    def test_block_one_passes_lint_brief_and_so_does_a_brief_built_from_block_two_alone(self):
+    def test_block_one_passes_lint_brief_as_files_and_block_two_paths_are_real_repo_files(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as repo:
             make(d, repo)
             out = run(d, repo, "--uncited")[1]
             files, surfaces = blocks(out)
-            Path(d, "brief.md").write_text("Seat: writer, Opus\n\nFiles:\n" + "\n".join(files) + "\n\nCandidates:\n" + "\n".join(surfaces) + "\n")
+            Path(d, "brief.md").write_text("Seat: writer, Opus\n\nFiles:\n" + "\n".join(files) + "\n")
             r = inproc.run(str(SCRIPTS / "lint_brief.py"), str(Path(d, "brief.md")), repo)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             paths = sorted({s.rsplit(" | ", 1)[1].rsplit(":", 1)[0] for s in surfaces})
