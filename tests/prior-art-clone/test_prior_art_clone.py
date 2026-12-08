@@ -100,6 +100,26 @@ class Harness(unittest.TestCase):
         return folder, int(proc.stdout.readline())
 
 
+    def signal_during_mkdtemp(self):
+        """Runs the real main() with tempfile.mkdtemp wrapped to send SIGTERM to itself right after it has made the folder, the gap the handlers must cover."""
+        driver = (
+            "import importlib.machinery, importlib.util, os, signal, sys, tempfile\n"
+            "loader = importlib.machinery.SourceFileLoader('pac', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('pac', loader))\n"
+            "loader.exec_module(mod)\n"
+            "real = tempfile.mkdtemp\n"
+            "def mkdtemp(*a, **k):\n"
+            "    made = real(*a, **k)\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    return made\n"
+            "tempfile.mkdtemp = mkdtemp\n"
+            "sys.exit(mod.main(sys.argv[2:]))\n"
+        )
+        done = subprocess.run([sys.executable, "-c", driver, str(self.script), "file:///x/one", "--", "true"], env=self.env, text=True, capture_output=True,
+                              timeout=60)
+        return done.returncode
+
+
 class PriorArtClone(Harness):
     # --- a run that ends by itself
 
@@ -148,7 +168,7 @@ class PriorArtClone(Harness):
     # --- a run that is interrupted
 
     def interrupted(self, sig):
-        proc = self.start(["file:///x/one", "--", "sh", "-c", "echo $$; exec sleep 600"])
+        proc = self.start(["file:///x/one", "--", "sh", "-c", "echo $$; exec tail -f /dev/null"])
         folder, cmd_pid = self.wait_until_running(proc)
         self.assertTrue(folder.exists())
         proc.send_signal(sig)
@@ -189,7 +209,7 @@ class PriorArtClone(Harness):
         self.assertGreater(rec["bytes"], 1024 * 1024)
 
     def test_cap_stops_the_command_when_it_writes_too_much(self):
-        code, _out, err = self.run_to_end(["file:///x/one", "--", "sh", "-c", "dd if=/dev/zero of=big bs=1048576 count=3 2>/dev/null; sleep 3"],
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "sh", "-c", "dd if=/dev/zero of=big bs=1048576 count=3 2>/dev/null; exec tail -f /dev/null"],
                                           PRIOR_ART_CAP_MIB="2", STUB_MIB="0")
         self.assertEqual(code, 3)
         self.assertIn("stopped: the folder passed the 2 MiB limit", err)
@@ -225,7 +245,7 @@ class PriorArtClone(Harness):
 
     def test_a_command_left_running_in_the_background_is_stopped_before_the_delete(self):
         pidfile = self.stub / "bgpid"
-        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", f"sleep 600 >/dev/null 2>&1 & echo $! > {pidfile}"])
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", f"tail -f /dev/null >/dev/null 2>&1 & echo $! > {pidfile}"])
         self.assertEqual(code, 0)
         pid = int(pidfile.read_text())
         self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
@@ -276,18 +296,12 @@ class PriorArtClone(Harness):
         self.assertEqual(list((home / "tmp").iterdir()), [])
         self.assertEqual(self.records()[0]["outcome"], "tmp-under-home")
 
-    # --- signals at any moment
+    # --- a signal while the folder is being made
 
-    def test_a_signal_at_any_moment_of_start_up_leaves_no_folder(self):
-        # Statistical: the aim is the moment around the folder being made, which a test cannot pin down. A run that
-        # the signal reaches before the handlers exist dies with nothing made; every other run must clean up.
-        for delay in (0, 0.002, 0.005, 0.01, 0.015, 0.02, 0.03, 0.04, 0.05, 0.07, 0.1, 0.15):
-            with self.subTest(delay=delay):
-                proc = self.start(["file:///x/one", "--", "sleep", "30"])
-                time.sleep(delay)
-                proc.send_signal(signal.SIGTERM)
-                proc.wait(timeout=60)
-                self.assertEqual(self.folders(), [])
+    def test_a_signal_just_after_the_folder_is_made_still_deletes_it(self):
+        self.assertEqual(self.signal_during_mkdtemp(), 143)
+        self.assertEqual(self.folders(), [])
+        self.assertEqual(self.records()[0]["outcome"], "interrupted")
 
     # --- it deletes only what it made
 
@@ -368,7 +382,7 @@ class RedControls(Harness):
 
     def test_without_the_signal_handler_a_sigterm_leaves_the_folder(self):
         self.mutant("signal.signal(sig, on_signal)", "pass")
-        proc = self.start(["file:///x/one", "--", "sh", "-c", "echo $$; exec sleep 600"])
+        proc = self.start(["file:///x/one", "--", "sh", "-c", "echo $$; exec tail -f /dev/null"])
         folder, cmd_pid = self.wait_until_running(proc)
         self.addCleanup(os.kill, cmd_pid, signal.SIGKILL)
         proc.send_signal(signal.SIGTERM)
@@ -384,7 +398,7 @@ class RedControls(Harness):
     def test_without_the_group_kill_a_background_command_outlives_the_run(self):
         self.mutant("        if proc is not None:\n            kill_group(proc)", "        if proc is not None and proc.poll() is None:\n            kill_group(proc)")
         pidfile = self.stub / "bgpid"
-        self.run_to_end(["file:///x/one", "--", "sh", "-c", f"sleep 600 >/dev/null 2>&1 & echo $! > {pidfile}"])
+        self.run_to_end(["file:///x/one", "--", "sh", "-c", f"tail -f /dev/null >/dev/null 2>&1 & echo $! > {pidfile}"])
         pid = int(pidfile.read_text())
         self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
         self.assertTrue(alive(pid))
@@ -416,12 +430,10 @@ class RedControls(Harness):
         self.assertEqual(code, 0)
         self.assertGreaterEqual(self.records()[0]["walks"], 5)
 
-    def test_without_the_cap_a_run_is_not_stopped(self):
-        self.mutant("if watch.bytes() > cap_bytes:", "if False:")
-        started = time.monotonic()
-        self.run_to_end(["file:///x/one", "--", "sh", "-c", "dd if=/dev/zero of=big bs=1048576 count=3 2>/dev/null; sleep 1"],
-                        PRIOR_ART_CAP_MIB="1", STUB_MIB="0")
-        self.assertGreaterEqual(time.monotonic() - started, 0.9)  # the run was not stopped: it went on for the whole second (the final read still reports it)
+    def test_without_the_signal_mask_a_signal_while_the_folder_is_made_leaks_it(self):
+        self.mutant("signal.pthread_sigmask(signal.SIG_BLOCK, held)", "pass")
+        self.signal_during_mkdtemp()
+        self.assertEqual(len(self.folders()), 1)
 
     def test_without_the_home_check_the_run_goes_ahead_in_the_home_folder(self):
         self.mutant('if home != Path("/") and Path(base).is_relative_to(home):', "if False:")
