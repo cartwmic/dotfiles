@@ -54,6 +54,10 @@ EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that a
 EXPECTED_SYSTEMD_TIMERS = (*EXPECTED_USER_TIMERS, *EXPECTED_SYSTEM_TIMERS)
 EXPECTED_K8S_CRONJOBS = ("seedbox-sweeper", "syncthing-watch", "homelab-steward-renovate")   # approved schedules that are CronJobs in the homelab cluster (cartwmic-homelab-v2 k8s/seedbox-watch; no model runs)
 EXPECTED_T3_TASKS = ("budget-steward-daily-pass", "budget-steward-weekly-report")   # approved scheduled tasks that run in the budget-steward pod's own T3 (kind t3-task; a model runs; not workflow files here)
+EXPECTED_T3_REMINDERS = {   # one-off reminders Michael approved via Main on 2026-12-06: approvals key -> the exact task id in omarchy's own T3 (kind t3-task; the id has a colon, so it is a task_id: field, not the key)
+    "t3-task-f18e801b-d996-479e-8e1a-2f562e43135e": "scheduled-task:f18e801b-d996-479e-8e1a-2f562e43135e",
+    "t3-task-98d593db-9b83-48a4-b639-9b2b1d2ba989": "scheduled-task:98d593db-9b83-48a4-b639-9b2b1d2ba989",
+}
 REMOVED_STEWARDS = ("steward-email", "steward-backups", "steward-security", "steward-dotfiles-hygiene", "steward-alert", "steward-budget", "steward-homelab")
 SEAT_NAMES = ("coordinator", "lead", "planner", "builder", "builder_small", "scout")
 

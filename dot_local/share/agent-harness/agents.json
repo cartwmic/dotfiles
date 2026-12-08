@@ -418,6 +418,16 @@
       "kind": "approval-row",
       "id": "syncthing-watch",
       "reason": "Read-only watch CronJob; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
+      "id": "t3-task-f18e801b-d996-479e-8e1a-2f562e43135e",
+      "reason": "One-off T3 reminder for Michael on omarchy; a reminder, not a durable agent."
+    },
+    {
+      "kind": "approval-row",
+      "id": "t3-task-98d593db-9b83-48a4-b639-9b2b1d2ba989",
+      "reason": "One-off T3 reminder for Michael on omarchy; a reminder, not a durable agent."
     }
   ]
 }
