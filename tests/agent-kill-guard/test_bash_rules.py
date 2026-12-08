@@ -1902,6 +1902,126 @@ class Stash(unittest.TestCase):
         self.assertNotIn("live coordinator checkout", message)
 
 
+class TokenRefresh(unittest.TestCase):
+    """`session-cost --refresh` and the token-efficiency `collect.py` re-read every Claude Code log with a pool of worker processes that all wait on one disk
+    (2026-12-05 and 2026-12-06: a scout ran one, the host load passed 40). They are refused on every profile; the commands that read the existing data, and text that only names them, pass.
+    The tests hand command text to the rule: the real refresh and the real collect.py never start."""
+    HOME = {"HOME": "/home/user"}
+    EFFICIENCY = "/home/user/.local/share/token-efficiency"
+    REFUSED_REFRESH = [
+        "session-cost --refresh",
+        "session-cost --days 7 --refresh",
+        "session-cost --refresh --days 7",
+        "session-cost --since 2026-12-01T00:00:00Z --until 2026-12-02T00:00:00Z --refresh",
+        "session-cost --snapshot --refresh",
+        "session-cost --snapshot /tmp/x --refresh",
+        "session-cost --ref",
+        "session-cost --r --days 3",
+        "session-cost --refres",
+        "~/.local/bin/session-cost --refresh",
+        "python3 ~/.local/share/token-efficiency/session_cost.py --refresh",
+        "python3 -u session_cost.py --days 3 --refresh",
+        "python3 /x/session_cost.py --refresh",
+        "sh ~/.local/bin/session-cost --refresh",
+        "sh -c 'session-cost --refresh'",
+        "env X=1 session-cost --refresh",
+        "run-and-wake -- session-cost --refresh",
+        "nohup python3 ~/.local/share/token-efficiency/session_cost.py --refresh &",
+        "cd /x && session-cost --refresh",
+        "echo hi; session-cost --refresh",
+        "echo $(session-cost --refresh)",
+    ]
+    REFUSED_COLLECT = [
+        "python3 ~/.local/share/token-efficiency/collect.py",
+        "python3 ~/.local/share/token-efficiency/collect.py /tmp/x",
+        "~/.local/share/token-efficiency/collect.py",
+        "python3 dot_local/share/token-efficiency/collect.py /tmp/x",
+        "cd ~/.local/share/token-efficiency && python3 collect.py",
+        "cd ~/.local/share/token-efficiency && ./collect.py",
+        "sh -c 'python3 /home/user/.local/share/token-efficiency/collect.py'",
+        "run-and-wake -- python3 /x/token-efficiency/collect.py",
+    ]
+    PASSES = [
+        "session-cost",
+        "session-cost --days 7",
+        "session-cost --since 2026-12-01T00:00:00Z --until 2026-12-02T00:00:00Z",
+        "session-cost --snapshot",
+        "session-cost --snapshot /tmp/x",
+        "session-cost --help",
+        "session-cost -h",
+        "session-cost workstreams --since 2026-12-01 --no-collect",
+        "python3 ~/.local/share/token-efficiency/session_cost.py --days 7",
+        "python3 tests/session-cost/test_session_cost.py",
+        "grep session_cost ~/notes.md",
+        "git log --grep=refresh",
+        "git log --grep=session-cost --oneline",
+        "echo session-cost --refresh",
+        "echo 'python3 ~/.local/share/token-efficiency/collect.py'",
+        "rg -n refresh dot_local/share/token-efficiency/session_cost.py",
+        "cat ~/.local/share/token-efficiency/collect.py",
+        "python3 /home/user/git/other-tool/collect.py",
+        "cd ~/git/other-tool && python3 collect.py",
+    ]
+    PROFILES = [{"profile": "personal"}, {"profile": "axon-work-computer"}]
+
+    def found(self, text, **kw):
+        return bash_rules.refusal(text, bash_rules.Context(**dict(ctx(**dict({"cwd": "/home/user/tmp-home/x", "env": self.HOME}, **kw))._asdict(), platform="linux")))
+
+    def assert_refused(self, texts, matched, **kw):
+        for text in texts:
+            for profile in self.PROFILES:
+                with self.subTest(text=text, **profile):
+                    found = self.found(text, **dict(profile, **kw))
+                    self.assertEqual((found[0], found[2]) if found else None, ("token_refresh", matched))
+
+    def test_refresh_is_refused(self):
+        self.assert_refused(self.REFUSED_REFRESH, "session-cost --refresh")
+
+    def test_collect_is_refused(self):
+        self.assert_refused(self.REFUSED_COLLECT, "collect.py")
+        self.assert_refused(["python3 collect.py", "./collect.py /tmp/x"], "collect.py", cwd=self.EFFICIENCY)
+
+    def test_reads_and_other_tools_pass(self):
+        for text in self.PASSES:
+            for profile in self.PROFILES:
+                with self.subTest(text=text, **profile):
+                    self.assertIsNone(self.found(text, **profile))
+        with self.subTest(text="python3 collect.py in another tool's folder"):
+            self.assertIsNone(self.found("python3 collect.py", cwd="/home/user/git/other-tool"))
+
+    def test_message_points_to_the_existing_data(self):
+        message = self.found("session-cost --refresh")[1]
+        self.assertIn("`session-cost --refresh` is refused in agent sessions", message)
+        self.assertIn("`session-cost` without `--refresh`", message)
+        self.assertIn("session-cost workstreams --since DATE --no-collect", message)
+        self.assertNotIn("day old", message)
+        self.assertIn("'--no-collect'", (ROOT / "dot_local/share/token-efficiency/session_cost.py").read_text())
+        self.assertIn("`collect.py` is refused in agent sessions", self.found("python3 ~/.local/share/token-efficiency/collect.py")[1])
+
+    def test_the_real_hook_refuses_and_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hooks, log = Path(tmp) / "hooks", Path(tmp) / "guard.jsonl"
+            hooks.mkdir()
+            for name in ("refuse_pattern_kill.py", "bash_rules.py", "gh_surface.py"):
+                shutil.copy(HOOKS / name, hooks / name)
+            env = {k: v for k, v in os.environ.items() if k != "AGENT_HARNESS_CONTAINER"}
+            env.update(AGENT_HARNESS_PROFILE="personal", AGENT_HARNESS_GUARD_LOG=str(log))
+
+            def run(command):
+                payload = {"tool_name": "Bash", "cwd": tmp, "tool_input": {"command": command}}
+                return _run_hook_proc(hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=env)
+            refused = run("session-cost --days 7 --refresh")
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertIn("refused in agent sessions", refused.stderr)
+            self.assertIn("session-cost workstreams --since DATE --no-collect", refused.stderr)
+            record = json.loads(log.read_text().splitlines()[-1])
+            self.assertEqual((record["action"], record["rule"], record["matched"]), ("refuse", "token_refresh", "session-cost --refresh"))
+            before = log.read_text()
+            allowed = run("session-cost --days 7")
+            self.assertEqual((allowed.returncode, allowed.stderr), (0, ""))
+            self.assertEqual(log.read_text(), before)
+
+
 class Credential(unittest.TestCase):
     """Credential config read raw, or hidden by a line regex, is refused on every profile; the reader and checks that print no value are not.
     REFUSED holds the command shapes of 2026-11-16 (retro proposal 10): RustDesk key and password bytes printed after a regex redaction."""

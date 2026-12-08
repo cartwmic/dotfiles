@@ -1,4 +1,4 @@
-"""Sixteen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
+"""Seventeen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
 
   sleep-poll  (both profiles)  a `while` or `until` loop whose body runs `sleep`: use `run-and-wake -- <cmd>`. Not refused: anything under
               `run-and-wake`, `for` loops, `while read` loops (they walk items), a lone sleep. Skipped for Claude's Monitor tool.
@@ -86,6 +86,11 @@
               pop from one worktree takes another worktree's work (2026-11-24: twice in coordinator worktrees, once as a swap between two builders).
               Read-only `stash list` and `stash show` pass. The refusal names the fix: commit the work in progress on your branch, or make a throwaway
               worktree with `git worktree add <path> origin/main`.
+  token-refresh (both profiles)  a command that runs `session-cost` or `session_cost.py` with `--refresh` (in any argument order, also as `--ref`, which Python's argument parser accepts), or the token-efficiency `collect.py`
+              (a path in a `token-efficiency` folder, or a bare name run from one): each re-reads every Claude Code log with a pool of worker processes that all wait on the same disk (2026-12-05 and 2026-12-06: a scout ran one,
+              the host load passed 40 and builders were held). Not refused: `session-cost` without `--refresh` (including `--snapshot` and `--help`), `session-cost workstreams`, a `collect.py` of another tool, and text that only
+              mentions the commands (`grep session_cost`, `git log --grep=refresh`, `echo`). The refusal names the existing data: `session-cost`, or `session-cost workstreams --since DATE --no-collect`. The daily timer and a
+              person at a terminal do not go through the hook.
   live git    (work only: the personal profile has no coordinator daemon checkout)  git that changes the working tree, index, HEAD or a branch of the live coordinator checkout, ~/git/coordinator (and the profile's own checkout when it is another path: line 1 of the `coordinator-instance` file chezmoi renders, ~/coordinator-work on work),
               which the coordinator daemon runs from (2026-11-11: a reviewer checked out PR #438 there and the daemon restarted onto PR code;
               2026-11-16: a builder ran `git merge origin/main` there). Refused: merge, pull, reset, checkout, switch, restore, commit, rebase,
@@ -293,6 +298,15 @@ STASH = (
     "Commit your work in progress on your branch, or make a throwaway worktree for a clean tree: `git worktree add <path> origin/main`. "
     "`git stash list` and `git stash show` are allowed."
 )
+
+
+TOKEN_REFRESH = (
+    "`%s` is refused in agent sessions: it reads every Claude Code log again with a pool of worker processes that all wait on the same disk, and two such runs held builders back when the host load passed 40. "
+    "Read the data that is already collected: `session-cost` without `--refresh` (with `--days N`, or `--since ISO --until ISO`), or `session-cost workstreams --since DATE --no-collect`. "
+    "The table says when the data was last collected. A person refreshes it at a terminal, and the daily timer does where one runs."
+)
+TOKEN_EFFICIENCY = re.compile(r"(?:^|/)token-efficiency(?:/|$)")
+COST_COMMANDS = {"session-cost", "session_cost.py"}
 
 
 DOCKER = (
@@ -643,6 +657,7 @@ FLAG_ROWS = {
     ("pytest", ""): "k:=,m:=,p:=,c:=,o:=,W:=,n:=,r:=,deselect=,ignore=,ignore-glob=,maxfail=,rootdir=,confcutdir=,tb=,basetemp=,junitxml=,import-mode=,capture=,durations=",
     ("test-changed", ""): "list,slow,h:help",  # scripts/test-changed in this repo
     ("jobs", ""): "j:jobs=",  # any command's parallelism flag, read to catch `--jobs 6` over a test folder
+    ("session-cost", ""): "days=,now=,since=,until=,db=,refresh,snapshot?,h:help",
     ("sh", ""): "c:=,o:=,O:=",  # sh, bash, zsh: the options before the script that take a value
     # grep, rg, sed, awk, jq, yq: only the flags that take a value are listed (any other is read as one that does not), because the file reader needs to know which
     # words are values, not files. `regexp`, `file`, `expression`, `from-file` are the ones that supply the pattern or script, so every operand is a file (FILE_SUPPLIERS).
@@ -1678,6 +1693,39 @@ def stash_rule(walk, ctx):
     return None
 
 
+def _program(words):
+    """(what a command runs, its arguments): the script of `python3 SCRIPT ...` or `sh SCRIPT ...`, else the command itself. (None, []) when no script is named."""
+    name = _base(words[0])
+    if name in SHELLS:
+        script = normalise([("sh", "")], words[1:], until_positional=True)
+        return (script.positional[0], script.tail) if script.positional else (None, [])
+    if name.startswith("python"):
+        run = _python_command(words)
+        return (run[1], run[2]) if run and run[0] == "script" else (None, [])
+    return words[0], words[1:]
+
+
+def _refreshes(args):
+    """True when the arguments of session_cost.py carry `--refresh`, or a prefix of it that Python's argument parser accepts (`--ref`)."""
+    read = normalise([("session-cost", "")], args)
+    return any(spelling.startswith("--") and name and "refresh".startswith(name) for name, _, spelling in read.flags)
+
+
+def token_refresh_rule(walk, ctx):
+    """`session-cost --refresh` and the token-efficiency `collect.py` re-read every Claude Code log with a pool of worker processes. Only the command position counts, so text that mentions them passes.
+    A `collect.py` is the token-efficiency one when its path, or the directory a relative path runs from, is in a `token-efficiency` folder."""
+    for cmd in walk.cmds:
+        target, args = _program(cmd.words)
+        if target is None:
+            continue
+        name = _base(target)
+        if name in COST_COMMANDS and _refreshes(args):
+            return Matched(TOKEN_REFRESH % "session-cost --refresh", "session-cost --refresh")
+        if name == "collect.py" and TOKEN_EFFICIENCY.search(os.path.join(cmd.cwd or "", target)):
+            return Matched(TOKEN_REFRESH % "collect.py", "collect.py")
+    return None
+
+
 def live_git_rule(walk, ctx):
     if _coordinator_off(ctx):  # the personal desktop has no coordinator daemon checkout to protect; the pod still does
         return None
@@ -2125,7 +2173,7 @@ def apply_rule(walk, ctx):
     return None
 
 
-RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, shartifacts_link_rule, credential_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
+RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, token_refresh_rule, live_git_rule, shartifacts_link_rule, credential_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
 
 
 def refusal(text, ctx):

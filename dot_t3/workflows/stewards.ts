@@ -352,7 +352,7 @@ const STEWARDS: StewardSpec[] = [
     // The `burn-daily` run (burn-check.ts --always) wakes the steward with the reading every morning. The reading is added to the brief when it can be had; without it the steward still runs from session-cost.
     precheck: { kind: "steward-check", script: "burn-check.ts", args: ["--always"], schedule: "burn-daily", optional: true, timeoutMs: 300_000 },
     task:
-      "Audit Claude and model token use and the weekly limit burn rate. Run `session-cost` (list-price $/day per seat, last 7 days against the 7 before; `session-cost --refresh` first if the last hour matters) and read ~/.local/state/token-efficiency/log.jsonl. " +
+      "Audit Claude and model token use and the weekly limit burn rate. Run `session-cost` (list-price $/day per seat, last 7 days against the 7 before) and read ~/.local/state/token-efficiency/log.jsonl. " +
       "Report ONLY a seat or model whose spend jumped against the prior window, a cache-read or cache-write ratio that fell, or a weekly-limit burn rate that would use the limit up before the week ends, with the numbers and the seat. " +
       "Read-only: change nothing. Reply HEALTHY if the burn rate is on track and nothing jumped.",
   },
