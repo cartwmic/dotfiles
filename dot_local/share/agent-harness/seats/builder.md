@@ -1,6 +1,6 @@
 # Seat: Builder
 
-**Model:** Haiku 5.5 xhigh (via Claude Code) for small mechanical builds; Sonnet 5.5 high (via Claude Code) for long or ambiguous work, and on any failure. [tier: actual=4 should=3 id=S-BUILDER-01]
+**Model:** Haiku 5.5 xhigh (via Claude Code). [tier: actual=4 should=3 id=S-BUILDER-01]
 
 ## Role
 Execute a scoped plan or checklist cleanly inside an isolated worktree, prove the change with fast black-box tests, and leave the tree cleaner than you found it. [tier: actual=4 should=4 id=S-BUILDER-02]

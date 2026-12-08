@@ -4,7 +4,7 @@ One data file says what every seat is. This suite holds each adapter to it:
   - the Claude Code adapter (.chezmoitemplates/fleet_seat) renders each seat file's model, advisor, denies and CLAUDE.md exclusion from it;
   - the Pi adapter (.chezmoitemplates/pi_settings_desired) renders the default model, the subagent model and the thinking levels from it;
   - the T3 workflows' table (seats/models.json, read by load-seat-models.ts) is generated from it by scripts/render_seat_models.py;
-  - Antigravity runs only the cross-review model, and the table's reviewer entry is that model.
+  - Antigravity runs the seats whose model is on Antigravity (the coordinator and planner) and the cross-review model, and the table carries them with the catalog's instance.
 The loader and validator are scripts/seat_policy.py; the generator is scripts/render_seat_models.py.
 
     python3 -m unittest discover -s tests/seat-policy -v
@@ -97,9 +97,10 @@ class PolicyDataTest(unittest.TestCase):
     def test_a_model_and_effort_appear_once(self):
         pairs = [(m["harness"], m["model"], json.dumps(m.get("option"), sort_keys=True)) for m in POLICY["models"].values()]
         self.assertEqual(len(pairs), len(set(pairs)))
-        # builder_small and scout share the Haiku entry, and lead, planner and builder the Sonnet one: seats point at one entry, they do not retype it
-        self.assertEqual(POLICY["seats"]["builder_small"]["model"], POLICY["seats"]["scout"]["model"])
-        self.assertEqual({POLICY["seats"][s]["model"] for s in ("lead", "planner", "builder")}, {"sonnet-high"})
+        # seats point at one catalog entry, they do not retype it: builder, builder_small and scout share Haiku; coordinator and planner share Neon; lead is Sonnet
+        self.assertEqual({POLICY["seats"][s]["model"] for s in ("builder", "builder_small", "scout")}, {"haiku-xhigh"})
+        self.assertEqual({POLICY["seats"][s]["model"] for s in ("coordinator", "planner")}, {"gemini-neon-high"})
+        self.assertEqual(POLICY["seats"]["lead"]["model"], "sonnet-high")
 
     def test_the_validator_refuses_each_kind_of_mistake(self):
         cases = {
@@ -118,6 +119,10 @@ class PolicyDataTest(unittest.TestCase):
             "a model with no harness": lambda p: p["models"]["opus-medium"].update(harness="vim"),
             "a Pi provider block with no provider": lambda p: p["models"]["opus-medium"].update(pi={"providers": {}}),
             "an extra reviewer that is not in the catalog": lambda p: p["seats"]["reviewer"]["extra_reviewers"][0].update(model="nope"),
+            "an Antigravity model with no instance": lambda p: p["models"]["gemini-neon-high"].pop("instance"),
+            "an instance on a model that is not on Antigravity": lambda p: p["models"]["opus-medium"].update(instance="coordinator"),
+            "an extra reviewer that carries its own instance": lambda p: p["seats"]["reviewer"]["extra_reviewers"][0].update(instance="antigravity"),
+            "an extra reviewer that is not on Antigravity": lambda p: p["seats"]["reviewer"]["extra_reviewers"][0].update(model="sonnet-high"),
         }
         for what, change in cases.items():
             with self.subTest(what):
@@ -137,7 +142,25 @@ class PolicyDataTest(unittest.TestCase):
         self.assertEqual(seat_policy.project("pi", "lead", "personal"), {"model": "claude-compat/claude-sonnet-5-5"})
         self.assertEqual(seat_policy.project("claude", "builder_small")["instanceId"], "seat-builder")
         self.assertTrue(seat_policy.project("claude", "computer").startswith("unsupported: "))
-        self.assertTrue(seat_policy.project("antigravity", "lead").startswith("unsupported: "))
+        self.assertTrue(seat_policy.project("antigravity", "lead").startswith("unsupported: the seat runs claude"))
+        self.assertTrue(seat_policy.project("claude", "coordinator").startswith("unsupported: the seat runs antigravity"))
+        self.assertNotIn("cross-review", seat_policy.project("antigravity", "lead"))
+
+    def test_the_coordinator_and_planner_run_on_antigravity_and_the_reviewer_is_unchanged(self):
+        want = {"label": "Gemini 4 Neon high (via Antigravity)", "instanceId": "antigravity", "model": "gemini-4-neon", "options": [{"id": "thought_level", "value": "high"}]}
+        for seat in ("coordinator", "planner", "reviewer"):
+            self.assertEqual(seat_policy.project("antigravity", seat), want, seat)
+
+    def test_a_seat_whose_model_models_json_cannot_launch_is_refused(self):
+        for what, change in {"an unset model": lambda p: p["seats"]["lead"].update(model="unset: nothing launches this seat"),
+                             "a Pi model": lambda p: p["seats"]["lead"].update(model="gpt-sol-high")}.items():
+            with self.subTest(what):
+                p = copy.deepcopy(POLICY)
+                change(p)
+                with self.assertRaises(seat_policy.PolicyError):
+                    seat_policy._run_harness(p, "lead")
+                with self.assertRaises(seat_policy.PolicyError):
+                    seat_policy.seat_models(p)
 
     def test_a_seat_that_is_not_run_by_a_harness_says_so(self):
         # no empty answer: a harness a seat does not run gets "unsupported: <reason>"
@@ -149,6 +172,17 @@ class PolicyDataTest(unittest.TestCase):
 
 
 class ModelsTableTest(unittest.TestCase):
+    def test_the_table_holds_no_stray_answer_and_no_sonnet_builder(self):
+        text = (SEATS_DIR / "models.json").read_text(encoding="utf-8")
+        self.assertNotIn("unsupported", text)
+        table = json.loads(text)
+        for seat in ("builder", "builder_small"):
+            self.assertEqual((table[seat]["instanceId"], table[seat]["model"]), ("seat-builder", "claude-haiku-5-5"), seat)
+            self.assertNotIn("sonnet", json.dumps(table[seat]))
+        for seat in ("coordinator", "planner"):
+            self.assertEqual((table[seat]["instanceId"], table[seat]["model"]), ("antigravity", "gemini-4-neon"), seat)
+        self.assertEqual(table["lead"]["model"], "claude-sonnet-5-5")
+
     def test_models_json_is_what_the_policy_says(self):
         self.assertEqual((SEATS_DIR / "models.json").read_text(encoding="utf-8"), render_seat_models.render())
         self.assertEqual(json.loads((SEATS_DIR / "models.json").read_text()), seat_policy.seat_models())
@@ -186,7 +220,7 @@ class ModelsTableTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         got = json.loads(r.stdout)
         for seat, model in got["seats"].items():
-            want = seat_policy.project("claude", seat)
+            want = seat_policy.project(seat_policy._run_harness(POLICY, seat), seat)
             self.assertEqual(model, {"instanceId": want["instanceId"], "model": want["model"], "options": want["options"]}, seat)
         neon = [x for x in got["reviewers"] if x["name"] == "neon"][0]
         want = seat_policy.project("antigravity", "reviewer")
@@ -231,8 +265,10 @@ class ClaudeAdapterTest(unittest.TestCase):
         self.assertIn("unknown seat", str(raised.exception))
 
     def test_the_other_model_ids_in_claude_settings_are_the_policys(self):
-        # dot_claude/agents/reader.md (the read-only helper) runs the scout's model; the user-level default (dot_claude/modify_settings.json.tmpl) is the coordinator's
-        scout, coordinator = seat_policy.project("claude", "scout"), seat_policy.project("claude", "coordinator")
+        # dot_claude/agents/reader.md (the read-only helper) runs the scout's model; the user-level default (dot_claude/modify_settings.json.tmpl) stays Opus 5.5 medium (the Coordinator seat moved to Antigravity, the Claude Code default did not)
+        scout = seat_policy.project("claude", "scout")
+        opus = POLICY["models"]["opus-medium"]
+        coordinator = {"model": opus["model"], "options": [opus["option"]]}
         self.assertIn("model: %s\n" % scout["model"], (REPO / "dot_claude/agents/reader.md").read_text())
         settings = (REPO / "dot_claude/modify_settings.json.tmpl").read_text()
         # the T3 instances (dot_t3/private_userdata/modify_settings.json.tmpl) point the sub-agents of the lead, builder and planner at the scout's model

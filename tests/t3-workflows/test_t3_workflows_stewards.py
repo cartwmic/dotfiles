@@ -840,11 +840,12 @@ class SeatModelsFile(unittest.TestCase):
 
     def test_seats_follow_the_seat_table(self):
         m = self.models
-        self.assertEqual((m["coordinator"]["model"], m["coordinator"]["options"]), ("claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
-        for seat in ("lead", "planner", "builder"):
-            self.assertEqual((m[seat]["model"], m[seat]["options"]), ("claude-sonnet-5-5", [{"id": "effort", "value": "high"}]), seat)
-        for seat in ("builder_small", "scout"):
+        for seat in ("coordinator", "planner"):
+            self.assertEqual((m[seat]["instanceId"], m[seat]["model"], m[seat]["options"]), ("antigravity", "gemini-4-neon", [{"id": "thought_level", "value": "high"}]), seat)
+        self.assertEqual((m["lead"]["model"], m["lead"]["options"]), ("claude-sonnet-5-5", [{"id": "effort", "value": "high"}]))
+        for seat in ("builder", "builder_small", "scout"):
             self.assertEqual((m[seat]["model"], m[seat]["options"]), ("claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]), seat)
+        self.assertEqual((m["builder"]["instanceId"], m["builder_small"]["instanceId"]), ("seat-builder", "seat-builder"))
 
 
 class T3WorkflowsTests(unittest.TestCase):
