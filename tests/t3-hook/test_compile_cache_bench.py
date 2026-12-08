@@ -24,6 +24,12 @@ readFileSync(0, 'utf8');
 appendFileSync(process.env.TRACE_FILE!, JSON.stringify({ cache: process.env.NODE_COMPILE_CACHE ?? null, thread: process.env.T3CODE_THREAD_ID ?? null }) + '\\n');
 process.stdout.write('same answer\\n');
 """
+# Reads the bench's process id from a named pipe (it blocks until the test writes it), sends that process Ctrl-C, and answers. No waiting by the clock.
+INTERRUPTING_HOOK = """import { readFileSync } from 'node:fs';
+readFileSync(0, 'utf8');
+process.kill(Number(readFileSync(process.env.PID_FIFO!, 'utf8')), 'SIGINT');
+process.stdout.write('same answer\\n');
+"""
 CHANGING_HOOK = """import { appendFileSync, readFileSync } from 'node:fs';
 readFileSync(0, 'utf8');
 appendFileSync(process.env.TRACE_FILE!, 'x\\n');
@@ -106,6 +112,26 @@ class BenchTest(unittest.TestCase):
         r = self.run_script("bench", "--calls", "1", "--repo", self.repo(TRACING_HOOK))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("warm against off", r.stdout)
+
+    def test_a_log_path_that_is_a_bare_file_name_is_written_in_the_current_folder(self):
+        env = dict(os.environ, HOOK_CACHE_BENCH_LOG="bare.jsonl", TRACE_FILE=str(self.trace))
+        r = subprocess.run([sys.executable, str(SCRIPT), "bench", "--calls", "1", "--repo", self.repo(TRACING_HOOK)], capture_output=True, text=True, env=env, cwd=str(self.tmp), timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads((self.tmp / "bare.jsonl").read_text().splitlines()[-1])["outcome"], "ok")
+
+    def test_ctrl_c_is_logged_as_interrupted_with_the_usual_exit_code(self):
+        fifo = self.tmp / "bench.pid"
+        os.mkfifo(fifo)
+        env = dict(os.environ, HOOK_CACHE_BENCH_LOG=str(self.log), PID_FIFO=str(fifo))
+        proc = subprocess.Popen([sys.executable, str(SCRIPT), "bench", "--calls", "50", "--repo", self.repo(INTERRUPTING_HOOK)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        with open(fifo, "w") as pipe:  # opens when the hook opens its end; the hook then sends the bench Ctrl-C
+            pipe.write(str(proc.pid))
+        out, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 130, err)
+        self.assertNotIn("Traceback", err)
+        line = json.loads(self.log.read_text().splitlines()[-1])
+        self.assertEqual((line["cmd"], line["outcome"]), ("bench", "interrupted"))
+        self.assertIn("duration_ms", line)
 
     def test_volume_counts_the_hook_runs_in_the_window_and_the_prompts_of_the_main_sessions_only(self):
         command = "COORDINATOR_STATE_DIR=\"$HOME/.local/share/coordinator\" node --experimental-strip-types '/x/src/t3-hook/hook.ts'"
