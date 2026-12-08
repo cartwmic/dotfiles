@@ -1875,7 +1875,7 @@ class VouchSecondRead(unittest.TestCase):
             self.assertEqual(out["finalText"], clean["finalText"], target)
             self.assertNotIn("SNEAKED", out["finalText"], target)
             for f in ("REPAIR-BRIEF.md", "REPAIR-RESULT.md", "REPAIR-PLAN.json"):
-                norm = lambda o: re.sub(r"/tmp/[^\s\"')]*?wf-\w+", "WORK", o["repairFiles"]["r1/" + f])
+                norm = lambda o: re.sub(r"[^\s\"')]*wf-\w+(?=/)", "WORK", o["repairFiles"]["r1/" + f])
                 self.assertEqual(norm(out), norm(clean), f"{target} {f}")
             self.assertEqual((out["result"]["outcome"], repair_row(out)["withdrawn"]), ("passed", 1), target)
 
