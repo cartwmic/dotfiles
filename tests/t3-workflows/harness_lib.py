@@ -246,6 +246,12 @@ fs.writeFileSync(intentMode, 'pass');
 const setIntentMode = (mode) => { fs.rmSync(path.join(intentCapture, 'n'), { force: true }); fs.writeFileSync(intentMode, mode); };
 const intentCalls = () => (fs.existsSync(path.join(intentCapture, 'calls.log')) ? fs.readFileSync(path.join(intentCapture, 'calls.log'), 'utf8').trim().split('\n') : []);
 const intentCaptured = (name) => fs.readFileSync(path.join(intentCapture, name), 'utf8');
+// The `named` modes print what a plan refusal that named a requirement prints: the refusal line, then `refused requirement N/M (score) "<text>"`. `refused-named` does it on every call,
+// `refused-named-then-pass` on the first call only (then passes), `refused-named-then-refused` on the first call and then refuses without a name.
+const NAMED_LINE1 = 'agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m) [requirement 7/18 (0.97)]; disable with agent-check mode intent-preservation off';
+const NAMED_QUOTE = 'NAMED-QUOTE-SENTINEL keep the delivered path as it is';
+const NAMED_LINE2 = `refused requirement 7/18 (0.97) "${NAMED_QUOTE}"`;
+const PLAIN_LINE1 = 'agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off';
 const intentBin = fakeBin('agent-check-intent', [
   `echo "$@" >> '${intentCapture}/calls.log'`,
   `while [ $# -gt 0 ]; do case "$1" in --messages) cp "$2" '${intentCapture}/messages';; --diff-stat) cp "$2" '${intentCapture}/delivered';; --asks) cp "$2" '${intentCapture}/asks';; esac; shift; done`,
@@ -254,6 +260,9 @@ const intentBin = fakeBin('agent-check-intent', [
   `  refused) echo "agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off" >&2; exit 2;;`,
   `  refused-then-pass) n=$(cat '${intentCapture}/n' 2>/dev/null || echo 0); echo $((n+1)) > '${intentCapture}/n'; if [ "$n" = 0 ]; then echo "agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off" >&2; exit 2; fi; echo "intent-preservation: pass"; exit 0;;`,
   `  refused-then-error) n=$(cat '${intentCapture}/n' 2>/dev/null || echo 0); echo $((n+1)) > '${intentCapture}/n'; if [ "$n" = 0 ]; then echo "agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off" >&2; exit 2; fi; exit 1;;`,
+  `  refused-named) echo '${NAMED_LINE1}' >&2; echo '${NAMED_LINE2}' >&2; exit 2;;`,
+  `  refused-named-then-pass) n=$(cat '${intentCapture}/n' 2>/dev/null || echo 0); echo $((n+1)) > '${intentCapture}/n'; if [ "$n" = 0 ]; then echo '${NAMED_LINE1}' >&2; echo '${NAMED_LINE2}' >&2; exit 2; fi; echo "intent-preservation: pass"; exit 0;;`,
+  `  refused-named-then-refused) n=$(cat '${intentCapture}/n' 2>/dev/null || echo 0); echo $((n+1)) > '${intentCapture}/n'; if [ "$n" = 0 ]; then echo '${NAMED_LINE1}' >&2; echo '${NAMED_LINE2}' >&2; exit 2; fi; echo '${PLAIN_LINE1}' >&2; exit 2;;`,
   `  invalid) echo "agent-check: unapproved model" >&2; exit 2;;`,
   `  exit1) exit 1;;`,
   `  garbage) echo "hello"; exit 0;;`,
@@ -572,7 +581,9 @@ let seenAgents = new Set();
 // a reviewer's PASS; a dropped-asks check-in's PASS must also carry its ask rows (a PASS with no rows is not a pass)
 const passReply = (name) => (String(name).startsWith('checkin-') ? 'VERDICT: PASS\nASK 1 | explicit | done | src/a.ts:1' : 'VERDICT: PASS');
 // timeoutAsks: names of asks that nobody answers (the ask comes back as Option.none()); beforeAsk: a hook called with the ask's name before it is answered.
-const script = { repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false };
+// `script.journal` holds the value each step of the current run returned, by name. A run started with `script.replayJournal` set to an earlier run's journal skips the body of every step that is in it and
+// takes the journaled value, as T3 does when it resumes a run it suspended on an agent or an ask (a replay never re-runs a step body). This models that rule; it is not T3's own runtime.
+const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false };
 let threadSeq = 0;
 
 const AGENT_OPTIONS = ['brief', 'returns', 'model', 'project', 'environment', 'thread', 'issue', 'timeout', 'quiet', 'title', 'workspace', 'runtimeMode', 'interactionMode'];
@@ -718,13 +729,15 @@ const T3 = {
       noRunContext(`step(${name})`);
       // `script.suspendStepAt` stops the run just BEFORE a step runs: it stands for a cancel that lands there (nothing in `change` suspends before plane-start; a real suspend is on agent or ask)
       if (typeof script.suspendStepAt === 'function' && script.suspendStepAt(name)) throw new Suspended(name);
+      if (script.replayJournal && Object.prototype.hasOwnProperty.call(script.replayJournal, name)) return JSON.parse(JSON.stringify(script.replayJournal[name]));
       stepNames.push(name);
       inStep = true;
+      const journal = (v) => { if (v !== undefined) script.journal[name] = JSON.parse(JSON.stringify(v)); return v; };
       try {
         const r = runEffectSync(eff);
-        if (r && typeof r.then === 'function') return r.finally(() => { inStep = false; });
+        if (r && typeof r.then === 'function') return r.then(journal).finally(() => { inStep = false; });
         inStep = false;
-        return r;
+        return journal(r);
       } catch (e) { inStep = false; throw e; }
     });
   },
@@ -890,6 +903,14 @@ function _wrappedExecFile(bin, args, opts, cb) {
           if (seen === 0) return { code: 2, stdout: '', stderr: 'agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off\n' };
           return { code: 1, stdout: '', stderr: '' };
         }
+        if (mode === 'refused-named') return { code: 2, stdout: '', stderr: `${NAMED_LINE1}\n${NAMED_LINE2}\n` };
+        if (mode === 'refused-named-then-pass' || mode === 'refused-named-then-refused') {
+          const nFile = path.join(intentCapture, 'n');
+          const seen = fs.existsSync(nFile) ? Number(fs.readFileSync(nFile, 'utf8')) : 0;
+          fs.writeFileSync(nFile, String(seen + 1));
+          if (seen === 0) return { code: 2, stdout: '', stderr: `${NAMED_LINE1}\n${NAMED_LINE2}\n` };
+          return mode === 'refused-named-then-pass' ? { code: 0, stdout: 'intent-preservation: pass\n', stderr: '' } : { code: 2, stdout: '', stderr: `${PLAIN_LINE1}\n` };
+        }
         if (mode === 'invalid') return { code: 2, stdout: '', stderr: 'agent-check: unapproved model\n' };
         if (mode === 'exit1') return { code: 1, stdout: '', stderr: '' };
         if (mode === 'garbage') return { code: 0, stdout: 'hello\n', stderr: '' };
@@ -1010,6 +1031,7 @@ let runIdSeq = 0;
 async function runAsync(name, payload, runId = `t3run-${++runIdSeq}`) {
   const wf = registered.find((w) => w.name === name);
   if (!wf) throw new Error(`${name} workflow not registered`);
+  script.journal = {};
   seenSteps = new Set();
   seenAgents = new Set();
   const from = agentCalls.length;
@@ -1115,7 +1137,7 @@ const writes = (file, text = 'x\n', commit = true) => (name, opts, ctx) => {
 const recordOf = (res) => JSON.parse(fs.readFileSync(res.summary.match(/Change record: (\S+)/)[1], 'utf8'));
 const recordFileFor = (name) => path.join(tmpState, 'agent-ops', 'change-records', `${name}.json`);
 const endRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === 'end').map((r) => r.outcome);
-const reset = () => { script.reply = passReply; script.answer = () => 'approve'; script.reason = () => 'a stated reason'; script.fails = () => null; asks.length = 0; fs.writeFileSync(churnCalls, ''); fs.writeFileSync(churnQueue, ''); setChurnDefault('churn'); setIntentMode('pass'); setCs('clean'); setVouch('ok'); };
+const reset = () => { script.replayJournal = null; script.reply = passReply; script.answer = () => 'approve'; script.reason = () => 'a stated reason'; script.fails = () => null; asks.length = 0; fs.writeFileSync(churnCalls, ''); fs.writeFileSync(churnQueue, ''); setChurnDefault('churn'); setIntentMode('pass'); setCs('clean'); setVouch('ok'); };
 const done = async (payload) => { const r = await runAsync('change', payload); dropWorktree(repo, r.result); return r; };
 const artifactOf = (name) => path.join(os.tmpdir(), `t3-change-${name}-intent.md`);
 """

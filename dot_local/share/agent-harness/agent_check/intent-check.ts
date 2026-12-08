@@ -15,8 +15,10 @@ export type IntentOutcome = "passed" | "warn" | "blocked" | "error";
 
 export interface IntentResult {
   outcome: IntentOutcome;
-  /** One short machine-readable reason: the check's own outcome word, or why it could not run. Never the owner's text. */
+  /** One short machine-readable reason: the check's own outcome word, or why it could not run. Never the owner's text. A plan refusal that named a requirement reads `requirement 7 of 18 (0.97)`. */
   detail: string;
+  /** The first 120 characters of the requirement a plan refusal named (owner text). Only a plan check that named one has it; the caller puts it in the owner-facing ask and nowhere else. */
+  quote?: string;
 }
 
 export interface CommandResult {
@@ -52,9 +54,12 @@ export function classifyIntentResult(res: CommandResult): IntentResult {
   if (res.code === null) return { outcome: "error", detail: "could not run (missing binary or timeout)" };
   if (res.code === 2) {
     // A refusal names its rule and playbook on stderr; any other exit-2 message is an invalid argument.
-    return /intent-preservation \/ playbook:/.test(res.stderr)
-      ? { outcome: "blocked", detail: "refused" }
-      : { outcome: "error", detail: "invalid-arg" };
+    if (!/intent-preservation \/ playbook:/.test(res.stderr)) return { outcome: "error", detail: "invalid-arg" };
+    // A plan refusal that could name a requirement has a second line: `refused requirement 7/18 (0.97) "<first 120 characters>"`. Without it (delivered checks, or naming failed) the detail is `refused`.
+    const named = /^refused requirement (\d+)\/(\d+) \(([0-9.]+)\) "(.*)"\s*$/m.exec(res.stderr);
+    return named
+      ? { outcome: "blocked", detail: `requirement ${named[1]} of ${named[2]} (${named[3]})`, quote: named[4] }
+      : { outcome: "blocked", detail: "refused" };
   }
   if (res.code !== 0) return { outcome: "error", detail: `exit ${res.code}` };
   const word = /^intent-preservation:\s*(\S+)/m.exec(res.stdout)?.[1];
@@ -75,7 +80,7 @@ export function classifyIntentResult(res: CommandResult): IntentResult {
 /**
  * Asks `agent-check intent` whether any owner intent was dropped between `ownerIntent` and what was `delivered` (a plan, or a diff stat).
  * `turnKey` scopes refuse-once: pass something unique to the run (its name or the PR URL), or one refusal would silence every later run.
- * The default model and timeout are the CLI's own; no model is named here.
+ * The default model and timeout are the CLI's own; no model is named here. A plan check makes up to four calls (the gate, then up to three naming batches); the CLI's per-call timeout bounds the worst case at 22 s, inside this 30 s.
  */
 export function runAgentCheckIntent(opts: {
   bin: string;
@@ -84,6 +89,8 @@ export function runAgentCheckIntent(opts: {
   delivered: string;
   turnKey: string;
   timeoutMs?: number;
+  /** "plan" when `delivered` is a plan (the change workflow): the check uses the plan question and names the requirement it refused. Left out (merge-gate), the call is the delivered check, its arguments unchanged. */
+  kind?: "plan" | "delivered";
 }): Promise<IntentResult> {
   return (async () => {
     let dir: string | undefined;
@@ -94,6 +101,7 @@ export function runAgentCheckIntent(opts: {
       await fs.promises.writeFile(messages, opts.ownerIntent, "utf8");
       await fs.promises.writeFile(delivered, opts.delivered, "utf8");
       const args = ["intent", "--messages", messages, "--diff-stat", delivered, "--turn-key", opts.turnKey];
+      if (opts.kind === "plan") args.push("--kind", "plan");
       if (opts.asks?.trim()) {
         const asks = path.join(dir, "asks.txt");
         await fs.promises.writeFile(asks, opts.asks, "utf8");

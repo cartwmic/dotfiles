@@ -921,10 +921,18 @@ workflow(
     let agentCheckRefused = false; // the latest agent-check call refused the plan
     let refusedEarlier = false; // some agent-check call, in this round or an earlier one, refused the plan
     let refusalDetail = "";
+    // What the latest refusal named, from the journaled step result (never from inside a step body): `requirement 7 of 18 (0.97)` and the quoted text. Only the `plan-blockers` ask shows them; it is cleared when a later check does not refuse.
+    let refusalNamed = "";
+    let refusalQuote = "";
+    const setRefusalNamed = (res: { detail: string; quote?: string } | null) => {
+      refusalNamed = res && res.detail.startsWith("requirement ") ? res.detail : "";
+      refusalQuote = res && refusalNamed ? (res.quote ?? "") : "";
+    };
     if (ownerIntentText) {
       const agentCheck = yield* step(
         "check-plan",
-        { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String }) },
+        // `quote` is the requirement text a plan refusal named. It rides in the journaled result because a replay never re-runs the step body (the reviewers suspend the run before `plan-blockers`); optional so an older journal still decodes.
+        { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String, quote: Schema.optionalKey(Schema.String) }) },
         Effect.gen(function* () {
           const t0 = Date.now();
           const res = yield* Effect.promise(() =>
@@ -934,10 +942,11 @@ workflow(
               asks: payload.goal,
               delivered: planText,
               turnKey: `change:${payload.name}:${Date.now()}`,
+              kind: "plan",
             }),
           );
           appendStageLog(payload.name, "check-plan", res.outcome, Date.now() - t0);
-          return { outcome: res.outcome, detail: res.detail };
+          return { outcome: res.outcome, detail: res.detail, quote: res.quote ?? "" };
         }),
       );
       agentCheckOutcome = agentCheck.outcome;
@@ -946,6 +955,7 @@ workflow(
         agentCheckRefused = true;
         refusedEarlier = true;
         refusalDetail = `${agentCheck.outcome}: ${agentCheck.detail}`;
+        setRefusalNamed(agentCheck);
       } else if (agentCheck.outcome === "warn") {
         intentNotes.push(`agent-check intent: warn (${agentCheck.detail}): the plan may have dropped part of the Owner Intent`);
       } else if (agentCheck.outcome === "error") {
@@ -1069,10 +1079,11 @@ workflow(
       gateHistory.push(`Revise round ${n} ran because: ${blockers.join("; ")}`);
       let check = "not-run";
       let checkRefused = false;
+      setRefusalNamed(null);
       if (ownerIntentText) {
         const again = yield* step(
           `check-plan-r${n}`,
-          { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String }) },
+          { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String, quote: Schema.optionalKey(Schema.String) }) },
           Effect.gen(function* () {
             const t0 = Date.now();
             const res = yield* Effect.promise(() =>
@@ -1082,10 +1093,11 @@ workflow(
                 asks: payload.goal,
                 delivered: planText,
                 turnKey: `change:${payload.name}:r${n}:${Date.now()}`,
+                kind: "plan",
               }),
             );
             appendStageLog(payload.name, `check-plan-r${n}`, res.outcome, Date.now() - t0);
-            return { outcome: res.outcome, detail: res.detail };
+            return { outcome: res.outcome, detail: res.detail, quote: res.quote ?? "" };
           }),
         );
         check = again.outcome;
@@ -1094,6 +1106,7 @@ workflow(
           refusedEarlier = true;
           refusalDetail = `${again.outcome}: ${again.detail}`;
         }
+        setRefusalNamed(checkRefused ? again : null);
         if (again.outcome === "error") intentNotes.push(`agent-check intent (revised plan): error (${again.detail}): the check could not run; it was let through and logged`);
       }
       const replies = yield* intentReviewers(`-r${n}`, planText);
@@ -1182,6 +1195,8 @@ workflow(
         {
           title:
             `The plan for "${payload.name}" still has ${blockers.length} blocker(s) after ${planRounds.length - 1} revise round(s)${planStop ? ` (the repair loop stopped: ${planStop})` : ""}: ${blockers.join("; ")}. ` +
+            // The latest check's own words, in this ask only: which requirement it refused and the first 120 characters of it. Nothing else (blockers, notes, logs, briefs) carries the quote.
+            (agentCheckRefused && refusalNamed ? `agent-check named ${refusalNamed}${refusalQuote ? `: "${refusalQuote}"` : ""}. ` : "") +
             `Read ${reviewWhere} before you decide.`,
           ...reviewLinks,
           choices: [

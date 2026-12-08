@@ -150,27 +150,32 @@ class JsonlLogAdapter:
         input_tokens: int = 0,
         output_tokens: int = 0,
         cost_usd: float = 0.0,
+        requirement_index: Optional[int] = None,
+        requirement_score: Optional[float] = None,
+        kind: Optional[str] = None,
     ) -> None:
-        self._append(
-            self.action_log,
-            {
-                "action_id": action_id,
-                "utc": utc,
-                "action": action,
-                "rule": rule,
-                "playbook_id": playbook_id,
-                "model": model,
-                "mode": mode,
-                "outcome": outcome,
-                "confidence": confidence,
-                "duration_ms": duration_ms,
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "cost_usd": cost_usd,
-                "session": session,
-                "error": error,
-            },
-        )
+        row = {
+            "action_id": action_id,
+            "utc": utc,
+            "action": action,
+            "rule": rule,
+            "playbook_id": playbook_id,
+            "model": model,
+            "mode": mode,
+            "outcome": outcome,
+            "confidence": confidence,
+            "duration_ms": duration_ms,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cost_usd": cost_usd,
+            "session": session,
+            "error": error,
+        }
+        # Only when set, so every other row stays byte for byte as it was. Never the requirement's text: only its number and score.
+        for key, val in (("requirement_index", requirement_index), ("requirement_score", requirement_score), ("kind", kind)):
+            if val is not None:
+                row[key] = val
+        self._append(self.action_log, row)
 
     def record_refusal(
         self,
