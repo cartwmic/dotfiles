@@ -171,8 +171,8 @@ class Harness(unittest.TestCase):
             "print(' '.join(events))\n"
         )
         done = subprocess.run([sys.executable, "-c", driver, str(self.script), "file:///x/one", "--", "sh", "-c",
-                               'dd if=/dev/zero of="$PRIOR_ART_DIR/big" bs=1048576 count=3 2>/dev/null; touch "$STUB_DIR/arm"; exec tail -f /dev/null'],
-                              env=dict(self.env, STUB_MIB="0", PRIOR_ART_CAP_MIB="1"), text=True, capture_output=True, timeout=60)
+                               'touch "$STUB_DIR/arm"; exec tail -f /dev/null'],
+                              env=dict(self.env, STUB_MIB="0"), text=True, capture_output=True, timeout=60)
         return done.stdout.split()
 
     def run_capped_with_stderr_closed(self):
@@ -229,14 +229,14 @@ class Harness(unittest.TestCase):
         return pid
 
     def run_with_a_signal_as_a_capped_run_is_stopped(self):
-        """CMD writes past the cap, says it is ready and stays running; the first signal lands just as the stop of CMD's group begins. Returns CMD's pid."""
+        """CMD says it is ready (before it writes, so the signal cannot be skipped by the cap tripping first), writes past the cap and stays running; the first signal lands just as the stop of CMD's group begins. Returns CMD's pid."""
         patch = ("real_kill = mod.kill_group\n"
                  "def kill_group(proc):\n"
                  "    if os.path.exists(os.environ['STUB_DIR'] + '/arm'):\n"
                  "        os.kill(os.getpid(), signal.SIGTERM)\n"
                  "    return real_kill(proc)\n"
                  "mod.kill_group = kill_group\n")
-        cmd = 'echo $$ > "$STUB_DIR/cmdpid"; dd if=/dev/zero of=big bs=1048576 count=3 2>/dev/null; touch "$STUB_DIR/arm"; exec tail -f /dev/null >/dev/null 2>&1'
+        cmd = 'echo $$ > "$STUB_DIR/cmdpid"; touch "$STUB_DIR/arm"; dd if=/dev/zero of=big bs=1048576 count=3 2>/dev/null; exec tail -f /dev/null >/dev/null 2>&1'
         self.done = self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", cmd], STUB_MIB="0", PRIOR_ART_CAP_MIB="1")
         pid = int((self.stub / "cmdpid").read_text())
         self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
