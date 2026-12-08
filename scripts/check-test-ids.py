@@ -10,7 +10,7 @@ The mistake it catches: a runner or a filter that leaves tests out, or a test th
 A test that passed under one name and is gone is NOT seen here: its id leaves the discovered and the ran list together. That is what --baseline is for.
 
 scripts/ci-expected-skips.txt: one skip a line, `PLATFORM ID REASON` (PLATFORM linux or macos; ID `suite::test id`, or `node::<junit file stem>::<test file>::<classname>::<name>` for a node or bun skip;
-the reason is for people). A skip not listed is printed as a line ready to paste.
+the reason is for people; a node test name has its white space made `_`, so an id is one word). A skip not listed is printed as a line ready to paste.
 
 --dump FILE      write every id the job ran, one a line, sorted (the migration baseline).
 --baseline FILE  also fail on an id in FILE (an earlier --dump of the same platform) that this job did not run. A one-time proof, run from a shell when the runner changes; CI does not use it.
@@ -48,7 +48,7 @@ def read_junit(ids_dir, platform):
     for name in JUNIT_NEEDED[platform]:
         path = os.path.join(ids_dir, name)
         try:
-            cases = [(f'{os.path.basename(c.get("file", ""))}::{c.get("classname", "")}::{c.get("name", "")}', c.find("skipped") is not None)
+            cases = [("_".join(f'{os.path.basename(c.get("file", ""))}::{c.get("classname", "")}::{c.get("name", "")}'.split()), c.find("skipped") is not None)
                      for c in ET.parse(path).getroot().iter("testcase")]
         except (OSError, ET.ParseError) as e:
             problems.append(f"junit file {name} is missing or unreadable: {e}")

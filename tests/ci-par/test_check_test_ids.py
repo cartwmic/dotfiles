@@ -91,6 +91,14 @@ class CheckTest(unittest.TestCase):
         (self.dir / "bun.xml").write_text("<testsuites/>")
         self.assertIn("holds no testcase", check(self.dir, platform="linux")[1])
 
+    def test_a_node_test_name_with_spaces_is_one_word_so_it_can_be_listed(self):
+        sidecar(self.dir, "tests/a", [["m.T.test_x", "ok", ""]])
+        for name in ("node-isolated.xml", "node-shared.xml"):
+            (self.dir / name).write_text(JUNIT % "")
+        (self.dir / "bun.xml").write_text(JUNIT % '<testcase name="two words" classname="c" file="/x/f.test.ts"><skipped/></testcase>')
+        listed = "linux node::bun::f.test.ts::c::two_words skipped\n"
+        self.assertEqual(check(self.dir, listed, platform="linux")[0], 0)
+
     def test_a_baseline_id_that_was_not_run_fails(self):
         sidecar(self.dir, "tests/a", [["m.T.test_x", "ok", ""]])
         base = self.dir / "base.txt"
