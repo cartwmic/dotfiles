@@ -197,6 +197,22 @@ def kill_group(proc):
         signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
+def wait_for(proc, seconds):
+    """Wait up to `seconds` for the child to end; return its exit code, or None if it is still running. Not Popen.wait(timeout): that holds an internal lock
+    while it waits, and a stop signal that raises inside it leaves the lock held, so the later wait for the group hangs for good (seen about 1 run in 100
+    under load)."""
+    end = time.monotonic() + seconds
+    while True:
+        done, status = os.waitpid(proc.pid, os.WNOHANG)
+        if done:
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            return proc.returncode
+        left = end - time.monotonic()
+        if left <= 0:
+            return None
+        time.sleep(min(0.05, left))
+
+
 def run_capped(argv, watch, cap_bytes, **popen_args):
     """Run argv in its own process group, reading the folder size now and then and once more when it ends. Returns (exit code, capped)."""
     proc = None
@@ -211,17 +227,16 @@ def run_capped(argv, watch, cap_bytes, **popen_args):
             raise
         signal.pthread_sigmask(signal.SIG_SETMASK, before)
         while True:
-            try:
-                code = proc.wait(timeout=watch.interval)
+            code = wait_for(proc, watch.interval)
+            if code is not None:
                 kill_group(proc)  # anything CMD left running in the background stops before the size is read, so it cannot write during the read or after
                 proc = None
                 code = 128 - code if code < 0 else code  # killed by signal N: the shell's 128 + N
                 return code, watch.bytes() > cap_bytes  # it may have written the lot between two reads
-            except subprocess.TimeoutExpired:
-                if watch.bytes() > cap_bytes:
-                    kill_group(proc)  # stopped here, not in the finally: a signal landing as the stop begins then raises inside the try, and the finally still stops the group
-                    proc = None
-                    return None, True
+            if watch.bytes() > cap_bytes:
+                kill_group(proc)  # stopped here, not in the finally: a signal landing as the stop begins then raises inside the try, and the finally still stops the group
+                proc = None
+                return None, True
     finally:
         if proc is not None:
             kill_group(proc)  # a run that was cut short (interrupted, or left by an unplanned error): stop it and anything it started before the delete; a capped run was stopped above
