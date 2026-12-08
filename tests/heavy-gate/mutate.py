@@ -1,12 +1,13 @@
 """Mutation check for heavy-gate: break one rule at a time; the tests for that part must fail each time.
 
-    python3 tests/heavy-gate/mutate.py [rank|gate|load]      (all by default; MUTATE_ONLY=text runs the mutations whose name has it)
+    python3 tests/heavy-gate/mutate.py [rank|gate|load|tmp]      (all by default; MUTATE_ONLY=text runs the mutations whose name has it)
 
 Not part of CI. It proves the tests pin every rule rather than just exercising them:
   rank  resolve_priority and rank_on (the central workstream rank);
   gate  the admission rules: the two kept memory-pressure checks (each broken in turn), and the removed checks (load1, the swap floor,
         Swapouts), each put back, which the "no longer gates" tests must catch;
   load  the 5-minute load limit: its rule, figure, default, sources, warning and message.
+  tmp   the /tmp size limit (test_linux.py, class LinuxTmpLimit): its rule, headroom, sources, du handling, message and log reading.
 Only the tests for that part run for each mutant, and the first failure stops the run (the whole suite takes minutes); the full
 suite runs unmutated in CI/by hand.
 """
@@ -33,6 +34,9 @@ SELECT = {
                               "test_an_edit_of_the_limit", "test_a_job_that_is_running", "test_the_check_names", "test_the_default_limit",
                               "test_every_broken_rule_is_reported_together", "test_a_check_says") for arg in ("-k", name)],
 }
+
+PATTERN = {"tmp": "test_linux.py"}   # the file each part's tests are in (test_heavy_gate.py unless named here)
+SELECT["tmp"] = ["-k", "LinuxTmpLimit"]
 
 ENV_LINE = 'if [ -n "${HEAVY_GATE_PRIORITY:-}" ]; then printf \'%s\' "$HEAVY_GATE_PRIORITY"; return 0; fi\n  base=0'
 SHOW = 'rank_on() { rk=$(rank_read show) && [ -n "$rk" ]; }'
@@ -110,6 +114,25 @@ LOAD_MUTATIONS = [
     ("the check mode does not name the load limit", "and a 5-minute load average of at most $MAX_LOAD$(", "and nothing on load$("),
 ]
 
+TMP_MUTATIONS = [
+    ("the /tmp rule is not checked", "  tmp_rule || broken=1\n", "  true || broken=1\n"),
+    ("the headroom is not counted", 'meets "$((TMP_USED_KB + headroom_kb))" le "$limit_kb"', 'meets "$TMP_USED_KB" le "$limit_kb"'),
+    ("a tree at the limit is refused", 'meets "$((TMP_USED_KB + headroom_kb))" le "$limit_kb"', 'meets "$((TMP_USED_KB + headroom_kb))" lt "$limit_kb"'),
+    ("the default headroom is 0", "TMP_HEADROOM_GB=${HEAVY_GATE_TMP_HEADROOM_GB:-2}", "TMP_HEADROOM_GB=${HEAVY_GATE_TMP_HEADROOM_GB:-0}"),
+    ("the limit in the environment is ignored", 'if [ -n "${HEAVY_GATE_TMP_LIMIT_GB:-}" ]; then t_raw=', 'if false; then t_raw='),
+    ("the limit file is not read", "TMP_LIMIT_FILE=${HEAVY_GATE_TMP_LIMIT_FILE:-$HOME/.config/heavy-gate/tmp-limit-gb}", "TMP_LIMIT_FILE=/dev/null"),
+    ("a limit that is not a number is used", 'if positive "$t_raw"; then TMP_LIMIT=$t_raw;', 'if true; then TMP_LIMIT=$t_raw;'),
+    ("a tree that cannot be measured is admitted", 'if ! tmp_scan; then refuse_disk "$TMP_DIR size is unreadable', 'if ! tmp_scan; then return 0; fi; if false; then refuse_disk "$TMP_DIR size is unreadable'),
+    ("a du that exits 1 for an unreadable folder is thrown away", "case $t_rc in 0 | 1) ;;", "case $t_rc in 0) ;;"),
+    ("a cut-off du is not noticed", '124) TMP_WHY="du took more than ${TMP_TIMEOUT}s"; return 1 ;; *)', '124) ;; *)'),
+    ("the files straight in the folder are not listed", 'timeout "$TMP_TIMEOUT" du -x -k -a -d 1', 'timeout "$TMP_TIMEOUT" du -x -k -d 1'),
+    ("the biggest entries are the smallest", "sort -rn", "sort -n"),
+    ("the refusal does not say what is big", "biggest: $(tmp_top);", "biggest: none;"),
+    ("the /tmp refusal is not a disk refusal", 'refuse_disk "$TMP_DIR holds', 'refuse "$TMP_DIR holds'),
+    ("the log has no /tmp reading", 'tmp_gb=$(gb_tenths "${TMP_USED_KB:-}")', "tmp_gb=null"),
+    ("the end line keeps the old /tmp reading", "  STARTED=0; snapshot; TMP_USED_KB=", "  STARTED=0; snapshot;"),
+]
+
 GATE_MUTATIONS = [
     ("the pressure level is not checked", PRESSURE, '    v=$(pressure_level); true || {'),
     ("level 2 refuses again (the rule before 2026-10-30)", MAXLEVEL, "MAX_PRESSURE_LEVEL=1  #"),
@@ -150,10 +173,10 @@ GATE_MUTATIONS = [
 
 
 def main():
-    which = sys.argv[1:] or ["rank", "gate", "load"]
-    mutations = {"rank": RANK_MUTATIONS, "gate": GATE_MUTATIONS, "load": LOAD_MUTATIONS}
+    which = sys.argv[1:] or ["rank", "gate", "load", "tmp"]
+    mutations = {"rank": RANK_MUTATIONS, "gate": GATE_MUTATIONS, "load": LOAD_MUTATIONS, "tmp": TMP_MUTATIONS}
     if any(w not in mutations for w in which):
-        sys.exit("usage: mutate.py [rank|gate|load]")
+        sys.exit("usage: mutate.py [rank|gate|load|tmp]")
     text = SCRIPT.read_text()
     survived = []
     total = 0
@@ -169,7 +192,7 @@ def main():
             if subprocess.run(["sh", "-n", str(mutant)], capture_output=True).returncode != 0:
                 sys.exit(f"mutation {name!r} is not valid shell, so a failure would prove nothing")
             env = {**os.environ, "HEAVY_GATE_SCRIPT": str(mutant), "PYTHONDONTWRITEBYTECODE": "1"}
-            r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(HERE), "-p", "test_heavy_gate.py", "-f", *SELECT[part]], env=env,
+            r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(HERE), "-p", PATTERN.get(part, "test_heavy_gate.py"), "-f", *SELECT[part]], env=env,
                                capture_output=True, text=True)
             killed = r.returncode != 0
             print(("killed  " if killed else "SURVIVED"), name, flush=True)

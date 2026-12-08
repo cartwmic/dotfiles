@@ -18,7 +18,7 @@
 #   heavy-gate priorities               print the priorities file, the holders and the waiters with their priority
 #   heavy-gate priority PATTERN NUMBER  set (or update) one rule in the priorities file; a new rule goes first, so it wins
 #
-# The rules, all of which must hold for every start. Memory pressure, free disk space and the 5-minute load average gate a start, and so does disk pressure when the machine sets a limit (memory only until 2026-11-06, owner decision 2026-10-26; load added 2026-11-07, owner decision, ask 724):
+# The rules, all of which must hold for every start. Memory pressure, free disk space and the 5-minute load average gate a start, and so do disk pressure and the /tmp size when the machine sets a limit (memory only until 2026-11-06, owner decision 2026-10-26; load added 2026-11-07, owner decision, ask 724):
 #   free disk space >= the floor        the volume that holds $HOME (`df -k "$HOME"`; on macOS /System/Volumes/Data) has at least
 #   HEAVY_GATE_MIN_FREE_GB free (a number, default 15; GB are 1024^3 bytes). Read once per try, first, before anything is taken.
 #   Under it, or unreadable, the try is refused with one line: "REFUSED: 9.8 GB free on /System/Volumes/Data, under the 15 GB floor;
@@ -30,6 +30,16 @@
 #   file). Each volume gets its own `df -k <path>`. One that is not mounted (df cannot read the path, or reports a different mount point
 #   for it) is its own loud refusal, one line naming it and never skipped: "REFUSED: /Volumes/Workshop is not mounted; mount it and retry".
 #   Both kinds of disk refusal exit 76, and a job with --wait keeps trying on them the same way.
+#   /tmp size limit                     only when the machine sets a limit (HEAVY_GATE_TMP_LIMIT_GB, or the first line that is not a '#' comment or blank in
+#   ${HEAVY_GATE_TMP_LIMIT_FILE:-~/.config/heavy-gate/tmp-limit-gb}; no limit, no rule): the /tmp tree (HEAVY_GATE_TMP_DIR, default /tmp), measured with
+#   `du -x -k -a -d 1`, plus HEAVY_GATE_TMP_HEADROOM_GB (a number, default 2) is at most the limit (a number above 0; GB are 1024^3 bytes). Over it, the try
+#   is refused with one line that names the three biggest entries: "REFUSED: /tmp holds 15.3 GB, over the 14.0 GB a heavy job needs it
+#   under (the 16 GB /tmp size limit less 2 GB headroom), biggest: 6.1 GB /tmp/a, 4.0 GB /tmp/b, 2.2 GB /tmp/c; clean up your own scratch there and retry". Why: on the agent host pod /tmp is
+#   a Kubernetes emptyDir with a 16 GB size limit, shared by every container of the pod. `df /tmp` shows the node's disk, not that limit, so the free-space
+#   rule above cannot see it, and the kubelet evicts the whole pod once /tmp passes the limit (three times in November 2026). The size is read by one `du`
+#   on every try, cut off after HEAVY_GATE_TMP_TIMEOUT seconds (default 10). A limit that is set but is not a number above 0, a `du` that cannot run or is cut
+#   off, or prints no size, refuses and says why; it never allows. This script never deletes anything: cleaning is the person's or
+#   agent's own call. Exit 76 and --wait are as for the other disk refusals. Needs GNU du and timeout (Linux); the pod's home ships the limit file, no other does.
 #   memory pressure level 1 or 2        memory free >= 30% (the kernel's own pressure figure, as memory_pressure reports it)
 #   (owner decision 2026-10-30: admit at level 2 when free >= 30%. Level 1 is normal, 2 warn, 4 critical; MAX_PRESSURE_LEVEL=2,
 #   so level 4, or any level that is not a whole number from 1 to 2, refuses)
@@ -64,7 +74,7 @@
 # 0 or more, fractions allowed. The file is read on every try. The figure is read on every try and logged whether or not a limit is set.
 #
 # Log: one JSON line per event in ${HEAVY_GATE_LOG:-~/.local/state/heavy-gate/log.jsonl}: ts (UTC), event (allowed, refused, start or end), reason (when refused),
-# load1, load5, load15, mem_free_pct, io_pressure_some_avg10, free_gb (the volume that holds $HOME), slots_in_use and command (null in a check), and on end
+# load1, load5, load15, mem_free_pct, io_pressure_some_avg10, free_gb (the volume that holds $HOME), tmp_used_gb (the /tmp tree as the try read it; null when no limit is set, and on end), slots_in_use and command (null in a check), and on end
 # exit_code and seconds. Every try is a decision, so a job with --wait writes one refused line per try. A figure that could not be read is null. The readings are
 # those of the try (a fresh set on end). A job the memory watchdog stops gets its end line, with exit code 137. A log write that fails is said once on stderr and
 # changes neither the decision nor the exit code.
@@ -122,9 +132,9 @@
 # 137 CMD was stopped by the memory watchdog (a job that had already exited 0 keeps 0),
 # 76 refused for free disk space (the disk floor, or a watched volume that is not mounted; the last try's reason, for a check and for a job whose --wait ran out).
 #
-# Environment: HEAVY_GATE_MAX_IO_PRESSURE the disk pressure limit (none), HEAVY_GATE_MAX_IO_PRESSURE_FILE its file, HEAVY_GATE_LOG the log file, HEAVY_GATE_MIN_FREE_GB the disk floor in GB (15), HEAVY_GATE_VOLUMES_FILE the extra volumes to watch, HEAVY_GATE_SLOTS the slot limit, HEAVY_GATE_SLOTS_FILE its file, HEAVY_GATE_MAX_LOAD the 5-minute load limit (12), HEAVY_GATE_MAX_LOAD_FILE its file, HEAVY_GATE_PRIORITY see above, HEAVY_GATE_PRIORITIES the file.
+# Environment: HEAVY_GATE_TMP_LIMIT_GB the /tmp size limit in GB (none), HEAVY_GATE_TMP_LIMIT_FILE its file, HEAVY_GATE_TMP_HEADROOM_GB the headroom under it in GB (2), HEAVY_GATE_MAX_IO_PRESSURE the disk pressure limit (none), HEAVY_GATE_MAX_IO_PRESSURE_FILE its file, HEAVY_GATE_LOG the log file, HEAVY_GATE_MIN_FREE_GB the disk floor in GB (15), HEAVY_GATE_VOLUMES_FILE the extra volumes to watch, HEAVY_GATE_SLOTS the slot limit, HEAVY_GATE_SLOTS_FILE its file, HEAVY_GATE_MAX_LOAD the 5-minute load limit (12), HEAVY_GATE_MAX_LOAD_FILE its file, HEAVY_GATE_PRIORITY see above, HEAVY_GATE_PRIORITIES the file.
 # The central rank file is WORKSTREAM_RANK_FILE (read by workstream-rank), else the file workstream-rank names: on the personal profile ~/.local/state/workstream-rank/rank, on the work profile ~/.local/share/coordinator/rank.
-# For tests: HEAVY_GATE_RANK_TIMEOUT seconds the reader may take (2), HEAVY_GATE_CHECK_WINDOW seconds between the two readings (20), HEAVY_GATE_POLL seconds between tries while waiting
+# For tests: HEAVY_GATE_TMP_DIR the tree the /tmp rule measures (/tmp), HEAVY_GATE_TMP_TIMEOUT seconds its `du` may take (10), HEAVY_GATE_RANK_TIMEOUT seconds the reader may take (2), HEAVY_GATE_CHECK_WINDOW seconds between the two readings (20), HEAVY_GATE_POLL seconds between tries while waiting
 # (15), HEAVY_GATE_LOCK the slot 1 path (/tmp/heavy-gate-<uid>.lock; the other files are named from it).
 
 set -eu
@@ -132,6 +142,10 @@ set -eu
 MEM_FREE_MIN_PCT=30
 EXIT_DISK=76
 MIN_FREE_GB=${HEAVY_GATE_MIN_FREE_GB:-15}
+TMP_DIR=${HEAVY_GATE_TMP_DIR:-/tmp}   # the tree the /tmp rule measures: /tmp, the pod's emptyDir (tests point it elsewhere)
+TMP_LIMIT_FILE=${HEAVY_GATE_TMP_LIMIT_FILE:-$HOME/.config/heavy-gate/tmp-limit-gb}
+TMP_HEADROOM_GB=${HEAVY_GATE_TMP_HEADROOM_GB:-2}
+TMP_TIMEOUT=${HEAVY_GATE_TMP_TIMEOUT:-10}
 MAX_PRESSURE_LEVEL=2  # owner decision 2026-10-30: admit at level 2 (warn) when free >= 30%; level 4 (critical) refuses
 CHECK_WINDOW=${HEAVY_GATE_CHECK_WINDOW:-20}
 POLL=${HEAVY_GATE_POLL:-15}
@@ -164,6 +178,8 @@ note_reason() { said=$*; REASONS="$REASONS${REASONS:+; }${said%%;*}"; }
 usage() { sed -n '3,/^$/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 # digits, or digits.digits (the regex ^[0-9]+(\.[0-9]+)?$), matched in the shell: the gate calls this tens of times a run
 number() { case $1 in ''|*[!0-9.]*|.*|*.|*.*.*) return 1 ;; esac; }
+# $1 file: its first line that is not a '#' comment or blank, trimmed (the settings files all read this way)
+first_setting() { awk '/^[ \t\r]*(#|$)/ { next } { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$1" 2>/dev/null; }
 
 
 # ---- the figures (each prints one value, or nothing if unreadable) ----
@@ -266,6 +282,7 @@ level_ok() { case $1 in '' | *[!0-9]*) return 1 ;; esac; meets "$1" ge 1 && meet
 #   df -k "$1" | awk 'NR == 2 { for (i = NF; i > 1; i--) if ($i ~ /%$/) break; m = $(i + 1); for (j = i + 2; j <= NF; j++) m = m " " $j; print $4, m; exit }'
 DFNL='
 '
+TAB=$(printf '\t')
 disk_free() {
   # The answer as df printed it: an x after it keeps $( ) from dropping trailing newlines, and one newline goes, so the here-document below
   # puts back exactly that one (a blank line 2 stays a line 2, as awk sees it).
@@ -290,9 +307,9 @@ DFOUT
 watched_volumes() { [ -e "$VOLUMES_FILE" ] || return 0; awk '/^[ \t\r]*(#|$)/ { next } { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); if (length($0) > 1) sub(/\/+$/, ""); print }' "$VOLUMES_FILE" 2>/dev/null || true; }
 # For the check line: said only when the volumes file names a volume.
 also_watched() { [ -z "$(watched_volumes)" ] || printf ' and on each volume in %s (which must be mounted)' "$VOLUMES_FILE"; }
-# MIN_FREE_GB in KB. A whole number up to 2047 (as many KB as awk's %d keeps: some awks stop at 2^31 - 1) is worked out in the shell; anything
+# A number of GB in KB (the disk floor, the /tmp limit and its headroom). A whole number up to 2047 (as many KB as awk's %d keeps: some awks stop at 2^31 - 1) is worked out in the shell; anything
 # else, a decimal or a big number, is left to awk.   awk -v g=GB 'BEGIN { printf "%d", g * 1048576 }'
-floor_kb_of() {
+gb_kb() {
   case $1 in
     '' | *[!0-9]* | ?????*) ;;
     *) g=${1#"${1%%[!0]*}"}; if [ "${g:-0}" -le 2047 ]; then printf '%d' $(( ${g:-0} * 1048576 )); return 0; fi ;;
@@ -300,7 +317,7 @@ floor_kb_of() {
   awk -v g="$1" 'BEGIN { printf "%d", g * 1048576 }'
 }
 disk_rule() {
-  floor_kb=${FLOOR_KB:=$(floor_kb_of "$MIN_FREE_GB")}   # MIN_FREE_GB is fixed for the run: worked out once
+  floor_kb=${FLOOR_KB:=$(gb_kb "$MIN_FREE_GB")}   # MIN_FREE_GB is fixed for the run: worked out once
   broken=0
   v=$(disk_free "$HOME"); kb=${v%% *}; mnt=${v#* }
   FREE_KB=$kb
@@ -323,7 +340,53 @@ disk_rule() {
   done <<VOLUMES
 $volumes
 VOLUMES
+  tmp_rule || broken=1
   return "$broken"
+}
+
+# ---- the /tmp size limit ----
+# The limit now in TMP_LIMIT (empty when none is set: no rule); a limit that is set but not a number above 0 in TMP_LIMIT_BAD. Read on every try.
+resolve_tmp_limit() {
+  TMP_LIMIT=; TMP_LIMIT_BAD=
+  if [ -n "${HEAVY_GATE_TMP_LIMIT_GB:-}" ]; then t_raw=$HEAVY_GATE_TMP_LIMIT_GB; t_from=HEAVY_GATE_TMP_LIMIT_GB
+  else
+    t_raw=; [ ! -e "$TMP_LIMIT_FILE" ] || t_raw=$(first_setting "$TMP_LIMIT_FILE") || t_raw=
+    t_from="the tmp-limit-gb file"
+  fi
+  [ -n "$t_raw" ] || return 0
+  if positive "$t_raw"; then TMP_LIMIT=$t_raw; else TMP_LIMIT_BAD="$t_from is \"$t_raw\", not a number above 0"; fi
+}
+# One du over the tree: TMP_DU is its answer, TMP_USED_KB the size of the whole tree. Returns 1, with the reason in TMP_WHY, when du could not run, was cut off
+# (a cut-off answer is partial: its last line is some subdirectory, not the tree) or printed no size. du exits 1 for a directory it may not read but still prints the total, so 1 is fine.
+tmp_scan() {
+  TMP_USED_KB=; TMP_WHY=; t_rc=0
+  TMP_DU=$(timeout "$TMP_TIMEOUT" du -x -k -a -d 1 "$TMP_DIR" 2>/dev/null) || t_rc=$?
+  case $t_rc in 0 | 1) ;; 124) TMP_WHY="du took more than ${TMP_TIMEOUT}s"; return 1 ;; *) TMP_WHY="du could not run, status $t_rc"; return 1 ;; esac
+  t_last=${TMP_DU##*"$DFNL"}   # du prints the whole tree last, after its entries
+  t_kb=${t_last%%"$TAB"*}
+  case $t_kb in '' | *[!0-9]*) TMP_WHY="du printed no size for $TMP_DIR"; return 1 ;; esac
+  TMP_USED_KB=$t_kb
+}
+# The three biggest entries of the last scan, as "6.1 GB /tmp/a, 4.0 GB /tmp/b". `sed '$d'` drops the whole-tree line.
+tmp_top() {
+  t_top=
+  while IFS=$TAB read -r t_kb t_path; do t_top="$t_top${t_top:+, }$(gb_tenths "$t_kb") GB $t_path"; done <<TOP
+$(printf '%s\n' "$TMP_DU" | sed '$d' | sort -rn | head -3)
+TOP
+  printf '%s' "$t_top"
+}
+# The /tmp rule: refuses when the tree plus the headroom is over the limit, cannot be measured, or the limit is set but unusable. Never deletes anything.
+# Everything a log reader needs comes before the first ';' of a reason (note_reason keeps only that), so the biggest entries are in the log.
+tmp_rule() {
+  resolve_tmp_limit
+  [ -n "$TMP_LIMIT$TMP_LIMIT_BAD" ] || return 0   # no limit, no rule
+  if [ -n "$TMP_LIMIT_BAD" ]; then refuse_disk "$TMP_DIR size limit: $TMP_LIMIT_BAD; no new heavy job starts until it is fixed"; return 1; fi
+  if ! tmp_scan; then refuse_disk "$TMP_DIR size is unreadable ($TMP_WHY) and a $TMP_LIMIT GB /tmp size limit is set; retry when it can be read"; return 1; fi
+  limit_kb=$(gb_kb "$TMP_LIMIT"); headroom_kb=$(gb_kb "$TMP_HEADROOM_GB")
+  meets "$((TMP_USED_KB + headroom_kb))" le "$limit_kb" && return 0
+  room_kb=$((limit_kb - headroom_kb)); [ "$room_kb" -gt 0 ] || room_kb=0
+  refuse_disk "$TMP_DIR holds $(gb_tenths "$TMP_USED_KB") GB, over the $(gb_tenths "$room_kb") GB a heavy job needs it under (the $TMP_LIMIT GB /tmp size limit less $TMP_HEADROOM_GB GB headroom), biggest: $(tmp_top); clean up your own scratch there and retry"
+  return 1
 }
 
 # The memory rules. Prints one line per broken rule; returns 1 if any is broken.
@@ -345,7 +408,7 @@ resolve_max_load() {
     if positive "$HEAVY_GATE_MAX_LOAD"; then MAX_LOAD=$HEAVY_GATE_MAX_LOAD; return 0; fi
     MAX_LOAD_NOTE="HEAVY_GATE_MAX_LOAD is \"$HEAVY_GATE_MAX_LOAD\", not a number above 0"
   fi
-  lraw=; [ ! -e "$MAX_LOAD_FILE" ] || lraw=$(awk '/^[ \t\r]*(#|$)/ { next } { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$MAX_LOAD_FILE" 2>/dev/null) || lraw=
+  lraw=; [ ! -e "$MAX_LOAD_FILE" ] || lraw=$(first_setting "$MAX_LOAD_FILE") || lraw=
   if [ -n "$lraw" ]; then
     if positive "$lraw"; then MAX_LOAD=$lraw; return 0; fi
     MAX_LOAD_NOTE="$MAX_LOAD_NOTE${MAX_LOAD_NOTE:+; }the max-load file is \"$lraw\", not a number above 0"
@@ -375,7 +438,7 @@ resolve_max_io() {
   MAX_IO=; MAX_IO_BAD=
   if [ -n "${HEAVY_GATE_MAX_IO_PRESSURE:-}" ]; then io_raw=$HEAVY_GATE_MAX_IO_PRESSURE; io_from=HEAVY_GATE_MAX_IO_PRESSURE
   else
-    io_raw=; [ ! -e "$MAX_IO_FILE" ] || io_raw=$(awk '/^[ \t\r]*(#|$)/ { next } { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$MAX_IO_FILE" 2>/dev/null) || io_raw=
+    io_raw=; [ ! -e "$MAX_IO_FILE" ] || io_raw=$(first_setting "$MAX_IO_FILE") || io_raw=
     io_from="the max-io-pressure file"
   fi
   [ -n "$io_raw" ] || return 0
@@ -467,7 +530,7 @@ resolve_slots() {
     if norm_slots "$HEAVY_GATE_SLOTS" HEAVY_GATE_SLOTS; then SLOTS=$sv; SLOTS_FROM="HEAVY_GATE_SLOTS in the environment"; return 0; fi
     SLOTS_ENV_BAD=1
   fi
-  sraw=; [ ! -e "$SLOTS_FILE" ] || sraw=$(awk '/^[ \t\r]*(#|$)/ { next } { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$SLOTS_FILE" 2>/dev/null) || sraw=
+  sraw=; [ ! -e "$SLOTS_FILE" ] || sraw=$(first_setting "$SLOTS_FILE") || sraw=
   if [ -n "$sraw" ] && norm_slots "$sraw" "the slots file"; then SLOTS=$sv; SLOTS_FROM="the file $SLOTS_FILE"; return 0; fi
   SLOTS=$DEFAULT_SLOTS; SLOTS_FROM="the default"
 }
@@ -698,15 +761,15 @@ gb_tenths() {
   awk -v k="$1" 'BEGIN { printf "%.1f", k / 1048576 }'
 }
 log_event() {
-  free_gb=$(gb_tenths "${FREE_KB:-}")
+  free_gb=$(gb_tenths "${FREE_KB:-}"); tmp_gb=$(gb_tenths "${TMP_USED_KB:-}")
   l1=; l5=; l15=
   read -r l1 l5 l15 <<LOADS || true
 ${LOAD_ALL:-}
 LOADS
   set -- "$1" "${2:-}" "$l1" "$l5" "$l15"
-  rec=$(printf '{"ts":"%s","event":"%s","reason":%s,"load1":%s,"load5":%s,"load15":%s,"mem_free_pct":%s,"io_pressure_some_avg10":%s,"free_gb":%s,"slots_in_use":%s,"command":%s' \
+  rec=$(printf '{"ts":"%s","event":"%s","reason":%s,"load1":%s,"load5":%s,"load15":%s,"mem_free_pct":%s,"io_pressure_some_avg10":%s,"free_gb":%s,"tmp_used_gb":%s,"slots_in_use":%s,"command":%s' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$(if [ -n "$2" ]; then json_text "$2"; else printf null; fi)" \
-    "$(json_number "${3:-}")" "$(json_number "${4:-}")" "$(json_number "${5:-}")" "$(json_number "${MEM_SEEN:-}")" "$(json_number "${IO_SEEN:-}")" "$free_gb" \
+    "$(json_number "${3:-}")" "$(json_number "${4:-}")" "$(json_number "${5:-}")" "$(json_number "${MEM_SEEN:-}")" "$(json_number "${IO_SEEN:-}")" "$free_gb" "$tmp_gb" \
     "$(slots_in_use)" "$(if [ -n "${JOB:-}" ]; then json_text "$JOB"; else printf null; fi)")
   rec="$rec${LOG_TAIL:-}}"
   if ! { { [ -d "${LOG%/*}" ] || mkdir -p "$(dirname "$LOG")"; } && printf '%s\n' "$rec" >> "$LOG"; } 2>/dev/null; then
@@ -724,14 +787,14 @@ snapshot() {
 }
 log_end() {
   [ "$STARTED" = 1 ] || return 0
-  STARTED=0; snapshot
+  STARTED=0; snapshot; TMP_USED_KB=   # the end line does not measure /tmp again
   LOG_TAIL=$(printf ',"exit_code":%s,"seconds":%s' "$1" "$(( $(date +%s) - START_AT ))")
   log_event end
 }
 
 # One try. With $1 = 1 a slot is held on success and everything taken is dropped on refusal.
 try_gate() {
-  REASONS=; LOAD_ALL=; MEM_SEEN=; IO_SEEN=; FREE_KB=; LOG_TAIL=
+  REASONS=; LOAD_ALL=; MEM_SEEN=; IO_SEEN=; FREE_KB=; TMP_USED_KB=; LOG_TAIL=
   tried=0; attempt "$@" || tried=$?
   [ -n "$LOAD_ALL$MEM_SEEN$IO_SEEN" ] || snapshot
   if [ "$tried" = 0 ]; then log_event allowed; else log_event refused "$REASONS"; fi
@@ -774,13 +837,15 @@ give_up() { if [ "$DISK_REFUSED" = 1 ]; then exit "$EXIT_DISK"; fi; exit 75; }
 case $WAIT in '' | *[!0-9]*) log ERROR "--wait takes a whole number of seconds"; exit 2 ;; esac
 if ! number "$CHECK_WINDOW" || ! number "$POLL"; then log ERROR "HEAVY_GATE_CHECK_WINDOW and HEAVY_GATE_POLL must be numbers"; exit 2; fi
 number "$MIN_FREE_GB" || { log ERROR "HEAVY_GATE_MIN_FREE_GB must be a number of GB"; exit 2; }
+number "$TMP_HEADROOM_GB" || { log ERROR "HEAVY_GATE_TMP_HEADROOM_GB must be a number of GB"; exit 2; }
+number "$TMP_TIMEOUT" && positive "$TMP_TIMEOUT" || { log ERROR "HEAVY_GATE_TMP_TIMEOUT must be a number of seconds above 0"; exit 2; }
 resolve_slots
 resolve_max_load
 [ "$SLOTS_ENV_BAD" = 0 ] || { log ERROR "HEAVY_GATE_SLOTS must be a whole number, 1 or more"; exit 2; }
 case ${HEAVY_GATE_PRIORITY:-0} in '' | *[!0-9]* | ???????*) log ERROR "HEAVY_GATE_PRIORITY must be a whole number of at most 6 digits (lower is more important)"; exit 2 ;; esac
 case $OS in Darwin | Linux) ;; *) log ERROR "macOS and Linux only"; exit 2 ;; esac
 if [ $# -eq 0 ]; then
-  log INFO "check: a start is admitted on free disk space, memory pressure and the 5-minute load average: >= $MIN_FREE_GB GB free on the volume that holds \$HOME$(also_watched), $([ "$LEVEL_RULE" = 1 ] && printf 'level 1 to %s, ' "$MAX_PRESSURE_LEVEL")memory free >= $MEM_FREE_MIN_PCT% and a 5-minute load average of at most $MAX_LOAD$(resolve_max_io; [ -z "$MAX_IO" ] || printf ' and disk pressure (some avg10) of at most %s' "$MAX_IO") on two readings ${CHECK_WINDOW}s apart, and a free slot. Not checked: free swap, Swapouts."
+  log INFO "check: a start is admitted on free disk space, memory pressure and the 5-minute load average: >= $MIN_FREE_GB GB free on the volume that holds \$HOME$(also_watched), $([ "$LEVEL_RULE" = 1 ] && printf 'level 1 to %s, ' "$MAX_PRESSURE_LEVEL")memory free >= $MEM_FREE_MIN_PCT% and a 5-minute load average of at most $MAX_LOAD$(resolve_tmp_limit; [ -z "$TMP_LIMIT" ] || printf ', %s holding at most %s GB less %s GB headroom' "$TMP_DIR" "$TMP_LIMIT" "$TMP_HEADROOM_GB")$(resolve_max_io; [ -z "$MAX_IO" ] || printf ' and disk pressure (some avg10) of at most %s' "$MAX_IO") on two readings ${CHECK_WINDOW}s apart, and a free slot. Not checked: free swap, Swapouts."
   if try_gate 0; then log INFO "allowed"; exit 0; fi
   [ "$DISK_REFUSED" = 0 ] || exit "$EXIT_DISK"
   exit 1

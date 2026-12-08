@@ -105,6 +105,11 @@ class ContainerHome(Scratch):
     def test_agent_refuse_is_in_the_pod_beside_the_four_shims_that_refuse_through_it(self):   # a shim without it prints exit 127 and no message
         self.assertLessEqual({".local/bin/agent-refuse", ".local/bin/pr-body-check", ".local/bin/pr-record", ".local/bin/claims", ".local/bin/intent-review-check"}, self.managed)
 
+    def test_heavy_gate_has_the_pods_tmp_size_limit_in_a_file_only_the_pod_gets(self):   # /tmp is a 16 GB emptyDir there; df cannot see that, so heavy-gate reads it from this file
+        self.assertIn(".config/heavy-gate/tmp-limit-gb", self.managed)
+        text = (self.home / ".config/heavy-gate/tmp-limit-gb").read_text()
+        self.assertEqual([l for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")], ["16"])
+
     def test_the_files_that_stay_verify_clean(self):
         r = chezmoi(self.config, self.home, "verify", "--exclude=scripts,externals")
         self.assertEqual((r.returncode, r.stdout), (0, ""))
@@ -240,6 +245,22 @@ class ContainerFileOutsideThePod(unittest.TestCase):
     def test_false_on_the_work_profile(self):
         keys = "".join("  %s: %s\n" % item for item in WORK_DATA.items())
         self.assertEqual(self.render("axon-work-computer", keys), "false")
+
+    def test_the_tmp_size_limit_file_renders_nothing_outside_the_pod(self):   # an empty render is no file: a machine with no limit file has no /tmp rule
+        source = (ROOT / "dot_config/heavy-gate/tmp-limit-gb.tmpl").read_text()
+
+        def rendered(profile, data):
+            tmp = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, tmp, True)
+            config = tmp / "chezmoi.yaml"
+            config.write_text("data:\n  profile: %s\n%s" % (profile, data))
+            r = chezmoi(config, tmp / "home", "execute-template", source)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+        self.assertEqual(rendered("personal", ""), "")
+        self.assertEqual(rendered("personal", "  container:\n    enabled: false\n"), "")
+        self.assertEqual(rendered("axon-work-computer", "".join("  %s: %s\n" % item for item in WORK_DATA.items())), "")
+        self.assertTrue(rendered("personal", "  container:\n    enabled: true\n").endswith("\n16"))
 
 
 FAKE_REAL_GH = """#!/bin/sh

@@ -1,0 +1,10 @@
+{{- /* The pod's /tmp size limit for heavy-gate (docs/container-mode.md). Renders nothing, so chezmoi writes no file, anywhere but container mode: no limit, no rule. */ -}}
+{{- if (includeTemplate "container" . | fromJson).enabled -}}
+# heavy-gate /tmp size limit, in GB: the size limit of the pod's /tmp (a Kubernetes emptyDir shared by the T3 server and coordinatord). One number above 0 on a line of its own.
+#
+# heavy-gate refuses to start a heavy job when the /tmp tree plus HEAVY_GATE_TMP_HEADROOM_GB (2 by default) would pass this number, and says which directories hold the space.
+# `df /tmp` shows the node's disk, not this limit, so the free-space rule cannot see it; the kubelet evicts the whole pod once /tmp passes the limit.
+# Keep this equal to the sizeLimit of the `tmp` emptyDir in the pod's manifest (homelab repo). chezmoi owns this file: an edit here is put back on the next apply.
+# HEAVY_GATE_TMP_LIMIT_GB=N in a job's environment overrides this file for that one job.
+16
+{{ end -}}

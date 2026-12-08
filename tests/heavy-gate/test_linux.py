@@ -270,6 +270,156 @@ class LinuxDiskPressure(LinuxGateCase):
         self.assertNotIn("disk pressure", result.stderr)
 
 
+def mib_as_gb(mib):
+    """A size in MiB as the GB number a limit is written in (GB are 1024^3 bytes)."""
+    return f"{mib / 1024:.8f}"
+
+
+@unittest.skipUnless(shutil.which("timeout") and shutil.which("du"), "the /tmp rule needs timeout and du (Linux)")
+class LinuxTmpLimit(LinuxGateCase):
+    """The /tmp size rule, driven through the real command against a real seeded folder and the real `du` (the folder stands for the pod's /tmp).
+
+    Sizes leave a margin of at least 1 MiB either side of a limit: `du` counts disk blocks, and those differ a little between file systems.
+    """
+    def setUp(self):
+        super().setUp()
+        self.tree = self.root / "tmp-tree"
+        self.seed("big", 4096)         # 4 MiB, the biggest
+        self.seed("loose.tar", 1024, loose=True)   # a file straight in the folder: it must show in the list of the biggest too
+        self.seed("small", 512)
+        self.marker = self.root / "ran"
+
+    def seed(self, name, kib, loose=False):
+        path = self.tree / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not loose:
+            path.mkdir(exist_ok=True)
+            path = path / "blob"
+        path.write_bytes(os.urandom(kib * 1024))   # real bytes, not a sparse file: du counts blocks
+
+    def run_job(self, limit_mib, headroom_mib=0, env=None):
+        env = {"HEAVY_GATE_TMP_HEADROOM_GB": mib_as_gb(headroom_mib), **(env or {})}
+        if limit_mib is not None:
+            env["HEAVY_GATE_TMP_LIMIT_GB"] = mib_as_gb(limit_mib)
+        return self.gate("--", "touch", str(self.marker), env=env)
+
+    def entries(self):
+        return [json.loads(line) for line in self.log_file.read_text().splitlines()]
+
+    def test_a_tree_over_the_limit_refuses_the_job_and_names_the_biggest_entries(self):
+        result = self.run_job(3)   # the folder holds about 5.5 MiB
+        self.assertEqual(result.returncode, 76, result.stderr)
+        self.assertFalse(self.marker.exists(), "a refused job must not start")
+        (line,) = [l for l in result.stderr.splitlines() if "REFUSED" in l]
+        self.assertRegex(line, r"^\[heavy-gate\] REFUSED: .*tmp-tree holds [\d.]+ GB, over the [\d.]+ GB a heavy job needs it under")
+        self.assertIn("/tmp size limit less 0.00000000 GB headroom", line)
+        biggest = line.split("biggest: ")[1].split(";")[0]
+        self.assertEqual([entry.split(" GB ")[1] for entry in biggest.split(", ")], [str(self.tree / n) for n in ("big", "loose.tar", "small")])
+        self.assertIn("clean up your own scratch there and retry", line)
+        self.assertTrue((self.tree / "big" / "blob").exists(), "the rule never deletes anything")
+
+    def test_a_tree_exactly_at_the_limit_starts_and_one_kb_over_does_not(self):
+        used_kb = int(subprocess.check_output(["du", "-s", "-k", "-x", str(self.tree)], text=True).split()[0])
+        edge = lambda kb: repr(kb / 1048576)   # KB over 2^20 is exact in a double, so the script's limit in KB is exactly kb
+        self.assertEqual(self.gate("--", "touch", str(self.marker), env={"HEAVY_GATE_TMP_LIMIT_GB": edge(used_kb), "HEAVY_GATE_TMP_HEADROOM_GB": "0"}).returncode, 0)
+        result = self.gate("--", "touch", str(self.marker), env={"HEAVY_GATE_TMP_LIMIT_GB": edge(used_kb - 1), "HEAVY_GATE_TMP_HEADROOM_GB": "0"})
+        self.assertEqual(result.returncode, 76, result.stderr)
+
+    def test_a_tree_under_the_limit_lets_the_job_start(self):
+        result = self.run_job(8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.marker.exists())
+        self.assertNotIn("REFUSED", result.stderr)
+
+    def test_the_headroom_counts_against_the_limit(self):
+        self.assertEqual(self.run_job(8, headroom_mib=0).returncode, 0)
+        result = self.run_job(8, headroom_mib=3)   # 5.5 + 3 is over 8
+        self.assertEqual(result.returncode, 76, result.stderr)
+        self.assertIn("less 0.00292969 GB headroom", result.stderr)
+        self.assertEqual(self.run_job(8, headroom_mib=1).returncode, 0)
+
+    def test_the_headroom_defaults_to_2_gb(self):
+        result = self.gate("--", "touch", str(self.marker), env={"HEAVY_GATE_TMP_LIMIT_GB": "1.5"})   # a nearly empty folder is over a limit smaller than the headroom
+        self.assertEqual(result.returncode, 76, result.stderr)
+        self.assertIn("1.5 GB /tmp size limit less 2 GB headroom", result.stderr)
+        self.assertEqual(self.gate("--", "touch", str(self.marker), env={"HEAVY_GATE_TMP_LIMIT_GB": "2.5"}).returncode, 0)
+
+    def test_no_limit_no_rule(self):
+        result = self.run_job(None)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.marker.exists())
+        self.assertNotIn("size limit", result.stderr)
+        self.assertIsNone(self.entries()[0]["tmp_used_gb"])
+
+    def test_the_limit_comes_from_the_environment_then_the_file(self):
+        (self.root / "tmp-limit-gb").write_text(f"# the pod's emptyDir\n\n{mib_as_gb(3)}\n")
+        result = self.run_job(None)
+        self.assertEqual(result.returncode, 76, result.stderr)
+        self.assertEqual(self.run_job(8).returncode, 0, "the environment wins over the file")
+
+    def test_a_limit_that_is_set_but_unusable_refuses(self):
+        for value in ("lots", "0", "-1", "1.2.3"):
+            with self.subTest(value):
+                result = self.run_job(None, env={"HEAVY_GATE_TMP_LIMIT_GB": value})
+                self.assertEqual(result.returncode, 76, result.stderr)
+                self.assertIn(f'HEAVY_GATE_TMP_LIMIT_GB is "{value}", not a number above 0', result.stderr)
+                self.assertFalse(self.marker.exists())
+
+    def test_a_bad_headroom_or_du_timeout_is_a_usage_error(self):
+        for name in ("HEAVY_GATE_TMP_HEADROOM_GB", "HEAVY_GATE_TMP_TIMEOUT"):
+            for value in ("lots", "-1", "1.2.3"):
+                with self.subTest(name=name, value=value):
+                    result = self.run_job(8, env={name: value})
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(name, result.stderr)
+                    self.assertFalse(self.marker.exists())
+
+    def test_a_folder_that_cannot_be_measured_refuses(self):
+        result = self.run_job(8, env={"HEAVY_GATE_TMP_DIR": str(self.root / "missing")})
+        self.assertEqual(result.returncode, 76, result.stderr)
+        self.assertIn("size is unreadable (du printed no size for", result.stderr)
+        self.assertFalse(self.marker.exists())
+
+    def test_a_du_that_is_cut_off_refuses_and_its_partial_answer_is_not_used(self):
+        # a slow du that has printed only a subfolder (and, being small, would pass): its last line is that subfolder, not the tree
+        (self.bin / "du").write_text(f"#!/bin/sh\nprintf '1\\t{self.tree}/small\\n'\nexec sleep 30\n")
+        (self.bin / "du").chmod(0o755)
+        result = self.run_job(8, env={"HEAVY_GATE_TMP_TIMEOUT": "1"})
+        self.assertEqual(result.returncode, 76, result.stderr)
+        self.assertIn("size is unreadable (du took more than 1s)", result.stderr)
+        self.assertFalse(self.marker.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every folder")
+    def test_a_folder_du_may_not_read_still_counts_for_the_rest(self):
+        locked = self.tree / "locked"
+        locked.mkdir()
+        (locked / "secret").write_bytes(b"x")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o755)
+        self.assertEqual(self.run_job(8).returncode, 0)
+        self.assertEqual(self.run_job(3).returncode, 76)
+
+    def test_a_wait_that_runs_out_ends_with_the_disk_exit_code(self):
+        result = self.gate("--wait", "1", "--", "touch", str(self.marker), env={"HEAVY_GATE_TMP_LIMIT_GB": mib_as_gb(3), "HEAVY_GATE_TMP_HEADROOM_GB": "0"})
+        self.assertEqual(result.returncode, 76, result.stderr)   # not 75: the last try was refused for space
+        self.assertIn("still refused after 1s; not running", result.stderr)
+        self.assertFalse(self.marker.exists())
+
+    def test_the_log_replays_the_refusal_and_counts_it(self):
+        self.run_job(3)
+        self.run_job(8)
+        refused, allowed, start, end = self.entries()
+        self.assertEqual(refused["event"], "refused")
+        # everything the person read is before the first ';', which is all the log keeps of a reason
+        self.assertIn("/tmp size limit less 0.00000000 GB headroom), biggest: ", refused["reason"])
+        self.assertIn(str(self.tree / "big"), refused["reason"])
+        self.assertIsNotNone(refused["tmp_used_gb"], "a reading of this try (GB to one decimal: 0.0 for a few MiB)")
+        self.assertEqual((allowed["event"], start["event"], end["event"]), ("allowed", "start", "end"))
+        self.assertIsNotNone(allowed["tmp_used_gb"])
+        self.assertIsNone(end["tmp_used_gb"], "the end line does not measure /tmp again")
+        self.assertEqual(sum("/tmp size limit" in (e["reason"] or "") for e in self.entries()), 1, "a usage question answered by counting lines")
+
+
 class LinuxGateLog(LinuxGateCase):
     def entries(self):
         return [json.loads(line) for line in self.log_file.read_text().splitlines()]
@@ -283,7 +433,7 @@ class LinuxGateLog(LinuxGateCase):
         (entry,) = self.entries()
         self.assertRegex(entry.pop("ts"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertEqual(entry, {"event": "allowed", "reason": None, "load1": 2.1, "load5": 3.0, "load15": 1.0, "mem_free_pct": 62, "io_pressure_some_avg10": 3.5,
-                                 "free_gb": 500.0, "slots_in_use": 0, "command": None})
+                                 "free_gb": 500.0, "tmp_used_gb": None, "slots_in_use": 0, "command": None})
 
     def test_a_wrapped_job_logs_start_and_end(self):
         result = self.gate("--", "sh", "-c", "exit 7")

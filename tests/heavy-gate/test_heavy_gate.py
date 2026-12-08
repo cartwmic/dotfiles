@@ -118,6 +118,8 @@ class HeavyGate(unittest.TestCase):
                     "HEAVY_GATE_CHECK_WINDOW": "1", "HEAVY_GATE_SWAP_WINDOW": "1", "HEAVY_GATE_POLL": "1", "HEAVY_GATE_PRIORITIES": str(root / "priorities"),
                     "HEAVY_GATE_SLOTS_FILE": str(root / "slots"), "HEAVY_GATE_VOLUMES_FILE": str(root / "volumes"), "HEAVY_GATE_MAX_LOAD_FILE": str(root / "max-load"),
                     "HEAVY_GATE_MAX_IO_PRESSURE_FILE": str(root / "max-io-pressure"), "HEAVY_GATE_LOG": str(root / "log.jsonl"),
+                    # the /tmp size rule reads neither this machine's limit file (the pod ships one) nor its real /tmp
+                    "HEAVY_GATE_TMP_LIMIT_FILE": str(root / "tmp-limit-gb"), "HEAVY_GATE_TMP_DIR": str(root / "tmp-tree"),
                     "WORKSTREAM_RANK_FILE": str(root / "rank"),
                     # The gate cuts the rank reader off after 2 s (HEAVY_GATE_RANK_TIMEOUT). A test that asks which number a job gets must not depend on how busy
                     # the machine is: CI runs 16 of these tests at once on 4 CPUs, and a reader cut off there gives 1005 instead of the rank. The tests of the cut-off set their own.
@@ -1825,7 +1827,7 @@ class HeavyGate(unittest.TestCase):
         result = self.gate("--help")
         self.assertEqual(result.returncode, 2)
         for expected in ("HEAVY_GATE_SLOTS", "HEAVY_GATE_SLOTS_FILE", "heavy-gate slots", "heavy-gate slots N", "Slots:", "heavy-gate priorities", "heavy-gate priority PATTERN NUMBER", "HEAVY_GATE_PRIORITY", "slot 2",
-                         "Memory pressure, free disk space and the 5-minute load average gate a start", "Load limit:", "HEAVY_GATE_MAX_LOAD", "HEAVY_GATE_MAX_LOAD_FILE", "5-minute load average <= the limit", "HEAVY_GATE_MIN_FREE_GB", "HEAVY_GATE_VOLUMES_FILE", "REFUSED: /Volumes/Workshop is not mounted; mount it and retry", "REFUSED: 9.8 GB free on /System/Volumes/Data, under the 15 GB floor", "memory pressure level 1 or 2", "owner decision 2026-10-30: admit at level 2 when free >= 30%", "Not checked, on purpose: free swap", "HEAVY_GATE_CHECK_WINDOW"):
+                         "Memory pressure, free disk space and the 5-minute load average gate a start", "Load limit:", "HEAVY_GATE_MAX_LOAD", "HEAVY_GATE_MAX_LOAD_FILE", "5-minute load average <= the limit", "HEAVY_GATE_MIN_FREE_GB", "HEAVY_GATE_VOLUMES_FILE", "REFUSED: /Volumes/Workshop is not mounted; mount it and retry", "REFUSED: 9.8 GB free on /System/Volumes/Data, under the 15 GB floor", "memory pressure level 1 or 2", "owner decision 2026-10-30: admit at level 2 when free >= 30%", "Not checked, on purpose: free swap", "HEAVY_GATE_CHECK_WINDOW", "/tmp size limit", "HEAVY_GATE_TMP_LIMIT_GB", "HEAVY_GATE_TMP_LIMIT_FILE", "HEAVY_GATE_TMP_HEADROOM_GB"):
             self.assertIn(expected, result.stderr)
         for stale in ("load1 < 8", "Swapouts flat", "500 MB", "safety floor", "HEAVY_GATE_SWAP_WINDOW", "and the load average. A start", "Not checked, on purpose: free swap (macOS grows swap on demand), whether Swapouts are rising, and"):
             self.assertNotIn(stale, result.stderr)
