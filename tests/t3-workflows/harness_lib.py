@@ -97,6 +97,7 @@ const agentCheckCalls = path.join(tmpRoot, 'agent-check-calls.log');
 const verdictFile = path.join(tmpRoot, 'verdict.json');
 const t3ListFile = path.join(tmpRoot, 't3-list.txt');
 const tracePath = path.join(tmpRoot, 'server.trace.ndjson');
+const _inprocBins = new Map();   // a stand-in's in-process answer by path: see _stdinReply
 function fakeBin(name, body) {
   const f = path.join(binDir, name + '-' + Math.random().toString(36).slice(2, 8));
   fs.writeFileSync(f, '#!/bin/sh\n' + body + '\n', { mode: 0o755 });
@@ -298,6 +299,16 @@ process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   console.log(JSON.stringify({ verdict: word, summary: 'stub ' + word, source: 'stub' }));
 });
 `, { mode: 0o755 });
+// The same answers in this process after the first call (which runs the script above): a node start per call costs more than the answer.
+_inprocBins.set(path.join(churnDir, 'churn'), Object.assign((argv, inp) => {
+  fs.appendFileSync(churnCalls, JSON.stringify({ args: argv, input: inp }) + '\n');
+  const q = fs.readFileSync(churnQueue, 'utf8').split('\n').filter(Boolean);
+  const word = q.length ? q.shift() : fs.readFileSync(churnDefault, 'utf8').trim();
+  fs.writeFileSync(churnQueue, q.map((x) => x + '\n').join(''));
+  if (word === 'error') return { code: 1, stdout: '', stderr: '' };
+  if (word === 'garbage') return { code: 0, stdout: 'hello\n', stderr: '' };
+  return { code: 0, stdout: JSON.stringify({ verdict: word, summary: 'stub ' + word, source: 'stub' }) + '\n', stderr: '' };
+}, { kind: 'churn' }));
 process.env.CHANGE_CHURN_BIN = path.join(churnDir, 'churn');
 const queueChurn = (...words) => fs.writeFileSync(churnQueue, words.map((w) => w + '\n').join(''));
 const setChurnDefault = (w) => fs.writeFileSync(churnDefault, w);
@@ -845,6 +856,21 @@ function _runFakeGhInproc(a) {
   }
   return { code: 1, stdout: '', stderr: '' };
 }
+// A scenario's own stand-in that takes its input on stdin can register an in-process answer here: `_inprocBins.set(path, Object.assign((args, stdin) => ({ code, stdout, stderr }), { kind }))`.
+// The first call of such a stand-in in a worker runs the real script; later ones are answered by the function.
+function _stdinReply(args, handler, cb) {
+  let inp = '';
+  let ended = false;
+  const finish = () => {
+    if (ended) return;
+    ended = true;
+    setImmediate(() => {
+      const r = handler(Array.isArray(args) ? args : [], inp);
+      cb(r.code === 0 ? null : Object.assign(new Error(`Command failed (exit ${r.code})`), { code: r.code }), r.stdout, r.stderr);
+    });
+  };
+  return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { if (c !== undefined) inp += String(c); finish(); } }, kill() { return true; } };
+}
 function _asyncReply(cb, fn) {
   setImmediate(() => {
     const r = fn();
@@ -912,6 +938,11 @@ function _wrappedExecFile(bin, args, opts, cb) {
         });
       };
       return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { if (c !== undefined) inp += String(c); finish(); } }, kill() { return true; } };
+    }
+    if (_inprocBins.has(bin)) {
+      const h = _inprocBins.get(bin);
+      if (!_inprocState['stdin:' + h.kind]) { _inprocState['stdin:' + h.kind] = true; return _realChildProcess.execFile(bin, args, opts, cb); }   // the first call of each kind runs the real script
+      return _stdinReply(args, h, cb);
     }
     if (bin === vouchBinFake) {
       if (!_inprocState.vouch) { _inprocState.vouch = true; return _realChildProcess.execFile(bin, args, opts, cb); }
