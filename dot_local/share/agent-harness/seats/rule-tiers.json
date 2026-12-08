@@ -7,14 +7,14 @@
   "T-SEATS-12": "The swarm model rows (Gemini 4 Hydrogen workers, Gemini 4 Neon synthesis) and the scout model line are prose. seats/models.json is read by the change, vouch and steward workflows for the seats it names (scout, reviewers, leads), and has no entry for swarm workers or swarm synthesis. should_be 3 is a launch check that the swarm's model is the one the table names.",
   "T-SEATS-13": "The swarm model rows (Gemini 4 Hydrogen workers, Gemini 4 Neon synthesis) and the scout model line are prose. seats/models.json is read by the change, vouch and steward workflows for the seats it names (scout, reviewers, leads), and has no entry for swarm workers or swarm synthesis. should_be 3 is a launch check that the swarm's model is the one the table names.",
   "A-09": "No hook counts words or checks glosses in a final reply; should_be 3 is a Stop hook over the last message (a word count and a ban on bare ids), run after the turn.",
-  "A-15": "AGENTS.md says the coordinator asks the owner directly with the harness's question tool where the seat has one; seats/seats.json:62 (the coordinator deny list that fleet_seat projects) denies AskUserQuestion on seat-coordinator, which has none, so on personal the coordinator asks in a reply in its own thread (profile-personal.md, P-24: a lead hands the decision up with t3_thread_send). The work escalation path (playbook rule 8c5b8ab2) lives in profile-work.md. The prose and the Tier 3 deny now agree (\"where the seat has one\"); the deny is what refuses today and covers only the coordinator. A lead, planner, builder or reviewer is told not to ask; the lead and worker threads' denial lives in the coordinator repo (ask-gate.ts), not here, so this rule is tagged 4."
+  "A-15": "AGENTS.md says the coordinator asks the owner directly with the harness's question tool where the seat has one; seats/seats.json:63 (the coordinator deny list that fleet_seat projects) denies AskUserQuestion on seat-coordinator, which has none, so on personal the coordinator asks in a reply in its own thread (profile-personal.md, P-24: a lead hands the decision up with t3_thread_send). The work escalation path (playbook rule 8c5b8ab2) lives in profile-work.md. The prose and the Tier 3 deny now agree (\"where the seat has one\"); the deny is what refuses today and covers only the coordinator. A lead, planner, builder or reviewer is told not to ask; the lead and worker threads' denial lives in the coordinator repo (ask-gate.ts), not here, so this rule is tagged 4."
  },
  "rules": [
   {
    "id": "T-SEATS-05",
    "file": "canonical/instructions/profile-personal.md",
    "kind": "table-row",
-   "text_sha256": "8de1ef44842f71610461191178a78df8c91189c543c1109f55a90dcf4ea9a7b8",
+   "text_sha256": "dc6d38156490c7c62236af71c19c52644b165a9cdd12d8ede2b952d954ddde69",
    "actual": 4,
    "should_be": 3,
    "enforcer": null,
@@ -34,7 +34,7 @@
    "id": "T-SEATS-07",
    "file": "canonical/instructions/profile-personal.md",
    "kind": "table-row",
-   "text_sha256": "7f62254f4176779f57065bdff0940efbe90eeba1366f42b34d11e37fcc772b55",
+   "text_sha256": "919c5651a08767e3738bd64dbfed14079f80c70795c842ccad32d161edbf04e8",
    "actual": 4,
    "should_be": 3,
    "enforcer": null,
@@ -44,7 +44,7 @@
    "id": "T-SEATS-08",
    "file": "canonical/instructions/profile-personal.md",
    "kind": "table-row",
-   "text_sha256": "4bf271511518252f1cc93952370d59dbb91b27249413b6bffdd14f12aec4399e",
+   "text_sha256": "17d611440ed968ed39b5005832c485a71ca407d33b6e21af5e2013f4ed33c66e",
    "actual": 4,
    "should_be": 3,
    "enforcer": null,
@@ -54,7 +54,7 @@
    "id": "T-SEATS-09",
    "file": "canonical/instructions/profile-personal.md",
    "kind": "table-row",
-   "text_sha256": "7e54e482b016778d63068308d0f11a60c634d45958b8827334c5ec6482dced05",
+   "text_sha256": "0acdf18c6deee7f21d0a20b75efa3f496f0cec1b78286df5f184de7f0c6620df",
    "actual": 4,
    "should_be": 3,
    "enforcer": null,
@@ -99,6 +99,16 @@
    "should_be": 3,
    "enforcer": null,
    "audit_id": "R16"
+  },
+  {
+   "id": "T-SEATS-14",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "table-row",
+   "text_sha256": "a9952f6c67c9ab078224c3ef5f93d8bf41040a4ea9805ae55bc4ad8729c21923",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
   },
   {
    "id": "T-BAR-23",

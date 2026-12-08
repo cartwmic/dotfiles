@@ -317,7 +317,7 @@ Procedure: when the gate refuses, read what it lists, answer it, run the `commen
 
 - **Claude Code:** `.chezmoitemplates/fleet_seat` reads it and keeps only the skeleton (hooks, env, the homelab allow list, the bundled-skill rules).
 - **Pi:** `.chezmoitemplates/pi_settings_desired` renders the default model, the personal subagent model and the thinking levels from it (an ordered list per profile). `enabledModels`, `packages` and the work profile's `work-glm/<workGlmModelId>` stay literal.
-- **Workflows:** `seats/models.json` (what `load-seat-models.ts` reads) is generated: `python3 scripts/render_seat_models.py`; `--check` fails on drift. Antigravity runs only the cross-review model, the reviewer entry.
+- **Workflows:** `seats/models.json` (what `load-seat-models.ts` reads) is generated: `python3 scripts/render_seat_models.py`; `--check` fails on drift. Antigravity runs the seats whose model is on Antigravity (the coordinator and planner) and the cross-review reviewer entry, each with the catalog entry's instance.
 - **Proof:** `python3 -m unittest discover -s tests/seat-policy -v`. The `axon-work-computer` render of every seat file and of `pi_settings_desired` is byte for byte what it was before the data moved.
 
 ## Workflow bars, notices and repair loops (personal profile)
