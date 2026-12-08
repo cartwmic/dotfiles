@@ -300,6 +300,7 @@ python3 scripts/ci-par.py \
   tests/t3-hub \
   tests/seat-policy \
   tests/worktree-reap \
+  tests/prior-art-clone \
   tests/agent-scratch \
   tests/dotfiles-update \
   tests/pr-open \

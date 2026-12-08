@@ -19,6 +19,7 @@ If two readings of the question would give different answers, ask once. If you c
 ## 2. Find sources
 
 - Prefer primary sources: official docs, the paper, the source code, the pricing API, the author's own post. Use summaries and blogs to find primary sources, not as the evidence.
+- To read a repo, clone it with `prior-art-clone URL -- CMD`, never a bare `git clone` into /tmp: the folder is deleted when CMD ends and is capped at 4 GiB. Copy only the files you cite out of it inside CMD (section 3's saved raw text), not the whole clone.
 - Open every page you cite. A search snippet is not a source.
 - A fetch tool that summarises (WebFetch and similar) gives you a model's paraphrase, not the page. Take extracts from raw text: `curl` the page or raw file, or convert the PDF, then grep for the extract.
 - Note each source's date. Say when a page is old for the question.
