@@ -98,10 +98,10 @@ if (shippedNames.length < 1 || shippedHosts.length !== shippedNames.length) fail
 for (const entryName of shippedNames) {
   const want = hostsOf(entryName);
   for (const host of ['omarchy', 'agent-host']) {
-    same(stewardsMod.isScheduleEnabledInText(approvalsRaw, entryName, host), want.includes(host), `${entryName} on ${host}`);
+    same(stewardsMod.isScheduleEnabledInText(approvalsRaw, entryName, host), !paused.includes(entryName) && want.includes(host), `${entryName} on ${host}`);
   }
   // every shipped entry names who approved it and when: none is refused as incomplete on the host it runs on
-  same(stewardsMod.scheduleApproval(approvalsRaw, entryName, want[0]), { ok: true, reason: 'ok' }, `${entryName} is fully approved`);
+  same(stewardsMod.scheduleApproval(approvalsRaw, entryName, want[0]), paused.includes(entryName) ? { ok: false, reason: 'disabled' } : { ok: true, reason: 'ok' }, `${entryName} is fully approved${paused.includes(entryName) ? ' and paused' : ''}`);
 }
 
 // 3. A steward body runs under the strict mock
