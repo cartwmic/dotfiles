@@ -111,11 +111,11 @@ schedules:
   qmd-refresh:
     kind: systemd-user-timer
     schedule: "every 60 min"
-    enabled: true
+    enabled: false
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-03"
-    notes: "Hourly qmd-refresh (index update and embed under heavy-gate), then a check that no collection is empty. Unit: qmd-refresh.timer. Not a model call."
+    notes: "Hourly qmd-refresh (index update and embed under heavy-gate), then a check that no collection is empty. Unit: qmd-refresh.timer. Not a model call. PAUSED on Michael's word (2026-12-07): 'Keep the QMD refresh timer paused in the meantime', while the notes-search design runs. To turn it back on, set enabled: true on this row and run dotfiles-apply."
   plane-sync:
     kind: systemd-user-timer
     schedule: "every 15 minutes"

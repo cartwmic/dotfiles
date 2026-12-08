@@ -108,9 +108,13 @@ class EnabledTest(Base):
         r = self.run_check("enabled", SCHEDULE_APPROVALS_FILE=path)
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_the_shipped_row_allows_omarchy_and_only_it(self):
-        self.assertEqual(self.check(str(SHIPPED), host="omarchy").returncode, 0)
+    def test_the_shipped_row_is_paused_on_every_host(self):
+        # paused on Michael's word (2026-12-07); the fixture tests above cover the enabled and host-not-listed answers
+        self.assertEqual(self.check(str(SHIPPED), host="omarchy").returncode, 1)
+        self.assertEqual(self.outcome(), "disabled")
+        (self.logs / "qmd-refresh-check.jsonl").unlink()
         self.assertEqual(self.check(str(SHIPPED), host="somewhere-else").returncode, 1)
+        self.assertEqual(self.outcome(), "disabled")
 
 
 def load_check():
