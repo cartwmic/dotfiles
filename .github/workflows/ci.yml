@@ -126,6 +126,8 @@ jobs:
           for t in \
             tests/agent-check/test_agent_check.py \
             tests/agent-check/test_churn.py \
+            tests/agent-check/test_quiet.py \
+            tests/agent-check/test_quiet_bench.py \
             tests/t3-workflows/test_t3_workflows.py \
             tests/t3-workflows/test_t3_workflows_gate_and_watchdog.py \
             tests/t3-workflows/test_t3_workflows_stewards.py \

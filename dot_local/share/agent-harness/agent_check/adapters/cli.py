@@ -31,6 +31,7 @@ from agent_check.domain.models import (
     TOGGLEABLE_JUDGES,
     parse_candidates,
     parse_churn_input,
+    parse_quiet_input,
 )
 from agent_check.usecases.engine import (
     run_bench,
@@ -41,6 +42,7 @@ from agent_check.usecases.engine import (
     run_claim_check,
 )
 from agent_check.usecases.churn import run_churn
+from agent_check.usecases.quiet import run_quiet
 from agent_check.usecases.triage import run_watchdog_triage
 
 
@@ -151,6 +153,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_churn.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
     p_churn.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds per question.")
 
+    p_quiet = sub.add_parser("quiet", help="Judge quiet threads: done, waiting, handoff or unclear (JSON on stdin, at most 20 threads); prints JSON verdicts and the threads whose call failed.")
+    p_quiet.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
+    p_quiet.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds per question.")
+
     p_bench = sub.add_parser("bench", help="Evaluate a rule against a >=40y/40n gold set (>=90%% precision).")
     p_bench.add_argument("--rule", required=True, help="Rule name to benchmark.")
     p_bench.add_argument("--gold", type=Path, required=True, help="JSONL gold set file.")
@@ -230,6 +236,40 @@ def main(argv: Optional[List[str]] = None) -> int:
                 new_id=_new_id,
             )
             print(json.dumps({"verdict": result.verdict, "summary": result.summary, "source": result.source}, separators=(",", ":")))
+            return 0
+
+        if args.cmd == "quiet":
+            try:
+                threads = parse_quiet_input(json.loads(sys.stdin.read()))
+            except json.JSONDecodeError:
+                raise ValueError("quiet: stdin is not JSON") from None  # never echo the input
+
+            def quiet_classifier() -> OpenRouterDecisionAdapter:
+                # The adapter's constructor never raises: with no key it sets api_key to "" and only classify() raises. Fail here, once, so no thread is attempted and none is blamed.
+                adapter = OpenRouterDecisionAdapter(timeout_s=args.timeout)
+                if not adapter.api_key:
+                    raise RuntimeError("missing OPENROUTER_API_KEY")
+                return adapter
+
+            verdicts, errors = run_quiet(
+                threads=threads,
+                model=args.model,
+                session=session,
+                get_classifier=quiet_classifier,
+                log=log,
+                now_utc=_utc_now,
+                now_ms=_ms_now,
+                new_id=_new_id,
+            )
+            print(
+                json.dumps(
+                    {
+                        "verdicts": [{"threadId": v.thread_id, "messageId": v.message_id, "step": v.step, "verdict": v.verdict} for v in verdicts],
+                        "errors": [{"threadId": e.thread_id, "messageId": e.message_id, "step": e.step} for e in errors],
+                    },
+                    separators=(",", ":"),
+                )
+            )
             return 0
 
         classifier = OpenRouterDecisionAdapter(timeout_s=args.timeout)
