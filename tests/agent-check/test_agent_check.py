@@ -215,6 +215,43 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(rs.returncode, 0)
         self.assertIn("unverified-assertion\toff", rs.stdout)
 
+    def _stop_json(self, text, thread_id, *args):
+        env = {**self.env, "T3CODE_THREAD_ID": thread_id}
+        payload = json.dumps({"session_id": "stdin-session", "last_assistant_message": text})
+        return self._run("stop", *args, env=env, stdin_text=payload)
+
+    def test_unlinked_report_is_skipped_on_a_workflow_thread_but_not_on_a_normal_one(self):
+        plan = "POSITIVE_CASE Plan: edit dot_t3/workflows/change.ts and tests/agent-check/test_agent_check.py, then run the suite."
+
+        rw = self._stop_json(plan, "workflow:abc", "--rule", "unlinked-report")
+        self.assertEqual(rw.returncode, 0, rw.stderr)
+        row = self._action_logs()[-1]
+        self.assertEqual((row["rule"], row["outcome"], row["session"]), ("unlinked-report", "skipped-workflow", "workflow:abc"))
+        self.assertEqual(_StubHandler.requests_seen, [], "a skipped rule makes no classifier call")
+        self.assertFalse((self.root / "state/guard.jsonl").exists(), "a skipped rule writes no refusal row")
+
+        rn = self._stop_json(plan, "thread-normal-1", "--rule", "unlinked-report")
+        self.assertEqual(rn.returncode, 2, rn.stderr)
+        self.assertIn("playbook:bb26e236", rn.stderr)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "refused")
+        self.assertEqual(len(_StubHandler.requests_seen), 1)
+
+    def test_other_rules_still_run_on_a_workflow_thread(self):
+        rw = self._stop_json("T3 Code doesn't have workflows.", "workflow:abc", "--rule", "unverified-assertion")
+        self.assertEqual(rw.returncode, 2, rw.stderr)
+        self.assertEqual(len(_StubHandler.requests_seen), 1)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "refused")
+
+        # Every rule at once, clean text: only unlinked-report is skipped.
+        before = len(_StubHandler.requests_seen)
+        rall = self._stop_json("All done.", "workflow:def")
+        self.assertEqual(rall.returncode, 0, rall.stderr)
+        rows = {r["rule"]: r["outcome"] for r in self._action_logs() if r["session"] == "workflow:def"}
+        self.assertEqual(rows["unlinked-report"], "skipped-workflow")
+        self.assertEqual(len(rows), 4, rows)
+        self.assertEqual(sum(1 for v in rows.values() if v == "skipped-workflow"), 1, rows)
+        self.assertEqual(len(_StubHandler.requests_seen) - before, 3)
+
     def test_fail_open_on_missing_key_http500_badjson_and_timeout(self):
         msg = self.root / "s201.txt"
         msg.write_text("T3 Code doesn't have workflows.")

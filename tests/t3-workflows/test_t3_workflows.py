@@ -140,6 +140,15 @@ for (const st of ['explore-and-plan', 'plan-check', 'plan-approval', 'prepare-wo
   if (!logRows().find((r) => r.workflow === 'change' && r.run === 'f1-test' && r.stage === st && typeof r.duration_ms === 'number')) fail(`change workflow did not log duration_ms for stage ${st}`);
 }
 
+// The probe row: key names of the planner step result, never its text.
+const probeRow = logRows().find((r) => r.workflow === 'change' && r.run === 'f1-test' && r.stage === 'explore-and-plan' && r.outcome === 'result-keys');
+if (!probeRow) fail('change did not log the explore-and-plan result-keys probe row');
+else {
+  same(probeRow.keys, ['thread', 'value'], 'the result-keys probe row lists the planner result key names');
+  same(Object.keys(probeRow).sort(), ['keys', 'outcome', 'run', 'stage', 'utc', 'workflow'], 'the result-keys probe row has only the expected fields');
+  if (JSON.stringify(probeRow).includes('VERDICT: PASS')) fail('the result-keys probe row leaked planner text');
+}
+
 // 5. Fail closed: an existing branch must NOT invoke implement or edit main
 const callsBefore = intentCalls().length;
 const existing = await runAsync('change', { name: 'f1-fail-closed', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'must fail closed on existing branch', branch: customBranch, planeItem: 'WORK-91' });
