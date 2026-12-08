@@ -131,3 +131,46 @@ linux tests/vouch::test_vouch.KitInterop.test_each_record_type_has_the_kits_keys
 linux tests/vouch::test_vouch.KitInterop.test_records_the_command_wrote_pass_the_kits_verify the agent kit's vouch is not installed
 linux tests/vouch::test_vouch.KitInterop.test_records_the_kit_wrote_pass_this_verify_and_the_two_agree_on_every_state the agent kit's vouch is not installed
 linux tests/vouch::test_vouch.KitInterop.test_the_kits_store_conformance_suite_passes_against_this_store the agent kit's vouch is not installed
+# macOS (macos-15 hosted): read from the mise-tests logs of runs 48076137204, 48080355413 and 48080362856 (the same 42 skips in each). Several are Linux-only tests: they skip here and run on Linux.
+macos tests/agent-browser::test_claude_registration.ClaudeEnvTest.test_real_claude_registration_keeps_the_env_of_an_entry needs the claude CLI
+macos tests/agent-browser::test_claude_registration.ClaudeEnvTest.test_real_claude_registration_of_browse_on_each_profile needs the claude CLI
+macos tests/agent-browser::test_claude_registration.ClaudeReplaceTest.test_changed_entry_is_replaced_and_unchanged_entry_is_left_alone needs the claude CLI
+macos tests/agent-browser::test_launch_forms.LaunchForms.test_report_front_changes_per_launch_form opt-in probe: set AGENT_CHROME_PROBE=1 (starts real Chrome; run only while nobody is using the Mac)
+macos tests/agent-browser::test_launcher.LauncherTest.test_linux_without_wayland_display_uses_the_live_hyprland_instances_display session.sh decides liveness from /proc
+macos tests/agent-browser::test_login_unit.LoginUnitTest.test_unit_passes_systemd_analyze_when_available no systemd-analyze
+macos tests/agent-browser::test_login_unit.RestartJourneyTest.test_start_restart_many_times_restart_from_a_hand_started_chrome_and_stop needs a Linux user systemd manager and ss
+macos tests/agent-events::test_systemd.LoaderTest.test_a_timer_that_is_not_active_fails_the_apply_so_it_is_retried the loader runs only on Linux (uname -s gate)
+macos tests/agent-events::test_systemd.LoaderTest.test_a_timer_that_will_not_stop_fails_the_apply_and_keeps_the_units the loader runs only on Linux (uname -s gate)
+macos tests/agent-events::test_systemd.LoaderTest.test_disabled_stops_the_timer_and_removes_the_units the loader runs only on Linux (uname -s gate)
+macos tests/agent-events::test_systemd.LoaderTest.test_enabled_reloads_enables_and_starts_the_timer the loader runs only on Linux (uname -s gate)
+macos tests/agent-events::test_systemd.LoaderTest.test_missing_units_fail_the_apply_so_it_is_retried the loader runs only on Linux (uname -s gate)
+macos tests/agent-events::test_systemd.LoaderTest.test_no_user_manager_is_a_clean_notice the loader runs only on Linux (uname -s gate)
+macos tests/agent-events::test_systemd.LoaderTest.test_wsl_is_left_alone the loader runs only on Linux (uname -s gate)
+macos tests/agent-events::test_systemd.UnitTest.test_systemd_accepts_the_units systemd-analyze is not installed
+macos tests/instances::test_instances.RenderTests.test_work_coordinator_render_matches_a_coordinator_checkout_when_one_is_named set COORDINATOR_CHECKOUT to a coordinator checkout to compare with its current template
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_a_pi_already_in_local_bin_is_left_alone Linux and mise are required
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_a_second_run_leaves_the_managed_install_alone Linux and mise are required
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_an_existing_install_gets_the_link_too Linux and mise are required
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_macos_makes_no_link Linux and mise are required
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_omarchy_copy_is_removed_then_the_managed_install_succeeds Linux and mise are required
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_pi_resolves_on_the_login_path_after_a_fresh_install Linux and mise are required
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_the_linux_setting_hides_the_installed_system_pi_from_tasks Linux and mise are required
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_without_a_mise_copy_nothing_is_uninstalled Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_RED_control_cargo_tools_without_the_env_file_fail_when_cargo_is_only_in_cargo_bin Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_RED_control_counting_mise_metadata_as_real_files_skips_the_cleanup Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_RED_control_the_old_task_hits_the_shim Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_a_mise_rust_install_with_real_files_is_left_alone_with_a_warning Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_a_mise_rustup_shim_does_not_hide_the_missing_cargo_rustup Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_a_symlink_only_mise_rust_install_with_its_metadata_file_is_removed_and_reshimmed Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_an_installed_rustup_is_not_reinstalled Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_cargo_tools_find_cargo_from_a_shell_that_never_read_zshenv Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_without_MISE_DATA_DIR_the_data_dir_follows_XDG_DATA_HOME Linux and mise are required
+macos tests/pnpm-store::test_pnpm_store.RealPnpmTest.test_pnpm_reads_the_library_file_when_xdg_is_unset pnpm is not installed
+macos tests/pnpm-store::test_pnpm_store.RealPnpmTest.test_pnpm_reads_the_xdg_file_when_xdg_is_set pnpm is not installed
+macos tests/profiles::test_personal_decoupled.HookInstallers.test_the_agent_host_pod_keeps_them container mode is Linux only
+macos tests/t3-hub::test_bundled_skills_binary.BundledSkillsBinaryTest.test_every_bundled_skill_is_off_or_workflow_authoring no claude binary found (set CLAUDE_BINARY to check one)
+macos tests/t3-hub::test_fizzy_grove_binary.FizzyGroveBinaryTest.test_the_installed_claude_still_reads_the_variable no claude binary found (set CLAUDE_BINARY to check one)
+macos tests/t3-hub::test_force_5m_cache_binary.Force5mBinaryTest.test_the_installed_claude_still_reads_the_variable no claude binary found (set CLAUDE_BINARY to check one)
+macos tests/t3-hub::test_seat_env_binary.SeatEnvBinaryTest.test_a_hook_sees_the_seat_name_under_every_rendered_seat_file no claude binary found (set CLAUDE_BINARY to check one)
+macos tests/t3-hub::test_t3_hub.WorkModeTest.test_the_personal_renders_match_the_merge_base origin/main is not available
+macos tests/t3-hub::test_t3_hub.WorkModeTest.test_the_personal_stderr_matches_the_merge_base_on_a_malformed_section origin/main is not available

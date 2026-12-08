@@ -108,6 +108,40 @@ class CheckTest(unittest.TestCase):
         self.assertIn("in the baseline, not run: tests/a::m.T.test_gone", out)
 
 
+    def moved_case(self, rows, other_ids, baseline="tests/a::m.T.test_x\ntests/a::m.T.test_moved\n"):
+        sidecar(self.dir, "tests/a", [["m.T.test_x", "ok", ""]])
+        base, moved, other = self.dir / "base.txt", self.dir / "moved.txt", self.dir / "other.txt"
+        base.write_text(baseline)
+        moved.write_text(rows)
+        other.write_text(other_ids)
+        return check(self.dir, extra=["--baseline", str(base), "--moved", str(moved), "--other-dump", str(other)])
+
+    def test_a_moved_test_is_forgiven_only_when_the_other_platform_ran_it(self):
+        row = "tests/a::m.T.test_moved macos linux owner decision 4\n"
+        rc, out = self.moved_case(row, "tests/a::m.T.test_moved\n")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.moved_case(row, "tests/a::m.T.something_else\n")
+        self.assertEqual(rc, 1)
+        self.assertIn("moved to linux but not run there: tests/a::m.T.test_moved", out)
+
+    def test_a_missing_test_with_no_move_row_still_fails_and_a_stale_row_fails(self):
+        rc, out = self.moved_case("# no moves\n", "")
+        self.assertEqual(rc, 1)
+        self.assertIn("in the baseline, not run: tests/a::m.T.test_moved", out)
+        rc, out = self.moved_case("tests/a::m.T.nowhere macos linux was never there\n", "tests/a::m.T.nowhere\n", baseline="tests/a::m.T.test_x\n")
+        self.assertEqual(rc, 1)
+        self.assertIn("stale row", out)
+
+    def test_a_row_that_moves_a_test_to_this_platform_needs_it_run_here(self):
+        rc, out = self.moved_case("tests/a::m.T.test_new linux macos owner decision 4\n", "", baseline="tests/a::m.T.test_x\n")
+        self.assertEqual(rc, 1)
+        self.assertIn("moved here from linux but not run here: tests/a::m.T.test_new", out)
+
+    def test_a_bad_moved_row_is_misuse(self):
+        rc, out = self.moved_case("tests/a::m.T.test_moved macos macos same platform\n", "")
+        self.assertEqual(rc, 2)
+
+
 class UnittestIdsTest(unittest.TestCase):
     def test_it_prints_what_unittest_prints_records_the_ids_and_hides_the_folder_from_test_code(self):
         with tempfile.TemporaryDirectory() as tmp:

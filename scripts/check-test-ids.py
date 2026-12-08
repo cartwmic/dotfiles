@@ -14,6 +14,10 @@ the reason is for people; a node test name has its white space made `_`, so an i
 
 --dump FILE      write every id the job ran, one a line, sorted (the migration baseline).
 --baseline FILE  also fail on an id in FILE (an earlier --dump of the same platform) that this job did not run. A one-time proof, run from a shell when the runner changes; CI does not use it.
+--moved FILE     with --baseline: scripts/ci-moved-tests.txt, `ID FROM TO REASON` a line (FROM and TO linux or macos), the tests the owner moved between platforms. A baseline id this job did not run
+                 is forgiven only when a row moves it FROM this platform and --other-dump (the TO platform's --dump) holds it; a row without that, or a row that moves an id TO this platform
+                 that this job did not run, is a problem: a move that lands nowhere is a dropped test. A row for an id the baseline does not hold is a problem too (a stale row).
+--other-dump FILE  the other platform's --dump, for --moved.
 Exit 0 clean, 1 a problem, 2 misuse.
 """
 import argparse
@@ -75,6 +79,40 @@ def read_skips(path, platform):
     return listed
 
 
+def read_moved(path):
+    """[(id, from, to)] from scripts/ci-moved-tests.txt; ValueError on a row that is not `ID FROM TO REASON`."""
+    rows = []
+    with open(path) as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 3)
+            if len(parts) < 4 or parts[1] not in JUNIT_NEEDED or parts[2] not in JUNIT_NEEDED or parts[1] == parts[2]:
+                raise ValueError(f"{path}:{n}: want `ID linux|macos linux|macos REASON` (two different platforms), got {line!r}")
+            rows.append((parts[0], parts[1], parts[2]))
+    return rows
+
+
+def baseline_problems(base, ran, platform, moved, other):
+    """Problems of the one-time migration proof: baseline ids this job did not run, less the moves that land on the other platform."""
+    ran, problems = set(ran), []
+    moved_out = {i: to for i, frm, to in moved if frm == platform}
+    for i in sorted(base - ran):
+        if i not in moved_out:
+            problems.append(f"in the baseline, not run: {i}")
+        elif other is None:
+            problems.append(f"moved to {moved_out[i]} but --other-dump was not given to prove it runs there: {i}")
+        elif i not in other:
+            problems.append(f"moved to {moved_out[i]} but not run there: {i}")
+    for i, frm, to in moved:
+        if i not in base and i not in ran:
+            problems.append(f"{frm} -> {to} row for an id the baseline does not hold (stale row): {i}")
+        if to == platform and i not in ran:
+            problems.append(f"moved here from {frm} but not run here: {i}")
+    return problems
+
+
 def check(sidecars, junit, listed):
     """(problems, ran ids sorted, unlisted skips as `id reason`)."""
     problems, ran_ids, skipped = [], {}, {}
@@ -116,6 +154,8 @@ def main():
     ap.add_argument("--skips", default=os.path.join(HERE, "ci-expected-skips.txt"))
     ap.add_argument("--dump")
     ap.add_argument("--baseline")
+    ap.add_argument("--moved")
+    ap.add_argument("--other-dump")
     args = ap.parse_args()
     try:
         listed = read_skips(args.skips, args.platform)
@@ -129,7 +169,16 @@ def main():
     if args.baseline:
         with open(args.baseline) as f:
             base = {line.strip() for line in f if line.strip()}
-        problems += [f"in the baseline, not run: {i}" for i in sorted(base - set(ran))]
+        try:
+            moved = read_moved(args.moved) if args.moved else []
+            other = None
+            if args.other_dump:
+                with open(args.other_dump) as f:
+                    other = {line.strip() for line in f if line.strip()}
+        except (OSError, ValueError) as e:
+            print(f"check-test-ids: {e}", file=sys.stderr)
+            return 2
+        problems += baseline_problems(base, ran, args.platform, moved, other)
     if args.dump:
         with open(args.dump, "w") as f:
             f.write("".join(i + "\n" for i in ran))
