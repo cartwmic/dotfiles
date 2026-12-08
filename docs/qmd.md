@@ -419,8 +419,10 @@ It counts the gold path only; the original scoring also counted content copies, 
 It is a measure, not a gate: it exits 0 always. It is read-only, and it runs every qmd call with a scratch `XDG_STATE_HOME`, so none of them enters the search log.
 
 **Run log.** Each run appends one JSON line to `${XDG_STATE_HOME:-~/.local/state}/qmd-search-check/log.jsonl` (its own file, not `agent-ops/search.jsonl`): `action`, `ts` (UTC),
-`queries` (the file used), `qmd` (the binary), `outcome` (`ok`; `partial` when arm `all` was skipped; `error` when the run stopped before scoring: no or bad queries file, no qmd),
-`arms` (per arm `default` and `all`: `hits`, `total`, `mean_s`, `max_s`, `missed`, `search_errors`), `error` (why it stopped early or skipped, else null) and `duration_s`.
+`queries` (the file used), `qmd` (the binary), `outcome` (`ok`; `partial` when arm `all` was skipped or some search failed; `error` when the run stopped before scoring (no or bad queries file, no qmd) or every search that ran failed),
+`arms` (per arm `default` and `all`: `hits`, `total`, `mean_s`, `max_s`, `missed`, `search_errors`, and `failures`, one `{id, why}` per failed search: `exit N`, `timed out after 120 s` or `did not print a JSON list of files`),
+`error` (why it stopped early or skipped arm `all`, with the reason `collection list` failed or showed nothing; else null) and `duration_s`.
+Counting records whose `outcome` is not `ok` gives the failed runs.
 A log that cannot be written is a note on stderr and the exit code stays 0. `log-probe` checks that a run leaves such a line.
 
 **Baseline:** keyword search scored 11 to 13 of 25 at 0.05 to 0.5 s per search on 2026-12-07, before the default scope left the transcripts out. Expect arm `default` at or below that

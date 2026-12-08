@@ -206,6 +206,30 @@ class SearchCheckTest(unittest.TestCase):
         self.assertEqual(r["arms"]["default"]["search_errors"], 1)
         self.assertEqual(r["arms"]["all"]["search_errors"], 1)
         self.assertEqual(r["arms"]["default"]["missed"], ["Q03", "Q04"])
+        self.assertEqual(r["outcome"], "partial")  # some searches failed: not "ok"
+        for arm in ("default", "all"):
+            self.assertEqual(r["arms"][arm]["failures"], [{"id": "Q03", "why": "exit 3"}])
+
+    def test_every_search_failing_is_an_error_record(self):
+        stub = self.stub(self.tmp / "bin", exit_terms=["alpha beta", "gamma", "delta epsilon"])
+        self.run_check(["--queries", self.qfile], [stub])
+        (r,) = self.log()
+        self.assertEqual(r["outcome"], "error")
+        self.assertEqual([f["id"] for f in r["arms"]["all"]["failures"]], ["Q01", "Q03", "Q04"])
+
+    def test_a_search_that_prints_no_json_list_is_logged_with_its_reason(self):
+        stub = self.stub(self.tmp / "bin", raw="not json")
+        self.run_check(["--queries", self.qfile], [stub])
+        (r,) = self.log()
+        self.assertEqual(r["outcome"], "error")
+        self.assertEqual(r["arms"]["default"]["failures"][0], {"id": "Q01", "why": "did not print a JSON list of files"})
+
+    def test_an_empty_collection_list_names_why_arm_all_was_skipped(self):
+        stub = self.stub(self.tmp / "bin", list="empty")
+        self.run_check(["--queries", self.qfile], [stub])
+        (r,) = self.log()
+        self.assertEqual(r["outcome"], "partial")
+        self.assertIn("showed no collections", r["error"])
 
     def test_a_skipped_arm_all_is_a_partial_record(self):
         stub = self.stub(self.tmp / "bin", list="fail")
@@ -213,6 +237,7 @@ class SearchCheckTest(unittest.TestCase):
         (r,) = self.log()
         self.assertEqual(r["outcome"], "partial")
         self.assertIn("arm all skipped", r["error"])
+        self.assertIn("collection list failed (exit 2)", r["error"])
         self.assertEqual(set(r["arms"]), {"default"})
 
     def test_early_exits_are_logged_with_the_reason(self):

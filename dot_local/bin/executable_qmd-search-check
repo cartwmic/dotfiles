@@ -7,8 +7,9 @@ does not add to it). A hit is the question's gold document (field `gold`) among 
 Every qmd call runs with a scratch XDG_STATE_HOME, so none of them reaches the search log.
 
 Each run appends one JSON line to ${XDG_STATE_HOME:-~/.local/state}/qmd-search-check/log.jsonl: action ("qmd-search-check"), ts (UTC), queries (the file used),
-qmd (the binary), outcome ("ok", "partial" when arm all was skipped, or "error"), arms (per arm: hits, total, mean_s, max_s, missed, search_errors), error
-(why a run stopped early, else null) and duration_s. A log that cannot be written is a note on stderr; the exit code stays 0.
+qmd (the binary), outcome, arms (per arm: hits, total, mean_s, max_s, missed, search_errors, failures: one {id, why} per failed search), error
+(why a run stopped early or arm all was skipped, including why `collection list` failed; else null) and duration_s. Outcome is "error" when no arm ran or every
+search that ran failed, "partial" when arm all was skipped or some search failed, else "ok". A log that cannot be written is a note on stderr; the exit code stays 0.
 
   qmd-search-check [--queries PATH]    QMD_BIN names the qmd to use (default: ~/.local/bin/qmd, then qmd on PATH)
 """
@@ -108,11 +109,14 @@ def run_qmd(qmd, args, scratch):
 
 
 def collections(qmd, scratch):
+    """(names, None) or ([], why)."""
     out, why = run_qmd(qmd, ["collection", "list"], scratch)
     if out is None:
-        note("collection list failed (%s)" % why)
-        return []
-    return [m.group(1) for m in map(COLLECTION.match, out.splitlines()) if m]
+        why = "collection list failed (%s)" % why
+        note(why)
+        return [], why
+    names = [m.group(1) for m in map(COLLECTION.match, out.splitlines()) if m]
+    return (names, None) if names else ([], "collection list showed no collections")
 
 
 def files_of(out):
@@ -131,8 +135,8 @@ def norm(path):
 
 
 def score(qmd, questions, extra, scratch):
-    """(hits, missed ids, seconds per search, number of failed searches). A failed search is a miss with a note."""
-    hits, missed, secs, errors = 0, [], [], 0
+    """(hits, missed ids, seconds per search, failures as {id, why}). A failed search is a miss with a note."""
+    hits, missed, secs, failures = 0, [], [], []
     for q in questions:
         args = ["search", " ".join(q["terms"]), "-n", str(TOP), "--format", "json"] + extra
         t0 = time.perf_counter()
@@ -140,26 +144,26 @@ def score(qmd, questions, extra, scratch):
         secs.append(time.perf_counter() - t0)
         files = None
         if out is None:
-            errors += 1
+            failures.append({"id": q["id"], "why": why})
             note("%s: search failed (%s)" % (q["id"], why))
         else:
             files = files_of(out)
             if files is None:
-                errors += 1
+                failures.append({"id": q["id"], "why": "did not print a JSON list of files"})
                 note("%s: search did not print a JSON list of files" % q["id"])
         if files is not None and norm(q["gold"]) in [norm(f) for f in files[:TOP]]:
             hits += 1
         else:
             missed.append(q["id"])
-    return hits, missed, secs, errors
+    return hits, missed, secs, failures
 
 
-def report(name, questions, hits, missed, secs, errors):
+def report(name, questions, hits, missed, secs, failures):
     """Print one arm and return its log entry."""
     mean, top = sum(secs) / len(secs), max(secs)
     print("arm %s: hit@5 %d of %d, %.2f s per search (mean), max %.2f s" % (name, hits, len(questions), mean, top))
     print("missed: " + (" ".join(missed) if missed else "none"))
-    return {"hits": hits, "total": len(questions), "mean_s": round(mean, 3), "max_s": round(top, 3), "missed": missed, "search_errors": errors}
+    return {"hits": hits, "total": len(questions), "mean_s": round(mean, 3), "max_s": round(top, 3), "missed": missed, "search_errors": len(failures), "failures": failures}
 
 
 def write_log(record):
@@ -187,13 +191,24 @@ def run(opts, record):
         return
     with tempfile.TemporaryDirectory(prefix="qmd-search-check-") as scratch:
         record["arms"]["default"] = report("default", questions, *score(qmd, questions, [], scratch))
-        names = collections(qmd, scratch)
+        names, why = collections(qmd, scratch)
         if not names:
-            record["error"] = "no collection list: arm all skipped"
+            record["error"] = "no collection list: arm all skipped (%s)" % why
             print("arm all: skipped (no collection list)")
             return
         extra = [x for n in names for x in ("-c", n)]
         record["arms"]["all"] = report("all", questions, *score(qmd, questions, extra, scratch))
+
+
+def outcome(record):
+    """"error": no arm ran, or every search that ran failed. "partial": arm all was skipped or some search failed. Else "ok"."""
+    arms = list(record["arms"].values())
+    if not arms:
+        return "error"
+    ran, failed = sum(a["total"] for a in arms), sum(a["search_errors"] for a in arms)
+    if failed == ran:
+        return "error"
+    return "partial" if failed or record["error"] else "ok"
 
 
 def main(argv=None):
@@ -206,7 +221,7 @@ def main(argv=None):
     try:
         run(opts, record)
     finally:
-        record["outcome"] = "error" if not record["arms"] else "partial" if record["error"] else "ok"
+        record["outcome"] = outcome(record)
         record["duration_s"] = round(time.time() - started, 3)
         write_log(record)
     return 0
