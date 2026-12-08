@@ -345,8 +345,7 @@ def _compiled(path):
 def _process_state(argv, env, timeout):
     """This process looking like a fresh one started with `argv` and `env`: restored whatever the code under it does."""
     saved = (dict(os.environ), sys.argv, sys.stdin)
-    os.environ.clear()
-    os.environ.update(env)
+    inproc.become_environment(env)   # sets only the names that differ: a call made under the environment this process already has touches nothing
     sys.argv = argv
     sys.stdin = io.StringIO("")
     armed = timeout and threading.current_thread() is threading.main_thread()
@@ -361,8 +360,7 @@ def _process_state(argv, env, timeout):
         if armed:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, old_handler)
-        os.environ.clear()
-        os.environ.update(saved[0])
+        inproc.become_environment(saved[0])
         sys.argv, sys.stdin = saved[1], saved[2]
 
 
