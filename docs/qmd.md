@@ -418,6 +418,11 @@ It prints, per arm, the hit-at-5 count (the gold document is among the first 5 f
 It counts the gold path only; the original scoring also counted content copies, `also` versions and recap/session pairs, so a gold-only rescore of that run gives 12 of 25.
 It is a measure, not a gate: it exits 0 always. It is read-only, and it runs every qmd call with a scratch `XDG_STATE_HOME`, so none of them enters the search log.
 
+**Run log.** Each run appends one JSON line to `${XDG_STATE_HOME:-~/.local/state}/qmd-search-check/log.jsonl` (its own file, not `agent-ops/search.jsonl`): `action`, `ts` (UTC),
+`queries` (the file used), `qmd` (the binary), `outcome` (`ok`; `partial` when arm `all` was skipped; `error` when the run stopped before scoring: no or bad queries file, no qmd),
+`arms` (per arm `default` and `all`: `hits`, `total`, `mean_s`, `max_s`, `missed`, `search_errors`), `error` (why it stopped early or skipped, else null) and `duration_s`.
+A log that cannot be written is a note on stderr and the exit code stays 0. `log-probe` checks that a run leaves such a line.
+
 **Baseline:** keyword search scored 11 to 13 of 25 at 0.05 to 0.5 s per search on 2026-12-07, before the default scope left the transcripts out. Expect arm `default` at or below that
 on questions whose gold is a session, and arm `all` near it. First run on 2026-12-08: default 7 of 25 (0.27 s mean), all 12 of 25 (0.48 s mean).
 

@@ -157,7 +157,8 @@ class SearchCheckTest(unittest.TestCase):
         for c in calls:
             self.assertTrue(c["xdg"])
             self.assertNotEqual(c["xdg"], str(self.state))
-        self.assertEqual(list(self.state.iterdir()), [])
+        self.assertEqual([x.name for x in self.state.iterdir()], ["qmd-search-check"])  # only our own run log; no agent-ops/search.jsonl
+        self.assertFalse((self.state / "agent-ops").exists())
 
     def test_only_the_first_five_files_count(self):
         gold = {"id": "Q09", "gold": "notes/g.md", "terms": ["seven"]}
@@ -171,6 +172,91 @@ class SearchCheckTest(unittest.TestCase):
         seven[4], seven[5] = seven[5], seven[4]  # gold now fifth
         stub = self.stub(self.tmp / "bin", results={"seven": {"default": seven, "all": seven}})
         self.assertIn("hit@5 1 of 1", self.run_check(["--queries", q], [stub]).stdout)
+
+    # --- the run log ----------------------------------------------------------------------------------------------------------------
+
+    def log(self):
+        f = self.state / "qmd-search-check/log.jsonl"
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+    def test_a_run_appends_one_structured_record(self):
+        stub = self.stub(self.tmp / "bin")
+        self.run_check(["--queries", self.qfile], [stub])
+        self.run_check(["--queries", self.qfile], [stub])
+        recs = self.log()
+        self.assertEqual(len(recs), 2)  # appended, not overwritten
+        r = recs[0]
+        self.assertEqual((r["action"], r["outcome"], r["error"]), ("qmd-search-check", "ok", None))
+        self.assertRegex(r["ts"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(r["queries"], str(self.qfile))
+        self.assertEqual(r["qmd"], str(stub / "qmd"))
+        self.assertIsInstance(r["duration_s"], float)
+        self.assertEqual(set(r["arms"]), {"default", "all"})
+        d, a = r["arms"]["default"], r["arms"]["all"]
+        self.assertEqual((d["hits"], d["total"], d["missed"], d["search_errors"]), (2, 3, ["Q04"], 0))
+        self.assertEqual((a["hits"], a["total"], a["missed"], a["search_errors"]), (3, 3, [], 0))
+        for arm in (d, a):
+            self.assertIsInstance(arm["mean_s"], float)
+            self.assertLessEqual(arm["mean_s"], arm["max_s"])
+
+    def test_failed_searches_are_counted_in_the_log(self):
+        stub = self.stub(self.tmp / "bin", exit_terms=["gamma"])
+        self.run_check(["--queries", self.qfile], [stub])
+        (r,) = self.log()
+        self.assertEqual(r["arms"]["default"]["search_errors"], 1)
+        self.assertEqual(r["arms"]["all"]["search_errors"], 1)
+        self.assertEqual(r["arms"]["default"]["missed"], ["Q03", "Q04"])
+
+    def test_a_skipped_arm_all_is_a_partial_record(self):
+        stub = self.stub(self.tmp / "bin", list="fail")
+        self.run_check(["--queries", self.qfile], [stub])
+        (r,) = self.log()
+        self.assertEqual(r["outcome"], "partial")
+        self.assertIn("arm all skipped", r["error"])
+        self.assertEqual(set(r["arms"]), {"default"})
+
+    def test_early_exits_are_logged_with_the_reason(self):
+        stub = self.stub(self.tmp / "bin")
+        missing = self.tmp / "no/such.json"
+        self.run_check(["--queries", missing], [stub])
+        self.run_check(["--queries", self.qfile], [], QMD_BIN=self.tmp / "nope")
+        self.run_check(["--queries", self.qfile])  # no qmd anywhere
+        recs = self.log()
+        self.assertEqual(len(recs), 3)
+        for r in recs:
+            self.assertEqual((r["outcome"], r["arms"]), ("error", {}))
+            self.assertTrue(r["error"])
+            self.assertIsInstance(r["duration_s"], float)
+        self.assertIn(str(missing), recs[0]["error"])
+        self.assertEqual(recs[0]["queries"], str(missing))
+        self.assertIn("QMD_BIN", recs[1]["error"])
+        self.assertIn("no qmd found", recs[2]["error"])
+
+    def test_default_lookup_logs_the_file_it_used(self):
+        root = self.tmp / "S"
+        script = self.copy_script(root)
+        self.write_queries(root / "tests/qmd/search-check/queries.json", "checkout")
+        stub = self.stub(self.tmp / "bin")
+        self.run_check([], [stub], script=script)
+        (r,) = self.log()
+        self.assertEqual(r["queries"], str(root.resolve() / "tests/qmd/search-check/queries.json"))
+
+    def test_an_unwritable_log_is_a_note_and_still_exit_0(self):
+        stub = self.stub(self.tmp / "bin")
+        (self.state / "qmd-search-check").write_text("a file where the folder should be")
+        r = self.run_check(["--queries", self.qfile], [stub])
+        self.assertIn("could not write", r.stderr)
+        self.assertIn("hit@5 2 of 3", r.stdout)
+
+    def test_log_probe_sees_a_record(self):
+        probe = Path.home() / ".local/share/agent-harness/bin/log-probe"
+        if not probe.is_file():
+            self.skipTest("log-probe is not installed")
+        stub = self.stub(self.tmp / "bin")
+        env = dict(os.environ, PATH=str(stub) + os.pathsep + os.environ["PATH"])
+        r = subprocess.run([str(probe), "--expect", '"action": *"qmd-search-check"', "--", sys.executable, str(SCRIPT), "--queries", str(self.qfile)],
+                           env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     # --- which qmd ------------------------------------------------------------------------------------------------------------------
 

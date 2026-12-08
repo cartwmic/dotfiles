@@ -6,6 +6,10 @@ For each question it runs `qmd search "<terms joined by a space>" -n 5 --format 
 does not add to it). A hit is the question's gold document (field `gold`) among the first 5 files returned. Searches run one at a time.
 Every qmd call runs with a scratch XDG_STATE_HOME, so none of them reaches the search log.
 
+Each run appends one JSON line to ${XDG_STATE_HOME:-~/.local/state}/qmd-search-check/log.jsonl: action ("qmd-search-check"), ts (UTC), queries (the file used),
+qmd (the binary), outcome ("ok", "partial" when arm all was skipped, or "error"), arms (per arm: hits, total, mean_s, max_s, missed, search_errors), error
+(why a run stopped early, else null) and duration_s. A log that cannot be written is a note on stderr; the exit code stays 0.
+
   qmd-search-check [--queries PATH]    QMD_BIN names the qmd to use (default: ~/.local/bin/qmd, then qmd on PATH)
 """
 import argparse
@@ -17,12 +21,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 TIMEOUT = 120
 TOP = 5
 COLLECTION = re.compile(r"^(\S+) \(qmd://")  # no end anchor: the transcript collections end in " [excluded]"
 QUERIES_REL = Path("tests/qmd/search-check/queries.json")
+NAME = "qmd-search-check"
 
 
 def note(msg):
@@ -54,7 +60,7 @@ def validate(data):
 
 
 def load_queries(explicit):
-    """(questions, None) or (None, why)."""
+    """(questions, None, path) or (None, why, path); path is None when no queries file was found."""
     if explicit:
         paths = [Path(explicit)]
     else:
@@ -62,13 +68,13 @@ def load_queries(explicit):
         paths = [p for p in paths if p.is_file()] or None
         if paths is None:
             return None, "no queries file: looked for %s and %s" % (
-                Path(__file__).resolve().parents[2] / QUERIES_REL, Path.home() / ".local/share/chezmoi" / QUERIES_REL)
+                Path(__file__).resolve().parents[2] / QUERIES_REL, Path.home() / ".local/share/chezmoi" / QUERIES_REL), None
     path = paths[0]
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return validate(data), None
+        return validate(data), None, str(path)
     except (OSError, ValueError) as e:  # json.JSONDecodeError and UnicodeDecodeError are ValueErrors
-        return None, "%s: %s" % (path, e)
+        return None, "%s: %s" % (path, e), str(path)
 
 
 def find_qmd():
@@ -125,8 +131,8 @@ def norm(path):
 
 
 def score(qmd, questions, extra, scratch):
-    """(hits, missed ids, seconds per search). A failed search is a miss with a note."""
-    hits, missed, secs = 0, [], []
+    """(hits, missed ids, seconds per search, number of failed searches). A failed search is a miss with a note."""
+    hits, missed, secs, errors = 0, [], [], 0
     for q in questions:
         args = ["search", " ".join(q["terms"]), "-n", str(TOP), "--format", "json"] + extra
         t0 = time.perf_counter()
@@ -134,43 +140,75 @@ def score(qmd, questions, extra, scratch):
         secs.append(time.perf_counter() - t0)
         files = None
         if out is None:
+            errors += 1
             note("%s: search failed (%s)" % (q["id"], why))
         else:
             files = files_of(out)
             if files is None:
+                errors += 1
                 note("%s: search did not print a JSON list of files" % q["id"])
         if files is not None and norm(q["gold"]) in [norm(f) for f in files[:TOP]]:
             hits += 1
         else:
             missed.append(q["id"])
-    return hits, missed, secs
+    return hits, missed, secs, errors
 
 
-def report(name, questions, hits, missed, secs):
-    print("arm %s: hit@5 %d of %d, %.2f s per search (mean), max %.2f s" % (name, hits, len(questions), sum(secs) / len(secs), max(secs)))
+def report(name, questions, hits, missed, secs, errors):
+    """Print one arm and return its log entry."""
+    mean, top = sum(secs) / len(secs), max(secs)
+    print("arm %s: hit@5 %d of %d, %.2f s per search (mean), max %.2f s" % (name, hits, len(questions), mean, top))
     print("missed: " + (" ".join(missed) if missed else "none"))
+    return {"hits": hits, "total": len(questions), "mean_s": round(mean, 3), "max_s": round(top, 3), "missed": missed, "search_errors": errors}
+
+
+def write_log(record):
+    path = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / NAME / "log.jsonl"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+    except OSError as e:
+        note("could not write %s: %s" % (path, e))
+
+
+def run(opts, record):
+    """Do the check; fill record["arms"] and record["error"]. Prints; never raises for a qmd problem."""
+    questions, why, record["queries"] = load_queries(opts.queries)
+    if questions is None:
+        record["error"] = why
+        note(why)
+        return
+    qmd, why = find_qmd()
+    record["qmd"] = qmd
+    if qmd is None:
+        record["error"] = why
+        note(why)
+        return
+    with tempfile.TemporaryDirectory(prefix="qmd-search-check-") as scratch:
+        record["arms"]["default"] = report("default", questions, *score(qmd, questions, [], scratch))
+        names = collections(qmd, scratch)
+        if not names:
+            record["error"] = "no collection list: arm all skipped"
+            print("arm all: skipped (no collection list)")
+            return
+        extra = [x for n in names for x in ("-c", n)]
+        record["arms"]["all"] = report("all", questions, *score(qmd, questions, extra, scratch))
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="qmd-search-check", description="Score qmd keyword search on the 25 questions.")
+    ap = argparse.ArgumentParser(prog=NAME, description="Score qmd keyword search on the 25 questions.")
     ap.add_argument("--queries", help="the questions file (default: tests/qmd/search-check/queries.json of the checkout this script is in, then of ~/.local/share/chezmoi)")
     opts = ap.parse_args(argv)
-    questions, why = load_queries(opts.queries)
-    if questions is None:
-        note(why)
-        return 0
-    qmd, why = find_qmd()
-    if qmd is None:
-        note(why)
-        return 0
-    with tempfile.TemporaryDirectory(prefix="qmd-search-check-") as scratch:
-        report("default", questions, *score(qmd, questions, [], scratch))
-        names = collections(qmd, scratch)
-        if not names:
-            print("arm all: skipped (no collection list)")
-            return 0
-        extra = [x for n in names for x in ("-c", n)]
-        report("all", questions, *score(qmd, questions, extra, scratch))
+    started = time.time()
+    record = {"action": NAME, "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "queries": opts.queries, "qmd": None,
+              "outcome": "error", "arms": {}, "error": None}
+    try:
+        run(opts, record)
+    finally:
+        record["outcome"] = "error" if not record["arms"] else "partial" if record["error"] else "ok"
+        record["duration_s"] = round(time.time() - started, 3)
+        write_log(record)
     return 0
 
 
