@@ -761,12 +761,20 @@ class T3WorkflowsTests(unittest.TestCase):
         source = workflow_source("stewards.ts")
         self.assertNotRegex(source, r"liquid/|nace-ai|baseten|--model")
 
-    def test_approvals_list_exactly_the_stewards_and_the_watchdog_all_enabled(self):
+    def test_approvals_list_exactly_the_stewards_and_the_watchdog_with_only_qmd_refresh_paused(self):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
         self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS)))
-        self.assertEqual(text.count("    enabled: true\n"), len(names))
-        self.assertIsNone(re.search(r"^\s+enabled: false", text, re.M))
+        # qmd-refresh is paused on Michael's word (2026-12-07); every other row stays enabled
+        self.assertEqual(text.count("    enabled: false\n"), 1)
+        self.assertEqual(text.count("    enabled: true\n"), len(names) - 1)
+        blocks = {n: re.search(r"^  %s:\n((?:    .*\n)+)" % re.escape(n), text, re.M).group(1) for n in names}
+        self.assertIn("    enabled: false\n", blocks["qmd-refresh"])
+        for part in ("    hosts: [omarchy]\n", "    approved_by: michael\n", '    approved_at: "2026-12-03"\n'):
+            self.assertIn(part, blocks["qmd-refresh"])
+        for n, b in blocks.items():
+            if n != "qmd-refresh":
+                self.assertIn("    enabled: true\n", b, n)
         self.assertEqual(text.count("    kind: t3-workflow\n"), len(EXPECTED_SCHEDULED))
         self.assertEqual(text.count("    kind: systemd-timer\n"), len(EXPECTED_SYSTEM_TIMERS))
         self.assertEqual(text.count("    kind: systemd-user-timer\n"), len(EXPECTED_USER_TIMERS))
