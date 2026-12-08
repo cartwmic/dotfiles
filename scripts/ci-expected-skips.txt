@@ -1,0 +1,4 @@
+# Every test that is expected to skip, per platform (scripts/check-test-ids.py reads this).
+# One a line: PLATFORM ID REASON. PLATFORM is linux or macos. ID is `suite::test id` (suite = the folder of `unittest discover -s`),
+# or `node::<junit file stem>::<test name>` for a node or bun test. The reason is for people.
+# A skip that is not listed fails the job, and so does a listed one that did not skip. The failing job prints the missing lines ready to paste.
