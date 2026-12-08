@@ -2056,7 +2056,7 @@ fresh12();
   makeT3Db(t3DbFile, rows);
   await stillQuiet('a stalled thread whose run ended');
   same(alertedNow().threads, {}, 'the cleared stall is forgotten');
-  rows.runs.push({ id: 'r-stuck-2', thread: 'chat-stuck' });
+  rows.runs.push({ id: 'r-stuck-2', thread: stuckId });
   makeT3Db(t3DbFile, rows);
   oneAlert('the thread stalls again', await runAsync(WD, {}));
 }
