@@ -14,7 +14,9 @@ for notes, repo docs, Pi session recaps and Pi sessions, with hybrid (semantic) 
 | Skill | `dot_local/share/agent-harness/canonical/skills/searching-with-qmd` | skill sync links it into Claude, Codex and Pi |
 | Refresh wrapper | `dot_local/bin/executable_qmd-refresh` | `~/.local/bin/qmd-refresh` |
 | Exporter | `dot_local/bin/executable_qmd-export` | `~/.local/bin/qmd-export`; writes `~/.local/share/qmd-corpus/{sessions,claude-sessions,codex-sessions,recaps}` |
-| `qmd` on PATH | `dot_local/bin/executable_qmd` | `~/.local/bin/qmd`, a 20-line wrapper around the mise shim ([qmd on PATH](#qmd-on-path)) |
+| `qmd` on PATH | `dot_local/bin/executable_qmd` | `~/.local/bin/qmd`, a wrapper around the mise shim that also appends one line per call to the search log ([qmd on PATH](#qmd-on-path), [Search log](#search-log)) |
+| Search log stats | `dot_local/bin/executable_qmd-search-stats` | `~/.local/bin/qmd-search-stats` (manual; [Search log](#search-log)) |
+| Work-Mac off switch | `dot_local/private_state/private_agent-ops/create_search-log.off` | `~/.local/state/agent-ops/search-log.off` on `axon-work-computer` only ([Search log](#search-log)) |
 | Scheduled refresh (macOS) | `Library/LaunchAgents/local.qmd-refresh.plist.tmpl`, `dot_local/bin/executable_qmd-refresh-scheduled`, `run_onchange_after_71_qmd_refresh_launchd.sh.tmpl`, `.chezmoitemplates/qmd_refresh_minutes` | `~/Library/LaunchAgents/local.qmd-refresh.plist`, `~/.local/bin/qmd-refresh-scheduled` ([Scheduled refresh](#scheduled-refresh)) |
 | Claude transcript retention | `dot_claude/modify_settings.json.tmpl` | `cleanupPeriodDays: 365` in `~/.claude/settings.json`, other keys kept ([The session corpus](#the-session-corpus-qmd-export)) |
 | Daily cleanup switch | `dot_config/qmd/refresh.conf.tmpl`, `.chezmoitemplates/qmd_refresh_cleanup` | `~/.config/qmd/refresh.conf` (`cleanup=on` or `off`; [Daily cleanup](#daily-cleanup)) |
@@ -280,6 +282,74 @@ again; `QMD_PATH_WRAPPER` stops that loop (exit 127 with a hint), as does a miss
 
 Checked 2026-10-27: a `pi -p` child started with only a running Pi's PATH (no mise directory) could not find `qmd`; with the wrapper
 on that PATH, the same child's bash tool printed `qmd 2.8.3 (facd35e)` in 0.3 s. Not changed: `~/.zshenv`, the mise setup, Pi.
+
+## Search log
+
+Every call through `~/.local/bin/qmd` appends one JSON line to `${XDG_STATE_HOME:-~/.local/state}/agent-ops/search.jsonl`, then runs the shim
+exactly as before. The point is to measure how often a search finds nothing, and which harness runs it.
+
+| Field | Value |
+|---|---|
+| `ts` | UTC time of the call (`""` if `date` fails; the line is still written) |
+| `harness` | the harness named by the first environment name that is set (below), else `unknown` |
+| `cwd` | `$PWD`, or `null` if it is over 300 characters or holds a control character |
+| `sub` | the first word that is not an option, skipping `--index NAME`; `null` for a bare `qmd` |
+| `args` | every argument, escaped; one over 300 characters or with a control character is `null` |
+
+- **One write, under 4 KB.** cwd and args share a budget of 900 units; past it the rest are dropped and the line has `"args_cut":true`.
+  Invalid UTF-8 is written as is, so that line is not strict JSON (`qmd-search-stats` counts it and does not replay it).
+- **It never changes the call.** Nothing is printed, a failed log write is ignored, and the exit code and the environment of `qmd` are
+  the same. Every shell name it uses starts `_qmdlog_` and is unset before the `exec`; the one difference is that a caller's own exported
+  `_qmdlog_*` name is lost. It runs one `date`, and on the first write only a subshell (`mkdir`).
+- **Undercount.** Only calls that reach the wrapper are logged. In a shell where mise is activated, mise's directory is first on PATH, so
+  `qmd` runs the mise install and nothing is logged. A bare `qmd` (no subcommand) is logged with `sub` `null`. A `search` run by a harness whose
+  `command -v qmd` shows a mise path is missing from the log.
+- **`sub` limit.** An option's value is not skipped except for `--index`: `qmd -n 5 search x` logs `sub` `5`.
+- **Off switch.** The file `search-log.off` next to `search.jsonl` turns logging off (one `[ -e ]`). Way back: `touch
+  ~/.local/state/agent-ops/search-log.off`, or revert the change. `rm` it to turn logging on again.
+- **Work Mac.** On `axon-work-computer` the profile creates `search-log.off` (`dot_local/private_state/private_agent-ops/create_search-log.off`), so the work
+  Mac does not log what agents search until it is turned on. It is a `create_` file: the next apply after an `rm` finds the file missing
+  (checked with chezmoi on a scratch home, 2026-12-08) and asks whether to write it again. With `--force` it is written without asking; a
+  non-interactive apply with no `--force` stops with an error on this file. So `rm` turns logging on only until the next apply, and a
+  lasting turn-on needs a repo change.
+- **Privacy.** The log holds cwd and every query. `search.jsonl` is `0600`. `agent-ops` is `0700` when the wrapper creates it, and left alone
+  when it exists (other tools write there too). On the work profile the source folders are `private_state/private_agent-ops`, so chezmoi
+  makes `~/.local/state` and `~/.local/state/agent-ops` `0700` (private_ only ever tightens; it never widens).
+
+### Harness label
+
+The first match wins, in a fixed order. `PI_*` and `T3CODE_*` are set everywhere and prove nothing; only these exact names are
+used, each read from that harness's own tool shell. No harness unsets another's variable, so a harness started inside another carries both
+names and the label cannot tell which is inner. The order is right for the nestings that really happen here (Pi run from Claude Code gives
+`pi`; agy run from Claude Code or Pi gives `agy`) and wrong for their reverse:
+
+| Order | Name | Label | Read from |
+|---|---|---|---|
+| 1 | `ANTIGRAVITY_AGENT` | `agy` | agy's tool shell (2026-12-08, Linux) |
+| 2 | `PI_CODING_AGENT` | `pi` | Pi's tool shell (2026-12-08, Linux) |
+| 3 | `CLAUDECODE` | `claude` | Claude Code's tool shell |
+| | none | `unknown` | |
+
+Codex and Cursor are not in the table yet: their names have not been read from a real tool shell, so they log `unknown`. Add the name and a
+row in `LabelTest.PINNED` in `tests/qmd/test_search_log.py` when it is read.
+
+Nestings that mislabel (each pinned in `LabelTest.test_the_fixed_order_mislabels_these_nestings`):
+
+- Claude Code started from Pi (both `PI_CODING_AGENT` and `CLAUDECODE` set) logs `pi`.
+- Claude Code or Pi started from agy, if agy's `ANTIGRAVITY_AGENT` is inherited, logs `agy`.
+- Codex or Cursor started from Claude Code, Pi or agy logs `claude`, `pi` or `agy` (their own names are not checked); started alone they log `unknown`.
+- A plain shell opened inside any harness logs that harness.
+
+These lines go into the per-harness counts and zero-hit numbers of the wrong harness. They are rare here; read the `cwd` of a suspect line.
+
+### `qmd-search-stats`
+
+`qmd-search-stats [--log PATH]` (manual; nothing runs it; `QMD_BIN` names the qmd to use) prints, per harness, the `search` calls, how many were
+replayed, how many found nothing, and the zero-hit share; the share of calls labelled `unknown` (above 10% after a week means a name is missing
+or a plain shell calls qmd; read the `cwd` and `args` of those lines); and searches per ISO week. Every replay runs with
+`--format json` put first in argv (any `--format` the caller gave is dropped) and a scratch `XDG_STATE_HOME`, so it adds nothing to the log.
+Zero hits are measured against the index as it is now, not as it was when each search ran. A line with `args_cut`, a `null` argument, invalid
+UTF-8 or a missing cwd is counted but not replayed. A replay that exits non-zero or prints something that is not a JSON list is an error, not a hit.
 
 ## Long chunks: `QMD_EMBED_CONTEXT_SIZE=506` (stop-gap for tobi/qmd#897)
 

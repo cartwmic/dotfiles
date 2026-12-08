@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""qmd-search-stats: what the qmd search log says (docs/qmd.md, "Search log"). Manual only; nothing runs it.
+
+Reads ~/.local/state/agent-ops/search.jsonl (the wrapper ~/.local/bin/qmd writes it), counts the `search` calls per harness and per ISO
+week, and replays each one against the index to count the ones that find nothing. The replay runs `qmd` with a scratch XDG_STATE_HOME, so
+it does not add lines to the log it reads.
+
+  qmd-search-stats [--log PATH]      QMD_BIN names the qmd to replay with (default: qmd)
+"""
+import argparse
+import collections
+import datetime
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+HEADER = "Zero hits are measured against the index as it is now, not as it was when each search ran."
+NO_TS = "no timestamp"
+REPLAY_TIMEOUT = 120
+
+
+def default_log():
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(state, "agent-ops", "search.jsonl")
+
+
+def week_of(ts):
+    """ISO week of a wrapper timestamp (2026-12-08T16:49:05Z), or NO_TS when it is empty or not a time."""
+    try:
+        d = datetime.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return NO_TS
+    y, w, _ = d.isocalendar()
+    return "%04d-W%02d" % (y, w)
+
+
+def read_log(path):
+    """(searches, other, bad): the parsable `search` records, the count of parsable lines of any other sub, the count of lines that do not parse."""
+    searches, other, bad = [], 0, 0
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return searches, other, bad
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            bad += 1
+            continue
+        if not isinstance(rec, dict):
+            bad += 1
+        elif rec.get("sub") == "search":
+            searches.append(rec)
+        else:
+            other += 1
+    return searches, other, bad
+
+
+def replay_argv(args):
+    """argv for the replay: every `--format X` / `--format=X` before any `--` removed, then `--format json` first of all.
+
+    It goes at the very start (before `search`, `--index` and any `-c` / `-n`), so a value-taking option keeps its own value.
+    """
+    out, i, rest = [], 0, False
+    while i < len(args):
+        a = args[i]
+        if not rest and a == "--":
+            rest = True
+        if not rest and a == "--format":
+            i += 2
+            continue
+        if not rest and a.startswith("--format="):
+            i += 1
+            continue
+        out.append(a)
+        i += 1
+    return ["--format", "json"] + out
+
+
+def replayable(rec):
+    """None when the line can be replayed, else why not."""
+    args, cwd = rec.get("args"), rec.get("cwd")
+    if rec.get("args_cut"):
+        return "arguments cut"
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        return "an argument was not logged"
+    if not isinstance(cwd, str):
+        return "no cwd logged"
+    if "�" in cwd or any("�" in a for a in args):
+        return "invalid UTF-8"
+    if not os.path.isdir(cwd):
+        return "cwd gone"
+    return None
+
+
+def replay(rec, qmd, scratch):
+    """'hit', 'zero' or 'error' for one line."""
+    env = dict(os.environ, XDG_STATE_HOME=scratch)
+    try:
+        r = subprocess.run([qmd] + replay_argv(rec["args"]), cwd=rec["cwd"], env=env, capture_output=True, timeout=REPLAY_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return "error"
+    if r.returncode != 0:
+        return "error"
+    try:
+        out = json.loads(r.stdout.decode("utf-8", errors="replace"))
+    except ValueError:
+        return "error"
+    if not isinstance(out, list):
+        return "error"
+    return "hit" if out else "zero"
+
+
+def share(n, d):
+    return "n/a" if d == 0 else "%.1f%% (%d of %d)" % (100.0 * n / d, n, d)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="qmd-search-stats", description="Count and replay the searches in the qmd search log.")
+    ap.add_argument("--log", default=default_log(), help="the search log (default: $XDG_STATE_HOME/agent-ops/search.jsonl)")
+    opts = ap.parse_args(argv)
+    qmd = os.environ.get("QMD_BIN") or "qmd"
+
+    print(HEADER)
+    searches, other, bad = read_log(opts.log)
+    print("log: %s" % opts.log)
+    if not searches and not other and not bad:
+        print("no searches logged")
+        return 0
+    print("lines: %d search, %d other (qmd-refresh and the like), %d unparseable" % (len(searches), other, bad))
+    if not searches:
+        print("no searches logged")
+        return 0
+
+    per_harness = collections.OrderedDict()
+    per_week = collections.Counter()
+    skipped = collections.Counter()
+    cache = {}
+    with tempfile.TemporaryDirectory(prefix="qmd-search-stats-") as scratch:
+        for rec in sorted(searches, key=lambda r: str(r.get("harness"))):
+            h = rec.get("harness") if isinstance(rec.get("harness"), str) else "unknown"
+            row = per_harness.setdefault(h, collections.Counter())
+            row["searches"] += 1
+            per_week[week_of(rec.get("ts"))] += 1
+            why = replayable(rec)
+            if why:
+                skipped[why] += 1
+                row["skipped"] += 1
+                continue
+            key = (rec["cwd"], tuple(rec["args"]))
+            if key not in cache:
+                cache[key] = replay(rec, qmd, scratch)
+            row[cache[key]] += 1
+
+    total = len(searches)
+    unknown = sum(c["searches"] for h, c in per_harness.items() if h == "unknown")
+    print("searches: %d" % total)
+    print("unknown harness: %s" % share(unknown, total))
+    print()
+    print("%-10s %9s %9s %9s %9s %7s   %s" % ("harness", "searches", "replayed", "zero-hit", "errors", "skipped", "zero-hit share"))
+    allrow = collections.Counter()
+    for h in sorted(per_harness):
+        c = per_harness[h]
+        allrow.update(c)
+        done = c["hit"] + c["zero"]
+        print("%-10s %9d %9d %9d %9d %7d   %s" % (h, c["searches"], done, c["zero"], c["error"], c["skipped"], share(c["zero"], done)))
+    done = allrow["hit"] + allrow["zero"]
+    print("%-10s %9d %9d %9d %9d %7d   %s" % ("all", allrow["searches"], done, allrow["zero"], allrow["error"], allrow["skipped"], share(allrow["zero"], done)))
+    print("replay errors: %s" % share(allrow["error"], done + allrow["error"]))
+    for why in sorted(skipped):
+        print("not replayed (%s): %d" % (why, skipped[why]))
+    print()
+    print("searches per week")
+    for w in sorted(per_week, key=lambda k: (k == NO_TS, k)):
+        print("  %-12s %d" % (w, per_week[w]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
