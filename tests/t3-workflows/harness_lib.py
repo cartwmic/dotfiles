@@ -186,7 +186,7 @@ const setK8s = (i, o = {}) => { const [ns, kind, name] = K8S_STEWARDS_UNDER_TEST
 const healthyK8s = () => { K8S_STEWARDS_UNDER_TEST.forEach((_, i) => setK8s(i)); fs.writeFileSync(opMode, 'ok'); };
 const failK8s = (i) => fs.writeFileSync(path.join(k8sDir, `${K8S_STEWARDS_UNDER_TEST[i][0]}.fail`), '1');
 healthyK8s();
-process.env.WATCHDOG_KUBECTL_BIN = fakeBin('kubectl', [
+const kubectlStandIn = process.env.WATCHDOG_KUBECTL_BIN = fakeBin('kubectl', [
   `ns=""; kc=""`,
   `while [ $# -gt 0 ]; do case "$1" in -n) ns="$2"; shift;; --kubeconfig) kc="$2"; shift;; esac; shift; done`,
   `mode=$(stat -c %a "$kc" 2>/dev/null || stat -f %Lp "$kc")`,
@@ -194,7 +194,7 @@ process.env.WATCHDOG_KUBECTL_BIN = fakeBin('kubectl', [
   `[ -e '${k8sDir}'/$ns.fail ] && { echo "connection refused" >&2; exit 1; }`,
   `cat '${k8sDir}'/$ns.json`,
 ].join('\n'));
-process.env.WATCHDOG_OP_BIN = fakeBin('op', [
+const opStandIn = process.env.WATCHDOG_OP_BIN = fakeBin('op', [
   `echo "$@" >> '${opCalls}'`,
   `case "$(cat '${opMode}')" in`,
   `  ok) echo '${KUBECONFIG_SENTINEL}';;`,
@@ -873,6 +873,45 @@ function _wrappedExecFile(bin, args, opts, cb) {
         if (mode === 'unreadable') return { code: 3, stdout: '', stderr: '' };
         return { code: 0, stdout: '', stderr: '' };
       });
+    }
+    // The kubectl, op and t3-send stand-ins below answer in this process (the first call of each runs the real script, as for the others): a scan runs them hundreds of times and a start of each costs more than the answer.
+    if (bin === kubectlStandIn && Array.isArray(args)) {
+      if (!_inprocState.kubectl) { _inprocState.kubectl = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      return _asyncReply(cb, () => {
+        let ns = '', kc = '';
+        for (let i = 0; i < args.length; i++) { if (args[i] === '-n') ns = args[++i] ?? ''; else if (args[i] === '--kubeconfig') kc = args[++i] ?? ''; }   // the script's own loop: -n and --kubeconfig take the next word
+        let mode = '', secret = 0;
+        try { mode = (fs.statSync(kc).mode & 0o777).toString(8); secret = fs.readFileSync(kc, 'utf8').split('\n').filter((l) => l.includes(KUBECONFIG_SENTINEL)).length; } catch {}
+        fs.appendFileSync(k8sCalls, `${ns} ${mode} ${kc} ${secret}\n`);
+        if (fs.existsSync(path.join(k8sDir, `${ns}.fail`))) return { code: 1, stdout: '', stderr: 'connection refused\n' };
+        try { return { code: 0, stdout: fs.readFileSync(path.join(k8sDir, `${ns}.json`), 'utf8'), stderr: '' }; } catch { return { code: 1, stdout: '', stderr: `cat: ${path.join(k8sDir, `${ns}.json`)}: No such file or directory\n` }; }
+      });
+    }
+    if (bin === opStandIn && Array.isArray(args)) {
+      if (!_inprocState.op) { _inprocState.op = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      return _asyncReply(cb, () => {
+        fs.appendFileSync(opCalls, `${args.join(' ')}\n`);
+        const m = fs.readFileSync(opMode, 'utf8').replace(/\n+$/, '');
+        if (m === 'ok') return { code: 0, stdout: `${KUBECONFIG_SENTINEL}\n`, stderr: '' };
+        if (m === 'fail') return { code: 1, stdout: '', stderr: `${KUBECONFIG_SENTINEL} could not sign in\n` };
+        if (m === 'shim') return { code: 127, stdout: '', stderr: 'op is not installed\n' };
+        return { code: 0, stdout: '', stderr: '' };
+      });
+    }
+    if (bin === path.join(t3Dir, 't3')) {
+      if (!_inprocState.t3send) { _inprocState.t3send = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      let inp = '';
+      let ended = false;
+      const finish = () => {
+        if (ended) return;
+        ended = true;
+        setImmediate(() => {
+          fs.appendFileSync(t3SendLog, JSON.stringify({ args: Array.isArray(args) ? args : [], stdin: inp }) + '\n');
+          const ok = fs.readFileSync(t3SendMode, 'utf8') === 'ok';
+          cb(ok ? null : Object.assign(new Error('Command failed (exit 1)'), { code: 1 }), '', '');
+        });
+      };
+      return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { if (c !== undefined) inp += String(c); finish(); } }, kill() { return true; } };
     }
     if (bin === vouchBinFake) {
       if (!_inprocState.vouch) { _inprocState.vouch = true; return _realChildProcess.execFile(bin, args, opts, cb); }
