@@ -171,34 +171,10 @@ def _run(*a, **kw):
     return r
 
 
-
-def _probe():
-    import time
-    def cost(argv, n=40):
-        cpu = wall = 0.0
-        for _ in range(n):
-            t = time.perf_counter()
-            pid = os.posix_spawn(argv[0], argv, os.environ, file_actions=[(os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0), (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0)])
-            _, st, ru = os.wait4(pid, 0)
-            wall += time.perf_counter() - t
-            cpu += ru.ru_utime + ru.ru_stime
-        return "cpu %.1f ms wall %.1f ms" % (cpu / n * 1000, wall / n * 1000)
-    direct = exec_git("/usr/bin/git")
-    out = ["PROBE sys.platform=%s direct=%s" % (sys.platform, direct)]
-    for rnd in range(2):
-        out.append("round %d: /usr/bin/git --version: %s" % (rnd, cost(["/usr/bin/git", "--version"])))
-        out.append("round %d: direct   git --version: %s" % (rnd, cost([direct, "--version"])))
-        out.append("round %d: /bin/sh -c true: %s" % (rnd, cost(["/bin/sh", "-c", "true"])))
-        out.append("round %d: /usr/bin/git -C . rev-parse: %s" % (rnd, cost(["/usr/bin/git", "-C", ".", "rev-parse", "--is-inside-work-tree"])))
-        out.append("round %d: direct   git -C . rev-parse: %s" % (rnd, cost([direct, "-C", ".", "rev-parse", "--is-inside-work-tree"])))
-    return "\n".join(out)
-
 def install():
     """Called by the two test modules at import. Records only with GOLDEN_EFFECTS_DIR set."""
     global _installed
     if DIR and not _installed:
-        if sys.platform == "darwin":
-            raise RuntimeError(_probe())
         os.makedirs(DIR, exist_ok=True)
         subprocess.run = _run
         _installed = True
