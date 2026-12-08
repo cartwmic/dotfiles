@@ -15,7 +15,6 @@ import sys
 from datetime import datetime
 
 LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-runs.jsonl")
-STAMP = re.compile(r"^\S+\t.*?\t﻿?\d{4}-\d\d-\d\dT[\d:.]+Z ", re.M)
 
 
 def secs(a, b):
