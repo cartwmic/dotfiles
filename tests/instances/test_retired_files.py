@@ -21,6 +21,7 @@ UNITS = ".local/share/instances/systemd"
 DROP_IN = ".config/systemd/user/coordinatord.service.d"
 INSTALLED = ".config/systemd/user/coordinatord.service"
 SCRIPT = ".local/user_scripts/instances_reconcile_systemd.sh"
+PI_LEAD = ".local/user_scripts/pi_lead.sh"
 WORK = "axon-work-computer"
 HAVE_CHEZMOI = shutil.which("chezmoi") is not None
 
@@ -37,7 +38,7 @@ class RetiredFilesTest(unittest.TestCase):
         src, home = root / "src", root / "home"
         src.mkdir()
         shutil.copy(ROOT / ".chezmoiremove", src / ".chezmoiremove")
-        for rel in (UNITS + "/retrod.service", UNITS + "/coordinatord.service", DROP_IN + "/10-path.conf", INSTALLED, SCRIPT):
+        for rel in (UNITS + "/retrod.service", UNITS + "/coordinatord.service", DROP_IN + "/10-path.conf", INSTALLED, SCRIPT, PI_LEAD):
             f = home / rel
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text("x")
@@ -55,11 +56,12 @@ class RetiredFilesTest(unittest.TestCase):
         self.assertFalse((home / UNITS).exists())               # retrod.service, the unit copy and the directory
         self.assertFalse((home / DROP_IN).exists())
         self.assertFalse((home / SCRIPT).exists())
+        self.assertFalse((home / PI_LEAD).exists())            # the retired pi-lead wrapper
         self.assertTrue((home / INSTALLED).exists())            # hand-written: the live way back is `systemctl --user enable`
 
     def test_work_keeps_every_file(self):
         home = self.apply(WORK)
-        for rel in (UNITS + "/retrod.service", UNITS + "/coordinatord.service", DROP_IN + "/10-path.conf", INSTALLED, SCRIPT):
+        for rel in (UNITS + "/retrod.service", UNITS + "/coordinatord.service", DROP_IN + "/10-path.conf", INSTALLED, SCRIPT, PI_LEAD):
             self.assertTrue((home / rel).exists(), rel)
 
 
@@ -72,7 +74,7 @@ class FullSourceTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         home = root / "home"
-        for rel in (UNITS + "/coordinatord.service", DROP_IN + "/10-path.conf", INSTALLED, SCRIPT):
+        for rel in (UNITS + "/coordinatord.service", DROP_IN + "/10-path.conf", INSTALLED, SCRIPT, PI_LEAD):
             f = home / rel
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text("x")
@@ -89,7 +91,7 @@ class FullSourceTest(unittest.TestCase):
 
     def test_personal_linux_removes_the_unit_copy_the_drop_in_and_the_script(self):
         out = self.removed("personal", "linux")
-        for rel in (UNITS, DROP_IN, SCRIPT):
+        for rel in (UNITS, DROP_IN, SCRIPT, PI_LEAD):
             self.assertIn("deleted file mode", out.split("diff --git a/%s b/%s" % (rel, rel))[1].split("\n")[1], rel)
         self.assertNotIn("diff --git a/%s b/" % INSTALLED, out)       # the hand-written unit is not touched
 
@@ -97,7 +99,7 @@ class FullSourceTest(unittest.TestCase):
         for profile, os_name in (("personal", "darwin"), (WORK, "darwin"), (WORK, "linux")):
             with self.subTest(profile=profile, os=os_name):
                 out = self.removed(profile, os_name)
-                for rel in (UNITS, DROP_IN, SCRIPT, INSTALLED):
+                for rel in (UNITS, DROP_IN, SCRIPT, INSTALLED, PI_LEAD):
                     self.assertNotIn(rel, out)
 
 
@@ -105,12 +107,12 @@ class RetiredSourceTest(unittest.TestCase):
     def test_the_unit_the_drop_in_the_script_and_the_golden_are_gone_from_the_source(self):
         for rel in ("dot_local/share/instances/systemd", "dot_config/systemd/user/coordinatord.service.d",
                     "dot_local/user_scripts/executable_instances_reconcile_systemd.sh", "tests/instances/golden/coordinatord.service",
-                    "tests/instances/test_systemd.py"):
+                    "tests/instances/test_systemd.py", "dot_local/user_scripts/executable_pi_lead.sh", "tests/pi-lead"):
             self.assertFalse((ROOT / rel).exists(), rel)
 
     def test_remove_file_lists_each_retired_path(self):
         lines = (ROOT / ".chezmoiremove").read_text(encoding="utf-8").splitlines()
-        for rel in (UNITS + "/retrod.service", UNITS, DROP_IN, SCRIPT):
+        for rel in (UNITS + "/retrod.service", UNITS, DROP_IN, SCRIPT, PI_LEAD):
             self.assertIn(rel, lines)
         self.assertNotIn(INSTALLED, lines)                      # the installed unit is not ours to remove
         self.assertFalse([l for l in lines if l.startswith(INSTALLED) and l != DROP_IN])   # and no glob reaches it

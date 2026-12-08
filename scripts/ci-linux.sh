@@ -389,7 +389,6 @@ python3 scripts/ci-par.py \
   tests/agent-kit-bump \
   tests/agent-docker \
   tests/hypr-screen-share \
-  tests/pi-lead \
   tests/warm-chromium \
   tests/spotlight-workshop \
   tests/triaging-automated-review \
