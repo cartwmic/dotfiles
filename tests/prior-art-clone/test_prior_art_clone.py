@@ -29,6 +29,13 @@ sleep "${STUB_DU_SLEEP:-0}"
 exec du "$@"
 """
 
+DU_PROBE = """#!/bin/sh
+# Once CMD has left a background process (its pid is in bgpid), records that process's state at each read: a letter while it lives, gone when it is not there.
+pid=$(cat "$STUB_DIR/bgpid" 2>/dev/null)
+[ -n "$pid" ] && { awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || echo gone; } >> "$STUB_DIR/du_sees"
+exec du "$@"
+"""
+
 STUB_GIT = """#!/bin/sh
 # git clone --quiet --depth 1 --single-branch --no-tags -- URL DEST
 [ "$1" = clone ] || exit 64
@@ -99,6 +106,34 @@ class Harness(unittest.TestCase):
         folder = self.folder_from(first)
         return folder, int(proc.stdout.readline())
 
+
+    def signal_during_kill_group(self):
+        """Runs the real main() on a CMD that passes the cap, with os.killpg wrapped to send SIGTERM to itself right after it has stopped CMD's group, and
+        lists the steps taken ('wait:NAME' is a finished wait for process NAME): the wait for CMD that follows the stop must still happen."""
+        driver = (
+            "import importlib.machinery, importlib.util, os, signal, subprocess, sys\n"
+            "loader = importlib.machinery.SourceFileLoader('pac', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('pac', loader))\n"
+            "loader.exec_module(mod)\n"
+            "events = []\n"
+            "real_killpg, real_wait = os.killpg, subprocess.Popen.wait\n"
+            "def killpg(*a):\n"
+            "    events.append('killpg')\n"
+            "    real_killpg(*a)\n"
+            "    if os.path.exists(os.environ['STUB_DIR'] + '/arm'):\n"
+            "        os.kill(os.getpid(), signal.SIGTERM)\n"
+            "def wait(self, *a, **k):\n"
+            "    r = real_wait(self, *a, **k)\n"
+            "    events.append('wait:' + os.path.basename(self.args[0]))\n"
+            "    return r\n"
+            "os.killpg, subprocess.Popen.wait = killpg, wait\n"
+            "mod.main(sys.argv[2:])\n"
+            "print(' '.join(events))\n"
+        )
+        done = subprocess.run([sys.executable, "-c", driver, str(self.script), "file:///x/one", "--", "sh", "-c",
+                               'dd if=/dev/zero of="$PRIOR_ART_DIR/big" bs=1048576 count=3 2>/dev/null; touch "$STUB_DIR/arm"; exec tail -f /dev/null'],
+                              env=dict(self.env, STUB_MIB="0", PRIOR_ART_CAP_MIB="1"), text=True, capture_output=True, timeout=60)
+        return done.stdout.split()
 
     def signal_during_mkdtemp(self):
         """Runs the real main() with tempfile.mkdtemp wrapped to send SIGTERM to itself right after it has made the folder, the gap the handlers must cover."""
@@ -254,7 +289,7 @@ class PriorArtClone(Harness):
 
     def test_a_cap_that_is_not_a_finite_number_is_refused_in_one_line(self):
         for name in ("PRIOR_ART_CAP_MIB", "PRIOR_ART_POLL_SECONDS"):
-            for value in ("nan", "inf", "-inf"):
+            for value in ("nan", "inf", "-inf", "1e400") + (("1e308",) if name == "PRIOR_ART_CAP_MIB" else ()):
                 with self.subTest(name=name, value=value):
                     code, _out, err = self.run_to_end(["file:///x/one", "--", "true"], **{name: value})
                     self.assertEqual(code, 2)
@@ -314,6 +349,49 @@ class PriorArtClone(Harness):
             with self.subTest(sig=sig):
                 code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", f"kill -{sig} $$"])
                 self.assertEqual(code, 128 + getattr(signal, "SIG" + sig))
+                self.assertEqual(self.folders(), [])
+
+    def test_a_size_read_wrapper_that_fails_still_lets_the_cap_stop_the_run(self):
+        # nice or ionice may be refused where the pod blocks the system call: the size must then be read plainly, or the cap would see 0 bytes.
+        fake = self.root / "fakebin"
+        fake.mkdir()
+        for name in ("nice", "ionice"):
+            (fake / name).write_text("#!/bin/sh\nexit 1\n")
+            (fake / name).chmod(0o755)
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "true"], PATH=f"{fake}:{os.environ['PATH']}", PRIOR_ART_CAP_MIB="1", STUB_MIB="3")
+        self.assertEqual(code, 3)
+        self.assertNotIn("cannot read the size", err)
+        self.assertEqual(self.folders(), [])
+
+    # --- a background process of CMD
+
+    def test_background_processes_are_stopped_before_the_final_size_read(self):
+        du = self.root / "du-probe"
+        du.write_text(DU_PROBE)
+        du.chmod(0o755)
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", 'tail -f /dev/null >/dev/null 2>&1 & echo $! > "$STUB_DIR/bgpid"'],
+                                           PRIOR_ART_DU=str(du), PRIOR_ART_POLL_SECONDS="60")
+        pid = int((self.stub / "bgpid").read_text())
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.assertEqual(code, 0)
+        self.assertIn((self.stub / "du_sees").read_text().split()[0], ("gone", "Z"))  # the first read after CMD ended came after the stop (a zombie awaits its reaper)
+
+    def test_a_signal_while_the_group_is_being_stopped_does_not_cut_the_wait_short(self):
+        events = self.signal_during_kill_group()
+        self.assertEqual(events[len(events) - events[::-1].index("killpg")], "wait:sh")  # the wait for CMD after the stop of its group was not skipped
+
+    # --- a run that cannot start
+
+    def test_a_command_that_is_not_there_or_not_executable_is_refused_in_one_line_and_logged(self):
+        plain = self.root / "plain-file"
+        plain.write_text("not a program\n")
+        for cmd, want, word in (("no-such-command-here", 127, "no such file"), (str(plain), 126, "denied")):
+            with self.subTest(cmd=cmd):
+                code, _out, err = self.run_to_end(["file:///x/one", "--", cmd])
+                self.assertEqual(code, want)
+                self.assertEqual(len([l for l in err.splitlines() if "cannot run" in l]), 1)
+                self.assertIn(word, err.lower())
+                self.assertEqual(self.records()[-1]["exit"], want)
                 self.assertEqual(self.folders(), [])
 
     # --- the temp directory
@@ -427,12 +505,36 @@ class RedControls(Harness):
         self.assertEqual(len((self.stub / "calls").read_text().splitlines()), 2)  # the second clone ran as well
 
     def test_without_the_group_kill_a_background_command_outlives_the_run(self):
-        self.mutant("        if proc is not None:\n            kill_group(proc)", "        if proc is not None and proc.poll() is None:\n            kill_group(proc)")
+        self.mutant("os.killpg(proc.pid, signal.SIGKILL)", "pass")
         pidfile = self.stub / "bgpid"
         self.run_to_end(["file:///x/one", "--", "sh", "-c", f"tail -f /dev/null >/dev/null 2>&1 & echo $! > {pidfile}"])
         pid = int(pidfile.read_text())
         self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
         self.assertTrue(alive(pid))
+
+    def test_without_the_early_group_kill_a_background_process_is_alive_for_the_final_read(self):
+        self.mutant("                kill_group(proc)  # anything CMD left running in the background stops before the size is read, so it cannot write during the read or after\n"
+                    "                proc = None\n", "")
+        du = self.root / "du-probe"
+        du.write_text(DU_PROBE)
+        du.chmod(0o755)
+        self.run_to_end(["file:///x/one", "--", "sh", "-c", 'tail -f /dev/null >/dev/null 2>&1 & echo $! > "$STUB_DIR/bgpid"'], PRIOR_ART_DU=str(du),
+                        PRIOR_ART_POLL_SECONDS="60")
+        self.assertNotIn((self.stub / "du_sees").read_text().split()[0], ("gone", "Z"))
+
+    def test_without_the_signal_mask_in_the_group_kill_a_signal_skips_the_wait(self):
+        self.mutant("    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})", "    before = signal.pthread_sigmask(signal.SIG_BLOCK, set())")
+        events = self.signal_during_kill_group()
+        self.assertNotEqual(events[len(events) - events[::-1].index("killpg")], "wait:sh")
+
+    def test_without_the_plain_read_a_failing_nice_hides_the_size(self):
+        self.mutant("if kib is None and self.prefix:", "if False:")
+        fake = self.root / "fakebin"
+        fake.mkdir()
+        (fake / "nice").write_text("#!/bin/sh\nexit 1\n")
+        (fake / "nice").chmod(0o755)
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "true"], PATH=f"{fake}:{os.environ['PATH']}", PRIOR_ART_CAP_MIB="1", STUB_MIB="3")
+        self.assertEqual(code, 0)
 
     def test_without_the_inode_check_a_swapped_folder_is_deleted(self):
         self.mutant("and (now.st_dev, now.st_ino) == made", "")

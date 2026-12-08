@@ -70,24 +70,33 @@ class SizeWatch:
         self.du = os.environ.get("PRIOR_ART_DU") or "du"
         self.prefix = [word for tool in (["nice", "-n", "19"], ["ionice", "-c3"]) if shutil.which(tool[0]) for word in tool]
 
+    def read(self, prefix):
+        """The folder size in KiB, or None when the command printed none. du exits 1 with a partial total when a file vanished while it read; the total is still printed."""
+        try:
+            out = subprocess.run([*prefix, self.du, "-sk", self.folder], capture_output=True, text=True).stdout
+        except OSError:  # no du to run
+            return None
+        try:
+            return int(out.split()[0])
+        except (IndexError, ValueError):
+            return None
+
     def bytes(self):
         started = time.monotonic()
-        # du exits 1 with a partial total when a file vanished while it read; the total is still printed.
-        try:
-            out = subprocess.run([*self.prefix, self.du, "-sk", self.folder], capture_output=True, text=True).stdout
-        except OSError:  # no du to run
-            out = ""
+        kib = self.read(self.prefix)
+        if kib is None and self.prefix:  # nice or ionice may be refused here (a locked-down container): read plainly rather than not at all
+            self.prefix = []
+            kib = self.read([])
         took = time.monotonic() - started
         self.walks += 1
         self.seconds += took
         self.interval = max(self.floor, 4 * took)
-        try:
-            return int(out.split()[0]) * 1024
-        except (IndexError, ValueError):
+        if kib is None:
             if not self.unreadable:
                 self.unreadable = True
                 say("cannot read the size of the folder (is du installed?), so the cap cannot stop this run")
             return 0
+        return kib * 1024
 
 
 def strip_userinfo(url):
@@ -157,12 +166,17 @@ def write_log(record):
 
 
 def kill_group(proc):
-    """Stop the child and everything it started, and wait until it is gone."""
+    """Stop the child and everything it started, and wait until it is gone. Signals wait meanwhile, so none can cut this short and let the delete race a
+    process that is still writing."""
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-    proc.wait()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 def run_capped(argv, watch, cap_bytes, **popen_args):
@@ -173,6 +187,8 @@ def run_capped(argv, watch, cap_bytes, **popen_args):
         while True:
             try:
                 code = proc.wait(timeout=watch.interval)
+                kill_group(proc)  # anything CMD left running in the background stops before the size is read, so it cannot write during the read or after
+                proc = None
                 code = 128 - code if code < 0 else code  # killed by signal N: the shell's 128 + N
                 return code, watch.bytes() > cap_bytes  # it may have written the lot between two reads
             except subprocess.TimeoutExpired:
@@ -180,7 +196,7 @@ def run_capped(argv, watch, cap_bytes, **popen_args):
                     return None, True
     finally:
         if proc is not None:
-            kill_group(proc)  # also reaches anything CMD left running in the background, which could race the delete
+            kill_group(proc)  # a run that did not end by itself (capped, interrupted): stop it and anything it started before the delete
 
 
 def split_args(argv):
@@ -214,10 +230,10 @@ def main(argv):
         poll = float(os.environ.get("PRIOR_ART_POLL_SECONDS") or 2)
         if not (math.isfinite(cap_mib) and math.isfinite(poll)) or cap_mib <= 0 or poll <= 0:
             raise ValueError
-    except ValueError:
+        cap_bytes = int(cap_mib * 1024 * 1024)
+    except (ValueError, OverflowError):
         say("PRIOR_ART_CAP_MIB and PRIOR_ART_POLL_SECONDS must be finite numbers above zero")
         return finish(2, "usage")
-    cap_bytes = int(cap_mib * 1024 * 1024)
     record["cap_bytes"] = cap_bytes
     git = os.environ.get("PRIOR_ART_GIT") or "git"
 
@@ -264,9 +280,9 @@ def main(argv):
                 outcome = "capped"
             elif code != 0:
                 outcome = "cmd-failed"
-    except FileNotFoundError as exc:
-        say(f"cannot run {exc.filename}: not found")
-        code, outcome = 127, "cmd-failed"
+    except OSError as exc:  # CMD or git missing (127) or not executable (126), the shell's codes
+        say(f"cannot run {exc.filename or cmd[0]}: {exc.strerror.lower() if exc.strerror else 'failed'}")
+        code, outcome = (127 if isinstance(exc, FileNotFoundError) else 126), "cmd-failed"
     except KeyboardInterrupt:
         code, outcome = 130, "interrupted"
     except Interrupted as exc:
