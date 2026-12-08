@@ -28,7 +28,7 @@ Known limits: SIGKILL cannot be caught and leaves the folder, which the coordina
 so several can together pass the disk; a process that starts its own session escapes the group kill and may still write.
 
 Environment (also for tests): PRIOR_ART_GIT and PRIOR_ART_DU name the git and du commands (default git and du).
-Exit status: CMD's own (128 + N when a signal N killed it); 1 a clone failed; 2 usage, a $TMPDIR under the home folder, or a folder it refused to delete; 3 the cap stopped the run; 130 Ctrl-C; 143 SIGTERM; 129 SIGHUP.
+Exit status: CMD's own (128 + N when a signal N killed it); 126 CMD or git is not executable; 127 CMD or git was not found; 1 a clone failed; 2 usage, a $TMPDIR under the home folder, or a folder it refused to delete; 3 the cap stopped the run; 130 Ctrl-C; 143 SIGTERM; 129 SIGHUP.
 """
 import json
 import math
@@ -70,7 +70,7 @@ class SizeWatch:
 
     def __init__(self, folder, floor):
         self.folder, self.floor, self.interval = folder, floor, floor
-        self.walks, self.seconds, self.unreadable = 0, 0.0, False
+        self.walks, self.seconds, self.unreadable, self.last_bytes = 0, 0.0, False, 0
         self.du = os.environ.get("PRIOR_ART_DU") or "du"
         self.prefix = [word for tool in (["nice", "-n", "19"], ["ionice", "-c3"]) if shutil.which(tool[0]) for word in tool]
 
@@ -100,7 +100,8 @@ class SizeWatch:
                 self.unreadable = True
                 say("cannot read the size of the folder (is du installed?), so the cap cannot stop this run")
             return 0
-        return kib * 1024
+        self.last_bytes = kib * 1024
+        return self.last_bytes
 
 
 def strip_userinfo(url):
@@ -142,9 +143,12 @@ def unlock(folder):
     todo = [folder]
     while todo:
         here = todo.pop()
-        os.chmod(here, 0o700)
-        with os.scandir(here) as entries:
-            todo.extend(e.path for e in entries if e.is_dir(follow_symlinks=False))
+        try:
+            os.chmod(here, 0o700)
+            with os.scandir(here) as entries:
+                todo.extend(e.path for e in entries if e.is_dir(follow_symlinks=False))
+        except OSError:  # this one stays locked; its siblings must still be unlocked
+            continue
 
 
 def remove_folder(folder, base, made):
@@ -153,10 +157,7 @@ def remove_folder(folder, base, made):
         return True, True
     if not safe_to_delete(folder, base, made):
         return False, False
-    try:
-        unlock(folder)
-    except OSError:  # a directory it cannot open may still be removable: try the delete anyway
-        pass
+    unlock(folder)
     try:
         shutil.rmtree(folder)
     except OSError as exc:
@@ -310,22 +311,20 @@ def main(argv):
         except Interrupted as exc:
             code, outcome = exc.code, "interrupted"
         try:
-            # The last size read and the notes for the log. A signal still ends them (a `du` that never returns must not hold the run for good); the run
-            # then simply has less to log, and the delete below still happens.
+            # The notes for the log. No size is read here: a `du` that never returns must not hold up the delete, so the log gets the last value read, which
+            # run_capped took after CMD and everything it started had stopped. A signal still ends this step, and the delete below still happens.
             if folder is not None:
                 record["capped"] = outcome == "capped"
                 if record["capped"]:
                     code = 3
-                watch = watch or SizeWatch(folder, poll)
-                record["bytes"] = watch.bytes()  # the last read, after everything has stopped
-                record.update(walks=watch.walks, walk_seconds=round(watch.seconds, 3), size_unreadable=watch.unreadable)
+                if watch is not None:
+                    record.update(bytes=watch.last_bytes, walks=watch.walks, walk_seconds=round(watch.seconds, 3), size_unreadable=watch.unreadable)
                 if record["capped"]:
                     say(f"stopped: the folder passed the {cap_mib:g} MiB limit, so nothing more was added (raise it with PRIOR_ART_CAP_MIB)")
         except Interrupted as exc:
             code, outcome = exc.code, "interrupted"
     finally:
         closing.append(True)  # the first thing the delete does: after this no signal raises, so none can skip it
-        signal.pthread_sigmask(signal.SIG_BLOCK, held)
         if folder is not None:
             cleaned, safe = remove_folder(folder, base, made)
             record["cleaned"] = cleaned

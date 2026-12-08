@@ -71,20 +71,15 @@ run "no guard around the last read" '        except Interrupted as exc:
     finally:' '        except ZeroDivisionError:
             pass
     finally:'
-run "signals do nothing during the last read" "            if folder is not None:
-                record[\"capped\"] = outcome == \"capped\"" "            closing.append(True)
-            if folder is not None:
-                record[\"capped\"] = outcome == \"capped\""
+run "a size read at the cleanup" "record.update(bytes=watch.last_bytes," "record.update(bytes=watch.bytes(),"
 run "no handler for Ctrl-C" "    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, on_signal)" "    for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, on_signal)"
 run "a folder the command deleted is called a refusal" "    if not os.path.lexists(folder):  # CMD removed it itself" "    if False:  # CMD removed it itself"
 run "du output read as text" "stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout" "capture_output=True, text=True).stdout"
-run "no delete after a failed permission reset" "        pass
-    try:
-        shutil.rmtree(folder)" "        return not os.path.lexists(folder), True
-    try:
-        shutil.rmtree(folder)"
+run "no per-folder catch when unlocking" "        except OSError:  # this one stays locked; its siblings must still be unlocked
+            continue" "        except OSError:  # this one stays locked; its siblings must still be unlocked
+            return"
 run "a missing git logged as a failed command" 'code, outcome = start_failure(exc, git), "clone-failed"' 'code, outcome = start_failure(exc, git), "cmd-failed"'
 run "no signal code mapping" "code = 128 - code if code < 0 else code" "code = code"
 
