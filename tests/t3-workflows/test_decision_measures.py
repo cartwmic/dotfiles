@@ -64,7 +64,7 @@ class Measures(unittest.TestCase):
         self.assertEqual(out["m2_other_of_window"], 1, "a bad choice recorded as other is not counted as other")
         self.assertEqual(out["m3_answered_by"], {"Main": 3, "Michael": 1})
         self.assertEqual(out["m6_bad_signals_of_window"], 2)
-        self.assertEqual(out["m6_note"], "0 expected: T3 refuses bad answers at signal time; this only counts a bad answer that got past it")
+        self.assertEqual(out["m6_note"], "0 expected: T3 refuses a bad choice, a missing required reason and a non-JSON value at signal time (probed on T3 0.1.16); it is an assumption, not probed, that a bare string, null or array answer is refused too; this only counts a bad answer that got past T3")
         self.assertNotIn("above 2", (SCRIPT.read_text(encoding="utf-8")).lower(), "M6 has no change-course trigger: T3 refuses bad answers before the workflow sees them")
         first2 = json.loads(run("--log", str(self.log), "--db", str(self.dir / "none.sqlite"), "--first", "2").stdout)
         self.assertEqual((first2["window"], first2["m3_answered_by"]), (2, {"Main": 1, "Michael": 1}))

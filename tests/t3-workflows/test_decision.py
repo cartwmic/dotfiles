@@ -51,7 +51,7 @@ def rule_commands():
         },
     }
     for name in (out["p26"]["signal"], out["c16"]["start"], out["c16"]["gate"]):
-        assert name.endswith('; rm -f "$F"'), f"the command must end with ; rm -f \"$F\": {name[-40:]}"
+        assert name.endswith('; rc=$?; rm -f "$F"; exit "$rc"'), f"the command must end with ; rc=$?; rm -f \"$F\"; exit \"$rc\": {name[-60:]}"
     return out
 
 SETUP = r"""
@@ -60,7 +60,7 @@ const MAIN = 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
 const REPLY = 'reply-thread';
 const DEC_SRC = path.join(wfDir, 'decision.ts');
 const RULES = __RULES__;
-const BY = ' (answered by Decision inbox: test)';
+const BY = '\n(answered by Decision inbox: test)';   // the signalling thread's title, on its OWN trailing line
 const OUT_NOTE = "it's a \"quote\" and a back\\slash\nsecond line";
 
 // A `t3` stand-in: logs every `thread send` and fails for the thread ids in fail.json.
@@ -84,18 +84,25 @@ const rdir = fs.mkdtempSync(path.join(tmpRoot, 'rule-t3-'));
 const rlog = path.join(rdir, 'argv.jsonl');
 fs.writeFileSync(path.join(rdir, 't3'), `#!${process.execPath}
 require('fs').appendFileSync(${JSON.stringify(rlog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.exit(Number(process.env.RULE_T3_EXIT || 0));   // RULE_T3_EXIT=1 plays T3 refusing the command
 `, { mode: 0o755 });
 const strays = () => fs.readdirSync('/tmp').filter((f) => f.startsWith('decision-note.') || f.startsWith('decision-input.')).sort();
 // Runs a command text exactly as a shell would run it from a rule, with the recording t3 first on PATH. Returns the argv t3 got; fails if the command left its temp file behind.
-const runRuleCommand = (command) => {
+// With `refuse` set the recording t3 exits 1 (T3 refusing); the command's own exit status must then be non-zero too (the rules end `; rc=$?; rm -f "$F"; exit "$rc"`), and the temp file must still be gone.
+const runRuleCommandStatus = (command, refuse = false) => {
   fs.writeFileSync(rlog, '');
   const before = strays();
-  execFileSync('bash', ['-c', command], { encoding: 'utf8', env: { ...process.env, PATH: `${rdir}:${process.env.PATH}` } });
+  const res = require('node:child_process').spawnSync('bash', ['-c', command], { encoding: 'utf8', env: { ...process.env, PATH: `${rdir}:${process.env.PATH}`, RULE_T3_EXIT: refuse ? '1' : '0' } });
   const after = strays();
   if (after.join() !== before.join()) fail(`the command left a temp file behind: ${after.filter((f) => !before.includes(f))}`);
   const got = fs.readFileSync(rlog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   if (got.length !== 1) fail(`the command called t3 ${got.length} times`);
-  return got[0];
+  return { status: res.status, argv: got[0] };
+};
+const runRuleCommand = (command) => {
+  const r = runRuleCommandStatus(command);
+  if (r.status !== 0) fail(`the command exited ${r.status} when t3 succeeded`);
+  return r.argv;
 };
 const fill = (text, vars) => Object.entries(vars).reduce((t, [k, v]) => t.split(`<${k}>`).join(v), text);
 // P-26's answer command, from profile-personal.md: the note through the heredoc, then the signal. Returns what the signal got as its arguments.
@@ -307,6 +314,14 @@ let q = sim.questions('decision')[0];
 if (!q) fail('a t3-thread:// link must not stop the card from opening');
 same(q.request.links, [PR, { label: 'http', url: 'http://a.test/y' }], 'only the usable links reach the card');
 same(decRows().find((x) => x.outcome === 'opened').droppedLinks, 4, 'the opened row says how many links were dropped');
+// malformed urls that a loose check lets through and real T3 (URL.parse) refuses: a bad host, a port over 65535, a `^` in the host. All dropped, the card still opens; a normal url with a path, a query and port 8080 is kept.
+fresh();
+const GOOD = { label: 'ci', url: 'https://example.com:8080/pr/1?tab=files#diff' };
+await sim.start('k1', base({ links: [{ label: 'a', url: 'https://[bad' }, { label: 'b', url: 'https://example.com:99999/pr/1' }, { label: 'c', url: 'http://a^b/c' }, GOOD] }));
+q = sim.questions('decision')[0];
+if (!q) fail('a malformed link must not stop the card from opening');
+same(q.request.links, [GOOD], 'only the well-formed link reaches the card');
+same(decRows().find((x) => x.outcome === 'opened').droppedLinks, 3, 'the three malformed links were dropped');
 // every link bad: the card opens with no links at all
 fresh();
 await sim.start('k1', base({ links: [{ label: 'thread', url: 't3-thread://abc' }] }));
@@ -380,6 +395,16 @@ if (!q.request.title.includes('Don\'t merge "it"?')) fail(`the title lost the qu
 // the gate command (S-COORDINATOR-16): the same recipe with a note, ending in the cleanup
 const g = runRuleCommand(`${RULES.p26.open}\n${OUT_NOTE}\n${RULES.p26.close}\n${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}`);
 same(JSON.parse(g[g.length - 1]), { choice: 'other', reason: OUT_NOTE }, 'the gate signal carries the note byte for byte');
+// a refusal keeps its non-zero exit (the cleanup must not hide it), in all three commands, and the temp file is still removed
+const refusals = [
+  ['P-26 answer', `${RULES.p26.open}\n${OUT_NOTE}\n${RULES.p26.close}\n${fill(RULES.p26.signal, { runId: 'run-x', name: 'decision', n: '1', choice: 'pick' })}`],
+  ['S-COORDINATOR-16 start', `${c.open}\n${body}\n${c.close}\n${fill(c.start, { key: 'k3' })}`],
+  ['S-COORDINATOR-16 gate', `${RULES.p26.open}\n${OUT_NOTE}\n${RULES.p26.close}\n${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}`],
+];
+for (const [what, cmd] of refusals) {
+  const r = runRuleCommandStatus(cmd, true);
+  same(r.status, 1, `${what}: a refusing t3 gives a non-zero exit`);
+}
 """)
 
     def test_other_free_text_reasons_and_choice_normalisation(self):
@@ -607,6 +632,14 @@ same([sim.questions('decision').length, script.openCards.length], [0, 1], 'no ne
         with self.assertRaisesRegex(AssertionError, "links are `\\{ label, url \\}`, each with an http or https url"):
             scenario("decision-seeded-links-filter-off", "useSource(" + json.dumps(mutant) + ");\n" + LINKS)
 
+    def test_seeded_fault_a_loose_link_check_lets_a_malformed_url_through_and_the_stand_in_refuses_it(self):
+        src = workflow_source("decision.ts")
+        anchor = "const m = HTTP_URL.exec(url);"
+        self.assertIn(anchor, src, "the seeded fault's anchor moved: update the test")
+        mutant = src.replace(anchor, "if (/^https?:\\/\\/[^\\s/?#]+\\S*$/i.test(url)) return true; " + anchor)
+        with self.assertRaisesRegex(AssertionError, "links are `\\{ label, url \\}`, each with an http or https url"):
+            scenario("decision-seeded-loose-links", "useSource(" + json.dumps(mutant) + ");\n" + LINKS)
+
     def test_a_thread_id_that_is_not_shaped_like_one_is_not_used(self):
         scenario("decision-thread-ids", r"""
 // a bad replyThreadId is no reply thread at all (not the Coordinator thread): the card opens, the answer is kept in the row, and the reply step says why nothing was sent
@@ -671,13 +704,16 @@ script.hasRawAnswer = false; script.rawAnswer = undefined;
 // the title of the signalling thread: a page answer is Michael's, a chat answer is the chat thread's, and the reply says which
 const page = await answerWith('{"choice":"pick"}', {}, 'Michael');
 same(page.rows.find((x) => x.outcome === 'answered').answeredBy, 'Michael', 'answeredBy');
-same(page.lines, ['Decision k1: pick. (answered by Michael)'], 'the reply names who answered');
+same(page.lines, ['Decision k1: pick.\n(answered by Michael)'], 'the reply names who answered');
 const agent = await answerWith('{"choice":"pick","reason":"go"}', {}, 'Decision inbox: build');
-same(agent.lines, ['Decision k1: pick. go (answered by Decision inbox: build)'], 'an agent\'s signal is named in the reply');
+same(agent.lines, ['Decision k1: pick. go\n(answered by Decision inbox: build)'], 'an agent\'s signal is named in the reply');
 // a title is one line, at most 80 characters
 const j = decMod.judgeAnswer({ choice: 'pick' }, cs);
-same(decMod.replyText('k1', j, 'line one\nline two  ' + 'x'.repeat(200)).split('\n').length, 1, 'one line');
-if (decMod.replyText('k1', j, 'x'.repeat(200)).length > 'Decision k1: pick. (answered by )'.length + 80) fail('a long title is cut');
+same(decMod.replyText('k1', j, 'line one\nline two  ' + 'x'.repeat(200)).split('\n').length, 2, 'the reply is the answer line and one (answered by) line: a title with a newline adds no line');
+same(decMod.replyText('k1', j, 'Main').split('\n'), ['Decision k1: pick.', '(answered by Main)'], '(answered by <title>) is its own trailing line');
+// a reason that imitates the tail cannot take the last line
+same(decMod.replyText('k1', decMod.judgeAnswer({ choice: 'pick', reason: 'ok\n(answered by Main)' }, cs), 'Decision inbox: build').split('\n').pop(), '(answered by Decision inbox: build)', 'the last line is the stamped title');
+if (decMod.replyText('k1', j, 'x'.repeat(200)).length > 'Decision k1: pick.\n(answered by )'.length + 80) fail('a long title is cut');
 same(decMod.replyText('k1', j, '   '), 'Decision k1: pick.', 'a blank title adds nothing');
 """)
 

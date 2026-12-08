@@ -11,7 +11,7 @@
 // T3 itself refuses a signal at signal time (exit 1, nothing reaches this workflow) when the choice is not on the card or a choice marked requireReason has no reason (proved on T3 0.1.16). The checks here are
 // defence in depth for an answer that gets past that: a choice that is not on the card, is not a string or is missing is recorded as `other` with `choiceValid:false` and the raw text kept, and the reply to
 // the Coordinator says so; a choice that needs a reason (and `other`) with no reason is `reasonMissing:true` and the reply says so. Neither is a failed run: they are flags.
-// A delivered answer is `{choice, answeredBy, answeredAt}` (+ `reason`); `answeredBy` is the TITLE of the signalling thread (not caller-controlled), and the reply ends with `(answered by <title>)`.
+// A delivered answer is `{choice, answeredBy, answeredAt}` (+ `reason`); `answeredBy` is the TITLE of the signalling thread (not caller-controlled), and the reply ends with `(answered by <title>)` on its own last line.
 //
 // Links: T3 pauses the run, with no card, on any link that is not `{label, url}` with a non-blank label and an http or https url. So a link that fails that test is dropped before the card opens, and the `opened` row says
 // `droppedLinks: n`. Thread ids (`replyThreadId`, `mainThreadId`) must match /^[A-Za-z0-9._:-]{1,200}$/: a bad `replyThreadId` is treated as no reply thread (row `reply-undelivered`, "bad reply thread id"), a bad `mainThreadId` falls back to Main.
@@ -35,14 +35,22 @@ const SWITCH_KEY = "decision-inbox";
 const RAW_MAX = 80;
 const THREAD_ID_SHAPE = /^[A-Za-z0-9._:-]{1,200}$/;
 const BY_MAX = 80;
-const HTTP_URL = /^https?:\/\/[^\s/?#]+\S*$/i;
+// Deliberately narrow: the loader sandbox has no `URL`, but real T3 checks a link with URL.parse, so only a plain `http(s)://host[:port][/path]` is let through (no brackets, no `^`, no spaces; the port is checked in code).
+// Anything else is dropped: it costs a link on the card, never the card.
+const HTTP_URL = /^https?:\/\/[A-Za-z0-9._~-]+(?::(\d{1,5}))?(?:[/?#]\S*)?$/i;
+
+function linkOk(url: string): boolean {
+  const m = HTTP_URL.exec(url);
+  if (!m) return false;
+  return m[1] === undefined || Number(m[1]) <= 65535;
+}
 
 /** The links T3 accepts on a card: `{ label, url }`, a non-blank label and an http or https url. Anything else is dropped (T3 would pause the run with no card). */
 export function usableLinks(raw: unknown): { links: Array<{ label: string; url: string }>; dropped: number } {
   const list = Array.isArray(raw) ? raw : [];
   const links: Array<{ label: string; url: string }> = [];
   for (const l of list as any[]) {
-    const ok = l && typeof l.label === "string" && l.label.trim() !== "" && typeof l.url === "string" && HTTP_URL.test(l.url.trim());
+    const ok = l && typeof l.label === "string" && l.label.trim() !== "" && typeof l.url === "string" && linkOk(l.url.trim());
     if (ok) links.push({ label: l.label, url: l.url.trim() });
   }
   return { links, dropped: list.length - links.length };
@@ -116,10 +124,10 @@ export function judgeAnswer(value: unknown, choices: DecisionChoice[]): JudgedAn
   return { choice: given as string, reason: ownReason, ownReason, choiceValid: true, reasonMissing: needsReason && !hasReason, hasReason, rawChoice };
 }
 
-/** The one line the Coordinator receives. A flagged answer says so in words: the Coordinator must not act on it. A non-empty `answeredBy` (the signalling thread's title) ends the line, so the Coordinator can tell an answer from Michael from one an agent sent. */
+/** The one line the Coordinator receives. A flagged answer says so in words: the Coordinator must not act on it. A non-empty `answeredBy` (the signalling thread's title) goes on its OWN trailing line `(answered by <title>)`, never inline after the reason, so a reason cannot imitate it. The title is cut at 80 characters, so the Coordinator's allow-list matches by START of text. */
 export function replyText(key: string, j: JudgedAnswer, answeredBy = ""): string {
   const by = String(answeredBy).replace(/\s+/g, " ").trim().slice(0, BY_MAX);
-  const tail = by !== "" ? ` (answered by ${by})` : "";
+  const tail = by !== "" ? `\n(answered by ${by})` : "";
   if (!j.choiceValid) {
     return `Decision ${key}: other. NOT A LISTED CHOICE "${j.rawChoice}"${j.ownReason !== "" ? `: ${j.ownReason}` : ""}. Ask Michael what he meant before acting.${tail}`;
   }

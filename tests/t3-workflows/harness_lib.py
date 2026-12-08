@@ -814,6 +814,7 @@ const T3 = {
     // T3 stamps who answered on the answer value: `answeredBy` is the TITLE of the signalling thread (script.threadTitles[env T3CODE_THREAD_ID], else 'Decision inbox: test') and `answeredAt` is the time.
     // Neither is caller-controlled: whatever a scripted or signalled answer says for them is dropped, as real T3 does.
     const stamp = (o) => ({ ...o, answeredBy: script.answeredBy(_name), answeredAt: new Date().toISOString() });
+    // The stand-in delivers whatever a scenario scripts, including a bare string, null or array. Whether real T3 refuses those at signal time is an assumption, not probed; what was probed (T3 0.1.16) is a bad choice, a missing required reason and a non-JSON value.
     if (script.hasRawAnswer) { const raw = script.rawAnswer; return Option.some(raw && typeof raw === 'object' && !Array.isArray(raw) ? stamp(raw) : raw); }
     const a = script.answer(_name);
     return Option.some(stamp(a && typeof a === 'object' ? a : { choice: a, reason: script.reason(_name) }));
