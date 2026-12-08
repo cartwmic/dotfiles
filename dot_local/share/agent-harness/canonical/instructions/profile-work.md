@@ -19,7 +19,6 @@ Each agent seat has a model. This is a rule, not a mechanism: there is no launch
 - Every brief's first line names the seat and the model.
 - Coordinator and the planner use Cursor (`gemini-4-neon`, `medium` effort). Leads use Claude Code (Anthropic, `claude-sonnet-5-5`, `high` effort); T3 provider claudeAgent. Reviewers use Claude Code (Anthropic, `claude-opus-5-5`, `medium` effort); T3 provider claudeAgent. Builders use Pi (`work-glm/{{ .workGlmModelId }}`, `high` thinking). Computer use uses Claude Code (Anthropic, `claude-sonnet-5-5`, `high` effort).
 - Sessions I open myself are not covered by this table. Their default is set separately.
-- No OpenAI models for now.
 - If you are unsure of a model ID for a harness, use the human names above.
 
 ## Bar table
