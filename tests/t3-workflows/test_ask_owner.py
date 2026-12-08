@@ -114,6 +114,15 @@ same([rows[0].notified, rows[0].threadId, rows[0].threadIdSource, rows[0].ask], 
 same([rows[1].choice, typeof rows[1].waitMs], ['merge', 'number'], 'ask-answered fields');
 """)
 
+    def test_a_bare_string_choice_prints_as_itself_not_undefined(self):
+        scenario("ask-bare-string-choices", r"""
+const text = aoMod.askNoticeText('probe', 'r1', 'x', { title: 'T', choices: ['a', 'b'] });
+if (!text.includes('Choices: a; b')) fail(`bare string choices: ${text}`);
+if (text.includes('undefined')) fail(`the notice prints undefined: ${text}`);
+const mixed = aoMod.askNoticeText('probe', 'r1', 'x', { title: 'T', choices: ['a', { value: 'b', description: 'bee' }] });
+if (!mixed.includes('Choices: a; b — bee')) fail(`mixed choices: ${mixed}`);
+""")
+
     def test_a_failed_notice_still_opens_the_ask_and_says_so(self):
         scenario("ask-notify-failed", r"""
 resetAll();

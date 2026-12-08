@@ -1,0 +1,267 @@
+// Native T3 workflow: the decision inbox (owner ask #1464, Plane AGENT-146). Personal profile only, like every T3 workflow.
+// One decision for the owner is one T3 question card of kind `decision`. There is no model step: a run is code, one ask and a reply.
+// Started with `t3 workflow start decision --key <short-name> --json --input '{...}'`; the same key is the same run, so a double start opens no second card.
+//
+// Payload: `key` (the same string as `--key`), `decision` (one sentence), `recommendation`, `choices` (strings or { value, description?, requireReason? }), `links`, `replyThreadId` (where the answer goes,
+// default the Coordinator thread), `urgent`, `mainThreadId` (default Main; used only when the switch is off), `notifyThreadId` (the Coordinator thread for the card notice), `timeout` (none by default).
+// The card title is `<key>: <decision> Recommendation: <recommendation>`; `request.data` carries key, decision, recommendation, replyThreadId, urgent and the choices, so Main can list the card from `t3 workflow questions --kind decision --json`.
+// Two doors answer one card: T3's Workflows page, and Main's chat turn (`t3 workflow signal --run <id> --wait decision --id <id> '{"choice":...,"reason":...}'`).
+//
+// Choices: every caller choice becomes a safe id ([a-z0-9-], at most 40 characters; the original text moves to `description`), duplicates and a caller `other` are dropped, and `other` (requireReason) is always last.
+// The signalled answer is checked here, not trusted to T3: a choice that is not on the card, is not a string or is missing is recorded as `other` with `choiceValid:false` and the raw text kept, and the reply to
+// the Coordinator says so; a choice that needs a reason (and `other`) with no reason is `reasonMissing:true` and the reply says so. Neither is a failed run: they are flags.
+//
+// The way back: `t3 workflow store set decision-inbox '"off"'`. With it set the run sends the question to Main as a chat message (never to the reply thread) and ends: outcome `off`.
+// Rows (workflows.jsonl, stage `decision`, every row has workflow, run and key): `opened` {urgent}; `answered` {choice, choiceValid, reasonMissing, hasReason, waitMs, answeredBy, rawChoice when invalid};
+// `timeout` {waitMs} (a timeout or `t3 workflow withdraw`); `off` {delivered, detail}; `reply-undelivered` {detail}. No outcome ends in `-failed`: off, timeout and answered are normal ends.
+// The `answered` row is written BEFORE the reply is sent, so a failed reply adds a row and loses nothing.
+// Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
+import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { appendWorkflowRow, makeAskOwner, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+
+const { workflow, step } = T3;
+// The one way this workflow asks the owner (workflow_clients/ask-owner.ts): one notice to the Coordinator thread per card, then the card. A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
+const { askOwner, resolveThread } = makeAskOwner(T3, { Effect, Schema, runCommand }, { workflow: "decision" });
+
+const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
+const SWITCH_KEY = "decision-inbox";
+const RAW_MAX = 80;
+
+export interface DecisionChoice {
+  value: string;
+  description?: string;
+  requireReason?: boolean;
+}
+
+/** A safe choice id: lowercase letters, digits and hyphens, at most 40 characters, so the signal command never needs quoting. Empty gives `choice-<n>`. */
+export function safeChoiceId(text: string, n: number): string {
+  const id = String(text)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40)
+    .replace(/-+$/g, "");
+  return id === "" ? `choice-${n}` : id;
+}
+
+/** The one choice list used for the card, `data` and answer checks: caller choices as safe ids, no duplicates, no caller `other`, then `other` (requireReason). */
+export function normaliseChoices(raw: unknown): DecisionChoice[] {
+  const out: DecisionChoice[] = [];
+  const seen = new Set<string>(["other"]);
+  const list = Array.isArray(raw) ? raw : [];
+  list.forEach((c: any, i: number) => {
+    const text = typeof c === "string" ? c : String(c?.value ?? "");
+    const id = safeChoiceId(text, i + 1);
+    if (seen.has(id)) return;
+    seen.add(id);
+    const own = typeof c === "object" && c !== null && typeof c.description === "string" ? c.description.trim() : "";
+    const description = id !== text ? (own ? `${text} — ${own}` : text) : own;
+    const choice: DecisionChoice = { value: id };
+    if (description !== "") choice.description = description;
+    if (typeof c === "object" && c !== null && c.requireReason === true) choice.requireReason = true;
+    out.push(choice);
+  });
+  out.push({ value: "other", description: "None of these: say what you want", requireReason: true });
+  return out;
+}
+
+export interface JudgedAnswer {
+  choice: string;
+  reason: string;
+  ownReason: string;
+  choiceValid: boolean;
+  reasonMissing: boolean;
+  hasReason: boolean;
+  rawChoice: string;
+}
+
+/**
+ * Reads what was signalled. An object `{choice, reason}`, or a bare string (the choice, no reason); anything else is a non-choice.
+ * A choice that is not exactly one of `choices` (typo, other case, non-string, absent) is recorded as `other`, `choiceValid:false`, with the raw text kept. No fuzzy guess.
+ */
+export function judgeAnswer(value: unknown, choices: DecisionChoice[]): JudgedAnswer {
+  const isObj = typeof value === "object" && value !== null && !Array.isArray(value);
+  const v: any = isObj ? value : undefined;
+  const given: unknown = isObj ? v.choice : value;
+  const rawFull = typeof given === "string" ? given : given === undefined ? "" : (JSON.stringify(given) ?? "");
+  const rawChoice = rawFull.slice(0, RAW_MAX);
+  const ownReason = isObj && typeof v.reason === "string" ? v.reason.trim() : "";
+  const hasReason = ownReason !== "";
+  const choiceValid = typeof given === "string" && choices.some((c) => c.value === given);
+  if (!choiceValid) {
+    return { choice: "other", reason: `(unlisted choice "${rawChoice}") ${ownReason}`.trim(), ownReason, choiceValid: false, reasonMissing: false, hasReason, rawChoice };
+  }
+  const needsReason = choices.find((c) => c.value === given)?.requireReason === true;
+  return { choice: given as string, reason: ownReason, ownReason, choiceValid: true, reasonMissing: needsReason && !hasReason, hasReason, rawChoice };
+}
+
+/** The one line the Coordinator receives. A flagged answer says so in words: the Coordinator must not act on it. */
+export function replyText(key: string, j: JudgedAnswer): string {
+  if (!j.choiceValid) {
+    return `Decision ${key}: other. NOT A LISTED CHOICE "${j.rawChoice}"${j.ownReason !== "" ? `: ${j.ownReason}` : ""}. Ask Michael what he meant before acting.`;
+  }
+  if (j.reasonMissing) return `Decision ${key}: ${j.choice}. REASON MISSING: this choice needs a reason and none came. Ask Michael for it before acting.`;
+  return j.reason !== "" ? `Decision ${key}: ${j.choice}. ${j.reason}` : `Decision ${key}: ${j.choice}.`;
+}
+
+function choicesLine(choices: DecisionChoice[]): string {
+  return choices.map((c) => `${c.value}${c.requireReason ? " (needs a reason)" : ""}${c.description ? ` — ${c.description}` : ""}`).join("; ");
+}
+
+/** The question as one chat message for Main (the off switch), with the command that forwards Main's answer to the reply thread. */
+export function offNoticeText(p: { key: string; decision: string; recommendation: string; replyThreadId: string; links: Array<{ label: string; url: string }>; choices: DecisionChoice[] }): string {
+  const lines = [
+    `Decision needed [${p.key}] (reply thread: ${p.replyThreadId || "none"}): ${p.decision} Recommendation: ${p.recommendation}`,
+    ...p.links.map((l) => `Link — ${l.label}: ${l.url}`),
+    `Choices: ${choicesLine(p.choices)}`,
+  ];
+  if (p.replyThreadId !== "") {
+    lines.push(
+      `Answer here in chat. Then forward your answer to the reply thread with: t3 thread send ${p.replyThreadId} - <<'DECISION_MSG_END'`,
+      `Decision ${p.key}: <choice>. <reason>`,
+      "DECISION_MSG_END",
+    );
+  } else {
+    lines.push("Answer here in chat.");
+  }
+  return lines.join("\n");
+}
+
+workflow(
+  "decision",
+  {
+    version: 1,
+    asks: { decision: "Decisions waiting on you" },
+    payload: Schema.Struct({
+      key: Schema.String,
+      decision: Schema.String,
+      recommendation: Schema.String,
+      choices: Schema.Array(Schema.Unknown),
+      links: Schema.optionalKey(Schema.Array(Schema.Struct({ label: Schema.String, url: Schema.String }))),
+      replyThreadId: Schema.optionalKey(Schema.String),
+      urgent: Schema.optionalKey(Schema.Boolean),
+      mainThreadId: Schema.optionalKey(Schema.String),
+      notifyThreadId: Schema.optionalKey(Schema.String),
+      timeout: Schema.optionalKey(Schema.String),
+    }),
+    returns: Schema.Struct({ outcome: Schema.String, key: Schema.String, choice: Schema.String }),
+  },
+  Effect.fn(function* (
+    payload: {
+      key: string;
+      decision: string;
+      recommendation: string;
+      choices: unknown[];
+      links?: Array<{ label: string; url: string }>;
+      replyThreadId?: string;
+      urgent?: boolean;
+      mainThreadId?: string;
+      notifyThreadId?: string;
+      timeout?: string;
+    },
+    run?: { id: string },
+  ) {
+    const key = String(payload.key);
+    const runId = String(run?.id ?? key);
+    const urgent = payload.urgent === true;
+    const links = Array.isArray(payload.links) ? payload.links : [];
+    const normChoices = normaliseChoices(payload.choices);
+    const mainThreadId = String(payload.mainThreadId ?? "").trim() || MAIN_THREAD_ID;
+    const row = (extra: Record<string, unknown>) => appendWorkflowRow({ workflow: "decision", run: runId, stage: "decision", key, ...extra });
+    const done = (outcome: string, choice: string) => ({ outcome, key, choice });
+
+    const sw = yield* step(
+      "read-switch",
+      { returns: Schema.Struct({ off: Schema.Boolean }) },
+      Effect.gen(function* () {
+        const entry = yield* T3.store.entry(SWITCH_KEY, Schema.Unknown).get;
+        return { off: Option.isSome(entry) && entry.value === "off" };
+      }),
+    );
+
+    const thread = yield* resolveThread(payload.notifyThreadId);
+    const owner: OwnerCtx = { run: runId, threadId: thread.threadId, threadSource: thread.source };
+    const replyThreadId = String(payload.replyThreadId ?? "").trim() || thread.threadId;
+
+    if (sw.off) {
+      const sent = yield* step(
+        "off-notice",
+        { returns: Schema.Struct({ delivered: Schema.Boolean, detail: Schema.String }) },
+        Effect.gen(function* () {
+          const text = offNoticeText({ key, decision: payload.decision, recommendation: payload.recommendation, replyThreadId, links, choices: normChoices });
+          const res = yield* Effect.promise(() => sendToThread(runCommand, mainThreadId, text));
+          row({ outcome: "off", delivered: res.ok, detail: res.detail });
+          if (!res.ok && replyThreadId !== "") {
+            // Main could not be reached: say so to the reply thread. A failure here is only logged.
+            const told = yield* Effect.promise(() => sendToThread(runCommand, replyThreadId, `Decision ${key} could not reach Main (the inbox is off): ${payload.decision}`));
+            if (!told.ok) row({ outcome: "reply-undelivered", detail: told.detail });
+          }
+          return { delivered: res.ok, detail: res.detail };
+        }),
+      );
+      return done(sent.delivered ? "off" : "off-undelivered", "");
+    }
+
+    const opened = yield* step(
+      "log-opened",
+      { returns: Schema.Struct({ startedAtMs: Schema.Number }) },
+      Effect.gen(function* () {
+        row({ outcome: "opened", urgent });
+        return { startedAtMs: Date.now() };
+      }),
+    );
+
+    const askOpts: { title: string; kind: string; data: unknown; links?: Array<{ label: string; url: string }>; choices: DecisionChoice[]; timeout?: string } = {
+      title: `${key}: ${payload.decision} Recommendation: ${payload.recommendation}`,
+      kind: "decision",
+      data: { key, decision: payload.decision, recommendation: payload.recommendation, replyThreadId, urgent, choices: normChoices },
+      choices: normChoices,
+    };
+    if (links.length > 0) askOpts.links = links;
+    if (payload.timeout) askOpts.timeout = payload.timeout;
+    const answer = yield* askOwner("decision", askOpts, owner);
+
+    const given = yield* step(
+      "log-answered",
+      { returns: Schema.Struct({ answered: Schema.Boolean, choice: Schema.String, text: Schema.String }) },
+      Effect.gen(function* () {
+        const waitMs = Math.max(0, Date.now() - opened.startedAtMs);
+        if (!Option.isSome(answer)) {
+          row({ outcome: "timeout", waitMs });
+          return { answered: false, choice: "", text: "" };
+        }
+        const raw: any = answer.value;
+        const j = judgeAnswer(raw, normChoices);
+        const answeredBy = typeof raw === "object" && raw !== null && typeof raw.answeredBy === "string" ? raw.answeredBy : "";
+        row({
+          outcome: "answered",
+          choice: j.choice,
+          choiceValid: j.choiceValid,
+          reasonMissing: j.reasonMissing,
+          hasReason: j.hasReason,
+          waitMs,
+          answeredBy,
+          ...(j.choiceValid ? {} : { rawChoice: j.rawChoice }),
+        });
+        return { answered: true, choice: j.choice, text: replyText(key, j) };
+      }),
+    );
+    if (!given.answered) return done("timeout", "");
+
+    yield* step(
+      "reply",
+      { returns: Schema.Struct({ ok: Schema.Boolean }) },
+      Effect.gen(function* () {
+        if (replyThreadId === "") {
+          row({ outcome: "reply-undelivered", detail: "no reply thread id" });
+          return { ok: false };
+        }
+        const res = yield* Effect.promise(() => sendToThread(runCommand, replyThreadId, given.text));
+        if (!res.ok) row({ outcome: "reply-undelivered", detail: res.detail });
+        return { ok: res.ok };
+      }),
+    );
+    return done("answered", given.choice);
+  }),
+);

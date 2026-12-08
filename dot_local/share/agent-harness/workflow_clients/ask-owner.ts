@@ -273,7 +273,7 @@ export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerC
 
 function choicesText(choices: unknown): string {
   if (!Array.isArray(choices) || choices.length === 0) return "";
-  return choices.map((c: any) => `${c?.value}${c?.description ? ` — ${String(c.description).slice(0, 160)}` : ""}`).join("; ");
+  return choices.map((c: any) => `${typeof c === "string" ? c : c?.value}${typeof c === "object" && c?.description ? ` — ${String(c.description).slice(0, 160)}` : ""}`).join("; ");
 }
 
 /** The text of an ask notice: what is asked, the links, which workflow run it belongs to and the choices. */
@@ -323,7 +323,7 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
       }),
     );
 
-  const askOwner = (name: string, opts: { title: string; links?: Array<{ label: string; url: string }>; choices?: unknown; timeout?: string }, ctx: OwnerCtx) =>
+  const askOwner = (name: string, opts: { title: string; links?: Array<{ label: string; url: string }>; choices?: unknown; timeout?: string; kind?: string; data?: unknown }, ctx: OwnerCtx) =>
     Effect.gen(function* () {
       const notice = yield* step(
         `notify-${name}`,
