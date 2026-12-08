@@ -234,7 +234,9 @@ class Tripwire(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             ok, why = module.owner_waiver("12", "cartwmic/dotfiles", "3")
         self.assertFalse(ok)
-        self.assertIn("no ledger on this machine", why)
+        self.assertIn("--owner-approved is not available on this profile", why)
+        self.assertIn("merge-gate", why)
+        self.assertNotIn("ledger", why.lower())
         self.assertEqual(self.tripped(), "")
 
     def test_decisions_scan_personal_hint_names_no_ledger(self):

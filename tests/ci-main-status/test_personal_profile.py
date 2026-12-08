@@ -77,11 +77,13 @@ class PersonalProfile(unittest.TestCase):
         self.assertTrue(self.gh_log.exists(), "the any-repo path reads GitHub's required checks through gh")
         self.assertIn("cartwmic/coordinator", self.gh_log.read_text())
 
-    def test_owner_approved_with_no_ledger_is_a_clean_refusal_never_a_crash(self):
+    def test_owner_approved_on_personal_is_a_clean_refusal_never_a_crash(self):
         r = self.run_script("--merge-gate", "cartwmic/some-repo", "--pr", "4", "--owner-approved", "12", COORDINATOR_STATE_DIR=str(self.state))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertNotIn("Traceback", r.stderr)
-        self.assertIn("--owner-approved 12 is refused: no ledger on this machine", r.stdout)
+        self.assertIn("--owner-approved 12 is refused: --owner-approved is not available on this profile", r.stdout)
+        self.assertIn("merge-gate", r.stdout)
+        self.assertNotIn("ledger", r.stdout.lower())
         self.assertFalse(self.marker.exists(), "the coordinator's ledger was run")
         self.assertEqual([(row["outcome"], row["ask"]) for row in self.owner_rows()], [("refused", "12")])
 
@@ -96,15 +98,26 @@ class PersonalProfile(unittest.TestCase):
         self.run_script("--merge-gate", "cartwmic/some-repo", "--pr", "4", "--owner-approved", "12")  # no state dir: HOME's ~/.local/share/coordinator
         self.assertFalse(self.marker.exists())
 
-    def test_a_ledger_bin_or_a_ledger_on_the_path_still_works_on_personal(self):
-        r = self.run_script("--merge-gate", "cartwmic/some-repo", "--pr", "4", "--owner-approved", "12", LEDGER_BIN=str(self.stub))
-        self.assertIn("the ask does not name this PR", r.stdout)
-        self.assertTrue(self.marker.exists())
-        self.marker.unlink()
+    def test_personal_owner_approved_never_looks_for_a_ledger(self):
+        shutil.copy(self.stub, self.dir / "bin/ledger")  # a fake `ledger` on PATH that leaves a marker
+        for extra in ({}, {"LEDGER_BIN": str(self.stub)}):
+            with self.subTest(extra=extra):
+                self.owner_log.unlink(missing_ok=True)
+                self.marker.unlink(missing_ok=True)
+                r = self.run_script("--merge-gate", "cartwmic/some-repo", "--pr", "4", "--owner-approved", "12", **extra)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertFalse(self.marker.exists(), "a ledger was run on the personal profile")
+                self.assertIn("merge-gate", r.stdout)
+                self.assertNotIn("ledger", r.stdout.lower())
+                self.assertEqual([(row["outcome"], row["ask"]) for row in self.owner_rows()], [("refused", "12")])
+
+    def test_ledger_bin_is_none_on_personal_whatever_the_environment(self):
+        saved = os.environ.get("LEDGER_BIN")
+        self.addCleanup(lambda: os.environ.pop("LEDGER_BIN", None) if saved is None else os.environ.__setitem__("LEDGER_BIN", saved))
+        gate = self.load()
         shutil.copy(self.stub, self.dir / "bin/ledger")
-        r = self.run_script("--merge-gate", "cartwmic/some-repo", "--pr", "4", "--owner-approved", "12")
-        self.assertIn("the ask does not name this PR", r.stdout)
-        self.assertTrue(self.marker.exists())
+        os.environ["LEDGER_BIN"] = str(self.stub)
+        self.assertIsNone(gate.ledger_bin())
 
     def test_an_unknown_profile_or_none_is_the_work_behaviour(self):
         for profile in ("", "something-else"):

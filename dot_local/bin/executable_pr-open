@@ -192,7 +192,7 @@ if [ -n "$edit" ]; then
     check "$@"
     post=$rendered
   else
-    # the form the hook accepts for an edit: no --pr, so no ledger decisions rule that the raw form never runs. A title being set is passed too, so the check reads it for task ids.
+    # the form the hook accepts for an edit: no --pr, so no decisions rule that the raw form never runs. A title being set is passed too, so the check reads it for task ids.
     if [ -n "$title" ]; then check pr-body-check --repo "$repo" --body-file "$copy" --title "$title"; else check pr-body-check --repo "$repo" --body-file "$copy"; fi
     state_guard
     post=$copy
