@@ -15,10 +15,19 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_prior-art-clone"
+
+STUB_DU = """#!/bin/sh
+# Records how it was started, can be slow, then does the real du.
+awk '{print $19}' /proc/self/stat > "$STUB_DIR/du_nice"
+command -v ionice >/dev/null 2>&1 && ionice -p $$ > "$STUB_DIR/du_ionice"
+sleep "${STUB_DU_SLEEP:-0}"
+exec du "$@"
+"""
 
 STUB_GIT = """#!/bin/sh
 # git clone --quiet --depth 1 --single-branch --no-tags -- URL DEST
@@ -57,6 +66,9 @@ class Harness(unittest.TestCase):
         git = self.root / "git"
         git.write_text(STUB_GIT)
         git.chmod(0o755)
+        self.du = self.root / "du"
+        self.du.write_text(STUB_DU)
+        self.du.chmod(0o755)
         self.env = dict(os.environ, TMPDIR=str(self.tmp), PRIOR_ART_GIT=str(git), PRIOR_ART_LOG=str(self.log), PRIOR_ART_POLL_SECONDS="0.05",
                         STUB_DIR=str(self.stub))
         for name in ("PRIOR_ART_CAP_MIB", "STUB_MODE", "STUB_MIB"):
@@ -194,6 +206,61 @@ class PriorArtClone(Harness):
         self.assertIn("must be numbers above zero", err)
         self.assertEqual(self.folders(), [])
 
+    def test_a_burst_that_ends_between_two_size_reads_is_still_reported(self):
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "true"], PRIOR_ART_CAP_MIB="1", PRIOR_ART_POLL_SECONDS="60", STUB_MIB="3")
+        self.assertEqual(code, 3)
+        self.assertIn("stopped: the folder passed the 1 MiB limit", err)
+        self.assertEqual(self.folders(), [])
+        self.assertEqual(self.records()[0]["walks"], 1)  # only the read after the run: the 60 s wait never ended
+
+    # --- the size reads are cheap
+
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "reads /proc")
+    def test_the_size_read_runs_at_the_lowest_priority(self):
+        self.run_to_end(["file:///x/one", "--", "true"], PRIOR_ART_DU=str(self.du))
+        self.assertEqual((self.stub / "du_nice").read_text().strip(), "19")
+        if (self.stub / "du_ionice").exists():
+            self.assertIn("idle", (self.stub / "du_ionice").read_text())
+
+    def test_the_wait_between_size_reads_grows_with_how_long_a_read_took(self):
+        # CMD runs 2 s and each read takes 0.3 s (a stub du): waits of max(0.05, 4 x 0.3) = 1.2 s, so two reads while it runs and one after.
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "2"], PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
+        self.assertEqual(code, 0)
+        (rec,) = self.records()
+        self.assertLessEqual(rec["walks"], 4)
+        self.assertGreaterEqual(rec["walk_seconds"], 0.3 * rec["walks"] * 0.9)
+
+    def test_the_log_says_how_many_size_reads_there_were_and_how_long_they_took(self):
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "0.5"])
+        (rec,) = self.records()
+        self.assertEqual(code, 0)
+        self.assertGreaterEqual(rec["walks"], 2)
+        self.assertGreater(rec["walk_seconds"], 0)
+
+    # --- the temp directory
+
+    def test_a_temp_directory_under_the_home_folder_is_refused(self):
+        home = self.root / "home"
+        (home / "tmp").mkdir(parents=True)
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "true"], HOME=str(home), TMPDIR=str(home / "tmp"))
+        self.assertEqual(code, 2)
+        self.assertIn("under your home folder", err)
+        self.assertEqual(list((home / "tmp").iterdir()), [])
+        self.assertEqual(self.records()[0]["outcome"], "tmp-under-home")
+
+    # --- signals at any moment
+
+    def test_a_signal_at_any_moment_of_start_up_leaves_no_folder(self):
+        # Statistical: the aim is the moment around the folder being made, which a test cannot pin down. A run that
+        # the signal reaches before the handlers exist dies with nothing made; every other run must clean up.
+        for delay in (0, 0.002, 0.005, 0.01, 0.015, 0.02, 0.03, 0.04, 0.05, 0.07, 0.1, 0.15):
+            with self.subTest(delay=delay):
+                proc = self.start(["file:///x/one", "--", "sleep", "30"])
+                time.sleep(delay)
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=60)
+                self.assertEqual(self.folders(), [])
+
     # --- it deletes only what it made
 
     def test_it_refuses_to_delete_a_path_that_is_not_its_own_folder(self):
@@ -246,10 +313,34 @@ class RedControls(Harness):
         proc.wait(timeout=60)  # not communicate(): the orphaned command still holds the pipes open
         self.assertTrue(folder.exists())
 
+    def test_without_the_final_read_a_burst_between_two_reads_goes_unreported(self):
+        self.mutant('if outcome in ("ok", "cmd-failed") and record["bytes"] > cap_bytes:', "if False:")
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "true"], PRIOR_ART_CAP_MIB="1", PRIOR_ART_POLL_SECONDS="60", STUB_MIB="3")
+        self.assertEqual(code, 0)
+
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "reads /proc")
+    def test_without_nice_the_size_read_runs_at_normal_priority(self):
+        self.mutant("if shutil.which(tool[0]) for word in tool", "if False for word in tool")
+        self.run_to_end(["file:///x/one", "--", "true"], PRIOR_ART_DU=str(self.du))
+        self.assertEqual((self.stub / "du_nice").read_text().strip(), "0")
+
+    def test_without_the_backoff_the_size_is_read_far_more_often(self):
+        self.mutant("self.interval = max(self.floor, 4 * took)", "self.interval = self.floor")
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "2"], PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
+        self.assertEqual(code, 0)
+        self.assertGreaterEqual(self.records()[0]["walks"], 5)
+
     def test_without_the_cap_a_run_is_not_stopped(self):
         self.mutant("if folder_bytes(folder) > cap_bytes:", "if False:")
         code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", "dd if=/dev/zero of=big bs=1048576 count=3 2>/dev/null; sleep 1"],
                                            PRIOR_ART_CAP_MIB="1", STUB_MIB="0")
+        self.assertEqual(code, 0)
+
+    def test_without_the_home_check_the_run_goes_ahead_in_the_home_folder(self):
+        self.mutant('if home != Path("/") and Path(base).resolve().is_relative_to(home):', "if False:")
+        home = self.root / "home"
+        (home / "tmp").mkdir(parents=True)
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "true"], HOME=str(home), TMPDIR=str(home / "tmp"))
         self.assertEqual(code, 0)
 
     def test_without_the_folder_check_the_refusal_is_gone(self):

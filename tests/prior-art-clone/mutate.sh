@@ -2,7 +2,7 @@
 #   run-and-wake -- kgate -- sh tests/prior-art-clone/mutate.sh
 set -u
 F=dot_local/bin/executable_prior-art-clone
-cp "$F" /tmp/pac-orig
+cp "$F" /tmp/pac-orig  # the pod's throwaway copy of the tree, not your checkout
 run() {
   echo "=== MUTANT: $1"
   cp /tmp/pac-orig "$F"
@@ -17,4 +17,8 @@ echo "=== UNMUTATED"; python3 -m unittest discover -s tests/prior-art-clone 2>&1
 run "no delete" "cleaned, safe = remove_folder(folder, base)" "cleaned, safe = False, True"
 run "no cap" "if folder_bytes(folder) > cap_bytes:" "if False:"
 run "no signal handler" "signal.signal(sig, on_signal)" "pass"
+run "no final read" 'if outcome in ("ok", "cmd-failed") and record["bytes"] > cap_bytes:' "if False:"
+run "no nice" "if shutil.which(tool[0]) for word in tool" "if False for word in tool"
+run "no backoff" "self.interval = max(self.floor, 4 * took)" "self.interval = self.floor"
+run "no home check" 'if home != Path("/") and Path(base).resolve().is_relative_to(home):' "if False:"
 cp /tmp/pac-orig "$F"
