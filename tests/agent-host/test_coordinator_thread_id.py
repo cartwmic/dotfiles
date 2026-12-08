@@ -296,12 +296,13 @@ class Relay(unittest.TestCase):
         r = box.run("execute-template", stdin=TEMPLATE.read_text(), steward="agent-host")
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_a_config_that_sets_only_the_thread_id_still_renders_with_no_relay(self):   # a config's data replaces the whole map; `dig` keeps it working
+    def test_a_config_that_sets_only_the_thread_id_still_renders_with_no_relay(self):   # a config that leaves keys out still renders; `dig` keeps it working
         box = Box(self)
         box.config.write_text(json.dumps({"data": {"profile": "personal", "container": {"enabled": True}, **PERSONAL, "agentHostCoordinator": {"threadId": DUMMY}}}))
         self.assertEqual(box.apply_script().returncode, 0)
         self.assertEqual(box.file.read_text(), DUMMY + "\n")
-        self.assertFalse(box.relay_file.exists())
+        # The keys the config leaves out come from .chezmoidata.toml (deep merge), so the relay file follows the repo's own relay id.
+        self.assertEqual(box.relay_file.exists(), real_data()["relayThreadId"] != "")
 
     def test_the_empty_relay_path_exits_zero_under_set_u_with_no_leftovers(self):
         box = Box(self)
