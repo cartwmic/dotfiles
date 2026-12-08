@@ -501,8 +501,9 @@ class PriorArtClone(Harness):
         code, _out, err = self.run_to_end(["file:///x/one", "--", "sh", "-c", 'rm -rf "$PRIOR_ART_DIR"'])
         self.assertEqual(code, 0, err)
         self.assertNotIn("refused", err)
+        self.assertNotIn("cannot read the size", err)  # a folder that is gone is empty, not a sign that du is missing
         (rec,) = self.records()
-        self.assertEqual((rec["outcome"], rec["cleaned"]), ("ok", True))
+        self.assertEqual((rec["outcome"], rec["cleaned"], rec["size_unreadable"]), ("ok", True, False))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "APFS rejects a name that is not UTF-8")
     def test_a_folder_name_that_is_not_utf8_does_not_stop_the_delete_or_the_log(self):
