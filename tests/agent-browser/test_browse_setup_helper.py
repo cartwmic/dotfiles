@@ -34,30 +34,40 @@ CODE = "PAIRCODE-7741-QXZ"   # what the fake `browse pair` prints; no output of 
 HELPER_TIMEOUT = 300  # a run that is still going after this is hung (every wait it has is bounded by --wait-seconds or a few seconds): it is killed with its children and the test fails
 
 FAKE_AGENT_CHROME = "#!/bin/sh\necho agent-chrome >> \"$FAKE_DIR/calls.log\"\n[ -z \"$FAKE_CHROME_FAIL\" ] || { echo 'chrome is broken' >&2; exit 1; }\nexit 0\n"
-FAKE_BROWSE = """#!@PY@
-import json, os, stat, sys, time
+# `browse` is a shell script: the helper calls it on every poll tick, and a Python start costs about 40 ms of CPU where sh costs about 1.5 ms. Its
+# one waiting call, `browse pair`, stays Python (FAKE_BROWSE_PAIR, written beside the scripts in setUp) and the shell script execs it.
+FAKE_BROWSE = """#!/bin/sh
+d="$FAKE_DIR"
+echo "browse $*" >> "$d/calls.log"
+# browse 0.1.0 with no relay running: no `connected` key, only `relay` and `setup`. Any tool call (here: any command but status and pair) starts the relay.
+case "$*" in
+  "status --json")
+    if [ -e "$d/relay-up" ]; then
+      if [ -e "$d/connected" ]; then echo '{"connected": true}'; else echo '{"connected": false}'; fi
+    else
+      echo '{"relay": {"running": false}, "setup": {"installed": true}}'
+    fi ;;
+  "status")
+    if [ -e "$d/connected" ]; then echo "Extension: connected"; else echo "Extension: not connected"; fi ;;
+  *)
+    if [ "$1" = pair ]; then exec @PYPAIR@ "$@"; fi
+    : > "$d/relay-up"
+    echo '{"tabs": []}' ;;
+esac
+"""
+FAKE_BROWSE_PAIR = """import os, stat, sys, time
 d = os.environ["FAKE_DIR"]
 def flag(name): return os.path.exists(os.path.join(d, name))
-open(os.path.join(d, "calls.log"), "a").write("browse " + " ".join(sys.argv[1:]) + "\\n")
-if sys.argv[1:] == ["status", "--json"]:
-    # browse 0.1.0 with no relay running: no `connected` key, only `relay` and `setup`. Any tool call (here: any command but status and pair) starts the relay.
-    print(json.dumps({"connected": flag("connected")} if flag("relay-up") else {"relay": {"running": False}, "setup": {"installed": True}}))
-elif sys.argv[1:] == ["status"]:
-    print("Extension: " + ("connected" if flag("connected") else "not connected"))
-elif sys.argv[1] != "pair":
-    open(os.path.join(d, "relay-up"), "w").close()
-    print(json.dumps({"tabs": []}))
-else:
-    open(os.path.join(d, "relay-up"), "w").close()   # `browse pair` serves a relay too
-    open(os.path.join(d, "pair-out-mode"), "w").write(oct(stat.S_IMODE(os.fstat(1).st_mode)))
-    print("Pairing code: %s" % os.environ["FAKE_CODE"]); print("Waiting for the browser that redeems it..."); sys.stdout.flush()
-    deadline = time.time() + int(sys.argv[3])
-    while time.time() < deadline:
-        if flag("redeemed"):
-            open(os.path.join(d, "connected"), "w").close(); sys.exit(0)
-        time.sleep(0.1)
-    sys.exit(1)
-""".replace("@PY@", sys.executable)
+open(os.path.join(d, "relay-up"), "w").close()   # `browse pair` serves a relay too
+open(os.path.join(d, "pair-out-mode"), "w").write(oct(stat.S_IMODE(os.fstat(1).st_mode)))
+print("Pairing code: %s" % os.environ["FAKE_CODE"]); print("Waiting for the browser that redeems it..."); sys.stdout.flush()
+deadline = time.time() + int(sys.argv[3])
+while time.time() < deadline:
+    if flag("redeemed"):
+        open(os.path.join(d, "connected"), "w").close(); sys.exit(0)
+    time.sleep(0.1)
+sys.exit(1)
+"""
 
 
 class FakeChrome:
@@ -103,7 +113,9 @@ class SetupHelperTest(unittest.TestCase):
         self.fake.mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for name, body in (("agent-chrome", FAKE_AGENT_CHROME), ("browse", FAKE_BROWSE)):
+        pair = self.root / "browse-pair.py"
+        pair.write_text(FAKE_BROWSE_PAIR)
+        for name, body in (("agent-chrome", FAKE_AGENT_CHROME), ("browse", FAKE_BROWSE.replace("@PYPAIR@", '"%s" "%s"' % (sys.executable, pair)))):
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
         self.state = self.home / ".local/state/agent-browse-setup"
