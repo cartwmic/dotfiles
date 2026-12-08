@@ -170,13 +170,13 @@ twin of the launchd agent above. It uses the same chezmoi data (`qmd.refresh.ena
 | `dot_config/systemd/user/qmd-refresh.timer.tmpl` | `OnActiveSec` and `OnUnitInactiveSec` = interval (so runs never pile up), `RandomizedDelaySec=120`; no `OnBootSec`, no `Persistent`, so loading or booting does not start a heavy job |
 | `dot_config/systemd/user/qmd-refresh.service.tmpl` | `Type=oneshot`, `TimeoutStartSec` = the interval in seconds plus 4 h (heavy-gate may wait up to an interval, then the job has 4 h; not `infinity`, because an embed once spun for 50 h; at the limit systemd stops the job and the next tick resumes it), `SuccessExitStatus=75` (a skip is not a failure), no `Nice=` (qmd-refresh does its own), `CPUQuota=200%` and `CPUSchedulingPolicy=idle` (so the embed cannot starve etcd on a homelab node); `ExecCondition` first, then two `ExecStart` lines |
 | `dot_local/user_scripts/executable_qmd_refresh_check.py` | `enabled` (the `ExecCondition`) and `collections` (the second `ExecStart`) |
-| `run_onchange_after_93_qmd_refresh_systemd.sh.tmpl` | daemon-reload, enable, restart, is-active (or, when off, disable, remove both units, reload) |
+| `run_onchange_after_93_qmd_refresh_systemd.sh.tmpl` | daemon-reload, then the approval-row check: a row that does not allow this host leaves the timer disabled and stopped (units stay); a missing check script or a check that errors fails the apply; otherwise enable, restart, is-active (or, when off, disable, remove both units, reload). Every run, pass or fail, writes one line to `~/.local/state/qmd-refresh/qmd-refresh-loader.jsonl` (`outcome`: `loaded` \| `paused` \| `unloaded` \| `skipped` \| `stuck` \| `check-missing` \| `check-error` \| `failed`, with a `reason`) |
 
 **Three off switches**, fastest first:
 
 1. The approval row. `qmd-refresh` in `~/.config/agent-harness/schedule-approvals.yaml` has `enabled:` and `hosts:`. The unit's `ExecCondition` reads
    it at every tick; `enabled: false`, a missing row, a host not in `hosts:` (the short hostname, or `STEWARD_HOSTNAME`), or a row with no `approved_by` or an `approved_at` that is not a YYYY-MM-DD date (logged `approval-incomplete`) exits 1 and systemd skips the run quietly.
-   No apply is needed, but the file is chezmoi-managed: edit the source and apply, or an apply restores the row.
+   No apply is needed, but the file is chezmoi-managed: edit the source and apply, or an apply restores the row. The loader also hashes the row, so an apply after the row changes re-runs it: it stops the timer when the row says no and starts it when the row says yes.
 2. `qmd.refresh.enabled: false` in local chezmoi data, then `chezmoi apply`: the units render empty and loader 93 stops the timer and removes them.
 3. By hand, until the next apply: `systemctl --user disable --now qmd-refresh.timer`.
 

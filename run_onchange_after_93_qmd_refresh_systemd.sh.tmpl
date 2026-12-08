@@ -6,6 +6,10 @@
 # timer: {{ include "dot_config/systemd/user/qmd-refresh.timer.tmpl" | sha256sum }}
 # check: {{ include "dot_local/user_scripts/executable_qmd_refresh_check.py" | sha256sum }}
 # setting: {{ includeTemplate "qmd_refresh_minutes" . }}
+# approval: {{ $r := include "dot_config/private_agent-harness/schedule-approvals.yaml" | fromYaml }}{{ dict "enabled" (dig "schedules" "qmd-refresh" "enabled" "" $r) "hosts" (dig "schedules" "qmd-refresh" "hosts" "" $r) "by" (dig "schedules" "qmd-refresh" "approved_by" "" $r) "at" (dig "schedules" "qmd-refresh" "approved_at" "" $r) | toJson | sha256sum }}
+#
+# The approval line hashes only the gate fields of the qmd-refresh row (enabled, hosts, approved_by, approved_at), so a row change re-runs this script both ways
+# (it stops the timer when the row says no and starts it when the row says yes) and a notes edit or an unrelated row does not.
 #
 # Fails (and so fails the apply) when systemd does not end up with the timer active: chezmoi records a run_onchange script only when it succeeds,
 # so the next apply tries again. A host with no systemd user manager (a container, WSL without systemd) has nothing to load into: a notice and a clean exit.
@@ -13,30 +17,63 @@ set -eu
 log() { printf '[qmd_refresh_systemd] %s: %s\n' "$1" "$2"; }
 
 [ "$(uname -s)" = Linux ] || exit 0
+
+# One record per run, on every exit path (docs/qmd.md "Linux timer"): the EXIT trap writes it, so no path can skip it. A failed log write never changes the exit code.
+t0=$(date +%s)
+outcome= reason=
+record() {
+  st=$?
+  if [ -z "$outcome" ]; then outcome=failed reason="failed with status $st"; fi
+  d=${QMD_REFRESH_LOG_DIR:-$HOME/.local/state/qmd-refresh}
+  { mkdir -p "$d" && printf '{"ts":"%s","action":"loader","outcome":"%s","reason":"%s","duration_s":%s}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$outcome" "$reason" "$(($(date +%s) - t0))" >>"$d/qmd-refresh-loader.jsonl"; } 2>/dev/null || :
+}
+trap record EXIT
+fail() { outcome=$1 reason=$2; log ERROR "$3"; exit 1; }
+
 if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+  outcome=skipped reason=no-systemd-manager
   log INFO "no systemd user manager here; qmd-refresh.timer not loaded"
   exit 0
 fi
 dir="$HOME/.config/systemd/user"
 {{- if ne (includeTemplate "qmd_refresh_minutes" .) "off" }}
 if [ ! -f "$dir/qmd-refresh.service" ] || [ ! -f "$dir/qmd-refresh.timer" ]; then
-  log ERROR "$dir/qmd-refresh.service or qmd-refresh.timer is not installed; apply them too, then apply again"
-  exit 1
+  fail failed units-missing "$dir/qmd-refresh.service or qmd-refresh.timer is not installed; apply them too, then apply again"
 fi
-systemctl --user daemon-reload
-systemctl --user enable qmd-refresh.timer >/dev/null 2>&1 || { log ERROR "could not enable qmd-refresh.timer"; exit 1; }
-systemctl --user restart qmd-refresh.timer || { log ERROR "could not start qmd-refresh.timer; see: journalctl --user -u qmd-refresh.timer"; exit 1; }
-systemctl --user is-active --quiet qmd-refresh.timer || { log ERROR "qmd-refresh.timer is not active after the restart"; exit 1; }
+systemctl --user daemon-reload || fail failed daemon-reload-failed "could not reload systemd"
+# The approval row is the off switch (docs/qmd.md "Linux timer"). The service's ExecCondition reads it at every tick, but this script used to start the timer without
+# looking, and on 2026-12-07 an apply restarted a paused timer and an embed ran for 2.5 h. So ask the same check first. Exit 1 is its refusal (disabled, row missing,
+# host not listed, approval incomplete, unreadable): the timer is left stopped and disabled. Any other exit (no python3, a crash) is an error, not a refusal: start and stop nothing.
+check="$HOME/.local/user_scripts/qmd_refresh_check.py"
+[ -f "$check" ] || fail check-missing check-script-not-installed "$check is not installed; apply it too, then apply again"
+rc=0
+python3 -I "$check" enabled || rc=$?
+if [ "$rc" = 1 ]; then
+  systemctl --user disable --now qmd-refresh.timer >/dev/null 2>&1 || :
+  if systemctl --user is-active --quiet qmd-refresh.timer; then
+    fail stuck will-not-stop "the approval row does not allow qmd-refresh here, but qmd-refresh.timer would not stop; try: systemctl --user disable --now qmd-refresh.timer"
+  fi
+  outcome=paused reason=row-does-not-allow
+  log INFO "the approval row (qmd-refresh in ~/.config/agent-harness/schedule-approvals.yaml) does not allow qmd-refresh on this host: qmd-refresh.timer left stopped"
+  exit 0
+elif [ "$rc" != 0 ]; then
+  fail check-error "check-exit-$rc" "$check enabled exited $rc, so the approval row was not read; qmd-refresh.timer left as it is; fix that, then apply again"
+fi
+systemctl --user enable qmd-refresh.timer >/dev/null 2>&1 || fail failed enable-failed "could not enable qmd-refresh.timer"
+systemctl --user restart qmd-refresh.timer || fail failed restart-failed "could not start qmd-refresh.timer; see: journalctl --user -u qmd-refresh.timer"
+systemctl --user is-active --quiet qmd-refresh.timer || fail failed not-active "qmd-refresh.timer is not active after the restart"
+outcome=loaded reason=loaded
 log INFO "loaded qmd-refresh.timer (every {{ includeTemplate "qmd_refresh_minutes" . }} minutes; journalctl --user -u qmd-refresh)"
 {{- else }}
 # qmd.refresh.enabled is false: .chezmoiignore leaves the units alone, so this script stops the timer, then removes both units.
 # A failed stop fails the apply and keeps the units, so the next apply runs this again.
 systemctl --user disable --now qmd-refresh.timer >/dev/null 2>&1 || :
 if systemctl --user is-active --quiet qmd-refresh.timer; then
-  log ERROR "could not stop qmd-refresh.timer; try: systemctl --user disable --now qmd-refresh.timer, then chezmoi apply again"
-  exit 1
+  fail stuck will-not-stop "could not stop qmd-refresh.timer; try: systemctl --user disable --now qmd-refresh.timer, then chezmoi apply again"
 fi
 rm -f "$dir/qmd-refresh.service" "$dir/qmd-refresh.timer"
 systemctl --user daemon-reload
+outcome=unloaded reason=qmd.refresh.enabled-false
 log INFO "qmd.refresh.enabled is false: qmd-refresh.timer is stopped and its units removed"
 {{- end }}
