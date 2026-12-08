@@ -8,21 +8,26 @@ name: CI
 # Every test file (test_*.py, *_test.py, *.test.ts/mjs/js, *.spec.*) is run by this workflow or scripts/ci-linux.sh, or named with its reason in
 # scripts/ci-not-run.txt; tests/ci-coverage (scripts/check-ci-coverage.py) fails on one that is neither.
 #
-# A push to main and a manual run both run `tests`, `release-pins` and `mise-tests`. Job `plan` (reuse of a pull_request run on a push to main) asks on a push and nothing on a manual run.
+# A push to main and a manual run both run `tests`, `release-pins` and `mise-tests`. The reuse check (a pull_request run on this tree, scripts/ci-reuse.py) is the first step of `tests` and of `mise-tests`: it asks on a push and nothing on a manual run. Job `full-suite-time` prints the wall time.
 # The macOS job has no path filter: a path list goes stale.
 # `~/.local/bin/ci-main-status` (source: dot_local/bin/executable_ci-main-status) reads the main runs.
 
 # FAST ON EVERY PULL REQUEST, FULL SUITE ON EVERY PUSH TO MAIN AND BY HAND. A pull request runs job `fast`, job `guard` (the browse-only, profiles and T3 hook suites, about eight minutes) and job `reached-lines` (a note that never blocks a merge; see its comment), in parallel. `fast` (about two minutes: the test-edit and refusal-baseline checks, the CI-coverage check, and the
 # agent-check, T3 workflow, vouch, seat-rule, profile and PR-check-shim suites). The whole suite runs on every push to main, and it stays off pull requests: it is slow, so it
-# stays off them until the median full-suite wall time is under 2 minutes, and each pull request carries its own curated checks (its Proven claims) as well. Every run of `tests` writes
-# `full-suite wall time: <seconds> s` to its log and run summary (steps "Start the full-suite timer" to "Log the full-suite wall time"), so that median can be read. To run the whole suite by hand:
+# stays off them until the median full-suite wall time is under 2 minutes, and each pull request carries its own curated checks (its Proven claims) as well. Every run writes
+# `full-suite wall time: <seconds> s` (run start to the last of `tests` and `mise-tests` ending) to the log and summary of job `full-suite-time`, so that median can be read. To run the whole suite by hand:
 #   gh workflow run ci.yml --ref <branch>        (a person or an agent)
-# Every other job below is skipped on a pull request (`github.event_name != 'pull_request'`). On a push to main the suite runs in full and job `plan` may skip it by reuse; the PR-only steps
-# (test edits, refusal baseline, untested hunks, tested-tree record) are skipped. On a manual run every `github.event_name == 'pull_request'` or `'push'` condition inside the jobs is dead too, and `plan` is skipped.
+# Every other job below is skipped on a pull request (`github.event_name != 'pull_request'`). On a push to main the suite runs in full and each suite job may skip its steps by reuse; the PR-only steps
+# (test edits, refusal baseline, untested hunks, tested-tree record) are skipped. On a manual run every `github.event_name == 'pull_request'` or `'push'` condition inside the jobs is dead too, and the reuse step is skipped.
 # The way back from the full suite on every push to main: delete the `push:` trigger below (the file is then manual plus pull request again). The way back from the fast job: delete the `pull_request:` trigger below
 # (job `fast` then never runs). The way back from job `reached-lines`: delete the job (the `Reached lines` note then runs nowhere). The way back to the full suite on every pull request: delete the `github.event_name != 'pull_request'` conditions and the `fast` job.
 on:
   workflow_dispatch:
+    inputs:
+      profile:
+        description: "Linux: record per-command CPU and start counts with process accounting (acct/lastcomm) and print the table in the run summary"
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
@@ -272,54 +277,61 @@ jobs:
           done
           if [ -n "$failed" ]; then echo "FAILED:$failed" >&2; exit 1; fi
 
-  # Is this exact tree already tested in full by a pull_request run? Only a push to main asks; the answer is the id of that run, or empty.
-  # permissions: actions read for the artifact and run lookups; the checkout is only for the tree hash.
-  plan:
-    if: ${{ github.event_name != 'pull_request' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      run: ${{ steps.reuse.outputs.run }}
-    steps:
-      - uses: actions/checkout@v6
-        if: ${{ github.event_name == 'push' }}
-        with:
-          persist-credentials: false
-      # continue-on-error: a crash of the check leaves no `run` output, which runs the suite, instead of turning the run red when the suite is fine.
-      - id: reuse
-        name: "Plan: reuse a pull_request run that passed the whole suite on this tree (scripts/ci-reuse.py)"
-        if: ${{ github.event_name == 'push' }}
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          XDG_STATE_HOME: ${{ runner.temp }}/state # the check appends its answer to $XDG_STATE_HOME/ci-reuse/log.jsonl; the next step keeps it
-        run: python3 scripts/ci-reuse.py --repo "$GITHUB_REPOSITORY" --tree "$(git rev-parse 'HEAD^{tree}')" --attempt "$GITHUB_RUN_ATTEMPT" --github-output "$GITHUB_OUTPUT"
-      - name: "Keep the answer (artifact ci-reuse-log)"
-        if: ${{ always() && github.event_name == 'push' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: ci-reuse-log
-          path: ${{ runner.temp }}/state/ci-reuse/log.jsonl
-          if-no-files-found: warn
-
   # New Linux suites go in scripts/ci-linux.sh (the ci-par.py list, or its timing-bound tail), not as new steps
   # here. Main's old inline steps are gone; the list in scripts/ci-linux.sh is the one source.
   tests:
     runs-on: ubuntu-latest
-    needs: plan
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}
+    if: ${{ github.event_name != 'pull_request' }}
+    permissions:
+      contents: read
+      actions: read # the reuse step's artifact and run lookups (a 403 would turn reuse off silently)
+    outputs:
+      ran: ${{ steps.ran.outputs.ran }}
+    env:
+      # Bytecode is written, to RAM: scripts/ci-linux.sh sets PYTHONPYCACHEPREFIX under TMPDIR (/dev/shm/ci-tmp), so no __pycache__ lands in the checkout. The workflow-wide
+      # PYTHONDONTWRITEBYTECODE=1 made every one of the thousands of python starts of the suite compile its imports again. An empty value is the same as unset.
+      PYTHONDONTWRITEBYTECODE: ""
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
           fetch-depth: 0 # the two commit-walk steps below read every commit of the PR
+      # Is this exact tree already tested in full by a pull_request run? Only a push to main asks; a manual run asks nothing and runs the suite. The answer is the id of that run, or empty.
+      # It is the first step after the checkout (it needs the tree hash) and every later step runs only while the answer is empty, so a doubt, a crash of the check or a 403 runs the suite.
+      # The job's own `actions: read` is needed for the artifact and run lookups. Each suite job answers for itself: reuse needs a green pull_request run of both (REQUIRED_JOBS in scripts/ci-reuse.py).
+      - id: reuse
+        name: "Reuse: a pull_request run that passed the whole suite on this tree (scripts/ci-reuse.py)"
+        if: ${{ github.event_name == 'push' }}
+        # continue-on-error: a crash of the check leaves no `run` output, which runs the suite, instead of turning the run red when the suite is fine.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          XDG_STATE_HOME: ${{ runner.temp }}/state # the check appends its answer to $XDG_STATE_HOME/ci-reuse/log.jsonl; the upload step keeps it
+        run: python3 scripts/ci-reuse.py --repo "$GITHUB_REPOSITORY" --tree "$(git rev-parse 'HEAD^{tree}')" --attempt "$GITHUB_RUN_ATTEMPT" --github-output "$GITHUB_OUTPUT"
+      - name: "Keep the answer (artifact ci-reuse-log-tests)"
+        if: ${{ always() && github.event_name == 'push' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-reuse-log-tests
+          path: ${{ runner.temp }}/state/ci-reuse/log.jsonl
+          if-no-files-found: warn
+      # apt runs in the background beside setup-python, setup-node, the Pi SDK cache restore and the chezmoi install (about 10 s). This step takes /tmp/apt.lock in the foreground and starts apt with the
+      # lock's descriptor inherited, so the lock is held until apt ends and nothing can pass the wait step below before then. Its output goes to /tmp/apt.log, off this step's pipes.
+      - name: apt packages for the Linux suites, started in the background (zsh, lsof, rsync, openssh-server, bubblewrap)
+        if: ${{ steps.reuse.outputs.run == '' }}
+        run: |
+          set -eu
+          exec 9>/tmp/apt.lock
+          flock -x 9
+          rm -f /tmp/apt.rc
+          ( rc=0; sudo apt-get install -y -qq zsh lsof rsync openssh-server bubblewrap >/tmp/apt.log 2>&1 || rc=$?; echo "$rc" >/tmp/apt.rc ) </dev/null >/dev/null 2>&1 &
       - uses: actions/setup-python@v7
+        if: ${{ steps.reuse.outputs.run == '' }}
         with:
           python-version: "3.14"
       - uses: actions/setup-node@v7
         id: node
+        if: ${{ steps.reuse.outputs.run == '' }}
         with:
           node-version: "24" # a Pi extension's test runs as TypeScript (node 22.6+ strips the types)
       # scripts/ci-linux.sh keeps the installed Pi SDK in ~/.cache/dotfiles-ci/pi-sdk-<version>-node<version> and reuses it, so a run
@@ -328,19 +340,20 @@ jobs:
       # after this change fill it once, and a later change to the folder's contents needs a new suffix.
       - name: Pi SDK version (read from scripts/ci-linux.sh)
         id: pi_sdk
+        if: ${{ steps.reuse.outputs.run == '' }}
         run: echo "version=$(sed -n 's/^pi_sdk_version=//p' scripts/ci-linux.sh)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
+        if: ${{ steps.reuse.outputs.run == '' }}
         with:
           path: ~/.cache/dotfiles-ci
           key: pi-sdk-${{ steps.pi_sdk.outputs.version }}-node${{ steps.node.outputs.node-version }}-cc1
       - name: Install chezmoi (render test uses it)
+        if: ${{ steps.reuse.outputs.run == '' }}
         run: |
           set -euo pipefail
           scripts/ci-install-tool.sh chezmoi
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/chezmoi" --version
-      - name: apt packages for the Linux suites (zsh, lsof, rsync, openssh-server, bubblewrap)
-        run: sudo apt-get install -y -qq zsh lsof rsync openssh-server bubblewrap >/dev/null
       # A commit that cuts text from an existing test needs a `Test-edit:` line in its message (dotfiles#629 commit 236a1ce). Its own unit
       # suite is tests/test-edit-check, in scripts/ci-linux.sh. PRs only: it needs the PR's base, and main has none.
       - name: "Test edits: fail when a commit removes text from an existing test and says nothing (scripts/check-test-edits.py)"
@@ -349,28 +362,39 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/check-test-edits.py "$BASE_SHA" "$HEAD_SHA"
-      # Wall time of scripts/ci-linux.sh: this step, the "Linux checks" step and the stop step below. Only a push to main or a manual run gets here. Read the numbers with
-      # `gh run view <id> --log | grep -E 'Z full-suite wall time: [0-9]+ s$'` (a failed run ends in `(suite failed)` and is not matched).
-      - name: Start the full-suite timer
-        id: suite_start
-        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+      # A kernel wait on the lock apt holds (no polling), then apt's own exit code: a failed install fails the job here, not as a skipped suite later.
+      # The step is not named "Linux checks": ci-main-status names failing suites only from a failed step with that prefix.
+      - name: "Wait for the apt packages"
+        if: ${{ steps.reuse.outputs.run == '' }}
+        run: |
+          flock /tmp/apt.lock true
+          if [ "$(cat /tmp/apt.rc 2>/dev/null)" != 0 ]; then echo "apt failed:" >&2; cat /tmp/apt.log >&2; exit 1; fi
+      # Per-command CPU and start counts (BSD process accounting), for choosing what to cut. Only a manual run with `profile` ticked; it is not on a push to main.
+      - name: "Profile: start process accounting (manual run with profile ticked)"
+        if: ${{ steps.reuse.outputs.run == '' && inputs.profile == true }}
+        run: |
+          set -eu
+          sudo apt-get install -y -qq acct >/dev/null
+          sudo mkdir -p /var/log/account
+          sudo touch /var/log/account/pacct
+          sudo accton /var/log/account/pacct
       - name: "Linux checks: scripts/ci-linux.sh (the node tests, then every Linux Python suite via scripts/ci-par.py)"
+        if: ${{ steps.reuse.outputs.run == '' }}
         # TMPDIR in RAM, as kgate-ci.toml's scratch_tmpfs does in kgate: a full run peaks at about 1.7 GiB of temp files, and on disk
         # their many creates and deletes cost CPU. Off switch: use plain `scripts/ci-linux.sh` here (and drop scratch_tmpfs there).
-        run: mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
-      # Only "Linux checks" runs between the two timers, so job.status here is the suite's result. A missing or non-numeric start writes no `seconds` and the step still exits 0.
-      - name: Stop the full-suite timer
-        id: suite_stop
-        if: ${{ !cancelled() && steps.suite_start.outcome == 'success' }}
         env:
-          STARTED: ${{ steps.suite_start.outputs.started }}
-          JOB_STATUS: ${{ job.status }}
+          CI_IDS_DIR: ${{ runner.temp }}/test-ids # every unittest process and the node and bun runners record the ids they ran here (scripts/ci_ids.py); the next step checks them
+        run: mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
+      # Fails on an omitted or doubled id, a missing junit file and a skip that scripts/ci-expected-skips.txt does not list for linux. Only after the suites passed (`success()`),
+      # so a failing suite is never joined by a second red step, and not named "Linux checks": ci-main-status would read an unexpected skip as a one-suite failure.
+      - name: "Test ids: every Linux test ran once, and every skip is expected (scripts/check-test-ids.py)"
+        if: ${{ success() && steps.reuse.outputs.run == '' }}
+        run: python3 scripts/check-test-ids.py --platform linux "$RUNNER_TEMP/test-ids"
+      - name: "Profile: per-command CPU and start counts (lastcomm)"
+        if: ${{ always() && steps.reuse.outputs.run == '' && inputs.profile == true }}
         run: |
-          case "${STARTED:-}" in
-            ""|*[!0-9]*) ;;
-            *) echo "seconds=$(( $(date +%s) - STARTED ))" >> "$GITHUB_OUTPUT" ;;
-          esac
-          if [ "${JOB_STATUS:-}" = failure ]; then echo "failed=true" >> "$GITHUB_OUTPUT"; fi
+          sudo accton off || true
+          lastcomm -f /var/log/account/pacct | python3 scripts/ci-acct-summary.py | tee -a "$GITHUB_STEP_SUMMARY"
       # A pull request that changes what a Python script does needs a test that notices each changed hunk (dotfiles#641: two fix
       # commits added tests, none for the loop rule they rewrote, and review round 2 found the regression there). It undoes each hunk
       # in a copy of HEAD and runs the tests that name the script. Its own unit suite is tests/untested-hunks-check. After the suites,
@@ -392,8 +416,8 @@ jobs:
           name: check-untested-hunks-log
           path: ${{ runner.temp }}/state/check-untested-hunks/log.jsonl
           if-no-files-found: warn
-      # The record that lets the push to main skip a second run of this tree (job `plan`, scripts/ci-reuse.py): an artifact whose name is the tree this run tested.
-      # It comes last and only after every step passed, on a pull request, so a failed or partial run leaves none. `mise-tests` is checked by `plan` itself.
+      # The record that lets the push to main skip a second run of this tree (the reuse step of each suite job, scripts/ci-reuse.py): an artifact whose name is the tree this run tested.
+      # It comes last and only after every step passed, on a pull request, so a failed or partial run leaves none. `mise-tests` is checked by the reuse step itself.
       - name: "Record the tree this run passed in full"
         id: tested_tree
         if: ${{ success() && github.event_name == 'pull_request' }}
@@ -408,22 +432,12 @@ jobs:
           name: tested-tree-${{ steps.tested_tree.outputs.tree }}
           path: ${{ runner.temp }}/tested-tree
           retention-days: 30
-      # Last step, so its line is the one thing to grep. A red suite is marked, so the median skips it.
-      - name: Log the full-suite wall time
-        if: ${{ !cancelled() && steps.suite_stop.outcome == 'success' }}
-        env:
-          SECONDS_TAKEN: ${{ steps.suite_stop.outputs.seconds }}
-          FAILED: ${{ steps.suite_stop.outputs.failed }}
-        run: |
-          case "${SECONDS_TAKEN:-}" in
-            ""|*[!0-9]*) line="full-suite wall time: not measured" ;;
-            *)
-              line="full-suite wall time: ${SECONDS_TAKEN} s"
-              if [ "${FAILED:-}" = true ]; then line="$line (suite failed)"; fi
-              ;;
-          esac
-          echo "$line"
-          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+      # Last step: the suite ran and every step before it passed. Job `full-suite-time` reads it; a reused or a failed run leaves it unset.
+      - name: "Mark that this job ran its suite to green"
+        id: ran
+        if: ${{ success() && steps.reuse.outputs.run == '' }}
+        run: echo "ran=true" >> "$GITHUB_OUTPUT"
+
 
   # Its own job, so a pin problem never stops `tests` from running and reporting on its own merits.
   # Not in scripts/ci-linux.sh: it reads GitHub through gh, and kgate pods run ci-linux.sh with no gh login.
@@ -470,6 +484,44 @@ jobs:
           path: ${{ runner.temp }}/state/check-release-pins/log.jsonl
           if-no-files-found: warn
 
+  # The full-suite wall time: from the run's start to the last of `tests` and `mise-tests` ending, so the macOS job counts. It always exits 0 (a red job here would break ci-main-status:
+  # `list(failed) == ["tests"]` names failing suites, and a no-runner cancel of `mise-tests` is read as UNTESTED only while every non-passing job was cancelled). A failed, cancelled
+  # or reused suite job prints "not measured". Read the numbers with `gh run view <id> --log | grep 'full-suite wall time:'`.
+  full-suite-time:
+    needs: [tests, mise-tests]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Log the full-suite wall time
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTS_RAN: ${{ needs.tests.outputs.ran }}
+          MISE_RAN: ${{ needs.mise-tests.outputs.ran }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -u
+          if [ "${TESTS_RAN:-}" != true ] || [ "${MISE_RAN:-}" != true ]; then
+            line="full-suite wall time: not measured (tests ran=${TESTS_RAN:-no}, mise-tests ran=${MISE_RAN:-no})"
+          else
+            started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq .run_started_at 2>/dev/null || true)
+            if [ -n "$started" ] && s=$(date -d "$started" +%s 2>/dev/null); then
+              line="full-suite wall time: $(( $(date +%s) - s )) s"
+              last=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" --jq '[.jobs[] | select(.name == "tests" or .name == "mise-tests") | .completed_at // empty | fromdateiso8601] | max // empty' 2>/dev/null || true)
+              [ -n "$last" ] && line="$line
+          last suite job ended: $(( last - s )) s after the run started"
+            else
+              line="full-suite wall time: not measured (run start unreadable)"
+            fi
+          fi
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
   # macOS: the kubectl task test puts /usr/bin first on PATH, and the ubuntu runner image
   # ships /usr/bin/kubectl, which makes the task skip itself.
   mise-tests:
@@ -477,16 +529,44 @@ jobs:
     # jobs queue unassigned and are cancelled. macos-15 still gets runners (probe PR #170). Move back to
     # macos-latest once its jobs are placed again.
     runs-on: macos-15
-    needs: plan
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}
+    if: ${{ github.event_name != 'pull_request' }}
+    permissions:
+      contents: read
+      actions: read # the reuse step's artifact and run lookups (a 403 would turn reuse off silently)
+    outputs:
+      ran: ${{ steps.ran.outputs.ran }}
+    env:
+      # Bytecode is written (see job `tests`), to the runner's temp folder, not the checkout: PYTHONPYCACHEPREFIX is set in a step, because `runner` is not a job-level context.
+      PYTHONDONTWRITEBYTECODE: ""
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      # Is this exact tree already tested in full by a pull_request run? Only a push to main asks; a manual run asks nothing and runs the suite. The answer is the id of that run, or empty.
+      # It is the first step after the checkout (it needs the tree hash) and every later step runs only while the answer is empty, so a doubt, a crash of the check or a 403 runs the suite.
+      # The job's own `actions: read` is needed for the artifact and run lookups. Each suite job answers for itself: reuse needs a green pull_request run of both (REQUIRED_JOBS in scripts/ci-reuse.py).
+      - id: reuse
+        name: "Reuse: a pull_request run that passed the whole suite on this tree (scripts/ci-reuse.py)"
+        if: ${{ github.event_name == 'push' }}
+        # continue-on-error: a crash of the check leaves no `run` output, which runs the suite, instead of turning the run red when the suite is fine.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          XDG_STATE_HOME: ${{ runner.temp }}/state # the check appends its answer to $XDG_STATE_HOME/ci-reuse/log.jsonl; the upload step keeps it
+        run: python3 scripts/ci-reuse.py --repo "$GITHUB_REPOSITORY" --tree "$(git rev-parse 'HEAD^{tree}')" --attempt "$GITHUB_RUN_ATTEMPT" --github-output "$GITHUB_OUTPUT"
+      - name: "Keep the answer (artifact ci-reuse-log-mise-tests)"
+        if: ${{ always() && github.event_name == 'push' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-reuse-log-mise-tests
+          path: ${{ runner.temp }}/state/ci-reuse/log.jsonl
+          if-no-files-found: warn
       - uses: actions/setup-python@v7
+        if: ${{ steps.reuse.outputs.run == '' }}
         with:
           python-version: "3.14"
       - name: Install chezmoi and mise (pinned to the dev-machine versions)
+        if: ${{ steps.reuse.outputs.run == '' }}
         run: |
           set -euo pipefail
           scripts/ci-install-tool.sh chezmoi
@@ -498,18 +578,30 @@ jobs:
       # .chezmoiexternal.toml whenever it reads the source, so a test that runs it on the real source tree, not on tests/support/source_tree.py's copy, fails
       # on every run and not when GitHub answers 429 (dotfiles#827). GITHUB_PATH puts this folder before the chezmoi installed above.
       - name: Make chezmoi refuse every connection
+        if: ${{ steps.reuse.outputs.run == '' }}
         run: |
           set -euo pipefail
           echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
           echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
+      # The pool is CPU-bound if the runner has few cores; this prints how many (hw.ncpu) so the plan reads cores from the log, not from a guess.
+      - name: Bytecode to the runner's temp folder (PYTHONPYCACHEPREFIX), and the folder the test ids are recorded in (CI_IDS_DIR)
+        if: ${{ steps.reuse.outputs.run == '' }}
+        run: |
+          echo "PYTHONPYCACHEPREFIX=$RUNNER_TEMP/ci-pycache" >> "$GITHUB_ENV"
+          echo "CI_IDS_DIR=$RUNNER_TEMP/test-ids" >> "$GITHUB_ENV"
+      - name: macOS cores (printed for the CI-time measures)
+        if: ${{ steps.reuse.outputs.run == '' }}
+        run: echo "macos hw.ncpu=$(sysctl -n hw.ncpu) mem=$(sysctl -n hw.memsize)"
       # The pool below names its commands by file and class; a test added later that no command names would not run on macOS. This loads every test id
       # of the pooled suites (runs none) and fails on one that no command selects, or that two do.
       - name: Every test of the pooled suites is in the pool once
+        if: ${{ steps.reuse.outputs.run == '' }}
         run: python3 scripts/mise-tests-cover.py
       # One step, not thirteen: the suites keep their state in scratch dirs, so they run at once, slowest first (scripts/mise-tests-par.py). The one thing they
       # share is the frontmost app, so test_no_focus_steal.py runs in the next step, alone.
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
       - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
+        if: ${{ steps.reuse.outputs.run == '' }}
         env:
           MISE_TESTS_JOBS: 10
           # chezmoi (Go) is started a few thousand times here. One Go thread and a lazier GC halve its CPU per start (205 -> 90 ms with the
@@ -521,57 +613,57 @@ jobs:
           GOLDEN_EFFECTS_DIR: ${{ runner.temp }}/golden-effects
         run: |
           scripts/mise-tests-par.py <<'EOF'
-          python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -v
-          python3 -m unittest discover -s tests/agent-browser -p test_login_fill.py -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DataTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k EnableTests -v
-          python3 -m unittest discover -s tests/instances -v
-          python3 -m unittest discover -s tests/agent-events -v
-          python3 -m unittest discover -s tests/work-mac-instances -k PreflightTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DryRunTests -k UsageTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k ApplyAndCompareTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k SeedTests -v
-          python3 -m unittest discover -s tests/agent-browser -p test_browse_setup_helper.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_launcher.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -v
-          python3 -m unittest discover -s tests/agent-browser -p test_focus_handback.py -v
-          python3 -m unittest discover -s tests/hub -v
-          python3 -m unittest discover -s tests/profiles -v
-          python3 -m unittest discover -s tests/agent-scratch -v
-          python3 -m unittest discover -s tests/mise -v
-          python3 -m unittest discover -s tests/agent-browser -p test_download.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_homelab_chat_standing.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k SettingsScriptTest -k LinuxSettingsTest -v
-          python3 -m unittest discover -s tests/agent-browser -p test_render.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_skill.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_focus.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_login_unit.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_token_cuts.py -v
-          python3 -m unittest discover -s tests/launchd-reload -v
-          python3 -m unittest discover -s tests/agent-browser -p test_front_sampler.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_claude_registration.py -v
-          python3 -m unittest discover -s tests/agent-docker -v
-          python3 -m unittest discover -s tests/agent-browser -p test_setup.py -v
-          python3 -m unittest discover -s tests/pnpm-store -v
-          python3 -m unittest discover -s tests/agent-browser -p test_wrapper.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_launch_forms.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_bundled_skills_binary.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_seat_env_binary.py -v
-          python3 -m unittest discover -s tests/spotlight-workshop -v
-          python3 -m unittest discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k SafetyTests -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_login_fill.py -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k DataTests -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k EnableTests -v
+          python3 scripts/unittest-ids.py discover -s tests/instances -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-events -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k PreflightTests -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k DryRunTests -k UsageTests -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k ApplyAndCompareTests -v
+          python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k SeedTests -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_browse_setup_helper.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_launcher.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_focus_handback.py -v
+          python3 scripts/unittest-ids.py discover -s tests/hub -v
+          python3 scripts/unittest-ids.py discover -s tests/profiles -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-scratch -v
+          python3 scripts/unittest-ids.py discover -s tests/mise -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_download.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_homelab_chat_standing.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k SettingsScriptTest -k LinuxSettingsTest -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_render.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_skill.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_focus.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_login_unit.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_token_cuts.py -v
+          python3 scripts/unittest-ids.py discover -s tests/launchd-reload -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_front_sampler.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_claude_registration.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-docker -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_setup.py -v
+          python3 scripts/unittest-ids.py discover -s tests/pnpm-store -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_wrapper.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_launch_forms.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_bundled_skills_binary.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_seat_env_binary.py -v
+          python3 scripts/unittest-ids.py discover -s tests/spotlight-workshop -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
           EOF
       # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
       # download the golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,
       # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
       - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.reuse.outputs.run == '' }}
         run: python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" tests/golden-effects
       - name: Keep the golden-effects capture when the check fails
-        if: ${{ failure() }}
+        if: ${{ failure() && steps.reuse.outputs.run == '' }}
         uses: actions/upload-artifact@v7
         with:
           name: golden-effects-capture
@@ -579,5 +671,16 @@ jobs:
       # test_no_focus_steal.py reads the machine's one frontmost app; an app or a permission prompt (UserNotificationCenter) that takes the front
       # while other suites run fails it. Alone it passed 9 runs of 9; inside the pool it failed in 1 to 3 runs of 3.
       - name: macOS focus test, alone (agent-browser no-focus-steal)
-        if: ${{ !cancelled() }}
-        run: python3 -m unittest discover -s tests/agent-browser -p test_no_focus_steal.py -v
+        if: ${{ !cancelled() && steps.reuse.outputs.run == '' }}
+        run: python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_no_focus_steal.py -v
+      # Every macOS test process (the pool's lines and the focus test above) recorded its ids in one folder; this fails on an omitted or doubled id and on a skip that
+      # scripts/ci-expected-skips.txt does not list for macos. Only after every suite passed (`success()`), so a failing suite is never joined by a second red step. Not named
+      # "Linux checks": ci-main-status names failing suites from steps with that prefix only, and it must not read an unexpected skip as a one-suite failure.
+      - name: "Test ids: every macOS test ran once, and every skip is expected (scripts/check-test-ids.py)"
+        if: ${{ success() && steps.reuse.outputs.run == '' }}
+        run: python3 scripts/check-test-ids.py --platform macos "$CI_IDS_DIR"
+      # Last step: the suite ran and every step before it passed. Job `full-suite-time` reads it; a reused or a failed run leaves it unset.
+      - name: "Mark that this job ran its suite to green"
+        id: ran
+        if: ${{ success() && steps.reuse.outputs.run == '' }}
+        run: echo "ran=true" >> "$GITHUB_OUTPUT"

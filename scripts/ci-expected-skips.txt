@@ -1,0 +1,176 @@
+# Every test that is expected to skip, per platform (scripts/check-test-ids.py reads this).
+# One a line: PLATFORM ID REASON. PLATFORM is linux or macos. ID is `suite::test id` (suite = the folder of `unittest discover -s`),
+# or `node::<junit file stem>::<test name>` for a node or bun test. The reason is for people.
+# A skip that is not listed fails the job, and so does a listed one that did not skip. The failing job prints the missing lines ready to paste.
+linux dot_local/share/agent-harness/canonical/skills/minimizing-prompt-compat-edits/tests::test_process.PiOracleTests.test_real_cli_accept_reject_and_wrong_answer Set PROMPT_COMPAT_TEST_EXTENSION for real CLI fixture proof
+linux dot_local/share/passage-review::test_passage_review.PassageReviewCliTests.test_comment_from_md_render_view_maps_to_snapshot_lines nvim or the installed md-render.nvim plugin is missing
+linux dot_local/share/passage-review::test_passage_review.PassageReviewCliTests.test_comment_key_and_header_follow_buffer_swaps nvim or the installed md-render.nvim plugin is missing
+linux dot_local/share/passage-review::test_passage_review.PassageReviewCliTests.test_passage_review_command_can_delete_a_pending_review_then_asks_again nvim is not installed
+linux dot_local/share/passage-review::test_passage_review.PassageReviewCliTests.test_passage_review_command_offers_to_reopen_a_review_with_pending_notes nvim is not installed
+linux dot_local/share/passage-review::test_passage_review.PassageReviewCliTests.test_passage_review_command_starts_new_review_without_asking_when_nothing_is_pending nvim is not installed
+linux dot_local/share/passage-review::test_passage_review.PassageReviewCliTests.test_passage_review_delete_picks_current_review_and_confirms nvim is not installed
+linux dot_local/share/passage-review::test_passage_review.PassageReviewCliTests.test_real_nvim_visual_selection_saves_and_renders_notes nvim is not installed
+linux node::node-shared::guard.test.mjs::test::validated_full_prompt_differs_by_exactly_the_two_documented_characters skipped
+linux tests/agent-browser::test_claude_registration.ClaudeEnvTest.test_real_claude_registration_keeps_the_env_of_an_entry needs the claude CLI
+linux tests/agent-browser::test_claude_registration.ClaudeEnvTest.test_real_claude_registration_of_browse_on_each_profile needs the claude CLI
+linux tests/agent-browser::test_claude_registration.ClaudeReplaceTest.test_changed_entry_is_replaced_and_unchanged_entry_is_left_alone needs the claude CLI
+linux tests/agent-browser::test_launch_forms.LaunchForms.test_report_front_changes_per_launch_form macOS only: the frontmost-app steal is a macOS behavior
+linux tests/agent-browser::test_launcher.LauncherTest.test_launch_form_a_launches_hidden open is the macOS launch path
+linux tests/agent-browser::test_launcher.LauncherTest.test_launch_form_b_is_default_and_creates_first_window_over_cdp open is the macOS launch path
+linux tests/agent-browser::test_launcher.LauncherTest.test_launch_form_c_combines_hidden_and_no_startup_window open is the macOS launch path
+linux tests/agent-browser::test_launcher.LauncherTest.test_launch_form_plain_keeps_plain_open_flags open is the macOS launch path
+linux tests/agent-browser::test_launcher.LauncherTest.test_macos_app_bundle_launches_through_open_g_not_a_direct_exec open -g is the macOS launch path
+linux tests/agent-browser::test_no_focus_steal.NoFocusSteal.test_a_steal_at_launch_is_met_with_a_hand_back_attempt macOS only: the frontmost-app steal is a macOS behavior
+linux tests/agent-browser::test_no_focus_steal.NoFocusSteal.test_launch_creates_the_first_window_and_background_tabs_reach_the_agent_chrome macOS only: the frontmost-app steal is a macOS behavior
+linux tests/agent-browser::test_no_focus_steal.NoFocusSteal.test_the_frontmost_app_never_changes_across_launch_and_background_tabs macOS only: the frontmost-app steal is a macOS behavior
+linux tests/agent-docker::test_agent_docker.ApplyTest.test_personal_gets_the_config_and_links_that_resolve needs macOS, chezmoi and zsh
+linux tests/agent-docker::test_agent_docker.ApplyTest.test_work_gets_no_agent_docker_directory needs macOS, chezmoi and zsh
+linux tests/agent-events::test_config.GateTest.test_a_bad_value_stops_chezmoi_before_it_reads_anything_else the agent is managed on macOS only
+linux tests/agent-events::test_config.GateTest.test_apply_writes_the_plist_into_a_scratch_home the agent is managed on macOS only
+linux tests/agent-events::test_config.GateTest.test_disabled_keeps_only_the_unload_script_while_the_plist_is_installed the agent is managed on macOS only
+linux tests/agent-events::test_config.GateTest.test_personal_default_manages_the_agent the agent is managed on macOS only
+linux tests/agent-events::test_config.GateTest.test_termux_manages_neither the agent is managed on macOS only
+linux tests/agent-events::test_config.GateTest.test_work_default_manages_neither_so_work_is_unchanged the agent is managed on macOS only
+linux tests/agent-events::test_config.GateTest.test_work_enabled_manages_the_agent the agent is managed on macOS only
+linux tests/agent-kill-guard::test_codex_hook.Trust.test_a_hooks_json_without_our_hook_is_a_loud_failure_not_a_silent_one needs a codex binary, chezmoi, jq and Python 3.11+
+linux tests/agent-kill-guard::test_codex_hook.Trust.test_a_missing_codex_binary_is_a_python_failure_that_the_wrapper_reports needs a codex binary, chezmoi, jq and Python 3.11+
+linux tests/agent-kill-guard::test_codex_hook.Trust.test_a_missing_stop_hook_is_a_loud_failure_for_the_stop_script_only needs a codex binary, chezmoi, jq and Python 3.11+
+linux tests/agent-kill-guard::test_codex_hook.Trust.test_real_codex_lists_and_trusts_the_stop_hook_alongside_the_guard_and_keeps_both_trusted_across_applies needs a codex binary, chezmoi, jq and Python 3.11+
+linux tests/agent-kill-guard::test_codex_hook.Trust.test_the_hub_block_last_in_config_toml_does_not_take_the_trust_with_it needs a codex binary, chezmoi, jq and Python 3.11+
+linux tests/agent-kill-guard::test_codex_hook.Trust.test_the_owners_own_hooks_and_tables_survive_and_only_ours_is_trusted needs a codex binary, chezmoi, jq and Python 3.11+
+linux tests/agent-kill-guard::test_codex_hook.Trust.test_the_shared_trust_script_knows_nothing_of_agent_check_so_the_work_profile_gets_it_unchanged needs a codex binary, chezmoi, jq and Python 3.11+
+linux tests/agent-kill-guard::test_codex_hook.Trust.test_untrusted_then_trusted_then_still_trusted_after_every_next_apply needs a codex binary, chezmoi, jq and Python 3.11+
+linux tests/agent-kill-guard::test_codex_rules.RulesTest.test_everything_else_is_not_matched needs a codex binary (PATH or ~/.t3/tools/codex)
+linux tests/agent-kill-guard::test_codex_rules.RulesTest.test_forbidden_forms needs a codex binary (PATH or ~/.t3/tools/codex)
+linux tests/agent-kill-guard::test_codex_rules.RulesTest.test_the_reason_names_the_alternatives needs a codex binary (PATH or ~/.t3/tools/codex)
+linux tests/agent-kill-guard::test_flag_normaliser.Tables.test_the_pr_body_check_row_is_its_parse_args_options no coordinator checkout here
+linux tests/agent-kit-switch::test_path.KitPath.test_mise_is_told_not_to_install_the_rust_lean_change_with_every_mise_file_applied needs zsh, mise and chezmoi
+linux tests/agent-kit-switch::test_path.KitPath.test_the_wrappers_resolve_first_in_every_shell_agents_use needs zsh, mise and chezmoi
+linux tests/agent-kit-switch::test_path.KitPath.test_where_the_wrapper_folder_is_absent_change_is_not_found_and_workflows_is_not_the_kits needs zsh, mise and chezmoi
+linux tests/agent-scratch::test_agent_scratch.CreateScriptTest.test_creates_the_directory_when_mounted_and_moves_nothing the script exits early off macOS
+linux tests/agent-scratch::test_agent_scratch.CreateScriptTest.test_fails_loudly_and_creates_nothing_when_unmounted the script exits early off macOS
+linux tests/agent-scratch::test_agent_scratch.EnvFileTest.test_nothing_can_recreate_the_workshop_path_on_the_internal_disk /Volumes is a macOS mount root
+linux tests/agents-register::test_agents_register.TestLiveRealTrees.test_real_trees set AGENTS_REGISTER_LIVE=1 to check the real homelab and coordinator repos
+linux tests/antigravity::test_gate.Pin.test_the_key_is_the_registrys_alias_for_the_aqua_backend mise needed
+linux tests/antigravity::test_t3_path.T3PathCapture.test_the_shim_resolves_first_in_the_agent_host_pod_too needs zsh, mise and chezmoi
+linux tests/antigravity::test_t3_path.T3PathCapture.test_the_shim_resolves_first_on_the_personal_profile needs zsh, mise and chezmoi
+linux tests/antigravity::test_t3_path.T3PathCapture.test_the_zshrc_before_this_fix_lets_mises_agy_win needs zsh, mise and chezmoi
+linux tests/antigravity::test_t3_path.T3PathCapture.test_without_the_shim_folder_nothing_is_put_on_the_path needs zsh, mise and chezmoi
+linux tests/auditing-obligations::test_check_verdict.SeverityGateTest.test_the_recorded_ci_speed_and_pr_triage_reports the recorded vouch reports are not on this machine
+linux tests/container-mode::test_container_mode.LeanMiseSet.test_mise_reads_exactly_the_lean_tools_from_the_one_file_on_an_empty_home mise is not installed
+linux tests/instances::test_instances.ApplyTests.test_a_leftover_retro_block_is_ignored_on_both_profiles needs chezmoi on macOS (launchd units and the reconcile script are darwin-only)
+linux tests/instances::test_instances.ApplyTests.test_first_apply_with_no_flag_installs_inert_units_and_makes_no_launchctl_call needs chezmoi on macOS (launchd units and the reconcile script are darwin-only)
+linux tests/instances::test_instances.ApplyTests.test_opt_in_in_chezmoi_yaml_starts_the_instance_and_a_second_apply_only_reads needs chezmoi on macOS (launchd units and the reconcile script are darwin-only)
+linux tests/instances::test_instances.ApplyTests.test_removing_the_flag_stops_it_once needs chezmoi on macOS (launchd units and the reconcile script are darwin-only)
+linux tests/instances::test_instances.ApplyTests.test_the_inert_units_are_the_golden_units needs chezmoi on macOS (launchd units and the reconcile script are darwin-only)
+linux tests/instances::test_instances.ApplyTests.test_work_profile_first_apply_with_no_flag_installs_only_the_inert_work_unit_and_makes_no_call needs chezmoi on macOS (launchd units and the reconcile script are darwin-only)
+linux tests/instances::test_instances.ApplyTests.test_work_profile_flag_adopts_the_running_service_then_only_reads needs chezmoi on macOS (launchd units and the reconcile script are darwin-only)
+linux tests/instances::test_instances.IgnoreTests.test_personal_macos_manages_the_inert_unit_and_the_script the units are managed on personal macOS only
+linux tests/instances::test_instances.RenderTests.test_work_coordinator_render_matches_a_coordinator_checkout_when_one_is_named set COORDINATOR_CHECKOUT to a coordinator checkout to compare with its current template
+linux tests/leak-guard::test_gh_flags_script.FlagsScript.test_against_the_installed_gh_the_script_reproduces_the_wrapper_exactly_when_it_is_the_release_the_tables_came_from needs the gh release 2.103.3 that the tables came from
+linux tests/leak-guard::test_gh_path.GhPath.test_the_mise_file_is_what_keeps_it_first_where_mise_is_active needs zsh, mise and a mise-managed gh
+linux tests/leak-guard::test_gh_path.GhPath.test_the_personal_profile_with_no_data_gets_the_same_order needs zsh, mise and a mise-managed gh
+linux tests/leak-guard::test_gh_path.GhPath.test_the_wrapper_is_the_gh_that_resolves_first_in_every_shell_agents_use needs zsh, mise and a mise-managed gh
+linux tests/leak-guard::test_gh_path.GhPath.test_the_wrapper_stays_first_after_a_cd_into_a_directory_whose_mise_toml_changes_path needs zsh, mise and a mise-managed gh
+linux tests/leak-guard::test_gh_path.GhPath.test_without_the_install_the_same_shells_print_the_gh_they_always_did needs zsh, mise and a mise-managed gh
+linux tests/mac-backup::test_no_internal_values.NoInternalValuesTest.test_the_local_terms_file_matches_nothing no local terms file
+linux tests/op-token::test_op_read_cached.OpReadCached.test_without_proc_uptime_the_clock_falls_back_to_seconds needs a sh with $SECONDS (bash): the macOS /bin/sh, run here as bash invoked as sh
+linux tests/pnpm-store::test_pnpm_store.RealPnpmTest.test_pnpm_reads_the_library_file_when_xdg_is_unset pnpm is not installed
+linux tests/pnpm-store::test_pnpm_store.RealPnpmTest.test_pnpm_reads_the_xdg_file_when_xdg_is_set pnpm is not installed
+linux tests/pnpm-store::test_pnpm_store.SourceFilesTest.test_only_personal_macos_gets_them the files are gated to macOS
+linux tests/pr-record::test_bump_descriptions.Checker.test_the_new_descriptions_for_the_same_releases_pass needs node and PR_BODY_CHECK_TS (the coordinator's pr-body-check.ts)
+linux tests/pr-record::test_bump_descriptions.Checker.test_the_old_real_descriptions_are_refused needs node and PR_BODY_CHECK_TS (the coordinator's pr-body-check.ts)
+linux tests/pr-record::test_bump_descriptions.Checker.test_the_t3_pin_descriptions_pass needs node and PR_BODY_CHECK_TS (the coordinator's pr-body-check.ts)
+linux tests/qmd::test_schedule.ApplyTest.test_change_the_setting_and_apply_rewrites_or_removes_the_plist the agent is managed on macOS only
+linux tests/review-intent::test_review_intent.ReviewIntent.test_record_heads_match_pr_body_check needs the coordinator checkout
+linux tests/review-intent::test_review_intent.ReviewIntentPersonal.test_the_kits_brief_check_accepts_the_block_and_refuses_a_brief_that_cites_an_ask the agent-kit is not installed here
+linux tests/seat-context::test_seat_context.BinaryTest.test_a_hook_that_runs_is_counted_and_a_dropped_one_is_not no claude binary found (set CLAUDE_BINARY to check one)
+linux tests/seat-context::test_seat_context.BinaryTest.test_agents_md_loads_until_the_seat_file_excludes_it_and_the_user_file_follows_its_exclude no claude binary found (set CLAUDE_BINARY to check one)
+linux tests/seat-context::test_seat_context.BinaryTest.test_an_agents_md_imported_by_claude_md_is_excluded_too no claude binary found (set CLAUDE_BINARY to check one)
+linux tests/seat-context::test_seat_context.BinaryTest.test_denied_tools_are_gone_from_the_tool_list_and_an_added_dir_loads_its_claude_md no claude binary found (set CLAUDE_BINARY to check one)
+linux tests/seat-context::test_seat_context.BinaryTest.test_the_skills_and_agent_types_in_the_home_are_listed_and_a_skill_override_takes_one_off no claude binary found (set CLAUDE_BINARY to check one)
+linux tests/shx::test_agent_access.AgentAccessTest.test_rendered_entry_reaches_the_live_server the homelab host is not reachable from GitHub's runners
+linux tests/shx::test_thread_header.Generated.test_pi_resolves_the_header_from_the_session_environment no Pi install or node: the Pi header form is checked only as generated text
+linux tests/shx::test_thread_header.LiveClaude.test_a_real_claude_session_sends_the_thread_it_runs_in SKIPPED: no claude binary on this machine, so the live Claude Code header check did not run
+linux tests/spotlight-workshop::test_script.SpotlightOffTest.test_already_off_changes_nothing the script exits early off macOS
+linux tests/spotlight-workshop::test_script.SpotlightOffTest.test_indexing_on_is_turned_off_for_that_volume_only the script exits early off macOS
+linux tests/spotlight-workshop::test_script.SpotlightOffTest.test_still_on_after_the_change_fails the script exits early off macOS
+linux tests/spotlight-workshop::test_script.SpotlightOffTest.test_volume_absent_makes_no_calls the script exits early off macOS
+linux tests/t3-hook::test_t3_hook.T3HookSettingsTest.test_print_settings_h2c1_real_hook_installs_the_entries_that_checkout_prints T3_HOOK_REPO names a coordinator checkout to run the real hook from
+linux tests/t3-hub::test_bundled_skills_binary.BundledSkillsBinaryTest.test_every_bundled_skill_is_off_or_workflow_authoring no claude binary found (set CLAUDE_BINARY to check one)
+linux tests/t3-hub::test_fizzy_grove_binary.FizzyGroveBinaryTest.test_the_installed_claude_still_reads_the_variable no claude binary found (set CLAUDE_BINARY to check one)
+linux tests/t3-hub::test_force_5m_cache_binary.Force5mBinaryTest.test_the_installed_claude_still_reads_the_variable no claude binary found (set CLAUDE_BINARY to check one)
+linux tests/t3-hub::test_seat_env_binary.SeatEnvBinaryTest.test_a_hook_sees_the_seat_name_under_every_rendered_seat_file no claude binary found (set CLAUDE_BINARY to check one)
+linux tests/t3-hub::test_t3_hub.ApplyPathTest.test_apply_into_a_fresh_home the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.ApplyPathTest.test_full_apply_keeps_userdata_private the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.ApplyPathTest.test_missing_settings_file_is_not_created the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.ApplyPathTest.test_reapply_restores_instances_edited_in_t3 the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.ApplyPathTest.test_switch_off_retires_everything_and_nothing_else the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.CodexBlockTest.test_block_is_replaced_not_duplicated the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.CodexBlockTest.test_personal_adds_block_once_and_keeps_the_rest the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.SettingsScriptTest.test_auto_compact_window_does_not_create_an_absent_instance the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.SettingsScriptTest.test_auto_compact_window_does_not_depend_on_the_hub_switch the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.SettingsScriptTest.test_builders_and_the_coordinator_get_different_windows the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.SettingsScriptTest.test_empty_auto_compact_window_removes_only_our_key the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.SettingsScriptTest.test_idle_compaction_is_added_when_absent_and_an_empty_value_leaves_it_alone the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.SettingsScriptTest.test_instance_shapes the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.SettingsScriptTest.test_missing_or_invalid_input_is_unchanged the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.SettingsScriptTest.test_no_trailing_newline_stays_none_and_one_stays_one the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.SettingsScriptTest.test_removing_the_definition_removes_only_these_two the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.SettingsScriptTest.test_stale_hub_entries_are_replaced_in_place the T3 hub is gated to personal macOS
+linux tests/t3-hub::test_t3_hub.SettingsScriptTest.test_without_active_json_binary_path_is_left_out the T3 hub is gated to personal macOS
+linux tests/t3-workflows::test_vouch_workflow.VouchConverges.test_live_a_non_converging_stop_sends_a_real_notice_to_the_coordinator_thread opt-in: sends ONE real notice to the real Coordinator thread (VOUCH_LIVE_NOTICE=1)
+linux tests/t3-workflows::test_vouch_workflow.VouchConverges.test_the_recorded_ci_speed_and_pr_triage_reports_through_the_workflow the recorded vouch reports are not on this machine
+linux tests/t3-workflows::test_vouch_workflow.VouchRecordedRepair.test_a_the_recorded_pr_triage_precision_and_facts_reports_apply_three_send_facts_two_and_skip_the_conflict_loser the recorded vouch round is not on this machine
+linux tests/t3-workflows::test_vouch_workflow.VouchRecordedRepair.test_a_the_recorded_pr_triage_precision_report_is_applied_by_code_on_line_59_and_no_repairer_starts the recorded vouch round is not on this machine
+linux tests/t3-workflows::test_vouch_workflow.VouchRecordedRepair.test_b_the_recorded_pr_triage_recall_report_reaches_the_repairer_with_its_words_and_code_applies_nothing the recorded vouch round is not on this machine
+linux tests/t3-workflows::test_vouch_workflow.VouchRecordedRepair.test_c_the_recorded_requirements_round_puts_back_an_edit_on_an_uncited_line the recorded vouch round is not on this machine
+linux tests/t3-workflows::test_vouch_workflow.VouchRecordedRepair.test_the_recorded_requirements_round_applies_nine_by_code_sends_seven_and_lists_five_recall_items_with_no_anchor the recorded vouch round is not on this machine
+linux tests/triaging-automated-review::test_skill.SkillTest.test_shares_no_sentence_with_the_named_source set SKILL_NO_COPY_FROM to a file to check the skill shares no sentence with it
+linux tests/vouch::test_vouch.KitInterop.test_each_record_type_has_the_kits_keys_in_the_kits_order the agent kit's vouch is not installed
+linux tests/vouch::test_vouch.KitInterop.test_records_the_command_wrote_pass_the_kits_verify the agent kit's vouch is not installed
+linux tests/vouch::test_vouch.KitInterop.test_records_the_kit_wrote_pass_this_verify_and_the_two_agree_on_every_state the agent kit's vouch is not installed
+linux tests/vouch::test_vouch.KitInterop.test_the_kits_store_conformance_suite_passes_against_this_store the agent kit's vouch is not installed
+# macOS (macos-15 hosted): read from the mise-tests logs of runs 48076137204, 48080355413 and 48080362856 (the same 42 skips in each). Several are Linux-only tests: they skip here and run on Linux.
+macos tests/agent-browser::test_claude_registration.ClaudeEnvTest.test_real_claude_registration_keeps_the_env_of_an_entry needs the claude CLI
+macos tests/agent-browser::test_claude_registration.ClaudeEnvTest.test_real_claude_registration_of_browse_on_each_profile needs the claude CLI
+macos tests/agent-browser::test_claude_registration.ClaudeReplaceTest.test_changed_entry_is_replaced_and_unchanged_entry_is_left_alone needs the claude CLI
+macos tests/agent-browser::test_launch_forms.LaunchForms.test_report_front_changes_per_launch_form opt-in probe: set AGENT_CHROME_PROBE=1 (starts real Chrome; run only while nobody is using the Mac)
+macos tests/agent-browser::test_launcher.LauncherTest.test_linux_without_wayland_display_uses_the_live_hyprland_instances_display session.sh decides liveness from /proc
+macos tests/agent-browser::test_login_unit.LoginUnitTest.test_unit_passes_systemd_analyze_when_available no systemd-analyze
+macos tests/agent-browser::test_login_unit.RestartJourneyTest.test_start_restart_many_times_restart_from_a_hand_started_chrome_and_stop needs a Linux user systemd manager and ss
+macos tests/agent-events::test_systemd.LoaderTest.test_a_timer_that_is_not_active_fails_the_apply_so_it_is_retried the loader runs only on Linux (uname -s gate)
+macos tests/agent-events::test_systemd.LoaderTest.test_a_timer_that_will_not_stop_fails_the_apply_and_keeps_the_units the loader runs only on Linux (uname -s gate)
+macos tests/agent-events::test_systemd.LoaderTest.test_disabled_stops_the_timer_and_removes_the_units the loader runs only on Linux (uname -s gate)
+macos tests/agent-events::test_systemd.LoaderTest.test_enabled_reloads_enables_and_starts_the_timer the loader runs only on Linux (uname -s gate)
+macos tests/agent-events::test_systemd.LoaderTest.test_missing_units_fail_the_apply_so_it_is_retried the loader runs only on Linux (uname -s gate)
+macos tests/agent-events::test_systemd.LoaderTest.test_no_user_manager_is_a_clean_notice the loader runs only on Linux (uname -s gate)
+macos tests/agent-events::test_systemd.LoaderTest.test_wsl_is_left_alone the loader runs only on Linux (uname -s gate)
+macos tests/agent-events::test_systemd.UnitTest.test_systemd_accepts_the_units systemd-analyze is not installed
+macos tests/instances::test_instances.RenderTests.test_work_coordinator_render_matches_a_coordinator_checkout_when_one_is_named set COORDINATOR_CHECKOUT to a coordinator checkout to compare with its current template
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_a_pi_already_in_local_bin_is_left_alone Linux and mise are required
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_a_second_run_leaves_the_managed_install_alone Linux and mise are required
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_an_existing_install_gets_the_link_too Linux and mise are required
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_macos_makes_no_link Linux and mise are required
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_omarchy_copy_is_removed_then_the_managed_install_succeeds Linux and mise are required
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_pi_resolves_on_the_login_path_after_a_fresh_install Linux and mise are required
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_the_linux_setting_hides_the_installed_system_pi_from_tasks Linux and mise are required
+macos tests/mise::test_install_pi_mise_copy.InstallPiMiseCopyTests.test_without_a_mise_copy_nothing_is_uninstalled Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_RED_control_cargo_tools_without_the_env_file_fail_when_cargo_is_only_in_cargo_bin Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_RED_control_counting_mise_metadata_as_real_files_skips_the_cleanup Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_RED_control_the_old_task_hits_the_shim Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_a_mise_rust_install_with_real_files_is_left_alone_with_a_warning Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_a_mise_rustup_shim_does_not_hide_the_missing_cargo_rustup Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_a_symlink_only_mise_rust_install_with_its_metadata_file_is_removed_and_reshimmed Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_an_installed_rustup_is_not_reinstalled Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_cargo_tools_find_cargo_from_a_shell_that_never_read_zshenv Linux and mise are required
+macos tests/mise::test_install_rust.RustTasks.test_without_MISE_DATA_DIR_the_data_dir_follows_XDG_DATA_HOME Linux and mise are required
+macos tests/pnpm-store::test_pnpm_store.RealPnpmTest.test_pnpm_reads_the_library_file_when_xdg_is_unset pnpm is not installed
+macos tests/pnpm-store::test_pnpm_store.RealPnpmTest.test_pnpm_reads_the_xdg_file_when_xdg_is_set pnpm is not installed
+macos tests/profiles::test_personal_decoupled.HookInstallers.test_the_agent_host_pod_keeps_them container mode is Linux only
+macos tests/t3-hub::test_bundled_skills_binary.BundledSkillsBinaryTest.test_every_bundled_skill_is_off_or_workflow_authoring no claude binary found (set CLAUDE_BINARY to check one)
+macos tests/t3-hub::test_fizzy_grove_binary.FizzyGroveBinaryTest.test_the_installed_claude_still_reads_the_variable no claude binary found (set CLAUDE_BINARY to check one)
+macos tests/t3-hub::test_force_5m_cache_binary.Force5mBinaryTest.test_the_installed_claude_still_reads_the_variable no claude binary found (set CLAUDE_BINARY to check one)
+macos tests/t3-hub::test_seat_env_binary.SeatEnvBinaryTest.test_a_hook_sees_the_seat_name_under_every_rendered_seat_file no claude binary found (set CLAUDE_BINARY to check one)
+macos tests/t3-hub::test_t3_hub.WorkModeTest.test_the_personal_renders_match_the_merge_base origin/main is not available
+macos tests/t3-hub::test_t3_hub.WorkModeTest.test_the_personal_stderr_matches_the_merge_base_on_a_malformed_section origin/main is not available

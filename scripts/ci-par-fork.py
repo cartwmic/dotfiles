@@ -12,8 +12,8 @@ the interpreter, unittest and test-module imports once per id. A test module may
 imports and before the first fork, so every child inherits what it made (a compiled helper, an install to copy) instead of making its own.
 If it raises, the children start without it and make what they need themselves, as they would have.
 
-Prints one JSON object on stdout: {"listed": every id found, "results": [{"name", "rc", "out", "secs"}, ...]}
-in the order of the groups, where name is the id (PARTS 0) or "NAME [part K of N]", and out is what the child wrote to stdout and stderr. A listing that fails
+Prints one JSON object on stdout: {"listed": every id found, "results": [{"name", "rc", "out", "secs", "cpu"}, ...]}
+in the order of the groups, where name is the id (PARTS 0) or "NAME [part K of N]", and out is what the child wrote to stdout and stderr, and cpu is its user+system CPU seconds (with its own children's). A listing that fails
 or finds nothing prints {"error": TEXT} and exits 1.
 """
 import json
@@ -23,8 +23,13 @@ import tempfile
 import time
 import unittest
 
+_here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _here)
+import ci_ids  # noqa: E402  (records test ids when CI_IDS_DIR is set)
+sys.path.remove(_here)   # the one just inserted: sys.path is left as it was
 
-def run_child(tid, out_path):
+
+def run_child(tid, out_path, ids_dir=None, unit=""):
     """In the child: send stdout and stderr to out_path, run the one id, and exit 0 on success and 1 otherwise."""
     fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.dup2(fd, 1)
@@ -35,7 +40,13 @@ def run_child(tid, out_path):
         sys.stdout = os.fdopen(1, "w", closefd=False)
         sys.stderr = os.fdopen(2, "w", closefd=False)
         suite = unittest.TestLoader().loadTestsFromNames(tid.split(","))
-        result = unittest.TextTestRunner(stream=sys.stderr, verbosity=1).run(suite)
+        if ids_dir:   # scripts/ci_ids.py: the ids this process was given and what each did
+            discovered = list(ci_ids.walk_ids(suite))   # before the run: a suite empties itself as it runs
+            resultclass, records = ci_ids.make_recorder()
+            result = unittest.TextTestRunner(stream=sys.stderr, verbosity=1, resultclass=resultclass).run(suite)
+            ci_ids.write(ids_dir, unit, ["ci-par-fork", tid], discovered, records)
+        else:
+            result = unittest.TextTestRunner(stream=sys.stderr, verbosity=1).run(suite)
         rc = 0 if result.wasSuccessful() else 1
     except BaseException as e:   # an id that cannot load is a failure, as `python3 -m unittest ID` makes it
         sys.stderr.write(f"{type(e).__name__}: {e}\n")
@@ -64,6 +75,7 @@ def fail(text):
 
 def main():
     d, pattern, parts, jobs, name = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+    ids_dir = ci_ids.take_dir()   # before any test module is imported: the children (and the tests they run) never see the variable
     os.chdir(d)
     sys.path.insert(0, os.getcwd())
     # find the ids, which imports every test module once: the children inherit them
@@ -98,16 +110,17 @@ def main():
             i, (_, group) = pending.pop(0)
             pid = os.fork()
             if pid == 0:
-                run_child(group, os.path.join(outdir, str(i)))
+                run_child(group, os.path.join(outdir, str(i)), ids_dir, d)
             running[pid] = (i, time.monotonic())
-        pid, status = os.waitpid(-1, 0)
+        pid, status, ru = os.wait4(-1, 0)
         if pid in running:
             i, started = running.pop(pid)
             rc = os.waitstatus_to_exitcode(status)
             with open(os.path.join(outdir, str(i)), encoding="utf-8", errors="replace") as f:
                 out = f.read()
             os.unlink(os.path.join(outdir, str(i)))
-            done[i] = {"name": groups[i][0], "rc": rc if rc >= 0 else 128 - rc, "out": out, "secs": time.monotonic() - started}
+            done[i] = {"name": groups[i][0], "rc": rc if rc >= 0 else 128 - rc, "out": out, "secs": time.monotonic() - started,
+                       "cpu": ru.ru_utime + ru.ru_stime}
     os.rmdir(outdir)
     json.dump({"listed": len(listed), "results": [done[i] for i in range(len(groups))]}, sys.stdout)
     return 0

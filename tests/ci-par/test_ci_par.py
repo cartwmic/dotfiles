@@ -1,5 +1,6 @@
 """scripts/ci-par.py: passing suites exit 0; a failing suite or per-test id exits 1 and prints its output; empty dirs fail."""
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -136,6 +137,26 @@ class CiParTest(unittest.TestCase):
         rc, out = self.run_runner("--split", "2", "prep")
         self.assertEqual(rc, 0, "a prepare that fails leaves each part to make its own: " + out)
 
+    def test_hold_until_holds_one_suite_for_its_done_file_and_fails_it_with_the_log(self):
+        log = self.root / "warm.log"
+        log.write_text("warm-up said: no disk\n")
+        probe = "import os, unittest\nclass T(unittest.TestCase):\n    def test_hold_is_not_seen(self):\n        self.assertNotIn('CI_PAR_HOLD_UNTIL', os.environ)\n"
+        for d in ("probe_pool", "probe_each"):   # a suite of the pool and a per-test dir: neither, nor anything they start, may see the variable
+            (self.root / d).mkdir(exist_ok=True)
+            (self.root / d / "test_probe.py").write_text(probe)
+        for code, want_rc in (("0", 0), ("2", 1)):
+            done = self.root / f"warm-{code}.rc"
+            done.write_text(code + "\n")   # already finished: the suite starts at once (or fails at once)
+            env = dict(os.environ, CI_PAR_HOLD_UNTIL=f"good={done}:{log}")
+            r = subprocess.run([sys.executable, str(RUNNER), "--per-test", "probe_each", "good", "probe_pool", "many"], cwd=self.root, capture_output=True, text=True, timeout=120, env=env)
+            self.assertIn("probe_each: 1 ran, 0 skipped", r.stdout, r.stdout)   # both probes ran (and so passed: no FAIL line for them)
+            self.assertIn("probe_pool: 1 ran, 0 skipped", r.stdout, r.stdout)
+            self.assertNotRegex(r.stdout, r"(?m)^FAIL .*(probe|hold_is_not_seen)")
+            self.assertIn("FAIL many", r.stdout)   # an ordinary failing suite is not hidden by the hold
+            self.assertEqual("FAIL good" in r.stdout, bool(want_rc), r.stdout)
+            if want_rc:
+                self.assertIn("warm-up said: no disk", r.stdout)
+
     def test_failing_suite_exits_one_and_prints_its_output(self):
         rc, out = self.run_runner("many")
         self.assertEqual(rc, 1, out)
@@ -234,6 +255,74 @@ class CiParTest(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("marker-from-fail", out)
         self.assertIn("many [part ", out)
+
+    # -- unit-cpu: each leaf unit's CPU, the coverage of the machine's busy time, and the JSON the run recorder reads
+    def test_unit_cpu_table_covers_suites_per_test_ids_and_shard_parts_and_writes_the_json(self):
+        self.marking_dir()
+        out_json = self.root / "unit-cpu.json"
+        env = {**os.environ, "MARKS": str(self.marks), "CI_PAR_UNIT_CPU_JSON": str(out_json)}
+        r = subprocess.run([sys.executable, str(RUNNER), "--per-test", "many", "--shards", "2", "five", "good"], cwd=self.root,
+                           capture_output=True, text=True, timeout=120, env=env)
+        self.assertIn("unit-cpu total:", r.stdout)
+        data = json.loads(out_json.read_text())
+        names = sorted(u["name"] for u in data["units"])
+        self.assertIn("good", names)                                # a suite from the suite pool
+        self.assertIn("test_many.T.test_ok", names)                 # a forked per-test id
+        self.assertIn("five [part 1 of 2]", names)                  # a kgate-style shard part
+        self.assertEqual(len(names), len(set(names)))
+        self.assertTrue(all(u["cpu"] >= 0 and u["wall"] >= 0 for u in data["units"]))
+        self.assertAlmostEqual(data["sigma_unit_cpu"], sum(u["cpu"] for u in data["units"]), delta=0.05 * len(data["units"]))
+        self.assertNotIn("the suite pool", names)   # a wrapper's rusage holds its children's: counting it would count every CPU-s twice
+        for line in r.stdout.splitlines():   # ci-main-status and counts() read lines that start so
+            if "unit-cpu" in line:
+                self.assertFalse(line.startswith(("FAIL ", "Ran ")), line)
+
+    def test_a_busy_suite_and_a_busy_forked_id_each_report_their_own_cpu(self):
+        (self.root / "burn").mkdir()
+        (self.root / "burn" / "test_burn.py").write_text(textwrap.dedent("""\
+            import time, unittest
+            class T(unittest.TestCase):
+                def test_burn(self):
+                    s = time.process_time()
+                    while time.process_time() - s < 0.3:
+                        pass
+            """))
+        out_json = self.root / "burn.json"
+        env = {**os.environ, "CI_PAR_UNIT_CPU_JSON": str(out_json)}
+        subprocess.run([sys.executable, str(RUNNER), "--per-test", "burn", "burn", "good"], cwd=self.root, capture_output=True, text=True, timeout=120, env=env)
+        units = {u["name"]: u for u in json.loads(out_json.read_text())["units"]}
+        self.assertGreaterEqual(units["burn"]["cpu"], 0.25, "the suite pool's own wait4 rusage")
+        self.assertGreaterEqual(units["test_burn.T.test_burn"]["cpu"], 0.25, "the fork runner's own wait4 rusage")
+        self.assertLess(units["good"]["cpu"], 0.25)
+
+    def test_unit_cpu_report_is_unknown_not_zero_when_the_machine_counter_cannot_be_read(self):
+        mod = load_runner()
+        text, rec = mod.unit_cpu_report([("a", "a", 2.0, 1.0), ("b", "b", 1.0, 3.0)], None, 4, 2.0)
+        self.assertIsNone(rec["coverage"])
+        self.assertIsNone(rec["utilisation"])
+        self.assertEqual(rec["sigma_unit_cpu"], 4.0)
+        self.assertIn("machine busy unknown", text)
+        self.assertLess(text.index("  b\n"), text.index("  a\n"))   # by CPU, largest first
+        text, rec = mod.unit_cpu_report([("a", "a", 2.0, 4.0)], 8.0, 4, 2.0)
+        self.assertEqual(rec["coverage"], 0.5)
+        self.assertEqual(rec["utilisation"], 1.0)
+
+    def test_busy_cpu_falls_back_to_proc_stat_and_returns_none_when_nothing_reads(self):
+        mod = load_runner()
+        with tempfile.TemporaryDirectory() as d:
+            stat = Path(d, "stat")
+            stat.write_text("cpu  100 0 50 800 20 5 5 10 0 0\ncpu0 1 2 3\n")   # busy = 100+0+50+5+5+10 = 170 jiffies
+            got = mod.busy_cpu_seconds(cgroup=d, own=str(Path(d, "no-cgroup")), stat=str(stat))
+            self.assertAlmostEqual(got, 170 / os.sysconf("SC_CLK_TCK"))
+            self.assertIsNone(mod.busy_cpu_seconds(cgroup=d, own=str(Path(d, "no-cgroup")), stat=str(Path(d, "missing"))))
+
+    def test_run_returns_the_cpu_of_its_own_job(self):
+        mod = load_runner()
+        rc, out, secs, cpu = mod.run([sys.executable, "-c", "t = __import__('time').process_time\ns = t()\nwhile t() - s < 0.2: pass\nprint('x')"], os.getcwd())
+        self.assertEqual((rc, out.strip()), (0, "x"))
+        self.assertGreaterEqual(cpu, 0.15)
+        rc, out, secs, cpu = mod.run([sys.executable, "-c", "import sys; sys.exit(3)"], os.getcwd())
+        self.assertEqual(rc, 3)
 
     def test_hold_without_shards_and_a_bad_count_are_refused(self):
         for args in (["--hold", "x", "good"], ["--shards", "0", "good"], ["--shards", "two", "good"]):

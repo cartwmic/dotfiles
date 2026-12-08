@@ -43,11 +43,12 @@ export CI_OFFLINE_REAL_CHEZMOI PATH
 bun_dir=
 sdk_dir=
 pwsh_dir=
+warm_dir=
 # One copy of the source tree, and one of each slice, for the whole run: every suite that renders with chezmoi builds them in the shared folder (built once,
 # under a lock, by the first that needs it; tests/support/source_tree.py) instead of once per suite process. Off switch: delete these two lines.
 DOTFILES_TEST_SOURCE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-source.XXXXXX")
 export DOTFILES_TEST_SOURCE_DIR
-trap 'rm -rf "$bun_dir" "$sdk_dir" "$pwsh_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
+trap 'rm -rf "$bun_dir" "$sdk_dir" "$pwsh_dir" "$warm_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
 # bun is kept in the same cache folder as the Pi SDK, in a folder named for its pinned version and the machine, and reused: a run with the cache skips the 99 MB
 # download, the checksum and the unzip (about 2 CPU seconds). bun_cache is empty when there is no cache folder or bun is already on PATH.
 bun_cache=
@@ -102,8 +103,13 @@ node_compile_cache=
 [ -n "$sdk_cache" ] && node_compile_cache="$(dirname "$sdk_cache")/node-compile-cache-node$(node --version)"
 
 # A fresh runner's disk is cold: read Chromium's files while the node tests and the pool start, so the shx tests do not wait on it (dotfiles#702).
-scripts/warm-chromium.sh &
-warm_pid=$!
+# The pool does not wait for it: only tests/shx needs it, and ci-par-suites.py holds that one suite back until the done-file exists (CI_PAR_HOLD_UNTIL, set around the ci-par command below),
+# then fails it with this log when the warm-up failed. The done-file is written whole (a rename), so the pool never reads half a code.
+warm_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-warm.XXXXXX")
+warm_rc=$warm_dir/rc
+warm_log=$warm_dir/log
+( rc=0; scripts/warm-chromium.sh >"$warm_log" 2>&1 || rc=$?; echo "$rc" >"$warm_rc.part"; mv "$warm_rc.part" "$warm_rc" ) &
+ci_par_hold="tests/shx=$warm_rc:$warm_log"
 
 # The node and bun tests, with the Pi SDK and bun installs they need, run in the background beside the Python pool below: on their own they keep
 # about one of the runner's cores busy for half a minute, so the pool no longer waits for them. Their output goes to a log printed once they
@@ -151,7 +157,17 @@ node_tests() {
   # Every test file is run here or named, with the reason it cannot run, in scripts/ci-not-run.txt: tests/ci-coverage fails on one that is neither.
   # A Pi extension is TypeScript: node 22.6 or newer runs it by stripping the types (CI's setup-node step gives it).
   # The extensions that import bun:test, run by bun.
-  bun test \
+  # With CI_IDS_DIR set (CI), each runner also writes a junit file there, which scripts/check-test-ids.py reads for the test names; the spec output stays on stdout.
+  # An unquoted expansion on purpose: each is a few plain words (the folder is a runner path with no spaces). Unset, no flag is added.
+  bun_junit=; node_junit_iso=; node_junit_shared=
+  if [ -n "${CI_IDS_DIR:-}" ]; then
+    mkdir -p "$CI_IDS_DIR"
+    bun_junit="--reporter=junit --reporter-outfile=$CI_IDS_DIR/bun.xml"
+    node_junit_iso="--test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=$CI_IDS_DIR/node-isolated.xml"
+    node_junit_shared="--test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=$CI_IDS_DIR/node-shared.xml"
+  fi
+  # shellcheck disable=SC2086
+  bun test $bun_junit \
     dot_pi/private_agent/extensions/auto-compact/index.test.ts \
     dot_pi/private_agent/extensions/goal/helpers.test.ts
   # Two node runners at once. The first gives each test file its own process: the Pi patch tests (each starts the patch scripts it tests, and btw_pi_160 has
@@ -159,7 +175,8 @@ node_tests() {
   # every other extension test file in one process, which saves a node start and the test runner's start per file (about half the CPU of the node tests).
   # scripts/node-test-leak-guard.mjs fails the test after one that leaves the environment, a global, a timer or the like changed, in any order of files.
   iso_log=$(mktemp "${TMPDIR:-/tmp}/ci-linux-node-isolated.XXXXXX")
-  node --experimental-strip-types --disable-warning=ExperimentalWarning --test \
+  # shellcheck disable=SC2086
+  node --experimental-strip-types --disable-warning=ExperimentalWarning --test $node_junit_iso \
     tests/pi-patches/pi_select.test.mjs \
     tests/pi-patches/apply_no_pi.test.mjs \
     tests/pi-patches/patch_failure_chain.test.mjs \
@@ -174,7 +191,7 @@ node_tests() {
     dot_pi/private_agent/extensions/anthropic-stall-retry/index.test.ts >"$iso_log" 2>&1 &
   iso_pid=$!
   node_rc=0
-  node --experimental-strip-types --disable-warning=ExperimentalWarning --test-isolation=none --import ./scripts/node-test-leak-guard.mjs --test \
+  node --experimental-strip-types --disable-warning=ExperimentalWarning --test-isolation=none --import ./scripts/node-test-leak-guard.mjs --test $node_junit_shared \
     dot_pi/private_agent/extensions/agent-check/index.test.ts \
     dot_pi/private_agent/extensions/axon-playbook/index.test.ts \
     dot_pi/private_agent/extensions/comment-sync/index.test.ts \
@@ -220,14 +237,13 @@ if [ -z "${KGATE_SCRIPT:-}" ]; then
   python3 -c 'import sys; sys.path.insert(0, "tests/kgate"); import test_kgate; print(test_kgate.SCRIPT)' >"$kgate_render" &
   kgate_render_pid=$!
 fi
-wait "$warm_pid"
 if [ -z "${KGATE_SCRIPT:-}" ]; then
   wait "$kgate_render_pid"
   KGATE_SCRIPT=$(cat "$kgate_render")
   rm -f "$kgate_render"
   export KGATE_SCRIPT
   kgate_script_dir=$(dirname "$KGATE_SCRIPT")
-  trap 'rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir" "$pwsh_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
+  trap 'rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir" "$pwsh_dir" "$warm_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
 fi
 . scripts/ci-wait.sh   # ci_wait: a run outside ci-par prints ci-par's FAIL line when it fails, so the merge gate sees it
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")
@@ -253,6 +269,7 @@ lint_pid=$!
 # suites and the run does not end with a tail of a few of them alone. pi-mcp-lazy's lifecycle tests move the stand-in's idle clock themselves and
 # wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every second test id to each, the
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
+export CI_PAR_HOLD_UNTIL="${ci_par_hold:-}"   # set only around the pool: the node tests and lint started above, and the kgate tail after it, do not see it
 python3 scripts/ci-par.py \
   --split 2 tests/pi-mcp-lazy \
   --shards 2 tests/kgate --hold-file "$kgate_timing" \
@@ -397,13 +414,14 @@ python3 scripts/ci-par.py \
   tests/omarchy-remote-unlock \
   tests/reading-review \
   tests/reviewing-prs || status=1
+unset CI_PAR_HOLD_UNTIL
 
 # tests/kgate/timing-bound.txt holds the kgate tests that wait on the clock with a deadline of a few seconds and fail under load. Today every line of it is a pruned test,
 # which is defined (and held out of the shards) only with CI_OLD_SUITE=1; with none held this block starts nothing. They run here, after the pool, each in a process of their
 # own and all at once, so nothing loads them. Each streams into its own log file, which stays on disk, so a hang or a cancel still leaves what each one printed.
 kgate_timing_ids=$(cat "$kgate_timing")
 started=$(date +%s)
-(cd tests/kgate && rc=0 && pids= && for id in $kgate_timing_ids; do python3 -m unittest -v "$id" >"$logs/kgate-timing.$id.log" 2>&1 & pids="$pids $!"; done \
+(cd tests/kgate && rc=0 && pids= && for id in $kgate_timing_ids; do python3 ../../scripts/unittest-ids.py -v "$id" >"$logs/kgate-timing.$id.log" 2>&1 & pids="$pids $!"; done \
   && for p in $pids; do wait "$p" || rc=1; done && for id in $kgate_timing_ids; do cat "$logs/kgate-timing.$id.log"; done && exit $rc) >"$logs/kgate.log" 2>&1 &
 kgate_pid=$!
 ci_wait tests/kgate "$kgate_pid" "$started"

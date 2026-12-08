@@ -774,9 +774,9 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
 - It asks `ci-main-status --tip dotfiles --contains <commit>` for a tested main commit that contains your merge (after a squash merge, the merge commit; with no `--contains`,
   the checkout's base). The gate says no until the main run that covers your merge has passed (a run cancelled by a newer push is covered by the next one). Then nothing is
   applied and the command exits 1: wait, and run it again.
-  When a pull request's run already passed the whole suite on the merged tree, main's run of that merge skips the suite (CI job `plan`, `scripts/ci-reuse.py`), so
+  When a pull request's run already passed the whole suite on the merged tree, main's run of that merge skips the suite (the reuse step that opens each of the CI jobs `tests` and `mise-tests`, `scripts/ci-reuse.py`), so
   this wait is not the length of the suite. Reuse applies only while pull requests run the whole suite; today they run `fast`, `guard` and `ci-time-budget`, so a push to main runs the suite. A merge onto a main that moved has another tree and gets the full run.
-  **A push to main runs the whole suite** (`ci.yml`: jobs `tests`, `release-pins` and `mise-tests`), and the `tests` job logs its wall time as `full-suite wall time: <seconds> s` in its log and run summary.
+  **A push to main runs the whole suite** (`ci.yml`: jobs `tests`, `release-pins` and `mise-tests`), and the job `full-suite-time` logs the wall time, from the run's start to the last suite job ending, as `full-suite wall time: <seconds> s` in its log and run summary (`not measured` when a suite job failed, was cancelled or was reused).
   A pull request runs only `fast`, `guard` and `ci-time-budget` until the median full-suite wall time is under 2 minutes; then the whole suite can move to every pull request (decision of 2026-12-06).
   Read the times with `gh run list -R cartwmic/dotfiles -w ci.yml -b main -e push --status completed` and `gh run view <id> --log`. `release-pins` also runs on every push to main: it opens, updates or closes one `pin-lag` issue, and writes nothing when the lag is unchanged.
   A whole-suite run of main on demand stays available: `main-batch-run dotfiles [--prs N,N]` starts `ci.yml` on main by hand, waits, and appends a line for every outcome

@@ -51,7 +51,7 @@ def main():
     dirs = sorted(set(SUITES) | {a[a.index("-s") + 1] for a in cmds})
     bad = 0
     outside = ci.replace(pool, "")
-    if not any("unittest discover" in l and ALONE_STEP in l and not l.lstrip().startswith("#") for l in outside.splitlines()):
+    if not any(("unittest discover" in l or "unittest-ids.py discover" in l) and ALONE_STEP in l and not l.lstrip().startswith("#") for l in outside.splitlines()):
         print("NOT RUN: the step that runs test_no_focus_steal.py alone after the pool is missing")
         bad += 1
     for d in dirs:
