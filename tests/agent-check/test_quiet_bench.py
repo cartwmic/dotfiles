@@ -300,9 +300,13 @@ class QuietBenchTests(unittest.TestCase):
         os.symlink(self.db, link)
         code, _, _ = self.run_main(["replay-db", "t1", "--before", CUT, "--out", link, "--db", self.db])
         self.assertEqual(code, 2)
+        hard = os.path.join(self.tmp, "hard.sqlite")  # another name for the same file: a different path, so only samefile sees it
+        os.link(self.db, hard)
+        code, _, err = self.run_main(["replay-db", "t1", "--before", CUT, "--out", hard, "--db", self.db])
+        self.assertEqual((code, "same file" in err), (2, True))
         with open(self.db, "rb") as fh:
             self.assertEqual(fh.read(), before)
-        self.assertTrue(os.path.exists(link))
+        self.assertTrue(os.path.exists(link) and os.path.exists(hard))
 
     def test_replay_db_will_not_delete_an_existing_file_outside_the_temp_dir(self):
         elsewhere = tempfile.mkdtemp()  # stands in for the temp dir; self.tmp is then "outside" it
