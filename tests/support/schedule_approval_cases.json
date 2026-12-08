@@ -133,6 +133,26 @@
    "reason": "ok"
   },
   {
+   "id": "complete-extra-task-id-field",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    kind: t3-task",
+    "    task_id: \"scheduled-task:f18e801b-d996-479e-8e1a-2f562e43135e\"",
+    "    schedule: \"once 2026-12-09T17:00Z\"",
+    "    enabled: true",
+    "    hosts: [omarchy]",
+    "    approved_by: \"michael (approved via Main, 2026-12-06)\"",
+    "    approved_at: \"2026-12-06\"",
+    "    notes: \"x\""
+   ],
+   "name": "mine",
+   "host": "omarchy",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
    "id": "complete-inline-comments",
    "yaml": [
     "version: 1",

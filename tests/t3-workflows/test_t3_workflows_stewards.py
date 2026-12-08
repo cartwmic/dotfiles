@@ -20,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402
 import node_worker  # noqa: E402
-from harness_lib import APPROVALS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, REPO, SEAT_NAMES, WATCHDOG, run_harness, workflow_source  # noqa: E402
+from harness_lib import APPROVALS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, REPO, SEAT_NAMES, WATCHDOG, run_harness, workflow_source  # noqa: E402
 
 
 STEWARDS = r"""
@@ -764,14 +764,14 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_approvals_list_exactly_the_stewards_and_the_watchdog_all_enabled(self):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
-        self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS)))
+        self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS)))
         self.assertEqual(text.count("    enabled: true\n"), len(names))
         self.assertIsNone(re.search(r"^\s+enabled: false", text, re.M))
         self.assertEqual(text.count("    kind: t3-workflow\n"), len(EXPECTED_SCHEDULED))
         self.assertEqual(text.count("    kind: systemd-timer\n"), len(EXPECTED_SYSTEM_TIMERS))
         self.assertEqual(text.count("    kind: systemd-user-timer\n"), len(EXPECTED_USER_TIMERS))
         self.assertEqual(text.count("    kind: k8s-cronjob\n"), len(EXPECTED_K8S_CRONJOBS))
-        self.assertEqual(text.count("    kind: t3-task\n"), len(EXPECTED_T3_TASKS))
+        self.assertEqual(text.count("    kind: t3-task\n"), len(EXPECTED_T3_TASKS) + len(EXPECTED_T3_REMINDERS))
         for name in EXPECTED_K8S_CRONJOBS:
             self.assertRegex(text, r"  %s:\n    kind: k8s-cronjob\n" % name)
         for name in EXPECTED_T3_TASKS:
@@ -804,6 +804,21 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertIn("    hosts: [budget-steward]\n", entry, name)
             self.assertIn('    approved_by: "michael (decision 2026-12-07: keep them)"\n', entry, name)
             self.assertIn('    approved_at: "2026-12-07"\n', entry, name)
+        # two one-off reminders in omarchy's own T3, approved by Michael via Main on 2026-12-06: a record, nothing reads them
+        for (name, task_id), (title, fires) in zip(EXPECTED_T3_REMINDERS.items(), (("Reassess shartifacts vs Plane Pages (1-week check-in)", "2026-12-09T17:00"), ("Seedbox sweeper: 2-week dry-run review", "2026-12-20T17:00"))):
+            entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
+            self.assertTrue(entry.startswith("    kind: t3-task\n    task_id: \"%s\"\n" % task_id), name)
+            self.assertIn('    schedule: "once %sZ"\n' % fires, entry, name)
+            self.assertIn("    enabled: true\n", entry, name)
+            self.assertIn("    hosts: [omarchy]\n", entry, name)
+            self.assertIn('    approved_by: "michael (approved via Main, 2026-12-06)"\n', entry, name)
+            self.assertIn('    approved_at: "2026-12-06"\n', entry, name)
+            notes = re.search(r'^    notes: "(.*)"\n', entry, re.M).group(1)
+            self.assertIn("Michael approved via Main, 2026-12-06", notes, name)
+            self.assertIn(title, notes, name)
+            self.assertIn(fires + ":00.000Z", notes, name)
+            self.assertNotIn('\\"', notes, name)
+            self.assertIsNone(re.search(r"/(?:home|Users)/", entry), name)
 
     def test_the_plane_sync_row_is_enabled_for_omarchy_only_as_the_timer_reads_it(self):
         sys.path.insert(0, str(REPO / "dot_local/share/plane-sync"))

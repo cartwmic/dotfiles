@@ -9,6 +9,7 @@
 # The qmd-refresh timer's ExecCondition (qmd_refresh_check.py enabled) reads its `enabled:` and `hosts:` here: `enabled: false` skips every run at once, no apply.
 # `plane-sync` is a systemd user timer, not a T3 workflow: no model runs (docs/plane-sync.md). Its `plane-sync all --scheduled` reads this row on every start.
 # `t3-task` rows are a record: nothing reads `enabled:` for them. To pause one, pause the task in the budget-steward pod's own T3. They are not run by this repo's workflows.
+# `t3-task` rows with a `task_id:` are one-off reminders for Michael in omarchy's own T3, not agents (`schedule: "once <UTC time>"`); `task_id:` is the exact T3 id (it has a colon, so it cannot be the key). Nothing reads `task_id:` or `enabled:`. To pause one, pause the task in omarchy's T3.
 version: 1
 schedules:
   steward-x-list:
@@ -203,3 +204,21 @@ schedules:
     approved_by: "michael (decision 2026-12-07: keep them)"
     approved_at: "2026-12-07"
     notes: "The budget steward's weekly report, a scheduled task in the budget-steward pod's own T3 (a model runs): the lead runs `steward begin weekly` then `steward weekly-report`, which posts the report for the seven days ending yesterday, the findings part when there is something to say, and the delivery failures since the last report. Michael's household budget digest, not agent spend. Source: budget-steward README, Weekly report."
+  t3-task-f18e801b-d996-479e-8e1a-2f562e43135e:
+    kind: t3-task
+    task_id: "scheduled-task:f18e801b-d996-479e-8e1a-2f562e43135e"
+    schedule: "once 2026-12-09T17:00Z"
+    enabled: true
+    hosts: [omarchy]
+    approved_by: "michael (approved via Main, 2026-12-06)"
+    approved_at: "2026-12-06"
+    notes: "One-off reminder for Michael, not an agent: a scheduled task in omarchy's own T3, 'Reassess shartifacts vs Plane Pages (1-week check-in)', fires once at 2026-12-09T17:00:00.000Z. Michael approved via Main, 2026-12-06."
+  t3-task-98d593db-9b83-48a4-b639-9b2b1d2ba989:
+    kind: t3-task
+    task_id: "scheduled-task:98d593db-9b83-48a4-b639-9b2b1d2ba989"
+    schedule: "once 2026-12-20T17:00Z"
+    enabled: true
+    hosts: [omarchy]
+    approved_by: "michael (approved via Main, 2026-12-06)"
+    approved_at: "2026-12-06"
+    notes: "One-off reminder for Michael, not an agent: a scheduled task in omarchy's own T3, 'Seedbox sweeper: 2-week dry-run review', fires once at 2026-12-20T17:00:00.000Z. Michael approved via Main, 2026-12-06."
