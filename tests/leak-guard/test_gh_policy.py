@@ -33,6 +33,10 @@ def say(doc):
     print(json.dumps(doc)); sys.exit(0)
 def fail():
     sys.stderr.write("GraphQL: Could not resolve to an issue or pull request\\n"); sys.exit(1)
+if "--json" in a and a[:2] in (["issue", "view"], ["pr", "view"]):
+    raw = json.loads(os.environ.get("FAKE_RAW", "{}"))
+    if a[a.index("--json") + 1] in raw:
+        print(raw[a[a.index("--json") + 1]]); sys.exit(0)
 if a[:2] == ["issue", "view"] and "--json" in a:
     n, fields = a[2], a[a.index("--json") + 1]
     issues = json.loads(os.environ.get("FAKE_ISSUES", "{}"))
@@ -40,7 +44,14 @@ if a[:2] == ["issue", "view"] and "--json" in a:
         fail()
     if fields == "state,url":
         say(issues[n])
+    if fields == "number,url":
+        say({"number": issues[n].get("number", int(n.rsplit("/", 1)[-1])), "url": issues[n]["url"]})
     say({"closedByPullRequestsReferences": [{"url": u} for u in json.loads(os.environ.get("FAKE_CLOSED_BY", "{}")).get(n, [])]})
+if a[:2] == ["pr", "view"] and "--json" in a and a[a.index("--json") + 1] == "state,title,body":
+    prs = json.loads(os.environ.get("FAKE_PRS", "{}"))
+    if a[2] not in prs:
+        fail()
+    say(prs[a[2]])
 if a[:2] == ["pr", "view"] and "--json" in a:
     states = json.loads(os.environ.get("FAKE_PR_STATES", "{}"))
     if a[2] not in states:
@@ -324,6 +335,199 @@ class Policy(WrapperBase):
         no_pr = {"FAKE_ISSUES": json.dumps(OPEN)}
         self.refused(self.run_gh("issue", "close", "5", env=no_pr), "an issue closes only")
         self.refused(self.run_gh("issue", "close", env=env), "an issue closes only")
+
+    # ---- closing with a comment that cites a merged pull request -------------------------------------------------------------------------------------
+
+    CITES = "an issue closes only with a merged pull request linked to it"
+
+    def cite_env(self, prs, issue=None, **more):
+        return {"FAKE_ISSUES": json.dumps(issue or OPEN), "FAKE_PRS": json.dumps(prs), **{k: v if isinstance(v, str) else json.dumps(v) for k, v in more.items()}}
+
+    def close(self, comment, prs, *flags, env=None, issue="5", reason="completed"):
+        tail = ["--reason", reason] if reason else []
+        (self.home / ".local" / "state" / "gh-wrapper" / "policy.jsonl").unlink(missing_ok=True)
+        return self.run_gh("issue", "close", issue, *tail, "--comment", comment, *flags, env=self.cite_env(prs, **(env or {})))
+
+    def allow_close(self, comment, prs, *flags, **kw):
+        done = self.close(comment, prs, *flags, **kw)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(self.writes()), 1)
+        self.assertEqual(self.writes()[0][:3], ["issue", "close", kw.get("issue", "5")])
+        return done
+
+    def pr_reads(self):
+        return [c["argv"] for c in self.real_calls() if c["argv"][:2] == ["pr", "view"] and "state,title,body" in c["argv"]]
+
+    def merged(self, body="Closes #5", title="a change", state="MERGED"):
+        return {"state": state, "title": title, "body": body}
+
+    def test_a_close_citing_a_merged_pull_request_in_this_repository_that_mentions_the_issue_goes_through(self):
+        for comment in ("Landed in #9", "Landed in someone/other#9", "Landed in https://github.com/someone/other/pull/9", "Closing #5, landed in #9.",
+                        "Landed in (#9)", "Landed in **#9**", "Landed in SOMEONE/Other#9"):
+            with self.subTest(comment):
+                self.allow_close(comment, {"9": self.merged()})
+                self.assertEqual(self.pr_reads(), [["pr", "view", "9", "-R", "github.com/someone/other", "--json", "state,title,body"]])
+        for pr in (self.merged(body="fixes https://github.com/someone/other/issues/5"), self.merged(title="fix #5", body=""), self.merged(title="x", body="a (#5) b"),
+                   {"state": "MERGED", "title": "fix #5", "body": None}):
+            with self.subTest(pr):
+                self.allow_close("Landed in #9", {"9": pr})
+
+    def test_the_close_arguments_reach_the_real_gh_untouched_in_every_spelling_of_the_flags_and_the_issue(self):
+        env = {"FAKE_ISSUES": json.dumps({"5": OPEN["5"]}), "FAKE_PRS": json.dumps({"9": self.merged()})}
+        for args in (["issue", "close", "5", "-r", "completed", "-c", "Landed in #9"], ["issue", "close", "5", "-R", "someone/other", "--reason", "completed", "--comment", "in #9"],
+                     ["issue", "close", ISSUE % 5, "--reason", "completed", "--comment", "in #9"]):
+            with self.subTest(args):
+                env["FAKE_ISSUES"] = json.dumps({"5": OPEN["5"], ISSUE % 5: OPEN["5"]})
+                self.passed(self.run_gh(*args, env=env), *args)
+
+    def test_a_later_citation_is_tried_when_an_earlier_one_does_not_qualify(self):
+        prs = {"8": self.merged(state="OPEN"), "10": self.merged(body="nothing"), "9": self.merged()}
+        self.allow_close("Landed in #7 #8 #10 #9 #9", prs)
+        self.assertEqual([r[2] for r in self.pr_reads()], ["7", "8", "10", "9"])
+        self.allow_close("Closing #5, landed in #9", prs)
+        self.assertEqual([r[2] for r in self.pr_reads()], ["9"])      # the issue itself is never looked up as a pull request
+        self.refused(self.close("Landed in #8 and #10", prs), self.CITES)
+        self.assertEqual([r[2] for r in self.pr_reads()], ["8", "10"])
+        done = self.allow_close("Landed in #9", prs)
+        log = [r for r in self.policy_log() if r["outcome"] == "allowed"]
+        self.assertEqual((log[-1]["rule"], log[-1]["kind"], log[-1]["pr"]), ("close-rule", "cited-merged-pr", "someone/other#9"))
+        self.assertEqual(done.stdout, "real gh out\n")
+
+    @pruned
+    def test_a_close_whose_cited_pull_request_does_not_qualify_is_refused_with_the_new_way_in_the_sentence(self):
+        nine = lambda **kw: {"9": self.merged(**kw)}      # noqa: E731
+        cases = [("#9", nine(state="OPEN")), ("#9", nine(state="CLOSED")), ("#9", nine(body="no mention")), ("#9", nine(body="#50 and #55 and #5c6370")),
+                 ("#9", nine(body="other/repo#5 and x-other/repo#5")), ("#9", nine(body="https://github.com/someone/other/pull/5")),
+                 ("#9", nine(body="https://github.com/someone/other/issues/50")), ("#9", nine(body="https://github.com/else/where/issues/5")),
+                 ("#9", {}), ("", nine()), ("   ", nine()), ("no pull request cited", nine()), ("only #5 itself", nine()),
+                 ("Landed in other/repo#9", nine()), ("Landed in x-other/repo#9", {"9": self.merged()}), ("Landed in ?#9", nine()), ("Landed in #99", nine()),
+                 ("Landed in https://github.com/someone/other/pull/90", nine()), ("Landed in https://github.com/someone/other/issues/9", nine()),
+                 ("Landed in https://github.com/else/where/pull/9", nine()), ("Landed in https://example.com/someone/other/pull/9", nine()),
+                 ("Landed in #9abc", nine())]
+        for comment, prs in cases:
+            with self.subTest(comment, prs=prs):
+                done = self.close(comment, prs)
+                self.refused(done, "or `--reason completed` with a `--comment` that cites a merged pull request in this repository that mentions the issue.")
+                self.assertIn(self.CITES, done.stderr)
+
+    def test_a_cited_pull_request_of_another_repository_is_never_looked_up(self):
+        for comment in ("Landed in else/where#9", "Landed in https://github.com/else/where/pull/9", "Landed in https://example.com/someone/other/pull/9"):
+            with self.subTest(comment):
+                self.refused(self.close(comment, {"9": self.merged()}), self.CITES)
+                self.assertEqual(self.pr_reads(), [])
+
+    def test_only_reason_completed_opens_the_new_way(self):
+        prs = {"9": self.merged()}
+        for reason in ("duplicate", "not planned", "Completed", "", None):
+            with self.subTest(reason):
+                if reason == "not planned":
+                    done = self.run_gh("issue", "close", "5", "--reason", reason, env=self.cite_env(prs))      # no comment: still refused
+                else:
+                    done = self.close("Landed in #9", prs, reason=reason) if reason is not None else self.close("Landed in #9", prs, reason=None)
+                self.refused(done, self.CITES)
+        self.refused(self.run_gh("issue", "close", "5", "--duplicate-of", "4", "--comment", "Landed in #9", env=self.cite_env(prs)), self.CITES)
+        self.refused(self.run_gh("issue", "close", "--reason", "completed", "--comment", "in #9", env=self.cite_env(prs)), self.CITES)
+        self.refused(self.run_gh("issue", "close", "5", "--reason", "completed", "--comment", "in #9", "--comment", "", env=self.cite_env(prs)), self.CITES)      # gh uses the last
+        self.passed(self.run_gh("issue", "close", "5", "--reason", "not planned", "--comment", "moot", env=self.cite_env(prs)), "issue", "close", "5", "--reason", "not planned",
+                    "--comment", "moot")
+
+    def test_a_close_fails_closed_when_a_read_fails_or_comes_back_in_an_unexpected_shape(self):
+        prs = {"9": self.merged()}
+        raw = lambda fields, text: {"FAKE_RAW": {fields: text}}      # noqa: E731
+        cases = [("pr read fails", {}, {}), ("issue unknown", {"issue": {"6": OPEN["5"]}}, prs),
+                 ("issue null", raw("number,url", "null"), prs), ("issue list", raw("number,url", "[1]"), prs), ("issue not json", raw("number,url", "garbage"), prs),
+                 ("number string", raw("number,url", json.dumps({"number": "5", "url": ISSUE % 5})), prs),
+                 ("number bool", raw("number,url", json.dumps({"number": True, "url": "https://github.com/someone/other/issues/1"})), prs),
+                 ("url not issues", raw("number,url", json.dumps({"number": 5, "url": PULL % 5})), prs),
+                 ("url number differs", raw("number,url", json.dumps({"number": 5, "url": ISSUE % 6})), prs),
+                 ("url missing", raw("number,url", json.dumps({"number": 5})), prs),
+                 ("pr null", raw("state,title,body", "null"), prs), ("pr list", raw("state,title,body", "[]"), prs), ("pr state list", raw("state,title,body", '{"state": ["MERGED"]}'), prs),
+                 ("pr body not text", raw("state,title,body", json.dumps({"state": "MERGED", "title": 5, "body": ["#5"]})), prs),
+                 ("pr body null and no mention", raw("state,title,body", json.dumps({"state": "MERGED", "title": "t", "body": None})), prs)]
+        for name, env, issue_prs in cases:
+            with self.subTest(name):
+                env = dict(env)
+                issue = env.pop("issue", None)
+                if not issue:
+                    done = self.close("Landed in #9", issue_prs, env=env)
+                else:
+                    (self.home / ".local" / "state" / "gh-wrapper" / "policy.jsonl").unlink(missing_ok=True)
+                    done = self.run_gh("issue", "close", "5", "--reason", "completed", "--comment", "Landed in #9", env=self.cite_env(prs, issue=issue))
+                self.refused(done, self.CITES)
+                self.assertEqual([r["kind"] for r in self.policy_log()], [None])      # a refusal by design, not a crash
+
+    def test_a_malformed_linked_pull_request_read_refuses_by_design_and_the_cited_way_still_gets_its_turn(self):
+        prs = {"9": self.merged()}
+        for text in ("[1]", "null", json.dumps({"closedByPullRequestsReferences": 5}), json.dumps({"closedByPullRequestsReferences": ["x"]}),
+                     json.dumps({"closedByPullRequestsReferences": [{"url": None}]}), json.dumps({"closedByPullRequestsReferences": [{"url": ""}]})):
+            with self.subTest(text):
+                done = self.close("Landed in #9", {}, env={"FAKE_RAW": {"closedByPullRequestsReferences": text}})
+                self.refused(done, self.CITES)
+                self.assertEqual([r["kind"] for r in self.policy_log()], [None])
+                self.assertIn(["issue", "view", "5", "--json", "number,url"], [c["argv"] for c in self.real_calls()])
+                done = self.close("Landed in #9", prs, env={"FAKE_RAW": {"closedByPullRequestsReferences": text}})
+                self.assertEqual(done.returncode, 0, done.stderr)      # the cited way allows it: the malformed linked read is only "not linked"
+
+    # ---- the unforeseen crash: `issue close` fails closed ---------------------------------------------------------------------------------------------
+
+    def fake_call(self, klass, *args):
+        from types import SimpleNamespace
+        flags = [(a[2:], v) for a, v in zip(args[::2], args[1::2])]
+        return SimpleNamespace(klass=klass, parsed=(flags, [klass.split()[1], "5"]), real=str(self.realbin / "gh"))
+
+    def test_a_crash_inside_the_close_decision_refuses_the_close_and_logs_a_check_error(self):
+        from unittest import mock
+        from gh_layers import Stop
+        state = self.tmp / "state"
+        env = {"XDG_STATE_HOME": str(state), "FAKE": str(self.fake), **self.cite_env({"9": self.merged()})}
+        call = self.fake_call("issue close", "--reason", "completed", "--comment", "Landed in #9")
+        line = lambda: [json.loads(l) for l in (state / "gh-wrapper" / "policy.jsonl").read_text().splitlines()]      # noqa: E731
+        with mock.patch.dict(os.environ, env), mock.patch.object(P, "enabled", return_value=True):
+            P.before(call)      # the control: with nothing patched the qualifying close is allowed
+            self.assertEqual([(r["outcome"], r["kind"], r["pr"]) for r in line()], [("allowed", "cited-merged-pr", "someone/other#9")])
+            for name, boom in (("read_cited_merged", RuntimeError), ("cited_prs", ValueError), ("close_way", KeyError)):
+                with self.subTest(name):
+                    (state / "gh-wrapper" / "policy.jsonl").unlink()
+                    with mock.patch.object(P, name, side_effect=boom("x")):
+                        with self.assertRaises(Stop) as caught:
+                            P.before(call)
+                    self.assertEqual(caught.exception.rc if hasattr(caught.exception, "rc") else caught.exception.args[0], 1)
+                    self.assertIn("cites a merged pull request in this repository", str(caught.exception.args[1] if len(caught.exception.args) > 1 else caught.exception))
+                    self.assertEqual([(r["rule"], r["outcome"], r["kind"], r["pr"]) for r in line()], [("close-rule", "refused", "check-error", None)])
+            with mock.patch.object(P, "refusal", side_effect=KeyError("x")), self.assertRaises(KeyError):      # another class: the seam keeps its fail-open rule
+                P.before(self.fake_call("pr merge", "--rebase", "x"))
+
+    def test_a_log_that_cannot_be_written_never_stops_the_refusal(self):
+        from unittest import mock
+        from gh_layers import Stop
+        call = self.fake_call("issue close", "--reason", "completed")
+        with mock.patch.object(P, "enabled", return_value=True), mock.patch.object(P, "log", side_effect=OSError("disk")), self.assertRaises(Stop):
+            P.before(call)
+
+    def test_every_close_the_rules_judge_is_one_close_rule_line_and_only_the_cited_way_names_a_pull_request(self):
+        env = {"FAKE_ISSUES": json.dumps(OPEN), "FAKE_CLOSED_BY": json.dumps({"5": [PULL % 9]}), "FAKE_PR_STATES": json.dumps({PULL % 9: "MERGED"}), "FAKE_PRS": json.dumps({"9": self.merged()})}
+        self.run_gh("issue", "close", "5", "--reason", "not planned", "--comment", "moot secret 4242", env=env)
+        self.run_gh("issue", "close", "5", env=env)
+        env["FAKE_CLOSED_BY"] = "{}"
+        self.run_gh("issue", "close", "5", "--reason", "completed", "--comment", "Landed in #9 secret 4242", env=env)
+        self.run_gh("issue", "close", "5", "--reason", "completed", "--comment", "Landed in #8 secret 4242", env=env)
+        log = self.policy_log()
+        self.assertEqual([(r["rule"], r["outcome"], r["kind"], r["pr"]) for r in log], [("close-rule", "allowed", "not-planned", None), ("close-rule", "allowed", "linked-pr", None),
+                                                                                     ("close-rule", "allowed", "cited-merged-pr", "someone/other#9"), ("close-rule", "refused", None, None)])
+        self.assertNotIn("secret", (self.home / ".local" / "state" / "gh-wrapper" / "policy.jsonl").read_text())
+
+    def test_the_references_in_a_comment_are_read_as_a_person_writes_them(self):
+        for text in ("(#9)", "#9.", "#9,", "**#9**", "see #9"):
+            self.assertEqual(P.cited_prs(text, "github.com", "a/b", 1), [9], text)
+            self.assertTrue(P.mentions_issue(text, "github.com", "a/b", 9), text)
+        for text in ("#9abc", "x-#9", "a#9", "?#9", "#5c6370"):
+            self.assertEqual(P.cited_prs(text, "github.com", "a/b", 1), [], text)
+        self.assertEqual(P.cited_prs("#99", "github.com", "a/b", 1), [99])
+        self.assertFalse(P.mentions_issue("#99 #5c6370", "github.com", "a/b", 9))
+        self.assertFalse(P.mentions_issue("#5c6370", "github.com", "a/b", 5))
+        self.assertEqual(P.cited_prs("#8 a/b#9 https://github.com/a/b/pull/7 c/d#6 #8", "github.com", "a/b", 1), [8, 9, 7])
+        self.assertFalse(P.mentions_issue("a/b#9", "github.com", "a/b", 9))
+        self.assertTrue(P.mentions_issue("https://GitHub.com/A/B/issues/9", "github.com", "a/b", 9))
 
     # ---- every refusal is one line in the policy log -------------------------------------------------------------------------------------------------
 
