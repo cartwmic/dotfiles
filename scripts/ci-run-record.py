@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Turn one finished CI run into one JSON line for scripts/ci-runs.jsonl, the log the CI-time climb reads.
+
+usage: scripts/ci-run-record.py RUN_ID [--repo OWNER/NAME] [--append]     prints the line; --append adds it to scripts/ci-runs.jsonl
+
+Reads the jobs API (per-job and per-step seconds, queue seconds) and the run log (`gh run view RUN_ID --log`): the `full-suite wall time:` line,
+ci-par's `unit-cpu total:` line (Sigma unit CPU, machine busy CPU, coverage, utilisation), its `ci-par:` line, the macOS pool line, hw.ncpu and the
+per-suite ran/skipped counts. A number the log does not hold is null, never zero.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime
+
+LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-runs.jsonl")
+STAMP = re.compile(r"^\S+\t.*?\t﻿?\d{4}-\d\d-\d\dT[\d:.]+Z ", re.M)
+
+
+def secs(a, b):
+    if not a or not b:
+        return None
+    f = "%Y-%m-%dT%H:%M:%SZ"
+    return int((datetime.strptime(b, f) - datetime.strptime(a, f)).total_seconds())
+
+
+def jobs_record(api):
+    """{job name: {"queued", "secs", "steps": {step: secs}}} from the jobs API answer."""
+    out = {}
+    for j in api.get("jobs", []):
+        out[j["name"]] = {"conclusion": j.get("conclusion"), "queued": secs(j.get("created_at"), j.get("started_at")),
+                          "secs": secs(j.get("started_at"), j.get("completed_at")),
+                          "steps": {s["name"]: secs(s.get("started_at"), s.get("completed_at")) for s in j.get("steps", [])}}
+    return out
+
+
+def log_record(text):
+    """What the run log says, each field null when its line is absent."""
+    def find(pattern, cast=float):
+        m = re.search(pattern, text, re.M)
+        return cast(m.group(1)) if m else None
+    rec = {
+        "full_suite_wall": find(r"^(?:\S+\t.*?\t)?(?:﻿)?(?:\S+Z )?full-suite wall time: (\d+) s", int),
+        "ci_par_wall": find(r"ci-par: \d+ suites .*?wall ([\d.]+)s"),
+        "sigma_unit_cpu": find(r"unit-cpu total: (\d+) cpu-s"),
+        "busy_cpu": find(r"unit-cpu total: .*?machine busy (\d+) cpu-s"),
+        "coverage_pct": find(r"unit-cpu total: .*?coverage (\d+)%"),
+        "utilisation_pct": find(r"unit-cpu total: .*?utilisation (\d+)%"),
+        "macos_ncpu": find(r"macos hw\.ncpu=(\d+)", int),
+        "macos_pool_wall": find(r"--- \d+ commands, \d+ at a time, (\d+) s wall"),
+        "macos_pool_cpu": find(r"--- \d+ commands, \d+ at a time, \d+ s wall, (\d+) cpu-s"),
+    }
+    counts = re.findall(r"^(?:\S+\t.*?\t)?(?:﻿)?(?:\S+Z )?  (\S+): (\d+) ran, (\d+) skipped$", text, re.M)
+    rec["ran"] = sum(int(r) for _, r, _ in counts) if counts else None
+    rec["skipped"] = sum(int(s) for _, _, s in counts) if counts else None
+    return rec
+
+
+def build(run_id, api_run, api_jobs, log):
+    return {"run_id": int(run_id), "event": api_run.get("event"), "branch": api_run.get("head_branch"), "sha": api_run.get("head_sha"),
+            "conclusion": api_run.get("conclusion"), "started": api_run.get("run_started_at"), **log_record(log), "jobs": jobs_record(api_jobs)}
+
+
+def gh(*args):
+    return subprocess.run(["gh", *args], capture_output=True, text=True, check=True).stdout
+
+
+def main(argv):
+    if not argv or not argv[0].isdigit():
+        print(__doc__.split("\n")[0] + "\n" + "usage: ci-run-record.py RUN_ID [--repo OWNER/NAME] [--append]", file=sys.stderr)
+        return 2
+    run_id = argv[0]
+    repo = argv[argv.index("--repo") + 1] if "--repo" in argv else "cartwmic/dotfiles"
+    rec = build(run_id, json.loads(gh("api", f"repos/{repo}/actions/runs/{run_id}")),
+                json.loads(gh("api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")), gh("run", "view", run_id, "--repo", repo, "--log"))
+    line = json.dumps(rec, sort_keys=True)
+    print(line)
+    if "--append" in argv:
+        with open(LOG, "a") as f:
+            f.write(line + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
