@@ -57,6 +57,9 @@ linux tests/antigravity::test_t3_path.T3PathCapture.test_the_shim_resolves_first
 linux tests/antigravity::test_t3_path.T3PathCapture.test_the_zshrc_before_this_fix_lets_mises_agy_win needs zsh, mise and chezmoi
 linux tests/antigravity::test_t3_path.T3PathCapture.test_without_the_shim_folder_nothing_is_put_on_the_path needs zsh, mise and chezmoi
 linux tests/auditing-obligations::test_check_verdict.SeverityGateTest.test_the_recorded_ci_speed_and_pr_triage_reports the recorded vouch reports are not on this machine
+linux tests/auditing-obligations::test_repair_scope.Confirm.test_recorded_report_03_line_64_is_withdrawn_and_the_other_changes_stay the recorded vouch run is not on this machine
+linux tests/auditing-obligations::test_repair_scope.Confirm.test_recorded_report_05_line_53_is_withdrawn_and_the_other_changes_stay the recorded vouch run is not on this machine
+linux tests/auditing-obligations::test_repair_scope.Confirm.test_recorded_report_06_line_52_is_withdrawn_and_the_other_changes_stay the recorded vouch run is not on this machine
 linux tests/container-mode::test_container_mode.LeanMiseSet.test_mise_reads_exactly_the_lean_tools_from_the_one_file_on_an_empty_home mise is not installed
 linux tests/instances::test_instances.ApplyTests.test_a_leftover_retro_block_is_ignored_on_both_profiles needs chezmoi on macOS (launchd units and the reconcile script are darwin-only)
 linux tests/instances::test_instances.ApplyTests.test_first_apply_with_no_flag_installs_inert_units_and_makes_no_launchctl_call needs chezmoi on macOS (launchd units and the reconcile script are darwin-only)
