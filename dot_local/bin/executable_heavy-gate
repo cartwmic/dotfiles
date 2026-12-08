@@ -37,8 +37,8 @@
 #   under (the 16 GB /tmp size limit less 2 GB headroom), biggest: 6.1 GB /tmp/a, 4.0 GB /tmp/b, 2.2 GB /tmp/c; clean up your own scratch there and retry". Why: on the agent host pod /tmp is
 #   a Kubernetes emptyDir with a 16 GB size limit, shared by every container of the pod. `df /tmp` shows the node's disk, not that limit, so the free-space
 #   rule above cannot see it, and the kubelet evicts the whole pod once /tmp passes the limit (three times in November 2026). The size is read by one `du`
-#   on every try, cut off after HEAVY_GATE_TMP_TIMEOUT seconds (default 10). A limit that is set but is not a number above 0, a `du` that cannot run or is cut
-#   off, or prints no size, refuses and says why; it never allows. This script never deletes anything: cleaning is the person's or
+#   on every try, cut off after HEAVY_GATE_TMP_TIMEOUT seconds (default 10). A limit that is set but is not a number above 0 or cannot be read, a `du` that cannot run or is cut
+#   off, or prints no size, refuses and says why; it never allows. A `du` that could not read part of /tmp (exit 1) still counts what it read, with a WARN line. This script never deletes anything: cleaning is the person's or
 #   agent's own call. Exit 76 and --wait are as for the other disk refusals. Needs GNU du and timeout (Linux); the pod's home ships the limit file, no other does.
 #   memory pressure level 1 or 2        memory free >= 30% (the kernel's own pressure figure, as memory_pressure reports it)
 #   (owner decision 2026-10-30: admit at level 2 when free >= 30%. Level 1 is normal, 2 warn, 4 critical; MAX_PRESSURE_LEVEL=2,
@@ -74,7 +74,7 @@
 # 0 or more, fractions allowed. The file is read on every try. The figure is read on every try and logged whether or not a limit is set.
 #
 # Log: one JSON line per event in ${HEAVY_GATE_LOG:-~/.local/state/heavy-gate/log.jsonl}: ts (UTC), event (allowed, refused, start or end), reason (when refused),
-# load1, load5, load15, mem_free_pct, io_pressure_some_avg10, free_gb (the volume that holds $HOME), tmp_used_gb (the /tmp tree as the try read it; null when no limit is set, and on end), slots_in_use and command (null in a check), and on end
+# load1, load5, load15, mem_free_pct, io_pressure_some_avg10, free_gb (the volume that holds $HOME), tmp_used_gb (the /tmp tree as the try read it; null when no limit is set, and on end), tmp_partial (true only when du could not read all of /tmp, so the size leaves part out), slots_in_use and command (null in a check), and on end
 # exit_code and seconds. Every try is a decision, so a job with --wait writes one refused line per try. A figure that could not be read is null. The readings are
 # those of the try (a fresh set on end). A job the memory watchdog stops gets its end line, with exit code 137. A log write that fails is said once on stderr and
 # changes neither the decision nor the exit code.
@@ -350,22 +350,25 @@ resolve_tmp_limit() {
   TMP_LIMIT=; TMP_LIMIT_BAD=
   if [ -n "${HEAVY_GATE_TMP_LIMIT_GB:-}" ]; then t_raw=$HEAVY_GATE_TMP_LIMIT_GB; t_from=HEAVY_GATE_TMP_LIMIT_GB
   else
-    t_raw=; [ ! -e "$TMP_LIMIT_FILE" ] || t_raw=$(first_setting "$TMP_LIMIT_FILE") || t_raw=
-    t_from="the tmp-limit-gb file"
+    t_raw=; t_from="the tmp-limit-gb file"
+    if [ -e "$TMP_LIMIT_FILE" ] && [ ! -r "$TMP_LIMIT_FILE" ]; then TMP_LIMIT_BAD="the tmp-limit-gb file $TMP_LIMIT_FILE cannot be read"; return 0; fi   # a limit that is there but unreadable is not "no limit"
+    [ ! -e "$TMP_LIMIT_FILE" ] || t_raw=$(first_setting "$TMP_LIMIT_FILE") || t_raw=
   fi
   [ -n "$t_raw" ] || return 0
   if positive "$t_raw"; then TMP_LIMIT=$t_raw; else TMP_LIMIT_BAD="$t_from is \"$t_raw\", not a number above 0"; fi
 }
 # One du over the tree: TMP_DU is its answer, TMP_USED_KB the size of the whole tree. Returns 1, with the reason in TMP_WHY, when du could not run, was cut off
-# (a cut-off answer is partial: its last line is some subdirectory, not the tree) or printed no size. du exits 1 for a directory it may not read but still prints the total, so 1 is fine.
+# (a cut-off answer is partial: its last line is some subdirectory, not the tree) or printed no size. du exits 1 for a directory it may not read, or a read error, and
+# still prints a total, but one that leaves that part out: the scan goes on with it, and TMP_PARTIAL says so (a WARN line, and tmp_partial in the log line).
 tmp_scan() {
-  TMP_USED_KB=; TMP_WHY=; t_rc=0
+  TMP_USED_KB=; TMP_WHY=; TMP_PARTIAL=; t_rc=0
   TMP_DU=$(timeout "$TMP_TIMEOUT" du -x -k -a -d 1 "$TMP_DIR" 2>/dev/null) || t_rc=$?
   case $t_rc in 0 | 1) ;; 124) TMP_WHY="du took more than ${TMP_TIMEOUT}s"; return 1 ;; *) TMP_WHY="du could not run, status $t_rc"; return 1 ;; esac
   t_last=${TMP_DU##*"$DFNL"}   # du prints the whole tree last, after its entries
   t_kb=${t_last%%"$TAB"*}
   case $t_kb in '' | *[!0-9]*) TMP_WHY="du printed no size for $TMP_DIR"; return 1 ;; esac
   TMP_USED_KB=$t_kb
+  if [ "$t_rc" = 1 ]; then TMP_PARTIAL=1; log WARN "du could not read all of $TMP_DIR; its size ($(gb_tenths "$t_kb") GB) leaves that part out, so the /tmp size limit may be passed without being seen"; fi
 }
 # The three biggest entries of the last scan, as "6.1 GB /tmp/a, 4.0 GB /tmp/b". `sed '$d'` drops the whole-tree line.
 tmp_top() {
@@ -771,6 +774,7 @@ LOADS
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$(if [ -n "$2" ]; then json_text "$2"; else printf null; fi)" \
     "$(json_number "${3:-}")" "$(json_number "${4:-}")" "$(json_number "${5:-}")" "$(json_number "${MEM_SEEN:-}")" "$(json_number "${IO_SEEN:-}")" "$free_gb" "$tmp_gb" \
     "$(slots_in_use)" "$(if [ -n "${JOB:-}" ]; then json_text "$JOB"; else printf null; fi)")
+  [ -z "${TMP_PARTIAL:-}" ] || rec="$rec,\"tmp_partial\":true"
   rec="$rec${LOG_TAIL:-}}"
   if ! { { [ -d "${LOG%/*}" ] || mkdir -p "$(dirname "$LOG")"; } && printf '%s\n' "$rec" >> "$LOG"; } 2>/dev/null; then
     [ -n "$LOG_WARNED" ] || log WARN "could not write the log $LOG; decisions and jobs are not recorded there"
@@ -787,14 +791,14 @@ snapshot() {
 }
 log_end() {
   [ "$STARTED" = 1 ] || return 0
-  STARTED=0; snapshot; TMP_USED_KB=   # the end line does not measure /tmp again
+  STARTED=0; snapshot; TMP_USED_KB=; TMP_PARTIAL=   # the end line does not measure /tmp again
   LOG_TAIL=$(printf ',"exit_code":%s,"seconds":%s' "$1" "$(( $(date +%s) - START_AT ))")
   log_event end
 }
 
 # One try. With $1 = 1 a slot is held on success and everything taken is dropped on refusal.
 try_gate() {
-  REASONS=; LOAD_ALL=; MEM_SEEN=; IO_SEEN=; FREE_KB=; TMP_USED_KB=; LOG_TAIL=
+  REASONS=; LOAD_ALL=; MEM_SEEN=; IO_SEEN=; FREE_KB=; TMP_USED_KB=; TMP_PARTIAL=; LOG_TAIL=
   tried=0; attempt "$@" || tried=$?
   [ -n "$LOAD_ALL$MEM_SEEN$IO_SEEN" ] || snapshot
   if [ "$tried" = 0 ]; then log_event allowed; else log_event refused "$REASONS"; fi
@@ -835,10 +839,8 @@ done
 # --wait ran out: 76 if the last try was refused for disk space, else 75
 give_up() { if [ "$DISK_REFUSED" = 1 ]; then exit "$EXIT_DISK"; fi; exit 75; }
 case $WAIT in '' | *[!0-9]*) log ERROR "--wait takes a whole number of seconds"; exit 2 ;; esac
-if ! number "$CHECK_WINDOW" || ! number "$POLL"; then log ERROR "HEAVY_GATE_CHECK_WINDOW and HEAVY_GATE_POLL must be numbers"; exit 2; fi
-number "$MIN_FREE_GB" || { log ERROR "HEAVY_GATE_MIN_FREE_GB must be a number of GB"; exit 2; }
-number "$TMP_HEADROOM_GB" || { log ERROR "HEAVY_GATE_TMP_HEADROOM_GB must be a number of GB"; exit 2; }
-number "$TMP_TIMEOUT" && positive "$TMP_TIMEOUT" || { log ERROR "HEAVY_GATE_TMP_TIMEOUT must be a number of seconds above 0"; exit 2; }
+if ! number "$CHECK_WINDOW" || ! number "$POLL" || ! positive "$TMP_TIMEOUT"; then log ERROR "HEAVY_GATE_CHECK_WINDOW, HEAVY_GATE_POLL and HEAVY_GATE_TMP_TIMEOUT must be numbers (the last above 0)"; exit 2; fi
+number "$MIN_FREE_GB" && number "$TMP_HEADROOM_GB" || { log ERROR "HEAVY_GATE_MIN_FREE_GB and HEAVY_GATE_TMP_HEADROOM_GB must be numbers of GB"; exit 2; }
 resolve_slots
 resolve_max_load
 [ "$SLOTS_ENV_BAD" = 0 ] || { log ERROR "HEAVY_GATE_SLOTS must be a whole number, 1 or more"; exit 2; }

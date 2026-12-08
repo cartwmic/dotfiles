@@ -396,8 +396,28 @@ class LinuxTmpLimit(LinuxGateCase):
         (locked / "secret").write_bytes(b"x")
         locked.chmod(0)
         self.addCleanup(locked.chmod, 0o755)
-        self.assertEqual(self.run_job(8).returncode, 0)
+        result = self.run_job(8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WARN: du could not read all of", result.stderr)   # the size leaves the folder out: say so
         self.assertEqual(self.run_job(3).returncode, 76)
+        allowed = self.entries()[0]
+        self.assertIs(allowed["tmp_partial"], True, "the log line says the size is a lower bound")
+        locked.chmod(0o755)
+        clean = self.run_job(8)
+        self.assertNotIn("du could not read", clean.stderr)
+        self.assertNotIn("tmp_partial", [e for e in self.entries() if e["event"] == "allowed"][-1], "a whole reading carries no partial flag")
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every file")
+    def test_a_limit_file_that_is_there_but_unreadable_refuses_and_is_not_no_limit(self):
+        limit = self.root / "tmp-limit-gb"
+        limit.write_text("8\n")
+        limit.chmod(0)
+        self.addCleanup(limit.chmod, 0o644)
+        result = self.run_job(None)
+        self.assertEqual(result.returncode, 76, result.stderr)
+        self.assertIn("the tmp-limit-gb file", result.stderr)
+        self.assertIn("cannot be read", result.stderr)
+        self.assertFalse(self.marker.exists())
 
     def test_a_wait_that_runs_out_ends_with_the_disk_exit_code(self):
         result = self.gate("--wait", "1", "--", "touch", str(self.marker), env={"HEAVY_GATE_TMP_LIMIT_GB": mib_as_gb(3), "HEAVY_GATE_TMP_HEADROOM_GB": "0"})
