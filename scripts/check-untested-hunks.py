@@ -41,6 +41,19 @@ test runs the same way and removes the scratch worktrees.
 
 Exit 0 clean, 1 an undeclared hunk, 2 BASE or HEAD does not resolve (a shallow checkout: fetch the history first).
 
+--reached [--strict] BASE HEAD: the cheap pass, for every pull request. Without --strict it only reports (UNREACHED lines, a GitHub annotation
+on each range, the record; the exit stays 0): measured on past pull requests, a blocking version stopped about half of those it could judge. With
+--strict an undeclared statement is a FAIL and the exit is 1, which is what a builder or a reviewer runs on a fix round. The mistake it names: a fix adds a branch (a lookup step, a fallback) and its test
+never gets there, so the test passes with the branch deleted (dotfiles#1405 round 2: a fake `ledger` first on PATH meant the state-folder
+step never ran; the reviewer emptied its loop and the test still passed). Undoing a whole hunk misses it, because undoing the hunk breaks
+something else. This pass runs the tests that name the script once, on a copy of HEAD whose script records which of its lines ran, and fails
+when a statement this pull request added was never run by any of them. Judged: every leaf statement (not a def, class, if, for, while, try or
+with line itself; not pass, global, nonlocal, raise, a docstring, or anything inside an except handler: an error path) that starts on an added line, a new script whole. A statement counts as run when
+any of its lines ran. Not judged, and printed NOT CHECKED: a `.tmpl` template (its line numbers are not the rendered ones), a script whose
+tests fail first, a script none of the tests ran at all (the full pass says whether a test depends on it). A statement no test can reach (a
+defence for a state that cannot happen) is declared with the same `Untested-change:` line as above, and the declaration excuses the hunk it
+was made for. The record gets "mode": "reached".
+
 Record: every run appends one JSON line (ts in UTC, script, action, outcome ok, failed, refused or error, exit, duration_ms, range, the
 counts hunks, scripts, fail, not_checked and declared, and the paths behind them: fail_paths, declared_paths, and not_checked_paths as
 {path, reason}) to the file ${XDG_STATE_HOME:-~/.local/state}/check-untested-hunks/log.jsonl on the machine that runs the check. A CI runner
@@ -76,6 +89,8 @@ POLL = 0.5  # how often a running test file is checked against the budget and TI
 STARTED = time.monotonic()
 STATS = {"range": None, "hunks": 0, "scripts": 0, "fail": 0, "not_checked": 0, "declared": 0,
          "fail_paths": [], "not_checked_paths": [], "declared_paths": []}  # what the run's log record counts
+UNREACHED = []  # --reached without --strict: the scripts with a statement no test ran, one entry per hunk
+COUNTED = {"judged": 0, "unreached": 0}  # --reached: the statements judged, and those no test ran
 DEADLINE = float("inf")  # monotonic time the run stops at. main() sets it; the end of main() sets it to 0, so every run stops at its next check
 
 
@@ -403,11 +418,194 @@ def report_untested(path, hunk, files, found, merge_base, new):
         % (path, where(start, count), (added[0].strip() if added else "(nothing: lines were removed)")[:100],
            (removed[0].strip() if removed else "(nothing: lines were added)")[:100], ", ".join(files), declare), "fail", path)
 
+JUDGED_NOT = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try,
+              ast.Match, ast.Pass, ast.Global, ast.Nonlocal)
+if hasattr(ast, "TryStar"):
+    JUDGED_NOT += (ast.TryStar,)
+
+# What goes into the copy of the script: it records each line the first time it runs, straight to a file (O_APPEND, one small write), so a
+# script that execs or calls os._exit loses nothing and the processes of one test run all add to the one file.
+TRACER = """import os as _reach_os, sys as _reach_sys, threading as _reach_threading
+_reach_file, _reach_fd, _reach_seen = __file__, _reach_os.open(%r, _reach_os.O_WRONLY | _reach_os.O_APPEND | _reach_os.O_CREAT), set()
+def _reach_trace(frame, event, arg):
+    if frame.f_code.co_filename != _reach_file: return None
+    if event == "line" and frame.f_lineno not in _reach_seen: _reach_seen.add(frame.f_lineno); _reach_os.write(_reach_fd, b"%%d\\n" %% frame.f_lineno)
+    return _reach_trace
+_reach_sys.settrace(_reach_trace); _reach_threading.settrace(_reach_trace); _reach_sys._getframe().f_trace = _reach_trace
+"""
+
+
+def instrument(text, out):
+    """(text with the tracer inserted, the 1-based line it starts on, how many lines it is), or None when the text does not parse. It goes
+    before the first statement that is not a docstring or a `from __future__` import."""
+    try:
+        body = ast.parse(text).body
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    i = 0
+    while i < len(body) and ((isinstance(body[i], ast.Expr) and isinstance(body[i].value, ast.Constant) and isinstance(body[i].value.value, str))
+                             or (isinstance(body[i], ast.ImportFrom) and body[i].module == "__future__")):
+        i += 1
+    lines = text.splitlines(keepends=True)
+    at = (min([body[i].lineno] + [d.lineno for d in getattr(body[i], "decorator_list", [])]) if i < len(body) else len(lines) + 1)
+    tracer = TRACER % out
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    lines[at - 1:at - 1] = [tracer]
+    return "".join(lines), at, tracer.count("\n")
+
+
+def type_checking(test):
+    """Whether an `if` test is `TYPE_CHECKING` or `typing.TYPE_CHECKING`: its body is for type checkers and never runs."""
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING")
+
+
+def judged_lines(text, added):
+    """{first line: (first, last)} of the leaf statements of `text` that start on a line in `added` (a set of line numbers)."""
+    out = {}
+    tree = ast.parse(text)
+    on_error_path = {id(inner) for handler in ast.walk(tree) if isinstance(handler, ast.ExceptHandler) for inner in ast.walk(handler)}
+    on_error_path |= {id(inner) for guard in ast.walk(tree) if isinstance(guard, ast.If) and type_checking(guard.test) for stmt in guard.body for inner in ast.walk(stmt)}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.stmt) or isinstance(node, JUDGED_NOT) or node.lineno not in added:
+            continue
+        if isinstance(node, ast.Raise) or id(node) in on_error_path:
+            continue  # an error path: it runs when something fails, and tests rarely make it (measured: five of seven judged pull requests had one); and `if TYPE_CHECKING:` bodies, which never run
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            continue  # it runs first, above the tracer, so no line of it is ever recorded
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and (isinstance(node.value.value, str) or node.value.value is Ellipsis):
+            continue
+        out[node.lineno] = (node.lineno, node.end_lineno or node.lineno)
+    return out
+
+
+def ran_lines(raw, at, size):
+    """The lines of the original script that the tracer saw, from the recorded lines of the copy (the tracer's own lines left out)."""
+    seen = set()
+    for word in raw.split():
+        n = int(word)
+        if n >= at + size:  # the tracer starts at line `at`, so nothing before it is ever recorded
+            seen.add(n - size)
+    return seen
+
+
+def reach(commit, path, files, parent, lock):
+    """(unreached, ran, ok): the judged lines no test ran as {first line: (first, last)}, the number of lines seen, and the failing test file
+    (None when the tests passed). Raises OutOfTime when the budget ends while it runs."""
+    with lock:
+        copy = Checkout(commit, parent)
+    try:
+        target = Path(copy.root) / path
+        out = os.path.join(parent, "reach-%s.lines" % os.path.basename(copy.root))
+        made = instrument(target.read_text(), out)
+        if made is None:
+            return None, 0, "the script does not parse"
+        target.write_text(made[0])
+        failed, _ran = run_tests(copy.root, files)
+        raw = Path(out).read_text() if os.path.exists(out) else ""
+        return ran_lines(raw, made[1], made[2]), len(raw.split()), failed
+    finally:
+        with lock:
+            copy.close()
+
+
+def report_unreached(path, hunk, missing, files, found, merge_base, strict):
+    """The verdict for the added statements of one hunk that no test ran: DECLARED when a commit's message excuses the hunk, else FAIL (with
+    --strict) or UNREACHED (a note: the run's exit stays 0). On GitHub each range is also an annotation on the pull request's changed line."""
+    removed, added, start, count = hunk
+    spans = sorted(missing.values())
+    COUNTED["unreached"] += len(spans)
+    where_text = ", ".join(where(a, b - a + 1) for a, b in spans[:6]) + (" and %d more" % (len(spans) - 6) if len(spans) > 6 else "")
+    reason = declared_reason(path, (removed, added), found, merge_base)
+    if reason:
+        say("DECLARED unreached change: %s %s: %s" % (path, where_text, reason), "declared", path)
+        return
+    plural = len(spans) > 1
+    body = ("%s %s %s added by this pull request, and no test that names the script ever runs %s (tests that name it: %s).\n"
+            "  A test that passes with them deleted proves nothing about them. Make a test reach them: the step may be hidden behind an earlier one\n"
+            "  that always answers first (a fake on PATH, a default that is always set), so take that one away in the test.\n"
+            "  If no test can reach them (a defence for a state that cannot happen), add a line to a commit message of the pull request:\n"
+            "  %s: %s: <why no test can reach it, in one line>"
+            % (path, where_text, "are" if plural else "is", "them" if plural else "it", ", ".join(files), TRAILER, path))
+    if os.environ.get("GITHUB_ACTIONS"):
+        for a, b in spans:
+            print("::%s file=%s,line=%d,endLine=%d::%s" % ("error" if strict else "warning", path, a, b,
+                                                           "added, and no test that names this script runs it (check-untested-hunks --reached)"))
+    if strict:
+        say("FAIL unreached change: " + body, "fail", path)
+    else:
+        UNREACHED.append(path)
+        say("UNREACHED change: " + body, None, path)
+
+
+def reached_pass(head, merge_base, changed, new, found, strict):
+    """The --reached pass over the pull request's changed code hunks. Returns the exit code."""
+    global DEADLINE
+    by_path = {}
+    for path, hunk in changed:
+        by_path.setdefault(path, []).append(hunk)
+    STATS["hunks"], STATS["scripts"] = len(changed), len(by_path)
+    print("check-untested-hunks --reached: %d changed code hunks in %d scripts, %s..%s" % (len(changed), len(by_path), merge_base[:8], head[:8]))
+    lock = threading.Lock()
+    jobs = []
+    with tempfile.TemporaryDirectory(prefix="untested-hunks-") as parent, ThreadPoolExecutor(WORKERS) as pool:
+        try:
+            for path, hunks_here in by_path.items():
+                files = tests_for(head, path)
+                if not files:
+                    if path in new and strict:
+                        report_untested(path, hunks_here[0], files, found, merge_base, True)
+                    else:
+                        say("NOT CHECKED %s: no test file names it" % path, "not_checked", path, "no test file names it")
+                    continue
+                if path.endswith(".tmpl"):
+                    say("NOT CHECKED %s: a template (its line numbers are not the rendered script's)" % path, "not_checked", path, "a template")
+                    continue
+                jobs.append((path, hunks_here, files, pool.submit(reach, head, path, files, parent, lock)))
+            for path, hunks_here, files, future in jobs:
+                try:
+                    ran, seen, failed = future.result()
+                except OutOfTime:
+                    for hunk in hunks_here:
+                        say(not_checked(path, hunk), "not_checked", path, "time budget")
+                    continue
+                except Hang as hang:
+                    say("NOT CHECKED %s: %s ran longer than %d s" % (path, hang, TIMEOUT), "not_checked", path, "a test ran too long")
+                    continue
+                except Exception as err:  # a script that cannot be copied or read: the pass is a note, so it never fails the job for one script
+                    why = "it could not be run under the recorder (%s: %s)" % (type(err).__name__, str(err)[:120])
+                    say("NOT CHECKED %s: %s" % (path, why), "not_checked", path, why)
+                    continue
+                if ran is None or failed or seen == 0:
+                    why = failed if ran is None else "its tests fail in %s with the script recording its lines" % failed if failed else "no test ran a line of it (the full pass says whether a test depends on it)"
+                    say("NOT CHECKED %s: %s" % (path, why), "not_checked", path, why)
+                    continue
+                text = git("show", "%s:%s" % (head, path))
+                for hunk in hunks_here:
+                    added = set(range(hunk[2], hunk[2] + hunk[3]))
+                    judged = judged_lines(text, added)
+                    COUNTED["judged"] += len(judged)
+                    missing = {n: span for n, span in judged.items() if not any(line in ran for line in range(span[0], span[1] + 1))}
+                    if missing:
+                        report_unreached(path, hunk, missing, files, found, merge_base, strict)
+        finally:
+            DEADLINE = 0.0
+            pool.shutdown(wait=True, cancel_futures=True)
+    code = 1 if STATS["fail"] else 0
+    print("check-untested-hunks --reached: %d added statements judged, %d never run by a test of their script (%d scripts not checked)"
+          % (COUNTED["judged"], COUNTED["unreached"], STATS["not_checked"]))
+    log_run("failed" if code else "ok", code, mode="reached", strict=strict, judged=COUNTED["judged"], unreached_statements=COUNTED["unreached"], unreached=len(UNREACHED),
+            unreached_paths=sorted(set(UNREACHED)))
+    return code
+
 
 def main(argv):
     global DEADLINE
-    if len(argv) != 3:
-        print("usage: check-untested-hunks.py BASE HEAD", file=sys.stderr)
+    reached = "--reached" in argv
+    strict = "--strict" in argv
+    argv = [a for a in argv if a not in ("--reached", "--strict")]
+    if len(argv) != 3 or (strict and not reached):
+        print("usage: check-untested-hunks.py [--reached [--strict]] BASE HEAD", file=sys.stderr)
         log_run("refused", 2, reason="usage")
         return 2
     STATS["range"] = "%s..%s" % (argv[1], argv[2])
@@ -422,6 +620,8 @@ def main(argv):
         return 2
     DEADLINE = time.monotonic() + BUDGET
     signal.signal(signal.SIGTERM, stop_on_term)
+    if reached:
+        return reached_pass(head, merge_base, changed, new, found, strict)
     by_path = {}
     for path, hunk in changed:
         by_path.setdefault(path, []).append(hunk)
