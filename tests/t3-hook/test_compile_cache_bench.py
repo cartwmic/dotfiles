@@ -75,12 +75,30 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("bench stopped", r.stderr)
         self.assertNotIn("warm against off", r.stdout)
-        self.assertEqual(json.loads(self.log.read_text().splitlines()[-1])["outcome"], "failed")
+        line = json.loads(self.log.read_text().splitlines()[-1])
+        self.assertEqual(line["outcome"], "failed")
+        self.assertIn("differed from the first call's", line["reason"])
+        self.assertIn("duration_ms", line)
 
     def test_a_missing_hook_is_said_and_the_exit_code_is_not_zero(self):
         r = self.run_script("bench", "--calls", "1", "--repo", str(self.tmp / "nothing"))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("no hook at", r.stderr)
+        line = json.loads(self.log.read_text().splitlines()[-1])
+        self.assertEqual((line["cmd"], line["outcome"]), ("bench", "failed"))
+        self.assertIn("no hook at", line["reason"])
+        self.assertIn("duration_ms", line)
+
+    def test_a_count_or_window_that_cannot_work_is_a_usage_error_and_a_log_line(self):
+        for args, word in ((("bench", "--calls", "0"), "--calls"), (("bench", "--calls", "-3"), "--calls"), (("volume", "--hours", "0"), "--hours"), (("volume", "--hours", "-1"), "--hours")):
+            with self.subTest(args):
+                r = self.run_script(*args)
+                self.assertEqual(r.returncode, 2)
+                self.assertNotIn("Traceback", r.stderr)
+                line = json.loads(self.log.read_text().splitlines()[-1])
+                self.assertEqual((line["cmd"], line["outcome"]), (args[0], "usage"))
+                self.assertIn(word, line["reason"])
+                self.assertIn("duration_ms", line)
 
     def test_an_unwritable_log_does_not_change_the_result(self):
         self.log = self.tmp / "file" / "bench.jsonl"

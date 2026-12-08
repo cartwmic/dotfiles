@@ -30,7 +30,7 @@
 #                       state $HOME/.local/share/coordinator-work (docs/work-instance.md there)
 # The instances.coordinator.enabled flag is not read, so chezmoi never has to manage the daemon's unit. Each command runs the hook with
 # COORDINATOR_STATE_DIR set (the $HOME in it expands when the hook runs, not here) and starts node with the words of .chezmoitemplates/node_hook_launcher
-# (Node's compile cache under the XDG cache folder, then the node flags; the Cursor install uses the same words), then the entry's args. failClosed ends the command
+# (the node flags, and on the personal profile Node's compile cache under the XDG cache folder in front; the Cursor install uses the same words), then the entry's args. failClosed ends the command
 # with "|| exit 2" (a failing hook blocks the call). t3Only starts it with the T3CODE_THREAD_ID guard, so it does nothing outside a T3 session.
 # They are found by "src/t3-hook/hook.ts" in their command: each apply drops them from every event and appends the printed ones.
 # Off (no hook file, or termux), they are removed. A checkout that cannot print its entries (an older hook without the flag, output that
