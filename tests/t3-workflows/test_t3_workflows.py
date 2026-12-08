@@ -144,9 +144,9 @@ for (const st of ['explore-and-plan', 'plan-check', 'plan-approval', 'prepare-wo
 const probeRow = logRows().find((r) => r.workflow === 'change' && r.run === 'f1-test' && r.stage === 'explore-and-plan' && r.outcome === 'result-keys');
 if (!probeRow) fail('change did not log the explore-and-plan result-keys probe row');
 else {
-  if (!Array.isArray(probeRow.keys)) fail('the result-keys probe row has no keys array');
-  if (JSON.stringify(probeRow).includes('Plan:')) fail('the result-keys probe row leaked planner text');
-  console.log('probe row: ' + JSON.stringify(probeRow));
+  same(probeRow.keys, ['thread', 'value'], 'the result-keys probe row lists the planner result key names');
+  same(Object.keys(probeRow).sort(), ['keys', 'outcome', 'run', 'stage', 'utc', 'workflow'], 'the result-keys probe row has only the expected fields');
+  if (JSON.stringify(probeRow).includes('VERDICT: PASS')) fail('the result-keys probe row leaked planner text');
 }
 
 // 5. Fail closed: an existing branch must NOT invoke implement or edit main
