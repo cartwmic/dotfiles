@@ -147,10 +147,13 @@ def unlock(folder):
         here = todo.pop()
         try:
             os.chmod(here, 0o700)
+        except OSError:  # it may still be traversable, so go on to its children
+            pass
+        try:
             with os.scandir(here) as entries:
                 todo.extend(e.path for e in entries if e.is_dir(follow_symlinks=False))
         except OSError:  # this one stays locked; its siblings must still be unlocked
-            continue
+            pass
 
 
 def remove_folder(folder, base, made):
@@ -261,10 +264,11 @@ def main(argv):
         say(f"refused: the temp directory {base} is under your home folder, and the clones would fill the home volume; unset TMPDIR or point it outside {Path.home()}")
         return finish(2, "tmp-under-home")
 
-    closing = []  # set once the delete is next: from then on a signal changes nothing
+    closing = []  # set by the first signal, or when the delete is next: from then on a signal changes nothing
 
     def on_signal(signum, _frame):
         if not closing:
+            closing.append(True)  # the one signal that raises; a second one, wherever it lands (even as the group is being stopped), does nothing
             raise Interrupted(128 + signum)
 
     # Handlers and the try come before the folder exists, and signals wait while it is made, so no moment leaves a folder with nothing to delete it.

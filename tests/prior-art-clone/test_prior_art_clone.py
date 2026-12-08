@@ -175,12 +175,8 @@ class Harness(unittest.TestCase):
 
     def run_with_one_unlockable_sibling_first(self):
         """CMD leaves an unreadable directory `aa` and a plain one `zz` side by side. Directory listings come sorted and the unlock takes the last one first, so
-        `zz` is reset first, and that reset is made to fail. `aa` still has to be unlocked, or the delete fails on it. Returns how many folders are left."""
-        patch = ("real_chmod, real_scandir = os.chmod, os.scandir\n"
-                 "def chmod(path, mode, **k):\n"
-                 "    if os.path.basename(path) == 'zz':\n"
-                 "        raise PermissionError(1, 'no')\n"
-                 "    return real_chmod(path, mode, **k)\n"
+        `zz` is handled first, and listing it is made to fail. `aa` still has to be unlocked, or the delete fails on it. Returns how many folders are left."""
+        patch = ("real_scandir = os.scandir\n"
                  "class Listing:\n"
                  "    def __init__(self, entries):\n"
                  "        self.entries = entries\n"
@@ -191,11 +187,48 @@ class Harness(unittest.TestCase):
                  "def scandir(path):\n"
                  "    if not isinstance(path, str):\n"
                  "        return real_scandir(path)\n"
+                 "    if os.path.basename(path) == 'zz':\n"
+                 "        raise PermissionError(1, 'no')\n"
                  "    with real_scandir(path) as entries:\n"
                  "        return Listing(sorted(entries, key=lambda e: e.name))\n"
-                 "os.chmod, os.scandir = chmod, scandir\n")
+                 "os.scandir = scandir\n")
         self.addCleanup(subprocess.run, ["chmod", "-R", "u+rwx", str(self.tmp)])
         self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", "mkdir aa zz; touch aa/f; chmod 000 aa"], STUB_MIB="0")
+        return len(self.folders())
+
+    def run_with_a_second_signal_as_the_group_is_stopped(self):
+        """CMD (which stays running) says it is ready; the next size read sends the first SIGTERM; the second lands just as the stop of CMD's group begins.
+        Returns CMD's pid."""
+        patch = ("real_bytes, real_kill = mod.SizeWatch.bytes, mod.kill_group\n"
+                 "first = []\n"
+                 "def armed():\n"
+                 "    return os.path.exists(os.environ['STUB_DIR'] + '/arm')\n"
+                 "def read(self):\n"
+                 "    if armed() and not first:\n"
+                 "        first.append(1)\n"
+                 "        os.kill(os.getpid(), signal.SIGTERM)\n"
+                 "    return real_bytes(self)\n"
+                 "def kill_group(proc):\n"
+                 "    if armed():\n"
+                 "        os.kill(os.getpid(), signal.SIGTERM)\n"
+                 "    return real_kill(proc)\n"
+                 "mod.SizeWatch.bytes, mod.kill_group = read, kill_group\n")
+        self.done = self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", 'echo $$ > "$STUB_DIR/cmdpid"; touch "$STUB_DIR/arm"; exec tail -f /dev/null >/dev/null 2>&1'])
+        pid = int((self.stub / "cmdpid").read_text())
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        return pid
+
+    def run_with_an_unlockable_parent(self):
+        """CMD leaves a directory `zz` that can be read but whose permission reset is made to fail, with an unreadable directory inside it. The unlock must still
+        reach the inner one, or the delete fails on it. Returns how many folders are left."""
+        patch = ("real_chmod = os.chmod\n"
+                 "def chmod(path, mode, **k):\n"
+                 "    if os.path.basename(path) == 'zz':\n"
+                 "        raise PermissionError(1, 'no')\n"
+                 "    return real_chmod(path, mode, **k)\n"
+                 "os.chmod = chmod\n")
+        self.addCleanup(subprocess.run, ["chmod", "-R", "u+rwx", str(self.tmp)])
+        self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", "mkdir -p zz/inner; touch zz/inner/f; chmod 000 zz/inner"], STUB_MIB="0")
         return len(self.folders())
 
     def run_patched(self, patch, args, **env):
@@ -494,8 +527,20 @@ class PriorArtClone(Harness):
         self.assertEqual((rec["outcome"], rec["capped"], rec["cleaned"]), ("interrupted", True, True))
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
-    def test_a_folder_whose_reset_fails_does_not_leave_its_locked_sibling_locked(self):
+    def test_a_folder_that_cannot_be_listed_does_not_leave_its_locked_sibling_locked(self):
         self.assertEqual(self.run_with_one_unlockable_sibling_first(), 0)
+
+    def test_a_second_signal_as_the_group_is_stopped_does_not_leave_the_command_running(self):
+        pid = self.run_with_a_second_signal_as_the_group_is_stopped()
+        self.assertEqual(self.done.returncode, 128 + signal.SIGTERM, self.done.stderr)
+        self.assertFalse(alive(pid))
+        self.assertEqual(self.folders(), [])
+        (rec,) = self.records()
+        self.assertEqual((rec["outcome"], rec["cleaned"]), ("interrupted", True))
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
+    def test_a_directory_whose_reset_fails_does_not_hide_its_locked_children(self):
+        self.assertEqual(self.run_with_an_unlockable_parent(), 0)
 
     def test_a_command_that_deletes_its_own_folder_is_not_called_a_refusal(self):
         code, _out, err = self.run_to_end(["file:///x/one", "--", "sh", "-c", 'rm -rf "$PRIOR_ART_DIR"'])
@@ -627,7 +672,7 @@ class RedControls(Harness):
 
     def mutant(self, old, new):
         text = SCRIPT.read_text()
-        self.assertIn(old, text)
+        self.assertEqual(text.count(old), 1)
         copy = self.root / "mutant"
         copy.write_text(text.replace(old, new))
         copy.chmod(0o755)
@@ -689,8 +734,14 @@ class RedControls(Harness):
         self.mutant("    except OSError:\n        sys.stderr = open(os.devnull", "    except ZeroDivisionError:\n        sys.stderr = open(os.devnull")
         self.assertNotEqual(self.run_capped_with_stderr_closed(), 3)
 
+    def test_without_the_flag_set_by_the_first_signal_a_second_one_as_the_group_is_stopped_leaves_the_command_running(self):
+        self.mutant("            closing.append(True)  # the one signal that raises; a second one, wherever it lands (even as the group is being stopped), does nothing\n", "")
+        pid = self.run_with_a_second_signal_as_the_group_is_stopped()
+        self.assertTrue(alive(pid))
+
     def test_without_the_closing_flag_a_second_signal_skips_the_delete(self):
-        self.mutant("        if not closing:\n            raise Interrupted(128 + signum)", "        if True:\n            raise Interrupted(128 + signum)")
+        self.mutant("        if not closing:\n            closing.append(True)  # the one signal that raises; a second one, wherever it lands (even as the group is being stopped), does nothing\n            raise Interrupted(128 + signum)",
+                    "        if True:\n            raise Interrupted(128 + signum)")
         done = self.run_patched(SIGNALS_THROUGHOUT_THE_END, ["file:///x/one", "--", "sh", "-c", 'touch "$STUB_DIR/arm"'])
         self.assertNotEqual(done.returncode, 128 + signal.SIGTERM)
         self.assertEqual(len(self.folders()), 1)
@@ -714,10 +765,16 @@ class RedControls(Harness):
         self.assertEqual(self.records()[0]["walks"], 3)  # after the clone, after CMD, and the one at the cleanup that could hang
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
-    def test_without_the_per_folder_catch_a_failed_reset_leaves_the_locked_sibling_locked(self):
-        self.mutant("        except OSError:  # this one stays locked; its siblings must still be unlocked\n            continue",
+    def test_without_the_per_folder_catch_a_failed_listing_leaves_the_locked_sibling_locked(self):
+        self.mutant("        except OSError:  # this one stays locked; its siblings must still be unlocked\n            pass",
                     "        except OSError:  # this one stays locked; its siblings must still be unlocked\n            return")
         self.assertEqual(self.run_with_one_unlockable_sibling_first(), 1)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
+    def test_without_the_separate_reset_a_failed_reset_hides_the_locked_children(self):
+        self.mutant("        except OSError:  # it may still be traversable, so go on to its children\n            pass",
+                    "        except OSError:  # it may still be traversable, so go on to its children\n            continue")
+        self.assertEqual(self.run_with_an_unlockable_parent(), 1)
 
     def test_without_the_inode_check_a_swapped_folder_is_deleted(self):
         self.mutant("and (now.st_dev, now.st_ino) == made", "")
@@ -751,7 +808,7 @@ class RedControls(Harness):
         self.signal_during_mkdtemp()
         self.assertEqual(len(self.folders()), 1)
 
-    def test_without_the_du_error_handling_a_missing_du_ends_the_run_in_a_traceback(self):
+    def test_without_the_du_error_handling_a_missing_du_fails_the_run_instead_of_a_warning(self):
         self.mutant("except OSError:  # no du to run", "except ZeroDivisionError:  # no du to run")
         tools = self.root / "bin"
         tools.mkdir()
