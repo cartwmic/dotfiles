@@ -88,6 +88,8 @@ class SizeWatch:
     def bytes(self):
         started = time.monotonic()
         kib = self.read(self.prefix)
+        if kib is None and not os.path.lexists(self.folder):  # CMD removed the folder: it holds nothing, and that is not a du problem
+            kib = 0
         if kib is None and self.prefix:  # nice or ionice may be refused here (a locked-down container): read plainly rather than not at all
             self.prefix = []
             kib = self.read([])
