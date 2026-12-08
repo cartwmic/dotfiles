@@ -2,22 +2,28 @@
 """suite-receipt (dot_local/bin/executable_suite-receipt): the helper that remembers a passing kgate suite per tree.
 
 Every case runs the real helper in a scratch git repo, with the real kgate script (rendered by chezmoi) loaded for the tree hash and a fake `kgate` runner
-on PATH (tests/support/suite_receipt_fixture.py). Waits are on files and pipes, never on the clock.
+on PATH (tests/support/suite_receipt_fixture.py). Waits are on files and pipes, never on the clock. The first `run` or `helper` call starts the helper for real;
+the later ones call it in this process (tests/support/inproc.py). A case that needs a second process (a lock held by another run, a signal) uses `start`.
 
     python3 tests/suite-receipt/test_suite_receipt.py
 """
+import atexit
 import fcntl
 import importlib.machinery
 import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import gitcopy  # noqa: E402
+import inproc  # noqa: E402
 import suite_receipt_fixture as F  # noqa: E402
 
 PASS_ONCE = ("sh", "-c", 'test -e "$FAKE_DIR/pass" || { : > "$FAKE_DIR/pass"; exit 1; }')   # fails the first time it runs, passes after
@@ -37,9 +43,51 @@ def wait_for(path):
         pass
 
 
+_TEMPLATE = []
+
+
+def template_repo():
+    """The scratch repo every case starts from, made once (git init, add, commit) and copied for each case."""
+    if not _TEMPLATE:
+        root = Path(tempfile.mkdtemp(prefix="sr-template-"))
+        atexit.register(shutil.rmtree, root, True)
+        repo = root / "repo"
+        repo.mkdir()
+        F.git(repo, "init", "-q", "-b", "main")
+        (repo / ".gitignore").write_text("ignored.txt\n")
+        (repo / "a.txt").write_text("a\n")
+        (repo / "b.txt").write_text("b\n")
+        F.git(repo, "add", "-A")
+        F.git(repo, "commit", "-qm", "init")
+        _TEMPLATE.append(repo)
+    return _TEMPLATE[0]
+
+
+class Fixture(F.Fixture):
+    """The shared fixture with a copy of the template repo (hard-linked objects), and `run` and `helper` answered in this process after the first real start."""
+
+    def make_repo(self):
+        gitcopy.copytree(template_repo(), self.repo, dirs_exist_ok=True)
+
+    def call(self, args, cwd, env):
+        """The helper with `args`: the first call a started process, the later ones in this process with the handlers it installs undone after."""
+        handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+        try:
+            return inproc.run(F.HELPER, *args, env=env, cwd=str(cwd or self.repo), timeout=120)
+        finally:
+            for s, h in handlers.items():
+                signal.signal(s, h)
+
+    def run(self, suite="tests/x", command=("true",), cwd=None, flags=(), extra=(), **env):
+        return self.call(self.cmd(suite, command, flags, extra=extra)[3:], cwd, self.env(**env))
+
+    def helper(self, *args, cwd=None, **env):
+        return self.call(args, cwd, self.env(**env))
+
+
 class Base(unittest.TestCase):
     def setUp(self):
-        self.f = F.Fixture()
+        self.f = Fixture()
         self.addCleanup(self.f.close)
 
     def edit(self, name="a.txt", text="changed\n"):

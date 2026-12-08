@@ -87,6 +87,10 @@ class Fixture:
             d.mkdir()
         (self.bin / "kgate").write_text(FAKE_KGATE)
         (self.bin / "kgate").chmod(0o755)
+        self.make_repo()
+
+    def make_repo(self):
+        """The scratch git repo, in the empty folder self.repo: two tracked files and one ignored name."""
         git(self.repo, "init", "-q", "-b", "main")
         (self.repo / ".gitignore").write_text("ignored.txt\n")
         (self.repo / "a.txt").write_text("a\n")
