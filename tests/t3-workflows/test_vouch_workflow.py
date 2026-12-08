@@ -117,7 +117,7 @@ process.env.ASK_OWNER_T3_BIN = path.join(root, 't3-bin', 't3');
 if (sc.noThread) delete process.env.AGENT_COORDINATOR_THREAD_ID; else process.env.AGENT_COORDINATOR_THREAD_ID = sc.liveNotice ? sc.liveNotice.threadId : 'coord-thread';
 
 const mkYieldable = (thunk) => ({ _kind: 'yieldable', [Symbol.iterator]: function* () { return yield thunk; } });
-const allCalls = []; const agentCalls = []; const stepNames = []; const diffs = {};
+const allCalls = []; const agentCalls = []; const stepNames = []; const diffs = {}; const secondReads = {};
 const Effect = {
   fn: (genFn) => (...args) => ({ _kind: 'effect', genFn, args }),
   // a real Effect can be yielded from another generator (`yield* readEffect(r)`); so can this one
@@ -184,6 +184,28 @@ function behave(name, opts) {
         else if (rm) fs.writeFileSync(rm[1], `${what === 'PASS' ? 'Repairs: none\n' : scopedDefault ? 'Repairs\n1. Line 1: fix it\n' : 'Repairs\n1. fix it\n'}${sc.driftReport ? '\n## Drift (not repairs)\n- moved later\n' : ''}`);
       }
       fs.writeFileSync(out, `check: ${check}\nfile-sha256: ${hash}\nreader: ${who}\nverdict: ${what === 'FAIL' ? 'FAIL' : 'PASS'}\n\nreason\n`);
+    }
+  } else if (name.startsWith('second-read-')) {
+    // the second reader: CONFIRMED for every key of its lines file unless the scenario says otherwise. sc.secondRead = { <round>: { withdraw: [keys], omit: [keys], noFile: true, tamper: [targets], rows: [raw rows] } }
+    const round = Number(/^second-read-r(\d+)/.exec(name)[1]);
+    const k = (sc.secondRead || {})[round] || {};
+    const linesPath = /\): (\S+SECOND-READ-LINES\.md)/.exec(brief)[1];
+    const verdictPath = /Write exactly one file: (\S+SECOND-READ\.md)\./.exec(brief)[1];
+    const file = /Repaired file \(the candidate[^)]*\): (\S+)/.exec(brief)[1];
+    const readCopy = /as the round's readers read it: (\S+)/.exec(brief)[1];
+    const diffPath = /The diff from that copy to the repaired file: (\S+)/.exec(brief)[1];
+    const keys = fs.readFileSync(linesPath, 'utf8').split('\n').filter(Boolean);
+    secondReads[name] = { keys, brief };
+    if (!k.noFile) fs.writeFileSync(verdictPath, [...keys.filter((x) => !(k.omit || []).includes(x)).map((x) => `${x}: ${(k.withdraw || []).includes(x) ? 'WITHDRAW the new words do not stand' : 'CONFIRMED'}`), ...(k.rows || [])].join('\n') + '\n');
+    const dir = path.dirname(readCopy);
+    for (const t of k.tamper || []) {
+      if (t === 'owner') fs.appendFileSync(file, 'SNEAKED INTO THE OWNER FILE\n');
+      else if (t === 'asread') fs.writeFileSync(readCopy, 'TAMPERED AS-READ LINE\n' + fs.readFileSync(readCopy, 'utf8'));
+      else if (t === 'plan') fs.writeFileSync(path.join(dir, 'REPAIR-PLAN.json'), JSON.stringify({ agent_items: [], checked: [], allowed_lines: [1] }));
+      else if (t === 'brief') fs.writeFileSync(path.join(dir, 'REPAIR-BRIEF.md'), 'TAMPERED BRIEF\n');
+      else if (t === 'lines') fs.writeFileSync(linesPath, 'Line 1\n');
+      else if (t === 'diff') fs.writeFileSync(diffPath, 'TAMPERED DIFF\n');
+      else if (t === 'snap') fs.appendFileSync(path.join(dir, 'second-read-snap', fs.readdirSync(path.join(dir, 'second-read-snap')).find((n) => n.startsWith('candidate-'))), 'TAMPERED SNAPSHOT\n');
     }
   } else if (name.startsWith('repair-')) {
     const round = Number(/^repair-r(\d+)/.exec(name)[1]);
@@ -346,8 +368,10 @@ const verify = require('node:child_process').spawnSync(sc.vouchBin, ['verify', f
 const ctxDir = path.join(dir, (result && result.outDir ? path.basename(result.outDir) : 'vouch-out'), 'context');
 const context = fs.existsSync(ctxDir) ? Object.fromEntries(fs.readdirSync(ctxDir).map((n) => [n, fs.readFileSync(path.join(ctxDir, n), 'utf8').split(root).join('<ROOT>')])) : {};
 const repairFiles = {};
-if (result && result.outDir && fs.existsSync(result.outDir)) for (const r of fs.readdirSync(result.outDir).filter((n) => /^r\d+$/.test(n))) for (const n of fs.readdirSync(path.join(result.outDir, r)).filter((n) => n.startsWith('REPAIR-'))) repairFiles[`${r}/${n}`] = fs.readFileSync(path.join(result.outDir, r, n), 'utf8');
-console.log(JSON.stringify({ finalText: fs.readFileSync(file, 'utf8'), repairFiles, probes: globalThis.__probes || [], threw, lineage, lockNow, folders, workDir: dir, onEndWired: typeof wf.opts.onEnd, payloadSchema: wf.opts.payload, diffs, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, sends, finalVerify: verify.status, finalSha: sha(file) }));
+if (result && result.outDir && fs.existsSync(result.outDir)) for (const r of fs.readdirSync(result.outDir).filter((n) => /^r\d+$/.test(n))) for (const n of fs.readdirSync(path.join(result.outDir, r)).filter((n) => /^(REPAIR-|SECOND-READ)/.test(n) && fs.statSync(path.join(result.outDir, r, n)).isFile())) repairFiles[`${r}/${n}`] = fs.readFileSync(path.join(result.outDir, r, n), 'utf8');
+const archives = {};
+if (result && result.outDir && fs.existsSync(result.outDir)) for (const r of fs.readdirSync(result.outDir).filter((n) => /^r\d+$/.test(n))) { const f = path.join(result.outDir, r, path.basename(file)); if (fs.existsSync(f)) archives[`${r}/${path.basename(file)}`] = fs.readFileSync(f, 'utf8'); }
+console.log(JSON.stringify({ archives, finalText: fs.readFileSync(file, 'utf8'), repairFiles, probes: globalThis.__probes || [], threw, lineage, lockNow, folders, workDir: dir, onEndWired: typeof wf.opts.onEnd, payloadSchema: wf.opts.payload, diffs, secondReads, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, sends, finalVerify: verify.status, finalSha: sha(file) }));
 """
 
 
@@ -620,7 +644,7 @@ class VouchFast(unittest.TestCase):
     def test_round_two_is_one_reader_for_a_small_repair_and_all_three_checks_are_recorded_against_the_final_bytes(self):
         out = run_scenario(scenario("f1", verdicts={"1:recall": "FAIL"}, repair_lines={1: 2}))
         self.assertEqual((out["result"]["outcome"], out["result"]["rounds"]), ("passed", 2))
-        self.assertEqual([c["name"] for c in out["agentCalls"]], ["read-r1-recall", "read-r1-precision", "read-r1-facts", "repair-r1", "read-r2-all"])
+        self.assertEqual([c["name"] for c in out["agentCalls"]], ["read-r1-recall", "read-r1-precision", "read-r1-facts", "repair-r1", "second-read-r1", "read-r2-all"])  # the second read sits between the repairer and the record
         self.assertEqual(paths(out), ["full", "diff-one"])
         final = checks_for_final_bytes(out)
         self.assertEqual(sorted((x["check"], x["passed"], x["by"]) for x in final), sorted((c, True, "vouch-reader-f1-r2-all") for c in ("recall", "precision", "facts")))
@@ -641,7 +665,7 @@ class VouchFast(unittest.TestCase):
     def test_a_diff_that_cannot_be_made_or_is_too_big_falls_back_to_a_full_read(self):
         out = run_scenario(scenario("f3-bin", verdicts={"1:recall": "FAIL"}, writeBinaryInRound=1, repair="agent"))  # repair="agent": a repairer that rewrites the whole file as binary is the old free-editing path (scope would put it back)
         self.assertEqual(paths(out), ["full", "full"])
-        out = run_scenario(scenario("f3-err", verdicts={"1:recall": "FAIL"}, breakBaseInRound=1))  # `diff` exits 2: there is no base to diff against
+        out = run_scenario(scenario("f3-err", {"secondRead": False}, verdicts={"1:recall": "FAIL"}, breakBaseInRound=1))  # `diff` exits 2: there is no base to diff against (secondRead false: the second read needs the as-read copy this scenario deletes, and ends the run not passed)
         self.assertEqual(paths(out), ["full", "full"])
         out = run_scenario(scenario("f3-big", verdicts={"1:recall": "FAIL"}, repair_lines={1: 61}))  # over 60 changed lines
         self.assertEqual(paths(out), ["full", "full"])
@@ -651,7 +675,7 @@ class VouchFast(unittest.TestCase):
         self.assertEqual(paths(out), ["full", "diff-one"])
 
     def test_a_full_fallback_moves_the_diff_base_to_that_rounds_copy_and_a_diff_base_stays_the_last_full_read(self):
-        out = run_scenario(scenario("f4-move", verdicts=FAIL_R1_R2, breakBaseInRound=1, repair_lines={1: 2, 2: 2}))
+        out = run_scenario(scenario("f4-move", {"secondRead": False}, verdicts=FAIL_R1_R2, breakBaseInRound=1, repair_lines={1: 2, 2: 2}))
         self.assertEqual(paths(out), ["full", "full", "diff-one"])
         self.assertIn("/vouch-out/r2/report.md", brief_of(out, "read-r3-all"))  # the base is round 2's copy
         self.assertEqual(out["diffs"]["read-r3-all"].count("+repair r2 line"), 2)
@@ -1685,6 +1709,208 @@ class VouchRecordedRepair(unittest.TestCase):
         self.assertEqual(out["finalText"].split("\n")[99], doc.split("\n")[99])
         self.assertNotIn("TAMPERED", out["finalText"])
         self.assertEqual(repair_row(out)["out_of_scope_reverted"], 1)
+
+
+TWO_ITEMS = ("Repairs\n1. [MATERIAL] Line 3: the owner is missing. Evidence: src/owner.py:12. Change `name: alpha` to `name: alpha (owner: kit)`\n"
+             "2. [MATERIAL] Line 4: the page lists C too. Evidence: src/pages.py:3. Change `A and B` to `A, B and C`\n")
+TWO_EDITS = [{"replace": [3, "name: alpha (owner: kit)"]}, {"replace": [4, "the page lists A, B and C."]}]
+LIST_2 = "- Line {n}: a reader said something is missing here. The addition did not pass a second read. Not checked."
+
+
+def second_run(name, second=None, payload=None, doc=DOC, edits=None, reports=None, check="recall", **kw):
+    """The scoped repair with two recall items on lines 3 and 4; the scripted second reader does what `second` says for round 1."""
+    return scoped_run(name, TWO_ITEMS, check=check, edits=TWO_EDITS if edits is None else edits, doc=doc, payload=payload, reports=reports, secondRead={1: second or {}}, **kw)
+
+
+class VouchSecondRead(unittest.TestCase):
+    """The second read: before the repaired bytes are recorded one fresh reader confirms each changed line, and only confirmed lines are recorded.
+    Real entry point, real vouch, check_verdict.py and repair_scope.py; only the agents are scripted."""
+
+    # ---- P2a
+    def test_the_second_reader_withdraws_one_of_two_changed_lines_the_record_holds_one_change_and_the_list_and_round_two_passes(self):
+        out = second_run("sr-a", {"withdraw": ["Line 4"]})
+        want = DOC.replace("name: alpha", "name: alpha (owner: kit)") + "\n" + LIST_2.format(n=4) + "\n"
+        self.assertEqual(out["finalText"], want)
+        self.assertEqual((out["result"]["outcome"], out["result"]["passed"], out["result"]["rounds"], out["finalVerify"]), ("passed", True, 2, 0))
+        row = repair_row(out)
+        self.assertEqual((row["outcome"], row["changed_lines_judged"], row["confirmed"], row["withdrawn"], row["withdrawn_lines"], row["second_read_no_verdict"], row["second_read"]), ("recorded", 2, 1, 1, [4], 0, True))
+        self.assertIsInstance(row["second_read_ms"], int)
+        self.assertEqual(row["unapplied"], 0)
+        end = next(r for r in out["rows"] if r["stage"] == "end")
+        self.assertEqual(end["withdrawn"], 1)
+        self.assertIn("1 line not checked", out["result"]["summary"])
+        r2 = next(r for r in out["rows"] if r["stage"] == "round" and r["round"] == 2)
+        self.assertEqual(r2["path"], "diff-one")
+        self.assertLessEqual(r2["changed_lines"], 10)
+        # the recorded bytes are the confirmed ones: the content record of the repair is those bytes
+        self.assertEqual([x["by"] for x in out["records"] if x["t"] == "content"][-1], "vouch-repair-sr-a-r1")
+        # the second reader is a reader row of its own, not a round
+        sr = [r for r in out["rows"] if r["stage"] == "reader" and r.get("path") == "second-read"]
+        self.assertEqual([(r["reader"], r["round"], r["checks"]) for r in sr], [("vouch-reader-sr-a-r1-second", 1, ["recall", "precision", "facts"])])
+        self.assertEqual(len([r for r in out["rows"] if r["stage"] == "round"]), 2)
+        # the brief that round 2 reads: the item of the withdrawn line moved, the other stayed (the TS-built brief through the real `confirm`)
+        brief = out["repairFiles"]["r1/REPAIR-BRIEF.md"]
+        sent, rest = brief.split("## Skipped, conflict")
+        self.assertIn("- recall item 1", sent)
+        self.assertNotIn("recall item 2", sent)
+        section = rest.split("## Withdrawn at the second read: not to be applied\n")[1].split("\n## ")[0]
+        self.assertIn("- recall item 2 (L4)", section)
+        self.assertIn("final file", section)
+        self.assertIn("Withdrawn at the second read: recall item 2", out["repairFiles"]["r1/REPAIR-RESULT.md"])
+        self.assertIn("r1/REPAIR-BRIEF.md", brief_of(out, "read-r2-all"))  # round 2 is pointed at the brief that holds the section
+        self.assertEqual(out["repairFiles"]["r1/SECOND-READ.md"].count("CONFIRMED"), 1)
+        self.assertEqual(out["stepNames"].count("mark-r1-second-read-start"), 1)  # the start time is journaled
+        self.assertIn("log-r1-second-read", out["stepNames"])
+
+    def test_a_key_the_second_reader_gave_no_row_is_withdrawn_and_counted_as_no_verdict(self):
+        out = second_run("sr-omit", {"omit": ["Line 4"]})
+        self.assertEqual(out["finalText"], DOC.replace("name: alpha", "name: alpha (owner: kit)") + "\n" + LIST_2.format(n=4) + "\n")
+        row = repair_row(out)
+        self.assertEqual((row["withdrawn"], row["second_read_no_verdict"], row["confirmed"]), (1, 1, 1))
+
+    def test_a_row_with_any_word_but_confirmed_is_withdrawn(self):
+        out = second_run("sr-word", {"omit": ["Line 4"], "rows": ["Line 4: maybe"]})
+        self.assertEqual(repair_row(out)["withdrawn"], 1)
+        self.assertIn(LIST_2.format(n=4), out["finalText"])
+
+    def test_a_code_applied_change_the_second_reader_withdraws_goes_back_and_leaves_none_under_applied_by_code(self):
+        report = 'Repairs\n1. [MATERIAL] Line 2: Change "5 rows" to "6 rows" (the table has 6).\n'
+        out = scoped_run("sr-code", report, check="precision", doc=DOC, secondRead={1: {"withdraw": ["Line 2"]}})
+        self.assertEqual(out["finalText"], DOC + "\n- Line 2: a reader said part of this line does not stand. The correction did not pass a second read. Not checked.\n")
+        brief = out["repairFiles"]["r1/REPAIR-BRIEF.md"]
+        self.assertTrue(brief.startswith("## Applied by code (confirm each is in the file)\n- none\n"))
+        self.assertIn("- precision item 1 (L2)", brief.split("## Withdrawn at the second read")[1])
+        self.assertNotIn("repair-r1", [c["name"] for c in out["agentCalls"]])  # no repairer: only code changed the file, and the second read still judged it
+        self.assertEqual(repair_row(out)["withdrawn"], 1)
+        self.assertEqual(out["result"]["outcome"], "passed")
+
+    # ---- P2b
+    def test_the_second_reader_writes_no_file_the_run_ends_not_passed_and_the_file_holds_the_as_read_bytes(self):
+        out = second_run("sr-nofile", {"noFile": True})
+        self.assertEqual((out["result"]["passed"], out["result"]["outcome"]), (False, "repair-failed"))
+        self.assertEqual(out["finalText"], DOC)
+        row = repair_row(out)
+        self.assertEqual((row["outcome"], row["reason"], row["second_read_no_verdict"], row["changed_lines_judged"], row["withdrawn"]), ("second-read-failed", "no verdict file", 2, 2, 0))
+        self.assertEqual([x["by"] for x in out["records"] if x["t"] == "content"], ["writer-w"])  # nothing of the repair was recorded
+        self.assertEqual(len([r for r in out["rows"] if r["stage"] == "round"]), 1)
+
+    # ---- P2c
+    def test_second_read_false_gives_the_old_loop_with_the_same_bytes_and_the_old_rows_plus_second_read_false(self):
+        on = second_run("sr-on", {})  # every line confirmed
+        off = second_run("sr-off", payload={"secondRead": False})
+        self.assertEqual(off["finalText"], on["finalText"])
+        self.assertEqual(off["finalText"], DOC.replace("name: alpha", "name: alpha (owner: kit)").replace("A and B", "A, B and C"))
+        self.assertEqual([c["name"] for c in off["agentCalls"]], ["read-r1-recall", "read-r1-precision", "read-r1-facts", "repair-r1", "read-r2-all"])
+        self.assertTrue(all(n not in off["stepNames"] for n in ("scope-r1", "mark-r1-second-read-start", "log-r1-second-read")))
+        self.assertEqual(off["secondReads"], {})
+        key_sets = lambda out, stage: sorted({tuple(sorted(r)) for r in out["rows"] if r["stage"] == stage})
+        repair_off = {"workflow", "run", "stage", "outcome", "duration_ms", "round", "record_ms", "mechanical_applied", "agent_items", "unapplied", "out_of_scope_reverted", "uncited", "conflict_skipped",
+                      "not_applied_no_anchor", "already_applied", "unscoped_checks", "repair_mode", "second_read", "utc"}
+        self.assertEqual(key_sets(off, "repair"), [tuple(sorted(repair_off))])
+        self.assertEqual([r["second_read"] for r in off["rows"] if r["stage"] in ("start", "repair")], [False, False])
+        end_off = next(r for r in off["rows"] if r["stage"] == "end")
+        self.assertNotIn("withdrawn", end_off)
+        self.assertNotIn("not checked", off["result"]["summary"])
+        row_on = repair_row(on)
+        self.assertEqual({k for k in row_on} - {k for k in repair_row(off)}, {"changed_lines_judged", "confirmed", "withdrawn", "withdrawn_lines", "second_read_no_verdict", "second_read_ms"})
+        self.assertEqual([r["second_read"] for r in on["rows"] if r["stage"] in ("start", "repair")], [True, True])
+        self.assertEqual(next(r for r in on["rows"] if r["stage"] == "end")["withdrawn"], 0)
+
+    def test_the_old_paths_never_start_a_second_reader_and_write_no_second_read_field(self):
+        for name, payload in (("sr-agent", {"repair": "agent"}), ("sr-all", {"gate": "all"}), ("sr-slow", {"fast": False, "gate": "all"}), ("sr-slow-sev", {"fast": False})):
+            out = run_scenario(scenario(name, payload, verdicts={"1:recall": "FAIL"}))
+            self.assertFalse([c for c in out["agentCalls"] if c["name"].startswith("second-read")], name)
+            for r in out["rows"]:
+                self.assertNotIn("second_read", r, name)
+                self.assertNotIn("withdrawn", r, name)
+
+    def test_a_repair_that_changes_nothing_starts_no_second_reader(self):
+        out = scoped_run("sr-none", TWO_ITEMS, check="recall", doc=DOC, edits=[], secondRead={1: {}})
+        self.assertFalse([c for c in out["agentCalls"] if c["name"].startswith("second-read")])
+        self.assertNotIn("log-r1-second-read", out["stepNames"])
+        self.assertEqual((out["result"]["outcome"], repair_row(out)["outcome"]), ("repair-failed", "no-change"))
+
+    # ---- the second reader's brief
+    def test_the_second_reader_is_a_fresh_reader_seat_agent_with_the_evidence_wording_the_snapshot_rule_and_none_of_the_repair_list_wording(self):
+        out = second_run("sr-brief", {})
+        call = next(c for c in out["agentCalls"] if c["name"] == "second-read-r1")
+        reader_seat = fast_reader_seat("high")
+        self.assertEqual(call["model"], {k: reader_seat[k] for k in ("instanceId", "model", "options")})
+        b = call["brief"]
+        self.assertTrue(b.startswith("Seat: Builder (small)"))
+        self.assertEqual(b.split("\n")[1].split(" = ")[0].split(":")[0], "Bar")
+        self.assertIn("Your reader name is: vouch-reader-sr-brief-r1-second\n", b)
+        names = [c["name"] for c in out["agentCalls"]]
+        self.assertNotIn("vouch-reader-sr-brief-r1-second", " ".join(c["brief"] for c in out["agentCalls"] if c["name"] != "second-read-r1"))
+        for words in ("Snapshot rule.", "SECOND-READ.diff", "SECOND-READ-LINES.md", "report.md.numbered", "vouch-out/r1/report.md", "MANIFEST.md", "Batch your commands (several greps or `gh` calls in one shell call)."):
+            self.assertIn(words, b)
+        self.assertIn("open the evidence for every statement the diff adds or changes", b)
+        self.assertIn("does the change drop, add or move something the owner acts on? Do not re-sample the rest of the file: it was read whole.", b)
+        for words in ("repair list", "left unapplied", "List every repair in one pass", "write the report tersely", "Do not stop at the first few"):
+            self.assertNotIn(words, b)
+        self.assertNotIn("WITHDRAW the changed line that causes it", b)  # no withdraw-on-stale: staleness goes in the reason of the row, the line is judged on its own evidence
+        self.assertIn("still judge each line on its own evidence", b)
+        self.assertIn("Write no Repairs list and no replacement text", b)
+        self.assertEqual(names.index("second-read-r1"), names.index("repair-r1") + 1)
+
+    def test_round_two_keeps_its_wording_byte_for_byte(self):
+        out = second_run("sr-r2", {})
+        b = brief_of(out, "read-r2-all")
+        self.assertIn("- recall: does the change drop, add or move something the owner acts on? Was every item of the previous round's repair list for this check applied? An item left unapplied is a FAIL. Do not re-sample the rest of the file: it was read whole.\n", b)
+        self.assertIn("- precision: open the evidence for every statement the diff adds or changes, and for every statement that rests on a number the diff changed. A claim fails if it was done, tracked, decided, not yet due, a description and not a promise, or overstated. "
+                      "FAIL if one does not stand. Confirm each item of the previous round's repair list for this check was applied; an item left unapplied is a FAIL.\n", b)
+        self.assertIn("- facts: check every particular in the changed lines against its source (number, name, time, line citation, count, quoted word). Recount over the whole file any total, count or numbered list the change touches. "
+                      "Recheck line citations into this same file below a changed line: an insert or a delete shifts them. FAIL if any particular is wrong. Confirm each item of the previous round's repair list for this check was applied; an item left unapplied is a FAIL.\n", b)
+        self.assertIn("List every repair in one pass, most serious first. Do not stop at the first few: a finding you leave out here is not looked for again. Batch your commands (several greps or `gh` calls in one shell call) and write the report tersely.", b)
+
+    # ---- the second reader can write: nothing it touches reaches the record
+    def tampered(self, name, targets, withdraw=("Line 4",)):
+        clean = second_run(f"{name}-clean", {"withdraw": list(withdraw)})
+        out = second_run(name, {"withdraw": list(withdraw), "tamper": targets})
+        return clean, out
+
+    def test_an_edit_to_the_owner_file_the_plan_the_brief_the_lines_or_the_diff_never_reaches_the_record(self):
+        for target in ("owner", "plan", "brief", "lines", "diff"):
+            clean, out = self.tampered(f"sr-t-{target}", [target])
+            self.assertEqual(out["finalText"], clean["finalText"], target)
+            self.assertNotIn("SNEAKED", out["finalText"], target)
+            for f in ("REPAIR-BRIEF.md", "REPAIR-RESULT.md", "REPAIR-PLAN.json"):
+                norm = lambda o: re.sub(r"[^\s\"')]*wf-\w+(?=/)", "WORK", o["repairFiles"]["r1/" + f])
+                self.assertEqual(norm(out), norm(clean), f"{target} {f}")
+            self.assertEqual((out["result"]["outcome"], repair_row(out)["withdrawn"]), ("passed", 1), target)
+
+    def test_an_edit_to_the_as_read_copy_is_put_back_from_the_journaled_bytes_and_the_record_holds_the_real_as_read_line(self):
+        clean, out = self.tampered("sr-t-asread", ["asread"])
+        self.assertEqual(out["finalText"], clean["finalText"])
+        self.assertIn("the page lists A and B.\n", out["finalText"])  # the withdrawn line is the real as-read line
+        self.assertNotIn("TAMPERED", out["finalText"])
+        self.assertEqual(out["archives"]["r1/report.md"], DOC)  # the archive holds the bytes the readers read again
+        self.assertIs(repair_row(out)["as_read_restored"], True)
+        self.assertEqual(out["result"]["outcome"], "passed")
+
+    def test_an_edit_to_a_snapshot_ends_the_run_not_passed_with_the_as_read_bytes_and_says_tampered(self):
+        out = second_run("sr-t-snap", {"tamper": ["snap"]})
+        self.assertEqual((out["result"]["passed"], out["result"]["outcome"]), (False, "repair-failed"))
+        self.assertEqual(out["finalText"], DOC)
+        row = repair_row(out)
+        self.assertEqual((row["outcome"], row["reason"], row["tampered"]), ("second-read-failed", "tampered", [f"candidate-report.md"]))
+
+    # ---- the way a run can stop
+    def test_the_lock_lost_while_the_second_reader_read_stops_the_run_before_confirm_changes_anything(self):
+        out = second_run("sr-lock", {}, stealLockAt="second-read-r1")
+        self.assertEqual(out["result"]["outcome"], "lock-lost")
+        self.assertEqual([r["outcome"] for r in out["rows"] if r["stage"] == "repair"], ["lock-lost"])
+        self.assertEqual([x["by"] for x in out["records"] if x["t"] == "content"], ["writer-w"])
+
+    def test_a_second_repair_adds_a_second_block_to_the_list_already_in_the_file(self):
+        reports = {"1:recall": TWO_ITEMS, "2:recall": "Repairs\n1. [MATERIAL] Line 1: fix the title\n"}
+        out = run_scenario(scenario("sr-two", {"maxRounds": 3}, verdicts={"1:recall": "FAIL", "2:recall": "FAIL"}, reports=reports, fileText=DOC,
+                                    repairEdits={1: TWO_EDITS, 2: [{"replace": [1, "# Rows (title fixed)"]}]}, secondRead={1: {"withdraw": ["Line 4"]}, 2: {"withdraw": ["Line 1"]}}))
+        want = DOC.replace("name: alpha", "name: alpha (owner: kit)") + "\n" + LIST_2.format(n=4) + "\n\n" + LIST_2.format(n=1) + "\n"
+        self.assertEqual(out["finalText"], want)
+        self.assertEqual((out["result"]["outcome"], out["result"]["rounds"]), ("passed", 3))
+        self.assertEqual(next(r for r in out["rows"] if r["stage"] == "end")["withdrawn"], 2)
+        self.assertIn("2 lines not checked", out["result"]["summary"])
 
 
 if __name__ == "__main__":

@@ -304,6 +304,28 @@ class ReaderEffort(unittest.TestCase):
             self.assertEqual(raised.exception.code, 2, argv)
         self.assertFalse(self.record.exists())  # nothing was started
 
+    def test_no_second_read_flows_into_the_start_payload_and_the_bench_log_row(self):
+        before = len(bench_rows())
+        code, _ = self.run_bench(["--no-second-read"])
+        start = next(c for c in self.record.read_text(encoding="utf-8").splitlines() if c.startswith("workflow start vouch"))
+        self.assertEqual(code, 0)
+        self.assertIn('"secondRead": false', start)
+        row = bench_rows()[before:][-1]
+        self.assertEqual((row["cmd"], row["second_read"]), ("run", False))
+
+    def test_without_the_flag_the_payload_leaves_the_second_read_to_the_workflow_and_the_log_says_it_was_on(self):
+        before = len(bench_rows())
+        self.run_bench([])
+        start = next(c for c in self.record.read_text(encoding="utf-8").splitlines() if c.startswith("workflow start vouch"))
+        self.assertNotIn("secondRead", start)
+        self.assertIs(bench_rows()[before:][-1]["second_read"], True)
+
+    def test_no_second_read_is_refused_with_shadow(self):
+        with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(io.StringIO()):
+            call(["run", "e1", "--root", str(self.root), "--shadow", "--no-second-read"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertFalse(self.record.exists())  # nothing was started
+
 
 class Paused(unittest.TestCase):
     def test_a_paused_shadow_run_is_counted_in_the_shadow_report_as_not_passed(self):

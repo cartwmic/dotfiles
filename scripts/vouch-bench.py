@@ -3,7 +3,7 @@
 
     vouch-bench.py profile PROJECTS_DIR [--outs DIR ...]   where reader time goes (read-only; starts no run)
     vouch-bench.py stage CORPUS.json --root DIR [--batch B]  copy each document into its own fresh directory
-    vouch-bench.py run BATCH --root DIR [--shadow] [--reader-effort E]   start one `vouch` workflow per staged document, 3 at a time, and wait
+    vouch-bench.py run BATCH --root DIR [--shadow] [--reader-effort E] [--no-second-read]   start one `vouch` workflow per staged document, 3 at a time, and wait
     vouch-bench.py shadow-stage BATCH --root DIR             stage the final bytes of each fast-passed document as batch BATCH-shadow
     vouch-bench.py report BATCH [--shadow] [--root DIR]        the gate: pass rate within 2 rounds and median runtime, joined to vouch.jsonl
 
@@ -14,7 +14,7 @@ failed with "Project ... was not found" and paused the run at its first reader).
 printed threads each holding `"projectId": "730d83a2-1058-4a12-a481-611a938243bc"`. A fresh directory per document means an earlier `.vouch` record cannot
 decide a result. `run` starts `t3 workflow start vouch` with level sign-off, maxRounds 2 and fast true, so "passes within 2 rounds" is the
 runtime's own stop condition. `--reader-effort low|medium|high|xhigh` sets the effort of the fast readers for the batch (the workflow's `readerEffort`; refused with `--shadow`,
-whose runs keep the seat's own effort) and is logged as `reader_effort`. A run that T3 reports `paused` because an agent hit its 20-minute limit (a failed step saying "it was not done after 20m") has finished and will not resume: `run` frees its slot, cancels it,
+whose runs keep the seat's own effort) and is logged as `reader_effort`. `--no-second-read` starts the batch with the workflow's `secondRead: false` (the way back to recording a repair with no second read; refused with `--shadow`, which never repairs) and `second_read` is logged on the batch row. A run that T3 reports `paused` because an agent hit its 20-minute limit (a failed step saying "it was not done after 20m") has finished and will not resume: `run` frees its slot, cancels it,
 records it in vouch-bench-paused.jsonl (next to the logs; VOUCH_BENCH_PAUSED moves it), and `report` counts it as NOT passed with its elapsed time. A run paused for any other reason (a wrong project ID: "Project X was not found.")
 is a setup fault, not a slow run: `run` frees the slot, leaves the run open to inspect, reports it as `paused-setup: <why>`, exits 1, and `report` does not count it. `shadow-stage` (after a batch) copies the FINAL bytes of each fast-passed document into batch BATCH-shadow, and `run BATCH-shadow --shadow`
 runs them with fast false and maxRounds 1 (named vouch-bench-BATCH-sNN): three full readers on the exact bytes that passed. `shadow_not_passed_rate` is the share of fast passes that the shadow run does not pass. It is an UPPER BOUND on escapes, not the escape rate: the shadow readers use the original
@@ -318,7 +318,7 @@ def cmd_shadow_stage(args):
     return 0
 
 
-def start_payload(doc, fast, max_rounds, reader_effort=None):
+def start_payload(doc, fast, max_rounds, reader_effort=None, second_read=True):
     payload = {
         "name": doc["run"], "file": doc["file"], "writer": "bench-writer", "project": doc["project"], "bar": "shared", "level": "sign-off",
         "maxRounds": max_rounds, "outDir": os.path.join(os.path.dirname(doc["file"]), "vouch-out"),
@@ -326,6 +326,8 @@ def start_payload(doc, fast, max_rounds, reader_effort=None):
     }
     if reader_effort:
         payload["readerEffort"] = reader_effort
+    if not second_read:
+        payload["secondRead"] = False
     return payload
 
 
@@ -386,6 +388,7 @@ def cmd_run(args):
         docs = json.load(fh)
     fast, max_rounds = (False, 1) if args.shadow else (True, 2)
     reader_effort = None if args.shadow else args.reader_effort
+    second_read = not args.no_second_read
     active = []  # (doc, runId, started)
     queue = list(docs)
     deadline = time.time() + args.timeout
@@ -393,7 +396,7 @@ def cmd_run(args):
     while (queue or active) and time.time() < deadline:
         while queue and len(active) < 3:
             doc = queue.pop(0)
-            started = subprocess.run([t3, "workflow", "start", "vouch", "--key", doc["run"], "--json", "--input", json.dumps(start_payload(doc, fast, max_rounds, reader_effort))],
+            started = subprocess.run([t3, "workflow", "start", "vouch", "--key", doc["run"], "--json", "--input", json.dumps(start_payload(doc, fast, max_rounds, reader_effort, second_read))],
                                      capture_output=True, text=True)
             try:
                 run_id = extract_run_id(json.loads(started.stdout))
@@ -430,7 +433,7 @@ def cmd_run(args):
             time.sleep(args.poll)
     for doc, _, _ in active:
         results[doc["run"]] = "timeout"
-    LOG_EXTRA.update({"reader_effort": reader_effort, "paused": sum(1 for v in results.values() if v in FINISHED_NO_END), "runs": len(results), "not_finished": sum(1 for v in results.values() if v.startswith(("start-failed", "timeout", "paused-setup")))})
+    LOG_EXTRA.update({"reader_effort": reader_effort, "second_read": None if args.shadow else second_read, "paused": sum(1 for v in results.values() if v in FINISHED_NO_END), "runs": len(results), "not_finished": sum(1 for v in results.values() if v.startswith(("start-failed", "timeout", "paused-setup")))})
     print(json.dumps(results, indent=1))
     return 0 if all(not v.startswith(("start-failed", "timeout", "paused-setup")) for v in results.values()) else 1
 
@@ -520,6 +523,7 @@ def main(argv):
     p.add_argument("--root", required=True)
     p.add_argument("--shadow", action="store_true")
     p.add_argument("--reader-effort", choices=READER_EFFORTS, help="effort of the fast readers for this batch (the workflow's readerEffort); not with --shadow")
+    p.add_argument("--no-second-read", action="store_true", help="start the runs with the workflow's secondRead: false (no second read of a repair); not with --shadow")
     p.add_argument("--poll", type=float, default=30.0)
     p.add_argument("--timeout", type=float, default=4 * 3600)
     p = sub.add_parser("shadow-stage")
@@ -535,6 +539,8 @@ def main(argv):
         args = parser.parse_args(argv)
         if args.cmd == "run" and args.shadow and args.reader_effort:
             parser.error("--reader-effort cannot be used with --shadow: shadow runs keep the seat's own effort")
+        if args.cmd == "run" and args.shadow and args.no_second_read:
+            parser.error("--no-second-read cannot be used with --shadow: shadow runs never repair")
     except SystemExit as exc:  # a usage error or --help: argparse exits; the attempt is still on record
         code = exc.code if isinstance(exc.code, int) else 2
         append_bench_log(next((a for a in argv if not a.startswith("-")), ""), None, "ok" if code == 0 else "usage", code, started)
