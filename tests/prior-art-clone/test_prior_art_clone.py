@@ -218,6 +218,20 @@ class Harness(unittest.TestCase):
         self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
         return pid
 
+    def run_with_a_signal_as_a_capped_run_is_stopped(self):
+        """CMD writes past the cap, says it is ready and stays running; the first signal lands just as the stop of CMD's group begins. Returns CMD's pid."""
+        patch = ("real_kill = mod.kill_group\n"
+                 "def kill_group(proc):\n"
+                 "    if os.path.exists(os.environ['STUB_DIR'] + '/arm'):\n"
+                 "        os.kill(os.getpid(), signal.SIGTERM)\n"
+                 "    return real_kill(proc)\n"
+                 "mod.kill_group = kill_group\n")
+        cmd = 'echo $$ > "$STUB_DIR/cmdpid"; dd if=/dev/zero of=big bs=1048576 count=3 2>/dev/null; touch "$STUB_DIR/arm"; exec tail -f /dev/null >/dev/null 2>&1'
+        self.done = self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", cmd], STUB_MIB="0", PRIOR_ART_CAP_MIB="1")
+        pid = int((self.stub / "cmdpid").read_text())
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        return pid
+
     def run_with_an_unlockable_parent(self):
         """CMD leaves a directory `zz` that can be read but whose permission reset is made to fail, with an unreadable directory inside it. The unlock must still
         reach the inner one, or the delete fails on it. Returns how many folders are left."""
@@ -538,6 +552,14 @@ class PriorArtClone(Harness):
         (rec,) = self.records()
         self.assertEqual((rec["outcome"], rec["cleaned"]), ("interrupted", True))
 
+    def test_a_signal_as_a_capped_run_is_stopped_does_not_leave_the_command_running(self):
+        pid = self.run_with_a_signal_as_a_capped_run_is_stopped()
+        self.assertEqual(self.done.returncode, 128 + signal.SIGTERM, self.done.stderr)
+        self.assertFalse(alive(pid))
+        self.assertEqual(self.folders(), [])
+        (rec,) = self.records()
+        self.assertEqual((rec["outcome"], rec["cleaned"]), ("interrupted", True))
+
     @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
     def test_a_directory_whose_reset_fails_does_not_hide_its_locked_children(self):
         self.assertEqual(self.run_with_an_unlockable_parent(), 0)
@@ -737,6 +759,12 @@ class RedControls(Harness):
     def test_without_the_flag_set_by_the_first_signal_a_second_one_as_the_group_is_stopped_leaves_the_command_running(self):
         self.mutant("            closing.append(True)  # the one signal that raises; a second one, wherever it lands (even as the group is being stopped), does nothing\n", "")
         pid = self.run_with_a_second_signal_as_the_group_is_stopped()
+        self.assertTrue(alive(pid))
+
+    def test_without_the_stop_on_the_capped_path_a_signal_as_it_begins_leaves_the_command_running(self):
+        self.mutant("                    kill_group(proc)  # stopped here, not in the finally: a signal landing as the stop begins then raises inside the try, and the finally still stops the group\n                    proc = None\n                    return None, True\n",
+                    "                    return None, True\n")
+        pid = self.run_with_a_signal_as_a_capped_run_is_stopped()
         self.assertTrue(alive(pid))
 
     def test_without_the_closing_flag_a_second_signal_skips_the_delete(self):

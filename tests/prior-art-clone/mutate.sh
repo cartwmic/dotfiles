@@ -89,6 +89,8 @@ run "a failed reset hides the children of a directory" "        except OSError: 
 run "a missing git logged as a failed command" 'code, outcome = start_failure(exc, git), "clone-failed"' 'code, outcome = start_failure(exc, git), "cmd-failed"'
 run "a folder the command deleted is called a du problem" "        if kib is None and not os.path.lexists(self.folder):" "        if False:"
 run "no signal code mapping" "code = 128 - code if code < 0 else code" "code = code"
-
+run "no stop of the group on the capped path" "                    kill_group(proc)  # stopped here, not in the finally: a signal landing as the stop begins then raises inside the try, and the finally still stops the group
+                    proc = None
+                    return None, True" "                    return None, True"
 echo "=== mutants that stayed green: $survived; not applied or suite not green: $broken"
 [ "$survived" -eq 0 ] && [ "$broken" -eq 0 ]
